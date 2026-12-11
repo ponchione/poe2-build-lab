@@ -1,0 +1,25 @@
+# Local upstream clones & generated caches
+vendor/
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node
+node_modules/
+
+# Secrets / local overrides
+.env
+.env.local
+
+# OS / Editor
+.DS_Store
+*.swp
