@@ -4,6 +4,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::WorkspacePaths;
+
 use super::BuildSpecError;
 
 /// Canonical PoB2 / GGG PoE 2 v1.0 class metadata, sourced from
@@ -306,6 +308,22 @@ pub const QUEST_REWARD_CHECKBOXES: &[(u8, &str)] = &[
     (5, "questInterlude 3Kriar VillageLythara"),
 ];
 
+/// Act-gated choice quest-reward config inputs (`Options` + `useConfig = true`) from
+/// `vendor/PathOfBuilding-PoE2/src/Data/QuestRewards.lua` + `Modules/ConfigOptions.lua:72`,
+/// paired with the act in which each reward is earned.
+/// In PoB2 all 8 default to `"None"`, so evaluating an earlier milestone must reset any choice
+/// whose `act > milestone.act` back to `"None"` (and strip it on XML/share-code milestone override).
+pub const QUEST_REWARD_CHOICES: &[(u8, &str)] = &[
+    (2, "questAct 2Valley of the TitansMedallion"),
+    (3, "questAct 3Venom CryptsVenom Draught"),
+    (4, "questAct 4Eye of HinekoraTribal Medicine"),
+    (4, "questAct 4Halls Of The DeadTawhoa's Test"),
+    (4, "questAct 4Halls Of The DeadTasalio's Test"),
+    (4, "questAct 4Halls Of The DeadNgamahu's Test"),
+    (4, "questAct 4Abandoned PrisonGoddess of Justice"),
+    (5, "questInterlude 2QimahSeven Pillars"),
+];
+
 pub fn lookup_class(name: &str) -> Option<&'static ClassInfo> {
     CLASSES_1_0
         .iter()
@@ -392,6 +410,160 @@ impl MilestoneContext {
     pub fn endgame() -> Self {
         Self::for_milestone("endgame").expect("endgame milestone is always valid")
     }
+
+    /// Resolve a `MilestoneContext` from `<paths.root>/profiles/milestones.toml` when `paths` is
+    /// provided and that file exists; otherwise fall back to [`Self::for_milestone`].
+    ///
+    /// If `profiles/milestones.toml` exists under `paths`, parse errors and unknown milestone names
+    /// are returned directly rather than silently falling back to hardcoded defaults.
+    pub fn resolve_for_workspace(
+        name: &str,
+        paths: Option<&WorkspacePaths>,
+    ) -> Result<Self, BuildSpecError> {
+        if let Some(ws) = paths {
+            let profile_path = ws.root.join("profiles").join("milestones.toml");
+            if profile_path.is_file() {
+                let file = WorkspaceMilestonesToml::load(&profile_path)?;
+                let entry =
+                    file.milestones
+                        .get(name)
+                        .ok_or_else(|| BuildSpecError::UnknownMilestone {
+                            milestone: name.to_string(),
+                        })?;
+                return Ok(entry.to_context(name));
+            }
+        }
+        Self::for_milestone(name)
+    }
+
+    /// Return the default milestone name from `<paths.root>/profiles/milestones.toml` if present,
+    /// or `"endgame"` otherwise.
+    pub fn default_milestone_for_workspace(
+        paths: Option<&WorkspacePaths>,
+    ) -> Result<String, BuildSpecError> {
+        if let Some(ws) = paths {
+            let profile_path = ws.root.join("profiles").join("milestones.toml");
+            if profile_path.is_file() {
+                let file = WorkspaceMilestonesToml::load(&profile_path)?;
+                let default = file.default_milestone.trim();
+                if !default.is_empty() {
+                    return Ok(default.to_string());
+                }
+            }
+        }
+        Ok(default_milestone())
+    }
+
+    /// Iterator over all act-gated choice quest config keys from `Data/QuestRewards.lua`
+    /// that belong to a later act than `self.act` and must be reset to `"None"`.
+    pub fn future_act_quest_choices(&self) -> impl Iterator<Item = &'static str> {
+        let act = self.act;
+        QUEST_REWARD_CHOICES
+            .iter()
+            .filter(move |&&(quest_act, _)| quest_act > act)
+            .map(|&(_, key)| key)
+    }
+
+    /// Strip milestone-owned config keys (`resistancePenalty`, `enemyIsBoss`, all quest reward
+    /// checkboxes, and any choice quest rewards from acts later than `self.act`) so overriding
+    /// a milestone on an XML or share-code build applies cleanly without leaking baseline keys
+    /// or future-act quest choices.
+    pub fn strip_milestone_owned_config(&self, config: &mut BTreeMap<String, ConfigValue>) {
+        config.remove("resistancePenalty");
+        config.remove("enemyIsBoss");
+        for &(_, quest_key) in QUEST_REWARD_CHECKBOXES {
+            config.remove(quest_key);
+        }
+        for quest_key in self.quest_rewards.keys() {
+            config.remove(quest_key.as_str());
+        }
+        for choice_key in self.future_act_quest_choices() {
+            config.remove(choice_key);
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceMilestonesToml {
+    #[serde(default = "default_milestone")]
+    default_milestone: String,
+    #[serde(default)]
+    milestones: BTreeMap<String, WorkspaceMilestoneEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceMilestoneEntry {
+    #[serde(default)]
+    name: String,
+    level: u8,
+    act: u8,
+    quest_weapon_set_points: u8,
+    resistance_penalty: i32,
+    enemy_is_boss: String,
+    #[serde(default)]
+    ascendancy_points: u8,
+    #[serde(default)]
+    quest_rewards: BTreeMap<String, bool>,
+}
+
+impl WorkspaceMilestonesToml {
+    fn load(path: &Path) -> Result<Self, BuildSpecError> {
+        let text = fs::read_to_string(path).map_err(|source| BuildSpecError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        toml::from_str(&text).map_err(|e| BuildSpecError::TomlParse(e.to_string()))
+    }
+}
+
+impl WorkspaceMilestoneEntry {
+    fn to_context(&self, key: &str) -> MilestoneContext {
+        let name = if self.name.trim().is_empty() {
+            key.to_string()
+        } else {
+            self.name.clone()
+        };
+        let quest_rewards = if self.quest_rewards.is_empty() {
+            let mut defaults = BTreeMap::new();
+            for &(quest_act, qkey) in QUEST_REWARD_CHECKBOXES {
+                defaults.insert(qkey.to_string(), quest_act <= self.act);
+            }
+            defaults
+        } else {
+            self.quest_rewards.clone()
+        };
+        MilestoneContext {
+            name,
+            level: self.level,
+            act: self.act,
+            quest_weapon_set_points: self.quest_weapon_set_points,
+            resistance_penalty: self.resistance_penalty,
+            enemy_is_boss: self.enemy_is_boss.clone(),
+            ascendancy_points: self.ascendancy_points,
+            quest_rewards,
+        }
+    }
+}
+
+/// PoB2 `<Config><ConfigSet><CustomModifierBlock enabled="..." title="...">...</CustomModifierBlock>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomModifierBlock {
+    #[serde(default = "default_custom_mod_title")]
+    pub title: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub text: String,
+}
+
+impl Default for CustomModifierBlock {
+    fn default() -> Self {
+        Self {
+            title: default_custom_mod_title(),
+            enabled: true,
+            text: String::new(),
+        }
+    }
 }
 
 /// Top-level typed build description (`docs/SPEC.md` §6.3).
@@ -418,6 +590,15 @@ pub struct BuildSpec {
     /// and inputs loaded back from desktop/worker PoB2 XML).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config: BTreeMap<String, ConfigValue>,
+    /// PoB2 `<Config><ConfigSet><CustomModifierBlock>` blocks preserved across XML round-trips.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_modifier_blocks: Vec<CustomModifierBlock>,
+    /// PoB2 `<Build><Spectre id="..."/>` library entries preserved across XML round-trips.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spectres: Vec<String>,
+    /// PoB2 `<Build><BeastCompanion id="..."/>` library entries preserved across XML round-trips.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beast_companions: Vec<String>,
     #[serde(default)]
     pub uptime_claims: Vec<UptimeClaim>,
 }
@@ -485,6 +666,9 @@ pub struct TreeSpec {
     /// Optimizer backbone nodes (`docs/SPEC.md` §6.10).
     #[serde(default)]
     pub required: Vec<u32>,
+    /// Solver allocation order for milestone prefix staging (`docs/SPEC.md` §6.3, §6.10, M15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allocation_order: Vec<u32>,
     /// Optional legacy mastery selections (`masteryNodeId -> effectId`).
     #[serde(
         default,
@@ -529,10 +713,37 @@ pub struct SkillGroup {
     pub gems: Vec<GemSpec>,
 }
 
+impl Default for SkillGroup {
+    fn default() -> Self {
+        Self {
+            role: String::new(),
+            enabled: true,
+            sets: default_all_weapon_sets(),
+            full_dps: false,
+            label: None,
+            slot: None,
+            source: None,
+            group_count: None,
+            main_active_skill: 1,
+            gems: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GemSpec {
     /// Upstream PoB2 / GGG `gameId` (e.g. `"Metadata/Items/Gem/SkillGemFireball"`).
+    /// May be empty when `skill_id` identifies a non-gem granted skill (item, tree, Default Attack).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// PoB2 `skillId` (e.g. `"ChaosBoltPlayer"`) for item-, tree-, or Default-Attack-granted skills
+    /// that have no `gemId` (`Classes/SkillsTab.lua:352-358`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    /// Optional PoB2 `nameSpec`, preserved for Spectre/Companion gems (`"Spectre: ..."` /
+    /// `"Companion: ..."`) where `SkillsTab.lua:1332` retains the monster identity via `nameSpec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_spec: Option<String>,
     /// Gem level (defaults to 1, matching all PoE 2 support gems' `naturalMaxLevel = 1`
     /// and avoiding PoB2 `validateGemLevel` nil-level errors).
     #[serde(default = "default_one")]
@@ -541,6 +752,12 @@ pub struct GemSpec {
     pub quality: u32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// PoB2 `enableGlobal1` flag (defaults to `true`, matching `SkillsTab.lua:365`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enable_global1: bool,
+    /// PoB2 `enableGlobal2` flag (defaults to `false`, matching `SkillsTab.lua:366`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enable_global2: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -548,9 +765,89 @@ pub struct GemSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_part: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_part_calcs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_stage_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_stage_count_calcs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_mine_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_mine_count_calcs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_minion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_minion_calcs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_minion_item_set: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_minion_item_set_calcs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_minion_skill: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_minion_skill_calcs: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub corrupted: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub corrupt_level: i32,
+    /// `<StatSetIndex grantedEffect="..." index="..."/>` entries.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stat_set: BTreeMap<String, u32>,
+    /// `<StatSetCalcsIndex grantedEffect="..." index="..."/>` entries.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stat_set_calcs: BTreeMap<String, u32>,
+    /// `<MinionSkillIndexLookup grantedEffect="..."><MinionSkillIndexMap .../></MinionSkillIndexLookup>`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "nested_u32_map_serde"
+    )]
+    pub minion_skill_stat_set_lookup: BTreeMap<String, BTreeMap<u32, u32>>,
+    /// `<MinionSkillIndexLookupCalcs grantedEffect="..."><MinionSkillIndexMap .../></MinionSkillIndexLookupCalcs>`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "nested_u32_map_serde"
+    )]
+    pub minion_skill_stat_set_lookup_calcs: BTreeMap<String, BTreeMap<u32, u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+impl Default for GemSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            skill_id: None,
+            name_spec: None,
+            level: 1,
+            quality: 0,
+            enabled: true,
+            enable_global1: true,
+            enable_global2: false,
+            variant_id: None,
+            count: None,
+            skill_part: None,
+            skill_part_calcs: None,
+            skill_stage_count: None,
+            skill_stage_count_calcs: None,
+            skill_mine_count: None,
+            skill_mine_count_calcs: None,
+            skill_minion: None,
+            skill_minion_calcs: None,
+            skill_minion_item_set: None,
+            skill_minion_item_set_calcs: None,
+            skill_minion_skill: None,
+            skill_minion_skill_calcs: None,
+            corrupted: false,
+            corrupt_level: 0,
+            stat_set: BTreeMap::new(),
+            stat_set_calcs: BTreeMap::new(),
+            minion_skill_stat_set_lookup: BTreeMap::new(),
+            minion_skill_stat_set_lookup_calcs: BTreeMap::new(),
+            note: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -649,6 +946,12 @@ pub struct BuildSpecOverride {
     #[serde(default)]
     pub config: Option<BTreeMap<String, ConfigValue>>,
     #[serde(default)]
+    pub custom_modifier_blocks: Option<Vec<CustomModifierBlock>>,
+    #[serde(default)]
+    pub spectres: Option<Vec<String>>,
+    #[serde(default)]
+    pub beast_companions: Option<Vec<String>>,
+    #[serde(default)]
     pub uptime_claims: Option<Vec<UptimeClaim>>,
 }
 
@@ -683,6 +986,7 @@ pub struct TreeOverride {
     #[serde(default, with = "u32_map_opt_serde")]
     pub jewels: Option<BTreeMap<u32, String>>,
     pub required: Option<Vec<u32>>,
+    pub allocation_order: Option<Vec<u32>>,
     #[serde(default, with = "u32_map_opt_serde")]
     pub mastery_effects: Option<BTreeMap<u32, u32>>,
 }
@@ -718,7 +1022,8 @@ impl BuildSpec {
     }
 
     /// Load a base `BuildSpec` and, if `milestone` is `Some(m)`, merge a sibling
-    /// `spec.<m>.toml` (or `spec.<m>.json`) override file if present.
+    /// `<stem>.<m>.toml` / `<stem>.<m>.json` (falling back to `spec.<m>.toml` / `spec.<m>.json`)
+    /// override file if present.
     pub fn load_with_milestone(
         base_path: &Path,
         milestone: Option<&str>,
@@ -726,13 +1031,18 @@ impl BuildSpec {
         let mut spec = Self::from_file(base_path)?;
         if let Some(m) = milestone {
             if let Some(parent) = base_path.parent() {
-                let toml_override = parent.join(format!("spec.{m}.toml"));
-                let json_override = parent.join(format!("spec.{m}.json"));
-                if toml_override.is_file() {
-                    let ov = BuildSpecOverride::from_file(&toml_override)?;
-                    spec.apply_override(ov);
-                } else if json_override.is_file() {
-                    let ov = BuildSpecOverride::from_file(&json_override)?;
+                let stem = base_path.file_stem().and_then(|s| s.to_str());
+                let mut candidates = Vec::new();
+                if let Some(s) = stem.filter(|s| !s.is_empty()) {
+                    candidates.push(parent.join(format!("{s}.{m}.toml")));
+                    candidates.push(parent.join(format!("{s}.{m}.json")));
+                }
+                if stem != Some("spec") {
+                    candidates.push(parent.join(format!("spec.{m}.toml")));
+                    candidates.push(parent.join(format!("spec.{m}.json")));
+                }
+                if let Some(override_path) = candidates.into_iter().find(|p| p.is_file()) {
+                    let ov = BuildSpecOverride::from_file(&override_path)?;
                     spec.apply_override(ov);
                 }
             }
@@ -742,6 +1052,9 @@ impl BuildSpec {
     }
 
     /// Apply a partial milestone override onto this spec in place.
+    ///
+    /// Map fields (`tree.variants`, `tree.jewels`, `tree.mastery_effects`, `runes`, `config`)
+    /// merge incoming keys when non-empty and clear the base map when explicitly empty (`{}`).
     pub fn apply_override(&mut self, ov: BuildSpecOverride) {
         if let Some(meta) = ov.meta {
             if let Some(slug) = meta.slug {
@@ -797,16 +1110,19 @@ impl BuildSpec {
                 self.tree.attributes = attributes;
             }
             if let Some(variants) = tree.variants {
-                self.tree.variants = variants;
+                merge_override_map(&mut self.tree.variants, variants);
             }
             if let Some(jewels) = tree.jewels {
-                self.tree.jewels = jewels;
+                merge_override_map(&mut self.tree.jewels, jewels);
             }
             if let Some(required) = tree.required {
                 self.tree.required = required;
             }
+            if let Some(allocation_order) = tree.allocation_order {
+                self.tree.allocation_order = allocation_order;
+            }
             if let Some(mastery_effects) = tree.mastery_effects {
-                self.tree.mastery_effects = mastery_effects;
+                merge_override_map(&mut self.tree.mastery_effects, mastery_effects);
             }
         }
         if let Some(skills) = ov.skills {
@@ -816,7 +1132,7 @@ impl BuildSpec {
             self.items = items;
         }
         if let Some(runes) = ov.runes {
-            self.runes = runes;
+            merge_override_map(&mut self.runes, runes);
         }
         if let Some(starter_gear) = ov.starter_gear {
             self.starter_gear = starter_gear;
@@ -828,7 +1144,16 @@ impl BuildSpec {
             self.answers = answers;
         }
         if let Some(config) = ov.config {
-            self.config = config;
+            merge_override_map(&mut self.config, config);
+        }
+        if let Some(custom_modifier_blocks) = ov.custom_modifier_blocks {
+            self.custom_modifier_blocks = custom_modifier_blocks;
+        }
+        if let Some(spectres) = ov.spectres {
+            self.spectres = spectres;
+        }
+        if let Some(beast_companions) = ov.beast_companions {
+            self.beast_companions = beast_companions;
         }
         if let Some(uptime_claims) = ov.uptime_claims {
             self.uptime_claims = uptime_claims;
@@ -858,6 +1183,14 @@ impl BuildSpecOverride {
     }
 }
 
+fn merge_override_map<K: Ord, V>(target: &mut BTreeMap<K, V>, incoming: BTreeMap<K, V>) {
+    if incoming.is_empty() {
+        target.clear();
+    } else {
+        target.extend(incoming);
+    }
+}
+
 fn default_milestone() -> String {
     "endgame".to_string()
 }
@@ -866,12 +1199,24 @@ fn default_profile() -> String {
     "balanced".to_string()
 }
 
+fn default_custom_mod_title() -> String {
+    "Default".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
 }
 
 fn default_one() -> u32 {
@@ -977,5 +1322,64 @@ mod u32_map_opt_serde {
     {
         let opt = Option::<Wrapper<V>>::deserialize(deserializer)?;
         Ok(opt.map(|w| w.0))
+    }
+}
+
+/// Serde adapter for `BTreeMap<String, BTreeMap<u32, u32>>` using decimal string inner keys
+/// so both TOML and JSON round-trip `MinionSkillIndexLookup` tables cleanly.
+mod nested_u32_map_serde {
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde::ser::{SerializeMap, Serializer};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct InnerMap(#[serde(with = "super::u32_map_serde")] BTreeMap<u32, u32>);
+
+    pub fn serialize<S>(
+        map: &BTreeMap<String, BTreeMap<u32, u32>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut ser_map = serializer.serialize_map(Some(map.len()))?;
+        for (k, inner) in map {
+            ser_map.serialize_entry(k, &InnerMap(inner.clone()))?;
+        }
+        ser_map.end()
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, BTreeMap<u32, u32>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OuterVisitor;
+
+        impl<'de> Visitor<'de> for OuterVisitor {
+            type Value = BTreeMap<String, BTreeMap<u32, u32>>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of grantedEffect names to u32->u32 maps")
+            }
+
+            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = access.next_entry::<String, InnerMap>()? {
+                    out.insert(k, v.0);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(OuterVisitor)
     }
 }

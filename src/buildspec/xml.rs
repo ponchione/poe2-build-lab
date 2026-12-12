@@ -6,9 +6,10 @@ use quick_xml::{Reader, Writer};
 
 use super::BuildSpecError;
 use super::schema::{
-    AttributeOverrides, BuildSpec, CharacterSpec, ConfigValue, GemSpec, ItemSpec, MetaSpec,
-    MilestoneContext, ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec, lookup_ascendancy,
-    lookup_ascendancy_by_legacy_id, lookup_ascendancy_by_name, lookup_class, lookup_class_by_id,
+    AttributeOverrides, BuildSpec, CharacterSpec, ConfigValue, CustomModifierBlock, GemSpec,
+    ItemSpec, MetaSpec, MilestoneContext, ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec,
+    lookup_ascendancy, lookup_ascendancy_by_legacy_id, lookup_ascendancy_by_name, lookup_class,
+    lookup_class_by_id,
 };
 
 const TARGET_VERSION: &str = "0_1";
@@ -105,13 +106,23 @@ pub fn buildspec_to_xml_with_options(
     let int_nodes: BTreeSet<u32> = spec.tree.attributes.int.iter().copied().collect();
     check_disjoint_attributes(&str_nodes, &dex_nodes, &int_nodes)?;
 
-    // Validate item keys and map item key -> 1-based PoB2 item id.
+    // Validate item keys & unique occupied slots, and map item key -> 1-based PoB2 item id.
     let mut item_key_to_id: HashMap<&str, u32> = HashMap::with_capacity(spec.items.len());
+    let mut slot_to_key: HashMap<&str, &str> = HashMap::with_capacity(spec.items.len());
     for (idx, item) in spec.items.iter().enumerate() {
         let id = (idx + 1) as u32;
         if item_key_to_id.insert(item.key.as_str(), id).is_some() {
             return Err(BuildSpecError::DuplicateItemKey {
                 key: item.key.clone(),
+            });
+        }
+        if let Some(slot_name) = item.slot.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(first_key) = slot_to_key.insert(slot_name, item.key.as_str())
+        {
+            return Err(BuildSpecError::DuplicateItemSlot {
+                slot: slot_name.to_string(),
+                first_key: first_key.to_string(),
+                second_key: item.key.clone(),
             });
         }
     }
@@ -137,11 +148,20 @@ pub fn buildspec_to_xml_with_options(
             }
         }
         for gem in &group.gems {
-            if gem.id.trim().is_empty() {
+            let has_gem_id = !gem.id.trim().is_empty();
+            let has_skill_id = gem
+                .skill_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_gem_id && !has_skill_id {
                 return Err(BuildSpecError::EmptyGemId);
             }
         }
     }
+
+    // Build and validate effective config (including finite float check and choice-quest resets)
+    // before streaming XML.
+    let merged_config = build_effective_config(spec, milestone, options.apply_uptime_claims)?;
 
     let mut writer = Writer::new_with_indent(Cursor::new(Vec::new()), b'\t', 1);
 
@@ -153,7 +173,7 @@ pub fn buildspec_to_xml_with_options(
         .write_event(Event::Start(BytesStart::new("PathOfBuilding2")))
         .map_err(xml_write_err)?;
 
-    // 1. <Build .../>
+    // 1. <Build .../> (with optional <Spectre/> / <BeastCompanion/> children)
     {
         let level_s = spec.character.level.to_string();
         let main_group_s = spec.character.main_socket_group.max(1).to_string();
@@ -167,9 +187,42 @@ pub fn buildspec_to_xml_with_options(
         build_el.push_attribute(("mainSocketGroup", main_group_s.as_str()));
         build_el.push_attribute(("viewMode", "TREE"));
         build_el.push_attribute(("characterLevelAutoMode", "false"));
-        writer
-            .write_event(Event::Empty(build_el))
-            .map_err(xml_write_err)?;
+
+        let spectres: Vec<&str> = spec
+            .spectres
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let beasts: Vec<&str> = spec
+            .beast_companions
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if spectres.is_empty() && beasts.is_empty() {
+            writer
+                .write_event(Event::Empty(build_el))
+                .map_err(xml_write_err)?;
+        } else {
+            writer
+                .write_event(Event::Start(build_el))
+                .map_err(xml_write_err)?;
+            for id in spectres {
+                let mut el = BytesStart::new("Spectre");
+                el.push_attribute(("id", id));
+                writer.write_event(Event::Empty(el)).map_err(xml_write_err)?;
+            }
+            for id in beasts {
+                let mut el = BytesStart::new("BeastCompanion");
+                el.push_attribute(("id", id));
+                writer.write_event(Event::Empty(el)).map_err(xml_write_err)?;
+            }
+            writer
+                .write_event(Event::End(BytesEnd::new("Build")))
+                .map_err(xml_write_err)?;
+        }
     }
 
     // 2. <Tree activeSpec="1">
@@ -341,29 +394,157 @@ pub fn buildspec_to_xml_with_options(
                     let quality_s = gem.quality.to_string();
                     let count_s = gem.count.unwrap_or(1).to_string();
                     let skill_part_s = gem.skill_part.map(|p| p.to_string());
+                    let skill_part_calcs_s = gem.skill_part_calcs.map(|p| p.to_string());
                     let stage_s = gem.skill_stage_count.map(|c| c.to_string());
+                    let stage_calcs_s = gem.skill_stage_count_calcs.map(|c| c.to_string());
+                    let mine_s = gem.skill_mine_count.map(|c| c.to_string());
+                    let mine_calcs_s = gem.skill_mine_count_calcs.map(|c| c.to_string());
+                    let minion_item_set_s = gem.skill_minion_item_set.map(|c| c.to_string());
+                    let minion_item_set_calcs_s =
+                        gem.skill_minion_item_set_calcs.map(|c| c.to_string());
+                    let minion_skill_s = gem.skill_minion_skill.map(|c| c.to_string());
+                    let minion_skill_calcs_s = gem.skill_minion_skill_calcs.map(|c| c.to_string());
+                    let corrupt_level_s = (gem.corrupt_level != 0).then(|| gem.corrupt_level.to_string());
 
                     let mut gem_el = BytesStart::new("Gem");
-                    gem_el.push_attribute(("gemId", gem.id.as_str()));
+                    if !gem.id.trim().is_empty() {
+                        gem_el.push_attribute(("gemId", gem.id.as_str()));
+                    }
+                    if let Some(skill_id) = gem.skill_id.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        gem_el.push_attribute(("skillId", skill_id));
+                    }
+                    if let Some(name_spec) = gem.name_spec.as_deref().filter(|s| !s.is_empty()) {
+                        gem_el.push_attribute(("nameSpec", name_spec));
+                    }
                     if let Some(var_id) = gem.variant_id.as_deref() {
                         gem_el.push_attribute(("variantId", var_id));
                     }
                     gem_el.push_attribute(("level", level_s.as_str()));
                     gem_el.push_attribute(("quality", quality_s.as_str()));
                     gem_el.push_attribute(("enabled", bool_str(gem.enabled)));
+                    if !gem.enable_global1 {
+                        gem_el.push_attribute(("enableGlobal1", "false"));
+                    }
+                    if gem.enable_global2 {
+                        gem_el.push_attribute(("enableGlobal2", "true"));
+                    }
                     gem_el.push_attribute(("count", count_s.as_str()));
+                    if gem.corrupted {
+                        gem_el.push_attribute(("corrupted", "true"));
+                    }
+                    if let Some(cl) = corrupt_level_s.as_deref() {
+                        gem_el.push_attribute(("corruptLevel", cl));
+                    }
                     if let Some(part) = skill_part_s.as_deref() {
                         gem_el.push_attribute(("skillPart", part));
+                    }
+                    if let Some(part) = skill_part_calcs_s.as_deref() {
+                        gem_el.push_attribute(("skillPartCalcs", part));
                     }
                     if let Some(stage) = stage_s.as_deref() {
                         gem_el.push_attribute(("skillStageCount", stage));
                     }
+                    if let Some(stage) = stage_calcs_s.as_deref() {
+                        gem_el.push_attribute(("skillStageCountCalcs", stage));
+                    }
+                    if let Some(mine) = mine_s.as_deref() {
+                        gem_el.push_attribute(("skillMineCount", mine));
+                    }
+                    if let Some(mine) = mine_calcs_s.as_deref() {
+                        gem_el.push_attribute(("skillMineCountCalcs", mine));
+                    }
+                    if let Some(minion) = gem.skill_minion.as_deref() {
+                        gem_el.push_attribute(("skillMinion", minion));
+                    }
+                    if let Some(minion) = gem.skill_minion_calcs.as_deref() {
+                        gem_el.push_attribute(("skillMinionCalcs", minion));
+                    }
+                    if let Some(set_id) = minion_item_set_s.as_deref() {
+                        gem_el.push_attribute(("skillMinionItemSet", set_id));
+                    }
+                    if let Some(set_id) = minion_item_set_calcs_s.as_deref() {
+                        gem_el.push_attribute(("skillMinionItemSetCalcs", set_id));
+                    }
+                    if let Some(ms) = minion_skill_s.as_deref() {
+                        gem_el.push_attribute(("skillMinionSkill", ms));
+                    }
+                    if let Some(ms) = minion_skill_calcs_s.as_deref() {
+                        gem_el.push_attribute(("skillMinionSkillCalcs", ms));
+                    }
                     if let Some(note) = gem.note.as_deref() {
                         gem_el.push_attribute(("note", note));
                     }
-                    writer
-                        .write_event(Event::Empty(gem_el))
-                        .map_err(xml_write_err)?;
+
+                    let has_children = !gem.stat_set.is_empty()
+                        || !gem.stat_set_calcs.is_empty()
+                        || !gem.minion_skill_stat_set_lookup.is_empty()
+                        || !gem.minion_skill_stat_set_lookup_calcs.is_empty();
+
+                    if !has_children {
+                        writer
+                            .write_event(Event::Empty(gem_el))
+                            .map_err(xml_write_err)?;
+                    } else {
+                        writer
+                            .write_event(Event::Start(gem_el))
+                            .map_err(xml_write_err)?;
+                        for (ge, idx) in &gem.stat_set {
+                            let idx_s = idx.to_string();
+                            let mut el = BytesStart::new("StatSetIndex");
+                            el.push_attribute(("grantedEffect", ge.as_str()));
+                            el.push_attribute(("index", idx_s.as_str()));
+                            writer.write_event(Event::Empty(el)).map_err(xml_write_err)?;
+                        }
+                        for (ge, idx) in &gem.stat_set_calcs {
+                            let idx_s = idx.to_string();
+                            let mut el = BytesStart::new("StatSetCalcsIndex");
+                            el.push_attribute(("grantedEffect", ge.as_str()));
+                            el.push_attribute(("index", idx_s.as_str()));
+                            writer.write_event(Event::Empty(el)).map_err(xml_write_err)?;
+                        }
+                        for (ge, map) in &gem.minion_skill_stat_set_lookup {
+                            let mut el = BytesStart::new("MinionSkillIndexLookup");
+                            el.push_attribute(("grantedEffect", ge.as_str()));
+                            writer.write_event(Event::Start(el)).map_err(xml_write_err)?;
+                            for (skill_idx, stat_idx) in map {
+                                let sk_s = skill_idx.to_string();
+                                let st_s = stat_idx.to_string();
+                                let mut map_el = BytesStart::new("MinionSkillIndexMap");
+                                map_el.push_attribute(("skillIndex", sk_s.as_str()));
+                                map_el.push_attribute(("statSetIndex", st_s.as_str()));
+                                writer
+                                    .write_event(Event::Empty(map_el))
+                                    .map_err(xml_write_err)?;
+                            }
+                            writer
+                                .write_event(Event::End(BytesEnd::new("MinionSkillIndexLookup")))
+                                .map_err(xml_write_err)?;
+                        }
+                        for (ge, map) in &gem.minion_skill_stat_set_lookup_calcs {
+                            let mut el = BytesStart::new("MinionSkillIndexLookupCalcs");
+                            el.push_attribute(("grantedEffect", ge.as_str()));
+                            writer.write_event(Event::Start(el)).map_err(xml_write_err)?;
+                            for (skill_idx, stat_idx) in map {
+                                let sk_s = skill_idx.to_string();
+                                let st_s = stat_idx.to_string();
+                                let mut map_el = BytesStart::new("MinionSkillIndexMap");
+                                map_el.push_attribute(("skillIndex", sk_s.as_str()));
+                                map_el.push_attribute(("statSetIndex", st_s.as_str()));
+                                writer
+                                    .write_event(Event::Empty(map_el))
+                                    .map_err(xml_write_err)?;
+                            }
+                            writer
+                                .write_event(Event::End(BytesEnd::new(
+                                    "MinionSkillIndexLookupCalcs",
+                                )))
+                                .map_err(xml_write_err)?;
+                        }
+                        writer
+                            .write_event(Event::End(BytesEnd::new("Gem")))
+                            .map_err(xml_write_err)?;
+                    }
                 }
                 writer
                     .write_event(Event::End(BytesEnd::new("Skill")))
@@ -470,8 +651,6 @@ pub fn buildspec_to_xml_with_options(
 
     // 5. <Config activeConfigSet="1">
     {
-        let merged_config = build_effective_config(spec, milestone, options.apply_uptime_claims);
-
         let mut cfg_el = BytesStart::new("Config");
         cfg_el.push_attribute(("activeConfigSet", "1"));
         writer
@@ -505,6 +684,31 @@ pub fn buildspec_to_xml_with_options(
                 .map_err(xml_write_err)?;
         }
 
+        for block in &spec.custom_modifier_blocks {
+            let normalized = normalize_custom_mod_text(&block.text);
+            if normalized.is_empty() {
+                continue;
+            }
+            let title = if block.title.is_empty() {
+                "Default"
+            } else {
+                block.title.as_str()
+            };
+            let mut blk_el = BytesStart::new("CustomModifierBlock");
+            blk_el.push_attribute(("enabled", bool_str(block.enabled)));
+            blk_el.push_attribute(("title", title));
+            writer
+                .write_event(Event::Start(blk_el))
+                .map_err(xml_write_err)?;
+            let body = format!("\n{normalized}\n");
+            writer
+                .write_event(Event::Text(BytesText::new(&body)))
+                .map_err(xml_write_err)?;
+            writer
+                .write_event(Event::End(BytesEnd::new("CustomModifierBlock")))
+                .map_err(xml_write_err)?;
+        }
+
         writer
             .write_event(Event::End(BytesEnd::new("ConfigSet")))
             .map_err(xml_write_err)?;
@@ -530,7 +734,7 @@ fn build_effective_config(
     spec: &BuildSpec,
     milestone: &MilestoneContext,
     apply_uptime_claims: bool,
-) -> BTreeMap<String, ConfigValue> {
+) -> Result<BTreeMap<String, ConfigValue>, BuildSpecError> {
     let mut map = BTreeMap::new();
 
     // 1. Explicit MilestoneContext baseline (never rely on PoB2 endgame defaults).
@@ -558,7 +762,28 @@ fn build_effective_config(
         }
     }
 
-    map
+    // 4. Reset any act-gated choice quest rewards whose act > milestone.act to "None" (H6),
+    //    so later-act quest choices never leak bonuses into earlier milestones.
+    for choice_key in milestone.future_act_quest_choices() {
+        map.insert(
+            choice_key.to_string(),
+            ConfigValue::String("None".to_string()),
+        );
+    }
+
+    // 5. Reject non-finite floating-point config values (NaN / ±Inf become nil in Lua tonumber).
+    for (name, value) in &map {
+        if let ConfigValue::Float(f) = value
+            && !f.is_finite()
+        {
+            return Err(BuildSpecError::NonFiniteConfigFloat {
+                name: name.clone(),
+                value: f.to_string(),
+            });
+        }
+    }
+
+    Ok(map)
 }
 
 // ---------------------------------------------------------------------------
@@ -617,6 +842,7 @@ struct ParsedSkillSetXml {
 struct ParsedConfigSetXml {
     id: u32,
     inputs: BTreeMap<String, ConfigValue>,
+    custom_modifier_blocks: Vec<CustomModifierBlock>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -630,11 +856,15 @@ enum Section {
     Skills,
     SkillSet,
     Skill,
+    Gem,
+    MinionSkillIndexLookup,
+    MinionSkillIndexLookupCalcs,
     Items,
     Item,
     ItemSet,
     Config,
     ConfigSet,
+    CustomModifierBlock,
     Ignored,
 }
 
@@ -651,6 +881,8 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
     let mut build_class_name: Option<String> = None;
     let mut build_ascend_name: Option<String> = None;
     let mut build_main_socket_group: u32 = 1;
+    let mut spectres: Vec<String> = Vec::new();
+    let mut beast_companions: Vec<String> = Vec::new();
 
     // <Tree>
     let mut active_spec_idx: usize = 1;
@@ -664,6 +896,8 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
     let mut cur_skill_set: Option<ParsedSkillSetXml> = None;
     let mut cur_skill: Option<SkillGroup> = None;
     let mut cur_skill_removed = false;
+    let mut cur_gem: Option<GemSpec> = None;
+    let mut cur_minion_lookup_ge: Option<String> = None;
 
     // <Items>
     let mut active_item_set_id: u32 = 1;
@@ -679,7 +913,10 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
     let mut active_config_set_id: u32 = 1;
     let mut config_sets: Vec<ParsedConfigSetXml> = Vec::new();
     let mut legacy_inputs: BTreeMap<String, ConfigValue> = BTreeMap::new();
+    let mut legacy_custom_mod_blocks: Vec<CustomModifierBlock> = Vec::new();
     let mut cur_config_set: Option<ParsedConfigSetXml> = None;
+    let mut cur_custom_mod: Option<(String, bool)> = None;
+    let mut cur_custom_mod_text = String::new();
 
     let mut buf = Vec::new();
 
@@ -712,6 +949,18 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                             &mut build_main_socket_group,
                         );
                         Section::Build
+                    }
+                    (Some(Section::Build), "Spectre") => {
+                        if let Some(id) = attrs.get("id").filter(|s| !s.is_empty()) {
+                            spectres.push(id.clone());
+                        }
+                        Section::Ignored
+                    }
+                    (Some(Section::Build), "BeastCompanion") => {
+                        if let Some(id) = attrs.get("id").filter(|s| !s.is_empty()) {
+                            beast_companions.push(id.clone());
+                        }
+                        Section::Ignored
                     }
                     (Some(Section::Root), "Tree") => {
                         if let Some(v) = attrs.get("activeSpec").and_then(|s| s.parse().ok()) {
@@ -772,8 +1021,52 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                         Section::Skill
                     }
                     (Some(Section::Skill), "Gem") => {
-                        if let Some(skill) = cur_skill.as_mut() {
-                            skill.gems.push(parse_gem_attrs(&attrs));
+                        cur_gem = Some(parse_gem_attrs(&attrs));
+                        Section::Gem
+                    }
+                    (Some(Section::Gem), "StatSetIndex") => {
+                        if let Some(gem) = cur_gem.as_mut() {
+                            apply_stat_set_attrs(&attrs, &mut gem.stat_set);
+                        }
+                        Section::Ignored
+                    }
+                    (Some(Section::Gem), "StatSetCalcsIndex") => {
+                        if let Some(gem) = cur_gem.as_mut() {
+                            apply_stat_set_attrs(&attrs, &mut gem.stat_set_calcs);
+                        }
+                        Section::Ignored
+                    }
+                    (Some(Section::Gem), "MinionSkillIndexLookup") => {
+                        cur_minion_lookup_ge =
+                            attrs.get("grantedEffect").filter(|s| !s.is_empty()).cloned();
+                        Section::MinionSkillIndexLookup
+                    }
+                    (Some(Section::Gem), "MinionSkillIndexLookupCalcs") => {
+                        cur_minion_lookup_ge =
+                            attrs.get("grantedEffect").filter(|s| !s.is_empty()).cloned();
+                        Section::MinionSkillIndexLookupCalcs
+                    }
+                    (Some(Section::MinionSkillIndexLookup), "MinionSkillIndexMap") => {
+                        if let (Some(gem), Some(ge)) =
+                            (cur_gem.as_mut(), cur_minion_lookup_ge.as_deref())
+                        {
+                            apply_minion_skill_map_attrs(
+                                &attrs,
+                                ge,
+                                &mut gem.minion_skill_stat_set_lookup,
+                            );
+                        }
+                        Section::Ignored
+                    }
+                    (Some(Section::MinionSkillIndexLookupCalcs), "MinionSkillIndexMap") => {
+                        if let (Some(gem), Some(ge)) =
+                            (cur_gem.as_mut(), cur_minion_lookup_ge.as_deref())
+                        {
+                            apply_minion_skill_map_attrs(
+                                &attrs,
+                                ge,
+                                &mut gem.minion_skill_stat_set_lookup_calcs,
+                            );
                         }
                         Section::Ignored
                     }
@@ -837,6 +1130,7 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                         cur_config_set = Some(ParsedConfigSetXml {
                             id,
                             inputs: BTreeMap::new(),
+                            custom_modifier_blocks: Vec::new(),
                         });
                         Section::ConfigSet
                     }
@@ -849,6 +1143,18 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                             apply_config_input_attrs(&attrs, &mut set.inputs)?;
                         }
                         Section::Ignored
+                    }
+                    (Some(Section::Config), "CustomModifierBlock")
+                    | (Some(Section::ConfigSet), "CustomModifierBlock") => {
+                        let title = attrs
+                            .get("title")
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| "Default".to_string());
+                        let enabled = attrs.get("enabled").is_none_or(|v| v == "true");
+                        cur_custom_mod = Some((title, enabled));
+                        cur_custom_mod_text.clear();
+                        Section::CustomModifierBlock
                     }
                     _ => Section::Ignored,
                 };
@@ -879,6 +1185,16 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                             &mut build_ascend_name,
                             &mut build_main_socket_group,
                         );
+                    }
+                    (Some(Section::Build), "Spectre") => {
+                        if let Some(id) = attrs.get("id").filter(|s| !s.is_empty()) {
+                            spectres.push(id.clone());
+                        }
+                    }
+                    (Some(Section::Build), "BeastCompanion") => {
+                        if let Some(id) = attrs.get("id").filter(|s| !s.is_empty()) {
+                            beast_companions.push(id.clone());
+                        }
                     }
                     (Some(Section::Tree), "Spec") | (Some(Section::Root), "Spec") => {
                         specs.push(parse_spec_attrs(&attrs));
@@ -920,6 +1236,38 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                             skill.gems.push(parse_gem_attrs(&attrs));
                         }
                     }
+                    (Some(Section::Gem), "StatSetIndex") => {
+                        if let Some(gem) = cur_gem.as_mut() {
+                            apply_stat_set_attrs(&attrs, &mut gem.stat_set);
+                        }
+                    }
+                    (Some(Section::Gem), "StatSetCalcsIndex") => {
+                        if let Some(gem) = cur_gem.as_mut() {
+                            apply_stat_set_attrs(&attrs, &mut gem.stat_set_calcs);
+                        }
+                    }
+                    (Some(Section::MinionSkillIndexLookup), "MinionSkillIndexMap") => {
+                        if let (Some(gem), Some(ge)) =
+                            (cur_gem.as_mut(), cur_minion_lookup_ge.as_deref())
+                        {
+                            apply_minion_skill_map_attrs(
+                                &attrs,
+                                ge,
+                                &mut gem.minion_skill_stat_set_lookup,
+                            );
+                        }
+                    }
+                    (Some(Section::MinionSkillIndexLookupCalcs), "MinionSkillIndexMap") => {
+                        if let (Some(gem), Some(ge)) =
+                            (cur_gem.as_mut(), cur_minion_lookup_ge.as_deref())
+                        {
+                            apply_minion_skill_map_attrs(
+                                &attrs,
+                                ge,
+                                &mut gem.minion_skill_stat_set_lookup_calcs,
+                            );
+                        }
+                    }
                     (Some(Section::Items), "Slot") => {
                         if let Some(slot) = parse_slot_attrs(&attrs) {
                             legacy_slots.push(slot);
@@ -949,19 +1297,41 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if stack.last().copied() == Some(Section::Item) {
-                    let text = e.unescape().map_err(|err| {
-                        BuildSpecError::XmlParse(format!("failed to unescape item text: {err}"))
-                    })?;
-                    cur_item_text.push_str(&text);
+                match stack.last().copied() {
+                    Some(Section::Item) => {
+                        let text = e.unescape().map_err(|err| {
+                            BuildSpecError::XmlParse(format!(
+                                "failed to unescape item text: {err}"
+                            ))
+                        })?;
+                        cur_item_text.push_str(&text);
+                    }
+                    Some(Section::CustomModifierBlock) => {
+                        let text = e.unescape().map_err(|err| {
+                            BuildSpecError::XmlParse(format!(
+                                "failed to unescape custom modifier text: {err}"
+                            ))
+                        })?;
+                        cur_custom_mod_text.push_str(&text);
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::CData(ref e)) => {
-                if stack.last().copied() == Some(Section::Item) {
-                    let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
-                        BuildSpecError::XmlParse(format!("invalid UTF-8 in CDATA: {err}"))
-                    })?;
-                    cur_item_text.push_str(text);
+                match stack.last().copied() {
+                    Some(Section::Item) => {
+                        let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
+                            BuildSpecError::XmlParse(format!("invalid UTF-8 in CDATA: {err}"))
+                        })?;
+                        cur_item_text.push_str(text);
+                    }
+                    Some(Section::CustomModifierBlock) => {
+                        let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
+                            BuildSpecError::XmlParse(format!("invalid UTF-8 in CDATA: {err}"))
+                        })?;
+                        cur_custom_mod_text.push_str(text);
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::End(_)) => {
@@ -970,6 +1340,14 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                         Section::Spec => {
                             if let Some(spec) = cur_spec.take() {
                                 specs.push(spec);
+                            }
+                        }
+                        Section::MinionSkillIndexLookup | Section::MinionSkillIndexLookupCalcs => {
+                            cur_minion_lookup_ge = None;
+                        }
+                        Section::Gem => {
+                            if let (Some(skill), Some(gem)) = (cur_skill.as_mut(), cur_gem.take()) {
+                                skill.gems.push(gem);
                             }
                         }
                         Section::Skill => {
@@ -1000,6 +1378,24 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                             if let Some(set) = cur_item_set.take() {
                                 item_sets.push(set);
                             }
+                        }
+                        Section::CustomModifierBlock => {
+                            if let Some((title, enabled)) = cur_custom_mod.take() {
+                                let normalized = normalize_custom_mod_text(&cur_custom_mod_text);
+                                if !normalized.is_empty() {
+                                    let block = CustomModifierBlock {
+                                        title,
+                                        enabled,
+                                        text: normalized,
+                                    };
+                                    if let Some(set) = cur_config_set.as_mut() {
+                                        set.custom_modifier_blocks.push(block);
+                                    } else {
+                                        legacy_custom_mod_blocks.push(block);
+                                    }
+                                }
+                            }
+                            cur_custom_mod_text.clear();
                         }
                         Section::ConfigSet => {
                             if let Some(set) = cur_config_set.take() {
@@ -1104,7 +1500,7 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
 
     // Select active skill set and filter unmodified engine-generated source groups
     // (mirrors PoB2's `cacheGrantedSkillGroupState` predicate in `Modules/CalcSetup.lua:820-825`).
-    let skills: Vec<SkillGroup> =
+    let mut skills: Vec<SkillGroup> =
         if let Some(pos) = skill_sets.iter().position(|s| s.id == active_skill_set_id) {
             skill_sets.swap_remove(pos).skills
         } else if !skill_sets.is_empty() {
@@ -1160,6 +1556,22 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
         });
     }
 
+    // Remap `source="Item:<old_id>:<name>"` to the 1-based item index `buildspec_to_xml` will emit,
+    // so sparse item IDs from desktop PoB2 XMLs stay matched by `CalcSetup.lua:1950`.
+    for group in &mut skills {
+        if let Some(ref src) = group.source
+            && let Some(rest) = src.strip_prefix("Item:")
+            && let Some((id_str, suffix)) = rest.split_once(':')
+            && let Ok(old_id) = id_str.parse::<u32>()
+            && let Some(&idx) = id_to_index.get(&old_id)
+        {
+            let new_id = (idx + 1) as u32;
+            if new_id != old_id {
+                group.source = Some(format!("Item:{new_id}:{suffix}"));
+            }
+        }
+    }
+
     let mut dup_counter = 0usize;
     for slot in active_item_set.slots {
         if slot.item_id == 0 {
@@ -1193,15 +1605,17 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
     }
 
     // Select active config set.
-    let config = if let Some(pos) = config_sets
+    let (config, custom_modifier_blocks) = if let Some(pos) = config_sets
         .iter()
         .position(|s| s.id == active_config_set_id)
     {
-        config_sets.swap_remove(pos).inputs
+        let active_cfg = config_sets.swap_remove(pos);
+        (active_cfg.inputs, active_cfg.custom_modifier_blocks)
     } else if !config_sets.is_empty() {
-        config_sets.swap_remove(0).inputs
+        let active_cfg = config_sets.swap_remove(0);
+        (active_cfg.inputs, active_cfg.custom_modifier_blocks)
     } else {
-        legacy_inputs
+        (legacy_inputs, legacy_custom_mod_blocks)
     };
 
     let str_sorted: Vec<u32> = active_spec
@@ -1245,6 +1659,7 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
             variants: active_spec.variants,
             jewels,
             required: Vec::new(),
+            allocation_order: Vec::new(),
             mastery_effects: active_spec.mastery_effects,
         },
         skills,
@@ -1254,6 +1669,9 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
         objective: ObjectiveSpec::default(),
         answers: Vec::new(),
         config,
+        custom_modifier_blocks,
+        spectres,
+        beast_companions,
         uptime_claims: Vec::new(),
     })
 }
@@ -1307,6 +1725,10 @@ fn normalize_item_raw(raw: &str) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn normalize_custom_mod_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n").trim().to_string()
 }
 
 fn check_disjoint_sets(sets: &[(&BTreeSet<u32>, u8)]) -> Result<(), BuildSpecError> {
@@ -1476,6 +1898,31 @@ fn apply_variant_override_attrs(attrs: &HashMap<String, String>, spec: &mut Pars
     }
 }
 
+fn gem_has_user_overrides(gem: &GemSpec) -> bool {
+    !gem.enabled
+        || !gem.enable_global1
+        || gem.count.is_some()
+        || gem.skill_part.is_some()
+        || gem.skill_part_calcs.is_some()
+        || gem.skill_stage_count.is_some()
+        || gem.skill_stage_count_calcs.is_some()
+        || gem.skill_mine_count.is_some()
+        || gem.skill_mine_count_calcs.is_some()
+        || gem.skill_minion.is_some()
+        || gem.skill_minion_calcs.is_some()
+        || gem.skill_minion_item_set.is_some()
+        || gem.skill_minion_item_set_calcs.is_some()
+        || gem.skill_minion_skill.is_some()
+        || gem.skill_minion_skill_calcs.is_some()
+        || gem.corrupted
+        || gem.corrupt_level != 0
+        || !gem.stat_set.is_empty()
+        || !gem.stat_set_calcs.is_empty()
+        || !gem.minion_skill_stat_set_lookup.is_empty()
+        || !gem.minion_skill_stat_set_lookup_calcs.is_empty()
+        || gem.note.is_some()
+}
+
 fn is_unmodified_generated_skill_group(group: &SkillGroup) -> bool {
     let Some(ref source) = group.source else {
         return false;
@@ -1490,6 +1937,7 @@ fn is_unmodified_generated_skill_group(group: &SkillGroup) -> bool {
         _ => &[1, 2, 3],
     };
     group.gems.len() <= 1
+        && group.gems.first().is_none_or(|g| !gem_has_user_overrides(g))
         && group.label.is_none()
         && group.enabled
         && !group.full_dps
@@ -1545,12 +1993,29 @@ fn parse_skill_attrs(attrs: &HashMap<String, String>) -> SkillGroup {
 }
 
 fn parse_gem_attrs(attrs: &HashMap<String, String>) -> GemSpec {
-    let id = attrs
+    let gem_id = attrs
         .get("gemId")
-        .filter(|s| !s.is_empty())
-        .or_else(|| attrs.get("skillId").filter(|s| !s.is_empty()))
-        .cloned()
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty() && *s != "nil")
+        .cloned();
+    let raw_skill_id = attrs
+        .get("skillId")
+        .filter(|s| !s.is_empty() && *s != "nil")
+        .cloned();
+
+    // Preserve PoB2's `if gemId ... elseif skillId` distinction (SkillsTab.lua:329-359):
+    // normal gems carry `gemId` (and derive `skillId` in PoB2), whereas item-, tree-, or
+    // Default-Attack-granted skills without `gemId` must round-trip via `skill_id` alone
+    // without emitting `gemId`.
+    let (id, skill_id) = match gem_id {
+        Some(gid) => (gid, None),
+        None => (String::new(), raw_skill_id),
+    };
+
+    let name_spec = attrs
+        .get("nameSpec")
+        .filter(|s| s.starts_with("Spectre:") || s.starts_with("Companion:"))
+        .cloned();
+
     let level = attrs
         .get("level")
         .and_then(|s| s.parse::<u32>().ok())
@@ -1560,21 +2025,91 @@ fn parse_gem_attrs(attrs: &HashMap<String, String>) -> GemSpec {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
     let enabled = attrs.get("enabled").is_none_or(|v| v == "true");
+    let enable_global1 = attrs.get("enableGlobal1").is_none_or(|v| v == "true");
+    let enable_global2 = attrs.get("enableGlobal2").is_some_and(|v| v == "true");
     let count = attrs
         .get("count")
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&c| c != 1);
+    let corrupted = attrs.get("corrupted").is_some_and(|v| v == "true");
+    let corrupt_level = attrs
+        .get("corruptLevel")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
 
     GemSpec {
         id,
+        skill_id,
+        name_spec,
         level,
         quality,
         enabled,
-        variant_id: attrs.get("variantId").filter(|s| !s.is_empty()).cloned(),
+        enable_global1,
+        enable_global2,
+        variant_id: attrs
+            .get("variantId")
+            .filter(|s| !s.is_empty() && *s != "nil")
+            .cloned(),
         count,
         skill_part: attrs.get("skillPart").and_then(|s| s.parse().ok()),
+        skill_part_calcs: attrs.get("skillPartCalcs").and_then(|s| s.parse().ok()),
         skill_stage_count: attrs.get("skillStageCount").and_then(|s| s.parse().ok()),
+        skill_stage_count_calcs: attrs
+            .get("skillStageCountCalcs")
+            .and_then(|s| s.parse().ok()),
+        skill_mine_count: attrs.get("skillMineCount").and_then(|s| s.parse().ok()),
+        skill_mine_count_calcs: attrs
+            .get("skillMineCountCalcs")
+            .and_then(|s| s.parse().ok()),
+        skill_minion: attrs
+            .get("skillMinion")
+            .filter(|s| !s.is_empty() && *s != "nil")
+            .cloned(),
+        skill_minion_calcs: attrs
+            .get("skillMinionCalcs")
+            .filter(|s| !s.is_empty() && *s != "nil")
+            .cloned(),
+        skill_minion_item_set: attrs
+            .get("skillMinionItemSet")
+            .and_then(|s| s.parse().ok()),
+        skill_minion_item_set_calcs: attrs
+            .get("skillMinionItemSetCalcs")
+            .and_then(|s| s.parse().ok()),
+        skill_minion_skill: attrs.get("skillMinionSkill").and_then(|s| s.parse().ok()),
+        skill_minion_skill_calcs: attrs
+            .get("skillMinionSkillCalcs")
+            .and_then(|s| s.parse().ok()),
+        corrupted,
+        corrupt_level,
+        stat_set: BTreeMap::new(),
+        stat_set_calcs: BTreeMap::new(),
+        minion_skill_stat_set_lookup: BTreeMap::new(),
+        minion_skill_stat_set_lookup_calcs: BTreeMap::new(),
         note: attrs.get("note").filter(|s| !s.is_empty()).cloned(),
+    }
+}
+
+fn apply_stat_set_attrs(attrs: &HashMap<String, String>, out: &mut BTreeMap<String, u32>) {
+    if let (Some(ge), Some(idx)) = (
+        attrs.get("grantedEffect").filter(|s| !s.is_empty()),
+        attrs.get("index").and_then(|s| s.parse::<u32>().ok()),
+    ) {
+        out.insert(ge.clone(), idx);
+    }
+}
+
+fn apply_minion_skill_map_attrs(
+    attrs: &HashMap<String, String>,
+    granted_effect: &str,
+    out: &mut BTreeMap<String, BTreeMap<u32, u32>>,
+) {
+    if let (Some(skill_idx), Some(stat_idx)) = (
+        attrs.get("skillIndex").and_then(|s| s.parse::<u32>().ok()),
+        attrs.get("statSetIndex").and_then(|s| s.parse::<u32>().ok()),
+    ) {
+        out.entry(granted_effect.to_string())
+            .or_default()
+            .insert(skill_idx, stat_idx);
     }
 }
 
@@ -1653,6 +2188,11 @@ fn apply_config_input_attrs(
                     "invalid number attribute '{num_str}' on <Input name=\"{name}\">"
                 ))
             })?;
+            if !f.is_finite() {
+                return Err(BuildSpecError::InvalidXml(format!(
+                    "non-finite number attribute '{num_str}' on <Input name=\"{name}\">"
+                )));
+            }
             ConfigValue::Float(f)
         };
         inputs.insert(name.clone(), val);
