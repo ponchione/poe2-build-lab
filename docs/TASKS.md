@@ -275,7 +275,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
 
 ## Milestone 5 — Tree Solver and Optimizer
 
-### [ ] M5.1 — Steiner Backbone, Greedy Path-Bundle Fill & Attribute Solver
+### [x] M5.1 — Steiner Backbone, Greedy Path-Bundle Fill & Attribute Solver
 - **Spec refs:** §6.10 (steps 1–4), §7 (Milestone 5)
 - **Depends on:** `M3.2`
 - **Parallel with:** `M5.2`
@@ -297,7 +297,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
   - `cargo test --test optimizer_core_tests` proves: seeded determinism, 100% legal output (`validate_tree` + 0 engine drops), benchmark-jewel socket bundles score non-zero and can be selected, and greedy fill beats backbone-only on the objective at equal points.
   - `cargo clippy --all-targets -- -D warnings` passes.
 
-### [ ] M5.2 — Weapon-Set Split, Anoint Proposer, Support Ranker & Affix Sensitivity
+### [x] M5.2 — Weapon-Set Split, Anoint Proposer, Support Ranker & Affix Sensitivity
 - **Spec refs:** §6.10 (steps 5–6 + Support ranker + Sensitivity report), §7 (Milestone 5)
 - **Depends on:** `M3.2`
 - **Parallel with:** `M5.1`
@@ -315,7 +315,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
   - `cargo test --test optimizer_tools_tests` verifies: legal WS1/WS2 split respecting Pass 5 swap safety, non-empty anoint rankings with valid recipes, legal support ranking sorted by real DPS delta, and reproducible sensitivity weights.
   - `cargo clippy --all-targets -- -D warnings` passes.
 
-### [ ] M5.3 — Optimizer Pipeline, CLI Commands & Entry-Criteria Benchmarks
+### [x] M5.3 — Optimizer Pipeline, CLI Commands & Entry-Criteria Benchmarks
 - **Spec refs:** §6.10 (step 7 + pool gate), §7 (Milestone 5)
 - **Depends on:** `M5.1`, `M5.2`
 - **Parallel with:** —

@@ -570,6 +570,19 @@ All stages produce trees that pass §6.4, score candidates with the engine, and 
 
 A worker pool is added here only if one worker makes a full optimization run slower than the player will tolerate. Batches stay synchronous if it is.
 
+**M5.3 measured single-worker wall-clock benchmarks & entry-criteria gates** *(measured 2026-12-12 on `--release`, pinned §2 upstream, 1 persistent LuaJIT worker via `cargo test --release --test milestone5_tests bench_single_worker -- --ignored --nocapture`)*:
+
+| Workload (1 persistent worker, boot 2.0 s / 303 MB RSS) | Points / scope | Greedy | Attrs | WS split | Anoint | Audit | Total wall | Peak RSS |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `optimize` Act 6 Warrior (verified, default unbounded `bundle<=10`) | 61 Set-0 pts (12 steps, 2,297 Tier A, 15 Tier C) | 20.3 s | 1.9 s | 0.3 s | 5.7 s | 1.7 s | **30.4 s** | 819 MB |
+| `optimize` Lv92 Endgame Shadow Dual-WS (`bundle<=8, cands<=60`) | 98/115 pts (22 steps, 2,585 Tier A, 3 WS moves) | 43.1 s | 8.7 s | 7.3 s | 11.7 s | 2.4 s | **73.9 s** | 925 MB |
+| `optimize` Lv92 Endgame Shadow Dual-WS (default unbounded `bundle<=10`) | 96/115 pts (18 steps, 9,857 Tier A, 3 WS moves) | 99.5 s | 5.5 s | 4.6 s | 10.9 s | 1.3 s | **122.4 s** | 924 MB |
+| `supports` Lv92 Shadow Fireball (full compatible scan) | 227 compatible (225 Tier B evaluated, 2 PoB2 errors recovered) | — | — | — | — | — | **22.2 s** | ~925 MB |
+| `sensitivity` Lv92 Shadow (all 20 default probes) | 20 Tier A probes (100% parsed) | — | — | — | — | — | **0.66 s** | ~925 MB |
+
+- **Worker-pool gate — NOT TRIGGERED.** Entry criterion: single-worker full optimization exceeds **180 s** *after* exhausting single-worker §2.2 IPC key projection. Full verified Act 6 optimization completes in **30.4 s**, capped Level 92 dual-WS endgame optimization in **73.9 s**, unbounded Level 92 endgame in **122.4 s**, full 227-support scan in **22.2 s**, and 20-probe sensitivity in **0.66 s**. Peak worker RSS reaches **819–925 MB** (`Launch.lua:20` GC pause=400), so spawning a 4-worker pool would add ~3 GB RAM without being needed; if future Level 95+ unbounded runs require faster throughput, key-projecting Tier A delta IPC (§2.2) recovers ~3–4× headroom on one worker first.
+- **Stage 7 Local search (SA) gate — NOT TRIGGERED.** Entry criterion: equal-point prune+swap SA beats Stage 3 greedy fill by **≥ 5.0% Boss `FullDPS`** at equal/better feasibility on fixtures. A 20-iteration equal-point prune+swap SA probe over Stage 3 produced **+0.00% Boss `FullDPS`** on Act 6 Warrior (`3,963.2 -> 3,963.2`, 0 improvements, +24.9 s wall) and **+0.00% Boss `FullDPS`** on Lv92 Endgame Shadow (`1,627.6 -> 1,627.6`, barrier `2.266 -> 2.106` still infeasible from gear floors, +54.1 s wall). Seeded `--exploration-noise` multi-starts already cover local-optimum exploration when wanted; SA is not built.
+
 ### 6.11 Discovery aids and MCP
 
 - **Synergy queries.** Saved index queries that pair enablers and payoffs by shared tags and stat text, restricted to entities with full coverage unless asked otherwise. A hand-built mechanic vocabulary is deferred until these queries prove too weak.

@@ -3,6 +3,7 @@ mod copilot;
 mod eval;
 mod export;
 mod ingest;
+mod optimize;
 mod query;
 mod regress;
 mod tree;
@@ -60,6 +61,14 @@ pub enum Commands {
     ItemEval(copilot::ItemEvalArgs),
     /// Append a structured death record to builds/<slug>/deaths.jsonl and map it to Pass 4 survivability floors (§6.8)
     DeathLog(copilot::DeathLogArgs),
+    /// Solve a legal passive tree (Ascendancy -> Steiner backbone -> Greedy fill -> Attributes -> optional WS split) (§6.10)
+    SolveTree(optimize::SolveTreeArgs),
+    /// Run the full M5 optimization pipeline (Ascendancy -> Steiner -> Greedy -> Attributes -> WS split -> Anoint -> Tier C full audit) (§6.10)
+    Optimize(optimize::OptimizeArgs),
+    /// Rank all PoB2-compatible support gems for a socket group via Tier B mutations with DPS/Spirit/Mana/attribute deltas (§6.10)
+    Supports(optimize::SupportsArgs),
+    /// Run fixed-probe Tier A affix sensitivity analysis to produce ranked gear stat weights (§6.10)
+    Sensitivity(optimize::SensitivityArgs),
 }
 
 pub fn execute(cli: Cli) -> Result<ExitCode> {
@@ -88,6 +97,10 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Export(args) => export::run(&paths, args, cli.json),
         Commands::ItemEval(args) => copilot::run_item_eval(&paths, args, cli.json),
         Commands::DeathLog(args) => copilot::run_death_log(&paths, args, cli.json),
+        Commands::SolveTree(args) => optimize::run_solve_tree_cli(&paths, args, cli.json),
+        Commands::Optimize(args) => optimize::run_optimize_cli(&paths, args, cli.json),
+        Commands::Supports(args) => optimize::run_supports_cli(&paths, args, cli.json),
+        Commands::Sensitivity(args) => optimize::run_sensitivity_cli(&paths, args, cli.json),
     }
 }
 
