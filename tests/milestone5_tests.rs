@@ -4,7 +4,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use poe2lab::buildspec::{
-    AilmentAnswer, AttributeOverrides, BuildSpec, CharacterSpec, GemSpec, ItemSpec, MetaSpec,
+    AilmentAnswer, BuildSpec, CharacterSpec, GemSpec, ItemSpec, MetaSpec,
     ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec, buildspec_to_xml,
 };
 use poe2lab::config::WorkspacePaths;
@@ -79,15 +79,8 @@ fn clean_act6_warrior_required_only_spec() -> BuildSpec {
             weapon_set: 1,
         },
         tree: TreeSpec {
-            nodes: Vec::new(),
-            weapon_set_1: Vec::new(),
-            weapon_set_2: Vec::new(),
-            weapon_set_3: Vec::new(),
-            attributes: AttributeOverrides::default(),
-            variants: BTreeMap::new(),
-            jewels: BTreeMap::new(),
             required: vec![7721, 32416],
-            mastery_effects: BTreeMap::new(),
+            ..Default::default()
         },
         skills: vec![
             SkillGroup {
@@ -106,22 +99,14 @@ fn clean_act6_warrior_required_only_spec() -> BuildSpec {
                         level: 14,
                         quality: 0,
                         enabled: true,
-                        variant_id: None,
-                        count: None,
-                        skill_part: None,
-                        skill_stage_count: None,
-                        note: None,
+                        ..Default::default()
                     },
                     GemSpec {
                         id: "Metadata/Items/Gems/SupportGemHeavySwing".to_string(),
                         level: 1,
                         quality: 0,
                         enabled: true,
-                        variant_id: None,
-                        count: None,
-                        skill_part: None,
-                        skill_stage_count: None,
-                        note: None,
+                        ..Default::default()
                     },
                 ],
             },
@@ -140,11 +125,7 @@ fn clean_act6_warrior_required_only_spec() -> BuildSpec {
                     level: 10,
                     quality: 0,
                     enabled: true,
-                    variant_id: None,
-                    count: None,
-                    skill_part: None,
-                    skill_stage_count: None,
-                    note: None,
+                    ..Default::default()
                 }],
             },
         ],
@@ -411,6 +392,9 @@ Has 2 Charm Slots
             },
         ],
         config: BTreeMap::new(),
+        custom_modifier_blocks: Vec::new(),
+        spectres: Vec::new(),
+        beast_companions: Vec::new(),
         uptime_claims: Vec::new(),
     }
 }

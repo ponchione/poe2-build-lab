@@ -102,18 +102,13 @@ fn clean_act6_warrior_baseline() -> BuildSpec {
         },
         tree: TreeSpec {
             nodes,
-            weapon_set_1: Vec::new(),
-            weapon_set_2: Vec::new(),
-            weapon_set_3: Vec::new(),
             attributes: AttributeOverrides {
                 str: str_attrs,
                 dex: Vec::new(),
                 int: Vec::new(),
             },
-            variants: BTreeMap::new(),
-            jewels: BTreeMap::new(),
             required: vec![7721, 32416],
-            mastery_effects: BTreeMap::new(),
+            ..Default::default()
         },
         skills: vec![
             SkillGroup {
@@ -132,22 +127,14 @@ fn clean_act6_warrior_baseline() -> BuildSpec {
                         level: 14,
                         quality: 0,
                         enabled: true,
-                        variant_id: None,
-                        count: None,
-                        skill_part: None,
-                        skill_stage_count: None,
-                        note: None,
+                        ..Default::default()
                     },
                     GemSpec {
                         id: "Metadata/Items/Gems/SupportGemHeavySwing".to_string(),
                         level: 1,
                         quality: 0,
                         enabled: true,
-                        variant_id: None,
-                        count: None,
-                        skill_part: None,
-                        skill_stage_count: None,
-                        note: None,
+                        ..Default::default()
                     },
                 ],
             },
@@ -166,11 +153,7 @@ fn clean_act6_warrior_baseline() -> BuildSpec {
                     level: 10,
                     quality: 0,
                     enabled: true,
-                    variant_id: None,
-                    count: None,
-                    skill_part: None,
-                    skill_stage_count: None,
-                    note: None,
+                    ..Default::default()
                 }],
             },
         ],
@@ -437,6 +420,9 @@ Has 2 Charm Slots
             },
         ],
         config: BTreeMap::new(),
+        custom_modifier_blocks: Vec::new(),
+        spectres: Vec::new(),
+        beast_companions: Vec::new(),
         uptime_claims: Vec::new(),
     }
 }
@@ -705,6 +691,9 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         objective: ObjectiveSpec::default(),
         answers: Vec::new(),
         config: BTreeMap::new(),
+        custom_modifier_blocks: Vec::new(),
+        spectres: Vec::new(),
+        beast_companions: Vec::new(),
         uptime_claims: Vec::new(),
     };
 
@@ -1111,11 +1100,7 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
                 level: 1,
                 quality: 0,
                 enabled: true,
-                variant_id: None,
-                count: None,
-                skill_part: None,
-                skill_stage_count: None,
-                note: None,
+                ..Default::default()
             }],
         });
     }
@@ -1145,11 +1130,7 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
             level: 20,
             quality: 0,
             enabled: true,
-            variant_id: None,
-            count: None,
-            skill_part: None,
-            skill_stage_count: None,
-            note: None,
+            ..Default::default()
         }],
     });
     let r = run_audit_in_test(&unmet_attr, &fast_opts);
@@ -1315,11 +1296,7 @@ fn planted_cheat_six_button_piano_and_short_maintenance_loop() {
                 level: 10,
                 quality: 0,
                 enabled: true,
-                variant_id: None,
-                count: None,
-                skill_part: None,
-                skill_stage_count: None,
-                note: None,
+                ..Default::default()
             }],
         });
     }
@@ -1351,11 +1328,7 @@ fn planted_cheat_six_button_piano_and_short_maintenance_loop() {
             level: 10,
             quality: 0,
             enabled: true,
-            variant_id: None,
-            count: None,
-            skill_part: None,
-            skill_stage_count: None,
-            note: None,
+            ..Default::default()
         }],
     });
     let r = run_audit_in_test(&short_loop, &fast_opts);
@@ -1639,11 +1612,7 @@ fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
                 level: 10,
                 quality: 0,
                 enabled: true,
-                variant_id: None,
-                count: None,
-                skill_part: None,
-                skill_stage_count: None,
-                note: None,
+                ..Default::default()
             }],
         });
     }

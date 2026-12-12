@@ -385,22 +385,14 @@ fn structured_warnings_fire_for_meta_gems_ws3_extra_charms_and_unknown_ids() {
                 level: 20,
                 quality: 0,
                 enabled: true,
-                variant_id: None,
-                count: None,
-                skill_part: None,
-                skill_stage_count: None,
-                note: None,
+                ..Default::default()
             },
             GemSpec {
                 id: "Metadata/Items/Gem/SkillGemFireball".to_string(),
                 level: 20,
                 quality: 0,
                 enabled: true,
-                variant_id: None,
-                count: None,
-                skill_part: None,
-                skill_stage_count: None,
-                note: None,
+                ..Default::default()
             },
         ],
     });
@@ -412,22 +404,14 @@ fn structured_warnings_fire_for_meta_gems_ws3_extra_charms_and_unknown_ids() {
         level: 1,
         quality: 0,
         enabled: true,
-        variant_id: None,
-        count: None,
-        skill_part: None,
-        skill_stage_count: None,
-        note: None,
+        ..Default::default()
     });
     spec.skills[0].gems.push(GemSpec {
         id: "Metadata/Items/Gems/SkillGemControlledDestructionSupport".to_string(),
         level: 1,
         quality: 0,
         enabled: true,
-        variant_id: None,
-        count: None,
-        skill_part: None,
-        skill_stage_count: None,
-        note: None,
+        ..Default::default()
     });
 
     // 3. Add an unknown passive node ID.

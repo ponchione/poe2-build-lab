@@ -718,6 +718,9 @@ fn build_connected_spec(
         objective: ObjectiveSpec::default(),
         answers: Vec::new(),
         config: BTreeMap::new(),
+        custom_modifier_blocks: Vec::new(),
+        spectres: Vec::new(),
+        beast_companions: Vec::new(),
         uptime_claims: Vec::new(),
     }
 }
