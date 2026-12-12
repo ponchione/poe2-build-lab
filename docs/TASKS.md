@@ -231,7 +231,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
 
 ## Milestone 4 — Export and Co-Pilot
 
-### [ ] M4.1 — Direct Rust `.build` Serializer, Milestone Staging & `poe2lab export`
+### [x] M4.1 — Direct Rust `.build` Serializer, Milestone Staging & `poe2lab export`
 - **Spec refs:** §2.6, §6.7, §7 (Milestone 4), §8 (Q1–Q4, Q12)
 - **Depends on:** `M3.2`
 - **Parallel with:** `M4.2` *(keep CLI registration cleanly isolated in `src/cli/export.rs`)*
@@ -250,7 +250,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
   - `cargo test --test export_tests` verifies: share codes round-trip through the worker with identical outputs, emitted `.build` JSON matches §2.6 schema, passive/skill IDs match PoB2's `BuildExportPoE2.BuildTable` (invoked with explicit `selection`) on fixtures, and warnings fire on Meta gems / Set 3 / unknown IDs.
   - `cargo clippy --all-targets -- -D warnings` passes.
 
-### [ ] M4.2 — Live Gameplay Co-Pilot (`poe2lab item-eval` & `poe2lab death-log`)
+### [x] M4.2 — Live Gameplay Co-Pilot (`poe2lab item-eval` & `poe2lab death-log`)
 - **Spec refs:** §6.8, §7 (Milestone 4), §8 (Q9, Q10)
 - **Depends on:** `M3.2`
 - **Parallel with:** `M4.1`

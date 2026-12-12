@@ -1,0 +1,17 @@
+Item Class: Bows
+Rarity: Rare
+Gale Recurve
+Fanatic Bow
+--------
+Quality: +20% (augmented)
+--------
+Requires: Level 79, 163 Dex
+--------
+Item Level: 82
+--------
+140% increased Physical Damage
+Adds 32 to 64 Physical Damage
+Adds 24 to 110 Lightning Damage
+20% increased Attack Speed
++30 to Dexterity
+Bow Attacks have +40% Surpassing chance to fire an additional Projectile

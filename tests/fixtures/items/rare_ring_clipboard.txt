@@ -1,0 +1,17 @@
+Item Class: Rings
+Rarity: Rare
+Tempest Band
+Prismatic Ring
+--------
+Requires: Level 35
+--------
+Item Level: 81
+--------
++10% to all Elemental Resistances (implicit)
+--------
++110 to maximum Life
++38% to Fire Resistance
++36% to Lightning Resistance
++24% to Chaos Resistance
+16% increased Cast Speed
++22 to Intelligence

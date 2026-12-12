@@ -1,0 +1,20 @@
+Item Class: Body Armours
+Rarity: Rare
+Storm Shroud
+Austere Garb
+--------
+Quality: +20% (augmented)
+--------
+Requires: Level 80, 67 Dex, 67 Int
+--------
+Item Level: 82
+--------
+12% reduced Elemental Ailment Duration on you (implicit)
+--------
++135 to maximum Life
+85% increased Evasion and Energy Shield
++15 to Spirit
++40% to Lightning Resistance
++28% to Chaos Resistance
+Lightning Damage from Hits also Contributes to Flammability and Ignite Magnitudes
++1 to maximum number of Elemental Infusions

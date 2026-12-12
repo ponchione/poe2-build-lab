@@ -1,9 +1,11 @@
 pub mod buildspec;
 pub mod cli;
 pub mod config;
+pub mod copilot;
 pub mod db;
 pub mod doctor;
 pub mod eval;
+pub mod export;
 pub mod guardrails;
 pub mod ingest;
 pub mod pob;

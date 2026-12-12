@@ -1,0 +1,18 @@
+Item Class: Wands
+Rarity: Rare
+Cinder Spire
+Dueling Wand
+--------
+Quality: +20% (augmented)
+--------
+Requires: Level 61, 108 Int
+--------
+Item Level: 82
+--------
+Grants Skill: Level 18 Spellslinger
+--------
+110% increased Spell Damage
+64% increased Fire Damage
++4 to Level of all Fire Spell Skills
+25% increased Cast Speed
++32 to Intelligence

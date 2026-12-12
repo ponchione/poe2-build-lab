@@ -1,5 +1,7 @@
 mod audit;
+mod copilot;
 mod eval;
+mod export;
 mod ingest;
 mod query;
 mod regress;
@@ -52,6 +54,12 @@ pub enum Commands {
     CheckTree(tree::CheckTreeArgs),
     /// Run the 6-pass Anti-PoB-Warrior guardrail audit (§6.6)
     Audit(audit::AuditArgs),
+    /// Export PoB2 share code and strict GGG .build v1 milestone files (with optional --install)
+    Export(export::ExportArgs),
+    /// Compare a dropped/clipboard item against a build via PoB2's item parser across active weapon sets (§6.8)
+    ItemEval(copilot::ItemEvalArgs),
+    /// Append a structured death record to builds/<slug>/deaths.jsonl and map it to Pass 4 survivability floors (§6.8)
+    DeathLog(copilot::DeathLogArgs),
 }
 
 pub fn execute(cli: Cli) -> Result<ExitCode> {
@@ -77,6 +85,9 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Node(args) => query::run_node(&paths, args, cli.json),
         Commands::CheckTree(args) => tree::run_check_tree(&paths, args, cli.json),
         Commands::Audit(args) => audit::run(&paths, args, cli.json),
+        Commands::Export(args) => export::run(&paths, args, cli.json),
+        Commands::ItemEval(args) => copilot::run_item_eval(&paths, args, cli.json),
+        Commands::DeathLog(args) => copilot::run_death_log(&paths, args, cli.json),
     }
 }
 

@@ -1,0 +1,8 @@
+Rarity: RARE
+Astral Eye
+Sapphire
+Implicits: 0
+18% increased Spell Damage
+14% increased maximum Energy Shield
+16% increased Critical Hit Chance for Spells
++15% to Critical Damage Bonus for Spells

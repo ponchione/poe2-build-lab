@@ -1,0 +1,128 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::Args;
+
+use crate::config::WorkspacePaths;
+use crate::export::{ExportOptions, ExportReport, StagingMode, run_export};
+
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
+    pub spec: String,
+
+    /// Override output directory (defaults to builds/<slug>/export/)
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Copy exported .build files to the Windows BuildPlanner directory via /mnt/c
+    #[arg(long)]
+    pub install: bool,
+
+    /// Allow --install to create the BuildPlanner directory if it does not exist yet
+    #[arg(long)]
+    pub create: bool,
+
+    /// Explicitly override the target BuildPlanner directory used by --install
+    #[arg(long)]
+    pub install_dir: Option<PathBuf>,
+
+    /// Stage only specific milestone(s) (repeatable: act1, act3, act6, early-maps, endgame)
+    #[arg(long = "milestone")]
+    pub milestones: Vec<String>,
+
+    /// Emit a single unified .build file using level_interval spans instead of one file per milestone
+    #[arg(long)]
+    pub unified_level_interval: bool,
+
+    /// Optional reference URL written into the GGG .build `link` field
+    #[arg(long)]
+    pub link: Option<String>,
+
+    /// Disable §6.4 Rule 3 strict_ws_pool check when deriving milestone prefix trees
+    #[arg(long)]
+    pub no_strict_ws_pool: bool,
+}
+
+pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Result<ExitCode> {
+    let opts = ExportOptions {
+        out_dir: args.out,
+        milestones: if args.milestones.is_empty() {
+            None
+        } else {
+            Some(args.milestones)
+        },
+        staging_mode: if args.unified_level_interval {
+            StagingMode::UnifiedLevelInterval
+        } else {
+            StagingMode::PerMilestone
+        },
+        install: args.install,
+        create: args.create,
+        install_dir: args.install_dir,
+        link: args.link,
+        strict_ws_pool: !args.no_strict_ws_pool,
+    };
+
+    let report = run_export(paths, &args.spec, &opts)?;
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_export_pretty(&report);
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_export_pretty(r: &ExportReport) {
+    println!(
+        "poe2lab export: {} (target_milestone={}, mode={:?})",
+        r.slug, r.target_milestone, r.staging_mode
+    );
+    println!("  input:      {} ({})", r.input, r.input_format.as_str());
+    println!(
+        "  upstream:   pob2={} skilltree={}",
+        &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
+        &r.upstream.skilltree_rev[..r.upstream.skilltree_rev.len().min(12)]
+    );
+    println!("  out_dir:    {}", r.out_dir);
+    println!(
+        "  share_code: {} ({} chars)",
+        r.share_code_path,
+        r.share_code.len()
+    );
+    println!("  staged ({}):", r.staged_files.len());
+    for file in &r.staged_files {
+        println!(
+            "    - {} [{} Lv {}, tree={}, passives={}, skills={}, slots={}, warnings={}]",
+            file.filename,
+            file.milestone,
+            file.level,
+            if file.tree_legal { "LEGAL" } else { "ILLEGAL" },
+            file.passives_count,
+            file.skills_count,
+            file.inventory_slots_count,
+            file.warnings_count
+        );
+    }
+    if let Some(inst) = &r.install {
+        println!(
+            "  installed:  {} file(s) -> {} (source={}, created_dir={})",
+            inst.installed_files.len(),
+            inst.target_dir,
+            inst.resolution_source.as_str(),
+            inst.created_dir
+        );
+    }
+    if r.warnings.is_empty() {
+        println!("  warnings:   none");
+    } else {
+        println!("  warnings ({}):", r.warnings.len());
+        for w in &r.warnings {
+            let ms = w.milestone.as_deref().unwrap_or("-");
+            println!("    - [{ms} | {:?}] {}", w.code, w.message);
+        }
+    }
+}

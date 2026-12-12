@@ -1,0 +1,19 @@
+Item Class: Helmets
+Rarity: Rare
+Eclipse Visage
+Grinning Mask
+--------
+Quality: +20% (augmented)
+Evasion Rating: 392 (augmented)
+Energy Shield: 158 (augmented)
+--------
+Requires: Level 80, 63 Dex, 63 Int
+--------
+Item Level: 82
+--------
++140 to maximum Life
+95% increased Evasion and Energy Shield
++44% to Fire Resistance
++40% to Cold Resistance
++30% to Lightning Resistance
++32 to Intelligence
