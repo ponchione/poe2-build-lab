@@ -402,7 +402,16 @@ fn xml_writer_produces_valid_pob2_structure_and_required_attributes() {
     assert!(xml.contains(r#"<Slot name="Ring 1" itemId="1"/>"#));
     assert!(xml.contains(r#"<Slot name="Charm 1" itemId="2" active="true" note="Freeze answer"/>"#));
     // Passive jewel should NOT appear as an ItemSet <Slot>.
-    assert!(!xml.contains(r#"itemId="3"/>"#) || xml.contains(r#"<Socket nodeId="38296" itemId="3"/>"#));
+    let item_set_start = xml.find("<ItemSet ").expect("XML contains <ItemSet");
+    let item_set_end = xml[item_set_start..]
+        .find("</ItemSet>")
+        .map(|rel| item_set_start + rel)
+        .expect("XML contains </ItemSet>");
+    let item_set_xml = &xml[item_set_start..item_set_end];
+    assert!(
+        !item_set_xml.contains(r#"itemId="3""#),
+        "passive jewel itemId=\"3\" must NOT appear as an ItemSet <Slot>; ItemSet was:\n{item_set_xml}"
+    );
 
     // Config carries milestone defaults, explicit config, and uptime claims.
     assert!(xml.contains(r#"<Input name="resistancePenalty" number="-60"/>"#));

@@ -783,14 +783,21 @@ fn test_greedy_fill_seeded_determinism_legality_and_beats_backbone_at_equal_poin
     // 4. Strictly beats raw backbone AND equal-point BFS-padded backbone on objective!
     let equal_pt_baseline =
         expand_backbone_bfs_to_points(&graph, &backbone_spec, run1.final_points_used);
-    let equal_pt_boss = boss_scoring_spec(&equal_pt_baseline);
-    let equal_pt_xml = buildspec_to_xml(&equal_pt_boss, &endgame_ctx).unwrap();
-    sup.load_xml(&equal_pt_xml)
-        .expect("load equal-point baseline");
-    let primary_ws = equal_pt_boss.character.weapon_set.clamp(1, 3);
-    let primary_group = primary_skill_group_for_ws(&equal_pt_boss, primary_ws);
-    let eq_eval = sup.eval(Some(primary_ws), Some(primary_group)).unwrap();
-    let eq_dps = keys.require_f64(&eq_eval, "FullDPS").unwrap();
+    let eq_res = greedy_fill(
+        &graph,
+        &equal_pt_baseline,
+        endgame_profile,
+        balanced,
+        &starter_profiles,
+        &keys,
+        &mut sup,
+        &GreedyFillConfig {
+            max_main_points: Some(0),
+            ..Default::default()
+        },
+    )
+    .expect("eval equal-point BFS baseline");
+    let eq_metrics = eq_res.initial_metrics;
 
     // Greedy fill must strictly improve objective (lower barrier violation, or higher Boss FullDPS
     // if barrier is equal/better) over BOTH the raw backbone and the equal-point BFS baseline.
@@ -804,14 +811,18 @@ fn test_greedy_fill_seeded_determinism_legality_and_beats_backbone_at_equal_poin
         run1.initial_metrics, run1.final_metrics
     );
 
+    let beats_equal_pt_baseline = run1.final_metrics.barrier_violation + 1e-6
+        < eq_metrics.barrier_violation
+        || (run1.final_metrics.barrier_violation <= eq_metrics.barrier_violation + 1e-6
+            && run1.final_metrics.boss_full_dps > eq_metrics.boss_full_dps + 1.0);
     assert!(
-        run1.final_metrics.boss_full_dps > eq_dps
-            || run1.final_metrics.barrier_violation + 1e-6 < run1.initial_metrics.barrier_violation,
-        "greedy_fill ({:.1} Boss FullDPS, barrier={:.4}) must beat equal-point ({} pts) unguided backbone ({:.1} Boss FullDPS)",
+        beats_equal_pt_baseline,
+        "greedy_fill ({:.1} Boss FullDPS, barrier={:.4}) must beat equal-point ({} pts) unguided BFS baseline ({:.1} Boss FullDPS, barrier={:.4})",
         run1.final_metrics.boss_full_dps,
         run1.final_metrics.barrier_violation,
         run1.final_points_used,
-        eq_dps
+        eq_metrics.boss_full_dps,
+        eq_metrics.barrier_violation
     );
 
     let _ = sup.shutdown();

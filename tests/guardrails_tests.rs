@@ -1407,24 +1407,16 @@ Nearby enemies explode into celebratory confetti dealing 999% damage
         variant_alts: Vec::new(),
         build_enabler: false,
     });
-    // Note: Charm 4 is not a PoB2 slot so PoB2 would flag it unequipped; verify Pass 1 directly
-    // catches >3 charms via `run_pass1_coverage`!
-    let db = open_db();
-    let p1 = poe2lab::guardrails::run_pass1_coverage(
-        &four_charms,
-        &Default::default(),
-        shared_graph(),
-        &db,
-    )
-    .expect("pass1 >3 charms");
+    let r = run_audit_in_test(&four_charms, &fast_opts);
+    assert!(!r.passed);
+    assert!(r.engine_unverified);
+    let p1 = r.pass1_coverage.as_ref().expect("pass1 report present");
     assert!(!p1.passed);
     assert!(p1.engine_unverified);
     assert!(
-        p1.findings
-            .iter()
-            .any(|f| f.code == "ENGINE_LIMIT_CHARMS_OVER_3"),
+        r.has_finding_code("ENGINE_LIMIT_CHARMS_OVER_3"),
         "expected ENGINE_LIMIT_CHARMS_OVER_3, got {:?}",
-        p1.findings
+        r.findings
     );
 }
 

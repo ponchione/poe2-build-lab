@@ -287,7 +287,7 @@ fn mcp_stdio_handshake_tools_list_and_error_handling() {
     assert!(ping.get("error").is_none());
     assert_eq!(ping["result"], json!({}));
 
-    // 3. `tools/list` exposes all 13 M6.2 tools with strict JSON Schemas.
+    // 3. `tools/list` exposes all 15 tools (13 M6.2 + death_log + radar) with strict JSON Schemas.
     let list_resp = client.request("tools/list", json!({}));
     assert!(list_resp.get("error").is_none());
     let tools = list_resp["result"]["tools"]
@@ -298,10 +298,11 @@ fn mcp_stdio_handshake_tools_list_and_error_handling() {
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
     assert_eq!(listed_names, TOOL_NAMES);
+    assert_eq!(listed_names.len(), 15);
     assert_eq!(
         listed_names.iter().copied().collect::<BTreeSet<_>>().len(),
-        13,
-        "all 13 tool names must be unique"
+        15,
+        "all 15 tool names must be unique"
     );
 
     for tool in tools {
@@ -324,6 +325,38 @@ fn mcp_stdio_handshake_tools_list_and_error_handling() {
             "tool '{name}' inputSchema must define properties"
         );
     }
+
+    // F12 schema parity assertions:
+    // - `node.id_or_name` schema allows ["string", "integer"]
+    let node_tool = tools.iter().find(|t| t["name"] == "node").expect("node tool");
+    assert_eq!(
+        node_tool["inputSchema"]["properties"]["id_or_name"]["type"],
+        json!(["string", "integer"])
+    );
+    // - `strict_ws_pool` defaults to `false` across check_tree, audit, export, solve_tree, optimize
+    for tool_name in ["check_tree", "audit", "export", "solve_tree", "optimize"] {
+        let t = tools
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .unwrap_or_else(|| panic!("missing tool '{tool_name}'"));
+        assert_eq!(
+            t["inputSchema"]["properties"]["strict_ws_pool"]["default"],
+            json!(false),
+            "tool '{tool_name}' must advertise strict_ws_pool default=false"
+        );
+    }
+    // - `0` minimum parity where CLI accepts `0`
+    for tool_name in ["solve_tree", "optimize"] {
+        let t = tools.iter().find(|t| t["name"] == tool_name).unwrap();
+        assert_eq!(t["inputSchema"]["properties"]["max_bundle_cost"]["minimum"], json!(0));
+        assert_eq!(t["inputSchema"]["properties"]["max_candidates"]["minimum"], json!(0));
+    }
+    let opt_tool = tools.iter().find(|t| t["name"] == "optimize").unwrap();
+    assert_eq!(opt_tool["inputSchema"]["properties"]["ws_max_rounds"]["minimum"], json!(0));
+    assert_eq!(opt_tool["inputSchema"]["properties"]["ws_max_branch_size"]["minimum"], json!(0));
+    assert_eq!(opt_tool["inputSchema"]["properties"]["anoint_top"]["minimum"], json!(0));
+    let sup_tool = tools.iter().find(|t| t["name"] == "supports").unwrap();
+    assert_eq!(sup_tool["inputSchema"]["properties"]["level"]["minimum"], json!(0));
 
     // 4. Protocol error handling: malformed JSON, invalid request, unknown method, unknown tool, invalid args.
     client.send_raw_line("{not valid json");
@@ -352,6 +385,68 @@ fn mcp_stdio_handshake_tools_list_and_error_handling() {
         json!({ "name": "item_eval", "arguments": { "build": "x.toml", "item": "-" } }),
     );
     assert_eq!(bad_item_eval["error"]["code"], ERR_INVALID_PARAMS);
+
+    // F12 M17: `exploration_noise` out of [0.0, 0.25] fails with ERR_INVALID_PARAMS before worker boot.
+    for tool_name in ["solve_tree", "optimize"] {
+        for bad_noise in [-5.0, -0.01, 0.2501, 1.0] {
+            let bad_noise_resp = client.request(
+                "tools/call",
+                json!({
+                    "name": tool_name,
+                    "arguments": { "spec": "x.toml", "exploration_noise": bad_noise }
+                }),
+            );
+            assert_eq!(
+                bad_noise_resp["error"]["code"], ERR_INVALID_PARAMS,
+                "{tool_name} exploration_noise={bad_noise} must return ERR_INVALID_PARAMS"
+            );
+        }
+    }
+
+    // `supports` still enforces >= 1 where CLI uses clap range(1..).
+    for bad_sup in [
+        json!({ "spec": "x.toml", "group": 0 }),
+        json!({ "spec": "x.toml", "replace_gem": 0 }),
+        json!({ "spec": "x.toml", "weapon_set": 0 }),
+    ] {
+        let resp = client.request("tools/call", json!({ "name": "supports", "arguments": bad_sup }));
+        assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS);
+    }
+
+    // `death_log` & `radar` parameter validation errors return ERR_INVALID_PARAMS.
+    let bad_death = client.request(
+        "tools/call",
+        json!({
+            "name": "death_log",
+            "arguments": {
+                "build": "x.toml",
+                "damage_type": "confetti",
+                "kind": "hit",
+                "source": "Boss"
+            }
+        }),
+    );
+    assert_eq!(bad_death["error"]["code"], ERR_INVALID_PARAMS);
+
+    let bad_death_source = client.request(
+        "tools/call",
+        json!({
+            "name": "death_log",
+            "arguments": {
+                "build": "x.toml",
+                "damage_type": "physical",
+                "kind": "hit",
+                "source": "   "
+            }
+        }),
+    );
+    assert_eq!(bad_death_source["error"]["code"], ERR_INVALID_PARAMS);
+
+    let bad_radar = client.request(
+        "tools/call",
+        json!({ "name": "radar", "arguments": { "timeout_secs": 0 } }),
+    );
+    assert_eq!(bad_radar["error"]["code"], ERR_INVALID_PARAMS);
 
     // 5. Runtime tool execution error returns CallToolResult { isError: true } and keeps server alive.
     let missing_spec = client.request(
@@ -402,11 +497,12 @@ fn mcp_non_pob_tools_match_cli_json() {
     assert_eq!(mcp_node_str, cli_node, "MCP `node` (string ID) must match CLI `--json`");
     assert_eq!(mcp_node_int, cli_node, "MCP `node` (int ID) must match CLI `--json`");
 
-    // 3. `check_tree` == `poe2lab check-tree <shadow_fixture> --json`
+    // 3. `check_tree` == `poe2lab check-tree <shadow_fixture> --json` (both default strict_ws_pool = false)
     let mcp_tree = client.call_tool_json("check_tree", json!({ "spec": shadow_fixture }));
     let cli_tree = run_cli_json(&["check-tree", &shadow_fixture], false);
     assert_eq!(mcp_tree, cli_tree, "MCP `check_tree` must match CLI `--json`");
     assert_eq!(mcp_tree["legal"], true);
+    assert_eq!(mcp_tree["budget"]["strict_ws_pool"], false);
 
     // 4. `synergy` == `poe2lab synergy --mechanic bleed --limit 5 --json`
     let mcp_syn = client.call_tool_json(
@@ -415,6 +511,117 @@ fn mcp_non_pob_tools_match_cli_json() {
     );
     let cli_syn = run_cli_json(&["synergy", "--mechanic", "bleed", "--limit", "5"], false);
     assert_eq!(mcp_syn, cli_syn, "MCP `synergy` must match CLI `--json`");
+
+    // 4b. `radar` (offline AND deterministic snapshot bundle) == `poe2lab radar ... --json`
+    let mcp_radar_off = client.call_tool_json(
+        "radar",
+        json!({ "offline": true, "skill": "Fireball", "unique": "Alpha's Howl" }),
+    );
+    let cli_radar_off = run_cli_json(
+        &["radar", "--offline", "--skill", "Fireball", "--unique", "Alpha's Howl"],
+        false,
+    );
+    assert_eq!(mcp_radar_off, cli_radar_off, "MCP `radar --offline` must match CLI `--json`");
+    assert_eq!(mcp_radar_off["status"], "offline");
+    assert_eq!(mcp_radar_off["local_matches"]["db_available"], true);
+
+    let snap_dir = tempdir().expect("radar snapshot tempdir");
+    let snap_path = snap_dir.path().join("radar_snap.json");
+    fs::write(
+        &snap_path,
+        serde_json::to_string_pretty(&json!({
+            "build_index_state": {
+                "leagueBuilds": [{
+                    "leagueName": "Conquerors of Wraeclast",
+                    "leagueUrl": "conquerors",
+                    "total": 1000,
+                    "hardcore": false,
+                    "frozen": false,
+                    "statistics": [
+                        { "class": "Shadow", "percentage": 14.5, "trend": 1.2 },
+                        { "class": "Infiltrator", "percentage": 3.1, "trend": 0.4 }
+                    ]
+                }]
+            },
+            "exchange_overviews": {
+                "Currency": {
+                    "core": {
+                        "primary": "divine",
+                        "secondary": "exalted",
+                        "rates": { "exalted": 120.0, "chaos": 40.0 },
+                        "items": []
+                    },
+                    "lines": [
+                        { "id": "exalted", "primaryValue": 0.008333, "volumePrimaryValue": 5000.0 }
+                    ],
+                    "items": [
+                        { "id": "exalted", "name": "Exalted Orb", "category": "Currency" }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .expect("write snapshot");
+    let snap_str = snap_path.display().to_string();
+    let mcp_radar_snap = client.call_tool_json(
+        "radar",
+        json!({ "snapshot": snap_str, "skill": "Infiltrator" }),
+    );
+    let cli_radar_snap = run_cli_json(
+        &["radar", "--snapshot", &snap_str, "--skill", "Infiltrator"],
+        false,
+    );
+    assert_eq!(mcp_radar_snap, cli_radar_snap, "MCP `radar --snapshot` must match CLI `--json`");
+    assert_eq!(mcp_radar_snap["status"], "snapshot");
+
+    // 4c. `death_log` (no_eval=true) == `poe2lab death-log --no-eval --json`
+    let death_dir = tempdir().expect("death log tempdir");
+    let mcp_log_path = death_dir.path().join("mcp_deaths.jsonl");
+    let cli_log_path = death_dir.path().join("cli_deaths.jsonl");
+    let mut mcp_death_noeval = client.call_tool_json(
+        "death_log",
+        json!({
+            "build": shadow_fixture,
+            "damage_type": "chaos",
+            "kind": "hit",
+            "source": "Boss Chaos Slam",
+            "area_mods": ["-12% maximum resistances"],
+            "notes": "MCP test note",
+            "no_eval": true,
+            "log_file": mcp_log_path.display().to_string(),
+        }),
+    );
+    let mut cli_death_noeval = run_cli_json(
+        &[
+            "death-log",
+            "--build",
+            &shadow_fixture,
+            "--damage-type",
+            "chaos",
+            "--kind",
+            "hit",
+            "--source",
+            "Boss Chaos Slam",
+            "--area-mods",
+            "-12% maximum resistances",
+            "--notes",
+            "MCP test note",
+            "--no-eval",
+            "--log-file",
+            &cli_log_path.display().to_string(),
+        ],
+        false,
+    );
+    assert!(mcp_log_path.is_file());
+    strip_ephemeral_fields(&mut mcp_death_noeval, &["log_path"]);
+    strip_ephemeral_fields(&mut cli_death_noeval, &["log_path"]);
+    strip_nested_field(&mut mcp_death_noeval, &["entry", "timestamp_utc"]);
+    strip_nested_field(&mut cli_death_noeval, &["entry", "timestamp_utc"]);
+    assert_eq!(
+        mcp_death_noeval, cli_death_noeval,
+        "MCP `death_log` (no_eval) must match CLI `--json`"
+    );
 
     // 5. `export` == `poe2lab export <shadow_fixture> --out <dir> --milestone endgame --json`
     let mcp_export_dir = tempdir().expect("mcp export tempdir");
@@ -586,10 +793,69 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     strip_ephemeral_fields(&mut cli_sup, &["duration_ms"]);
     assert_eq!(mcp_sup, cli_sup, "MCP `supports` must match CLI `--json`");
 
-    // 6. `audit` == `poe2lab audit <shadow_fixture> --json`
+    // 6. `audit` (default strict_ws_pool = false matches CLI `--no-strict-ws-pool`, and
+    //    explicit strict_ws_pool = true matches CLI default)
     let mcp_audit = client.call_tool_json("audit", json!({ "spec": shadow_fixture }));
-    let cli_audit = run_cli_json(&["audit", &shadow_fixture], true);
-    assert_eq!(mcp_audit, cli_audit, "MCP `audit` must match CLI `--json`");
+    assert_eq!(mcp_audit["tree_legality"]["budget"]["strict_ws_pool"], false);
+    let cli_audit_no_strict =
+        run_cli_json(&["audit", &shadow_fixture, "--no-strict-ws-pool"], true);
+    assert_eq!(
+        mcp_audit, cli_audit_no_strict,
+        "MCP `audit` (default strict_ws_pool=false) must match CLI `--no-strict-ws-pool --json`"
+    );
+
+    let mcp_audit_strict = client.call_tool_json(
+        "audit",
+        json!({ "spec": shadow_fixture, "strict_ws_pool": true }),
+    );
+    let cli_audit_strict = run_cli_json(&["audit", &shadow_fixture], true);
+    assert_eq!(
+        mcp_audit_strict, cli_audit_strict,
+        "MCP `audit` (strict_ws_pool=true) must match CLI default `--json`"
+    );
+
+    // 6b. `death_log` live Pass 4 (reusing the persistent PobSupervisor and matching CLI `--json`)
+    let live_death_dir = tempdir().expect("live death log tempdir");
+    let mcp_live_log = live_death_dir.path().join("mcp_live_deaths.jsonl");
+    let cli_live_log = live_death_dir.path().join("cli_live_deaths.jsonl");
+    let mut mcp_death_live = client.call_tool_json(
+        "death_log",
+        json!({
+            "build": shadow_fixture,
+            "damage_type": "physical",
+            "kind": "hit",
+            "source": "Boss Slam",
+            "slug": "mcp-live-death-parity-test",
+            "log_file": mcp_live_log.display().to_string(),
+        }),
+    );
+    let mut cli_death_live = run_cli_json(
+        &[
+            "death-log",
+            "--build",
+            &shadow_fixture,
+            "--damage-type",
+            "physical",
+            "--kind",
+            "hit",
+            "--source",
+            "Boss Slam",
+            "--slug",
+            "mcp-live-death-parity-test",
+            "--log-file",
+            &cli_live_log.display().to_string(),
+        ],
+        false,
+    );
+    assert_eq!(mcp_death_live["entry"]["audit_source"], "live_pass4");
+    strip_ephemeral_fields(&mut mcp_death_live, &["log_path"]);
+    strip_ephemeral_fields(&mut cli_death_live, &["log_path"]);
+    strip_nested_field(&mut mcp_death_live, &["entry", "timestamp_utc"]);
+    strip_nested_field(&mut cli_death_live, &["entry", "timestamp_utc"]);
+    assert_eq!(
+        mcp_death_live, cli_death_live,
+        "MCP `death_log` (live Pass 4) must match CLI `--json`"
+    );
 
     // 7. `solve_tree` == `poe2lab solve-tree <shadow_fixture> --backbone-only --allow-unverified --json`
     let mut mcp_solve = client.call_tool_json(
@@ -618,15 +884,55 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     strip_nested_field(&mut cli_solve, &["ascendancy", "duration_ms"]);
     assert_eq!(mcp_solve, cli_solve, "MCP `solve_tree` must match CLI `--json`");
 
-    // 8. `optimize` == `poe2lab optimize ... --json` (bounded budget so both run quickly end-to-end)
+    // 7b. `solve_tree` + `supports` + `optimize` accept `0` where CLI accepts `0`
+    let mut mcp_solve_zero = client.call_tool_json(
+        "solve_tree",
+        json!({
+            "spec": shadow_fixture,
+            "max_bundle_cost": 0,
+            "max_candidates": 0,
+            "max_main_points": 14,
+            "allow_unverified": true,
+            "seed": 7,
+        }),
+    );
+    let mut cli_solve_zero = run_cli_json(
+        &[
+            "solve-tree",
+            &shadow_fixture,
+            "--max-bundle-cost",
+            "0",
+            "--max-candidates",
+            "0",
+            "--max-main-points",
+            "14",
+            "--allow-unverified",
+            "--seed",
+            "7",
+        ],
+        true,
+    );
+    strip_ephemeral_fields(&mut mcp_solve_zero, &["timings_ms"]);
+    strip_ephemeral_fields(&mut cli_solve_zero, &["timings_ms"]);
+    strip_nested_field(&mut mcp_solve_zero, &["ascendancy", "duration_ms"]);
+    strip_nested_field(&mut cli_solve_zero, &["ascendancy", "duration_ms"]);
+    assert_eq!(
+        mcp_solve_zero, cli_solve_zero,
+        "MCP `solve_tree` with 0 params must match CLI `--json`"
+    );
+
+    // 8. `optimize` == `poe2lab optimize ... --json` (including 0 parameters parity)
     let mut mcp_opt = client.call_tool_json(
         "optimize",
         json!({
             "spec": shadow_fixture,
             "seed": 7,
+            "max_bundle_cost": 0,
+            "max_candidates": 0,
             "max_main_points": 14,
-            "max_candidates": 8,
-            "skip_weapon_set_split": true,
+            "ws_max_rounds": 0,
+            "ws_max_branch_size": 0,
+            "anoint_top": 0,
             "skip_anoint": true,
             "allow_unverified": true,
         }),
@@ -637,11 +943,18 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
             &shadow_fixture,
             "--seed",
             "7",
+            "--max-bundle-cost",
+            "0",
+            "--max-candidates",
+            "0",
             "--max-main-points",
             "14",
-            "--max-candidates",
-            "8",
-            "--skip-weapon-set-split",
+            "--ws-max-rounds",
+            "0",
+            "--ws-max-branch-size",
+            "0",
+            "--anoint-top",
+            "0",
             "--skip-anoint",
             "--allow-unverified",
         ],
@@ -654,7 +967,7 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     assert_eq!(mcp_opt, cli_opt, "MCP `optimize` must match CLI `--json`");
 
     // 9. Final `eval` confirms the SAME persistent worker handled every single PoB2 call above
-    //    (state_id advanced monotonically across all 7 PoB2-backed tools and outputs match eval #1).
+    //    (state_id advanced monotonically across all PoB2-backed tools and outputs match eval #1).
     let mut mcp_eval_final = client.call_tool_json(
         "eval",
         json!({ "input": shadow_fixture, "weapon_set": 1 }),
@@ -662,12 +975,48 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     let state_id_final = mcp_eval_final["state_id"].as_u64().expect("state_id_final");
     assert!(
         state_id_final > state_id_2 + 5,
-        "expected persistent worker state_id to advance across item_eval/sensitivity/supports/audit/solve_tree/optimize (got {state_id_final} after {state_id_2})"
+        "expected persistent worker state_id to advance across item_eval/sensitivity/supports/audit/death_log/solve_tree/optimize (got {state_id_final} after {state_id_2})"
     );
     strip_ephemeral_fields(&mut mcp_eval_final, &["timings_ms", "state_id"]);
     assert_eq!(
         mcp_eval_final, mcp_eval_1,
         "final eval on persistent worker must match first eval bit-for-bit"
+    );
+
+    // 10. `supports` with `level=0` matches CLI `--level 0 --json` (ignoring ephemeral state_id).
+    let mut mcp_sup_zero = client.call_tool_json(
+        "supports",
+        json!({
+            "spec": shadow_fixture,
+            "group": 1,
+            "level": 0,
+            "candidate_supports": [candidate_supports[0]],
+        }),
+    );
+    let mut cli_sup_zero = run_cli_json(
+        &[
+            "supports",
+            &shadow_fixture,
+            "--group",
+            "1",
+            "--level",
+            "0",
+            "--support",
+            candidate_supports[0],
+        ],
+        false,
+    );
+    assert!(
+        mcp_sup_zero["skipped_errors"][0]
+            .as_str()
+            .is_some_and(|s| s.contains("level clamped: requested 0, applied 1")),
+        "expected level-0 clamp in skipped_errors: {mcp_sup_zero}"
+    );
+    strip_ephemeral_fields(&mut mcp_sup_zero, &["duration_ms", "skipped_errors"]);
+    strip_ephemeral_fields(&mut cli_sup_zero, &["duration_ms", "skipped_errors"]);
+    assert_eq!(
+        mcp_sup_zero, cli_sup_zero,
+        "MCP `supports` with level=0 must match CLI `--level 0 --json`"
     );
 
     let status = client.close_and_wait();
@@ -714,9 +1063,35 @@ fn mcp_server_reuses_exact_worker_pid_and_survives_tool_errors() {
     assert!(q.error.is_none());
     assert!(server.worker_pid().is_none(), "non-PoB2 tool should not boot PoB2 worker");
 
-    // First PoB2 call boots ONE persistent worker.
     let shadow_fixture = fixture_path("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
     let helmet_fixture = fixture_path("tests/fixtures/items/rare_helmet_upgrade.txt");
+    let lazy_death_dir = tempdir().expect("lazy death tempdir");
+    let lazy_death_log = lazy_death_dir.path().join("lazy_deaths.jsonl");
+    let death_noeval = server
+        .handle_line(&json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "death_log",
+                "arguments": {
+                    "build": shadow_fixture,
+                    "damage_type": "fire",
+                    "kind": "hit",
+                    "source": "Lazy Test",
+                    "no_eval": true,
+                    "log_file": lazy_death_log.display().to_string(),
+                }
+            }
+        }).to_string())
+        .expect("death_log no_eval response");
+    assert_eq!(death_noeval.result.as_ref().unwrap()["isError"], false);
+    assert!(
+        server.worker_pid().is_none(),
+        "death_log with no_eval=true must preserve lazy worker boot"
+    );
+
+    // First PoB2 call boots ONE persistent worker.
 
     let eval1 = server
         .handle_line(&json!({
@@ -779,7 +1154,32 @@ fn mcp_server_reuses_exact_worker_pid_and_survives_tool_errors() {
     );
     assert_eq!(server.worker_pid(), Some(pid));
 
-    // Next valid eval succeeds on the same persistent worker PID with zero restarts.
+    // Next valid `death_log` (live Pass 4) and `eval` succeed on the SAME persistent worker PID.
+    let death_live = server
+        .handle_line(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "death_log",
+                "arguments": {
+                    "build": shadow_fixture,
+                    "damage_type": "physical",
+                    "kind": "hit",
+                    "source": "Persistent PID Test",
+                    "slug": "mcp-pid-reuse-death-test",
+                    "log_file": lazy_death_log.display().to_string(),
+                }
+            }
+        }).to_string())
+        .expect("death_log live response");
+    assert_eq!(death_live.result.as_ref().unwrap()["isError"], false);
+    assert_eq!(
+        death_live.result.as_ref().unwrap()["structuredContent"]["entry"]["audit_source"],
+        "live_pass4"
+    );
+    assert_eq!(server.worker_pid(), Some(pid));
+
     let eval2 = server
         .handle_line(&json!({
             "jsonrpc": "2.0",
@@ -794,4 +1194,110 @@ fn mcp_server_reuses_exact_worker_pid_and_survives_tool_errors() {
 
     server.shutdown_worker();
     assert!(server.worker_pid().is_none());
+}
+
+#[test]
+fn mcp_check_tree_honors_workspace_milestones_toml_and_strict_ws_pool_default() {
+    let real_paths = workspace_paths();
+    let tmp = tempdir().expect("temp workspace");
+    let root = tmp.path();
+
+    fs::copy(
+        real_paths.root.join("vendor.lock"),
+        root.join("vendor.lock"),
+    )
+    .expect("copy vendor.lock");
+    std::os::unix::fs::symlink(real_paths.root.join("vendor"), root.join("vendor"))
+        .expect("symlink vendor");
+    fs::create_dir_all(root.join("profiles")).expect("mkdir profiles");
+
+    // Customize endgame milestone level in `profiles/milestones.toml` to 95 (instead of hardcoded 92).
+    let milestones_raw =
+        fs::read_to_string(real_paths.root.join("profiles/milestones.toml")).expect("read milestones");
+    let patched_milestones = milestones_raw.replace("level = 92", "level = 95");
+    assert_ne!(milestones_raw, patched_milestones);
+    fs::write(root.join("profiles/milestones.toml"), patched_milestones).expect("write milestones");
+
+    let shadow_fixture = fixture_path("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    let mut custom_spec_raw = fs::read_to_string(&shadow_fixture).expect("read shadow fixture");
+    // Give the character 88 Set-0 points (still <= 91 at Lv92, wait: test Lv80 + 86 Set-0 pts for strict_ws_pool,
+    // AND test XML input under customized endgame=95!).
+    custom_spec_raw = custom_spec_raw.replace("level = 92", "level = 80");
+    let custom_spec_path = root.join("lv80_shadow.toml");
+    fs::write(&custom_spec_path, custom_spec_raw).expect("write lv80 spec");
+
+    let custom_paths = WorkspacePaths::discover(Some(root)).expect("discover temp workspace");
+    let mut server = McpServer::new(
+        custom_paths,
+        McpServerConfig {
+            boot_timeout: Duration::from_secs(30),
+            default_request_timeout: Duration::from_secs(60),
+            eager_worker: false,
+        },
+    )
+    .expect("create McpServer");
+
+    // 1. Default strict_ws_pool=false allows m=86 at level 80 (total 90 <= 79+24 = 103).
+    let def_resp = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_tree",
+                    "arguments": { "spec": custom_spec_path.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .expect("check_tree default");
+    let def_sc = &def_resp.result.as_ref().unwrap()["structuredContent"];
+    assert_eq!(def_sc["legal"], true);
+    assert_eq!(def_sc["budget"]["strict_ws_pool"], false);
+
+    // 2. Opt-in strict_ws_pool=true rejects m=86 at level 80 (> 79).
+    let strict_resp = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_tree",
+                    "arguments": {
+                        "spec": custom_spec_path.display().to_string(),
+                        "strict_ws_pool": true
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("check_tree strict");
+    let strict_sc = &strict_resp.result.as_ref().unwrap()["structuredContent"];
+    assert_eq!(strict_sc["legal"], false);
+    assert_eq!(strict_sc["budget"]["strict_ws_pool"], true);
+
+    // 3. Passing milestone="endgame" on an XML input honors the temp workspace's customized
+    //    `profiles/milestones.toml` (`level = 95` -> total_points_cap = 94 + 24 = 118, NOT hardcoded 115!).
+    let minimal_xml = r#"<PathOfBuilding2><Build level="95" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1"/><Tree activeSpec="1"><Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683"/></Tree><Skills activeSkillSet="1"><SkillSet id="1"/></Skills><Items activeItemSet="1"><ItemSet id="1"/></Items><Config activeConfigSet="1"><ConfigSet id="1"/></Config></PathOfBuilding2>"#;
+    let ms_resp = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_tree",
+                    "arguments": { "spec": minimal_xml, "milestone": "endgame" }
+                }
+            })
+            .to_string(),
+        )
+        .expect("check_tree milestones.toml");
+    let ms_sc = &ms_resp.result.as_ref().unwrap()["structuredContent"];
+    assert_eq!(
+        ms_sc["budget"]["total_points_cap"], 118,
+        "mcp::check_tree must honor customized profiles/milestones.toml endgame level=95 (cap=118): {ms_sc}"
+    );
 }
