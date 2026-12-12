@@ -352,7 +352,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
   - `cargo test --test synergy_tests` proves every entity ID returned by synergy queries resolves in `data/poe2.db`, coverage filtering works, and offline radar degrades cleanly.
   - `cargo clippy --all-targets -- -D warnings` passes.
 
-### [ ] M6.2 — Thin Local Stdio MCP Server (`poe2lab mcp`)
+### [x] M6.2 — Thin Local Stdio MCP Server (`poe2lab mcp`)
 - **Spec refs:** §6.11, §7 (Milestone 6)
 - **Depends on:** `M5.3`
 - **Parallel with:** `M6.1`

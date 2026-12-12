@@ -3,6 +3,7 @@ mod copilot;
 mod eval;
 mod export;
 mod ingest;
+mod mcp;
 mod optimize;
 mod query;
 mod regress;
@@ -74,6 +75,8 @@ pub enum Commands {
     Synergy(synergy::SynergyArgs),
     /// Check Softcore Trade build popularity & exchange pricing via optional poe.ninja client with clean offline fallback (§6.11, Q11)
     Radar(synergy::RadarArgs),
+    /// Run a thin local stdio MCP JSON-RPC 2.0 server wrapping poe2lab services with one persistent PoB2 worker (§6.11)
+    Mcp(mcp::McpArgs),
 }
 
 pub fn execute(cli: Cli) -> Result<ExitCode> {
@@ -108,6 +111,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Sensitivity(args) => optimize::run_sensitivity_cli(&paths, args, cli.json),
         Commands::Synergy(args) => synergy::run_synergy(&paths, args, cli.json),
         Commands::Radar(args) => synergy::run_radar_cli(&paths, args, cli.json),
+        Commands::Mcp(args) => mcp::run(&paths, args),
     }
 }
 

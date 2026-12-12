@@ -8,6 +8,7 @@ pub mod eval;
 pub mod export;
 pub mod guardrails;
 pub mod ingest;
+pub mod mcp;
 pub mod optimizer;
 pub mod pob;
 pub mod regress;
