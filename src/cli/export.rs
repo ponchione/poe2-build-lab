@@ -5,7 +5,7 @@ use anyhow::Result;
 use clap::Args;
 
 use crate::config::WorkspacePaths;
-use crate::export::{ExportOptions, ExportReport, StagingMode, run_export};
+use crate::export::{ExportOptions, ExportReport, StagingMode, run_export_with_legality};
 
 #[derive(Debug, Args)]
 pub struct ExportArgs {
@@ -40,9 +40,17 @@ pub struct ExportArgs {
     #[arg(long)]
     pub link: Option<String>,
 
-    /// Disable §6.4 Rule 3 strict_ws_pool check when deriving milestone prefix trees
-    #[arg(long)]
+    /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
+    #[arg(long, conflicts_with = "no_strict_ws_pool")]
+    pub strict_ws_pool: bool,
+
+    /// Disable §6.4 Rule 3 strict_ws_pool check (default; kept for backwards compatibility)
+    #[arg(long, conflicts_with = "strict_ws_pool")]
     pub no_strict_ws_pool: bool,
+
+    /// Allow writing local export files for builds with illegal passive trees (never allowed with --install)
+    #[arg(long)]
+    pub allow_illegal: bool,
 }
 
 pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Result<ExitCode> {
@@ -62,10 +70,10 @@ pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Resul
         create: args.create,
         install_dir: args.install_dir,
         link: args.link,
-        strict_ws_pool: !args.no_strict_ws_pool,
+        strict_ws_pool: args.strict_ws_pool && !args.no_strict_ws_pool,
     };
 
-    let report = run_export(paths, &args.spec, &opts)?;
+    let report = run_export_with_legality(paths, &args.spec, &opts, args.allow_illegal)?;
 
     if json_output {
         println!("{}", serde_json::to_string_pretty(&report)?);

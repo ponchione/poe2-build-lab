@@ -1,11 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::WorkspacePaths;
+pub use crate::config::{pure_windows_to_wsl_path, windows_to_wsl_path};
+use crate::config::{
+    WorkspacePaths, build_planner_candidates_from_roots, discover_wsl_build_planner_dir,
+    select_best_build_planner_candidate,
+};
 
 /// Environment variable overriding the Windows `BuildPlanner` install path.
 pub const BUILD_PLANNER_DIR_ENV: &str = "POE2LAB_BUILD_PLANNER_DIR";
@@ -122,48 +125,6 @@ struct WorkspaceExportSection {
     build_planner_dir: Option<String>,
 }
 
-/// Convert a Windows path such as `C:\Users\mitch\Documents\My Games\Path of Exile 2\BuildPlanner`
-/// or `C:/Users/...` into its WSL `/mnt/<drive>/...` mount path.
-///
-/// Uses `wslpath -u` when available and falls back to pure-Rust drive-letter conversion.
-pub fn windows_to_wsl_path(win_path: &str) -> Option<PathBuf> {
-    let trimmed = win_path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    if let Ok(out) = Command::new("wslpath").arg("-u").arg(trimmed).output()
-        && out.status.success()
-    {
-        let converted = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !converted.is_empty() {
-            return Some(PathBuf::from(converted));
-        }
-    }
-
-    pure_windows_to_wsl_path(trimmed)
-}
-
-/// Pure-Rust conversion of `X:\...` or `X:/...` into `/mnt/<x>/...` (testable without `wslpath`).
-pub fn pure_windows_to_wsl_path(win_path: &str) -> Option<PathBuf> {
-    let trimmed = win_path.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
-        let rest = trimmed[3..].replace('\\', "/");
-        let rest = rest.trim_start_matches('/');
-        if rest.is_empty() {
-            return Some(PathBuf::from(format!("/mnt/{drive}")));
-        }
-        return Some(PathBuf::from(format!("/mnt/{drive}/{rest}")));
-    }
-    None
-}
-
 /// Normalize a user-supplied install directory string (accepting either POSIX `/mnt/c/...`
 /// or Windows `C:\...` syntax).
 pub fn normalize_install_path(raw: &str) -> (PathBuf, Option<String>) {
@@ -247,106 +208,40 @@ pub fn resolve_build_planner_dir(
         });
     }
 
-    // 4. Automatic WSL2 discovery via `powershell.exe`
-    if let Some(resolved) = discover_via_powershell() {
-        return Ok(resolved);
+    // 4. Automatic WSL2 discovery via shared `crate::config` helper (aligned with `doctor`, L3)
+    let discovery = discover_wsl_build_planner_dir();
+    if let Some(selected) = discovery.selected
+        && let Some(path) = selected.wsl_path
+    {
+        return Ok(ResolvedInstallDir {
+            path,
+            source: InstallPathSource::WslPowershell,
+            windows_path: Some(selected.windows_path),
+        });
     }
 
-    // 5. Fallback via `USERPROFILE` env var
+    // 5. Fallback via `USERPROFILE` env var using the shared candidate selector (L3)
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let trimmed = profile.trim();
         if !trimmed.is_empty() {
-            let win_path =
-                format!("{trimmed}\\Documents\\My Games\\Path of Exile 2\\BuildPlanner");
-            if let Some(wsl) = windows_to_wsl_path(&win_path) {
+            let candidates = build_planner_candidates_from_roots(Some(trimmed), None);
+            if let Some(selected) = select_best_build_planner_candidate(&candidates)
+                && let Some(wsl) = selected.wsl_path.clone()
+            {
                 return Ok(ResolvedInstallDir {
                     path: wsl,
                     source: InstallPathSource::UserProfileEnv,
-                    windows_path: Some(win_path),
+                    windows_path: Some(selected.windows_path.clone()),
                 });
             }
         }
     }
 
     Err(InstallError::ResolutionFailed {
-        reason: "powershell.exe did not return %USERPROFILE% / MyDocuments and no override is set"
-            .to_string(),
-    })
-}
-
-fn discover_via_powershell() -> Option<ResolvedInstallDir> {
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$u=$env:USERPROFILE; $d=[Environment]::GetFolderPath('MyDocuments'); Write-Output \"$u|$d\"",
-        ])
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let mut parts = raw.splitn(2, '|');
-    let user_profile = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let documents = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    let mut raw_candidates: Vec<String> = Vec::new();
-    if let Some(docs) = &documents {
-        raw_candidates.push(format!("{docs}\\My Games\\Path of Exile 2\\BuildPlanner"));
-    }
-    if let Some(prof) = &user_profile {
-        let default_docs = format!("{prof}\\Documents\\My Games\\Path of Exile 2\\BuildPlanner");
-        if !raw_candidates
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&default_docs))
-        {
-            raw_candidates.push(default_docs);
-        }
-        let onedrive_docs =
-            format!("{prof}\\OneDrive\\Documents\\My Games\\Path of Exile 2\\BuildPlanner");
-        if !raw_candidates
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&onedrive_docs))
-        {
-            raw_candidates.push(onedrive_docs);
-        }
-    }
-
-    let mut converted: Vec<(String, PathBuf)> = Vec::new();
-    for win_path in raw_candidates {
-        if let Some(wsl) = windows_to_wsl_path(&win_path) {
-            converted.push((win_path, wsl));
-        }
-    }
-
-    // Prefer an existing BuildPlanner directory, then one whose `Path of Exile 2` parent exists,
-    // then the first candidate (MyDocuments).
-    let chosen = converted
-        .iter()
-        .find(|(_, p)| p.is_dir())
-        .or_else(|| {
-            converted
-                .iter()
-                .find(|(_, p)| p.parent().is_some_and(Path::is_dir))
-        })
-        .or_else(|| converted.first())?;
-
-    Some(ResolvedInstallDir {
-        path: chosen.1.clone(),
-        source: InstallPathSource::WslPowershell,
-        windows_path: Some(chosen.0.clone()),
+        reason: discovery.error.unwrap_or_else(|| {
+            "powershell.exe did not return %USERPROFILE% / MyDocuments and no override is set"
+                .to_string()
+        }),
     })
 }
 
