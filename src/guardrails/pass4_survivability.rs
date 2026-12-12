@@ -44,6 +44,8 @@ pub struct RecoverySummary {
     pub life_leech_rate: f64,
     pub es_leech_rate: f64,
     pub es_recharge: f64,
+    #[serde(default)]
+    pub life_recharge: f64,
     pub life_flask_recovery: f64,
     pub total_recovery_per_sec: f64,
     pub recovery_pct_of_pool: f64,
@@ -125,9 +127,16 @@ pub fn run_pass4_survivability(
 
     let life_regen_recovery = keys.require_f64(eval, "LifeRegenRecovery")?;
     let es_regen_recovery = keys.require_f64(eval, "EnergyShieldRegenRecovery")?;
-    let es_recharge = keys.require_f64(eval, "EnergyShieldRecharge")?;
-    let life_leech_rate = keys.require_f64(eval, "LifeLeechRateTotal")?;
-    let es_leech_rate = keys.require_f64(eval, "EnergyShieldLeechRateTotal")?;
+    // PoB2 `CalcDefence.lua:1762-1818` omits `EnergyShieldRecharge` when keystones like
+    // Eternal Youth (`33404`) set `EnergyShieldRechargeAppliesToLife` + `NoEnergyShieldRecharge`,
+    // populating `LifeRecharge` instead (C7).
+    let es_recharge = keys.optional_f64(eval, "EnergyShieldRecharge")?.unwrap_or(0.0);
+    let life_recharge = keys.optional_f64(eval, "LifeRecharge")?.unwrap_or(0.0);
+    // Disabled/non-hit offence paths in `CalcOffence.lua:5255-5286` can omit leech outputs.
+    let life_leech_rate = keys.optional_f64(eval, "LifeLeechRateTotal")?.unwrap_or(0.0);
+    let es_leech_rate = keys
+        .optional_f64(eval, "EnergyShieldLeechRateTotal")?
+        .unwrap_or(0.0);
     let life_flask_recovery = keys.optional_f64(eval, "LifeFlaskRecovery")?.unwrap_or(0.0);
 
     let stun_avoid = keys.require_f64(eval, "StunAvoidChance")?;
@@ -275,7 +284,8 @@ pub fn run_pass4_survivability(
         }
     }
 
-    // 4. Recovery checks.
+    // 4. Recovery checks (M12: check Life & ES net regen separately, and distinguish delayed
+    //    ES/Life recharge from continuous sustained recovery).
     let primary_pool = if chaos_inoculation {
         energy_shield
     } else {
@@ -283,34 +293,49 @@ pub fn run_pass4_survivability(
     };
     let net_regen = life_regen_recovery + es_regen_recovery;
     let leech_total = life_leech_rate + es_leech_rate;
-    let es_recharge_contrib = if energy_shield > 0.0 { es_recharge } else { 0.0 };
-    let total_recovery_per_sec = net_regen + leech_total + es_recharge_contrib;
+    let es_recharge_val = if energy_shield > 0.0 { es_recharge } else { 0.0 };
+    let total_recovery_per_sec = net_regen + leech_total;
     let recovery_pct_of_pool = if primary_pool > 0.0 {
         (total_recovery_per_sec / primary_pool) * 100.0
     } else {
         0.0
     };
 
-    if floors.require_net_positive_regen && net_regen < -1e-6 {
-        findings.push(AuditFinding::error(
-            4,
-            "NEGATIVE_NET_REGEN",
-            format!(
-                "net Life+ES regeneration is negative ({net_regen:.1}/s; Life={life_regen_recovery:.1}/s, ES={es_regen_recovery:.1}/s)"
-            ),
-        ));
+    if floors.require_net_positive_regen {
+        if life_regen_recovery < -1e-6 {
+            findings.push(AuditFinding::error(
+                4,
+                "NEGATIVE_NET_REGEN",
+                format!(
+                    "net Life regeneration is negative ({life_regen_recovery:.1}/s; ES={es_regen_recovery:.1}/s) — Life degen cannot be masked by ES regen"
+                ),
+            ));
+        }
+        if energy_shield > 0.0 && es_regen_recovery < -1e-6 {
+            findings.push(AuditFinding::error(
+                4,
+                "NEGATIVE_NET_REGEN",
+                format!(
+                    "net Energy Shield regeneration is negative ({es_regen_recovery:.1}/s; Life={life_regen_recovery:.1}/s)"
+                ),
+            ));
+        }
     }
 
+    let has_continuous_regen =
+        life_regen_recovery > 0.0 || (energy_shield > 0.0 && es_regen_recovery > 0.0);
+    let has_life_flask = !chaos_inoculation && life_flask_recovery > 0.0;
     if floors.require_recovery_plan
-        && net_regen <= 0.0
+        && !has_continuous_regen
         && leech_total <= 0.0
-        && es_recharge_contrib <= 0.0
-        && life_flask_recovery <= 0.0
+        && !has_life_flask
     {
         findings.push(AuditFinding::error(
             4,
             "MISSING_RECOVERY_PLAN",
-            "build has no positive regeneration, leech, ES recharge, or equipped Life Flask recovery plan",
+            format!(
+                "build has no continuous positive Life/ES regeneration, leech, or usable Life Flask recovery plan (delayed es_recharge={es_recharge_val:.1}/s, life_recharge={life_recharge:.1}/s excluded)"
+            ),
         ));
     }
 
@@ -321,14 +346,15 @@ pub fn run_pass4_survivability(
             4,
             "BELOW_RECOVERY_FLOOR",
             format!(
-                "sustained recovery is {:.1}/s ({:.1}% of {:.0} pool), below floor {:.1}%/s (regen={:.1}, leech={:.1}, es_recharge={:.1})",
+                "continuous recovery is {:.1}/s ({:.1}% of {:.0} pool), below floor {:.1}%/s (regen={:.1}, leech={:.1}; delayed es_recharge={:.1}, life_recharge={:.1} excluded)",
                 total_recovery_per_sec,
                 recovery_pct_of_pool,
                 primary_pool,
                 floors.min_recovery_pct_of_pool,
                 net_regen,
                 leech_total,
-                es_recharge_contrib
+                es_recharge_val,
+                life_recharge
             ),
         ));
     }
@@ -343,7 +369,8 @@ pub fn run_pass4_survivability(
         net_regen,
         life_leech_rate,
         es_leech_rate,
-        es_recharge,
+        es_recharge: es_recharge_val,
+        life_recharge,
         life_flask_recovery,
         total_recovery_per_sec,
         recovery_pct_of_pool,
@@ -353,6 +380,7 @@ pub fn run_pass4_survivability(
     let engine_ailment_ctx = EngineAilmentStats {
         chaos_inoculation,
         life,
+        energy_shield,
         stun_avoid,
         stun_threshold,
         ailment_threshold,
@@ -427,6 +455,7 @@ fn build_max_hit_check(
 struct EngineAilmentStats {
     chaos_inoculation: bool,
     life: f64,
+    energy_shield: f64,
     stun_avoid: f64,
     stun_threshold: f64,
     ailment_threshold: f64,
@@ -543,7 +572,6 @@ fn verify_single_declared_answer(
     db: &IndexDb,
 ) -> Result<std::result::Result<(String, String), String>> {
     let kind = ans.kind.trim().to_ascii_lowercase();
-    let keywords = ailment_keywords(ail);
 
     match kind.as_str() {
         "charm" => {
@@ -564,22 +592,12 @@ fn verify_single_declared_answer(
                 )));
             };
 
-            let raw_lower = item.raw.to_ascii_lowercase();
-            let (_r, _t, base_name) = parse_raw_item_header(&item.raw);
-            let mut db_text = String::new();
-            if let Some(bn) = base_name.as_deref()
-                && let Ok(mut stmt) = db
-                    .connection()
-                    .prepare("SELECT json FROM entities WHERE kind = 'base' AND LOWER(name) = LOWER(?1) LIMIT 1")
-                && let Ok(mut rows) = stmt.query_map([bn], |r| r.get::<_, String>(0))
-                && let Some(Ok(js)) = rows.next()
-            {
-                db_text = js.to_ascii_lowercase();
-            }
+            let mut candidate_lines = collect_item_stat_lines(&item.raw);
+            candidate_lines.extend(load_item_db_lines(&item.raw, db)?);
 
-            if keywords
+            if candidate_lines
                 .iter()
-                .any(|kw| raw_lower.contains(kw) || db_text.contains(kw))
+                .any(|line| line_mitigates_ailment(line, ail))
             {
                 return Ok(Ok((
                     format!("charm:{}", item.key),
@@ -599,9 +617,11 @@ fn verify_single_declared_answer(
             // Verify either an explicit passive/item reference OR engine threshold investment.
             if let Some(item_ref) = ans.item.as_deref() {
                 if let Some(item) = find_equipped_or_socketed_item(spec, item_ref) {
-                    let lower = item.raw.to_ascii_lowercase();
-                    if lower.contains("threshold")
-                        || keywords.iter().any(|kw| lower.contains(kw))
+                    let mut lines = collect_item_stat_lines(&item.raw);
+                    lines.extend(load_item_db_lines(&item.raw, db)?);
+                    if lines
+                        .iter()
+                        .any(|l| line_has_ailment_threshold(&clean_stat_for_match(l), ail))
                     {
                         return Ok(Ok((
                             format!("threshold:item:{}", item.key),
@@ -609,7 +629,7 @@ fn verify_single_declared_answer(
                         )));
                     }
                     return Ok(Err(format!(
-                        "threshold answer item '{}' has no threshold/ailment modifier for '{ail}'",
+                        "threshold answer item '{}' has no threshold modifier for '{ail}'",
                         item.key
                     )));
                 }
@@ -618,7 +638,9 @@ fn verify_single_declared_answer(
                 )));
             }
             if let Some(id_ref) = ans.id.as_deref() {
-                if verify_allocated_passive_with_keywords(spec, id_ref, graph, db, &["threshold", ail])? {
+                if verify_allocated_passive_with_predicate(spec, id_ref, graph, db, |line| {
+                    line_has_ailment_threshold(&clean_stat_for_match(line), ail)
+                })? {
                     return Ok(Ok((
                         format!("threshold:passive:{id_ref}"),
                         format!("verified threshold passive '{id_ref}' for '{ail}'"),
@@ -629,12 +651,25 @@ fn verify_single_declared_answer(
                 )));
             }
             // No explicit item/id: verify engine threshold is invested above uninvested baseline.
-            let ok = match ail {
-                "stun" => stats.stun_threshold > stats.life * 1.15 || stats.stun_avoid >= 50.0,
-                "freeze" | "chill" | "shock" | "ignite" => {
-                    stats.ailment_threshold > stats.life * 0.6
-                }
-                _ => stats.ailment_threshold > stats.life * 0.6,
+            // On Chaos Inoculation (`Life == 1`, C10), compare against `energy_shield` instead of
+            // `life` so naked Lv92 CI characters (`AilmentThreshold = 1`) cannot pass!
+            let ok = if stats.chaos_inoculation {
+                stats.energy_shield > 0.0
+                    && match ail {
+                        "stun" => {
+                            stats.stun_threshold >= stats.energy_shield * 0.5
+                                || stats.stun_avoid >= 50.0
+                        }
+                        _ => stats.ailment_threshold >= stats.energy_shield * 0.5,
+                    }
+            } else {
+                stats.life > 0.0
+                    && match ail {
+                        "stun" => {
+                            stats.stun_threshold > stats.life * 1.15 || stats.stun_avoid >= 50.0
+                        }
+                        _ => stats.ailment_threshold > stats.life * 0.6,
+                    }
             };
             if ok {
                 Ok(Ok((
@@ -646,28 +681,33 @@ fn verify_single_declared_answer(
                 )))
             } else {
                 Ok(Err(format!(
-                    "threshold answer for '{ail}' is not backed by invested engine threshold (StunThreshold={:.0}, AilmentThreshold={:.0}, Life={:.0})",
-                    stats.stun_threshold, stats.ailment_threshold, stats.life
+                    "threshold answer for '{ail}' is not backed by invested engine threshold (StunThreshold={:.0}, AilmentThreshold={:.0}, Life={:.0}, ES={:.0}, CI={})",
+                    stats.stun_threshold,
+                    stats.ailment_threshold,
+                    stats.life,
+                    stats.energy_shield,
+                    stats.chaos_inoculation
                 )))
             }
         }
         "immunity" | "passive" | "item" | "flask" | "gem" => {
             if let Some(item_ref) = ans.item.as_deref() {
+                if kind == "gem" || kind == "passive" {
+                    return Ok(Err(format!(
+                        "{kind} answer for '{ail}' should specify `id`, not `item`"
+                    )));
+                }
                 if let Some(item) = find_equipped_or_socketed_item(spec, item_ref) {
-                    let lower = item.raw.to_ascii_lowercase();
-                    if keywords.iter().any(|kw| lower.contains(kw))
-                        || lower.contains("immune")
-                        || lower.contains("cannot be")
-                        || lower.contains("unaffected")
-                        || lower.contains("avoid")
-                    {
+                    let mut lines = collect_item_stat_lines(&item.raw);
+                    lines.extend(load_item_db_lines(&item.raw, db)?);
+                    if lines.iter().any(|line| line_mitigates_ailment(line, ail)) {
                         return Ok(Ok((
                             format!("{kind}:item:{}", item.key),
                             format!("verified {kind} answer on item '{}'", item.key),
                         )));
                     }
                     return Ok(Err(format!(
-                        "{kind} answer item '{}' does not mention '{ail}' or immunity",
+                        "{kind} answer item '{}' does not mitigate '{ail}'",
                         item.key
                     )));
                 }
@@ -676,23 +716,45 @@ fn verify_single_declared_answer(
                 )));
             }
             if let Some(id_ref) = ans.id.as_deref() {
-                // Check passive first, then enabled gem.
-                let mut kw_list: Vec<&str> = keywords.to_vec();
-                kw_list.extend(["immune", "cannot be", "unaffected", "avoid"]);
-                if verify_allocated_passive_with_keywords(spec, id_ref, graph, db, &kw_list)? {
+                if kind == "item" || kind == "flask" {
+                    if let Some(item) = find_equipped_or_socketed_item(spec, id_ref) {
+                        let mut lines = collect_item_stat_lines(&item.raw);
+                        lines.extend(load_item_db_lines(&item.raw, db)?);
+                        if lines.iter().any(|line| line_mitigates_ailment(line, ail)) {
+                            return Ok(Ok((
+                                format!("{kind}:item:{}", item.key),
+                                format!("verified {kind} answer on item '{}'", item.key),
+                            )));
+                        }
+                        return Ok(Err(format!(
+                            "{kind} answer item '{}' does not mitigate '{ail}'",
+                            item.key
+                        )));
+                    }
+                    return Ok(Err(format!(
+                        "{kind} answer for '{ail}' references unequipped item '{id_ref}'"
+                    )));
+                }
+                if kind != "gem"
+                    && verify_allocated_passive_with_predicate(spec, id_ref, graph, db, |line| {
+                        line_mitigates_ailment(line, ail)
+                    })?
+                {
                     return Ok(Ok((
                         format!("{kind}:passive:{id_ref}"),
                         format!("verified {kind} passive '{id_ref}' for '{ail}'"),
                     )));
                 }
-                if verify_enabled_gem_ref(spec, id_ref) {
+                if kind != "passive"
+                    && verify_enabled_gem_with_ailment(spec, id_ref, ail, db)?
+                {
                     return Ok(Ok((
                         format!("{kind}:gem:{id_ref}"),
                         format!("verified {kind} gem '{id_ref}' for '{ail}'"),
                     )));
                 }
                 return Ok(Err(format!(
-                    "{kind} answer for '{ail}' could not verify passive/gem '{id_ref}' in build"
+                    "{kind} answer for '{ail}' could not verify {kind} '{id_ref}' mitigates '{ail}' in build/poe2.db"
                 )));
             }
             Ok(Err(format!(
@@ -721,13 +783,77 @@ fn find_equipped_or_socketed_item<'a>(
     })
 }
 
-fn verify_allocated_passive_with_keywords(
+fn collect_item_stat_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && *l != "--------"
+                && !l.starts_with("Rarity:")
+                && !l.starts_with("Item Class:")
+                && !l.starts_with("Quality:")
+                && !l.starts_with("LevelReq:")
+                && !l.starts_with("Implicits:")
+                && !l.starts_with("Sockets:")
+                && !l.starts_with("Item Level:")
+                && !l.starts_with("Unique ID:")
+        })
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn load_item_db_lines(raw: &str, db: &IndexDb) -> Result<Vec<String>> {
+    let (_r, title, base_name) = parse_raw_item_header(raw);
+    let mut lines = Vec::new();
+    if let Some(bn) = base_name.as_deref()
+        && let Some(row) = db.connection().query_row(
+            "SELECT json FROM entities WHERE kind = 'base' AND LOWER(name) = LOWER(?1) LIMIT 1",
+            [bn],
+            |r| r.get::<_, String>(0),
+        ).ok()
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&row)
+    {
+        for field in ["implicit_lines", "explicit_lines", "lines"] {
+            if let Some(arr) = val.get(field).and_then(serde_json::Value::as_array) {
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        lines.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(utitle) = title.as_deref()
+        && let Some(row) = db.connection().query_row(
+            "SELECT json FROM entities WHERE kind = 'unique' AND LOWER(name) = LOWER(?1) LIMIT 1",
+            [utitle],
+            |r| r.get::<_, String>(0),
+        ).ok()
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&row)
+    {
+        for field in ["implicit_lines", "explicit_lines", "buff_lines", "lines"] {
+            if let Some(arr) = val.get(field).and_then(serde_json::Value::as_array) {
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        lines.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(lines)
+}
+
+fn verify_allocated_passive_with_predicate<F>(
     spec: &BuildSpec,
     passive_ref: &str,
     graph: &PassiveGraph,
     db: &IndexDb,
-    keywords: &[&str],
-) -> Result<bool> {
+    predicate: F,
+) -> Result<bool>
+where
+    F: Fn(&str) -> bool,
+{
     let mut alloc: BTreeSet<u32> = BTreeSet::new();
     alloc.extend(spec.tree.nodes.iter().copied());
     alloc.extend(spec.tree.weapon_set_1.iter().copied());
@@ -751,13 +877,11 @@ fn verify_allocated_passive_with_keywords(
             .as_ref()
             .is_some_and(|n| n.name.eq_ignore_ascii_case(passive_ref));
         if id_matches || name_matches {
-            let stats_joined = match db.inspect_node(&nid.to_string(), scope) {
-                Ok(insp) => insp.stats.join(" ").to_ascii_lowercase(),
-                Err(_) => node
-                    .map(|n| n.stats.join(" ").to_ascii_lowercase())
-                    .unwrap_or_default(),
+            let stats: Vec<String> = match db.inspect_node(&nid.to_string(), scope) {
+                Ok(insp) => insp.stats,
+                Err(_) => node.map(|n| n.stats.clone()).unwrap_or_default(),
             };
-            if keywords.iter().any(|kw| stats_joined.contains(kw)) {
+            if stats.iter().any(|line| predicate(line)) {
                 return Ok(true);
             }
         }
@@ -765,26 +889,238 @@ fn verify_allocated_passive_with_keywords(
     Ok(false)
 }
 
-fn verify_enabled_gem_ref(spec: &BuildSpec, gem_ref: &str) -> bool {
-    spec.skills.iter().any(|g| {
-        g.enabled
-            && g.gems
-                .iter()
-                .any(|gem| gem.enabled && gem.id.eq_ignore_ascii_case(gem_ref))
-    })
+fn verify_enabled_gem_with_ailment(
+    spec: &BuildSpec,
+    gem_ref: &str,
+    ail: &str,
+    db: &IndexDb,
+) -> Result<bool> {
+    let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
+    candidate_ids.insert(gem_ref.to_string());
+    if let Ok(mut stmt) = db.connection().prepare(
+        "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND LOWER(name) = LOWER(?1)",
+    ) {
+        let rows = stmt.query_map([gem_ref], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            candidate_ids.insert(row?);
+        }
+    }
+
+    let mut matched_ids: Vec<(String, bool)> = Vec::new();
+    for group in &spec.skills {
+        if !group.enabled {
+            continue;
+        }
+        for gem in &group.gems {
+            if !gem.enabled {
+                continue;
+            }
+            if !gem.id.is_empty() && candidate_ids.iter().any(|c| c.eq_ignore_ascii_case(&gem.id)) {
+                matched_ids.push((gem.id.clone(), false));
+            } else if let Some(sid) = gem.skill_id.as_deref()
+                && candidate_ids.iter().any(|c| c.eq_ignore_ascii_case(sid))
+            {
+                matched_ids.push((sid.to_string(), true));
+            }
+        }
+    }
+    if matched_ids.is_empty() {
+        return Ok(false);
+    }
+
+    for (id, skill_only) in matched_ids {
+        let mut texts: Vec<String> = Vec::new();
+        let row_opt = if skill_only {
+            db.get_entity("skill", &id, "")?
+        } else {
+            db.get_entity("gem", &id, "")?
+                .or(db.get_entity("support", &id, "")?)
+                .or(db.get_entity("skill", &id, "")?)
+        };
+        let Some(row) = row_opt else {
+            continue;
+        };
+        collect_gem_or_skill_texts(&row.json, &mut texts);
+        if let Some(ge_id) = row
+            .json
+            .get("granted_effect_id")
+            .and_then(serde_json::Value::as_str)
+            && let Some(skill_row) = db.get_entity("skill", ge_id, "")?
+        {
+            collect_gem_or_skill_texts(&skill_row.json, &mut texts);
+        }
+        if let Some(extra_ids) = row
+            .json
+            .get("additional_granted_effect_ids")
+            .and_then(serde_json::Value::as_array)
+        {
+            for eid_val in extra_ids {
+                if let Some(eid) = eid_val.as_str()
+                    && let Some(skill_row) = db.get_entity("skill", eid, "")?
+                {
+                    collect_gem_or_skill_texts(&skill_row.json, &mut texts);
+                }
+            }
+        }
+
+        if texts.iter().any(|t| line_mitigates_ailment(t, ail)) {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+fn collect_gem_or_skill_texts(json: &serde_json::Value, out: &mut Vec<String>) {
+    if let Some(desc) = json.get("description").and_then(serde_json::Value::as_str) {
+        for sentence in desc.split(['.', '\n']) {
+            let s = sentence.trim();
+            if !s.is_empty() {
+                out.push(s.to_string());
+            }
+        }
+    }
+    if let Some(add) = json
+        .get("additional_descriptions")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in add {
+            if let Some(desc) = entry.as_str() {
+                for sentence in desc.split(['.', '\n']) {
+                    let s = sentence.trim();
+                    if !s.is_empty() {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(cov) = json
+        .get("coverage_lines")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in cov {
+            if let Some(line) = entry.get("line").and_then(serde_json::Value::as_str) {
+                for part in line.lines() {
+                    let s = part.trim();
+                    if !s.is_empty() {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Strip `[Tag|Display]` skilltree markup down to clean text for keyword matching.
+fn clean_stat_for_match(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find(']') {
+            let inner = &after[..close];
+            if let Some((_, display)) = inner.split_once('|') {
+                out.push_str(display);
+            } else {
+                out.push_str(inner);
+            }
+            rest = &after[close + 1..];
+        } else {
+            out.push('[');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_elemental_ailment(ail: &str) -> bool {
+    matches!(ail, "freeze" | "chill" | "shock" | "ignite" | "burn")
+}
+
+fn is_damaging_ailment(ail: &str) -> bool {
+    matches!(ail, "bleed" | "bleeding" | "poison" | "ignite" | "burn")
+}
+
+fn line_targets_ailment(lower: &str, ail: &str) -> bool {
+    if ailment_keywords(ail).iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+    if is_elemental_ailment(ail) && lower.contains("elemental ailment") {
+        return true;
+    }
+    if is_damaging_ailment(ail) && lower.contains("damaging ailment") {
+        return true;
+    }
+    lower.contains("all ailments")
+        || lower.contains("from ailments")
+        || lower.contains("that ailment from yourself")
+        || lower.contains("ailments on you")
+}
+
+fn line_has_ailment_threshold(lower: &str, ail: &str) -> bool {
+    if !lower.contains("threshold") || lower.contains("enemy") {
+        return false;
+    }
+    match ail {
+        "stun" => {
+            lower.contains("stun threshold")
+                || (lower.contains("stun") && lower.contains("threshold"))
+        }
+        _ if is_elemental_ailment(ail) => {
+            lower.contains("elemental ailment threshold")
+                || lower.contains("ailment threshold")
+                || ailment_keywords(ail).iter().any(|kw| lower.contains(kw))
+        }
+        _ => {
+            lower.contains("ailment threshold")
+                || ailment_keywords(ail).iter().any(|kw| lower.contains(kw))
+        }
+    }
+}
+
+fn line_mitigates_ailment(line: &str, ail: &str) -> bool {
+    let lower = clean_stat_for_match(line).to_ascii_lowercase();
+    if line_has_ailment_threshold(&lower, ail) {
+        return true;
+    }
+    if !line_targets_ailment(&lower, ail) {
+        return false;
+    }
+    // Reject purely offensive or non-mitigating lines (e.g., "cannot inflict Bleeding",
+    // "chance to Poison on Hit", "immune to your ailments").
+    if lower.contains("cannot inflict")
+        || lower.contains("cannot cause")
+        || lower.contains("cannot be evaded")
+    {
+        return false;
+    }
+
+    lower.contains("immune")
+        || lower.contains("immunity")
+        || lower.contains("unaffected by")
+        || lower.contains("avoid")
+        || lower.contains("remove")
+        || lower.contains("cured")
+        || lower.contains("purge")
+        || lower.contains("used when")
+        || ((lower.contains("cannot be ") || lower.contains("cannot suffer "))
+            && !lower.contains("cannot be supported"))
 }
 
 fn ailment_keywords(ail: &str) -> &'static [&'static str] {
     match ail {
-        "freeze" => &["freeze", "frozen", "thawing", "elemental ailment"],
+        "freeze" => &["freeze", "frozen", "thawing"],
         "bleed" | "bleeding" => &["bleed", "bleeding", "staunching"],
-        "poison" => &["poison", "antidote", "chaos"],
-        "stun" => &["stun", "stone charm", "unwavering"],
-        "shock" => &["shock", "grounding", "elemental ailment"],
-        "ignite" | "burn" => &["ignite", "burn", "dousing", "elemental ailment"],
-        "chill" => &["chill", "elemental ailment"],
-        "slow" => &["slow", "silver charm"],
-        "curse" => &["curse", "cleansing"],
+        "poison" => &["poison", "poisoned", "antidote"],
+        "stun" => &["stun", "stunned", "heavy stun", "light stun", "stone charm", "unwavering"],
+        "shock" => &["shock", "shocked", "grounding"],
+        "ignite" | "burn" => &["ignite", "ignited", "burn", "dousing"],
+        "chill" => &["chill", "chilled"],
+        "slow" => &["slow", "slowed", "silver charm"],
+        "curse" => &["curse", "cursed", "cleansing"],
         _ => &["ailment"],
     }
 }

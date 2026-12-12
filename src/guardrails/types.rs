@@ -76,8 +76,8 @@ impl EvalMetricsSummary {
         Ok(Self {
             full_dps: keys.require_f64(eval, "FullDPS")?,
             combined_dps: keys.require_f64(eval, "CombinedDPS")?,
-            total_dps: keys.require_f64(eval, "TotalDPS")?,
-            total_dot_dps: keys.require_f64(eval, "TotalDotDPS")?,
+            total_dps: keys.optional_f64(eval, "TotalDPS")?.unwrap_or(0.0),
+            total_dot_dps: keys.optional_f64(eval, "TotalDotDPS")?.unwrap_or(0.0),
             total_ehp: keys.require_f64(eval, "TotalEHP")?,
             life: keys.require_f64(eval, "Life")?,
             energy_shield: keys.require_f64(eval, "EnergyShield")?,
@@ -89,6 +89,13 @@ impl EvalMetricsSummary {
             spirit_unreserved: keys.require_f64(eval, "SpiritUnreserved")?,
             mana_unreserved: keys.require_f64(eval, "ManaUnreserved")?,
         })
+    }
+
+    pub fn from_eval(
+        keys: &OutputKeyRegistry,
+        eval: &EvalOutput,
+    ) -> std::result::Result<Self, OutputKeyError> {
+        Self::extract(keys, eval)
     }
 }
 

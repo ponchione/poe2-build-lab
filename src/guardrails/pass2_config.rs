@@ -96,25 +96,70 @@ pub fn run_pass2_config(
     // 1. Load lawful quest option choices from `data/poe2.db`.
     let quest_options = load_quest_options_from_db(db)?;
 
-    // 2. Reject custom config mods unless explicitly allowed by profile.
-    if !applied_state.custom_mods.is_empty() && !profile.config.allow_custom_mods {
+    // 2. Reject custom config mods (from PoB2 applied_state AND preserved spec.custom_modifier_blocks)
+    //    unless explicitly allowed by profile (H5).
+    let mut custom_mods: Vec<String> = Vec::new();
+    for cm in &applied_state.custom_mods {
+        let trimmed = cm.trim();
+        if !trimmed.is_empty() && !custom_mods.iter().any(|existing| existing == trimmed) {
+            custom_mods.push(trimmed.to_string());
+        }
+    }
+    for block in &spec.custom_modifier_blocks {
+        if !block.enabled {
+            continue;
+        }
+        let trimmed = block.text.trim();
+        if !trimmed.is_empty() && !custom_mods.iter().any(|existing| existing == trimmed) {
+            custom_mods.push(trimmed.to_string());
+        }
+    }
+    if !custom_mods.is_empty() && !profile.config.allow_custom_mods {
         findings.push(AuditFinding::error(
             2,
             "CUSTOM_CONFIG_MODS_DISALLOWED",
             format!(
                 "build contains {} PoB2 custom config mod block(s); custom config mods are disallowed by profile",
-                applied_state.custom_mods.len()
+                custom_mods.len()
             ),
         ));
     }
 
-    // 3. Validate all declared `uptime_claims` (uptime range + source present & enabled).
+    // 3. Validate all declared `uptime_claims` (unique var, uptime range, source present & enabled).
+    let mut var_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for claim in &spec.uptime_claims {
+        *var_counts.entry(claim.var.trim().to_string()).or_insert(0) += 1;
+    }
+
     let mut claim_evals: Vec<ClaimEvaluation> = Vec::new();
     let mut valid_claims_by_var: BTreeMap<String, &UptimeClaim> = BTreeMap::new();
     let mut burst_only_vars: Vec<String> = Vec::new();
     let mut burst_only_var_set: BTreeSet<String> = BTreeSet::new();
+    let mut seen_claim_vars: BTreeSet<String> = BTreeSet::new();
 
     for claim in &spec.uptime_claims {
+        let trimmed_var = claim.var.trim();
+        let var_non_empty = !trimmed_var.is_empty();
+        if !var_non_empty {
+            findings.push(AuditFinding::error(
+                2,
+                "INVALID_CLAIM_VAR",
+                "uptime_claims entry has an empty config var name",
+            ));
+        }
+        let is_duplicate_occurrence = var_non_empty && !seen_claim_vars.insert(trimmed_var.to_string());
+        if is_duplicate_occurrence {
+            findings.push(AuditFinding::error(
+                2,
+                "DUPLICATE_UPTIME_CLAIM",
+                format!(
+                    "duplicate uptime_claims entry for config var '{}' (each config var may be claimed at most once)",
+                    claim.var
+                ),
+            ));
+        }
+        let has_duplicates = var_counts.get(trimmed_var).copied().unwrap_or(0) > 1;
+
         let uptime_ok = claim.uptime.is_finite() && (0.0..=1.0).contains(&claim.uptime);
         if !uptime_ok {
             findings.push(AuditFinding::error(
@@ -139,11 +184,12 @@ pub fn run_pass2_config(
             ));
         }
 
+        let claim_valid = var_non_empty && !has_duplicates && uptime_ok && source_verified;
         let is_flask_or_charm = is_claim_for_flask_or_charm(spec, claim);
-        let included_in_headline = uptime_ok && source_verified && claim.uptime >= min_uptime;
-        let is_burst_only = uptime_ok && source_verified && claim.uptime < min_uptime;
+        let included_in_headline = claim_valid && claim.uptime >= min_uptime;
+        let is_burst_only = claim_valid && claim.uptime < min_uptime;
 
-        if uptime_ok && source_verified {
+        if claim_valid {
             valid_claims_by_var.insert(claim.var.clone(), claim);
             if is_burst_only && burst_only_var_set.insert(claim.var.clone()) {
                 burst_only_vars.push(claim.var.clone());
@@ -399,7 +445,7 @@ pub fn run_pass2_config(
         non_default_config_keys: applied_state.non_default_config.keys().cloned().collect(),
         unclaimed_config_keys,
         unclaimed_flask_or_charm_slots,
-        custom_mods: applied_state.custom_mods.clone(),
+        custom_mods,
         claims: claim_evals,
         burst_only_vars,
         has_burst_separation,
