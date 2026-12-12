@@ -1,0 +1,306 @@
+# Anti-PoB-Warrior Guardrail Profiles (§6.6)
+#
+# Profiles express player risk tolerance and playability budgets:
+#   - `balanced` (default): §6.6 baseline floors (8k / 20k / 8k endgame, <=20% swap drop, <=4 active buttons)
+#   - `relaxed`:            higher survivability floors (10k / 25k / 12k endgame, <=15% swap drop, <=2 active buttons)
+#   - `active`:             lower survivability floors (6k / 18k / 7k endgame, <=25% swap drop, <=5 active buttons)
+#
+# Provisional survivability numbers are player risk preferences carried from §6.6 and revised via
+# `poe2lab death-log` (§6.8). All resist caps are read from the PoB2 engine (`Missing<Type>Resist == 0`).
+
+schema_version = 1
+default_profile = "balanced"
+
+# =============================================================================
+# balanced (default)
+# =============================================================================
+[profiles.balanced]
+description = "Default Softcore Trade guardrail profile (§6.6): honest uptime, starter-gear viability, solid max-hit floors, and <=4 active buttons."
+
+[profiles.balanced.config]
+headline_min_uptime = 0.75
+allow_custom_mods = false
+
+[profiles.balanced.starter_gear]
+max_build_enabler_uniques = 1
+enforce_survivability_floors = true
+enforce_resource_checks = true
+
+[profiles.balanced.resources]
+max_swap_ehp_drop_pct = 20.0
+max_swap_phys_max_hit_drop_pct = 20.0
+require_spirit_non_negative = true
+require_mana_non_negative = true
+require_attributes_met = true
+require_mana_sustain = true
+
+[profiles.balanced.playability]
+max_clear_buttons = 2
+max_active_combat_buttons = 4
+min_maintenance_loop_secs = 4.0
+
+[profiles.balanced.survivability.act1]
+elem_capped = false
+elem_resist_min = 0.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -100.0
+phys_max_hit = 250.0
+elem_max_hit = 350.0
+chaos_max_hit = 200.0
+require_net_positive_regen = false
+require_recovery_plan = false
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.balanced.survivability.act3]
+elem_capped = false
+elem_resist_min = 35.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -50.0
+phys_max_hit = 900.0
+elem_max_hit = 1500.0
+chaos_max_hit = 700.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.balanced.survivability.act6]
+elem_capped = false
+elem_resist_min = 70.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = 0.0
+phys_max_hit = 2500.0
+elem_max_hit = 5000.0
+chaos_max_hit = 1800.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.balanced.survivability.early-maps]
+elem_capped = true
+elem_resist_min = 75.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = 25.0
+phys_max_hit = 4500.0
+elem_max_hit = 10000.0
+chaos_max_hit = 3500.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 10.0
+required_ailments = ["freeze", "bleed"]
+
+[profiles.balanced.survivability.endgame]
+elem_capped = true
+elem_resist_min = 75.0
+elem_overcap_min = 30.0
+chaos_capped_or_ci = true
+chaos_resist_min = 75.0
+phys_max_hit = 8000.0
+elem_max_hit = 20000.0
+chaos_max_hit = 8000.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 15.0
+required_ailments = ["stun", "freeze", "bleed", "poison"]
+
+# =============================================================================
+# relaxed (tankier, lower-button comfort profile)
+# =============================================================================
+[profiles.relaxed]
+description = "Comfort-oriented profile (§6.6): higher endgame max-hit floors (10k/25k/12k), stricter weapon-swap floor (<=15%), and <=2 active buttons."
+
+[profiles.relaxed.config]
+headline_min_uptime = 0.80
+allow_custom_mods = false
+
+[profiles.relaxed.starter_gear]
+max_build_enabler_uniques = 1
+enforce_survivability_floors = true
+enforce_resource_checks = true
+
+[profiles.relaxed.resources]
+max_swap_ehp_drop_pct = 15.0
+max_swap_phys_max_hit_drop_pct = 15.0
+require_spirit_non_negative = true
+require_mana_non_negative = true
+require_attributes_met = true
+require_mana_sustain = true
+
+[profiles.relaxed.playability]
+max_clear_buttons = 1
+max_active_combat_buttons = 2
+min_maintenance_loop_secs = 6.0
+
+[profiles.relaxed.survivability.act1]
+elem_capped = false
+elem_resist_min = 10.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -100.0
+phys_max_hit = 300.0
+elem_max_hit = 450.0
+chaos_max_hit = 250.0
+require_net_positive_regen = false
+require_recovery_plan = false
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.relaxed.survivability.act3]
+elem_capped = false
+elem_resist_min = 45.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -30.0
+phys_max_hit = 1100.0
+elem_max_hit = 1900.0
+chaos_max_hit = 900.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.relaxed.survivability.act6]
+elem_capped = false
+elem_resist_min = 72.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = 10.0
+phys_max_hit = 3000.0
+elem_max_hit = 6000.0
+chaos_max_hit = 2200.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 5.0
+required_ailments = ["freeze"]
+
+[profiles.relaxed.survivability.early-maps]
+elem_capped = true
+elem_resist_min = 75.0
+elem_overcap_min = 15.0
+chaos_capped_or_ci = false
+chaos_resist_min = 40.0
+phys_max_hit = 5500.0
+elem_max_hit = 12500.0
+chaos_max_hit = 4500.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 12.0
+required_ailments = ["freeze", "bleed"]
+
+[profiles.relaxed.survivability.endgame]
+elem_capped = true
+elem_resist_min = 75.0
+elem_overcap_min = 30.0
+chaos_capped_or_ci = true
+chaos_resist_min = 75.0
+phys_max_hit = 10000.0
+elem_max_hit = 25000.0
+chaos_max_hit = 12000.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 18.0
+required_ailments = ["stun", "freeze", "bleed", "poison"]
+
+# =============================================================================
+# active (higher-tempo, manual-dodge profile)
+# =============================================================================
+[profiles.active]
+description = "Active-play profile (§6.6): lower endgame max-hit floors (6k/18k/7k), <=25% swap drop, and up to 5 active combat buttons."
+
+[profiles.active.config]
+headline_min_uptime = 0.65
+allow_custom_mods = false
+
+[profiles.active.starter_gear]
+max_build_enabler_uniques = 1
+enforce_survivability_floors = true
+enforce_resource_checks = true
+
+[profiles.active.resources]
+max_swap_ehp_drop_pct = 25.0
+max_swap_phys_max_hit_drop_pct = 25.0
+require_spirit_non_negative = true
+require_mana_non_negative = true
+require_attributes_met = true
+require_mana_sustain = true
+
+[profiles.active.playability]
+max_clear_buttons = 2
+max_active_combat_buttons = 5
+min_maintenance_loop_secs = 3.0
+
+[profiles.active.survivability.act1]
+elem_capped = false
+elem_resist_min = 0.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -100.0
+phys_max_hit = 200.0
+elem_max_hit = 300.0
+chaos_max_hit = 150.0
+require_net_positive_regen = false
+require_recovery_plan = false
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.active.survivability.act3]
+elem_capped = false
+elem_resist_min = 30.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -60.0
+phys_max_hit = 750.0
+elem_max_hit = 1250.0
+chaos_max_hit = 600.0
+require_net_positive_regen = false
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.active.survivability.act6]
+elem_capped = false
+elem_resist_min = 65.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -10.0
+phys_max_hit = 2000.0
+elem_max_hit = 4200.0
+chaos_max_hit = 1500.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.active.survivability.early-maps]
+elem_capped = true
+elem_resist_min = 75.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = 15.0
+phys_max_hit = 3800.0
+elem_max_hit = 8500.0
+chaos_max_hit = 3000.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 8.0
+required_ailments = ["freeze", "bleed"]
+
+[profiles.active.survivability.endgame]
+elem_capped = true
+elem_resist_min = 75.0
+elem_overcap_min = 30.0
+chaos_capped_or_ci = true
+chaos_resist_min = 75.0
+phys_max_hit = 6000.0
+elem_max_hit = 18000.0
+chaos_max_hit = 7000.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 12.0
+required_ailments = ["stun", "freeze", "bleed", "poison"]

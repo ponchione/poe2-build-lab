@@ -174,7 +174,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
 
 ## Milestone 3 — Tree Model, Legality, Audit
 
-### [ ] M3.1 — 1.0 Passive Tree Graph, 8-Rule Legality Validator & `poe2lab check-tree`
+### [x] M3.1 — 1.0 Passive Tree Graph, 8-Rule Legality Validator & `poe2lab check-tree`
 - **Spec refs:** §2.3, §2.4, §6.4, §7 (Milestone 3)
 - **Depends on:** `M2.1`
 - **Parallel with:** — *(M3.2 depends on M3.1)*
@@ -202,7 +202,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
     - Shadow and Duelist (including 3-weapon-set Master at Arms) fixture trees pass.
   - `cargo clippy --all-targets -- -D warnings` passes.
 
-### [ ] M3.2 — Profiles, 6-Pass Guardrail Audit Engine & `poe2lab audit`
+### [x] M3.2 — Profiles, 6-Pass Guardrail Audit Engine & `poe2lab audit`
 - **Spec refs:** §2.5, §6.5, §6.6, §7 (Milestone 3)
 - **Depends on:** `M2.2`, `M3.1`
 - **Parallel with:** —

@@ -1,7 +1,9 @@
+mod audit;
 mod eval;
 mod ingest;
 mod query;
 mod regress;
+mod tree;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -46,6 +48,10 @@ pub enum Commands {
     Query(query::QueryArgs),
     /// Inspect a passive node by numeric ID or name with optional class overridePairs, neighbors, unlock constraints, anoint recipe, and coverage
     Node(query::NodeArgs),
+    /// Validate a build's passive tree against all 8 PoE 2 v1.0 legality rules (§6.4)
+    CheckTree(tree::CheckTreeArgs),
+    /// Run the 6-pass Anti-PoB-Warrior guardrail audit (§6.6)
+    Audit(audit::AuditArgs),
 }
 
 pub fn execute(cli: Cli) -> Result<ExitCode> {
@@ -69,6 +75,8 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Ingest(args) => ingest::run(&paths, args, cli.json),
         Commands::Query(args) => query::run_query(&paths, args, cli.json),
         Commands::Node(args) => query::run_node(&paths, args, cli.json),
+        Commands::CheckTree(args) => tree::run_check_tree(&paths, args, cli.json),
+        Commands::Audit(args) => audit::run(&paths, args, cli.json),
     }
 }
 

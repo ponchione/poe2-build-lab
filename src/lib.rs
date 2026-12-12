@@ -4,6 +4,8 @@ pub mod config;
 pub mod db;
 pub mod doctor;
 pub mod eval;
+pub mod guardrails;
 pub mod ingest;
 pub mod pob;
 pub mod regress;
+pub mod tree;

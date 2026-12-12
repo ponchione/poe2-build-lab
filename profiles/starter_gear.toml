@@ -1,0 +1,353 @@
+# Deterministic Starter-Gear Templates & Fixed Benchmark Rare Jewels (§6.6 Pass 3, §6.10)
+#
+# Ground-truth sourcing:
+#   - All starter-gear affix rolls are queried live from `data/poe2.db` (`kind = 'mod'`, `scope = 'Item'`,
+#     dumped from PoB2 1.0 `Data/ModItem.lua`) using PoB2's `GetModSpawnWeight` tag-matching semantics
+#     (`Classes/Item.lua:1990`) and `coverage = 'full'` filtering.
+#   - `tier_offset_from_top` selects the tier band below the highest ilvl-eligible tier in each mod group
+#     (0 = top eligible tier, 1 = T2-equivalent, 2 = T3-equivalent) so starter gear never rolls 6-T1 mirror rares.
+#   - `roll_fraction` rolls every `(min-max)` range deterministically at `min + (max - min) * roll_fraction`.
+#   - Benchmark rare jewels use verified PoE 2 1.0 `ModJewel.lua` (`scope = 'Jewel'`) full-coverage mods
+#     rolled at midpoint (0.5) for M5 jewel-socket scoring (§6.10 step 3).
+
+schema_version = 1
+
+# =============================================================================
+# Per-milestone starter-gear generation parameters
+# =============================================================================
+[milestones.act1]
+item_level = 16
+affix_count = 2
+max_prefixes = 1
+max_suffixes = 1
+tier_offset_from_top = 1
+roll_fraction = 0.5
+quality = 0
+max_charms = 1
+
+[milestones.act3]
+item_level = 40
+affix_count = 3
+max_prefixes = 2
+max_suffixes = 2
+tier_offset_from_top = 1
+roll_fraction = 0.5
+quality = 0
+max_charms = 2
+
+[milestones.act6]
+item_level = 62
+affix_count = 4
+max_prefixes = 2
+max_suffixes = 2
+tier_offset_from_top = 1
+roll_fraction = 0.5
+quality = 10
+max_charms = 2
+
+[milestones.early-maps]
+item_level = 75
+affix_count = 4
+max_prefixes = 2
+max_suffixes = 2
+tier_offset_from_top = 1
+roll_fraction = 0.5
+quality = 15
+max_charms = 2
+
+[milestones.endgame]
+item_level = 80
+affix_count = 5
+max_prefixes = 3
+max_suffixes = 3
+tier_offset_from_top = 1
+roll_fraction = 0.5
+quality = 20
+max_charms = 3
+
+# =============================================================================
+# Mapping from `spec.starter_gear.priorities` phrases to PoB2 `ModItem.lua` groups
+# (all group names verified against `data/poe2.db` `kind = 'mod' AND scope = 'Item'`).
+# =============================================================================
+[priority_mappings]
+"maximum life" = [
+  "IncreasedLife",
+  "MaximumLifeIncreasePercent",
+  "LocalIncreasedArmourAndLife",
+  "LocalIncreasedEvasionAndLife",
+  "LocalIncreasedEnergyShieldAndLife",
+  "LocalIncreasedArmourAndEvasionAndLife",
+  "LocalIncreasedEvasionAndEnergyShieldAndLife",
+  "LocalIncreasedArmourAndEnergyShieldAndLife",
+]
+"life" = [
+  "IncreasedLife",
+  "MaximumLifeIncreasePercent",
+]
+"life regeneration" = [
+  "LifeRegeneration",
+]
+"life leech" = [
+  "LifeLeechPermyriad",
+  "LifeLeechLocalPermyriad",
+]
+"elemental resistances" = [
+  "AllResistances",
+  "FireResistance",
+  "ColdResistance",
+  "LightningResistance",
+]
+"fire resistance" = ["FireResistance", "AllResistances"]
+"cold resistance" = ["ColdResistance", "AllResistances"]
+"lightning resistance" = ["LightningResistance", "AllResistances"]
+"chaos resistance" = ["ChaosResistance"]
+"resistances" = [
+  "AllResistances",
+  "FireResistance",
+  "ColdResistance",
+  "LightningResistance",
+  "ChaosResistance",
+]
+"maximum energy shield" = [
+  "LocalEnergyShield",
+  "LocalEnergyShieldPercent",
+  "LocalBaseEvasionRatingAndEnergyShield",
+  "LocalEvasionAndEnergyShield",
+  "LocalBaseArmourAndEnergyShield",
+  "LocalArmourAndEnergyShield",
+  "EnergyShield",
+  "GlobalEnergyShieldPercent",
+  "EnergyShieldRegeneration",
+]
+"energy shield" = [
+  "LocalEnergyShield",
+  "LocalEnergyShieldPercent",
+  "LocalBaseEvasionRatingAndEnergyShield",
+  "LocalEvasionAndEnergyShield",
+  "LocalBaseArmourAndEnergyShield",
+  "LocalArmourAndEnergyShield",
+  "EnergyShield",
+  "GlobalEnergyShieldPercent",
+]
+"armour" = [
+  "LocalPhysicalDamageReductionRating",
+  "LocalPhysicalDamageReductionRatingPercent",
+  "LocalBaseArmourAndEvasionRating",
+  "LocalArmourAndEvasion",
+  "LocalBaseArmourAndEnergyShield",
+  "LocalArmourAndEnergyShield",
+  "PhysicalDamageReductionRating",
+  "ArmourAppliesToElementalDamage",
+]
+"evasion" = [
+  "LocalEvasionRating",
+  "LocalEvasionRatingIncreasePercent",
+  "LocalBaseArmourAndEvasionRating",
+  "LocalArmourAndEvasion",
+  "LocalBaseEvasionRatingAndEnergyShield",
+  "LocalEvasionAndEnergyShield",
+  "EvasionRating",
+  "GlobalEvasionRatingPercent",
+  "EvasionAppliesToDeflection",
+]
+"attributes" = [
+  "AllAttributes",
+  "Strength",
+  "Dexterity",
+  "Intelligence",
+]
+"strength" = ["Strength", "AllAttributes"]
+"dexterity" = ["Dexterity", "AllAttributes"]
+"intelligence" = ["Intelligence", "AllAttributes"]
+"spirit" = ["BaseSpirit"]
+"movement speed" = ["MovementVelocity"]
+"mana" = ["IncreasedMana", "MaximumManaIncreasePercent"]
+"mana regeneration" = ["ManaRegeneration"]
+"mana leech" = ["ManaLeechPermyriad", "ManaLeechLocalPermyriad"]
+"stun threshold" = ["StunThreshold"]
+"block" = ["LocalIncreasedBlockPercentage"]
+"spell damage" = [
+  "WandMoreSpellDamage",
+  "StaffMoreSpellDamage",
+  "FocusMoreSpellDamage",
+  "WandMoreSpellDamageManaHybrid",
+  "StaffMoreSpellDamageManaHybrid",
+  "GlobalIncreaseSpellSkillGemLevelWeapon",
+  "GlobalIncreaseSpellSkillGemLevel",
+  "SpellDamage",
+]
+"cast speed" = ["IncreasedCastSpeed"]
+"physical damage" = [
+  "LocalPhysicalDamagePercent",
+  "LocalPhysicalDamage",
+  "LocalIncreasedPhysicalDamagePercentAndAccuracyRating",
+  "PhysicalDamage",
+]
+"elemental damage" = [
+  "IncreasedWeaponElementalDamagePercent",
+  "DamageGainedAsFire",
+  "DamageGainedAsCold",
+  "DamageGainedAsLightning",
+  "FireDamage",
+  "ColdDamage",
+  "LightningDamage",
+]
+"attack speed" = ["LocalIncreasedAttackSpeed", "IncreasedAttackSpeed"]
+"critical" = [
+  "LocalCriticalStrikeChance",
+  "LocalCriticalStrikeMultiplier",
+  "SpellCriticalStrikeChance",
+  "SpellCriticalStrikeMultiplier",
+  "AttackCriticalStrikeChance",
+  "AttackCriticalStrikeMultiplier",
+  "CriticalStrikeChance",
+  "CriticalStrikeMultiplier",
+]
+"accuracy" = ["LocalAccuracyRating", "IncreasedAccuracy"]
+
+# Fixed deterministic slot fallback mod groups (only consulted if a slot still has open affix
+# budget after applying `spec.starter_gear.priorities`, e.g., weapons when priorities are defensive).
+[slot_fallback_groups]
+weapon_attack = [
+  "LocalPhysicalDamagePercent",
+  "LocalPhysicalDamage",
+  "LocalIncreasedAttackSpeed",
+  "LocalCriticalStrikeChance",
+  "LocalAccuracyRating",
+]
+weapon_spell = [
+  "WandMoreSpellDamage",
+  "StaffMoreSpellDamage",
+  "IncreasedCastSpeed",
+  "ManaRegeneration",
+  "SpellCriticalStrikeChance",
+  "IncreasedMana",
+]
+offhand_focus = [
+  "LocalEnergyShield",
+  "LocalEnergyShieldPercent",
+  "FocusMoreSpellDamage",
+  "IncreasedCastSpeed",
+  "ManaRegeneration",
+  "FireResistance",
+  "ColdResistance",
+  "LightningResistance",
+]
+offhand_quiver = [
+  "PhysicalDamage",
+  "IncreasedAttackSpeed",
+  "IncreasedLife",
+  "Dexterity",
+  "AttackCriticalStrikeChance",
+]
+offhand_shield = [
+  "IncreasedLife",
+  "LocalPhysicalDamageReductionRatingPercent",
+  "LocalArmourAndEvasion",
+  "LocalEnergyShieldPercent",
+  "LocalIncreasedBlockPercentage",
+  "FireResistance",
+  "ColdResistance",
+  "LightningResistance",
+]
+boots = [
+  "MovementVelocity",
+  "IncreasedLife",
+  "FireResistance",
+  "ColdResistance",
+  "LightningResistance",
+  "ChaosResistance",
+]
+armour = [
+  "IncreasedLife",
+  "FireResistance",
+  "ColdResistance",
+  "LightningResistance",
+  "ChaosResistance",
+  "LifeRegeneration",
+]
+jewellery = [
+  "IncreasedLife",
+  "FireResistance",
+  "ColdResistance",
+  "LightningResistance",
+  "ChaosResistance",
+  "AllAttributes",
+  "Strength",
+  "Dexterity",
+  "Intelligence",
+  "ManaRegeneration",
+]
+
+# =============================================================================
+# Fixed Benchmark Rare Jewels for M5 Socket Scoring (§6.10 step 3) & Pass 3
+#
+# Every mod below is verified in `data/poe2.db` (`kind = 'mod' AND scope = 'Jewel'`)
+# with `status = 'full'` PoB2 parse coverage, positive spawn weight for its base tag,
+# and rolled at midpoint (`roll_fraction = 0.5`).
+# =============================================================================
+[benchmark_jewels.ruby]
+base_name = "Ruby"
+base_id = "Metadata/Items/Jewels/JewelStr"
+base_tag = "strjewel"
+title = "Benchmark Ruby"
+mod_ids = [
+  "JewelArmour",
+  "JewelAttackDamage",
+  "JewelCriticalDamage",
+  "JewelStunThreshold",
+]
+raw = """
+Rarity: RARE
+Benchmark Ruby
+Ruby
+Implicits: 0
+15% increased Armour
+10% increased Attack Damage
+15% increased Critical Damage Bonus
+10% increased Stun Threshold
+"""
+
+[benchmark_jewels.emerald]
+base_name = "Emerald"
+base_id = "Metadata/Items/Jewels/JewelDex"
+base_tag = "dexjewel"
+title = "Benchmark Emerald"
+mod_ids = [
+  "JewelEvasion",
+  "JewelAttackDamage",
+  "JewelAttackSpeed",
+  "JewelCriticalDamage",
+]
+raw = """
+Rarity: RARE
+Benchmark Emerald
+Emerald
+Implicits: 0
+15% increased Evasion Rating
+10% increased Attack Damage
+3% increased Attack Speed
+15% increased Critical Damage Bonus
+"""
+
+[benchmark_jewels.sapphire]
+base_name = "Sapphire"
+base_id = "Metadata/Items/Jewels/JewelInt"
+base_tag = "intjewel"
+title = "Benchmark Sapphire"
+mod_ids = [
+  "JewelEnergyShield",
+  "JewelSpellDamage",
+  "JewelCastSpeed",
+  "JewelManaRegeneration",
+]
+raw = """
+Rarity: RARE
+Benchmark Sapphire
+Sapphire
+Implicits: 0
+15% increased maximum Energy Shield
+10% increased Spell Damage
+3% increased Cast Speed
+10% increased Mana Regeneration Rate
+"""
