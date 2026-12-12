@@ -18,8 +18,8 @@ use super::profiles::{
     GuardrailProfile, MilestoneProfile, StarterGearMilestoneTemplate, StarterGearProfileFile,
 };
 use super::types::{
-    AuditFinding, EvalMetricsSummary, FindingSeverity, is_flask_or_charm_slot,
-    parse_charm_slot_index, parse_raw_item_header,
+    AuditFinding, EvalMetricsSummary, FindingSeverity, parse_charm_slot_index,
+    parse_raw_item_header,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +67,7 @@ struct DbBaseEntry {
     hidden: bool,
     tags: BTreeSet<String>,
     implicit_lines: Vec<String>,
-    has_unparsed_implicit: bool,
+    unparsed_implicit_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -173,14 +173,14 @@ pub fn generate_starter_build(
     let mut generated_items: Vec<GeneratedStarterItem> = Vec::new();
     let mut kept_charms = 0usize;
     let mut equip_slot_counter = 0usize;
-    let mut kept_item_keys: BTreeSet<String> = BTreeSet::new();
+    let mut kept_verbatim_items: Vec<&ItemSpec> = Vec::new();
 
     for (idx, item) in headline_spec.items.iter().enumerate() {
         // Keep the single verified build_enabler unique verbatim.
         if valid_enabler_idx == Some(idx) {
             let (_r, title, base) = parse_raw_item_header(&item.raw);
             starter_spec.items.push(item.clone());
-            kept_item_keys.insert(item.key.clone());
+            kept_verbatim_items.push(item);
             generated_items.push(GeneratedStarterItem {
                 key: item.key.clone(),
                 slot: item.slot.clone(),
@@ -204,9 +204,10 @@ pub fn generate_starter_build(
                 })?;
             let mut new_item = item.clone();
             new_item.raw = bench.raw.trim().to_string();
+            new_item.variant = None;
+            new_item.variant_alts.clear();
             new_item.build_enabler = false;
             starter_spec.items.push(new_item);
-            kept_item_keys.insert(item.key.clone());
             generated_items.push(GeneratedStarterItem {
                 key: item.key.clone(),
                 slot: item.slot.clone(),
@@ -231,18 +232,27 @@ pub fn generate_starter_build(
             continue;
         };
 
-        // Flasks: keep normal baseline flask.
+        // Flasks: normalize to baseline `Rarity: NORMAL` flask.
         if slot.trim().to_ascii_lowercase().starts_with("flask ") {
-            let (_r, _title, base) = parse_raw_item_header(&item.raw);
-            let base_name = base.unwrap_or_else(|| "Ultimate Life Flask".to_string());
+            let (rarity, _title, base) = parse_raw_item_header(&item.raw);
+            let base_name = resolve_special_base_entry(base.as_deref(), "Flask", &bases)
+                .map(|b| b.name.clone())
+                .or(base)
+                .unwrap_or_else(|| "Ultimate Life Flask".to_string());
             let mut new_item = item.clone();
             new_item.build_enabler = false;
+            new_item.variant = None;
+            new_item.variant_alts.clear();
+            if rarity != "NORMAL" {
+                new_item.active = false;
+            } else {
+                kept_verbatim_items.push(item);
+            }
             new_item.raw = format!(
                 "Rarity: NORMAL\n{base_name}\nQuality: {}",
                 template.quality
             );
             starter_spec.items.push(new_item);
-            kept_item_keys.insert(item.key.clone());
             generated_items.push(GeneratedStarterItem {
                 key: item.key.clone(),
                 slot: Some(slot.to_string()),
@@ -255,7 +265,8 @@ pub fn generate_starter_build(
             continue;
         }
 
-        // Charms: preserve normal charms up to milestone `max_charms`.
+        // Charms: normalize non-enabler charms (including Unique/Magic) to `Rarity: NORMAL`
+        // up to milestone `max_charms`.
         if parse_charm_slot_index(slot).is_some()
             || slot.trim().to_ascii_lowercase().contains("charm")
         {
@@ -263,12 +274,44 @@ pub fn generate_starter_build(
                 continue;
             }
             kept_charms += 1;
-            let (_r, _title, base) = parse_raw_item_header(&item.raw);
-            let base_name = base.unwrap_or_else(|| "Thawing Charm".to_string());
+            let (rarity, _title, base) = parse_raw_item_header(&item.raw);
+            let resolved_base = resolve_special_base_entry(base.as_deref(), "Charm", &bases);
+            let base_name = resolved_base
+                .map(|b| b.name.clone())
+                .or(base)
+                .unwrap_or_else(|| "Thawing Charm".to_string());
+            let implicits: Vec<String> = resolved_base
+                .map(|b| {
+                    b.implicit_lines
+                        .iter()
+                        .filter(|l| !l.contains("{variant:"))
+                        .map(|l| roll_mod_line(l, template.roll_fraction))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut raw = format!("Rarity: NORMAL\n{base_name}\n");
+            if !implicits.is_empty() {
+                raw.push_str(&format!("Implicits: {}\n", implicits.len()));
+                for imp in &implicits {
+                    raw.push_str(imp);
+                    raw.push('\n');
+                }
+            } else {
+                raw.push_str("Implicits: 0\n");
+            }
+
             let mut new_item = item.clone();
             new_item.build_enabler = false;
+            new_item.variant = None;
+            new_item.variant_alts.clear();
+            if rarity != "NORMAL" {
+                new_item.active = false;
+            } else {
+                kept_verbatim_items.push(item);
+            }
+            new_item.raw = raw;
             starter_spec.items.push(new_item);
-            kept_item_keys.insert(item.key.clone());
             generated_items.push(GeneratedStarterItem {
                 key: item.key.clone(),
                 slot: Some(slot.to_string()),
@@ -313,7 +356,6 @@ pub fn generate_starter_build(
             build_enabler: false,
         };
         starter_spec.items.push(new_item);
-        kept_item_keys.insert(item.key.clone());
 
         generated_items.push(GeneratedStarterItem {
             key: item.key.clone(),
@@ -326,25 +368,58 @@ pub fn generate_starter_build(
         });
     }
 
-    // Drop uptime claims whose source was a replaced target item (non-enabler) so starter gear
-    // doesn't retain conditional buffs from target-only uniques.
-    starter_spec.uptime_claims.retain(|claim| {
+    // Drop uptime claims whose source was a replaced target item (non-enabler, replaced jewel,
+    // normalized Unique/Magic flask or charm, or omitted charm beyond `max_charms`) and strip
+    // their config vars from `starter_spec.config` so conditional target buffs never leak into
+    // starter-gear evaluation.
+    let enabler_jewel_slots: Vec<String> = valid_enabler_idx
+        .map(|i| {
+            let key = &headline_spec.items[i].key;
+            headline_spec
+                .tree
+                .jewels
+                .iter()
+                .filter(|(_, jk)| jk.as_str() == key)
+                .map(|(nid, _)| format!("Jewel {nid}"))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut retained_claims = Vec::with_capacity(starter_spec.uptime_claims.len());
+    let mut dropped_claim_vars: BTreeSet<String> = BTreeSet::new();
+    let mut retained_claim_vars: BTreeSet<String> = BTreeSet::new();
+
+    for claim in starter_spec.uptime_claims {
         let kind = claim.source.kind.trim().to_ascii_lowercase();
-        if matches!(kind.as_str(), "item" | "unique") {
+        let keep = if matches!(
+            kind.as_str(),
+            "item" | "unique" | "flask" | "charm" | "jewel"
+        ) {
             kept_build_enabler
                 .as_deref()
                 .is_some_and(|u| u.eq_ignore_ascii_case(&claim.source.id))
-                || valid_enabler_idx.is_some_and(|i| {
-                    headline_spec.items[i]
-                        .key
-                        .eq_ignore_ascii_case(&claim.source.id)
-                })
-                || (is_flask_or_charm_slot(&claim.source.id)
-                    && kept_item_keys.contains(&claim.source.id))
+                || enabler_jewel_slots
+                    .iter()
+                    .any(|js| js.eq_ignore_ascii_case(&claim.source.id))
+                || kept_verbatim_items
+                    .iter()
+                    .any(|it| item_matches_claim_target(it, &claim.source.id))
         } else {
             true
+        };
+        if keep {
+            retained_claim_vars.insert(claim.var.clone());
+            retained_claims.push(claim);
+        } else {
+            dropped_claim_vars.insert(claim.var.clone());
         }
-    });
+    }
+    starter_spec.uptime_claims = retained_claims;
+    for var in dropped_claim_vars {
+        if !retained_claim_vars.contains(&var) {
+            starter_spec.config.remove(&var);
+        }
+    }
 
     Ok(GeneratedStarterBuild {
         starter_spec,
@@ -407,16 +482,43 @@ pub fn run_pass3_starter_gear(
     };
 
     // Check runtime coverage of kept build_enabler unique & generated starter rares.
+    let enabler_starter_entry = generated
+        .starter_spec
+        .items
+        .iter()
+        .enumerate()
+        .find(|(_, it)| it.build_enabler);
+    let enabler_xml_id: Option<u32> = enabler_starter_entry.map(|(idx, _)| (idx + 1) as u32);
+    let enabler_slot: Option<&str> = enabler_starter_entry.and_then(|(_, it)| it.slot.as_deref());
+    let enabler_jewel_slots: Vec<String> = enabler_starter_entry
+        .map(|(_, it)| {
+            generated
+                .starter_spec
+                .tree
+                .jewels
+                .iter()
+                .filter(|(_, k)| k.as_str() == it.key)
+                .map(|(nid, _)| format!("Jewel {nid}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let enabler_title: Option<String> = enabler_starter_entry
+        .and_then(|(_, it)| parse_raw_item_header(&it.raw).1)
+        .or_else(|| generated.kept_build_enabler.clone());
+
     for ic in &load_res.applied_state.coverage.items {
-        let is_charm = parse_charm_slot_index(&ic.slot).is_some()
-            || ic.slot.to_ascii_lowercase().contains("charm");
-        if is_charm {
-            continue;
-        }
-        let is_enabler = generated
-            .kept_build_enabler
-            .as_deref()
-            .is_some_and(|u| ic.name.eq_ignore_ascii_case(u));
+        let is_enabler = enabler_xml_id.is_some_and(|id| ic.item_id == Some(id))
+            || enabler_slot.is_some_and(|s| ic.slot.eq_ignore_ascii_case(s))
+            || enabler_jewel_slots
+                .iter()
+                .any(|js| ic.slot.eq_ignore_ascii_case(js))
+            || enabler_title
+                .as_deref()
+                .is_some_and(|title| coverage_name_matches_title(&ic.name, title))
+            || generated
+                .kept_build_enabler
+                .as_deref()
+                .is_some_and(|u| coverage_name_matches_title(&ic.name, u));
         if is_enabler {
             findings.push(AuditFinding::error(
                 3,
@@ -426,16 +528,21 @@ pub fn run_pass3_starter_gear(
                     ic.name, ic.unparsed_lines, ic.partial_lines
                 ),
             ));
-        } else {
-            findings.push(AuditFinding::warning(
-                3,
-                "STARTER_ITEM_UNPARSED_LINE",
-                format!(
-                    "generated starter item '{}' [{}] had unparsed/partial lines: unparsed={:?}, partial={:?}",
-                    ic.name, ic.slot, ic.unparsed_lines, ic.partial_lines
-                ),
-            ));
+            continue;
         }
+        let is_charm = parse_charm_slot_index(&ic.slot).is_some()
+            || ic.slot.to_ascii_lowercase().contains("charm");
+        if is_charm {
+            continue;
+        }
+        findings.push(AuditFinding::warning(
+            3,
+            "STARTER_ITEM_UNPARSED_LINE",
+            format!(
+                "generated starter item '{}' [{}] had unparsed/partial lines: unparsed={:?}, partial={:?}",
+                ic.name, ic.slot, ic.unparsed_lines, ic.partial_lines
+            ),
+        ));
     }
 
     // Evaluate all used weapon sets in starter gear.
@@ -645,14 +752,15 @@ fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
                     .collect()
             })
             .unwrap_or_default();
-        let has_unparsed_implicit = val
+        let unparsed_implicit_count = val
             .get("coverage_lines")
             .and_then(serde_json::Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter().any(|c| {
-                    c.get("status").and_then(serde_json::Value::as_str) != Some("full")
-                })
-            });
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| c.get("status").and_then(serde_json::Value::as_str) != Some("full"))
+                    .count()
+            })
+            .unwrap_or(0);
         out.push(DbBaseEntry {
             name,
             item_type,
@@ -661,7 +769,7 @@ fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
             hidden,
             tags,
             implicit_lines,
-            has_unparsed_implicit,
+            unparsed_implicit_count,
         });
     }
     Ok(out)
@@ -752,6 +860,98 @@ fn load_full_coverage_item_mods_from_db(
     Ok(out)
 }
 
+fn is_selectable_base(b: &DbBaseEntry) -> bool {
+    !b.hidden
+        && !b.tags.contains("not_for_sale")
+        && !b.tags.contains("demigods")
+        && !b.tags.contains("runeforged")
+        && !b.implicit_lines.iter().any(|l| l.contains("{variant:"))
+}
+
+fn is_clean_base(b: &DbBaseEntry) -> bool {
+    is_selectable_base(b) && b.unparsed_implicit_count == 0
+}
+
+fn item_matches_claim_target(item: &ItemSpec, target: &str) -> bool {
+    let (_rarity, title, base) = parse_raw_item_header(&item.raw);
+    item.key.eq_ignore_ascii_case(target)
+        || item
+            .slot
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(target))
+        || title
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(target))
+        || base
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case(target))
+}
+
+fn coverage_name_matches_title(ic_name: &str, title: &str) -> bool {
+    let ic_trimmed = ic_name.trim();
+    let title_trimmed = title.trim();
+    if ic_trimmed.is_empty() || title_trimmed.is_empty() {
+        return false;
+    }
+    if ic_trimmed.eq_ignore_ascii_case(title_trimmed) {
+        return true;
+    }
+    // PoB2 `Classes/Item.lua:1453` sets `self.name = self.title .. ", " .. self.baseName`.
+    if let Some((ic_title, _base)) = ic_trimmed.rsplit_once(',')
+        && ic_title.trim().eq_ignore_ascii_case(title_trimmed)
+    {
+        return true;
+    }
+    false
+}
+
+fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + needle.len().max(1);
+    }
+    false
+}
+
+fn resolve_special_base_entry<'a>(
+    raw_base: Option<&str>,
+    item_type: &str,
+    bases: &'a [DbBaseEntry],
+) -> Option<&'a DbBaseEntry> {
+    let bn = raw_base?.trim();
+    if bn.is_empty() {
+        return None;
+    }
+    let candidates = || {
+        bases
+            .iter()
+            .filter(|b| !b.hidden && !b.tags.contains("not_for_sale") && b.item_type == item_type)
+    };
+    if let Some(exact) = candidates().find(|b| b.name.eq_ignore_ascii_case(bn)) {
+        return Some(exact);
+    }
+    let lower = bn.to_ascii_lowercase();
+    candidates()
+        .filter(|b| contains_word_bounded(&lower, &b.name.to_ascii_lowercase()))
+        .max_by(|a, b| a.name.len().cmp(&b.name.len()).then_with(|| b.name.cmp(&a.name)))
+}
+
 fn select_starter_base(
     orig_item: &ItemSpec,
     slot: &str,
@@ -766,58 +966,98 @@ fn select_starter_base(
             .or_else(|| bases.iter().find(|b| b.name.eq_ignore_ascii_case(bn)))
     });
 
-    // Preserve the exact base when it is already clean and within the milestone item level
-    // (preserves archetype-defining implicits like Solar Amulet, Amethyst Ring, Heavy Belt, etc.).
-    if let Some(ob) = orig_base
-        && !ob.hidden
-        && !ob.tags.contains("not_for_sale")
-        && !ob.tags.contains("demigods")
-        && ob.req_level <= item_level
-    {
-        return Ok(ob.clone());
-    }
-
     let target_type = orig_base
         .map(|b| b.item_type.as_str())
         .unwrap_or_else(|| default_base_type_for_slot(slot));
     let target_sub = orig_base.and_then(|b| b.sub_type.as_deref());
 
-    let is_clean = |b: &&DbBaseEntry| {
-        !b.hidden
-            && !b.has_unparsed_implicit
-            && !b.tags.contains("not_for_sale")
-            && !b.tags.contains("demigods")
-            && !b.tags.contains("runeforged")
-            && !b.implicit_lines.iter().any(|l| l.contains("{variant:"))
-    };
+    let has_clean_same_sub = bases.iter().any(|b| {
+        is_clean_base(b)
+            && b.item_type == target_type
+            && b.sub_type.as_deref() == target_sub
+            && b.req_level <= item_level
+    });
 
-    // Match exact (type, sub_type) with req_level <= item_level, picking highest req_level.
-    let best_same_sub = bases
-        .iter()
-        .filter(is_clean)
-        .filter(|b| b.item_type == target_type && b.sub_type.as_deref() == target_sub)
-        .filter(|b| b.req_level <= item_level)
-        .max_by(|a, b| a.req_level.cmp(&b.req_level).then_with(|| b.name.cmp(&a.name)));
-    if let Some(b) = best_same_sub {
-        return Ok(b.clone());
+    // Preserve the exact base when it is selectable and within the milestone item level
+    // (preserves archetype-defining implicits like Solar Amulet, Amethyst Ring, Heavy Belt,
+    // Invoking Belt, Striking Spear, etc.). Reject unparsed orig_base whenever a clean base of
+    // the same `(type, sub_type)` exists within `item_level`, while preserving types like
+    // Spears where every base carries an unparsed implicit skill (`Grants Skill: Spear Throw`).
+    if let Some(ob) = orig_base
+        && is_selectable_base(ob)
+        && ob.req_level <= item_level
+        && (ob.unparsed_implicit_count == 0 || !has_clean_same_sub)
+    {
+        return Ok(ob.clone());
     }
 
-    // Fallback: same type with req_level <= item_level.
-    let best_same_type = bases
-        .iter()
-        .filter(is_clean)
-        .filter(|b| b.item_type == target_type)
-        .filter(|b| b.req_level <= item_level)
-        .max_by(|a, b| a.req_level.cmp(&b.req_level).then_with(|| b.name.cmp(&a.name)));
-    if let Some(b) = best_same_type {
-        return Ok(b.clone());
-    }
-
-    // Final fallback: lowest req_level base of that type (or orig_base if available).
+    // 1. Clean base matching exact (type, sub_type) with req_level <= item_level, picking highest req_level.
     if let Some(b) = bases
         .iter()
+        .filter(|b| is_clean_base(b))
+        .filter(|b| b.item_type == target_type && b.sub_type.as_deref() == target_sub)
+        .filter(|b| b.req_level <= item_level)
+        .max_by(|a, b| a.req_level.cmp(&b.req_level).then_with(|| b.name.cmp(&a.name)))
+    {
+        return Ok(b.clone());
+    }
+
+    // 2. Selectable base matching exact (type, sub_type) with req_level <= item_level ignoring
+    //    `has_unparsed_implicit` (e.g. Spears whose implicit `Grants Skill: Spear Throw` is
+    //    unparsed), picking highest req_level and fewest unparsed implicits instead of Lv1.
+    if let Some(b) = bases
+        .iter()
+        .filter(|b| is_selectable_base(b))
+        .filter(|b| b.item_type == target_type && b.sub_type.as_deref() == target_sub)
+        .filter(|b| b.req_level <= item_level)
+        .max_by(|a, b| {
+            a.req_level
+                .cmp(&b.req_level)
+                .then_with(|| b.unparsed_implicit_count.cmp(&a.unparsed_implicit_count))
+                .then_with(|| b.name.cmp(&a.name))
+        })
+    {
+        return Ok(b.clone());
+    }
+
+    // 3. Clean fallback: same type (relaxing sub_type) with req_level <= item_level.
+    if let Some(b) = bases
+        .iter()
+        .filter(|b| is_clean_base(b))
         .filter(|b| b.item_type == target_type)
+        .filter(|b| b.req_level <= item_level)
+        .max_by(|a, b| a.req_level.cmp(&b.req_level).then_with(|| b.name.cmp(&a.name)))
+    {
+        return Ok(b.clone());
+    }
+
+    // 4. Selectable fallback: same type (relaxing sub_type) with req_level <= item_level.
+    if let Some(b) = bases
+        .iter()
+        .filter(|b| is_selectable_base(b))
+        .filter(|b| b.item_type == target_type)
+        .filter(|b| b.req_level <= item_level)
+        .max_by(|a, b| {
+            a.req_level
+                .cmp(&b.req_level)
+                .then_with(|| b.unparsed_implicit_count.cmp(&a.unparsed_implicit_count))
+                .then_with(|| b.name.cmp(&a.name))
+        })
+    {
+        return Ok(b.clone());
+    }
+
+    // 5. Final fallback when no base of `target_type` satisfies `req_level <= item_level`.
+    if let Some(b) = bases
+        .iter()
+        .filter(|b| is_selectable_base(b) && b.item_type == target_type)
         .min_by(|a, b| a.req_level.cmp(&b.req_level).then_with(|| a.name.cmp(&b.name)))
+        .or_else(|| {
+            bases
+                .iter()
+                .filter(|b| b.item_type == target_type)
+                .min_by(|a, b| a.req_level.cmp(&b.req_level).then_with(|| a.name.cmp(&b.name)))
+        })
     {
         return Ok(b.clone());
     }
@@ -907,20 +1147,20 @@ fn craft_deterministic_rare(
             continue;
         };
 
+        let allow_prefix = prefix_count < max_prefixes;
+        let allow_suffix = suffix_count < max_suffixes;
         let mut eligible: Vec<&DbModEntry> = group_mods
             .iter()
             .filter(|m| m.level <= template.item_level && m.spawn_weight(&base.tags) > 0)
+            .filter(|m| {
+                if m.mod_type.eq_ignore_ascii_case("Prefix") {
+                    allow_prefix
+                } else {
+                    allow_suffix
+                }
+            })
             .collect();
         if eligible.is_empty() {
-            continue;
-        }
-
-        // Check prefix/suffix availability using the mod_type of eligible mods.
-        let is_prefix = eligible[0].mod_type.eq_ignore_ascii_case("Prefix");
-        if is_prefix && prefix_count >= max_prefixes {
-            continue;
-        }
-        if !is_prefix && suffix_count >= max_suffixes {
             continue;
         }
 
@@ -941,7 +1181,7 @@ fn craft_deterministic_rare(
         let chosen = eligible[tier_idx];
 
         picked_groups.insert(group.clone());
-        if is_prefix {
+        if chosen.mod_type.eq_ignore_ascii_case("Prefix") {
             prefix_count += 1;
         } else {
             suffix_count += 1;
@@ -958,7 +1198,7 @@ fn craft_deterministic_rare(
         if imp.contains("{variant:") {
             continue;
         }
-        if base.item_type == "Belt" && imp.contains("Charm Slot") {
+        if base.item_type == "Belt" && is_ranged_charm_slot_implicit(imp) {
             let slots = template.max_charms.clamp(1, 3);
             if slots == 1 {
                 rolled_implicits.push("Has 1 Charm Slot".to_string());
@@ -1067,15 +1307,21 @@ fn rotate_attribute_groups(groups: &mut [String], slot_idx: usize, class_name: &
     }
 }
 
+fn is_ranged_charm_slot_implicit(imp: &str) -> bool {
+    imp.contains("Charm Slot") && imp.contains('(') && imp.contains('-')
+}
+
 fn fallback_category_for_base(base: &DbBaseEntry) -> &'static str {
-    match base.item_type.as_str() {
-        "Wand" | "Staff" | "Sceptre" => "weapon_spell",
-        "Focus" => "offhand_focus",
-        "Quiver" => "offhand_quiver",
-        "Shield" => "offhand_shield",
-        "Boots" => "boots",
-        "Helmet" | "Body Armour" | "Gloves" => "armour",
-        "Amulet" | "Ring" | "Belt" => "jewellery",
+    match (base.item_type.as_str(), base.sub_type.as_deref()) {
+        ("Staff", Some("Warstaff")) => "weapon_attack",
+        ("Wand" | "Staff", _) => "weapon_spell",
+        ("Sceptre", _) => "weapon_sceptre",
+        ("Focus", _) => "offhand_focus",
+        ("Quiver", _) => "offhand_quiver",
+        ("Shield", _) => "offhand_shield",
+        ("Boots", _) => "boots",
+        ("Helmet" | "Body Armour" | "Gloves", _) => "armour",
+        ("Amulet" | "Ring" | "Belt", _) => "jewellery",
         _ if base.tags.contains("weapon") => "weapon_attack",
         _ => "armour",
     }
