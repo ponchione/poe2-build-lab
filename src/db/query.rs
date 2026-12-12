@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::db::{CoverageRow, CoverageStatusCounts, EntityRow, IndexDb, VALID_ENTITY_KINDS};
-use crate::ingest::clean_skilltree_stat_text;
+use crate::ingest::{clean_skilltree_stat_text, extract_overlay_unique_lines_from_raw};
 
 /// Aggregate PoB2 model-coverage classification for an entity or variant.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -868,9 +868,14 @@ impl IndexDb {
             .collect::<Result<Vec<_>>>()?;
 
         if let Some(cs) = class_scope {
+            let base_asc_id = cs
+                .ascendancy_id
+                .as_deref()
+                .and_then(|aid| self.lookup_base_ascendancy_id(aid).ok().flatten());
+
             // Collect unique candidate node IDs whose override for this class/ascendancy OR base
             // name matches `name_query`.
-            let mut candidates: BTreeMap<u32, (bool, EntityRow, EntityRow)> = BTreeMap::new();
+            let mut candidates: BTreeMap<u32, (bool, u8, EntityRow, EntityRow)> = BTreeMap::new();
             for row in raw_matches {
                 let scope_relevant = row.scope.is_empty()
                     || row.scope.eq_ignore_ascii_case(&cs.class_name)
@@ -892,25 +897,31 @@ impl IndexDb {
                 };
                 let effective = self.resolve_effective_passive(&row.id, &base, Some(cs))?;
                 let effective_name_matches = effective.name.eq_ignore_ascii_case(name_query);
-                candidates.insert(nid, (effective_name_matches, effective, base));
+                let compat_rank =
+                    passive_class_compat_rank(&effective, cs, base_asc_id.as_deref());
+                candidates.insert(nid, (effective_name_matches, compat_rank, effective, base));
             }
 
             if !candidates.is_empty() {
-                let mut ranked: Vec<(u32, bool, EntityRow, EntityRow)> = candidates
+                let mut ranked: Vec<(u32, bool, u8, EntityRow, EntityRow)> = candidates
                     .into_iter()
-                    .map(|(nid, (eff_match, eff, base))| (nid, eff_match, eff, base))
+                    .map(|(nid, (eff_match, compat_rank, eff, base))| {
+                        (nid, eff_match, compat_rank, eff, base)
+                    })
                     .collect();
                 ranked.sort_by(|a, b| {
-                    // Prefer nodes whose effective (post-override) name matches, then higher-priority
-                    // passive kind, then lowest node ID.
+                    // M9: Prefer nodes whose effective (post-override) name matches, then
+                    // class/ascendancy-compatible nodes over foreign ascendancy nodes, then
+                    // higher-priority passive kind, then lowest node ID.
                     b.1.cmp(&a.1)
-                        .then_with(|| passive_priority(&a.2.json).cmp(&passive_priority(&b.2.json)))
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| passive_priority(&a.3.json).cmp(&passive_priority(&b.3.json)))
                         .then_with(|| a.0.cmp(&b.0))
                 });
-                let (nid, _, eff, base) = ranked.remove(0);
+                let (nid, _, _, eff, base) = ranked.remove(0);
                 let others = ranked
                     .into_iter()
-                    .map(|(onid, _, oeff, _)| NodeMatchRef {
+                    .map(|(onid, _, _, oeff, _)| NodeMatchRef {
                         node_id: onid,
                         name: oeff.name,
                         scope: oeff.scope,
@@ -1024,6 +1035,26 @@ impl IndexDb {
                 suggestions.join(", ")
             );
         }
+    }
+
+    fn lookup_base_ascendancy_id(&self, ascendancy_id: &str) -> Result<Option<String>> {
+        let json_str: Option<String> = self
+            .connection()
+            .query_row(
+                "SELECT json FROM entities WHERE kind = 'ascendancy' AND LOWER(id) = LOWER(?1) LIMIT 1",
+                params![ascendancy_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(json_str) = json_str else {
+            return Ok(None);
+        };
+        let val: JsonValue = serde_json::from_str(&json_str)?;
+        Ok(val
+            .get("base_ascendancy_id")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string))
     }
 
     fn list_passive_overrides(&self, id_str: &str) -> Result<Vec<NodeOverrideSummary>> {
@@ -1251,6 +1282,56 @@ fn passive_priority(json_val: &JsonValue) -> u8 {
     }
 }
 
+/// Ranks a passive node's compatibility with `class_scope` (lower = better, M9):
+/// - `0`: Exact requested ascendancy node or explicit class/ascendancy override for the scope.
+/// - `1`: Accessible node (generic main-tree node, same-class ascendancy when no specific
+///   ascendancy was requested, or shared parent ascendancy node such as `Witch3` for `Witch3b`).
+/// - `2`: Inaccessible sibling ascendancy of the same class (e.g. `Shadow1` for `--class Shadow2`).
+/// - `3`: Foreign ascendancy belonging to another class (e.g. `Shadow1` for `--class Witch`).
+fn passive_class_compat_rank(
+    effective: &EntityRow,
+    class_scope: &ResolvedClassScope,
+    base_ascendancy_id: Option<&str>,
+) -> u8 {
+    let obj = effective.json.as_object();
+    let node_asc = obj.and_then(|o| json_str(o, "ascendancyId"));
+    let node_asc_cls = obj.and_then(|o| {
+        json_str(o, "ascendancy_class").or_else(|| {
+            if json_str(o, "ascendancyId").is_some() {
+                json_str(o, "scope_class")
+            } else {
+                None
+            }
+        })
+    });
+
+    if let Some(req_asc) = class_scope.ascendancy_id.as_deref() {
+        if effective.scope.eq_ignore_ascii_case(req_asc)
+            || effective.scope.eq_ignore_ascii_case(&class_scope.class_name)
+            || node_asc.is_some_and(|a| a.eq_ignore_ascii_case(req_asc))
+        {
+            0
+        } else if node_asc.is_none()
+            || base_ascendancy_id
+                .is_some_and(|ba| node_asc.is_some_and(|a| a.eq_ignore_ascii_case(ba)))
+        {
+            1
+        } else if node_asc_cls.is_some_and(|c| c.eq_ignore_ascii_case(&class_scope.class_name)) {
+            2
+        } else {
+            3
+        }
+    } else if effective.scope.eq_ignore_ascii_case(&class_scope.class_name) {
+        0
+    } else if node_asc.is_none()
+        || node_asc_cls.is_some_and(|c| c.eq_ignore_ascii_case(&class_scope.class_name))
+    {
+        1
+    } else {
+        3
+    }
+}
+
 fn extract_passive_clean_stats(obj: &JsonMap<String, JsonValue>) -> Vec<String> {
     let clean = json_str_vec(obj, "clean_stats");
     if !clean.is_empty() {
@@ -1298,6 +1379,9 @@ fn extract_entity_tags(kind: &str, scope: &str, json_val: &JsonValue) -> Vec<Str
                 if let Some(v) = json_str(obj, key) {
                     push_unique(v);
                 }
+            }
+            for t in json_str_vec(obj, "tags") {
+                push_unique(&t);
             }
         }
         "base" => {
@@ -1389,6 +1473,9 @@ fn extract_entity_tags(kind: &str, scope: &str, json_val: &JsonValue) -> Vec<Str
     }
 
     if obj.contains_key("_overlay") {
+        for t in json_str_vec(obj, "tags") {
+            push_unique(&t);
+        }
         push_unique("overlay");
     }
     tags
@@ -1425,6 +1512,11 @@ fn extract_entity_stats(kind: &str, json_val: &JsonValue) -> Vec<String> {
             if let Some(desc) = json_str(obj, "description") {
                 out.push(desc.to_string());
             }
+            for desc in json_str_vec(obj, "additional_descriptions") {
+                if !out.iter().any(|existing| existing == &desc) {
+                    out.push(desc);
+                }
+            }
             if let Some(stat_sets) = obj.get("stat_sets").and_then(JsonValue::as_array) {
                 for ss in stat_sets {
                     if let Some(lines) = ss.get("described_lines").and_then(JsonValue::as_array) {
@@ -1439,8 +1531,32 @@ fn extract_entity_stats(kind: &str, json_val: &JsonValue) -> Vec<String> {
             out
         }
         "unique" => {
-            let mut out = json_str_vec(obj, "implicit_lines");
-            out.extend(json_str_vec(obj, "explicit_lines"));
+            let mut out = Vec::new();
+            for key in [
+                "buff_lines",
+                "enchant_lines",
+                "rune_lines",
+                "implicit_lines",
+                "explicit_lines",
+            ] {
+                for line in json_str_vec(obj, key) {
+                    if !out.iter().any(|existing| existing == &line) {
+                        out.push(line);
+                    }
+                }
+            }
+            if out.is_empty()
+                && let Some(raw) = json_str(obj, "raw")
+            {
+                let name = json_str(obj, "name").unwrap_or("");
+                let base_name = json_str(obj, "base_name");
+                let (imp, exp) = extract_overlay_unique_lines_from_raw(raw, name, base_name);
+                for line in imp.into_iter().chain(exp) {
+                    if !out.iter().any(|existing| existing == &line) {
+                        out.push(line);
+                    }
+                }
+            }
             out
         }
         "base" => json_str_vec(obj, "implicit_lines"),
@@ -1539,6 +1655,11 @@ fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonValue {
         "gem" | "support" => {
             copy_if_present(&mut meta, "pob_id", "pob_id");
             copy_if_present(&mut meta, "granted_effect_id", "granted_effect_id");
+            copy_if_present(
+                &mut meta,
+                "additional_granted_effect_ids",
+                "additional_granted_effect_ids",
+            );
             copy_if_present(&mut meta, "gem_type", "gem_type");
             copy_if_present(&mut meta, "gem_family", "gem_family");
             copy_if_present(&mut meta, "tier", "tier");
@@ -1550,6 +1671,11 @@ fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonValue {
             copy_if_present(&mut meta, "cast_time", "cast_time");
             copy_if_present(&mut meta, "tag_string", "tag_string");
             copy_if_present(&mut meta, "skill_types", "skill_types");
+            copy_if_present(&mut meta, "minion_skill_types", "minion_skill_types");
+            copy_if_present(&mut meta, "ignore_minion_types", "ignore_minion_types");
+            copy_if_present(&mut meta, "support_gems_only", "support_gems_only");
+            copy_if_present(&mut meta, "cannot_be_supported", "cannot_be_supported");
+            copy_if_present(&mut meta, "is_trigger", "is_trigger");
         }
         "skill" => {
             copy_if_present(&mut meta, "is_support", "is_support");
@@ -1557,6 +1683,11 @@ fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonValue {
             copy_if_present(&mut meta, "cast_time", "cast_time");
             copy_if_present(&mut meta, "levels_count", "levels_count");
             copy_if_present(&mut meta, "skill_types", "skill_types");
+            copy_if_present(&mut meta, "minion_skill_types", "minion_skill_types");
+            copy_if_present(&mut meta, "ignore_minion_types", "ignore_minion_types");
+            copy_if_present(&mut meta, "support_gems_only", "support_gems_only");
+            copy_if_present(&mut meta, "cannot_be_supported", "cannot_be_supported");
+            copy_if_present(&mut meta, "is_trigger", "is_trigger");
         }
         "unique" => {
             copy_if_present(&mut meta, "full_name", "full_name");
@@ -1588,6 +1719,7 @@ fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonValue {
         }
         "ascendancy" => {
             copy_if_present(&mut meta, "class", "class");
+            copy_if_present(&mut meta, "base_ascendancy_id", "base_ascendancy_id");
             copy_if_present(&mut meta, "class_integer_id", "class_integer_id");
             copy_if_present(&mut meta, "class_start_node_id", "class_start_node_id");
             copy_if_present(&mut meta, "ascend_class_id", "ascend_class_id");

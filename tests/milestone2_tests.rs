@@ -1444,3 +1444,777 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
         "expected ingest hint in stderr, got: {stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 6. Audit F3 Regression Tests (C6, H8, H10, H11, H18, M6, M7, M9, L1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m2_f3_c6_m6_h18_multi_effect_gems_q20_and_minion_trigger_fields() {
+    let db = open_shared_db();
+
+    // 1. C6: Blade of Night aggregates EngulfedInDarknessPlayer (Grasp of Darkness)
+    //    stat_sets, descriptions, and unsupported coverage lines.
+    let blade_resp = db
+        .query(
+            "Blade of Night",
+            &QueryOptions {
+                kind: Some("gem".to_string()),
+                scope: None,
+                limit: 3,
+            },
+        )
+        .expect("query Blade of Night");
+    let blade = &blade_resp.hits[0];
+    assert_eq!(blade.id, "Metadata/Items/Gems/SkillGemBladeOfNight");
+    assert_eq!(
+        blade.coverage_status,
+        CoverageOverallStatus::Partial,
+        "C6: Blade of Night must NOT falsely report full coverage"
+    );
+    assert!(
+        blade.coverage_counts.none >= 1,
+        "C6: Blade of Night must include unmapped line from EngulfedInDarknessPlayer: {:?}",
+        blade.coverage_lines
+    );
+    assert!(
+        blade
+            .coverage_lines
+            .iter()
+            .any(|l| l.line.contains("Remnants last for") && l.status == "none"),
+        "expected unmapped Remnants duration line on Blade of Night: {:?}",
+        blade.coverage_lines
+    );
+    assert!(
+        blade.stats.iter().any(|s| s.contains("Engulfed in Darkness")),
+        "expected Grasp of Darkness description/stats on Blade of Night: {:?}",
+        blade.stats
+    );
+    let blade_row = db
+        .get_entity("gem", "Metadata/Items/Gems/SkillGemBladeOfNight", "")
+        .expect("get Blade of Night")
+        .expect("Blade of Night exists");
+    assert_eq!(
+        blade_row.json["stat_sets"].as_array().map(Vec::len),
+        Some(3),
+        "Blade of Night should have 3 aggregated stat_sets (Normal Strikes, Ambushing, Grasp of Darkness)"
+    );
+
+    // 2. C6 + M6: Armour Piercing Rounds aggregates ArmourPiercingBoltsPlayer (Projectile)
+    //    + ArmourPiercingBoltsAmmoPlayer (Ammunition) and Q20 Armour Break stat.
+    let apr_resp = db
+        .query(
+            "Armour Piercing Rounds",
+            &QueryOptions {
+                kind: Some("gem".to_string()),
+                scope: None,
+                limit: 3,
+            },
+        )
+        .expect("query Armour Piercing Rounds");
+    let apr = &apr_resp.hits[0];
+    assert_eq!(apr.id, "Metadata/Items/Gem/SkillGemArmourPiercingRounds");
+    assert_eq!(
+        apr.coverage_status,
+        CoverageOverallStatus::Partial,
+        "C6/M6: Armour Piercing Rounds must include Q20 unmapped Armour Break stat"
+    );
+    assert!(
+        apr.stats.iter().any(|s| s.contains("Hits Break") && s.contains("Armour")),
+        "C6: Armour Piercing Rounds must surface Projectile stat_set lines: {:?}",
+        apr.stats
+    );
+    assert!(
+        apr.stats.iter().any(|s| s.contains("Bolts loaded per clip")),
+        "C6: Armour Piercing Rounds must retain Ammunition stat_set lines: {:?}",
+        apr.stats
+    );
+    let apr_row = db
+        .get_entity("gem", "Metadata/Items/Gem/SkillGemArmourPiercingRounds", "")
+        .expect("get APR")
+        .expect("APR exists");
+    assert_eq!(apr_row.json["stat_sets"].as_array().map(Vec::len), Some(2));
+    let apr_skill_types: Vec<&str> = apr_row.json["skill_types"]
+        .as_array()
+        .expect("skill_types")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(
+        apr_skill_types.contains(&"Projectile") && apr_skill_types.contains(&"CrossbowSkill"),
+        "C6: active multi-effect gem must expose Projectile/CrossbowSkill types: {apr_skill_types:?}"
+    );
+
+    // 3. M6: All 12 endgame gems with unmapped Q20 qualityStats must NOT report full coverage.
+    let m6_gems = [
+        "Comet",
+        "Frostbolt",
+        "Rolling Magma",
+        "Falling Thunder",
+        "Armour Breaker",
+        "Snap",
+        "Fangs of Frost",
+        "Rolling Slam",
+        "Seismic Cry",
+        "Mortar Cannon",
+        "Skeletal Cleric",
+        "Scapegoat",
+    ];
+    for gem_name in m6_gems {
+        let resp = db
+            .query(
+                gem_name,
+                &QueryOptions {
+                    kind: Some("gem".to_string()),
+                    scope: None,
+                    limit: 5,
+                },
+            )
+            .unwrap_or_else(|e| panic!("query {gem_name} failed: {e}"));
+        let hit = resp
+            .hits
+            .iter()
+            .find(|h| h.name == gem_name)
+            .unwrap_or_else(|| panic!("expected gem '{gem_name}' in query hits"));
+        assert_ne!(
+            hit.coverage_status,
+            CoverageOverallStatus::Full,
+            "M6: gem '{gem_name}' has unmapped Q20 qualityStats and must not report Full"
+        );
+        assert!(
+            hit.coverage_counts.none >= 1,
+            "M6: gem '{gem_name}' expected >=1 unmapped Q20 line, got {:?}",
+            hit.coverage_counts
+        );
+    }
+
+    // 4. H18: minion_skill_types, ignore_minion_types, support_gems_only,
+    //    cannot_be_supported, and is_trigger are dumped cleanly on gems, supports, and skills.
+    let sniper = db
+        .get_entity("gem", "Metadata/Items/Gems/SkillGemSkeletalSniper", "")
+        .expect("get Skeletal Sniper")
+        .expect("Skeletal Sniper exists");
+    let sniper_mst: Vec<&str> = sniper.json["minion_skill_types"]
+        .as_array()
+        .expect("minion_skill_types array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(
+        sniper_mst.contains(&"Projectile") && sniper_mst.contains(&"Attack"),
+        "H18: Skeletal Sniper must expose minion_skill_types: {sniper_mst:?}"
+    );
+
+    let barbs = db
+        .get_entity("support", "Metadata/Items/Gem/SupportGemBarbs", "")
+        .expect("get Barbs I")
+        .expect("Barbs I exists");
+    assert_eq!(barbs.json["ignore_minion_types"].as_bool(), Some(true));
+    assert_eq!(barbs.json["cannot_be_supported"].as_bool(), Some(false));
+    assert_eq!(barbs.json["support_gems_only"].as_bool(), Some(false));
+    assert_eq!(barbs.json["is_trigger"].as_bool(), Some(false));
+    let barbs_effects = barbs.json["granted_effects"]
+        .as_array()
+        .expect("Barbs I granted_effects");
+    assert!(
+        barbs_effects.iter().any(|e| {
+            e["id"].as_str() == Some("TriggeredBarbsPlayer")
+                && e["cannot_be_supported"].as_bool() == Some(true)
+        }),
+        "H18: Barbs I triggered sub-effect must preserve cannot_be_supported=true: {barbs_effects:?}"
+    );
+
+    let coc_sup = db
+        .get_entity("skill", "SupportMetaCastOnCritPlayer", "")
+        .expect("get SupportMetaCastOnCritPlayer")
+        .expect("SupportMetaCastOnCritPlayer exists");
+    assert_eq!(coc_sup.json["is_trigger"].as_bool(), Some(true));
+
+    let conn = db.connection();
+    let count_flag = |field: &str| -> i64 {
+        conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM entities \
+                 WHERE kind IN ('gem', 'support', 'skill') \
+                   AND json_extract(json, '$.{field}') = 1"
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .expect("count flag")
+    };
+    assert_eq!(count_flag("ignore_minion_types"), 176);
+    assert_eq!(count_flag("cannot_be_supported"), 6);
+    assert_eq!(count_flag("is_trigger"), 18);
+    let mst_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM entities \
+             WHERE kind IN ('gem', 'support', 'skill') \
+               AND json_array_length(json_extract(json, '$.minion_skill_types')) > 0",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count minion_skill_types");
+    assert!(
+        mst_count >= 49,
+        "H18: expected >= 49 entities with minion_skill_types, got {mst_count}"
+    );
+}
+
+#[test]
+fn m2_f3_h8_passive_coverage_entropy_natural_essence_and_zero_mod_extra() {
+    let db = open_shared_db();
+
+    // 1. Clean Witch override 64046 (Entropy) must NOT leak base Principal Infusion unknown/extra flags.
+    let entropy = db
+        .inspect_node("64046", Some("Witch"))
+        .expect("inspect 64046 Witch");
+    assert_eq!(entropy.name, "Entropy");
+    assert!(entropy.override_applied);
+    assert_eq!(entropy.resolved_scope, "Witch");
+    assert_eq!(entropy.coverage_status, CoverageOverallStatus::Full);
+    assert!(
+        !entropy.coverage_flags.unknown && !entropy.coverage_flags.extra,
+        "H8: Entropy (Witch 64046) leaked stale flags: {:?}",
+        entropy.coverage_flags
+    );
+
+    // 2. Clean Druid override 5777 (Natural Essence) must NOT leak base extra flag.
+    let natural_essence = db
+        .inspect_node("5777", Some("Druid"))
+        .expect("inspect 5777 Druid");
+    assert_eq!(natural_essence.name, "Natural Essence");
+    assert!(natural_essence.override_applied);
+    assert_eq!(natural_essence.resolved_scope, "Druid");
+    assert_eq!(natural_essence.coverage_status, CoverageOverallStatus::Full);
+    assert!(
+        !natural_essence.coverage_flags.unknown && !natural_essence.coverage_flags.extra,
+        "H8: Natural Essence (Druid 5777) leaked stale flags: {:?}",
+        natural_essence.coverage_flags
+    );
+
+    // 3. Zero-mod `m.extra` node 31288 (Impale Magnitude) must classify as `none` (unknown=true, extra=false),
+    //    matching F1's `lua/pob2_worker.lua`.
+    let impale_mag = db
+        .inspect_node("31288", None)
+        .expect("inspect 31288 Impale Magnitude");
+    assert_eq!(impale_mag.name, "Impale Magnitude");
+    assert_eq!(impale_mag.coverage_status, CoverageOverallStatus::None);
+    assert_eq!(impale_mag.coverage_counts.none, 1);
+    assert_eq!(impale_mag.coverage_counts.partial, 0);
+    assert!(impale_mag.coverage_flags.unknown);
+    assert!(!impale_mag.coverage_flags.extra);
+
+    // 4. Every single passive row in `data/poe2.db` must have coverage_summary flags matching
+    //    its actual `coverage` table rows (0 metatable leaks across all 5,656 passive rows).
+    let mut stmt = db
+        .connection()
+        .prepare("SELECT id, scope, json FROM entities WHERE kind = 'passive'")
+        .expect("prepare passive scan");
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("query passives")
+        .collect::<Result<_, _>>()
+        .expect("collect passives");
+    assert_eq!(rows.len(), 5_422 + 221 + 13);
+    for (id, scope, json_str) in rows {
+        let val: JsonValue = serde_json::from_str(&json_str).expect("parse passive json");
+        let cs = &val["coverage_summary"];
+        let cov = db.entity_coverage("passive", &id, &scope).expect("cov");
+        let (_status, counts) = summarize_coverage(&cov);
+        assert_eq!(
+            cs["unknown"].as_bool().unwrap_or(false),
+            counts.none > 0,
+            "H8 mismatch on passive {id} (scope={scope:?}): summary={cs}, counts={counts:?}"
+        );
+        assert_eq!(
+            cs["extra"].as_bool().unwrap_or(false),
+            counts.partial > 0,
+            "H8 mismatch on passive {id} (scope={scope:?}): summary={cs}, counts={counts:?}"
+        );
+    }
+}
+
+#[test]
+fn m2_f3_h11_m7_unique_buff_lines_multi_variants_and_exclusive_mods() {
+    let db = open_shared_db();
+
+    // 1. H11: Unique Charms surface `buffModLines` (`buff_lines`) in FTS5 search and `stats`.
+    let poison_resp = db
+        .query(
+            "Immune to Poison",
+            &QueryOptions {
+                kind: Some("unique".to_string()),
+                scope: None,
+                limit: 5,
+            },
+        )
+        .expect("query Immune to Poison");
+    let arakaali = poison_resp
+        .hits
+        .iter()
+        .find(|h| h.id == "Arakaali's Gift, Antidote Charm")
+        .expect("H11: Arakaali's Gift must be discoverable via 'Immune to Poison'");
+    assert!(
+        arakaali.stats.iter().any(|s| s == "Immune to Poison"),
+        "H11: Arakaali's Gift stats must include buff_line 'Immune to Poison': {:?}",
+        arakaali.stats
+    );
+
+    let stun_resp = db
+        .query(
+            "Cannot be Stunned",
+            &QueryOptions {
+                kind: Some("unique".to_string()),
+                scope: None,
+                limit: 5,
+            },
+        )
+        .expect("query Cannot be Stunned");
+    assert!(
+        stun_resp
+            .hits
+            .iter()
+            .any(|h| h.id == "For Utopia, Stone Charm"
+                && h.stats.iter().any(|s| s == "Cannot be Stunned")),
+        "H11: For Utopia must be discoverable via 'Cannot be Stunned': {:?}",
+        stun_resp.hits.iter().map(|h| &h.id).collect::<Vec<_>>()
+    );
+
+    // All 12 Unique Charms must have non-empty `buff_lines`.
+    let mut charm_stmt = db
+        .connection()
+        .prepare(
+            "SELECT id, json_array_length(json_extract(json, '$.buff_lines')) \
+             FROM entities WHERE kind = 'unique' AND json_extract(json, '$.item_type') = 'Charm'",
+        )
+        .expect("prepare charms");
+    let charm_rows: Vec<(String, i64)> = charm_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query charms")
+        .collect::<Result<_, _>>()
+        .expect("collect charms");
+    assert_eq!(charm_rows.len(), 12, "expected 12 Unique Charms");
+    assert!(
+        charm_rows.iter().all(|(_, len)| *len >= 1),
+        "all 12 Unique Charms must capture buff_lines: {charm_rows:?}"
+    );
+
+    // 2. H11: Non-legacy multi-option variants are preserved while legacy versions are excluded.
+    let prism = db
+        .get_entity("unique", "Prism of Belief, Diamond", "")
+        .expect("get Prism of Belief")
+        .expect("Prism of Belief exists");
+    let prism_exp_len = prism.json["explicit_lines"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    assert!(
+        prism_exp_len >= 400,
+        "H11: Prism of Belief must preserve non-legacy variants, got {prism_exp_len}"
+    );
+
+    let atd = db
+        .get_entity("unique", "Against the Darkness, Time-Lost Diamond", "")
+        .expect("get Against the Darkness")
+        .expect("Against the Darkness exists");
+    assert_eq!(
+        atd.json["explicit_lines"].as_array().map(Vec::len),
+        Some(23),
+        "H11: Against the Darkness must preserve all 23 non-legacy variants"
+    );
+
+    let cm = db
+        .get_entity("unique", "Controlled Metamorphosis, Diamond", "")
+        .expect("get Controlled Metamorphosis")
+        .expect("Controlled Metamorphosis exists");
+    let cm_exp: Vec<&str> = cm.json["explicit_lines"]
+        .as_array()
+        .expect("explicit_lines")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(
+        cm_exp.len(),
+        10,
+        "Controlled Metamorphosis should include all 8 ring variants + 2 current lines: {cm_exp:?}"
+    );
+    assert!(
+        !cm_exp.iter().any(|l| l.contains("Chaos Resistance")),
+        "Controlled Metamorphosis must exclude legacy Pre-0.4.0 version line: {cm_exp:?}"
+    );
+
+    let mageblood = db
+        .get_entity("unique", "Mageblood, Utility Belt", "")
+        .expect("get Mageblood")
+        .expect("Mageblood exists");
+    assert!(
+        mageblood.json["explicit_lines"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0)
+            >= 15,
+        "Mageblood 'Legacy of ...' modifiers must NOT be mistaken for legacy patch variants"
+    );
+
+    // 3. M7: `Exclusive` item mods (6,427) are ingested and searchable under scope `Exclusive`.
+    assert_eq!(
+        shared_index().report.counts.mods_by_category.get("Exclusive"),
+        Some(&6_427),
+        "M7: expected 6,427 Exclusive mods"
+    );
+    let excl_resp = db
+        .query(
+            "Armour also applies to Chaos Damage",
+            &QueryOptions {
+                kind: Some("mod".to_string()),
+                scope: Some("Exclusive".to_string()),
+                limit: 5,
+            },
+        )
+        .expect("query Exclusive mod");
+    assert!(
+        !excl_resp.hits.is_empty() && excl_resp.hits.iter().all(|h| h.scope == "Exclusive"),
+        "M7: Exclusive mod query must return Exclusive hits"
+    );
+}
+
+#[test]
+fn m2_f3_m9_witch3b_metadata_and_class_ranked_marked_for_death() {
+    let paths = workspace_paths();
+    let db = open_shared_db();
+    let db_arg = shared_index().db_path.to_str().expect("utf8 db path");
+
+    // 1. M9: Witch3b (Abyssal Lich) derives node_count=19 and start_node_id=23710 from Witch3.
+    let witch3b = db
+        .get_entity("ascendancy", "Witch3b", "Witch")
+        .expect("get Witch3b")
+        .expect("Witch3b exists");
+    assert_eq!(witch3b.json["node_count"].as_u64(), Some(19));
+    assert_eq!(witch3b.json["start_node_id"].as_u64(), Some(23_710));
+    assert_eq!(witch3b.json["base_ascendancy_id"].as_str(), Some("Witch3"));
+    assert_eq!(
+        witch3b.json["override_pairs"]
+            .as_object()
+            .map(serde_json::Map::len),
+        Some(13)
+    );
+    assert!(
+        witch3b.json["coverage_summary"]["full"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "Witch3b coverage_summary should include shared + overridden nodes"
+    );
+
+    let asc_resp = db
+        .query(
+            "Abyssal Lich",
+            &QueryOptions {
+                kind: Some("ascendancy".to_string()),
+                scope: Some("Witch".to_string()),
+                limit: 1,
+            },
+        )
+        .expect("query Abyssal Lich");
+    assert_eq!(asc_resp.hits[0].metadata["node_count"].as_u64(), Some(19));
+    assert_eq!(
+        asc_resp.hits[0].metadata["start_node_id"].as_u64(),
+        Some(23_710)
+    );
+
+    // 2. M9: `Marked for Death --class Witch` returns generic 36976 over foreign Shadow1 20159.
+    let mfd_witch = db
+        .inspect_node("Marked for Death", Some("Witch"))
+        .expect("Marked for Death Witch");
+    assert_eq!(
+        mfd_witch.node_id, 36_976,
+        "M9: Witch must resolve generic Marked for Death (36976), not foreign Shadow1 (20159)"
+    );
+    assert!(mfd_witch.ascendancy_id.is_none());
+    assert!(
+        mfd_witch.other_matches.iter().any(|m| m.node_id == 20_159),
+        "foreign Shadow1 match should remain visible in other_matches"
+    );
+
+    // Shadow1 (Assassin) prefers its own Shadow1 ascendancy notable 20159.
+    let mfd_assassin = db
+        .inspect_node("Marked for Death", Some("Assassin"))
+        .expect("Marked for Death Assassin");
+    assert_eq!(mfd_assassin.node_id, 20_159);
+    assert_eq!(mfd_assassin.ascendancy_id.as_deref(), Some("Shadow1"));
+
+    // Shadow2 (Infiltrator) cannot take Shadow1 20159, so it prefers generic 36976.
+    let mfd_infiltrator = db
+        .inspect_node("Marked for Death", Some("Infiltrator"))
+        .expect("Marked for Death Infiltrator");
+    assert_eq!(mfd_infiltrator.node_id, 36_976);
+
+    // CLI check: `poe2lab node "Marked for Death" --class Witch --json`
+    let cli_out = Command::new(poe2lab_bin())
+        .args([
+            "--root",
+            paths.root.to_str().unwrap(),
+            "node",
+            "Marked for Death",
+            "--class",
+            "Witch",
+            "--db",
+            db_arg,
+            "--json",
+        ])
+        .output()
+        .expect("run poe2lab node Marked for Death --class Witch --json");
+    assert!(
+        cli_out.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_insp: NodeInspection =
+        serde_json::from_slice(&cli_out.stdout).expect("parse CLI NodeInspection");
+    assert_eq!(cli_insp.node_id, 36_976);
+}
+
+#[test]
+fn m2_f3_h10_l1_overlay_precedence_validation_stats_and_schema_version() {
+    let paths = workspace_paths();
+    let dir = tempdir().expect("tempdir");
+
+    // 1. H10: Invalid calendar date (`2026-99-99`) is rejected before Lua runs.
+    let bad_date_overlay = dir.path().join("bad_date.toml");
+    fs::write(
+        &bad_date_overlay,
+        r#"
+schema_version = 1
+target_patch = "1.0"
+
+[[entities]]
+kind = "unique"
+id = "Bad Date Dagger, Glass Shank"
+name = "Bad Date Dagger"
+source_url = "https://poe2db.tw/us/Bad_Date_Dagger"
+verified_on = "2026-99-99"
+
+[entities.payload]
+base_name = "Glass Shank"
+"#,
+    )
+    .expect("write bad date overlay");
+    let err = run_ingest(
+        &paths,
+        &IngestOptions {
+            db_path: Some(dir.path().join("should_not_exist_1.db")),
+            overlay_path: Some(bad_date_overlay),
+        },
+    )
+    .expect_err("invalid calendar date must be rejected")
+    .to_string();
+    assert!(
+        err.contains("2026-99-99"),
+        "expected invalid date error, got: {err}"
+    );
+
+    // 2. H10: Duplicate overlay keys are rejected before Lua runs.
+    let dup_overlay = dir.path().join("dup.toml");
+    fs::write(
+        &dup_overlay,
+        r#"
+schema_version = 1
+target_patch = "1.0"
+
+[[entities]]
+kind = "unique"
+id = "Dup Unique, Kris"
+name = "Dup Unique"
+source_url = "https://poe2db.tw/us/Dup_Unique"
+verified_on = "2026-12-12"
+
+[entities.payload]
+base_name = "Kris"
+
+[[entities]]
+kind = "unique"
+id = "Dup Unique, Kris"
+name = "Dup Unique Copy"
+source_url = "https://poe2db.tw/us/Dup_Unique"
+verified_on = "2026-12-12"
+
+[entities.payload]
+base_name = "Kris"
+"#,
+    )
+    .expect("write dup overlay");
+    let err = run_ingest(
+        &paths,
+        &IngestOptions {
+            db_path: Some(dir.path().join("should_not_exist_2.db")),
+            overlay_path: Some(dup_overlay),
+        },
+    )
+    .expect_err("duplicate overlay key must be rejected")
+    .to_string();
+    assert!(
+        err.contains("duplicate"),
+        "expected duplicate key error, got: {err}"
+    );
+
+    // 3. H10: Full ingest with (a) scoped overlay Astramentis (upstream base MUST win,
+    //    no duplicate row) and (b) documented-template unique using `raw` + `body` + `tags`
+    //    (MUST synthesize `implicit_lines`, `explicit_lines`, `tags` for query & synergy).
+    let overlay_path = dir.path().join("patch_1_0_test.toml");
+    fs::write(
+        &overlay_path,
+        r#"
+schema_version = 1
+target_patch = "1.0"
+
+[[entities]]
+kind = "unique"
+id = "Astramentis, Stellar Amulet"
+name = "Astramentis Scoped Overlay Attempt"
+scope = "custom"
+source_url = "https://poe2db.tw/us/Astramentis"
+verified_on = "2026-12-12"
+
+[entities.payload]
+base_name = "Stellar Amulet"
+category = "amulet"
+raw = """
+Astramentis
+Stellar Amulet
++999 to all Attributes
+"""
+
+[[entities]]
+kind = "unique"
+id = "Nightveil Dirk, Glass Shank"
+name = "Nightveil Dirk"
+source_url = "https://poe2db.tw/us/Nightveil_Dirk"
+verified_on = "2026-12-12"
+tags = ["dagger", "unique", "poison"]
+body = "Adds 10 to 20 Chaos Damage"
+
+[entities.payload]
+base_name = "Glass Shank"
+category = "dagger"
+raw = """
+Nightveil Dirk
+Glass Shank
+Implicits: 1
++10 to Dexterity
+{tags:chaos}Adds 10 to 20 Chaos Damage
+Hits with this Weapon inflict Poison
+"""
+
+[[entities.coverage]]
+line = "Adds 10 to 20 Chaos Damage"
+status = "full"
+"#,
+    )
+    .expect("write test overlay");
+
+    let db_path = dir.path().join("poe2_overlay_f3.db");
+    let report = run_ingest(
+        &paths,
+        &IngestOptions {
+            db_path: Some(db_path.clone()),
+            overlay_path: Some(overlay_path),
+        },
+    )
+    .expect("run_ingest with F3 test overlay");
+
+    assert_eq!(report.overlay.total_entries, 2);
+    assert_eq!(report.overlay.applied, 1);
+    assert_eq!(report.overlay.superseded, 1);
+    assert_eq!(
+        report.overlay.superseded_ids,
+        vec!["unique:Astramentis, Stellar Amulet".to_string()]
+    );
+
+    let db = IndexDb::open_readonly(&db_path).expect("open overlay test db");
+
+    // Scoped Astramentis overlay must NOT duplicate upstream Astramentis.
+    let astra_count: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM entities WHERE kind = 'unique' AND id = 'Astramentis, Stellar Amulet'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count Astramentis");
+    assert_eq!(
+        astra_count, 1,
+        "H10: scoped overlay Astramentis must be superseded by upstream base Astramentis"
+    );
+
+    // Nightveil Dirk must have synthesized implicit_lines, explicit_lines, and tags in both
+    // the stored JSON (for synergy) and `poe2lab query` results.
+    let dirk_row = db
+        .get_entity("unique", "Nightveil Dirk, Glass Shank", "")
+        .expect("get Nightveil Dirk")
+        .expect("Nightveil Dirk exists");
+    assert_eq!(
+        dirk_row.json["implicit_lines"],
+        serde_json::json!(["+10 to Dexterity"])
+    );
+    assert_eq!(
+        dirk_row.json["explicit_lines"],
+        serde_json::json!([
+            "Adds 10 to 20 Chaos Damage",
+            "Hits with this Weapon inflict Poison"
+        ])
+    );
+
+    let dirk_resp = db
+        .query(
+            "Nightveil Dirk",
+            &QueryOptions {
+                kind: Some("unique".to_string()),
+                scope: None,
+                limit: 3,
+            },
+        )
+        .expect("query Nightveil Dirk");
+    assert_eq!(dirk_resp.hits.len(), 1);
+    let dirk_hit = &dirk_resp.hits[0];
+    assert!(
+        dirk_hit.stats.iter().any(|s| s == "+10 to Dexterity")
+            && dirk_hit
+                .stats
+                .iter()
+                .any(|s| s == "Adds 10 to 20 Chaos Damage")
+            && dirk_hit
+                .stats
+                .iter()
+                .any(|s| s == "Hits with this Weapon inflict Poison"),
+        "H10: overlay unique must expose synthesized stats in query: {:?}",
+        dirk_hit.stats
+    );
+    assert!(
+        dirk_hit.tags.iter().any(|t| t == "poison")
+            && dirk_hit.tags.iter().any(|t| t == "dagger")
+            && dirk_hit.tags.iter().any(|t| t == "overlay"),
+        "H10: overlay unique must expose tags in query: {:?}",
+        dirk_hit.tags
+    );
+
+    // 4. L1: `IndexDb::open_readonly` rejects databases with unsupported `meta.schema_version`.
+    drop(db);
+    let rw = IndexDb::open_readwrite(&db_path).expect("open rw");
+    rw.connection()
+        .execute(
+            "UPDATE meta SET value = '999' WHERE key = 'schema_version'",
+            [],
+        )
+        .expect("tamper schema_version");
+    drop(rw);
+
+    let schema_err = IndexDb::open_readonly(&db_path)
+        .err()
+        .expect("L1: open_readonly must reject schema_version=999")
+        .to_string();
+    assert!(
+        schema_err.contains("schema_version") && schema_err.contains("999"),
+        "expected schema_version mismatch error, got: {schema_err}"
+    );
+}

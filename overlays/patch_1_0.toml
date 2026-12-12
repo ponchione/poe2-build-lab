@@ -9,8 +9,13 @@
 #   - Every entry MUST cite a verifiable `source_url` (e.g. poe2db.tw or official 1.0 patch notes)
 #     and a `verified_on` ISO date (`YYYY-MM-DD`). Never add guessed or pre-training-memory stats.
 #   - Upstream-wins merge rule: whenever pinned upstream already contains an entity with the same
-#     `(kind, id)` (for the matching scope or base scope), upstream wins automatically during
-#     `poe2lab ingest` and the overlay entry is recorded as superseded rather than overwriting it.
+#     `(kind, id)` (matching `scope`, or base `scope = ""` for non-passive entities), upstream wins
+#     automatically during `poe2lab ingest` and the overlay entry is recorded as superseded rather
+#     than overwriting or duplicating it.
+#   - Duplicate keys and invalid calendar dates (`YYYY-MM-DD`) are rejected during validation.
+#   - `explicit_lines` (and `implicit_lines` when `Implicits: N` is present) and `tags` are
+#     automatically synthesized from `payload.raw` / `body` / `tags` when not explicitly provided,
+#     so overlay entries surface cleanly in `poe2lab query` and `poe2lab synergy`.
 #
 # Entry schema:
 # [[entities]]

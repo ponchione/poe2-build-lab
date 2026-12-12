@@ -264,6 +264,14 @@ local function extract_granted_effect_details(ge, gem_for_display)
 		quality = 0,
 		gemData = gem_for_display,
 	}
+	local has_quality_stats = type(ge.qualityStats) == "table" and #ge.qualityStats > 0
+	local q20_instance = has_quality_stats
+			and {
+				level = default_lvl,
+				quality = 20,
+				gemData = gem_for_display,
+			}
+		or nil
 
 	local stat_sets_out = json_array()
 	local coverage_lines = json_array()
@@ -286,8 +294,26 @@ local function extract_granted_effect_details(ge, gem_for_display)
 
 		local described_lines = json_array()
 		local describe_error = nil
+		local set_label = (stat_set.label and stat_set.label ~= "" and tostring(stat_set.label))
+			or (ge.name and tostring(ge.name))
+			or (ge.id and tostring(ge.id))
+			or ""
 
 		if describe_stats and stat_set.statDescriptionScope then
+			local local_map = stat_set.statMap
+			local seen_stats = {}
+			local seen_lines = {}
+
+			local function is_stat_mapped(stat_name)
+				if not stat_name then
+					return false
+				end
+				if local_map and rawget(local_map, stat_name) ~= nil then
+					return true
+				end
+				return skill_stat_map[stat_name] ~= nil
+			end
+
 			local ok_stats, stats = pcall(
 				calcLib.buildSkillInstanceStats,
 				display_instance,
@@ -303,20 +329,15 @@ local function extract_granted_effect_details(ge, gem_for_display)
 				)
 				if ok_desc and type(descriptions) == "table" then
 					line_map = line_map or {}
-					local local_map = stat_set.statMap
-					local set_label = tostring(stat_set.label or "")
 					for _, line in ipairs(descriptions) do
 						local line_str = tostring(line)
 						described_lines[#described_lines + 1] = line_str
+						seen_lines[line_str] = true
 						local stat_name = line_map[line]
-						local mapped = false
 						if stat_name then
-							if local_map and rawget(local_map, stat_name) ~= nil then
-								mapped = true
-							elseif skill_stat_map[stat_name] ~= nil then
-								mapped = true
-							end
+							seen_stats[stat_name] = true
 						end
+						local mapped = is_stat_mapped(stat_name)
 						coverage_lines[#coverage_lines + 1] = {
 							line = line_str,
 							status = mapped and "full" or "none",
@@ -330,10 +351,55 @@ local function extract_granted_effect_details(ge, gem_for_display)
 			else
 				describe_error = tostring(stats)
 			end
+
+			-- M6: Also evaluate `ge.qualityStats` at Q20 so endgame gems with unmapped
+			-- quality stats never falsely report `full` coverage.
+			if q20_instance then
+				local ok_q20_stats, q20_stats = pcall(
+					calcLib.buildSkillInstanceStats,
+					q20_instance,
+					ge,
+					stat_set,
+					false
+				)
+				if ok_q20_stats and type(q20_stats) == "table" then
+					local ok_q20_desc, q20_descriptions, q20_line_map = pcall(
+						describe_stats,
+						q20_stats,
+						stat_set.statDescriptionScope
+					)
+					if ok_q20_desc and type(q20_descriptions) == "table" then
+						q20_line_map = q20_line_map or {}
+						for _, line in ipairs(q20_descriptions) do
+							local line_str = tostring(line)
+							local stat_name = q20_line_map[line]
+							local is_new = (stat_name and not seen_stats[stat_name])
+								or (not stat_name and not seen_lines[line_str])
+							if is_new then
+								if stat_name then
+									seen_stats[stat_name] = true
+								end
+								if not seen_lines[line_str] then
+									seen_lines[line_str] = true
+									described_lines[#described_lines + 1] = line_str
+								end
+								local mapped = is_stat_mapped(stat_name)
+								coverage_lines[#coverage_lines + 1] = {
+									line = line_str,
+									status = mapped and "full" or "none",
+									stat = stat_name and tostring(stat_name) or nil,
+									stat_set = set_label,
+								}
+							end
+						end
+					end
+				end
+			end
 		end
 
 		stat_sets_out[#stat_sets_out + 1] = {
-			label = tostring(stat_set.label or ""),
+			granted_effect_id = ge.id and tostring(ge.id) or nil,
+			label = set_label,
 			stat_description_scope = stat_set.statDescriptionScope and tostring(stat_set.statDescriptionScope) or nil,
 			base_flags = sorted_true_keys(stat_set.baseFlags),
 			stats = stats_arr,
@@ -369,6 +435,9 @@ local function extract_granted_effect_details(ge, gem_for_display)
 	end
 
 	return {
+		id = ge.id and tostring(ge.id) or nil,
+		name = ge.name and tostring(ge.name) or nil,
+		is_support = not not ge.support,
 		levels_count = levels_count,
 		default_level = default_lvl,
 		level_1 = summarize_level(levels[1]),
@@ -379,12 +448,32 @@ local function extract_granted_effect_details(ge, gem_for_display)
 		from_item = not not ge.fromItem,
 		gem_family = gem_family,
 		skill_types = decode_skill_type_set(ge.skillTypes),
+		minion_skill_types = decode_skill_type_set(ge.minionSkillTypes),
 		require_skill_types = decode_skill_type_list(ge.requireSkillTypes),
 		exclude_skill_types = decode_skill_type_list(ge.excludeSkillTypes),
 		add_skill_types = decode_skill_type_list(ge.addSkillTypes),
+		ignore_minion_types = not not ge.ignoreMinionTypes,
+		support_gems_only = not not ge.supportGemsOnly,
+		cannot_be_supported = not not ge.cannotBeSupported,
+		is_trigger = not not ge.isTrigger,
 		stat_sets = stat_sets_out,
 		coverage_lines = coverage_lines,
 	}
+end
+
+local function merge_sorted_string_arrays(arrays)
+	local seen = {}
+	local list = {}
+	for _, arr in ipairs(arrays) do
+		for _, val in ipairs(arr or {}) do
+			if not seen[val] then
+				seen[val] = true
+				list[#list + 1] = val
+			end
+		end
+	end
+	table.sort(list)
+	return json_array(list)
 end
 
 local function dump_gems_and_skills()
@@ -420,7 +509,92 @@ local function dump_gems_and_skills()
 			idx = idx + 1
 		end
 
-		local ge_info = ge and extract_granted_effect_details(ge, gem) or nil
+		-- C6: Collect all granted effects from `gem.grantedEffectList` (matching
+		-- `lua/pob2_worker.lua:collect_gem_coverage`) so multi-effect gems aggregate
+		-- all stat_sets, coverage_lines, descriptions, and per-effect compatibility info.
+		local effects = {}
+		local seen_effects = {}
+		local function add_effect(eff)
+			if type(eff) == "table" then
+				local key = eff.id or eff
+				if not seen_effects[key] then
+					seen_effects[key] = true
+					effects[#effects + 1] = eff
+				end
+			end
+		end
+		if type(gem.grantedEffectList) == "table" then
+			for _, eff in ipairs(gem.grantedEffectList) do
+				add_effect(eff)
+			end
+		end
+		add_effect(ge)
+
+		local primary_info = nil
+		local is_support = not not (ge and ge.support)
+		local all_stat_sets = json_array()
+		local all_coverage_lines = json_array()
+		local granted_effects_out = json_array()
+		local active_skill_type_lists = {}
+		local active_minion_type_lists = {}
+		local descriptions_seen = {}
+		local primary_desc = nil
+		local additional_descriptions = json_array()
+
+		for _, eff in ipairs(effects) do
+			local info = extract_granted_effect_details(eff, gem)
+			if eff == ge then
+				primary_info = info
+			end
+			for _, ss in ipairs(info.stat_sets) do
+				all_stat_sets[#all_stat_sets + 1] = ss
+			end
+			for _, cl in ipairs(info.coverage_lines) do
+				all_coverage_lines[#all_coverage_lines + 1] = cl
+			end
+			if info.description and info.description ~= "" and not descriptions_seen[info.description] then
+				descriptions_seen[info.description] = true
+				if eff == ge and primary_desc == nil then
+					primary_desc = info.description
+				elseif primary_desc == nil then
+					primary_desc = info.description
+				else
+					additional_descriptions[#additional_descriptions + 1] = info.description
+				end
+			end
+			if not is_support and not info.is_support then
+				active_skill_type_lists[#active_skill_type_lists + 1] = info.skill_types
+				active_minion_type_lists[#active_minion_type_lists + 1] = info.minion_skill_types
+			end
+			granted_effects_out[#granted_effects_out + 1] = {
+				id = info.id,
+				name = info.name,
+				is_support = info.is_support,
+				skill_types = info.skill_types,
+				minion_skill_types = info.minion_skill_types,
+				require_skill_types = info.require_skill_types,
+				exclude_skill_types = info.exclude_skill_types,
+				add_skill_types = info.add_skill_types,
+				ignore_minion_types = info.ignore_minion_types,
+				support_gems_only = info.support_gems_only,
+				cannot_be_supported = info.cannot_be_supported,
+				is_trigger = info.is_trigger,
+			}
+		end
+
+		if not primary_info and ge then
+			primary_info = extract_granted_effect_details(ge, gem)
+		end
+
+		local skill_types_out
+		local minion_skill_types_out
+		if not is_support and #active_skill_type_lists > 0 then
+			skill_types_out = merge_sorted_string_arrays(active_skill_type_lists)
+			minion_skill_types_out = merge_sorted_string_arrays(active_minion_type_lists)
+		else
+			skill_types_out = primary_info and primary_info.skill_types or json_array()
+			minion_skill_types_out = primary_info and primary_info.minion_skill_types or json_array()
+		end
 
 		gems_out[#gems_out + 1] = {
 			id = tostring(gem.gameId or pob_id),
@@ -433,26 +607,33 @@ local function dump_gems_and_skills()
 			gem_type = gem.gemType and tostring(gem.gemType) or nil,
 			gem_family = gem.gemFamily and tostring(gem.gemFamily) or nil,
 			tier = is_finite_number(gem.Tier) and gem.Tier or nil,
-			is_support = not not (ge and ge.support),
+			is_support = is_support,
 			req_str = gem.reqStr or 0,
 			req_dex = gem.reqDex or 0,
 			req_int = gem.reqInt or 0,
 			natural_max_level = gem.naturalMaxLevel or 1,
 			tag_string = gem.tagString and tostring(gem.tagString) or "",
 			tags = sorted_true_keys(gem.tags),
-			color = ge_info and ge_info.color or nil,
-			cast_time = ge_info and ge_info.cast_time or nil,
-			description = ge_info and ge_info.description or nil,
-			skill_types = ge_info and ge_info.skill_types or json_array(),
-			require_skill_types = ge_info and ge_info.require_skill_types or json_array(),
-			exclude_skill_types = ge_info and ge_info.exclude_skill_types or json_array(),
-			add_skill_types = ge_info and ge_info.add_skill_types or json_array(),
-			levels_count = ge_info and ge_info.levels_count or 0,
-			default_level = ge_info and ge_info.default_level or 1,
-			level_1 = ge_info and ge_info.level_1 or nil,
-			level_max = ge_info and ge_info.level_max or nil,
-			stat_sets = ge_info and ge_info.stat_sets or json_array(),
-			coverage_lines = ge_info and ge_info.coverage_lines or json_array(),
+			color = primary_info and primary_info.color or nil,
+			cast_time = primary_info and primary_info.cast_time or nil,
+			description = primary_desc,
+			additional_descriptions = additional_descriptions,
+			skill_types = skill_types_out,
+			minion_skill_types = minion_skill_types_out,
+			require_skill_types = primary_info and primary_info.require_skill_types or json_array(),
+			exclude_skill_types = primary_info and primary_info.exclude_skill_types or json_array(),
+			add_skill_types = primary_info and primary_info.add_skill_types or json_array(),
+			ignore_minion_types = not not (primary_info and primary_info.ignore_minion_types),
+			support_gems_only = not not (primary_info and primary_info.support_gems_only),
+			cannot_be_supported = not not (primary_info and primary_info.cannot_be_supported),
+			is_trigger = not not (primary_info and primary_info.is_trigger),
+			granted_effects = granted_effects_out,
+			levels_count = primary_info and primary_info.levels_count or 0,
+			default_level = primary_info and primary_info.default_level or 1,
+			level_1 = primary_info and primary_info.level_1 or nil,
+			level_max = primary_info and primary_info.level_max or nil,
+			stat_sets = all_stat_sets,
+			coverage_lines = all_coverage_lines,
 		}
 	end
 
@@ -472,9 +653,14 @@ local function dump_gems_and_skills()
 				description = ge_info.description,
 				gem_family = ge_info.gem_family,
 				skill_types = ge_info.skill_types,
+				minion_skill_types = ge_info.minion_skill_types,
 				require_skill_types = ge_info.require_skill_types,
 				exclude_skill_types = ge_info.exclude_skill_types,
 				add_skill_types = ge_info.add_skill_types,
+				ignore_minion_types = ge_info.ignore_minion_types,
+				support_gems_only = ge_info.support_gems_only,
+				cannot_be_supported = ge_info.cannot_be_supported,
+				is_trigger = ge_info.is_trigger,
 				levels_count = ge_info.levels_count,
 				default_level = ge_info.default_level,
 				level_1 = ge_info.level_1,
@@ -501,23 +687,99 @@ local ITEM_MOD_LINE_LISTS = {
 	"explicitModLines",
 }
 
+local function is_legacy_variant_label(label)
+	if type(label) ~= "string" then
+		return false
+	end
+	-- Match upstream legacy markers such as "Pre 0.4.0", "Spirit (Pre 0.2.0)", "Cold (Pre 0.2.1 )",
+	-- bare patch versions ("0.2.0", "0.3.0", "0.5.0"), and PoB2's QoL test variant.
+	-- Never match item mod names like Mageblood's "Legacy of Amethyst" or "Enduring Legacy".
+	if label:find("Pre%s+%d+%.%d+") then
+		return true
+	end
+	if label:match("^%d+%.%d+[%d%.%a]*$") then
+		return true
+	end
+	if label:find("QoL Test Variant", 1, true) then
+		return true
+	end
+	return false
+end
+
+local function should_include_unique_mod_line(item, ml)
+	if ml.disabled then
+		return false
+	end
+	if item.versionList and ml.versionList then
+		if not item.selectedVersion or not ml.versionList[item.selectedVersion] then
+			return false
+		end
+	end
+	if item.baseList and ml.baseVariantList then
+		if not item.selectedBase or not ml.baseVariantList[item.selectedBase] then
+			return false
+		end
+	end
+	if not ml.variantList then
+		return true
+	end
+	if type(item.variantList) ~= "table" or #item.variantList == 0 then
+		return not item.CheckModLineVariant or item:CheckModLineVariant(ml)
+	end
+	-- H11: Preserve all non-legacy multi-option variants (e.g. Prism of Belief, Against the
+	-- Darkness, Split Personality, Voices, Rite of Passage, Guiding Palm, Morior Invictus)
+	-- while excluding Pre-patch / legacy version lines.
+	local has_any_non_legacy = false
+	for idx = 1, #item.variantList do
+		if not is_legacy_variant_label(item.variantList[idx]) then
+			has_any_non_legacy = true
+			if ml.variantList[idx] then
+				return true
+			end
+		end
+	end
+	if not has_any_non_legacy then
+		return not item.CheckModLineVariant or item:CheckModLineVariant(ml)
+	end
+	return false
+end
+
 local function extract_item_lines_and_coverage(item)
+	local buff_lines = json_array()
+	local enchant_lines = json_array()
+	local rune_lines = json_array()
 	local implicit_lines = json_array()
 	local explicit_lines = json_array()
 	local coverage_lines = json_array()
+	local seen_by_list = {}
+	local seen_cov = {}
+
+	local function push_unique(dst, bucket, line_text)
+		local key = bucket .. "\0" .. line_text
+		if not seen_by_list[key] then
+			seen_by_list[key] = true
+			dst[#dst + 1] = line_text
+		end
+	end
 
 	for _, list_name in ipairs(ITEM_MOD_LINE_LISTS) do
 		local mod_lines = item[list_name]
 		if type(mod_lines) == "table" then
 			for _, ml in ipairs(mod_lines) do
-				if not ml.disabled and (not item.CheckModLineVariant or item:CheckModLineVariant(ml)) then
+				if should_include_unique_mod_line(item, ml) then
 					local line_text = tostring(ml.line or "")
-					if list_name == "implicitModLines" then
-						implicit_lines[#implicit_lines + 1] = line_text
-					elseif list_name == "explicitModLines" then
-						explicit_lines[#explicit_lines + 1] = line_text
-					end
 					if line_text ~= "" then
+						if list_name == "buffModLines" then
+							push_unique(buff_lines, "buff", line_text)
+						elseif list_name == "enchantModLines" then
+							push_unique(enchant_lines, "enchant", line_text)
+						elseif list_name == "runeModLines" then
+							push_unique(rune_lines, "rune", line_text)
+						elseif list_name == "implicitModLines" then
+							push_unique(implicit_lines, "implicit", line_text)
+						elseif list_name == "explicitModLines" or list_name == "classRequirementModLines" then
+							push_unique(explicit_lines, "explicit", line_text)
+						end
 						local status
 						local extra_text = nil
 						if ml.extra then
@@ -530,18 +792,22 @@ local function extract_item_lines_and_coverage(item)
 						else
 							status = "full"
 						end
-						coverage_lines[#coverage_lines + 1] = {
-							line = line_text,
-							status = status,
-							extra = extra_text,
-						}
+						local cov_key = line_text .. "\0" .. status
+						if not seen_cov[cov_key] then
+							seen_cov[cov_key] = true
+							coverage_lines[#coverage_lines + 1] = {
+								line = line_text,
+								status = status,
+								extra = extra_text,
+							}
+						end
 					end
 				end
 			end
 		end
 	end
 
-	return implicit_lines, explicit_lines, coverage_lines
+	return buff_lines, enchant_lines, rune_lines, implicit_lines, explicit_lines, coverage_lines
 end
 
 local function copy_flat_array(tbl)
@@ -587,7 +853,7 @@ local function dump_uniques()
 					seen_ids[unique_id] = 1
 				end
 
-				local implicit_lines, explicit_lines, coverage_lines =
+				local buff_lines, enchant_lines, rune_lines, implicit_lines, explicit_lines, coverage_lines =
 					extract_item_lines_and_coverage(item)
 
 				local variants = json_array()
@@ -607,6 +873,9 @@ local function dump_uniques()
 					league = item and item.league and tostring(item.league) or nil,
 					variants = variants,
 					raw = tostring(raw),
+					buff_lines = buff_lines,
+					enchant_lines = enchant_lines,
+					rune_lines = rune_lines,
 					implicit_lines = implicit_lines,
 					explicit_lines = explicit_lines,
 					coverage_lines = coverage_lines,
@@ -733,7 +1002,7 @@ local function dump_bases()
 end
 
 -- ---------------------------------------------------------------------------
--- 5. Item Mods (Item, Charm, Flask, Jewel, Runes, Corruption, Desecrated)
+-- 5. Item Mods (Item, Charm, Flask, Jewel, Runes, Corruption, Desecrated, Exclusive, IncursionLimb)
 -- ---------------------------------------------------------------------------
 
 local MOD_CATEGORIES = {
@@ -744,6 +1013,8 @@ local MOD_CATEGORIES = {
 	"Runes",
 	"Corruption",
 	"Desecrated",
+	"Exclusive",
+	"IncursionLimb",
 }
 
 local function dump_mods()
@@ -800,7 +1071,7 @@ local function dump_mods()
 					}
 				end
 			else
-				local use_range_memo = (category == "Item")
+				local use_range_memo = (category == "Item" or category == "Exclusive")
 				for _, mod_id in ipairs(sorted_keys(tbl)) do
 					local m = tbl[mod_id]
 					local lines = json_array()
@@ -980,7 +1251,12 @@ end
 
 local function extract_node_mod_coverage(node)
 	local lines = json_array()
+	local inspected_mods = false
+	local any_none = false
+	local any_partial = false
+	local is_attribute = not not (node and rawget(node, "isAttribute"))
 	if node and node.sd and node.mods then
+		inspected_mods = true
 		local i = 1
 		local n = #node.sd
 		while i <= n do
@@ -995,10 +1271,22 @@ local function extract_node_mod_coverage(node)
 				local full_line = table.concat(line_parts, " ")
 				local status
 				local extra = nil
-				if not m.list then
+				-- Match F1's lua/pob2_worker.lua passive coverage rules (H8):
+				-- - nil or empty mod list (`#m.list == 0`) is unparsed ("none"), fixing 167
+				--   zero-mod `m.extra` lines (e.g. node 31288 Impale Magnitude) while keeping
+				--   generic attribute placeholders (`+5 to any Attribute`) aligned with their
+				--   allocated runtime Str/Dex/Int options.
+				-- - non-empty `m.list` with `m.extra` is "partial" (PassiveTree.lua:535 drops
+				--   `m.extra` lines; Pass 1 and synergy both treat "partial" as unverified).
+				if not m.list or (#m.list == 0 and not (is_attribute and not m.extra)) then
 					status = "none"
+					any_none = true
+					if m.extra then
+						extra = tostring(m.extra)
+					end
 				elseif m.extra then
 					status = "partial"
+					any_partial = true
 					extra = tostring(m.extra)
 				else
 					status = "full"
@@ -1012,9 +1300,14 @@ local function extract_node_mod_coverage(node)
 			i = i + 1
 		end
 	end
+	-- Derive unknown/extra from actual parsed mods when inspected, falling back to rawget
+	-- so metatable __index never leaks base flags onto clean overrides like Witch 64046
+	-- (Entropy) or Druid 5777 (Natural Essence) (H8).
+	local has_unknown = any_none or (not inspected_mods and not not (node and rawget(node, "unknown")))
+	local has_extra = any_partial or (not inspected_mods and not not (node and rawget(node, "extra")))
 	return {
-		unknown = not not (node and node.unknown),
-		extra = not not (node and node.extra),
+		unknown = has_unknown,
+		extra = has_extra,
 		lines = lines,
 	}
 end

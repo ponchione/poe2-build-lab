@@ -3,7 +3,7 @@ pub mod query;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -148,14 +148,48 @@ pub struct IndexDb {
 }
 
 impl IndexDb {
-    /// Opens an existing mechanics index database in read-only mode.
+    /// Opens an existing mechanics index database in read-only mode and verifies
+    /// `meta.schema_version` matches [`SCHEMA_VERSION`] (L1).
     pub fn open_readonly(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("failed to open index database {}", path.display()))?;
-        Ok(Self { conn })
+        let db = Self { conn };
+        db.validate_schema_version(path)?;
+        Ok(db)
+    }
+
+    fn validate_schema_version(&self, path: &Path) -> Result<()> {
+        let version: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .with_context(|| {
+                format!(
+                    "index database {} is missing a valid `meta` table; rebuild with `poe2lab ingest`",
+                    path.display()
+                )
+            })?;
+        match version.as_deref() {
+            Some(v) if v == SCHEMA_VERSION => Ok(()),
+            Some(other) => bail!(
+                "index database {} has unsupported meta.schema_version '{}' (expected '{}'); rebuild with `poe2lab ingest`",
+                path.display(),
+                other,
+                SCHEMA_VERSION
+            ),
+            None => bail!(
+                "index database {} is missing meta.schema_version (expected '{}'); rebuild with `poe2lab ingest`",
+                path.display(),
+                SCHEMA_VERSION
+            ),
+        }
     }
 
     /// Opens an existing (or new) mechanics index database in read-write mode.
@@ -448,5 +482,43 @@ mod tests {
             )
             .expect("fts query");
         assert_eq!(hit, "Metadata/Items/Gem/SkillGemFireball");
+    }
+
+    #[test]
+    fn open_readonly_validates_meta_schema_version() {
+        let dir = tempdir().expect("tempdir");
+
+        // 1. Missing schema_version row must be rejected.
+        let missing_path = dir.path().join("missing_version.db");
+        let db_missing = IndexDb::create_fresh_for_ingest(&missing_path).expect("create db");
+        db_missing.finalize_for_rename().expect("finalize");
+        let err = IndexDb::open_readonly(&missing_path)
+            .err()
+            .expect("missing schema_version must error")
+            .to_string();
+        assert!(
+            err.contains("schema_version"),
+            "expected schema_version error, got: {err}"
+        );
+
+        // 2. Wrong schema_version must be rejected.
+        let wrong_path = dir.path().join("wrong_version.db");
+        let db_wrong = IndexDb::create_fresh_for_ingest(&wrong_path).expect("create db");
+        db_wrong
+            .connection()
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '999')",
+                [],
+            )
+            .expect("insert wrong schema_version");
+        db_wrong.finalize_for_rename().expect("finalize");
+        let err = IndexDb::open_readonly(&wrong_path)
+            .err()
+            .expect("wrong schema_version must error")
+            .to_string();
+        assert!(
+            err.contains("999") && err.contains(SCHEMA_VERSION),
+            "expected mismatch details, got: {err}"
+        );
     }
 }

@@ -175,6 +175,8 @@ impl OverlayFile {
         if self.target_patch.trim().is_empty() {
             bail!("overlay target_patch must not be empty");
         }
+        let mut seen_keys: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
+        let mut seen_single_scope_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
         for (idx, ent) in self.entities.iter().enumerate() {
             if !VALID_ENTITY_KINDS.contains(&ent.kind.as_str()) {
                 bail!(
@@ -189,7 +191,24 @@ impl OverlayFile {
             if ent.name.trim().is_empty() {
                 bail!("overlay entity #{idx} ({}:{}) has empty name", ent.kind, ent.id);
             }
-            if !(ent.source_url.starts_with("https://") || ent.source_url.starts_with("http://")) {
+            if !seen_keys.insert((ent.kind.as_str(), ent.id.as_str(), ent.scope.as_str())) {
+                bail!(
+                    "overlay entity #{idx} has duplicate key ({}:{}:scope={:?})",
+                    ent.kind,
+                    ent.id,
+                    ent.scope
+                );
+            }
+            if is_single_scope_overlay_kind(&ent.kind)
+                && !seen_single_scope_keys.insert((ent.kind.as_str(), ent.id.as_str()))
+            {
+                bail!(
+                    "overlay entity #{idx} duplicates single-scope entity ({}:{})",
+                    ent.kind,
+                    ent.id
+                );
+            }
+            if !is_valid_http_url(&ent.source_url) {
                 bail!(
                     "overlay entity #{idx} ({}:{}) must specify an http(s) source_url, got '{}'",
                     ent.kind,
@@ -199,7 +218,7 @@ impl OverlayFile {
             }
             if !is_iso_date(&ent.verified_on) {
                 bail!(
-                    "overlay entity #{idx} ({}:{}) must specify verified_on as YYYY-MM-DD, got '{}'",
+                    "overlay entity #{idx} ({}:{}) must specify a valid calendar date verified_on as YYYY-MM-DD, got '{}'",
                     ent.kind,
                     ent.id,
                     ent.verified_on
@@ -227,14 +246,62 @@ impl OverlayFile {
     }
 }
 
+fn is_single_scope_overlay_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "gem" | "support" | "skill" | "unique" | "base" | "inventory_slot"
+    )
+}
+
+fn is_valid_http_url(s: &str) -> bool {
+    let rest = if let Some(r) = s.strip_prefix("https://") {
+        r
+    } else if let Some(r) = s.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.chars().any(char::is_whitespace)
+}
+
 fn is_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() == 10
+    if !(b.len() == 10
         && b[0..4].iter().all(u8::is_ascii_digit)
         && b[4] == b'-'
         && b[5..7].iter().all(u8::is_ascii_digit)
         && b[7] == b'-'
-        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let Ok(year) = s[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = s[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = s[8..10].parse::<u32>() else {
+        return false;
+    };
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    day <= max_day
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +345,8 @@ struct LuaCoverageLine {
 #[derive(Debug, Serialize, Deserialize)]
 struct LuaStatSet {
     #[serde(default)]
+    granted_effect_id: Option<String>,
+    #[serde(default)]
     label: String,
     #[serde(default)]
     stat_description_scope: Option<String>,
@@ -291,6 +360,34 @@ struct LuaStatSet {
     described_lines: Vec<String>,
     #[serde(default)]
     describe_error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LuaGrantedEffectSummary {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    is_support: bool,
+    #[serde(default)]
+    skill_types: Vec<String>,
+    #[serde(default)]
+    minion_skill_types: Vec<String>,
+    #[serde(default)]
+    require_skill_types: Vec<String>,
+    #[serde(default)]
+    exclude_skill_types: Vec<String>,
+    #[serde(default)]
+    add_skill_types: Vec<String>,
+    #[serde(default)]
+    ignore_minion_types: bool,
+    #[serde(default)]
+    support_gems_only: bool,
+    #[serde(default)]
+    cannot_be_supported: bool,
+    #[serde(default)]
+    is_trigger: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -332,13 +429,27 @@ struct LuaGemEntry {
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
+    additional_descriptions: Vec<String>,
+    #[serde(default)]
     skill_types: Vec<String>,
+    #[serde(default)]
+    minion_skill_types: Vec<String>,
     #[serde(default)]
     require_skill_types: Vec<String>,
     #[serde(default)]
     exclude_skill_types: Vec<String>,
     #[serde(default)]
     add_skill_types: Vec<String>,
+    #[serde(default)]
+    ignore_minion_types: bool,
+    #[serde(default)]
+    support_gems_only: bool,
+    #[serde(default)]
+    cannot_be_supported: bool,
+    #[serde(default)]
+    is_trigger: bool,
+    #[serde(default)]
+    granted_effects: Vec<LuaGrantedEffectSummary>,
     #[serde(default)]
     levels_count: usize,
     #[serde(default)]
@@ -371,11 +482,21 @@ struct LuaSkillEntry {
     #[serde(default)]
     skill_types: Vec<String>,
     #[serde(default)]
+    minion_skill_types: Vec<String>,
+    #[serde(default)]
     require_skill_types: Vec<String>,
     #[serde(default)]
     exclude_skill_types: Vec<String>,
     #[serde(default)]
     add_skill_types: Vec<String>,
+    #[serde(default)]
+    ignore_minion_types: bool,
+    #[serde(default)]
+    support_gems_only: bool,
+    #[serde(default)]
+    cannot_be_supported: bool,
+    #[serde(default)]
+    is_trigger: bool,
     #[serde(default)]
     levels_count: usize,
     #[serde(default)]
@@ -405,6 +526,12 @@ struct LuaUniqueEntry {
     #[serde(default)]
     variants: Vec<String>,
     raw: String,
+    #[serde(default)]
+    buff_lines: Vec<String>,
+    #[serde(default)]
+    enchant_lines: Vec<String>,
+    #[serde(default)]
+    rune_lines: Vec<String>,
     #[serde(default)]
     implicit_lines: Vec<String>,
     #[serde(default)]
@@ -545,8 +672,6 @@ struct LuaInventorySlotEntry {
 
 #[derive(Debug, Deserialize)]
 struct LuaTreeDump {
-    #[allow(dead_code)]
-    tree_version: String,
     classes: Vec<LuaTreeClass>,
     passive_coverage: HashMap<String, LuaNodeCoverage>,
 }
@@ -563,11 +688,7 @@ struct LuaTreeClass {
 #[derive(Debug, Deserialize)]
 struct LuaTreeAscendancy {
     ascend_class_id: u32,
-    #[allow(dead_code)]
-    id: String,
     internal_id: String,
-    #[allow(dead_code)]
-    name: String,
     start_node_id: Option<u32>,
 }
 
@@ -965,6 +1086,9 @@ fn insert_gems(conn: &Connection, gems: &[LuaGemEntry]) -> Result<()> {
         for st in &g.skill_types {
             tag_parts.push(st.as_str());
         }
+        for mst in &g.minion_skill_types {
+            tag_parts.push(mst.as_str());
+        }
         if let Some(gt) = &g.gem_type {
             tag_parts.push(gt.as_str());
         }
@@ -978,6 +1102,9 @@ fn insert_gems(conn: &Connection, gems: &[LuaGemEntry]) -> Result<()> {
 
         let mut body_parts: Vec<&str> = Vec::new();
         if let Some(desc) = &g.description {
+            body_parts.push(desc.as_str());
+        }
+        for desc in &g.additional_descriptions {
             body_parts.push(desc.as_str());
         }
         for ss in &g.stat_sets {
@@ -1015,6 +1142,9 @@ fn insert_skills(conn: &Connection, skills: &[LuaSkillEntry]) -> Result<()> {
         let mut tag_parts: Vec<&str> = Vec::new();
         for st in &s.skill_types {
             tag_parts.push(st.as_str());
+        }
+        for mst in &s.minion_skill_types {
+            tag_parts.push(mst.as_str());
         }
         for gf in &s.gem_family {
             tag_parts.push(gf.as_str());
@@ -1078,6 +1208,15 @@ fn insert_uniques(conn: &Connection, uniques: &[LuaUniqueEntry]) -> Result<()> {
         let mut body_parts: Vec<&str> = Vec::new();
         if let Some(b) = &u.base_name {
             body_parts.push(b.as_str());
+        }
+        for line in &u.buff_lines {
+            body_parts.push(line.as_str());
+        }
+        for line in &u.enchant_lines {
+            body_parts.push(line.as_str());
+        }
+        for line in &u.rune_lines {
+            body_parts.push(line.as_str());
         }
         for line in &u.implicit_lines {
             body_parts.push(line.as_str());
@@ -1362,9 +1501,12 @@ fn insert_skilltree(
         "INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
 
-    // Track per-ascendancy node counts and coverage summaries.
-    let mut asc_node_counts: HashMap<String, usize> = HashMap::new();
+    // Track per-ascendancy nodes, start nodes, and coverage summaries (including parent
+    // subgraph derivation for override-only ascendancies like Witch3b / Abyssal Lich, M9).
+    let mut asc_nodes_by_id: HashMap<String, BTreeSet<u32>> = HashMap::new();
+    let mut asc_start_nodes: HashMap<String, u32> = HashMap::new();
     let mut asc_cov_counts: HashMap<String, CoverageStatusCounts> = HashMap::new();
+    let mut node_cov_by_id: HashMap<u32, CoverageStatusCounts> = HashMap::new();
 
     for (&skill_id, base_obj) in &real_nodes {
         if is_json_true(base_obj, "isJewelSocket") {
@@ -1427,7 +1569,10 @@ fn insert_skilltree(
             .and_then(JsonValue::as_str)
             .map(ToString::to_string);
         if let Some(ref aid) = asc_id {
-            *asc_node_counts.entry(aid.clone()).or_insert(0) += 1;
+            asc_nodes_by_id.entry(aid.clone()).or_default().insert(skill_id);
+            if is_json_true(base_obj, "isAscendancyStart") {
+                asc_start_nodes.entry(aid.clone()).or_insert(skill_id);
+            }
             if let Some((asc_name, cls_name)) = asc_id_to_meta.get(aid.as_str()) {
                 enriched.insert("ascendancy_name".to_string(), json!(asc_name));
                 enriched.insert("ascendancy_class".to_string(), json!(cls_name));
@@ -1447,6 +1592,7 @@ fn insert_skilltree(
                     _ => {}
                 }
             }
+            node_cov_by_id.insert(skill_id, summary.clone());
             if let Some(ref aid) = asc_id {
                 let entry = asc_cov_counts.entry(aid.clone()).or_default();
                 entry.full += summary.full;
@@ -1616,6 +1762,8 @@ fn insert_skilltree(
             ascendancy_count += 1;
 
             let mut asc_override_cov = CoverageStatusCounts::default();
+            let mut overridden_target_ids: BTreeSet<u32> = BTreeSet::new();
+            let mut inferred_parent_asc: Option<String> = None;
             for (target_str, &override_skill_id) in &asc.override_pairs {
                 let Ok(target_id) = target_str.parse::<u32>() else {
                     counts.skipped_missing_override_targets += 1;
@@ -1625,6 +1773,12 @@ fn insert_skilltree(
                     counts.skipped_missing_override_targets += 1;
                     continue;
                 };
+                overridden_target_ids.insert(target_id);
+                if inferred_parent_asc.is_none()
+                    && let Some(parent_aid) = base_obj.get("ascendancyId").and_then(JsonValue::as_str)
+                {
+                    inferred_parent_asc = Some(parent_aid.to_string());
+                }
                 let Some(ov_obj) = skilltree
                     .skill_overrides
                     .get(&override_skill_id.to_string())
@@ -1701,22 +1855,74 @@ fn insert_skilltree(
                 counts.ascendancy_overrides += 1;
             }
 
-            // Insert ascendancy entity row.
+            // Insert ascendancy entity row. For override-only ascendancies (e.g. Witch3b /
+            // Abyssal Lich), derive node_count, start_node_id, and coverage_summary from the
+            // shared parent ascendancy subgraph (Witch3) plus overridden nodes (M9).
             let pob_asc = pob_asc_by_internal.get(asc.id.as_str()).map(|(_, a)| *a);
-            let cov_summary = if asc.override_pairs.is_empty() {
-                asc_cov_counts.get(&asc.id).cloned().unwrap_or_default()
-            } else {
-                asc_override_cov
-            };
+            let direct_nodes = asc_nodes_by_id.get(&asc.id);
+            let (base_asc_id, start_node_id, node_count, cov_summary) =
+                if let Some(nodes) = direct_nodes
+                    && !nodes.is_empty()
+                {
+                    let start_id = pob_asc
+                        .and_then(|a| a.start_node_id)
+                        .or_else(|| asc_start_nodes.get(&asc.id).copied());
+                    let cov = if overridden_target_ids.is_empty() {
+                        asc_cov_counts.get(&asc.id).cloned().unwrap_or_default()
+                    } else {
+                        let mut total_cov = asc_override_cov.clone();
+                        for &nid in nodes {
+                            if !overridden_target_ids.contains(&nid)
+                                && let Some(nc) = node_cov_by_id.get(&nid)
+                            {
+                                total_cov.full += nc.full;
+                                total_cov.partial += nc.partial;
+                                total_cov.none += nc.none;
+                            }
+                        }
+                        total_cov
+                    };
+                    (asc.id.clone(), start_id, nodes.len(), cov)
+                } else {
+                    let parent_id = inferred_parent_asc
+                        .clone()
+                        .unwrap_or_else(|| asc.id.clone());
+                    let mut effective_nodes = asc_nodes_by_id
+                        .get(&parent_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut total_cov = asc_override_cov.clone();
+                    for &nid in &effective_nodes {
+                        if !overridden_target_ids.contains(&nid)
+                            && let Some(nc) = node_cov_by_id.get(&nid)
+                        {
+                            total_cov.full += nc.full;
+                            total_cov.partial += nc.partial;
+                            total_cov.none += nc.none;
+                        }
+                    }
+                    effective_nodes.extend(overridden_target_ids.iter().copied());
+                    let start_id = pob_asc
+                        .and_then(|a| a.start_node_id)
+                        .or_else(|| asc_start_nodes.get(&asc.id).copied())
+                        .or_else(|| asc_start_nodes.get(&parent_id).copied())
+                        .or_else(|| {
+                            pob_asc_by_internal
+                                .get(parent_id.as_str())
+                                .and_then(|(_, pa)| pa.start_node_id)
+                        });
+                    (parent_id, start_id, effective_nodes.len(), total_cov)
+                };
             let asc_json = json!({
                 "id": asc.id,
                 "name": asc_name,
                 "class": cls.name,
+                "base_ascendancy_id": base_asc_id,
                 "class_integer_id": pob_cls.map(|c| c.integer_id),
                 "class_start_node_id": pob_cls.and_then(|c| c.start_node_id),
                 "ascend_class_id": pob_asc.map(|a| a.ascend_class_id),
-                "start_node_id": pob_asc.and_then(|a| a.start_node_id),
-                "node_count": asc_node_counts.get(&asc.id).copied().unwrap_or(0),
+                "start_node_id": start_node_id,
+                "node_count": node_count,
                 "override_pairs": asc.override_pairs,
                 "coverage_summary": cov_summary,
             });
@@ -1870,9 +2076,30 @@ fn apply_overlay(
     overlay_path: &str,
     overlay_sha256: &str,
 ) -> Result<OverlaySummary> {
-    let mut exists_stmt = conn.prepare(
-        "SELECT EXISTS(SELECT 1 FROM entities WHERE kind = ?1 AND id = ?2 AND (scope = ?3 OR ?3 = ''))",
-    )?;
+    overlay.validate()?;
+
+    // H10: Check upstream keys BEFORE inserting any overlay rows, and enforce upstream-wins
+    // whenever upstream has the exact `(kind, id, scope)` OR base `scope = ''` (for non-passive
+    // entities, or vice versa when the overlay omits scope on a scoped upstream entity like mod).
+    let upstream_matches: Vec<bool> = {
+        let mut exists_stmt = conn.prepare(
+            "SELECT EXISTS(\
+                SELECT 1 FROM entities \
+                WHERE kind = ?1 AND id = ?2 \
+                  AND (scope = ?3 OR (scope = '' AND kind != 'passive') OR (?3 = '' AND kind != 'passive'))\
+             )",
+        )?;
+        let mut out = Vec::with_capacity(overlay.entities.len());
+        for ent in &overlay.entities {
+            let exists: bool =
+                exists_stmt.query_row(params![&ent.kind, &ent.id, &ent.scope], |r| {
+                    Ok(r.get::<_, i64>(0)? != 0)
+                })?;
+            out.push(exists);
+        }
+        out
+    };
+
     let mut ent_stmt = conn.prepare(
         "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
@@ -1887,11 +2114,7 @@ fn apply_overlay(
     let mut superseded = 0usize;
     let mut superseded_ids = Vec::new();
 
-    for ent in &overlay.entities {
-        let upstream_exists: bool =
-            exists_stmt.query_row(params![&ent.kind, &ent.id, &ent.scope], |r| {
-                Ok(r.get::<_, i64>(0)? != 0)
-            })?;
+    for (ent, upstream_exists) in overlay.entities.iter().zip(upstream_matches) {
         if upstream_exists {
             superseded += 1;
             superseded_ids.push(format!("{}:{}", ent.kind, ent.id));
@@ -1900,15 +2123,7 @@ fn apply_overlay(
 
         let mut payload_json = serde_json::to_value(&ent.payload)
             .with_context(|| format!("failed to convert overlay payload for {}:{}", ent.kind, ent.id))?;
-        if let Some(obj) = payload_json.as_object_mut() {
-            obj.insert(
-                "_overlay".to_string(),
-                json!({
-                    "source_url": ent.source_url,
-                    "verified_on": ent.verified_on,
-                }),
-            );
-        }
+        enrich_overlay_payload(ent, &mut payload_json);
         let payload_str = serde_json::to_string(&payload_json)?;
 
         ent_stmt.execute(params![
@@ -1929,13 +2144,44 @@ fn apply_overlay(
             ])?;
         }
 
-        let mut tags = ent.tags.clone();
-        tags.push("overlay".to_string());
+        let mut tags: Vec<String> = Vec::new();
+        for t in &ent.tags {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !tags.iter().any(|existing| existing == trimmed) {
+                tags.push(trimmed.to_string());
+            }
+        }
+        if let Some(obj) = payload_json.as_object() {
+            for key in ["category", "item_type", "base_name", "league"] {
+                if let Some(v) = obj.get(key).and_then(JsonValue::as_str) {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() && !tags.iter().any(|existing| existing == trimmed) {
+                        tags.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        if !tags.iter().any(|existing| existing == "overlay") {
+            tags.push("overlay".to_string());
+        }
         let tags_str = tags.join(" ");
-        let body_str = ent
-            .body
-            .clone()
-            .unwrap_or_else(|| derive_overlay_body(&payload_json));
+
+        let mut body_parts: Vec<String> = Vec::new();
+        if let Some(ref b) = ent.body {
+            for line in b.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !body_parts.iter().any(|e| e == trimmed) {
+                    body_parts.push(trimmed.to_string());
+                }
+            }
+        }
+        for line in derive_overlay_body(&payload_json).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !body_parts.iter().any(|e| e == trimmed) {
+                body_parts.push(trimmed.to_string());
+            }
+        }
+        let body_str = body_parts.join("\n");
         fts_stmt.execute(params![
             &ent.kind, &ent.id, &ent.scope, &ent.name, &tags_str, &body_str
         ])?;
@@ -1952,6 +2198,270 @@ fn apply_overlay(
     })
 }
 
+/// Enriches an overlay entity's JSON payload with `_overlay` provenance, `tags`, and synthesized
+/// canonical stat-line fields (`explicit_lines`/`implicit_lines`, `stat_sets`, `clean_stats`,
+/// `lines`) from `payload.raw` / `body` / `tags` when absent (H10).
+fn enrich_overlay_payload(ent: &OverlayEntity, payload_json: &mut JsonValue) {
+    let Some(obj) = payload_json.as_object_mut() else {
+        return;
+    };
+
+    obj.insert(
+        "_overlay".to_string(),
+        json!({
+            "source_url": ent.source_url,
+            "verified_on": ent.verified_on,
+        }),
+    );
+
+    // Propagate top-level overlay `tags` into `payload.tags` (deduplicated) so `query` and
+    // `synergy` can surface them uniformly alongside upstream metadata tags.
+    if !ent.tags.is_empty() {
+        let mut merged_tags: Vec<String> = obj
+            .get("tags")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for tag in &ent.tags {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() && !merged_tags.iter().any(|t| t == trimmed) {
+                merged_tags.push(trimmed.to_string());
+            }
+        }
+        obj.insert("tags".to_string(), json!(merged_tags));
+        if ent.kind == "mod" && !has_non_empty_str_array(obj, "mod_tags") {
+            obj.insert("mod_tags".to_string(), json!(merged_tags));
+        }
+    }
+
+    let body_lines: Vec<String> = ent
+        .body
+        .as_deref()
+        .map(split_non_empty_lines)
+        .unwrap_or_default();
+
+    match ent.kind.as_str() {
+        "unique" => {
+            let has_lines = has_non_empty_str_array(obj, "explicit_lines")
+                || has_non_empty_str_array(obj, "implicit_lines")
+                || has_non_empty_str_array(obj, "buff_lines");
+            if !has_lines {
+                let base_name = obj
+                    .get("base_name")
+                    .and_then(JsonValue::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        ent.id
+                            .split_once(", ")
+                            .map(|(_, b)| b.trim().to_string())
+                            .filter(|b| !b.is_empty())
+                    });
+                let (mut imp_lines, mut exp_lines) = obj
+                    .get("raw")
+                    .and_then(JsonValue::as_str)
+                    .map(|raw| {
+                        extract_overlay_unique_lines_from_raw(raw, &ent.name, base_name.as_deref())
+                    })
+                    .unwrap_or_default();
+                for line in &body_lines {
+                    if !imp_lines.iter().any(|l| l == line) && !exp_lines.iter().any(|l| l == line)
+                    {
+                        exp_lines.push(line.clone());
+                    }
+                }
+                if !imp_lines.is_empty() {
+                    imp_lines.retain(|l| !l.is_empty());
+                    obj.insert("implicit_lines".to_string(), json!(imp_lines));
+                }
+                if !exp_lines.is_empty() {
+                    obj.insert("explicit_lines".to_string(), json!(exp_lines));
+                }
+            }
+        }
+        "gem" | "support" | "skill" => {
+            let has_stat_sets = obj
+                .get("stat_sets")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if !has_stat_sets && !body_lines.is_empty() {
+                obj.insert(
+                    "stat_sets".to_string(),
+                    json!([{
+                        "label": ent.name,
+                        "described_lines": body_lines,
+                    }]),
+                );
+            }
+        }
+        "passive"
+            if !has_non_empty_str_array(obj, "clean_stats")
+                && !has_non_empty_str_array(obj, "stats")
+                && !body_lines.is_empty() =>
+        {
+            obj.insert("clean_stats".to_string(), json!(body_lines));
+        }
+        "mod" if !has_non_empty_str_array(obj, "lines") && !body_lines.is_empty() => {
+            obj.insert("lines".to_string(), json!(body_lines));
+        }
+        "base" if !has_non_empty_str_array(obj, "implicit_lines") && !body_lines.is_empty() => {
+            obj.insert("implicit_lines".to_string(), json!(body_lines));
+        }
+        _ => {}
+    }
+}
+
+fn has_non_empty_str_array(obj: &JsonMap<String, JsonValue>, key: &str) -> bool {
+    obj.get(key)
+        .and_then(JsonValue::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())))
+}
+
+fn split_non_empty_lines(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cleaned = strip_leading_pob_tags(line.trim());
+        if !cleaned.is_empty() && !out.iter().any(|existing| existing == &cleaned) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+/// Strips leading PoB2 item-mod brace tags such as `{tags:chaos}`, `{variant:1}`, `{enchant}`.
+pub(crate) fn strip_leading_pob_tags(mut s: &str) -> String {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('{')
+            && let Some(close_idx) = rest.find('}')
+        {
+            s = &rest[close_idx + 1..];
+            continue;
+        }
+        return trimmed.trim_end().to_string();
+    }
+}
+
+/// Extracts `(implicit_lines, explicit_lines)` from a PoB2-style `raw` unique item text block.
+pub(crate) fn extract_overlay_unique_lines_from_raw(
+    raw: &str,
+    name: &str,
+    base_name: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let mut implicit_lines = Vec::new();
+    let mut explicit_lines = Vec::new();
+    let mut pending_implicits: usize = 0;
+    let mut skipped_name = false;
+    let mut skipped_base = false;
+    let mut saw_mod_section = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.chars().all(|c| c == '-') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("implicits:") {
+            pending_implicits = rest.trim().parse::<usize>().unwrap_or(0);
+            saw_mod_section = true;
+            continue;
+        }
+        if is_overlay_raw_header_line(&lower) {
+            continue;
+        }
+        if !saw_mod_section {
+            if !skipped_name && trimmed.eq_ignore_ascii_case(name) {
+                skipped_name = true;
+                continue;
+            }
+            if !skipped_base
+                && let Some(base) = base_name
+                && trimmed.eq_ignore_ascii_case(base)
+            {
+                skipped_base = true;
+                continue;
+            }
+        }
+        let cleaned = strip_leading_pob_tags(trimmed);
+        if cleaned.is_empty() {
+            continue;
+        }
+        saw_mod_section = true;
+        if pending_implicits > 0 {
+            if !implicit_lines.iter().any(|l| l == &cleaned) {
+                implicit_lines.push(cleaned);
+            }
+            pending_implicits -= 1;
+        } else if !explicit_lines.iter().any(|l| l == &cleaned) {
+            explicit_lines.push(cleaned);
+        }
+    }
+
+    (implicit_lines, explicit_lines)
+}
+
+fn is_overlay_raw_header_line(lower: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "corrupted",
+        "unidentified",
+        "mirrored",
+        "historic",
+        "foil",
+        "synthesised",
+        "fractured",
+        "split",
+    ];
+    if EXACT.contains(&lower) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "rarity:",
+        "item class:",
+        "item level:",
+        "levelreq:",
+        "quality:",
+        "sockets:",
+        "variant:",
+        "version:",
+        "selected variant:",
+        "selected alt variant",
+        "has alt variant",
+        "league:",
+        "source:",
+        "limited to:",
+        "radius:",
+        "armour:",
+        "evasion:",
+        "evasion rating:",
+        "energy shield:",
+        "physical damage:",
+        "elemental damage:",
+        "chaos damage:",
+        "critical hit chance:",
+        "critical strike chance:",
+        "attacks per second:",
+        "weapon range:",
+        "block:",
+        "chance to block:",
+        "charm slots:",
+        "duration:",
+        "unique id:",
+        "requirements:",
+        "level:",
+        "str:",
+        "dex:",
+        "int:",
+        "requires ",
+        "catalyst:",
+        "catalyst quality:",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
 fn derive_overlay_body(payload: &JsonValue) -> String {
     let mut parts = Vec::new();
     if let Some(obj) = payload.as_object() {
@@ -1960,7 +2470,16 @@ fn derive_overlay_body(payload: &JsonValue) -> String {
                 parts.push(s.to_string());
             }
         }
-        for key in ["stats", "lines", "explicit_lines", "implicit_lines"] {
+        for key in [
+            "stats",
+            "clean_stats",
+            "lines",
+            "buff_lines",
+            "enchant_lines",
+            "rune_lines",
+            "explicit_lines",
+            "implicit_lines",
+        ] {
             if let Some(arr) = obj.get(key).and_then(JsonValue::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
@@ -2247,6 +2766,50 @@ base_name = "Kris"
         )
         .expect("parse");
         assert!(bad_date.validate().is_err());
+
+        // H10: Impossible calendar dates (2026-99-99, non-leap 2026-02-29, 2026-04-31) must fail.
+        for bad in ["2026-99-99", "2026-00-10", "2026-13-01", "2026-02-29", "2026-04-31"] {
+            assert!(
+                !is_iso_date(bad),
+                "invalid calendar date '{bad}' must be rejected"
+            );
+        }
+        assert!(is_iso_date("2024-02-29"), "leap day 2024-02-29 must be valid");
+        assert!(is_iso_date("2026-12-12"), "2026-12-12 must be valid");
+
+        // H10: Duplicate overlay keys must be rejected.
+        let dup_keys: OverlayFile = toml::from_str(
+            r#"
+schema_version = 1
+target_patch = "1.0"
+
+[[entities]]
+kind = "unique"
+id = "Dup Dagger, Kris"
+name = "Dup Dagger"
+source_url = "https://poe2db.tw/us/Dup_Dagger"
+verified_on = "2026-12-12"
+
+[entities.payload]
+base_name = "Kris"
+
+[[entities]]
+kind = "unique"
+id = "Dup Dagger, Kris"
+name = "Dup Dagger 2"
+scope = "custom"
+source_url = "https://poe2db.tw/us/Dup_Dagger"
+verified_on = "2026-12-12"
+
+[entities.payload]
+base_name = "Kris"
+"#,
+        )
+        .expect("parse dup overlay");
+        assert!(
+            dup_keys.validate().is_err(),
+            "duplicate overlay unique key must fail validation"
+        );
     }
 
     #[test]
