@@ -47,6 +47,8 @@ pub struct SkillOverride {
     pub clean_stats: Vec<String>,
     pub grants_additional_weapon_set: bool,
     pub alternate_class_starts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocate_from_keystone_radius_index: Option<usize>,
 }
 
 /// A single real passive tree node in PoE 2 v1.0 (`data.json`), matching PoB2 `spec.nodes`.
@@ -93,6 +95,10 @@ pub struct PassiveNode {
     pub grants_additional_weapon_set: bool,
     /// Class names whose starting point this node unlocks (`AlternateClassStart`).
     pub alternate_class_starts: Vec<String>,
+    /// PoB2 1-based jewel radius index granted by `AllocateFromNodeRadius` for Keystones
+    /// (e.g. Oracle `Entwined Realities` 32905 -> `Some(2)` for Medium radius).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocate_from_keystone_radius_index: Option<usize>,
     pub x: Option<f64>,
     pub y: Option<f64>,
 }
@@ -120,6 +126,24 @@ impl PassiveNode {
     /// decoration or blank Warband placeholder).
     pub fn is_unallocatable(&self) -> bool {
         self.is_mastery || self.is_blank_placeholder
+    }
+
+    /// True for `isBlighted` Sinister Jewel Sockets (`Voices` slots 1..5 and `Zarokh's Gift`),
+    /// matching PoB2 `passivetree_ggg.lua:300` (`node.isJewelSocket and node.isBlighted`).
+    pub fn is_sinister_socket(&self) -> bool {
+        self.is_jewel_socket && self.is_blighted && self.ascendancy_id.is_none()
+    }
+
+    /// True for ascendancy-embedded jewel sockets such as Lich `Crystalline Phylactery` (17788),
+    /// matching PoB2 `passivetree_ggg.lua:283` (`containJewelSocket`).
+    pub fn is_contain_jewel_socket(&self) -> bool {
+        self.is_jewel_socket && self.ascendancy_id.is_some()
+    }
+
+    /// True for ordinary main-tree jewel sockets that compute `nodesInRadius` in PoB2
+    /// (`PassiveTree.lua:374`: `not socket.containJewelSocket and not socket.noRadius`).
+    pub fn has_jewel_radius(&self) -> bool {
+        self.is_jewel_socket && !self.is_sinister_socket() && !self.is_contain_jewel_socket()
     }
 
     /// Returns true if `effect_id` is a valid variant selection for this node.
@@ -158,6 +182,7 @@ impl PassiveNode {
             out.clean_stats = ov.clean_stats.clone();
             out.grants_additional_weapon_set = ov.grants_additional_weapon_set;
             out.alternate_class_starts = ov.alternate_class_starts.clone();
+            out.allocate_from_keystone_radius_index = ov.allocate_from_keystone_radius_index;
         }
         out
     }
@@ -239,6 +264,15 @@ pub struct PassiveGraph {
     multiple_choice_children: HashMap<u32, Vec<u32>>,
     /// Maps class name (including unplayable names referenced by `AlternateClassStart`) -> start node ID.
     all_class_start_nodes: HashMap<String, u32>,
+    /// PoB2 orbit-derived node coordinates (`PassiveTree.lua:572-577`), used for exact
+    /// `nodesInRadius` parity with PoB2 (`From Nothing`, `Controlled Metamorphosis`, `Entwined Realities`).
+    pob_positions: HashMap<u32, (f64, f64)>,
+    /// Lowercased keystone name -> passive node ID (non-blighted keystones).
+    keystones_by_lower_name: HashMap<String, u32>,
+    /// Ordered `Voices` Sinister Jewel Socket node IDs (`voices_jewel_slot1..5`, `PassiveSpec.lua:1261-1267`).
+    voices_sinister_sockets: Vec<u32>,
+    /// Lowercased blighted jewel socket name -> passive node ID (e.g. `"zarokh's gift"` -> 11184).
+    blighted_sockets_by_lower_name: HashMap<String, u32>,
 }
 
 impl PassiveGraph {
@@ -279,6 +313,8 @@ impl PassiveGraph {
                 .collect();
             let grants_additional_weapon_set = has_additional_weapon_set_stat(&clean_stats);
             let alternate_class_starts = extract_alternate_class_starts(&clean_stats);
+            let allocate_from_keystone_radius_index =
+                extract_allocate_from_keystone_radius(&clean_stats);
             skill_overrides.insert(
                 skill_id,
                 SkillOverride {
@@ -295,6 +331,7 @@ impl PassiveGraph {
                     clean_stats,
                     grants_additional_weapon_set,
                     alternate_class_starts,
+                    allocate_from_keystone_radius_index,
                 },
             );
         }
@@ -452,6 +489,8 @@ impl PassiveGraph {
 
             let grants_additional_weapon_set = has_additional_weapon_set_stat(&clean_stats);
             let alternate_class_starts = extract_alternate_class_starts(&clean_stats);
+            let allocate_from_keystone_radius_index =
+                extract_allocate_from_keystone_radius(&clean_stats);
 
             nodes.insert(
                 skill_id,
@@ -487,6 +526,7 @@ impl PassiveGraph {
                     recipe,
                     grants_additional_weapon_set,
                     alternate_class_starts,
+                    allocate_from_keystone_radius_index,
                     x: obj.get("x").and_then(JsonValue::as_f64),
                     y: obj.get("y").and_then(JsonValue::as_f64),
                 },
@@ -656,6 +696,79 @@ impl PassiveGraph {
             );
         }
 
+        // 7. Compute PoB2 orbit-derived node positions (`PassiveTree.lua:572-577`,
+        //    `passivetree_ggg.lua:93-95, 224-225, 467, 550-559`) and keystone / Sinister socket maps.
+        let mut orbit_max_index: Vec<u32> = Vec::new();
+        for obj in raw_real.values() {
+            if let (Some(orbit), Some(oidx)) = (json_u32(obj, "orbit"), json_u32(obj, "orbitIndex"))
+            {
+                let oi = orbit as usize;
+                if orbit_max_index.len() <= oi {
+                    orbit_max_index.resize(oi + 1, 1);
+                }
+                if oidx > orbit_max_index[oi] {
+                    orbit_max_index[oi] = oidx;
+                }
+            }
+        }
+        let orbit_angles: Vec<Vec<f64>> = orbit_max_index
+            .iter()
+            .enumerate()
+            .map(|(orbit, &max_idx)| {
+                let count = if orbit == 0 {
+                    max_idx.max(1)
+                } else {
+                    max_idx.max(1).div_ceil(12) * 12
+                };
+                calc_orbit_angles(count)
+            })
+            .collect();
+
+        let mut pob_positions: HashMap<u32, (f64, f64)> = HashMap::with_capacity(nodes.len());
+        for (&skill_id, obj) in &raw_real {
+            let group_pos = json_u32(obj, "group")
+                .and_then(|gid| raw.groups.get(&gid.to_string()))
+                .map(|g| ((g.x * 100.0).round() / 100.0, (g.y * 100.0).round() / 100.0));
+            if let (Some((gx, gy)), Some(orbit), Some(oidx)) =
+                (group_pos, json_u32(obj, "orbit"), json_u32(obj, "orbitIndex"))
+                && let Some(&radius) = POB_ORBIT_RADII.get(orbit as usize)
+                && let Some(angle) = orbit_angles
+                    .get(orbit as usize)
+                    .and_then(|arr| arr.get(oidx as usize))
+            {
+                let px = gx + angle.sin() * radius;
+                let py = gy - angle.cos() * radius;
+                pob_positions.insert(skill_id, (px, py));
+            } else if let (Some(x), Some(y)) = (
+                obj.get("x").and_then(JsonValue::as_f64),
+                obj.get("y").and_then(JsonValue::as_f64),
+            ) {
+                pob_positions.insert(skill_id, (x, y));
+            }
+        }
+
+        let mut keystones_by_lower_name: HashMap<String, u32> = HashMap::new();
+        let mut blighted_sockets_by_lower_name: HashMap<String, u32> = HashMap::new();
+        let mut sinister_by_alias: HashMap<&str, u32> = HashMap::new();
+        for (&nid, node) in &nodes {
+            if node.is_keystone && !node.is_blighted && !node.name.is_empty() {
+                keystones_by_lower_name.insert(node.name.trim().to_ascii_lowercase(), nid);
+            }
+            if node.is_blighted && node.is_jewel_socket {
+                if !node.name.is_empty() {
+                    blighted_sockets_by_lower_name
+                        .insert(node.name.trim().to_ascii_lowercase(), nid);
+                }
+                if !node.string_id.is_empty() {
+                    sinister_by_alias.insert(node.string_id.as_str(), nid);
+                }
+            }
+        }
+        let voices_sinister_sockets: Vec<u32> = VOICES_SINISTER_SOCKET_ALIASES
+            .iter()
+            .filter_map(|alias| sinister_by_alias.get(alias).copied())
+            .collect();
+
         Ok(Self {
             nodes,
             edges,
@@ -665,6 +778,10 @@ impl PassiveGraph {
             skill_overrides,
             multiple_choice_children,
             all_class_start_nodes,
+            pob_positions,
+            keystones_by_lower_name,
+            voices_sinister_sockets,
+            blighted_sockets_by_lower_name,
         })
     }
 
@@ -748,6 +865,115 @@ impl PassiveGraph {
                     .find(|(k, _)| k.eq_ignore_ascii_case(class_name))
                     .map(|(_, &v)| v)
             })
+    }
+
+    /// Returns the PoB2 orbit-derived `(x, y)` position of `node_id` (`PassiveTree.lua:572-577`),
+    /// matching PoB2's `nodesInRadius` geometry 1:1.
+    pub fn pob_position(&self, node_id: u32) -> Option<(f64, f64)> {
+        self.pob_positions.get(&node_id).copied()
+    }
+
+    /// Case-insensitive lookup for a non-blighted Keystone node by display name.
+    pub fn keystone_by_name(&self, name: &str) -> Option<&PassiveNode> {
+        let key = name.trim().to_ascii_lowercase();
+        let &id = self.keystones_by_lower_name.get(&key)?;
+        self.nodes.get(&id)
+    }
+
+    /// Returns the first `count` `Voices` Sinister Jewel Socket node IDs in PoB2's alias order
+    /// (`voices_jewel_slot1..5`, `PassiveSpec.lua:1261-1285`).
+    pub fn voices_sinister_socket_ids(&self, count: usize) -> &[u32] {
+        let len = count.min(self.voices_sinister_sockets.len());
+        &self.voices_sinister_sockets[..len]
+    }
+
+    /// Case-insensitive lookup for a named `isBlighted` jewel socket (e.g. `"Zarokh's Gift"` -> 11184),
+    /// matching `PassiveSpec.lua:1302-1308`.
+    pub fn blighted_socket_by_name(&self, name: &str) -> Option<u32> {
+        let key = name.trim().to_ascii_lowercase();
+        self.blighted_sockets_by_lower_name.get(&key).copied()
+    }
+
+    /// Maps a PoB2 `Radius: <Label>` header label (`"Small"`, `"Medium"`, `"Large"`, `"Very Large"`)
+    /// to its 1-based PoB2 `data.jewelRadius` index (`1..=4`, `Data.lua:681-684`).
+    pub fn jewel_radius_index_for_label(label: &str) -> Option<usize> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "small" => Some(1),
+            "medium" => Some(2),
+            "large" => Some(3),
+            "very large" => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Returns all allocatable main-tree non-socket nodes within PoB2's 1-based `radius_index`
+    /// (`1..=12`, `Data.lua:679-694`) of ordinary jewel socket `socket_id`, matching
+    /// `PassiveTree.lua:371-399` and `PassiveSpec.lua:1677-1690`.
+    pub fn nodes_in_socket_radius(&self, socket_id: u32, radius_index: usize) -> Vec<u32> {
+        let Some(socket) = self.nodes.get(&socket_id) else {
+            return Vec::new();
+        };
+        if !socket.has_jewel_radius() {
+            return Vec::new();
+        }
+        self.nodes_in_radius_around(socket_id, radius_index)
+    }
+
+    /// Returns all allocatable main-tree non-socket nodes within PoB2's 1-based `radius_index`
+    /// (`1..=12`, `Data.lua:679-694`) of keystone `keystone_id`, matching
+    /// `PassiveTree.lua:401-427` and `PassiveSpec.lua:1677, 1697-1723`.
+    pub fn nodes_in_keystone_radius(&self, keystone_id: u32, radius_index: usize) -> Vec<u32> {
+        let Some(ks) = self.nodes.get(&keystone_id) else {
+            return Vec::new();
+        };
+        if !ks.is_keystone || ks.is_blighted {
+            return Vec::new();
+        }
+        self.nodes_in_radius_around(keystone_id, radius_index)
+    }
+
+    fn nodes_in_radius_around(&self, center_id: u32, radius_index: usize) -> Vec<u32> {
+        let Some(&(inner, outer)) = radius_index
+            .checked_sub(1)
+            .and_then(|idx| POB_JEWEL_RADII.get(idx))
+        else {
+            return Vec::new();
+        };
+        let Some((cx, cy)) = self.pob_position(center_id) else {
+            return Vec::new();
+        };
+        let mult = POB_JEWEL_DISTANCE_MULTIPLIER;
+        let inner_sq = inner * inner * mult * mult;
+        let outer_sq = outer * outer * mult * mult;
+        let max_d = outer * mult;
+        let (min_x, max_x) = (cx - max_d, cx + max_d);
+        let (min_y, max_y) = (cy - max_d, cy + max_d);
+
+        let mut out = Vec::new();
+        for (&nid, node) in &self.nodes {
+            if nid == center_id
+                || node.is_blighted
+                || node.is_unallocatable()
+                || node.is_start_node()
+                || node.is_jewel_socket
+                || node.ascendancy_id.is_some()
+            {
+                continue;
+            }
+            let Some((nx, ny)) = self.pob_position(nid) else {
+                continue;
+            };
+            if nx < min_x || nx > max_x || ny < min_y || ny > max_y {
+                continue;
+            }
+            let dx = nx - cx;
+            let dy = ny - cy;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= outer_sq && inner_sq <= dist_sq {
+                out.push(nid);
+            }
+        }
+        out
     }
 
     /// Returns true if `node` belongs to the given ascendancy's subgraph (handling shared-base
@@ -899,9 +1125,17 @@ impl PassiveGraph {
 #[derive(Debug, Deserialize)]
 struct RawSkilltreeExport {
     classes: Vec<RawSkilltreeClass>,
+    #[serde(default)]
+    groups: HashMap<String, RawSkilltreeGroup>,
     nodes: BTreeMap<String, JsonValue>,
     #[serde(default, rename = "skillOverrides")]
     skill_overrides: HashMap<String, JsonValue>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSkilltreeGroup {
+    x: f64,
+    y: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1015,6 +1249,84 @@ fn has_additional_weapon_set_stat(clean_stats: &[String]) -> bool {
             .lines()
             .any(|line| line.trim().eq_ignore_ascii_case("Gain an additional Weapon Set"))
     })
+}
+
+/// PoB2 `passivetree_ggg.lua:93-95` orbit radii.
+const POB_ORBIT_RADII: [f64; 10] = [
+    0.0, 82.0, 162.0, 335.0, 493.0, 662.0, 846.0, 251.0, 1080.0, 1322.0,
+];
+
+/// PoB2 `data.gameConstants["PassiveTreeJewelDistanceMultiplier"]` (0.84 at 1.0 pin).
+const POB_JEWEL_DISTANCE_MULTIPLIER: f64 = 0.84;
+
+/// PoB2 `Data.lua:679-694` 1-based jewel radii (`1..=12`): `(inner, outer)` before distance multiplier.
+const POB_JEWEL_RADII: [(f64, f64); 12] = [
+    (0.0, 1000.0),    // 1: Small
+    (0.0, 1150.0),    // 2: Medium
+    (0.0, 1300.0),    // 3: Large
+    (0.0, 1500.0),    // 4: Very Large
+    (650.0, 950.0),   // 5: Very Small Ring
+    (800.0, 1100.0),  // 6: Small Ring
+    (950.0, 1250.0),  // 7: Medium-Small Ring
+    (1100.0, 1400.0), // 8: Medium Ring
+    (1250.0, 1550.0), // 9: Medium-Large Ring
+    (1400.0, 1700.0), // 10: Large Ring
+    (1650.0, 1950.0), // 11: Very Large Ring
+    (1800.0, 2100.0), // 12: Massive Ring
+];
+
+/// PoB2 `PassiveSpec.lua:1261-1267` `Voices` Sinister Jewel Socket alias order.
+const VOICES_SINISTER_SOCKET_ALIASES: [&str; 5] = [
+    "voices_jewel_slot1",
+    "voices_jewel_slot2",
+    "voices_jewel_slot3__",
+    "voices_jewel_slot4",
+    "voices_jewel_slot5",
+];
+
+/// Mirrors PoB2 `passivetree_ggg.lua:39-60` `CalcOrbitAngles`.
+fn calc_orbit_angles(nodes_in_orbit: u32) -> Vec<f64> {
+    match nodes_in_orbit {
+        16 => [
+            0.0_f64, 30.0, 45.0, 60.0, 90.0, 120.0, 135.0, 150.0, 180.0, 210.0, 225.0, 240.0,
+            270.0, 300.0, 315.0, 330.0,
+        ]
+        .into_iter()
+        .map(f64::to_radians)
+        .collect(),
+        40 => [
+            0.0_f64, 10.0, 20.0, 30.0, 40.0, 45.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0,
+            120.0, 130.0, 135.0, 140.0, 150.0, 160.0, 170.0, 180.0, 190.0, 200.0, 210.0, 220.0,
+            225.0, 230.0, 240.0, 250.0, 260.0, 270.0, 280.0, 290.0, 300.0, 310.0, 315.0, 320.0,
+            330.0, 340.0, 350.0,
+        ]
+        .into_iter()
+        .map(f64::to_radians)
+        .collect(),
+        n => (0..=n)
+            .map(|i| (360.0 * f64::from(i) / f64::from(n)).to_radians())
+            .collect(),
+    }
+}
+
+/// Detects PoB2 `ModParser.lua:5623`:
+/// `"Non-Keystone Passive Skills in <Label> Radius of allocated Keystone Passive Skills can be allocated without being connected to your tree"`
+/// (e.g. Druid1 Oracle `Entwined Realities` 32905 -> Medium = `Some(2)`).
+fn extract_allocate_from_keystone_radius(clean_stats: &[String]) -> Option<usize> {
+    for entry in clean_stats {
+        for raw_line in entry.lines() {
+            let lower = raw_line.trim().to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("non-keystone passive skills in ")
+                && let Some(label) = rest.strip_suffix(
+                    " radius of allocated keystone passive skills can be allocated without being connected to your tree",
+                )
+                && let Some(idx) = PassiveGraph::jewel_radius_index_for_label(label)
+            {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 /// Detects PoB2 `ModParser.lua:2840-2841`:
