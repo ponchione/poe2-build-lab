@@ -64,7 +64,7 @@ pub struct DeathLogArgs {
     pub source: String,
 
     /// Active area/map modifiers (may be repeated or comma/semicolon-separated)
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub area_mods: Vec<String>,
 
     /// Optional free-form notes about the death
@@ -214,6 +214,13 @@ fn print_item_eval_pretty(r: &ItemEvalReport) {
         }
     }
 
+    if !r.warnings.is_empty() {
+        println!("  WARNINGS:");
+        for w in &r.warnings {
+            println!("    - {w}");
+        }
+    }
+
     if r.has_unparsed_lines {
         println!(
             "  UNPARSED / PARTIAL ITEM LINES (ignored or partially modelled by PoB2):"
@@ -234,10 +241,18 @@ fn print_ws_delta_pretty(ws: &WeaponSetItemDelta) {
         .replaced_item
         .as_deref()
         .unwrap_or("(empty)");
+    let active_tag = if ws.evaluated_active {
+        " | active-state"
+    } else {
+        ""
+    };
     println!(
-        "  [WS {} | Group {} | {} replacing {}]",
-        ws.weapon_set, ws.main_socket_group, ws.slot, replacing
+        "  [WS {} | Group {} | {} replacing {}{}]",
+        ws.weapon_set, ws.main_socket_group, ws.slot, replacing, active_tag
     );
+    for w in &ws.warnings {
+        println!("    WARNING:    {w}");
+    }
     println!(
         "    DPS:        FullDPS {}  CombinedDPS {}  TotalDPS {}  DotDPS {}",
         fmt_delta_pct(&ws.dps.full_dps, 1),

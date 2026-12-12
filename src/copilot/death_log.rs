@@ -7,14 +7,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
-use crate::buildspec::buildspec_to_xml;
+use crate::buildspec::{BuildSpec, buildspec_to_xml, load_buildspec_input};
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::guardrails::{
     AuditReport, GuardrailsFile, MaxHitCheck, MilestonesFile, OutputKeyRegistry,
-    Pass4SurvivabilityReport, ResistCheck, SurvivabilityFloors, load_buildspec_input,
-    primary_skill_group_for_ws, run_pass4_survivability,
+    Pass4SurvivabilityReport, ResistCheck, SurvivabilityFloors, primary_skill_group_for_ws,
+    run_pass4_survivability,
 };
 use crate::pob::PobSupervisor;
 use crate::tree::PassiveGraph;
@@ -276,20 +277,12 @@ pub fn validate_slug(slug: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Record a death event, cross-referencing cached audit Pass 4 data or an active [`PobSupervisor`],
-/// appending the JSONL record to `builds/<slug>/deaths.jsonl`, and returning the structured report.
-pub fn record_death_with_supervisor(
-    paths: &WorkspacePaths,
-    sup: Option<&mut PobSupervisor>,
-    opts: &DeathLogOptions,
-) -> Result<DeathLogReport> {
-    if opts.source.trim().is_empty() {
-        bail!("--source must not be empty");
-    }
-
-    let (build_source, _format, spec) =
-        load_buildspec_input(&opts.build_input, opts.milestone.as_deref())?;
-
+/// Resolve the path-safe build slug consistently across [`record_death`] and
+/// [`record_death_with_supervisor`] (`docs/AUDIT.md` H23, L4).
+///
+/// Only uses `Path::file_stem()` when `opts.build_input` actually points to an existing file on
+/// disk so raw PoB2 share codes or inline XML never trigger `ENAMETOOLONG` or path-separator errors.
+fn resolve_death_slug(opts: &DeathLogOptions, spec: &BuildSpec) -> Result<String> {
     let raw_slug = opts
         .slug
         .as_deref()
@@ -305,41 +298,59 @@ pub fn record_death_with_supervisor(
             }
         })
         .or_else(|| {
-            Path::new(&opts.build_input)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let path = Path::new(opts.build_input.trim());
+            if path.is_file() {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
         })
         .unwrap_or_else(|| "unnamed-build".to_string());
-    let slug = validate_slug(&raw_slug)?;
+    validate_slug(&raw_slug)
+}
+
+/// Record a death event, cross-referencing cached audit Pass 4 data or an active [`PobSupervisor`],
+/// appending the JSONL record to `builds/<slug>/deaths.jsonl`, and returning the structured report.
+pub fn record_death_with_supervisor(
+    paths: &WorkspacePaths,
+    sup: Option<&mut PobSupervisor>,
+    opts: &DeathLogOptions,
+) -> Result<DeathLogReport> {
+    if opts.source.trim().is_empty() {
+        bail!("--source must not be empty");
+    }
+
+    let loaded = load_buildspec_input(&opts.build_input, opts.milestone.as_deref(), Some(paths))?;
+    let build_source = loaded.source;
+    let spec = loaded.spec;
+    let slug = resolve_death_slug(opts, &spec)?;
 
     let guardrails = GuardrailsFile::load_from_workspace(paths)?;
     let milestones = MilestonesFile::load_from_workspace(paths)?;
+    let effective_milestone = loaded.milestone;
 
-    // 1. Check explicit --audit-file or cached builds/<slug>/{latest_audit,audit}.json first.
-    let cached_audit = load_audit_snapshot(paths, &slug, opts.audit_file.as_deref())?;
+    // 1. Check explicit --audit-file or cached builds/<slug>/{latest_audit,audit}.json first,
+    //    requiring `cached_audit.milestone == effective_milestone` so stale caches from another
+    //    milestone are never cross-referenced (H23).
+    let cached_audit = load_matching_audit_snapshot(
+        paths,
+        &slug,
+        opts.audit_file.as_deref(),
+        &effective_milestone,
+    )?;
 
     let effective_profile = opts
         .profile
         .as_deref()
-        .or_else(|| cached_audit.as_ref().map(|(r, _)| r.profile.as_str()))
         .or_else(|| {
             let p = spec.meta.profile.trim();
             if p.is_empty() { None } else { Some(p) }
         })
+        .or_else(|| cached_audit.as_ref().map(|(r, _)| r.profile.as_str()))
         .unwrap_or(&guardrails.default_profile)
-        .to_string();
-
-    let effective_milestone = opts
-        .milestone
-        .as_deref()
-        .or_else(|| cached_audit.as_ref().map(|(r, _)| r.milestone.as_str()))
-        .or_else(|| {
-            let m = spec.meta.milestone.trim();
-            if m.is_empty() { None } else { Some(m) }
-        })
-        .unwrap_or(&milestones.default_milestone)
         .to_string();
 
     let guardrail_profile = guardrails.get(&effective_profile)?;
@@ -347,12 +358,10 @@ pub fn record_death_with_supervisor(
     let milestone_profile = milestones.get(&effective_milestone)?;
 
     // 2. Obtain Pass 4 snapshot (audit_file -> cached_audit -> live_pass4 -> profile_floors_only).
-    let (pass4_opt, audit_source) = if let Some((audit_report, src_label)) = cached_audit {
-        if let Some(p4) = audit_report.pass4_survivability {
-            (Some(p4), src_label)
-        } else {
-            (None, "profile_floors_only".to_string())
-        }
+    let (pass4_opt, audit_source) = if let Some((audit_report, src_label)) = cached_audit
+        && let Some(p4) = audit_report.pass4_survivability
+    {
+        (Some(p4), src_label)
     } else if !opts.no_eval {
         if let Some(supervisor) = sup {
             let p4 = evaluate_live_pass4(
@@ -422,37 +431,31 @@ pub fn record_death_with_supervisor(
 
 /// Top-level convenience entry point for `poe2lab death-log`.
 ///
-/// Only spawns a [`PobSupervisor`] if no cached audit JSON exists and `opts.no_eval` is false.
+/// Only spawns a [`PobSupervisor`] if no matching-milestone cached audit JSON with Pass 4 data
+/// exists and `opts.no_eval` is false.
 pub fn record_death(
     paths: &WorkspacePaths,
     opts: &DeathLogOptions,
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<DeathLogReport> {
-    // Avoid booting LuaJIT when a cached audit JSON is available or `--no-eval` is requested.
-    let needs_live_worker = if opts.no_eval || opts.audit_file.is_some() {
+    // Avoid booting LuaJIT when a matching cached audit JSON is available or `--no-eval` is requested.
+    // Uses the exact same slug resolution (including `Path::is_file()`-gated `file_stem()`) and
+    // milestone check as `record_death_with_supervisor` (H23, L4).
+    let needs_live_worker = if opts.no_eval {
         false
     } else {
-        let (_, _, spec) = load_buildspec_input(&opts.build_input, opts.milestone.as_deref())?;
-        let candidate_slug = opts
-            .slug
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                let s = spec.meta.slug.trim();
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                }
-            })
-            .unwrap_or_default();
-        if candidate_slug.is_empty() {
-            true
-        } else {
-            load_audit_snapshot(paths, &candidate_slug, None)?.is_none()
+        let loaded =
+            load_buildspec_input(&opts.build_input, opts.milestone.as_deref(), Some(paths))?;
+        let slug = resolve_death_slug(opts, &loaded.spec)?;
+        match load_matching_audit_snapshot(
+            paths,
+            &slug,
+            opts.audit_file.as_deref(),
+            &loaded.milestone,
+        )? {
+            Some((report, _)) => report.pass4_survivability.is_none(),
+            None => true,
         }
     };
 
@@ -491,16 +494,26 @@ fn evaluate_live_pass4(
     run_pass4_survivability(spec, floors, &keys, &eval_out, &graph, &db)
 }
 
-fn load_audit_snapshot(
+fn load_matching_audit_snapshot(
     paths: &WorkspacePaths,
     slug: &str,
     explicit_audit_file: Option<&Path>,
+    effective_milestone: &str,
 ) -> Result<Option<(AuditReport, String)>> {
     if let Some(audit_path) = explicit_audit_file {
         let text = fs::read_to_string(audit_path)
             .with_context(|| format!("failed to read audit file {}", audit_path.display()))?;
         let report: AuditReport = serde_json::from_str(&text)
             .with_context(|| format!("failed to parse AuditReport JSON from {}", audit_path.display()))?;
+        if !report.milestone.eq_ignore_ascii_case(effective_milestone) {
+            warn!(
+                audit_file = %audit_path.display(),
+                audit_milestone = %report.milestone,
+                effective_milestone = %effective_milestone,
+                "ignoring --audit-file snapshot because its milestone does not match effective_milestone"
+            );
+            return Ok(None);
+        }
         return Ok(Some((report, "audit_file".to_string())));
     }
 
@@ -512,7 +525,15 @@ fn load_audit_snapshot(
                 let text = fs::read_to_string(&p)
                     .with_context(|| format!("failed to read cached audit {}", p.display()))?;
                 if let Ok(report) = serde_json::from_str::<AuditReport>(&text) {
-                    return Ok(Some((report, "cached_audit".to_string())));
+                    if report.milestone.eq_ignore_ascii_case(effective_milestone) {
+                        return Ok(Some((report, "cached_audit".to_string())));
+                    }
+                    warn!(
+                        cached_audit = %p.display(),
+                        cached_milestone = %report.milestone,
+                        effective_milestone = %effective_milestone,
+                        "skipping stale cached audit snapshot due to milestone mismatch"
+                    );
                 }
             }
         }
@@ -1099,7 +1120,9 @@ fn implicate_phys_max_hit(
         if let Some(p4) = pass4
             && let Some(mh) = find_max_hit(p4, "Physical")
         {
-            let codes = if mh.passed {
+            // Recompute against active profile floors instead of trusting cached `mh.passed` (H23).
+            let passed = mh.max_hit + 1e-6 >= floors.phys_max_hit;
+            let codes = if passed {
                 vec![]
             } else {
                 vec!["BELOW_PHYS_MAX_HIT_FLOOR".to_string()]
@@ -1110,7 +1133,7 @@ fn implicate_phys_max_hit(
                     "{:.0} ({:.2}x EnemyDamage {:.0}; Armour={:.0}, Evasion={:.0})",
                     mh.max_hit, mh.max_hit_to_enemy_damage_ratio, mh.enemy_damage, p4.armour, p4.evasion
                 )),
-                Some(mh.passed),
+                Some(passed),
                 codes,
             )
         } else {
@@ -1142,7 +1165,9 @@ fn implicate_elem_max_hit(
         if let Some(p4) = pass4
             && let Some(mh) = find_max_hit(p4, elem)
         {
-            let codes = if mh.passed {
+            // Recompute against active profile floors instead of trusting cached `mh.passed` (H23).
+            let passed = mh.max_hit + 1e-6 >= floors.elem_max_hit;
+            let codes = if passed {
                 vec![]
             } else {
                 vec!["BELOW_ELEM_MAX_HIT_FLOOR".to_string()]
@@ -1153,7 +1178,7 @@ fn implicate_elem_max_hit(
                     "{:.0} ({:.2}x EnemyDamage {:.0})",
                     mh.max_hit, mh.max_hit_to_enemy_damage_ratio, mh.enemy_damage
                 )),
-                Some(mh.passed),
+                Some(passed),
                 codes,
             )
         } else {
@@ -1184,7 +1209,9 @@ fn implicate_chaos_max_hit(
         if let Some(p4) = pass4
             && let Some(mh) = find_max_hit(p4, "Chaos")
         {
-            let summary = if p4.chaos_inoculation || mh.max_hit.is_infinite() {
+            let is_ci_or_pos_inf =
+                p4.chaos_inoculation || (mh.max_hit.is_infinite() && mh.max_hit.is_sign_positive());
+            let summary = if is_ci_or_pos_inf {
                 "Immune (Chaos Inoculation)".to_string()
             } else {
                 format!(
@@ -1192,12 +1219,14 @@ fn implicate_chaos_max_hit(
                     mh.max_hit, mh.max_hit_to_enemy_damage_ratio, mh.enemy_damage
                 )
             };
-            let codes = if mh.passed {
+            // Recompute against active profile floors instead of trusting cached `mh.passed` (H23).
+            let passed = is_ci_or_pos_inf || mh.max_hit + 1e-6 >= floors.chaos_max_hit;
+            let codes = if passed {
                 vec![]
             } else {
                 vec!["BELOW_CHAOS_MAX_HIT_FLOOR".to_string()]
             };
-            (Some(mh.max_hit), Some(summary), Some(mh.passed), codes)
+            (Some(mh.max_hit), Some(summary), Some(passed), codes)
         } else {
             (None, None, None, vec![])
         };
@@ -1232,8 +1261,9 @@ fn implicate_elem_resist(
         if let Some(p4) = pass4
             && let Some(rc) = find_resist(p4, elem)
         {
+            let is_capped = rc.capped && rc.missing_resist <= 1e-6;
             let passed = if floors.elem_capped {
-                rc.capped
+                is_capped
             } else {
                 rc.resist + 1e-6 >= floors.elem_resist_min
             };
@@ -1327,9 +1357,10 @@ fn implicate_chaos_resist(
         if let Some(p4) = pass4
             && let Some(rc) = find_resist(p4, "Chaos")
         {
+            let is_capped = rc.capped && rc.missing_resist <= 1e-6;
             let passed = p4.chaos_inoculation
                 || if floors.chaos_capped_or_ci {
-                    rc.capped
+                    is_capped
                 } else {
                     rc.resist + 1e-6 >= floors.chaos_resist_min
                 };
