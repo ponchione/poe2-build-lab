@@ -73,7 +73,8 @@ pub fn run_pass6_playability(
             .or_else(|| group.gems.first().map(|g| g.id.clone()))
             .unwrap_or_else(|| format!("Group {group_idx}"));
 
-        let is_persistent = is_group_persistent_reservation(group, db)?;
+        let caps = inspect_group_db_capabilities(group, db)?;
+        let is_persistent = caps.is_persistent;
         let raw_role = group.role.trim();
         let (role_base, explicit_loop_secs) = parse_role_and_loop_secs(raw_role, group);
 
@@ -93,14 +94,48 @@ pub fn run_pass6_playability(
                     }
                 }
                 "movement" | "travel" => {
-                    if group.full_dps {
+                    if !caps.is_movement {
+                        findings.push(AuditFinding::error(
+                            6,
+                            "UNVERIFIED_EXEMPT_SKILL_ROLE",
+                            format!(
+                                "skill group {group_idx} ('{label}') declares exempt role '{raw_role}', but no enabled gem in the group has movement/travel tags in data/poe2.db"
+                            ),
+                        ));
+                        ("active_combat", false, true, false)
+                    } else if group.full_dps {
                         ("movement_combat", false, true, false)
                     } else {
                         ("movement", false, false, false)
                     }
                 }
-                "aura" | "herald" | "persistent" | "passive" | "triggered" | "meta"
-                | "spirit_buff" => ("persistent_or_passive", false, false, false),
+                "aura" | "herald" | "persistent" | "spirit_buff" | "triggered" | "meta"
+                | "passive" => {
+                    let verified = match role_base.as_str() {
+                        "aura" => caps.is_aura || caps.is_persistent,
+                        "herald" => caps.is_herald || caps.is_persistent,
+                        "persistent" | "spirit_buff" => caps.is_persistent,
+                        "triggered" | "meta" => caps.is_triggered_or_meta,
+                        "passive" => {
+                            caps.is_persistent
+                                || caps.is_triggered_or_meta
+                                || caps.no_attack_or_cast_time
+                        }
+                        _ => false,
+                    };
+                    if verified {
+                        ("persistent_or_passive", false, false, false)
+                    } else {
+                        findings.push(AuditFinding::error(
+                            6,
+                            "UNVERIFIED_EXEMPT_SKILL_ROLE",
+                            format!(
+                                "skill group {group_idx} ('{label}') declares exempt role '{raw_role}', which is not backed by active gem tags/skill_types in data/poe2.db"
+                            ),
+                        ));
+                        ("active_combat", false, true, false)
+                    }
+                }
                 "" => {
                     if is_persistent {
                         ("persistent_or_passive", false, false, false)
@@ -118,10 +153,19 @@ pub fn run_pass6_playability(
                 other => {
                     if other.starts_with("clear") {
                         ("clear", true, true, false)
-                    } else if is_persistent {
-                        ("persistent_or_passive", false, false, false)
                     } else {
-                        ("active_combat", false, true, false)
+                        findings.push(AuditFinding::warning(
+                            6,
+                            "UNKNOWN_SKILL_ROLE",
+                            format!(
+                                "skill group {group_idx} ('{label}') declares unrecognized role '{raw_role}'; falling back to DB/active classification"
+                            ),
+                        ));
+                        if is_persistent {
+                            ("persistent_or_passive", false, false, false)
+                        } else {
+                            ("active_combat", false, true, false)
+                        }
                     }
                 }
             };
@@ -231,7 +275,7 @@ pub fn non_persistent_maintenance_group_indices(
             role_base.as_str(),
             "maintenance_buff" | "maintenance" | "maintenance_loop" | "buff"
         ) && explicit_secs.is_none()
-            && !is_group_persistent_reservation(group, db)?
+            && !inspect_group_db_capabilities(group, db)?.is_persistent
         {
             out.push(idx + 1);
         }
@@ -239,23 +283,128 @@ pub fn non_persistent_maintenance_group_indices(
     Ok(out)
 }
 
-fn is_group_persistent_reservation(group: &SkillGroup, db: &IndexDb) -> Result<bool> {
-    let Some(first_gem) = group.gems.iter().find(|g| g.enabled) else {
-        return Ok(false);
-    };
-    let Some(row) = db.get_entity("gem", &first_gem.id, "")? else {
-        return Ok(false);
-    };
-    let is_persistent = row
-        .json
-        .get("tags")
+#[derive(Debug, Default, Clone, Copy)]
+struct GroupDbCapabilities {
+    is_persistent: bool,
+    is_aura: bool,
+    is_herald: bool,
+    is_movement: bool,
+    is_triggered_or_meta: bool,
+    no_attack_or_cast_time: bool,
+}
+
+/// Scans all enabled gems in `group` against `data/poe2.db` (`gem`, `skill`, and `support`),
+/// ignoring support gems for persistent/aura/herald/movement flags so supports like
+/// `SupportGemClarity` cannot mask active skills, while still recognizing trigger supports and
+/// multi-gem meta setups like `[Fireball, Cast on Critical]`.
+fn inspect_group_db_capabilities(group: &SkillGroup, db: &IndexDb) -> Result<GroupDbCapabilities> {
+    let mut caps = GroupDbCapabilities::default();
+
+    for gem in group.gems.iter().filter(|g| g.enabled) {
+        if let Some(row) = db.get_entity("gem", &gem.id, "")? {
+            let is_support = row
+                .json
+                .get("is_support")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if is_support {
+                merge_support_capabilities(&row.json, &mut caps);
+            } else {
+                merge_active_capabilities(&row.json, &mut caps);
+            }
+        } else if let Some(support_row) = db.get_entity("support", &gem.id, "")? {
+            merge_support_capabilities(&support_row.json, &mut caps);
+        }
+
+        let skill_id = gem.skill_id.as_deref().unwrap_or("").trim();
+        if !skill_id.is_empty()
+            && let Some(skill_row) = db.get_entity("skill", skill_id, "")?
+        {
+            let is_support = skill_row
+                .json
+                .get("is_support")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if is_support {
+                merge_support_capabilities(&skill_row.json, &mut caps);
+            } else {
+                merge_active_capabilities(&skill_row.json, &mut caps);
+            }
+        }
+    }
+
+    Ok(caps)
+}
+
+fn json_str_list_contains(val: &serde_json::Value, field: &str, needle: &str) -> bool {
+    val.get(field)
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|tags| {
-            tags.iter()
+        .is_some_and(|arr| {
+            arr.iter()
                 .filter_map(serde_json::Value::as_str)
-                .any(|t| t.eq_ignore_ascii_case("persistent"))
-        });
-    Ok(is_persistent)
+                .any(|s| s.eq_ignore_ascii_case(needle))
+        })
+}
+
+fn merge_support_capabilities(json: &serde_json::Value, caps: &mut GroupDbCapabilities) {
+    if json_str_list_contains(json, "add_skill_types", "Triggers") {
+        caps.is_triggered_or_meta = true;
+    }
+}
+
+fn merge_active_capabilities(json: &serde_json::Value, caps: &mut GroupDbCapabilities) {
+    let is_warcry = json_str_list_contains(json, "tags", "warcry")
+        || json_str_list_contains(json, "skill_types", "Warcry");
+    let has_travel = json_str_list_contains(json, "tags", "travel")
+        || json_str_list_contains(json, "skill_types", "Travel")
+        || json_str_list_contains(json, "skill_types", "Movement");
+
+    if has_travel {
+        caps.is_movement = true;
+    }
+
+    if json_str_list_contains(json, "tags", "persistent")
+        || json_str_list_contains(json, "skill_types", "Persistent")
+        || json_str_list_contains(json, "skill_types", "HasReservation")
+        || json_str_list_contains(json, "skill_types", "OngoingSkill")
+    {
+        caps.is_persistent = true;
+    }
+
+    if json_str_list_contains(json, "tags", "aura")
+        || json_str_list_contains(json, "skill_types", "Aura")
+        || json_str_list_contains(json, "skill_types", "IsBlasphemy")
+    {
+        caps.is_aura = true;
+    }
+
+    if json_str_list_contains(json, "tags", "herald")
+        || json_str_list_contains(json, "skill_types", "Herald")
+    {
+        caps.is_herald = true;
+    }
+
+    let is_trigger_flag = json
+        .get("is_trigger")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let is_meta_or_invocation = json_str_list_contains(json, "tags", "meta")
+        || json_str_list_contains(json, "tags", "invocation")
+        || json_str_list_contains(json, "skill_types", "Meta")
+        || json_str_list_contains(json, "skill_types", "Invocation")
+        || (json_str_list_contains(json, "skill_types", "Triggers") && !is_warcry);
+    let is_inbuilt_trigger = (json_str_list_contains(json, "skill_types", "Triggered")
+        || json_str_list_contains(json, "skill_types", "InbuiltTrigger"))
+        && !is_warcry
+        && !has_travel;
+
+    if is_trigger_flag || is_meta_or_invocation || is_inbuilt_trigger {
+        caps.is_triggered_or_meta = true;
+    }
+
+    if json_str_list_contains(json, "skill_types", "NoAttackOrCastTime") && !is_warcry {
+        caps.no_attack_or_cast_time = true;
+    }
 }
 
 fn parse_role_and_loop_secs(raw_role: &str, group: &SkillGroup) -> (String, Option<f64>) {

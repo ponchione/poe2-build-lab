@@ -1659,3 +1659,811 @@ fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
         "precondition failure must stop before running PoB2 passes"
     );
 }
+
+
+// ============================================================================
+// 5. Audit Fix Task F7 End-to-End Regression Tests
+// ============================================================================
+
+mod f7_regression_tests {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    use poe2lab::buildspec::{
+        AilmentAnswer, BuildSpec, ClaimSource, ConfigValue, CustomModifierBlock, GemSpec, ItemSpec,
+        SkillGroup, UptimeClaim,
+    };
+    use poe2lab::guardrails::{
+        AuditOptions, GuardrailsFile, MilestonesFile, load_buildspec_input, run_audit,
+        run_pass4_survivability, run_pass5_resources_with_db, run_pass6_playability,
+    };
+    use poe2lab::tree::PassiveGraph;
+
+    use super::{
+        clean_act6_warrior_baseline, open_db, run_audit_in_test, shared_graph, shared_keys,
+        shared_supervisor, workspace_paths,
+    };
+
+    fn fast_opts() -> AuditOptions {
+        AuditOptions {
+            skip_starter_gear: true,
+            ..AuditOptions::default()
+        }
+    }
+
+    fn make_gem(id: &str, level: u32) -> GemSpec {
+        GemSpec {
+            id: id.to_string(),
+            level,
+            ..GemSpec::default()
+        }
+    }
+
+    fn make_item(key: &str, slot: Option<&str>, raw: &str) -> ItemSpec {
+        ItemSpec {
+            key: key.to_string(),
+            slot: slot.map(str::to_string),
+            raw: raw.to_string(),
+            active: false,
+            note: None,
+            variant: None,
+            variant_alts: Vec::new(),
+            build_enabler: false,
+        }
+    }
+
+    fn make_group(role: &str, full_dps: bool, label: &str, sets: Vec<u8>, gems: Vec<GemSpec>) -> SkillGroup {
+        SkillGroup {
+            role: role.to_string(),
+            full_dps,
+            label: Some(label.to_string()),
+            sets,
+            gems,
+            ..SkillGroup::default()
+        }
+    }
+
+    fn connect_single_keystone_path(graph: &PassiveGraph, start: u32, target: u32) -> Vec<u32> {
+        let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut seen: BTreeSet<u32> = BTreeSet::new();
+        let mut q = VecDeque::new();
+        seen.insert(start);
+        q.push_back(start);
+
+        while let Some(cur) = q.pop_front() {
+            if cur == target {
+                let mut rev = vec![target];
+                let mut p = target;
+                while let Some(&prev) = parent.get(&p) {
+                    rev.push(prev);
+                    p = prev;
+                    if p == start {
+                        break;
+                    }
+                }
+                rev.reverse();
+                return rev;
+            }
+            for &nxt in graph.neighbors(cur) {
+                if !seen.insert(nxt) {
+                    continue;
+                }
+                let Some(node) = graph.node(nxt) else {
+                    continue;
+                };
+                if nxt != target && (node.is_start_node() || node.ascendancy_id.is_some()) {
+                    continue;
+                }
+                parent.insert(nxt, cur);
+                q.push_back(nxt);
+            }
+        }
+        panic!("no path found in passive graph from {start} to {target}");
+    }
+
+    fn sync_tree_attributes(graph: &PassiveGraph, spec: &mut BuildSpec) {
+        let alloc: BTreeSet<u32> = spec
+            .tree
+            .nodes
+            .iter()
+            .chain(&spec.tree.weapon_set_1)
+            .chain(&spec.tree.weapon_set_2)
+            .chain(&spec.tree.weapon_set_3)
+            .copied()
+            .collect();
+        spec.tree.attributes.str.retain(|id| alloc.contains(id));
+        spec.tree.attributes.dex.retain(|id| alloc.contains(id));
+        spec.tree.attributes.int.retain(|id| alloc.contains(id));
+        spec.tree.variants.retain(|id, _| alloc.contains(id));
+
+        let chosen: BTreeSet<u32> = spec
+            .tree
+            .attributes
+            .str
+            .iter()
+            .chain(&spec.tree.attributes.dex)
+            .chain(&spec.tree.attributes.int)
+            .copied()
+            .collect();
+        for id in alloc {
+            if !chosen.contains(&id)
+                && graph.node(id).is_some_and(|n| n.is_generic_attribute)
+            {
+                if spec.character.class.eq_ignore_ascii_case("Warrior") {
+                    spec.tree.attributes.str.push(id);
+                } else {
+                    spec.tree.attributes.int.push(id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f7_c7_eternal_youth_life_recharge_and_disabled_primary_skill_zero_dps() {
+        let paths = workspace_paths();
+        let graph = shared_graph();
+
+        // A. Eternal Youth (33404) redirects recharge to LifeRecharge and omits EnergyShieldRecharge.
+        let shadow_path = paths
+            .root
+            .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+        let mut ey_spec = BuildSpec::from_file(&shadow_path).expect("load shadow fixture");
+        let start_node = graph
+            .start_node_for_class_name(&ey_spec.character.class)
+            .expect("Shadow start node");
+        ey_spec.tree.nodes = connect_single_keystone_path(graph, start_node, 33404);
+        ey_spec.tree.weapon_set_1.clear();
+        ey_spec.tree.weapon_set_2.clear();
+        ey_spec.tree.jewels.clear();
+        for g in &mut ey_spec.skills {
+            for gem in &mut g.gems {
+                gem.level = gem.level.min(5);
+            }
+        }
+        sync_tree_attributes(graph, &mut ey_spec);
+
+        let ey_report = run_audit_in_test(&ey_spec, &fast_opts());
+        let p4 = ey_report
+            .pass4_survivability
+            .as_ref()
+            .unwrap_or_else(|| {
+                panic!(
+                    "Eternal Youth spec must complete Pass 4 without missing EnergyShieldRecharge; findings={:?}, legal={:?}",
+                    ey_report.findings, ey_report.tree_legality
+                )
+            });
+        assert!(
+            p4.recovery.life_recharge > 0.0,
+            "expected Eternal Youth to populate LifeRecharge > 0, got {:?}",
+            p4.recovery
+        );
+
+        // B. Bow primary skill with incompatible Wand -> TotalDPS omitted and CombinedDPS == 0 -> C7 error.
+        let mut disabled_spec = clean_act6_warrior_baseline();
+        if let Some(wep) = disabled_spec
+            .items
+            .iter_mut()
+            .find(|it| it.slot.as_deref() == Some("Weapon 1"))
+        {
+            wep.raw = "\
+Rarity: RARE
+Gale Branch
+Withered Wand
++10% to Spell Damage"
+                .to_string();
+        }
+        disabled_spec
+            .items
+            .retain(|it| it.slot.as_deref() != Some("Weapon 2"));
+        disabled_spec.skills.clear();
+        disabled_spec.skills.push(make_group(
+            "clear_primary",
+            true,
+            "Bow With Wand",
+            vec![1],
+            vec![make_gem("Metadata/Items/Gems/SkillGemLightningArrow", 14)],
+        ));
+
+        let disabled_report = run_audit_in_test(&disabled_spec, &fast_opts());
+        assert!(!disabled_report.passed);
+        assert!(
+            disabled_report.has_finding_code("PRIMARY_SKILL_DISABLED_OR_ZERO_DPS"),
+            "expected PRIMARY_SKILL_DISABLED_OR_ZERO_DPS, got findings: {:?}",
+            disabled_report.findings
+        );
+    }
+
+    #[test]
+    fn f7_c8_shadow_passives_and_unresolved_core_mechanics_cannot_pass_verified() {
+        let paths = workspace_paths();
+        let shadow_path = paths
+            .root
+            .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+        let base_shadow = BuildSpec::from_file(&shadow_path).expect("load shadow fixture");
+
+        // A. Prefixed and unprefixed Shadow passives resolve and detect unparsed lines -> engine_unverified.
+        let mut with_shadow_cores = base_shadow.clone();
+        with_shadow_cores.meta.core_mechanics = vec![
+            "passive:From the Shadows".to_string(),
+            "Leave No Trace".to_string(),
+            "passive:Assassinate".to_string(),
+        ];
+        let report_a = run_audit_in_test(&with_shadow_cores, &fast_opts());
+        assert!(
+            report_a.engine_unverified,
+            "expected Shadow core passives with unparsed lines to set engine_unverified=true; checks={:?}",
+            report_a.pass1_coverage.as_ref().map(|p| &p.core_mechanics)
+        );
+        assert!(!report_a.passed);
+        assert!(report_a.has_finding_code("CORE_MECHANIC_UNPARSED"));
+
+        // B. Nonexistent / unresolved core mechanic must NEVER pass as verified.
+        let mut with_fake_core = base_shadow;
+        with_fake_core.meta.core_mechanics = vec![
+            "Definitely Nonexistent Keystone Name".to_string(),
+            "passive:Assassinate".to_string(),
+        ];
+        let report_b = run_audit_in_test(&with_fake_core, &fast_opts());
+        assert!(!report_b.passed);
+        assert!(report_b.engine_unverified);
+        assert!(report_b.has_finding_code("CORE_MECHANIC_NOT_IN_BUILD"));
+        let p1 = report_b.pass1_coverage.as_ref().expect("pass1 report");
+        let fake_chk = p1
+            .core_mechanics
+            .iter()
+            .find(|c| c.declared == "Definitely Nonexistent Keystone Name")
+            .expect("unresolved mechanic check recorded");
+        assert!(!fake_chk.present_in_build);
+        assert!(!fake_chk.fully_parsed);
+    }
+
+    #[test]
+    fn f7_h15_m10_l3_charm_preflight_earlier_milestone_derivation_and_caps() {
+        let paths = workspace_paths();
+
+        // A. Charm 4 returns structured `engine_unverified: true` via audit_spec_with_supervisor.
+        let mut four_charms = clean_act6_warrior_baseline();
+        for idx in 1..=4 {
+            four_charms.items.push(make_item(
+                &format!("charm_{idx}"),
+                Some(&format!("Charm {idx}")),
+                "\
+Rarity: MAGIC
+Thawing Charm
+Lasts 4 Seconds",
+            ));
+        }
+        let charm_report = run_audit_in_test(&four_charms, &fast_opts());
+        assert!(!charm_report.passed);
+        assert!(charm_report.engine_unverified);
+        assert!(charm_report.has_finding_code("ENGINE_LIMIT_CHARMS_OVER_3"));
+        assert!(
+            charm_report
+                .pass1_coverage
+                .as_ref()
+                .is_some_and(|p| p.engine_unverified && !p.passed)
+        );
+
+        // B. L3 shared loader + H15 auto-derivation when `--milestone act6` audits an endgame spec.
+        let shadow_path = paths
+            .root
+            .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+        let shadow_str = shadow_path.to_str().expect("utf8 path");
+        let (_, _, via_guardrails_loader) =
+            load_buildspec_input(shadow_str, Some("act6")).expect("shared loader delegates");
+        let canonical =
+            poe2lab::buildspec::load_buildspec_input(shadow_str, Some("act6"), Some(&paths))
+                .expect("canonical loader");
+        assert_eq!(via_guardrails_loader.character, canonical.spec.character);
+
+        let derived_report = run_audit(
+            &paths,
+            shadow_str,
+            &AuditOptions {
+                milestone: Some("act6".to_string()),
+                ..fast_opts()
+            },
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(15),
+        )
+        .expect("run_audit earlier milestone derivation");
+        assert_eq!(derived_report.milestone, "act6");
+        assert!(derived_report.tree_legality.legal);
+        assert!(!derived_report.has_finding_code("MILESTONE_LEVEL_EXCEEDED"));
+        assert!(!derived_report.has_finding_code("GEM_LEVEL_EXCEEDS_MILESTONE"));
+        assert!(!derived_report.has_finding_code("SUPPORT_COUNT_EXCEEDS_MILESTONE"));
+
+        // C. M10 + H15: Act 6 spec cheating level, gem level, and support count is rejected.
+        let mut cheating_act6 = clean_act6_warrior_baseline();
+        cheating_act6.character.level = 92;
+        if let Some(group) = cheating_act6.skills.first_mut() {
+            if let Some(active) = group.gems.first_mut() {
+                active.level = 20;
+            }
+            for support_id in [
+                "Metadata/Items/Gems/SupportGemBrutality",
+                "Metadata/Items/Gems/SupportGemBrutalityTwo",
+                "Metadata/Items/Gems/SupportGemHeavySwing",
+                "Metadata/Items/Gems/SupportGemClarity",
+            ] {
+                group.gems.push(make_gem(support_id, 1));
+            }
+        }
+        let cap_report = run_audit_in_test(&cheating_act6, &fast_opts());
+        assert!(!cap_report.passed);
+        assert!(cap_report.has_finding_code("MILESTONE_LEVEL_EXCEEDED"));
+        assert!(cap_report.has_finding_code("GEM_LEVEL_EXCEEDS_MILESTONE"));
+        assert!(cap_report.has_finding_code("SUPPORT_COUNT_EXCEEDS_MILESTONE"));
+    }
+
+    #[test]
+    fn f7_h5_h6_l2_custom_modifier_blocks_and_duplicate_claims() {
+        let mut spec = clean_act6_warrior_baseline();
+        spec.custom_modifier_blocks.push(CustomModifierBlock {
+            title: "Cheated Damage Block".to_string(),
+            enabled: true,
+            text: "50% more Damage".to_string(),
+        });
+        spec.uptime_claims.push(UptimeClaim {
+            var: "conditionUsingFlask".to_string(),
+            value: ConfigValue::Bool(true),
+            uptime: 1.0,
+            source: ClaimSource {
+                kind: "item".to_string(),
+                id: "life_flask".to_string(),
+            },
+        });
+        spec.uptime_claims.push(UptimeClaim {
+            var: "conditionUsingFlask".to_string(),
+            value: ConfigValue::Bool(true),
+            uptime: 0.5,
+            source: ClaimSource {
+                kind: "item".to_string(),
+                id: "mana_flask".to_string(),
+            },
+        });
+
+        let report = run_audit_in_test(&spec, &fast_opts());
+        assert!(!report.passed);
+        assert!(report.has_finding_code("CUSTOM_CONFIG_MODS_DISALLOWED"));
+        assert!(report.has_finding_code("DUPLICATE_UPTIME_CLAIM"));
+    }
+
+    #[test]
+    fn f7_c10_m12_pass4_ailment_verification_ci_and_separate_life_es_regen() {
+        let paths = workspace_paths();
+        let db = open_db();
+        let graph = shared_graph();
+        let keys = shared_keys();
+        let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
+        let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
+        let endgame_floors = guardrails
+            .get("balanced")
+            .unwrap()
+            .survivability_for_milestone("endgame")
+            .unwrap()
+            .clone();
+
+        // Real PoB2 eval on a non-CI build claiming fake ailment answers & ES-only regen masking Life degen.
+        let mut spec = clean_act6_warrior_baseline();
+        spec.meta.milestone = "endgame".to_string();
+        spec.character.level = 92;
+        // Add Fireball active skill to try using it as a fake "freeze" ailment answer.
+        spec.skills.push(make_group(
+            "utility",
+            false,
+            "Fake Ailment Gem",
+            vec![1],
+            vec![make_gem("Metadata/Items/Gem/SkillGemFireball", 5)],
+        ));
+        if let Some(ring1) = spec
+            .items
+            .iter_mut()
+            .find(|it| it.slot.as_deref() == Some("Ring 1"))
+        {
+            ring1.key = "chaos_ring_cheat".to_string();
+            ring1.raw = "\
+Rarity: RARE
+Viper Loop
+Amethyst Ring
++35% to Chaos Resistance"
+                .to_string();
+        }
+        spec.answers = vec![
+            AilmentAnswer {
+                ailment: "freeze".to_string(),
+                kind: "gem".to_string(),
+                item: None,
+                id: Some("Metadata/Items/Gem/SkillGemFireball".to_string()),
+                notes: None,
+            },
+            AilmentAnswer {
+                ailment: "bleed".to_string(),
+                kind: "item".to_string(),
+                item: Some("chaos_ring_cheat".to_string()),
+                id: None,
+                notes: None,
+            },
+            AilmentAnswer {
+                ailment: "poison".to_string(),
+                kind: "item".to_string(),
+                item: Some("chaos_ring_cheat".to_string()),
+                id: None,
+                notes: None,
+            },
+        ];
+
+        let milestone_ctx = milestones.get("endgame").unwrap().to_milestone_context();
+        let xml = poe2lab::buildspec::buildspec_to_xml(&spec, &milestone_ctx).unwrap();
+        let eval_out = {
+            let mut sup = shared_supervisor().lock().unwrap();
+            sup.load_xml(&xml).unwrap();
+            sup.eval(Some(1), Some(1)).unwrap()
+        };
+
+        let p4 = run_pass4_survivability(&spec, &endgame_floors, keys, &eval_out, graph, &db)
+            .expect("Pass 4 evaluation");
+        assert!(!p4.passed);
+        for ail in ["freeze", "bleed", "poison"] {
+            let check = p4
+                .ailment_answers
+                .iter()
+                .find(|a| a.ailment == ail)
+                .unwrap_or_else(|| panic!("missing ailment check for {ail}"));
+            assert!(
+                !check.answered,
+                "expected fake '{ail}' answer to be rejected: {check:?}"
+            );
+        }
+        assert!(p4.findings.iter().any(|f| f.code == "MISSING_AILMENT_ANSWER"));
+
+        // M12 + C10: Naked Chaos Inoculation (Life=1, EnergyShield < 50% elem_max_hit floor)
+        // must NOT satisfy stun/freeze thresholds when StunAvoidChance/FreezeAvoidChance < 100.
+        let mut naked_ci_eval = eval_out.clone();
+        naked_ci_eval
+            .outputs
+            .insert("Life".to_string(), poe2lab::pob::OutputScalar::Number(1.0));
+        naked_ci_eval.outputs.insert(
+            "ChaosMaximumHitTaken".to_string(),
+            poe2lab::pob::OutputScalar::Number(f64::INFINITY),
+        );
+        naked_ci_eval.outputs.insert(
+            "EnergyShield".to_string(),
+            poe2lab::pob::OutputScalar::Number(200.0),
+        );
+        naked_ci_eval.outputs.insert(
+            "StunAvoidChance".to_string(),
+            poe2lab::pob::OutputScalar::Number(0.0),
+        );
+        naked_ci_eval.outputs.insert(
+            "StunThreshold".to_string(),
+            poe2lab::pob::OutputScalar::Number(100.0),
+        );
+        let mut ci_floors = endgame_floors.clone();
+        ci_floors.required_ailments = vec!["stun".to_string(), "freeze".to_string()];
+        let p4_ci =
+            run_pass4_survivability(&spec, &ci_floors, keys, &naked_ci_eval, graph, &db).unwrap();
+        for ail in ["stun", "freeze"] {
+            let check = p4_ci
+                .ailment_answers
+                .iter()
+                .find(|a| a.ailment == ail)
+                .expect("ci ailment check");
+            assert!(
+                !check.answered,
+                "naked low-ES CI must NOT auto-satisfy '{ail}': {check:?}"
+            );
+        }
+
+        // M12: ES recharge only (with zero continuous regen/leech) cannot satisfy recovery plan,
+        // and positive ES regen cannot hide negative Life net regen.
+        let mut m12_eval = eval_out;
+        m12_eval.outputs.insert(
+            "LifeRegenRecovery".to_string(),
+            poe2lab::pob::OutputScalar::Number(-120.0),
+        );
+        m12_eval.outputs.insert(
+            "EnergyShieldRegenRecovery".to_string(),
+            poe2lab::pob::OutputScalar::Number(400.0),
+        );
+        m12_eval.outputs.insert(
+            "LifeLeechRateTotal".to_string(),
+            poe2lab::pob::OutputScalar::Number(0.0),
+        );
+        m12_eval.outputs.insert(
+            "EnergyShieldLeechRateTotal".to_string(),
+            poe2lab::pob::OutputScalar::Number(0.0),
+        );
+        m12_eval.outputs.insert(
+            "EnergyShield".to_string(),
+            poe2lab::pob::OutputScalar::Number(1500.0),
+        );
+        m12_eval.outputs.insert(
+            "EnergyShieldRecharge".to_string(),
+            poe2lab::pob::OutputScalar::Number(900.0),
+        );
+        m12_eval.outputs.insert(
+            "LifeFlaskRecovery".to_string(),
+            poe2lab::pob::OutputScalar::Number(0.0),
+        );
+        let p4_regen =
+            run_pass4_survivability(&spec, &endgame_floors, keys, &m12_eval, graph, &db).unwrap();
+        assert!(
+            p4_regen
+                .findings
+                .iter()
+                .any(|f| f.code == "NEGATIVE_NET_REGEN"),
+            "expected NEGATIVE_NET_REGEN for Life degen masked by ES regen: {:?}",
+            p4_regen.findings
+        );
+
+        m12_eval.outputs.insert(
+            "LifeRegenRecovery".to_string(),
+            poe2lab::pob::OutputScalar::Number(0.0),
+        );
+        m12_eval.outputs.insert(
+            "EnergyShieldRegenRecovery".to_string(),
+            poe2lab::pob::OutputScalar::Number(0.0),
+        );
+        let p4_recharge =
+            run_pass4_survivability(&spec, &endgame_floors, keys, &m12_eval, graph, &db).unwrap();
+        assert!(
+            p4_recharge
+                .findings
+                .iter()
+                .any(|f| f.code == "MISSING_RECOVERY_PLAN"),
+            "expected delayed ES recharge alone to fail MISSING_RECOVERY_PLAN: {:?}",
+            p4_recharge.findings
+        );
+    }
+
+    #[test]
+    fn f7_h17_m12_pass5_ws_swap_resists_life_cost_and_rejected_mana_multiplier() {
+        let paths = workspace_paths();
+        let db = open_db();
+        let graph = shared_graph();
+        let keys = shared_keys();
+        let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
+        let balanced = guardrails.get("balanced").unwrap();
+
+        // A. WS2 resist collapse (WS1 holds heavy resist shield; WS2 swaps away from it).
+        let mut swap_spec = clean_act6_warrior_baseline();
+        let existing_wep1_raw = swap_spec
+            .items
+            .iter()
+            .find(|it| it.slot.as_deref() == Some("Weapon 1"))
+            .expect("baseline Weapon 1")
+            .raw
+            .clone();
+        for it in &mut swap_spec.items {
+            if it.slot.as_deref() != Some("Weapon 2") {
+                it.raw = it
+                    .raw
+                    .lines()
+                    .filter(|l| !l.to_ascii_lowercase().contains("resistance"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+        }
+        if let Some(shield) = swap_spec
+            .items
+            .iter_mut()
+            .find(|it| it.slot.as_deref() == Some("Weapon 2"))
+        {
+            shield.raw.push_str(
+                "\n+100% to Fire Resistance\n+100% to Cold Resistance\n+100% to Lightning Resistance\n+60% to Chaos Resistance",
+            );
+        }
+        swap_spec.items.push(make_item(
+            "ws2_mace",
+            Some("Weapon 1 Swap"),
+            &existing_wep1_raw,
+        ));
+        let swap_report = run_audit_in_test(&swap_spec, &fast_opts());
+        assert!(!swap_report.passed);
+        assert!(
+            swap_report.has_finding_code("SWAP_RESIST_FLOOR_FAILED"),
+            "expected SWAP_RESIST_FLOOR_FAILED, got: {:?}",
+            swap_report.findings
+        );
+        assert!(
+            swap_report.has_finding_code("SWAP_ELEM_MAX_HIT_DROP_EXCEEDED"),
+            "expected SWAP_ELEM_MAX_HIT_DROP_EXCEEDED, got: {:?}",
+            swap_report.findings
+        );
+
+        // B. Blood Magic (51749) converts cost to LifePerSecondCost -> INSUFFICIENT_LIFE_COST_SUSTAIN.
+        let mut bm_spec = clean_act6_warrior_baseline();
+        bm_spec.meta.milestone = "endgame".to_string();
+        bm_spec.character.level = 92;
+        let start = bm_spec.tree.nodes[0];
+        let bm_path = connect_single_keystone_path(graph, start, 51749);
+        for nid in bm_path {
+            if !bm_spec.tree.nodes.contains(&nid) {
+                bm_spec.tree.nodes.push(nid);
+            }
+        }
+        sync_tree_attributes(graph, &mut bm_spec);
+        bm_spec
+            .items
+            .retain(|it| !it.raw.contains("Life Regeneration"));
+        if let Some(wep1) = bm_spec
+            .items
+            .iter_mut()
+            .find(|it| it.slot.as_deref() == Some("Weapon 1"))
+        {
+            wep1.raw = "\
+Rarity: RARE
+Blood Caster
+Withered Wand
++180 to Intelligence
+25% increased Cast Speed"
+                .to_string();
+        }
+        if let Some(ring1) = bm_spec
+            .items
+            .iter_mut()
+            .find(|it| it.slot.as_deref() == Some("Ring 1"))
+        {
+            ring1.raw.push_str("\n+50 to Strength\n+100 to Intelligence");
+        }
+        if let Some(group1) = bm_spec.skills.first_mut() {
+            group1.gems = vec![
+                make_gem("Metadata/Items/Gems/SkillGemSpark", 20),
+                make_gem("Metadata/Items/Gems/SupportGemAcceleration", 1),
+            ];
+        }
+        let bm_report = run_audit_in_test(&bm_spec, &fast_opts());
+        assert!(
+            bm_report.has_finding_code("INSUFFICIENT_LIFE_COST_SUSTAIN"),
+            "expected INSUFFICIENT_LIFE_COST_SUSTAIN under Blood Magic, got: {:?}",
+            bm_report.findings
+        );
+
+        // C. M12: `multiplierCurrentManaPercentage` cannot waive INSUFFICIENT_MANA_SUSTAIN.
+        let mut fake_mana_spec = clean_act6_warrior_baseline();
+        fake_mana_spec.uptime_claims.push(UptimeClaim {
+            var: "multiplierCurrentManaPercentage".to_string(),
+            value: ConfigValue::Int(100),
+            uptime: 1.0,
+            source: ClaimSource {
+                kind: "passive".to_string(),
+                id: start.to_string(),
+            },
+        });
+        let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
+        let ctx = milestones.get("act6").unwrap().to_milestone_context();
+        let xml = poe2lab::buildspec::buildspec_to_xml(&fake_mana_spec, &ctx).unwrap();
+        let mut ws1_eval = {
+            let mut sup = shared_supervisor().lock().unwrap();
+            sup.load_xml(&xml).unwrap();
+            sup.eval(Some(1), Some(1)).unwrap()
+        };
+        ws1_eval.outputs.insert(
+            "ManaPerSecondCost".to_string(),
+            poe2lab::pob::OutputScalar::Number(80.0),
+        );
+        ws1_eval.outputs.insert(
+            "ManaRegenRecovery".to_string(),
+            poe2lab::pob::OutputScalar::Number(10.0),
+        );
+        ws1_eval.outputs.insert(
+            "ManaLeechRateTotal".to_string(),
+            poe2lab::pob::OutputScalar::Number(0.0),
+        );
+        let mut ws_evals = BTreeMap::new();
+        ws_evals.insert(1u8, ws1_eval);
+        let p5 = run_pass5_resources_with_db(&fake_mana_spec, balanced, keys, &ws_evals, Some(&db))
+            .unwrap();
+        assert!(
+            p5.findings
+                .iter()
+                .any(|f| f.code == "INSUFFICIENT_MANA_SUSTAIN"),
+            "expected multiplierCurrentManaPercentage to NOT waive mana sustain: {:?}",
+            p5.findings
+        );
+    }
+
+    #[test]
+    fn f7_m12_pass6_db_role_validation_multi_gem_scan_ws2_duration_and_unknown_role() {
+        let paths = workspace_paths();
+        let db = open_db();
+        let keys = shared_keys();
+        let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
+        let balanced = guardrails.get("balanced").unwrap();
+
+        let mut spec = clean_act6_warrior_baseline();
+        spec.skills.push(make_group(
+            "triggered",
+            false,
+            "Fake Triggered Fireball",
+            vec![1],
+            vec![make_gem("Metadata/Items/Gem/SkillGemFireball", 14)],
+        ));
+        spec.skills.push(make_group(
+            "movement",
+            false,
+            "Fake Movement Fireball",
+            vec![1],
+            vec![make_gem("Metadata/Items/Gem/SkillGemFireball", 14)],
+        ));
+        spec.skills.push(make_group(
+            "persistent",
+            false,
+            "Clarity Support Does Not Exempt Fireball",
+            vec![1],
+            vec![
+                make_gem("Metadata/Items/Gem/SkillGemFireball", 14),
+                make_gem("Metadata/Items/Gems/SupportGemClarity", 1),
+            ],
+        ));
+        spec.skills.push(make_group(
+            "triggered",
+            false,
+            "Real Cast on Critical",
+            vec![1],
+            vec![
+                make_gem("Metadata/Items/Gem/SkillGemFireball", 14),
+                make_gem("Metadata/Items/Gems/SkillGemCastOnCritical", 14),
+            ],
+        ));
+        spec.skills.push(make_group(
+            "custom_mystery_role",
+            false,
+            "Unknown Role",
+            vec![1],
+            vec![make_gem("Metadata/Items/Gem/SkillGemFireball", 14)],
+        ));
+
+        let p6 = run_pass6_playability(&spec, balanced, keys, &BTreeMap::new(), &db).unwrap();
+        assert!(!p6.passed);
+        assert!(p6.findings.iter().any(|f| f.code == "UNKNOWN_SKILL_ROLE"));
+        let unverified_count = p6
+            .findings
+            .iter()
+            .filter(|f| f.code == "UNVERIFIED_EXEMPT_SKILL_ROLE")
+            .count();
+        assert_eq!(
+            unverified_count, 3,
+            "expected exactly 3 fake exempt roles rejected (not Real Cast on Critical): {:?}",
+            p6.findings
+        );
+        let real_coc = p6
+            .skills
+            .iter()
+            .find(|s| s.label == "Real Cast on Critical")
+            .expect("CoC entry");
+        assert_eq!(real_coc.classification, "persistent_or_passive");
+        assert!(!real_coc.counts_as_active_combat);
+
+        // B. Maintenance group bound to WS2 evaluates Duration on `group.sets[0]` (= 2) in audit_spec_with_supervisor.
+        let mut ws2_maint = clean_act6_warrior_baseline();
+        ws2_maint.items.push(make_item(
+            "ws2_wand",
+            Some("Weapon 1 Swap"),
+            "\
+Rarity: RARE
+Swap Wand
+Withered Wand
++10% to Spell Damage
++80 to Intelligence",
+        ));
+        ws2_maint.skills.push(make_group(
+            "maintenance_buff",
+            false,
+            "WS2 Spark Maintenance",
+            vec![2],
+            vec![make_gem("Metadata/Items/Gems/SkillGemSpark", 1)],
+        ));
+        let report_ws2 = run_audit_in_test(&ws2_maint, &fast_opts());
+        let ws2_p6 = report_ws2.pass6_playability.as_ref().expect("pass6 report");
+        let entry = ws2_p6
+            .skills
+            .iter()
+            .find(|s| s.label == "WS2 Spark Maintenance")
+            .expect("WS2 Spark Maintenance entry");
+        assert!(
+            entry.maintenance_loop_secs.is_some_and(|d| d > 0.0),
+            "expected WS2 maintenance group Duration to be evaluated on WS2: {entry:?}"
+        );
+    }
+}

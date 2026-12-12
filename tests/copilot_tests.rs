@@ -607,6 +607,7 @@ fn synthetic_pass4(phys_pass: bool, chaos_pass: bool, bleed_ok: bool) -> Pass4Su
             life_leech_rate: 150.0,
             es_leech_rate: 0.0,
             es_recharge: 200.0,
+            life_recharge: 0.0,
             life_flask_recovery: 400.0,
             total_recovery_per_sec: 850.0,
             recovery_pct_of_pool: 21.25,

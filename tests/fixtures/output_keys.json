@@ -15,7 +15,7 @@
     "duelist_maa_triset:ws2",
     "duelist_maa_triset:ws3"
   ],
-  "total_keys": 973,
+  "total_keys": 974,
   "common_keys_count": 665,
   "guardrail_keys": {
     "pass4_survivability": [
@@ -5432,6 +5432,11 @@
         "duelist_maa_triset:ws2",
         "duelist_maa_triset:ws3"
       ]
+    },
+    "LifeRecharge": {
+      "value_type": "number",
+      "always_present": false,
+      "present_in": []
     },
     "LifeRecoup": {
       "value_type": "number",
