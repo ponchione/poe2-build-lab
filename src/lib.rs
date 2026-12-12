@@ -1,7 +1,9 @@
 pub mod buildspec;
 pub mod cli;
 pub mod config;
+pub mod db;
 pub mod doctor;
 pub mod eval;
+pub mod ingest;
 pub mod pob;
 pub mod regress;

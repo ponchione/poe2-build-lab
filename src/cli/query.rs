@@ -1,0 +1,279 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Result, bail};
+use clap::Args;
+
+use crate::config::WorkspacePaths;
+use crate::db::{
+    IndexDb, NodeInspection, QueryOptions, QueryResponse, default_db_path,
+};
+
+#[derive(Debug, Args)]
+pub struct QueryArgs {
+    /// Search text (quotes preserved; supports uppercase OR/AND and trailing * prefixes)
+    #[arg(required = true, num_args = 1..)]
+    pub text: Vec<String>,
+
+    /// Filter by entity kind (gem, support, skill, unique, base, mod, passive, ascendancy, quest_reward, inventory_slot, config_option)
+    #[arg(long)]
+    pub kind: Option<String>,
+
+    /// Filter by entity scope (e.g. Shadow, Duelist, Witch3b, Item, Charm, Act 1)
+    #[arg(long)]
+    pub scope: Option<String>,
+
+    /// Maximum number of ranked hits to return
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
+    pub limit: u32,
+
+    /// Override SQLite index database path (defaults to data/poe2.db)
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct NodeArgs {
+    /// Passive node numeric GGG ID or exact name (e.g. 50042, "Manifold Master", "From the Shadows")
+    #[arg(required = true, num_args = 1..)]
+    pub id_or_name: Vec<String>,
+
+    /// Apply class or ascendancy overridePairs (e.g. Shadow, Duelist, Witch3b, "Abyssal Lich")
+    #[arg(long)]
+    pub class: Option<String>,
+
+    /// Override SQLite index database path (defaults to data/poe2.db)
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
+
+fn open_index_db(paths: &WorkspacePaths, db_override: Option<PathBuf>) -> Result<IndexDb> {
+    let db_path = db_override.unwrap_or_else(|| default_db_path(paths));
+    if !db_path.exists() {
+        bail!(
+            "mechanics index {} does not exist; run 'poe2lab ingest' first",
+            db_path.display()
+        );
+    }
+    IndexDb::open_readonly(&db_path)
+}
+
+pub fn run_query(paths: &WorkspacePaths, args: QueryArgs, json_output: bool) -> Result<ExitCode> {
+    let db = open_index_db(paths, args.db)?;
+    let query_text = args.text.join(" ");
+    let response = db.query(
+        &query_text,
+        &QueryOptions {
+            kind: args.kind,
+            scope: args.scope,
+            limit: args.limit as usize,
+        },
+    )?;
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        print_query_pretty(&response);
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn run_node(paths: &WorkspacePaths, args: NodeArgs, json_output: bool) -> Result<ExitCode> {
+    let db = open_index_db(paths, args.db)?;
+    let target = args.id_or_name.join(" ");
+    let inspection = db.inspect_node(&target, args.class.as_deref())?;
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&inspection)?);
+    } else {
+        print_node_pretty(&inspection);
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_query_pretty(r: &QueryResponse) {
+    let kind_label = r.kind.as_deref().unwrap_or("all");
+    let scope_label = r.scope.as_deref().unwrap_or("all");
+    println!(
+        "poe2lab query: {:?} (kind={}, scope={}, returned={}/{})",
+        r.query, kind_label, scope_label, r.total_returned, r.limit
+    );
+    if r.hits.is_empty() {
+        println!("  (no matches)");
+        return;
+    }
+
+    for (idx, hit) in r.hits.iter().enumerate() {
+        let scope_suffix = if hit.scope.is_empty() {
+            String::new()
+        } else {
+            format!(" [scope={}]", hit.scope)
+        };
+        println!(
+            "  {}. [{}] {} (id={}){} | coverage={} (f={}, p={}, n={}) | score={:.3}",
+            idx + 1,
+            hit.kind,
+            hit.name,
+            hit.id,
+            scope_suffix,
+            hit.coverage_status.as_str(),
+            hit.coverage_counts.full,
+            hit.coverage_counts.partial,
+            hit.coverage_counts.none,
+            hit.score
+        );
+        if !hit.tags.is_empty() {
+            println!("       tags: {}", hit.tags.join(", "));
+        }
+        let mut printed = 0usize;
+        let mut total_lines = 0usize;
+        for line in &hit.stats {
+            for sub in line.lines() {
+                total_lines += 1;
+                if printed < 4 {
+                    println!("       - {sub}");
+                    printed += 1;
+                }
+            }
+        }
+        if total_lines > printed {
+            println!("       ... (+{} more lines)", total_lines - printed);
+        }
+    }
+}
+
+fn print_node_pretty(n: &NodeInspection) {
+    let scope_badge = if n.resolved_scope.is_empty() {
+        "base".to_string()
+    } else {
+        format!("override:{}", n.resolved_scope)
+    };
+    println!(
+        "poe2lab node: {} (id={}, kind={}, {})",
+        n.name, n.node_id, n.passive_kind, scope_badge
+    );
+
+    if let Some(ref asc_id) = n.ascendancy_id {
+        println!(
+            "  ascendancy: {} ({}, class={})",
+            n.ascendancy_name.as_deref().unwrap_or(asc_id),
+            asc_id,
+            n.ascendancy_class.as_deref().unwrap_or("?")
+        );
+    }
+
+    if let Some(ref base) = n.base_node {
+        println!(
+            "  overrides:  base '{}' (override_skill={:?}, scope_kind={:?})",
+            base.base_name, base.override_skill, base.scope_kind
+        );
+    }
+
+    if let Some(gp) = n.granted_passive_points {
+        println!("  grants:     +{gp} Passive Points");
+    }
+    if let Some(wp) = n.weapon_passive_points_granted {
+        println!("  weapon_pts: +{wp} Weapon Set Points (passive_points_granted={:?})", n.passive_points_granted);
+    }
+
+    if !n.stats.is_empty() {
+        println!("  stats:");
+        for s in &n.stats {
+            for sub in s.lines() {
+                println!("    - {sub}");
+            }
+        }
+    }
+
+    if !n.neighbors.is_empty() {
+        let nbrs: Vec<String> = n
+            .neighbors
+            .iter()
+            .map(|nb| format!("{} ({}, {})", nb.node_id, nb.name, nb.passive_kind))
+            .collect();
+        println!("  neighbors ({}): {}", n.neighbors.len(), nbrs.join("; "));
+    } else {
+        println!("  neighbors:  none");
+    }
+
+    if let Some(ref uc) = n.unlock_constraint {
+        let reqs: Vec<String> = uc
+            .required_nodes
+            .iter()
+            .map(|r| match &r.name {
+                Some(name) => format!("{} ({})", r.id, name),
+                None => format!("{}", r.id),
+            })
+            .collect();
+        println!(
+            "  unlock:     ascendancy={:?} nodes=[{}]",
+            uc.ascendancy,
+            reqs.join(", ")
+        );
+    }
+
+    if !n.anoint_recipe.is_empty() {
+        println!("  anoint:     {}", n.anoint_recipe.join(" + "));
+    }
+
+    if !n.variants.is_empty() {
+        println!("  variants ({}):", n.variants.len());
+        for v in &n.variants {
+            let label = v
+                .granted_skill_name
+                .as_deref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            println!(
+                "    - effect {}{}: coverage={} (f={}, p={}, n={})",
+                v.effect_id,
+                label,
+                v.coverage_status.as_str(),
+                v.coverage_counts.full,
+                v.coverage_counts.partial,
+                v.coverage_counts.none
+            );
+            for st in &v.stats {
+                println!("        * {st}");
+            }
+        }
+    }
+
+    println!(
+        "  coverage:   {} (full={}, partial={}, none={}, unknown={}, extra={})",
+        n.coverage_status.as_str(),
+        n.coverage_counts.full,
+        n.coverage_counts.partial,
+        n.coverage_counts.none,
+        n.coverage_flags.unknown,
+        n.coverage_flags.extra
+    );
+    for line in &n.coverage_lines {
+        println!("    [{}] {}", line.status, line.line);
+    }
+
+    if !n.available_overrides.is_empty() {
+        let scopes: Vec<String> = n
+            .available_overrides
+            .iter()
+            .map(|o| format!("{} -> {}", o.scope, o.name))
+            .collect();
+        println!("  overrides available: {}", scopes.join(", "));
+    }
+
+    if !n.other_matches.is_empty() {
+        let others: Vec<String> = n
+            .other_matches
+            .iter()
+            .take(5)
+            .map(|m| format!("{} ({}, {})", m.node_id, m.name, m.passive_kind))
+            .collect();
+        println!(
+            "  other exact name matches ({}): {}",
+            n.other_matches.len(),
+            others.join(", ")
+        );
+    }
+}

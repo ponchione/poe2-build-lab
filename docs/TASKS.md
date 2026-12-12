@@ -129,7 +129,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
 
 ## Milestone 2 — Mechanics Index
 
-### [ ] M2.1 — Gamedata Dumper, SQLite+FTS5 Schema, Overlay & `poe2lab ingest`
+### [x] M2.1 — Gamedata Dumper, SQLite+FTS5 Schema, Overlay & `poe2lab ingest`
 - **Spec refs:** §2.3, §2.5, §6.9, §7 (Milestone 2)
 - **Depends on:** `M1.3`
 - **Parallel with:** —
@@ -154,7 +154,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
   - Counts match §2.3: 5,422 real passives, 5,695 edges, 67 `isJewelSocket` nodes, 1,326 notables, 38 keystones, 305 generic attribute nodes, 225 `unlockConstraint` nodes, 27 named ascendancies.
   - `vendor/` stays clean; `cargo clippy --all-targets -- -D warnings` passes.
 
-### [ ] M2.2 — `poe2lab query`, `poe2lab node`, and Index Verification Suite
+### [x] M2.2 — `poe2lab query`, `poe2lab node`, and Index Verification Suite
 - **Spec refs:** §2.3, §2.5, §6.9, §7 (Milestone 2)
 - **Depends on:** `M2.1`
 - **Parallel with:** —

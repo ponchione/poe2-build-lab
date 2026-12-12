@@ -1,0 +1,43 @@
+# Curated Path of Exile 2 v1.0 (Conquerors of Wraeclast) gamedata overlay (§6.9).
+#
+# Purpose:
+#   Fill day-1 PoE 2 v1.0 entities missing from pinned upstream `vendor/PathOfBuilding-PoE2`
+#   (for example, newly added 1.0 uniques in empty categories such as axes, claws, daggers,
+#   flails, swords, or trap tools — see docs/SPEC.md §2.5).
+#
+# Ground-truth policy (AGENTS.md):
+#   - Every entry MUST cite a verifiable `source_url` (e.g. poe2db.tw or official 1.0 patch notes)
+#     and a `verified_on` ISO date (`YYYY-MM-DD`). Never add guessed or pre-training-memory stats.
+#   - Upstream-wins merge rule: whenever pinned upstream already contains an entity with the same
+#     `(kind, id)` (for the matching scope or base scope), upstream wins automatically during
+#     `poe2lab ingest` and the overlay entry is recorded as superseded rather than overwriting it.
+#
+# Entry schema:
+# [[entities]]
+# kind = "unique"                                   # gem | support | skill | unique | base | mod | passive | ascendancy | quest_reward | inventory_slot | config_option
+# id = "Example Unique, Example Base"               # unique upstream-style ID within (kind, scope)
+# name = "Example Unique"                           # display name
+# scope = ""                                        # optional; defaults to "" (or class / mod category)
+# source_url = "https://poe2db.tw/us/Example"       # required http(s) verification URL
+# verified_on = "2026-12-12"                        # required YYYY-MM-DD verification date
+# tags = ["dagger", "unique", "poison"]             # optional FTS5 tags
+# body = "Adds 10 to 20 Chaos Damage"               # optional FTS5 body (derived from payload if omitted)
+#
+# [entities.payload]
+# base_name = "Example Base"
+# category = "dagger"
+# raw = """
+# Example Unique
+# Example Base
+# Adds 10 to 20 Chaos Damage
+# """
+#
+# [[entities.coverage]]
+# line = "Adds 10 to 20 Chaos Damage"
+# status = "none"                                   # full | partial | none
+
+schema_version = 1
+target_patch = "1.0"
+notes = "Starter curated overlay for PoE 2 v1.0 (Conquerors of Wraeclast). Populate verified missing 1.0 entities here as needed; upstream entries always take precedence once synced."
+
+entities = []
