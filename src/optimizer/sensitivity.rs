@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +28,7 @@ pub enum SensitivitySortBy {
     Defence,
 }
 
-/// A single fixed probe modifier tested via Tier A `repSlotName`/`repItem` delta (§6.10).
+/// A single fixed probe modifier tested via Tier A global `extra_mods` delta (§6.10).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SensitivityProbe {
     pub id: String,
@@ -301,8 +299,9 @@ pub struct SensitivityReport {
 }
 
 /// Evaluates fixed probe modifiers against `spec` via a single ordered Tier A `delta` batch
-/// (`repSlotName`/`repItem` on a global Belt/Jewelry carrier slot) to produce deterministic,
-/// ranked gear stat weights (§6.10).
+/// using global `extra_mods` probes (immune to `Ingenuity` / `Kalandra's Touch` /
+/// `Necromantic Talisman` / Catalyst slot scaling) to produce deterministic, ranked gear stat
+/// weights (§6.10).
 #[allow(clippy::too_many_arguments)]
 pub fn run_sensitivity_report(
     sup: &mut PobSupervisor,
@@ -345,17 +344,11 @@ pub fn run_sensitivity_report(
     sup.load_xml(&xml)
         .context("failed to load BuildSpec into PoB2 worker for sensitivity report")?;
 
-    // Choose a global (non-local-defence) Belt/Jewelry carrier slot so flat Armour/Evasion/ES
-    // and all offensive/resource probes apply globally without local armour/quality scaling.
-    let carrier = select_probe_carrier(spec);
-
-    // Build ONE ordered Tier A `delta` batch:
-    // index 0 = exact baseline on the carrier (without any probe line),
-    // index 1..=N = carrier + each probe's single mod line.
+    // Build ONE ordered Tier A `delta` batch using distortion-free global `extra_mods` probes:
+    // index 0 = unmodified build baseline,
+    // index 1..=N = unmodified build + each probe's single mod line via `extra_mods`.
     let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(probes.len() + 1);
     overrides.push(DeltaOverride {
-        rep_slot_name: Some(carrier.slot.clone()),
-        rep_item_raw: Some(carrier.base_raw.clone()),
         weapon_set: Some(weapon_set),
         main_socket_group: Some(main_socket_group),
         use_full_dps: Some(use_full_dps),
@@ -364,14 +357,12 @@ pub fn run_sensitivity_report(
     });
 
     for probe in &probes {
-        let probed_raw = append_probe_mod_to_item_raw(&carrier.base_raw, &probe.mod_line);
         overrides.push(DeltaOverride {
-            rep_slot_name: Some(carrier.slot.clone()),
-            rep_item_raw: Some(probed_raw),
             weapon_set: Some(weapon_set),
             main_socket_group: Some(main_socket_group),
             use_full_dps: Some(use_full_dps),
             skip_ehp: Some(false),
+            extra_mods: Some(vec![probe.mod_line.trim().to_string()]),
             ..Default::default()
         });
     }
@@ -390,44 +381,19 @@ pub fn run_sensitivity_report(
     let base_res = &results[0];
     let base_snap = SensitivityMetrics::from_delta(keys, base_res)?;
 
-    // Record any pre-existing unparsed/partial lines on the carrier item itself so we isolate
-    // whether each probe's injected mod line parsed cleanly.
-    let base_unparsed: BTreeSet<String> = base_res
-        .rep_item_coverage
-        .as_ref()
-        .map(|c| c.unparsed_lines.iter().cloned().collect())
-        .unwrap_or_default();
-    let base_partial: BTreeSet<String> = base_res
-        .rep_item_coverage
-        .as_ref()
-        .map(|c| c.partial_lines.iter().map(|p| p.line.clone()).collect())
-        .unwrap_or_default();
-
     let mut evaluated: Vec<ProbeSensitivityResult> = Vec::with_capacity(probes.len());
     for (probe, res) in probes.into_iter().zip(results[1..].iter()) {
         let cand_snap = SensitivityMetrics::from_delta(keys, res)?;
 
         let probe_unparsed_lines: Vec<String> = res
-            .rep_item_coverage
+            .extra_mods_coverage
             .as_ref()
-            .map(|c| {
-                c.unparsed_lines
-                    .iter()
-                    .filter(|l| !base_unparsed.contains(*l))
-                    .cloned()
-                    .collect()
-            })
+            .map(|c| c.unparsed_lines.clone())
             .unwrap_or_default();
         let probe_partial_lines: Vec<PartialModLine> = res
-            .rep_item_coverage
+            .extra_mods_coverage
             .as_ref()
-            .map(|c| {
-                c.partial_lines
-                    .iter()
-                    .filter(|p| !base_partial.contains(&p.line))
-                    .cloned()
-                    .collect()
-            })
+            .map(|c| c.partial_lines.clone())
             .unwrap_or_default();
         let probe_parsed_cleanly =
             probe_unparsed_lines.is_empty() && probe_partial_lines.is_empty();
@@ -579,8 +545,8 @@ pub fn run_sensitivity_report(
         weapon_set,
         main_socket_group,
         use_full_dps,
-        carrier_slot: carrier.slot,
-        carrier_was_empty: carrier.was_empty,
+        carrier_slot: "extra_mods".to_string(),
+        carrier_was_empty: false,
         sort_by: opts.sort_by,
         baseline_full_dps: base_snap.full_dps,
         baseline_combined_dps: base_snap.combined_dps,
@@ -594,91 +560,8 @@ pub fn run_sensitivity_report(
 }
 
 // ---------------------------------------------------------------------------
-// Carrier selection & raw item injection helpers
+// Raw item probe helper (retained for backwards API compatibility)
 // ---------------------------------------------------------------------------
-
-struct ProbeCarrier {
-    slot: String,
-    base_raw: String,
-    was_empty: bool,
-}
-
-const GLOBAL_CARRIER_SLOTS: &[(&str, &str)] = &[
-    ("Belt", "Fine Belt"),
-    ("Amulet", "Amber Amulet"),
-    ("Ring 1", "Prismatic Ring"),
-    ("Ring 2", "Prismatic Ring"),
-];
-
-fn select_probe_carrier(spec: &BuildSpec) -> ProbeCarrier {
-    // 1. Prefer an empty Belt / Amulet / Ring slot (synthesizing a blank 0-implicit Rare item).
-    for &(slot, base_name) in GLOBAL_CARRIER_SLOTS {
-        if !spec.items.iter().any(|it| it.slot.as_deref() == Some(slot)) {
-            let base_raw = format!(
-                "Rarity: RARE\nSensitivity Probe\n{base_name}\nImplicits: 0\n"
-            );
-            return ProbeCarrier {
-                slot: slot.to_string(),
-                base_raw,
-                was_empty: true,
-            };
-        }
-    }
-
-    // 2. Next prefer an equipped non-unique Belt/Amulet/Ring without Catalyst scaling.
-    for &(slot, _) in GLOBAL_CARRIER_SLOTS {
-        if let Some(item) = spec.items.iter().find(|it| it.slot.as_deref() == Some(slot))
-            && !is_unique_item(&item.raw)
-            && !has_catalyst_scaling(&item.raw)
-        {
-            return ProbeCarrier {
-                slot: slot.to_string(),
-                base_raw: item.raw.clone(),
-                was_empty: false,
-            };
-        }
-    }
-
-    // 3. Next prefer any equipped non-unique Belt/Amulet/Ring.
-    for &(slot, _) in GLOBAL_CARRIER_SLOTS {
-        if let Some(item) = spec.items.iter().find(|it| it.slot.as_deref() == Some(slot))
-            && !is_unique_item(&item.raw)
-        {
-            return ProbeCarrier {
-                slot: slot.to_string(),
-                base_raw: item.raw.clone(),
-                was_empty: false,
-            };
-        }
-    }
-
-    // 4. Final fallback: first equipped global slot (Belt).
-    let item = spec
-        .items
-        .iter()
-        .find(|it| it.slot.as_deref() == Some("Belt"))
-        .expect("all four global slots were checked as occupied");
-    ProbeCarrier {
-        slot: "Belt".to_string(),
-        base_raw: item.raw.clone(),
-        was_empty: false,
-    }
-}
-
-fn is_unique_item(raw: &str) -> bool {
-    raw.lines().any(|line| {
-        let lower = line.trim().to_ascii_lowercase();
-        lower == "rarity: unique" || lower == "rarity: relic"
-    })
-}
-
-fn has_catalyst_scaling(raw: &str) -> bool {
-    raw.lines().any(|line| {
-        let lower = line.trim().to_ascii_lowercase();
-        lower.starts_with("catalyst:")
-            || (lower.starts_with("quality (") && lower.contains("modifiers):"))
-    })
-}
 
 /// Appends a single probe explicit modifier line to `base_raw` without disturbing existing item
 /// headers, implicits, or mods.
