@@ -169,6 +169,8 @@ pub struct AppliedStateReport {
     #[serde(default)]
     pub weapon_set_mismatches: Vec<WeaponSetMismatch>,
     #[serde(default)]
+    pub illegal_weapon_set_nodes: Vec<u32>,
+    #[serde(default)]
     pub attribute_choices: BTreeMap<u32, String>,
     #[serde(default)]
     pub unassigned_attribute_nodes: Vec<u32>,
@@ -181,7 +183,13 @@ pub struct AppliedStateReport {
     #[serde(default)]
     pub unresolved_gems: Vec<UnresolvedGem>,
     #[serde(default)]
+    pub skill_mismatches: Vec<String>,
+    #[serde(default)]
     pub unequipped_items: Vec<UnequippedItem>,
+    #[serde(default)]
+    pub config_mismatches: Vec<String>,
+    #[serde(default)]
+    pub rune_mismatches: Vec<String>,
     #[serde(default)]
     pub non_default_config: BTreeMap<String, ConfigValue>,
     #[serde(default)]
@@ -198,11 +206,15 @@ impl AppliedStateReport {
         !self.identity_mismatches.is_empty()
             || !self.dropped_passives.is_empty()
             || !self.weapon_set_mismatches.is_empty()
+            || !self.illegal_weapon_set_nodes.is_empty()
             || !self.unassigned_attribute_nodes.is_empty()
             || !self.attribute_override_mismatches.is_empty()
             || !self.variant_override_mismatches.is_empty()
             || !self.unresolved_gems.is_empty()
+            || !self.skill_mismatches.is_empty()
             || !self.unequipped_items.is_empty()
+            || !self.config_mismatches.is_empty()
+            || !self.rune_mismatches.is_empty()
     }
 
     pub fn mismatch_summary(&self) -> String {
@@ -215,6 +227,12 @@ impl AppliedStateReport {
         }
         if !self.weapon_set_mismatches.is_empty() {
             parts.push(format!("weapon_set_mismatches={:?}", self.weapon_set_mismatches));
+        }
+        if !self.illegal_weapon_set_nodes.is_empty() {
+            parts.push(format!(
+                "illegal_weapon_set_nodes={:?}",
+                self.illegal_weapon_set_nodes
+            ));
         }
         if !self.unassigned_attribute_nodes.is_empty() {
             parts.push(format!(
@@ -237,8 +255,17 @@ impl AppliedStateReport {
         if !self.unresolved_gems.is_empty() {
             parts.push(format!("unresolved_gems={:?}", self.unresolved_gems));
         }
+        if !self.skill_mismatches.is_empty() {
+            parts.push(format!("skills: {}", self.skill_mismatches.join("; ")));
+        }
         if !self.unequipped_items.is_empty() {
             parts.push(format!("unequipped_items={:?}", self.unequipped_items));
+        }
+        if !self.config_mismatches.is_empty() {
+            parts.push(format!("config: {}", self.config_mismatches.join("; ")));
+        }
+        if !self.rune_mismatches.is_empty() {
+            parts.push(format!("runes: {}", self.rune_mismatches.join("; ")));
         }
         if parts.is_empty() {
             "none".to_string()
@@ -296,11 +323,13 @@ impl EvalOutput {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeltaNodeAdd {
     pub node_id: u32,
     #[serde(default)]
     pub alloc_mode: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute: Option<String>,
 }
 
 impl DeltaNodeAdd {
@@ -308,6 +337,7 @@ impl DeltaNodeAdd {
         Self {
             node_id,
             alloc_mode,
+            attribute: None,
         }
     }
 
@@ -315,6 +345,15 @@ impl DeltaNodeAdd {
         Self {
             node_id,
             alloc_mode: 0,
+            attribute: None,
+        }
+    }
+
+    pub fn with_attribute(node_id: u32, alloc_mode: u8, attribute: impl Into<String>) -> Self {
+        Self {
+            node_id,
+            alloc_mode,
+            attribute: Some(attribute.into()),
         }
     }
 }
@@ -343,6 +382,8 @@ pub struct DeltaOverride {
     pub skip_ehp: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conditions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_mods: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -355,6 +396,25 @@ pub struct DeltaResult {
     pub skill_dps: Vec<SkillDpsEntry>,
     pub minion_outputs: Option<BTreeMap<String, OutputScalar>>,
     pub rep_item_coverage: Option<ItemCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_mods_coverage: Option<ItemCoverage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidSlotsResult {
+    pub state_id: u64,
+    pub item_name: String,
+    pub base_name: String,
+    pub item_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_type: Option<String>,
+    pub rarity: String,
+    #[serde(default)]
+    pub is_two_handed: bool,
+    #[serde(default)]
+    pub valid_slots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_coverage: Option<ItemCoverage>,
 }
 
 impl DeltaResult {
@@ -383,6 +443,16 @@ pub enum AttributeChoice {
     Strength,
     Dexterity,
     Intelligence,
+}
+
+impl AttributeChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strength => "Strength",
+            Self::Dexterity => "Dexterity",
+            Self::Intelligence => "Intelligence",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

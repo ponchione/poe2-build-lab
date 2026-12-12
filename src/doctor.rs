@@ -1,11 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::config::{RuntimeManifest, VendorLock, WorkspacePaths};
+use crate::config::{
+    RuntimeManifest, VendorLock, WorkspacePaths, discover_wsl_build_planner_dir,
+};
 use crate::pob::{PobWorker, WorkerBootInfo};
 
 #[derive(Debug, Clone, Serialize)]
@@ -352,15 +355,37 @@ fn update_git_clean_after(dir: &Path, check: &mut GitRepoCheck, issues: &mut Vec
         check.error = Some(e.clone());
         issues.push(format!("{label} post-boot git check failed: {e}"));
     } else if clean_after == Some(false) {
+        let before_set: BTreeSet<&str> = check.dirty_files.iter().map(String::as_str).collect();
+        let newly_dirty: Vec<String> = dirty_after
+            .iter()
+            .filter(|p| !before_set.contains(p.as_str()))
+            .cloned()
+            .collect();
+
         check.ok = false;
-        check.dirty_files = dirty_after;
-        let msg = format!(
-            "worker boot dirtied working tree ({} path(s)): {}",
-            check.dirty_files.len(),
-            check.dirty_files.join(", ")
-        );
-        check.error = Some(msg.clone());
-        issues.push(format!("{label}: {msg}"));
+        if check.clean_before_boot == Some(true) {
+            check.dirty_files = dirty_after;
+            let msg = format!(
+                "worker boot dirtied working tree ({} path(s)): {}",
+                check.dirty_files.len(),
+                check.dirty_files.join(", ")
+            );
+            check.error = Some(msg.clone());
+            issues.push(format!("{label}: {msg}"));
+        } else if !newly_dirty.is_empty() {
+            check.dirty_files = dirty_after;
+            let msg = format!(
+                "worker boot dirtied {} additional path(s): {}",
+                newly_dirty.len(),
+                newly_dirty.join(", ")
+            );
+            check.error = Some(msg.clone());
+            issues.push(format!("{label}: {msg}"));
+        } else {
+            // Pre-existing dirty paths only; keep the pre-boot dirty diagnosis without
+            // falsely blaming worker boot (M5).
+            check.dirty_files = dirty_after;
+        }
     }
 }
 
@@ -392,128 +417,30 @@ fn git_status_clean(dir: &Path) -> (Option<bool>, Vec<String>, Option<String>) {
 }
 
 fn check_wsl_interop() -> WslInteropCheck {
-    let ps_cmd = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$u=$env:USERPROFILE; $d=[Environment]::GetFolderPath('MyDocuments'); Write-Output \"$u|$d\"",
-        ])
-        .output();
-
-    let Ok(output) = ps_cmd else {
-        return WslInteropCheck {
-            powershell_reachable: false,
-            windows_user_profile: None,
-            windows_documents: None,
-            candidate_build_planner_paths: Vec::new(),
-            build_planner_dir: None,
-            build_planner_exists: false,
-            error: Some("powershell.exe not found on PATH".to_string()),
-        };
-    };
-
-    if !output.status.success() {
-        return WslInteropCheck {
-            powershell_reachable: false,
-            windows_user_profile: None,
-            windows_documents: None,
-            candidate_build_planner_paths: Vec::new(),
-            build_planner_dir: None,
-            build_planner_exists: false,
-            error: Some(format!(
-                "powershell.exe exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )),
-        };
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let mut parts = raw.splitn(2, '|');
-    let user_profile = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let documents = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    let mut raw_candidates: Vec<(String, String)> = Vec::new();
-    if let Some(docs) = &documents {
-        raw_candidates.push((
-            "MyDocuments".to_string(),
-            format!("{docs}\\My Games\\Path of Exile 2\\BuildPlanner"),
-        ));
-    }
-    if let Some(prof) = &user_profile {
-        let default_docs = format!("{prof}\\Documents\\My Games\\Path of Exile 2\\BuildPlanner");
-        if !raw_candidates.iter().any(|(_, p)| p.eq_ignore_ascii_case(&default_docs)) {
-            raw_candidates.push(("UserProfile\\Documents".to_string(), default_docs));
-        }
-        let onedrive_docs =
-            format!("{prof}\\OneDrive\\Documents\\My Games\\Path of Exile 2\\BuildPlanner");
-        if !raw_candidates.iter().any(|(_, p)| p.eq_ignore_ascii_case(&onedrive_docs)) {
-            raw_candidates.push(("OneDrive\\Documents".to_string(), onedrive_docs));
-        }
-    }
-
-    let mut candidates = Vec::new();
-    let mut found_dir: Option<String> = None;
-
-    for (label, win_path) in raw_candidates {
-        let wsl_path = windows_to_wsl_path(&win_path);
-        let exists = wsl_path.as_ref().is_some_and(|p| Path::new(p).is_dir());
-        let poe2_parent_exists = wsl_path
-            .as_ref()
-            .and_then(|p| Path::new(p).parent())
-            .is_some_and(Path::is_dir);
-        if exists && found_dir.is_none() {
-            found_dir = wsl_path.clone();
-        }
-        candidates.push(BuildPlannerCandidate {
-            label,
-            windows_path: win_path,
-            wsl_path,
-            exists,
-            poe2_parent_exists,
-        });
-    }
-
-    let build_planner_exists = found_dir.is_some();
-    if found_dir.is_none() {
-        found_dir = candidates.first().and_then(|c| c.wsl_path.clone());
-    }
+    let discovery = discover_wsl_build_planner_dir();
+    let candidates = discovery
+        .candidates
+        .into_iter()
+        .map(|c| BuildPlannerCandidate {
+            label: c.label,
+            windows_path: c.windows_path,
+            wsl_path: c.wsl_path.map(|p| p.display().to_string()),
+            exists: c.exists,
+            poe2_parent_exists: c.poe2_parent_exists,
+        })
+        .collect();
+    let build_planner_dir = discovery
+        .selected
+        .and_then(|c| c.wsl_path)
+        .map(|p| p.display().to_string());
 
     WslInteropCheck {
-        powershell_reachable: true,
-        windows_user_profile: user_profile,
-        windows_documents: documents,
+        powershell_reachable: discovery.powershell_reachable,
+        windows_user_profile: discovery.windows_user_profile,
+        windows_documents: discovery.windows_documents,
         candidate_build_planner_paths: candidates,
-        build_planner_dir: found_dir,
-        build_planner_exists,
-        error: None,
+        build_planner_dir,
+        build_planner_exists: discovery.build_planner_exists,
+        error: discovery.error,
     }
-}
-
-fn windows_to_wsl_path(win_path: &str) -> Option<String> {
-    if let Ok(out) = Command::new("wslpath").arg("-u").arg(win_path).output()
-        && out.status.success()
-    {
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !p.is_empty() {
-            return Some(p);
-        }
-    }
-    // Pure fallback for C:\... paths if wslpath is unavailable.
-    let bytes = win_path.as_bytes();
-    if bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
-        let rest = win_path[3..].replace('\\', "/");
-        return Some(PathBuf::from(format!("/mnt/{drive}/{rest}")).display().to_string());
-    }
-    None
 }

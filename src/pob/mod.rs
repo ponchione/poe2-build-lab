@@ -19,7 +19,7 @@ pub use protocol::{
     DebugFaultKind, DeltaBatchResponse, DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput,
     GemCoverage, HelloFrame, ItemCoverage, LoadResult, MutateOp, OutputScalar, PartialModLine,
     PassiveCoverage, SaveXmlResult, SkillDpsEntry, UnequippedItem, UnresolvedGem,
-    UnsupportedGemLine, WeaponSetMismatch, WorkerBootInfo,
+    UnsupportedGemLine, ValidSlotsResult, WeaponSetMismatch, WorkerBootInfo,
 };
 pub use supervisor::PobSupervisor;
 
@@ -107,6 +107,8 @@ impl PobWorker {
             .env("LUA_CPATH", lua_cpath)
             .env_remove("REGENERATE_MOD_CACHE")
             .env_remove("CI")
+            .env_remove("LUA_INIT")
+            .env_remove("LUA_INIT_5_1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -164,11 +166,17 @@ impl PobWorker {
             }
         };
 
-        let hello: HelloFrame =
-            serde_json::from_str(&hello_line).map_err(|source| WorkerError::InvalidFrame {
-                line: hello_line.clone(),
-                source,
-            })?;
+        let hello: HelloFrame = match serde_json::from_str(&hello_line) {
+            Ok(h) => h,
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(WorkerError::InvalidFrame {
+                    line: hello_line,
+                    source,
+                });
+            }
+        };
         if hello.event != "hello" {
             let _ = child.kill();
             let _ = child.wait();
@@ -345,6 +353,26 @@ impl PobWorker {
         let raw = self.call("save_xml", json!({ "state_id": state_id }), timeout)?;
         serde_json::from_value(raw).map_err(|source| WorkerError::InvalidResponse {
             method: "save_xml".to_string(),
+            source,
+        })
+    }
+
+    pub fn valid_slots(
+        &mut self,
+        state_id: u64,
+        item_raw: &str,
+        timeout: Duration,
+    ) -> Result<ValidSlotsResult, WorkerError> {
+        let raw = self.call(
+            "valid_slots",
+            json!({
+                "state_id": state_id,
+                "item_raw": item_raw,
+            }),
+            timeout,
+        )?;
+        serde_json::from_value(raw).map_err(|source| WorkerError::InvalidResponse {
+            method: "valid_slots".to_string(),
             source,
         })
     }

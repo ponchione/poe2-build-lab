@@ -57,12 +57,24 @@ read_lock() {
 update_lock_rev() {
   local section="$1"
   local new_rev="$2"
+  local new_tag="${3:-}"
   local tmp
   tmp="$(mktemp)"
-  awk -v sec="[${section}]" -v rev="${new_rev}" '
-    $0 == sec { in_sec = 1; print; next }
+  awk -v sec="[${section}]" -v rev="${new_rev}" -v tag="${new_tag}" '
+    $0 == sec { in_sec = 1; tag_written = 0; print; next }
     /^\[/ { in_sec = 0; print; next }
+    in_sec && /^tag[[:space:]]*=/ {
+      if (tag != "") {
+        print "tag = \"" tag "\""
+        tag_written = 1
+      }
+      next
+    }
     in_sec && /^rev[[:space:]]*=/ {
+      if (tag != "" && !tag_written) {
+        print "tag = \"" tag "\""
+        tag_written = 1
+      }
       print "rev = \"" rev "\""
       next
     }
@@ -90,10 +102,12 @@ sync_skilltree() {
 
   if [[ "${UPDATE_MODE}" -eq 1 ]]; then
     echo "==> Updating poe2-skilltree-export (${SKILLTREE_BRANCH})..."
-    git -C "${dir}" fetch --depth 1 origin "${SKILLTREE_BRANCH}"
+    git -C "${dir}" fetch --depth 1 --tags origin "${SKILLTREE_BRANCH}"
     git -C "${dir}" checkout -f --detach FETCH_HEAD
     SKILLTREE_REV="$(git -C "${dir}" rev-parse HEAD)"
-    update_lock_rev skilltree "${SKILLTREE_REV}"
+    local exact_tag
+    exact_tag="$(git -C "${dir}" describe --tags --exact-match HEAD 2>/dev/null || true)"
+    update_lock_rev skilltree "${SKILLTREE_REV}" "${exact_tag}"
   else
     local current
     current="$(git -C "${dir}" rev-parse HEAD 2>/dev/null || true)"
@@ -143,7 +157,9 @@ sync_pob2() {
     git -C "${dir}" fetch --depth 1 origin "${POB_BRANCH}"
     git -C "${dir}" checkout -f --detach FETCH_HEAD
     POB_REV="$(git -C "${dir}" rev-parse HEAD)"
-    update_lock_rev pob2 "${POB_REV}"
+    local exact_tag
+    exact_tag="$(git -C "${dir}" describe --tags --exact-match HEAD 2>/dev/null || true)"
+    update_lock_rev pob2 "${POB_REV}" "${exact_tag}"
   else
     local current
     current="$(git -C "${dir}" rev-parse HEAD 2>/dev/null || true)"

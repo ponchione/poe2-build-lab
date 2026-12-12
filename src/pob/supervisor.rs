@@ -5,7 +5,8 @@ use tracing::{debug, warn};
 use crate::config::WorkspacePaths;
 
 use super::protocol::{
-    DebugFaultKind, DeltaOverride, DeltaResult, EvalOutput, LoadResult, MutateOp, WorkerBootInfo,
+    DebugFaultKind, DeltaOverride, DeltaResult, EvalOutput, LoadResult, MutateOp, ValidSlotsResult,
+    WorkerBootInfo,
 };
 use super::{PobWorker, WorkerError};
 
@@ -26,6 +27,7 @@ pub struct PobSupervisor {
     worker: Option<PobWorker>,
     current_state_id: Option<u64>,
     last_base_xml: Option<String>,
+    committed_mutations: Vec<MutateOp>,
     restart_count: u64,
 }
 
@@ -43,6 +45,7 @@ impl PobSupervisor {
             worker: Some(worker),
             current_state_id: None,
             last_base_xml: None,
+            committed_mutations: Vec::new(),
             restart_count: 0,
         })
     }
@@ -75,6 +78,10 @@ impl PobSupervisor {
         self.last_base_xml.as_deref()
     }
 
+    pub fn committed_mutations(&self) -> &[MutateOp] {
+        &self.committed_mutations
+    }
+
     /// Loads a build XML and fails with [`WorkerError::AppliedStateMismatch`] if PoB2 silently
     /// dropped passives, left generic attributes unassigned, failed to resolve gems, or failed
     /// to equip items (§6.2).
@@ -101,20 +108,21 @@ impl PobSupervisor {
             Ok(result) => {
                 if enforce_match && result.applied_state.has_mismatches() {
                     // Do not leave the rejected build active as current state; restore previous
-                    // base XML if we had one so subsequent requests remain clean.
+                    // base XML + committed mutations if we had one so subsequent requests remain clean.
                     if let Some(prev_xml) = self.last_base_xml.clone() {
-                        match self
-                            .worker
-                            .as_mut()
-                            .expect("worker present")
-                            .load(&prev_xml, timeout)
-                        {
-                            Ok(restored) => {
-                                self.current_state_id = Some(restored.state_id);
+                        let committed = self.committed_mutations.clone();
+                        match reload_and_replay(
+                            self.worker.as_mut().expect("worker present"),
+                            &prev_xml,
+                            &committed,
+                            timeout,
+                        ) {
+                            Ok(restored_state_id) => {
+                                self.current_state_id = Some(restored_state_id);
                             }
                             Err(err) => {
                                 let _ = self.poison_and_recover(format!(
-                                    "failed to restore base XML after mismatch: {err}"
+                                    "failed to restore base state after mismatch: {err}"
                                 ));
                             }
                         }
@@ -129,6 +137,7 @@ impl PobSupervisor {
 
                 self.current_state_id = Some(result.state_id);
                 self.last_base_xml = Some(xml.to_string());
+                self.committed_mutations.clear();
                 Ok(result)
             }
             Err(err) => Err(self.poison_and_recover(format!("load failed: {err}"))),
@@ -197,6 +206,7 @@ impl PobSupervisor {
                     });
                 }
                 self.current_state_id = Some(result.state_id);
+                record_committed_mutation(&mut self.committed_mutations, op);
                 Ok(result)
             }
             Err(err) => Err(self.poison_and_recover(format!("mutate failed: {err}"))),
@@ -215,6 +225,20 @@ impl PobSupervisor {
             .save_xml(state_id, timeout);
         self.handle_non_mutating_result("save_xml", res)
             .map(|saved| saved.xml)
+    }
+
+    /// Queries PoB2's `build.itemsTab:IsItemValidForSlot` to determine which active equipment /
+    /// weapon / jewel / flask / charm slots can accept `item_raw` in the currently loaded build.
+    pub fn valid_slots(&mut self, item_raw: &str) -> Result<ValidSlotsResult, WorkerError> {
+        let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
+        self.ensure_worker()?;
+        let timeout = self.request_timeout;
+        let res = self
+            .worker
+            .as_mut()
+            .expect("worker ensured")
+            .valid_slots(state_id, item_raw, timeout);
+        self.handle_non_mutating_result("valid_slots", res)
     }
 
     /// Triggers a deterministic worker fault (Lua error, prompt error, Inflate/Deflate guard,
@@ -239,6 +263,7 @@ impl PobSupervisor {
             worker.shutdown()?;
         }
         self.current_state_id = None;
+        self.committed_mutations.clear();
         Ok(())
     }
 
@@ -281,9 +306,10 @@ impl PobSupervisor {
                 );
                 if let Some(base_xml) = self.last_base_xml.clone() {
                     let reload_timeout = self.request_timeout.max(self.boot_timeout);
-                    match new_worker.load(&base_xml, reload_timeout) {
-                        Ok(reloaded) => {
-                            self.current_state_id = Some(reloaded.state_id);
+                    let committed = self.committed_mutations.clone();
+                    match reload_and_replay(&mut new_worker, &base_xml, &committed, reload_timeout) {
+                        Ok(restored_state_id) => {
+                            self.current_state_id = Some(restored_state_id);
                             self.worker = Some(new_worker);
                             WorkerError::Poisoned {
                                 reason,
@@ -294,7 +320,7 @@ impl PobSupervisor {
                             self.worker = Some(new_worker);
                             WorkerError::Poisoned {
                                 reason: format!(
-                                    "{reason}; worker restarted but base XML reload failed: {reload_err}"
+                                    "{reason}; worker restarted but committed state reload failed: {reload_err}"
                                 ),
                                 recovered: false,
                             }
@@ -314,6 +340,64 @@ impl PobSupervisor {
             },
         }
     }
+}
+
+fn record_committed_mutation(log: &mut Vec<MutateOp>, op: MutateOp) {
+    // Compact immediately-adjacent pure overwrites of the exact same target so hot loops
+    // (such as ranking 200+ supports in one slot) replay in O(1) while preserving exact order.
+    let replaces_last = match (log.last(), &op) {
+        (
+            Some(MutateOp::MoveNodeWeaponSet { node_id: prev_id, .. }),
+            MutateOp::MoveNodeWeaponSet { node_id, .. },
+        ) => prev_id == node_id,
+        (
+            Some(MutateOp::SetAttributeChoice { node_id: prev_id, .. }),
+            MutateOp::SetAttributeChoice { node_id, .. },
+        ) => prev_id == node_id,
+        (
+            Some(MutateOp::SwapGem {
+                group_index: prev_g,
+                gem_index: prev_i,
+                gem_id: Some(_),
+                ..
+            }),
+            MutateOp::SwapGem {
+                group_index,
+                gem_index,
+                gem_id: Some(_),
+                ..
+            },
+        ) => prev_g == group_index && prev_i == gem_index,
+        _ => false,
+    };
+    if replaces_last
+        && let Some(last) = log.last_mut()
+    {
+        *last = op;
+        return;
+    }
+    log.push(op);
+}
+
+fn reload_and_replay(
+    worker: &mut PobWorker,
+    base_xml: &str,
+    committed: &[MutateOp],
+    timeout: Duration,
+) -> Result<u64, WorkerError> {
+    let loaded = worker.load(base_xml, timeout)?;
+    let mut state_id = loaded.state_id;
+    for op in committed {
+        let res = worker.mutate(state_id, op, timeout)?;
+        if res.applied_state.has_mismatches() {
+            return Err(WorkerError::AppliedStateMismatch {
+                state_id: res.state_id,
+                report: Box::new(res.applied_state),
+            });
+        }
+        state_id = res.state_id;
+    }
+    Ok(state_id)
 }
 
 fn is_poisoning_error(err: &WorkerError) -> bool {

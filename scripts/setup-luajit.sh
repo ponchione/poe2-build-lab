@@ -59,7 +59,7 @@ fi
 smoke_test_syntax_and_utf8() {
   [[ -x "${BIN_DIR}/luajit" ]] || return 1
   [[ -f "${LIB_DIR}/lua-utf8.so" ]] || return 1
-  LUA_CPATH="${LIB_DIR}/?.so;;" "${BIN_DIR}/luajit" -e '
+  env -u LUA_INIT -u LUA_INIT_5_1 LUA_CPATH="${LIB_DIR}/?.so;;" "${BIN_DIR}/luajit" -e '
     local x = 1
     x += 41
     assert(x == 42, "+= operator failed")
@@ -88,7 +88,9 @@ smoke_test_pob2() {
   fi
   (
     cd "${POB_SRC_DIR}"
-    env -u REGENERATE_MOD_CACHE -u CI \
+    err_log="$(mktemp "${TMPDIR:-/tmp}/poe2lab-smoke-stderr.XXXXXX")"
+    trap 'rm -f "${err_log}"' EXIT
+    if ! env -u REGENERATE_MOD_CACHE -u CI -u LUA_INIT -u LUA_INIT_5_1 \
       LUA_PATH="../runtime/lua/?.lua;../runtime/lua/?/init.lua;;" \
       LUA_CPATH="${LIB_DIR}/?.so;;" \
       "${BIN_DIR}/luajit" -e '
@@ -105,7 +107,11 @@ smoke_test_pob2() {
         local out = build.calcsTab.mainOutput
         assert(out and type(out.Life) == "number" and out.Life > 0, "mainOutput.Life missing or invalid")
         io.stdout:write(string.format("POB2_SMOKE_OK life=%g tree=%s\n", out.Life, tostring(build.targetVersion or (build.spec and build.spec.treeVersion))))
-      ' 2>/dev/null
+      ' 2>"${err_log}"; then
+      echo "[setup-luajit] PoB2 boot smoke test failed; captured stderr:" >&2
+      cat "${err_log}" >&2
+      exit 1
+    fi
   )
 }
 
