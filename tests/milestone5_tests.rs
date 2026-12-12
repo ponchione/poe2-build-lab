@@ -996,23 +996,25 @@ fn test_solve_tree_backbone_only_and_dual_ws_optimize_pipeline() {
     assert!(ws_rep.tier_c_verified);
     let anoint_rep = dual_rep.anoint.as_ref().expect("Stage 6 anoint ran");
     assert!(!anoint_rep.recommendations.is_empty());
-    if anoint_rep
+    let tier_c = anoint_rep
         .top_tier_c_verification
         .as_ref()
-        .is_some_and(|v| v.verified)
-    {
-        let top_name = &anoint_rep.recommendations[0].name;
-        let amulet = dual_rep
-            .spec
-            .items
-            .iter()
-            .find(|it| it.slot.as_deref() == Some("Amulet"))
-            .expect("shadow amulet");
-        assert!(
-            amulet.raw.contains(&format!("Allocates {top_name}")),
-            "apply_top_anoint should write 'Allocates {top_name}' onto the Amulet"
-        );
-    }
+        .expect("Stage 6 top_tier_c_verification must run when verify_top_with_tier_c=true");
+    assert!(
+        tier_c.verified,
+        "Stage 6 #1 anoint must pass Tier C verification when apply_top_anoint=true: {tier_c:?}"
+    );
+    let top_name = &anoint_rep.recommendations[0].name;
+    let amulet = dual_rep
+        .spec
+        .items
+        .iter()
+        .find(|it| it.slot.as_deref() == Some("Amulet"))
+        .expect("shadow amulet");
+    assert!(
+        amulet.raw.contains(&format!("Allocates {top_name}")),
+        "apply_top_anoint should write 'Allocates {top_name}' onto the Amulet"
+    );
 
     let _ = sup.shutdown();
 }

@@ -652,13 +652,15 @@ fn weapon_set_split_respects_legality_pass5_swap_safety_and_is_deterministic() {
         tight_rep.tree_legality.budget.total_points_used
             <= tight_rep.tree_legality.budget.total_points_cap
     );
-    if tight_rep.applied {
-        assert!(
-            tight_rep.moves.iter().any(|m| !m.moved_nodes.is_empty()),
-            "tight-budget split moves must move Set 0 leaf branches into WS1/WS2: {:?}",
-            tight_rep.moves
-        );
-    }
+    assert!(
+        tight_rep.applied,
+        "tight-budget WS split must find and apply beneficial Set 0 -> WS1/WS2 moves"
+    );
+    assert!(
+        tight_rep.moves.iter().any(|m| !m.moved_nodes.is_empty()),
+        "tight-budget split moves must move Set 0 leaf branches into WS1/WS2: {:?}",
+        tight_rep.moves
+    );
 
     // Single-weapon-set build should cleanly skip without error or changes.
     let mut single_ws = shadow.clone();

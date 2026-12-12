@@ -414,7 +414,7 @@ fn synergy_real_poe2_mechanics_and_determinism() {
         &SynergyOptions {
             mechanic: Some("freeze".to_string()),
             include_unverified: false,
-            limit: 20,
+            limit: 50,
         },
     )
     .expect("freeze");
@@ -426,21 +426,20 @@ fn synergy_real_poe2_mechanics_and_determinism() {
             .any(|p| p.enabler.name == "Chillproof" || p.payoff.name == "Chillproof"),
         "self-defensive passive Chillproof must not be paired as offensive freeze synergy"
     );
-    if let Some(td_pair) = freeze
+    let td_pair = freeze
         .pairs
         .iter()
         .find(|p| p.enabler.name == "The Three Dragons")
-    {
-        assert!(
-            td_pair
-                .enabler
-                .matched_lines
-                .iter()
-                .any(|l| l.contains("Lightning Damage") && l.contains("Freeze")),
-            "The Three Dragons freeze line should match Lightning->Freeze, got {:?}",
-            td_pair.enabler.matched_lines
-        );
-    }
+        .expect("The Three Dragons must appear as a verified offensive freeze enabler");
+    assert!(
+        td_pair
+            .enabler
+            .matched_lines
+            .iter()
+            .any(|l| l.contains("Lightning Damage") && l.contains("Freeze")),
+        "The Three Dragons freeze line should match Lightning->Freeze, got {:?}",
+        td_pair.enabler.matched_lines
+    );
 
     // Bleed: genuine verified pairs (e.g. Rake/Bone Blast/Edyrn's Tusks with Admixture/Bloodlust/Crimson Assault).
     let bleed = query_synergies(

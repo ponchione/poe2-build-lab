@@ -1,24 +1,27 @@
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value as JsonValue, json};
 
-use crate::buildspec::MilestoneContext;
+use crate::buildspec::{BuildSpec, InputFormat, load_buildspec_input};
 use crate::config::WorkspacePaths;
 use crate::copilot::{
-    ItemEvalOptions, ItemInputSource, evaluate_item_with_supervisor, normalize_raw_item_text,
-    read_item_from_clipboard, read_item_from_file,
+    DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, ItemEvalOptions,
+    ItemInputSource, evaluate_item_with_supervisor, normalize_raw_item_text,
+    read_item_from_clipboard, read_item_from_file, record_death_with_supervisor, validate_slug,
 };
 use crate::db::{IndexDb, QueryOptions, default_db_path};
 use crate::doctor::run_doctor;
-use crate::eval::{EvalOptions, InputFormat, UpstreamPins, evaluate_with_supervisor};
-use crate::export::{ExportOptions, StagingMode, run_export};
+use crate::eval::{EvalOptions, evaluate_with_supervisor};
+use crate::export::{CANONICAL_MILESTONES, ExportOptions, StagingMode, run_export};
 use crate::guardrails::{
-    AuditOptions, GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
-    audit_spec_with_supervisor, load_buildspec_input,
+    AuditOptions, AuditReport, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
+    StarterGearProfileFile, audit_spec_with_supervisor,
 };
 use crate::optimizer::{
     AnointMetric, AnointOptions, AscendancyMode, OptimizeOptions, SensitivityOptions,
@@ -27,14 +30,13 @@ use crate::optimizer::{
     supports_with_supervisor,
 };
 use crate::pob::PobSupervisor;
+use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, RadarReport, run_radar};
 use crate::synergy::{SynergyOptions, query_synergies};
-use crate::tree::{
-    EngineTreeGrants, PassiveGraph, TreeValidationReport, WeaponSetSplitOptions, validate_tree,
-};
+use crate::tree::{CheckTreeCliReport, PassiveGraph, WeaponSetSplitOptions, check_tree};
 
 use super::protocol::{CallToolResult, ToolDefinition};
 
-/// Canonical ordered list of all 13 MCP tools exposed by `poe2lab mcp` (M6.2).
+/// Canonical ordered list of all 15 MCP tools exposed by `poe2lab mcp` (M6.2 + F12).
 pub const TOOL_NAMES: &[&str] = &[
     "doctor",
     "query",
@@ -44,11 +46,13 @@ pub const TOOL_NAMES: &[&str] = &[
     "audit",
     "export",
     "item_eval",
+    "death_log",
     "solve_tree",
     "optimize",
     "supports",
     "sensitivity",
     "synergy",
+    "radar",
 ];
 
 /// Dispatch error separating JSON-RPC protocol/schema errors (`-32602`) from tool runtime errors
@@ -151,23 +155,20 @@ impl<'a> ToolExecutionContext<'a> {
     }
 }
 
-/// Top-level JSON report matching `poe2lab check-tree --json` (`src/cli/tree.rs::CheckTreeCliReport`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CheckTreeReport {
-    pub input: String,
-    pub input_format: InputFormat,
-    pub upstream: UpstreamPins,
-    pub engine_grants: EngineTreeGrants,
-    #[serde(flatten)]
-    pub report: TreeValidationReport,
-}
-
 // ---------------------------------------------------------------------------
 // Default value helpers matching CLI defaults
 // ---------------------------------------------------------------------------
 
 fn default_true() -> bool {
     true
+}
+
+fn default_radar_league() -> String {
+    DEFAULT_LEAGUE.to_string()
+}
+
+fn default_radar_timeout_secs() -> u64 {
+    10
 }
 
 fn default_doctor_boot_timeout_secs() -> u64 {
@@ -272,7 +273,7 @@ struct CheckTreeToolArgs {
     spec: String,
     #[serde(default)]
     milestone: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     strict_ws_pool: bool,
 }
 
@@ -284,7 +285,7 @@ struct AuditToolArgs {
     profile: Option<String>,
     #[serde(default)]
     milestone: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     strict_ws_pool: bool,
     #[serde(default)]
     request_timeout_secs: Option<u64>,
@@ -308,7 +309,7 @@ struct ExportToolArgs {
     unified_level_interval: bool,
     #[serde(default)]
     link: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     strict_ws_pool: bool,
 }
 
@@ -326,6 +327,33 @@ struct ItemEvalToolArgs {
     slot: Option<String>,
     #[serde(default)]
     milestone: Option<String>,
+    #[serde(default)]
+    request_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeathLogToolArgs {
+    build: String,
+    damage_type: String,
+    kind: String,
+    source: String,
+    #[serde(default)]
+    area_mods: Vec<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    milestone: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    audit_file: Option<PathBuf>,
+    #[serde(default)]
+    log_file: Option<PathBuf>,
+    #[serde(default)]
+    no_eval: bool,
     #[serde(default)]
     request_timeout_secs: Option<u64>,
 }
@@ -368,7 +396,7 @@ struct SolveTreeToolArgs {
     skip_attributes: bool,
     #[serde(default)]
     weapon_set_split: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     strict_ws_pool: bool,
     #[serde(default)]
     allow_unverified: bool,
@@ -426,7 +454,7 @@ struct OptimizeToolArgs {
     include_unverified_anoints: bool,
     #[serde(default)]
     apply_anoint: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     strict_ws_pool: bool,
     #[serde(default)]
     allow_unverified: bool,
@@ -499,6 +527,29 @@ struct SynergyToolArgs {
     db: Option<PathBuf>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RadarToolArgs {
+    #[serde(default = "default_radar_league")]
+    league: String,
+    #[serde(default)]
+    skill: Option<String>,
+    #[serde(default)]
+    unique: Option<String>,
+    #[serde(default)]
+    offline: bool,
+    #[serde(default)]
+    snapshot: Option<PathBuf>,
+    #[serde(default)]
+    no_cache: bool,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default = "default_radar_timeout_secs")]
+    timeout_secs: u64,
+    #[serde(default)]
+    db: Option<PathBuf>,
+}
+
 // ---------------------------------------------------------------------------
 // Tool catalog (`tools/list`)
 // ---------------------------------------------------------------------------
@@ -562,9 +613,10 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "id_or_name": {
-                        "type": "string",
+                        "type": ["string", "integer"],
                         "minLength": 1,
-                        "description": "Passive node numeric GGG ID (e.g. \"50042\") or exact name (e.g. \"Manifold Master\", \"From the Shadows\")."
+                        "minimum": 0,
+                        "description": "Passive node numeric GGG ID (e.g. \"50042\" or 50042) or exact name (e.g. \"Manifold Master\", \"From the Shadows\")."
                     },
                     "class": {
                         "type": "string",
@@ -632,8 +684,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "strict_ws_pool": {
                         "type": "boolean",
-                        "default": true,
-                        "description": "Enforce Rule 3 strict_ws_pool check (m <= max(0, level - 1 + E - C))."
+                        "default": false,
+                        "description": "Opt in to Rule 3 strict_ws_pool check (m <= max(0, level - 1 + E))."
                     }
                 },
                 "required": ["spec"],
@@ -662,8 +714,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "strict_ws_pool": {
                         "type": "boolean",
-                        "default": true,
-                        "description": "Enforce Rule 3 strict_ws_pool check."
+                        "default": false,
+                        "description": "Opt in to Rule 3 strict_ws_pool check."
                     },
                     "request_timeout_secs": {
                         "type": "integer",
@@ -720,8 +772,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "strict_ws_pool": {
                         "type": "boolean",
-                        "default": true,
-                        "description": "Enforce Rule 3 strict_ws_pool check when deriving milestone prefix trees."
+                        "default": false,
+                        "description": "Opt in to Rule 3 strict_ws_pool check when deriving milestone prefix trees."
                     }
                 },
                 "required": ["spec"],
@@ -767,6 +819,81 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     }
                 },
                 "required": ["build"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "death_log".to_string(),
+            description: "Append a structured death record to builds/<slug>/deaths.jsonl and map it against Pass 4 survivability floors (reusing cached audit data or the persistent PoB2 worker).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "build": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                    },
+                    "damage_type": {
+                        "type": "string",
+                        "enum": [
+                            "physical", "fire", "cold", "lightning", "chaos",
+                            "elemental", "bleed", "poison", "ignite", "freeze",
+                            "stun", "mixed", "unknown"
+                        ],
+                        "description": "Fatal damage type (also accepts CLI aliases like phys, light, elem, bleeding, burn)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["hit", "dot"],
+                        "description": "Damage delivery kind ('hit' or 'dot')."
+                    },
+                    "source": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Source of the lethal hit or DoT (e.g. \"Pinnacle Boss Slam\")."
+                    },
+                    "area_mods": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional active area/map modifiers."
+                    },
+                    "notes": {
+                        "type": "string",
+                        "description": "Optional free-form notes about the death."
+                    },
+                    "profile": {
+                        "type": "string",
+                        "enum": ["balanced", "relaxed", "active"],
+                        "description": "Optional guardrail profile override."
+                    },
+                    "milestone": {
+                        "type": "string",
+                        "description": "Optional milestone checkpoint override (act1, act3, act6, early-maps, endgame)."
+                    },
+                    "slug": {
+                        "type": "string",
+                        "description": "Optional build slug override used for builds/<slug>/deaths.jsonl."
+                    },
+                    "audit_file": {
+                        "type": "string",
+                        "description": "Optional path to a saved poe2lab audit --json report to cross-reference Pass 4 floors."
+                    },
+                    "log_file": {
+                        "type": "string",
+                        "description": "Optional override for the output JSONL file path (defaults to builds/<slug>/deaths.jsonl)."
+                    },
+                    "no_eval": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Skip live PoB2 Pass 4 evaluation when no cached audit JSON exists (map against profile floors only)."
+                    },
+                    "request_timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional per-request worker RPC timeout override in seconds."
+                    }
+                },
+                "required": ["build", "damage_type", "kind", "source"],
                 "additionalProperties": false
             }),
         },
@@ -830,13 +957,13 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "max_bundle_cost": {
                         "type": "integer",
-                        "minimum": 1,
+                        "minimum": 0,
                         "default": 10,
                         "description": "Maximum hop-cost per greedy candidate path bundle."
                     },
                     "max_candidates": {
                         "type": "integer",
-                        "minimum": 1,
+                        "minimum": 0,
                         "description": "Optional cap on greedy path-bundle candidates scored per iteration."
                     },
                     "max_main_points": {
@@ -871,8 +998,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "strict_ws_pool": {
                         "type": "boolean",
-                        "default": true,
-                        "description": "Enforce Rule 3 strict_ws_pool check."
+                        "default": false,
+                        "description": "Opt in to Rule 3 strict_ws_pool check."
                     },
                     "allow_unverified": {
                         "type": "boolean",
@@ -948,13 +1075,13 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "max_bundle_cost": {
                         "type": "integer",
-                        "minimum": 1,
+                        "minimum": 0,
                         "default": 10,
                         "description": "Maximum hop-cost per greedy candidate path bundle."
                     },
                     "max_candidates": {
                         "type": "integer",
-                        "minimum": 1,
+                        "minimum": 0,
                         "description": "Optional cap on greedy path-bundle candidates scored per iteration."
                     },
                     "max_main_points": {
@@ -984,13 +1111,13 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "ws_max_rounds": {
                         "type": "integer",
-                        "minimum": 1,
+                        "minimum": 0,
                         "default": 6,
                         "description": "Maximum iterative rounds for Stage 5 Weapon-Set split."
                     },
                     "ws_max_branch_size": {
                         "type": "integer",
-                        "minimum": 1,
+                        "minimum": 0,
                         "default": 6,
                         "description": "Maximum branch size for Stage 5 Weapon-Set split."
                     },
@@ -1007,9 +1134,9 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "anoint_top": {
                         "type": "integer",
-                        "minimum": 1,
+                        "minimum": 0,
                         "default": 10,
-                        "description": "Number of top anoint recommendations to return."
+                        "description": "Number of top anoint recommendations to return (0 = return all evaluated)."
                     },
                     "include_unverified_anoints": {
                         "type": "boolean",
@@ -1023,8 +1150,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "strict_ws_pool": {
                         "type": "boolean",
-                        "default": true,
-                        "description": "Enforce Rule 3 strict_ws_pool check."
+                        "default": false,
+                        "description": "Opt in to Rule 3 strict_ws_pool check."
                     },
                     "allow_unverified": {
                         "type": "boolean",
@@ -1111,7 +1238,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "level": {
                         "type": "integer",
-                        "minimum": 1,
+                        "minimum": 0,
                         "description": "Optional support gem level override."
                     },
                     "quality": {
@@ -1197,6 +1324,57 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "minimum": 1,
                         "default": 20,
                         "description": "Maximum number of ranked enabler-payoff synergy pairs to return."
+                    },
+                    "db": {
+                        "type": "string",
+                        "description": "Optional override path to SQLite mechanics index (defaults to data/poe2.db)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "radar".to_string(),
+            description: "Check Softcore Trade build popularity and Currency Exchange pricing via optional poe.ninja endpoints with clean offline/snapshot fallback and local data/poe2.db cross-referencing.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "league": {
+                        "type": "string",
+                        "default": DEFAULT_LEAGUE,
+                        "description": "Target PoE 2 league name (defaults to Softcore Trade \"Conquerors of Wraeclast\")."
+                    },
+                    "skill": {
+                        "type": "string",
+                        "description": "Optional skill gem, support, class, or ascendancy filter."
+                    },
+                    "unique": {
+                        "type": "string",
+                        "description": "Optional unique item or exchange item filter."
+                    },
+                    "offline": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Force offline mode without performing HTTP requests even when built with --features radar-live."
+                    },
+                    "snapshot": {
+                        "type": "string",
+                        "description": "Optional path to a local RadarSnapshotBundle JSON file for deterministic offline inspection."
+                    },
+                    "no_cache": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Bypass local file cache when running live poe.ninja requests."
+                    },
+                    "base_url": {
+                        "type": "string",
+                        "description": "Optional override for the poe.ninja base URL (for testing or local proxy)."
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 10,
+                        "description": "HTTP request timeout in seconds for live poe.ninja queries."
                     },
                     "db": {
                         "type": "string",
@@ -1330,17 +1508,34 @@ pub fn dispatch_tool(
             let report = execute_item_eval(ctx, args)?;
             serialize_tool_report(&report)
         }
+        "death_log" => {
+            let args: DeathLogToolArgs = parse_tool_args(name, args_value)?;
+            if args.build.trim().is_empty() {
+                return Err(ToolDispatchError::InvalidArguments(
+                    "'build' must not be empty".to_string(),
+                ));
+            }
+            if args.source.trim().is_empty() {
+                return Err(ToolDispatchError::InvalidArguments(
+                    "'source' must not be empty".to_string(),
+                ));
+            }
+            validate_profile_opt(args.profile.as_deref())?;
+            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
+            let damage_type = DeathDamageType::from_str(&args.damage_type)
+                .map_err(|e| ToolDispatchError::InvalidArguments(e.to_string()))?;
+            let kind = DeathDamageKind::from_str(&args.kind)
+                .map_err(|e| ToolDispatchError::InvalidArguments(e.to_string()))?;
+            let report = execute_death_log(ctx, args, damage_type, kind)
+                .map_err(ToolDispatchError::ExecutionFailed)?;
+            serialize_tool_report(&report)
+        }
         "solve_tree" => {
             let args: SolveTreeToolArgs = parse_tool_args(name, args_value)?;
             validate_profile_opt(args.profile.as_deref())?;
             validate_benchmark_jewel_opt(args.benchmark_jewel.as_deref())?;
+            validate_exploration_noise(args.exploration_noise)?;
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            if args.max_bundle_cost == 0 {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'max_bundle_cost' must be >= 1".to_string(),
-                ));
-            }
-            validate_positive_usize_opt(args.max_candidates, "max_candidates")?;
             let report =
                 execute_solve_tree(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
@@ -1349,28 +1544,8 @@ pub fn dispatch_tool(
             let args: OptimizeToolArgs = parse_tool_args(name, args_value)?;
             validate_profile_opt(args.profile.as_deref())?;
             validate_benchmark_jewel_opt(args.benchmark_jewel.as_deref())?;
+            validate_exploration_noise(args.exploration_noise)?;
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            if args.max_bundle_cost == 0 {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'max_bundle_cost' must be >= 1".to_string(),
-                ));
-            }
-            validate_positive_usize_opt(args.max_candidates, "max_candidates")?;
-            if args.ws_max_rounds == 0 {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'ws_max_rounds' must be >= 1".to_string(),
-                ));
-            }
-            if args.ws_max_branch_size == 0 {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'ws_max_branch_size' must be >= 1".to_string(),
-                ));
-            }
-            if args.anoint_top == 0 {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'anoint_top' must be >= 1".to_string(),
-                ));
-            }
             let report = execute_optimize(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
@@ -1383,11 +1558,6 @@ pub fn dispatch_tool(
             }
             validate_positive_usize_opt(args.replace_gem, "replace_gem")?;
             validate_weapon_set_opt(args.weapon_set)?;
-            if args.level == Some(0) {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'level' must be >= 1".to_string(),
-                ));
-            }
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
             let report = execute_supports(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
@@ -1420,6 +1590,12 @@ pub fn dispatch_tool(
             .map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
+        "radar" => {
+            let args: RadarToolArgs = parse_tool_args(name, args_value)?;
+            validate_positive_u64(args.timeout_secs, "timeout_secs")?;
+            let report = execute_radar(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
+            serialize_tool_report(&report)
+        }
         unknown => Err(ToolDispatchError::UnknownTool(unknown.to_string())),
     }
 }
@@ -1431,50 +1607,78 @@ pub fn dispatch_tool(
 fn execute_check_tree(
     ctx: &mut ToolExecutionContext<'_>,
     args: CheckTreeToolArgs,
-) -> Result<CheckTreeReport> {
-    let lock = ctx.paths.load_vendor_lock()?;
-    let upstream = UpstreamPins::from_lock(&lock);
+) -> Result<CheckTreeCliReport> {
+    let paths = ctx.paths;
     let graph = ctx.ensure_graph()?;
+    check_tree(
+        paths,
+        graph,
+        &args.spec,
+        args.milestone.as_deref(),
+        args.strict_ws_pool,
+    )
+}
 
-    let (source, input_format, spec) =
-        load_buildspec_input(&args.spec, args.milestone.as_deref())?;
+fn canonical_milestone_index(milestone: &str) -> Option<usize> {
+    let target = milestone.trim();
+    CANONICAL_MILESTONES
+        .iter()
+        .position(|&m| m.eq_ignore_ascii_case(target))
+}
 
-    let effective_milestone = args
-        .milestone
-        .as_deref()
-        .or_else(|| {
-            let m = spec.meta.milestone.trim();
-            if m.is_empty() { None } else { Some(m) }
-        })
-        .unwrap_or("endgame");
-
-    let milestone_ctx = MilestoneContext::for_milestone(effective_milestone)
-        .with_context(|| format!("invalid milestone '{effective_milestone}'"))?;
-
-    let engine_grants =
-        EngineTreeGrants::infer_from_tree_with_strict(graph, &spec, args.strict_ws_pool);
-    let report = validate_tree(graph, &spec, &milestone_ctx, &engine_grants);
-
-    Ok(CheckTreeReport {
-        input: source,
-        input_format,
-        upstream,
-        engine_grants,
-        report,
-    })
+fn has_sibling_milestone_override(base_path: &Path, milestone: &str) -> bool {
+    let Some(parent) = base_path.parent() else {
+        return false;
+    };
+    let stem = base_path.file_stem().and_then(|s| s.to_str());
+    let mut candidates = Vec::new();
+    if let Some(s) = stem.filter(|s| !s.is_empty()) {
+        candidates.push(parent.join(format!("{s}.{milestone}.toml")));
+        candidates.push(parent.join(format!("{s}.{milestone}.json")));
+    }
+    if stem != Some("spec") {
+        candidates.push(parent.join(format!("spec.{milestone}.toml")));
+        candidates.push(parent.join(format!("spec.{milestone}.json")));
+    }
+    candidates.into_iter().any(|p| p.is_file())
 }
 
 fn execute_audit(
     ctx: &mut ToolExecutionContext<'_>,
     args: AuditToolArgs,
-) -> Result<crate::guardrails::AuditReport> {
-    let (source, input_format, spec) =
-        load_buildspec_input(&args.spec, args.milestone.as_deref())?;
+) -> Result<AuditReport> {
+    let mut loaded = load_buildspec_input(&args.spec, args.milestone.as_deref(), Some(ctx.paths))?;
     let db = open_index_db(ctx.paths, None)?;
     let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
     let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
     let guardrails = GuardrailsFile::load_from_workspace(ctx.paths)?;
     let starter_profiles = StarterGearProfileFile::load_from_workspace(ctx.paths)?;
+
+    // Preserve the spec's original milestone when `args.milestone` was specified without a sibling
+    // `<stem>.<m>.toml`/`.json` override so `audit_spec_with_supervisor` knows whether to
+    // auto-derive an earlier-milestone prefix variant (matching `run_audit`, H15).
+    if let Some(req_milestone) = args.milestone.as_deref() {
+        match loaded.format {
+            InputFormat::BuildSpecToml | InputFormat::BuildSpecJson => {
+                let src_path = Path::new(&loaded.source);
+                if src_path.is_file() && !has_sibling_milestone_override(src_path, req_milestone) {
+                    let base_spec = BuildSpec::from_file(src_path)?;
+                    loaded.spec.meta.milestone = base_spec.meta.milestone;
+                }
+            }
+            InputFormat::Pob2Xml | InputFormat::ShareCode => {
+                if let (Some(req_pos), Some(end_pos)) = (
+                    canonical_milestone_index(req_milestone),
+                    canonical_milestone_index("endgame"),
+                ) && req_pos < end_pos
+                    && let Ok(target_profile) = milestones.get(req_milestone)
+                    && loaded.spec.character.level > target_profile.level
+                {
+                    loaded.spec.meta.milestone = "endgame".to_string();
+                }
+            }
+        }
+    }
 
     let opts = AuditOptions {
         profile: args.profile,
@@ -1493,9 +1697,9 @@ fn execute_audit(
             &milestones,
             &guardrails,
             &starter_profiles,
-            source,
-            input_format,
-            &spec,
+            loaded.source,
+            loaded.format,
+            &loaded.spec,
             &opts,
         )
     })
@@ -1543,12 +1747,124 @@ fn execute_item_eval(
     .map_err(ToolDispatchError::ExecutionFailed)
 }
 
+fn death_log_needs_live_worker(paths: &WorkspacePaths, opts: &DeathLogOptions) -> Result<bool> {
+    if opts.no_eval {
+        return Ok(false);
+    }
+    let loaded = load_buildspec_input(&opts.build_input, opts.milestone.as_deref(), Some(paths))?;
+    let raw_slug = opts
+        .slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let s = loaded.spec.meta.slug.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        })
+        .or_else(|| {
+            let path = Path::new(opts.build_input.trim());
+            if path.is_file() {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "unnamed-build".to_string());
+    let slug = validate_slug(&raw_slug)?;
+
+    if let Some(audit_path) = opts.audit_file.as_deref() {
+        let text = fs::read_to_string(audit_path)
+            .with_context(|| format!("failed to read audit file {}", audit_path.display()))?;
+        let report: AuditReport = serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse AuditReport JSON from {}", audit_path.display()))?;
+        if report.milestone.eq_ignore_ascii_case(&loaded.milestone) {
+            return Ok(report.pass4_survivability.is_none());
+        }
+        return Ok(true);
+    }
+
+    let build_dir = paths.root.join("builds").join(&slug);
+    for candidate in ["latest_audit.json", "audit.json"] {
+        let p = build_dir.join(candidate);
+        if p.is_file() {
+            let text = fs::read_to_string(&p)
+                .with_context(|| format!("failed to read cached audit {}", p.display()))?;
+            if let Ok(report) = serde_json::from_str::<AuditReport>(&text)
+                && report.milestone.eq_ignore_ascii_case(&loaded.milestone)
+            {
+                return Ok(report.pass4_survivability.is_none());
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+fn execute_death_log(
+    ctx: &mut ToolExecutionContext<'_>,
+    args: DeathLogToolArgs,
+    damage_type: DeathDamageType,
+    kind: DeathDamageKind,
+) -> Result<DeathLogReport> {
+    let request_timeout_secs = args.request_timeout_secs;
+    let opts = DeathLogOptions {
+        build_input: args.build,
+        damage_type,
+        kind,
+        source: args.source,
+        area_mods: args.area_mods,
+        notes: args.notes,
+        profile: args.profile,
+        milestone: args.milestone,
+        slug: args.slug,
+        audit_file: args.audit_file,
+        log_file: args.log_file,
+        no_eval: args.no_eval,
+    };
+
+    if death_log_needs_live_worker(ctx.paths, &opts)? {
+        ctx.with_supervisor(request_timeout_secs, |paths, sup| {
+            record_death_with_supervisor(paths, Some(sup), &opts)
+        })
+    } else {
+        record_death_with_supervisor(ctx.paths, None, &opts)
+    }
+}
+
+fn execute_radar(
+    ctx: &mut ToolExecutionContext<'_>,
+    args: RadarToolArgs,
+) -> Result<RadarReport> {
+    run_radar(
+        ctx.paths,
+        &RadarOptions {
+            league: args.league,
+            skill: args.skill,
+            unique: args.unique,
+            offline: args.offline,
+            base_url: args.base_url,
+            timeout_secs: args.timeout_secs,
+            cache_dir: None,
+            no_cache: args.no_cache,
+            snapshot: args.snapshot,
+            db_path: args.db,
+        },
+    )
+}
+
 fn execute_solve_tree(
     ctx: &mut ToolExecutionContext<'_>,
     args: SolveTreeToolArgs,
 ) -> Result<crate::optimizer::SolveTreeReport> {
-    let (source, input_format, spec) =
-        load_buildspec_input(&args.spec, args.milestone.as_deref())?;
+    let loaded = load_buildspec_input(&args.spec, args.milestone.as_deref(), Some(ctx.paths))?;
     let db = open_index_db(ctx.paths, None)?;
     let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
     let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
@@ -1593,9 +1909,9 @@ fn execute_solve_tree(
             &milestones,
             &guardrails,
             &starter_profiles,
-            source,
-            input_format,
-            &spec,
+            loaded.source,
+            loaded.format,
+            &loaded.spec,
             &opts,
         )
     })
@@ -1605,8 +1921,7 @@ fn execute_optimize(
     ctx: &mut ToolExecutionContext<'_>,
     args: OptimizeToolArgs,
 ) -> Result<crate::optimizer::OptimizeReport> {
-    let (source, input_format, spec) =
-        load_buildspec_input(&args.spec, args.milestone.as_deref())?;
+    let loaded = load_buildspec_input(&args.spec, args.milestone.as_deref(), Some(ctx.paths))?;
     let db = open_index_db(ctx.paths, None)?;
     let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
     let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
@@ -1616,6 +1931,7 @@ fn execute_optimize(
     let ws_opts = WeaponSetSplitOptions {
         max_rounds: args.ws_max_rounds,
         max_branch_size: args.ws_max_branch_size,
+        strict_ws_pool: args.strict_ws_pool,
         ..Default::default()
     };
     let anoint_opts = AnointOptions {
@@ -1664,9 +1980,9 @@ fn execute_optimize(
             &milestones,
             &guardrails,
             &starter_profiles,
-            source,
-            input_format,
-            &spec,
+            loaded.source,
+            loaded.format,
+            &loaded.spec,
             &opts,
         )
     })
@@ -1676,8 +1992,7 @@ fn execute_supports(
     ctx: &mut ToolExecutionContext<'_>,
     args: SupportsToolArgs,
 ) -> Result<crate::optimizer::SupportsServiceReport> {
-    let (source, input_format, spec) =
-        load_buildspec_input(&args.spec, args.milestone.as_deref())?;
+    let loaded = load_buildspec_input(&args.spec, args.milestone.as_deref(), Some(ctx.paths))?;
     let db = open_index_db(ctx.paths, None)?;
     let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
     let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
@@ -1708,9 +2023,9 @@ fn execute_supports(
             &db,
             &keys,
             &milestones,
-            source,
-            input_format,
-            &spec,
+            loaded.source,
+            loaded.format,
+            &loaded.spec,
             &opts,
         )
     })
@@ -1720,8 +2035,7 @@ fn execute_sensitivity(
     ctx: &mut ToolExecutionContext<'_>,
     args: SensitivityToolArgs,
 ) -> Result<crate::optimizer::SensitivityServiceReport> {
-    let (source, input_format, spec) =
-        load_buildspec_input(&args.spec, args.milestone.as_deref())?;
+    let loaded = load_buildspec_input(&args.spec, args.milestone.as_deref(), Some(ctx.paths))?;
     let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
     let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
 
@@ -1740,9 +2054,9 @@ fn execute_sensitivity(
             sup,
             &keys,
             &milestones,
-            source,
-            input_format,
-            &spec,
+            loaded.source,
+            loaded.format,
+            &loaded.spec,
             &opts,
         )
     })
@@ -1841,6 +2155,15 @@ fn validate_benchmark_jewel_opt(jewel: Option<&str>) -> std::result::Result<(), 
     {
         return Err(ToolDispatchError::InvalidArguments(format!(
             "'benchmark_jewel' must be one of 'ruby', 'emerald', 'sapphire' (got '{j}')"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_exploration_noise(noise: f64) -> std::result::Result<(), ToolDispatchError> {
+    if !noise.is_finite() || !(0.0..=0.25).contains(&noise) {
+        return Err(ToolDispatchError::InvalidArguments(format!(
+            "'exploration_noise' must be finite and within 0.0..=0.25 (got {noise})"
         )));
     }
     Ok(())
