@@ -8,11 +8,18 @@ use poe2lab::buildspec::{
     xml_to_buildspec,
 };
 use poe2lab::config::WorkspacePaths;
-use poe2lab::eval::{EvalReport, InputFormat};
-use poe2lab::pob::{DebugFaultKind, DeltaNodeAdd, DeltaOverride, PobSupervisor, WorkerError};
+use poe2lab::eval::{
+    EvalOptions, EvalReport, InputFormat, evaluate_with_supervisor,
+    resolve_build_input_in_workspace,
+};
+use poe2lab::pob::{
+    DebugFaultKind, DeltaNodeAdd, DeltaOverride, OutputScalar, PobSupervisor, SkillDpsEntry,
+    WorkerError,
+};
 use poe2lab::regress::{
     BaselineStatus, FixtureSnapshot, OutputKeysManifest, RegressOptions, RegressReport,
-    parse_embedded_player_stats, run_regress, values_match_6_sig_figs, verify_player_stat_parity,
+    diff_snapshots, parse_embedded_minion_stats, parse_embedded_player_stats, run_regress,
+    values_match_6_sig_figs, verify_minion_stat_parity, verify_player_stat_parity,
 };
 use tempfile::tempdir;
 
@@ -861,4 +868,546 @@ fn m1_output_keys_manifest_and_cli_eval_regress_end_to_end() {
     assert!(reg_report.ok);
     assert_eq!(reg_report.total_fixtures, 4);
     assert_eq!(reg_report.passed_fixtures, 4);
+}
+
+// ---------------------------------------------------------------------------
+// 7. F2 live PoB2 regressions: C2, H5, H6, M10 (eval side), M4 (regress.rs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f2_c2_h5_h6_m10_live_pob2_regressions() {
+    let paths = workspace_paths();
+    let mut sup = PobSupervisor::with_defaults(paths.clone()).expect("spawn supervisor");
+    let tmp = tempdir().expect("tempdir");
+
+    // --- C2: Withered Wand granting Chaos Bolt (skillId-only) + Arcane Tempo + includeInFullDPS ---
+    let wand_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+	<Build level="78" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
+	<Tree activeSpec="1">
+		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683" masteryEffects="">
+			<Sockets/>
+			<Overrides>
+				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
+			</Overrides>
+		</Spec>
+	</Tree>
+	<Skills activeSkillSet="1">
+		<SkillSet id="1">
+			<Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true" mainActiveSkill="1" mainActiveSkillCalcs="1" slot="Weapon 1" source="Item:1:Gloom Spire, Withered Wand">
+				<Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true" enableGlobal1="true" enableGlobal2="true" count="1"/>
+				<Gem gemId="Metadata/Items/Gems/SupportGemArcaneTempo" level="1" quality="0" enabled="true" count="1"/>
+			</Skill>
+		</SkillSet>
+	</Skills>
+	<Items activeItemSet="1" weaponSet="1">
+		<Item id="1">
+Rarity: RARE
+Gloom Spire
+Withered Wand
+Implicits: 1
+Grants Skill: Level 18 Chaos Bolt
++25% increased Spell Damage
+		</Item>
+		<ItemSet id="1" title="Default" weaponSet="1">
+			<Slot name="Weapon 1" itemId="1"/>
+		</ItemSet>
+	</Items>
+	<Config activeConfigSet="1">
+		<ConfigSet id="1" title="Default">
+			<Input name="resistancePenalty" number="-60"/>
+			<Input name="enemyIsBoss" string="Boss"/>
+		</ConfigSet>
+	</Config>
+</PathOfBuilding2>
+"#;
+    let wand_path = tmp.path().join("wand_chaos_bolt.xml");
+    fs::write(&wand_path, wand_xml).expect("write wand xml");
+
+    let raw_wand = evaluate_with_supervisor(
+        &paths,
+        &mut sup,
+        &wand_path.display().to_string(),
+        &EvalOptions::default(),
+    )
+    .expect("eval raw wand xml");
+    let milestone_wand = evaluate_with_supervisor(
+        &paths,
+        &mut sup,
+        &wand_path.display().to_string(),
+        &EvalOptions {
+            milestone: Some("early-maps".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("eval wand xml with --milestone early-maps");
+
+    let raw_full_dps = raw_wand.get_f64("FullDPS").expect("raw FullDPS");
+    let raw_total_dps = raw_wand.get_f64("TotalDPS").expect("raw TotalDPS");
+    let raw_speed = raw_wand.get_f64("Speed").expect("raw Speed");
+    let ms_full_dps = milestone_wand.get_f64("FullDPS").expect("milestone FullDPS");
+    let ms_total_dps = milestone_wand
+        .get_f64("TotalDPS")
+        .expect("milestone TotalDPS");
+    let ms_speed = milestone_wand.get_f64("Speed").expect("milestone Speed");
+
+    assert!(
+        raw_full_dps > 0.0,
+        "Chaos Bolt with includeInFullDPS must have positive FullDPS"
+    );
+    assert!(
+        raw_speed > 1.4,
+        "Arcane Tempo must raise Chaos Bolt cast speed above base 1/0.75=1.333, got {raw_speed}"
+    );
+    assert_sig6("c2_wand_full_dps", ms_full_dps, raw_full_dps);
+    assert_sig6("c2_wand_total_dps", ms_total_dps, raw_total_dps);
+    assert_sig6("c2_wand_speed", ms_speed, raw_speed);
+
+    // --- H5: <CustomModifierBlock> + corrupted/corruptLevel + <StatSetIndex index="2"/> ---
+    let h5_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+	<Build level="78" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
+	<Tree activeSpec="1">
+		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683" masteryEffects="">
+			<Sockets/>
+			<Overrides>
+				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
+			</Overrides>
+		</Spec>
+	</Tree>
+	<Skills activeSkillSet="1">
+		<SkillSet id="1">
+			<Skill enabled="true" set1="true" set2="true" set3="true" includeInFullDPS="true" mainActiveSkill="1" mainActiveSkillCalcs="1" label="Corrupted Fireball Explosion">
+				<Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="18" quality="0" enabled="true" count="1" corrupted="true" corruptLevel="1">
+					<StatSetIndex grantedEffect="FireballPlayer" index="2"/>
+					<StatSetCalcsIndex grantedEffect="FireballPlayer" index="2"/>
+				</Gem>
+			</Skill>
+		</SkillSet>
+	</Skills>
+	<Items activeItemSet="1" weaponSet="1">
+		<ItemSet id="1" title="Default" weaponSet="1"/>
+	</Items>
+	<Config activeConfigSet="1">
+		<ConfigSet id="1" title="Default">
+			<Input name="resistancePenalty" number="-60"/>
+			<Input name="enemyIsBoss" string="Boss"/>
+			<CustomModifierBlock enabled="true" title="Default">
+				+500 to maximum Life
+			</CustomModifierBlock>
+		</ConfigSet>
+	</Config>
+</PathOfBuilding2>
+"#;
+    let h5_path = tmp.path().join("h5_custom_corrupt_statset.xml");
+    fs::write(&h5_path, h5_xml).expect("write h5 xml");
+
+    let h5_raw = evaluate_with_supervisor(
+        &paths,
+        &mut sup,
+        &h5_path.display().to_string(),
+        &EvalOptions::default(),
+    )
+    .expect("eval raw h5 xml");
+    let h5_ms = evaluate_with_supervisor(
+        &paths,
+        &mut sup,
+        &h5_path.display().to_string(),
+        &EvalOptions {
+            milestone: Some("early-maps".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("eval h5 xml with --milestone early-maps");
+
+    assert_sig6(
+        "h5_custom_mod_life_preserved",
+        h5_ms.get_f64("Life").unwrap(),
+        h5_raw.get_f64("Life").unwrap(),
+    );
+    assert_sig6(
+        "h5_corrupt_statset_dps_preserved",
+        h5_ms.get_f64("TotalDPS").unwrap(),
+        h5_raw.get_f64("TotalDPS").unwrap(),
+    );
+
+    // Verify CustomModifierBlock actually survived SaveDB and applied_state.custom_mods!
+    let saved_h5 = sup.save_xml().expect("save h5 xml");
+    let loaded_h5_rt = sup.load_xml(&saved_h5).expect("reload saved h5 xml");
+    assert!(
+        loaded_h5_rt
+            .applied_state
+            .custom_mods
+            .iter()
+            .any(|m| m.contains("+500 to maximum Life")),
+        "expected +500 to maximum Life in applied_state.custom_mods, got {:?}",
+        loaded_h5_rt.applied_state.custom_mods
+    );
+
+    // Confirm stripping custom mod / corruption / statSet actually changes Life and DPS (non-vacuous).
+    let mut stripped = xml_to_buildspec(h5_xml).expect("parse h5");
+    stripped.custom_modifier_blocks.clear();
+    stripped.skills[0].gems[0].corrupted = false;
+    stripped.skills[0].gems[0].corrupt_level = 0;
+    stripped.skills[0].gems[0].stat_set.clear();
+    stripped.skills[0].gems[0].stat_set_calcs.clear();
+    let stripped_xml = buildspec_to_xml(
+        &stripped,
+        &MilestoneContext::for_milestone("early-maps").unwrap(),
+    )
+    .expect("render stripped h5");
+    sup.load_xml(&stripped_xml).expect("load stripped h5");
+    let stripped_eval = sup.eval(None, None).expect("eval stripped h5");
+    assert!(
+        h5_ms.get_f64("Life").unwrap() > stripped_eval.get_f64("Life").unwrap() + 400.0,
+        "CustomModifierBlock +500 Life must actually add Life (with={}, without={})",
+        h5_ms.get_f64("Life").unwrap(),
+        stripped_eval.get_f64("Life").unwrap()
+    );
+    assert!(
+        (h5_ms.get_f64("TotalDPS").unwrap() - stripped_eval.get_f64("TotalDPS").unwrap()).abs()
+            > 1.0,
+        "corruptLevel=1 + StatSetIndex=2 must change Fireball DPS (with={}, without={})",
+        h5_ms.get_f64("TotalDPS").unwrap(),
+        stripped_eval.get_f64("TotalDPS").unwrap()
+    );
+
+    // --- H6: Act 4/5 choice quest rewards reset under --milestone act1; duelist_maa --milestone endgame ---
+    let quest_leak_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+	<Build level="16" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
+	<Tree activeSpec="1">
+		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683" masteryEffects="">
+			<Sockets/>
+			<Overrides>
+				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
+			</Overrides>
+		</Spec>
+	</Tree>
+	<Skills activeSkillSet="1">
+		<SkillSet id="1"/>
+	</Skills>
+	<Items activeItemSet="1" weaponSet="1">
+		<ItemSet id="1" title="Default" weaponSet="1"/>
+	</Items>
+	<Config activeConfigSet="1">
+		<ConfigSet id="1" title="Default">
+			<Input name="resistancePenalty" number="-60"/>
+			<Input name="enemyIsBoss" string="Pinnacle"/>
+			<Input name="questAct 4Halls Of The DeadTawhoa's Test" string="+5% to Lightning Resistance"/>
+			<Input name="questAct 4Halls Of The DeadTasalio's Test" string="+5% to Cold Resistance"/>
+			<Input name="questAct 4Halls Of The DeadNgamahu's Test" string="+5% to Fire Resistance"/>
+			<Input name="questInterlude 2QimahSeven Pillars" string="+5% to all Elemental Resistances"/>
+		</ConfigSet>
+	</Config>
+</PathOfBuilding2>
+"#;
+    let clean_act1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+	<Build level="16" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
+	<Tree activeSpec="1">
+		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683" masteryEffects="">
+			<Sockets/>
+			<Overrides>
+				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
+			</Overrides>
+		</Spec>
+	</Tree>
+	<Skills activeSkillSet="1">
+		<SkillSet id="1"/>
+	</Skills>
+	<Items activeItemSet="1" weaponSet="1">
+		<ItemSet id="1" title="Default" weaponSet="1"/>
+	</Items>
+	<Config activeConfigSet="1">
+		<ConfigSet id="1" title="Default"/>
+	</Config>
+</PathOfBuilding2>
+"#;
+
+    let act1_opts = EvalOptions {
+        milestone: Some("act1".to_string()),
+        ..Default::default()
+    };
+    let rep_leaked = evaluate_with_supervisor(&paths, &mut sup, quest_leak_xml, &act1_opts)
+        .expect("eval quest_leak_xml under act1");
+    let rep_clean = evaluate_with_supervisor(&paths, &mut sup, clean_act1_xml, &act1_opts)
+        .expect("eval clean_act1_xml under act1");
+    for res_key in ["FireResist", "ColdResist", "LightningResist"] {
+        assert_sig6(
+            &format!("h6_no_act4_5_leak_{res_key}"),
+            rep_leaked.get_f64(res_key).unwrap(),
+            rep_clean.get_f64(res_key).unwrap(),
+        );
+    }
+    assert!(
+        !rep_leaked
+            .non_default_config
+            .contains_key("questAct 4Halls Of The DeadTawhoa's Test")
+    );
+    assert!(
+        !rep_leaked
+            .non_default_config
+            .contains_key("questInterlude 2QimahSeven Pillars")
+    );
+
+    // duelist_maa_savedb.xml (early-maps enemyIsBoss="Boss") evaluated under --milestone endgame
+    // strips "Boss" and applies endgame's "Pinnacle" (which is PoB2's defaultIndex=3, so it is no
+    // longer reported as non-default "Boss" and raises enemy boss stats accordingly).
+    let duelist_xml_path = paths
+        .root
+        .join("tests/fixtures/regress/duelist_maa_savedb.xml");
+    let rep_duelist_raw = evaluate_with_supervisor(
+        &paths,
+        &mut sup,
+        &duelist_xml_path.display().to_string(),
+        &EvalOptions::default(),
+    )
+    .expect("eval raw duelist_maa_savedb.xml");
+    assert_eq!(
+        rep_duelist_raw.non_default_config.get("enemyIsBoss"),
+        Some(&poe2lab::pob::ConfigValue::String("Boss".to_string()))
+    );
+
+    let rep_duelist_endgame = evaluate_with_supervisor(
+        &paths,
+        &mut sup,
+        &duelist_xml_path.display().to_string(),
+        &EvalOptions {
+            milestone: Some("endgame".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("eval duelist_maa_savedb.xml as endgame");
+    assert_eq!(
+        rep_duelist_endgame.non_default_config.get("enemyIsBoss"),
+        None,
+        "endgame milestone must override XML enemyIsBoss=\"Boss\" back to Pinnacle (PoB2 default)"
+    );
+    assert!(
+        rep_duelist_endgame.get_f64("PhysicalEnemyDamage").unwrap()
+            > rep_duelist_raw.get_f64("PhysicalEnemyDamage").unwrap(),
+        "Pinnacle boss enemy damage ({}) must exceed Standard Boss ({})",
+        rep_duelist_endgame.get_f64("PhysicalEnemyDamage").unwrap(),
+        rep_duelist_raw.get_f64("PhysicalEnemyDamage").unwrap()
+    );
+
+    // --- M10 (eval side): custom workspace profiles/milestones.toml honored by eval resolver ---
+    let custom_ws_dir = tmp.path().join("custom_ws");
+    fs::create_dir_all(custom_ws_dir.join("profiles")).expect("mkdir custom profiles");
+    fs::write(
+        custom_ws_dir.join("profiles/milestones.toml"),
+        r#"
+schema_version = 1
+default_milestone = "endgame"
+
+[milestones.act1]
+name = "act1"
+level = 16
+act = 1
+quest_weapon_set_points = 4
+resistance_penalty = -10
+enemy_is_boss = "Boss"
+ascendancy_points = 0
+"#,
+    )
+    .expect("write custom milestones.toml");
+    let custom_ws = WorkspacePaths {
+        root: custom_ws_dir,
+    };
+    let shadow_toml = paths
+        .root
+        .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    let resolved_custom = resolve_build_input_in_workspace(
+        &shadow_toml.display().to_string(),
+        Some("act1"),
+        Some(&custom_ws),
+    )
+    .expect("resolve with custom milestones.toml");
+    let loaded_custom = sup
+        .load_xml(&resolved_custom.xml)
+        .expect("load custom milestone XML");
+    assert_eq!(
+        loaded_custom
+            .applied_state
+            .non_default_config
+            .get("resistancePenalty"),
+        Some(&poe2lab::pob::ConfigValue::Number(-10.0))
+    );
+
+    sup.shutdown().expect("clean shutdown");
+}
+
+#[test]
+fn f2_m4_regress_snapshots_diff_skill_dps_minion_outputs_selectors_and_minion_stat_parity() {
+    let paths = workspace_paths();
+    let mut sup = PobSupervisor::with_defaults(paths.clone()).expect("spawn supervisor");
+    let tmp = tempdir().expect("tempdir");
+
+    // 1. Build a real PoE 2 v1.0 Skeletal Sniper minion XML and produce SaveDB XML containing
+    //    real embedded `<MinionStat>` elements.
+    let minion_seed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+	<Build level="62" targetVersion="0_1" className="Witch" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
+	<Tree activeSpec="1">
+		<Spec treeVersion="1_0" classId="1" ascendClassId="0" classInternalId="1" ascendancyInternalId="" secondaryAscendClassId="0" nodes="54447" masteryEffects="">
+			<Sockets/>
+			<Overrides>
+				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
+			</Overrides>
+		</Spec>
+	</Tree>
+	<Skills activeSkillSet="1">
+		<SkillSet id="1">
+			<Skill enabled="true" set1="true" set2="true" set3="true" includeInFullDPS="true" mainActiveSkill="1" mainActiveSkillCalcs="1" label="Skeletal Sniper">
+				<Gem gemId="Metadata/Items/Gems/SkillGemSkeletalSniper" variantId="SkeletalSniper" level="14" quality="0" enabled="true" count="2"/>
+			</Skill>
+		</SkillSet>
+	</Skills>
+	<Items activeItemSet="1" weaponSet="1">
+		<ItemSet id="1" title="Default" weaponSet="1"/>
+	</Items>
+	<Config activeConfigSet="1">
+		<ConfigSet id="1" title="Default">
+			<Input name="resistancePenalty" number="-50"/>
+			<Input name="enemyIsBoss" string="Boss"/>
+		</ConfigSet>
+	</Config>
+</PathOfBuilding2>
+"#;
+    sup.load_xml(minion_seed_xml).expect("load minion seed");
+    let minion_eval = sup.eval(None, None).expect("eval minion seed");
+    assert!(
+        minion_eval.minion_outputs.is_some(),
+        "Skeletal Sniper must produce minion_outputs"
+    );
+    let minion_savedb_xml = sup.save_xml().expect("save minion SaveDB XML");
+    sup.shutdown().expect("clean shutdown");
+
+    let embedded_minions =
+        parse_embedded_minion_stats(&minion_savedb_xml).expect("parse MinionStat");
+    assert!(
+        !embedded_minions.is_empty(),
+        "SaveDB XML for Skeletal Sniper must contain <MinionStat> entries"
+    );
+    let direct_minion_parity = verify_minion_stat_parity(&embedded_minions, &minion_eval);
+    assert!(
+        direct_minion_parity.ok,
+        "direct MinionStat parity failed: {:?}",
+        direct_minion_parity.mismatches
+    );
+
+    // 2. Run `run_regress` --update-baseline, then verify clean match and recorded snapshot fields.
+    let fixture_file = tmp.path().join("witch_skeletal_sniper_savedb.xml");
+    fs::write(&fixture_file, &minion_savedb_xml).expect("write minion savedb xml");
+
+    let updated = run_regress(
+        &paths,
+        &RegressOptions {
+            fixtures_dir: Some(tmp.path().to_path_buf()),
+            update_baseline: true,
+            ..Default::default()
+        },
+    )
+    .expect("record minion baseline");
+    assert!(updated.ok, "minion baseline record failed: {:?}", updated.fixtures);
+    let m_parity = updated.fixtures[0]
+        .minion_stat_parity
+        .as_ref()
+        .expect("minion_stat_parity present");
+    assert!(m_parity.ok);
+    assert!(m_parity.checked >= 5);
+
+    let snap_path = tmp
+        .path()
+        .join("snapshots/witch_skeletal_sniper_savedb.xml.json");
+    let recorded_snap: FixtureSnapshot =
+        serde_json::from_str(&fs::read_to_string(&snap_path).expect("read snap"))
+            .expect("parse recorded snap");
+    assert!(recorded_snap.skill_dps.is_some());
+    assert!(recorded_snap.minion_outputs.is_some());
+
+    let matched = run_regress(
+        &paths,
+        &RegressOptions {
+            fixtures_dir: Some(tmp.path().to_path_buf()),
+            update_baseline: false,
+            ..Default::default()
+        },
+    )
+    .expect("verify clean minion regress");
+    assert!(matched.ok);
+    assert_eq!(matched.fixtures[0].baseline_status, BaselineStatus::Matched);
+
+    // 3. Unit-test `diff_snapshots` drift detection on weapon_set, main_socket_group, skill_dps,
+    //    and minion_outputs.
+    let mut mutated_snap = recorded_snap.clone();
+    mutated_snap.weapon_set = 2;
+    mutated_snap.main_socket_group = 3;
+    mutated_snap.skill_dps = Some(vec![SkillDpsEntry {
+        name: "Tampered Skill".to_string(),
+        dps: 999999.0,
+        count: 1.0,
+        trigger: None,
+        skill_part: None,
+        source: None,
+    }]);
+    mutated_snap
+        .minion_outputs
+        .as_mut()
+        .expect("minion_outputs")
+        .insert("Life".to_string(), OutputScalar::Number(1.0));
+
+    let diffs = diff_snapshots(&recorded_snap, &mutated_snap);
+    let diff_keys: Vec<&str> = diffs.iter().map(|d| d.key.as_str()).collect();
+    assert!(
+        diff_keys.contains(&"$weapon_set"),
+        "expected $weapon_set diff, got {diff_keys:?}"
+    );
+    assert!(
+        diff_keys.contains(&"$main_socket_group"),
+        "expected $main_socket_group diff, got {diff_keys:?}"
+    );
+    assert!(
+        diff_keys.iter().any(|k| k.starts_with("skill_dps[")),
+        "expected skill_dps diff, got {diff_keys:?}"
+    );
+    assert!(
+        diff_keys.contains(&"minion.Life"),
+        "expected minion.Life diff, got {diff_keys:?}"
+    );
+
+    // 4. Tamper an embedded `<MinionStat>` value in the XML -> `run_regress` must FAIL!
+    let life_stat = embedded_minions.get("Life").expect("MinionStat Life");
+    let tampered_minion_xml = minion_savedb_xml.replacen(
+        &format!(r#"<MinionStat stat="Life" value="{life_stat}"/>"#),
+        r#"<MinionStat stat="Life" value="999999"/>"#,
+        1,
+    );
+    assert_ne!(
+        tampered_minion_xml, minion_savedb_xml,
+        "failed to tamper MinionStat Life"
+    );
+    fs::write(&fixture_file, &tampered_minion_xml).expect("write tampered minion xml");
+
+    let failed_minion_parity = run_regress(
+        &paths,
+        &RegressOptions {
+            fixtures_dir: Some(tmp.path().to_path_buf()),
+            update_baseline: false,
+            ..Default::default()
+        },
+    )
+    .expect("run tampered MinionStat regress");
+    assert!(!failed_minion_parity.ok);
+    let failed_mp = failed_minion_parity.fixtures[0]
+        .minion_stat_parity
+        .as_ref()
+        .expect("minion_stat_parity");
+    assert!(!failed_mp.ok);
+    assert!(
+        failed_mp.mismatches.iter().any(|m| m.stat == "Life"),
+        "expected MinionStat Life mismatch, got {:?}",
+        failed_mp.mismatches
+    );
 }
