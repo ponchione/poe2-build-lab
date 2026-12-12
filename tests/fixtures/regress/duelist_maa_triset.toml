@@ -1,0 +1,351 @@
+[meta]
+slug = "duelist-maa-triset"
+milestone = "early-maps"
+profile = "balanced"
+core_mechanics = [
+  "passive:50042",
+  "gem:Metadata/Items/Gems/SkillGemLightningArrow",
+  "gem:Metadata/Items/Gem/SkillGemCyclone",
+]
+author = "poe2lab"
+description = "M1 reference Level 80 Duelist (Master at Arms) exercising all 3 weapon sets, Manifold Master 50042, jewel socket, and runes"
+
+[character]
+class = "Duelist"
+ascendancy = "Duelist1"
+level = 80
+main_socket_group = 1
+weapon_set = 1
+
+[tree]
+nodes = [
+  # Main tree (64 Set 0 nodes, connected from Duelist start 50986, includes jewel socket 11753)
+  97, 2455, 7628, 7741, 8115, 9857, 10247, 11311, 11329, 11753,
+  11916, 13241, 13562, 14091, 14254, 14926, 14997, 23650, 23993, 25374,
+  26520, 28370, 28510, 28693, 28860, 29328, 29558, 34061, 36170, 36449,
+  37190, 37361, 37450, 38057, 41646, 42350, 42500, 42981, 43383, 43895,
+  45969, 47150, 47856, 48588, 48635, 48670, 49280, 49657, 50609, 51299,
+  52442, 52684, 53589, 53853, 55231, 56104, 56910, 58783, 59779, 59915,
+  60191, 61438, 63526, 64995,
+  # Master at Arms ascendancy (4 nodes from ascendancy start 62386, including Manifold Master 50042)
+  34463, 42459, 45394, 50042,
+]
+weapon_set_1 = [7183, 7922, 15617, 45962, 48589]
+weapon_set_2 = [10271, 11257, 22556, 24766, 58038]
+weapon_set_3 = [8092, 13081, 38779, 44605, 59881]
+attributes = { str = [7628, 7741, 10247, 13241, 25374, 28370, 28510, 41646, 61438], dex = [42350, 42500, 45969, 48635, 48670, 49657, 51299, 53589, 59881, 63526], int = [] }
+variants = {}
+jewels = { 11753 = "jewel-ruby-1" }
+required = [11753, 50042]
+
+[[skills]]
+role = "clear_primary"
+sets = [1]
+full_dps = true
+label = "WS1 Lightning Arrow"
+gems = [
+  { id = "Metadata/Items/Gems/SkillGemLightningArrow", level = 19, quality = 10 },
+  { id = "Metadata/Items/Gems/SupportGemFork" },
+  { id = "Metadata/Items/Gems/SupportGemAcceleration" },
+]
+
+[[skills]]
+role = "boss"
+sets = [2]
+full_dps = true
+label = "WS2 Cyclone"
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemCyclone", level = 19, quality = 10 },
+  { id = "Metadata/Items/Gems/SupportGemCloseCombat" },
+  { id = "Metadata/Items/Gems/SupportGemHeavySwing" },
+]
+
+[[skills]]
+role = "movement"
+sets = [3]
+full_dps = false
+label = "WS3 Leap Slam"
+gems = [
+  { id = "Metadata/Items/Gems/SkillGemLeapSlam", level = 18, quality = 0 },
+  { id = "Metadata/Items/Gems/SupportGemBrutality" },
+]
+
+[[skills]]
+role = "maintenance_buff"
+sets = [1, 2, 3]
+full_dps = false
+label = "Wind Dancer"
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemWindDancer", level = 18, quality = 0 },
+]
+
+[[items]]
+key = "bow-ws1"
+slot = "Weapon 1"
+raw = """
+Rarity: RARE
+Storm Recurve
+Fanatic Bow
+Quality: 20
+LevelReq: 79
+Implicits: 0
+115% increased Physical Damage
+Adds 24 to 48 Physical Damage
+Adds 18 to 85 Lightning Damage
+16% increased Attack Speed
++25 to Dexterity
+"""
+
+[[items]]
+key = "quiver-ws1"
+slot = "Weapon 2"
+raw = """
+Rarity: RARE
+Fletched Quiver
+Visceral Quiver
+LevelReq: 64
+Implicits: 1
+25% increased Critical Hit Chance for Attacks
+Adds 12 to 24 Physical Damage to Attacks
+10% increased Attack Speed
++72 to maximum Life
++22 to Dexterity
+"""
+
+[[items]]
+key = "sword-ws2"
+slot = "Weapon 1 Swap"
+raw = """
+Rarity: RARE
+Vanguard Edge
+Imperial Sword
+Quality: 20
+LevelReq: 78
+Implicits: 1
+Rallies for 11% of Weapon Damage
+110% increased Physical Damage
+Adds 20 to 40 Physical Damage
+14% increased Attack Speed
++24 to Strength
+"""
+
+[[items]]
+key = "shield-ws2"
+slot = "Weapon 2 Swap"
+raw = """
+Rarity: RARE
+Bastion Targe
+Golden Targe
+Quality: 20
+LevelReq: 80
+Implicits: 0
++88 to maximum Life
+65% increased Armour and Evasion
++32% to Fire Resistance
++30% to Cold Resistance
+"""
+
+[[items]]
+key = "mace-ws3"
+slot = "Weapon 1 Set 3"
+raw = """
+Rarity: RARE
+Crag Breaker
+Crown Mace
+Quality: 20
+LevelReq: 72
+Implicits: 1
+22% Surpassing chance for Empowered Slams to cause an Aftershock
+95% increased Physical Damage
+Adds 18 to 34 Physical Damage
+15% increased Attack Speed
+"""
+
+[[items]]
+key = "helm"
+slot = "Helmet"
+raw = """
+Rarity: RARE
+Arena Crest
+Gladiatorial Helm
+Quality: 20
+LevelReq: 80
+Implicits: 0
++90 to maximum Life
+62% increased Armour and Evasion
++34% to Fire Resistance
++30% to Cold Resistance
+"""
+
+[[items]]
+key = "body"
+slot = "Body Armour"
+raw = """
+Rarity: RARE
+Duelist Brigandine
+Thane Mail
+Quality: 20
+LevelReq: 80
+Implicits: 1
+Hits against you have 20% reduced Critical Damage Bonus
++115 to maximum Life
+70% increased Armour and Evasion
++36% to Lightning Resistance
++24% to Chaos Resistance
+"""
+
+[[items]]
+key = "gloves"
+slot = "Gloves"
+raw = """
+Rarity: RARE
+Steel Grips
+Blacksteel Gauntlets
+Quality: 20
+LevelReq: 80
+Implicits: 0
++75 to maximum Life
+55% increased Armour and Evasion
+10% increased Attack Speed
++30% to Fire Resistance
++26% to Cold Resistance
+"""
+
+[[items]]
+key = "boots"
+slot = "Boots"
+raw = """
+Rarity: RARE
+Iron Stride
+Blacksteel Sabatons
+Quality: 20
+LevelReq: 80
+Implicits: 0
+25% increased Movement Speed
++80 to maximum Life
+58% increased Armour and Evasion
++32% to Lightning Resistance
++20% to Chaos Resistance
+"""
+
+[[items]]
+key = "amulet"
+slot = "Amulet"
+raw = """
+Rarity: RARE
+Valor Torc
+Stellar Amulet
+LevelReq: 24
+Implicits: 1
++7 to all Attributes
++78 to maximum Life
++22 to all Attributes
++28% to Fire Resistance
++28% to Cold Resistance
+"""
+
+[[items]]
+key = "ring-1"
+slot = "Ring 1"
+raw = """
+Rarity: RARE
+Iron Loop
+Prismatic Ring
+LevelReq: 35
+Implicits: 1
++9% to all Elemental Resistances
++70 to maximum Life
+Adds 8 to 16 Physical Damage to Attacks
++30% to Lightning Resistance
++30 to Dexterity
+"""
+
+[[items]]
+key = "ring-2"
+slot = "Ring 2"
+raw = """
+Rarity: RARE
+Dusk Band
+Amethyst Ring
+LevelReq: 20
+Implicits: 1
++12% to Chaos Resistance
++68 to maximum Life
++26% to Fire Resistance
++22% to Chaos Resistance
++32 to Strength
+"""
+
+[[items]]
+key = "belt"
+slot = "Belt"
+raw = """
+Rarity: RARE
+War Belt
+Heavy Belt
+LevelReq: 50
+Implicits: 2
+Has 2 Charm Slots
+25% increased Stun Threshold
++92 to maximum Life
++34% to Cold Resistance
++30% to Lightning Resistance
++34 to Strength
+"""
+
+[[items]]
+key = "flask-life"
+slot = "Flask 1"
+raw = """
+Rarity: NORMAL
+Ultimate Life Flask
+Quality: 20
+"""
+
+[[items]]
+key = "flask-mana"
+slot = "Flask 2"
+raw = """
+Rarity: NORMAL
+Ultimate Mana Flask
+Quality: 20
+"""
+
+[[items]]
+key = "charm-1"
+slot = "Charm 1"
+active = false
+note = "Bleed answer"
+raw = """
+Rarity: NORMAL
+Staunching Charm
+LevelReq: 18
+Implicits: 1
+Used when you start Bleeding
+"""
+
+[[items]]
+key = "jewel-ruby-1"
+raw = """
+Rarity: RARE
+Crimson Core
+Ruby
+Implicits: 0
+12% increased Armour
+10% increased Attack Damage
+6% increased Attack Speed
+"""
+
+[runes]
+"Helmet Rune #1" = "Desert Rune"
+
+[starter_gear]
+priorities = ["maximum Life", "armour", "elemental resistances", "attributes"]
+
+[objective]
+clear_dps_floor = 18000
+
+[[answers]]
+ailment = "bleed"
+kind = "charm"
+item = "charm-1"

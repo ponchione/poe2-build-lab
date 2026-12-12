@@ -1,0 +1,21 @@
+[package]
+name = "poe2lab"
+version = "0.1.0"
+edition = "2024"
+description = "Deterministic local build-crafting toolkit for Path of Exile 2 v1.0"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.0"
+quick-xml = "0.37"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.15"

@@ -1,0 +1,25 @@
+{
+  "name": "Spike 03 - Unknown Node ID and Omitted Class Start",
+  "author": "poe2lab",
+  "description": "M0 spike testing Q4: whether one unknown passive id invalidates the whole .build file, and whether omitting the class-start entry works.",
+  "ascendancy": "Shadow1",
+  "passives": [
+    {
+      "id": "attack_speed25",
+      "weapon_set": 0,
+      "additional_text": "Valid node without six704 class-start entry"
+    },
+    {
+      "id": "attack_speed27",
+      "weapon_set": 0,
+      "additional_text": "Second valid node"
+    },
+    {
+      "id": "poe2lab_spike_unknown_node_id",
+      "weapon_set": 0,
+      "additional_text": "Q4 test: intentionally invalid id"
+    }
+  ],
+  "skills": [],
+  "inventory_slots": []
+}

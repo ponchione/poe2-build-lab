@@ -1,0 +1,22 @@
+# Pinned upstream SHAs for reproducible poe2lab builds and evaluations.
+# Managed by ./scripts/sync-upstream.sh (pass --update to bump PoB2 dev / skilltree).
+
+[pob2]
+repo = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2.git"
+branch = "dev"
+rev = "dcfa74d121b8c4763270b2524bf000428176a774"
+
+[skilltree]
+repo = "https://github.com/grindinggear/poe2-skilltree-export.git"
+branch = "main"
+tag = "1.0.0"
+rev = "73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18"
+
+[luajit]
+repo = "https://github.com/LuaJIT/LuaJIT.git"
+rev = "2460b3ff93a1c955de3d62cfc825de7d68dc272e"
+
+[luautf8]
+repo = "https://github.com/starwing/luautf8.git"
+tag = "0.1.6"
+rev = "1bb70d45208d4033dcc75efee968be70534dd3ab"

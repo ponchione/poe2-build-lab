@@ -1,0 +1,360 @@
+[meta]
+slug = "shadow-infiltrator-endgame"
+milestone = "endgame"
+profile = "balanced"
+core_mechanics = [
+  "gem:Metadata/Items/Gem/SkillGemFireball",
+  "gem:Metadata/Items/Gems/SkillGemIceNova",
+  "passive:42151",
+]
+author = "poe2lab"
+description = "M1 reference Level 92 Shadow (Infiltrator) full-gear spellcaster with WS1/WS2 split, variant override, jewel socket, and Spirit reservation"
+
+[character]
+class = "Shadow"
+ascendancy = "Shadow2"
+level = 92
+main_socket_group = 1
+weapon_set = 1
+
+[tree]
+nodes = [
+  # Main tree (86 Set 0 nodes, connected from Shadow start 44683, includes jewel socket 32671)
+  630, 4157, 4203, 5188, 5702, 7054, 7344, 7576, 8569, 8975,
+  10364, 10677, 11604, 11871, 11938, 12761, 12925, 13367, 13411, 13419,
+  14725, 14958, 16387, 17088, 17248, 17366, 17367, 17548, 18970, 20024,
+  21080, 21336, 21713, 24647, 24812, 27671, 27910, 27955, 29408, 30555,
+  30634, 31888, 31950, 32545, 32654, 32671, 33866, 34168, 34233, 34300,
+  36479, 36778, 38668, 38676, 42076, 42736, 42750, 42857, 43691, 44223,
+  44343, 45481, 49046, 49220, 50588, 51416, 51477, 52765, 52980, 53149,
+  53941, 53960, 55088, 55276, 55342, 56045, 56360, 56638, 58182, 58329,
+  59603, 61196, 62841, 62984, 63064, 64643,
+  # Infiltrator ascendancy (8 nodes from ascendancy start 45406)
+  30803, 36668, 38263, 42151, 43555, 52001, 56451, 58418,
+]
+weapon_set_1 = [1869, 14890, 27095, 48658]
+weapon_set_2 = [5766, 16705, 26596, 32016]
+weapon_set_3 = []
+attributes = { str = [4203, 5702, 8569, 8975], dex = [11604, 13411, 16387, 16705, 17088, 17248, 24647, 30555], int = [31950, 42736, 43691, 44343, 49046, 53960, 55276, 55342, 56045, 58329, 61196] }
+variants = { 42151 = 15108 }
+jewels = { 32671 = "jewel-sapphire-1" }
+required = [32671, 42151]
+
+[[skills]]
+role = "clear_primary"
+sets = [1]
+full_dps = true
+label = "WS1 Fireball"
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemFireball", level = 20, quality = 20 },
+  { id = "Metadata/Items/Gems/SupportGemControlledDestruction" },
+  { id = "Metadata/Items/Gems/SupportGemScattershot" },
+  { id = "Metadata/Items/Gems/SupportGemMagnifiedEffect" },
+]
+
+[[skills]]
+role = "boss"
+sets = [2]
+full_dps = true
+label = "WS2 Ice Nova"
+gems = [
+  { id = "Metadata/Items/Gems/SkillGemIceNova", level = 20, quality = 20 },
+  { id = "Metadata/Items/Gems/SupportGemElementalFocus" },
+  { id = "Metadata/Items/Gem/SupportGemConsideredCasting" },
+]
+
+[[skills]]
+role = "boss"
+sets = [1, 2]
+full_dps = true
+label = "Shared Spark"
+gems = [
+  { id = "Metadata/Items/Gems/SkillGemSpark", level = 20, quality = 0 },
+  { id = "Metadata/Items/Gems/SupportGemAcceleration" },
+]
+
+[[skills]]
+role = "maintenance_buff"
+sets = [1, 2]
+full_dps = false
+label = "Ghost Dance"
+gems = [
+  { id = "Metadata/Items/Gems/SkillGemGhostDance", level = 20, quality = 0 },
+]
+
+[[items]]
+key = "wand-ws1"
+slot = "Weapon 1"
+raw = """
+Rarity: RARE
+Ember Rod
+Dueling Wand
+Quality: 20
+LevelReq: 61
+Implicits: 1
+Grants Skill: Level 18 Spellslinger
+72% increased Spell Damage
+48% increased Fire Damage
++3 to Level of all Fire Spell Skills
+20% increased Cast Speed
++24 to Intelligence
+"""
+
+[[items]]
+key = "focus-ws1"
+slot = "Weapon 2"
+raw = """
+Rarity: RARE
+Aegis Prism
+Tasalian Focus
+Quality: 20
+LevelReq: 80
+Implicits: 0
++55 to maximum Energy Shield
+52% increased Energy Shield
+58% increased Spell Damage
++28% to Cold Resistance
++26% to Lightning Resistance
+"""
+
+[[items]]
+key = "wand-ws2"
+slot = "Weapon 1 Swap"
+raw = """
+Rarity: RARE
+Rime Sceptre
+Attuned Wand
+Quality: 20
+LevelReq: 40
+Implicits: 1
+Grants Skill: Level 15 Mana Drain
+65% increased Spell Damage
+52% increased Cold Damage
++3 to Level of all Cold Spell Skills
+18% increased Cast Speed
+28% increased Critical Hit Chance for Spells
+"""
+
+[[items]]
+key = "focus-ws2"
+slot = "Weapon 2 Swap"
+raw = """
+Rarity: RARE
+Frost Mirror
+Sacred Focus
+Quality: 20
+LevelReq: 75
+Implicits: 0
++48 to maximum Energy Shield
+45% increased Energy Shield
+54% increased Spell Damage
++30% to Fire Resistance
++24% to Chaos Resistance
+"""
+
+[[items]]
+key = "helm"
+slot = "Helmet"
+raw = """
+Rarity: RARE
+Phantom Cowl
+Grinning Mask
+Quality: 20
+LevelReq: 80
+Implicits: 0
++95 to maximum Life
+65% increased Evasion and Energy Shield
++36% to Fire Resistance
++32% to Cold Resistance
++24 to Intelligence
+"""
+
+[[items]]
+key = "body"
+slot = "Body Armour"
+raw = """
+Rarity: RARE
+Shadow Shroud
+Austere Garb
+Quality: 20
+LevelReq: 80
+Implicits: 1
+12% reduced Elemental Ailment Duration on you
++120 to maximum Life
+75% increased Evasion and Energy Shield
++45 to Spirit
++38% to Lightning Resistance
++25% to Chaos Resistance
+"""
+
+[[items]]
+key = "gloves"
+slot = "Gloves"
+raw = """
+Rarity: RARE
+Night Grip
+Secured Wraps
+Quality: 20
+LevelReq: 80
+Implicits: 0
++78 to maximum Life
+55% increased Evasion and Energy Shield
++32% to Fire Resistance
++28% to Cold Resistance
++22 to Dexterity
+"""
+
+[[items]]
+key = "boots"
+slot = "Boots"
+raw = """
+Rarity: RARE
+Silent Stride
+Daggerfoot Shoes
+Quality: 20
+LevelReq: 80
+Implicits: 0
+30% increased Movement Speed
++82 to maximum Life
+60% increased Evasion and Energy Shield
++34% to Lightning Resistance
++22% to Chaos Resistance
+"""
+
+[[items]]
+key = "amulet"
+slot = "Amulet"
+raw = """
+Rarity: RARE
+Dusk Pendant
+Solar Amulet
+LevelReq: 30
+Implicits: 1
++15 to Spirit
++85 to maximum Life
++25 to Spirit
++18 to all Attributes
++30% to Fire Resistance
++28% to Cold Resistance
+"""
+
+[[items]]
+key = "ring-1"
+slot = "Ring 1"
+raw = """
+Rarity: RARE
+Fate Coil
+Prismatic Ring
+LevelReq: 35
+Implicits: 1
++10% to all Elemental Resistances
++75 to maximum Life
++32% to Fire Resistance
++30% to Lightning Resistance
+12% increased Cast Speed
+"""
+
+[[items]]
+key = "ring-2"
+slot = "Ring 2"
+raw = """
+Rarity: RARE
+Venom Band
+Amethyst Ring
+LevelReq: 20
+Implicits: 1
++13% to Chaos Resistance
++72 to maximum Life
++28% to Cold Resistance
++25% to Chaos Resistance
++24 to Intelligence
+"""
+
+[[items]]
+key = "belt"
+slot = "Belt"
+raw = """
+Rarity: RARE
+Cinder Sash
+Fine Belt
+LevelReq: 62
+Implicits: 2
+Has 2 Charm Slots
+Flasks gain 0.3 charges per Second
++95 to maximum Life
++35% to Fire Resistance
++30% to Lightning Resistance
++28 to Strength
+"""
+
+[[items]]
+key = "flask-life"
+slot = "Flask 1"
+raw = """
+Rarity: NORMAL
+Ultimate Life Flask
+Quality: 20
+"""
+
+[[items]]
+key = "flask-mana"
+slot = "Flask 2"
+raw = """
+Rarity: NORMAL
+Ultimate Mana Flask
+Quality: 20
+"""
+
+[[items]]
+key = "charm-1"
+slot = "Charm 1"
+active = false
+note = "Freeze answer"
+raw = """
+Rarity: NORMAL
+Thawing Charm
+LevelReq: 12
+Implicits: 1
+Used when you become Frozen
+"""
+
+[[items]]
+key = "charm-2"
+slot = "Charm 2"
+active = false
+note = "Bleed answer"
+raw = """
+Rarity: NORMAL
+Staunching Charm
+LevelReq: 18
+Implicits: 1
+Used when you start Bleeding
+"""
+
+[[items]]
+key = "jewel-sapphire-1"
+raw = """
+Rarity: RARE
+Dread Eye
+Sapphire
+Implicits: 0
+14% increased Spell Damage
+10% increased maximum Energy Shield
+12% increased Critical Hit Chance for Spells
+"""
+
+[starter_gear]
+priorities = ["maximum Life", "elemental resistances", "maximum Energy Shield", "attributes"]
+
+[objective]
+clear_dps_floor = 20000
+
+[[answers]]
+ailment = "freeze"
+kind = "charm"
+item = "charm-1"
+
+[[answers]]
+ailment = "bleed"
+kind = "charm"
+item = "charm-2"

@@ -1,0 +1,48 @@
+{
+  "name": "Spike 02 - Weapon Sets 0-3 (Master at Arms)",
+  "author": "poe2lab",
+  "description": "M0 spike testing Q3 (whether weapon_set=3 loads or errors) and Q2 on Duelist start nodes.",
+  "ascendancy": "Duelist1",
+  "passives": [
+    {
+      "id": "duelist597",
+      "weapon_set": 0,
+      "additional_text": "Duelist class start"
+    },
+    {
+      "id": "projectiles18",
+      "weapon_set": 0,
+      "additional_text": "Trunk (weapon_set=0)"
+    },
+    {
+      "id": "projectiles19",
+      "weapon_set": 1,
+      "additional_text": "Set 1 (weapon_set=1)"
+    },
+    {
+      "id": "projectiles20",
+      "weapon_set": 2,
+      "additional_text": "Set 2 (weapon_set=2)"
+    },
+    {
+      "id": "projectiles21_",
+      "weapon_set": 3,
+      "additional_text": "Q3 test: weapon_set=3 (outside documented 0-2)"
+    }
+  ],
+  "skills": [
+    {
+      "id": "Metadata/Items/Gems/SkillGemLeapSlam",
+      "support_skills": [
+        "Metadata/Items/Gems/SupportGemMartialTempo"
+      ]
+    }
+  ],
+  "inventory_slots": [
+    {
+      "inventory_id": "BodyArmour1",
+      "slot_x": 0,
+      "additional_text": "<i>{Look for Life and Elemental Resistances}"
+    }
+  ]
+}

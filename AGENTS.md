@@ -24,6 +24,7 @@ You are collaborating on **poe2-build-lab**, a custom build-crafting toolkit and
 - **Priority Right Now:** Spec out and build the tooling thoroughly while launch queues/stability settle.
 
 ## Local Environment Notes
-- Toolchain available: `python3` (3.15 via `mise`), `uv`, `node` (v26 LTS), `npm`, `cargo`, `go`, `sqlite3`, `jq`, `gh`, `git`.
-- `luajit` may need installation (`sudo apt install luajit`) before headless PoB2 execution works natively.
-- Keep upstream clones (`vendor/`) and generated indexes/caches (`data/`, `*.db`) gitignored and reproducible via scripts.
+- Core stack: Rust (`cargo` / `rustc 1.100.1`, Edition 2024) + pinned headless `LuaJIT` + `lua-utf8.so` compiled into `.runtime/` via `./scripts/setup-luajit.sh` (do **not** use `apt install luajit` — PoB2 1.0 requires LuaJIT commit `2460b3ff` syntax extensions `+=`/`..=`/`continue`/`?.` plus `lua-utf8.so`).
+- Upstream SHAs are pinned in `vendor.lock` and managed by `./scripts/sync-upstream.sh` (`--update` for explicit bumps). Always verify workspace health with `cargo run -- doctor --json`.
+- Keep upstream clones (`vendor/`), compiled runtime (`.runtime/`), Rust build artifacts (`/target/`), and generated indexes/caches (`data/`, `*.db`) gitignored and reproducible via scripts.
+- Runs on WSL2 with Windows Steam client interop (`powershell.exe`, `clip.exe`, `/mnt/c`).

@@ -3,28 +3,114 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENDOR_DIR="${ROOT_DIR}/vendor"
-mkdir -p "${VENDOR_DIR}"
+LOCK_FILE="${ROOT_DIR}/vendor.lock"
+UPDATE_MODE=0
 
-echo "==> Syncing grindinggear/poe2-skilltree-export (main / 1.0.0)..."
-SKILLTREE_DIR="${VENDOR_DIR}/poe2-skilltree-export"
-if [[ -d "${SKILLTREE_DIR}/.git" ]]; then
-  git -C "${SKILLTREE_DIR}" pull --ff-only
-else
-  git clone --depth 1 --single-branch --branch main \
-    https://github.com/grindinggear/poe2-skilltree-export.git \
-    "${SKILLTREE_DIR}"
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/sync-upstream.sh [--update]
+
+Default: checks out the exact commits pinned in vendor.lock into vendor/.
+--update: fetches latest PathOfBuilding-PoE2 (dev) and poe2-skilltree-export (main),
+          updates vendor.lock in place, and prints the regression command.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --update)
+      UPDATE_MODE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ ! -f "${LOCK_FILE}" ]]; then
+  echo "Missing ${LOCK_FILE}" >&2
+  exit 1
 fi
 
-echo "==> Syncing PathOfBuildingCommunity/PathOfBuilding-PoE2 (dev branch, sparse checkout excluding heavy UI art)..."
-POB_DIR="${VENDOR_DIR}/PathOfBuilding-PoE2"
-if [[ -d "${POB_DIR}/.git" ]]; then
-  git -C "${POB_DIR}" pull --ff-only
-else
-  git clone --depth 1 --single-branch --branch dev --filter=blob:none --no-checkout \
-    https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2.git \
-    "${POB_DIR}"
-  git -C "${POB_DIR}" sparse-checkout init --no-cone
-  cat <<'EOF' > "${POB_DIR}/.git/info/sparse-checkout"
+read_lock() {
+  local section="$1"
+  local key="$2"
+  awk -v sec="[${section}]" -v k="${key}" '
+    $0 == sec { in_sec = 1; next }
+    /^\[/ { in_sec = 0 }
+    in_sec && $0 ~ "^" k "[[:space:]]*=" {
+      sub("^" k "[[:space:]]*=[[:space:]]*\"", "")
+      sub("\".*$", "")
+      print
+      exit
+    }
+  ' "${LOCK_FILE}"
+}
+
+update_lock_rev() {
+  local section="$1"
+  local new_rev="$2"
+  local tmp
+  tmp="$(mktemp)"
+  awk -v sec="[${section}]" -v rev="${new_rev}" '
+    $0 == sec { in_sec = 1; print; next }
+    /^\[/ { in_sec = 0; print; next }
+    in_sec && /^rev[[:space:]]*=/ {
+      print "rev = \"" rev "\""
+      next
+    }
+    { print }
+  ' "${LOCK_FILE}" > "${tmp}"
+  mv "${tmp}" "${LOCK_FILE}"
+}
+
+SKILLTREE_REPO="$(read_lock skilltree repo)"
+SKILLTREE_BRANCH="$(read_lock skilltree branch)"
+SKILLTREE_REV="$(read_lock skilltree rev)"
+
+POB_REPO="$(read_lock pob2 repo)"
+POB_BRANCH="$(read_lock pob2 branch)"
+POB_REV="$(read_lock pob2 rev)"
+
+mkdir -p "${VENDOR_DIR}"
+
+sync_skilltree() {
+  local dir="${VENDOR_DIR}/poe2-skilltree-export"
+  if [[ ! -d "${dir}/.git" ]]; then
+    echo "==> Cloning poe2-skilltree-export..."
+    git clone --depth 1 --single-branch --branch "${SKILLTREE_BRANCH}" "${SKILLTREE_REPO}" "${dir}"
+  fi
+
+  if [[ "${UPDATE_MODE}" -eq 1 ]]; then
+    echo "==> Updating poe2-skilltree-export (${SKILLTREE_BRANCH})..."
+    git -C "${dir}" fetch --depth 1 origin "${SKILLTREE_BRANCH}"
+    git -C "${dir}" checkout -f --detach FETCH_HEAD
+    SKILLTREE_REV="$(git -C "${dir}" rev-parse HEAD)"
+    update_lock_rev skilltree "${SKILLTREE_REV}"
+  else
+    local current
+    current="$(git -C "${dir}" rev-parse HEAD 2>/dev/null || true)"
+    if [[ "${current}" != "${SKILLTREE_REV}" ]]; then
+      echo "==> Checking out locked poe2-skilltree-export (${SKILLTREE_REV:0:12})..."
+      git -C "${dir}" fetch --depth 1 origin "${SKILLTREE_REV}"
+      git -C "${dir}" checkout -f --detach "${SKILLTREE_REV}"
+    else
+      echo "==> poe2-skilltree-export already at locked ${SKILLTREE_REV:0:12}"
+    fi
+  fi
+}
+
+configure_pob_sparse() {
+  local dir="$1"
+  git -C "${dir}" sparse-checkout init --no-cone
+  cat <<'EOF' > "${dir}/.git/info/sparse-checkout"
 /*
 !/runtime-win32.zip
 !/src/Assets/
@@ -40,9 +126,46 @@ else
 !*.webp
 !*.zst
 EOF
-  git -C "${POB_DIR}" checkout
-fi
+}
 
-echo "==> Done! Upstream summary:"
-echo "  poe2-skilltree-export: $(git -C "${SKILLTREE_DIR}" rev-parse --short HEAD) ($(git -C "${SKILLTREE_DIR}" log -1 --format=%ci))"
-echo "  PathOfBuilding-PoE2:   $(git -C "${POB_DIR}" rev-parse --short HEAD) ($(git -C "${POB_DIR}" log -1 --format=%ci))"
+sync_pob2() {
+  local dir="${VENDOR_DIR}/PathOfBuilding-PoE2"
+  if [[ ! -d "${dir}/.git" ]]; then
+    echo "==> Cloning PathOfBuilding-PoE2 (${POB_BRANCH}, sparse checkout excluding heavy UI art)..."
+    git clone --depth 1 --single-branch --branch "${POB_BRANCH}" --filter=blob:none --no-checkout \
+      "${POB_REPO}" "${dir}"
+    configure_pob_sparse "${dir}"
+    git -C "${dir}" checkout
+  fi
+
+  if [[ "${UPDATE_MODE}" -eq 1 ]]; then
+    echo "==> Updating PathOfBuilding-PoE2 (${POB_BRANCH})..."
+    git -C "${dir}" fetch --depth 1 origin "${POB_BRANCH}"
+    git -C "${dir}" checkout -f --detach FETCH_HEAD
+    POB_REV="$(git -C "${dir}" rev-parse HEAD)"
+    update_lock_rev pob2 "${POB_REV}"
+  else
+    local current
+    current="$(git -C "${dir}" rev-parse HEAD 2>/dev/null || true)"
+    if [[ "${current}" != "${POB_REV}" ]]; then
+      echo "==> Checking out locked PathOfBuilding-PoE2 (${POB_REV:0:12})..."
+      git -C "${dir}" fetch --depth 1 origin "${POB_REV}"
+      git -C "${dir}" checkout -f --detach "${POB_REV}"
+    else
+      echo "==> PathOfBuilding-PoE2 already at locked ${POB_REV:0:12}"
+    fi
+  fi
+}
+
+sync_skilltree
+sync_pob2
+
+echo "==> Upstream summary:"
+echo "  poe2-skilltree-export: $(git -C "${VENDOR_DIR}/poe2-skilltree-export" rev-parse HEAD) ($(git -C "${VENDOR_DIR}/poe2-skilltree-export" log -1 --format=%ci))"
+echo "  PathOfBuilding-PoE2:   $(git -C "${VENDOR_DIR}/PathOfBuilding-PoE2" rev-parse HEAD) ($(git -C "${VENDOR_DIR}/PathOfBuilding-PoE2" log -1 --format=%ci))"
+
+if [[ "${UPDATE_MODE}" -eq 1 ]]; then
+  echo ""
+  echo "Updated vendor.lock. Next: run regression verification once M1 is available:"
+  echo "  cargo run -- regress"
+fi

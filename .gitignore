@@ -1,9 +1,13 @@
-# Local upstream clones & generated caches
+# Local upstream clones, compiled runtime & generated caches
 vendor/
+.runtime/
 data/
 *.db
 *.sqlite
 *.sqlite3
+
+# Rust
+/target/
 
 # Python
 .venv/

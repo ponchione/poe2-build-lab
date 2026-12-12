@@ -1,0 +1,71 @@
+{
+  "name": "Spike 01 - Level Intervals and Shadow Overrides",
+  "author": "poe2lab",
+  "description": "M0 spike testing Q1 (level_interval staging) and Q2 (base id vs class-overridden id on Shadow start nodes).",
+  "ascendancy": "Shadow1",
+  "passives": [
+    {
+      "id": "six704",
+      "weapon_set": 0,
+      "level_interval": [1, 100],
+      "additional_text": "Shadow class start (base id six704)"
+    },
+    {
+      "id": "attack_speed25",
+      "weapon_set": 0,
+      "level_interval": [1, 20],
+      "additional_text": "Q1: [1,20] | Q2: base id (attack_speed25)"
+    },
+    {
+      "id": "attack_speed27",
+      "weapon_set": 0,
+      "level_interval": [1, 20],
+      "additional_text": "Q1: [1,20] | Q2: base id (attack_speed27)"
+    },
+    {
+      "id": "attack_damage1",
+      "weapon_set": 0,
+      "level_interval": [21, 100],
+      "additional_text": "Q1: [21,100] | Q2: base id (attack_damage1)"
+    },
+    {
+      "id": "shadow_class_start5",
+      "weapon_set": 0,
+      "level_interval": [21, 100],
+      "additional_text": "Q2 test: override id (shadow_class_start5 instead of criticals14)"
+    }
+  ],
+  "skills": [
+    {
+      "id": "Metadata/Items/Gems/SkillGemIceNova",
+      "level_interval": [1, 100],
+      "additional_text": "Level 10",
+      "support_skills": [
+        {
+          "id": "Metadata/Items/Gems/SupportGemAcceleration",
+          "level_interval": [1, 20],
+          "additional_text": "Early support [1,20]"
+        },
+        {
+          "id": "Metadata/Items/Gems/SupportGemFireInfusion",
+          "level_interval": [21, 100],
+          "additional_text": "Later support [21,100]"
+        }
+      ]
+    }
+  ],
+  "inventory_slots": [
+    {
+      "inventory_id": "Weapon1",
+      "slot_x": 0,
+      "level_interval": [1, 20],
+      "additional_text": "<b>{Act 1 Weapon [1,20]}"
+    },
+    {
+      "inventory_id": "Weapon1",
+      "slot_x": 0,
+      "level_interval": [21, 100],
+      "additional_text": "<b>{Later Weapon [21,100]}"
+    }
+  ]
+}

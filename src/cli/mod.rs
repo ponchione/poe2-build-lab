@@ -1,0 +1,129 @@
+mod eval;
+mod regress;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use crate::config::WorkspacePaths;
+use crate::doctor::{DoctorReport, run_doctor};
+
+#[derive(Debug, Parser)]
+#[command(name = "poe2lab", version, about = "Deterministic Path of Exile 2 v1.0 build-crafting toolkit")]
+pub struct Cli {
+    /// Override workspace root directory (defaults to searching upward for vendor.lock)
+    #[arg(long, global = true)]
+    pub root: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Verify pinned vendor repos, compiled LuaJIT runtime, headless PoB2 boot, and WSL2 interop
+    Doctor {
+        /// Timeout in seconds waiting for the headless PoB2 worker hello frame
+        #[arg(long, default_value_t = 20)]
+        boot_timeout_secs: u64,
+    },
+    /// Evaluate a BuildSpec (.toml/.json), PoB2 XML, or share code against the headless PoB2 engine
+    Eval(eval::EvalArgs),
+    /// Run regression parity checks across fixtures in tests/fixtures/regress/
+    Regress(regress::RegressArgs),
+}
+
+pub fn execute(cli: Cli) -> Result<ExitCode> {
+    let paths = WorkspacePaths::discover(cli.root.as_deref())?;
+    match cli.command {
+        Commands::Doctor { boot_timeout_secs } => {
+            let report = run_doctor(&paths, Duration::from_secs(boot_timeout_secs))?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_doctor_pretty(&report);
+            }
+            if report.healthy {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
+        }
+        Commands::Eval(args) => eval::run(&paths, args, cli.json),
+        Commands::Regress(args) => regress::run(&paths, args, cli.json),
+    }
+}
+
+fn print_doctor_pretty(r: &DoctorReport) {
+    let badge = if r.healthy { "HEALTHY" } else { "UNHEALTHY" };
+    println!("poe2lab doctor: {badge}");
+    println!("  workspace:  {}", r.workspace_root);
+    println!(
+        "  runtime:    {} (luajit={}, lua-utf8={}, matches_lock={})",
+        if r.runtime.ok { "ok" } else { "FAIL" },
+        r.runtime.luajit_exists,
+        r.runtime.luautf8_exists,
+        r.runtime.matches_lock
+    );
+    println!(
+        "  pob2:       {} (rev={}, clean_before={:?}, clean_after={:?})",
+        if r.vendor_pob2.ok { "ok" } else { "FAIL" },
+        r.vendor_pob2
+            .actual_rev
+            .as_deref()
+            .map(|s| &s[..s.len().min(12)])
+            .unwrap_or("missing"),
+        r.vendor_pob2.clean_before_boot,
+        r.vendor_pob2.clean_after_boot
+    );
+    println!(
+        "  skilltree:  {} (rev={}, clean_before={:?}, clean_after={:?})",
+        if r.vendor_skilltree.ok { "ok" } else { "FAIL" },
+        r.vendor_skilltree
+            .actual_rev
+            .as_deref()
+            .map(|s| &s[..s.len().min(12)])
+            .unwrap_or("missing"),
+        r.vendor_skilltree.clean_before_boot,
+        r.vendor_skilltree.clean_after_boot
+    );
+    if let Some(boot) = &r.worker.boot_info {
+        println!(
+            "  worker:     ok (boot={}ms, rss={}MB, tree={}, pob2={}, luajit={})",
+            boot.boot_ms,
+            boot.rss_mb
+                .map(|m| format!("{m:.1}"))
+                .unwrap_or_else(|| "?".to_string()),
+            boot.hello.tree_version,
+            boot.hello.pob2_version,
+            boot.hello.luajit_version
+        );
+    } else {
+        println!(
+            "  worker:     FAIL ({})",
+            r.worker.error.as_deref().unwrap_or("unknown error")
+        );
+    }
+    println!(
+        "  wsl2:       powershell={}, build_planner_exists={}, dir={}",
+        r.wsl_interop.powershell_reachable,
+        r.wsl_interop.build_planner_exists,
+        r.wsl_interop
+            .build_planner_dir
+            .as_deref()
+            .unwrap_or("unknown")
+    );
+    for note in &r.notes {
+        println!("  note:       {note}");
+    }
+    for issue in &r.issues {
+        println!("  ISSUE:      {issue}");
+    }
+}
