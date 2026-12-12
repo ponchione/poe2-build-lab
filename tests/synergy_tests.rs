@@ -1,14 +1,21 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
 use poe2lab::config::WorkspacePaths;
-use poe2lab::db::{CoverageOverallStatus, IndexDb, default_db_path, summarize_coverage};
+use poe2lab::db::{
+    CoverageOverallStatus, IndexDb, SCHEMA_SQL, SCHEMA_VERSION, default_db_path, summarize_coverage,
+};
 use poe2lab::ingest::{IngestOptions, run_ingest};
-use poe2lab::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, RadarReport, RadarStatus, run_radar};
+use poe2lab::synergy::radar::{
+    DEFAULT_LEAGUE, ExchangeOverviewPayload, RadarOptions, RadarReport, RadarStatus,
+    parse_exchange_overviews, run_radar,
+};
 use poe2lab::synergy::{
-    SynergyEntity, SynergyOptions, SynergyReport, query_synergies, saved_mechanic_queries,
+    SynergyEntity, SynergyOptions, SynergyReport, SynergyRole, query_synergies,
+    saved_mechanic_queries,
 };
 use tempfile::{TempDir, tempdir};
 
@@ -382,13 +389,22 @@ fn synergy_real_poe2_mechanics_and_determinism() {
         ab1.pairs.iter().any(|p| {
             matches!(
                 p.enabler.name.as_str(),
-                "Armour Breaker" | "Armour Piercing Rounds" | "Uul-Netol's Embrace"
+                "Breachlord's Rift"
+                    | "Armour Demolisher I"
+                    | "Imploding Impacts"
+                    | "Anvil's Weight"
+                    | "Breakage"
+                    | "Uul-Netol's Embrace"
             ) && matches!(
                 p.payoff.name.as_str(),
-                "High Velocity Rounds" | "Exploit Weakness" | "Runeforged Blades"
+                "Exploit Weakness" | "Shard Scavenger" | "Passthrough Rounds" | "Scavenged Plating"
             )
         }),
-        "expected genuine verified PoE 2 Armour Break enabler->payoff pair"
+        "expected genuine verified PoE 2 Armour Break enabler->payoff pair, got {:?}",
+        ab1.pairs
+            .iter()
+            .map(|p| format!("{} -> {}", p.enabler.name, p.payoff.name))
+            .collect::<Vec<_>>()
     );
 
     // Freeze: self-mitigation passives like Chillproof must NOT appear, and The Three Dragons
@@ -756,4 +772,747 @@ fn radar_live_unreachable_endpoint_degrades_gracefully() {
         "degraded live radar must report explicit warnings"
     );
     assert!(report.local_matches.db_available);
+}
+
+// ---------------------------------------------------------------------------
+// 5. F5 regressions: H9, H10, M8, L1
+// ---------------------------------------------------------------------------
+
+#[test]
+fn synergy_h9_rejects_same_slot_uniques_and_conflicting_classes() {
+    let db = open_db();
+    let multi_slot_types = ["Charm", "Ring", "Jewel", "One Hand Mace", "Sceptre"];
+
+    for saved in saved_mechanic_queries() {
+        for include_unverified in [false, true] {
+            let rep = query_synergies(
+                &db,
+                &SynergyOptions {
+                    mechanic: Some(saved.id.to_string()),
+                    include_unverified,
+                    limit: 50,
+                },
+            )
+            .expect("query saved mechanic");
+
+            for pair in &rep.pairs {
+                let en = &pair.enabler;
+                let py = &pair.payoff;
+
+                if en.kind == "passive" && py.kind == "passive" {
+                    assert_ne!(
+                        en.id, py.id,
+                        "{}:{} must not pair same passive node ID {} across scopes",
+                        saved.id, include_unverified, en.id
+                    );
+                }
+
+                if let (Some(c1), Some(c2)) = (&en.class_name, &py.class_name) {
+                    assert_eq!(
+                        c1, c2,
+                        "{}: conflicting classes {} ({}) vs {} ({})",
+                        saved.id, en.name, c1, py.name, c2
+                    );
+                }
+                if let (Some(a1), Some(a2)) = (&en.ascendancy_id, &py.ascendancy_id) {
+                    let allowed_witch3_shared =
+                        (a1 == "Witch3" && a2 == "Witch3b") || (a1 == "Witch3b" && a2 == "Witch3");
+                    assert!(
+                        a1 == a2 || allowed_witch3_shared,
+                        "{}: conflicting ascendancies {} ({}) vs {} ({})",
+                        saved.id, en.name, a1, py.name, a2
+                    );
+                }
+
+                if en.kind == "unique" && py.kind == "unique" {
+                    let en_row = db
+                        .get_entity("unique", &en.id, &en.scope)
+                        .expect("get en unique")
+                        .expect("en unique exists");
+                    let py_row = db
+                        .get_entity("unique", &py.id, &py.scope)
+                        .expect("get py unique")
+                        .expect("py unique exists");
+                    let en_slot = en_row.json["item_type"]
+                        .as_str()
+                        .or_else(|| en_row.json["category"].as_str())
+                        .unwrap_or("");
+                    let py_slot = py_row.json["item_type"]
+                        .as_str()
+                        .or_else(|| py_row.json["category"].as_str())
+                        .unwrap_or("");
+                    if !multi_slot_types.contains(&en_slot) && !multi_slot_types.contains(&py_slot) {
+                        assert_ne!(
+                            en_slot, py_slot,
+                            "{} (unv={}): mutually exclusive unique slot '{}' on {} -> {}",
+                            saved.id, include_unverified, en_slot, en.name, py.name
+                        );
+                    }
+                    let off_hands = ["Shield", "Focus", "Quiver"];
+                    assert!(
+                        !(off_hands.contains(&en_slot) && off_hands.contains(&py_slot)),
+                        "{}: mutually exclusive off-hand uniques {} ({}) -> {} ({})",
+                        saved.id, en.name, en_slot, py.name, py_slot
+                    );
+                }
+            }
+        }
+    }
+
+    // Multi-slot Unique Charms remain pairable when `--include-unverified` is enabled
+    // (past the verified-first `full` pairs at the top of `charm`).
+    let charm_unv = query_synergies(
+        &db,
+        &SynergyOptions {
+            mechanic: Some("charm".to_string()),
+            include_unverified: true,
+            limit: 500,
+        },
+    )
+    .expect("charm unverified");
+    assert!(
+        charm_unv
+            .pairs
+            .iter()
+            .any(|p| p.enabler.tags.iter().any(|t| t == "Charm")
+                && p.payoff.tags.iter().any(|t| t == "Charm")),
+        "multi-slot Unique Charms should remain pairable with each other"
+    );
+}
+
+#[test]
+fn synergy_h9_blocks_anti_synergy_direct_supports_and_tightens_matchers() {
+    let db = open_db();
+
+    // Anti-synergy direct support links must never get `direct_support_compatible == Some(true)`.
+    let cases = [
+        ("bleed", false, "Rake", "Bloodlust"),
+        ("armour-break", true, "Armour Breaker", "Exploit Weakness"),
+        ("ignite", false, "Perfect Strike", "Immolate"),
+        ("ignite", false, "Fireball", "Solerai's Spite"),
+        ("freeze", false, "Glacial Lance", "Biting Frost I"),
+    ];
+    for (mech, include_unverified, gem_name, sup_name) in cases {
+        let rep = query_synergies(
+            &db,
+            &SynergyOptions {
+                mechanic: Some(mech.to_string()),
+                include_unverified,
+                limit: 100,
+            },
+        )
+        .unwrap_or_else(|e| panic!("query {mech}: {e}"));
+        for pair in rep.pairs.iter().filter(|p| {
+            (p.enabler.name == gem_name && p.payoff.name == sup_name)
+                || (p.enabler.name == sup_name && p.payoff.name == gem_name)
+        }) {
+            assert_eq!(
+                pair.direct_support_compatible,
+                Some(false),
+                "{mech}: anti-synergy pair {gem_name} <-> {sup_name} must not receive direct_support_compatible=true"
+            );
+        }
+    }
+
+    // Frenzy Charge: Spear Throw, Glacial Lance, and Spiral Volley are Payoffs (not Enablers).
+    let frenzy = query_synergies(
+        &db,
+        &SynergyOptions {
+            mechanic: Some("frenzy-charge".to_string()),
+            include_unverified: false,
+            limit: 20,
+        },
+    )
+    .expect("frenzy-charge");
+    for consumer in ["Spear Throw", "Glacial Lance", "Spiral Volley"] {
+        assert!(
+            !frenzy.enablers.iter().any(|e| e.name == consumer),
+            "Frenzy charge consumer '{consumer}' must not be classified as enabler"
+        );
+        assert!(
+            frenzy
+                .payoffs
+                .iter()
+                .any(|p| p.name == consumer && p.role == SynergyRole::Payoff),
+            "Frenzy charge consumer '{consumer}' should be a Payoff"
+        );
+    }
+    assert!(
+        frenzy
+            .pairs
+            .iter()
+            .any(|p| p.enabler.name == "Combat Frenzy" && p.payoff.name == "Spiral Volley"),
+        "expected Combat Frenzy -> Spiral Volley pair"
+    );
+
+    // Charm: Oasis ("Cannot use Charms") must be completely excluded from `charm`.
+    for unv in [false, true] {
+        let charm = query_synergies(
+            &db,
+            &SynergyOptions {
+                mechanic: Some("charm".to_string()),
+                include_unverified: unv,
+                limit: 50,
+            },
+        )
+        .expect("charm");
+        assert!(
+            !charm.enablers.iter().any(|e| e.name == "Oasis")
+                && !charm.payoffs.iter().any(|p| p.name == "Oasis")
+                && !charm
+                    .pairs
+                    .iter()
+                    .any(|p| p.enabler.name == "Oasis" || p.payoff.name == "Oasis"),
+            "Oasis ('Cannot use Charms') must be excluded from charm (unv={unv})"
+        );
+    }
+
+    // Block: Saffell's Frame ("Cannot Block") must be excluded from `block`.
+    let block = query_synergies(
+        &db,
+        &SynergyOptions {
+            mechanic: Some("block".to_string()),
+            include_unverified: false,
+            limit: 50,
+        },
+    )
+    .expect("block");
+    assert!(
+        !block
+            .pairs
+            .iter()
+            .any(|p| p.enabler.name == "Saffell's Frame" || p.payoff.name == "Saffell's Frame"),
+        "Saffell's Frame ('Cannot Block') must be excluded from block"
+    );
+
+    // Freeze: Biting Frost I & Frost Darts must not be Freeze enablers.
+    let freeze = query_synergies(
+        &db,
+        &SynergyOptions {
+            mechanic: Some("freeze".to_string()),
+            include_unverified: true,
+            limit: 50,
+        },
+    )
+    .expect("freeze unv");
+    for name in ["Biting Frost I", "Biting Frost II", "Frost Darts"] {
+        assert!(
+            !freeze.enablers.iter().any(|e| e.name == name),
+            "'{name}' ('cannot cause Freeze buildup') must not be a Freeze enabler"
+        );
+    }
+
+    // Stun: Boneshatter, Wing Blast, Pin, and Kaltenhalt must not be Stun enablers.
+    let stun = query_synergies(
+        &db,
+        &SynergyOptions {
+            mechanic: Some("stun".to_string()),
+            include_unverified: true,
+            limit: 50,
+        },
+    )
+    .expect("stun unv");
+    for name in ["Boneshatter", "Wing Blast", "Pin", "Kaltenhalt"] {
+        assert!(
+            !stun.enablers.iter().any(|e| e.name == name),
+            "'{name}' must not be a Stun enabler"
+        );
+    }
+    assert!(
+        !stun
+            .pairs
+            .iter()
+            .any(|p| p.enabler.name == "Kaltenhalt" || p.payoff.name == "Kaltenhalt"),
+        "Kaltenhalt (Stun->Freeze conversion) must be excluded from stun"
+    );
+}
+
+#[test]
+fn synergy_h9_verified_first_ranking_and_gem_family_dedup() {
+    let db = open_db();
+
+    // Multi-mechanic overview under `--include-unverified` must put verified pairs first.
+    let overview_unv = query_synergies(
+        &db,
+        &SynergyOptions {
+            mechanic: None,
+            include_unverified: true,
+            limit: 20,
+        },
+    )
+    .expect("overview include_unverified");
+    assert_eq!(overview_unv.pairs.len(), 20);
+    assert!(
+        overview_unv.pairs.iter().take(5).all(|p| p.verified),
+        "top 5 overview pairs under --include-unverified must be verified, got: {:?}",
+        overview_unv
+            .pairs
+            .iter()
+            .take(5)
+            .map(|p| (&p.mechanic, &p.enabler.name, &p.payoff.name, p.verified, p.score))
+            .collect::<Vec<_>>()
+    );
+    let mut saw_unverified = false;
+    for p in &overview_unv.pairs {
+        if !p.verified {
+            saw_unverified = true;
+        } else {
+            assert!(
+                !saw_unverified,
+                "verified pair {} -> {} appeared after unverified pair",
+                p.enabler.name, p.payoff.name
+            );
+        }
+    }
+
+    // Single-mechanic `--include-unverified` also preserves verified-first ordering.
+    for mech in ["bleed", "armour-break", "poison", "freeze", "ignite"] {
+        let rep = query_synergies(
+            &db,
+            &SynergyOptions {
+                mechanic: Some(mech.to_string()),
+                include_unverified: true,
+                limit: 30,
+            },
+        )
+        .expect("single mech unverified");
+        let mut seen_unv = false;
+        for p in &rep.pairs {
+            if !p.verified {
+                seen_unv = true;
+            } else {
+                assert!(
+                    !seen_unv,
+                    "{mech}: verified pair {} -> {} appeared after unverified pair",
+                    p.enabler.name, p.payoff.name
+                );
+            }
+        }
+    }
+
+    // Tiered `gem_family` supports must be deduplicated per partner (`Barbs I/II/III`, `Concoct I/II`).
+    let thorns = query_synergies(
+        &db,
+        &SynergyOptions {
+            mechanic: Some("thorns".to_string()),
+            include_unverified: false,
+            limit: 25,
+        },
+    )
+    .expect("thorns");
+    let briar_barbs_count = thorns
+        .pairs
+        .iter()
+        .filter(|p| p.enabler.name == "Briarpatch" && p.payoff.name.starts_with("Barbs"))
+        .count();
+    assert!(
+        briar_barbs_count <= 1,
+        "tiered Barbs I/II/III must deduplicate per partner, got {briar_barbs_count}"
+    );
+
+    let bleed = query_synergies(
+        &db,
+        &SynergyOptions {
+            mechanic: Some("bleed".to_string()),
+            include_unverified: false,
+            limit: 25,
+        },
+    )
+    .expect("bleed");
+    let bone_concoct_count = bleed
+        .pairs
+        .iter()
+        .filter(|p| p.enabler.name == "Bone Blast" && p.payoff.name.starts_with("Concoct"))
+        .count();
+    assert!(
+        bone_concoct_count <= 1,
+        "tiered Concoct I/II must deduplicate per partner, got {bone_concoct_count}"
+    );
+}
+
+#[test]
+fn synergy_h10_extracts_overlay_body_and_raw_lines() {
+    // 1. Direct DB test: an overlay unique storing only `raw` + `body` (without pre-synthesized
+    //    `explicit_lines`) MUST still be extracted and paired by `query_synergies`.
+    let dir = tempdir().expect("tempdir");
+    let raw_db_path = dir.path().join("raw_overlay_test.db");
+    {
+        let mut db = IndexDb::create_fresh_for_ingest(&raw_db_path).expect("create temp db");
+        let conn = db.connection_mut();
+        conn.execute_batch(SCHEMA_SQL).ok();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
+            [SCHEMA_VERSION],
+        )
+        .expect("insert schema_version");
+
+        let unique_json = serde_json::json!({
+            "_overlay": {
+                "source_url": "https://poe2db.tw/us/Test_Dirk",
+                "verified_on": "2026-12-12"
+            },
+            "base_name": "Glass Shank",
+            "category": "dagger",
+            "tags": ["dagger", "unique", "poison"],
+            "body": "Increases Poison Magnitude by 25%",
+            "raw": "Nightveil Dirk\nGlass Shank\nImplicits: 1\n+10 to Dexterity\n{tags:chaos}Adds 10 to 20 Chaos Damage\nEnemies Poisoned by you take 25% increased Chaos Damage\n"
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO entities (kind, id, name, scope, json) VALUES ('unique', 'Nightveil Dirk, Glass Shank', 'Nightveil Dirk', '', ?1)",
+            [&unique_json],
+        )
+        .expect("insert overlay unique");
+        conn.execute(
+            "INSERT INTO coverage (kind, id, scope, line, status) VALUES ('unique', 'Nightveil Dirk, Glass Shank', '', 'Enemies Poisoned by you take 25% increased Chaos Damage', 'full')",
+            [],
+        )
+        .expect("insert unique cov");
+        conn.execute(
+            "INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES ('unique', 'Nightveil Dirk, Glass Shank', '', 'Nightveil Dirk', 'dagger unique poison overlay', 'Increases Poison Magnitude by 25%\nEnemies Poisoned by you take 25% increased Chaos Damage')",
+            [],
+        )
+        .expect("insert unique fts");
+
+        let gem_json = serde_json::json!({
+            "id": "Metadata/Items/Gems/SkillGemPoisonArrow",
+            "name": "Poisonburst Arrow",
+            "tags": ["attack", "projectile", "bow", "chaos"],
+            "skill_types": ["Attack", "Projectile", "Bow", "Chaos"],
+            "description": "Fires an arrow that hits and Poisons enemies.",
+            "stat_sets": [{
+                "label": "Poisonburst Arrow",
+                "described_lines": ["60% chance to Poison on Hit"]
+            }]
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO entities (kind, id, name, scope, json) VALUES ('gem', 'Metadata/Items/Gems/SkillGemPoisonArrow', 'Poisonburst Arrow', '', ?1)",
+            [&gem_json],
+        )
+        .expect("insert gem");
+        conn.execute(
+            "INSERT INTO coverage (kind, id, scope, line, status) VALUES ('gem', 'Metadata/Items/Gems/SkillGemPoisonArrow', '', '60% chance to Poison on Hit', 'full')",
+            [],
+        )
+        .expect("insert gem cov");
+        conn.execute(
+            "INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES ('gem', 'Metadata/Items/Gems/SkillGemPoisonArrow', '', 'Poisonburst Arrow', 'attack projectile bow chaos', 'Fires an arrow that hits and Poisons enemies.\n60% chance to Poison on Hit')",
+            [],
+        )
+        .expect("insert gem fts");
+    }
+
+    let raw_db = IndexDb::open_readonly(&raw_db_path).expect("open raw overlay db");
+    let raw_rep = query_synergies(
+        &raw_db,
+        &SynergyOptions {
+            mechanic: Some("poison".to_string()),
+            include_unverified: false,
+            limit: 10,
+        },
+    )
+    .expect("query raw overlay db");
+    assert!(
+        raw_rep
+            .pairs
+            .iter()
+            .any(|p| p.enabler.name == "Poisonburst Arrow" && p.payoff.name == "Nightveil Dirk"),
+        "expected raw/body overlay unique Nightveil Dirk to pair with Poisonburst Arrow, got {:?}",
+        raw_rep
+            .pairs
+            .iter()
+            .map(|p| (&p.enabler.name, &p.payoff.name, &p.payoff.matched_lines))
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Full ingest overlay end-to-end verification.
+    let paths = workspace_paths();
+    let overlay_path = dir.path().join("f5_overlay.toml");
+    fs::write(
+        &overlay_path,
+        r#"
+schema_version = 1
+target_patch = "1.0"
+
+[[entities]]
+kind = "unique"
+id = "Nightveil Dirk, Glass Shank"
+name = "Nightveil Dirk"
+source_url = "https://poe2db.tw/us/Nightveil_Dirk"
+verified_on = "2026-12-12"
+tags = ["dagger", "unique", "poison"]
+body = "25% increased Poison Duration"
+
+[entities.payload]
+base_name = "Glass Shank"
+category = "dagger"
+raw = """
+Nightveil Dirk
+Glass Shank
+Implicits: 1
++10 to Dexterity
+{tags:chaos}Enemies Poisoned by you take 25% increased Chaos Damage
+"""
+
+[[entities.coverage]]
+line = "Enemies Poisoned by you take 25% increased Chaos Damage"
+status = "full"
+"#,
+    )
+    .expect("write overlay toml");
+
+    let ingested_db_path = dir.path().join("ingested_overlay.db");
+    run_ingest(
+        &paths,
+        &IngestOptions {
+            db_path: Some(ingested_db_path.clone()),
+            overlay_path: Some(overlay_path),
+        },
+    )
+    .expect("run_ingest with overlay");
+
+    let ingested_db = IndexDb::open_readonly(&ingested_db_path).expect("open ingested overlay db");
+    let syn_rep = query_synergies(
+        &ingested_db,
+        &SynergyOptions {
+            mechanic: Some("poison".to_string()),
+            include_unverified: false,
+            limit: 30,
+        },
+    )
+    .expect("query ingested overlay synergies");
+    assert!(
+        syn_rep
+            .payoffs
+            .iter()
+            .any(|p| p.name == "Nightveil Dirk"
+                && p.matched_lines
+                    .iter()
+                    .any(|l| l.contains("Enemies Poisoned by you"))),
+        "ingested overlay Nightveil Dirk should surface in poison payoffs: {:?}",
+        syn_rep
+            .payoffs
+            .iter()
+            .map(|p| (&p.name, &p.matched_lines))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn radar_l1_sorts_local_hits_by_relevance_and_guards_cross_currency_rates() {
+    let paths = workspace_paths();
+    let db_path = ensure_index_db_path();
+
+    // Exact support/ascendancy names must not be truncated away behind unrelated gem body hits.
+    for (query, expected_kind, expected_name) in [
+        ("Bloodlust", "support", "Bloodlust"),
+        ("Infiltrator", "ascendancy", "Infiltrator"),
+        ("Poison", "support", "Poison I"),
+    ] {
+        let rep = run_radar(
+            &paths,
+            &RadarOptions {
+                league: DEFAULT_LEAGUE.to_string(),
+                skill: Some(query.to_string()),
+                offline: true,
+                db_path: Some(db_path.to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .expect("offline radar");
+        assert!(
+            rep.local_matches
+                .skill_matches
+                .iter()
+                .any(|m| m.kind == expected_kind && m.name == expected_name),
+            "query '{query}' should include {expected_kind}:{expected_name}, got {:?}",
+            rep.local_matches
+                .skill_matches
+                .iter()
+                .map(|m| (&m.kind, &m.name))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    let bloodlust_rep = run_radar(
+        &paths,
+        &RadarOptions {
+            league: DEFAULT_LEAGUE.to_string(),
+            skill: Some("Bloodlust".to_string()),
+            offline: true,
+            db_path: Some(db_path.to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .expect("offline radar Bloodlust");
+    assert_eq!(bloodlust_rep.local_matches.skill_matches[0].name, "Bloodlust");
+
+    // Cross-currency exchange rate guard: Currency is divine-denominated, while UniqueArmour is
+    // chaos-denominated; EconomySnapshot must keep divine primary and never overwrite divine rates.
+    let currency: ExchangeOverviewPayload = serde_json::from_str(
+        r#"{
+            "core": {
+                "primary": "divine",
+                "secondary": "exalted",
+                "rates": { "exalted": 60.57, "chaos": 18.31 },
+                "items": []
+            },
+            "lines": [
+                { "id": "exalted", "primaryValue": 0.01651, "volumePrimaryValue": 4977.0 }
+            ],
+            "items": [
+                { "id": "exalted", "name": "Exalted Orb", "category": "Currency" }
+            ]
+        }"#,
+    )
+    .expect("parse currency");
+    let unique_chaos: ExchangeOverviewPayload = serde_json::from_str(
+        r#"{
+            "core": {
+                "primary": "chaos",
+                "secondary": "divine",
+                "rates": { "divine": 0.055, "exalted": 3.31 },
+                "items": []
+            },
+            "lines": [
+                { "id": "kaoms-heart", "primaryValue": 120.0, "volumePrimaryValue": 15.0 }
+            ],
+            "items": [
+                { "id": "kaoms-heart", "name": "Kaom's Heart", "category": "UniqueArmour" }
+            ]
+        }"#,
+    )
+    .expect("parse unique_chaos");
+
+    let mut map = BTreeMap::new();
+    map.insert("Currency".to_string(), currency);
+    map.insert("UniqueArmour".to_string(), unique_chaos);
+
+    let econ = parse_exchange_overviews(&map, None, Some("Kaom's Heart"), "test");
+    assert_eq!(econ.primary_currency, "divine");
+    assert_eq!(econ.secondary_currency, "exalted");
+    assert_eq!(econ.rates.get("exalted"), Some(&60.57));
+    assert_eq!(econ.rates.get("chaos"), Some(&18.31));
+    assert!(
+        !econ.rates.contains_key("divine"),
+        "chaos-denominated rates must not merge into divine-denominated EconomySnapshot.rates: {:?}",
+        econ.rates
+    );
+    assert_eq!(econ.matched_items.len(), 1);
+    assert_eq!(econ.matched_items[0].primary_currency, "chaos");
+}
+
+#[cfg(feature = "radar-live")]
+#[test]
+fn radar_live_http_500_degrades_and_queries_all_unique_categories() {
+    use std::collections::BTreeSet;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    let paths = workspace_paths();
+    let db_path = ensure_index_db_path();
+    let dir = tempdir().expect("tempdir");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP listener");
+    let addr = listener.local_addr().expect("local addr");
+    let requested_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requested_paths);
+
+    // 1 build-index-state + Currency + LineageSupportGems + UncutGems + 5 Unique* categories = 9 requests.
+    let expected_requests = 9usize;
+    let handle = thread::spawn(move || {
+        for _ in 0..expected_requests {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).expect("read HTTP request");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let req_path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            recorded.lock().expect("lock recorded").push(req_path.clone());
+
+            let (status_line, body) = if req_path.contains("build-index-state") {
+                (
+                    "200 OK",
+                    r#"{"leagueBuilds":[{"leagueName":"Conquerors of Wraeclast","leagueUrl":"conquerorsofwraeclast","total":1000,"hardcore":false,"frozen":false,"statistics":[{"class":"Infiltrator","percentage":8.5,"trend":0.1}]}]}"#,
+                )
+            } else if req_path.contains("type=UniqueArmour") {
+                ("500 Internal Server Error", r#"{"error":"upstream 500"}"#)
+            } else if req_path.contains("type=Currency") {
+                (
+                    "200 OK",
+                    r#"{"core":{"primary":"divine","secondary":"exalted","rates":{"exalted":60.0,"chaos":18.0},"items":[]},"lines":[{"id":"exalted","primaryValue":0.0167,"volumePrimaryValue":1000.0}],"items":[{"id":"exalted","name":"Exalted Orb","category":"Currency"}]}"#,
+                )
+            } else {
+                (
+                    "200 OK",
+                    r#"{"core":{"primary":"divine","secondary":"exalted","rates":{},"items":[]},"lines":[],"items":[]}"#,
+                )
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write HTTP response");
+            stream.flush().expect("flush");
+        }
+    });
+
+    let report = run_radar(
+        &paths,
+        &RadarOptions {
+            league: DEFAULT_LEAGUE.to_string(),
+            skill: Some("Infiltrator".to_string()),
+            unique: Some("Apron of Emiran".to_string()),
+            offline: false,
+            base_url: Some(format!("http://{addr}")),
+            timeout_secs: 5,
+            cache_dir: Some(dir.path().to_path_buf()),
+            no_cache: true,
+            snapshot: None,
+            db_path: Some(db_path.to_path_buf()),
+        },
+    )
+    .expect("mock HTTP radar run");
+
+    handle.join().expect("join mock server");
+
+    assert_eq!(
+        report.status,
+        RadarStatus::Degraded,
+        "M8: partial HTTP 500 failure must degrade status instead of reporting Live; warnings={:?}",
+        report.warnings
+    );
+    assert!(report.build_ladder.is_some());
+    assert!(report.economy.is_some());
+    assert!(
+        report.warnings.iter().any(|w| w.contains("UniqueArmour") && w.contains("500")),
+        "expected HTTP 500 warning for UniqueArmour, got {:?}",
+        report.warnings
+    );
+
+    let paths_seen = requested_paths.lock().expect("lock recorded");
+    let unique_cats_seen: BTreeSet<&str> = [
+        "UniqueArmour",
+        "UniqueWeapon",
+        "UniqueAccessory",
+        "UniqueFlask",
+        "UniqueJewel",
+    ]
+    .into_iter()
+    .filter(|cat| paths_seen.iter().any(|p| p.contains(&format!("type={cat}"))))
+    .collect();
+    assert_eq!(
+        unique_cats_seen.len(),
+        5,
+        "M8: expected all 5 unique categories queried, saw paths: {:?}",
+        *paths_seen
+    );
 }
