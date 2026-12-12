@@ -73,6 +73,19 @@ impl From<CliSensitivitySort> for SensitivitySortBy {
     }
 }
 
+pub fn parse_exploration_noise(s: &str) -> std::result::Result<f64, String> {
+    let v: f64 = s
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid exploration_noise '{s}': {e}"))?;
+    if !v.is_finite() || !(0.0..=0.25).contains(&v) {
+        return Err(format!(
+            "invalid exploration_noise '{s}': must be finite and within 0.0..=0.25"
+        ));
+    }
+    Ok(v)
+}
+
 #[derive(Debug, Args)]
 pub struct SolveTreeArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
@@ -91,7 +104,7 @@ pub struct SolveTreeArgs {
     pub seed: u64,
 
     /// Relative seeded exploration perturbation in [0.0, 0.25] (0.0 = pure deterministic greedy)
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true, value_parser = parse_exploration_noise)]
     pub exploration_noise: f64,
 
     /// Additional required passive node IDs merged with spec.tree.required (repeatable)
@@ -146,8 +159,12 @@ pub struct SolveTreeArgs {
     #[arg(long)]
     pub weapon_set_split: bool,
 
-    /// Disable §6.4 Rule 3 strict_ws_pool check (m <= max(0, level - 1 + E - C))
-    #[arg(long)]
+    /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
+    #[arg(long, conflicts_with = "no_strict_ws_pool")]
+    pub strict_ws_pool: bool,
+
+    /// Disable §6.4 Rule 3 strict_ws_pool check (default; kept for backwards compatibility)
+    #[arg(long, conflicts_with = "strict_ws_pool")]
     pub no_strict_ws_pool: bool,
 
     /// Allow optimizing builds flagged engine_unverified by Pass 1 (exploratory override)
@@ -185,7 +202,7 @@ pub struct OptimizeArgs {
     pub profile: Option<String>,
 
     /// Relative seeded exploration perturbation in [0.0, 0.25] (0.0 = pure deterministic greedy)
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true, value_parser = parse_exploration_noise)]
     pub exploration_noise: f64,
 
     /// Additional required passive node IDs merged with spec.tree.required (repeatable)
@@ -260,8 +277,12 @@ pub struct OptimizeArgs {
     #[arg(long)]
     pub apply_anoint: bool,
 
-    /// Disable §6.4 Rule 3 strict_ws_pool check (m <= max(0, level - 1 + E - C))
-    #[arg(long)]
+    /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
+    #[arg(long, conflicts_with = "no_strict_ws_pool")]
+    pub strict_ws_pool: bool,
+
+    /// Disable §6.4 Rule 3 strict_ws_pool check (default; kept for backwards compatibility)
+    #[arg(long, conflicts_with = "strict_ws_pool")]
     pub no_strict_ws_pool: bool,
 
     /// Allow optimizing builds flagged engine_unverified by Pass 1 (exploratory override)
@@ -405,7 +426,7 @@ pub fn run_solve_tree_cli(
         skip_attributes: args.skip_attributes,
         run_weapon_set_split: args.weapon_set_split,
         weapon_set_split_options: WeaponSetSplitOptions::default(),
-        strict_ws_pool: !args.no_strict_ws_pool,
+        strict_ws_pool: args.strict_ws_pool && !args.no_strict_ws_pool,
         allow_unverified: args.allow_unverified,
         out_spec_path: args.out,
     };
@@ -436,9 +457,11 @@ pub fn run_optimize_cli(
     args: OptimizeArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
+    let strict_ws_pool = args.strict_ws_pool && !args.no_strict_ws_pool;
     let ws_opts = WeaponSetSplitOptions {
         max_rounds: args.ws_max_rounds,
         max_branch_size: args.ws_max_branch_size,
+        strict_ws_pool,
         ..Default::default()
     };
     let anoint_opts = AnointOptions {
@@ -472,7 +495,7 @@ pub fn run_optimize_cli(
         skip_anoint: args.skip_anoint,
         anoint_options: anoint_opts,
         apply_top_anoint: args.apply_anoint,
-        strict_ws_pool: !args.no_strict_ws_pool,
+        strict_ws_pool,
         allow_unverified: args.allow_unverified,
         out_spec_path: args.out,
     };

@@ -36,8 +36,8 @@ pub use anoint::{
     propose_anoints,
 };
 pub use attrs::{
-    AttributeDeficitSnapshot, AttributeSolverConfig, AttributeSolverResult, WeaponSetAttrState,
-    solve_attributes,
+    AttributeDeficitSnapshot, AttributeSolverConfig, AttributeSolverResult, JointAttributeSolveResult,
+    WeaponSetAttrState, solve_attributes, solve_attributes_joint,
 };
 pub use greedy::{
     CandidateTargetKind, GreedyFillConfig, GreedyFillResult, GreedyStepRecord, ObjectiveMetrics,
@@ -109,7 +109,7 @@ impl Default for AscendancyStageOptions {
             include_unverified_nodes: false,
             max_candidates: 64,
             blocked_nodes: BTreeSet::new(),
-            strict_ws_pool: true,
+            strict_ws_pool: false,
         }
     }
 }
@@ -205,7 +205,7 @@ impl Default for SolveTreeOptions {
             skip_attributes: false,
             run_weapon_set_split: false,
             weapon_set_split_options: WeaponSetSplitOptions::default(),
-            strict_ws_pool: true,
+            strict_ws_pool: false,
             allow_unverified: false,
             out_spec_path: None,
         }
@@ -301,7 +301,7 @@ impl Default for OptimizeOptions {
             skip_anoint: false,
             anoint_options: AnointOptions::default(),
             apply_top_anoint: false,
-            strict_ws_pool: true,
+            strict_ws_pool: false,
             allow_unverified: false,
             out_spec_path: None,
         }
@@ -552,28 +552,34 @@ pub fn resolve_ascendancy_stage(
         opts.include_unverified_nodes,
     )?;
 
-    let mut initial_variants: BTreeMap<u32, u32> = spec
+    let mut user_locked_variants: BTreeMap<u32, u32> = spec
         .tree
         .variants
         .iter()
         .filter(|&(&nid, _)| req_asc_set.contains(&nid))
         .map(|(&k, &v)| (k, v))
         .collect();
+    // Preserve explicit variant selections on non-required ascendancy nodes only if not overriding.
+    let _ = &mut user_locked_variants;
+    let initial_variants = user_locked_variants.clone();
+
+    let mut req_seed_variants = initial_variants.clone();
     for &nid in &req_asc_set {
         if let Some(node) = graph.node(nid)
             && node.is_multiple_choice_variant
-            && !initial_variants.contains_key(&nid)
+            && !req_seed_variants.contains_key(&nid)
             && let Some(eff) = node.variant_effects.iter().min_by_key(|e| e.effect_id)
         {
-            initial_variants.insert(nid, eff.effect_id);
+            req_seed_variants.insert(nid, eff.effect_id);
         }
     }
 
-    let candidates = enumerate_ascendancy_candidates(
+    let candidates = enumerate_ascendancy_candidates_with_locks(
         graph,
         asc_info,
         &req_asc_set,
         &initial_variants,
+        &req_seed_variants,
         &allowed_asc_nodes,
         asc_cap,
         opts.max_candidates.max(1),
@@ -593,7 +599,7 @@ pub fn resolve_ascendancy_stage(
             points_cap: asc_cap,
             points_used: req_backbone.ascendancy_point_cost,
             selected_nodes: req_backbone.ascendancy_nodes,
-            selected_variants: initial_variants,
+            selected_variants: req_seed_variants,
             candidates_enumerated: 0,
             candidates_evaluated: 0,
             skipped_unverified_nodes: skipped_unverified,
@@ -604,6 +610,14 @@ pub fn resolve_ascendancy_stage(
 
     // Score candidates on the main-tree backbone (all legal, deterministic tie-break on node IDs).
     let base_backbone_spec = req_backbone.apply_to_spec(&req_only_spec, graph);
+    let base_grants = EngineTreeGrants::infer_from_tree_with_strict(
+        graph,
+        &base_backbone_spec,
+        opts.strict_ws_pool,
+    );
+    let needs_additional_ws_for_items = base_backbone_spec.items.iter().any(|it| {
+        matches!(it.slot.as_deref(), Some("Weapon 1 Set 3" | "Weapon 2 Set 3"))
+    });
     let floors = guardrail_profile.survivability_for_milestone(&milestone.name)?;
     let has_claimed_mana = greedy::spec_has_claimed_mana_sustain(&base_backbone_spec, guardrail_profile);
 
@@ -615,7 +629,16 @@ pub fn resolve_ascendancy_stage(
     let mut tier_a_cands: Vec<&AscCandidate> = Vec::new();
     let mut tier_c_cands: Vec<&AscCandidate> = Vec::new();
     for cand in &candidates {
-        let needs_tier_c = cand.variants != initial_variants
+        if needs_additional_ws_for_items
+            && !base_grants.additional_weapon_set
+            && !cand
+                .nodes
+                .iter()
+                .any(|&nid| graph.node(nid).is_some_and(|n| n.grants_additional_weapon_set))
+        {
+            continue;
+        }
+        let needs_tier_c = cand.variants != req_seed_variants
             || cand.nodes.iter().any(|&nid| {
                 graph.node(nid).is_some_and(|n| {
                     n.is_multiple_choice_variant
@@ -641,19 +664,7 @@ pub fn resolve_ascendancy_stage(
 
         let primary_ws = boss_base.character.weapon_set.clamp(1, 3);
         let primary_group = primary_skill_group_for_ws(&boss_base, primary_ws);
-        let clear_ratio = if boss_base.objective.clear_dps_floor > 0.0 {
-            measure_clear_primary_none_dps(sup, &boss_base, &milestone_ctx, keys)?.map(
-                |(none_dps, boss_dps)| {
-                    if boss_dps > 1e-9 {
-                        none_dps / boss_dps
-                    } else {
-                        1.0
-                    }
-                },
-            )
-        } else {
-            None
-        };
+        let clear_info = greedy::find_clear_primary_group(&boss_base);
 
         let overrides: Vec<DeltaOverride> = tier_a_cands
             .iter()
@@ -678,11 +689,71 @@ pub fn resolve_ascendancy_stage(
         let results = sup
             .delta(&overrides)
             .context("Stage 1 ascendancy Tier A delta batch failed")?;
-        for (cand, res) in tier_a_cands.into_iter().zip(results.iter()) {
+
+        // Evaluate `clear_primary`'s own weapon set / socket group with true `enemyIsBoss = "None"`
+        // instead of scaling boss DPS by `clear_ratio` (M13, H18).
+        let clear_dps_per_cand: Vec<Option<f64>> = if boss_base.objective.clear_dps_floor > 0.0
+            && let Some((clear_group, clear_ws)) = clear_info
+        {
+            let clear_overrides: Vec<DeltaOverride> = tier_a_cands
+                .iter()
+                .map(|c| {
+                    let added: Vec<DeltaNodeAdd> = c
+                        .nodes
+                        .iter()
+                        .copied()
+                        .filter(|nid| !req_asc_set.contains(nid))
+                        .map(DeltaNodeAdd::global)
+                        .collect();
+                    DeltaOverride {
+                        add_nodes: if added.is_empty() { None } else { Some(added) },
+                        weapon_set: Some(clear_ws),
+                        main_socket_group: Some(clear_group),
+                        use_full_dps: Some(false),
+                        skip_ehp: Some(true),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let restore_needed = !milestone_ctx.enemy_is_boss.eq_ignore_ascii_case("None");
+            if restore_needed {
+                sup.mutate(crate::pob::MutateOp::SetConfig {
+                    name: "enemyIsBoss".to_string(),
+                    value: Some(crate::pob::ConfigValue::String("None".to_string())),
+                })
+                .context("failed to set enemyIsBoss='None' for Stage 1 Tier A clear scoring")?;
+            }
+            let clear_res = sup.delta(&clear_overrides);
+            let restore_res = if restore_needed {
+                sup.mutate(crate::pob::MutateOp::SetConfig {
+                    name: "enemyIsBoss".to_string(),
+                    value: Some(crate::pob::ConfigValue::String(
+                        milestone_ctx.enemy_is_boss.clone(),
+                    )),
+                })
+                .map(|_| ())
+            } else {
+                Ok(())
+            };
+            let clear_results =
+                clear_res.context("Stage 1 ascendancy Tier A clear_primary batch failed")?;
+            restore_res
+                .context("failed to restore enemyIsBoss after Stage 1 Tier A clear scoring")?;
+            let mut vals = Vec::with_capacity(clear_results.len());
+            for cr in &clear_results {
+                vals.push(Some(greedy::delta_combined_or_minion_dps(keys, cr)?));
+            }
+            vals
+        } else {
+            vec![None; tier_a_cands.len()]
+        };
+
+        for ((cand, res), clear_est) in tier_a_cands
+            .into_iter()
+            .zip(results.iter())
+            .zip(clear_dps_per_cand)
+        {
             candidates_evaluated += 1;
-            let clear_est = clear_ratio.map(|r| {
-                res.get_f64("CombinedDPS").unwrap_or(0.0) * r
-            });
             let metrics = greedy::evaluate_delta_objective(
                 &boss_base,
                 guardrail_profile,
@@ -818,6 +889,24 @@ fn collect_eligible_ascendancy_nodes(
     Ok((allowed, skipped_unverified))
 }
 
+fn is_duelist_weapon_mastery(graph: &PassiveGraph, nid: u32) -> bool {
+    graph.node(nid).is_some_and(|n| {
+        n.ascendancy_id.as_deref() == Some("Duelist1") && n.name.starts_with("Weapon Mastery:")
+    })
+}
+
+fn max_duelist_weapon_masteries(graph: &PassiveGraph, nodes: &BTreeSet<u32>) -> usize {
+    if nodes
+        .iter()
+        .any(|&nid| graph.node(nid).is_some_and(|n| n.grants_additional_weapon_set))
+    {
+        3
+    } else {
+        2
+    }
+}
+
+#[allow(dead_code)]
 fn enumerate_ascendancy_candidates(
     graph: &PassiveGraph,
     asc: &AscendancyTreeInfo,
@@ -827,22 +916,60 @@ fn enumerate_ascendancy_candidates(
     asc_cap: u32,
     max_candidates: usize,
 ) -> Vec<AscCandidate> {
+    enumerate_ascendancy_candidates_with_locks(
+        graph,
+        asc,
+        required,
+        initial_variants,
+        initial_variants,
+        allowed,
+        asc_cap,
+        max_candidates,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enumerate_ascendancy_candidates_with_locks(
+    graph: &PassiveGraph,
+    asc: &AscendancyTreeInfo,
+    required: &BTreeSet<u32>,
+    locked_variants: &BTreeMap<u32, u32>,
+    seed_variants: &BTreeMap<u32, u32>,
+    allowed: &BTreeSet<u32>,
+    asc_cap: u32,
+    max_candidates: usize,
+) -> Vec<AscCandidate> {
+    // Identify `(parent_node_id, effect_id)` pairs that unlock downstream children via
+    // `variant_requirement` (e.g. Duelist1 Lessons in War 635). Non-gating variant effects are
+    // collapsed during core notable skeleton enumeration and fanned out round-robin in Phase B (C13).
+    let mut gating_variants: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for &nid in allowed {
+        if let Some(node) = graph.node(nid)
+            && let Some(vr) = node.variant_requirement
+        {
+            gating_variants.insert((vr.parent_node_id, vr.effect_id));
+        }
+    }
+
+    let core_cap = max_candidates.saturating_mul(4).max(128);
     let mut visited_states: BTreeSet<(Vec<u32>, BTreeMap<u32, u32>)> = BTreeSet::new();
-    let mut maximal: Vec<AscCandidate> = Vec::new();
+    let mut core_skeletons: Vec<AscCandidate> = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
-    fn dfs(
+    fn dfs_core(
         graph: &PassiveGraph,
         asc: &AscendancyTreeInfo,
         allowed: &BTreeSet<u32>,
+        gating_variants: &BTreeSet<(u32, u32)>,
+        locked_variants: &BTreeMap<u32, u32>,
         asc_cap: u32,
-        max_candidates: usize,
+        core_cap: usize,
         alloc: &BTreeSet<u32>,
         variants: &BTreeMap<u32, u32>,
         visited: &mut BTreeSet<(Vec<u32>, BTreeMap<u32, u32>)>,
-        maximal: &mut Vec<AscCandidate>,
+        core_skeletons: &mut Vec<AscCandidate>,
     ) {
-        if maximal.len() >= max_candidates {
+        if core_skeletons.len() >= core_cap {
             return;
         }
         let sorted_nodes: Vec<u32> = alloc.iter().copied().collect();
@@ -854,13 +981,20 @@ fn enumerate_ascendancy_candidates(
         let spent = ascendancy_point_cost(graph, &sorted_nodes);
         let remaining = asc_cap.saturating_sub(spent);
 
-        // Find all reachable unallocated target notables (or free/option nodes) via shortest
-        // ascendancy path within `remaining` points.
-        let expansions =
-            enumerate_next_ascendancy_branches(graph, asc, allowed, alloc, variants, remaining);
+        let expansions = enumerate_next_ascendancy_branches_impl(
+            graph,
+            asc,
+            allowed,
+            alloc,
+            variants,
+            remaining,
+            true,
+            Some(gating_variants),
+            Some(locked_variants),
+        );
 
         if expansions.is_empty() {
-            maximal.push(AscCandidate {
+            core_skeletons.push(AscCandidate {
                 nodes: sorted_nodes,
                 variants: variants.clone(),
                 points_used: spent,
@@ -869,45 +1003,330 @@ fn enumerate_ascendancy_candidates(
         }
 
         for (added_nodes, added_variants) in expansions {
-            if maximal.len() >= max_candidates {
+            if core_skeletons.len() >= core_cap {
                 break;
             }
             let mut next_alloc = alloc.clone();
             next_alloc.extend(added_nodes);
             let mut next_variants = variants.clone();
             next_variants.extend(added_variants);
-            dfs(
+            dfs_core(
                 graph,
                 asc,
                 allowed,
+                gating_variants,
+                locked_variants,
                 asc_cap,
-                max_candidates,
+                core_cap,
                 &next_alloc,
                 &next_variants,
                 visited,
-                maximal,
+                core_skeletons,
             );
         }
     }
 
-    dfs(
+    dfs_core(
         graph,
         asc,
         allowed,
+        &gating_variants,
+        locked_variants,
         asc_cap,
-        max_candidates,
+        core_cap,
         required,
-        initial_variants,
+        seed_variants,
         &mut visited_states,
-        &mut maximal,
+        &mut core_skeletons,
     );
 
-    maximal.sort();
-    maximal.dedup();
-    maximal.truncate(max_candidates);
-    maximal
+    core_skeletons.sort();
+    core_skeletons.dedup();
+    if core_skeletons.is_empty() {
+        return Vec::new();
+    }
+
+    // Build per-skeleton Phase B fan-out queues (base complete representative first, then
+    // stratified variant / MC-option / free Weapon Mastery alternatives).
+    let per_skel_cap = max_candidates.clamp(8, 32);
+    let mut queues: Vec<VecDeque<AscCandidate>> = core_skeletons
+        .iter()
+        .map(|skel| {
+            expand_skeleton_phase_b(graph, asc, allowed, locked_variants, skel, per_skel_cap)
+        })
+        .collect();
+
+    let mut emitted: Vec<AscCandidate> = Vec::new();
+    let mut seen: BTreeSet<(Vec<u32>, BTreeMap<u32, u32>)> = BTreeSet::new();
+
+    // Pass B1: guarantee one complete representative for every core notable skeleton first.
+    for q in &mut queues {
+        if emitted.len() >= max_candidates {
+            break;
+        }
+        while let Some(cand) = q.pop_front() {
+            let key = (cand.nodes.clone(), cand.variants.clone());
+            if seen.insert(key) {
+                emitted.push(cand);
+                break;
+            }
+        }
+    }
+
+    // Pass B2: round-robin fan-out across skeletons up to `max_candidates`.
+    while emitted.len() < max_candidates {
+        let mut progressed = false;
+        for q in &mut queues {
+            if emitted.len() >= max_candidates {
+                break;
+            }
+            while let Some(cand) = q.pop_front() {
+                let key = (cand.nodes.clone(), cand.variants.clone());
+                if seen.insert(key) {
+                    emitted.push(cand);
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    emitted.sort();
+    emitted.dedup();
+    emitted.truncate(max_candidates);
+    emitted
 }
 
+fn expand_skeleton_phase_b(
+    graph: &PassiveGraph,
+    asc: &AscendancyTreeInfo,
+    allowed: &BTreeSet<u32>,
+    locked_variants: &BTreeMap<u32, u32>,
+    skel: &AscCandidate,
+    per_skel_cap: usize,
+) -> VecDeque<AscCandidate> {
+    let base_alloc: BTreeSet<u32> = skel.nodes.iter().copied().collect();
+
+    // 1. Identify unfilled `isMultipleChoice` parents and their eligible MC options in `allowed`.
+    let mut existing_mc_parents: BTreeSet<u32> = BTreeSet::new();
+    for &nid in &base_alloc {
+        if let Some(node) = graph.node(nid)
+            && let Some(p) = node.multiple_choice_parent
+        {
+            existing_mc_parents.insert(p);
+        }
+    }
+    let mut mc_option_groups: Vec<Vec<u32>> = Vec::new();
+    for &pid in &base_alloc {
+        let Some(pnode) = graph.node(pid) else {
+            continue;
+        };
+        if !pnode.is_multiple_choice || existing_mc_parents.contains(&pid) {
+            continue;
+        }
+        let mut opts: Vec<u32> = graph
+            .neighbors(pid)
+            .iter()
+            .copied()
+            .filter(|&oid| {
+                allowed.contains(&oid)
+                    && graph.node(oid).is_some_and(|on| {
+                        on.is_multiple_choice_option
+                            && on.multiple_choice_parent == Some(pid)
+                            && on.variant_requirement.is_none_or(|vr| {
+                                base_alloc.contains(&vr.parent_node_id)
+                                    && skel.variants.get(&vr.parent_node_id).copied()
+                                        == Some(vr.effect_id)
+                            })
+                            && on
+                                .unlock_constraint_nodes
+                                .iter()
+                                .all(|req| *req == asc.start_node_id || base_alloc.contains(req))
+                    })
+            })
+            .collect();
+        opts.sort_unstable();
+        opts.dedup();
+        if !opts.is_empty() {
+            mc_option_groups.push(opts);
+        }
+    }
+
+    // 2. Identify eligible free Duelist1 `Weapon Mastery:*` leaf options within Rule 5b cap.
+    let existing_masteries: usize = base_alloc
+        .iter()
+        .filter(|&&nid| is_duelist_weapon_mastery(graph, nid))
+        .count();
+    let cap_masteries = max_duelist_weapon_masteries(graph, &base_alloc);
+    let extra_mastery_slots = cap_masteries.saturating_sub(existing_masteries);
+    let mut eligible_masteries: Vec<u32> = Vec::new();
+    if extra_mastery_slots > 0 {
+        for &nid in allowed {
+            if base_alloc.contains(&nid) || !is_duelist_weapon_mastery(graph, nid) {
+                continue;
+            }
+            let Some(node) = graph.node(nid) else {
+                continue;
+            };
+            let connected = graph
+                .neighbors(nid)
+                .iter()
+                .any(|nbr| *nbr == asc.start_node_id || base_alloc.contains(nbr));
+            let constraints_ok = node
+                .unlock_constraint_nodes
+                .iter()
+                .all(|req| *req == asc.start_node_id || base_alloc.contains(req));
+            let variant_ok = node.variant_requirement.is_none_or(|vr| {
+                base_alloc.contains(&vr.parent_node_id)
+                    && skel.variants.get(&vr.parent_node_id).copied() == Some(vr.effect_id)
+            });
+            if connected && constraints_ok && variant_ok {
+                eligible_masteries.push(nid);
+            }
+        }
+        eligible_masteries.sort_unstable();
+    }
+    let mastery_k = extra_mastery_slots.min(eligible_masteries.len());
+    let mastery_combos = combinations_k(&eligible_masteries, mastery_k, per_skel_cap);
+    let default_masteries = mastery_combos.first().cloned().unwrap_or_default();
+
+    // 3. Collect legal effect alternatives for `isMultipleChoiceVariant` nodes in `base_alloc`.
+    let mut variant_choices: Vec<(u32, Vec<u32>)> = Vec::new();
+    for &nid in &base_alloc {
+        if locked_variants.contains_key(&nid) {
+            continue;
+        }
+        let Some(node) = graph.node(nid) else {
+            continue;
+        };
+        if !node.is_multiple_choice_variant {
+            continue;
+        }
+        let mut effects: Vec<u32> = node
+            .variant_effects
+            .iter()
+            .map(|e| e.effect_id)
+            .filter(|&eff_id| {
+                !base_alloc.iter().any(|&cid| {
+                    graph
+                        .node(cid)
+                        .and_then(|cn| cn.variant_requirement)
+                        .is_some_and(|vr| vr.parent_node_id == nid && vr.effect_id != eff_id)
+                })
+            })
+            .collect();
+        effects.sort_unstable();
+        effects.dedup();
+        if effects.len() > 1 {
+            variant_choices.push((nid, effects));
+        }
+    }
+
+    let make_candidate = |mc_picks: &[u32], masteries: &[u32], vmap: BTreeMap<u32, u32>| {
+        let mut nodes_set = base_alloc.clone();
+        nodes_set.extend(mc_picks.iter().copied());
+        nodes_set.extend(masteries.iter().copied());
+        let nodes: Vec<u32> = nodes_set.into_iter().collect();
+        let points_used = ascendancy_point_cost(graph, &nodes);
+        AscCandidate {
+            nodes,
+            variants: vmap,
+            points_used,
+        }
+    };
+
+    let default_mc: Vec<u32> = mc_option_groups.iter().map(|g| g[0]).collect();
+    let mut out = VecDeque::new();
+    // Canonical default representative first.
+    out.push_back(make_candidate(&default_mc, &default_masteries, skel.variants.clone()));
+
+    // Variant alternatives (preserving default MC + default masteries).
+    for (nid, effs) in &variant_choices {
+        if out.len() >= per_skel_cap {
+            break;
+        }
+        let cur = skel.variants.get(nid).copied();
+        for &eff_id in effs {
+            if Some(eff_id) == cur {
+                continue;
+            }
+            let mut vmap = skel.variants.clone();
+            vmap.insert(*nid, eff_id);
+            out.push_back(make_candidate(&default_mc, &default_masteries, vmap));
+            if out.len() >= per_skel_cap {
+                break;
+            }
+        }
+    }
+
+    // Alternate MC options.
+    for (g_idx, group) in mc_option_groups.iter().enumerate() {
+        if out.len() >= per_skel_cap {
+            break;
+        }
+        for &opt_id in group.iter().skip(1) {
+            let mut mc = default_mc.clone();
+            mc[g_idx] = opt_id;
+            out.push_back(make_candidate(&mc, &default_masteries, skel.variants.clone()));
+            if out.len() >= per_skel_cap {
+                break;
+            }
+        }
+    }
+
+    // Alternate free Weapon Mastery combinations.
+    for combo in mastery_combos.iter().skip(1) {
+        if out.len() >= per_skel_cap {
+            break;
+        }
+        out.push_back(make_candidate(&default_mc, combo, skel.variants.clone()));
+    }
+
+    out
+}
+
+fn combinations_k(items: &[u32], k: usize, cap: usize) -> Vec<Vec<u32>> {
+    if k == 0 {
+        return vec![Vec::new()];
+    }
+    if items.len() < k {
+        return vec![items.to_vec()];
+    }
+    fn rec(
+        items: &[u32],
+        start: usize,
+        k: usize,
+        cap: usize,
+        cur: &mut Vec<u32>,
+        out: &mut Vec<Vec<u32>>,
+    ) {
+        if out.len() >= cap {
+            return;
+        }
+        if cur.len() == k {
+            out.push(cur.clone());
+            return;
+        }
+        let need = k - cur.len();
+        for idx in start..=(items.len() - need) {
+            cur.push(items[idx]);
+            rec(items, idx + 1, k, cap, cur, out);
+            cur.pop();
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut cur = Vec::with_capacity(k);
+    rec(items, 0, k, cap, &mut cur, &mut out);
+    out
+}
+
+#[allow(dead_code)]
 fn enumerate_next_ascendancy_branches(
     graph: &PassiveGraph,
     asc: &AscendancyTreeInfo,
@@ -915,6 +1334,31 @@ fn enumerate_next_ascendancy_branches(
     alloc: &BTreeSet<u32>,
     variants: &BTreeMap<u32, u32>,
     remaining: u32,
+) -> Vec<(Vec<u32>, BTreeMap<u32, u32>)> {
+    enumerate_next_ascendancy_branches_impl(
+        graph,
+        asc,
+        allowed,
+        alloc,
+        variants,
+        remaining,
+        false,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enumerate_next_ascendancy_branches_impl(
+    graph: &PassiveGraph,
+    asc: &AscendancyTreeInfo,
+    allowed: &BTreeSet<u32>,
+    alloc: &BTreeSet<u32>,
+    variants: &BTreeMap<u32, u32>,
+    remaining: u32,
+    core_only: bool,
+    gating_variants: Option<&BTreeSet<(u32, u32)>>,
+    locked_variants: Option<&BTreeMap<u32, u32>>,
 ) -> Vec<(Vec<u32>, BTreeMap<u32, u32>)> {
     // Track which `isMultipleChoice` parents already have an allocated option.
     let mut used_mc_parents: BTreeSet<u32> = BTreeSet::new();
@@ -925,6 +1369,10 @@ fn enumerate_next_ascendancy_branches(
             used_mc_parents.insert(parent);
         }
     }
+    let used_masteries: usize = alloc
+        .iter()
+        .filter(|&&nid| is_duelist_weapon_mastery(graph, nid))
+        .count();
 
     // Multi-source BFS from `{asc.start_node_id} ∪ alloc` over `allowed`.
     let mut dist: BTreeMap<u32, u32> = BTreeMap::new();
@@ -947,6 +1395,9 @@ fn enumerate_next_ascendancy_branches(
             let Some(node) = graph.node(v) else {
                 continue;
             };
+            if core_only && (node.is_multiple_choice_option || is_duelist_weapon_mastery(graph, v)) {
+                continue;
+            }
             if let Some(mc_parent) = node.multiple_choice_parent
                 && (used_mc_parents.contains(&mc_parent)
                     || (!alloc.contains(&mc_parent) && mc_parent != asc.start_node_id))
@@ -976,8 +1427,11 @@ fn enumerate_next_ascendancy_branches(
             }
             dist.insert(v, d + step_cost);
             parent.insert(v, u);
-            // Don't traverse past a notable or multiple-choice option in a single branch step.
-            if !node.is_notable && !node.is_multiple_choice_option {
+            // Don't traverse past a notable, multiple-choice option, or Weapon Mastery leaf.
+            if !node.is_notable
+                && !node.is_multiple_choice_option
+                && !is_duelist_weapon_mastery(graph, v)
+            {
                 queue.push_back(v);
             }
         }
@@ -992,6 +1446,9 @@ fn enumerate_next_ascendancy_branches(
             continue;
         };
         if !node.is_notable && !node.is_multiple_choice_option && !node.is_free {
+            continue;
+        }
+        if core_only && (node.is_multiple_choice_option || is_duelist_weapon_mastery(graph, nid)) {
             continue;
         }
 
@@ -1016,6 +1473,20 @@ fn enumerate_next_ascendancy_branches(
             continue;
         }
 
+        // Enforce Rule 5b WeaponMasteryLimit inside branch enumeration (C13).
+        let added_masteries = path
+            .iter()
+            .filter(|&&pid| is_duelist_weapon_mastery(graph, pid))
+            .count();
+        if added_masteries > 0 {
+            let mut combined = alloc.clone();
+            combined.extend(path.iter().copied());
+            let mastery_cap = max_duelist_weapon_masteries(graph, &combined);
+            if used_masteries + added_masteries > mastery_cap {
+                continue;
+            }
+        }
+
         // Expand variant choices for any `isMultipleChoiceVariant` node in `path`.
         let variant_nodes: Vec<&PassiveNode> = path
             .iter()
@@ -1026,12 +1497,32 @@ fn enumerate_next_ascendancy_branches(
         if variant_nodes.is_empty() {
             out.push((path, BTreeMap::new()));
         } else {
-            // Usually 1 variant node per branch; expand deterministically by sorted effect_id.
             let mut combos: Vec<BTreeMap<u32, u32>> = vec![BTreeMap::new()];
             for vn in variant_nodes {
                 let mut effects: Vec<u32> =
                     vn.variant_effects.iter().map(|e| e.effect_id).collect();
                 effects.sort_unstable();
+                if core_only {
+                    let gating = gating_variants.map(|gv| {
+                        effects
+                            .iter()
+                            .copied()
+                            .filter(|eff| gv.contains(&(vn.skill_id, *eff)))
+                            .collect::<Vec<u32>>()
+                    });
+                    if let Some(g) = gating
+                        && !g.is_empty()
+                    {
+                        effects = g;
+                    } else if let Some(&locked) =
+                        locked_variants.and_then(|lv| lv.get(&vn.skill_id))
+                        && effects.contains(&locked)
+                    {
+                        effects = vec![locked];
+                    } else if let Some(&first) = effects.first() {
+                        effects = vec![first];
+                    }
+                }
                 let mut next = Vec::new();
                 for base_map in &combos {
                     for &eff_id in &effects {
@@ -1150,6 +1641,7 @@ pub fn solve_tree_with_supervisor(
     base_spec: &BuildSpec,
     opts: &SolveTreeOptions,
 ) -> Result<SolveTreeReport> {
+    validate_exploration_noise(opts.exploration_noise)?;
     let total_started = Instant::now();
     let mut timings = PipelineTimingsMs::default();
     if let Some(b) = sup.boot_info() {
@@ -1179,6 +1671,54 @@ pub fn solve_tree_with_supervisor(
 
     let mut working_spec = base_spec.clone();
     merge_extra_required(&mut working_spec, &opts.extra_required);
+
+    // Preflight Tier C load + Pass 1 `engine_unverified` gate BEFORE Stage 1 (§6.6, H20)
+    // so unverified builds fail fast without wasting Stage 1 ascendancy evaluations.
+    let t_pre = Instant::now();
+    let preflight_spec = build_preflight_spec_for_pass1(
+        graph,
+        &working_spec,
+        &milestone_ctx,
+        opts.ascendancy_mode,
+        &opts.blocked_nodes,
+        opts.strict_ws_pool,
+    )
+    .context("Stage 0 preflight backbone preparation failed")?;
+    let preflight_pass1 =
+        run_preflight_pass1_check(sup, graph, db, &preflight_spec, &milestone_ctx)?;
+    timings.preflight_ms = t_pre.elapsed().as_millis() as u64;
+
+    if !opts.backbone_only && preflight_pass1.engine_unverified && !opts.allow_unverified {
+        let grants = EngineTreeGrants::infer_from_tree_with_strict(
+            graph,
+            &preflight_spec,
+            opts.strict_ws_pool,
+        );
+        let legality = validate_tree(graph, &preflight_spec, &milestone_ctx, &grants);
+        timings.total_ms = total_started.elapsed().as_millis() as u64;
+        return Ok(SolveTreeReport {
+            solved: false,
+            engine_unverified: true,
+            aborted_reason: Some(format_unverified_abort_reason(&preflight_pass1)),
+            input: source,
+            input_format,
+            profile: effective_profile_name.to_string(),
+            milestone: effective_milestone.to_string(),
+            seed: opts.seed,
+            upstream,
+            worker: worker_hello,
+            preflight_pass1: Some(preflight_pass1),
+            ascendancy: None,
+            backbone: None,
+            greedy_fill: None,
+            attributes: None,
+            weapon_set_split: None,
+            spec: preflight_spec,
+            tree_legality: legality,
+            written_spec_path: None,
+            timings_ms: timings,
+        });
+    }
 
     // Stage 1 — Ascendancy
     let asc_opts = AscendancyStageOptions {
@@ -1213,49 +1753,6 @@ pub fn solve_tree_with_supervisor(
         .context("Stage 2 KMB Steiner backbone failed")?;
     let mut current_spec = backbone.apply_to_spec(&working_spec, graph);
     timings.steiner_backbone_ms = t_steiner.elapsed().as_millis() as u64;
-
-    // Preflight Tier C load + Pass 1 `engine_unverified` coverage check (§6.6)
-    let t_pre = Instant::now();
-    let backbone_xml = buildspec_to_xml(&current_spec, &milestone_ctx)
-        .context("failed to render Stage 2 Steiner backbone XML")?;
-    let backbone_load = sup
-        .load_xml(&backbone_xml)
-        .context("Stage 2 Steiner backbone failed Tier C load (APPLIED_STATE_MISMATCH)")?;
-    let preflight_pass1 =
-        run_pass1_coverage(&current_spec, &backbone_load.applied_state.coverage, graph, db)?;
-    timings.preflight_ms = t_pre.elapsed().as_millis() as u64;
-
-    if !opts.backbone_only && preflight_pass1.engine_unverified && !opts.allow_unverified {
-        let grants = EngineTreeGrants::infer_from_tree_with_strict(
-            graph,
-            &current_spec,
-            opts.strict_ws_pool,
-        );
-        let legality = validate_tree(graph, &current_spec, &milestone_ctx, &grants);
-        timings.total_ms = total_started.elapsed().as_millis() as u64;
-        return Ok(SolveTreeReport {
-            solved: false,
-            engine_unverified: true,
-            aborted_reason: Some(format_unverified_abort_reason(&preflight_pass1)),
-            input: source,
-            input_format,
-            profile: effective_profile_name.to_string(),
-            milestone: effective_milestone.to_string(),
-            seed: opts.seed,
-            upstream,
-            worker: worker_hello,
-            preflight_pass1: Some(preflight_pass1),
-            ascendancy: Some(asc_report),
-            backbone: Some(backbone),
-            greedy_fill: None,
-            attributes: None,
-            weapon_set_split: None,
-            spec: current_spec,
-            tree_legality: legality,
-            written_spec_path: None,
-            timings_ms: timings,
-        });
-    }
 
     let mut greedy_res: Option<GreedyFillResult> = None;
     let mut attr_res: Option<AttributeSolverResult> = None;
@@ -1331,11 +1828,48 @@ pub fn solve_tree_with_supervisor(
                 &ws_opts,
             )
             .context("Stage 5 weapon-set split failed")?;
+            let added_generic_attr = split.applied
+                && split.moves.iter().any(|m| {
+                    m.added_nodes
+                        .iter()
+                        .any(|&nid| graph.node(nid).is_some_and(|n| n.is_generic_attribute))
+                });
             current_spec = split.spec.clone();
             ws_res = Some(split);
             timings.weapon_set_split_ms = t_ws.elapsed().as_millis() as u64;
+
+            // Re-run Stage 4 attribute solver if Stage 5 allocated new generic attribute nodes (M14).
+            if added_generic_attr && !opts.skip_attributes {
+                let t_attr2 = Instant::now();
+                let attr_cfg = AttributeSolverConfig {
+                    strict_ws_pool: opts.strict_ws_pool,
+                    ..Default::default()
+                };
+                let solved_attrs = solve_attributes(
+                    graph,
+                    &current_spec,
+                    milestone_profile,
+                    guardrail_profile,
+                    keys,
+                    sup,
+                    &attr_cfg,
+                )
+                .context("post-Stage-5 attribute assignment failed")?;
+                current_spec = solved_attrs.spec.clone();
+                attr_res = Some(solved_attrs);
+                timings.attributes_ms += t_attr2.elapsed().as_millis() as u64;
+            }
         }
     }
+
+    // Persist connected allocation order for milestone prefix staging (M15).
+    finalize_allocation_order(
+        graph,
+        &mut current_spec,
+        Some(&backbone),
+        greedy_res.as_ref(),
+        opts.strict_ws_pool,
+    );
 
     // Mandatory final §6.4 legality check + Tier C verification
     let final_grants =
@@ -1399,6 +1933,7 @@ pub fn run_solve_tree(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<SolveTreeReport> {
+    validate_exploration_noise(opts.exploration_noise)?;
     let (source, input_format, spec) = load_buildspec_input(input, opts.milestone.as_deref())?;
     let graph = PassiveGraph::load_from_workspace(paths)?;
     let db = open_index_db(paths)?;
@@ -1448,6 +1983,7 @@ pub fn optimize_spec_with_supervisor(
     base_spec: &BuildSpec,
     opts: &OptimizeOptions,
 ) -> Result<OptimizeReport> {
+    validate_exploration_noise(opts.exploration_noise)?;
     let total_started = Instant::now();
     let mut timings = PipelineTimingsMs::default();
     if let Some(b) = sup.boot_info() {
@@ -1479,6 +2015,68 @@ pub fn optimize_spec_with_supervisor(
     let mut working_spec = base_spec.clone();
     merge_extra_required(&mut working_spec, &opts.extra_required);
     let mut notes: Vec<String> = Vec::new();
+
+    // -----------------------------------------------------------------------
+    // Stage 0 — Preflight Tier C load + Pass 1 `engine_unverified` gate BEFORE Stage 1 (H20)
+    // -----------------------------------------------------------------------
+    let t_pre = Instant::now();
+    let preflight_spec = build_preflight_spec_for_pass1(
+        graph,
+        &working_spec,
+        &milestone_ctx,
+        opts.ascendancy_mode,
+        &opts.blocked_nodes,
+        opts.strict_ws_pool,
+    )
+    .context("Stage 0 preflight backbone preparation failed")?;
+    let preflight_pass1 =
+        run_preflight_pass1_check(sup, graph, db, &preflight_spec, &milestone_ctx)?;
+    timings.preflight_ms = t_pre.elapsed().as_millis() as u64;
+
+    if preflight_pass1.engine_unverified && !opts.allow_unverified {
+        let grants = EngineTreeGrants::infer_from_tree_with_strict(
+            graph,
+            &preflight_spec,
+            opts.strict_ws_pool,
+        );
+        let legality = validate_tree(graph, &preflight_spec, &milestone_ctx, &grants);
+        timings.total_ms = total_started.elapsed().as_millis() as u64;
+        return Ok(OptimizeReport {
+            passed: false,
+            audit_passed: false,
+            clear_dps_floor_met: false,
+            engine_unverified: true,
+            aborted_reason: Some(format_unverified_abort_reason(&preflight_pass1)),
+            input: source,
+            input_format,
+            profile: effective_profile_name.to_string(),
+            milestone: effective_milestone.to_string(),
+            seed: opts.seed,
+            upstream,
+            worker: worker_hello,
+            preflight_pass1: Some(preflight_pass1),
+            ascendancy: None,
+            backbone: None,
+            greedy_fill: None,
+            attributes: None,
+            weapon_set_split: None,
+            anoint: None,
+            starter_attribute_reconciled: false,
+            final_audit: None,
+            objective: None,
+            spec: preflight_spec,
+            tree_legality: legality,
+            written_spec_path: None,
+            timings_ms: timings,
+            notes,
+        });
+    }
+    if preflight_pass1.engine_unverified && opts.allow_unverified {
+        notes.push(
+            "proceeding with --allow-unverified despite Pass 1 engine_unverified flag; results are exploratory and will fail final audit"
+                .to_string(),
+        );
+    }
 
     // -----------------------------------------------------------------------
     // Stage 1 — Ascendancy (§6.10 step 1)
@@ -1517,63 +2115,11 @@ pub fn optimize_spec_with_supervisor(
         .context("Stage 2 KMB Steiner backbone failed")?;
     let backbone_spec = backbone.apply_to_spec(&working_spec, graph);
     timings.steiner_backbone_ms = t_steiner.elapsed().as_millis() as u64;
-
-    // -----------------------------------------------------------------------
-    // Preflight Tier C load + Pass 1 `engine_unverified` gate (§6.6)
-    // -----------------------------------------------------------------------
-    let t_pre = Instant::now();
-    let backbone_xml = buildspec_to_xml(&backbone_spec, &milestone_ctx)
-        .context("failed to render Stage 2 Steiner backbone XML")?;
-    let backbone_load = sup
-        .load_xml(&backbone_xml)
-        .context("Stage 2 Steiner backbone failed Tier C load (APPLIED_STATE_MISMATCH)")?;
-    let preflight_pass1 =
-        run_pass1_coverage(&backbone_spec, &backbone_load.applied_state.coverage, graph, db)?;
-    timings.preflight_ms = t_pre.elapsed().as_millis() as u64;
-
-    if preflight_pass1.engine_unverified && !opts.allow_unverified {
-        let grants = EngineTreeGrants::infer_from_tree_with_strict(
-            graph,
-            &backbone_spec,
-            opts.strict_ws_pool,
-        );
-        let legality = validate_tree(graph, &backbone_spec, &milestone_ctx, &grants);
-        timings.total_ms = total_started.elapsed().as_millis() as u64;
-        return Ok(OptimizeReport {
-            passed: false,
-            audit_passed: false,
-            clear_dps_floor_met: false,
-            engine_unverified: true,
-            aborted_reason: Some(format_unverified_abort_reason(&preflight_pass1)),
-            input: source,
-            input_format,
-            profile: effective_profile_name.to_string(),
-            milestone: effective_milestone.to_string(),
-            seed: opts.seed,
-            upstream,
-            worker: worker_hello,
-            preflight_pass1: Some(preflight_pass1),
-            ascendancy: Some(asc_report),
-            backbone: Some(backbone),
-            greedy_fill: None,
-            attributes: None,
-            weapon_set_split: None,
-            anoint: None,
-            starter_attribute_reconciled: false,
-            final_audit: None,
-            objective: None,
-            spec: backbone_spec,
-            tree_legality: legality,
-            written_spec_path: None,
-            timings_ms: timings,
-            notes,
-        });
-    }
-    if preflight_pass1.engine_unverified && opts.allow_unverified {
-        notes.push(
-            "proceeding with --allow-unverified despite Pass 1 engine_unverified flag; results are exploratory and will fail final audit"
-                .to_string(),
-        );
+    if !backbone.omitted_jewel_sockets.is_empty() {
+        notes.push(format!(
+            "omitted non-required user jewel socket(s) {:?} during Stage 2 backbone due to insufficient passive point budget",
+            backbone.omitted_jewel_sockets
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -1615,7 +2161,7 @@ pub fn optimize_spec_with_supervisor(
         strict_ws_pool: opts.strict_ws_pool,
         ..Default::default()
     };
-    let attr_res = solve_attributes(
+    let mut attr_res = solve_attributes(
         graph,
         &current_spec,
         milestone_profile,
@@ -1651,10 +2197,42 @@ pub fn optimize_spec_with_supervisor(
             &ws_opts,
         )
         .context("Stage 5 weapon-set split failed")?;
+        let added_generic_attr = split.applied
+            && split.moves.iter().any(|m| {
+                m.added_nodes
+                    .iter()
+                    .any(|&nid| graph.node(nid).is_some_and(|n| n.is_generic_attribute))
+            });
         current_spec = split.spec.clone();
         timings.weapon_set_split_ms = t_ws.elapsed().as_millis() as u64;
+
+        // Re-run Stage 4 attribute solver if Stage 5 added new generic attribute nodes (M14).
+        if added_generic_attr {
+            let t_attr2 = Instant::now();
+            attr_res = solve_attributes(
+                graph,
+                &current_spec,
+                milestone_profile,
+                guardrail_profile,
+                keys,
+                sup,
+                &attr_cfg,
+            )
+            .context("post-Stage-5 attribute assignment failed")?;
+            current_spec = attr_res.spec.clone();
+            timings.attributes_ms += t_attr2.elapsed().as_millis() as u64;
+        }
         Some(split)
     };
+
+    // Persist connected allocation order for milestone prefix staging (M15).
+    finalize_allocation_order(
+        graph,
+        &mut current_spec,
+        Some(&backbone),
+        Some(&fill),
+        opts.strict_ws_pool,
+    );
 
     // -----------------------------------------------------------------------
     // Stage 6 — Anoint proposal (§6.10 step 6)
@@ -1715,10 +2293,9 @@ pub fn optimize_spec_with_supervisor(
     )
     .context("Stage 7 final Tier C audit failed")?;
 
-    // Starter-gear attribute reconciliation: if target gear passed Pass 4/5/6 and only Pass 3
-    // starter gear failed on attribute requirements (because Stage 4 spent surplus generic
-    // attribute nodes on target gear), re-solve generic attributes against starter gear and accept
-    // only if the full audit strictly improves.
+    // Starter-gear attribute reconciliation (M14): if target gear passed Pass 4/5/6 and only Pass 3
+    // starter gear failed on attribute requirements, run joint target+starter reconciliation so
+    // fixing starter gear never introduces target-gear deficits or breaks target passes.
     let mut starter_attribute_reconciled = false;
     if !final_audit.passed
         && attr_res.generic_nodes_count > 0
@@ -1731,18 +2308,17 @@ pub fn optimize_spec_with_supervisor(
             starter_profiles,
             db,
         )?;
-        if let Ok(starter_attrs) = solve_attributes(
+        if let Ok(joint) = solve_attributes_joint(
             graph,
+            &current_spec,
             &starter_gen.starter_spec,
             milestone_profile,
             guardrail_profile,
             keys,
             sup,
             &attr_cfg,
-        ) {
-            let mut reconciled = current_spec.clone();
-            reconciled.tree.attributes = starter_attrs.spec.tree.attributes;
-            if let Ok(re_audit) = audit_spec_with_supervisor(
+        ) && joint.accepted
+            && let Ok(re_audit) = audit_spec_with_supervisor(
                 paths,
                 sup,
                 graph,
@@ -1753,22 +2329,25 @@ pub fn optimize_spec_with_supervisor(
                 starter_profiles,
                 source.clone(),
                 input_format,
-                &reconciled,
+                &joint.spec,
                 &audit_opts,
-            ) {
-                let prev_errors = count_audit_errors(&final_audit);
-                let new_errors = count_audit_errors(&re_audit);
-                if (re_audit.passed && !final_audit.passed)
-                    || (re_audit.tree_legality.legal && new_errors < prev_errors)
-                {
-                    current_spec = reconciled;
-                    final_audit = re_audit;
-                    starter_attribute_reconciled = true;
-                    notes.push(
-                        "reconciled generic attribute assignments so both starter gear (Pass 3) and target gear satisfy requirements"
-                            .to_string(),
-                    );
-                }
+            )
+        {
+            let target_ok_before = audit_target_passes_ok(&final_audit);
+            let target_ok_after = audit_target_passes_ok(&re_audit);
+            let prev_errors = count_audit_errors(&final_audit);
+            let new_errors = count_audit_errors(&re_audit);
+            if re_audit.tree_legality.legal
+                && (!target_ok_before || target_ok_after)
+                && ((re_audit.passed && !final_audit.passed) || new_errors < prev_errors)
+            {
+                current_spec = joint.spec;
+                final_audit = re_audit;
+                starter_attribute_reconciled = true;
+                notes.push(
+                    "jointly reconciled generic attribute assignments so both starter gear (Pass 3) and target gear satisfy requirements"
+                        .to_string(),
+                );
             }
         }
     }
@@ -1897,6 +2476,7 @@ pub fn run_optimize(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<OptimizeReport> {
+    validate_exploration_noise(opts.exploration_noise)?;
     let (source, input_format, spec) = load_buildspec_input(input, opts.milestone.as_deref())?;
     let graph = PassiveGraph::load_from_workspace(paths)?;
     let db = open_index_db(paths)?;
@@ -2044,6 +2624,261 @@ pub fn run_sensitivity_service(
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+fn validate_exploration_noise(noise: f64) -> Result<()> {
+    if !noise.is_finite() || !(0.0..=0.25).contains(&noise) {
+        bail!("invalid exploration_noise {noise}: must be finite and within 0.0..=0.25");
+    }
+    Ok(())
+}
+
+fn build_preflight_spec_for_pass1(
+    graph: &PassiveGraph,
+    working_spec: &BuildSpec,
+    milestone_ctx: &MilestoneContext,
+    ascendancy_mode: AscendancyMode,
+    blocked_nodes: &BTreeSet<u32>,
+    strict_ws_pool: bool,
+) -> Result<BuildSpec> {
+    let mut pre = working_spec.clone();
+    if ascendancy_mode == AscendancyMode::Enumerate
+        && !pre.character.ascendancy.trim().is_empty()
+        && let Some(asc_info) = graph.ascendancy(&pre.character.ascendancy)
+    {
+        let req_set: BTreeSet<u32> = pre.tree.required.iter().copied().collect();
+        pre.tree.nodes.retain(|&nid| {
+            req_set.contains(&nid)
+                || graph
+                    .node(nid)
+                    .is_none_or(|n| !graph.node_belongs_to_ascendancy(n, asc_info))
+        });
+    }
+
+    let alloc_set: BTreeSet<u32> = pre
+        .tree
+        .nodes
+        .iter()
+        .chain(pre.tree.weapon_set_1.iter())
+        .chain(pre.tree.weapon_set_2.iter())
+        .chain(pre.tree.weapon_set_3.iter())
+        .copied()
+        .collect();
+    let has_all_required = pre.tree.required.iter().all(|id| alloc_set.contains(id));
+    let mut result_spec = if has_all_required
+        && validate_tree(
+            graph,
+            &pre,
+            milestone_ctx,
+            &EngineTreeGrants::infer_from_tree_with_strict(graph, &pre, strict_ws_pool),
+        )
+        .legal
+    {
+        pre
+    } else {
+        let steiner_opts = SteinerOptions {
+            blocked_nodes: blocked_nodes.clone(),
+            preserve_existing_ascendancy: ascendancy_mode == AscendancyMode::FromSpec,
+            strict_ws_pool,
+            enforce_budget: true,
+            ..Default::default()
+        };
+        let backbone = solve_steiner_backbone(graph, &pre, milestone_ctx, &steiner_opts)?;
+        backbone.apply_to_spec(&pre, graph)
+    };
+
+    let result_grants =
+        EngineTreeGrants::infer_from_tree_with_strict(graph, &result_spec, strict_ws_pool);
+    if ascendancy_mode == AscendancyMode::Enumerate && !result_grants.additional_weapon_set {
+        // When `Enumerate` temporarily strips non-required ascendancy nodes (e.g. `Manifold Master`
+        // `50042`), defer Weapon Set 3 slot validation to Stage 1 enumeration instead of failing
+        // Stage 0 PoB2 XML load.
+        result_spec.items.retain(|it| {
+            !matches!(it.slot.as_deref(), Some("Weapon 1 Set 3" | "Weapon 2 Set 3"))
+        });
+        result_spec.tree.weapon_set_3.clear();
+    }
+    Ok(result_spec)
+}
+
+fn run_preflight_pass1_check(
+    sup: &mut PobSupervisor,
+    graph: &PassiveGraph,
+    db: &IndexDb,
+    preflight_spec: &BuildSpec,
+    milestone_ctx: &MilestoneContext,
+) -> Result<Pass1CoverageReport> {
+    if let Some(msg) = crate::guardrails::pass1_coverage::check_charm_limit_violation(preflight_spec) {
+        let total_passives = preflight_spec.tree.nodes.len()
+            + preflight_spec.tree.weapon_set_1.len()
+            + preflight_spec.tree.weapon_set_2.len()
+            + preflight_spec.tree.weapon_set_3.len();
+        let total_items = preflight_spec
+            .items
+            .iter()
+            .filter(|it| {
+                it.slot.as_deref().is_some_and(|s| !s.is_empty())
+                    || preflight_spec.tree.jewels.values().any(|k| k == &it.key)
+            })
+            .count();
+        let total_gems = preflight_spec
+            .skills
+            .iter()
+            .filter(|g| g.enabled)
+            .map(|g| g.gems.iter().filter(|gem| gem.enabled).count())
+            .sum();
+        let finding = crate::guardrails::AuditFinding::error(
+            1,
+            "ENGINE_LIMIT_CHARMS_OVER_3",
+            msg,
+        );
+        return Ok(Pass1CoverageReport {
+            passed: false,
+            engine_unverified: true,
+            total_passives,
+            total_items,
+            total_gems,
+            passive_issues: Vec::new(),
+            item_issues: Vec::new(),
+            gem_issues: Vec::new(),
+            core_mechanics: Vec::new(),
+            engine_limits_hit: vec![finding.message.clone()],
+            findings: vec![finding],
+        });
+    }
+
+    let preflight_xml = buildspec_to_xml(preflight_spec, milestone_ctx)
+        .context("failed to render Stage 0 preflight BuildSpec XML")?;
+    let preflight_load = sup
+        .load_xml(&preflight_xml)
+        .context("Stage 0 preflight failed Tier C load (APPLIED_STATE_MISMATCH)")?;
+    run_pass1_coverage(
+        preflight_spec,
+        &preflight_load.applied_state.coverage,
+        graph,
+        db,
+    )
+}
+
+fn finalize_allocation_order(
+    graph: &PassiveGraph,
+    spec: &mut BuildSpec,
+    backbone: Option<&SteinerBackbone>,
+    fill: Option<&GreedyFillResult>,
+    strict_ws_pool: bool,
+) {
+    let grants = EngineTreeGrants::infer_from_tree_with_strict(graph, spec, strict_ws_pool);
+    let mut main_roots: BTreeSet<u32> = BTreeSet::new();
+    if let Some(cls) = graph.class(&spec.character.class) {
+        main_roots.insert(cls.start_node_id);
+    }
+    for &alt in &grants.alternate_class_start_nodes {
+        if graph.node(alt).is_some_and(PassiveNode::is_class_start) {
+            main_roots.insert(alt);
+        }
+    }
+    let ws_non_zero: BTreeSet<u32> = spec
+        .tree
+        .weapon_set_1
+        .iter()
+        .chain(spec.tree.weapon_set_2.iter())
+        .chain(spec.tree.weapon_set_3.iter())
+        .copied()
+        .collect();
+    let set0_main_nodes: BTreeSet<u32> = spec
+        .tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            !ws_non_zero.contains(&nid)
+                && graph
+                    .node(nid)
+                    .is_some_and(|n| n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted)
+        })
+        .collect();
+
+    if set0_main_nodes.is_empty() {
+        spec.tree.allocation_order.clear();
+        return;
+    }
+
+    // Build preference order: backbone BFS -> greedy fill order -> remaining Set 0 BFS.
+    let mut preferred: Vec<u32> = Vec::with_capacity(set0_main_nodes.len());
+    let mut pref_seen: BTreeSet<u32> = BTreeSet::new();
+
+    let bfs_order_from_roots = |subset: &BTreeSet<u32>| -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut vis = BTreeSet::new();
+        let mut q: VecDeque<u32> = main_roots.iter().copied().collect();
+        while let Some(u) = q.pop_front() {
+            let mut nbrs = graph.neighbors(u).to_vec();
+            nbrs.sort_unstable();
+            for v in nbrs {
+                if subset.contains(&v) && vis.insert(v) {
+                    out.push(v);
+                    q.push_back(v);
+                }
+            }
+        }
+        out
+    };
+
+    if let Some(bb) = backbone {
+        let bb_subset: BTreeSet<u32> = bb
+            .main_nodes
+            .iter()
+            .copied()
+            .filter(|id| set0_main_nodes.contains(id))
+            .collect();
+        for id in bfs_order_from_roots(&bb_subset) {
+            if pref_seen.insert(id) {
+                preferred.push(id);
+            }
+        }
+    }
+    if let Some(f) = fill {
+        for &id in &f.allocation_order {
+            if set0_main_nodes.contains(&id) && pref_seen.insert(id) {
+                preferred.push(id);
+            }
+        }
+    }
+    for id in bfs_order_from_roots(&set0_main_nodes) {
+        if pref_seen.insert(id) {
+            preferred.push(id);
+        }
+    }
+
+    // Emit nodes while guaranteeing every prefix is connected to `main_roots`.
+    let mut frontier: BTreeSet<u32> = main_roots;
+    let mut remaining = preferred;
+    let mut ordered: Vec<u32> = Vec::with_capacity(set0_main_nodes.len());
+    while !remaining.is_empty() {
+        let mut picked_idx: Option<usize> = None;
+        for (idx, &nid) in remaining.iter().enumerate() {
+            if graph.neighbors(nid).iter().any(|nbr| frontier.contains(nbr)) {
+                picked_idx = Some(idx);
+                break;
+            }
+        }
+        let idx = picked_idx.unwrap_or(0);
+        let nid = remaining.remove(idx);
+        frontier.insert(nid);
+        ordered.push(nid);
+    }
+
+    spec.tree.allocation_order = ordered;
+}
+
+fn audit_target_passes_ok(audit: &AuditReport) -> bool {
+    !audit.engine_unverified
+        && audit.tree_legality.legal
+        && audit.pass1_coverage.as_ref().is_some_and(|p| p.passed)
+        && audit.pass2_config.as_ref().is_some_and(|p| p.passed)
+        && audit.pass4_survivability.as_ref().is_some_and(|p| p.passed)
+        && audit.pass5_resources.as_ref().is_some_and(|p| p.passed)
+        && audit.pass6_playability.as_ref().is_some_and(|p| p.passed)
+}
 
 fn open_index_db(paths: &WorkspacePaths) -> Result<IndexDb> {
     IndexDb::open_readonly(&default_db_path(paths)).with_context(|| {

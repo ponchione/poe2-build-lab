@@ -17,13 +17,13 @@ use poe2lab::guardrails::{
 use poe2lab::optimizer::{
     AnointOptions, AscendancyMode, GreedyFillConfig, ObjectiveMetrics, OptimizeOptions,
     SensitivityOptions, SolveTreeOptions, SupportRankOptions, boss_scoring_spec, greedy_fill,
-    optimize_spec_with_supervisor, rank_supports, run_sensitivity_report,
-    solve_tree_with_supervisor, write_buildspec_file,
+    optimize_spec_with_supervisor, rank_supports, run_optimize, run_sensitivity_report,
+    run_solve_tree, solve_tree_with_supervisor, write_buildspec_file,
 };
 use poe2lab::pob::PobSupervisor;
 use poe2lab::tree::{
-    EngineTreeGrants, PassiveGraph, WeaponSetSplitOptions, enumerate_set0_leaf_branches,
-    validate_tree,
+    EngineTreeGrants, PassiveGraph, ViolationCode, WeaponSetSplitOptions,
+    enumerate_set0_leaf_branches, validate_tree,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1463,4 +1463,514 @@ fn bench_single_worker_full_pipeline_and_sa_entry_criteria() {
     );
 
     let _ = sup.shutdown();
+}
+
+fn assert_connected_allocation_order(graph: &PassiveGraph, spec: &BuildSpec, strict_ws_pool: bool) {
+    let grants = EngineTreeGrants::infer_from_tree_with_strict(graph, spec, strict_ws_pool);
+    let mut main_roots: BTreeSet<u32> = BTreeSet::new();
+    let cls = graph.class(&spec.character.class).expect("valid class");
+    main_roots.insert(cls.start_node_id);
+    for &alt in &grants.alternate_class_start_nodes {
+        if graph
+            .node(alt)
+            .is_some_and(poe2lab::tree::PassiveNode::is_class_start)
+        {
+            main_roots.insert(alt);
+        }
+    }
+
+    let ws_non_zero: BTreeSet<u32> = spec
+        .tree
+        .weapon_set_1
+        .iter()
+        .chain(spec.tree.weapon_set_2.iter())
+        .chain(spec.tree.weapon_set_3.iter())
+        .copied()
+        .collect();
+    let expected_set0_main: BTreeSet<u32> = spec
+        .tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&id| {
+            !ws_non_zero.contains(&id)
+                && graph
+                    .node(id)
+                    .is_some_and(|n| n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted)
+        })
+        .collect();
+
+    assert_eq!(
+        spec.tree.allocation_order.len(),
+        expected_set0_main.len(),
+        "M15: allocation_order length ({}) must match Set-0 main node count ({})",
+        spec.tree.allocation_order.len(),
+        expected_set0_main.len()
+    );
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    let mut frontier: BTreeSet<u32> = main_roots;
+    for (idx, &nid) in spec.tree.allocation_order.iter().enumerate() {
+        assert!(
+            expected_set0_main.contains(&nid),
+            "M15: allocation_order[{idx}]={nid} is not a Set-0 main node"
+        );
+        assert!(
+            seen.insert(nid),
+            "M15: duplicate node {nid} in allocation_order"
+        );
+        assert!(
+            graph.neighbors(nid).iter().any(|nbr| frontier.contains(nbr)),
+            "M15: prefix ending at allocation_order[{idx}]={nid} is disconnected from frontier"
+        );
+        frontier.insert(nid);
+    }
+}
+
+#[test]
+fn test_f10_c13_duelist1_ascendancy_enumeration_and_rule5b() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+    let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open poe2.db");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output_keys.json");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
+    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails.toml");
+    let starter_profiles =
+        StarterGearProfileFile::load_from_workspace(&paths).expect("load starter_gear.toml");
+
+    // Strip ascendancy nodes from Duelist1 fixture (`Master at Arms`) so Stage 1 Enumerate
+    // explores full Duelist1 skeletons + variant/MC-option/Weapon Mastery combinations at default
+    // `max_candidates = 64` without crashing or violating Rule 5b WeaponMasteryLimit!
+    let mut duelist = load_fixture_spec("tests/fixtures/regress/duelist_maa_triset.toml");
+    duelist.meta.milestone = "endgame".to_string();
+    let asc_duelist = graph.ascendancy("Duelist1").unwrap();
+    duelist.tree.nodes.retain(|&nid| {
+        graph
+            .node(nid)
+            .is_none_or(|n| !graph.node_belongs_to_ascendancy(n, asc_duelist))
+    });
+    duelist.tree.required = vec![11753];
+    duelist.tree.weapon_set_1.clear();
+    duelist.tree.weapon_set_2.clear();
+    duelist.tree.weapon_set_3.clear();
+    duelist.tree.attributes.int.retain(|id| duelist.tree.nodes.contains(id));
+    duelist.tree.attributes.str.retain(|id| duelist.tree.nodes.contains(id));
+    duelist.tree.attributes.dex.retain(|id| duelist.tree.nodes.contains(id));
+
+    let mut sup = spawn_supervisor();
+
+    // Case 1: Full Duelist1 enumeration (`include_unverified_ascendancy = true`, `max_candidates = 64`).
+    let rep_full = solve_tree_with_supervisor(
+        &paths,
+        &mut sup,
+        &graph,
+        &db,
+        &keys,
+        &milestones,
+        &guardrails,
+        &starter_profiles,
+        "duelist_maa_triset.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &duelist,
+        &SolveTreeOptions {
+            ascendancy_mode: AscendancyMode::Enumerate,
+            include_unverified_ascendancy: true,
+            backbone_only: true,
+            allow_unverified: true,
+            ..Default::default()
+        },
+    )
+    .expect("C13: Duelist1 --enumerate-ascendancy must not crash or fail to enumerate");
+
+    assert!(rep_full.solved);
+    assert!(
+        rep_full.tree_legality.legal,
+        "C13: Duelist1 enumerated tree must satisfy all legality rules (incl Rule 5b WeaponMasteryLimit): {:?}",
+        rep_full.tree_legality.violations
+    );
+    assert!(!rep_full
+        .tree_legality
+        .has_code(ViolationCode::WeaponMasteryLimitExceeded));
+    let asc_rep = rep_full
+        .ascendancy
+        .as_ref()
+        .expect("Stage 1 ascendancy report");
+    assert_eq!(asc_rep.ascendancy_id, "Duelist1");
+    assert!(
+        asc_rep.candidates_enumerated > 0 && asc_rep.candidates_enumerated <= 64,
+        "expected 1..=64 Duelist1 candidates, got {}",
+        asc_rep.candidates_enumerated
+    );
+    assert!(asc_rep.candidates_evaluated > 0);
+    assert!(asc_rep.points_used > 0 && asc_rep.points_used <= 8);
+    let mastery_count = asc_rep
+        .selected_nodes
+        .iter()
+        .filter(|&&id| {
+            graph
+                .node(id)
+                .is_some_and(|n| n.name.starts_with("Weapon Mastery:"))
+        })
+        .count();
+    let max_masteries = if rep_full.tree_legality.budget.additional_weapon_set {
+        3
+    } else {
+        2
+    };
+    assert!(
+        mastery_count <= max_masteries,
+        "Rule 5b: selected {mastery_count} Weapon Mastery nodes, max {max_masteries}"
+    );
+
+    // Case 2: Default verified-only (`include_unverified_ascendancy = false`) with `50042` kept
+    // in `tree.required` (matching fixture) handles unverified sibling nodes cleanly.
+    let mut duelist_req50042 = duelist;
+    duelist_req50042.tree.required = vec![11753, 50042];
+    let rep_verified = solve_tree_with_supervisor(
+        &paths,
+        &mut sup,
+        &graph,
+        &db,
+        &keys,
+        &milestones,
+        &guardrails,
+        &starter_profiles,
+        "duelist_maa_triset.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &duelist_req50042,
+        &SolveTreeOptions {
+            ascendancy_mode: AscendancyMode::Enumerate,
+            include_unverified_ascendancy: false,
+            backbone_only: true,
+            allow_unverified: true,
+            ..Default::default()
+        },
+    )
+    .expect("C13: Duelist1 verified-only enumeration must also complete cleanly");
+    assert!(rep_verified.solved);
+    assert!(rep_verified.tree_legality.legal);
+
+    let _ = sup.shutdown();
+}
+
+#[test]
+fn test_f10_h14_lv92_full_115pt_1ws_2ws_and_witchhunter_weapon_master_and_m15_alloc_order() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+    let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open poe2.db");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output_keys.json");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
+    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails.toml");
+    let starter_profiles =
+        StarterGearProfileFile::load_from_workspace(&paths).expect("load starter_gear.toml");
+
+    let mut sup = spawn_supervisor();
+    let tmp = tempdir().expect("tempdir");
+
+    // -----------------------------------------------------------------------
+    // A. H14 + M15: Lv92 1-WS Warrior spends FULL 115 points (default `strict_ws_pool = false`)
+    //    and persists connected `spec.tree.allocation_order` (including in `--out` TOML!).
+    // -----------------------------------------------------------------------
+    let mut lv92_1ws = clean_act6_warrior_required_only_spec();
+    lv92_1ws.meta.milestone = "endgame".to_string();
+    lv92_1ws.character.level = 92; // 91 + Q=24 = 115 total points!
+    let out_1ws = tmp.path().join("lv92_1ws_solved.toml");
+    let rep_1ws = solve_tree_with_supervisor(
+        &paths,
+        &mut sup,
+        &graph,
+        &db,
+        &keys,
+        &milestones,
+        &guardrails,
+        &starter_profiles,
+        "lv92_1ws.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &lv92_1ws,
+        &SolveTreeOptions {
+            seed: 1,
+            max_bundle_cost: 6,
+            max_candidates_per_step: Some(16),
+            out_spec_path: Some(out_1ws.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("H14 Lv92 1-WS solve_tree");
+
+    assert!(rep_1ws.solved);
+    assert!(rep_1ws.tree_legality.legal);
+    assert!(!rep_1ws.tree_legality.budget.strict_ws_pool);
+    assert_eq!(
+        rep_1ws.tree_legality.budget.total_points_used, 115,
+        "H14: Lv92 1-WS must spend full 115 passive points (not capped at 91!)"
+    );
+    assert_eq!(rep_1ws.tree_legality.budget.main_set0_used, 115);
+    assert_connected_allocation_order(&graph, &rep_1ws.spec, false);
+    let reloaded_1ws = BuildSpec::from_file(&out_1ws).expect("reload M15 output spec");
+    assert_eq!(
+        reloaded_1ws.tree.allocation_order, rep_1ws.spec.tree.allocation_order,
+        "M15: allocation_order must be persisted verbatim to --out file"
+    );
+
+    // -----------------------------------------------------------------------
+    // B. H14 + M15: Lv92 2-WS Shadow spends FULL 115 points (`main + max_ws == 115`)
+    //    and persists connected `allocation_order` covering Set-0 main tree post Stage 5.
+    // -----------------------------------------------------------------------
+    let mut lv92_2ws = load_fixture_spec("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    if let Some(wand2) = lv92_2ws.items.iter_mut().find(|it| it.key == "wand-ws2") {
+        wand2.raw.push_str("+24 to Intelligence\n");
+    }
+    lv92_2ws.tree.nodes.clear();
+    lv92_2ws.tree.weapon_set_1.clear();
+    lv92_2ws.tree.weapon_set_2.clear();
+    lv92_2ws.tree.required = vec![34300, 42151];
+
+    let rep_2ws = solve_tree_with_supervisor(
+        &paths,
+        &mut sup,
+        &graph,
+        &db,
+        &keys,
+        &milestones,
+        &guardrails,
+        &starter_profiles,
+        "lv92_2ws.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &lv92_2ws,
+        &SolveTreeOptions {
+            seed: 2,
+            max_bundle_cost: 6,
+            max_candidates_per_step: Some(12),
+            run_weapon_set_split: true,
+            allow_unverified: true,
+            weapon_set_split_options: WeaponSetSplitOptions {
+                max_rounds: 6,
+                max_branch_size: 4,
+                max_expansion_candidates_per_set: 16,
+                max_paired_branches: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("H14 Lv92 2-WS solve_tree");
+
+    assert!(rep_2ws.solved);
+    assert!(rep_2ws.tree_legality.legal);
+    assert_eq!(
+        rep_2ws.tree_legality.budget.total_points_used, 115,
+        "H14: Lv92 2-WS must spend full 115 passive points (`main_set0={} + max_ws={}`)",
+        rep_2ws.tree_legality.budget.main_set0_used,
+        rep_2ws.tree_legality.budget.max_weapon_set_used
+    );
+    assert_connected_allocation_order(&graph, &rep_2ws.spec, false);
+
+    // -----------------------------------------------------------------------
+    // C. H14: Witchhunter (`Mercenary2`) `Weapon Master` (`8272`, C=100, ws_cap=124) solve!
+    // -----------------------------------------------------------------------
+    let mut wh = lv92_1ws;
+    wh.character.class = "Mercenary".to_string();
+    wh.character.ascendancy = "Mercenary2".to_string();
+    wh.meta.core_mechanics = vec!["passive:8272".to_string()];
+    wh.tree.required = vec![8272];
+    wh.items.push(ItemSpec {
+        key: "mace-ws2".to_string(),
+        slot: Some("Weapon 1 Swap".to_string()),
+        raw: "Rarity: RARE\nDoom Breaker\nTorment Club\nQuality: 10\nImplicits: 0\n95% increased Physical Damage\nAdds 16 to 28 Physical Damage\n14% increased Attack Speed\n"
+            .to_string(),
+        active: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+    });
+    if let Some(amulet) = wh.items.iter_mut().find(|it| it.key == "amulet") {
+        amulet
+            .raw
+            .push_str("\n+35 to all Attributes\n+25% to all Elemental Resistances\n");
+    }
+
+    let rep_wh = solve_tree_with_supervisor(
+        &paths,
+        &mut sup,
+        &graph,
+        &db,
+        &keys,
+        &milestones,
+        &guardrails,
+        &starter_profiles,
+        "witchhunter_wm.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &wh,
+        &SolveTreeOptions {
+            seed: 3,
+            max_bundle_cost: 6,
+            max_candidates_per_step: Some(12),
+            run_weapon_set_split: true,
+            ..Default::default()
+        },
+    )
+    .expect("H14 Witchhunter Weapon Master solve");
+
+    assert!(rep_wh.solved);
+    assert!(
+        rep_wh.tree_legality.legal,
+        "Witchhunter solve must stay strictly legal: {:?}",
+        rep_wh.tree_legality.violations
+    );
+    assert_eq!(rep_wh.tree_legality.budget.converted_ws_points, 100);
+    assert_eq!(rep_wh.tree_legality.budget.weapon_set_cap, 124);
+    assert_eq!(
+        rep_wh.tree_legality.budget.total_points_used, 115,
+        "Witchhunter Weapon Master must spend full 115 passive points under default strict_ws_pool=false"
+    );
+
+    let _ = sup.shutdown();
+}
+
+#[test]
+fn test_f10_h20_pre_stage1_engine_unverified_refusal() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+    let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open poe2.db");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output_keys.json");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
+    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails.toml");
+    let starter_profiles =
+        StarterGearProfileFile::load_from_workspace(&paths).expect("load starter_gear.toml");
+
+    // Shadow fixture has unverified `passive:42151` in `core_mechanics`. Even with
+    // `AscendancyMode::Enumerate`, Pass 1 preflight MUST refuse BEFORE Stage 1 runs!
+    let mut shadow = load_fixture_spec("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    shadow.tree.nodes.clear();
+    shadow.tree.weapon_set_1.clear();
+    shadow.tree.weapon_set_2.clear();
+    shadow.tree.required = vec![34300, 42151];
+
+    let mut sup = spawn_supervisor();
+
+    let solve_rep = solve_tree_with_supervisor(
+        &paths,
+        &mut sup,
+        &graph,
+        &db,
+        &keys,
+        &milestones,
+        &guardrails,
+        &starter_profiles,
+        "shadow_unverified.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &shadow,
+        &SolveTreeOptions {
+            ascendancy_mode: AscendancyMode::Enumerate,
+            allow_unverified: false,
+            ..Default::default()
+        },
+    )
+    .expect("solve_tree preflight refusal");
+    assert!(!solve_rep.solved);
+    assert!(solve_rep.engine_unverified);
+    assert!(solve_rep.aborted_reason.is_some());
+    assert!(
+        solve_rep.ascendancy.is_none(),
+        "H20: engine_unverified refusal must happen BEFORE Stage 1 ascendancy enumeration"
+    );
+    assert!(solve_rep.backbone.is_none());
+    assert!(solve_rep.greedy_fill.is_none());
+    assert!(solve_rep.tree_legality.legal);
+
+    let opt_rep = optimize_spec_with_supervisor(
+        &paths,
+        &mut sup,
+        &graph,
+        &db,
+        &keys,
+        &milestones,
+        &guardrails,
+        &starter_profiles,
+        "shadow_unverified.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &shadow,
+        &OptimizeOptions {
+            ascendancy_mode: AscendancyMode::Enumerate,
+            allow_unverified: false,
+            ..Default::default()
+        },
+    )
+    .expect("optimize preflight refusal");
+    assert!(!opt_rep.passed);
+    assert!(opt_rep.engine_unverified);
+    assert!(opt_rep.aborted_reason.is_some());
+    assert!(
+        opt_rep.ascendancy.is_none(),
+        "H20: optimize must refuse engine_unverified builds BEFORE Stage 1 ascendancy enumeration"
+    );
+    assert!(opt_rep.backbone.is_none());
+    assert!(opt_rep.greedy_fill.is_none());
+    assert!(opt_rep.tree_legality.legal);
+
+    let _ = sup.shutdown();
+}
+
+#[test]
+fn test_f10_m17_exploration_noise_validation_cli_and_lib() {
+    let tmp = tempdir().expect("tempdir");
+    let spec_path = tmp.path().join("warrior_req_only.toml");
+    let warrior = clean_act6_warrior_required_only_spec();
+    write_buildspec_file(&warrior, &spec_path).expect("write temp warrior spec");
+
+    let paths = workspace_paths();
+    let root = &paths.root;
+
+    // 1. CLI rejects negative, >0.25, and NaN exploration_noise for both solve-tree and optimize.
+    for subcmd in ["solve-tree", "optimize"] {
+        for bad in ["-0.05", "0.26", "NaN", "inf"] {
+            let out = Command::new(poe2lab_bin())
+                .current_dir(root)
+                .args([
+                    subcmd,
+                    spec_path.to_str().unwrap(),
+                    "--exploration-noise",
+                    bad,
+                ])
+                .output()
+                .expect("spawn poe2lab CLI");
+            assert!(
+                !out.status.success(),
+                "M17: `{subcmd} --exploration-noise {bad}` must fail validation cleanly"
+            );
+        }
+    }
+
+    // 2. Library entry points validate exploration_noise BEFORE booting worker.
+    for bad in [-0.01_f64, 0.2501_f64, f64::NAN, f64::INFINITY] {
+        let solve_err = run_solve_tree(
+            &paths,
+            spec_path.to_str().unwrap(),
+            &SolveTreeOptions {
+                exploration_noise: bad,
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        assert!(
+            solve_err.is_err(),
+            "M17: run_solve_tree must reject exploration_noise={bad}"
+        );
+
+        let opt_err = run_optimize(
+            &paths,
+            spec_path.to_str().unwrap(),
+            &OptimizeOptions {
+                exploration_noise: bad,
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        assert!(
+            opt_err.is_err(),
+            "M17: run_optimize must reject exploration_noise={bad}"
+        );
+    }
 }

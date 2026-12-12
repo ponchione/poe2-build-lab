@@ -2,7 +2,10 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use poe2lab::buildspec::{AttributeOverrides, BuildSpec, MilestoneContext, buildspec_to_xml};
+use poe2lab::buildspec::{
+    AttributeOverrides, BuildSpec, GemSpec, ItemSpec, MilestoneContext, SkillGroup,
+    buildspec_to_xml,
+};
 use poe2lab::config::WorkspacePaths;
 use poe2lab::guardrails::{
     GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
@@ -11,12 +14,12 @@ use poe2lab::guardrails::{
 use poe2lab::optimizer::{
     AttributeSolverConfig, CandidateTargetKind, GreedyFillConfig, boss_scoring_spec,
     enumerate_candidate_bundles, greedy_fill, measure_clear_primary_none_dps,
-    score_candidate_bundles, solve_attributes,
+    score_candidate_bundles, solve_attributes, solve_attributes_joint,
 };
-use poe2lab::pob::{DeltaNodeAdd, DeltaOverride, PobSupervisor};
+use poe2lab::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, PobSupervisor};
 use poe2lab::tree::{
-    EngineTreeGrants, PassiveGraph, SteinerError, SteinerOptions, solve_kmb_steiner_subgraph,
-    solve_steiner_backbone, validate_tree,
+    EngineTreeGrants, PassiveGraph, SteinerError, SteinerOptions, WeaponSetSplitOptions,
+    optimize_weapon_set_split, solve_kmb_steiner_subgraph, solve_steiner_backbone, validate_tree,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1037,6 +1040,673 @@ fn test_m5_1_core_pipeline_steiner_then_greedy_then_attrs() {
     assert!(load.applied_state.dropped_passives.is_empty());
     assert!(load.applied_state.unassigned_attribute_nodes.is_empty());
     assert!(load.applied_state.unequipped_items.is_empty());
+
+    let _ = sup.shutdown();
+}
+
+#[test]
+fn test_f10_m14_steiner_mc_option_replacement_default_variant_and_jewel_preservation() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
+    let early_maps_ctx = milestones.get("early-maps").unwrap().to_milestone_context();
+    let act1_ctx = milestones.get("act1").unwrap().to_milestone_context();
+
+    // 1. Replacing an existing `isMultipleChoiceOption` (37 -> 1718 under parent 34566 Traditions of Combat).
+    let mut mc_spec = load_fixture_spec("tests/fixtures/regress/duelist_maa_triset.toml");
+    mc_spec
+        .tree
+        .nodes
+        .extend([45394, 30726, 27144, 34566, 37]);
+    mc_spec.tree.nodes.sort_unstable();
+    mc_spec.tree.nodes.dedup();
+    mc_spec.tree.required = vec![11753, 50042, 1718];
+    let endgame_ctx = milestones.get("endgame").unwrap().to_milestone_context();
+    let mc_bb = solve_steiner_backbone(
+        &graph,
+        &mc_spec,
+        &endgame_ctx,
+        &SteinerOptions {
+            preserve_existing_ascendancy: true,
+            ..Default::default()
+        },
+    )
+    .expect("Steiner must legally replace existing MC option 37 with required 1718");
+    let mc_applied = mc_bb.apply_to_spec(&mc_spec, &graph);
+    assert!(mc_applied.tree.nodes.contains(&1718));
+    assert!(
+        !mc_applied.tree.nodes.contains(&37),
+        "old non-required MC option 37 under parent 34566 must be evicted when replacing with 1718"
+    );
+    let mc_grants = EngineTreeGrants::infer_from_tree(&graph, &mc_applied);
+    assert!(
+        validate_tree(&graph, &mc_applied, &endgame_ctx, &mc_grants).legal,
+        "MC replacement backbone must be 100% legal"
+    );
+
+    // 2. Defaulted `isMultipleChoiceVariant` node (30726 with empty `variants`) populates
+    //    `selected_variants` deterministically before main routing.
+    let mut var_spec = load_fixture_spec("tests/fixtures/regress/duelist_maa_triset.toml");
+    var_spec.tree.variants.clear();
+    var_spec.tree.required = vec![11753, 50042, 30726];
+    let var_bb = solve_steiner_backbone(
+        &graph,
+        &var_spec,
+        &early_maps_ctx,
+        &SteinerOptions::default(),
+    )
+    .expect("Steiner with unconfigured multiple-choice variant notable");
+    let var_applied = var_bb.apply_to_spec(&var_spec, &graph);
+    assert!(
+        var_applied.tree.variants.contains_key(&30726),
+        "defaulted variant grant for 30726 should be recorded on applied spec"
+    );
+    let var_grants = EngineTreeGrants::infer_from_tree(&graph, &var_applied);
+    assert!(validate_tree(&graph, &var_applied, &early_maps_ctx, &var_grants).legal);
+
+    // 3. Non-required user jewel preservation vs tight-budget omission tracking.
+    let mut jewel_fit = load_fixture_spec("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    let endgame_ctx = milestones.get("endgame").unwrap().to_milestone_context();
+    jewel_fit.tree.required = vec![34300];
+    assert!(jewel_fit.tree.jewels.contains_key(&32671));
+    let fit_bb = solve_steiner_backbone(&graph, &jewel_fit, &endgame_ctx, &SteinerOptions::default())
+        .expect("Steiner preserving user jewel under full budget");
+    assert!(
+        fit_bb.preserved_jewel_sockets.contains(&32671),
+        "non-required user jewel socket 32671 must be preserved when budget fits"
+    );
+    let fit_applied = fit_bb.apply_to_spec(&jewel_fit, &graph);
+    assert!(fit_applied.tree.jewels.contains_key(&32671));
+
+    // Tight Act 1 budget: level 5 (4 + Q=2 = 6 pts); socket 32671 at >10 pts must be cleanly omitted.
+    let mut jewel_tight = jewel_fit;
+    jewel_tight.character.level = 5;
+    jewel_tight.tree.required = vec![52980];
+    jewel_tight.tree.nodes = vec![52980, 32671];
+    jewel_tight.tree.weapon_set_1.clear();
+    jewel_tight.tree.weapon_set_2.clear();
+    let tight_bb =
+        solve_steiner_backbone(&graph, &jewel_tight, &act1_ctx, &SteinerOptions::default())
+            .expect("Steiner omits unaffordable non-required jewel without crashing");
+    assert!(
+        tight_bb.omitted_jewel_sockets.contains(&32671),
+        "unaffordable user jewel socket 32671 must be recorded in omitted_jewel_sockets"
+    );
+    let tight_applied = tight_bb.apply_to_spec(&jewel_tight, &graph);
+    assert!(
+        !tight_applied.tree.jewels.contains_key(&32671),
+        "omitted socket must also be removed from tree.jewels so XML stays valid"
+    );
+}
+
+#[test]
+fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_minion() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output_keys.json");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
+    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails.toml");
+    let starter_profiles =
+        StarterGearProfileFile::load_from_workspace(&paths).expect("load starter_gear.toml");
+
+    let endgame_profile = milestones.get("endgame").unwrap();
+    let endgame_ctx = endgame_profile.to_milestone_context();
+    let balanced = guardrails.get("balanced").unwrap();
+    let floors = balanced.survivability_for_milestone("endgame").unwrap();
+
+    // -----------------------------------------------------------------------
+    // A. H19: Generic attribute travel nodes receive deficit-targeted attributes during scoring
+    // -----------------------------------------------------------------------
+    let mut attr_spec = load_fixture_spec("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    attr_spec.tree.required = vec![34300, 42151];
+    attr_spec.skills.push(SkillGroup {
+        role: "utility".to_string(),
+        enabled: true,
+        sets: vec![1],
+        full_dps: false,
+        label: Some("DexReqSkill".to_string()),
+        slot: None,
+        source: None,
+        group_count: None,
+        main_active_skill: 1,
+        gems: vec![GemSpec {
+            id: "Metadata/Items/Gems/SkillGemLightningArrow".to_string(),
+            level: 20,
+            quality: 0,
+            enabled: true,
+            ..Default::default()
+        }],
+    });
+
+    let attr_bb =
+        solve_steiner_backbone(&graph, &attr_spec, &endgame_ctx, &SteinerOptions::default())
+            .expect("Shadow backbone for H19");
+    let mut attr_backbone_spec = attr_bb.apply_to_spec(&attr_spec, &graph);
+    let bb_generic: Vec<u32> = attr_backbone_spec
+        .tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&id| graph.node(id).is_some_and(|n| n.is_generic_attribute))
+        .collect();
+    attr_backbone_spec.tree.attributes = AttributeOverrides {
+        str: Vec::new(),
+        dex: Vec::new(),
+        int: bb_generic,
+    };
+
+    let mut sup = spawn_supervisor();
+
+    let boss_attr = boss_scoring_spec(&attr_backbone_spec);
+    sup.load_xml(&buildspec_to_xml(&boss_attr, &endgame_ctx).unwrap())
+        .expect("load H19 base");
+    let primary_ws = boss_attr.character.weapon_set.clamp(1, 3);
+    let primary_group = primary_skill_group_for_ws(&boss_attr, primary_ws);
+    let base_eval = sup.eval(Some(primary_ws), Some(primary_group)).unwrap();
+    let dex_val = keys.require_f64(&base_eval, "Dex").unwrap();
+    let req_dex = keys
+        .require_f64_with_fallback(&base_eval, "ReqDex", "ReqDexString")
+        .unwrap();
+    let dex_def = (req_dex - dex_val).max(0.0);
+    assert!(
+        dex_def > 0.0,
+        "H19 test setup expects positive base dex_deficit (dex={dex_val}, req_dex={req_dex})"
+    );
+
+    let grants = EngineTreeGrants::infer_from_tree(&graph, &attr_backbone_spec);
+    let candidates = enumerate_candidate_bundles(
+        &graph,
+        &attr_backbone_spec,
+        &grants,
+        8,
+        24,
+        true,
+        &BTreeSet::new(),
+    );
+    let attr_bundle = candidates
+        .iter()
+        .find(|b| !b.generic_attribute_nodes.is_empty())
+        .expect("at least one reachable bundle must traverse a generic attribute travel node");
+
+    let base_metrics = poe2lab::optimizer::ObjectiveMetrics {
+        feasible: false,
+        barrier_violation: 1.0 + dex_def / 100.0,
+        resist_deficit: 0.0,
+        max_hit_deficit: 0.0,
+        recovery_deficit: 0.0,
+        resource_deficit: 1.0 + dex_def / 100.0,
+        clear_dps_deficit: 0.0,
+        boss_full_dps: keys.optional_f64(&base_eval, "FullDPS").unwrap().unwrap_or(0.0),
+        clear_primary_dps: 0.0,
+        clear_dps_floor: 0.0,
+        total_ehp: keys.require_f64(&base_eval, "TotalEHP").unwrap(),
+        phys_max_hit: keys.require_f64(&base_eval, "PhysicalMaximumHitTaken").unwrap(),
+        min_elem_max_hit: keys.require_f64(&base_eval, "FireMaximumHitTaken").unwrap(),
+        chaos_max_hit: keys.require_f64(&base_eval, "ChaosMaximumHitTaken").unwrap(),
+        life: keys.require_f64(&base_eval, "Life").unwrap(),
+        energy_shield: keys.require_f64(&base_eval, "EnergyShield").unwrap(),
+        spirit_unreserved: keys.require_f64(&base_eval, "SpiritUnreserved").unwrap(),
+        mana_unreserved: keys.require_f64(&base_eval, "ManaUnreserved").unwrap(),
+        str_deficit: 0.0,
+        dex_deficit: dex_def,
+        int_deficit: 0.0,
+    };
+
+    let (scored_h19, _) = score_candidate_bundles(
+        &mut sup,
+        &boss_attr,
+        balanced,
+        floors,
+        &keys,
+        &base_metrics,
+        std::slice::from_ref(attr_bundle),
+        None,
+        None,
+        false,
+    )
+    .expect("score generic attribute bundle");
+    assert_eq!(scored_h19.len(), 1);
+    assert!(
+        scored_h19[0]
+            .chosen_attributes
+            .values()
+            .any(|c| *c == AttributeChoice::Dexterity),
+        "H19: Tier A scoring must choose Dexterity on generic attribute travel node(s): {:?}",
+        scored_h19[0].chosen_attributes
+    );
+    assert!(
+        scored_h19[0].metrics.dex_deficit < dex_def,
+        "H19: scoring with DeltaNodeAdd::with_attribute must reduce dex_deficit ({} -> {})",
+        dex_def,
+        scored_h19[0].metrics.dex_deficit
+    );
+
+    // -----------------------------------------------------------------------
+    // B. H20: Dead-frontier advancement under `max_candidates_per_step = Some(1)`
+    //    Shortest bundle Open Mind (59636, 25% Mana Regen) scores Tier 0 on a build with
+    //    abundant mana regen; greedy_fill must advance to later chunks and select real DPS!
+    // -----------------------------------------------------------------------
+    let mut df_spec = load_fixture_spec("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    df_spec.character.class = "Witch".to_string();
+    df_spec.character.ascendancy.clear();
+    df_spec.tree.required = Vec::new();
+    df_spec.tree.weapon_set_1.clear();
+    df_spec.tree.weapon_set_2.clear();
+    df_spec.tree.jewels.clear();
+    df_spec.tree.variants.clear();
+    df_spec.tree.attributes = AttributeOverrides::default();
+    df_spec.tree.nodes = vec![4739, 18845, 55807, 6686, 51184, 3242];
+    df_spec.objective.clear_dps_floor = 0.0;
+    // Give abundant Mana Regen + low-cost L5 Fireball so mana sustain is 100% covered and
+    // Open Mind (59636, +25% Mana Regen) genuinely scores Priority Tier 0 inside `greedy_fill`!
+    if let Some(amulet) = df_spec.items.iter_mut().find(|it| it.key == "amulet") {
+        amulet
+            .raw
+            .push_str("\n500% increased Mana Regeneration Rate\n+200 to maximum Mana\n");
+    }
+    if let Some(g1) = df_spec.skills.first_mut()
+        && let Some(fireball) = g1.gems.first_mut()
+    {
+        fireball.level = 5;
+    }
+    let df_grants = EngineTreeGrants::infer_from_tree(&graph, &df_spec);
+    let df_val = validate_tree(&graph, &df_spec, &endgame_ctx, &df_grants);
+    assert!(df_val.legal, "df_spec illegal: {:?}", df_val.violations);
+
+    let df_cands = enumerate_candidate_bundles(
+        &graph,
+        &df_spec,
+        &df_grants,
+        3,
+        10,
+        true,
+        &BTreeSet::new(),
+    );
+    let mut shortest_cands = df_cands;
+    shortest_cands.sort_by_key(|b| (b.point_cost, b.target_node_id));
+    assert!(
+        !shortest_cands.is_empty(),
+        "expected shortest candidate within 3 hops"
+    );
+    // Guarantee chunk 0 genuinely scores `priority_tier == 0` so greedy_fill MUST advance to
+    // chunk 1+ rather than committing chunk 0 (`H20` regression proof).
+    let df_boss = boss_scoring_spec(&df_spec);
+    sup.load_xml(&buildspec_to_xml(&df_boss, &endgame_ctx).unwrap())
+        .unwrap();
+    let df_ws = df_boss.character.weapon_set.clamp(1, 3);
+    let df_grp = primary_skill_group_for_ws(&df_boss, df_ws);
+    let df_ev = sup.eval(Some(df_ws), Some(df_grp)).unwrap();
+    let df_base_metrics = poe2lab::optimizer::ObjectiveMetrics {
+        feasible: false,
+        barrier_violation: 1.0,
+        resist_deficit: 0.0,
+        max_hit_deficit: 1.0,
+        recovery_deficit: 0.0,
+        resource_deficit: 0.0,
+        clear_dps_deficit: 0.0,
+        boss_full_dps: keys.optional_f64(&df_ev, "FullDPS").unwrap().unwrap_or(0.0),
+        clear_primary_dps: 0.0,
+        clear_dps_floor: 0.0,
+        total_ehp: keys.require_f64(&df_ev, "TotalEHP").unwrap(),
+        phys_max_hit: keys.require_f64(&df_ev, "PhysicalMaximumHitTaken").unwrap(),
+        min_elem_max_hit: keys.require_f64(&df_ev, "FireMaximumHitTaken").unwrap(),
+        chaos_max_hit: keys.require_f64(&df_ev, "ChaosMaximumHitTaken").unwrap(),
+        life: keys.require_f64(&df_ev, "Life").unwrap(),
+        energy_shield: keys.require_f64(&df_ev, "EnergyShield").unwrap(),
+        spirit_unreserved: keys.require_f64(&df_ev, "SpiritUnreserved").unwrap(),
+        mana_unreserved: keys.require_f64(&df_ev, "ManaUnreserved").unwrap(),
+        str_deficit: 0.0,
+        dex_deficit: 0.0,
+        int_deficit: 0.0,
+    };
+    let (chunk0_scored, _) = score_candidate_bundles(
+        &mut sup,
+        &df_boss,
+        balanced,
+        floors,
+        &keys,
+        &df_base_metrics,
+        std::slice::from_ref(&shortest_cands[0]),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        chunk0_scored[0].priority_tier, 0,
+        "test setup invariant: chunk 0 candidate {:?} must score priority_tier == 0 (got dps={}, ehp={}, barrier={})",
+        chunk0_scored[0].bundle.target_name,
+        chunk0_scored[0].dps_gain_per_point,
+        chunk0_scored[0].ehp_gain_per_point,
+        chunk0_scored[0].barrier_reduction_per_point
+    );
+
+    let df_fill = greedy_fill(
+        &graph,
+        &df_spec,
+        endgame_profile,
+        balanced,
+        &starter_profiles,
+        &keys,
+        &mut sup,
+        &GreedyFillConfig {
+            seed: 5,
+            max_bundle_cost: 3,
+            max_candidates_per_step: Some(1),
+            max_main_points: Some(df_spec.tree.nodes.len() as u32 + 3),
+            fill_remaining_small_nodes: false,
+            ..Default::default()
+        },
+    )
+    .expect("H20 greedy_fill with dead chunk 0");
+    assert!(
+        !df_fill.steps.is_empty(),
+        "H20: greedy_fill must advance past dead chunk 0 rather than stopping at 0 steps!"
+    );
+    assert_ne!(
+        df_fill.steps[0].target_node_id,
+        shortest_cands[0].target_node_id,
+        "H20: step 1 must advance past zero-scoring chunk 0 candidate {} ({})",
+        shortest_cands[0].target_node_id,
+        shortest_cands[0].target_name
+    );
+    assert!(
+        df_fill.final_metrics.boss_full_dps > df_fill.initial_metrics.boss_full_dps
+            || df_fill.final_metrics.barrier_violation + 1e-9 < df_fill.initial_metrics.barrier_violation
+            || df_fill.final_metrics.total_ehp > df_fill.initial_metrics.total_ehp,
+        "H20: advancing past zero-scoring frontier must improve objective (init={:?}, final={:?}, steps={:?})",
+        df_fill.initial_metrics,
+        df_fill.final_metrics,
+        df_fill.steps
+    );
+
+    // -----------------------------------------------------------------------
+    // C. H18: Minion outputs DPS fallback in `greedy_fill` when player CombinedDPS == 0
+    // -----------------------------------------------------------------------
+    let mut minion_spec = df_spec;
+    minion_spec.character.class = "Witch".to_string();
+    minion_spec.skills = vec![SkillGroup {
+        role: "boss".to_string(),
+        enabled: true,
+        sets: vec![1],
+        full_dps: true,
+        label: Some("Skeletal Sniper".to_string()),
+        slot: None,
+        source: None,
+        group_count: Some(2),
+        main_active_skill: 1,
+        gems: vec![GemSpec {
+            id: "Metadata/Items/Gems/SkillGemSkeletalSniper".to_string(),
+            level: 18,
+            quality: 0,
+            enabled: true,
+            ..Default::default()
+        }],
+    }];
+    minion_spec.items.retain(|it| {
+        !matches!(
+            it.slot.as_deref(),
+            Some("Weapon 1" | "Weapon 1 Swap" | "Weapon 2 Swap")
+        )
+    });
+    minion_spec.items.push(ItemSpec {
+        key: "sceptre-1".to_string(),
+        slot: Some("Weapon 1".to_string()),
+        raw: "Rarity: RARE\nOmen Sceptre\nRattling Sceptre\nQuality: 20\nImplicits: 1\nGrants Skill: Level 10 Skeletal Warrior\n+80 to Spirit\n40% increased Spirit\n+60 to maximum Life\nAllies in your Presence deal 25% increased Damage\n".to_string(),
+        active: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+    });
+    minion_spec.tree.nodes = vec![44871, 56216, 9485];
+
+    let minion_fill = greedy_fill(
+        &graph,
+        &minion_spec,
+        endgame_profile,
+        balanced,
+        &starter_profiles,
+        &keys,
+        &mut sup,
+        &GreedyFillConfig {
+            seed: 9,
+            max_bundle_cost: 6,
+            max_candidates_per_step: Some(12),
+            max_main_points: Some(12),
+            ..Default::default()
+        },
+    )
+    .expect("H18 greedy_fill on Skeletal Sniper minion spec");
+    assert!(
+        minion_fill.initial_metrics.boss_full_dps > 0.0,
+        "H18: Skeletal Sniper must read positive minion DPS (got {})",
+        minion_fill.initial_metrics.boss_full_dps
+    );
+    assert!(
+        !minion_fill.steps.is_empty(),
+        "H18: minion build greedy_fill must find improving steps via minion_outputs/FullDPS"
+    );
+
+    let _ = sup.shutdown();
+}
+
+#[test]
+fn test_f10_c12_stage5_resist_cap_preservation_3ws_dualsplit_and_joint_attrs() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output_keys.json");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
+    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails.toml");
+    let balanced = guardrails.get("balanced").unwrap();
+    let endgame_profile = milestones.get("endgame").unwrap();
+    let endgame_ctx = endgame_profile.to_milestone_context();
+
+    let mut sup = spawn_supervisor();
+
+    // -----------------------------------------------------------------------
+    // A. C12: Stage 5 must NEVER evict a Set 0 resistance node when doing so
+    //    breaks Pass 4 Cold/Elemental resist caps on ANY active weapon set!
+    // -----------------------------------------------------------------------
+    let mut resist_spec = load_fixture_spec("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    if let Some(wand2) = resist_spec.items.iter_mut().find(|it| it.key == "wand-ws2") {
+        wand2.raw.push_str("+24 to Intelligence\n");
+    }
+    if let Some(focus2) = resist_spec.items.iter_mut().find(|it| it.key == "focus-ws2") {
+        focus2.raw.push_str("+28% to Cold Resistance\n");
+    }
+    resist_spec.tree.required.clear();
+    resist_spec.tree.weapon_set_1.clear();
+    resist_spec.tree.weapon_set_2.clear();
+    for &nid in &[51741, 57821, 31765, 59538, 13701, 17871, 32672, 9928] {
+        if !resist_spec.tree.nodes.contains(&nid) {
+            resist_spec.tree.nodes.push(nid);
+        }
+    }
+    resist_spec.tree.nodes.sort_unstable();
+    let keep: BTreeSet<u32> = [
+        51741, 57821, 31765, 59538, 13701, 17871, 32672, 9928, 32671, 34300, 42151,
+    ]
+    .into_iter()
+    .collect();
+    let start = graph.class("Shadow").unwrap().start_node_id;
+    while resist_spec.tree.nodes.len() > 110 {
+        let alloc: BTreeSet<u32> = resist_spec.tree.nodes.iter().copied().collect();
+        let leaf = resist_spec.tree.nodes.iter().copied().find(|&id| {
+            !keep.contains(&id)
+                && !graph.node(id).is_some_and(|n| n.ascendancy_id.is_some())
+                && graph
+                    .neighbors(id)
+                    .iter()
+                    .filter(|&&nb| nb == start || alloc.contains(&nb))
+                    .count()
+                    <= 1
+        });
+        let Some(rem) = leaf else { break };
+        resist_spec.tree.nodes.retain(|&id| id != rem);
+    }
+    let attr_pre: BTreeSet<u32> = resist_spec.tree.nodes.iter().copied().collect();
+    resist_spec.tree.attributes.str.retain(|id| attr_pre.contains(id));
+    resist_spec.tree.attributes.dex.retain(|id| attr_pre.contains(id));
+    resist_spec.tree.attributes.int.retain(|id| attr_pre.contains(id));
+    for &nid in &resist_spec.tree.nodes {
+        if graph.node(nid).is_some_and(|n| n.is_generic_attribute)
+            && !resist_spec.tree.attributes.str.contains(&nid)
+            && !resist_spec.tree.attributes.dex.contains(&nid)
+            && !resist_spec.tree.attributes.int.contains(&nid)
+        {
+            resist_spec.tree.attributes.int.push(nid);
+        }
+    }
+    if let Some(r2) = resist_spec.items.iter_mut().find(|it| it.key == "ring-2") {
+        r2.raw = r2.raw.replace("+28% to Cold Resistance\n", "");
+    }
+    sup.load_xml(&buildspec_to_xml(&resist_spec, &endgame_ctx).unwrap())
+        .expect("load C12 baseline probe");
+    let mut worst_cold_missing = 0.0_f64;
+    let mut cap_ws1 = 75.0_f64;
+    for ws in [1u8, 2u8] {
+        let ev = sup
+            .eval(Some(ws), Some(primary_skill_group_for_ws(&resist_spec, ws)))
+            .unwrap();
+        let c = keys.require_f64(&ev, "ColdResist").unwrap();
+        let m = keys.require_f64(&ev, "MissingColdResist").unwrap();
+        cap_ws1 = c + m;
+        worst_cold_missing = worst_cold_missing.max(m);
+    }
+    let cur_cap = cap_ws1;
+    if worst_cold_missing > 0.5 {
+        let add_needed = worst_cold_missing.ceil() as i32;
+        if let Some(r2) = resist_spec.items.iter_mut().find(|it| it.key == "ring-2") {
+            r2.raw.push_str(&format!("+{add_needed}% to Cold Resistance\n"));
+        }
+    }
+    // Check both weapon sets are at exact cap (e.g. 76%, ~0-1% overcap) before running Stage 5!
+    sup.load_xml(&buildspec_to_xml(&resist_spec, &endgame_ctx).unwrap())
+        .unwrap();
+    for ws in [1u8, 2u8] {
+        let ev = sup
+            .eval(Some(ws), Some(primary_skill_group_for_ws(&resist_spec, ws)))
+            .unwrap();
+        assert!(
+            keys.require_f64(&ev, "MissingColdResist").unwrap() <= 1e-6,
+            "C12 setup precondition: WS{ws} ColdResist must start capped"
+        );
+    }
+
+    let ws_c12 = optimize_weapon_set_split(
+        &paths,
+        &mut sup,
+        &graph,
+        &keys,
+        &milestones,
+        &guardrails,
+        &resist_spec,
+        &WeaponSetSplitOptions {
+            max_rounds: 3,
+            max_branch_size: 4,
+            max_expansion_candidates_per_set: 16,
+            max_paired_branches: 8,
+            ..Default::default()
+        },
+    )
+    .expect("C12 optimize_weapon_set_split");
+    assert!(
+        !ws_c12.spec.tree.weapon_set_1.contains(&9928)
+            && !ws_c12.spec.tree.weapon_set_2.contains(&9928),
+        "C12: Stage 5 must NOT evict Set-0 Cold Resist node 9928 into a single weapon set (ws1={:?}, ws2={:?})",
+        ws_c12.spec.tree.weapon_set_1,
+        ws_c12.spec.tree.weapon_set_2
+    );
+    sup.load_xml(&buildspec_to_xml(&ws_c12.spec, &endgame_ctx).unwrap())
+        .unwrap();
+    for ws in [1u8, 2u8] {
+        let ev = sup
+            .eval(Some(ws), Some(primary_skill_group_for_ws(&ws_c12.spec, ws)))
+            .unwrap();
+        let miss = keys.require_f64(&ev, "MissingColdResist").unwrap();
+        let res = keys.require_f64(&ev, "ColdResist").unwrap();
+        assert!(
+            miss <= 1e-6 && res >= cur_cap - 1.5,
+            "C12: WS{ws} ColdResist collapsed after Stage 5 (res={res}, missing={miss})"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // B. M14: 3-WS Duelist Stage 5 split (`active_sets.len() == 3`, generalizing DualSplit!)
+    // -----------------------------------------------------------------------
+    let duelist = load_fixture_spec("tests/fixtures/regress/duelist_maa_triset.toml");
+    let duelist_ws = optimize_weapon_set_split(
+        &paths,
+        &mut sup,
+        &graph,
+        &keys,
+        &milestones,
+        &guardrails,
+        &duelist,
+        &WeaponSetSplitOptions {
+            max_rounds: 2,
+            max_branch_size: 4,
+            max_expansion_candidates_per_set: 12,
+            max_paired_branches: 4,
+            ..Default::default()
+        },
+    )
+    .expect("M14 3-WS Duelist Stage 5 optimize_weapon_set_split");
+    assert_eq!(duelist_ws.active_weapon_sets, vec![1, 2, 3]);
+    assert!(duelist_ws.tier_c_verified);
+    assert!(
+        duelist_ws.tree_legality.legal,
+        "3-WS Duelist Stage 5 output must stay 100% legal: {:?}",
+        duelist_ws.tree_legality.violations
+    );
+
+    // -----------------------------------------------------------------------
+    // C. M14: Joint target + starter attribute reconciliation (`solve_attributes_joint`)
+    // -----------------------------------------------------------------------
+    let early_maps = milestones.get("early-maps").unwrap();
+    let mut joint_seed = duelist;
+    if let Some(amulet) = joint_seed.items.iter_mut().find(|it| it.key == "amulet") {
+        amulet.raw = amulet
+            .raw
+            .replace("+22 to all Attributes", "+40 to all Attributes");
+    }
+    let solved_target = solve_attributes(
+        &graph,
+        &joint_seed,
+        early_maps,
+        balanced,
+        &keys,
+        &mut sup,
+        &AttributeSolverConfig::default(),
+    )
+    .expect("baseline solve_attributes for M14 joint test");
+    let joint_target = solved_target.spec;
+
+    let mut joint_starter = joint_target.clone();
+    if let Some(q) = joint_starter.items.iter_mut().find(|it| it.key == "quiver-ws1") {
+        q.raw = q.raw.replace("+22 to Dexterity\n", "");
+    }
+    let joint_res = solve_attributes_joint(
+        &graph,
+        &joint_target,
+        &joint_starter,
+        early_maps,
+        balanced,
+        &keys,
+        &mut sup,
+        &AttributeSolverConfig::default(),
+    )
+    .expect("solve_attributes_joint");
+    assert!(
+        joint_res.target_after.all_requirements_met,
+        "M14: joint attribute reconciliation MUST preserve target gear requirements: {:?}",
+        joint_res.target_after
+    );
+    assert!(
+        joint_res.starter_after.total_deficit <= joint_res.starter_before.total_deficit + 1e-6,
+        "M14: joint solver must not worsen starter deficits"
+    );
 
     let _ = sup.shutdown();
 }
