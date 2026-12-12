@@ -2,20 +2,222 @@ pub mod schema;
 pub mod share_code;
 pub mod xml;
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::config::WorkspacePaths;
 
 pub use schema::{
     ASCENDANCIES_1_0, AilmentAnswer, AscendancyInfo, AttributeOverrides, BuildSpec,
     BuildSpecOverride, CLASSES_1_0, CharacterOverride, CharacterSpec, ClaimSource, ClassInfo,
-    ConfigValue, GemSpec, ItemSpec, MetaOverride, MetaSpec, MilestoneContext, ObjectiveSpec,
-    QUEST_REWARD_CHECKBOXES, SkillGroup, StarterGearSpec, TreeOverride, TreeSpec, UptimeClaim,
-    lookup_ascendancy, lookup_ascendancy_by_legacy_id, lookup_ascendancy_by_name, lookup_class,
-    lookup_class_by_id,
+    ConfigValue, CustomModifierBlock, GemSpec, ItemSpec, MetaOverride, MetaSpec, MilestoneContext,
+    ObjectiveSpec, QUEST_REWARD_CHECKBOXES, QUEST_REWARD_CHOICES, SkillGroup, StarterGearSpec,
+    TreeOverride, TreeSpec, UptimeClaim, lookup_ascendancy, lookup_ascendancy_by_legacy_id,
+    lookup_ascendancy_by_name, lookup_class, lookup_class_by_id,
 };
 pub use share_code::{decode_share_code, encode_share_code};
 pub use xml::{XmlRenderOptions, buildspec_to_xml, buildspec_to_xml_with_options, xml_to_buildspec};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputFormat {
+    BuildSpecToml,
+    BuildSpecJson,
+    Pob2Xml,
+    ShareCode,
+}
+
+impl InputFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BuildSpecToml => "buildspec_toml",
+            Self::BuildSpecJson => "buildspec_json",
+            Self::Pob2Xml => "pob2_xml",
+            Self::ShareCode => "share_code",
+        }
+    }
+}
+
+/// Canonical loaded build input returned by [`load_buildspec_input`].
+#[derive(Debug, Clone)]
+pub struct LoadedBuildSpec {
+    pub source: String,
+    pub format: InputFormat,
+    pub spec: BuildSpec,
+    /// Effective milestone name (explicit override, `spec.meta.milestone`, or workspace default).
+    pub milestone: String,
+    /// Resolved milestone context loaded from `profiles/milestones.toml` when a workspace is
+    /// present (or hardcoded §6.5 fallback otherwise).
+    pub milestone_context: MilestoneContext,
+    /// Original XML payload when the input was a PoB2 XML document or decoded share code.
+    pub raw_xml: Option<String>,
+}
+
+/// Canonical build-input loader shared across `eval`, `check-tree`, `audit`, `item-eval`, and
+/// `death-log` (`docs/AUDIT.md` H6, M10, L3).
+///
+/// Accepts a file path (`.toml`, `.json`, `.xml`, or a file containing a PoB2 share code),
+/// raw inline PoB2 XML, or a raw PoB2 share code:
+/// - Loads `profiles/milestones.toml` from `paths` (or auto-discovered workspace when `paths` is
+///   `None`) so custom workspace milestone settings are honored everywhere.
+/// - For TOML/JSON specs, merges sibling `<stem>.<m>.toml`/`.json` (or `spec.<m>.toml`/`.json`)
+///   when `milestone` is provided.
+/// - For PoB2 XML / share codes, strips milestone-owned config keys (`resistancePenalty`,
+///   `enemyIsBoss`, quest checkboxes, and act-gated choice quests from acts later than the target
+///   milestone) when `milestone` is overridden.
+pub fn load_buildspec_input(
+    input: &str,
+    milestone: Option<&str>,
+    paths: Option<&WorkspacePaths>,
+) -> Result<LoadedBuildSpec> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        bail!("build input is empty");
+    }
+
+    let discovered_paths = if paths.is_none() {
+        WorkspacePaths::discover(None).ok()
+    } else {
+        None
+    };
+    let effective_paths = paths.or(discovered_paths.as_ref());
+
+    let (source, format, mut spec, raw_xml) = load_raw_buildspec(trimmed, milestone)?;
+
+    let default_milestone = MilestoneContext::default_milestone_for_workspace(effective_paths)
+        .context("failed to resolve default milestone from profiles/milestones.toml")?;
+    let is_xml_or_code = matches!(format, InputFormat::Pob2Xml | InputFormat::ShareCode);
+
+    let effective_milestone = if is_xml_or_code {
+        milestone.unwrap_or(&default_milestone).to_string()
+    } else {
+        milestone
+            .map(str::to_string)
+            .or_else(|| {
+                let m = spec.meta.milestone.trim();
+                if m.is_empty() {
+                    None
+                } else {
+                    Some(m.to_string())
+                }
+            })
+            .unwrap_or(default_milestone)
+    };
+
+    let milestone_context =
+        MilestoneContext::resolve_for_workspace(&effective_milestone, effective_paths)
+            .with_context(|| format!("invalid milestone `{effective_milestone}`"))?;
+
+    if is_xml_or_code {
+        spec.meta.milestone = effective_milestone.clone();
+        if milestone.is_some() {
+            milestone_context.strip_milestone_owned_config(&mut spec.config);
+        }
+    }
+
+    Ok(LoadedBuildSpec {
+        source,
+        format,
+        spec,
+        milestone: effective_milestone,
+        milestone_context,
+        raw_xml,
+    })
+}
+
+fn load_raw_buildspec(
+    trimmed: &str,
+    milestone: Option<&str>,
+) -> Result<(String, InputFormat, BuildSpec, Option<String>)> {
+    let path = Path::new(trimmed);
+    if path.is_file() {
+        let source = path.display().to_string();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+
+        return match ext.as_deref() {
+            Some("toml") => {
+                let spec = BuildSpec::load_with_milestone(path, milestone)
+                    .with_context(|| format!("failed to load TOML BuildSpec from {source}"))?;
+                Ok((source, InputFormat::BuildSpecToml, spec, None))
+            }
+            Some("json") => {
+                let spec = BuildSpec::load_with_milestone(path, milestone)
+                    .with_context(|| format!("failed to load JSON BuildSpec from {source}"))?;
+                Ok((source, InputFormat::BuildSpecJson, spec, None))
+            }
+            Some("xml") => {
+                let raw_xml = fs::read_to_string(path)
+                    .with_context(|| format!("failed to read XML file {source}"))?;
+                let spec = xml_to_buildspec(&raw_xml)
+                    .with_context(|| format!("failed to parse PoB2 XML from {source}"))?;
+                Ok((source, InputFormat::Pob2Xml, spec, Some(raw_xml)))
+            }
+            _ => {
+                let raw = fs::read_to_string(path)
+                    .with_context(|| format!("failed to read build file {source}"))?;
+                let raw_trimmed = raw.trim();
+                if raw_trimmed.starts_with('<') {
+                    let spec = xml_to_buildspec(&raw)
+                        .with_context(|| format!("failed to parse PoB2 XML from {source}"))?;
+                    return Ok((source, InputFormat::Pob2Xml, spec, Some(raw)));
+                }
+                if raw_trimmed.starts_with('{') {
+                    let spec = BuildSpec::load_with_milestone(path, milestone)
+                        .with_context(|| format!("failed to parse JSON BuildSpec from {source}"))?;
+                    return Ok((source, InputFormat::BuildSpecJson, spec, None));
+                }
+                if let Ok(decoded_xml) = decode_share_code(raw_trimmed)
+                    && decoded_xml.trim_start().starts_with('<')
+                {
+                    let spec = xml_to_buildspec(&decoded_xml).with_context(|| {
+                        format!("failed to parse decoded share code from {source}")
+                    })?;
+                    return Ok((source, InputFormat::ShareCode, spec, Some(decoded_xml)));
+                }
+                if let Ok(spec) = BuildSpec::load_with_milestone(path, milestone) {
+                    return Ok((source, InputFormat::BuildSpecToml, spec, None));
+                }
+                bail!(
+                    "could not recognize {source} as a BuildSpec (.toml/.json), PoB2 XML, or PoB2 share code"
+                );
+            }
+        };
+    }
+
+    if trimmed.starts_with('<') {
+        let spec = xml_to_buildspec(trimmed).context("failed to parse inline PoB2 XML")?;
+        return Ok((
+            "<inline_xml>".to_string(),
+            InputFormat::Pob2Xml,
+            spec,
+            Some(trimmed.to_string()),
+        ));
+    }
+
+    if let Ok(decoded_xml) = decode_share_code(trimmed)
+        && decoded_xml.trim_start().starts_with('<')
+    {
+        let spec = xml_to_buildspec(&decoded_xml)
+            .context("failed to parse PoB2 XML decoded from share code")?;
+        return Ok((
+            "<share_code>".to_string(),
+            InputFormat::ShareCode,
+            spec,
+            Some(decoded_xml),
+        ));
+    }
+
+    bail!(
+        "input `{trimmed}` is not an existing file and could not be decoded as a PoB2 share code"
+    )
+}
 
 #[derive(Debug, Error)]
 pub enum BuildSpecError {
@@ -73,11 +275,21 @@ pub enum BuildSpecError {
     #[error("duplicate item key `{key}` in BuildSpec.items")]
     DuplicateItemKey { key: String },
 
+    #[error("duplicate item slot `{slot}` in BuildSpec.items (keys `{first_key}` and `{second_key}`)")]
+    DuplicateItemSlot {
+        slot: String,
+        first_key: String,
+        second_key: String,
+    },
+
     #[error("jewel socket node {node_id} references unknown item key `{item_key}`")]
     UnknownJewelItemKey { node_id: u32, item_key: String },
 
-    #[error("gem entry has an empty `id` (gems must be identified by PoB2 `gemId`, never by name alone)")]
+    #[error("gem entry has neither `id` nor `skill_id` (gems must be identified by PoB2 `gemId` or `skillId`, never by name alone)")]
     EmptyGemId,
+
+    #[error("non-finite floating-point value `{value}` for config key `{name}`")]
+    NonFiniteConfigFloat { name: String, value: String },
 
     #[error("XML write error: {0}")]
     XmlWrite(String),

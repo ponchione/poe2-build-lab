@@ -5,8 +5,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use poe2lab::buildspec::{
-    BuildSpec, BuildSpecError, ConfigValue, MilestoneContext, XmlRenderOptions, buildspec_to_xml,
-    buildspec_to_xml_with_options, decode_share_code, encode_share_code, xml_to_buildspec,
+    BuildSpec, BuildSpecError, ConfigValue, CustomModifierBlock, GemSpec, InputFormat, ItemSpec,
+    MilestoneContext, QUEST_REWARD_CHECKBOXES, QUEST_REWARD_CHOICES, SkillGroup, XmlRenderOptions,
+    buildspec_to_xml, buildspec_to_xml_with_options, decode_share_code, encode_share_code,
+    load_buildspec_input, xml_to_buildspec,
 };
 use poe2lab::config::WorkspacePaths;
 use tempfile::tempdir;
@@ -967,4 +969,685 @@ io.stdout:write(duelist_saved)
     assert_eq!(duelist_rt.tree.weapon_set_3, duelist.tree.weapon_set_3);
     assert_eq!(duelist_rt.tree.attributes, duelist.tree.attributes);
     assert_eq!(duelist_rt.runes, duelist.runes);
+}
+
+#[test]
+fn c2_skill_id_only_granted_skill_round_trips_without_emitting_gem_id() {
+    let wand_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+	<Build level="78" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
+	<Tree activeSpec="1">
+		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683" masteryEffects="">
+			<Sockets/>
+			<Overrides>
+				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
+			</Overrides>
+		</Spec>
+	</Tree>
+	<Skills activeSkillSet="1">
+		<SkillSet id="1">
+			<Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true" mainActiveSkill="1" mainActiveSkillCalcs="1" slot="Weapon 1" source="Item:5:Gloom Spire, Withered Wand">
+				<Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true" enableGlobal1="true" enableGlobal2="true" count="1"/>
+				<Gem gemId="Metadata/Items/Gems/SupportGemArcaneTempo" level="1" quality="0" enabled="true" count="1"/>
+			</Skill>
+		</SkillSet>
+	</Skills>
+	<Items activeItemSet="1" weaponSet="1">
+		<Item id="5">
+Rarity: RARE
+Gloom Spire
+Withered Wand
+Implicits: 1
+Grants Skill: Level 18 Chaos Bolt
++25% increased Spell Damage
+		</Item>
+		<ItemSet id="1" title="Default" weaponSet="1">
+			<Slot name="Weapon 1" itemId="5"/>
+		</ItemSet>
+	</Items>
+	<Config activeConfigSet="1">
+		<ConfigSet id="1" title="Default"/>
+	</Config>
+</PathOfBuilding2>
+"#;
+
+    let parsed = xml_to_buildspec(wand_xml).expect("parse wand XML");
+    assert_eq!(parsed.skills.len(), 1);
+    let grp = &parsed.skills[0];
+    assert!(grp.full_dps);
+    assert_eq!(grp.slot.as_deref(), Some("Weapon 1"));
+    // Sparse desktop item id 5 remaps to 1-based index 1 matching buildspec_to_xml.
+    assert_eq!(grp.source.as_deref(), Some("Item:1:Gloom Spire, Withered Wand"));
+    assert_eq!(grp.gems.len(), 2);
+    assert!(
+        grp.gems[0].id.is_empty(),
+        "skillId-only entry must not conflate into GemSpec.id"
+    );
+    assert_eq!(
+        grp.gems[0].skill_id.as_deref(),
+        Some("WeaponGrantedChaosboltPlayer")
+    );
+    assert_eq!(
+        grp.gems[1].id,
+        "Metadata/Items/Gems/SupportGemArcaneTempo"
+    );
+    assert_eq!(grp.gems[1].skill_id, None);
+
+    // TOML & JSON round-trip preserves skill_id cleanly without requiring id.
+    let toml_s = parsed.to_toml_string().expect("serialize TOML");
+    let from_toml = BuildSpec::from_toml_str(&toml_s).expect("parse TOML");
+    assert_eq!(from_toml, parsed);
+
+    let json_s = parsed.to_json_string().expect("serialize JSON");
+    let from_json = BuildSpec::from_json_str(&json_s).expect("parse JSON");
+    assert_eq!(from_json, parsed);
+
+    // Rendering back to XML MUST emit `skillId="..."` WITHOUT `gemId="..."` on the granted skill.
+    let ctx = MilestoneContext::for_milestone("early-maps").expect("early-maps");
+    let rendered = buildspec_to_xml(&parsed, &ctx).expect("render XML");
+    let chaos_gem_line = rendered
+        .lines()
+        .find(|l| l.contains("WeaponGrantedChaosboltPlayer"))
+        .expect("Chaos Bolt <Gem> line present");
+    assert!(
+        chaos_gem_line.contains(r#"skillId="WeaponGrantedChaosboltPlayer""#),
+        "expected skillId attr, got: {chaos_gem_line}"
+    );
+    assert!(
+        !chaos_gem_line.contains("gemId="),
+        "skillId-only gem MUST NOT emit gemId attr, got: {chaos_gem_line}"
+    );
+    assert!(rendered.contains(r#"gemId="Metadata/Items/Gems/SupportGemArcaneTempo""#));
+
+    // Re-parsing rendered XML is structural identity.
+    let reparsed = xml_to_buildspec(&rendered).expect("reparse rendered XML");
+    assert_eq!(reparsed.skills, parsed.skills);
+
+    // Validation still rejects a gem with NEITHER id NOR skill_id.
+    let mut bad = parsed.clone();
+    bad.skills[0].gems[0].skill_id = None;
+    assert!(matches!(
+        buildspec_to_xml(&bad, &ctx),
+        Err(BuildSpecError::EmptyGemId)
+    ));
+}
+
+#[test]
+fn h5_round_trips_custom_modifier_blocks_stat_set_corrupted_enable_global_and_minions() {
+    let rich_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+	<Build level="90" targetVersion="0_1" className="Witch" ascendClassName="Infernalist" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false">
+		<Spectre id="Metadata/Monsters/LeagueAbyss/Lightless/Cocoon3Spectre"/>
+		<BeastCompanion id="Metadata/Monsters/EtchedBeetles/SmallEtchedBeetleArmoured"/>
+	</Build>
+	<Tree activeSpec="1">
+		<Spec treeVersion="1_0" classId="1" ascendClassId="1" classInternalId="1" ascendancyInternalId="Witch1" secondaryAscendClassId="0" nodes="54447,32699" masteryEffects="">
+			<Sockets/>
+			<Overrides>
+				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
+			</Overrides>
+		</Spec>
+	</Tree>
+	<Skills activeSkillSet="1">
+		<SkillSet id="1">
+			<Skill enabled="true" set1="true" set2="true" set3="true" includeInFullDPS="true" mainActiveSkill="1" mainActiveSkillCalcs="1" label="Corrupted Fireball">
+				<Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="20" enabled="true" enableGlobal1="false" enableGlobal2="true" count="1" corrupted="true" corruptLevel="1" skillPart="1" skillPartCalcs="2" skillStageCount="3" skillStageCountCalcs="4" skillMineCount="2" skillMineCountCalcs="5">
+					<StatSetIndex grantedEffect="FireballPlayer" index="2"/>
+					<StatSetCalcsIndex grantedEffect="FireballPlayer" index="2"/>
+				</Gem>
+			</Skill>
+			<Skill enabled="true" set1="true" set2="true" set3="true" includeInFullDPS="false" mainActiveSkill="1" mainActiveSkillCalcs="1" label="Spectre Group">
+				<Gem gemId="Metadata/Items/Gems/SkillGemSkeletalSniper" nameSpec="Spectre: Lightless Abomination" level="19" quality="0" enabled="true" count="2" corrupted="true" corruptLevel="-1" skillMinion="Metadata/Monsters/LeagueAbyss/Lightless/Cocoon3Spectre" skillMinionCalcs="Metadata/Monsters/LeagueAbyss/Lightless/Cocoon3Spectre" skillMinionItemSet="1" skillMinionItemSetCalcs="1" skillMinionSkill="2" skillMinionSkillCalcs="3">
+					<MinionSkillIndexLookup grantedEffect="SummonSkeletalSnipersPlayer">
+						<MinionSkillIndexMap skillIndex="1" statSetIndex="2"/>
+						<MinionSkillIndexMap skillIndex="2" statSetIndex="1"/>
+					</MinionSkillIndexLookup>
+					<MinionSkillIndexLookupCalcs grantedEffect="SummonSkeletalSnipersPlayer">
+						<MinionSkillIndexMap skillIndex="1" statSetIndex="2"/>
+					</MinionSkillIndexLookupCalcs>
+				</Gem>
+			</Skill>
+		</SkillSet>
+	</Skills>
+	<Items activeItemSet="1" weaponSet="1">
+		<ItemSet id="1" title="Default" weaponSet="1"/>
+	</Items>
+	<Config activeConfigSet="1">
+		<ConfigSet id="1" title="Default">
+			<Input name="resistancePenalty" number="-60"/>
+			<Input name="enemyIsBoss" string="Pinnacle"/>
+			<CustomModifierBlock enabled="true" title="Default">
+				
+			</CustomModifierBlock>
+			<CustomModifierBlock enabled="true" title="Custom Life">
+				+500 to maximum Life
+				+20% increased Spell Damage
+			</CustomModifierBlock>
+			<CustomModifierBlock enabled="false" title="Disabled Test">
+				+9999 to maximum Life
+			</CustomModifierBlock>
+		</ConfigSet>
+	</Config>
+</PathOfBuilding2>
+"#;
+
+    let parsed = xml_to_buildspec(rich_xml).expect("parse rich XML");
+
+    // <Spectre> & <BeastCompanion>
+    assert_eq!(
+        parsed.spectres,
+        vec!["Metadata/Monsters/LeagueAbyss/Lightless/Cocoon3Spectre"]
+    );
+    assert_eq!(
+        parsed.beast_companions,
+        vec!["Metadata/Monsters/EtchedBeetles/SmallEtchedBeetleArmoured"]
+    );
+
+    // <CustomModifierBlock> (empty default skipped, enabled + disabled non-empty preserved)
+    assert_eq!(parsed.custom_modifier_blocks.len(), 2);
+    assert_eq!(parsed.custom_modifier_blocks[0].title, "Custom Life");
+    assert!(parsed.custom_modifier_blocks[0].enabled);
+    assert!(parsed.custom_modifier_blocks[0].text.contains("+500 to maximum Life"));
+    assert_eq!(parsed.custom_modifier_blocks[1].title, "Disabled Test");
+    assert!(!parsed.custom_modifier_blocks[1].enabled);
+    assert_eq!(parsed.custom_modifier_blocks[1].text, "+9999 to maximum Life");
+
+    // Gem 0: corrupted, corruptLevel, enableGlobal1/2, StatSetIndex, StatSetCalcsIndex, mine/calcs
+    let fb = &parsed.skills[0].gems[0];
+    assert!(fb.corrupted);
+    assert_eq!(fb.corrupt_level, 1);
+    assert!(!fb.enable_global1);
+    assert!(fb.enable_global2);
+    assert_eq!(fb.skill_part, Some(1));
+    assert_eq!(fb.skill_part_calcs, Some(2));
+    assert_eq!(fb.skill_stage_count, Some(3));
+    assert_eq!(fb.skill_stage_count_calcs, Some(4));
+    assert_eq!(fb.skill_mine_count, Some(2));
+    assert_eq!(fb.skill_mine_count_calcs, Some(5));
+    assert_eq!(fb.stat_set.get("FireballPlayer"), Some(&2));
+    assert_eq!(fb.stat_set_calcs.get("FireballPlayer"), Some(&2));
+
+    // Gem 1: Spectre nameSpec, corruptLevel=-1, skillMinion*, MinionSkillIndexLookup*
+    let sp = &parsed.skills[1].gems[0];
+    assert_eq!(sp.name_spec.as_deref(), Some("Spectre: Lightless Abomination"));
+    assert!(sp.corrupted);
+    assert_eq!(sp.corrupt_level, -1);
+    assert_eq!(
+        sp.skill_minion.as_deref(),
+        Some("Metadata/Monsters/LeagueAbyss/Lightless/Cocoon3Spectre")
+    );
+    assert_eq!(sp.skill_minion_item_set, Some(1));
+    assert_eq!(sp.skill_minion_skill, Some(2));
+    assert_eq!(sp.skill_minion_skill_calcs, Some(3));
+    assert_eq!(
+        sp.minion_skill_stat_set_lookup
+            .get("SummonSkeletalSnipersPlayer")
+            .and_then(|m| m.get(&1)),
+        Some(&2)
+    );
+    assert_eq!(
+        sp.minion_skill_stat_set_lookup_calcs
+            .get("SummonSkeletalSnipersPlayer")
+            .and_then(|m| m.get(&1)),
+        Some(&2)
+    );
+
+    // TOML + JSON round-trip (including nested u32 maps!).
+    let toml_s = parsed.to_toml_string().expect("serialize rich TOML");
+    let from_toml = BuildSpec::from_toml_str(&toml_s).expect("parse rich TOML");
+    assert_eq!(from_toml, parsed);
+
+    let json_s = parsed.to_json_string().expect("serialize rich JSON");
+    let from_json = BuildSpec::from_json_str(&json_s).expect("parse rich JSON");
+    assert_eq!(from_json, parsed);
+
+    // XML -> BuildSpec -> XML -> BuildSpec identity.
+    let ctx = MilestoneContext::endgame();
+    let rendered = buildspec_to_xml(&parsed, &ctx).expect("render rich XML");
+    assert!(rendered.contains(r#"<Spectre id="Metadata/Monsters/LeagueAbyss/Lightless/Cocoon3Spectre"/>"#));
+    assert!(rendered.contains(r#"<BeastCompanion id="Metadata/Monsters/EtchedBeetles/SmallEtchedBeetleArmoured"/>"#));
+    assert!(rendered.contains(r#"corrupted="true""#));
+    assert!(rendered.contains(r#"corruptLevel="1""#));
+    assert!(rendered.contains(r#"enableGlobal1="false""#));
+    assert!(rendered.contains(r#"enableGlobal2="true""#));
+    assert!(rendered.contains(r#"<StatSetIndex grantedEffect="FireballPlayer" index="2"/>"#));
+    assert!(rendered.contains(r#"<MinionSkillIndexLookup grantedEffect="SummonSkeletalSnipersPlayer">"#));
+    assert!(rendered.contains(r#"<CustomModifierBlock enabled="true" title="Custom Life">"#));
+    assert!(rendered.contains(r#"<CustomModifierBlock enabled="false" title="Disabled Test">"#));
+
+    let reparsed = xml_to_buildspec(&rendered).expect("reparse rich XML");
+    let rendered_2 = buildspec_to_xml(&reparsed, &ctx).expect("re-render rich XML");
+    let reparsed_2 = xml_to_buildspec(&rendered_2).expect("re-parse rich XML");
+    assert_eq!(reparsed, reparsed_2);
+    assert_eq!(reparsed.spectres, parsed.spectres);
+    assert_eq!(reparsed.beast_companions, parsed.beast_companions);
+    assert_eq!(reparsed.custom_modifier_blocks, parsed.custom_modifier_blocks);
+    assert_eq!(reparsed.skills, parsed.skills);
+}
+
+#[test]
+fn h6_all_choice_quests_match_upstream_quest_rewards_lua_and_reset_by_act() {
+    // 1. Verify QUEST_REWARD_CHOICES (8 entries) and QUEST_REWARD_CHECKBOXES (9 entries)
+    //    directly against `vendor/PathOfBuilding-PoE2/src/Data/QuestRewards.lua` when present.
+    assert_eq!(QUEST_REWARD_CHECKBOXES.len(), 9);
+    assert_eq!(QUEST_REWARD_CHOICES.len(), 8);
+
+    let paths = WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
+        .expect("workspace paths");
+    let quest_lua_path = paths.pob2_src_dir().join("Data").join("QuestRewards.lua");
+    if quest_lua_path.is_file() && paths.luajit_bin().is_file() {
+        let lua_check = r#"
+local qr = dofile("Data/QuestRewards.lua")
+for _, q in ipairs(qr) do
+    if q.useConfig ~= false then
+        local key = "quest" .. q.Description .. q.Area .. q.Info
+        local kind = q.Options and "choice" or "checkbox"
+        io.stdout:write(string.format("%s|%d|%s\n", kind, q.Act, key))
+    end
+end
+"#;
+        let output = Command::new(paths.luajit_bin())
+            .arg("-e")
+            .arg(lua_check)
+            .current_dir(paths.pob2_src_dir())
+            .output()
+            .expect("run luajit against QuestRewards.lua");
+        assert!(
+            output.status.success(),
+            "QuestRewards.lua probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+        let mut lua_checkboxes = Vec::new();
+        let mut lua_choices = Vec::new();
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.splitn(3, '|').collect();
+            assert_eq!(parts.len(), 3, "unexpected line: {line}");
+            let act: u8 = parts[1].parse().expect("parse act");
+            let key = parts[2].to_string();
+            if parts[0] == "choice" {
+                lua_choices.push((act, key));
+            } else {
+                lua_checkboxes.push((act, key));
+            }
+        }
+        let rust_checkboxes: Vec<(u8, String)> = QUEST_REWARD_CHECKBOXES
+            .iter()
+            .map(|&(a, k)| (a, k.to_string()))
+            .collect();
+        let rust_choices: Vec<(u8, String)> = QUEST_REWARD_CHOICES
+            .iter()
+            .map(|&(a, k)| (a, k.to_string()))
+            .collect();
+        assert_eq!(
+            rust_checkboxes, lua_checkboxes,
+            "QUEST_REWARD_CHECKBOXES drifted from Data/QuestRewards.lua"
+        );
+        assert_eq!(
+            rust_choices, lua_choices,
+            "QUEST_REWARD_CHOICES drifted from Data/QuestRewards.lua"
+        );
+    }
+
+    // 2. Put all 8 choice quests into spec.config and verify act-gating across act1, act3, act6.
+    let mut spec = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
+    for &(_, key) in QUEST_REWARD_CHOICES {
+        spec.config.insert(
+            key.to_string(),
+            ConfigValue::String("+5% to all Elemental Resistances".to_string()),
+        );
+    }
+
+    // Act 1 resets all 8 Act 2-5 choice quests to "None".
+    let act1 = MilestoneContext::for_milestone("act1").expect("act1");
+    let act1_xml = buildspec_to_xml(&spec, &act1).expect("render act1");
+    let act1_parsed = xml_to_buildspec(&act1_xml).expect("parse act1");
+    for &(_, key) in QUEST_REWARD_CHOICES {
+        assert_eq!(
+            act1_parsed.config.get(key),
+            Some(&ConfigValue::String("None".to_string())),
+            "Act 1 must reset choice quest `{key}` to None"
+        );
+    }
+
+    // Act 3 keeps Act 2 & Act 3 choice quests, resets all 6 Act 4 & Act 5 choice quests to "None".
+    let act3 = MilestoneContext::for_milestone("act3").expect("act3");
+    let act3_xml = buildspec_to_xml(&spec, &act3).expect("render act3");
+    let act3_parsed = xml_to_buildspec(&act3_xml).expect("parse act3");
+    for &(quest_act, key) in QUEST_REWARD_CHOICES {
+        if quest_act <= 3 {
+            assert_eq!(
+                act3_parsed.config.get(key),
+                Some(&ConfigValue::String(
+                    "+5% to all Elemental Resistances".to_string()
+                )),
+                "Act 3 must preserve Act {quest_act} choice quest `{key}`"
+            );
+        } else {
+            assert_eq!(
+                act3_parsed.config.get(key),
+                Some(&ConfigValue::String("None".to_string())),
+                "Act 3 must reset Act {quest_act} choice quest `{key}` to None"
+            );
+        }
+    }
+
+    // Act 6 preserves all 8 choice quests.
+    let act6 = MilestoneContext::for_milestone("act6").expect("act6");
+    let act6_xml = buildspec_to_xml(&spec, &act6).expect("render act6");
+    let act6_parsed = xml_to_buildspec(&act6_xml).expect("parse act6");
+    for &(_, key) in QUEST_REWARD_CHOICES {
+        assert_eq!(
+            act6_parsed.config.get(key),
+            Some(&ConfigValue::String(
+                "+5% to all Elemental Resistances".to_string()
+            )),
+            "Act 6 must preserve choice quest `{key}`"
+        );
+    }
+}
+
+#[test]
+fn m2_and_m15_override_merges_maps_prefers_stem_and_preserves_allocation_order() {
+    let dir = tempdir().expect("tempdir");
+    let base_path = dir.path().join("my_shadow.toml");
+    let stem_override = dir.path().join("my_shadow.act3.toml");
+    let fallback_override = dir.path().join("spec.act3.toml");
+
+    let mut base = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
+    base.tree.allocation_order = vec![52980, 44343, 55276, 18970];
+    base.tree.variants.insert(10001, 20001);
+    base.tree
+        .jewels
+        .insert(26725, "jewel-sapphire-1".to_string());
+    base.runes
+        .insert("Helmet Rune #1".to_string(), "Desert Rune".to_string());
+    base.runes
+        .insert("Body Armour Rune #1".to_string(), "Iron Rune".to_string());
+    base.config.insert(
+        "conditionEnemyShocked".to_string(),
+        ConfigValue::Bool(true),
+    );
+    fs::write(&base_path, base.to_toml_string().expect("serialize base")).expect("write base");
+
+    // Stale spec.act3.toml should lose to <stem>.act3.toml.
+    fs::write(
+        &fallback_override,
+        r#"
+[character]
+level = 99
+"#,
+    )
+    .expect("write fallback override");
+
+    fs::write(
+        &stem_override,
+        r#"
+[character]
+level = 40
+
+[tree]
+variants = { 42151 = 99999 }
+jewels = { 38296 = "jewel-override" }
+
+[runes]
+"Helmet Rune #1" = "Storm Rune"
+
+[config]
+"questAct 3Venom CryptsVenom Draught" = "25% increased Mana Regeneration Rate"
+"#,
+    )
+    .expect("write stem override");
+
+    let merged =
+        BuildSpec::load_with_milestone(&base_path, Some("act3")).expect("load with stem override");
+
+    // Picked my_shadow.act3.toml (level 40), NOT spec.act3.toml (level 99).
+    assert_eq!(merged.character.level, 40);
+    assert_eq!(merged.meta.milestone, "act3");
+
+    // Preserved allocation_order when omitted from override.
+    assert_eq!(merged.tree.allocation_order, vec![52980, 44343, 55276, 18970]);
+
+    // Non-empty maps MERGED keys instead of clobbering unmentioned keys from base.
+    assert_eq!(merged.tree.variants.get(&10001), Some(&20001));
+    assert_eq!(merged.tree.variants.get(&42151), Some(&99999));
+    assert_eq!(
+        merged.tree.jewels.get(&26725).map(String::as_str),
+        Some("jewel-sapphire-1")
+    );
+    assert_eq!(
+        merged.tree.jewels.get(&38296).map(String::as_str),
+        Some("jewel-override")
+    );
+    assert_eq!(
+        merged.runes.get("Body Armour Rune #1").map(String::as_str),
+        Some("Iron Rune")
+    );
+    assert_eq!(
+        merged.runes.get("Helmet Rune #1").map(String::as_str),
+        Some("Storm Rune")
+    );
+    assert_eq!(
+        merged.config.get("conditionEnemyShocked"),
+        Some(&ConfigValue::Bool(true))
+    );
+    assert!(merged
+        .config
+        .contains_key("questAct 2Valley of the TitansMedallion"));
+    assert_eq!(
+        merged.config.get("questAct 3Venom CryptsVenom Draught"),
+        Some(&ConfigValue::String(
+            "25% increased Mana Regeneration Rate".to_string()
+        ))
+    );
+
+    // Explicit allocation_order in override replaces base allocation_order; empty skips serializing.
+    let explicit_order = dir.path().join("my_shadow.act1.toml");
+    fs::write(
+        &explicit_order,
+        r#"
+[tree]
+allocation_order = [52980, 44343]
+"#,
+    )
+    .expect("write act1 override");
+    let merged_act1 =
+        BuildSpec::load_with_milestone(&base_path, Some("act1")).expect("load act1 override");
+    assert_eq!(merged_act1.tree.allocation_order, vec![52980, 44343]);
+
+    let empty_order_toml = BuildSpec::from_toml_str(SHADOW_TOML)
+        .expect("parse Shadow")
+        .to_toml_string()
+        .expect("serialize");
+    assert!(
+        !empty_order_toml.contains("allocation_order"),
+        "empty allocation_order must skip serializing"
+    );
+}
+
+#[test]
+fn m4_validation_rejects_duplicate_item_slot_and_non_finite_config_floats() {
+    let ctx = MilestoneContext::endgame();
+
+    // Duplicate item slot with distinct keys.
+    let mut dup_slot = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
+    dup_slot.items.push(ItemSpec {
+        key: "ring-1-duplicate".to_string(),
+        slot: Some("Ring 1".to_string()),
+        raw: "Rarity: RARE\nSecond Ring\nIron Ring\nImplicits: 0\n+20 to maximum Life".to_string(),
+        active: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+    });
+    assert!(matches!(
+        buildspec_to_xml(&dup_slot, &ctx),
+        Err(BuildSpecError::DuplicateItemSlot { ref slot, .. }) if slot == "Ring 1"
+    ));
+
+    // Non-finite float in spec.config (NaN, +Inf, -Inf).
+    for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut bad = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
+        bad.config
+            .insert("multiplierTestFloat".to_string(), ConfigValue::Float(bad_float));
+        assert!(matches!(
+            buildspec_to_xml(&bad, &ctx),
+            Err(BuildSpecError::NonFiniteConfigFloat { ref name, .. }) if name == "multiplierTestFloat"
+        ));
+    }
+
+    // Non-finite float in uptime_claims.
+    let mut bad_claim = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
+    bad_claim.uptime_claims[0].value = ConfigValue::Float(f64::NAN);
+    assert!(matches!(
+        buildspec_to_xml(&bad_claim, &ctx),
+        Err(BuildSpecError::NonFiniteConfigFloat { .. })
+    ));
+
+    // Non-finite number in XML <Input> rejected on parse.
+    let nan_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+	<Build level="50" className="Shadow"/>
+	<Config activeConfigSet="1">
+		<ConfigSet id="1" title="Default">
+			<Input name="badVal" number="NaN"/>
+		</ConfigSet>
+	</Config>
+</PathOfBuilding2>"#;
+    assert!(matches!(
+        xml_to_buildspec(nan_xml),
+        Err(BuildSpecError::InvalidXml(_))
+    ));
+}
+
+#[test]
+fn h6_m10_l3_canonical_load_buildspec_input_honors_workspace_milestones_and_strips_xml_keys() {
+    let dir = tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("profiles")).expect("mkdir profiles");
+    fs::write(
+        dir.path().join("profiles/milestones.toml"),
+        r#"
+schema_version = 1
+default_milestone = "endgame"
+
+[milestones.act1]
+name = "act1"
+level = 19
+act = 1
+quest_weapon_set_points = 4
+resistance_penalty = -10
+enemy_is_boss = "Boss"
+ascendancy_points = 0
+
+[milestones.endgame]
+name = "endgame"
+level = 95
+act = 6
+quest_weapon_set_points = 24
+resistance_penalty = -50
+enemy_is_boss = "Pinnacle"
+ascendancy_points = 8
+"#,
+    )
+    .expect("write custom milestones.toml");
+
+    let custom_ws = WorkspacePaths {
+        root: dir.path().to_path_buf(),
+    };
+
+    // Build an XML that has early-maps enemyIsBoss="Boss", Act 4 Tawhoa's Test, Act 5 Seven Pillars,
+    // plus a lawful non-milestone config key (`conditionEnemyShocked`).
+    let mut spec = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
+    spec.config.insert(
+        "questAct 4Halls Of The DeadTawhoa's Test".to_string(),
+        ConfigValue::String("+5% to Lightning Resistance".to_string()),
+    );
+    spec.config.insert(
+        "questInterlude 2QimahSeven Pillars".to_string(),
+        ConfigValue::String("+5% to all Elemental Resistances".to_string()),
+    );
+    let early_ctx = MilestoneContext::for_milestone("early-maps").expect("early-maps");
+    let raw_xml = buildspec_to_xml(&spec, &early_ctx).expect("render early-maps XML");
+    let share_code = encode_share_code(&raw_xml).expect("encode share code");
+    let xml_path = dir.path().join("build.xml");
+    fs::write(&xml_path, &raw_xml).expect("write xml");
+
+    // 1. Overriding XML with `--milestone endgame` loads custom milestones.toml (level 95, -50 res)
+    //    and strips `enemyIsBoss` ("Boss") + `resistancePenalty` + quest checkboxes while preserving
+    //    lawful Act 4/5 choices and non-milestone config keys.
+    let loaded_endgame = load_buildspec_input(
+        &xml_path.display().to_string(),
+        Some("endgame"),
+        Some(&custom_ws),
+    )
+    .expect("load xml as endgame");
+    assert_eq!(loaded_endgame.format, InputFormat::Pob2Xml);
+    assert_eq!(loaded_endgame.milestone, "endgame");
+    assert_eq!(loaded_endgame.milestone_context.level, 95);
+    assert_eq!(loaded_endgame.milestone_context.resistance_penalty, -50);
+    assert_eq!(loaded_endgame.milestone_context.enemy_is_boss, "Pinnacle");
+    assert!(!loaded_endgame.spec.config.contains_key("enemyIsBoss"));
+    assert!(!loaded_endgame.spec.config.contains_key("resistancePenalty"));
+    assert!(
+        loaded_endgame
+            .spec
+            .config
+            .contains_key("questAct 4Halls Of The DeadTawhoa's Test")
+    );
+    assert!(
+        loaded_endgame
+            .spec
+            .config
+            .contains_key("questInterlude 2QimahSeven Pillars")
+    );
+    assert_eq!(
+        loaded_endgame.spec.config.get("conditionEnemyShocked"),
+        Some(&ConfigValue::Bool(true))
+    );
+
+    // 2. Overriding share code with `--milestone act1` loads custom milestones.toml (level 19, -10 res)
+    //    and strips all Act 2-5 choice quests as well as milestone baseline keys.
+    let loaded_act1 =
+        load_buildspec_input(&share_code, Some("act1"), Some(&custom_ws)).expect("load code act1");
+    assert_eq!(loaded_act1.format, InputFormat::ShareCode);
+    assert_eq!(loaded_act1.milestone, "act1");
+    assert_eq!(loaded_act1.milestone_context.level, 19);
+    assert_eq!(loaded_act1.milestone_context.resistance_penalty, -10);
+    for &(_, choice_key) in QUEST_REWARD_CHOICES {
+        assert!(
+            !loaded_act1.spec.config.contains_key(choice_key),
+            "Act 1 milestone override must strip future choice quest `{choice_key}`"
+        );
+    }
+    assert_eq!(
+        loaded_act1.spec.config.get("conditionEnemyShocked"),
+        Some(&ConfigValue::Bool(true))
+    );
+
+    // 3. Loading XML WITHOUT milestone override preserves raw_xml and does NOT strip spec.config.
+    let loaded_raw = load_buildspec_input(
+        &xml_path.display().to_string(),
+        None,
+        Some(&custom_ws),
+    )
+    .expect("load raw xml");
+    assert!(loaded_raw.raw_xml.is_some());
+    assert_eq!(
+        loaded_raw.spec.config.get("enemyIsBoss"),
+        Some(&ConfigValue::String("Boss".to_string()))
+    );
+
+    // Verify SkillGroup / GemSpec Default + CustomModifierBlock Default work ergonomically.
+    let default_group = SkillGroup::default();
+    assert!(default_group.enabled);
+    assert_eq!(default_group.sets, vec![1, 2, 3]);
+    let default_gem = GemSpec::default();
+    assert_eq!(default_gem.level, 1);
+    assert!(default_gem.enable_global1);
+    assert!(!default_gem.enable_global2);
+    let default_blk = CustomModifierBlock::default();
+    assert_eq!(default_blk.title, "Default");
+    assert!(default_blk.enabled);
 }
