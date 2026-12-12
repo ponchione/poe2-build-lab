@@ -159,7 +159,18 @@ max_charms = 3
 "strength" = ["Strength", "AllAttributes"]
 "dexterity" = ["Dexterity", "AllAttributes"]
 "intelligence" = ["Intelligence", "AllAttributes"]
-"spirit" = ["BaseSpirit"]
+"spirit" = [
+  "BaseSpirit",
+  "LocalIncreasedSpiritPercent",
+  "LocalIncreasedSpiritAndMana",
+]
+"minion" = [
+  "GlobalIncreaseMinionSpellSkillGemLevelWeapon",
+  "GlobalIncreaseMinionSpellSkillGemLevel",
+  "AlliesInPresenceAllDamage",
+  "MinionLife",
+  "AlliesInPresenceAllResistances",
+]
 "movement speed" = ["MovementVelocity"]
 "mana" = ["IncreasedMana", "MaximumManaIncreasePercent"]
 "mana regeneration" = ["ManaRegeneration"]
@@ -222,6 +233,22 @@ weapon_spell = [
   "ManaRegeneration",
   "SpellCriticalStrikeChance",
   "IncreasedMana",
+]
+# Note: `BaseSpirit` in ModItem.lua only weights `body_armour`/`amulet`; Sceptres roll
+# `LocalIncreasedSpiritPercent` and `LocalIncreasedSpiritAndMana` on their inherent 100 Spirit.
+weapon_sceptre = [
+  "LocalIncreasedSpiritPercent",
+  "GlobalIncreaseMinionSpellSkillGemLevelWeapon",
+  "LocalIncreasedSpiritAndMana",
+  "AlliesInPresenceAllDamage",
+  "AlliesInPresenceAllResistances",
+  "MinionLife",
+  "AlliesInPresenceIncreasedAttackSpeed",
+  "AlliesInPresenceIncreasedCastSpeed",
+  "Intelligence",
+  "Strength",
+  "PresenceRadius",
+  "ManaRegeneration",
 ]
 offhand_focus = [
   "LocalEnergyShield",
