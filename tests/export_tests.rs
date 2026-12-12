@@ -15,6 +15,7 @@ use poe2lab::export::{
     InstallError, InstallPathSource, MilestoneVariantSource, SerializeBuildOptions, StagingMode,
     derive_milestone_variant, format_item_additional_text, load_config_build_planner_dir,
     normalize_install_path, pure_windows_to_wsl_path, resolve_milestones_to_stage, run_export,
+    run_export_with_legality, sanitize_filename_component, sanitize_note_preserving_markup,
     serialize_ggg_build, strip_braces, validate_ggg_build_json,
 };
 use poe2lab::guardrails::{GuardrailsFile, MilestonesFile, StarterGearProfileFile};
@@ -1506,4 +1507,1107 @@ fn cli_export_subcommand_json_and_install_flags_work() {
     let stdout_str = String::from_utf8_lossy(&pretty_out.stdout);
     assert!(stdout_str.contains("poe2lab export:"));
     assert!(stdout_str.contains("share_code:"));
+}
+
+// ---------------------------------------------------------------------------
+// 8. F11 Audit Regression Tests (H23, M15, M16, L3/L4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f11_h23_rejects_illegal_target_and_staged_trees_and_never_installs_illegal() {
+    // Default strict_ws_pool aligns with F4/F10 (false).
+    assert!(!ExportOptions::default().strict_ws_pool);
+
+    let paths = workspace_paths();
+    let tmp = tempdir().expect("tempdir");
+
+    // 1. Illegal target tree (disconnected Duelist node 97 added to Shadow tree).
+    let mut bad_target = BuildSpec::from_file(&fixture_path("regress/shadow_infiltrator_endgame.toml"))
+        .expect("load shadow fixture");
+    bad_target.tree.nodes.push(97);
+    let bad_target_path = tmp.path().join("bad_target.toml");
+    fs::write(&bad_target_path, bad_target.to_toml_string().unwrap()).expect("write bad_target");
+
+    let rejected_out = tmp.path().join("rejected_out");
+    let err = run_export(
+        &paths,
+        &bad_target_path.display().to_string(),
+        &ExportOptions {
+            out_dir: Some(rejected_out.clone()),
+            ..ExportOptions::default()
+        },
+    )
+    .expect_err("illegal target tree must be rejected by run_export");
+    assert!(
+        err.to_string().contains("illegal passive tree"),
+        "unexpected error message: {err}"
+    );
+    assert!(
+        !rejected_out.exists(),
+        "must reject illegal target tree BEFORE creating out_dir"
+    );
+
+    // 2. `--allow-illegal` WITHOUT `--install` exports locally and reports tree_legal=false.
+    let allow_out = tmp.path().join("allow_illegal_out");
+    let allow_report = run_export_with_legality(
+        &paths,
+        &bad_target_path.display().to_string(),
+        &ExportOptions {
+            out_dir: Some(allow_out.clone()),
+            milestones: Some(vec!["endgame".to_string()]),
+            ..ExportOptions::default()
+        },
+        true,
+    )
+    .expect("allow_illegal=true without install should succeed locally");
+    assert_eq!(allow_report.staged_files.len(), 1);
+    assert!(!allow_report.staged_files[0].tree_legal);
+    assert!(!allow_report.staged_files[0].tree_violations.is_empty());
+    assert!(Path::new(&allow_report.share_code_path).is_file());
+
+    // 3. `--allow-illegal` WITH `--install` MUST STILL BE REFUSED and never create install_dir.
+    let blocked_out = tmp.path().join("blocked_install_out");
+    let blocked_install_dir = tmp.path().join("blocked_planner");
+    let install_err = run_export_with_legality(
+        &paths,
+        &bad_target_path.display().to_string(),
+        &ExportOptions {
+            out_dir: Some(blocked_out.clone()),
+            milestones: Some(vec!["endgame".to_string()]),
+            install: true,
+            create: true,
+            install_dir: Some(blocked_install_dir.clone()),
+            ..ExportOptions::default()
+        },
+        true,
+    )
+    .expect_err("--install must ALWAYS refuse illegal trees even with allow_illegal=true");
+    assert!(
+        install_err.to_string().contains("--install"),
+        "unexpected install refusal message: {install_err}"
+    );
+    assert!(
+        !blocked_out.exists(),
+        "refused --install must not write local export dir"
+    );
+    assert!(
+        !blocked_install_dir.exists(),
+        "refused --install must not create BuildPlanner dir"
+    );
+
+    // 4. Legal target tree with an ILLEGAL staged milestone override (`spec.act1.toml`).
+    let staged_dir = tmp.path().join("illegal_staged");
+    fs::create_dir_all(&staged_dir).expect("mkdir staged_dir");
+    let base_path = staged_dir.join("spec.toml");
+    fs::copy(
+        fixture_path("regress/shadow_infiltrator_endgame.toml"),
+        &base_path,
+    )
+    .expect("copy base spec");
+    fs::write(
+        staged_dir.join("spec.act1.toml"),
+        "[character]\nascendancy = \"\"\nlevel = 16\n\n[tree]\nnodes = [97]\nweapon_set_1 = []\nweapon_set_2 = []\nvariants = {}\njewels = {}\n",
+    )
+    .expect("write illegal act1 override");
+
+    let staged_out = tmp.path().join("staged_rejected_out");
+    let staged_err = run_export(
+        &paths,
+        &base_path.display().to_string(),
+        &ExportOptions {
+            out_dir: Some(staged_out.clone()),
+            ..ExportOptions::default()
+        },
+    )
+    .expect_err("illegal staged override tree must be rejected");
+    assert!(
+        staged_err.to_string().contains("staged milestone 'act1'"),
+        "expected staged milestone name in error: {staged_err}"
+    );
+    assert!(!staged_out.exists());
+
+    // 5. CLI `--allow-illegal` and `--allow-illegal --install` enforcement.
+    let bin = env!("CARGO_BIN_EXE_poe2lab");
+    let cli_reject = Command::new(bin)
+        .args([
+            "export",
+            &bad_target_path.display().to_string(),
+            "--out",
+            &tmp.path().join("cli_rej").display().to_string(),
+        ])
+        .output()
+        .expect("run cli export on illegal tree");
+    assert!(!cli_reject.status.success());
+
+    let cli_allow = Command::new(bin)
+        .args([
+            "export",
+            &bad_target_path.display().to_string(),
+            "--out",
+            &tmp.path().join("cli_allow").display().to_string(),
+            "--milestone",
+            "endgame",
+            "--allow-illegal",
+            "--json",
+        ])
+        .output()
+        .expect("run cli export --allow-illegal");
+    assert!(
+        cli_allow.status.success(),
+        "cli --allow-illegal failed: {}",
+        String::from_utf8_lossy(&cli_allow.stderr)
+    );
+    let cli_report: ExportReport = serde_json::from_slice(&cli_allow.stdout).expect("parse json");
+    assert!(!cli_report.staged_files[0].tree_legal);
+
+    let cli_install_dir = tmp.path().join("cli_illegal_planner");
+    let cli_install_refuse = Command::new(bin)
+        .args([
+            "export",
+            &bad_target_path.display().to_string(),
+            "--out",
+            &tmp.path().join("cli_inst_rej").display().to_string(),
+            "--allow-illegal",
+            "--install",
+            "--create",
+            "--install-dir",
+            &cli_install_dir.display().to_string(),
+        ])
+        .output()
+        .expect("run cli export --allow-illegal --install");
+    assert!(!cli_install_refuse.status.success());
+    assert!(!cli_install_dir.exists());
+}
+
+#[test]
+fn f11_h23_slug_dotdot_and_windows_reserved_names_containment() {
+    // Direct unit checks on `sanitize_filename_component`.
+    for dangerous in [".", "..", "...", "../evil", "../../etc/passwd", "   ", "\0"] {
+        let s = sanitize_filename_component(dangerous);
+        assert!(!s.is_empty());
+        assert_ne!(s, ".");
+        assert_ne!(s, "..");
+        assert!(!s.contains('/'));
+        assert!(!s.contains('\\'));
+        assert!(!s.ends_with('.'));
+        assert!(!s.ends_with(' '));
+    }
+    assert_eq!(sanitize_filename_component(".."), "unnamed-build");
+    assert_eq!(sanitize_filename_component("."), "unnamed-build");
+    assert_eq!(sanitize_filename_component("foo. "), "foo");
+    assert_eq!(sanitize_filename_component("foo..."), "foo");
+    assert_eq!(sanitize_filename_component("my-v1.0-build"), "my-v1.0-build");
+
+    for reserved in [
+        "CON", "con", "PRN", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9", "NUL.txt", "CON. ",
+    ] {
+        let sanitized = sanitize_filename_component(reserved);
+        let stem = sanitized
+            .split('.')
+            .next()
+            .unwrap_or(&sanitized)
+            .to_ascii_uppercase();
+        assert!(
+            !matches!(
+                stem.as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            ),
+            "reserved name `{reserved}` was not neutralized: `{sanitized}`"
+        );
+        assert!(!sanitized.ends_with('.'));
+        assert!(!sanitized.ends_with(' '));
+    }
+
+    // End-to-end containment inside an isolated workspace (`out_dir = None`).
+    let ws_paths = workspace_paths();
+    let tmp = tempdir().expect("tempdir");
+    let iso_ws = tmp.path().join("iso_ws");
+    fs::create_dir_all(&iso_ws).expect("mkdir iso_ws");
+    for entry in ["vendor.lock", "vendor", "profiles", "data"] {
+        std::os::unix::fs::symlink(ws_paths.root.join(entry), iso_ws.join(entry))
+            .expect("symlink workspace input");
+    }
+    let iso_paths = WorkspacePaths::discover(Some(&iso_ws)).expect("discover iso ws");
+
+    let mut base_spec = BuildSpec::from_file(&fixture_path("regress/shadow_infiltrator_endgame.toml"))
+        .expect("load shadow");
+    for dangerous_slug in ["..", "CON"] {
+        base_spec.meta.slug = dangerous_slug.to_string();
+        let spec_file = tmp.path().join(format!("spec_{}.toml", dangerous_slug.replace('.', "dot")));
+        fs::write(&spec_file, base_spec.to_toml_string().unwrap()).expect("write spec");
+
+        let report = run_export(
+            &iso_paths,
+            &spec_file.display().to_string(),
+            &ExportOptions {
+                milestones: Some(vec!["endgame".to_string()]),
+                ..ExportOptions::default()
+            },
+        )
+        .expect("export with dangerous slug should contain cleanly");
+
+        let builds_root = iso_paths.root.join("builds");
+        let out_dir = PathBuf::from(&report.out_dir);
+        assert!(
+            out_dir.starts_with(&builds_root),
+            "slug `{dangerous_slug}` escaped builds root! out_dir={}",
+            out_dir.display()
+        );
+        assert!(
+            !iso_paths.root.join("export").exists(),
+            "must never write to <root>/export via slug traversal"
+        );
+        assert!(Path::new(&report.share_code_path).starts_with(&out_dir));
+        for sf in &report.staged_files {
+            assert!(Path::new(&sf.path).starts_with(&out_dir));
+            assert!(!sf.filename.starts_with('.'));
+        }
+    }
+}
+
+#[test]
+fn f11_m15_allocation_order_prefix_fidelity_and_bfs_fallback() {
+    let paths = workspace_paths();
+    let (db, index, graph, milestones, guardrails, starter) = load_export_context(&paths);
+    let balanced = guardrails.get("balanced").expect("balanced");
+    let act1 = milestones.get("act1").expect("act1"); // lv16, Q=4 -> 19 Set-0 pts with strict_ws_pool=false
+
+    let mut spec = BuildSpec::from_file(&fixture_path("regress/shadow_infiltrator_endgame.toml"))
+        .expect("load shadow");
+    let shadow_start = graph.class("Shadow").expect("Shadow class").start_node_id;
+    let allocated_set0_pool: BTreeSet<u32> = spec
+        .tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            graph
+                .node(nid)
+                .is_some_and(|n| n.ascendancy_id.is_none() && !n.is_start_node())
+        })
+        .collect();
+
+    // Find two distinct branches starting from two different Shadow start neighbors in `allocated_set0_pool`.
+    let mut start_nbrs: Vec<u32> = graph
+        .neighbors(shadow_start)
+        .iter()
+        .copied()
+        .filter(|nid| allocated_set0_pool.contains(nid))
+        .collect();
+    start_nbrs.sort_unstable();
+    assert!(
+        start_nbrs.len() >= 2,
+        "shadow fixture must use at least 2 start neighbors"
+    );
+    let branch_b_root = start_nbrs[0]; // smaller ID -> BFS visits this first!
+    let branch_a_root = start_nbrs[1]; // larger ID -> non-BFS when put first in allocation_order!
+
+    // Collect a connected 20-node walk starting at `branch_a_root` (avoiding `branch_b_root`).
+    let mut branch_a: Vec<u32> = vec![branch_a_root];
+    let mut visited_a: BTreeSet<u32> = BTreeSet::from([shadow_start, branch_a_root, branch_b_root]);
+    while branch_a.len() < 20 {
+        let next = branch_a
+            .iter()
+            .flat_map(|&u| graph.neighbors(u).iter().copied())
+            .find(|nid| allocated_set0_pool.contains(nid) && !visited_a.contains(nid));
+        let Some(nid) = next else { break };
+        visited_a.insert(nid);
+        branch_a.push(nid);
+    }
+    assert!(branch_a.len() >= 19, "expected >=19 nodes along branch A");
+
+    // 1. Full allocation_order starting down branch A (skipping branch_b_root completely).
+    spec.tree.allocation_order = branch_a.clone();
+    let ordered_stage = derive_milestone_variant(
+        &spec,
+        None,
+        act1,
+        balanced,
+        &starter,
+        &graph,
+        &index,
+        &db,
+        false,
+        0,
+    )
+    .expect("derive act1 with allocation_order");
+    assert!(ordered_stage.tree_validation.legal);
+    assert_eq!(
+        ordered_stage.spec.tree.nodes,
+        branch_a[..19],
+        "act1 Set-0 prefix must follow allocation_order strictly instead of BFS halo"
+    );
+    assert!(!ordered_stage.spec.tree.nodes.contains(&branch_b_root));
+
+    // 2. Partial allocation_order (first 6 nodes of branch A): must consume those 6 first, then BFS fill to 19.
+    spec.tree.allocation_order = branch_a[..6].to_vec();
+    let partial_stage = derive_milestone_variant(
+        &spec,
+        None,
+        act1,
+        balanced,
+        &starter,
+        &graph,
+        &index,
+        &db,
+        false,
+        0,
+    )
+    .expect("derive act1 with partial allocation_order");
+    assert!(partial_stage.tree_validation.legal);
+    assert_eq!(partial_stage.spec.tree.nodes.len(), 19);
+    assert_eq!(
+        &partial_stage.spec.tree.nodes[..6],
+        &branch_a[..6],
+        "partial allocation_order must be consumed first"
+    );
+    assert!(
+        partial_stage.spec.tree.nodes[6..].contains(&branch_b_root),
+        "BFS fallback after consuming partial allocation_order should pick closer start neighbor branch_b_root"
+    );
+
+    // 3. Empty allocation_order falls back to pure BFS (picks branch_b_root).
+    spec.tree.allocation_order.clear();
+    let bfs_stage = derive_milestone_variant(
+        &spec,
+        None,
+        act1,
+        balanced,
+        &starter,
+        &graph,
+        &index,
+        &db,
+        false,
+        0,
+    )
+    .expect("derive act1 with empty allocation_order");
+    assert!(bfs_stage.tree_validation.legal);
+    assert!(bfs_stage.spec.tree.nodes.contains(&branch_b_root));
+}
+
+#[test]
+fn f11_m15_clipboard_helmet_ring_magic_flask_formatting_and_base_matching() {
+    let paths = workspace_paths();
+    let (_db, index, graph, _ms, _gr, _sg) = load_export_context(&paths);
+
+    let mut spec = BuildSpec::from_file(&fixture_path("regress/shadow_infiltrator_endgame.toml"))
+        .expect("load shadow");
+
+    let helmet_raw =
+        fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt")).expect("read helmet");
+    let ring_raw =
+        fs::read_to_string(fixture_path("items/rare_ring_clipboard.txt")).expect("read ring");
+
+    let magic_flask_raw = r#"Item Class: Life Flasks
+Rarity: Magic
+Bubbling Ultimate Life Flask of the Brewer
+--------
+Quality: +20% (augmented)
+Recovers 2061 (augmented) Life over 4.20 Seconds
+Consumes 10 (augmented) of 75 Charges on use
+Currently has 75 Charges
+--------
+Requirements:
+Level: 60
+--------
+Item Level: 75
+--------
+50% of Recovery applied Instantly
+Gains 0.25 Charges per Second
+"#;
+
+    let magic_ring_raw = r#"Item Class: Rings
+Rarity: Magic
+Sanguine Prismatic Ring of Resistance
+--------
+Requires: Level 35
+--------
+Item Level: 81
+--------
++10% to all Elemental Resistances (implicit)
+--------
++55 to maximum Life
++20% to Fire Resistance
+"#;
+
+    let enchanted_amulet_raw = r#"Item Class: Amulets
+Rarity: Rare
+Dusk Pendant
+Solar Amulet
+--------
+Requirements:
+Level: 30
+--------
+Item Level: 80
+--------
+Allocates Stormcharged (enchant)
+--------
++15 to Spirit (implicit)
+--------
++85 to maximum Life
+"#;
+
+    let unique_frenzy_flask_raw = r#"Item Class: Life Flasks
+Rarity: Unique
+Blood of the Warrior
+Gargantuan Life Flask
+--------
+Recovers 1500 Life over 3.00 Seconds
+Consumes 10 of 60 Charges on use
+Currently has 60 Charges
+--------
+Consumes Frenzy Charges on use
+"#;
+
+    let bogus_magic_raw = r#"Item Class: Rings
+Rarity: Magic
+Bogus Ringing Bell
+--------
+Item Level: 10
+--------
++5 to Strength
+"#;
+
+    spec.items = vec![
+        ItemSpec {
+            key: "helm".to_string(),
+            slot: Some("Helmet".to_string()),
+            raw: helmet_raw,
+            active: false,
+            note: None,
+            variant: None,
+            variant_alts: Vec::new(),
+            build_enabler: false,
+        },
+        ItemSpec {
+            key: "ring1".to_string(),
+            slot: Some("Ring 1".to_string()),
+            raw: ring_raw,
+            active: false,
+            note: None,
+            variant: None,
+            variant_alts: Vec::new(),
+            build_enabler: false,
+        },
+        ItemSpec {
+            key: "ring2".to_string(),
+            slot: Some("Ring 2".to_string()),
+            raw: magic_ring_raw.to_string(),
+            active: false,
+            note: None,
+            variant: None,
+            variant_alts: Vec::new(),
+            build_enabler: false,
+        },
+        ItemSpec {
+            key: "amulet".to_string(),
+            slot: Some("Amulet".to_string()),
+            raw: enchanted_amulet_raw.to_string(),
+            active: false,
+            note: None,
+            variant: None,
+            variant_alts: Vec::new(),
+            build_enabler: false,
+        },
+        ItemSpec {
+            key: "flask1".to_string(),
+            slot: Some("Flask 1".to_string()),
+            raw: magic_flask_raw.to_string(),
+            active: false,
+            note: None,
+            variant: None,
+            variant_alts: Vec::new(),
+            build_enabler: false,
+        },
+        ItemSpec {
+            key: "flask2".to_string(),
+            slot: Some("Flask 2".to_string()),
+            raw: unique_frenzy_flask_raw.to_string(),
+            active: false,
+            note: None,
+            variant: None,
+            variant_alts: Vec::new(),
+            build_enabler: false,
+        },
+        ItemSpec {
+            key: "belt".to_string(),
+            slot: Some("Belt".to_string()),
+            raw: bogus_magic_raw.to_string(),
+            active: false,
+            note: None,
+            variant: None,
+            variant_alts: Vec::new(),
+            build_enabler: false,
+        },
+    ];
+    spec.tree.jewels.clear();
+    spec.runes.clear();
+
+    let ser = serialize_ggg_build(
+        &spec,
+        &graph,
+        &index,
+        &SerializeBuildOptions::for_milestone("Clipboard Format Test".to_string(), None),
+    )
+    .expect("serialize clipboard items");
+
+    // Longest word-bounded match: Magic flask & Magic ring resolve cleanly; `Bogus Ringing Bell` fails.
+    let unknown_bases: Vec<&str> = ser
+        .warnings
+        .iter()
+        .filter(|w| w.code == ExportWarningCode::UnknownItemBase)
+        .filter_map(|w| w.entity_id.as_deref())
+        .collect();
+    assert_eq!(
+        unknown_bases,
+        vec!["Bogus Ringing Bell"],
+        "only non-word-bounded bogus magic item should emit UnknownItemBase, got {unknown_bases:?}"
+    );
+    assert_eq!(
+        index.resolve_magic_base("Bubbling Ultimate Life Flask of the Brewer"),
+        Some("ultimate life flask")
+    );
+    assert_eq!(
+        index.resolve_magic_base("Sanguine Prismatic Ring of Resistance"),
+        Some("prismatic ring")
+    );
+    assert_eq!(index.resolve_magic_base("Bogus Ringing Bell"), None);
+
+    let slots = ser.build.inventory_slots.as_ref().expect("slots");
+    let find_text = |inv_id: &str, sx: u32| -> &str {
+        slots
+            .iter()
+            .find(|s| s.inventory_id == inv_id && s.slot_x.unwrap_or(0) == sx)
+            .and_then(|s| s.additional_text.as_deref())
+            .expect("slot additional_text")
+    };
+
+    // Helmet: no header metadata leaked into mods.
+    let helm_txt = find_text("Helm1", 0);
+    for forbidden in ["Item Class:", "Quality:", "Evasion Rating:", "Energy Shield:", "Requires:", "Item Level:"] {
+        assert!(!helm_txt.contains(forbidden), "helmet leaked `{forbidden}`:\n{helm_txt}");
+    }
+    assert!(helm_txt.contains("<rgb(136, 136, 255)>{+140 to maximum Life}"));
+    assert!(helm_txt.contains("<rgb(136, 136, 255)>{+32 to Intelligence}"));
+    assert_valid_poe2_markup_braces(helm_txt);
+
+    // Rare ring: `(implicit)` moves to italic implicit without `(implicit)` suffix, headers omitted.
+    let ring1_txt = find_text("Ring1", 0);
+    assert!(!ring1_txt.contains("(implicit)"));
+    assert!(!ring1_txt.contains("Requires:"));
+    assert!(!ring1_txt.contains("Item Level:"));
+    assert!(ring1_txt.contains("<rgb(184, 218, 241)>{<i>{+10% to all Elemental Resistances}}"));
+    assert!(ring1_txt.contains("<rgb(136, 136, 255)>{16% increased Cast Speed}"));
+    assert_valid_poe2_markup_braces(ring1_txt);
+
+    // Amulet: `(enchant)` + `(implicit)` both italic, `Requirements:` + `Level: 30` omitted.
+    let amulet_txt = find_text("Amulet1", 0);
+    assert!(!amulet_txt.contains("Requirements:"));
+    assert!(!amulet_txt.contains("Level: 30"));
+    assert!(!amulet_txt.contains("(enchant)"));
+    assert!(amulet_txt.contains("<rgb(184, 218, 241)>{<i>{Allocates Stormcharged}}"));
+    assert!(amulet_txt.contains("<rgb(184, 218, 241)>{<i>{+15 to Spirit}}"));
+    assert!(amulet_txt.contains("<rgb(136, 136, 255)>{+85 to maximum Life}"));
+    assert_valid_poe2_markup_braces(amulet_txt);
+
+    // Magic flask: flask recovery/charge headers & multi-line Requirements omitted, explicit mods kept.
+    let flask1_txt = find_text("Flask1", 0);
+    for forbidden in [
+        "Recovers 2061",
+        "Consumes 10",
+        "Currently has 75",
+        "Requirements:",
+        "Level: 60",
+        "Item Level:",
+        "Quality:",
+    ] {
+        assert!(!flask1_txt.contains(forbidden), "magic flask leaked `{forbidden}`:\n{flask1_txt}");
+    }
+    assert!(flask1_txt.contains("<rgb(136, 136, 255)>{50% of Recovery applied Instantly}"));
+    assert!(flask1_txt.contains("<rgb(136, 136, 255)>{Gains 0.25 Charges per Second}"));
+    assert_valid_poe2_markup_braces(flask1_txt);
+
+    // Real mod `Consumes Frenzy Charges on use` must NOT be filtered as flask metadata.
+    let flask2_txt = find_text("Flask1", 1);
+    assert!(!flask2_txt.contains("Recovers 1500"));
+    assert!(flask2_txt.contains("<rgb(136, 136, 255)>{Consumes Frenzy Charges on use}"));
+    assert_valid_poe2_markup_braces(flask2_txt);
+
+    // Superior Normal base should also resolve without UnknownItemBase.
+    assert!(index.resolve_base("NORMAL", "Superior Ultimate Life Flask").is_some());
+}
+
+#[test]
+fn f11_m16_unified_level_interval_retains_act1_arc_respecs_sorts_canonically_and_dedups_warnings() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load graph");
+    let tmp = tempdir().expect("tempdir");
+
+    // Base endgame spec with Fireball + WS3 warning source (using duelist_maa_triset as base or
+    // shadow + WS3/unknown base item to exercise deduplicated warnings across stages).
+    let spec_dir = tmp.path().join("unified-arc");
+    fs::create_dir_all(&spec_dir).expect("mkdir spec_dir");
+    let mut base_spec = BuildSpec::from_file(&fixture_path("regress/shadow_infiltrator_endgame.toml"))
+        .expect("load shadow");
+    // Add a Meta-gem group in base AND in `spec.act1.toml` so all 3 stages emit
+    // `MetaGemUnsupported`, verifying `UnifiedLevelInterval` deduplicates warnings across stages.
+    base_spec.skills.push(SkillGroup {
+        role: "boss".to_string(),
+        enabled: true,
+        sets: vec![1],
+        full_dps: false,
+        label: Some("CoC Meta".to_string()),
+        slot: None,
+        source: None,
+        group_count: None,
+        main_active_skill: 1,
+        gems: vec![GemSpec {
+            id: "Metadata/Items/Gems/SkillGemCastOnCritical".to_string(),
+            level: 20,
+            quality: 0,
+            enabled: true,
+            ..Default::default()
+        }],
+    });
+    let base_path = spec_dir.join("spec.toml");
+    fs::write(&base_path, base_spec.to_toml_string().unwrap()).expect("write base spec");
+
+    // Build a short connected Act 1 path from Shadow start through `base_spec` ending at an unused
+    // main-tree node (`act1_only_node`) NOT in `base_spec.tree.nodes` (simulating an Act 1 respec).
+    let shadow_start = graph.class("Shadow").expect("Shadow").start_node_id;
+    let base_nodes: BTreeSet<u32> = base_spec.tree.nodes.iter().copied().collect();
+    let mut parent_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::from([shadow_start]);
+    let mut visited = BTreeSet::from([shadow_start]);
+    let mut found_pair: Option<(u32, u32)> = None;
+    'bfs: while let Some(u) = queue.pop_front() {
+        for &cand in graph.neighbors(u) {
+            if u != shadow_start
+                && !base_nodes.contains(&cand)
+                && graph.node(cand).is_some_and(|n| {
+                    n.ascendancy_id.is_none()
+                        && !n.is_start_node()
+                        && !n.is_blighted
+                        && !n.is_unallocatable()
+                        && !n.is_generic_attribute
+                        && !n.is_multiple_choice_variant
+                        && !n.is_multiple_choice_option
+                        && !n.is_jewel_socket
+                        && n.unlock_constraint_nodes.is_empty()
+                        && n.unlock_constraint_ascendancy.is_none()
+                        && n.variant_requirement.is_none()
+                })
+            {
+                found_pair = Some((u, cand));
+                break 'bfs;
+            }
+            if base_nodes.contains(&cand)
+                && visited.insert(cand)
+                && graph.node(cand).is_some_and(|n| {
+                    n.ascendancy_id.is_none()
+                        && !n.is_start_node()
+                        && !n.is_generic_attribute
+                        && !n.is_multiple_choice_variant
+                })
+            {
+                parent_map.insert(cand, u);
+                queue.push_back(cand);
+            }
+        }
+    }
+    let (anchor, act1_only_node) = found_pair.expect("unused Shadow main-tree branch for respec test");
+    let mut act1_nodes = vec![act1_only_node];
+    let mut cur = anchor;
+    while cur != shadow_start {
+        act1_nodes.push(cur);
+        cur = parent_map[&cur];
+    }
+    act1_nodes.reverse();
+    let act1_nodes_str = act1_nodes
+        .iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    // Sibling `spec.act1.toml` intentionally OMITS `character.level` (must default to 16, not 92!),
+    // uses `Arc` (`SkillGemArc`) for Act 1 leveling, and takes `act1_only_node` later respecced out.
+    let act1_override = format!(
+        r#"
+[tree]
+nodes = [{act1_nodes_str}]
+weapon_set_1 = []
+weapon_set_2 = []
+weapon_set_3 = []
+attributes = {{ str = [], dex = [], int = [] }}
+variants = {{}}
+jewels = {{}}
+
+[[skills]]
+role = "clear_primary"
+sets = [1]
+full_dps = true
+label = "Act 1 Arc"
+gems = [
+  {{ id = "Metadata/Items/Gems/SkillGemArc", level = 5, quality = 0 }},
+  {{ id = "Metadata/Items/Gems/SupportGemControlledDestruction", level = 1, quality = 0 }},
+]
+
+[[skills]]
+role = "boss"
+sets = [1]
+full_dps = false
+label = "CoC Meta"
+gems = [
+  {{ id = "Metadata/Items/Gems/SkillGemCastOnCritical", level = 5, quality = 0 }},
+]
+"#
+    );
+    fs::write(spec_dir.join("spec.act1.toml"), act1_override).expect("write spec.act1.toml");
+
+    // Deliberately pass `--milestone` out of order (`endgame`, `act3`, `act1`).
+    let out_dir = tmp.path().join("unified_out");
+    let report = run_export(
+        &paths,
+        &base_path.display().to_string(),
+        &ExportOptions {
+            out_dir: Some(out_dir),
+            milestones: Some(vec![
+                "endgame".to_string(),
+                "act3".to_string(),
+                "act1".to_string(),
+            ]),
+            staging_mode: StagingMode::UnifiedLevelInterval,
+            ..ExportOptions::default()
+        },
+    )
+    .expect("unified export with spec.act1.toml should succeed");
+
+    assert_eq!(report.staged_files.len(), 1);
+    let raw = fs::read_to_string(&report.staged_files[0].path).expect("read unified .build");
+    let build = validate_ggg_build_json(&raw).expect("valid GGG .build");
+
+    // Skills MUST retain `Arc` for [1, 16] AND `Fireball` for [17, 100]!
+    let skills = build.skills.as_ref().expect("skills");
+    let arc = skills
+        .iter()
+        .filter_map(|s| s.as_object())
+        .find(|s| s.id == "Metadata/Items/Gems/SkillGemArc")
+        .expect("Act 1 leveling skill Arc must be retained in unified .build");
+    assert_eq!(
+        arc.level_interval,
+        Some([1, 16]),
+        "spec.act1.toml without character.level must default to level 16 (interval [1, 16])"
+    );
+
+    let fireball = skills
+        .iter()
+        .filter_map(|s| s.as_object())
+        .find(|s| s.id == "Metadata/Items/Gem/SkillGemFireball")
+        .expect("Endgame skill Fireball must be present");
+    assert_eq!(fireball.level_interval, Some([17, 100]));
+
+    // Respecced Act 1-only passive must be retained with [1, 16]!
+    let (_db, index, _graph, _ms, _gr, _sg) = load_export_context(&paths);
+    let act1_only_str_id = index.passives[&act1_only_node].string_id.as_str();
+    let passives = build.passives.as_ref().expect("passives");
+    let act1_passive = passives
+        .iter()
+        .filter_map(|p| p.as_object())
+        .find(|p| p.id == act1_only_str_id)
+        .expect("respecced Act 1 passive must be retained in unified passives");
+    assert_eq!(act1_passive.level_interval, Some([1, 16]));
+
+    // Inventory slots must span [1, 16], [17, 40], [41, 100] (not collapsed!).
+    let slots = build.inventory_slots.as_ref().expect("inventory_slots");
+    let slot_intervals: BTreeSet<[u8; 2]> = slots.iter().filter_map(|s| s.level_interval).collect();
+    assert_eq!(
+        slot_intervals,
+        BTreeSet::from([[1, 16], [17, 40], [41, 100]]),
+        "canonical milestone sorting & defaulted override level must yield [1,16], [17,40], [41,100]"
+    );
+
+    // Warnings shared across all 3 stages (`MetaGemUnsupported` for `SkillGemCastOnCritical`)
+    // must be deduplicated to 1 in UnifiedLevelInterval (vs 3 in PerMilestone).
+    let per_ms_out = tmp.path().join("per_ms_check_out");
+    let per_ms_report = run_export(
+        &paths,
+        &base_path.display().to_string(),
+        &ExportOptions {
+            out_dir: Some(per_ms_out),
+            milestones: Some(vec![
+                "endgame".to_string(),
+                "act3".to_string(),
+                "act1".to_string(),
+            ]),
+            staging_mode: StagingMode::PerMilestone,
+            ..ExportOptions::default()
+        },
+    )
+    .expect("per-milestone export should succeed");
+    let per_ms_coc_warnings = per_ms_report
+        .warnings
+        .iter()
+        .filter(|w| {
+            w.code == ExportWarningCode::MetaGemUnsupported
+                && w.entity_id.as_deref() == Some("Metadata/Items/Gems/SkillGemCastOnCritical")
+        })
+        .count();
+    assert_eq!(per_ms_coc_warnings, 3);
+    // Also verify PerMilestone sorted `endgame, act3, act1` canonically -> [act1, act3, endgame]!
+    let ms_order: Vec<&str> = per_ms_report
+        .staged_files
+        .iter()
+        .map(|f| f.milestone.as_str())
+        .collect();
+    assert_eq!(ms_order, vec!["act1", "act3", "endgame"]);
+
+    let unified_coc_warnings = report
+        .warnings
+        .iter()
+        .filter(|w| {
+            w.code == ExportWarningCode::MetaGemUnsupported
+                && w.entity_id.as_deref() == Some("Metadata/Items/Gems/SkillGemCastOnCritical")
+        })
+        .count();
+    assert_eq!(
+        unified_coc_warnings, 1,
+        "shared warning across 3 stages must be deduplicated to 1, got {unified_coc_warnings}"
+    );
+
+    // Also verify `spec.act1.toml` omitting BOTH `character.level` AND `[tree]` (only `[[skills]]` Arc)
+    // derives a legal Act 1 prefix tree at level 16 while retaining Arc in unified output.
+    let partial_dir = tmp.path().join("unified-arc-partial");
+    fs::create_dir_all(&partial_dir).expect("mkdir partial_dir");
+    let partial_base = partial_dir.join("spec.toml");
+    fs::write(&partial_base, base_spec.to_toml_string().unwrap()).expect("write partial base");
+    fs::write(
+        partial_dir.join("spec.act1.toml"),
+        "[[skills]]\nrole = \"clear_primary\"\nsets = [1]\nfull_dps = true\ngems = [{ id = \"Metadata/Items/Gems/SkillGemArc\", level = 5, quality = 0 }]\n",
+    )
+    .expect("write partial act1 override");
+    let partial_out = tmp.path().join("partial_unified_out");
+    let partial_report = run_export(
+        &paths,
+        &partial_base.display().to_string(),
+        &ExportOptions {
+            out_dir: Some(partial_out),
+            milestones: Some(vec!["endgame".to_string(), "act1".to_string()]),
+            staging_mode: StagingMode::UnifiedLevelInterval,
+            ..ExportOptions::default()
+        },
+    )
+    .expect("partial spec.act1.toml without [character] or [tree] must derive legal Act 1 prefix");
+    assert!(partial_report.staged_files[0].tree_legal);
+    let partial_raw = fs::read_to_string(&partial_report.staged_files[0].path).expect("read partial");
+    let partial_build = validate_ggg_build_json(&partial_raw).expect("valid partial unified .build");
+    assert!(
+        partial_build
+            .skills
+            .as_ref()
+            .expect("skills")
+            .iter()
+            .filter_map(|s| s.as_object())
+            .any(|s| s.id == "Metadata/Items/Gems/SkillGemArc" && s.level_interval == Some([1, 16])),
+        "partial spec.act1.toml must retain Arc at [1, 16]"
+    );
+}
+
+#[test]
+fn f11_l4_meta_gem_sibling_warning_main_active_skill_and_note_markup_preservation() {
+    let paths = workspace_paths();
+    let (_db, index, graph, _ms, _gr, _sg) = load_export_context(&paths);
+
+    let mut spec = BuildSpec::from_file(&fixture_path("regress/shadow_infiltrator_endgame.toml"))
+        .expect("load shadow");
+
+    // 1. Meta-gem group `[Cast on Critical, Fireball]` drops sibling `Fireball` WITH explicit warning.
+    spec.skills = vec![
+        SkillGroup {
+            role: "boss".to_string(),
+            enabled: true,
+            sets: vec![1],
+            full_dps: false,
+            label: Some("CoC Meta Group".to_string()),
+            slot: None,
+            source: None,
+            group_count: None,
+            main_active_skill: 1,
+            gems: vec![
+                GemSpec {
+                    id: "Metadata/Items/Gems/SkillGemCastOnCritical".to_string(),
+                    level: 20,
+                    quality: 0,
+                    enabled: true,
+                    ..Default::default()
+                },
+                GemSpec {
+                    id: "Metadata/Items/Gem/SkillGemFireball".to_string(),
+                    level: 20,
+                    quality: 0,
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+        },
+        // 2. Group with leading unknown active gem and `main_active_skill = 2` -> must select `Arc`,
+        //    NOT shift to `Fireball`!
+        SkillGroup {
+            role: "clear_primary".to_string(),
+            enabled: true,
+            sets: vec![1],
+            full_dps: true,
+            label: Some("Unknown Skip Preserves Index".to_string()),
+            slot: None,
+            source: None,
+            group_count: None,
+            main_active_skill: 2,
+            gems: vec![
+                GemSpec {
+                    id: "Metadata/Items/Gems/SkillGemCompletelyBogusActive".to_string(),
+                    level: 20,
+                    quality: 0,
+                    enabled: true,
+                    ..Default::default()
+                },
+                GemSpec {
+                    id: "Metadata/Items/Gems/SkillGemArc".to_string(),
+                    level: 20,
+                    quality: 0,
+                    enabled: true,
+                    note: Some("Swap for <red>{Boss} <i>{phase} {stray}".to_string()),
+                    ..Default::default()
+                },
+                GemSpec {
+                    id: "Metadata/Items/Gem/SkillGemFireball".to_string(),
+                    level: 20,
+                    quality: 0,
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+        },
+        // 3. Group with unknown active gem at `main_active_skill = 1` -> must NOT silently promote sibling.
+        SkillGroup {
+            role: "boss".to_string(),
+            enabled: true,
+            sets: vec![1],
+            full_dps: false,
+            label: Some("Primary Unknown No Promote".to_string()),
+            slot: None,
+            source: None,
+            group_count: None,
+            main_active_skill: 1,
+            gems: vec![
+                GemSpec {
+                    id: "Metadata/Items/Gems/SkillGemBogusPrimary".to_string(),
+                    level: 20,
+                    quality: 0,
+                    enabled: true,
+                    ..Default::default()
+                },
+                GemSpec {
+                    id: "Metadata/Items/Gems/SkillGemIceNova".to_string(),
+                    level: 20,
+                    quality: 0,
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+        },
+    ];
+
+    // 4. Item note with valid PoE 2 markup tags AND stray braces.
+    spec.items[0].note = Some(
+        "Look for <b>{+3 Fire} and <rgb(255, 128, 0)>{Cast Speed} {stray}".to_string(),
+    );
+
+    let ser = serialize_ggg_build(
+        &spec,
+        &graph,
+        &index,
+        &SerializeBuildOptions::for_milestone("L4 Regression Check".to_string(), None),
+    )
+    .expect("serialize L4");
+
+    // Sibling Fireball dropped by Meta group got an explicit MetaGemUnsupported dropped=true warning!
+    assert!(
+        ser.warnings.iter().any(|w| {
+            w.code == ExportWarningCode::MetaGemUnsupported
+                && w.dropped
+                && w.entity_id.as_deref() == Some("Metadata/Items/Gems/SkillGemCastOnCritical")
+        }),
+        "expected MetaGemUnsupported warning for Cast on Critical"
+    );
+    assert!(
+        ser.warnings.iter().any(|w| {
+            w.code == ExportWarningCode::MetaGemUnsupported
+                && w.dropped
+                && w.entity_id.as_deref() == Some("Metadata/Items/Gem/SkillGemFireball")
+        }),
+        "expected explicit MetaGemUnsupported warning for dropped sibling Fireball in CoC Meta Group"
+    );
+
+    // Unknown active gem did NOT shift `main_active_skill = 2` (Arc selected, not Fireball)
+    // and primary-unknown group did NOT silently promote Ice Nova.
+    let skills = ser.build.skills.as_ref().expect("skills");
+    assert_eq!(skills.len(), 1);
+    let arc_skill = skills[0].as_object().expect("arc skill object");
+    assert_eq!(arc_skill.id, "Metadata/Items/Gems/SkillGemArc");
+    assert_eq!(
+        arc_skill.additional_text.as_deref(),
+        Some("Swap for <red>{Boss} <i>{phase} stray")
+    );
+    assert_valid_poe2_markup_braces(arc_skill.additional_text.as_deref().unwrap());
+
+    assert!(
+        ser.warnings.iter().any(|w| {
+            w.code == ExportWarningCode::UnknownGemId
+                && w.dropped
+                && w.entity_id.as_deref() == Some("Metadata/Items/Gems/SkillGemIceNova")
+        }),
+        "expected explicit warning when sibling IceNova is dropped because primary active gem was unknown"
+    );
+
+    // Item note preserved valid markup tags while stripping stray braces.
+    let w1_text = ser
+        .build
+        .inventory_slots
+        .as_ref()
+        .expect("slots")
+        .iter()
+        .find(|s| s.inventory_id == "Weapon1")
+        .and_then(|s| s.additional_text.as_deref())
+        .expect("Weapon1 additional_text");
+    assert!(
+        w1_text.contains("<i>{Look for <b>{+3 Fire} and <rgb(255, 128, 0)>{Cast Speed} stray}"),
+        "item note valid PoE 2 markup tags should be preserved inside <i>{{...}}:\n{w1_text}"
+    );
+    assert_valid_poe2_markup_braces(w1_text);
+
+    // Direct helper check on nested + unbalanced markup.
+    assert_eq!(
+        sanitize_note_preserving_markup("<b>{<i>{Nested} ok} {stray} <u>{unclosed"),
+        "<b>{<i>{Nested} ok} stray <u>unclosed"
+    );
 }

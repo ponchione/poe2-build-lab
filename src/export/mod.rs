@@ -5,24 +5,22 @@ pub mod staging;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{buildspec_to_xml, encode_share_code};
+use crate::buildspec::{buildspec_to_xml, encode_share_code, load_buildspec_input};
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::eval::{InputFormat, UpstreamPins};
-use crate::guardrails::{
-    GuardrailsFile, MilestonesFile, StarterGearProfileFile, load_buildspec_input,
-};
-use crate::tree::{PassiveGraph, TreeViolation};
+use crate::guardrails::{GuardrailsFile, MilestonesFile, StarterGearProfileFile};
+use crate::tree::{EngineTreeGrants, PassiveGraph, TreeValidationReport, TreeViolation, validate_tree};
 
 pub use ggg_build::{
     Build, BuildInventorySlot, BuildPassive, BuildPassiveEntry, BuildSkill, BuildSkillEntry,
     BuildSupport, BuildSupportEntry, ExportIndex, ExportWarning, ExportWarningCode, GemDbRecord,
     InventorySlotMapping, PassiveDbRecord, SerializeBuildOptions, SerializedGggBuild,
-    format_item_additional_text, serialize_ggg_build, strip_braces, validate_ggg_build,
-    validate_ggg_build_json,
+    format_item_additional_text, sanitize_note_preserving_markup, serialize_ggg_build,
+    strip_braces, validate_ggg_build, validate_ggg_build_json,
 };
 pub use install::{
     BUILD_PLANNER_DIR_ENV, InstallError, InstallPathSource, InstallReport, InstalledFileRecord,
@@ -67,7 +65,7 @@ impl Default for ExportOptions {
             create: false,
             install_dir: None,
             link: None,
-            strict_ws_pool: true,
+            strict_ws_pool: false,
         }
     }
 }
@@ -108,17 +106,30 @@ pub struct ExportReport {
     pub install: Option<InstallReport>,
 }
 
-/// Run the full M4.1 export pipeline:
-/// 1. Load `BuildSpec` (`.toml`, `.json`, `.xml`, or share code).
-/// 2. Render target PoB2 XML and encode the desktop-compatible PoB2 share code.
-/// 3. Stage legal, connected milestone prefix `.build` files strictly conforming to §2.6.
-/// 4. Write share code + `.build` files into `builds/<slug>/export/` (or `--out <dir>`).
-/// 5. Optionally copy `.build` files into Windows `BuildPlanner` via `--install` (refusing to
-///    create a missing directory unless `--create` is passed).
+/// Run the full M4.1 export pipeline with strict §6.4 tree legality enforcement (`allow_illegal = false`).
 pub fn run_export(
     paths: &WorkspacePaths,
     input: &str,
     opts: &ExportOptions,
+) -> Result<ExportReport> {
+    run_export_with_legality(paths, input, opts, false)
+}
+
+/// Run the full M4.1 export pipeline:
+/// 1. Load `BuildSpec` (`.toml`, `.json`, `.xml`, or share code).
+/// 2. Validate target tree and derive/validate all staged milestone trees (`H23`: reject illegal
+///    target or staged trees unless `allow_illegal == true`, and never allow `--install` when any
+///    tree is illegal).
+/// 3. Render target PoB2 XML and encode the desktop-compatible PoB2 share code.
+/// 4. Stage connected milestone prefix `.build` files strictly conforming to §2.6.
+/// 5. Write share code + `.build` files into `builds/<slug>/export/` (or `--out <dir>`).
+/// 6. Optionally copy `.build` files into Windows `BuildPlanner` via `--install` (refusing to
+///    create a missing directory unless `--create` is passed).
+pub fn run_export_with_legality(
+    paths: &WorkspacePaths,
+    spec_input: &str,
+    opts: &ExportOptions,
+    allow_illegal: bool,
 ) -> Result<ExportReport> {
     let lock = paths.load_vendor_lock()?;
     let upstream = UpstreamPins::from_lock(&lock);
@@ -137,10 +148,13 @@ pub fn run_export(
     let guardrails_file = GuardrailsFile::load_from_workspace(paths)?;
     let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
 
-    let (source, input_format, spec) = load_buildspec_input(input, None)?;
+    let loaded = load_buildspec_input(spec_input, None, Some(paths))?;
+    let source = loaded.source;
+    let input_format = loaded.format;
+    let spec = loaded.spec;
     let base_spec_path = match input_format {
         InputFormat::BuildSpecToml | InputFormat::BuildSpecJson => {
-            let p = Path::new(input.trim());
+            let p = Path::new(spec_input.trim());
             p.is_file().then(|| p.to_path_buf())
         }
         _ => None,
@@ -165,12 +179,11 @@ pub fn run_export(
         .get(profile_name)
         .or_else(|_| guardrails_file.get(&guardrails_file.default_profile))?;
 
-    // 1. Render PoB2 share code for the target build.
+    // 1. Validate target tree legality before rendering/writing/installing (`H23`).
     let target_ctx = target_milestone_profile.to_milestone_context();
-    let xml = buildspec_to_xml(&spec, &target_ctx)
-        .with_context(|| format!("failed to render PoB2 XML for '{source}'"))?;
-    let share_code = encode_share_code(&xml)
-        .with_context(|| format!("failed to encode PoB2 share code for '{source}'"))?;
+    let target_grants =
+        EngineTreeGrants::infer_from_tree_with_strict(&graph, &spec, opts.strict_ws_pool);
+    let target_tree_validation = validate_tree(&graph, &spec, &target_ctx, &target_grants);
 
     // 2. Resolve and derive staged milestone variants.
     let milestone_names = resolve_milestones_to_stage(
@@ -197,6 +210,22 @@ pub fn run_export(
         staged_specs.push(stage);
     }
 
+    // Reject illegal target or staged trees before creating directories, writing files, or
+    // installing to Windows BuildPlanner (`H23`).
+    enforce_export_tree_legality(
+        &target_milestone,
+        &target_tree_validation,
+        &staged_specs,
+        allow_illegal,
+        opts.install,
+    )?;
+
+    // 3. Render PoB2 share code for the target build & build `.build` artifacts.
+    let xml = buildspec_to_xml(&spec, &target_ctx)
+        .with_context(|| format!("failed to render PoB2 XML for '{source}'"))?;
+    let share_code = encode_share_code(&xml)
+        .with_context(|| format!("failed to encode PoB2 share code for '{source}'"))?;
+
     let artifacts = build_staged_artifacts(
         &slug,
         &staged_specs,
@@ -206,7 +235,7 @@ pub fn run_export(
         opts.link.as_deref(),
     )?;
 
-    // 3. Write share code + `.build` files into output directory.
+    // 4. Write share code + `.build` files into output directory.
     let out_dir = opts
         .out_dir
         .clone()
@@ -296,6 +325,60 @@ pub fn run_export(
         warnings: all_warnings,
         install: install_report,
     })
+}
+
+fn enforce_export_tree_legality(
+    target_milestone: &str,
+    target_tree_validation: &TreeValidationReport,
+    staged_specs: &[StagedMilestoneSpec],
+    allow_illegal: bool,
+    install: bool,
+) -> Result<()> {
+    let mut illegal_reasons: Vec<String> = Vec::new();
+    if !target_tree_validation.legal {
+        illegal_reasons.push(format_tree_violations(
+            &format!("target milestone '{target_milestone}'"),
+            target_tree_validation,
+        ));
+    }
+    for st in staged_specs {
+        if !st.tree_validation.legal {
+            illegal_reasons.push(format_tree_violations(
+                &format!("staged milestone '{}'", st.milestone),
+                &st.tree_validation,
+            ));
+        }
+    }
+
+    if illegal_reasons.is_empty() {
+        return Ok(());
+    }
+
+    let summary = illegal_reasons.join(" | ");
+    if install {
+        bail!(
+            "refusing to --install export with illegal passive tree(s) (disallowed even with --allow-illegal): {summary}"
+        );
+    }
+    if !allow_illegal {
+        bail!(
+            "refusing to export build with illegal passive tree(s) (pass --allow-illegal to export locally without --install): {summary}"
+        );
+    }
+    Ok(())
+}
+
+fn format_tree_violations(label: &str, report: &TreeValidationReport) -> String {
+    let details: Vec<String> = report
+        .violations
+        .iter()
+        .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
+        .collect();
+    format!(
+        "{label} ({} violation(s)): {}",
+        report.violations.len(),
+        details.join("; ")
+    )
 }
 
 fn resolve_slug(spec: &crate::buildspec::BuildSpec, base_spec_path: Option<&Path>) -> String {
