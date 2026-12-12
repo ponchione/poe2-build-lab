@@ -335,7 +335,7 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
 
 ## Milestone 6 — Discovery Aids and MCP
 
-### [ ] M6.1 — Saved Synergy Queries & Optional `poe.ninja` Radar
+### [x] M6.1 — Saved Synergy Queries & Optional `poe.ninja` Radar
 - **Spec refs:** §6.11, §7 (Milestone 6), §8 (Q11)
 - **Depends on:** `M2.2`
 - **Parallel with:** `M6.2`

@@ -6,6 +6,7 @@ mod ingest;
 mod optimize;
 mod query;
 mod regress;
+mod synergy;
 mod tree;
 
 use std::path::PathBuf;
@@ -69,6 +70,10 @@ pub enum Commands {
     Supports(optimize::SupportsArgs),
     /// Run fixed-probe Tier A affix sensitivity analysis to produce ranked gear stat weights (§6.10)
     Sensitivity(optimize::SensitivityArgs),
+    /// Run saved SQLite/FTS5 synergy queries pairing enablers and payoffs (defaults strictly to full PoB2 coverage) (§6.11)
+    Synergy(synergy::SynergyArgs),
+    /// Check Softcore Trade build popularity & exchange pricing via optional poe.ninja client with clean offline fallback (§6.11, Q11)
+    Radar(synergy::RadarArgs),
 }
 
 pub fn execute(cli: Cli) -> Result<ExitCode> {
@@ -101,6 +106,8 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Optimize(args) => optimize::run_optimize_cli(&paths, args, cli.json),
         Commands::Supports(args) => optimize::run_supports_cli(&paths, args, cli.json),
         Commands::Sensitivity(args) => optimize::run_sensitivity_cli(&paths, args, cli.json),
+        Commands::Synergy(args) => synergy::run_synergy(&paths, args, cli.json),
+        Commands::Radar(args) => synergy::run_radar_cli(&paths, args, cli.json),
     }
 }
 

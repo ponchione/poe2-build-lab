@@ -11,4 +11,5 @@ pub mod ingest;
 pub mod optimizer;
 pub mod pob;
 pub mod regress;
+pub mod synergy;
 pub mod tree;
