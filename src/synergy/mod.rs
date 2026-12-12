@@ -1,6 +1,6 @@
 pub mod radar;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use rusqlite::params;
@@ -10,7 +10,9 @@ use serde_json::Value as JsonValue;
 use crate::db::{
     CoverageOverallStatus, CoverageStatusCounts, IndexDb, build_fts5_match_expr,
 };
-use crate::ingest::clean_skilltree_stat_text;
+use crate::ingest::{
+    clean_skilltree_stat_text, extract_overlay_unique_lines_from_raw, strip_leading_pob_tags,
+};
 use crate::optimizer::supports::does_type_expression_match;
 
 /// A saved SQLite/FTS5 mechanic query executed live against `data/poe2.db` (§6.11).
@@ -448,8 +450,9 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
         .map(|q| q.id.to_string())
         .collect();
 
-    // Preload coverage status counts once for all synergy-eligible entity kinds.
+    // Preload coverage status counts and passive overrides once for all synergy-eligible kinds.
     let coverage_map = preload_coverage_counts(db)?;
+    let passive_overrides = preload_passive_overrides(db)?;
 
     if let Some(raw_term) = opts.mechanic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let (mechanic_id, label, fts_expr, match_terms, defensive_mechanic, saved_id) =
@@ -488,6 +491,7 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
         let eval = evaluate_single_mechanic(
             db,
             &coverage_map,
+            &passive_overrides,
             &mechanic_id,
             &label,
             &fts_expr,
@@ -544,6 +548,7 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
             let eval = evaluate_single_mechanic(
                 db,
                 &coverage_map,
+                &passive_overrides,
                 saved.id,
                 saved.label,
                 saved.fts_expr,
@@ -633,15 +638,87 @@ struct MechanicEvaluation {
     pairs: Vec<SynergyPair>,
 }
 
+/// Equipment slot category used to reject mutually exclusive unique pairs (H9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UniqueEquipSlot {
+    Amulet,
+    Belt,
+    BodyArmour,
+    Boots,
+    Gloves,
+    Helmet,
+    Shield,
+    Focus,
+    Quiver,
+    LifeFlask,
+    ManaFlask,
+    Spear,
+    Wand,
+    OneHandMace,
+    Sceptre,
+    Bow,
+    Crossbow,
+    Staff,
+    Talisman,
+    TwoHandMace,
+}
+
+impl UniqueEquipSlot {
+    fn is_two_handed(self) -> bool {
+        matches!(
+            self,
+            Self::Bow | Self::Crossbow | Self::Staff | Self::Talisman | Self::TwoHandMace
+        )
+    }
+
+    fn is_weapon(self) -> bool {
+        matches!(
+            self,
+            Self::Spear
+                | Self::Wand
+                | Self::OneHandMace
+                | Self::Sceptre
+                | Self::Bow
+                | Self::Crossbow
+                | Self::Staff
+                | Self::Talisman
+                | Self::TwoHandMace
+        )
+    }
+
+    fn is_off_hand(self) -> bool {
+        matches!(self, Self::Shield | Self::Focus | Self::Quiver)
+    }
+}
+
 struct CandidateRecord {
     entity: SynergyEntity,
     enabler_score: f64,
     payoff_score: f64,
+    all_lines: Vec<String>,
+    unique_slot: Option<UniqueEquipSlot>,
+    gem_family: Option<String>,
     skill_types: BTreeSet<String>,
     require_skill_types: Vec<String>,
     exclude_skill_types: Vec<String>,
     significant_tags: BTreeSet<String>,
     domain_terms: BTreeSet<String>,
+}
+
+/// Preloaded mapping from override scope (e.g. `"Shadow"`, `"Witch3b"`) to overridden passive node IDs.
+type PassiveOverrideMap = HashMap<String, HashSet<String>>;
+
+fn preload_passive_overrides(db: &IndexDb) -> Result<PassiveOverrideMap> {
+    let mut stmt = db.connection().prepare(
+        "SELECT id, scope FROM entities WHERE kind = 'passive' AND scope != ''",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut map: PassiveOverrideMap = HashMap::new();
+    for row in rows {
+        let (id, scope) = row?;
+        map.entry(scope).or_default().insert(id);
+    }
+    Ok(map)
 }
 
 fn preload_coverage_counts(db: &IndexDb) -> Result<HashMap<EntityKey, CoverageStatusCounts>> {
@@ -690,6 +767,7 @@ fn coverage_status_from_counts(counts: &CoverageStatusCounts) -> CoverageOverall
 fn evaluate_single_mechanic(
     db: &IndexDb,
     coverage_map: &HashMap<EntityKey, CoverageStatusCounts>,
+    passive_overrides: &PassiveOverrideMap,
     mechanic_id: &str,
     label: &str,
     fts_expr: &str,
@@ -743,7 +821,7 @@ fn evaluate_single_mechanic(
     for (kind, id, name, scope, json_str) in raw_rows {
         let json_val: JsonValue = serde_json::from_str(&json_str)
             .with_context(|| format!("invalid JSON payload for {kind}:{id}:{scope}"))?;
-        let stats = extract_entity_text_lines(&kind, &json_val);
+        let stats = extract_entity_text_lines(&kind, &name, &json_val);
         if kind == "passive" && scope.is_empty() {
             base_passive_signatures.insert(id.clone(), (name.clone(), stats.clone()));
         }
@@ -791,15 +869,16 @@ fn evaluate_single_mechanic(
         }
 
         let tags = extract_entity_tags(&kind, &scope, &json_val);
-        let Some(classified) = classify_candidate_role(
-            &kind,
+        let Some(classified) = classify_candidate_role(RoleClassifierInput {
+            kind: &kind,
             category,
-            &name,
-            &tags,
-            &all_lines,
+            mechanic_id,
+            name: &name,
+            tags: &tags,
+            all_lines: &all_lines,
             match_terms,
             defensive_mechanic,
-        ) else {
+        }) else {
             continue;
         };
 
@@ -820,6 +899,18 @@ fn evaluate_single_mechanic(
                     None
                 }
             });
+
+        let unique_slot = if kind == "unique" {
+            obj.and_then(derive_unique_slot)
+        } else {
+            None
+        };
+        let gem_family = if kind == "support" {
+            obj.and_then(|o| json_str(o, "gem_family"))
+                .map(ToString::to_string)
+        } else {
+            None
+        };
 
         let skill_types: BTreeSet<String> = obj
             .map(|o| json_str_vec(o, "skill_types").into_iter().collect())
@@ -855,6 +946,9 @@ fn evaluate_single_mechanic(
             entity,
             enabler_score: classified.enabler_score,
             payoff_score: classified.payoff_score,
+            all_lines,
+            unique_slot,
+            gem_family,
             skill_types,
             require_skill_types,
             exclude_skill_types,
@@ -877,44 +971,27 @@ fn evaluate_single_mechanic(
         }
     }
 
-    enabler_indices.sort_by(|&a, &b| {
-        candidates[b]
-            .enabler_score
-            .total_cmp(&candidates[a].enabler_score)
-            .then_with(|| {
-                category_rank(&candidates[a].entity.category)
-                    .cmp(&category_rank(&candidates[b].entity.category))
-            })
-            .then_with(|| candidates[a].entity.name.cmp(&candidates[b].entity.name))
-            .then_with(|| candidates[a].entity.id.cmp(&candidates[b].entity.id))
-    });
-    payoff_indices.sort_by(|&a, &b| {
-        candidates[b]
-            .payoff_score
-            .total_cmp(&candidates[a].payoff_score)
-            .then_with(|| {
-                category_rank(&candidates[a].entity.category)
-                    .cmp(&category_rank(&candidates[b].entity.category))
-            })
-            .then_with(|| candidates[a].entity.name.cmp(&candidates[b].entity.name))
-            .then_with(|| candidates[a].entity.id.cmp(&candidates[b].entity.id))
-    });
+    enabler_indices.sort_by(|&a, &b| compare_side_candidates(&candidates[a], &candidates[b], true));
+    payoff_indices.sort_by(|&a, &b| compare_side_candidates(&candidates[a], &candidates[b], false));
 
-    // Cap per-side candidate pool before Cartesian pairing to keep queries snappy even on broad
-    // mechanics like `critical` or `stun` while preserving all top-ranked cross-kind candidates.
+    // Cap per-side candidate pool before Cartesian pairing (deduplicating tiered `gem_family`
+    // supports and keeping verified candidates prioritized) so queries stay fast and clean (H9).
     const MAX_SIDE_CANDIDATES: usize = 60;
-    let paired_enablers: Vec<usize> = enabler_indices
-        .iter()
-        .copied()
-        .take(MAX_SIDE_CANDIDATES)
-        .collect();
-    let paired_payoffs: Vec<usize> = payoff_indices
-        .iter()
-        .copied()
-        .take(MAX_SIDE_CANDIDATES)
-        .collect();
+    const MAX_UNVERIFIED_SIDE: usize = 30;
+    let paired_enablers = select_side_candidates(
+        &candidates,
+        &enabler_indices,
+        MAX_SIDE_CANDIDATES,
+        if include_unverified { MAX_UNVERIFIED_SIDE } else { 0 },
+    );
+    let paired_payoffs = select_side_candidates(
+        &candidates,
+        &payoff_indices,
+        MAX_SIDE_CANDIDATES,
+        if include_unverified { MAX_UNVERIFIED_SIDE } else { 0 },
+    );
 
-    let mut raw_pairs: Vec<SynergyPair> = Vec::new();
+    let mut raw_pairs: Vec<RankedPairCandidate> = Vec::new();
     let mut seen_unordered: HashMap<(EntityKey, EntityKey), usize> = HashMap::new();
 
     for &ei in &paired_enablers {
@@ -940,8 +1017,11 @@ fn evaluate_single_mechanic(
             if en.entity.kind == "support" && py.entity.kind == "support" {
                 continue;
             }
+            if entities_conflict(en, py, passive_overrides) {
+                continue;
+            }
 
-            let Some(pair) = build_synergy_pair(mechanic_id, en, py) else {
+            let Some(pair) = build_synergy_pair(mechanic_id, match_terms, en, py) else {
                 continue;
             };
 
@@ -956,35 +1036,39 @@ fn evaluate_single_mechanic(
                 py.entity.scope.clone(),
             );
             let unordered = if ek <= pk { (ek, pk) } else { (pk, ek) };
+            let en_dedup = entity_dedup_key(en);
+            let py_dedup = entity_dedup_key(py);
 
             if let Some(&existing_idx) = seen_unordered.get(&unordered) {
-                if compare_pairs(&pair, &raw_pairs[existing_idx]).is_lt() {
-                    raw_pairs[existing_idx] = pair;
+                if compare_pairs(&pair, &raw_pairs[existing_idx].pair).is_lt() {
+                    raw_pairs[existing_idx] = RankedPairCandidate {
+                        pair,
+                        en_dedup,
+                        py_dedup,
+                    };
                 }
             } else {
                 let idx = raw_pairs.len();
                 seen_unordered.insert(unordered, idx);
-                raw_pairs.push(pair);
+                raw_pairs.push(RankedPairCandidate {
+                    pair,
+                    en_dedup,
+                    py_dedup,
+                });
             }
         }
     }
 
-    raw_pairs.sort_by(compare_pairs);
+    raw_pairs.sort_by(|a, b| compare_pairs(&a.pair, &b.pair));
 
-    // Deduplicate identical `(enabler.kind, enabler.name, payoff.kind, payoff.name)` pairs (e.g.
-    // two identical small ascendancy nodes with different node IDs), keeping the highest-ranked
-    // canonical ID.
-    let mut seen_named_pairs: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    // Deduplicate identical `(enabler, payoff)` names AND tiered `gem_family` supports
+    // (e.g. `Barbs I/II/III`, `Concoct I/II`, `Armour Demolisher I/II`), keeping the highest-ranked
+    // representative (H9).
+    let mut seen_named_pairs: BTreeSet<(EntityDedupKey, EntityDedupKey)> = BTreeSet::new();
     let mut pairs = Vec::with_capacity(raw_pairs.len());
-    for pair in raw_pairs {
-        let name_key = (
-            pair.enabler.kind.clone(),
-            pair.enabler.name.clone(),
-            pair.payoff.kind.clone(),
-            pair.payoff.name.clone(),
-        );
-        if seen_named_pairs.insert(name_key) {
-            pairs.push(pair);
+    for entry in raw_pairs {
+        if seen_named_pairs.insert((entry.en_dedup, entry.py_dedup)) {
+            pairs.push(entry.pair);
         }
     }
 
@@ -1021,12 +1105,240 @@ fn evaluate_single_mechanic(
     })
 }
 
+fn compare_side_candidates(
+    a: &CandidateRecord,
+    b: &CandidateRecord,
+    is_enabler: bool,
+) -> std::cmp::Ordering {
+    let a_full = a.entity.coverage_status == CoverageOverallStatus::Full;
+    let b_full = b.entity.coverage_status == CoverageOverallStatus::Full;
+    let a_score = if is_enabler { a.enabler_score } else { a.payoff_score };
+    let b_score = if is_enabler { b.enabler_score } else { b.payoff_score };
+    b_full
+        .cmp(&a_full)
+        .then_with(|| b_score.total_cmp(&a_score))
+        .then_with(|| category_rank(&a.entity.category).cmp(&category_rank(&b.entity.category)))
+        .then_with(|| a.entity.name.cmp(&b.entity.name))
+        .then_with(|| a.entity.id.cmp(&b.entity.id))
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct EntityDedupKey(String, String, String);
+
+struct RankedPairCandidate {
+    pair: SynergyPair,
+    en_dedup: EntityDedupKey,
+    py_dedup: EntityDedupKey,
+}
+
+fn select_side_candidates(
+    candidates: &[CandidateRecord],
+    sorted_indices: &[usize],
+    max_verified: usize,
+    max_unverified: usize,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut seen_dedup: BTreeSet<EntityDedupKey> = BTreeSet::new();
+    let mut verified_taken = 0usize;
+    let mut unverified_taken = 0usize;
+
+    for &idx in sorted_indices {
+        let c = &candidates[idx];
+        let is_full = c.entity.coverage_status == CoverageOverallStatus::Full;
+        if is_full && verified_taken >= max_verified {
+            continue;
+        }
+        if !is_full && unverified_taken >= max_unverified {
+            continue;
+        }
+        if !seen_dedup.insert(entity_dedup_key(c)) {
+            continue;
+        }
+        out.push(idx);
+        if is_full {
+            verified_taken += 1;
+        } else {
+            unverified_taken += 1;
+        }
+    }
+    out
+}
+
+fn entity_dedup_key(c: &CandidateRecord) -> EntityDedupKey {
+    if c.entity.kind == "support"
+        && let Some(ref fam) = c.gem_family
+        && !fam.is_empty()
+    {
+        return EntityDedupKey(
+            c.entity.kind.clone(),
+            fam.to_ascii_lowercase(),
+            strip_roman_tier(&c.entity.name).to_ascii_lowercase(),
+        );
+    }
+    EntityDedupKey(
+        c.entity.kind.clone(),
+        String::new(),
+        c.entity.name.to_ascii_lowercase(),
+    )
+}
+
+fn strip_roman_tier(name: &str) -> &str {
+    let trimmed = name.trim();
+    for suffix in [" I", " II", " III", " IV", " V"] {
+        if let Some(stem) = trimmed.strip_suffix(suffix) {
+            return stem;
+        }
+    }
+    trimmed
+}
+
+fn entities_conflict(
+    en: &CandidateRecord,
+    py: &CandidateRecord,
+    passive_overrides: &PassiveOverrideMap,
+) -> bool {
+    if en.entity.kind == "passive" && py.entity.kind == "passive" && en.entity.id == py.entity.id {
+        return true;
+    }
+
+    if let (Some(c1), Some(c2)) = (en.entity.class_name.as_deref(), py.entity.class_name.as_deref())
+        && !c1.eq_ignore_ascii_case(c2)
+    {
+        return true;
+    }
+
+    if let (Some(a1), Some(a2)) = (
+        en.entity.ascendancy_id.as_deref(),
+        py.entity.ascendancy_id.as_deref(),
+    ) && !a1.eq_ignore_ascii_case(a2)
+    {
+        // Witch3b (Abyssal Lich) shares non-overridden Witch3 (Lich) nodes, while overriding 13.
+        let witch3b_overrides = passive_overrides.get("Witch3b");
+        let shared_witch3 = (a1 == "Witch3"
+            && a2 == "Witch3b"
+            && witch3b_overrides.is_none_or(|ov| !ov.contains(&en.entity.id)))
+            || (a1 == "Witch3b"
+                && a2 == "Witch3"
+                && witch3b_overrides.is_none_or(|ov| !ov.contains(&py.entity.id)));
+        if !shared_witch3 {
+            return true;
+        }
+    }
+
+    // If one side constrains character class (via class override or ascendancy), reject the base
+    // un-overridden passive row for any node overridden for that class or Witch3b.
+    if is_base_passive_overridden_by(en, py, passive_overrides)
+        || is_base_passive_overridden_by(py, en, passive_overrides)
+    {
+        return true;
+    }
+
+    if en.entity.kind == "unique"
+        && py.entity.kind == "unique"
+        && let (Some(sa), Some(sb)) = (en.unique_slot, py.unique_slot)
+        && unique_slots_conflict(sa, sb)
+    {
+        return true;
+    }
+
+    false
+}
+
+fn is_base_passive_overridden_by(
+    constrained: &CandidateRecord,
+    other: &CandidateRecord,
+    passive_overrides: &PassiveOverrideMap,
+) -> bool {
+    if other.entity.kind != "passive" || !other.entity.scope.is_empty() {
+        return false;
+    }
+    if let Some(cls) = constrained.entity.class_name.as_deref()
+        && passive_overrides
+            .get(cls)
+            .is_some_and(|ov| ov.contains(&other.entity.id))
+    {
+        return true;
+    }
+    if let Some(asc) = constrained.entity.ascendancy_id.as_deref()
+        && passive_overrides
+            .get(asc)
+            .is_some_and(|ov| ov.contains(&other.entity.id))
+    {
+        return true;
+    }
+    false
+}
+
+fn derive_unique_slot(obj: &serde_json::Map<String, JsonValue>) -> Option<UniqueEquipSlot> {
+    let item_type = json_str(obj, "item_type").map(str::to_ascii_lowercase);
+    let category = json_str(obj, "category").map(str::to_ascii_lowercase);
+    let base_name = json_str(obj, "base_name").map(str::to_ascii_lowercase);
+
+    let key = item_type.as_deref().or(category.as_deref())?;
+    match key {
+        "amulet" => Some(UniqueEquipSlot::Amulet),
+        "belt" => Some(UniqueEquipSlot::Belt),
+        "body armour" | "body" => Some(UniqueEquipSlot::BodyArmour),
+        "boots" => Some(UniqueEquipSlot::Boots),
+        "gloves" => Some(UniqueEquipSlot::Gloves),
+        "helmet" => Some(UniqueEquipSlot::Helmet),
+        "shield" => Some(UniqueEquipSlot::Shield),
+        "focus" => Some(UniqueEquipSlot::Focus),
+        "quiver" => Some(UniqueEquipSlot::Quiver),
+        "flask" => match base_name.as_deref() {
+            Some(b) if b.contains("life flask") => Some(UniqueEquipSlot::LifeFlask),
+            Some(b) if b.contains("mana flask") => Some(UniqueEquipSlot::ManaFlask),
+            _ => None,
+        },
+        "spear" => Some(UniqueEquipSlot::Spear),
+        "wand" => Some(UniqueEquipSlot::Wand),
+        "one hand mace" => Some(UniqueEquipSlot::OneHandMace),
+        "sceptre" => Some(UniqueEquipSlot::Sceptre),
+        "bow" => Some(UniqueEquipSlot::Bow),
+        "crossbow" => Some(UniqueEquipSlot::Crossbow),
+        "staff" => Some(UniqueEquipSlot::Staff),
+        "talisman" => Some(UniqueEquipSlot::Talisman),
+        "two hand mace" => Some(UniqueEquipSlot::TwoHandMace),
+        _ => None,
+    }
+}
+
+fn unique_slots_conflict(a: UniqueEquipSlot, b: UniqueEquipSlot) -> bool {
+    if a == b {
+        // Multi-slot / dual-wieldable slots (OneHandMace, Sceptre) are allowed; Ring/Charm/Jewel
+        // return None from derive_unique_slot.
+        return !matches!(a, UniqueEquipSlot::OneHandMace | UniqueEquipSlot::Sceptre);
+    }
+    if a.is_off_hand() && b.is_off_hand() {
+        return true;
+    }
+    if a.is_two_handed() && b.is_two_handed() {
+        return true;
+    }
+    // Quivers can only pair with Bows.
+    if (a == UniqueEquipSlot::Quiver && b.is_weapon() && b != UniqueEquipSlot::Bow)
+        || (b == UniqueEquipSlot::Quiver && a.is_weapon() && a != UniqueEquipSlot::Bow)
+    {
+        return true;
+    }
+    false
+}
+
 fn build_synergy_pair(
     mechanic_id: &str,
+    match_terms: &[String],
     en: &CandidateRecord,
     py: &CandidateRecord,
 ) -> Option<SynergyPair> {
-    let direct_support_compatible = check_gem_support_compatibility(en, py);
+    let mut direct_support_compatible = check_gem_support_compatibility(en, py);
+    let mut blocked_direct_support = false;
+    if direct_support_compatible == Some(true) {
+        let sup = if en.entity.kind == "support" { en } else { py };
+        if support_blocks_mechanic(&sup.all_lines, mechanic_id, match_terms) {
+            direct_support_compatible = Some(false);
+            blocked_direct_support = true;
+        }
+    }
 
     // Compute shared meaningful tags and domain stat terms.
     let shared_tags: Vec<String> = en
@@ -1051,26 +1363,20 @@ fn build_synergy_pair(
     score += (shared_tags.len().min(5) as f64) * 1.4;
     score += (shared_terms.len().min(6) as f64) * 0.85;
 
-    // Reward direct gem-support compatibility; modestly penalize incompatible gem-support pairs
-    // unless both sides carry strong cross-skill resource/ailment signals.
+    // Reward direct gem-support compatibility; modestly penalize incompatible or anti-synergy
+    // gem-support pairs so supports that forbid the mechanic must link to a separate skill.
     match direct_support_compatible {
         Some(true) => score += 3.0,
         Some(false) => {
-            if en.enabler_score >= 3.0 && py.payoff_score >= 3.0 {
+            if blocked_direct_support {
+                score -= 2.5;
+            } else if en.enabler_score >= 3.0 && py.payoff_score >= 3.0 {
                 score -= 1.0;
             } else {
                 score -= 3.5;
             }
         }
         None => {}
-    }
-
-    // Reward full coverage on both sides so verified pairs rank cleanly ahead when
-    // `--include-unverified` is enabled.
-    let verified = en.entity.coverage_status == CoverageOverallStatus::Full
-        && py.entity.coverage_status == CoverageOverallStatus::Full;
-    if verified {
-        score += 2.0;
     }
 
     // De-emphasize small ascendancy travel nodes relative to build-defining nodes/items/gems.
@@ -1085,6 +1391,16 @@ fn build_synergy_pair(
         return None;
     }
 
+    // Reward full coverage and discount unverified pairs so verified-first ranking holds cleanly
+    // under `--include-unverified` (H9).
+    let verified = en.entity.coverage_status == CoverageOverallStatus::Full
+        && py.entity.coverage_status == CoverageOverallStatus::Full;
+    if verified {
+        score += 4.0;
+    } else {
+        score *= 0.55;
+    }
+
     let rounded_score = (score * 100.0).round() / 100.0;
 
     let mut rationale_parts: Vec<String> = Vec::new();
@@ -1094,6 +1410,10 @@ fn build_synergy_pair(
     ));
     if let Some(true) = direct_support_compatible {
         rationale_parts.push("direct support-gem compatible".to_string());
+    } else if blocked_direct_support {
+        rationale_parts.push(
+            "cross-skill combo (support blocks mechanic on directly supported skill)".to_string(),
+        );
     } else if let Some(false) = direct_support_compatible {
         rationale_parts.push("cross-skill combo (support links to a separate skill)".to_string());
     }
@@ -1193,9 +1513,9 @@ fn cross_category_bonus(a: &str, b: &str) -> f64 {
 }
 
 fn compare_pairs(a: &SynergyPair, b: &SynergyPair) -> std::cmp::Ordering {
-    b.score
-        .total_cmp(&a.score)
-        .then_with(|| b.verified.cmp(&a.verified))
+    b.verified
+        .cmp(&a.verified)
+        .then_with(|| b.score.total_cmp(&a.score))
         .then_with(|| a.mechanic.cmp(&b.mechanic))
         .then_with(|| a.enabler.kind.cmp(&b.enabler.kind))
         .then_with(|| a.enabler.id.cmp(&b.enabler.id))
@@ -1205,7 +1525,56 @@ fn compare_pairs(a: &SynergyPair, b: &SynergyPair) -> std::cmp::Ordering {
         .then_with(|| a.payoff.scope.cmp(&b.payoff.scope))
 }
 
-/// Selects up to `limit` pairs while preventing any single entity from dominating the top results.
+/// Selects up to `limit` diverse pairs within one bucket (preserving input priority order).
+fn fill_diverse_bucket(
+    bucket: Vec<SynergyPair>,
+    limit: usize,
+    max_per_entity: usize,
+    max_per_mechanic: Option<usize>,
+    selected: &mut Vec<SynergyPair>,
+    entity_counts: &mut HashMap<EntityKey, usize>,
+    mech_counts: &mut HashMap<String, usize>,
+) {
+    let mut deferred = Vec::new();
+    for pair in bucket {
+        if selected.len() >= limit {
+            return;
+        }
+        let ek = (
+            pair.enabler.kind.clone(),
+            pair.enabler.id.clone(),
+            pair.enabler.scope.clone(),
+        );
+        let pk = (
+            pair.payoff.kind.clone(),
+            pair.payoff.id.clone(),
+            pair.payoff.scope.clone(),
+        );
+        let ec = entity_counts.get(&ek).copied().unwrap_or(0);
+        let pc = entity_counts.get(&pk).copied().unwrap_or(0);
+        let mc_ok = max_per_mechanic
+            .is_none_or(|cap| mech_counts.get(&pair.mechanic).copied().unwrap_or(0) < cap);
+        if mc_ok && ec < max_per_entity && pc < max_per_entity {
+            if max_per_mechanic.is_some() {
+                *mech_counts.entry(pair.mechanic.clone()).or_insert(0) += 1;
+            }
+            *entity_counts.entry(ek).or_insert(0) += 1;
+            *entity_counts.entry(pk).or_insert(0) += 1;
+            selected.push(pair);
+        } else {
+            deferred.push(pair);
+        }
+    }
+    for pair in deferred {
+        if selected.len() >= limit {
+            break;
+        }
+        selected.push(pair);
+    }
+}
+
+/// Selects up to `limit` pairs while preserving verified-first ordering and preventing any single
+/// entity from dominating the top results.
 fn select_diverse_pairs(
     sorted_pairs: Vec<SynergyPair>,
     limit: usize,
@@ -1214,88 +1583,62 @@ fn select_diverse_pairs(
     if limit == 0 || sorted_pairs.is_empty() {
         return Vec::new();
     }
-    let mut selected = Vec::with_capacity(limit.min(sorted_pairs.len()));
-    let mut deferred = Vec::new();
+    let (verified_pairs, unverified_pairs): (Vec<_>, Vec<_>) =
+        sorted_pairs.into_iter().partition(|p| p.verified);
+    let mut selected = Vec::with_capacity(limit);
     let mut entity_counts: HashMap<EntityKey, usize> = HashMap::new();
-
-    for pair in sorted_pairs {
-        let ek = (
-            pair.enabler.kind.clone(),
-            pair.enabler.id.clone(),
-            pair.enabler.scope.clone(),
-        );
-        let pk = (
-            pair.payoff.kind.clone(),
-            pair.payoff.id.clone(),
-            pair.payoff.scope.clone(),
-        );
-        let ec = entity_counts.get(&ek).copied().unwrap_or(0);
-        let pc = entity_counts.get(&pk).copied().unwrap_or(0);
-        if ec < max_per_entity && pc < max_per_entity {
-            *entity_counts.entry(ek).or_insert(0) += 1;
-            *entity_counts.entry(pk).or_insert(0) += 1;
-            selected.push(pair);
-            if selected.len() >= limit {
-                return selected;
-            }
-        } else {
-            deferred.push(pair);
-        }
-    }
-
-    for pair in deferred {
-        if selected.len() >= limit {
-            break;
-        }
-        selected.push(pair);
-    }
+    let mut mech_counts: HashMap<String, usize> = HashMap::new();
+    fill_diverse_bucket(
+        verified_pairs,
+        limit,
+        max_per_entity,
+        None,
+        &mut selected,
+        &mut entity_counts,
+        &mut mech_counts,
+    );
+    fill_diverse_bucket(
+        unverified_pairs,
+        limit,
+        max_per_entity,
+        None,
+        &mut selected,
+        &mut entity_counts,
+        &mut mech_counts,
+    );
     selected
 }
 
-/// Selects up to `limit` pairs across multiple mechanics so the default overview stays diverse.
+/// Selects up to `limit` pairs across multiple mechanics so the default overview stays diverse
+/// while strictly keeping verified pairs ahead of unverified pairs.
 fn select_cross_mechanic_pairs(sorted_pairs: Vec<SynergyPair>, limit: usize) -> Vec<SynergyPair> {
     if limit == 0 || sorted_pairs.is_empty() {
         return Vec::new();
     }
-    let mut selected = Vec::with_capacity(limit.min(sorted_pairs.len()));
-    let mut deferred = Vec::new();
+    let (verified_pairs, unverified_pairs): (Vec<_>, Vec<_>) =
+        sorted_pairs.into_iter().partition(|p| p.verified);
+    let mut selected = Vec::with_capacity(limit);
     let mut mech_counts: HashMap<String, usize> = HashMap::new();
     let mut entity_counts: HashMap<EntityKey, usize> = HashMap::new();
     let max_per_mechanic = (limit / 6).clamp(2, 4);
-
-    for pair in sorted_pairs {
-        let ek = (
-            pair.enabler.kind.clone(),
-            pair.enabler.id.clone(),
-            pair.enabler.scope.clone(),
-        );
-        let pk = (
-            pair.payoff.kind.clone(),
-            pair.payoff.id.clone(),
-            pair.payoff.scope.clone(),
-        );
-        let mc = mech_counts.get(&pair.mechanic).copied().unwrap_or(0);
-        let ec = entity_counts.get(&ek).copied().unwrap_or(0);
-        let pc = entity_counts.get(&pk).copied().unwrap_or(0);
-        if mc < max_per_mechanic && ec < 2 && pc < 2 {
-            *mech_counts.entry(pair.mechanic.clone()).or_insert(0) += 1;
-            *entity_counts.entry(ek).or_insert(0) += 1;
-            *entity_counts.entry(pk).or_insert(0) += 1;
-            selected.push(pair);
-            if selected.len() >= limit {
-                return selected;
-            }
-        } else {
-            deferred.push(pair);
-        }
-    }
-
-    for pair in deferred {
-        if selected.len() >= limit {
-            break;
-        }
-        selected.push(pair);
-    }
+    fill_diverse_bucket(
+        verified_pairs,
+        limit,
+        2,
+        Some(max_per_mechanic),
+        &mut selected,
+        &mut entity_counts,
+        &mut mech_counts,
+    );
+    fill_diverse_bucket(
+        unverified_pairs,
+        limit,
+        2,
+        Some(max_per_mechanic),
+        &mut selected,
+        &mut entity_counts,
+        &mut mech_counts,
+    );
     selected
 }
 
@@ -1338,28 +1681,71 @@ struct RoleClassification {
     role_reasons: Vec<String>,
 }
 
-fn classify_candidate_role(
-    kind: &str,
-    category: &str,
-    name: &str,
-    tags: &[String],
-    all_lines: &[String],
-    match_terms: &[String],
+struct RoleClassifierInput<'a> {
+    kind: &'a str,
+    category: &'a str,
+    mechanic_id: &'a str,
+    name: &'a str,
+    tags: &'a [String],
+    all_lines: &'a [String],
+    match_terms: &'a [String],
     defensive_mechanic: bool,
-) -> Option<RoleClassification> {
+}
+
+fn classify_candidate_role(input: RoleClassifierInput<'_>) -> Option<RoleClassification> {
+    let RoleClassifierInput {
+        kind,
+        category,
+        mechanic_id,
+        name,
+        tags,
+        all_lines,
+        match_terms,
+        defensive_mechanic,
+    } = input;
     let mut matched_lines: Vec<String> = Vec::new();
     for line in all_lines {
         let lower = line.to_ascii_lowercase();
-        if line_matches_any_term(&lower, match_terms) {
-            // Skip lines that only mention the mechanic after "instead of" (e.g. Three Dragons'
-            // "Cold Damage ... instead of Chill Magnitude or Freeze Buildup" when querying freeze).
-            if let Some((before_instead, _after)) = lower.split_once("instead of")
-                && !line_matches_any_term(before_instead, match_terms)
-            {
+        let searchable = if kind == "support" {
+            strip_support_restriction_sentences(&lower)
+        } else {
+            lower.clone()
+        };
+        if searchable.is_empty() || !line_matches_any_term(&searchable, match_terms) {
+            continue;
+        }
+        // Skip lines that only mention the mechanic after "instead of" (e.g. Three Dragons'
+        // "Cold Damage ... instead of Chill Magnitude or Freeze Buildup" when querying freeze).
+        if let Some((before_instead, _after)) = searchable.split_once("instead of")
+            && !line_matches_any_term(before_instead, match_terms)
+        {
+            continue;
+        }
+        // Skip lines converting this mechanic away via "instead apply to" or "apply to ... instead"
+        // (e.g. Pin's Stun->Pin conversion on `stun`, Kaltenhalt's Stun->Freeze conversion on `stun`).
+        if searchable.contains("instead")
+            && !searchable.contains("and vice versa")
+            && let Some((before_apply, after_apply)) = searchable.split_once("apply to")
+            && line_matches_any_term(before_apply, match_terms)
+            && !line_matches_any_term(after_apply, match_terms)
+        {
+            continue;
+        }
+        // Skip "Cannot use <mechanic>" or "Cannot <mechanic>" blockers (e.g. Oasis's "Cannot use
+        // Charms" on `charm`, Saffell's Frame's "Cannot Block" on `block`).
+        if let Some((_, after_cannot_use)) = searchable.split_once("cannot use ") {
+            let clause = after_cannot_use
+                .split(['.', ';', '\n'])
+                .next()
+                .unwrap_or(after_cannot_use);
+            if line_matches_any_term(clause, match_terms) {
                 continue;
             }
-            matched_lines.push(line.clone());
         }
+        if searchable.trim() == "cannot block" && line_matches_any_term("block", match_terms) {
+            continue;
+        }
+        matched_lines.push(line.clone());
     }
 
     // Check if the entity matched via name/tags even if individual lines use alternate phrasing.
@@ -1378,30 +1764,33 @@ fn classify_candidate_role(
 
     let mut enabler_score = 0.0f64;
     let mut payoff_score = 0.0f64;
-    let mut reasons: Vec<String> = Vec::new();
-    let mut push_reason = |r: &str| {
-        if !reasons.iter().any(|existing| existing == r) {
-            reasons.push(r.to_string());
+    let mut enabler_reasons: Vec<String> = Vec::new();
+    let mut payoff_reasons: Vec<String> = Vec::new();
+    let push_unique_reason = |dst: &mut Vec<String>, r: &str| -> bool {
+        if dst.iter().any(|existing| existing == r) {
+            false
+        } else {
+            dst.push(r.to_string());
+            true
         }
     };
 
     // Inspect GGG's own gem/support tags first.
     let has_tag = |needle: &str| tags.iter().any(|t| t.eq_ignore_ascii_case(needle));
-    if has_tag("payoff") {
+    if has_tag("payoff") && push_unique_reason(&mut payoff_reasons, "tag:payoff") {
         payoff_score += 4.0;
-        push_reason("tag:payoff");
     }
-    if has_tag("detonator") {
+    if has_tag("detonator") && push_unique_reason(&mut payoff_reasons, "tag:detonator") {
         payoff_score += 3.5;
-        push_reason("tag:detonator");
     }
-    if has_tag("herald") {
+    if has_tag("herald") && push_unique_reason(&mut payoff_reasons, "tag:herald") {
         payoff_score += 2.0;
-        push_reason("tag:herald");
     }
-    if has_tag("remnant") && match_terms.iter().any(|t| t.contains("remnant") || t.contains("infusion")) {
+    if has_tag("remnant")
+        && match_terms.iter().any(|t| t.contains("remnant") || t.contains("infusion"))
+        && push_unique_reason(&mut enabler_reasons, "tag:remnant")
+    {
         enabler_score += 1.5;
-        push_reason("tag:remnant");
     }
 
     let mut non_defensive_lines = 0usize;
@@ -1414,17 +1803,25 @@ fn classify_candidate_role(
         non_defensive_lines += 1;
 
         // --- Payoff cues ---
-        if contains_any(&lower, &["consume ", "consumes ", "consuming ", "consumed ", "expend ", "expending "]) {
+        if contains_any(
+            &lower,
+            &["consume ", "consumes ", "consuming ", "consumed ", "expend ", "expending "],
+        ) && !contains_any(
+            &lower,
+            &["cannot consume ", "prevents them from consuming ", "prevents it from consuming "],
+        ) && push_unique_reason(&mut payoff_reasons, "consumes mechanic")
+        {
             payoff_score += 4.5;
-            push_reason("consumes mechanic");
         }
-        if contains_any(&lower, &["aggravat"]) {
+        if contains_any(&lower, &["aggravat"])
+            && push_unique_reason(&mut payoff_reasons, "aggravates ailment")
+        {
             payoff_score += 4.0;
-            push_reason("aggravates ailment");
         }
-        if contains_any(&lower, &["detonat", "explod", "explosion"]) {
+        if contains_any(&lower, &["detonat", "explod", "explosion"])
+            && push_unique_reason(&mut payoff_reasons, "triggers detonation/explosion")
+        {
             payoff_score += 3.5;
-            push_reason("triggers detonation/explosion");
         }
         if contains_any(
             &lower,
@@ -1455,6 +1852,11 @@ fn classify_candidate_role(
                 "hitting a frozen",
                 "hitting a shocked",
                 "hitting a poisoned",
+                "hit a chilled or frozen",
+                "hit a frozen",
+                "hit a shocked",
+                "hit a bleeding",
+                "hit a poisoned",
                 "hitting an enemy affected by",
                 "affected by the same ailment",
                 "affected by a lightning ailment",
@@ -1464,10 +1866,18 @@ fn classify_candidate_role(
                 "shattering an enemy",
                 "cursed enemies killed",
                 "bleeding enemies you kill",
+                "primed for freeze",
+                "primed for stun",
+                "primed for heavy stun",
+                "primed for electrocut",
+                "freeze primed enemies",
+                "enemies that are primed",
+                "enemies which are primed",
+                "while primed",
             ],
-        ) {
+        ) && push_unique_reason(&mut payoff_reasons, "scales/triggers against affected targets")
+        {
             payoff_score += 4.0;
-            push_reason("scales/triggers against affected targets");
         }
         if contains_any(
             &lower,
@@ -1490,9 +1900,9 @@ fn classify_candidate_role(
                 "after you retaliate",
                 "deal your thorns damage",
             ],
-        ) {
+        ) && push_unique_reason(&mut payoff_reasons, "triggers payoff on mechanic event")
+        {
             payoff_score += 3.8;
-            push_reason("triggers payoff on mechanic event");
         }
         if contains_any(
             &lower,
@@ -1513,11 +1923,11 @@ fn classify_candidate_role(
                 "for each totem",
                 "for each ailment",
             ],
-        ) {
+        ) && push_unique_reason(&mut payoff_reasons, "scales per stack/charge/entity")
+        {
             payoff_score += 3.6;
-            push_reason("scales per stack/charge/entity");
         }
-        if contains_any(
+        if (contains_any(
             &lower,
             &[
                 "increased effect of fully broken armour",
@@ -1529,7 +1939,6 @@ fn classify_candidate_role(
                 "ignore non-negative elemental resistances",
                 "is more effective against",
                 "pierce enemies with",
-                "take ",
                 "increased magnitude of",
                 "more magnitude",
                 "more bleeding damage",
@@ -1537,59 +1946,74 @@ fn classify_candidate_role(
                 "more ignite damage",
                 "critical damage bonus",
             ],
-        ) {
+        ) || is_enemy_damage_taken_line(&lower))
+            && push_unique_reason(&mut payoff_reasons, "amplifies mechanic payoff/damage taken")
+        {
             payoff_score += 2.6;
-            push_reason("amplifies mechanic payoff/damage taken");
         }
 
         // --- Enabler cues ---
-        if contains_any(
-            &lower,
-            &[
-                "inflicts ",
-                "inflicting ",
-                "to inflict ",
-                "hits inflict ",
-                "skills inflict ",
-                "causing bleeding",
-                "causing poison",
-                "causing ignite",
-                "causing shock",
-                "cause ",
-                "also contributes to",
-                "contributes to flammability",
-                "contributes to freeze",
-                "contributes to shock",
-                "contributes to electrocute",
-            ],
-        ) && !lower.contains("cannot inflict")
-            && !lower.contains("preventing them from inflicting")
+        if !line_negates_inflict_or_buildup(&lower)
+            && contains_any(
+                &lower,
+                &[
+                    "inflicts ",
+                    "inflicting ",
+                    "to inflict ",
+                    "hits inflict ",
+                    "skills inflict ",
+                    "causing bleeding",
+                    "causing poison",
+                    "causing ignite",
+                    "causing shock",
+                    "causing freeze",
+                    "causing electrocut",
+                    "causing pin",
+                    "causing blind",
+                    "causing impale",
+                    "causing withered",
+                    "cause bleeding",
+                    "cause poison",
+                    "cause ignite",
+                    "cause shock",
+                    "cause freeze",
+                    "cause electrocut",
+                    "cause pin",
+                    "cause blind",
+                    "cause impale",
+                    "also contributes to",
+                    "contributes to flammability",
+                    "contributes to freeze",
+                    "contributes to shock",
+                    "contributes to electrocute",
+                ],
+            )
+            && push_unique_reason(&mut enabler_reasons, "inflicts/contributes to mechanic")
         {
             enabler_score += 3.8;
-            push_reason("inflicts/contributes to mechanic");
         }
-        if contains_any(
-            &lower,
-            &[
-                "buildup",
-                "flammability magnitude",
-                "chance to shock",
-                "chance to ignite",
-                "chance to poison",
-                "chance to bleed",
-                "chance to inflict",
-                "chance to apply",
-                "chance to gain",
-                "chance to blind",
-                "chance to block",
-                "increased block chance",
-                "more likely to be inflicted",
-                "primed for freeze",
-                "primed for stun",
-            ],
-        ) {
+        if !line_negates_buildup(&lower)
+            && (contains_word_exact(&lower, "buildup")
+                || contains_any(
+                    &lower,
+                    &[
+                        "flammability magnitude",
+                        "chance to shock",
+                        "chance to ignite",
+                        "chance to poison",
+                        "chance to bleed",
+                        "chance to inflict",
+                        "chance to apply",
+                        "chance to gain",
+                        "chance to blind",
+                        "chance to block",
+                        "increased block chance",
+                        "more likely to be inflicted",
+                    ],
+                ))
+            && push_unique_reason(&mut enabler_reasons, "builds up / increases chance")
+        {
             enabler_score += 3.4;
-            push_reason("builds up / increases chance");
         }
         if contains_any(
             &lower,
@@ -1603,11 +2027,18 @@ fn classify_candidate_role(
                 "breaking armour",
             ],
         ) && lower.contains("break")
-            && !lower.contains("preventing it from breaking armour")
-            && !lower.contains("cannot break armour")
+            && !contains_any(
+                &lower,
+                &[
+                    "preventing it from breaking armour",
+                    "preventing them from breaking armour",
+                    "cannot break armour",
+                    "cannot break ",
+                ],
+            )
+            && push_unique_reason(&mut enabler_reasons, "breaks enemy armour")
         {
             enabler_score += 3.8;
-            push_reason("breaks enemy armour");
         }
         if contains_any(
             &lower,
@@ -1615,6 +2046,9 @@ fn classify_candidate_role(
                 "grants you a frenzy charge",
                 "grants you a power charge",
                 "grants you an endurance charge",
+                "grants a frenzy charge",
+                "grants a power charge",
+                "grants an endurance charge",
                 "gain a frenzy charge",
                 "gain a power charge",
                 "gain an endurance charge",
@@ -1623,8 +2057,10 @@ fn classify_candidate_role(
                 "gain endurance charge",
                 "gain rage",
                 "grants rage",
+                "grants up to your maximum rage",
                 "generate rage",
                 "fuel your rage",
+                "igniting enemies",
                 "leaves behind an infusion remnant",
                 "create a blood remnant",
                 "spawn a ",
@@ -1658,26 +2094,39 @@ fn classify_candidate_role(
                 "blinds enemies",
                 "cursed ground",
             ],
-        ) {
+        ) && !line_negates_inflict_or_buildup(&lower)
+            && push_unique_reason(&mut enabler_reasons, "generates resource/status/entity")
+        {
             enabler_score += 4.0;
-            push_reason("generates resource/status/entity");
         }
-        if contains_any(&lower, &["increased critical hit chance", "base critical hit chance"]) {
+        if contains_any(&lower, &["increased critical hit chance", "base critical hit chance"])
+            && !lower.contains("cannot deal critical")
+            && push_unique_reason(&mut enabler_reasons, "enables critical hits")
+        {
             enabler_score += 3.0;
-            push_reason("enables critical hits");
         }
-        if contains_any(&lower, &["presence radius", "presence area of effect"]) {
+        if contains_any(&lower, &["presence radius", "presence area of effect"])
+            && push_unique_reason(&mut enabler_reasons, "expands presence coverage")
+        {
             enabler_score += 3.0;
-            push_reason("expands presence coverage");
         }
-        if contains_any(&lower, &["charm charges", "charm slots", "additional charm"]) {
+        if contains_any(&lower, &["charm charges", "charm slots", "additional charm"])
+            && push_unique_reason(&mut enabler_reasons, "enables charm uptime/capacity")
+        {
             enabler_score += 3.0;
-            push_reason("enables charm uptime/capacity");
         }
-        if contains_any(&lower, &["weapon set", "weapon swap speed"]) {
+        if contains_any(&lower, &["weapon set", "weapon swap speed"])
+            && push_unique_reason(&mut enabler_reasons, "enables weapon-set interaction")
+        {
             enabler_score += 2.5;
-            push_reason("enables weapon-set interaction");
         }
+    }
+
+    // If a support explicitly forbids Supported Skills from inflicting/breaking/causing this
+    // mechanic, never classify it as an Enabler for that mechanic (e.g. Bleed IV, Biting Frost).
+    if kind == "support" && support_blocks_mechanic(all_lines, mechanic_id, match_terms) {
+        enabler_score = 0.0;
+        enabler_reasons.clear();
     }
 
     // If every matching line was purely self-defensive (e.g. "Freeze Threshold", "Cannot be Ignited")
@@ -1692,11 +2141,11 @@ fn classify_candidate_role(
         match kind {
             "gem" => {
                 enabler_score = 2.0;
-                push_reason("active skill matching mechanic");
+                enabler_reasons.push("active skill matching mechanic".to_string());
             }
             "support" | "unique" => {
                 payoff_score = 2.0;
-                push_reason("modifier/item scaling mechanic");
+                payoff_reasons.push("modifier/item scaling mechanic".to_string());
             }
             "passive" => {
                 if category == "keystone"
@@ -1704,10 +2153,10 @@ fn classify_candidate_role(
                     || category == "ascendancy_option"
                 {
                     payoff_score = 2.2;
-                    push_reason("keystone/ascendancy scaling mechanic");
+                    payoff_reasons.push("keystone/ascendancy scaling mechanic".to_string());
                 } else {
                     payoff_score = 1.6;
-                    push_reason("notable/passive scaling mechanic");
+                    payoff_reasons.push("notable/passive scaling mechanic".to_string());
                 }
             }
             _ => return None,
@@ -1715,8 +2164,7 @@ fn classify_candidate_role(
     }
 
     let role = if enabler_score > 0.0 && payoff_score > 0.0 {
-        // Only mark `Both` if the weaker side is at least 45% of the stronger side; otherwise
-        // assign the dominant role so clear enablers/payoffs stay crisp.
+        // Determine role before capping per-entity scores so dominant enablers/payoffs stay crisp.
         let hi = enabler_score.max(payoff_score);
         let lo = enabler_score.min(payoff_score);
         if lo >= hi * 0.45 {
@@ -1732,13 +2180,205 @@ fn classify_candidate_role(
         SynergyRole::Payoff
     };
 
+    const MAX_ENTITY_ROLE_SCORE: f64 = 8.0;
+    let capped_enabler = enabler_score.min(MAX_ENTITY_ROLE_SCORE);
+    let capped_payoff = payoff_score.min(MAX_ENTITY_ROLE_SCORE);
+
+    let mut reasons = Vec::new();
+    for r in payoff_reasons.into_iter().chain(enabler_reasons) {
+        if !reasons.iter().any(|existing| existing == &r) {
+            reasons.push(r);
+        }
+    }
+
     Some(RoleClassification {
         role,
-        enabler_score,
-        payoff_score,
+        enabler_score: capped_enabler,
+        payoff_score: capped_payoff,
         matched_lines: matched_lines.into_iter().take(4).collect(),
         role_reasons: reasons,
     })
+}
+
+fn strip_support_restriction_sentences(lower: &str) -> String {
+    lower
+        .split(['.', ';'])
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.starts_with("cannot support ")
+                && !s.starts_with("does not support ")
+        })
+        .collect::<Vec<_>>()
+        .join(". ")
+}
+
+fn contains_word_exact(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+fn is_enemy_damage_taken_line(lower: &str) -> bool {
+    if !(contains_word_exact(lower, "take") || contains_word_exact(lower, "taken")) {
+        return false;
+    }
+    if contains_any(
+        lower,
+        &[
+            "you take",
+            "minions take",
+            "minions from",
+            "allies take",
+            "totems take",
+            "doesn't cause you to take",
+            "less damage",
+            "reduced damage",
+            "take no ",
+            "take fire damage",
+            "when you take",
+            "damage you take",
+        ],
+    ) {
+        return false;
+    }
+    if contains_any(lower, &["increased damage taken", "more damage taken"]) {
+        return true;
+    }
+    lower.contains("damage")
+        && contains_any(lower, &["increased", "more", "additional"])
+        && contains_any(
+            lower,
+            &[
+                "enemies",
+                "targets",
+                "causing them to take",
+                "making it take",
+                "parried enemies take",
+            ],
+        )
+}
+
+fn line_negates_inflict_or_buildup(lower: &str) -> bool {
+    contains_any(
+        lower,
+        &[
+            "cannot inflict",
+            "cannot cause",
+            "cannot contribute",
+            "cannot ignite",
+            "cannot freeze",
+            "cannot shock",
+            "cannot apply ",
+            "cannot generate ",
+            "unable to inflict",
+            "unable to ignite",
+            "unable to stun",
+            "unable to break",
+            "making them unable to",
+            "making it unable to",
+            "preventing them from inflicting",
+            "preventing it from inflicting",
+            "preventing it from breaking",
+            "preventing them from breaking",
+            "doesn't cause you to",
+        ],
+    )
+}
+
+fn line_negates_buildup(lower: &str) -> bool {
+    line_negates_inflict_or_buildup(lower)
+        || contains_any(
+            lower,
+            &[
+                "cannot reach 100%",
+                "causes you to accumulate",
+                "cause heavy stun buildup",
+                "less stun buildup",
+                "less freeze buildup",
+                "less pin buildup",
+                "less electrocut",
+                "instead apply to",
+                "instead of",
+            ],
+        )
+}
+
+fn support_blocks_mechanic(
+    all_lines: &[String],
+    mechanic_id: &str,
+    match_terms: &[String],
+) -> bool {
+    const BLOCKER_PREFIXES: &[&str] = &[
+        "supported skills cannot ",
+        "supported attacks cannot ",
+        "supported spells cannot ",
+        "cannot themselves ",
+        "preventing it from ",
+        "preventing them from ",
+        "prevents them from ",
+        "prevents it from ",
+        "making them unable to ",
+        "making it unable to ",
+        "be unable to ",
+    ];
+
+    for line in all_lines {
+        let lower = line.to_ascii_lowercase();
+        for sentence in lower.split(['.', ';', '\n']) {
+            let s = sentence.trim();
+            if s.is_empty() || s.starts_with("cannot support ") || s.starts_with("does not support ") {
+                continue;
+            }
+            for prefix in BLOCKER_PREFIXES {
+                if let Some((_, rest)) = s.split_once(prefix) {
+                    let clause = rest.split(',').next().unwrap_or(rest).trim();
+                    if clause.starts_with("consume ") || clause.starts_with("consuming ") {
+                        continue;
+                    }
+                    if blocker_clause_matches_mechanic(clause, mechanic_id, match_terms) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn blocker_clause_matches_mechanic(
+    clause: &str,
+    mechanic_id: &str,
+    match_terms: &[String],
+) -> bool {
+    if line_matches_any_term(clause, match_terms) {
+        return true;
+    }
+    if matches!(
+        mechanic_id,
+        "ignite" | "freeze" | "shock" | "electrocute"
+    ) && clause.contains("elemental ailment")
+    {
+        return true;
+    }
+    match mechanic_id {
+        "block" => contains_any(clause, &["parr", "block"]),
+        "stun" => contains_any(clause, &["stun", "heavy stun"]),
+        "armour-break" => contains_any(clause, &["break armour", "broken armour"]),
+        "bleed" => contains_any(clause, &["bleed", "blood loss"]),
+        "ignite" => clause.contains("ignit"),
+        "freeze" => contains_any(clause, &["freez", "frozen"]),
+        "shock" => clause.contains("shock"),
+        "electrocute" => clause.contains("electrocut"),
+        "poison" => clause.contains("poison"),
+        "pin" => clause.contains("pin"),
+        "blind" => clause.contains("blind"),
+        "critical" => clause.contains("critical"),
+        "frenzy-charge" => clause.contains("frenzy charge"),
+        "power-charge" => clause.contains("power charge"),
+        "endurance-charge" => clause.contains("endurance charge"),
+        _ => false,
+    }
 }
 
 fn is_self_mitigation_line(lower: &str) -> bool {
@@ -1758,6 +2398,9 @@ fn is_self_mitigation_line(lower: &str) -> bool {
             "cannot be blinded",
             "cannot be pinned",
             "cannot be cursed",
+            "immune to ",
+            "when you become ",
+            "when you start bleeding",
             "freeze threshold",
             "stun threshold",
             "ailment threshold",
@@ -1784,6 +2427,7 @@ fn is_self_mitigation_line(lower: &str) -> bool {
             "reduced critical damage bonus",
             "extra damage from critical hits",
             "hits against you",
+            "minions from supported skills cannot be damaged",
         ],
     )
 }
@@ -1885,7 +2529,18 @@ fn push_unique_line(out: &mut Vec<String>, line: String) {
     }
 }
 
-fn extract_entity_text_lines(kind: &str, json_val: &JsonValue) -> Vec<String> {
+fn push_split_lines(out: &mut Vec<String>, text: &str, strip_pob: bool) {
+    for sub in text.lines() {
+        let cleaned = if strip_pob {
+            strip_leading_pob_tags(sub.trim())
+        } else {
+            sub.trim().to_string()
+        };
+        push_unique_line(out, cleaned);
+    }
+}
+
+fn extract_entity_text_lines(kind: &str, name: &str, json_val: &JsonValue) -> Vec<String> {
     let Some(obj) = json_val.as_object() else {
         return Vec::new();
     };
@@ -1894,37 +2549,79 @@ fn extract_entity_text_lines(kind: &str, json_val: &JsonValue) -> Vec<String> {
     match kind {
         "gem" | "support" => {
             if let Some(desc) = json_str(obj, "description") {
-                for l in desc.lines() {
-                    push_unique_line(&mut out, l.to_string());
-                }
+                push_split_lines(&mut out, desc, false);
+            }
+            for desc in json_str_vec(obj, "additional_descriptions") {
+                push_split_lines(&mut out, &desc, false);
             }
             if let Some(stat_sets) = obj.get("stat_sets").and_then(JsonValue::as_array) {
                 for ss in stat_sets {
                     if let Some(lines) = ss.get("described_lines").and_then(JsonValue::as_array) {
                         for l in lines.iter().filter_map(JsonValue::as_str) {
-                            push_unique_line(&mut out, l.to_string());
+                            push_split_lines(&mut out, l, false);
                         }
                     }
                 }
             }
+            if out.is_empty() || obj.contains_key("_overlay") {
+                if let Some(body) = json_str(obj, "body") {
+                    push_split_lines(&mut out, body, true);
+                }
+                for l in json_str_vec(obj, "lines") {
+                    push_split_lines(&mut out, &l, true);
+                }
+            }
         }
         "unique" => {
-            for l in json_str_vec(obj, "implicit_lines") {
-                push_unique_line(&mut out, l);
+            for key in [
+                "buff_lines",
+                "enchant_lines",
+                "rune_lines",
+                "implicit_lines",
+                "explicit_lines",
+            ] {
+                for l in json_str_vec(obj, key) {
+                    push_split_lines(&mut out, &l, false);
+                }
             }
-            for l in json_str_vec(obj, "explicit_lines") {
-                push_unique_line(&mut out, l);
+            if out.is_empty()
+                && let Some(raw) = json_str(obj, "raw")
+            {
+                let eff_name = if name.is_empty() {
+                    json_str(obj, "name").unwrap_or("")
+                } else {
+                    name
+                };
+                let base_name = json_str(obj, "base_name");
+                let (imp, exp) = extract_overlay_unique_lines_from_raw(raw, eff_name, base_name);
+                for l in imp.into_iter().chain(exp) {
+                    push_split_lines(&mut out, &l, false);
+                }
+            }
+            if out.is_empty() || obj.contains_key("_overlay") {
+                if let Some(body) = json_str(obj, "body") {
+                    push_split_lines(&mut out, body, true);
+                }
+                for l in json_str_vec(obj, "lines") {
+                    push_split_lines(&mut out, &l, true);
+                }
+                for key in ["implicit", "stat"] {
+                    if let Some(s) = json_str(obj, key) {
+                        push_split_lines(&mut out, s, true);
+                    }
+                }
             }
         }
         "passive" => {
             let clean = json_str_vec(obj, "clean_stats");
             if !clean.is_empty() {
                 for l in clean {
-                    push_unique_line(&mut out, l);
+                    push_split_lines(&mut out, &l, false);
                 }
             } else {
                 for s in json_str_vec(obj, "stats") {
-                    push_unique_line(&mut out, clean_skilltree_stat_text(&s));
+                    let cleaned = clean_skilltree_stat_text(&s);
+                    push_split_lines(&mut out, &cleaned, false);
                 }
             }
             if out.is_empty()
@@ -1933,9 +2630,18 @@ fn extract_entity_text_lines(kind: &str, json_val: &JsonValue) -> Vec<String> {
                 for eff in veffs {
                     if let Some(sarr) = eff.get("stats").and_then(JsonValue::as_array) {
                         for st in sarr.iter().filter_map(JsonValue::as_str) {
-                            push_unique_line(&mut out, clean_skilltree_stat_text(st));
+                            let cleaned = clean_skilltree_stat_text(st);
+                            push_split_lines(&mut out, &cleaned, false);
                         }
                     }
+                }
+            }
+            if out.is_empty() || obj.contains_key("_overlay") {
+                if let Some(body) = json_str(obj, "body") {
+                    push_split_lines(&mut out, body, true);
+                }
+                for l in json_str_vec(obj, "lines") {
+                    push_split_lines(&mut out, &l, true);
                 }
             }
         }
@@ -1967,6 +2673,9 @@ fn extract_entity_tags(kind: &str, scope: &str, json_val: &JsonValue) -> Vec<Str
                     push_unique(v);
                 }
             }
+            for t in json_str_vec(obj, "tags") {
+                push_unique(&t);
+            }
         }
         "passive" => {
             push_unique(classify_entity_category(kind, json_val));
@@ -1982,6 +2691,12 @@ fn extract_entity_tags(kind: &str, scope: &str, json_val: &JsonValue) -> Vec<Str
             }
         }
         _ => {}
+    }
+    if obj.contains_key("_overlay") {
+        for t in json_str_vec(obj, "tags") {
+            push_unique(&t);
+        }
+        push_unique("overlay");
     }
     tags
 }
@@ -2176,39 +2891,42 @@ mod tests {
     #[test]
     fn role_classifier_distinguishes_enabler_and_payoff() {
         let terms = vec!["freez".to_string(), "frozen".to_string()];
-        let enabler = classify_candidate_role(
-            "gem",
-            "gem",
-            "Freezing Shards",
-            &["cold".to_string(), "spell".to_string()],
-            &["100% more Freeze Buildup".to_string()],
-            &terms,
-            false,
-        )
+        let enabler = classify_candidate_role(RoleClassifierInput {
+            kind: "gem",
+            category: "gem",
+            mechanic_id: "freeze",
+            name: "Freezing Shards",
+            tags: &["cold".to_string(), "spell".to_string()],
+            all_lines: &["100% more Freeze Buildup".to_string()],
+            match_terms: &terms,
+            defensive_mechanic: false,
+        })
         .expect("enabler");
         assert_eq!(enabler.role, SynergyRole::Enabler);
 
-        let payoff = classify_candidate_role(
-            "gem",
-            "gem",
-            "Fragmentation Rounds",
-            &["payoff".to_string(), "projectile".to_string()],
-            &["Bolts that hit a Frozen enemy Consume the Freeze and cause an explosion of shrapnel.".to_string()],
-            &terms,
-            false,
-        )
+        let payoff = classify_candidate_role(RoleClassifierInput {
+            kind: "gem",
+            category: "gem",
+            mechanic_id: "freeze",
+            name: "Fragmentation Rounds",
+            tags: &["payoff".to_string(), "projectile".to_string()],
+            all_lines: &["Bolts that hit a Frozen enemy Consume the Freeze and cause an explosion of shrapnel.".to_string()],
+            match_terms: &terms,
+            defensive_mechanic: false,
+        })
         .expect("payoff");
         assert_eq!(payoff.role, SynergyRole::Payoff);
 
-        let self_def = classify_candidate_role(
-            "passive",
-            "notable",
-            "Chillproof",
-            &["notable".to_string()],
-            &["30% increased Freeze Threshold".to_string()],
-            &terms,
-            false,
-        );
+        let self_def = classify_candidate_role(RoleClassifierInput {
+            kind: "passive",
+            category: "notable",
+            mechanic_id: "freeze",
+            name: "Chillproof",
+            tags: &["notable".to_string()],
+            all_lines: &["30% increased Freeze Threshold".to_string()],
+            match_terms: &terms,
+            defensive_mechanic: false,
+        });
         assert!(self_def.is_none());
     }
 }

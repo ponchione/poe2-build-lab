@@ -471,7 +471,8 @@ fn assemble_from_payloads(
 
     let status = if base_status == RadarStatus::Snapshot {
         RadarStatus::Snapshot
-    } else if (build_ladder.is_none() && economy.is_none())
+    } else if base_status == RadarStatus::Degraded
+        || (build_ladder.is_none() && economy.is_none())
         || (!warnings.is_empty() && (build_ladder.is_none() || economy.is_none()))
     {
         RadarStatus::Degraded
@@ -555,8 +556,29 @@ pub fn parse_exchange_overviews(
     unique_query: Option<&str>,
     source: &str,
 ) -> EconomySnapshot {
-    let mut primary_currency = "divine".to_string();
-    let mut secondary_currency = "exalted".to_string();
+    // Anchor canonical primary/secondary currency from the Currency overview when populated
+    // (or the first populated overview), and only merge rates denominated in the same primary
+    // currency so cross-currency overviews never overwrite each other (L1).
+    let anchor_payload = overviews
+        .get("Currency")
+        .filter(|p| !p.core.primary.is_empty() && !p.lines.is_empty())
+        .or_else(|| {
+            overviews
+                .values()
+                .find(|p| !p.core.primary.is_empty() && !p.lines.is_empty())
+        });
+    let (primary_currency, secondary_currency) = if let Some(anchor) = anchor_payload {
+        (
+            anchor.core.primary.clone(),
+            if anchor.core.secondary.is_empty() {
+                "exalted".to_string()
+            } else {
+                anchor.core.secondary.clone()
+            },
+        )
+    } else {
+        ("divine".to_string(), "exalted".to_string())
+    };
     let mut rates: BTreeMap<String, f64> = BTreeMap::new();
     let mut categories_queried: Vec<String> = Vec::new();
     let mut all_lines: Vec<ExchangePriceLine> = Vec::new();
@@ -564,11 +586,11 @@ pub fn parse_exchange_overviews(
 
     for (cat, payload) in overviews {
         categories_queried.push(cat.clone());
-        if !payload.core.primary.is_empty() && !payload.lines.is_empty() {
-            primary_currency = payload.core.primary.clone();
-            if !payload.core.secondary.is_empty() {
-                secondary_currency = payload.core.secondary.clone();
-            }
+        if anchor_payload.is_some()
+            && !payload.core.primary.is_empty()
+            && !payload.lines.is_empty()
+            && payload.core.primary.eq_ignore_ascii_case(&primary_currency)
+        {
             for (k, &v) in &payload.core.rates {
                 rates.insert(k.clone(), round_2(v));
             }
@@ -600,12 +622,12 @@ pub fn parse_exchange_overviews(
                 .get(line.id.as_str())
                 .copied()
                 .unwrap_or((line.id.as_str(), cat.as_str()));
-            let exalted_value = if prim == "exalted" {
+            let exalted_value = if prim.eq_ignore_ascii_case("exalted") {
                 Some(round_2(line.primary_value))
             } else {
                 ex_rate.map(|r| round_2(line.primary_value * r))
             };
-            let chaos_value = if prim == "chaos" {
+            let chaos_value = if prim.eq_ignore_ascii_case("chaos") {
                 Some(round_2(line.primary_value))
             } else {
                 ch_rate.map(|r| round_2(line.primary_value * r))
@@ -736,7 +758,7 @@ fn lookup_local_index(
     };
 
     if let Some(q) = skill_query {
-        let mut hits = Vec::new();
+        let mut ranked_hits: Vec<(u8, f64, LocalEntityMatch)> = Vec::new();
         for kind in ["gem", "support", "ascendancy"] {
             if let Ok(resp) = db.query(
                 q,
@@ -747,20 +769,25 @@ fn lookup_local_index(
                 },
             ) {
                 for h in resp.hits {
-                    hits.push(LocalEntityMatch {
-                        kind: h.kind,
-                        id: h.id,
-                        scope: h.scope,
-                        name: h.name,
-                        coverage_status: h.coverage_status,
-                        coverage_counts: h.coverage_counts,
-                        tags: h.tags,
-                    });
+                    let tier = local_match_relevance_tier(q, &h.name, &h.id);
+                    ranked_hits.push((
+                        tier,
+                        h.score,
+                        LocalEntityMatch {
+                            kind: h.kind,
+                            id: h.id,
+                            scope: h.scope,
+                            name: h.name,
+                            coverage_status: h.coverage_status,
+                            coverage_counts: h.coverage_counts,
+                            tags: h.tags,
+                        },
+                    ));
                 }
             }
         }
-        hits.truncate(8);
-        out.skill_matches = hits;
+        sort_and_truncate_local_matches(&mut ranked_hits, 8);
+        out.skill_matches = ranked_hits.into_iter().map(|(_, _, m)| m).collect();
     }
 
     if let Some(q) = unique_query
@@ -773,22 +800,61 @@ fn lookup_local_index(
             },
         )
     {
-        out.unique_matches = resp
+        let mut ranked_hits: Vec<(u8, f64, LocalEntityMatch)> = resp
             .hits
             .into_iter()
-            .map(|h| LocalEntityMatch {
-                kind: h.kind,
-                id: h.id,
-                scope: h.scope,
-                name: h.name,
-                coverage_status: h.coverage_status,
-                coverage_counts: h.coverage_counts,
-                tags: h.tags,
+            .map(|h| {
+                let tier = local_match_relevance_tier(q, &h.name, &h.id);
+                (
+                    tier,
+                    h.score,
+                    LocalEntityMatch {
+                        kind: h.kind,
+                        id: h.id,
+                        scope: h.scope,
+                        name: h.name,
+                        coverage_status: h.coverage_status,
+                        coverage_counts: h.coverage_counts,
+                        tags: h.tags,
+                    },
+                )
             })
             .collect();
+        sort_and_truncate_local_matches(&mut ranked_hits, 8);
+        out.unique_matches = ranked_hits.into_iter().map(|(_, _, m)| m).collect();
     }
 
     out
+}
+
+fn local_match_relevance_tier(query: &str, name: &str, id: &str) -> u8 {
+    let q = query.trim().to_ascii_lowercase();
+    let n = name.trim().to_ascii_lowercase();
+    let i = id.trim().to_ascii_lowercase();
+    if n == q || i == q {
+        0
+    } else if n.starts_with(&q) {
+        1
+    } else if n.contains(&q) {
+        2
+    } else {
+        3
+    }
+}
+
+fn sort_and_truncate_local_matches(
+    ranked_hits: &mut Vec<(u8, f64, LocalEntityMatch)>,
+    limit: usize,
+) {
+    ranked_hits.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.name.cmp(&b.2.name))
+            .then_with(|| a.2.kind.cmp(&b.2.kind))
+            .then_with(|| a.2.id.cmp(&b.2.id))
+            .then_with(|| a.2.scope.cmp(&b.2.scope))
+    });
+    ranked_hits.truncate(limit);
 }
 
 /// Checks whether a cached file exists and is within `ttl`.
@@ -862,6 +928,7 @@ fn fetch_live_or_degraded(
     let mut warnings: Vec<String> = Vec::new();
     let mut used_live = false;
     let mut used_cache = false;
+    let mut any_fetch_failed = false;
 
     // 1. Fetch build-index-state (league totals + class/ascendancy popularity).
     let ladder_url = format!("{base_url}/poe2/api/data/build-index-state");
@@ -878,6 +945,7 @@ fn fetch_live_or_degraded(
                 }
             }
             Err(err) => {
+                any_fetch_failed = true;
                 warnings.push(format!(
                     "poe.ninja build-index-state unavailable ({err}); degrading cleanly."
                 ));
@@ -892,7 +960,13 @@ fn fetch_live_or_degraded(
         categories.push("UncutGems");
     }
     if unique_query.is_some() {
-        categories.push("UniqueArmour");
+        categories.extend([
+            "UniqueArmour",
+            "UniqueWeapon",
+            "UniqueAccessory",
+            "UniqueFlask",
+            "UniqueJewel",
+        ]);
     }
 
     let mut exchange_overviews: BTreeMap<String, ExchangeOverviewPayload> = BTreeMap::new();
@@ -924,6 +998,7 @@ fn fetch_live_or_degraded(
                 exchange_overviews.insert(cat.to_string(), payload);
             }
             Err(err) => {
+                any_fetch_failed = true;
                 warnings.push(format!(
                     "poe.ninja exchange overview ({cat}) unavailable ({err}); degrading cleanly."
                 ));
@@ -938,7 +1013,7 @@ fn fetch_live_or_degraded(
         (false, false) => "unavailable",
     };
 
-    let base_status = if !warnings.is_empty() && (!used_live && !used_cache) {
+    let base_status = if any_fetch_failed {
         RadarStatus::Degraded
     } else if used_live {
         RadarStatus::Live
