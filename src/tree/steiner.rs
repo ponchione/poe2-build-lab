@@ -87,7 +87,7 @@ pub struct SteinerOptions {
     pub preserve_existing_ascendancy: bool,
     /// Prevent shortest paths from traversing through unrequested Keystones (default `true`).
     pub avoid_unrequested_keystones: bool,
-    /// Enforce §6.4 Rule 3 `strict_ws_pool` when checking main-tree budget (default `true`).
+    /// Enforce §6.4 Rule 3 `strict_ws_pool` when checking main-tree budget (default `false`).
     pub strict_ws_pool: bool,
     /// Reject backbones whose point cost exceeds the milestone's legal budget (default `true`).
     pub enforce_budget: bool,
@@ -99,7 +99,7 @@ impl Default for SteinerOptions {
             blocked_nodes: BTreeSet::new(),
             preserve_existing_ascendancy: true,
             avoid_unrequested_keystones: true,
-            strict_ws_pool: true,
+            strict_ws_pool: false,
             enforce_budget: true,
         }
     }
@@ -126,6 +126,14 @@ pub struct SteinerBackbone {
     pub main_point_cost: u32,
     /// Ascendancy passive points spent (excluding `isFree` and `isMultipleChoiceOption` nodes).
     pub ascendancy_point_cost: u32,
+    /// User-socketed main-tree jewel node IDs from `spec.tree.jewels` (outside `spec.tree.required`)
+    /// preserved by routing them into the backbone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_jewel_sockets: Vec<u32>,
+    /// User-socketed jewel node IDs from `spec.tree.jewels` that could not be allocated in the
+    /// backbone (e.g. blocked, over budget, or unselected ascendancy socket) and were removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_jewel_sockets: Vec<u32>,
 }
 
 impl SteinerBackbone {
@@ -281,21 +289,45 @@ pub fn solve_steiner_backbone(
         Some(info)
     };
 
-    // 1. Collect seed terminals (optional existing ascendancy nodes + spec.tree.required).
-    let mut main_terminals: BTreeSet<u32> = BTreeSet::new();
-    let mut asc_terminals: BTreeSet<u32> = BTreeSet::new();
+    // 1. Collect seed terminals (optional existing ascendancy nodes + spec.tree.required),
+    //    allowing `spec.tree.required` to replace an existing `isMultipleChoiceOption` under the
+    //    same `multiple_choice_parent` without triggering Rule 7 conflict (M14).
+    let mut base_main_terminals: BTreeSet<u32> = BTreeSet::new();
+    let mut base_asc_terminals: BTreeSet<u32> = BTreeSet::new();
+
+    let req_set: BTreeSet<u32> = spec.tree.required.iter().copied().collect();
+    let mut req_mc_parents: BTreeSet<u32> = BTreeSet::new();
+    for &nid in &req_set {
+        if let Some(node) = graph.resolve_node(
+            nid,
+            Some(&class_info.name),
+            asc_info.map(|a| a.id.as_str()),
+        ) && node.is_multiple_choice_option
+            && let Some(parent) = node.multiple_choice_parent
+        {
+            req_mc_parents.insert(parent);
+        }
+    }
 
     if options.preserve_existing_ascendancy
         && let Some(asc) = asc_info
     {
         for &nid in &spec.tree.nodes {
-            if let Some(node) = graph.node(nid)
+            if let Some(node) = graph.resolve_node(nid, Some(&class_info.name), Some(asc.id.as_str()))
                 && !node.is_unallocatable()
                 && !node.is_blighted
                 && !node.is_ascendancy_start
-                && graph.node_belongs_to_ascendancy(node, asc)
+                && graph.node_belongs_to_ascendancy(&node, asc)
             {
-                asc_terminals.insert(nid);
+                if !req_set.contains(&nid)
+                    && node.is_multiple_choice_option
+                    && node
+                        .multiple_choice_parent
+                        .is_some_and(|p| req_mc_parents.contains(&p))
+                {
+                    continue;
+                }
+                base_asc_terminals.insert(nid);
             }
         }
     }
@@ -307,10 +339,129 @@ pub fn solve_steiner_backbone(
             class_info.start_node_id,
             asc_info,
             &options.blocked_nodes,
-            &mut main_terminals,
-            &mut asc_terminals,
+            &mut base_main_terminals,
+            &mut base_asc_terminals,
         )?;
     }
+
+    // Collect user-socketed jewel nodes from `spec.tree.jewels` that are not already in
+    // `required` / `base_*_terminals` so user jewels are preserved whenever legal & in budget,
+    // or explicitly flagged in `omitted_jewel_sockets` when they cannot be preserved (M14).
+    let mut extra_jewel_sockets: Vec<u32> = Vec::new();
+    let mut permanently_omitted_jewels: BTreeSet<u32> = BTreeSet::new();
+    for &socket_id in spec.tree.jewels.keys() {
+        if base_main_terminals.contains(&socket_id) || base_asc_terminals.contains(&socket_id) {
+            continue;
+        }
+        let Some(node) = graph.node(socket_id) else {
+            permanently_omitted_jewels.insert(socket_id);
+            continue;
+        };
+        // `isBlighted` Sinister Jewel Sockets are granted by Voices/Zarokh's Gift, not tree routing.
+        if node.is_blighted {
+            continue;
+        }
+        if !node.is_jewel_socket
+            || node.is_unallocatable()
+            || node.is_start_node()
+            || options.blocked_nodes.contains(&socket_id)
+        {
+            permanently_omitted_jewels.insert(socket_id);
+            continue;
+        }
+        if node.ascendancy_id.is_some() {
+            // Ascendancy sockets (e.g. Lich 17788) are only kept if preserved/selected by Stage 1.
+            permanently_omitted_jewels.insert(socket_id);
+            continue;
+        }
+        extra_jewel_sockets.push(socket_id);
+    }
+
+    if extra_jewel_sockets.is_empty() {
+        let mut backbone = solve_steiner_with_terminals(
+            graph,
+            spec,
+            milestone,
+            options,
+            class_info,
+            asc_info,
+            base_main_terminals,
+            base_asc_terminals,
+        )?;
+        backbone.omitted_jewel_sockets = permanently_omitted_jewels.into_iter().collect();
+        return Ok(backbone);
+    }
+
+    // Fast path: try preserving all extra user jewel sockets together.
+    let mut all_main = base_main_terminals.clone();
+    all_main.extend(extra_jewel_sockets.iter().copied());
+    if let Ok(mut backbone) = solve_steiner_with_terminals(
+        graph,
+        spec,
+        milestone,
+        options,
+        class_info,
+        asc_info,
+        all_main,
+        base_asc_terminals.clone(),
+    ) {
+        backbone.preserved_jewel_sockets = extra_jewel_sockets;
+        backbone.omitted_jewel_sockets = permanently_omitted_jewels.into_iter().collect();
+        return Ok(backbone);
+    }
+
+    // Fallback: solve mandatory `required` terminals first, then greedily preserve as many
+    // user jewel sockets as fit within budget & legality; warn via `omitted_jewel_sockets`.
+    let mut best_backbone = solve_steiner_with_terminals(
+        graph,
+        spec,
+        milestone,
+        options,
+        class_info,
+        asc_info,
+        base_main_terminals.clone(),
+        base_asc_terminals.clone(),
+    )?;
+    let mut kept_extras: Vec<u32> = Vec::new();
+    let mut trial_main = base_main_terminals;
+    for socket_id in extra_jewel_sockets {
+        trial_main.insert(socket_id);
+        match solve_steiner_with_terminals(
+            graph,
+            spec,
+            milestone,
+            options,
+            class_info,
+            asc_info,
+            trial_main.clone(),
+            base_asc_terminals.clone(),
+        ) {
+            Ok(bb) => {
+                best_backbone = bb;
+                kept_extras.push(socket_id);
+            }
+            Err(_) => {
+                trial_main.remove(&socket_id);
+                permanently_omitted_jewels.insert(socket_id);
+            }
+        }
+    }
+    best_backbone.preserved_jewel_sockets = kept_extras;
+    best_backbone.omitted_jewel_sockets = permanently_omitted_jewels.into_iter().collect();
+    Ok(best_backbone)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_steiner_with_terminals(
+    graph: &PassiveGraph,
+    spec: &BuildSpec,
+    milestone: &MilestoneContext,
+    options: &SteinerOptions,
+    class_info: &super::graph::ClassTreeInfo,
+    asc_info: Option<&AscendancyTreeInfo>,
+    mut main_terminals: BTreeSet<u32>,
+    mut asc_terminals: BTreeSet<u32>,
+) -> Result<SteinerBackbone, SteinerError> {
 
     // 2. Transitively expand `unlockConstraint`, `variant_requirement`, and `multiple_choice_parent`.
     let mut worklist: VecDeque<u32> = VecDeque::new();
@@ -422,12 +573,22 @@ pub fn solve_steiner_backbone(
         Vec::new()
     };
 
-    // Infer grants from the resolved ascendancy nodes + variant selections.
+    // Infer grants from the resolved ascendancy nodes + variant selections (defaulting newly
+    // allocated variant nodes first so AlternateClassStart / ExtraPoints feed main routing, M14).
     let mut asc_only_spec = spec.clone();
     asc_only_spec.tree.nodes = ascendancy_nodes.clone();
     asc_only_spec.tree.weapon_set_1.clear();
     asc_only_spec.tree.weapon_set_2.clear();
     asc_only_spec.tree.weapon_set_3.clear();
+    for &nid in &ascendancy_nodes {
+        if let Some(node) = graph.node(nid)
+            && node.is_multiple_choice_variant
+            && !asc_only_spec.tree.variants.contains_key(&nid)
+            && let Some(first_eff) = node.variant_effects.iter().min_by_key(|e| e.effect_id)
+        {
+            asc_only_spec.tree.variants.insert(nid, first_eff.effect_id);
+        }
+    }
     let asc_grants =
         EngineTreeGrants::infer_from_tree_with_strict(graph, &asc_only_spec, options.strict_ws_pool);
 
@@ -495,6 +656,8 @@ pub fn solve_steiner_backbone(
         pruned_redundant_count: total_pruned,
         main_point_cost,
         ascendancy_point_cost,
+        preserved_jewel_sockets: Vec::new(),
+        omitted_jewel_sockets: Vec::new(),
     };
 
     let applied_spec = backbone.apply_to_spec(spec, graph);

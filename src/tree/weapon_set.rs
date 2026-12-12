@@ -5,11 +5,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::config::WorkspacePaths;
+use crate::db::{IndexDb, default_db_path};
 use crate::guardrails::{
-    GuardrailProfile, GuardrailsFile, MilestonesFile, OutputKeyRegistry, Pass5ResourcesReport,
-    active_weapon_sets_for_spec, primary_skill_group_for_ws, run_pass5_resources,
+    GuardrailProfile, GuardrailsFile, MilestonesFile, OutputKeyRegistry, Pass4SurvivabilityReport,
+    Pass5ResourcesReport, SurvivabilityFloors, active_weapon_sets_for_spec,
+    primary_skill_group_for_ws, run_pass4_survivability, run_pass5_resources_with_db,
 };
-use crate::pob::{DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput, PobSupervisor};
+use crate::optimizer::greedy::{
+    assign_deficit_attributes, default_attribute_for_class, delta_combined_or_minion_dps,
+    eval_combined_or_minion_dps, set_generic_attribute_choice, spec_has_claimed_mana_sustain,
+};
+use crate::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput, PobSupervisor};
 use crate::tree::{EngineTreeGrants, PassiveGraph, TreeValidationReport, validate_tree};
 
 /// Options controlling the §6.10 step 5 weapon-set split pass.
@@ -19,7 +25,7 @@ pub struct WeaponSetSplitOptions {
     pub profile: Option<String>,
     /// Override milestone (`act1`, `act3`, `act6`, `early-maps`, `endgame`).
     pub milestone: Option<String>,
-    /// Enforce §6.4 Rule 3 `strict_ws_pool` check (default `true`).
+    /// Enforce §6.4 Rule 3 `strict_ws_pool` check (default `false`, aligned with F4).
     pub strict_ws_pool: bool,
     /// Optional explicit weapon sets to optimize across (defaults to active sets in `spec`).
     pub target_weapon_sets: Vec<u8>,
@@ -44,7 +50,7 @@ impl Default for WeaponSetSplitOptions {
         Self {
             profile: None,
             milestone: None,
-            strict_ws_pool: true,
+            strict_ws_pool: false,
             target_weapon_sets: Vec::new(),
             max_branch_size: 6,
             max_rounds: 6,
@@ -142,6 +148,28 @@ struct WsSnapshot {
     combined_dps: f64,
     total_ehp: f64,
     phys_max_hit: f64,
+    fire_max_hit: f64,
+    cold_max_hit: f64,
+    light_max_hit: f64,
+    chaos_max_hit: f64,
+    fire_res: f64,
+    cold_res: f64,
+    light_res: f64,
+    chaos_res: f64,
+    fire_overcap: f64,
+    cold_overcap: f64,
+    light_overcap: f64,
+    missing_fire: f64,
+    missing_cold: f64,
+    missing_light: f64,
+    missing_chaos: f64,
+    life: f64,
+    energy_shield: f64,
+    life_regen_recovery: f64,
+    es_regen_recovery: f64,
+    life_leech_rate: f64,
+    es_leech_rate: f64,
+    life_flask_recovery: f64,
     spirit_unreserved: f64,
     mana_unreserved: f64,
     str_val: f64,
@@ -153,14 +181,39 @@ struct WsSnapshot {
     mana_per_second_cost: f64,
     mana_regen_recovery: f64,
     mana_leech_rate: f64,
+    life_per_second_cost: f64,
 }
 
 impl WsSnapshot {
     fn from_eval(keys: &OutputKeyRegistry, eval: &EvalOutput) -> Result<Self> {
         Ok(Self {
-            combined_dps: keys.optional_f64(eval, "CombinedDPS")?.unwrap_or(0.0),
+            combined_dps: eval_combined_or_minion_dps(keys, eval)?,
             total_ehp: keys.require_f64(eval, "TotalEHP")?,
             phys_max_hit: keys.require_f64(eval, "PhysicalMaximumHitTaken")?,
+            fire_max_hit: keys.require_f64(eval, "FireMaximumHitTaken")?,
+            cold_max_hit: keys.require_f64(eval, "ColdMaximumHitTaken")?,
+            light_max_hit: keys.require_f64(eval, "LightningMaximumHitTaken")?,
+            chaos_max_hit: keys.require_f64(eval, "ChaosMaximumHitTaken")?,
+            fire_res: keys.require_f64(eval, "FireResist")?,
+            cold_res: keys.require_f64(eval, "ColdResist")?,
+            light_res: keys.require_f64(eval, "LightningResist")?,
+            chaos_res: keys.require_f64(eval, "ChaosResist")?,
+            fire_overcap: keys.require_f64(eval, "FireResistOverCap")?,
+            cold_overcap: keys.require_f64(eval, "ColdResistOverCap")?,
+            light_overcap: keys.require_f64(eval, "LightningResistOverCap")?,
+            missing_fire: keys.require_f64(eval, "MissingFireResist")?,
+            missing_cold: keys.require_f64(eval, "MissingColdResist")?,
+            missing_light: keys.require_f64(eval, "MissingLightningResist")?,
+            missing_chaos: keys.require_f64(eval, "MissingChaosResist")?,
+            life: keys.require_f64(eval, "Life")?,
+            energy_shield: keys.require_f64(eval, "EnergyShield")?,
+            life_regen_recovery: keys.require_f64(eval, "LifeRegenRecovery")?,
+            es_regen_recovery: keys.require_f64(eval, "EnergyShieldRegenRecovery")?,
+            life_leech_rate: keys.optional_f64(eval, "LifeLeechRateTotal")?.unwrap_or(0.0),
+            es_leech_rate: keys
+                .optional_f64(eval, "EnergyShieldLeechRateTotal")?
+                .unwrap_or(0.0),
+            life_flask_recovery: keys.optional_f64(eval, "LifeFlaskRecovery")?.unwrap_or(0.0),
             spirit_unreserved: keys.require_f64(eval, "SpiritUnreserved")?,
             mana_unreserved: keys.require_f64(eval, "ManaUnreserved")?,
             str_val: keys.require_f64(eval, "Str")?,
@@ -169,17 +222,42 @@ impl WsSnapshot {
             req_str: keys.require_f64_with_fallback(eval, "ReqStr", "ReqStrString")?,
             req_dex: keys.require_f64_with_fallback(eval, "ReqDex", "ReqDexString")?,
             req_int: keys.require_f64_with_fallback(eval, "ReqInt", "ReqIntString")?,
-            mana_per_second_cost: keys.require_f64(eval, "ManaPerSecondCost")?,
+            mana_per_second_cost: keys.optional_f64(eval, "ManaPerSecondCost")?.unwrap_or(0.0),
             mana_regen_recovery: keys.require_f64(eval, "ManaRegenRecovery")?,
-            mana_leech_rate: keys.require_f64(eval, "ManaLeechRateTotal")?,
+            mana_leech_rate: keys.optional_f64(eval, "ManaLeechRateTotal")?.unwrap_or(0.0),
+            life_per_second_cost: keys.optional_f64(eval, "LifePerSecondCost")?.unwrap_or(0.0),
         })
     }
 
     fn from_delta(keys: &OutputKeyRegistry, delta: &DeltaResult) -> Result<Self> {
         Ok(Self {
-            combined_dps: delta_optional_f64(keys, delta, "CombinedDPS")?.unwrap_or(0.0),
+            combined_dps: delta_combined_or_minion_dps(keys, delta)?,
             total_ehp: delta_require_f64(keys, delta, "TotalEHP")?,
             phys_max_hit: delta_require_f64(keys, delta, "PhysicalMaximumHitTaken")?,
+            fire_max_hit: delta_require_f64(keys, delta, "FireMaximumHitTaken")?,
+            cold_max_hit: delta_require_f64(keys, delta, "ColdMaximumHitTaken")?,
+            light_max_hit: delta_require_f64(keys, delta, "LightningMaximumHitTaken")?,
+            chaos_max_hit: delta_require_f64(keys, delta, "ChaosMaximumHitTaken")?,
+            fire_res: delta_require_f64(keys, delta, "FireResist")?,
+            cold_res: delta_require_f64(keys, delta, "ColdResist")?,
+            light_res: delta_require_f64(keys, delta, "LightningResist")?,
+            chaos_res: delta_require_f64(keys, delta, "ChaosResist")?,
+            fire_overcap: delta_require_f64(keys, delta, "FireResistOverCap")?,
+            cold_overcap: delta_require_f64(keys, delta, "ColdResistOverCap")?,
+            light_overcap: delta_require_f64(keys, delta, "LightningResistOverCap")?,
+            missing_fire: delta_require_f64(keys, delta, "MissingFireResist")?,
+            missing_cold: delta_require_f64(keys, delta, "MissingColdResist")?,
+            missing_light: delta_require_f64(keys, delta, "MissingLightningResist")?,
+            missing_chaos: delta_require_f64(keys, delta, "MissingChaosResist")?,
+            life: delta_require_f64(keys, delta, "Life")?,
+            energy_shield: delta_require_f64(keys, delta, "EnergyShield")?,
+            life_regen_recovery: delta_require_f64(keys, delta, "LifeRegenRecovery")?,
+            es_regen_recovery: delta_require_f64(keys, delta, "EnergyShieldRegenRecovery")?,
+            life_leech_rate: delta_optional_f64(keys, delta, "LifeLeechRateTotal")?.unwrap_or(0.0),
+            es_leech_rate: delta_optional_f64(keys, delta, "EnergyShieldLeechRateTotal")?
+                .unwrap_or(0.0),
+            life_flask_recovery: delta_optional_f64(keys, delta, "LifeFlaskRecovery")?
+                .unwrap_or(0.0),
             spirit_unreserved: delta_require_f64(keys, delta, "SpiritUnreserved")?,
             mana_unreserved: delta_require_f64(keys, delta, "ManaUnreserved")?,
             str_val: delta_require_f64(keys, delta, "Str")?,
@@ -188,10 +266,17 @@ impl WsSnapshot {
             req_str: delta_require_f64_fallback(keys, delta, "ReqStr", "ReqStrString")?,
             req_dex: delta_require_f64_fallback(keys, delta, "ReqDex", "ReqDexString")?,
             req_int: delta_require_f64_fallback(keys, delta, "ReqInt", "ReqIntString")?,
-            mana_per_second_cost: delta_require_f64(keys, delta, "ManaPerSecondCost")?,
+            mana_per_second_cost: delta_optional_f64(keys, delta, "ManaPerSecondCost")?
+                .unwrap_or(0.0),
             mana_regen_recovery: delta_require_f64(keys, delta, "ManaRegenRecovery")?,
-            mana_leech_rate: delta_require_f64(keys, delta, "ManaLeechRateTotal")?,
+            mana_leech_rate: delta_optional_f64(keys, delta, "ManaLeechRateTotal")?.unwrap_or(0.0),
+            life_per_second_cost: delta_optional_f64(keys, delta, "LifePerSecondCost")?
+                .unwrap_or(0.0),
         })
+    }
+
+    fn worst_elem_max_hit(&self) -> f64 {
+        self.fire_max_hit.min(self.cold_max_hit).min(self.light_max_hit)
     }
 
     fn mana_recovery(&self) -> f64 {
@@ -207,6 +292,113 @@ impl WsSnapshot {
     fn mana_deficit(&self) -> f64 {
         (self.mana_per_second_cost - self.mana_recovery()).max(0.0)
     }
+
+    fn life_recovery(&self) -> f64 {
+        self.life_regen_recovery + self.life_leech_rate
+    }
+
+    fn life_sustain_covered(&self, has_claimed_life_sustain: bool) -> bool {
+        self.life_per_second_cost <= 1e-6
+            || self.life_recovery() + 1e-6 >= self.life_per_second_cost
+            || has_claimed_life_sustain
+    }
+
+    fn life_cost_deficit(&self) -> f64 {
+        (self.life_per_second_cost - self.life_recovery()).max(0.0)
+    }
+
+    /// Pass 4 resist, max-hit, and recovery floor deficits matching `pass4_survivability.rs`
+    /// so Stage 5 cannot drop resist caps or defensive floors on any active weapon set (C12).
+    fn pass4_deficits(&self, floors: &SurvivabilityFloors) -> (f64, f64, f64) {
+        let ci = self.life <= 1.0
+            && (self.chaos_max_hit.is_infinite()
+                || (self.chaos_res >= 100.0 && self.missing_chaos.abs() < 1e-6));
+
+        let mut resist_deficit = 0.0;
+        for (res, missing, overcap) in [
+            (self.fire_res, self.missing_fire, self.fire_overcap),
+            (self.cold_res, self.missing_cold, self.cold_overcap),
+            (self.light_res, self.missing_light, self.light_overcap),
+        ] {
+            if floors.elem_capped {
+                if missing > 1e-6 {
+                    resist_deficit += missing / 75.0;
+                }
+            } else if res + 1e-6 < floors.elem_resist_min {
+                resist_deficit += (floors.elem_resist_min - res) / 75.0;
+            }
+            if floors.elem_overcap_min > 0.0 && overcap + 1e-6 < floors.elem_overcap_min {
+                resist_deficit += (floors.elem_overcap_min - overcap) / 75.0;
+            }
+        }
+        if !ci {
+            if floors.chaos_capped_or_ci {
+                if self.missing_chaos > 1e-6 {
+                    resist_deficit += self.missing_chaos / 75.0;
+                }
+            } else if self.chaos_res + 1e-6 < floors.chaos_resist_min {
+                resist_deficit += (floors.chaos_resist_min - self.chaos_res) / 75.0;
+            }
+        }
+
+        let mut max_hit_deficit = 0.0;
+        if floors.phys_max_hit > 0.0 && self.phys_max_hit + 1e-6 < floors.phys_max_hit {
+            max_hit_deficit += (floors.phys_max_hit - self.phys_max_hit) / floors.phys_max_hit;
+        }
+        for elem_mh in [self.fire_max_hit, self.cold_max_hit, self.light_max_hit] {
+            if floors.elem_max_hit > 0.0 && elem_mh + 1e-6 < floors.elem_max_hit {
+                max_hit_deficit += (floors.elem_max_hit - elem_mh) / floors.elem_max_hit;
+            }
+        }
+        if !ci
+            && !self.chaos_max_hit.is_infinite()
+            && floors.chaos_max_hit > 0.0
+            && self.chaos_max_hit + 1e-6 < floors.chaos_max_hit
+        {
+            max_hit_deficit += (floors.chaos_max_hit - self.chaos_max_hit) / floors.chaos_max_hit;
+        }
+
+        let primary_pool = if ci {
+            self.energy_shield
+        } else {
+            self.life + self.energy_shield
+        };
+        let net_regen = self.life_regen_recovery + self.es_regen_recovery;
+        let leech_total = self.life_leech_rate + self.es_leech_rate;
+        let total_recovery = net_regen + leech_total;
+        let recovery_pct = if primary_pool > 0.0 {
+            (total_recovery / primary_pool) * 100.0
+        } else {
+            0.0
+        };
+        let mut recovery_deficit = 0.0;
+        if floors.require_net_positive_regen {
+            if self.life_regen_recovery < -1e-6 {
+                recovery_deficit += (-self.life_regen_recovery) / primary_pool.max(100.0);
+            }
+            if self.energy_shield > 0.0 && self.es_regen_recovery < -1e-6 {
+                recovery_deficit += (-self.es_regen_recovery) / primary_pool.max(100.0);
+            }
+        }
+        let has_continuous_regen = self.life_regen_recovery > 0.0
+            || (self.energy_shield > 0.0 && self.es_regen_recovery > 0.0);
+        let has_life_flask = !ci && self.life_flask_recovery > 0.0;
+        if floors.require_recovery_plan
+            && !has_continuous_regen
+            && leech_total <= 0.0
+            && !has_life_flask
+        {
+            recovery_deficit += 1.0;
+        }
+        if floors.min_recovery_pct_of_pool > 0.0
+            && recovery_pct + 1e-6 < floors.min_recovery_pct_of_pool
+        {
+            recovery_deficit +=
+                (floors.min_recovery_pct_of_pool - recovery_pct) / floors.min_recovery_pct_of_pool;
+        }
+
+        (resist_deficit, max_hit_deficit, recovery_deficit)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -219,6 +411,7 @@ enum CandidateMovePlan {
     Expand {
         target_ws: u8,
         bundle: WsExpansionBundle,
+        chosen_attributes: BTreeMap<u32, AttributeChoice>,
         priority_score: f64,
     },
     PureMove {
@@ -231,6 +424,7 @@ enum CandidateMovePlan {
         branch: LeafBranchCandidate,
         added_to_ws: u8,
         bundle: WsExpansionBundle,
+        chosen_attributes: BTreeMap<u32, AttributeChoice>,
         priority_score: f64,
     },
     DualSplit {
@@ -695,6 +889,8 @@ pub fn optimize_weapon_set_split(
         })
         .unwrap_or(&guardrails.default_profile);
     let profile = guardrails.get(effective_profile_name)?;
+    let floors = profile.survivability_for_milestone(effective_milestone)?;
+    let db_opt = IndexDb::open_readonly(&default_db_path(paths)).ok();
 
     // Precondition: validate input tree legality before touching PoB2.
     let initial_grants =
@@ -731,13 +927,24 @@ pub fn optimize_weapon_set_split(
     let TierCWeaponSetEval {
         snapshots: mut current_snapshots,
         pass5: baseline_pass5,
-    } = evaluate_tier_c_weapon_sets(sup, keys, profile, base_spec, &milestone_ctx, &active_sets)
-        .with_context(|| {
-            format!(
-                "failed baseline Tier C evaluation for weapon-set split (workspace {})",
-                paths.root.display()
-            )
-        })?;
+        pass4_passed: mut current_pass4_passed,
+    } = evaluate_tier_c_weapon_sets(
+        sup,
+        graph,
+        keys,
+        profile,
+        floors,
+        db_opt.as_ref(),
+        base_spec,
+        &milestone_ctx,
+        &active_sets,
+    )
+    .with_context(|| {
+        format!(
+            "failed baseline Tier C evaluation for weapon-set split (workspace {})",
+            paths.root.display()
+        )
+    })?;
 
     let baseline_ws_dps: BTreeMap<u8, f64> = current_snapshots
         .iter()
@@ -770,13 +977,36 @@ pub fn optimize_weapon_set_split(
     }
 
     let has_claimed_mana_sustain = spec_has_claimed_mana_sustain(base_spec, profile);
+    let has_claimed_life_sustain = spec_has_claimed_life_sustain(base_spec, profile);
 
     let mut current_spec = base_spec.clone();
     let mut current_legality = initial_legality;
     let mut current_pass5 = baseline_pass5.clone();
     let mut accepted_moves: Vec<WeaponSetSplitMove> = Vec::new();
 
-    for round in 1..=opts.max_rounds {
+    // Scale round budget beyond default 6 rounds when spare WS/cap points remain (H14),
+    // while strictly honoring explicit small test round limits (`max_rounds < 6`).
+    let effective_max_rounds = if opts.max_rounds >= 6 {
+        opts.max_rounds.saturating_add(32)
+    } else {
+        opts.max_rounds
+    };
+
+    let mut round = 1usize;
+    while round <= effective_max_rounds {
+        if round > opts.max_rounds {
+            let has_spare_ws_or_cap = combat_sets.iter().any(|&ws| {
+                available_ws_points_for_set(&current_legality.budget, ws) > 0
+                    || current_legality
+                        .budget
+                        .weapon_set_cap
+                        .saturating_sub(ws_used_for_set(&current_legality.budget, ws))
+                        > 0
+            });
+            if !has_spare_ws_or_cap {
+                break;
+            }
+        }
         let grants =
             EngineTreeGrants::infer_from_tree_with_strict(graph, &current_spec, opts.strict_ws_pool);
         let budget = &current_legality.budget;
@@ -810,28 +1040,33 @@ pub fn optimize_weapon_set_split(
                 if bundles.is_empty() {
                     continue;
                 }
-                let overrides: Vec<DeltaOverride> = bundles
-                    .iter()
-                    .map(|b| DeltaOverride {
-                        add_nodes: Some(
-                            b.node_ids
-                                .iter()
-                                .map(|&nid| DeltaNodeAdd::new(nid, ws))
-                                .collect(),
-                        ),
+                let base_ws_snap = &current_snapshots[&ws];
+                let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(bundles.len());
+                let mut chosen_attr_list: Vec<BTreeMap<u32, AttributeChoice>> =
+                    Vec::with_capacity(bundles.len());
+                for b in &bundles {
+                    let (add_nodes, chosen_attrs) =
+                        ws_bundle_add_nodes_and_attrs(graph, &current_spec, ws, b, base_ws_snap);
+                    chosen_attr_list.push(chosen_attrs);
+                    overrides.push(DeltaOverride {
+                        add_nodes: Some(add_nodes),
                         weapon_set: Some(ws),
                         main_socket_group: Some(ws_groups[&ws]),
                         use_full_dps: Some(false),
                         skip_ehp: Some(false),
                         ..Default::default()
-                    })
-                    .collect();
+                    });
+                }
 
                 let results = sup
                     .delta(&overrides)
                     .with_context(|| format!("WS{ws} expansion Tier A delta batch failed"))?;
 
-                for (bundle, res) in bundles.into_iter().zip(results.iter()) {
+                for ((bundle, chosen_attributes), res) in bundles
+                    .into_iter()
+                    .zip(chosen_attr_list)
+                    .zip(results.iter())
+                {
                     let cand_snap = WsSnapshot::from_delta(keys, res)?;
                     let mut next_snaps = current_snapshots.clone();
                     next_snaps.insert(ws, cand_snap);
@@ -839,7 +1074,9 @@ pub fn optimize_weapon_set_split(
                         &next_snaps,
                         &current_snapshots,
                         has_claimed_mana_sustain,
+                        has_claimed_life_sustain,
                         profile,
+                        floors,
                     );
                     if !swap_check.safe {
                         continue;
@@ -853,6 +1090,7 @@ pub fn optimize_weapon_set_split(
                         candidates.push(CandidateMovePlan::Expand {
                             target_ws: ws,
                             bundle,
+                            chosen_attributes,
                             priority_score: per_point,
                         });
                     }
@@ -947,7 +1185,9 @@ pub fn optimize_weapon_set_split(
                     &next_snaps,
                     &current_snapshots,
                     has_claimed_mana_sustain,
+                    has_claimed_life_sustain,
                     profile,
+                    floors,
                 );
                 if !swap_check.safe {
                     continue;
@@ -1024,24 +1264,29 @@ pub fn optimize_weapon_set_split(
                     }
 
                     // Exact joint Tier A delta on `other_ws`: remove `cb.branch` AND add `bundle`.
-                    let overrides: Vec<DeltaOverride> = bundles
-                        .iter()
-                        .map(|bundle| DeltaOverride {
+                    let post_rem_snap = &remove_snaps[&(cb.b_idx, other_ws)];
+                    let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(bundles.len());
+                    let mut chosen_attr_list: Vec<BTreeMap<u32, AttributeChoice>> =
+                        Vec::with_capacity(bundles.len());
+                    for bundle in &bundles {
+                        let (add_nodes, chosen_attrs) = ws_bundle_add_nodes_and_attrs(
+                            graph,
+                            &current_spec,
+                            other_ws,
+                            bundle,
+                            post_rem_snap,
+                        );
+                        chosen_attr_list.push(chosen_attrs);
+                        overrides.push(DeltaOverride {
                             remove_nodes: Some(cb.branch.node_ids.clone()),
-                            add_nodes: Some(
-                                bundle
-                                    .node_ids
-                                    .iter()
-                                    .map(|&nid| DeltaNodeAdd::new(nid, other_ws))
-                                    .collect(),
-                            ),
+                            add_nodes: Some(add_nodes),
                             weapon_set: Some(other_ws),
                             main_socket_group: Some(ws_groups[&other_ws]),
                             use_full_dps: Some(false),
                             skip_ehp: Some(false),
                             ..Default::default()
-                        })
-                        .collect();
+                        });
+                    }
 
                     let results = sup.delta(&overrides).with_context(|| {
                         format!(
@@ -1050,7 +1295,11 @@ pub fn optimize_weapon_set_split(
                         )
                     })?;
 
-                    for (bundle, res) in bundles.into_iter().zip(results.iter()) {
+                    for ((bundle, chosen_attributes), res) in bundles
+                        .into_iter()
+                        .zip(chosen_attr_list)
+                        .zip(results.iter())
+                    {
                         let other_snap = WsSnapshot::from_delta(keys, res)?;
                         let mut next_snaps = current_snapshots.clone();
                         for &ws in &active_sets {
@@ -1064,7 +1313,9 @@ pub fn optimize_weapon_set_split(
                             &next_snaps,
                             &current_snapshots,
                             has_claimed_mana_sustain,
+                            has_claimed_life_sustain,
                             profile,
+                            floors,
                         );
                         if !swap_check.safe {
                             continue;
@@ -1085,6 +1336,7 @@ pub fn optimize_weapon_set_split(
                                 branch: cb.branch.clone(),
                                 added_to_ws: other_ws,
                                 bundle,
+                                chosen_attributes,
                                 priority_score: gain_pct / cost,
                             });
                         }
@@ -1095,11 +1347,17 @@ pub fn optimize_weapon_set_split(
 
         // -------------------------------------------------------------------
         // 4. Dual Set 0 Split: disjoint zero-loss branches B_a -> WS_a and B_b -> WS_b
-        //    (only if no direct/paired positive-DPS move was found, to free shared budget)
+        //    (generalized to >= 2 active weapon sets including 3-WS Duelist, M14)
         // -------------------------------------------------------------------
-        if candidates.is_empty() && clean_branches.len() >= 2 && active_sets.len() == 2 {
+        if candidates.is_empty() && clean_branches.len() >= 2 && active_sets.len() >= 2 {
             let dual_pool = &clean_branches[..clean_branches.len().min(opts.max_paired_branches)];
-            'dual: for (i, a) in dual_pool.iter().enumerate() {
+            struct LegalDualPair<'a> {
+                a: &'a CleanBranch,
+                b: &'a CleanBranch,
+                extra_sets: Vec<u8>,
+            }
+            let mut eligible_pairs: Vec<LegalDualPair<'_>> = Vec::new();
+            for (i, a) in dual_pool.iter().enumerate() {
                 if a.other_dps_delta_pct < -0.05 {
                     continue;
                 }
@@ -1111,21 +1369,6 @@ pub fn optimize_weapon_set_split(
                     if b.branch.node_ids.iter().any(|nid| set_a.contains(nid)) {
                         continue;
                     }
-                    // On 2 active sets, WS_a loses only b.branch and WS_b loses only a.branch!
-                    let mut next_snaps = current_snapshots.clone();
-                    next_snaps.insert(a.target_ws, remove_snaps[&(b.b_idx, a.target_ws)].clone());
-                    next_snaps.insert(b.target_ws, remove_snaps[&(a.b_idx, b.target_ws)].clone());
-
-                    let swap_check = check_pass5_snapshots(
-                        &next_snaps,
-                        &current_snapshots,
-                        has_claimed_mana_sustain,
-                        profile,
-                    );
-                    if !swap_check.safe {
-                        continue;
-                    }
-                    // Verify joint legality before proposing.
                     let mut trial_spec = current_spec.clone();
                     move_nodes_set0_to_ws(&mut trial_spec, &a.branch.node_ids, a.target_ws);
                     move_nodes_set0_to_ws(&mut trial_spec, &b.branch.node_ids, b.target_ws);
@@ -1137,18 +1380,133 @@ pub fn optimize_weapon_set_split(
                     if !validate_tree(graph, &trial_spec, &milestone_ctx, &trial_grants).legal {
                         continue;
                     }
+                    let extra_sets: Vec<u8> = active_sets
+                        .iter()
+                        .copied()
+                        .filter(|&ws| ws != a.target_ws && ws != b.target_ws)
+                        .collect();
+                    eligible_pairs.push(LegalDualPair { a, b, extra_sets });
+                }
+            }
+
+            if active_sets.len() == 2 {
+                for pair in eligible_pairs {
+                    let mut next_snaps = current_snapshots.clone();
+                    next_snaps.insert(
+                        pair.a.target_ws,
+                        remove_snaps[&(pair.b.b_idx, pair.a.target_ws)].clone(),
+                    );
+                    next_snaps.insert(
+                        pair.b.target_ws,
+                        remove_snaps[&(pair.a.b_idx, pair.b.target_ws)].clone(),
+                    );
+
+                    let swap_check = check_pass5_snapshots(
+                        &next_snaps,
+                        &current_snapshots,
+                        has_claimed_mana_sustain,
+                        has_claimed_life_sustain,
+                        profile,
+                        floors,
+                    );
+                    if !swap_check.safe {
+                        continue;
+                    }
                     let gain_pct =
                         combat_dps_gain_pct(&current_snapshots, &next_snaps, &combat_sets);
                     if gain_pct >= -0.05 {
-                        let freed = a.branch.node_ids.len().min(b.branch.node_ids.len()) as f64;
+                        let freed = pair
+                            .a
+                            .branch
+                            .node_ids
+                            .len()
+                            .min(pair.b.branch.node_ids.len())
+                            as f64;
                         candidates.push(CandidateMovePlan::DualSplit {
-                            ws_a: a.target_ws,
-                            branch_a: a.branch.clone(),
-                            ws_b: b.target_ws,
-                            branch_b: b.branch.clone(),
+                            ws_a: pair.a.target_ws,
+                            branch_a: pair.a.branch.clone(),
+                            ws_b: pair.b.target_ws,
+                            branch_b: pair.b.branch.clone(),
                             priority_score: gain_pct + 0.01 * freed,
                         });
-                        break 'dual;
+                        break;
+                    }
+                }
+            } else if !eligible_pairs.is_empty() {
+                eligible_pairs.truncate(opts.max_paired_branches);
+                let mut joint_overrides: Vec<DeltaOverride> = Vec::new();
+                let mut joint_meta: Vec<(usize, u8)> = Vec::new();
+                for (p_idx, pair) in eligible_pairs.iter().enumerate() {
+                    let mut union_nodes: Vec<u32> = pair.a.branch.node_ids.clone();
+                    union_nodes.extend(pair.b.branch.node_ids.iter().copied());
+                    union_nodes.sort_unstable();
+                    union_nodes.dedup();
+                    for &extra_ws in &pair.extra_sets {
+                        joint_meta.push((p_idx, extra_ws));
+                        joint_overrides.push(DeltaOverride {
+                            remove_nodes: Some(union_nodes.clone()),
+                            weapon_set: Some(extra_ws),
+                            main_socket_group: Some(ws_groups[&extra_ws]),
+                            use_full_dps: Some(false),
+                            skip_ehp: Some(false),
+                            ..Default::default()
+                        });
+                    }
+                }
+                let joint_results = sup
+                    .delta(&joint_overrides)
+                    .context("multi-set DualSplit Tier A delta batch failed")?;
+                let mut extra_snaps_by_pair: BTreeMap<(usize, u8), WsSnapshot> = BTreeMap::new();
+                for ((p_idx, extra_ws), res) in joint_meta.into_iter().zip(joint_results.iter()) {
+                    extra_snaps_by_pair.insert((p_idx, extra_ws), WsSnapshot::from_delta(keys, res)?);
+                }
+
+                for (p_idx, pair) in eligible_pairs.iter().enumerate() {
+                    let mut next_snaps = current_snapshots.clone();
+                    next_snaps.insert(
+                        pair.a.target_ws,
+                        remove_snaps[&(pair.b.b_idx, pair.a.target_ws)].clone(),
+                    );
+                    next_snaps.insert(
+                        pair.b.target_ws,
+                        remove_snaps[&(pair.a.b_idx, pair.b.target_ws)].clone(),
+                    );
+                    for &extra_ws in &pair.extra_sets {
+                        if let Some(s) = extra_snaps_by_pair.get(&(p_idx, extra_ws)) {
+                            next_snaps.insert(extra_ws, s.clone());
+                        }
+                    }
+
+                    let swap_check = check_pass5_snapshots(
+                        &next_snaps,
+                        &current_snapshots,
+                        has_claimed_mana_sustain,
+                        has_claimed_life_sustain,
+                        profile,
+                        floors,
+                    );
+                    if !swap_check.safe {
+                        continue;
+                    }
+                    let gain_pct =
+                        combat_dps_gain_pct(&current_snapshots, &next_snaps, &combat_sets);
+                    if gain_pct >= -0.05
+                        && no_combat_set_regressed(&current_snapshots, &next_snaps, &combat_sets, 0.5)
+                    {
+                        let freed = pair
+                            .a
+                            .branch
+                            .node_ids
+                            .len()
+                            .min(pair.b.branch.node_ids.len())
+                            as f64;
+                        candidates.push(CandidateMovePlan::DualSplit {
+                            ws_a: pair.a.target_ws,
+                            branch_a: pair.a.branch.clone(),
+                            ws_b: pair.b.target_ws,
+                            branch_b: pair.b.branch.clone(),
+                            priority_score: gain_pct + 0.01 * freed,
+                        });
                     }
                 }
             }
@@ -1172,13 +1530,17 @@ pub fn optimize_weapon_set_split(
             let (moved_to_ws, moved_nodes, sec_ws, sec_nodes, added_to_ws, added_nodes) =
                 match &cand {
                     CandidateMovePlan::Expand {
-                        target_ws, bundle, ..
+                        target_ws,
+                        bundle,
+                        chosen_attributes,
+                        ..
                     } => {
                         add_bundle_to_ws(
                             &mut trial_spec,
                             graph,
                             *target_ws,
                             bundle,
+                            chosen_attributes,
                             &current_snapshots[target_ws],
                         );
                         (
@@ -1208,6 +1570,7 @@ pub fn optimize_weapon_set_split(
                         branch,
                         added_to_ws,
                         bundle,
+                        chosen_attributes,
                         ..
                     } => {
                         move_nodes_set0_to_ws(&mut trial_spec, &branch.node_ids, *moved_to_ws);
@@ -1216,6 +1579,7 @@ pub fn optimize_weapon_set_split(
                             graph,
                             *added_to_ws,
                             bundle,
+                            chosen_attributes,
                             &current_snapshots[added_to_ws],
                         );
                         (
@@ -1257,11 +1621,14 @@ pub fn optimize_weapon_set_split(
                 continue;
             }
 
-            // Tier C re-verification (§6.2): load full XML and verify zero drops + Pass 5 safety.
+            // Tier C re-verification (§6.2): load full XML and verify Pass 4 + Pass 5 safety across all active weapon sets.
             let tier_c_res = evaluate_tier_c_weapon_sets(
                 sup,
+                graph,
                 keys,
                 profile,
+                floors,
+                db_opt.as_ref(),
                 &trial_spec,
                 &milestone_ctx,
                 &active_sets,
@@ -1269,6 +1636,7 @@ pub fn optimize_weapon_set_split(
             let Ok(TierCWeaponSetEval {
                 snapshots: new_snaps,
                 pass5: new_pass5,
+                pass4_passed: new_pass4_passed,
             }) = tier_c_res
             else {
                 // Reload current incumbent so worker stays synchronized.
@@ -1280,9 +1648,15 @@ pub fn optimize_weapon_set_split(
                 &new_snaps,
                 &current_snapshots,
                 has_claimed_mana_sustain,
+                has_claimed_life_sustain,
                 profile,
+                floors,
             );
-            if !swap_check.safe || (current_pass5.passed && !new_pass5.passed) {
+            let pass4_regressed = active_sets.iter().any(|ws| {
+                current_pass4_passed.get(ws) == Some(&true)
+                    && new_pass4_passed.get(ws) == Some(&false)
+            });
+            if !swap_check.safe || (current_pass5.passed && !new_pass5.passed) || pass4_regressed {
                 let _ = reload_spec_into_supervisor(sup, &current_spec, &milestone_ctx);
                 continue;
             }
@@ -1339,6 +1713,7 @@ pub fn optimize_weapon_set_split(
             current_legality = trial_legality;
             current_snapshots = new_snaps;
             current_pass5 = new_pass5;
+            current_pass4_passed = new_pass4_passed;
             accepted_in_round = true;
             break;
         }
@@ -1346,6 +1721,7 @@ pub fn optimize_weapon_set_split(
         if !accepted_in_round {
             break;
         }
+        round += 1;
     }
 
     let final_ws_dps: BTreeMap<u8, f64> = current_snapshots
@@ -1404,35 +1780,60 @@ fn reload_spec_into_supervisor(
 struct TierCWeaponSetEval {
     snapshots: BTreeMap<u8, WsSnapshot>,
     pass5: Pass5ResourcesReport,
+    pass4_passed: BTreeMap<u8, bool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_tier_c_weapon_sets(
     sup: &mut PobSupervisor,
+    graph: &PassiveGraph,
     keys: &OutputKeyRegistry,
     profile: &GuardrailProfile,
+    floors: &SurvivabilityFloors,
+    db: Option<&IndexDb>,
     spec: &BuildSpec,
     milestone_ctx: &MilestoneContext,
     active_sets: &[u8],
 ) -> Result<TierCWeaponSetEval> {
     let xml = buildspec_to_xml(spec, milestone_ctx)
         .context("failed to render BuildSpec XML for weapon-set evaluation")?;
-    sup.load_xml(&xml)
+    let load_ack = sup
+        .load_xml(&xml)
         .context("PoB2 Tier C load failed during weapon-set split")?;
+
+    for warn in &load_ack.applied_state.warnings {
+        let lower = warn.to_ascii_lowercase();
+        if lower.contains("passive")
+            && (lower.contains("exceed") || lower.contains("too many") || lower.contains("point"))
+        {
+            bail!("Tier C weapon-set load reported PoB2 passive point warning: {warn}");
+        }
+    }
 
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
     let mut snapshots: BTreeMap<u8, WsSnapshot> = BTreeMap::new();
+    let mut pass4_passed: BTreeMap<u8, bool> = BTreeMap::new();
     for &ws in active_sets {
         let group_idx = primary_skill_group_for_ws(spec, ws);
         let eval_out = sup
             .eval(Some(ws), Some(group_idx))
             .with_context(|| format!("PoB2 eval failed on weapon set {ws}"))?;
         let snap = WsSnapshot::from_eval(keys, &eval_out)?;
+        if let Some(index_db) = db {
+            let pass4: Pass4SurvivabilityReport =
+                run_pass4_survivability(spec, floors, keys, &eval_out, graph, index_db)?;
+            pass4_passed.insert(ws, pass4.passed);
+        }
         ws_evals.insert(ws, eval_out);
         snapshots.insert(ws, snap);
     }
 
-    let pass5 = run_pass5_resources(spec, profile, keys, &ws_evals)?;
-    Ok(TierCWeaponSetEval { snapshots, pass5 })
+    let pass5 = run_pass5_resources_with_db(spec, profile, keys, &ws_evals, db)?;
+    Ok(TierCWeaponSetEval {
+        snapshots,
+        pass5,
+        pass4_passed,
+    })
 }
 
 fn identify_combat_weapon_sets(spec: &BuildSpec, active_sets: &[u8]) -> Vec<u8> {
@@ -1554,11 +1955,43 @@ fn move_nodes_set0_to_ws(spec: &mut BuildSpec, node_ids: &[u32], target_ws: u8) 
     dest.sort_unstable();
 }
 
+fn ws_bundle_add_nodes_and_attrs(
+    graph: &PassiveGraph,
+    spec: &BuildSpec,
+    target_ws: u8,
+    bundle: &WsExpansionBundle,
+    ws_snap: &WsSnapshot,
+) -> (Vec<DeltaNodeAdd>, BTreeMap<u32, AttributeChoice>) {
+    let fallback = default_attribute_for_class(graph, &spec.character.class);
+    let chosen_attrs = if bundle.generic_attribute_nodes.is_empty() {
+        BTreeMap::new()
+    } else {
+        assign_deficit_attributes(
+            &bundle.generic_attribute_nodes,
+            (ws_snap.req_str - ws_snap.str_val).max(0.0),
+            (ws_snap.req_dex - ws_snap.dex_val).max(0.0),
+            (ws_snap.req_int - ws_snap.int_val).max(0.0),
+            fallback,
+        )
+    };
+    let add_nodes = bundle
+        .node_ids
+        .iter()
+        .copied()
+        .map(|nid| match chosen_attrs.get(&nid) {
+            Some(&choice) => DeltaNodeAdd::with_attribute(nid, target_ws, choice.as_str()),
+            None => DeltaNodeAdd::new(nid, target_ws),
+        })
+        .collect();
+    (add_nodes, chosen_attrs)
+}
+
 fn add_bundle_to_ws(
     spec: &mut BuildSpec,
     graph: &PassiveGraph,
     target_ws: u8,
     bundle: &WsExpansionBundle,
+    chosen_attributes: &BTreeMap<u32, AttributeChoice>,
     ws_snap: &WsSnapshot,
 ) {
     let dest = match target_ws {
@@ -1574,70 +2007,60 @@ fn add_bundle_to_ws(
     }
     dest.sort_unstable();
 
-    // Deterministically assign any newly allocated generic attribute nodes so Rule 7 & PoB2
-    // applied-state checks never see an unassigned generic attribute node.
-    for &attr_nid in &bundle.generic_attribute_nodes {
-        if spec.tree.attributes.str.contains(&attr_nid)
-            || spec.tree.attributes.dex.contains(&attr_nid)
-            || spec.tree.attributes.int.contains(&attr_nid)
-        {
-            continue;
-        }
-        // Choose attribute with tightest margin (or highest current scaling stat).
-        let str_margin = ws_snap.str_val - ws_snap.req_str;
-        let dex_margin = ws_snap.dex_val - ws_snap.req_dex;
-        let int_margin = ws_snap.int_val - ws_snap.req_int;
+    let fallback = default_attribute_for_class(graph, &spec.character.class);
+    let unconfigured: Vec<u32> = bundle
+        .generic_attribute_nodes
+        .iter()
+        .copied()
+        .filter(|id| {
+            !spec.tree.attributes.str.contains(id)
+                && !spec.tree.attributes.dex.contains(id)
+                && !spec.tree.attributes.int.contains(id)
+        })
+        .collect();
 
-        let chosen = if str_margin < 0.0 || dex_margin < 0.0 || int_margin < 0.0 {
-            if str_margin <= dex_margin && str_margin <= int_margin {
-                "str"
-            } else if dex_margin <= int_margin {
-                "dex"
-            } else {
-                "int"
-            }
-        } else if let Some(cls) = graph.class(&spec.character.class) {
-            if cls.base_int >= cls.base_dex && cls.base_int >= cls.base_str {
-                "int"
-            } else if cls.base_dex >= cls.base_str {
-                "dex"
-            } else {
-                "str"
-            }
-        } else {
-            "int"
-        };
+    let fallback_map = assign_deficit_attributes(
+        &unconfigured,
+        (ws_snap.req_str - ws_snap.str_val).max(0.0),
+        (ws_snap.req_dex - ws_snap.dex_val).max(0.0),
+        (ws_snap.req_int - ws_snap.int_val).max(0.0),
+        fallback,
+    );
 
-        match chosen {
-            "str" => {
-                spec.tree.attributes.str.push(attr_nid);
-                spec.tree.attributes.str.sort_unstable();
-            }
-            "dex" => {
-                spec.tree.attributes.dex.push(attr_nid);
-                spec.tree.attributes.dex.sort_unstable();
-            }
-            _ => {
-                spec.tree.attributes.int.push(attr_nid);
-                spec.tree.attributes.int.sort_unstable();
-            }
-        }
+    for attr_nid in unconfigured {
+        let choice = chosen_attributes
+            .get(&attr_nid)
+            .copied()
+            .or_else(|| fallback_map.get(&attr_nid).copied())
+            .unwrap_or(fallback);
+        set_generic_attribute_choice(&mut spec.tree.attributes, attr_nid, choice);
     }
+    spec.tree.attributes.str.sort_unstable();
+    spec.tree.attributes.dex.sort_unstable();
+    spec.tree.attributes.int.sort_unstable();
 }
 
-fn spec_has_claimed_mana_sustain(spec: &BuildSpec, profile: &GuardrailProfile) -> bool {
+fn spec_has_claimed_life_sustain(spec: &BuildSpec, profile: &GuardrailProfile) -> bool {
     spec.uptime_claims.iter().any(|c| {
         if c.uptime < profile.config.headline_min_uptime {
             return false;
         }
-        let v = c.var.to_ascii_lowercase();
-        let src_id = c.source.id.to_ascii_lowercase();
-        v.contains("mana")
-            || src_id.contains("mana")
-            || spec.items.iter().any(|it| {
-                it.key.eq_ignore_ascii_case(&c.source.id)
-                    && it.raw.to_ascii_lowercase().contains("mana flask")
-            })
+        let v = c.var.trim().to_ascii_lowercase();
+        if v.starts_with("multiplier") {
+            return false;
+        }
+        if spec.items.iter().any(|it| {
+            it.key.eq_ignore_ascii_case(&c.source.id)
+                && it.raw.to_ascii_lowercase().contains("life flask")
+        }) {
+            return true;
+        }
+        v.contains("liferecov")
+            || v.contains("liferegen")
+            || v.contains("lifeleech")
+            || v.contains("lifeflask")
+            || v.contains("lifeonkill")
+            || v.contains("lifeonhit")
     })
 }
 
@@ -1645,7 +2068,9 @@ fn check_pass5_snapshots(
     candidate: &BTreeMap<u8, WsSnapshot>,
     baseline: &BTreeMap<u8, WsSnapshot>,
     has_claimed_mana_sustain: bool,
+    has_claimed_life_sustain: bool,
     profile: &GuardrailProfile,
+    floors: &SurvivabilityFloors,
 ) -> SwapCheckResult {
     let cfg = &profile.resources;
 
@@ -1677,19 +2102,49 @@ fn check_pass5_snapshots(
             {
                 return SwapCheckResult { safe: false };
             }
+
+            let base_life_covered = baseline
+                .get(&ws)
+                .is_none_or(|b| b.life_sustain_covered(has_claimed_life_sustain));
+            let cand_life_covered = snap.life_sustain_covered(has_claimed_life_sustain);
+            if base_life_covered && !cand_life_covered {
+                return SwapCheckResult { safe: false };
+            }
+            if !base_life_covered
+                && let Some(b) = baseline.get(&ws)
+                && snap.life_cost_deficit() > b.life_cost_deficit() + 1e-3
+            {
+                return SwapCheckResult { safe: false };
+            }
+        }
+
+        // Enforce Pass 4 survivability floors across every active weapon set (C12).
+        let (cand_res_def, cand_mh_def, cand_rec_def) = snap.pass4_deficits(floors);
+        let cand_barrier = cand_res_def + cand_mh_def + cand_rec_def;
+        let (base_res_def, base_mh_def, base_rec_def) = baseline
+            .get(&ws)
+            .map_or((0.0, 0.0, 0.0), |b| b.pass4_deficits(floors));
+        let base_barrier = base_res_def + base_mh_def + base_rec_def;
+        if (base_barrier <= 1e-6 && cand_barrier > 1e-6)
+            || cand_res_def > base_res_def + 1e-6
+            || cand_mh_def > base_mh_def + 1e-6
+            || cand_rec_def > base_rec_def + 1e-6
+        {
+            return SwapCheckResult { safe: false };
         }
     }
 
-    let (ehp_drop_pct, phys_drop_pct) = compute_swap_drops(candidate);
+    let (ehp_drop_pct, phys_drop_pct, elem_drop_pct) = compute_swap_drops(candidate);
     let safe = ehp_drop_pct <= cfg.max_swap_ehp_drop_pct + 1e-6
-        && phys_drop_pct <= cfg.max_swap_phys_max_hit_drop_pct + 1e-6;
+        && phys_drop_pct <= cfg.max_swap_phys_max_hit_drop_pct + 1e-6
+        && elem_drop_pct <= cfg.max_swap_phys_max_hit_drop_pct + 1e-6;
 
     SwapCheckResult { safe }
 }
 
-fn compute_swap_drops(snaps: &BTreeMap<u8, WsSnapshot>) -> (f64, f64) {
+fn compute_swap_drops(snaps: &BTreeMap<u8, WsSnapshot>) -> (f64, f64, f64) {
     if snaps.len() < 2 {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     }
     let max_ehp = snaps
         .values()
@@ -1719,7 +2174,21 @@ fn compute_swap_drops(snaps: &BTreeMap<u8, WsSnapshot>) -> (f64, f64) {
         0.0
     };
 
-    (ehp_drop, phys_drop)
+    let max_elem = snaps
+        .values()
+        .map(WsSnapshot::worst_elem_max_hit)
+        .fold(0.0_f64, f64::max);
+    let min_elem = snaps
+        .values()
+        .map(WsSnapshot::worst_elem_max_hit)
+        .fold(f64::INFINITY, f64::min);
+    let elem_drop = if max_elem > 0.0 && max_elem.is_finite() && min_elem.is_finite() {
+        ((max_elem - min_elem) / max_elem) * 100.0
+    } else {
+        0.0
+    };
+
+    (ehp_drop, phys_drop, elem_drop)
 }
 
 fn combat_dps_gain_pct(
