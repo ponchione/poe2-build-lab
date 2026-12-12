@@ -1,15 +1,15 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use poe2lab::buildspec::{BuildSpec, MilestoneContext};
+use poe2lab::buildspec::{BuildSpec, GemSpec, ItemSpec, MilestoneContext, SkillGroup};
 use poe2lab::config::WorkspacePaths;
 use poe2lab::db::{CoverageOverallStatus, IndexDb, default_db_path};
 use poe2lab::guardrails::{GuardrailsFile, MilestonesFile, OutputKeyRegistry};
 use poe2lab::optimizer::{
-    AnointMetric, AnointOptions, SensitivityOptions, SupportRankMetric, SupportRankOptions,
-    apply_anoint_line_to_item_raw, compatible_supports_for_group, default_sensitivity_probes,
-    does_type_expression_match, load_anointable_notables, propose_anoints, rank_supports,
-    run_sensitivity_report,
+    AnointMetric, AnointOptions, ProbeCategory, SensitivityOptions, SensitivityProbe,
+    SupportRankMetric, SupportRankOptions, apply_anoint_line_to_item_raw, can_support_skill_types,
+    compatible_supports_for_group, default_sensitivity_probes, does_type_expression_match,
+    load_anointable_notables, propose_anoints, rank_supports, run_sensitivity_report,
 };
 use poe2lab::pob::PobSupervisor;
 use poe2lab::tree::{
@@ -171,6 +171,227 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
     assert!(!cyc_ids.contains("Metadata/Items/Gems/SupportGemControlledDestruction"));
     assert!(!cyc_ids.contains("Metadata/Items/Gem/SupportGemConsideredCasting"));
     assert!(!cyc_ids.contains("Metadata/Items/Gems/SupportGemHeavySwing")); // already socketed
+
+    // H18 (Minion skills): Skeletal Sniper uses `minion_skill_types` (`Attack`, `Projectile`, ...)
+    // for Rapid Attacks I & Multishot I, while excluding `ignore_minion_types` supports like Close Combat I.
+    let sniper_group = SkillGroup {
+        role: "boss".to_string(),
+        enabled: true,
+        sets: vec![1],
+        full_dps: true,
+        gems: vec![GemSpec {
+            id: "Metadata/Items/Gems/SkillGemSkeletalSniper".to_string(),
+            level: 20,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let sniper_scan =
+        compatible_supports_for_group(&db, &sniper_group, None, true).expect("scan Skeletal Sniper");
+    let sniper_ids: BTreeSet<&str> = sniper_scan
+        .compatible
+        .iter()
+        .map(|s| s.gem_id.as_str())
+        .collect();
+    assert!(
+        sniper_ids.contains("Metadata/Items/Gems/SupportGemMartialTempo"),
+        "Rapid Attacks I must be compatible with Skeletal Sniper via minion_skill_types"
+    );
+    assert!(
+        sniper_ids.contains("Metadata/Items/Gems/SupportGemScattershot"),
+        "Multishot I must be compatible with Skeletal Sniper via minion_skill_types"
+    );
+    assert!(
+        !sniper_ids.contains("Metadata/Items/Gems/SupportGemCloseCombat"),
+        "Close Combat I has ignore_minion_types=true and must not match Skeletal Sniper"
+    );
+    let rapid_cand = sniper_scan
+        .compatible
+        .iter()
+        .find(|s| s.gem_id == "Metadata/Items/Gems/SupportGemMartialTempo")
+        .expect("Rapid Attacks I candidate");
+    let minion_only_attack: BTreeSet<String> = ["Attack".to_string()].into_iter().collect();
+    let base_minion_skill: BTreeSet<String> = ["Minion".to_string()].into_iter().collect();
+    assert!(can_support_skill_types(
+        rapid_cand,
+        &base_minion_skill,
+        Some(&minion_only_attack)
+    ));
+    let mut ignore_minion_cand = rapid_cand.clone();
+    ignore_minion_cand.ignore_minion_types = true;
+    assert!(!can_support_skill_types(
+        &ignore_minion_cand,
+        &base_minion_skill,
+        Some(&minion_only_attack)
+    ));
+
+    // H18 (Multi-active Meta groups): [Cast on Critical, Fireball] evaluates each active effect
+    // separately (and applies CoC's internal Triggered tag to Fireball, not MetaCastOnCritPlayer).
+    let coc_fb_group = SkillGroup {
+        role: "boss".to_string(),
+        enabled: true,
+        sets: vec![1],
+        full_dps: true,
+        gems: vec![
+            GemSpec {
+                id: "Metadata/Items/Gems/SkillGemCastOnCritical".to_string(),
+                level: 20,
+                ..Default::default()
+            },
+            GemSpec {
+                id: "Metadata/Items/Gem/SkillGemFireball".to_string(),
+                level: 20,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let coc_scan =
+        compatible_supports_for_group(&db, &coc_fb_group, None, true).expect("scan [CoC, Fireball]");
+    let coc_ids: BTreeSet<&str> = coc_scan
+        .compatible
+        .iter()
+        .map(|s| s.gem_id.as_str())
+        .collect();
+    for expected_id in [
+        "Metadata/Items/Gems/SupportGemLifetap",
+        "Metadata/Items/Gems/SupportGemIceBite",
+        "Metadata/Items/Gem/SupportGemInnervate",
+        "Metadata/Items/Gems/SupportGemInspiration",
+        "Metadata/Items/Gems/SupportGemAtaluiBloodletting",
+        "Metadata/Items/Gems/SupportGemPinpointCritical",
+        "Metadata/Items/Gems/SupportGemElementalFocus",
+        "Metadata/Items/Gems/SupportGemMagnifiedEffect",
+    ] {
+        assert!(
+            coc_ids.contains(expected_id),
+            "{expected_id} must be compatible with [Cast on Critical, Fireball]"
+        );
+    }
+    assert!(
+        !coc_ids.contains("Metadata/Items/Gems/SupportGemUnleash"),
+        "Unleash excludes Triggered and must not support triggered Fireball in CoC"
+    );
+    assert!(
+        !coc_ids.contains("Metadata/Items/Gem/SupportGemConsideredCasting"),
+        "Considered Casting excludes Triggered and must not support triggered Fireball in CoC"
+    );
+    assert!(!coc_ids.contains("Metadata/Items/Gems/SupportGemHeavySwing"));
+
+    // H18 (`cannot_be_supported`): Abyssal Apparition yields zero compatible supports.
+    let un_sup_group = SkillGroup {
+        role: "clear_primary".to_string(),
+        enabled: true,
+        sets: vec![1],
+        gems: vec![GemSpec {
+            id: "Metadata/Items/Gem/SkillGemTriggeredAbyssalApparition".to_string(),
+            level: 20,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let un_sup_scan = compatible_supports_for_group(&db, &un_sup_group, None, true)
+        .expect("scan cannot_be_supported skill");
+    assert!(
+        un_sup_scan.compatible.is_empty(),
+        "cannot_be_supported gem must accept zero supports, got {}",
+        un_sup_scan.compatible.len()
+    );
+}
+
+#[test]
+fn anoint_item_text_utf8_and_tag_handling() {
+    // 1. Non-ASCII item lines spanning byte index 10 must never panic.
+    let utf8_raw = "\
+Rarity: RARE
+aaaaaaaaaéxx Amulet
+Solar Amulet
+Implicits: 2
+{enchant}Allocates The Mórrigan's Balance
++15 to Spirit
++85 to maximum Life
+";
+    let updated_utf8 = apply_anoint_line_to_item_raw(utf8_raw, "Stormcharged");
+    assert!(updated_utf8.contains("aaaaaaaaaéxx Amulet"));
+    assert!(updated_utf8.contains("Implicits: 2\n"));
+    assert!(updated_utf8.contains("{enchant}Allocates Stormcharged\n"));
+    assert!(!updated_utf8.contains("Mórrigan"));
+
+    // 2. Replace PoB2 `{enchant}`, `{crafted}`, `{implicit}`, and clipboard `(enchant)`/`(implicit)`
+    //    in-place while preserving `Implicits: N`.
+    for existing_line in [
+        "{enchant}Allocates Stormcharged",
+        "{crafted}Allocates Stormcharged",
+        "{implicit}Allocates Stormcharged",
+        "Allocates Stormcharged (enchant)",
+        "Allocates Stormcharged (implicit)",
+    ] {
+        let raw = format!(
+            "Rarity: RARE\nDusk Pendant\nSolar Amulet\nImplicits: 2\n{existing_line}\n+15 to Spirit\n+85 to maximum Life\n"
+        );
+        let replaced = apply_anoint_line_to_item_raw(&raw, "Dimensional Weakspot");
+        assert!(
+            replaced.contains("Implicits: 2\n{enchant}Allocates Dimensional Weakspot\n+15 to Spirit\n+85 to maximum Life\n"),
+            "unexpected replacement output for '{existing_line}':\n{replaced}"
+        );
+        assert_eq!(
+            replaced.matches("Allocates ").count(),
+            1,
+            "must never leave duplicate Allocates lines:\n{replaced}"
+        );
+    }
+
+    // 3. Adding a new anoint when none exists increments `Implicits: N` and places `{enchant}` inside.
+    let clean_raw = "\
+Rarity: RARE
+Dusk Pendant
+Solar Amulet
+Implicits: 1
++15 to Spirit
++85 to maximum Life
+";
+    let added = apply_anoint_line_to_item_raw(clean_raw, "Stormcharged");
+    assert_eq!(
+        added,
+        "Rarity: RARE\nDusk Pendant\nSolar Amulet\nImplicits: 2\n{enchant}Allocates Stormcharged\n+15 to Spirit\n+85 to maximum Life\n"
+    );
+
+    // 4. Removing duplicate anoint lines decrements `Implicits: N` accurately.
+    let dup_raw = "\
+Rarity: RARE
+Dusk Pendant
+Solar Amulet
+Implicits: 3
+{enchant}Allocates Stormcharged
+Allocates Dimensional Weakspot (enchant)
++15 to Spirit
++85 to maximum Life
+";
+    let deduped = apply_anoint_line_to_item_raw(dup_raw, "Raw Power");
+    assert_eq!(
+        deduped,
+        "Rarity: RARE\nDusk Pendant\nSolar Amulet\nImplicits: 2\n{enchant}Allocates Raw Power\n+15 to Spirit\n+85 to maximum Life\n"
+    );
+
+    // 5. Pure clipboard item without `Implicits:` header replaces `(enchant)` in-place cleanly.
+    let clip_raw = "\
+Item Class: Amulets
+Rarity: RARE
+Dusk Pendant
+Solar Amulet
+--------
+Item Level: 75
+--------
+Allocates Stormcharged (enchant)
+--------
++15 to Spirit (implicit)
+--------
++85 to maximum Life
+";
+    let clip_updated = apply_anoint_line_to_item_raw(clip_raw, "Dimensional Weakspot");
+    assert!(clip_updated.contains("{enchant}Allocates Dimensional Weakspot\n"));
+    assert!(!clip_updated.contains("Stormcharged"));
+    assert!(!clip_updated.contains("Implicits:"));
 }
 
 #[test]
@@ -607,6 +828,136 @@ fn anoint_proposer_ranks_unallocated_notables_with_valid_recipes_and_tier_c_pari
 }
 
 #[test]
+fn anoint_proposer_handles_utf8_enchant_and_clipboard_anoints_without_double_anointing() {
+    let paths = workspace_paths();
+    let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open poe2.db");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output keys");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+    let shadow = fixture_spec("shadow_infiltrator_endgame.toml");
+
+    let mut sup = PobSupervisor::with_defaults(paths.clone()).expect("spawn worker");
+
+    // Pick a small verified subset of full-coverage spell notables and capture the clean single-anoint baseline.
+    let subset_ids = vec![2344, 38535, 51184];
+    let base_opts = AnointOptions {
+        top_n: 5,
+        candidate_node_ids: Some(subset_ids),
+        verify_top_with_tier_c: true,
+        ..Default::default()
+    };
+    let base_rep = propose_anoints(&mut sup, &db, &keys, &milestones, &shadow, &base_opts)
+        .expect("baseline subset anoints");
+    assert!(base_rep.recommendations.len() >= 2);
+    let top = &base_rep.recommendations[0];
+    let second = &base_rep.recommendations[1];
+    assert!(
+        top.full_dps.delta > 0.0,
+        "top subset anoint should yield positive DPS gain"
+    );
+    assert!(
+        base_rep
+            .top_tier_c_verification
+            .as_ref()
+            .is_some_and(|v| v.verified),
+        "baseline subset top anoint must Tier C verify"
+    );
+
+    // 1. PoB2 `{enchant}` amulet + non-ASCII text spanning byte 10 (`aaaaaaaaaéxx`):
+    //    must not panic, must detect `second` as existing anoint (no double-anoint), and must Tier C verify.
+    let mut enchant_spec = shadow.clone();
+    enchant_spec
+        .items
+        .iter_mut()
+        .find(|it| it.slot.as_deref() == Some("Ring 1"))
+        .expect("ring-1")
+        .raw
+        .push_str("aaaaaaaaaéxx\n");
+    let amulet_ench = enchant_spec
+        .items
+        .iter_mut()
+        .find(|it| it.slot.as_deref() == Some("Amulet"))
+        .expect("amulet");
+    amulet_ench.raw = amulet_ench.raw.replace("Dusk Pendant", "aaaaaaaaaéxx Pendant");
+    amulet_ench.raw = apply_anoint_line_to_item_raw(&amulet_ench.raw, &second.name);
+    assert!(
+        amulet_ench
+            .raw
+            .contains(&format!("{{enchant}}Allocates {}", second.name))
+    );
+
+    let ench_rep = propose_anoints(&mut sup, &db, &keys, &milestones, &enchant_spec, &base_opts)
+        .expect("propose over {enchant} amulet with UTF-8 text");
+    assert!(
+        ench_rep.existing_anoint_node_ids.contains(&second.node_id),
+        "must detect existing {{enchant}} anoint {}",
+        second.node_id
+    );
+    assert_eq!(ench_rep.recommendations[0].node_id, top.node_id);
+    assert!(
+        (ench_rep.recommendations[0].full_dps.candidate - top.full_dps.candidate).abs() < 1e-4,
+        "must not double-anoint over {{enchant}}: got {} vs single-anoint {}",
+        ench_rep.recommendations[0].full_dps.candidate,
+        top.full_dps.candidate
+    );
+    let ench_tc = ench_rep
+        .top_tier_c_verification
+        .as_ref()
+        .expect("tier C verification present");
+    assert!(
+        ench_tc.verified,
+        "{{enchant}} replacement Tier C failed: {:?}",
+        ench_tc.note
+    );
+
+    // 2. Clipboard `(enchant)` format (with `Implicits: 2` and without `Implicits:` header):
+    //    must detect existing anoint, emit `{enchant}Allocates ...`, and pass Tier C parity.
+    for clip_amulet_raw in [
+        format!(
+            "Rarity: RARE\nDusk Pendant\nSolar Amulet\nLevelReq: 30\nImplicits: 2\nAllocates {} (enchant)\n+15 to Spirit\n+85 to maximum Life\n+25 to Spirit\n+18 to all Attributes\n+30% to Fire Resistance\n+28% to Cold Resistance\n",
+            second.name
+        ),
+        format!(
+            "Item Class: Amulets\nRarity: RARE\nDusk Pendant\nSolar Amulet\n--------\nRequirements:\nLevel: 30\n--------\nAllocates {} (enchant)\n--------\n+15 to Spirit (implicit)\n--------\n+85 to maximum Life\n+25 to Spirit\n+18 to all Attributes\n+30% to Fire Resistance\n+28% to Cold Resistance\n",
+            second.name
+        ),
+    ] {
+        let mut clip_spec = shadow.clone();
+        clip_spec
+            .items
+            .iter_mut()
+            .find(|it| it.slot.as_deref() == Some("Amulet"))
+            .expect("amulet")
+            .raw = clip_amulet_raw;
+
+        let clip_rep = propose_anoints(&mut sup, &db, &keys, &milestones, &clip_spec, &base_opts)
+            .expect("propose over (enchant) clipboard amulet");
+        assert!(
+            clip_rep.existing_anoint_node_ids.contains(&second.node_id),
+            "must detect existing (enchant) anoint {}",
+            second.node_id
+        );
+        assert_eq!(clip_rep.recommendations[0].node_id, top.node_id);
+        assert!(
+            (clip_rep.recommendations[0].full_dps.candidate - top.full_dps.candidate).abs() < 1e-4,
+            "must not double-anoint over (enchant): got {} vs {}",
+            clip_rep.recommendations[0].full_dps.candidate,
+            top.full_dps.candidate
+        );
+        let clip_tc = clip_rep
+            .top_tier_c_verification
+            .as_ref()
+            .expect("tier C verification present");
+        assert!(
+            clip_tc.verified,
+            "(enchant) replacement Tier C failed: {:?}",
+            clip_tc.note
+        );
+    }
+
+    sup.shutdown().expect("shutdown worker");
+}
+
+#[test]
 fn support_ranker_ranks_legal_supports_via_tier_b_with_resource_and_conditional_flags() {
     let paths = workspace_paths();
     let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open poe2.db");
@@ -801,6 +1152,88 @@ fn support_ranker_ranks_legal_supports_via_tier_b_with_resource_and_conditional_
 }
 
 #[test]
+fn support_ranker_ranks_minion_skills_using_minion_outputs() {
+    let paths = workspace_paths();
+    let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open poe2.db");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output keys");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+
+    let mut minion_spec = fixture_spec("shadow_infiltrator_endgame.toml");
+    // Replace skills with Skeletal Sniper (`full_dps = false` so player FullDPS and CombinedDPS
+    // are both 0.0, proving `rank_supports` reads `minion_outputs`).
+    minion_spec.skills = vec![SkillGroup {
+        role: "boss".to_string(),
+        enabled: true,
+        sets: vec![1],
+        full_dps: false,
+        label: Some("Skeletal Sniper".to_string()),
+        gems: vec![GemSpec {
+            id: "Metadata/Items/Gems/SkillGemSkeletalSniper".to_string(),
+            level: 20,
+            quality: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    minion_spec.character.weapon_set = 1;
+    minion_spec.character.main_socket_group = 1;
+
+    let mut sup = PobSupervisor::with_defaults(paths.clone()).expect("spawn worker");
+
+    let opts = SupportRankOptions {
+        group_index: 1,
+        weapon_set: Some(1),
+        metric: SupportRankMetric::CombinedDps,
+        top_n: 0,
+        candidate_support_ids: Some(vec![
+            "Metadata/Items/Gems/SupportGemMartialTempo".to_string(),
+            "Metadata/Items/Gems/SupportGemScattershot".to_string(),
+        ]),
+        ..Default::default()
+    };
+
+    let rep = rank_supports(&mut sup, &db, &keys, &milestones, &minion_spec, &opts)
+        .expect("rank supports on Skeletal Sniper");
+    assert!(
+        rep.skipped_errors.is_empty(),
+        "unexpected errors ranking Skeletal Sniper supports: {:?}",
+        rep.skipped_errors
+    );
+    assert!(
+        rep.baseline_combined_dps > 0.0,
+        "Skeletal Sniper baseline_combined_dps must fall back to minion_outputs, got {}",
+        rep.baseline_combined_dps
+    );
+    assert_eq!(rep.rankings.len(), 2);
+
+    let rapid = rep
+        .rankings
+        .iter()
+        .find(|r| r.gem_id == "Metadata/Items/Gems/SupportGemMartialTempo")
+        .expect("Rapid Attacks I ranked for Skeletal Sniper");
+    assert_eq!(rapid.rank, 1);
+    assert!(
+        rapid.combined_dps.delta > 0.0,
+        "Rapid Attacks I must increase Skeletal Sniper minion DPS, got delta={}",
+        rapid.combined_dps.delta
+    );
+    let pct = rapid.combined_dps.pct.expect("rapid pct");
+    assert!(
+        (pct - 15.0).abs() < 1.0,
+        "expected ~+15% Minion Attack Speed DPS gain from Rapid Attacks I, got {pct:.2}%"
+    );
+
+    let multi = rep
+        .rankings
+        .iter()
+        .find(|r| r.gem_id == "Metadata/Items/Gems/SupportGemScattershot")
+        .expect("Multishot I ranked for Skeletal Sniper");
+    assert!(multi.combined_dps.base > 0.0 && multi.combined_dps.candidate > 0.0);
+
+    sup.shutdown().expect("shutdown worker");
+}
+
+#[test]
 fn sensitivity_report_produces_reproducible_weights_with_clean_probe_parsing() {
     let paths = workspace_paths();
     let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output keys");
@@ -876,16 +1309,232 @@ fn sensitivity_report_produces_reproducible_weights_with_clean_probe_parsing() {
     assert!(find_probe(&duelist_rep, "armour_100").phys_max_hit.delta > 0.0);
     assert!(find_probe(&duelist_rep, "life_100").ehp_gain_pct > 0.0);
 
-    // 3. Verify empty carrier slot path (removing Belt uses synthesized 0-implicit Belt carrier).
+    // 3. Verify empty Belt slot works cleanly via distortion-free `extra_mods` probes.
     let mut no_belt = shadow.clone();
     no_belt.items.retain(|it| it.slot.as_deref() != Some("Belt"));
     let empty_carrier_rep = run_sensitivity_report(&mut sup, &keys, &milestones, &no_belt, &opts)
         .expect("sensitivity report with empty Belt slot");
-    assert_eq!(empty_carrier_rep.carrier_slot, "Belt");
-    assert!(empty_carrier_rep.carrier_was_empty);
+    assert_eq!(empty_carrier_rep.carrier_slot, "extra_mods");
+    assert!(!empty_carrier_rep.carrier_was_empty);
     assert!(empty_carrier_rep.all_probes_parsed_cleanly);
     assert!(find_probe(&empty_carrier_rep, "life_100").life.delta > 0.0);
     assert!(find_probe(&empty_carrier_rep, "skill_level_1").dps_gain_pct > 0.0);
+
+    sup.shutdown().expect("shutdown worker");
+}
+
+#[test]
+fn sensitivity_report_is_exact_under_ingenuity_kalandras_touch_and_necromantic_talisman() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load graph");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output keys");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+    let shadow = fixture_spec("shadow_infiltrator_endgame.toml");
+
+    // Find a connected path from `shadow.tree.nodes` to Keystone 39935 ("Necromantic Talisman")
+    // so PoB2 actually keeps 39935 allocated (`CalcSetup.lua:1601`).
+    let mut path_to_necro = Vec::new();
+    {
+        use std::collections::{BTreeMap, VecDeque};
+        let existing: BTreeSet<u32> = shadow.tree.nodes.iter().copied().collect();
+        let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut q = VecDeque::new();
+        for &n in &existing {
+            q.push_back(n);
+            parent.insert(n, n);
+        }
+        while let Some(cur) = q.pop_front() {
+            if cur == 39935 {
+                let mut p = cur;
+                while !existing.contains(&p) {
+                    path_to_necro.push(p);
+                    p = parent[&p];
+                }
+                break;
+            }
+            for &nxt in graph.neighbors(cur) {
+                if let std::collections::btree_map::Entry::Vacant(e) = parent.entry(nxt) {
+                    e.insert(cur);
+                    q.push_back(nxt);
+                }
+            }
+        }
+    }
+    assert!(
+        !path_to_necro.is_empty(),
+        "expected shortest path to Necromantic Talisman (39935)"
+    );
+
+    let ingenuity_raw = "\
+Rarity: UNIQUE
+Ingenuity
+Utility Belt
+Variant: Current
+Selected Variant: 3
+Implicits: 2
+Has 2 Charm Slot
+20% of Flask Recovery applied Instantly
+{variant:2,3}30% increased bonuses gained from left Equipped Ring
+{variant:2,3}30% increased bonuses gained from right Equipped Ring
+";
+    let kalandra_raw = "\
+Rarity: UNIQUE
+Kalandra's Touch
+Ring
+Implicits: 0
+Reflects opposite Ring
+Mirrored
+";
+
+    let armour_probe = vec![SensitivityProbe {
+        id: "armour_100".to_string(),
+        label: "+100 Armour".to_string(),
+        category: ProbeCategory::Defence,
+        mod_line: "+100 to Armour".to_string(),
+        unit_magnitude: 100.0,
+    }];
+    let probe_opts = SensitivityOptions {
+        probes: Some(armour_probe),
+        ..Default::default()
+    };
+
+    let mut sup = PobSupervisor::with_defaults(paths.clone()).expect("spawn worker");
+
+    // Case 1: Ingenuity in Belt (must not scale +100 Armour to +130/+160).
+    let mut ing_spec = shadow.clone();
+    ing_spec.items.retain(|it| it.slot.as_deref() != Some("Belt"));
+    ing_spec.items.push(ItemSpec {
+        key: "ingenuity-belt".to_string(),
+        slot: Some("Belt".to_string()),
+        raw: ingenuity_raw.to_string(),
+        active: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+    });
+    let ing_rep = run_sensitivity_report(&mut sup, &keys, &milestones, &ing_spec, &probe_opts)
+        .expect("Ingenuity sensitivity");
+    assert!(ing_rep.all_probes_parsed_cleanly);
+    assert!(
+        (ing_rep.probes[0].armour.delta - 100.0).abs() < 1e-6,
+        "Ingenuity distorted +100 Armour probe: delta={}",
+        ing_rep.probes[0].armour.delta
+    );
+
+    // Case 2: Kalandra's Touch in Ring 2 (must not double +100 Armour to +200).
+    let mut kal_spec = shadow.clone();
+    kal_spec.items.retain(|it| it.slot.as_deref() != Some("Ring 2"));
+    kal_spec.items.push(ItemSpec {
+        key: "kalandra-ring".to_string(),
+        slot: Some("Ring 2".to_string()),
+        raw: kalandra_raw.to_string(),
+        active: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+    });
+    let kal_rep = run_sensitivity_report(&mut sup, &keys, &milestones, &kal_spec, &probe_opts)
+        .expect("Kalandra's Touch sensitivity");
+    assert!(kal_rep.all_probes_parsed_cleanly);
+    assert!(
+        (kal_rep.probes[0].armour.delta - 100.0).abs() < 1e-6,
+        "Kalandra's Touch distorted +100 Armour probe: delta={}",
+        kal_rep.probes[0].armour.delta
+    );
+
+    // Case 3: Necromantic Talisman allocated + Amulet equipped (must not zero +100 Armour).
+    let mut necro_spec = shadow.clone();
+    for &nid in &path_to_necro {
+        if !necro_spec.tree.nodes.contains(&nid) {
+            necro_spec.tree.nodes.push(nid);
+        }
+        if graph.node(nid).is_some_and(|n| n.is_generic_attribute)
+            && !necro_spec.tree.attributes.int.contains(&nid)
+        {
+            necro_spec.tree.attributes.int.push(nid);
+        }
+    }
+    let necro_rep = run_sensitivity_report(&mut sup, &keys, &milestones, &necro_spec, &probe_opts)
+        .expect("Necromantic Talisman sensitivity");
+    assert!(necro_rep.all_probes_parsed_cleanly);
+    assert!(
+        (necro_rep.probes[0].armour.delta - 100.0).abs() < 1e-6,
+        "Necromantic Talisman distorted +100 Armour probe: delta={}",
+        necro_rep.probes[0].armour.delta
+    );
+
+    // Case 4: All three active simultaneously + verify unparsed `extra_mods` probe reporting.
+    let mut all_three = necro_spec;
+    all_three
+        .items
+        .retain(|it| !matches!(it.slot.as_deref(), Some("Belt" | "Ring 2")));
+    all_three.items.push(ItemSpec {
+        key: "ingenuity-belt".to_string(),
+        slot: Some("Belt".to_string()),
+        raw: ingenuity_raw.to_string(),
+        active: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+    });
+    all_three.items.push(ItemSpec {
+        key: "kalandra-ring".to_string(),
+        slot: Some("Ring 2".to_string()),
+        raw: kalandra_raw.to_string(),
+        active: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+    });
+    let combined_opts = SensitivityOptions {
+        probes: Some(vec![
+            SensitivityProbe {
+                id: "armour_100".to_string(),
+                label: "+100 Armour".to_string(),
+                category: ProbeCategory::Defence,
+                mod_line: "+100 to Armour".to_string(),
+                unit_magnitude: 100.0,
+            },
+            SensitivityProbe {
+                id: "bad_probe".to_string(),
+                label: "Unparsed Probe".to_string(),
+                category: ProbeCategory::Offence,
+                mod_line: "+42 to Nonexistent Probe Stat".to_string(),
+                unit_magnitude: 42.0,
+            },
+        ]),
+        ..Default::default()
+    };
+    let all_rep = run_sensitivity_report(&mut sup, &keys, &milestones, &all_three, &combined_opts)
+        .expect("Combined Ingenuity + Kalandra + Necromantic Talisman sensitivity");
+    assert!(!all_rep.all_probes_parsed_cleanly);
+    let armour_res = all_rep
+        .probes
+        .iter()
+        .find(|p| p.probe_id == "armour_100")
+        .expect("armour_100");
+    assert!(armour_res.probe_parsed_cleanly);
+    assert!(
+        (armour_res.armour.delta - 100.0).abs() < 1e-6,
+        "Combined unique/keystone combo distorted +100 Armour probe: delta={}",
+        armour_res.armour.delta
+    );
+    let bad_res = all_rep
+        .probes
+        .iter()
+        .find(|p| p.probe_id == "bad_probe")
+        .expect("bad_probe");
+    assert!(!bad_res.probe_parsed_cleanly);
+    assert!(
+        bad_res
+            .probe_unparsed_lines
+            .iter()
+            .any(|l| l.contains("Nonexistent Probe Stat"))
+    );
 
     sup.shutdown().expect("shutdown worker");
 }

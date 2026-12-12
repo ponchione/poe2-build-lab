@@ -322,12 +322,13 @@ pub fn propose_anoints(
     let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut name_to_node_ids: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     for cand in &all_anointables {
-        let lower = cand.name.to_ascii_lowercase();
+        let lower = cand.name.to_lowercase();
         *name_counts.entry(lower.clone()).or_insert(0) += 1;
         name_to_node_ids.entry(lower).or_default().push(cand.node_id);
     }
 
-    // Any notable currently granted by an equipped item (e.g. existing amulet `Allocates X`).
+    // Any notable currently granted by an equipped item (e.g. existing amulet `Allocates X`,
+    // `{enchant}Allocates X`, or clipboard `Allocates X (enchant)`).
     // Note: PoB2's `PassiveSpec:CollectGrantedPassiveNodesFromItems` only adds granted Sockets to
     // `spec.allocNodes` (`kept_passives`), whereas granted Notables are applied directly inside
     // `CalcSetup.lua:1825`, so we inspect both `kept_passives` and equipped item `Allocates` lines.
@@ -343,9 +344,10 @@ pub fn propose_anoints(
             continue;
         }
         for line in item.raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.len() > 10 && trimmed[..10].eq_ignore_ascii_case("allocates ") {
-                let target_name = trimmed[10..].trim().to_ascii_lowercase();
+            if let Some(parsed) = parse_anoint_line(line)
+                && !parsed.disabled
+            {
+                let target_name = parsed.notable_name.to_lowercase();
                 if let Some(ids) = name_to_node_ids.get(&target_name) {
                     for &nid in ids {
                         if !tree_allocated.contains(&nid) {
@@ -522,7 +524,7 @@ pub fn propose_anoints(
     let top_tier_c_verification = if opts.verify_top_with_tier_c {
         if let Some(top) = evaluated.first() {
             let unique_name = name_counts
-                .get(&top.name.to_ascii_lowercase())
+                .get(&top.name.to_lowercase())
                 .copied()
                 .unwrap_or(0)
                 == 1;
@@ -668,17 +670,18 @@ fn verify_anoint_tier_c(
     let load_res = sup.load_xml(&trial_xml);
     let out = match load_res {
         Ok(loaded) => {
-            let alloc_line_lower = format!("allocates {}", top.name.to_ascii_lowercase());
+            let target_lower = top.name.to_lowercase();
+            let line_is_target_anoint = |l: &str| {
+                parse_anoint_line(l)
+                    .is_some_and(|p| p.notable_name.to_lowercase() == target_lower)
+            };
             let anoint_unparsed = loaded.applied_state.coverage.items.iter().any(|ic| {
                 ic.slot == "Amulet"
-                    && (ic
-                        .unparsed_lines
-                        .iter()
-                        .any(|l| l.trim().to_ascii_lowercase() == alloc_line_lower)
+                    && (ic.unparsed_lines.iter().any(|l| line_is_target_anoint(l))
                         || ic
                             .partial_lines
                             .iter()
-                            .any(|p| p.line.trim().to_ascii_lowercase() == alloc_line_lower))
+                            .any(|p| line_is_target_anoint(&p.line)))
             });
             let eval_out = sup.eval(Some(weapon_set), Some(main_socket_group))?;
             let tc_full = keys.optional_f64(&eval_out, "FullDPS")?.unwrap_or(0.0);
@@ -737,27 +740,151 @@ fn verify_anoint_tier_c(
     Ok(out)
 }
 
-/// Replaces any existing `Allocates ...` line on `raw` with `Allocates <notable_name>`, or
-/// appends `Allocates <notable_name>` as an explicit mod line (stripped of stray braces).
-pub fn apply_anoint_line_to_item_raw(raw: &str, notable_name: &str) -> String {
-    let mut lines: Vec<String> = raw
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.to_ascii_lowercase().starts_with("allocates ")
-        })
-        .map(ToString::to_string)
-        .collect();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedAnointLine {
+    notable_name: String,
+    disabled: bool,
+}
 
-    // Ensure `Implicits:` header exists if the item had none, so PoB2 treats appended line as a mod.
-    let has_implicits = lines
-        .iter()
-        .any(|l| l.trim().to_ascii_lowercase().starts_with("implicits:"));
-    if !has_implicits {
-        lines.push("Implicits: 0".to_string());
+/// UTF-8-safe parser for PoB2 and PoE 2 clipboard anoint lines (`Allocates <Notable>`), handling
+/// optional leading `{enchant}` / `{crafted}` / `{implicit}` / `{tags:...}` tags and optional
+/// trailing `(enchant)` / `(implicit)` suffixes.
+fn parse_anoint_line(line: &str) -> Option<ParsedAnointLine> {
+    let mut s = line.trim();
+    let mut disabled = false;
+    while s.starts_with('{') {
+        let end = s.find('}')?;
+        let tag = &s[1..end];
+        if !tag.is_ascii() || tag.is_empty() {
+            return None;
+        }
+        if tag.eq_ignore_ascii_case("disabled") {
+            disabled = true;
+        }
+        s = s[end + 1..].trim_start();
     }
-    lines.push(format!("Allocates {notable_name}"));
-    let mut joined = lines.join("\n");
+
+    const PREFIX: &str = "allocates ";
+    let prefix_slice = s.get(..PREFIX.len())?;
+    if !prefix_slice.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+
+    let mut rest = s[PREFIX.len()..].trim();
+    loop {
+        let trimmed = rest.trim_end();
+        if let Some((paren_idx, _)) = trimmed.char_indices().rev().find(|&(_, ch)| ch == '(') {
+            let suffix = &trimmed[paren_idx..];
+            if suffix.eq_ignore_ascii_case("(enchant)")
+                || suffix.eq_ignore_ascii_case("(implicit)")
+                || suffix.eq_ignore_ascii_case("(crafted)")
+            {
+                rest = trimmed[..paren_idx].trim_end();
+                continue;
+            }
+        }
+        rest = trimmed;
+        break;
+    }
+
+    if rest.is_empty() {
+        return None;
+    }
+
+    Some(ParsedAnointLine {
+        notable_name: rest.to_string(),
+        disabled,
+    })
+}
+
+fn parse_implicits_header(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    const HEADER: &str = "implicits:";
+    let prefix = trimmed.get(..HEADER.len())?;
+    if !prefix.eq_ignore_ascii_case(HEADER) {
+        return None;
+    }
+    trimmed[HEADER.len()..].trim().parse::<usize>().ok()
+}
+
+/// Replaces any existing `Allocates ...` line on `raw` in-place with
+/// `{enchant}Allocates <notable_name>` (stripping duplicate anoint lines and updating `Implicits: N`
+/// cleanly), or inserts `{enchant}Allocates <notable_name>` into the enchant/implicit section.
+pub fn apply_anoint_line_to_item_raw(raw: &str, notable_name: &str) -> String {
+    let clean_name = notable_name.replace(['{', '}'], "").trim().to_string();
+    let replacement_line = format!("{{enchant}}Allocates {clean_name}");
+    let raw_lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+
+    let mut implicits_idx: Option<usize> = None;
+    let mut implicits_count: usize = 0;
+    for (idx, line) in raw_lines.iter().enumerate() {
+        if let Some(count) = parse_implicits_header(line) {
+            implicits_idx = Some(idx);
+            implicits_count = count;
+            break;
+        }
+    }
+
+    // Track lines inside the `Implicits: N` header block (`Item.lua:1369-1379`) so removing
+    // extra duplicate anoint lines updates `Implicits: N` without shifting explicits into implicits.
+    let mut in_implicits_block = vec![false; raw_lines.len()];
+    if let Some(imp_idx) = implicits_idx {
+        let mut seen = 0usize;
+        for (idx, line) in raw_lines.iter().enumerate().skip(imp_idx + 1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed == "--------"
+                || trimmed
+                    .get(..15)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("requires class "))
+            {
+                continue;
+            }
+            if seen < implicits_count {
+                in_implicits_block[idx] = true;
+                seen += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len() + 1);
+    let mut out_implicits_idx: Option<usize> = None;
+    let mut replaced = false;
+
+    for (idx, line) in raw_lines.into_iter().enumerate() {
+        if Some(idx) == implicits_idx {
+            out_implicits_idx = Some(out_lines.len());
+            out_lines.push(line);
+            continue;
+        }
+        if parse_anoint_line(&line).is_some() {
+            if !replaced {
+                out_lines.push(replacement_line.clone());
+                replaced = true;
+            } else if in_implicits_block[idx] {
+                implicits_count = implicits_count.saturating_sub(1);
+            }
+            continue;
+        }
+        out_lines.push(line);
+    }
+
+    if !replaced {
+        if let Some(imp_out_idx) = out_implicits_idx {
+            implicits_count += 1;
+            out_lines.insert(imp_out_idx + 1, replacement_line);
+        } else {
+            out_lines.push(replacement_line);
+        }
+    }
+
+    if let Some(imp_out_idx) = out_implicits_idx {
+        out_lines[imp_out_idx] = format!("Implicits: {implicits_count}");
+    }
+
+    let mut joined = out_lines.join("\n");
     joined.push('\n');
     joined
 }

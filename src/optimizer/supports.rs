@@ -8,7 +8,7 @@ use crate::buildspec::{BuildSpec, SkillGroup, buildspec_to_xml};
 use crate::copilot::MetricDelta;
 use crate::db::{CoverageOverallStatus, CoverageRow, IndexDb, summarize_coverage};
 use crate::guardrails::{MilestonesFile, OutputKeyRegistry};
-use crate::pob::{EvalOutput, MutateOp, PobSupervisor};
+use crate::pob::{EvalOutput, MutateOp, OutputScalar, PobSupervisor};
 
 /// Primary DPS metric used to rank candidate support gems (§6.10).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +93,14 @@ pub struct SupportCandidate {
     pub require_skill_types: Vec<String>,
     pub exclude_skill_types: Vec<String>,
     pub add_skill_types: Vec<String>,
+    #[serde(default)]
+    pub ignore_minion_types: bool,
+    #[serde(default)]
+    pub support_gems_only: bool,
+    #[serde(default)]
+    pub cannot_be_supported: bool,
+    #[serde(default)]
+    pub is_trigger: bool,
     pub description: String,
     pub conditional_padding: bool,
     pub conditional_lines: Vec<String>,
@@ -218,6 +226,29 @@ pub fn does_type_expression_match(
     stack.into_iter().any(|v| v)
 }
 
+fn matches_support_type_rules(
+    require_skill_types: &[String],
+    exclude_skill_types: &[String],
+    ignore_minion_types: bool,
+    effective_skill_types: &BTreeSet<String>,
+    effective_minion_types: Option<&BTreeSet<String>>,
+) -> bool {
+    if !exclude_skill_types.is_empty()
+        && does_type_expression_match(exclude_skill_types, effective_skill_types, None)
+    {
+        return false;
+    }
+    if require_skill_types.is_empty() {
+        return true;
+    }
+    let minion_types = if ignore_minion_types {
+        None
+    } else {
+        effective_minion_types
+    };
+    does_type_expression_match(require_skill_types, effective_skill_types, minion_types)
+}
+
 /// Checks whether `support` can support an active skill with `effective_skill_types` (and optional
 /// `effective_minion_types`), mirroring `calcLib.canGrantedEffectSupportActiveSkill`
 /// (`Modules/CalcTools.lua:108-133`).
@@ -226,24 +257,165 @@ pub fn can_support_skill_types(
     effective_skill_types: &BTreeSet<String>,
     effective_minion_types: Option<&BTreeSet<String>>,
 ) -> bool {
-    if !support.exclude_skill_types.is_empty()
-        && does_type_expression_match(&support.exclude_skill_types, effective_skill_types, None)
-    {
-        return false;
-    }
-    if support.require_skill_types.is_empty() {
-        return true;
-    }
-    does_type_expression_match(
+    matches_support_type_rules(
         &support.require_skill_types,
+        &support.exclude_skill_types,
+        support.ignore_minion_types,
         effective_skill_types,
         effective_minion_types,
     )
 }
 
-/// Scans `data/poe2.db` for every PoB2-backed support gem that can legally support the active
-/// skill(s) in `group`, taking into account `add_skill_types` from existing supports (fixed-point
-/// loop mirroring `CalcActiveSkill.lua:185-211`) and `gem_family` deduplication (`CalcSetup.lua:598`).
+struct ActiveEffectContext {
+    effective_skill_types: BTreeSet<String>,
+    minion_skill_types: BTreeSet<String>,
+    cannot_be_supported: bool,
+    has_gem_data: bool,
+    is_player_actor: bool,
+}
+
+impl ActiveEffectContext {
+    fn from_json(obj: &JsonValue, has_gem_data: bool) -> Self {
+        Self {
+            effective_skill_types: extract_string_array(obj.get("skill_types"))
+                .into_iter()
+                .collect(),
+            minion_skill_types: extract_string_array(obj.get("minion_skill_types"))
+                .into_iter()
+                .collect(),
+            cannot_be_supported: obj
+                .get("cannot_be_supported")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            has_gem_data,
+            is_player_actor: true,
+        }
+    }
+}
+
+struct GroupSupportRule {
+    require_skill_types: Vec<String>,
+    exclude_skill_types: Vec<String>,
+    add_skill_types: Vec<String>,
+    ignore_minion_types: bool,
+    support_gems_only: bool,
+    is_trigger: bool,
+}
+
+impl From<&SupportCandidate> for GroupSupportRule {
+    fn from(s: &SupportCandidate) -> Self {
+        Self {
+            require_skill_types: s.require_skill_types.clone(),
+            exclude_skill_types: s.exclude_skill_types.clone(),
+            add_skill_types: s.add_skill_types.clone(),
+            ignore_minion_types: s.ignore_minion_types,
+            support_gems_only: s.support_gems_only,
+            is_trigger: s.is_trigger,
+        }
+    }
+}
+
+fn can_support_flags_and_types(
+    require_skill_types: &[String],
+    exclude_skill_types: &[String],
+    ignore_minion_types: bool,
+    support_gems_only: bool,
+    is_trigger: bool,
+    active: &ActiveEffectContext,
+) -> bool {
+    if active.cannot_be_supported {
+        return false;
+    }
+    if support_gems_only && !active.has_gem_data {
+        return false;
+    }
+    if is_trigger && !active.is_player_actor {
+        return false;
+    }
+    let minion_types = if active.minion_skill_types.is_empty() {
+        None
+    } else {
+        Some(&active.minion_skill_types)
+    };
+    matches_support_type_rules(
+        require_skill_types,
+        exclude_skill_types,
+        ignore_minion_types,
+        &active.effective_skill_types,
+        minion_types,
+    )
+}
+
+fn can_rule_support_active(rule: &GroupSupportRule, active: &ActiveEffectContext) -> bool {
+    can_support_flags_and_types(
+        &rule.require_skill_types,
+        &rule.exclude_skill_types,
+        rule.ignore_minion_types,
+        rule.support_gems_only,
+        rule.is_trigger,
+        active,
+    )
+}
+
+fn can_support_active_effect(support: &SupportCandidate, active: &ActiveEffectContext) -> bool {
+    can_support_flags_and_types(
+        &support.require_skill_types,
+        &support.exclude_skill_types,
+        support.ignore_minion_types,
+        support.support_gems_only,
+        support.is_trigger,
+        active,
+    )
+}
+
+fn collect_active_entity_effects(
+    entity_json: &JsonValue,
+    has_gem_data: bool,
+    active_effects: &mut Vec<ActiveEffectContext>,
+    group_support_rules: &mut Vec<GroupSupportRule>,
+) {
+    if let Some(ge_list) = entity_json
+        .get("granted_effects")
+        .and_then(JsonValue::as_array)
+        && !ge_list.is_empty()
+    {
+        for ge in ge_list {
+            let is_support = ge
+                .get("is_support")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            if is_support {
+                group_support_rules.push(GroupSupportRule {
+                    require_skill_types: extract_string_array(ge.get("require_skill_types")),
+                    exclude_skill_types: extract_string_array(ge.get("exclude_skill_types")),
+                    add_skill_types: extract_string_array(ge.get("add_skill_types")),
+                    ignore_minion_types: ge
+                        .get("ignore_minion_types")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false),
+                    support_gems_only: ge
+                        .get("support_gems_only")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false),
+                    is_trigger: ge
+                        .get("is_trigger")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false),
+                });
+            } else {
+                active_effects.push(ActiveEffectContext::from_json(ge, has_gem_data));
+            }
+        }
+        return;
+    }
+
+    active_effects.push(ActiveEffectContext::from_json(entity_json, has_gem_data));
+}
+
+/// Scans `data/poe2.db` for every PoB2-backed support gem that can legally support at least one
+/// active skill effect in `group`, evaluating each active effect independently (fixing Meta /
+/// multi-active groups and minion skills) with `add_skill_types` fixed-point resolution
+/// (`CalcActiveSkill.lua:185-211`) and `gem_family` deduplication (`CalcSetup.lua:598`).
 pub fn compatible_supports_for_group(
     db: &IndexDb,
     group: &SkillGroup,
@@ -258,12 +430,12 @@ pub fn compatible_supports_for_group(
         .map(|s| (s.gem_id.clone(), s))
         .collect();
 
-    // 2. Partition existing enabled gems in `group` into active skills and kept supports.
+    // 2. Partition existing enabled gems in `group` into per-effect active contexts and support rules.
     let mut active_skill_ids: Vec<String> = Vec::new();
-    let mut active_skill_types: BTreeSet<String> = BTreeSet::new();
+    let mut active_effects: Vec<ActiveEffectContext> = Vec::new();
     let mut existing_support_ids: BTreeSet<String> = BTreeSet::new();
     let mut existing_families: BTreeSet<String> = BTreeSet::new();
-    let mut kept_supports: Vec<&SupportCandidate> = Vec::new();
+    let mut group_support_rules: Vec<GroupSupportRule> = Vec::new();
 
     for (idx, gem) in group.gems.iter().enumerate() {
         let gem_index_1based = idx + 1;
@@ -274,64 +446,85 @@ pub fn compatible_supports_for_group(
             continue;
         }
 
-        if let Some(&sup) = supports_by_id.get(&gem.id) {
+        if !gem.id.is_empty()
+            && let Some(&sup) = supports_by_id.get(&gem.id)
+        {
             existing_support_ids.insert(gem.id.clone());
             for fam in &sup.gem_families {
                 existing_families.insert(fam.to_ascii_lowercase());
             }
-            kept_supports.push(sup);
-        } else if let Some(gem_row) = db.get_entity("gem", &gem.id, "")? {
+            group_support_rules.push(GroupSupportRule::from(sup));
+        } else if !gem.id.is_empty()
+            && let Some(gem_row) = db.get_entity("gem", &gem.id, "")?
+        {
             active_skill_ids.push(gem.id.clone());
-            if let Some(arr) = gem_row
+            let from_item = gem_row
                 .json
-                .get("skill_types")
-                .and_then(JsonValue::as_array)
+                .get("from_item")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            collect_active_entity_effects(
+                &gem_row.json,
+                !from_item,
+                &mut active_effects,
+                &mut group_support_rules,
+            );
+        } else {
+            let skill_lookup_id = gem
+                .skill_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!gem.id.is_empty()).then_some(gem.id.as_str()));
+            if let Some(sid) = skill_lookup_id
+                && let Some(skill_row) = db.get_entity("skill", sid, "")?
             {
-                for t in arr.iter().filter_map(JsonValue::as_str) {
-                    active_skill_types.insert(t.to_string());
-                }
-            }
-        } else if let Some(skill_row) = db.get_entity("skill", &gem.id, "")? {
-            active_skill_ids.push(gem.id.clone());
-            if let Some(arr) = skill_row
-                .json
-                .get("skill_types")
-                .and_then(JsonValue::as_array)
-            {
-                for t in arr.iter().filter_map(JsonValue::as_str) {
-                    active_skill_types.insert(t.to_string());
-                }
+                active_skill_ids.push(if gem.id.is_empty() {
+                    sid.to_string()
+                } else {
+                    gem.id.clone()
+                });
+                collect_active_entity_effects(
+                    &skill_row.json,
+                    false,
+                    &mut active_effects,
+                    &mut group_support_rules,
+                );
             }
         }
     }
 
-    if active_skill_ids.is_empty() {
+    if active_skill_ids.is_empty() || active_effects.is_empty() {
         bail!("socket group contains no enabled active skill gem found in data/poe2.db");
     }
 
-    // 3. Apply `add_skill_types` from existing supports using the same fixed-point loop as
-    //    `CalcActiveSkill.lua:185-211`.
-    let mut effective_skill_types = active_skill_types;
-    let mut pending: Vec<usize> = (0..kept_supports.len()).collect();
-    loop {
-        let mut changed = false;
-        let mut still_pending = Vec::new();
-        for idx in pending {
-            let sup = kept_supports[idx];
-            if can_support_skill_types(sup, &effective_skill_types, None) {
-                for added in &sup.add_skill_types {
-                    if effective_skill_types.insert(added.clone()) {
-                        changed = true;
+    // 3. Apply `add_skill_types` per active effect using the same fixed-point loop as
+    //    `CalcActiveSkill.lua:185-211` (so Meta internal supports tag the triggered spell, not
+    //    the Meta skill itself).
+    let mut effective_skill_types: BTreeSet<String> = BTreeSet::new();
+    for active in &mut active_effects {
+        let mut pending: Vec<usize> = (0..group_support_rules.len()).collect();
+        loop {
+            let mut changed = false;
+            let mut still_pending = Vec::new();
+            for idx in pending {
+                let rule = &group_support_rules[idx];
+                if can_rule_support_active(rule, active) {
+                    for added in &rule.add_skill_types {
+                        if active.effective_skill_types.insert(added.clone()) {
+                            changed = true;
+                        }
                     }
+                } else {
+                    still_pending.push(idx);
                 }
-            } else {
-                still_pending.push(idx);
+            }
+            pending = still_pending;
+            if !changed {
+                break;
             }
         }
-        pending = still_pending;
-        if !changed {
-            break;
-        }
+        effective_skill_types.extend(active.effective_skill_types.iter().cloned());
     }
 
     // 4. Filter all supports in `data/poe2.db` down to PoB2-accepted legal candidates.
@@ -356,7 +549,10 @@ pub fn compatible_supports_for_group(
                 continue;
             }
         }
-        if can_support_skill_types(&sup, &effective_skill_types, None) {
+        if active_effects
+            .iter()
+            .any(|active| can_support_active_effect(&sup, active))
+        {
             compatible.push(sup);
         } else {
             skipped_incompatible_count += 1;
@@ -706,15 +902,33 @@ struct SupportMetrics {
 
 impl SupportMetrics {
     fn from_eval(keys: &OutputKeyRegistry, eval: &EvalOutput) -> Result<Self> {
+        let player_combined = keys.optional_f64(eval, "CombinedDPS")?.unwrap_or(0.0);
+        let player_total = keys.optional_f64(eval, "TotalDPS")?.unwrap_or(0.0);
+        let player_dot = keys.optional_f64(eval, "TotalDotDPS")?.unwrap_or(0.0);
+
+        let (combined_dps, total_dps, total_dot_dps) = if player_combined.abs() <= 1e-9
+            && player_total.abs() <= 1e-9
+            && player_dot.abs() <= 1e-9
+            && let Some(minion) = eval.minion_outputs.as_ref()
+        {
+            let m_total = minion_optional_f64(keys, minion, "TotalDPS")?.unwrap_or(0.0);
+            let m_dot = minion_optional_f64(keys, minion, "TotalDotDPS")?.unwrap_or(0.0);
+            let m_combined =
+                minion_optional_f64(keys, minion, "CombinedDPS")?.unwrap_or(m_total + m_dot);
+            (m_combined, m_total, m_dot)
+        } else {
+            (player_combined, player_total, player_dot)
+        };
+
         Ok(Self {
             full_dps: keys.optional_f64(eval, "FullDPS")?.unwrap_or(0.0),
-            combined_dps: keys.optional_f64(eval, "CombinedDPS")?.unwrap_or(0.0),
-            total_dps: keys.optional_f64(eval, "TotalDPS")?.unwrap_or(0.0),
-            total_dot_dps: keys.optional_f64(eval, "TotalDotDPS")?.unwrap_or(0.0),
+            combined_dps,
+            total_dps,
+            total_dot_dps,
             spirit: keys.require_f64(eval, "Spirit")?,
             spirit_unreserved: keys.require_f64(eval, "SpiritUnreserved")?,
             mana_cost: keys.optional_f64(eval, "ManaCost")?.unwrap_or(0.0),
-            mana_per_second_cost: keys.require_f64(eval, "ManaPerSecondCost")?,
+            mana_per_second_cost: keys.optional_f64(eval, "ManaPerSecondCost")?.unwrap_or(0.0),
             mana_unreserved: keys.require_f64(eval, "ManaUnreserved")?,
             str_val: keys.require_f64(eval, "Str")?,
             dex_val: keys.require_f64(eval, "Dex")?,
@@ -724,6 +938,20 @@ impl SupportMetrics {
             req_int: keys.require_f64_with_fallback(eval, "ReqInt", "ReqIntString")?,
         })
     }
+}
+
+fn minion_optional_f64(
+    keys: &OutputKeyRegistry,
+    minion: &BTreeMap<String, OutputScalar>,
+    key: &str,
+) -> Result<Option<f64>> {
+    let meta = keys
+        .meta(key)
+        .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
+    if meta.value_type != "number" {
+        bail!("output key '{key}' is not numeric (type={})", meta.value_type);
+    }
+    Ok(minion.get(key).and_then(OutputScalar::as_f64))
 }
 
 fn compute_support_score(
@@ -811,6 +1039,22 @@ fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
         let require_skill_types = extract_string_array(obj.get("require_skill_types"));
         let exclude_skill_types = extract_string_array(obj.get("exclude_skill_types"));
         let add_skill_types = extract_string_array(obj.get("add_skill_types"));
+        let ignore_minion_types = obj
+            .get("ignore_minion_types")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let support_gems_only = obj
+            .get("support_gems_only")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let cannot_be_supported = obj
+            .get("cannot_be_supported")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let is_trigger = obj
+            .get("is_trigger")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         let description = obj
             .get("description")
             .and_then(JsonValue::as_str)
@@ -843,6 +1087,10 @@ fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
             require_skill_types,
             exclude_skill_types,
             add_skill_types,
+            ignore_minion_types,
+            support_gems_only,
+            cannot_be_supported,
+            is_trigger,
             description,
             conditional_padding,
             conditional_lines,
