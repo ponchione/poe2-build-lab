@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -6,7 +7,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{BuildSpec, buildspec_to_xml, decode_share_code};
+use crate::buildspec::{
+    LoadedBuildSpec, buildspec_to_xml, decode_share_code, load_buildspec_input,
+};
 use crate::config::WorkspacePaths;
 use crate::guardrails::types::detect_staged_channel_dps_from_eval;
 use crate::pob::{
@@ -14,7 +17,7 @@ use crate::pob::{
     SkillDpsEntry,
 };
 
-pub use crate::buildspec::{InputFormat, LoadedBuildSpec, load_buildspec_input};
+pub use crate::buildspec::InputFormat;
 pub use crate::config::UpstreamPins;
 
 #[derive(Debug, Clone)]
@@ -23,7 +26,6 @@ pub struct ResolvedBuildInput {
     pub format: InputFormat,
     pub milestone: Option<String>,
     pub xml: String,
-    pub spec: Option<BuildSpec>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,6 +87,70 @@ impl EvalReport {
     }
 }
 
+fn validate_weapon_set(weapon_set: Option<u8>) -> Result<()> {
+    if let Some(ws) = weapon_set
+        && !(1..=3).contains(&ws)
+    {
+        bail!("invalid weapon set {ws} (expected 1, 2, or 3)");
+    }
+    Ok(())
+}
+
+fn resolve_loaded_xml<'a>(
+    loaded: &'a LoadedBuildSpec,
+    explicit_milestone: Option<&str>,
+) -> Result<(Option<String>, Cow<'a, str>)> {
+    let is_xml_or_code = matches!(loaded.format, InputFormat::Pob2Xml | InputFormat::ShareCode);
+    if is_xml_or_code
+        && explicit_milestone.is_none()
+        && let Some(raw_xml) = loaded.raw_xml.as_deref()
+    {
+        return Ok((None, Cow::Borrowed(raw_xml)));
+    }
+    let xml = buildspec_to_xml(&loaded.spec, &loaded.milestone_context).with_context(|| {
+        format!(
+            "failed to render milestone `{}` PoB2 XML for {}",
+            loaded.milestone, loaded.source
+        )
+    })?;
+    Ok((Some(loaded.milestone.clone()), Cow::Owned(xml)))
+}
+
+fn is_pob2_xml(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with('<') && trimmed.contains("<PathOfBuilding2")
+}
+
+fn try_parse_xml_or_share_code(
+    raw: &str,
+    xml_source: &str,
+    code_source: &str,
+) -> Option<ResolvedBuildInput> {
+    let trimmed = raw.trim();
+    if is_pob2_xml(trimmed) {
+        return Some(ResolvedBuildInput {
+            source: xml_source.to_string(),
+            format: InputFormat::Pob2Xml,
+            milestone: None,
+            xml: raw.to_string(),
+        });
+    }
+    if trimmed.starts_with('{') {
+        return None;
+    }
+    if let Ok(decoded_xml) = decode_share_code(trimmed)
+        && is_pob2_xml(&decoded_xml)
+    {
+        return Some(ResolvedBuildInput {
+            source: code_source.to_string(),
+            format: InputFormat::ShareCode,
+            milestone: None,
+            xml: decoded_xml,
+        });
+    }
+    None
+}
+
 /// Resolve a CLI or API build input (`spec.toml`, `spec.json`, `.xml`, file containing a share
 /// code, raw inline XML, or raw PoB2 share code) into PoB2 XML ready for `PobSupervisor::load_xml`,
 /// loading `profiles/milestones.toml` from `paths` (or auto-discovered workspace when `paths` is `None`).
@@ -94,41 +160,14 @@ pub fn resolve_build_input_in_workspace(
     paths: Option<&WorkspacePaths>,
 ) -> Result<ResolvedBuildInput> {
     let loaded = load_buildspec_input(input, milestone, paths)?;
-    let is_xml_or_code = matches!(loaded.format, InputFormat::Pob2Xml | InputFormat::ShareCode);
-
-    if is_xml_or_code && milestone.is_none() {
-        let raw_xml = loaded
-            .raw_xml
-            .expect("XML/share-code load always populates raw_xml");
-        return Ok(ResolvedBuildInput {
-            source: loaded.source,
-            format: loaded.format,
-            milestone: None,
-            xml: raw_xml,
-            spec: Some(loaded.spec),
-        });
-    }
-
-    let xml = buildspec_to_xml(&loaded.spec, &loaded.milestone_context).with_context(|| {
-        format!(
-            "failed to render milestone `{}` PoB2 XML for {}",
-            loaded.milestone, loaded.source
-        )
-    })?;
-
+    let (resolved_milestone, xml) = resolve_loaded_xml(&loaded, milestone)?;
+    let xml = xml.into_owned();
     Ok(ResolvedBuildInput {
         source: loaded.source,
         format: loaded.format,
-        milestone: Some(loaded.milestone),
+        milestone: resolved_milestone,
         xml,
-        spec: Some(loaded.spec),
     })
-}
-
-/// Resolve a CLI or API build input (`spec.toml`, `spec.json`, `.xml`, file containing a share
-/// code, raw inline XML, or raw PoB2 share code) into PoB2 XML ready for `PobSupervisor::load_xml`.
-pub fn resolve_build_input(input: &str, milestone: Option<&str>) -> Result<ResolvedBuildInput> {
-    resolve_build_input_in_workspace(input, milestone, None)
 }
 
 pub(crate) fn try_resolve_raw_xml_fast(input: &str) -> Result<Option<ResolvedBuildInput>> {
@@ -157,67 +196,22 @@ pub(crate) fn try_resolve_raw_xml_fast(input: &str) -> Result<Option<ResolvedBui
                     format: InputFormat::Pob2Xml,
                     milestone: None,
                     xml: raw_xml,
-                    spec: None,
                 }))
             }
             _ => {
                 let source = path.display().to_string();
                 let raw = fs::read_to_string(path)
                     .with_context(|| format!("failed to read build file {source}"))?;
-                let raw_trimmed = raw.trim();
-                if raw_trimmed.starts_with('<') && raw_trimmed.contains("<PathOfBuilding2") {
-                    return Ok(Some(ResolvedBuildInput {
-                        source,
-                        format: InputFormat::Pob2Xml,
-                        milestone: None,
-                        xml: raw,
-                        spec: None,
-                    }));
-                }
-                if raw_trimmed.starts_with('{') {
-                    return Ok(None);
-                }
-                if let Ok(decoded_xml) = decode_share_code(raw_trimmed)
-                    && decoded_xml.trim_start().starts_with('<')
-                    && decoded_xml.contains("<PathOfBuilding2")
-                {
-                    return Ok(Some(ResolvedBuildInput {
-                        source,
-                        format: InputFormat::ShareCode,
-                        milestone: None,
-                        xml: decoded_xml,
-                        spec: None,
-                    }));
-                }
-                Ok(None)
+                Ok(try_parse_xml_or_share_code(&raw, &source, &source))
             }
         };
     }
 
-    if trimmed.starts_with('<') && trimmed.contains("<PathOfBuilding2") {
-        return Ok(Some(ResolvedBuildInput {
-            source: "<inline_xml>".to_string(),
-            format: InputFormat::Pob2Xml,
-            milestone: None,
-            xml: trimmed.to_string(),
-            spec: None,
-        }));
-    }
-
-    if let Ok(decoded_xml) = decode_share_code(trimmed)
-        && decoded_xml.trim_start().starts_with('<')
-        && decoded_xml.contains("<PathOfBuilding2")
-    {
-        return Ok(Some(ResolvedBuildInput {
-            source: "<share_code>".to_string(),
-            format: InputFormat::ShareCode,
-            milestone: None,
-            xml: decoded_xml,
-            spec: None,
-        }));
-    }
-
-    Ok(None)
+    Ok(try_parse_xml_or_share_code(
+        trimmed,
+        "<inline_xml>",
+        "<share_code>",
+    ))
 }
 
 /// Evaluate a pre-loaded [`LoadedBuildSpec`] against an already-running [`PobSupervisor`],
@@ -228,39 +222,13 @@ pub fn evaluate_loaded_with_supervisor(
     upstream: &UpstreamPins,
     opts: &EvalOptions,
 ) -> Result<EvalReport> {
-    if let Some(ws) = opts.weapon_set
-        && !(1..=3).contains(&ws)
-    {
-        bail!("invalid weapon set {ws} (expected 1, 2, or 3)");
-    }
-
-    let is_xml_or_code = matches!(loaded.format, InputFormat::Pob2Xml | InputFormat::ShareCode);
-    if is_xml_or_code
-        && opts.milestone.is_none()
-        && let Some(raw_xml) = loaded.raw_xml.as_deref()
-    {
-        return evaluate_xml_with_supervisor(
-            sup,
-            loaded.source.clone(),
-            loaded.format,
-            None,
-            raw_xml,
-            upstream.clone(),
-            opts,
-        );
-    }
-
-    let xml = buildspec_to_xml(&loaded.spec, &loaded.milestone_context).with_context(|| {
-        format!(
-            "failed to render milestone `{}` PoB2 XML for {}",
-            loaded.milestone, loaded.source
-        )
-    })?;
+    validate_weapon_set(opts.weapon_set)?;
+    let (milestone, xml) = resolve_loaded_xml(loaded, opts.milestone.as_deref())?;
     evaluate_xml_with_supervisor(
         sup,
         loaded.source.clone(),
         loaded.format,
-        Some(loaded.milestone.clone()),
+        milestone,
         &xml,
         upstream.clone(),
         opts,
@@ -277,11 +245,7 @@ pub fn evaluate_with_supervisor(
     input: &str,
     opts: &EvalOptions,
 ) -> Result<EvalReport> {
-    if let Some(ws) = opts.weapon_set
-        && !(1..=3).contains(&ws)
-    {
-        bail!("invalid weapon set {ws} (expected 1, 2, or 3)");
-    }
+    validate_weapon_set(opts.weapon_set)?;
 
     let lock = paths.load_vendor_lock()?;
     let upstream = UpstreamPins::from_lock(&lock);

@@ -45,7 +45,6 @@ pub struct PobWorker {
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
     recycle_tx: mpsc::Sender<String>,
     write_buf: Vec<u8>,
-    stderr_buf: Arc<Mutex<String>>,
     next_id: u64,
     boot_info: WorkerBootInfo,
 }
@@ -171,7 +170,6 @@ impl PobWorker {
             stdout_rx: rx,
             recycle_tx,
             write_buf: Vec::with_capacity(DEFAULT_WRITE_CAPACITY),
-            stderr_buf,
             next_id: 1,
             boot_info: WorkerBootInfo {
                 hello,
@@ -187,13 +185,6 @@ impl PobWorker {
 
     pub fn boot_info(&self) -> &WorkerBootInfo {
         &self.boot_info
-    }
-
-    pub fn stderr_snapshot(&self) -> String {
-        self.stderr_buf
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
     }
 
     pub fn call_typed<P: Serialize, R: DeserializeOwned>(
@@ -334,20 +325,6 @@ impl PobWorker {
             include_minion_outputs: opts.include_minion_outputs,
         };
         self.call_typed("eval", &params, timeout)
-    }
-
-    pub fn delta(
-        &mut self,
-        state_id: u64,
-        overrides: &[DeltaOverride],
-        timeout: Duration,
-    ) -> Result<DeltaBatchResponse, WorkerError> {
-        self.delta_with_options(
-            state_id,
-            overrides,
-            &DeltaRequestOptions::default(),
-            timeout,
-        )
     }
 
     pub fn delta_with_options(

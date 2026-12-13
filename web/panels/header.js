@@ -3,22 +3,15 @@
  * Planned/Live spec toggle, milestone & guardrail selectors, and PoB2 / .build export triggers.
  */
 
-import { CLASSES_1_0, GUARDRAIL_PROFILES, MILESTONES_ORDER, MILESTONE_LABELS, escapeHtml } from '../core.js';
-
-export function formatAscendancyName(ascendancy, className = '') {
-  const raw = String(ascendancy || '').trim();
-  if (!raw) return '';
-  const cls = className ? CLASSES_1_0.find((c) => c.name === className) : null;
-  if (cls) {
-    const match = cls.ascendancies.find((a) => a.id === raw || a.name === raw);
-    if (match) return match.name;
-  }
-  for (const entry of CLASSES_1_0) {
-    const match = entry.ascendancies.find((a) => a.id === raw || a.name === raw);
-    if (match) return match.name;
-  }
-  return raw;
-}
+import {
+  CLASSES_1_0,
+  GUARDRAIL_PROFILES,
+  MILESTONES_ORDER,
+  MILESTONE_LABELS,
+  escapeHtml,
+  formatAscendancyName,
+  isPointerOutsideRect,
+} from '../core.js';
 
 export function formatCharacterOptionLabel(char) {
   if (!char) return '';
@@ -27,11 +20,6 @@ export function formatCharacterOptionLabel(char) {
   const ascName = formatAscendancyName(char.ascendancy, char.class);
   const classPart = ascName || char.class || '';
   return classPart ? `${name} (Lv${level} · ${classPart})` : `${name} (Lv${level})`;
-}
-
-export function isPointerOutsideRect(rect, clientX, clientY) {
-  if (!rect) return false;
-  return clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom;
 }
 
 let cachedDisplayTransition;
@@ -244,10 +232,6 @@ export function mountHeaderPanel(container, { mode = 'live', onSwitchCharacter, 
       el.disabled = true;
       el.title = 'Disabled in Offline Snapshot mode';
     }
-  } else if (mode === 'demo') {
-    modeBadge.textContent = 'DEMO';
-    modeBadge.className = 'mode-badge mode-demo';
-    modeBadge.title = 'Interactive Demo fixture mode (?demo=1)';
   } else {
     modeBadge.textContent = '';
     modeBadge.className = 'mode-badge hidden';
@@ -370,7 +354,7 @@ export function mountHeaderPanel(container, { mode = 'live', onSwitchCharacter, 
           const ver = health.server_version || '1.0';
           healthRev.textContent = `PoB2 ${pob} · Tree ${tree}`;
           if (headerStatus) {
-            const modeLabel = mode === 'offline' ? 'Offline Snapshot' : mode === 'demo' ? 'Demo Mode' : 'Live Workbench';
+            const modeLabel = mode === 'offline' ? 'Offline Snapshot' : 'Live Workbench';
             headerStatus.title = `${modeLabel} · PoB2 ${health.pob2_rev || '—'} · Tree ${health.skilltree_rev || '—'} · v${ver}`;
           }
         }

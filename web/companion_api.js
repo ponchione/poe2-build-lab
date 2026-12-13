@@ -2,8 +2,8 @@
  * Live Companion SSE stream, REST API client, state reducer, and pure formatting helpers.
  */
 
-import { ApiError } from './api.js';
-import { CLASSES_1_0, escapeHtml, formatCompactNumber, formatVerdictBadge } from './core.js';
+import { ApiError, fetchJson } from './api.js';
+import { escapeHtml, formatAscendancyName, formatCompactNumber, formatVerdictBadge } from './core.js';
 
 export const COMPANION_SSE_EVENTS = Object.freeze([
   'companion_state',
@@ -16,7 +16,7 @@ export const COMPANION_SSE_EVENTS = Object.freeze([
   'build_auto_installed',
 ]);
 
-export function createDefaultUpstreamStatus() {
+function createDefaultUpstreamStatus() {
   return {
     checking: false,
     applying: false,
@@ -48,7 +48,7 @@ export function createDefaultCompanionState() {
   };
 }
 
-export function parseCompanionSseJson(raw) {
+function parseCompanionSseJson(raw) {
   if (raw === undefined || raw === null || raw === '') return null;
   if (typeof raw !== 'string') return raw;
   try {
@@ -90,21 +90,6 @@ export function applyCompanionSseEvent(prevState, eventName, payload) {
   }
 }
 
-function resolveCompanionAscName(ascendancy, className = '') {
-  const raw = String(ascendancy || '').trim();
-  if (!raw) return '';
-  const cls = className ? CLASSES_1_0.find((c) => c.name === className) : null;
-  if (cls) {
-    const match = cls.ascendancies.find((a) => a.id === raw || a.name === raw);
-    if (match) return match.name;
-  }
-  for (const entry of CLASSES_1_0) {
-    const match = entry.ascendancies.find((a) => a.id === raw || a.name === raw);
-    if (match) return match.name;
-  }
-  return raw;
-}
-
 function formatCompanionSignedPct(val) {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return null;
   const n = Number(val);
@@ -118,7 +103,6 @@ export function hasCompanionAlert(status) {
 
 export function getCompanionIndicator(status, connectionState = 'connecting', mode = 'live') {
   if (mode === 'offline') return { dotClass: 'status-offline', label: 'Offline', tone: 'warn' };
-  if (mode === 'demo') return { dotClass: 'status-demo', label: 'Demo', tone: 'accent' };
   if (connectionState === 'stopped') return { dotClass: 'status-bad', label: 'Stopped', tone: 'bad' };
   if (connectionState === 'reconnecting' || connectionState === 'closed') {
     return { dotClass: 'status-warn', label: 'Reconnecting', tone: 'warn' };
@@ -139,7 +123,7 @@ export function formatShareCodeBanner(pending) {
   if (!preview) return 'Detected PoB2 Share Code';
   const level = preview.level != null ? preview.level : '?';
   const cls = String(preview.class || 'Unknown').trim();
-  const asc = resolveCompanionAscName(preview.ascendancy, cls);
+  const asc = formatAscendancyName(preview.ascendancy, cls);
   const classLabel = asc && asc !== cls ? `${cls}/${asc}` : cls || 'Unknown';
   const count = Number(preview.passive_count || 0);
   return `Detected PoB2 Share Code: Lv${level} ${classLabel} (${count} ${count === 1 ? 'passive' : 'passives'})`;
@@ -262,37 +246,7 @@ export function createCompanionClient({
         code: 'COMPANION_LIVE_ONLY',
       });
     }
-    if (!fetchFn) {
-      throw new ApiError('fetch is not available in this environment', { code: 'NO_FETCH' });
-    }
-    const headers = {
-      Accept: 'application/json',
-      ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      ...(options.headers || {}),
-    };
-    const res = await fetchFn(url, {
-      ...options,
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
-    const text = await res.text();
-    let payload = null;
-    if (text) {
-      try {
-        payload = JSON.parse(text);
-      } catch {
-        payload = { message: text };
-      }
-    }
-    if (!res.ok) {
-      const msg = payload?.error || payload?.message || `HTTP ${res.status} from ${url}`;
-      throw new ApiError(msg, {
-        status: res.status,
-        code: payload?.code || 'HTTP_ERROR',
-        data: payload,
-      });
-    }
-    return payload;
+    return fetchJson(fetchFn, url, options);
   }
 
   return {

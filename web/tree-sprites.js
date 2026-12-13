@@ -365,7 +365,7 @@ export function createTreeSpriteStore({
       strokeCircleRing(ctx, sx, sy, frameR * 0.94, alloc.color, Math.max(2.2, frameR * 0.16));
     }
     if (dimmedOracle) ctx.globalAlpha = 1;
-    if (isSearchMatch || alloc.isAnointed || alloc.diffState || alloc.previewState || isHovered || isSelected) {
+    if (alloc.isAnointed || alloc.diffState || alloc.previewState || isHovered || isSelected) {
       if (alloc.isAnointed) strokeCircleRing(ctx, sx, sy, frameR * 1.18, NODE_COLORS.anointed, Math.max(2, frameR * 0.14));
       if (alloc.diffState || alloc.previewState) {
         strokeCircleRing(ctx, sx, sy, frameR * 1.14, alloc.color, 2.2, Boolean(alloc.previewState));
@@ -385,16 +385,8 @@ export function createTreeSpriteStore({
     },
     getSprite,
     getSkillSprite,
-    getMasterySprite,
     drawBackdrop,
     drawDecorations,
     drawSpriteNode,
-    getLoadedAtlasCount() {
-      let ready = 0;
-      for (const entry of atlases.values()) {
-        if (entry.ready) ready += 1;
-      }
-      return ready;
-    },
   };
 }

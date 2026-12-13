@@ -1,29 +1,33 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
-use poe2lab::buildspec::{
-    AilmentAnswer, AttributeOverrides, BuildSpec, CharacterSpec, ClaimSource, ConfigValue,
-    CustomModifierBlock, GemSpec, InputFormat, ItemSpec, MetaSpec, MilestoneContext, ObjectiveSpec,
-    SkillGroup, StarterGearSpec, TreeSpec, UptimeClaim, buildspec_to_xml, decode_share_code,
-    encode_share_code, xml_to_buildspec,
+use common::{
+    assert_close, clean_act6_warrior_baseline, fixture_path, make_gem, make_group, make_item,
+    open_db, shared_graph, shared_guardrails, shared_keys, shared_milestones,
+    shared_starter_profiles, shared_supervisor, workspace_paths,
 };
-use poe2lab::config::WorkspacePaths;
+use poe2lab::buildspec::{
+    AttributeOverrides, BuildSpec, CharacterSpec, ClaimSource, ConfigValue, CustomModifierBlock,
+    GemSpec, InputFormat, ItemSpec, MetaSpec, MilestoneContext, ObjectiveSpec, SkillGroup,
+    StarterGearSpec, TreeSpec, UptimeClaim, buildspec_to_xml, decode_share_code, encode_share_code,
+    xml_to_buildspec,
+};
 use poe2lab::copilot::{
     DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathLogOptions, FloorRelevance,
     ItemEvalOptions, LootEvalVerdict, classify_item_eval_verdict, evaluate_item_with_supervisor,
     is_poe2_item_clipboard, parse_area_mods, read_death_entries, read_item_from_file,
     record_death_with_supervisor, summarize_death_history,
 };
-use poe2lab::db::{CoverageOverallStatus, IndexDb, default_db_path, summarize_coverage};
+use poe2lab::db::{CoverageOverallStatus, summarize_coverage};
 use poe2lab::guardrails::types::{FindingSeverity, detect_staged_channel_dps_from_eval};
 use poe2lab::guardrails::{
-    AuditOptions, GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
-    active_weapon_sets_for_spec, audit_spec_with_supervisor, primary_skill_group_for_ws,
-    run_pass4_survivability, run_pass5_resources_with_db, run_pass6_playability,
+    AuditOptions, active_weapon_sets_for_spec, audit_spec_with_supervisor,
+    primary_skill_group_for_ws, run_pass4_survivability, run_pass5_resources_with_db,
+    run_pass6_playability,
 };
 use poe2lab::optimizer::greedy::evaluate_outputs_objective;
 use poe2lab::optimizer::{
@@ -38,67 +42,6 @@ use poe2lab::tree::{
     optimize_weapon_set_split, solve_steiner_backbone, validate_tree,
 };
 use tempfile::tempdir;
-
-static SHARED_GRAPH: OnceLock<PassiveGraph> = OnceLock::new();
-static SHARED_KEYS: OnceLock<OutputKeyRegistry> = OnceLock::new();
-static SHARED_SUPERVISOR: OnceLock<Mutex<PobSupervisor>> = OnceLock::new();
-
-fn workspace_paths() -> WorkspacePaths {
-    WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .expect("discover workspace root")
-}
-
-fn fixture_path(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(rel)
-}
-
-fn shared_graph() -> &'static PassiveGraph {
-    SHARED_GRAPH.get_or_init(|| {
-        PassiveGraph::load_from_workspace(&workspace_paths()).expect("load PassiveGraph")
-    })
-}
-
-fn shared_keys() -> &'static OutputKeyRegistry {
-    SHARED_KEYS.get_or_init(|| {
-        OutputKeyRegistry::load_from_workspace(&workspace_paths()).expect("load output_keys.json")
-    })
-}
-
-fn shared_supervisor() -> &'static Mutex<PobSupervisor> {
-    SHARED_SUPERVISOR.get_or_init(|| {
-        let sup = PobSupervisor::new(
-            workspace_paths(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-        )
-        .expect("boot persistent PobSupervisor for scenario matrix");
-        Mutex::new(sup)
-    })
-}
-
-fn open_db() -> IndexDb {
-    IndexDb::open_readonly(&default_db_path(&workspace_paths())).expect("open data/poe2.db")
-}
-
-fn assert_close(label: &str, actual: f64, expected: f64) {
-    if actual.is_infinite() && expected.is_infinite() {
-        assert_eq!(
-            actual.is_sign_positive(),
-            expected.is_sign_positive(),
-            "{label}: sign mismatch ({actual} vs {expected})"
-        );
-        return;
-    }
-    let tol = (expected.abs() * 1e-5).max(1e-5);
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual} expected={expected} (diff={}, tol={tol})",
-        (actual - expected).abs()
-    );
-}
 
 fn connect_shortest_path(graph: &PassiveGraph, start: u32, target: u32) -> Vec<u32> {
     let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
@@ -177,44 +120,6 @@ fn sync_tree_attributes(graph: &PassiveGraph, spec: &mut BuildSpec) {
     spec.tree.attributes.int.sort_unstable();
 }
 
-fn make_gem(id: &str, level: u32) -> GemSpec {
-    GemSpec {
-        id: id.to_string(),
-        level,
-        ..GemSpec::default()
-    }
-}
-
-fn make_item(key: &str, slot: Option<&str>, raw: &str) -> ItemSpec {
-    ItemSpec {
-        key: key.to_string(),
-        slot: slot.map(str::to_string),
-        raw: raw.to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-    }
-}
-
-fn make_group(
-    role: &str,
-    full_dps: bool,
-    label: &str,
-    sets: Vec<u8>,
-    gems: Vec<GemSpec>,
-) -> SkillGroup {
-    SkillGroup {
-        role: role.to_string(),
-        full_dps,
-        label: Some(label.to_string()),
-        sets,
-        gems,
-        ..SkillGroup::default()
-    }
-}
-
 fn find_non_attribute_frontier_node(graph: &PassiveGraph, spec: &BuildSpec) -> u32 {
     let alloc: BTreeSet<u32> = spec
         .tree
@@ -283,9 +188,9 @@ fn build_witch_ci_spec(graph: &PassiveGraph, include_node_1433: bool) -> BuildSp
     spec.objective.clear_dps_floor = 0.0;
     spec.skills = vec![make_group(
         "boss",
+        vec![1],
         true,
         "CI Fireball",
-        vec![1],
         vec![
             GemSpec {
                 id: "Metadata/Items/Gem/SkillGemFireball".to_string(),
@@ -358,9 +263,9 @@ fn build_shadow_eternal_youth_spec(graph: &PassiveGraph) -> BuildSpec {
     });
     spec.skills = vec![make_group(
         "clear_primary",
+        vec![1],
         true,
         "Eternal Youth Fireball",
-        vec![1],
         vec![
             make_gem("Metadata/Items/Gem/SkillGemFireball", 14),
             make_gem("Metadata/Items/Gems/SupportGemControlledDestruction", 1),
@@ -382,9 +287,9 @@ fn build_staged_channel_flameblast_spec(graph: &PassiveGraph) -> BuildSpec {
     flameblast.skill_stage_count = Some(10);
     spec.skills = vec![make_group(
         "boss",
+        vec![1],
         true,
         "Flameblast 10-Stage",
-        vec![1],
         vec![flameblast],
     )];
     spec
@@ -437,9 +342,9 @@ Withered Wand
     }
     spec.skills = vec![make_group(
         "clear_primary",
+        vec![1],
         true,
         "Blood Magic Spark",
-        vec![1],
         vec![
             make_gem("Metadata/Items/Gems/SkillGemSpark", 20),
             make_gem("Metadata/Items/Gems/SupportGemAcceleration", 1),
@@ -598,9 +503,9 @@ Adds 18 to 36 Physical Damage
     spec.skills = vec![
         make_group(
             "clear_primary",
+            vec![1],
             true,
             "Explosive Shot",
-            vec![1],
             vec![
                 make_gem("Metadata/Items/Gem/SkillGemExplosiveShot", 20),
                 make_gem("Metadata/Items/Gems/SupportGemAcceleration", 1),
@@ -608,9 +513,9 @@ Adds 18 to 36 Physical Damage
         ),
         make_group(
             "triggered",
+            vec![1],
             false,
             "Cast on Critical Fireball",
-            vec![1],
             vec![
                 make_gem("Metadata/Items/Gems/SkillGemCastOnCritical", 20),
                 make_gem("Metadata/Items/Gem/SkillGemFireball", 20),
@@ -618,9 +523,9 @@ Adds 18 to 36 Physical Damage
         ),
         make_group(
             "boss",
+            vec![2],
             false,
             "Blade of Night",
-            vec![2],
             vec![make_gem("Metadata/Items/Gems/SkillGemBladeOfNight", 20)],
         ),
     ];
@@ -647,176 +552,12 @@ Notable Passive Skills in Radius also grant +16 to maximum Life
     spec
 }
 
-fn clean_act6_warrior_baseline() -> BuildSpec {
-    let nodes = vec![
-        3936, 38646, 13397, 46325, 1913, 23570, 1207, 33556, 39581, 4665, 36709, 41031, 38323,
-        55473, 6839, 61534, 63393, 54232, 5710, 6015, 22928, 43164, 7721, 16168, 44659, 6529,
-        53443, 58528, 35426, 51248, 27373, 18629, 18742, 27726, 25374, 55478, 36629, 32416,
-    ];
-    let str_attrs = vec![
-        13397, 23570, 1207, 41031, 38323, 54232, 6015, 22928, 16168, 44659, 35426, 27373, 25374,
-        36629,
-    ];
-
-    BuildSpec {
-        meta: MetaSpec {
-            slug: "clean-act6-warrior".to_string(),
-            milestone: "act6".to_string(),
-            profile: "balanced".to_string(),
-            core_mechanics: vec!["passive:7721".to_string(), "passive:32416".to_string()],
-            author: Some("poe2lab-scenarios".to_string()),
-            description: Some("Clean legal Act 6 Warrior baseline".to_string()),
-        },
-        character: CharacterSpec {
-            class: "Warrior".to_string(),
-            ascendancy: String::new(),
-            level: 62,
-            main_socket_group: 1,
-            weapon_set: 1,
-        },
-        tree: TreeSpec {
-            nodes,
-            attributes: AttributeOverrides {
-                str: str_attrs,
-                dex: Vec::new(),
-                int: Vec::new(),
-            },
-            required: vec![7721, 32416],
-            ..Default::default()
-        },
-        skills: vec![
-            make_group(
-                "clear_primary",
-                true,
-                "Mace Strike",
-                vec![1],
-                vec![
-                    make_gem("Metadata/Items/Gem/SkillGemPlayerDefault1HMace", 14),
-                    make_gem("Metadata/Items/Gems/SupportGemHeavySwing", 1),
-                ],
-            ),
-            make_group(
-                "movement",
-                false,
-                "Leap Slam",
-                vec![1],
-                vec![make_gem("Metadata/Items/Gems/SkillGemLeapSlam", 10)],
-            ),
-        ],
-        items: vec![
-            make_item(
-                "mace-1",
-                Some("Weapon 1"),
-                "Rarity: RARE\nIron Breaker\nTorment Club\nQuality: 10\nImplicits: 0\n90% increased Physical Damage\nAdds 14 to 24 Physical Damage\n12% increased Attack Speed\n",
-            ),
-            make_item(
-                "shield-1",
-                Some("Weapon 2"),
-                "Rarity: RARE\nBulwark Wall\nGoldworked Tower Shield\nQuality: 10\nImplicits: 0\n+140 to maximum Life\n+150 to Armour\n65% increased Armour\n+28% to Fire Resistance\n+28% to Cold Resistance\n",
-            ),
-            make_item(
-                "helm",
-                Some("Helmet"),
-                "Rarity: RARE\nGuard Helm\nGuardian Greathelm\nQuality: 10\nImplicits: 0\n+110 to maximum Life\n60% increased Armour\n+30% to Fire Resistance\n+30% to Lightning Resistance\n",
-            ),
-            make_item(
-                "body",
-                Some("Body Armour"),
-                "Rarity: RARE\nBastion Plate\nStone Cuirass\nQuality: 10\nImplicits: 0\n+180 to maximum Life\n+180 to Armour\n70% increased Armour\n+32% to Cold Resistance\n+32% to Lightning Resistance\n",
-            ),
-            make_item(
-                "gloves",
-                Some("Gloves"),
-                "Rarity: RARE\nTitan Grips\nDestroyer Mitts\nQuality: 10\nImplicits: 0\n+95 to maximum Life\n55% increased Armour\n+28% to Fire Resistance\n+28% to Cold Resistance\n",
-            ),
-            make_item(
-                "boots",
-                Some("Boots"),
-                "Rarity: RARE\nMarch Greaves\nTotemic Greaves\nQuality: 10\nImplicits: 0\n20% increased Movement Speed\n+95 to maximum Life\n+28% to Lightning Resistance\n+28% to Fire Resistance\n",
-            ),
-            make_item(
-                "amulet",
-                Some("Amulet"),
-                "Rarity: RARE\nHeart Pendant\nCrimson Amulet\nImplicits: 1\n3 Life Regeneration per second\n+90 to maximum Life\n+18 to Strength\n+26% to Cold Resistance\n+26% to Lightning Resistance\n",
-            ),
-            make_item(
-                "ring-1",
-                Some("Ring 1"),
-                "Rarity: RARE\nStone Band\nPrismatic Ring\nImplicits: 1\n+10% to all Elemental Resistances\n+85 to maximum Life\n+26% to Fire Resistance\n+26% to Cold Resistance\n",
-            ),
-            make_item(
-                "ring-2",
-                Some("Ring 2"),
-                "Rarity: RARE\nVenom Loop\nAmethyst Ring\nImplicits: 1\n+12% to Chaos Resistance\n+85 to maximum Life\n+26% to Lightning Resistance\n+16% to Chaos Resistance\n",
-            ),
-            make_item(
-                "belt",
-                Some("Belt"),
-                "Rarity: RARE\nIron Sash\nHeavy Belt\nImplicits: 2\nHas 2 Charm Slots\n25% increased Stun Threshold\n+100 to maximum Life\n+28% to Fire Resistance\n+28% to Cold Resistance\n",
-            ),
-            make_item(
-                "flask-life",
-                Some("Flask 1"),
-                "Rarity: NORMAL\nUltimate Life Flask\nQuality: 10\n",
-            ),
-            make_item(
-                "charm-freeze",
-                Some("Charm 1"),
-                "Rarity: NORMAL\nThawing Charm\nImplicits: 1\nUsed when you become Frozen\n",
-            ),
-            make_item(
-                "charm-bleed",
-                Some("Charm 2"),
-                "Rarity: NORMAL\nStaunching Charm\nImplicits: 1\nUsed when you start Bleeding\n",
-            ),
-        ],
-        runes: BTreeMap::new(),
-        starter_gear: StarterGearSpec {
-            priorities: vec![
-                "maximum Life".to_string(),
-                "elemental resistances".to_string(),
-                "armour".to_string(),
-                "chaos resistance".to_string(),
-                "attributes".to_string(),
-            ],
-        },
-        objective: ObjectiveSpec {
-            clear_dps_floor: 0.0,
-        },
-        answers: vec![
-            AilmentAnswer {
-                ailment: "freeze".to_string(),
-                kind: "charm".to_string(),
-                item: Some("charm-freeze".to_string()),
-                id: None,
-                notes: None,
-            },
-            AilmentAnswer {
-                ailment: "bleed".to_string(),
-                kind: "charm".to_string(),
-                item: Some("charm-bleed".to_string()),
-                id: None,
-                notes: None,
-            },
-        ],
-        config: BTreeMap::new(),
-        custom_modifier_blocks: Vec::new(),
-        spectres: Vec::new(),
-        beast_companions: Vec::new(),
-        uptime_claims: Vec::new(),
-    }
-}
-
 fn audit_with_shared_supervisor(
     spec: &BuildSpec,
     opts: &AuditOptions,
 ) -> poe2lab::guardrails::AuditReport {
     let paths = workspace_paths();
     let db = open_db();
-    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails.toml");
-    let starter_profiles =
-        StarterGearProfileFile::load_from_workspace(&paths).expect("load starter_gear.toml");
     let mut sup = shared_supervisor()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -826,9 +567,9 @@ fn audit_with_shared_supervisor(
         shared_graph(),
         &db,
         shared_keys(),
-        &milestones,
-        &guardrails,
-        &starter_profiles,
+        shared_milestones(),
+        shared_guardrails(),
+        shared_starter_profiles(),
         spec.meta.slug.clone(),
         InputFormat::BuildSpecToml,
         spec,
@@ -1047,8 +788,7 @@ fn scenario_matrix_tier_a_equals_tier_c_across_all_eight_archetypes() {
             > 0.0,
         "CI + node 48530 must produce LifePerSecondCost > 0"
     );
-    let guardrails =
-        GuardrailsFile::load_from_workspace(&workspace_paths()).expect("load guardrails");
+    let guardrails = shared_guardrails();
     let balanced = guardrails.get("balanced").expect("balanced");
     let endgame_floors = balanced
         .survivability_for_milestone("endgame")
@@ -1482,10 +1222,9 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
     let graph = shared_graph();
     let db = open_db();
     let keys = shared_keys();
-    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails");
-    let starter_profiles =
-        StarterGearProfileFile::load_from_workspace(&paths).expect("load starter_gear");
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter_profiles = shared_starter_profiles();
     let balanced = guardrails.get("balanced").expect("balanced profile");
     let endgame_profile = milestones.get("endgame").expect("endgame profile");
     let endgame_ctx = endgame_profile.to_milestone_context();
@@ -1500,7 +1239,7 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
         &ci_seed,
         endgame_profile,
         balanced,
-        &starter_profiles,
+        starter_profiles,
         keys,
         &mut sup,
         &GreedyFillConfig {
@@ -1554,7 +1293,7 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
         &ey_seed,
         endgame_profile,
         balanced,
-        &starter_profiles,
+        starter_profiles,
         keys,
         &mut sup,
         &GreedyFillConfig {
@@ -1590,8 +1329,8 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
         &mut sup,
         graph,
         keys,
-        &milestones,
-        &guardrails,
+        milestones,
+        guardrails,
         &duelist,
         &WeaponSetSplitOptions {
             max_rounds: 2,
@@ -1620,7 +1359,7 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
         &mut sup,
         &db,
         keys,
-        &milestones,
+        milestones,
         &fb_spec,
         &SupportRankOptions {
             group_index: 1,
@@ -1646,7 +1385,7 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
         &mut sup,
         &db,
         keys,
-        &milestones,
+        milestones,
         &multi_spec,
         &SupportRankOptions {
             group_index: 1,
@@ -1701,7 +1440,7 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
         &mut sup,
         &db,
         keys,
-        &milestones,
+        milestones,
         &granted_spec,
         &SupportRankOptions {
             group_index: 1,
@@ -1738,9 +1477,9 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
     };
     let spellslinger_solo_group = make_group(
         "triggered",
+        vec![1],
         false,
         "Spellslinger Solo",
-        vec![1],
         vec![spellslinger_gem.clone()],
     );
     let spellslinger_solo_scan =
@@ -1761,9 +1500,9 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
 
     let spellslinger_fireball_group = make_group(
         "triggered",
+        vec![1],
         false,
         "Spellslinger Fireball",
-        vec![1],
         vec![
             spellslinger_gem,
             make_gem("Metadata/Items/Gem/SkillGemFireball", 20),
@@ -1786,9 +1525,9 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
 
     let mana_drain_group = make_group(
         "utility",
+        vec![1],
         false,
         "Mana Drain Wand",
-        vec![1],
         vec![GemSpec {
             id: String::new(),
             skill_id: Some("ManaDrainPlayer".to_string()),
@@ -1828,7 +1567,7 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
         &mut sup,
         &db,
         keys,
-        &milestones,
+        milestones,
         &shadow_enchant,
         &AnointOptions {
             metric: AnointMetric::FullDps,
@@ -1859,12 +1598,11 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
 
 #[test]
 fn scenario_matrix_guardrails_pass1_through_pass6_negative_checks() {
-    let paths = workspace_paths();
     let graph = shared_graph();
     let db = open_db();
     let keys = shared_keys();
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails");
-    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+    let guardrails = shared_guardrails();
+    let milestones = shared_milestones();
     let balanced = guardrails.get("balanced").expect("balanced");
     let fast_opts = AuditOptions {
         skip_starter_gear: true,
@@ -2141,17 +1879,17 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
     for idx in 1..=5 {
         pass5_spirit_attr.skills.push(make_group(
             "persistent",
+            vec![1],
             false,
             &format!("Spirit Hog {idx}"),
-            vec![1],
             vec![make_gem("Metadata/Items/Gems/SkillGemGhostDance", 14)],
         ));
     }
     pass5_spirit_attr.skills.push(make_group(
         "utility",
+        vec![1],
         false,
         "High Int Gem",
-        vec![1],
         vec![make_gem("Metadata/Items/Gems/SkillGemSpark", 14)],
     ));
     let r_p5_sa = audit_with_shared_supervisor(&pass5_spirit_attr, &fast_opts);
@@ -2240,31 +1978,31 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
     ] {
         pass6_clunk.skills.push(make_group(
             "clear_primary",
+            vec![1],
             false,
             &format!("Extra Clear {idx}"),
-            vec![1],
             vec![make_gem(gem_id, 10)],
         ));
     }
     pass6_clunk.skills.push(make_group(
         "triggered",
+        vec![1],
         false,
         "Fake Triggered Fireball",
-        vec![1],
         vec![make_gem("Metadata/Items/Gem/SkillGemFireball", 10)],
     ));
     pass6_clunk.skills.push(make_group(
         "mystery_unrecognized_role",
+        vec![1],
         false,
         "Bogus Role Group",
-        vec![1],
         vec![make_gem("Metadata/Items/Gem/SkillGemFireball", 10)],
     ));
     pass6_clunk.skills.push(make_group(
         "maintenance_buff",
+        vec![1],
         false,
         "Short Loop Spark",
-        vec![1],
         vec![make_gem("Metadata/Items/Gems/SkillGemSpark", 1)],
     ));
     let r_p6_full = audit_with_shared_supervisor(&pass6_clunk, &fast_opts);
@@ -2416,6 +2154,7 @@ fn real_gameplay_items_fixture_bin_sweep() {
             "Helmet" | "Body Armour" | "Amulet" | "Ring 1" | "Jewel 32671" | "Weapon 2"
         );
         if tier_c_eligible && !expect_unparsed {
+            let mut last_tc_xml: Option<String> = None;
             for ws_delta in &report.weapon_sets {
                 let mut tier_c_spec = base_spec.clone();
                 if ws_delta.slot == "Jewel 32671" {
@@ -2441,8 +2180,11 @@ fn real_gameplay_items_fixture_bin_sweep() {
                 }
 
                 let tc_xml = buildspec_to_xml(&tier_c_spec, &ctx).expect("render Tier C item XML");
-                sup.load_xml(&tc_xml)
-                    .unwrap_or_else(|e| panic!("{filename}: Tier C load failed: {e}"));
+                if last_tc_xml.as_deref() != Some(tc_xml.as_str()) {
+                    sup.load_xml(&tc_xml)
+                        .unwrap_or_else(|e| panic!("{filename}: Tier C load failed: {e}"));
+                    last_tc_xml = Some(tc_xml);
+                }
                 let tc_eval = sup
                     .eval(Some(ws_delta.weapon_set), Some(ws_delta.main_socket_group))
                     .expect("Tier C eval");

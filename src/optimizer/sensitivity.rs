@@ -48,7 +48,6 @@ pub struct SensitivityProbe {
 /// `+15% Ailment Magnitude`, and core PoE 2 1.0 scaling axes).
 pub fn default_sensitivity_probes() -> Vec<SensitivityProbe> {
     vec![
-        // Defence probes
         SensitivityProbe {
             id: "life_100".to_string(),
             label: "+100 Life".to_string(),
@@ -91,7 +90,6 @@ pub fn default_sensitivity_probes() -> Vec<SensitivityProbe> {
             mod_line: "+10% to Chaos Resistance".to_string(),
             unit_magnitude: 10.0,
         },
-        // Offence probes
         SensitivityProbe {
             id: "skill_level_1".to_string(),
             label: "+1 Skill Level".to_string(),
@@ -169,7 +167,6 @@ pub fn default_sensitivity_probes() -> Vec<SensitivityProbe> {
             mod_line: "Adds 10 to 20 Physical Damage to Attacks".to_string(),
             unit_magnitude: 15.0,
         },
-        // Resource / attribute probes
         SensitivityProbe {
             id: "spirit_30".to_string(),
             label: "+30 Spirit".to_string(),
@@ -304,7 +301,6 @@ pub struct SensitivityReport {
 /// using global `extra_mods` probes (immune to `Ingenuity` / `Kalandra's Touch` /
 /// `Necromantic Talisman` / Catalyst slot scaling) to produce deterministic, ranked gear stat
 /// weights (§6.10).
-#[allow(clippy::too_many_arguments)]
 pub fn run_sensitivity_report(
     sup: &mut PobSupervisor,
     keys: &OutputKeyRegistry,
@@ -558,22 +554,6 @@ pub fn run_sensitivity_report(
     })
 }
 
-/// Appends a single probe explicit modifier line to `base_raw` without disturbing existing item
-/// headers, implicits, or mods.
-pub fn append_probe_mod_to_item_raw(base_raw: &str, mod_line: &str) -> String {
-    let mut lines: Vec<String> = base_raw.lines().map(ToString::to_string).collect();
-    let has_implicits = lines
-        .iter()
-        .any(|l| l.trim().to_ascii_lowercase().starts_with("implicits:"));
-    if !has_implicits {
-        lines.push("Implicits: 0".to_string());
-    }
-    lines.push(mod_line.trim().to_string());
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
-}
-
 #[derive(Debug, Clone, Copy)]
 struct SensitivityMetrics {
     full_dps: f64,
@@ -597,46 +577,24 @@ struct SensitivityMetrics {
 impl SensitivityMetrics {
     fn from_delta(keys: &OutputKeyRegistry, res: &DeltaResult) -> Result<Self> {
         Ok(Self {
-            full_dps: delta_optional_f64(keys, res, "FullDPS")?.unwrap_or(0.0),
-            combined_dps: delta_optional_f64(keys, res, "CombinedDPS")?.unwrap_or(0.0),
-            total_dps: delta_optional_f64(keys, res, "TotalDPS")?.unwrap_or(0.0),
-            total_dot_dps: delta_optional_f64(keys, res, "TotalDotDPS")?.unwrap_or(0.0),
-            total_ehp: delta_require_f64(keys, res, "TotalEHP")?,
-            life: delta_require_f64(keys, res, "Life")?,
-            energy_shield: delta_require_f64(keys, res, "EnergyShield")?,
-            armour: delta_require_f64(keys, res, "Armour")?,
-            evasion: delta_require_f64(keys, res, "Evasion")?,
-            phys_max_hit: delta_require_f64(keys, res, "PhysicalMaximumHitTaken")?,
-            fire_max_hit: delta_require_f64(keys, res, "FireMaximumHitTaken")?,
-            cold_max_hit: delta_require_f64(keys, res, "ColdMaximumHitTaken")?,
-            lightning_max_hit: delta_require_f64(keys, res, "LightningMaximumHitTaken")?,
-            chaos_max_hit: delta_require_f64(keys, res, "ChaosMaximumHitTaken")?,
-            spirit: delta_require_f64(keys, res, "Spirit")?,
-            mana: delta_require_f64(keys, res, "Mana")?,
+            full_dps: keys.optional_delta_f64(res, "FullDPS")?.unwrap_or(0.0),
+            combined_dps: keys.optional_delta_f64(res, "CombinedDPS")?.unwrap_or(0.0),
+            total_dps: keys.optional_delta_f64(res, "TotalDPS")?.unwrap_or(0.0),
+            total_dot_dps: keys.optional_delta_f64(res, "TotalDotDPS")?.unwrap_or(0.0),
+            total_ehp: keys.require_delta_f64(res, "TotalEHP")?,
+            life: keys.require_delta_f64(res, "Life")?,
+            energy_shield: keys.require_delta_f64(res, "EnergyShield")?,
+            armour: keys.require_delta_f64(res, "Armour")?,
+            evasion: keys.require_delta_f64(res, "Evasion")?,
+            phys_max_hit: keys.require_delta_f64(res, "PhysicalMaximumHitTaken")?,
+            fire_max_hit: keys.require_delta_f64(res, "FireMaximumHitTaken")?,
+            cold_max_hit: keys.require_delta_f64(res, "ColdMaximumHitTaken")?,
+            lightning_max_hit: keys.require_delta_f64(res, "LightningMaximumHitTaken")?,
+            chaos_max_hit: keys.require_delta_f64(res, "ChaosMaximumHitTaken")?,
+            spirit: keys.require_delta_f64(res, "Spirit")?,
+            mana: keys.require_delta_f64(res, "Mana")?,
         })
     }
-}
-
-fn delta_optional_f64(
-    keys: &OutputKeyRegistry,
-    delta: &DeltaResult,
-    key: &str,
-) -> Result<Option<f64>> {
-    let meta = keys
-        .meta(key)
-        .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
-    if meta.value_type != "number" {
-        bail!(
-            "output key '{key}' is not numeric (type={})",
-            meta.value_type
-        );
-    }
-    Ok(delta.get_f64(key))
-}
-
-fn delta_require_f64(keys: &OutputKeyRegistry, delta: &DeltaResult, key: &str) -> Result<f64> {
-    delta_optional_f64(keys, delta, key)?
-        .ok_or_else(|| anyhow::anyhow!("delta output missing verified numeric key '{key}'"))
 }
 
 fn finite_or_zero(v: f64) -> f64 {

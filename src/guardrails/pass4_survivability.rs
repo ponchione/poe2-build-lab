@@ -1,9 +1,7 @@
-use std::collections::BTreeSet;
-
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{AilmentAnswer, BuildSpec};
+use crate::buildspec::{AilmentAnswer, BuildSpec, ItemSpec};
 use crate::db::IndexDb;
 use crate::pob::EvalOutput;
 use crate::tree::PassiveGraph;
@@ -15,8 +13,9 @@ use super::ailment_match::{
 use super::output_keys::OutputKeyRegistry;
 use super::profiles::SurvivabilityFloors;
 use super::types::{
-    AuditFinding, FindingSeverity, detect_staged_channel_dps_from_eval, is_chaos_inoculation,
-    parse_charm_slot_index, strip_canonical_entity_prefix,
+    AuditFinding, FindingSeverity, collect_allocated_passives, detect_staged_channel_dps_from_eval,
+    is_chaos_inoculation, is_item_equipped_or_socketed, parse_charm_slot_index,
+    resolve_ascendancy_id, strip_canonical_entity_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -675,13 +674,7 @@ fn verify_single_declared_answer(
                 )));
             };
 
-            let mut candidate_lines = collect_item_stat_lines(&item.raw);
-            candidate_lines.extend(load_item_db_lines(&item.raw, db)?);
-
-            if candidate_lines
-                .iter()
-                .any(|line| line_mitigates_ailment(line, ail))
-            {
+            if item_lines_match(item, db, |line| line_mitigates_ailment(line, ail))? {
                 return Ok(Ok((
                     format!("charm:{}", item.key),
                     format!(
@@ -697,27 +690,23 @@ fn verify_single_declared_answer(
             )))
         }
         "threshold" => {
-            // Verify either an explicit passive/item reference OR engine threshold investment.
             if let Some(item_ref) = ans.item.as_deref() {
-                if let Some(item) = find_equipped_or_socketed_item(spec, item_ref) {
-                    let mut lines = collect_item_stat_lines(&item.raw);
-                    lines.extend(load_item_db_lines(&item.raw, db)?);
-                    if lines
-                        .iter()
-                        .any(|l| line_has_ailment_threshold(&clean_stat_for_match(l), ail))
-                    {
-                        return Ok(Ok((
-                            format!("threshold:item:{}", item.key),
-                            format!("verified threshold answer on equipped item '{}'", item.key),
-                        )));
-                    }
+                let Some(item) = find_equipped_or_socketed_item(spec, item_ref) else {
                     return Ok(Err(format!(
-                        "threshold answer item '{}' has no threshold modifier for '{ail}'",
-                        item.key
+                        "threshold answer for '{ail}' references missing item '{item_ref}'"
+                    )));
+                };
+                if item_lines_match(item, db, |l| {
+                    line_has_ailment_threshold(&clean_stat_for_match(l), ail)
+                })? {
+                    return Ok(Ok((
+                        format!("threshold:item:{}", item.key),
+                        format!("verified threshold answer on equipped item '{}'", item.key),
                     )));
                 }
                 return Ok(Err(format!(
-                    "threshold answer for '{ail}' references missing item '{item_ref}'"
+                    "threshold answer item '{}' has no threshold modifier for '{ail}'",
+                    item.key
                 )));
             }
             if let Some(id_ref) = ans.id.as_deref() {
@@ -780,43 +769,11 @@ fn verify_single_declared_answer(
                         "{kind} answer for '{ail}' should specify `id`, not `item`"
                     )));
                 }
-                if let Some(item) = find_equipped_or_socketed_item(spec, item_ref) {
-                    let mut lines = collect_item_stat_lines(&item.raw);
-                    lines.extend(load_item_db_lines(&item.raw, db)?);
-                    if lines.iter().any(|line| line_mitigates_ailment(line, ail)) {
-                        return Ok(Ok((
-                            format!("{kind}:item:{}", item.key),
-                            format!("verified {kind} answer on item '{}'", item.key),
-                        )));
-                    }
-                    return Ok(Err(format!(
-                        "{kind} answer item '{}' does not mitigate '{ail}'",
-                        item.key
-                    )));
-                }
-                return Ok(Err(format!(
-                    "{kind} answer for '{ail}' references unequipped item '{item_ref}'"
-                )));
+                return verify_item_ailment_answer(spec, db, &kind, ail, item_ref);
             }
             if let Some(id_ref) = ans.id.as_deref() {
                 if kind == "item" || kind == "flask" {
-                    if let Some(item) = find_equipped_or_socketed_item(spec, id_ref) {
-                        let mut lines = collect_item_stat_lines(&item.raw);
-                        lines.extend(load_item_db_lines(&item.raw, db)?);
-                        if lines.iter().any(|line| line_mitigates_ailment(line, ail)) {
-                            return Ok(Ok((
-                                format!("{kind}:item:{}", item.key),
-                                format!("verified {kind} answer on item '{}'", item.key),
-                            )));
-                        }
-                        return Ok(Err(format!(
-                            "{kind} answer item '{}' does not mitigate '{ail}'",
-                            item.key
-                        )));
-                    }
-                    return Ok(Err(format!(
-                        "{kind} answer for '{ail}' references unequipped item '{id_ref}'"
-                    )));
+                    return verify_item_ailment_answer(spec, db, &kind, ail, id_ref);
                 }
                 if kind != "gem"
                     && verify_allocated_passive_with_predicate(spec, id_ref, graph, db, |line| {
@@ -848,18 +805,43 @@ fn verify_single_declared_answer(
     }
 }
 
-fn find_equipped_or_socketed_item<'a>(
-    spec: &'a BuildSpec,
+fn item_lines_match(item: &ItemSpec, db: &IndexDb, pred: impl Fn(&str) -> bool) -> Result<bool> {
+    let mut lines = collect_item_stat_lines(&item.raw);
+    lines.extend(load_item_db_lines(&item.raw, db)?);
+    Ok(lines.iter().any(|line| pred(line)))
+}
+
+fn verify_item_ailment_answer(
+    spec: &BuildSpec,
+    db: &IndexDb,
+    kind: &str,
+    ail: &str,
     item_ref: &str,
-) -> Option<&'a crate::buildspec::ItemSpec> {
+) -> Result<std::result::Result<(String, String), String>> {
+    let Some(item) = find_equipped_or_socketed_item(spec, item_ref) else {
+        return Ok(Err(format!(
+            "{kind} answer for '{ail}' references unequipped item '{item_ref}'"
+        )));
+    };
+    if item_lines_match(item, db, |line| line_mitigates_ailment(line, ail))? {
+        return Ok(Ok((
+            format!("{kind}:item:{}", item.key),
+            format!("verified {kind} answer on item '{}'", item.key),
+        )));
+    }
+    Ok(Err(format!(
+        "{kind} answer item '{}' does not mitigate '{ail}'",
+        item.key
+    )))
+}
+
+fn find_equipped_or_socketed_item<'a>(spec: &'a BuildSpec, item_ref: &str) -> Option<&'a ItemSpec> {
     let norm_ref = strip_canonical_entity_prefix("item", item_ref);
     if norm_ref.is_empty() {
         return None;
     }
     spec.items.iter().find(|it| {
-        let active_item = it.slot.as_deref().is_some_and(|s| !s.is_empty())
-            || spec.tree.jewels.values().any(|k| k == &it.key);
-        active_item
+        is_item_equipped_or_socketed(spec, it)
             && (it.key.eq_ignore_ascii_case(norm_ref)
                 || it
                     .slot
@@ -883,23 +865,9 @@ where
         return Ok(false);
     }
 
-    let alloc: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .chain(spec.tree.weapon_set_1.iter())
-        .chain(spec.tree.weapon_set_2.iter())
-        .chain(spec.tree.weapon_set_3.iter())
-        .copied()
-        .collect();
+    let alloc = collect_allocated_passives(spec, None);
     let cls = (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
-    let asc = (!spec.character.ascendancy.trim().is_empty()).then(|| {
-        graph
-            .ascendancy(&spec.character.ascendancy)
-            .or_else(|| graph.ascendancy_by_name(&spec.character.ascendancy))
-            .map(|a| a.id.as_str())
-            .unwrap_or(spec.character.ascendancy.as_str())
-    });
+    let asc = resolve_ascendancy_id(graph, &spec.character.ascendancy);
     let parsed_id = norm_ref.parse::<u32>().ok();
 
     for &nid in &alloc {

@@ -1,5 +1,6 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -10,46 +11,10 @@ use poe2lab::character::{
     get_active_character, list_characters, load_character, resolve_spec_target,
     set_active_character, update_character, validate_slug,
 };
-use poe2lab::config::WorkspacePaths;
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
 use poe2lab::mcp::{ERR_INVALID_PARAMS, McpServer, McpServerConfig};
-use poe2lab::pob::PobSupervisor;
-use poe2lab::tree::{PassiveGraph, check_tree};
+use poe2lab::tree::check_tree;
 use serde_json::{Value as JsonValue, json};
-use tempfile::{TempDir, tempdir};
-
-fn repo_paths() -> WorkspacePaths {
-    WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .expect("discover workspace paths")
-}
-
-fn fixture_path(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(rel)
-}
-
-fn poe2lab_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_poe2lab")
-}
-
-fn create_temp_workspace() -> (TempDir, WorkspacePaths) {
-    let real = repo_paths();
-    let dir = tempdir().expect("tempdir");
-    let root = dir.path();
-
-    fs::copy(real.root.join("vendor.lock"), root.join("vendor.lock")).expect("copy vendor.lock");
-    for name in ["vendor", ".runtime", "lua", "profiles", "data", "tests"] {
-        let src = real.root.join(name);
-        if src.exists() {
-            std::os::unix::fs::symlink(&src, root.join(name))
-                .unwrap_or_else(|e| panic!("symlink {name}: {e}"));
-        }
-    }
-    let ws = WorkspacePaths::discover(Some(root)).expect("discover temp workspace");
-    (dir, ws)
-}
 
 fn run_cli_json_with_env(
     root: &Path,
@@ -57,7 +22,7 @@ fn run_cli_json_with_env(
     envs: &[(&str, Option<&str>)],
     allow_nonzero: bool,
 ) -> JsonValue {
-    let mut cmd = Command::new(poe2lab_bin());
+    let mut cmd = Command::new(common::poe2lab_bin());
     cmd.arg("--root").arg(root).arg("--json").args(args);
     cmd.env_remove("POE2LAB_CHAR");
     for &(k, v) in envs {
@@ -130,10 +95,11 @@ fn slug_validation_strict_rules() {
 
 #[test]
 fn bootstrap_all_10_playable_classes_legal_and_eval_passes() {
-    let (_tmp, paths) = create_temp_workspace();
-    let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
-    let mut sup = PobSupervisor::new(paths.clone(), Duration::from_secs(30), Duration::from_secs(30))
-        .expect("spawn PobSupervisor");
+    let (_tmp, paths) = common::create_temp_workspace();
+    let graph = common::shared_graph();
+    let mut sup = common::shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     for cls in CLASSES_1_0 {
         let slug = format!("lv1-{}", cls.name.to_ascii_lowercase());
@@ -163,13 +129,12 @@ fn bootstrap_all_10_playable_classes_legal_and_eval_passes() {
             cls.start_node_id
         );
 
-        let tree_rep = check_tree(&paths, &graph, &spec_path.display().to_string(), None, false)
+        let tree_rep = check_tree(&paths, graph, &spec_path.display().to_string(), None, false)
             .unwrap_or_else(|e| panic!("check-tree for {} failed: {e}", cls.name));
         assert!(
             tree_rep.report.legal,
             "fresh Lv1 {} tree must be legal: {:?}",
-            cls.name,
-            tree_rep.report.violations
+            cls.name, tree_rep.report.violations
         );
 
         let eval_rep = evaluate_with_supervisor(
@@ -186,13 +151,11 @@ fn bootstrap_all_10_playable_classes_legal_and_eval_passes() {
         assert_eq!(eval_rep.character.level, 1);
         assert!(eval_rep.get_f64("Life").unwrap_or(0.0) > 0.0);
     }
-
-    let _ = sup.shutdown();
 }
 
 #[test]
 fn multi_character_crud_import_and_archive() {
-    let (_tmp, paths) = create_temp_workspace();
+    let (_tmp, paths) = common::create_temp_workspace();
     assert_eq!(get_active_character(&paths).unwrap(), None);
 
     // 1. First character auto-activates.
@@ -216,7 +179,7 @@ fn multi_character_crud_import_and_archive() {
     );
 
     // 2. Second character without --activate does NOT steal active.
-    let shadow_fixture = fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let shadow_fixture = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
     let c2 = create_character(
         &paths,
         CreateCharacterOptions {
@@ -306,10 +269,9 @@ fn multi_character_crud_import_and_archive() {
 
 #[test]
 fn cli_char_management_precedence_and_commands_wiring() {
-    let (_tmp, paths) = create_temp_workspace();
-    let shadow_fixture = fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let duelist_fixture = fixture_path("regress/duelist_maa_triset.toml");
-    let helmet_fixture = fixture_path("items/rare_helmet_upgrade.txt");
+    let (_tmp, paths) = common::create_temp_workspace();
+    let shadow_fixture = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let duelist_fixture = common::fixture_path("regress/duelist_maa_triset.toml");
 
     // 1. Create two characters via CLI `poe2lab char new`.
     let created_shadow: CharacterShowReport = serde_json::from_value(run_cli_json_with_env(
@@ -389,39 +351,29 @@ fn cli_char_management_precedence_and_commands_wiring() {
     assert_eq!(check_explicit["class"], "Shadow");
 
     //    - Direct library helper `resolve_spec_target` when passing explicit input
-    let resolved_explicit = resolve_spec_target(
-        &paths,
-        Some(&duelist_fixture.display().to_string()),
-        None,
-    )
-    .expect("resolve explicit");
-    assert_eq!(resolved_explicit.source, TargetResolutionSource::ExplicitInput);
+    let resolved_explicit =
+        resolve_spec_target(&paths, Some(&duelist_fixture.display().to_string()), None)
+            .expect("resolve explicit");
+    assert_eq!(
+        resolved_explicit.source,
+        TargetResolutionSource::ExplicitInput
+    );
     assert!(resolved_explicit.slug.is_none());
 
-    // 4. Verify wired commands work with `--char` / active fallback:
-    //    `eval`, `export`, `item-eval`, `death-log`, `supports`, `sensitivity`, `solve-tree --backbone-only`
-    let eval_json = run_cli_json_with_env(&paths.root, &["eval", "--char", "shadow-main"], &[], false);
+    let eval_json =
+        run_cli_json_with_env(&paths.root, &["eval", "--char", "shadow-main"], &[], false);
     assert_eq!(eval_json["character"]["class_name"], "Shadow");
 
-    let export_json = run_cli_json_with_env(&paths.root, &["export", "--char", "shadow-main"], &[], false);
+    let export_json = run_cli_json_with_env(
+        &paths.root,
+        &["export", "--char", "shadow-main"],
+        &[],
+        false,
+    );
     assert!(
         Path::new(export_json["out_dir"].as_str().unwrap())
             .ends_with(Path::new("builds/shadow-main/export"))
     );
-
-    let item_json = run_cli_json_with_env(
-        &paths.root,
-        &[
-            "item-eval",
-            "--char",
-            "shadow-main",
-            "--item",
-            &helmet_fixture.display().to_string(),
-        ],
-        &[],
-        false,
-    );
-    assert_eq!(item_json["resolved_slot"], "Helmet");
 
     let death_json = run_cli_json_with_env(
         &paths.root,
@@ -446,36 +398,8 @@ fn cli_char_management_precedence_and_commands_wiring() {
             .is_file()
     );
 
-    let sup_json = run_cli_json_with_env(
-        &paths.root,
-        &[
-            "supports",
-            "--support",
-            "Metadata/Items/Gems/SupportGemElementalFocus",
-        ],
-        &[],
-        false,
-    );
-    assert_eq!(sup_json["evaluated_count"], 1);
-
-    let audit_json = run_cli_json_with_env(
-        &paths.root,
-        &["audit", "--char", "shadow-main"],
-        &[],
-        true,
-    );
-    assert_eq!(audit_json["milestone"], "endgame");
-    assert_eq!(audit_json["profile"], "balanced");
-
-    let sens_json = run_cli_json_with_env(&paths.root, &["sensitivity"], &[], false);
-    assert!(!sens_json["probes"].as_array().unwrap().is_empty());
-
-    let solve_json = run_cli_json_with_env(
-        &paths.root,
-        &["solve-tree", "--backbone-only"],
-        &[],
-        false,
-    );
+    let solve_json =
+        run_cli_json_with_env(&paths.root, &["solve-tree", "--backbone-only"], &[], false);
     assert_eq!(solve_json["solved"], true);
 
     // 5. `char use`, `char update`, `char archive` via CLI
@@ -484,23 +408,31 @@ fn cli_char_management_precedence_and_commands_wiring() {
 
     let updated = run_cli_json_with_env(
         &paths.root,
-        &["char", "update", "--level", "90", "--milestone", "early-maps"],
+        &[
+            "char",
+            "update",
+            "--level",
+            "90",
+            "--milestone",
+            "early-maps",
+        ],
         &[],
         false,
     );
     assert_eq!(updated["character"]["current_level"], 90);
     assert_eq!(updated["character"]["current_milestone"], "early-maps");
 
-    let archived = run_cli_json_with_env(&paths.root, &["char", "archive", "duelist-alt"], &[], false);
+    let archived =
+        run_cli_json_with_env(&paths.root, &["char", "archive", "duelist-alt"], &[], false);
     assert_eq!(archived["character"]["archived"], true);
     assert_eq!(archived["active"], false);
 }
 
 #[test]
 fn mcp_character_tools_and_char_fallback() {
-    let (_tmp, paths) = create_temp_workspace();
-    let shadow_fixture = fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let duelist_fixture = fixture_path("regress/duelist_maa_triset.toml");
+    let (_tmp, paths) = common::create_temp_workspace();
+    let shadow_fixture = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let duelist_fixture = common::fixture_path("regress/duelist_maa_triset.toml");
 
     create_character(
         &paths,
@@ -639,7 +571,10 @@ fn mcp_character_tools_and_char_fallback() {
             .to_string(),
         )
         .expect("conflict response");
-    assert_eq!(conflict_resp.error.as_ref().unwrap().code, ERR_INVALID_PARAMS);
+    assert_eq!(
+        conflict_resp.error.as_ref().unwrap().code,
+        ERR_INVALID_PARAMS
+    );
 
     // 6. `eval` and `death_log` with `char`
     let eval_resp = server

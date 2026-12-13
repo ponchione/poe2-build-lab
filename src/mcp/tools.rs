@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value as JsonValue, json};
 
-use crate::buildspec::{BuildSpec, InputFormat, load_buildspec_input};
+use crate::buildspec::load_buildspec_input;
 use crate::character::{
     CharacterListReport, CharacterUseReport, ResolvedSpecTarget, SnapshotDiffOptions,
     character_dir, diff_snapshots_with_supervisor, get_active_character, list_characters,
@@ -24,9 +24,10 @@ use crate::copilot::{
 use crate::db::QueryOptions;
 use crate::doctor::run_doctor;
 use crate::eval::{EvalOptions, evaluate_with_supervisor};
-use crate::export::{CANONICAL_MILESTONES, ExportOptions, StagingMode, run_export_with_resources};
+use crate::export::{ExportOptions, StagingMode, run_export_with_resources};
 use crate::guardrails::{
-    AuditContext, AuditOptions, AuditReport, audit_spec_with_eval_and_context,
+    AuditContext, AuditOptions, AuditReport, apply_requested_milestone_if_needed,
+    audit_spec_with_eval_and_context,
 };
 use crate::optimizer::{
     AnointMetric, AnointOptions, AscendancyMode, OptimizeOptions, SensitivityOptions,
@@ -72,10 +73,6 @@ pub enum ToolDispatchError {
     InvalidArguments(String),
     ExecutionFailed(anyhow::Error),
 }
-
-// ---------------------------------------------------------------------------
-// Default value helpers matching CLI defaults
-// ---------------------------------------------------------------------------
 
 fn default_true() -> bool {
     true
@@ -134,10 +131,6 @@ where
         ))),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Typed tool argument structs (strict schema matching CLI options)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -533,10 +526,6 @@ struct SnapshotDiffToolArgs {
     request_timeout_secs: Option<u64>,
 }
 
-// ---------------------------------------------------------------------------
-// Tool catalog (`tools/list`)
-// ---------------------------------------------------------------------------
-
 pub(crate) fn cached_tool_definitions() -> &'static [ToolDefinition] {
     static TOOL_DEFS: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
     TOOL_DEFS.get_or_init(build_tool_definitions).as_slice()
@@ -546,961 +535,722 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
     cached_tool_definitions().to_vec()
 }
 
-fn build_tool_definitions() -> Vec<ToolDefinition> {
+type Prop = (&'static str, JsonValue);
+
+const MILESTONE_CONTEXT_DESC: &str =
+    "Optional milestone checkpoint context (act1, act3, act6, early-maps, endgame).";
+const MILESTONE_OVERRIDE_DESC: &str =
+    "Optional milestone checkpoint override (act1, act3, act6, early-maps, endgame).";
+const PROFILE_OVERRIDE_DESC: &str = "Optional guardrail profile override.";
+const STRICT_WS_POOL_DESC: &str = "Opt in to Rule 3 strict_ws_pool check.";
+
+fn tool_def(
+    name: &str,
+    description: &str,
+    props: impl IntoIterator<Item = Prop>,
+    required: &[&str],
+) -> ToolDefinition {
+    let map: serde_json::Map<String, JsonValue> =
+        props.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let mut schema = serde_json::Map::new();
+    schema.insert("type".to_string(), json!("object"));
+    schema.insert("properties".to_string(), JsonValue::Object(map));
+    if !required.is_empty() {
+        schema.insert("required".to_string(), json!(required));
+    }
+    schema.insert("additionalProperties".to_string(), json!(false));
+    ToolDefinition {
+        name: name.to_string(),
+        description: description.to_string(),
+        input_schema: JsonValue::Object(schema),
+    }
+}
+
+fn p_str(k: &'static str, desc: &str) -> Prop {
+    (k, json!({ "type": "string", "description": desc }))
+}
+
+fn p_str1(k: &'static str, desc: &str) -> Prop {
+    (
+        k,
+        json!({ "type": "string", "minLength": 1, "description": desc }),
+    )
+}
+
+fn p_enum(k: &'static str, values: &[&str], default: Option<&str>, desc: &str) -> Prop {
+    let mut map = serde_json::Map::new();
+    map.insert("type".to_string(), json!("string"));
+    map.insert("enum".to_string(), json!(values));
+    if let Some(d) = default {
+        map.insert("default".to_string(), json!(d));
+    }
+    map.insert("description".to_string(), json!(desc));
+    (k, JsonValue::Object(map))
+}
+
+fn p_bool(k: &'static str, default: bool, desc: &str) -> Prop {
+    (
+        k,
+        json!({ "type": "boolean", "default": default, "description": desc }),
+    )
+}
+
+fn p_int(k: &'static str, min: u64, default: Option<u64>, desc: &str) -> Prop {
+    let mut map = serde_json::Map::new();
+    map.insert("type".to_string(), json!("integer"));
+    map.insert("minimum".to_string(), json!(min));
+    if let Some(d) = default {
+        map.insert("default".to_string(), json!(d));
+    }
+    map.insert("description".to_string(), json!(desc));
+    (k, JsonValue::Object(map))
+}
+
+fn p_int_range(k: &'static str, min: u64, max: u64, desc: &str) -> Prop {
+    (
+        k,
+        json!({ "type": "integer", "minimum": min, "maximum": max, "description": desc }),
+    )
+}
+
+fn p_strs(k: &'static str, desc: &str) -> Prop {
+    (
+        k,
+        json!({ "type": "array", "items": { "type": "string" }, "description": desc }),
+    )
+}
+
+fn p_u32s(k: &'static str, desc: &str) -> Prop {
+    (
+        k,
+        json!({ "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": desc }),
+    )
+}
+
+fn p_build(key: &'static str) -> Prop {
+    p_str1(
+        key,
+        "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active).",
+    )
+}
+
+fn p_char() -> Prop {
+    p_str1(
+        "char",
+        "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active).",
+    )
+}
+
+fn p_milestone(desc: &str) -> Prop {
+    p_str("milestone", desc)
+}
+
+fn p_profile(desc: &str) -> Prop {
+    p_enum("profile", &["balanced", "relaxed", "active"], None, desc)
+}
+
+fn p_timeout() -> Prop {
+    p_int(
+        "request_timeout_secs",
+        1,
+        None,
+        "Optional per-request worker RPC timeout override in seconds.",
+    )
+}
+
+fn p_db() -> Prop {
+    p_str(
+        "db",
+        "Optional override path to SQLite mechanics index (defaults to data/poe2.db).",
+    )
+}
+
+fn common_solver_props() -> Vec<Prop> {
     vec![
-        ToolDefinition {
-            name: "doctor".to_string(),
-            description: "Verify pinned vendor checkouts, compiled LuaJIT + lua-utf8 runtime, headless PoB2 worker boot/clean-vendor invariant, and WSL2 interop.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "boot_timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "default": 20,
-                        "description": "Timeout in seconds waiting for the headless PoB2 worker hello frame."
-                    }
-                },
-                "additionalProperties": false
+        p_build("spec"),
+        p_char(),
+        p_profile(PROFILE_OVERRIDE_DESC),
+        p_milestone(MILESTONE_OVERRIDE_DESC),
+        p_int("seed", 0, Some(0), "Deterministic RNG seed."),
+        (
+            "exploration_noise",
+            json!({
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 0.25,
+                "default": 0.0,
+                "description": "Relative seeded exploration perturbation in [0.0, 0.25]."
             }),
-        },
-        ToolDefinition {
-            name: "query".to_string(),
-            description: "Search the local PoE 2 v1.0 SQLite + FTS5 mechanics index (gems, supports, uniques, bases, mods, passives, ascendancies) with PoB2 parse-coverage metadata.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "text": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Search text (quotes preserved; supports uppercase OR/AND and trailing * prefixes)."
-                    },
-                    "kind": {
-                        "type": "string",
-                        "description": "Optional entity kind filter (gem, support, skill, unique, base, mod, passive, ascendancy, quest_reward, inventory_slot, config_option)."
-                    },
-                    "scope": {
-                        "type": "string",
-                        "description": "Optional entity scope filter (e.g. Shadow, Duelist, Witch3b, Item, Charm, Act 1)."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "default": 20,
-                        "description": "Maximum number of ranked hits to return."
-                    },
-                    "db": {
-                        "type": "string",
-                        "description": "Optional override path to SQLite mechanics index (defaults to data/poe2.db)."
-                    }
-                },
-                "required": ["text"],
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "node".to_string(),
-            description: "Inspect a passive tree node by numeric GGG ID or exact name, resolving optional class/ascendancy overridePairs, neighbors, unlockConstraint, anoint recipe, variants, and PoB2 parse coverage.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "id_or_name": {
+        ),
+        p_u32s(
+            "extra_required",
+            "Additional required passive node IDs merged with spec.tree.required.",
+        ),
+        p_u32s(
+            "blocked_nodes",
+            "Passive node IDs excluded from traversal/allocation.",
+        ),
+        p_bool(
+            "enumerate_ascendancy",
+            false,
+            "Enumerate maximal legal ascendancy allocations instead of preserving spec ascendancy.",
+        ),
+        p_bool(
+            "include_unverified_ascendancy",
+            false,
+            "Include ascendancy nodes with partial/unparsed PoB2 coverage during ascendancy enumeration.",
+        ),
+        p_int(
+            "max_bundle_cost",
+            0,
+            Some(10),
+            "Maximum hop-cost per greedy candidate path bundle.",
+        ),
+        p_int(
+            "max_candidates",
+            0,
+            None,
+            "Optional cap on greedy path-bundle candidates scored per iteration.",
+        ),
+        p_int(
+            "max_main_points",
+            0,
+            None,
+            "Optional cap on Weapon Set 0 main-tree passive points.",
+        ),
+        p_bool(
+            "allow_keystones",
+            true,
+            "Allow Keystones as greedy path-bundle targets.",
+        ),
+        p_bool(
+            "fill_remaining_small_nodes",
+            true,
+            "Enable 1-hop small passive fallback when no notable/keystone/socket fits remaining budget.",
+        ),
+        p_enum(
+            "benchmark_jewel",
+            &["ruby", "emerald", "sapphire"],
+            None,
+            "Optional explicit benchmark rare jewel base from profiles/starter_gear.toml.",
+        ),
+        p_bool("strict_ws_pool", false, STRICT_WS_POOL_DESC),
+        p_timeout(),
+    ]
+}
+
+fn build_tool_definitions() -> Vec<ToolDefinition> {
+    let mut solve_tree_props = common_solver_props();
+    solve_tree_props.extend([
+        p_bool(
+            "backbone_only",
+            false,
+            "Stop after Stage 2 KMB Steiner backbone without greedy fill, attributes, or WS split.",
+        ),
+        p_bool(
+            "skip_attributes",
+            false,
+            "Skip Stage 4 generic attribute assignment.",
+        ),
+        p_bool(
+            "weapon_set_split",
+            false,
+            "Also run Stage 5 Weapon-Set split after attribute solving.",
+        ),
+        p_bool(
+            "allow_unverified",
+            false,
+            "Allow solving builds flagged engine_unverified by Pass 1 (exploratory override).",
+        ),
+        p_str(
+            "out",
+            "Optional file path (.toml or .json) to write the solved BuildSpec.",
+        ),
+    ]);
+
+    let mut optimize_props = common_solver_props();
+    optimize_props.extend([
+        p_bool("skip_weapon_set_split", false, "Skip Stage 5 Weapon-Set split."),
+        p_int("ws_max_rounds", 0, Some(6), "Maximum iterative rounds for Stage 5 Weapon-Set split."),
+        p_int("ws_max_branch_size", 0, Some(6), "Maximum branch size for Stage 5 Weapon-Set split."),
+        p_bool("skip_anoint", false, "Skip Stage 6 amulet anoint proposal."),
+        p_enum("anoint_metric", &["full_dps", "combined_dps", "total_ehp", "balanced"], Some("full_dps"), "Ranking metric for Stage 6 amulet anoint proposal."),
+        p_int("anoint_top", 0, Some(10), "Number of top anoint recommendations to return (0 = return all evaluated)."),
+        p_bool("include_unverified_anoints", false, "Include notables with partial/unparsed PoB2 coverage in Stage 6 anoint ranking."),
+        p_bool("apply_anoint", false, "Apply the Tier-C-verified #1 anoint directly to the equipped Amulet before final audit."),
+        p_bool("allow_unverified", false, "Allow optimizing builds flagged engine_unverified by Pass 1 (exploratory override)."),
+        p_str("out", "Optional file path (.toml or .json) to write the optimized BuildSpec."),
+    ]);
+
+    vec![
+        tool_def(
+            "doctor",
+            "Verify pinned vendor checkouts, compiled LuaJIT + lua-utf8 runtime, headless PoB2 worker boot/clean-vendor invariant, and WSL2 interop.",
+            [p_int(
+                "boot_timeout_secs",
+                1,
+                Some(20),
+                "Timeout in seconds waiting for the headless PoB2 worker hello frame.",
+            )],
+            &[],
+        ),
+        tool_def(
+            "query",
+            "Search the local PoE 2 v1.0 SQLite + FTS5 mechanics index (gems, supports, uniques, bases, mods, passives, ascendancies) with PoB2 parse-coverage metadata.",
+            [
+                p_str1(
+                    "text",
+                    "Search text (quotes preserved; supports uppercase OR/AND and trailing * prefixes).",
+                ),
+                p_str(
+                    "kind",
+                    "Optional entity kind filter (gem, support, skill, unique, base, mod, passive, ascendancy, quest_reward, inventory_slot, config_option).",
+                ),
+                p_str(
+                    "scope",
+                    "Optional entity scope filter (e.g. Shadow, Duelist, Witch3b, Item, Charm, Act 1).",
+                ),
+                p_int(
+                    "limit",
+                    1,
+                    Some(20),
+                    "Maximum number of ranked hits to return.",
+                ),
+                p_db(),
+            ],
+            &["text"],
+        ),
+        tool_def(
+            "node",
+            "Inspect a passive tree node by numeric GGG ID or exact name, resolving optional class/ascendancy overridePairs, neighbors, unlockConstraint, anoint recipe, variants, and PoB2 parse coverage.",
+            [
+                (
+                    "id_or_name",
+                    json!({
                         "type": ["string", "integer"],
                         "minLength": 1,
                         "minimum": 0,
                         "description": "Passive node numeric GGG ID (e.g. \"50042\" or 50042) or exact name (e.g. \"Manifold Master\", \"From the Shadows\")."
-                    },
-                    "class": {
-                        "type": "string",
-                        "description": "Optional class or ascendancy name/ID to apply overridePairs (e.g. Shadow, Duelist, Witch3b)."
-                    },
-                    "db": {
-                        "type": "string",
-                        "description": "Optional override path to SQLite mechanics index (defaults to data/poe2.db)."
-                    }
-                },
-                "required": ["id_or_name"],
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "eval".to_string(),
-            description: "Evaluate a BuildSpec (.toml/.json), PoB2 XML (file or inline), PoB2 share code, or character profile against the persistent headless PathOfBuilding-PoE2 engine, returning full outputs, warnings, and coverage flags.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "input": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
-                    },
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "milestone": {
-                        "type": "string",
-                        "description": "Optional milestone checkpoint context (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "weapon_set": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 3,
-                        "description": "Optional weapon set to evaluate (1, 2, or 3)."
-                    },
-                    "main_socket_group": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional 1-based main socket group index to evaluate."
-                    },
-                    "request_timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional per-request worker RPC timeout override in seconds."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "check_tree".to_string(),
-            description: "Validate a build's passive tree against all 8 PoE 2 v1.0 legality rules (connectivity, global nodes, point/weapon-set budgets, Weapon Set 3 grant, ascendancy points, unlockConstraint gates, choices, item-granted nodes).".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "spec": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
-                    },
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "milestone": {
-                        "type": "string",
-                        "description": "Optional milestone checkpoint context (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "strict_ws_pool": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt in to Rule 3 strict_ws_pool check (m <= max(0, level - 1 + E))."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "audit".to_string(),
-            description: "Run the 6-pass Anti-PoB-Warrior guardrail audit (tree legality precondition, model coverage, honest uptime config, starter-gear gate, survivability floors, multi-weapon-set resources, and playability) using the persistent PoB2 worker.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "spec": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
-                    },
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "profile": {
-                        "type": "string",
-                        "enum": ["balanced", "relaxed", "active"],
-                        "description": "Optional guardrail profile override (defaults to spec.meta.profile or balanced)."
-                    },
-                    "milestone": {
-                        "type": "string",
-                        "description": "Optional milestone checkpoint override (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "strict_ws_pool": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt in to Rule 3 strict_ws_pool check."
-                    },
-                    "request_timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional per-request worker RPC timeout override in seconds."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "export".to_string(),
-            description: "Export a PoB2 share code and strict GGG .build v1 milestone files (with optional WSL2 Windows BuildPlanner installation).".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "spec": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
-                    },
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "out": {
-                        "type": "string",
-                        "description": "Optional output directory override (defaults to builds/<slug>/export/)."
-                    },
-                    "install": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Copy exported .build files to the Windows BuildPlanner directory via /mnt/c."
-                    },
-                    "create": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Allow install to create the BuildPlanner directory if it does not exist yet."
-                    },
-                    "install_dir": {
-                        "type": "string",
-                        "description": "Explicit target directory override for install."
-                    },
-                    "milestones": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional list of specific milestones to stage (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "unified_level_interval": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Emit a single unified .build file using level_interval spans instead of one file per milestone."
-                    },
-                    "link": {
-                        "type": "string",
-                        "description": "Optional reference URL written into the GGG .build link field."
-                    },
-                    "strict_ws_pool": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt in to Rule 3 strict_ws_pool check when deriving milestone prefix trees."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "item_eval".to_string(),
-            description: "Compare a candidate item (file path, raw inline item text, or Windows clipboard) against a build across every active weapon set via PoB2's item parser and Tier A deltas, surfacing unparsed/partial lines.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "build": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
-                    },
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "item": {
-                        "type": "string",
-                        "description": "Path to a file containing raw PoE 2 / PoB2 item text (mutually exclusive with item_text and clipboard)."
-                    },
-                    "item_text": {
-                        "type": "string",
-                        "description": "Raw PoE 2 / PoB2 item text passed inline (mutually exclusive with item and clipboard)."
-                    },
-                    "clipboard": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Read raw item text from the Windows clipboard via WSL2 powershell.exe (mutually exclusive with item and item_text)."
-                    },
-                    "slot": {
-                        "type": "string",
-                        "description": "Optional explicit PoB2 equipment slot override (e.g. \"Helmet\", \"Ring 2\", \"Weapon 1 Swap\")."
-                    },
-                    "milestone": {
-                        "type": "string",
-                        "description": "Optional milestone checkpoint override (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "request_timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional per-request worker RPC timeout override in seconds."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "death_log".to_string(),
-            description: "Append a structured death record to builds/<slug>/deaths.jsonl and map it against Pass 4 survivability floors (reusing cached audit data or the persistent PoB2 worker).".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "build": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
-                    },
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "damage_type": {
-                        "type": "string",
-                        "enum": [
-                            "physical", "fire", "cold", "lightning", "chaos",
-                            "elemental", "bleed", "poison", "ignite", "freeze",
-                            "stun", "mixed", "unknown"
-                        ],
-                        "description": "Fatal damage type (also accepts CLI aliases like phys, light, elem, bleeding, burn)."
-                    },
-                    "kind": {
-                        "type": "string",
-                        "enum": ["hit", "dot"],
-                        "description": "Damage delivery kind ('hit' or 'dot')."
-                    },
-                    "source": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Source of the lethal hit or DoT (e.g. \"Pinnacle Boss Slam\")."
-                    },
-                    "area_mods": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional active area/map modifiers."
-                    },
-                    "notes": {
-                        "type": "string",
-                        "description": "Optional free-form notes about the death."
-                    },
-                    "profile": {
-                        "type": "string",
-                        "enum": ["balanced", "relaxed", "active"],
-                        "description": "Optional guardrail profile override."
-                    },
-                    "milestone": {
-                        "type": "string",
-                        "description": "Optional milestone checkpoint override (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "Optional build slug override used for builds/<slug>/deaths.jsonl."
-                    },
-                    "audit_file": {
-                        "type": "string",
-                        "description": "Optional path to a saved poe2lab audit --json report to cross-reference Pass 4 floors."
-                    },
-                    "log_file": {
-                        "type": "string",
-                        "description": "Optional override for the output JSONL file path (defaults to builds/<slug>/deaths.jsonl)."
-                    },
-                    "no_eval": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Skip live PoB2 Pass 4 evaluation when no cached audit JSON exists (map against profile floors only)."
-                    },
-                    "request_timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional per-request worker RPC timeout override in seconds."
-                    }
-                },
-                "required": ["damage_type", "kind", "source"],
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "solve_tree".to_string(),
-            description: "Solve a legal PoE 2 v1.0 passive tree (Ascendancy -> KMB Steiner backbone -> Greedy path-bundle fill -> Generic attributes -> optional Weapon-Set split) using the persistent PoB2 worker.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "spec": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
-                    },
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "profile": {
-                        "type": "string",
-                        "enum": ["balanced", "relaxed", "active"],
-                        "description": "Optional guardrail profile override."
-                    },
-                    "milestone": {
-                        "type": "string",
-                        "description": "Optional milestone checkpoint override (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "seed": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 0,
-                        "description": "Deterministic RNG seed."
-                    },
-                    "exploration_noise": {
-                        "type": "number",
-                        "minimum": 0.0,
-                        "maximum": 0.25,
-                        "default": 0.0,
-                        "description": "Relative seeded exploration perturbation in [0.0, 0.25]."
-                    },
-                    "extra_required": {
-                        "type": "array",
-                        "items": { "type": "integer", "minimum": 0 },
-                        "description": "Additional required passive node IDs merged with spec.tree.required."
-                    },
-                    "blocked_nodes": {
-                        "type": "array",
-                        "items": { "type": "integer", "minimum": 0 },
-                        "description": "Passive node IDs excluded from traversal/allocation."
-                    },
-                    "enumerate_ascendancy": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Enumerate maximal legal ascendancy allocations instead of preserving spec ascendancy."
-                    },
-                    "include_unverified_ascendancy": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Include ascendancy nodes with partial/unparsed PoB2 coverage during ascendancy enumeration."
-                    },
-                    "backbone_only": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Stop after Stage 2 KMB Steiner backbone without greedy fill, attributes, or WS split."
-                    },
-                    "max_bundle_cost": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 10,
-                        "description": "Maximum hop-cost per greedy candidate path bundle."
-                    },
-                    "max_candidates": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional cap on greedy path-bundle candidates scored per iteration."
-                    },
-                    "max_main_points": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional cap on Weapon Set 0 main-tree passive points."
-                    },
-                    "allow_keystones": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Allow Keystones as greedy path-bundle targets."
-                    },
-                    "fill_remaining_small_nodes": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Enable 1-hop small passive fallback when no notable/keystone/socket fits remaining budget."
-                    },
-                    "benchmark_jewel": {
-                        "type": "string",
-                        "enum": ["ruby", "emerald", "sapphire"],
-                        "description": "Optional explicit benchmark rare jewel base from profiles/starter_gear.toml."
-                    },
-                    "skip_attributes": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Skip Stage 4 generic attribute assignment."
-                    },
-                    "weapon_set_split": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Also run Stage 5 Weapon-Set split after attribute solving."
-                    },
-                    "strict_ws_pool": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt in to Rule 3 strict_ws_pool check."
-                    },
-                    "allow_unverified": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Allow solving builds flagged engine_unverified by Pass 1 (exploratory override)."
-                    },
-                    "out": {
-                        "type": "string",
-                        "description": "Optional file path (.toml or .json) to write the solved BuildSpec."
-                    },
-                    "request_timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional per-request worker RPC timeout override in seconds."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "optimize".to_string(),
-            description: "Run the full M5 optimization pipeline (Ascendancy -> Steiner backbone -> Greedy fill -> Attributes -> Weapon-Set split -> Anoint proposal -> Tier C 6-pass audit in starter & target gear) using the persistent PoB2 worker.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "spec": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
-                    },
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "seed": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 0,
-                        "description": "Deterministic RNG seed."
-                    },
-                    "milestone": {
-                        "type": "string",
-                        "description": "Optional milestone checkpoint override (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "profile": {
-                        "type": "string",
-                        "enum": ["balanced", "relaxed", "active"],
-                        "description": "Optional guardrail profile override."
-                    },
-                    "exploration_noise": {
-                        "type": "number",
-                        "minimum": 0.0,
-                        "maximum": 0.25,
-                        "default": 0.0,
-                        "description": "Relative seeded exploration perturbation in [0.0, 0.25]."
-                    },
-                    "extra_required": {
-                        "type": "array",
-                        "items": { "type": "integer", "minimum": 0 },
-                        "description": "Additional required passive node IDs merged with spec.tree.required."
-                    },
-                    "blocked_nodes": {
-                        "type": "array",
-                        "items": { "type": "integer", "minimum": 0 },
-                        "description": "Passive node IDs excluded from traversal/allocation."
-                    },
-                    "enumerate_ascendancy": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Enumerate maximal legal ascendancy allocations instead of preserving spec ascendancy."
-                    },
-                    "include_unverified_ascendancy": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Include ascendancy nodes with partial/unparsed PoB2 coverage during ascendancy enumeration."
-                    },
-                    "max_bundle_cost": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 10,
-                        "description": "Maximum hop-cost per greedy candidate path bundle."
-                    },
-                    "max_candidates": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional cap on greedy path-bundle candidates scored per iteration."
-                    },
-                    "max_main_points": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional cap on Weapon Set 0 main-tree passive points."
-                    },
-                    "allow_keystones": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Allow Keystones as greedy path-bundle targets."
-                    },
-                    "fill_remaining_small_nodes": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Enable 1-hop small passive fallback when no notable/keystone/socket fits remaining budget."
-                    },
-                    "benchmark_jewel": {
-                        "type": "string",
-                        "enum": ["ruby", "emerald", "sapphire"],
-                        "description": "Optional explicit benchmark rare jewel base from profiles/starter_gear.toml."
-                    },
-                    "skip_weapon_set_split": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Skip Stage 5 Weapon-Set split."
-                    },
-                    "ws_max_rounds": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 6,
-                        "description": "Maximum iterative rounds for Stage 5 Weapon-Set split."
-                    },
-                    "ws_max_branch_size": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 6,
-                        "description": "Maximum branch size for Stage 5 Weapon-Set split."
-                    },
-                    "skip_anoint": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Skip Stage 6 amulet anoint proposal."
-                    },
-                    "anoint_metric": {
-                        "type": "string",
-                        "enum": ["full_dps", "combined_dps", "total_ehp", "balanced"],
-                        "default": "full_dps",
-                        "description": "Ranking metric for Stage 6 amulet anoint proposal."
-                    },
-                    "anoint_top": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 10,
-                        "description": "Number of top anoint recommendations to return (0 = return all evaluated)."
-                    },
-                    "include_unverified_anoints": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Include notables with partial/unparsed PoB2 coverage in Stage 6 anoint ranking."
-                    },
-                    "apply_anoint": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Apply the Tier-C-verified #1 anoint directly to the equipped Amulet before final audit."
-                    },
-                    "strict_ws_pool": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Opt in to Rule 3 strict_ws_pool check."
-                    },
-                    "allow_unverified": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Allow optimizing builds flagged engine_unverified by Pass 1 (exploratory override)."
-                    },
-                    "out": {
-                        "type": "string",
-                        "description": "Optional file path (.toml or .json) to write the optimized BuildSpec."
-                    },
-                    "request_timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional per-request worker RPC timeout override in seconds."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "supports".to_string(),
-            description: "Rank PoB2-compatible support gems for a socket group via Tier B mutations using the persistent PoB2 worker, reporting exact DPS, Spirit, Mana, and attribute deltas plus conditional-padding flags.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "spec": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
-                    },
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "group": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "default": 1,
-                        "description": "1-based socket group index in spec.skills to rank supports for."
-                    },
-                    "replace_gem": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional 1-based gem index inside the socket group to replace (default: append new slot)."
-                    },
-                    "milestone": {
-                        "type": "string",
-                        "description": "Optional milestone checkpoint override (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "weapon_set": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 3,
-                        "description": "Optional weapon set override (1, 2, or 3)."
-                    },
-                    "metric": {
-                        "type": "string",
-                        "enum": ["combined_dps", "full_dps", "total_dps", "total_dot_dps"],
-                        "default": "combined_dps",
-                        "description": "Primary DPS metric used to rank candidate supports."
-                    },
-                    "top": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 25,
-                        "description": "Maximum number of ranked supports returned (0 = return all evaluated)."
-                    },
-                    "candidate_supports": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional explicit list of support gameId(s) to evaluate."
-                    },
-                    "include_same_family": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Include supports already in the group or sharing a gem_family with an existing support."
-                    },
-                    "exclude_conditional": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Exclude conditional-padding supports instead of merely flagging them."
-                    },
-                    "exclude_unverified": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Exclude supports with unsupported stat lines in PoB2 coverage."
-                    },
-                    "level": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional support gem level override."
-                    },
-                    "quality": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "default": 0,
-                        "description": "Support gem quality."
-                    },
-                    "request_timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional per-request worker RPC timeout override in seconds."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "sensitivity".to_string(),
-            description: "Run fixed-probe Tier A affix sensitivity analysis using the persistent PoB2 worker to produce ranked offensive and defensive gear stat weights.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "spec": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
-                    },
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "milestone": {
-                        "type": "string",
-                        "description": "Optional milestone checkpoint override (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "weapon_set": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 3,
-                        "description": "Optional weapon set override (1, 2, or 3)."
-                    },
-                    "group": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional 1-based main socket group index."
-                    },
-                    "sort": {
-                        "type": "string",
-                        "enum": ["combined", "offence", "defence"],
-                        "default": "combined",
-                        "description": "Primary sort order for sensitivity probes."
-                    },
-                    "use_full_dps": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Score against build-wide FullDPS (true) or socket-group CombinedDPS (false)."
-                    },
-                    "request_timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional per-request worker RPC timeout override in seconds."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "synergy".to_string(),
-            description: "Run saved SQLite/FTS5 synergy queries pairing enablers and payoffs across gems, supports, uniques, ascendancies, and passives, defaulting strictly to full PoB2 parse coverage.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "mechanic": {
-                        "type": "string",
-                        "description": "Optional mechanic term or saved query ID (e.g. bleed, poison, freeze, armour-break, frenzy-charge, thorns). Omit to scan all saved mechanics."
-                    },
-                    "include_unverified": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Include entities whose PoB2 coverage is partial, none, or no_lines."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "default": 20,
-                        "description": "Maximum number of ranked enabler-payoff synergy pairs to return."
-                    },
-                    "db": {
-                        "type": "string",
-                        "description": "Optional override path to SQLite mechanics index (defaults to data/poe2.db)."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "radar".to_string(),
-            description: "Check Softcore Trade build popularity and Currency Exchange pricing via optional poe.ninja endpoints with clean offline/snapshot fallback and local data/poe2.db cross-referencing.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "league": {
+                    }),
+                ),
+                p_str(
+                    "class",
+                    "Optional class or ascendancy name/ID to apply overridePairs (e.g. Shadow, Duelist, Witch3b).",
+                ),
+                p_db(),
+            ],
+            &["id_or_name"],
+        ),
+        tool_def(
+            "eval",
+            "Evaluate a BuildSpec (.toml/.json), PoB2 XML (file or inline), PoB2 share code, or character profile against the persistent headless PathOfBuilding-PoE2 engine, returning full outputs, warnings, and coverage flags.",
+            [
+                p_build("input"),
+                p_char(),
+                p_milestone(MILESTONE_CONTEXT_DESC),
+                p_int_range(
+                    "weapon_set",
+                    1,
+                    3,
+                    "Optional weapon set to evaluate (1, 2, or 3).",
+                ),
+                p_int(
+                    "main_socket_group",
+                    1,
+                    None,
+                    "Optional 1-based main socket group index to evaluate.",
+                ),
+                p_timeout(),
+            ],
+            &[],
+        ),
+        tool_def(
+            "check_tree",
+            "Validate a build's passive tree against all 8 PoE 2 v1.0 legality rules (connectivity, global nodes, point/weapon-set budgets, Weapon Set 3 grant, ascendancy points, unlockConstraint gates, choices, item-granted nodes).",
+            [
+                p_build("spec"),
+                p_char(),
+                p_milestone(MILESTONE_CONTEXT_DESC),
+                p_bool(
+                    "strict_ws_pool",
+                    false,
+                    "Opt in to Rule 3 strict_ws_pool check (m <= max(0, level - 1 + E)).",
+                ),
+            ],
+            &[],
+        ),
+        tool_def(
+            "audit",
+            "Run the 6-pass Anti-PoB-Warrior guardrail audit (tree legality precondition, model coverage, honest uptime config, starter-gear gate, survivability floors, multi-weapon-set resources, and playability) using the persistent PoB2 worker.",
+            [
+                p_build("spec"),
+                p_char(),
+                p_profile(
+                    "Optional guardrail profile override (defaults to spec.meta.profile or balanced).",
+                ),
+                p_milestone(MILESTONE_OVERRIDE_DESC),
+                p_bool("strict_ws_pool", false, STRICT_WS_POOL_DESC),
+                p_timeout(),
+            ],
+            &[],
+        ),
+        tool_def(
+            "export",
+            "Export a PoB2 share code and strict GGG .build v1 milestone files (with optional WSL2 Windows BuildPlanner installation).",
+            [
+                p_build("spec"),
+                p_char(),
+                p_str(
+                    "out",
+                    "Optional output directory override (defaults to builds/<slug>/export/).",
+                ),
+                p_bool(
+                    "install",
+                    false,
+                    "Copy exported .build files to the Windows BuildPlanner directory via /mnt/c.",
+                ),
+                p_bool(
+                    "create",
+                    false,
+                    "Allow install to create the BuildPlanner directory if it does not exist yet.",
+                ),
+                p_str(
+                    "install_dir",
+                    "Explicit target directory override for install.",
+                ),
+                p_strs(
+                    "milestones",
+                    "Optional list of specific milestones to stage (act1, act3, act6, early-maps, endgame).",
+                ),
+                p_bool(
+                    "unified_level_interval",
+                    false,
+                    "Emit a single unified .build file using level_interval spans instead of one file per milestone.",
+                ),
+                p_str(
+                    "link",
+                    "Optional reference URL written into the GGG .build link field.",
+                ),
+                p_bool(
+                    "strict_ws_pool",
+                    false,
+                    "Opt in to Rule 3 strict_ws_pool check when deriving milestone prefix trees.",
+                ),
+            ],
+            &[],
+        ),
+        tool_def(
+            "item_eval",
+            "Compare a candidate item (file path, raw inline item text, or Windows clipboard) against a build across every active weapon set via PoB2's item parser and Tier A deltas, surfacing unparsed/partial lines.",
+            [
+                p_build("build"),
+                p_char(),
+                p_str(
+                    "item",
+                    "Path to a file containing raw PoE 2 / PoB2 item text (mutually exclusive with item_text and clipboard).",
+                ),
+                p_str(
+                    "item_text",
+                    "Raw PoE 2 / PoB2 item text passed inline (mutually exclusive with item and clipboard).",
+                ),
+                p_bool(
+                    "clipboard",
+                    false,
+                    "Read raw item text from the Windows clipboard via WSL2 powershell.exe (mutually exclusive with item and item_text).",
+                ),
+                p_str(
+                    "slot",
+                    "Optional explicit PoB2 equipment slot override (e.g. \"Helmet\", \"Ring 2\", \"Weapon 1 Swap\").",
+                ),
+                p_milestone(MILESTONE_OVERRIDE_DESC),
+                p_timeout(),
+            ],
+            &[],
+        ),
+        tool_def(
+            "death_log",
+            "Append a structured death record to builds/<slug>/deaths.jsonl and map it against Pass 4 survivability floors (reusing cached audit data or the persistent PoB2 worker).",
+            [
+                p_build("build"),
+                p_char(),
+                p_enum(
+                    "damage_type",
+                    &[
+                        "physical",
+                        "fire",
+                        "cold",
+                        "lightning",
+                        "chaos",
+                        "elemental",
+                        "bleed",
+                        "poison",
+                        "ignite",
+                        "freeze",
+                        "stun",
+                        "mixed",
+                        "unknown",
+                    ],
+                    None,
+                    "Fatal damage type (also accepts CLI aliases like phys, light, elem, bleeding, burn).",
+                ),
+                p_enum(
+                    "kind",
+                    &["hit", "dot"],
+                    None,
+                    "Damage delivery kind ('hit' or 'dot').",
+                ),
+                p_str1(
+                    "source",
+                    "Source of the lethal hit or DoT (e.g. \"Pinnacle Boss Slam\").",
+                ),
+                p_strs("area_mods", "Optional active area/map modifiers."),
+                p_str("notes", "Optional free-form notes about the death."),
+                p_profile(PROFILE_OVERRIDE_DESC),
+                p_milestone(MILESTONE_OVERRIDE_DESC),
+                p_str(
+                    "slug",
+                    "Optional build slug override used for builds/<slug>/deaths.jsonl.",
+                ),
+                p_str(
+                    "audit_file",
+                    "Optional path to a saved poe2lab audit --json report to cross-reference Pass 4 floors.",
+                ),
+                p_str(
+                    "log_file",
+                    "Optional override for the output JSONL file path (defaults to builds/<slug>/deaths.jsonl).",
+                ),
+                p_bool(
+                    "no_eval",
+                    false,
+                    "Skip live PoB2 Pass 4 evaluation when no cached audit JSON exists (map against profile floors only).",
+                ),
+                p_timeout(),
+            ],
+            &["damage_type", "kind", "source"],
+        ),
+        tool_def(
+            "solve_tree",
+            "Solve a legal PoE 2 v1.0 passive tree (Ascendancy -> KMB Steiner backbone -> Greedy path-bundle fill -> Generic attributes -> optional Weapon-Set split) using the persistent PoB2 worker.",
+            solve_tree_props,
+            &[],
+        ),
+        tool_def(
+            "optimize",
+            "Run the full M5 optimization pipeline (Ascendancy -> Steiner backbone -> Greedy fill -> Attributes -> Weapon-Set split -> Anoint proposal -> Tier C 6-pass audit in starter & target gear) using the persistent PoB2 worker.",
+            optimize_props,
+            &[],
+        ),
+        tool_def(
+            "supports",
+            "Rank PoB2-compatible support gems for a socket group via Tier B mutations using the persistent PoB2 worker, reporting exact DPS, Spirit, Mana, and attribute deltas plus conditional-padding flags.",
+            [
+                p_build("spec"),
+                p_char(),
+                p_int(
+                    "group",
+                    1,
+                    Some(1),
+                    "1-based socket group index in spec.skills to rank supports for.",
+                ),
+                p_int(
+                    "replace_gem",
+                    1,
+                    None,
+                    "Optional 1-based gem index inside the socket group to replace (default: append new slot).",
+                ),
+                p_milestone(MILESTONE_OVERRIDE_DESC),
+                p_int_range(
+                    "weapon_set",
+                    1,
+                    3,
+                    "Optional weapon set override (1, 2, or 3).",
+                ),
+                p_enum(
+                    "metric",
+                    &["combined_dps", "full_dps", "total_dps", "total_dot_dps"],
+                    Some("combined_dps"),
+                    "Primary DPS metric used to rank candidate supports.",
+                ),
+                p_int(
+                    "top",
+                    0,
+                    Some(25),
+                    "Maximum number of ranked supports returned (0 = return all evaluated).",
+                ),
+                p_strs(
+                    "candidate_supports",
+                    "Optional explicit list of support gameId(s) to evaluate.",
+                ),
+                p_bool(
+                    "include_same_family",
+                    false,
+                    "Include supports already in the group or sharing a gem_family with an existing support.",
+                ),
+                p_bool(
+                    "exclude_conditional",
+                    false,
+                    "Exclude conditional-padding supports instead of merely flagging them.",
+                ),
+                p_bool(
+                    "exclude_unverified",
+                    false,
+                    "Exclude supports with unsupported stat lines in PoB2 coverage.",
+                ),
+                p_int("level", 0, None, "Optional support gem level override."),
+                p_int("quality", 0, Some(0), "Support gem quality."),
+                p_timeout(),
+            ],
+            &[],
+        ),
+        tool_def(
+            "sensitivity",
+            "Run fixed-probe Tier A affix sensitivity analysis using the persistent PoB2 worker to produce ranked offensive and defensive gear stat weights.",
+            [
+                p_build("spec"),
+                p_char(),
+                p_milestone(MILESTONE_OVERRIDE_DESC),
+                p_int_range(
+                    "weapon_set",
+                    1,
+                    3,
+                    "Optional weapon set override (1, 2, or 3).",
+                ),
+                p_int(
+                    "group",
+                    1,
+                    None,
+                    "Optional 1-based main socket group index.",
+                ),
+                p_enum(
+                    "sort",
+                    &["combined", "offence", "defence"],
+                    Some("combined"),
+                    "Primary sort order for sensitivity probes.",
+                ),
+                p_bool(
+                    "use_full_dps",
+                    true,
+                    "Score against build-wide FullDPS (true) or socket-group CombinedDPS (false).",
+                ),
+                p_timeout(),
+            ],
+            &[],
+        ),
+        tool_def(
+            "synergy",
+            "Run saved SQLite/FTS5 synergy queries pairing enablers and payoffs across gems, supports, uniques, ascendancies, and passives, defaulting strictly to full PoB2 parse coverage.",
+            [
+                p_str(
+                    "mechanic",
+                    "Optional mechanic term or saved query ID (e.g. bleed, poison, freeze, armour-break, frenzy-charge, thorns). Omit to scan all saved mechanics.",
+                ),
+                p_bool(
+                    "include_unverified",
+                    false,
+                    "Include entities whose PoB2 coverage is partial, none, or no_lines.",
+                ),
+                p_int(
+                    "limit",
+                    1,
+                    Some(20),
+                    "Maximum number of ranked enabler-payoff synergy pairs to return.",
+                ),
+                p_db(),
+            ],
+            &[],
+        ),
+        tool_def(
+            "radar",
+            "Check Softcore Trade build popularity and Currency Exchange pricing via optional poe.ninja endpoints with clean offline/snapshot fallback and local data/poe2.db cross-referencing.",
+            [
+                (
+                    "league",
+                    json!({
                         "type": "string",
                         "default": DEFAULT_LEAGUE,
                         "description": "Target PoE 2 league name (defaults to Softcore Trade \"Conquerors of Wraeclast\")."
-                    },
-                    "skill": {
-                        "type": "string",
-                        "description": "Optional skill gem, support, class, or ascendancy filter."
-                    },
-                    "unique": {
-                        "type": "string",
-                        "description": "Optional unique item or exchange item filter."
-                    },
-                    "offline": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Force offline mode without performing HTTP requests even when built with --features radar-live."
-                    },
-                    "snapshot": {
-                        "type": "string",
-                        "description": "Optional path to a local RadarSnapshotBundle JSON file for deterministic offline inspection."
-                    },
-                    "no_cache": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Bypass local file cache when running live poe.ninja requests."
-                    },
-                    "base_url": {
-                        "type": "string",
-                        "description": "Optional override for the poe.ninja base URL (for testing or local proxy)."
-                    },
-                    "timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "default": 10,
-                        "description": "HTTP request timeout in seconds for live poe.ninja queries."
-                    },
-                    "db": {
-                        "type": "string",
-                        "description": "Optional override path to SQLite mechanics index (defaults to data/poe2.db)."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "character_list".to_string(),
-            description: "List isolated character workspaces under builds/<slug>/ along with the active character slug.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "include_archived": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Include archived character workspaces."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "character_show".to_string(),
-            description: "Inspect a character workspace (character.toml metadata, active spec path, snapshot/death/loot counts). Defaults to POE2LAB_CHAR or builds/.active when slug is omitted.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "slug": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug (defaults to POE2LAB_CHAR or builds/.active)."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "character_use".to_string(),
-            description: "Set the active character slug in builds/.active.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "slug": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Character slug to activate."
-                    }
-                },
-                "required": ["slug"],
-                "additionalProperties": false
-            }),
-        },
-        ToolDefinition {
-            name: "snapshot_diff".to_string(),
-            description: "Evaluate two character specs/snapshots (defaulting to live vs planned) via the persistent PoB2 worker and return exact DPS, EHP, Max Hit, Spirit, Mana, passive node (resolved via PassiveGraph), gem, and item slot diffs.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "char": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
-                    },
-                    "from": {
-                        "type": "string",
-                        "description": "Baseline endpoint (`live`, `planned`, snapshot ID, or build path; defaults to `live`)."
-                    },
-                    "to": {
-                        "type": "string",
-                        "description": "Target endpoint (`planned`, `live`, snapshot ID, or build path; defaults to `planned`)."
-                    },
-                    "milestone": {
-                        "type": "string",
-                        "description": "Optional milestone override applied to both builds (act1, act3, act6, early-maps, endgame)."
-                    },
-                    "request_timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional per-request worker RPC timeout override in seconds."
-                    }
-                },
-                "additionalProperties": false
-            }),
-        },
+                    }),
+                ),
+                p_str(
+                    "skill",
+                    "Optional skill gem, support, class, or ascendancy filter.",
+                ),
+                p_str("unique", "Optional unique item or exchange item filter."),
+                p_bool(
+                    "offline",
+                    false,
+                    "Force offline mode without performing HTTP requests even when built with --features radar-live.",
+                ),
+                p_str(
+                    "snapshot",
+                    "Optional path to a local RadarSnapshotBundle JSON file for deterministic offline inspection.",
+                ),
+                p_bool(
+                    "no_cache",
+                    false,
+                    "Bypass local file cache when running live poe.ninja requests.",
+                ),
+                p_str(
+                    "base_url",
+                    "Optional override for the poe.ninja base URL (for testing or local proxy).",
+                ),
+                p_int(
+                    "timeout_secs",
+                    1,
+                    Some(10),
+                    "HTTP request timeout in seconds for live poe.ninja queries.",
+                ),
+                p_db(),
+            ],
+            &[],
+        ),
+        tool_def(
+            "character_list",
+            "List isolated character workspaces under builds/<slug>/ along with the active character slug.",
+            [p_bool(
+                "include_archived",
+                false,
+                "Include archived character workspaces.",
+            )],
+            &[],
+        ),
+        tool_def(
+            "character_show",
+            "Inspect a character workspace (character.toml metadata, active spec path, snapshot/death/loot counts). Defaults to POE2LAB_CHAR or builds/.active when slug is omitted.",
+            [p_str1(
+                "slug",
+                "Optional character slug (defaults to POE2LAB_CHAR or builds/.active).",
+            )],
+            &[],
+        ),
+        tool_def(
+            "character_use",
+            "Set the active character slug in builds/.active.",
+            [p_str1("slug", "Character slug to activate.")],
+            &["slug"],
+        ),
+        tool_def(
+            "snapshot_diff",
+            "Evaluate two character specs/snapshots (defaulting to live vs planned) via the persistent PoB2 worker and return exact DPS, EHP, Max Hit, Spirit, Mana, passive node (resolved via PassiveGraph), gem, and item slot diffs.",
+            [
+                p_char(),
+                p_str(
+                    "from",
+                    "Baseline endpoint (`live`, `planned`, snapshot ID, or build path; defaults to `live`).",
+                ),
+                p_str(
+                    "to",
+                    "Target endpoint (`planned`, `live`, snapshot ID, or build path; defaults to `planned`).",
+                ),
+                p_milestone(
+                    "Optional milestone override applied to both builds (act1, act3, act6, early-maps, endgame).",
+                ),
+                p_timeout(),
+            ],
+            &[],
+        ),
     ]
 }
-
-// ---------------------------------------------------------------------------
-// Tool dispatch
-// ---------------------------------------------------------------------------
 
 pub fn dispatch_tool(
     ctx: &mut ToolExecutionContext<'_>,
@@ -1850,10 +1600,6 @@ pub fn dispatch_tool(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Concrete tool executors wrapping src/lib.rs services directly
-// ---------------------------------------------------------------------------
-
 fn execute_check_tree(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
@@ -1871,30 +1617,6 @@ fn execute_check_tree(
     )
 }
 
-fn canonical_milestone_index(milestone: &str) -> Option<usize> {
-    let target = milestone.trim();
-    CANONICAL_MILESTONES
-        .iter()
-        .position(|&m| m.eq_ignore_ascii_case(target))
-}
-
-fn has_sibling_milestone_override(base_path: &Path, milestone: &str) -> bool {
-    let Some(parent) = base_path.parent() else {
-        return false;
-    };
-    let stem = base_path.file_stem().and_then(|s| s.to_str());
-    let mut candidates = Vec::new();
-    if let Some(s) = stem.filter(|s| !s.is_empty()) {
-        candidates.push(parent.join(format!("{s}.{milestone}.toml")));
-        candidates.push(parent.join(format!("{s}.{milestone}.json")));
-    }
-    if stem != Some("spec") {
-        candidates.push(parent.join(format!("spec.{milestone}.toml")));
-        candidates.push(parent.join(format!("spec.{milestone}.json")));
-    }
-    candidates.into_iter().any(|p| p.is_file())
-}
-
 fn execute_audit(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
@@ -1908,29 +1630,14 @@ fn execute_audit(
         Some(ctx.paths),
     )?;
 
-    if let Some(req_milestone) = effective_milestone.as_deref() {
-        match loaded.format {
-            InputFormat::BuildSpecToml | InputFormat::BuildSpecJson => {
-                let src_path = Path::new(&loaded.source);
-                if src_path.is_file() && !has_sibling_milestone_override(src_path, req_milestone) {
-                    let base_spec = BuildSpec::from_file(src_path)?;
-                    loaded.spec.meta.milestone = base_spec.meta.milestone;
-                }
-            }
-            InputFormat::Pob2Xml | InputFormat::ShareCode => {
-                let milestones = ctx.ensure_milestones()?;
-                if let (Some(req_pos), Some(end_pos)) = (
-                    canonical_milestone_index(req_milestone),
-                    canonical_milestone_index("endgame"),
-                ) && req_pos < end_pos
-                    && let Ok(target_profile) = milestones.get(req_milestone)
-                    && loaded.spec.character.level > target_profile.level
-                {
-                    loaded.spec.meta.milestone = "endgame".to_string();
-                }
-            }
-        }
-    }
+    let milestones = ctx.ensure_milestones()?;
+    apply_requested_milestone_if_needed(
+        &mut loaded.spec,
+        loaded.format,
+        Some(Path::new(&loaded.source)),
+        milestones,
+        effective_milestone.as_deref(),
+    )?;
 
     let opts = AuditOptions {
         profile: effective_profile,
@@ -1941,30 +1648,21 @@ fn execute_audit(
 
     ctx.ensure_audit_resources()?;
     ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
-        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-        let graph = cache.graph.as_ref().expect("graph ensured");
-        let db = &cache.default_db.as_ref().expect("default db ensured").db;
-        let keys = cache.keys.as_ref().expect("keys ensured");
-        let milestones = cache.milestones.as_ref().expect("milestones ensured");
-        let guardrails = cache.guardrails.as_ref().expect("guardrails ensured");
-        let starter_profiles = cache
-            .starter_profiles
-            .as_ref()
-            .expect("starter profiles ensured");
+        let r = cache.audit_resources();
         let audit_ctx = AuditContext {
-            upstream: cache.upstream.as_ref(),
-            export_index: cache.export_index.as_ref(),
+            upstream: r.upstream,
+            export_index: r.export_index,
             skip_milestone_db_verify: false,
         };
         audit_spec_with_eval_and_context(
             paths,
-            sup,
-            graph,
-            db,
-            keys,
-            milestones,
-            guardrails,
-            starter_profiles,
+            r.sup,
+            r.graph,
+            r.db,
+            r.keys,
+            r.milestones,
+            r.guardrails,
+            r.starter_profiles,
             loaded.source,
             loaded.format,
             &loaded.spec,
@@ -2116,25 +1814,16 @@ fn execute_solve_tree(
 
     ctx.ensure_audit_resources()?;
     ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
-        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-        let graph = cache.graph.as_ref().expect("graph ensured");
-        let db = &cache.default_db.as_ref().expect("default db ensured").db;
-        let keys = cache.keys.as_ref().expect("keys ensured");
-        let milestones = cache.milestones.as_ref().expect("milestones ensured");
-        let guardrails = cache.guardrails.as_ref().expect("guardrails ensured");
-        let starter_profiles = cache
-            .starter_profiles
-            .as_ref()
-            .expect("starter profiles ensured");
+        let r = cache.audit_resources();
         solve_tree_with_supervisor(
             paths,
-            sup,
-            graph,
-            db,
-            keys,
-            milestones,
-            guardrails,
-            starter_profiles,
+            r.sup,
+            r.graph,
+            r.db,
+            r.keys,
+            r.milestones,
+            r.guardrails,
+            r.starter_profiles,
             loaded.source,
             loaded.format,
             &loaded.spec,
@@ -2200,25 +1889,16 @@ fn execute_optimize(
 
     ctx.ensure_audit_resources()?;
     ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
-        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-        let graph = cache.graph.as_ref().expect("graph ensured");
-        let db = &cache.default_db.as_ref().expect("default db ensured").db;
-        let keys = cache.keys.as_ref().expect("keys ensured");
-        let milestones = cache.milestones.as_ref().expect("milestones ensured");
-        let guardrails = cache.guardrails.as_ref().expect("guardrails ensured");
-        let starter_profiles = cache
-            .starter_profiles
-            .as_ref()
-            .expect("starter profiles ensured");
+        let r = cache.audit_resources();
         optimize_spec_with_supervisor(
             paths,
-            sup,
-            graph,
-            db,
-            keys,
-            milestones,
-            guardrails,
-            starter_profiles,
+            r.sup,
+            r.graph,
+            r.db,
+            r.keys,
+            r.milestones,
+            r.guardrails,
+            r.starter_profiles,
             loaded.source,
             loaded.format,
             &loaded.spec,

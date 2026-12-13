@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::character::store::is_windows_reserved_device_name;
 use crate::guardrails::{MilestonesFile, canonical_milestone_rank};
 use crate::tree::{PassiveGraph, TreeValidationReport};
 
@@ -59,8 +60,6 @@ pub fn resolve_milestones_to_stage(
                 out.push(trimmed.to_string());
             }
         }
-        // Sort canonically so out-of-order `--milestone` flags never scramble progression or
-        // collapse `UnifiedLevelInterval` level spans (`docs/AUDIT.md` M16).
         out.sort_by_key(|m| canonical_milestone_rank(m));
         return Ok(out);
     }
@@ -114,36 +113,6 @@ pub fn sanitize_filename_component(raw: &str) -> String {
         return format!("build-{collapsed}");
     }
     collapsed.to_string()
-}
-
-fn is_windows_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
 }
 
 /// Human-friendly milestone title for `.build` `name` headers.

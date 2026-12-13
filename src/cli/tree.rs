@@ -5,9 +5,7 @@ use clap::Args;
 
 use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
-use crate::tree::{PassiveGraph, check_tree};
-
-pub use crate::tree::CheckTreeCliReport;
+use crate::tree::{CheckTreeCliReport, PassiveGraph, check_tree};
 
 #[derive(Debug, Args)]
 pub struct CheckTreeArgs {

@@ -25,46 +25,6 @@ pub const PARITY_ABS_TOL: f64 = 1e-9;
 const NESTED_PLAYER_STATS: &[&str] = &["MainHandAccuracy", "OffHandAccuracy"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutputKeyInfo {
-    pub value_type: String,
-    pub always_present: bool,
-    pub present_in: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GuardrailKeyGroups {
-    pub pass4_survivability: Vec<String>,
-    pub pass5_resources: Vec<String>,
-    pub offence_and_optimizer: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutputKeysManifest {
-    pub schema_version: u32,
-    pub upstream: UpstreamPins,
-    pub pob2_version: String,
-    pub tree_version: String,
-    pub evaluations: Vec<String>,
-    pub total_keys: usize,
-    pub common_keys_count: usize,
-    pub guardrail_keys: GuardrailKeyGroups,
-    pub keys: BTreeMap<String, OutputKeyInfo>,
-}
-
-impl OutputKeysManifest {
-    pub fn load_from_file(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("failed to read output keys manifest {}", path.display()))?;
-        serde_json::from_str(&text)
-            .with_context(|| format!("failed to parse output keys manifest {}", path.display()))
-    }
-
-    pub fn contains_key(&self, key: &str) -> bool {
-        self.keys.contains_key(key)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageSummary {
     pub total_passives: usize,
     pub passive_issues: usize,
@@ -115,6 +75,52 @@ pub struct OutputDiff {
     pub rel_delta: Option<f64>,
 }
 
+impl OutputDiff {
+    fn added(key: impl Into<String>, actual: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            kind: DiffKind::Added,
+            expected: None,
+            actual: Some(actual.into()),
+            rel_delta: None,
+        }
+    }
+
+    fn removed(key: impl Into<String>, expected: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            kind: DiffKind::Removed,
+            expected: Some(expected.into()),
+            actual: None,
+            rel_delta: None,
+        }
+    }
+
+    fn changed(
+        key: impl Into<String>,
+        expected: Option<String>,
+        actual: Option<String>,
+        rel_delta: Option<f64>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            kind: DiffKind::Changed,
+            expected,
+            actual,
+            rel_delta,
+        }
+    }
+
+    fn changed_values(
+        key: impl Into<String>,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+        rel_delta: Option<f64>,
+    ) -> Self {
+        Self::changed(key, Some(expected.into()), Some(actual.into()), rel_delta)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerStatMismatch {
     pub stat: String,
@@ -163,6 +169,33 @@ pub struct FixtureRegressResult {
     pub error: Option<String>,
 }
 
+impl FixtureRegressResult {
+    fn new(fixture: String, baseline_path: String) -> Self {
+        Self {
+            fixture,
+            input_format: None,
+            ok: false,
+            baseline_path,
+            baseline_status: BaselineStatus::Error,
+            baseline_pob2_rev: None,
+            load_ms: 0,
+            eval_ms: 0,
+            output_key_count: 0,
+            diffs: Vec::new(),
+            player_stat_parity: None,
+            minion_stat_parity: None,
+            error: None,
+        }
+    }
+
+    fn fail(mut self, status: BaselineStatus, error: impl Into<String>) -> Self {
+        self.ok = false;
+        self.baseline_status = status;
+        self.error = Some(error.into());
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegressReport {
     pub ok: bool,
@@ -195,132 +228,12 @@ impl Default for RegressOptions {
     }
 }
 
-/// Build an [`OutputKeysManifest`] from a set of named `(label, EvalOutput)` runs.
-pub fn build_output_keys_manifest(
-    upstream: UpstreamPins,
-    worker: &HelloFrame,
-    runs: &[(&str, &EvalOutput)],
-) -> OutputKeysManifest {
-    let mut keys: BTreeMap<String, OutputKeyInfo> = BTreeMap::new();
-    let total_runs = runs.len();
-
-    for &(label, eval) in runs {
-        for (k, v) in &eval.outputs {
-            let vtype = match v {
-                OutputScalar::Bool(_) => "bool",
-                OutputScalar::Number(_) => "number",
-                OutputScalar::String(_) => "string",
-            };
-            let entry = keys.entry(k.clone()).or_insert_with(|| OutputKeyInfo {
-                value_type: vtype.to_string(),
-                always_present: false,
-                present_in: Vec::new(),
-            });
-            if !entry.present_in.iter().any(|s| s == label) {
-                entry.present_in.push(label.to_string());
-            }
-        }
-        for k in eval.non_finite_outputs.keys() {
-            let entry = keys.entry(k.clone()).or_insert_with(|| OutputKeyInfo {
-                value_type: "number".to_string(),
-                always_present: false,
-                present_in: Vec::new(),
-            });
-            if !entry.present_in.iter().any(|s| s == label) {
-                entry.present_in.push(label.to_string());
-            }
-        }
-    }
-
-    let mut common_keys_count = 0usize;
-    for info in keys.values_mut() {
-        info.always_present = total_runs > 0 && info.present_in.len() == total_runs;
-        if info.always_present {
-            common_keys_count += 1;
-        }
-    }
-
-    let pass4 = [
-        "PhysicalMaximumHitTaken",
-        "FireMaximumHitTaken",
-        "ColdMaximumHitTaken",
-        "LightningMaximumHitTaken",
-        "ChaosMaximumHitTaken",
-        "FireResist",
-        "ColdResist",
-        "LightningResist",
-        "ChaosResist",
-        "FireResistOverCap",
-        "ColdResistOverCap",
-        "LightningResistOverCap",
-        "ChaosResistOverCap",
-        "MissingFireResist",
-        "MissingColdResist",
-        "MissingLightningResist",
-        "MissingChaosResist",
-        "PhysicalEnemyDamage",
-        "FireEnemyDamage",
-        "ColdEnemyDamage",
-        "LightningEnemyDamage",
-        "ChaosEnemyDamage",
-        "TotalEHP",
-        "Life",
-        "EnergyShield",
-        "Armour",
-        "Evasion",
-        "LifeRegenRecovery",
-        "EnergyShieldRegenRecovery",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-
-    let pass5 = [
-        "Spirit",
-        "SpiritUnreserved",
-        "Mana",
-        "ManaUnreserved",
-        "Str",
-        "Dex",
-        "Int",
-        "ReqStr",
-        "ReqDex",
-        "ReqInt",
-        "ManaPerSecondCost",
-        "ManaRegenRecovery",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-
-    let offence = [
-        "FullDPS",
-        "CombinedDPS",
-        "TotalDPS",
-        "TotalDotDPS",
-        "AverageDamage",
-        "Speed",
-        "CritChance",
-        "CritMultiplier",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-
-    OutputKeysManifest {
-        schema_version: 1,
-        upstream,
-        pob2_version: worker.pob2_version.clone(),
-        tree_version: worker.tree_version.clone(),
-        evaluations: runs.iter().map(|(l, _)| (*l).to_string()).collect(),
-        total_keys: keys.len(),
-        common_keys_count,
-        guardrail_keys: GuardrailKeyGroups {
-            pass4_survivability: pass4,
-            pass5_resources: pass5,
-            offence_and_optimizer: offence,
-        },
-        keys,
+fn rel_delta(actual: f64, expected: f64) -> f64 {
+    let scale = actual.abs().max(expected.abs());
+    if scale > 0.0 {
+        (actual - expected).abs() / scale
+    } else {
+        0.0
     }
 }
 
@@ -385,24 +298,30 @@ fn parse_embedded_build_stats_inner(
                     depth_in_build = 1;
                 } else if in_build {
                     depth_in_build += 1;
-                    if want_player && tag == "PlayerStat" {
-                        extract_player_stat_attrs(e, &reader, &mut player_stats)?;
-                    } else if want_minion && tag == "MinionStat" {
-                        extract_player_stat_attrs(e, &reader, &mut minion_stats)?;
-                    }
+                    record_embedded_stat_tag(
+                        tag,
+                        e,
+                        &reader,
+                        want_player,
+                        want_minion,
+                        &mut player_stats,
+                        &mut minion_stats,
+                    )?;
                 }
             }
-            Ok(Event::Empty(ref e)) => {
-                if in_build {
-                    let name = e.name();
-                    let tag = std::str::from_utf8(name.as_ref())
-                        .context("invalid UTF-8 XML tag while reading embedded Build stats")?;
-                    if want_player && tag == "PlayerStat" {
-                        extract_player_stat_attrs(e, &reader, &mut player_stats)?;
-                    } else if want_minion && tag == "MinionStat" {
-                        extract_player_stat_attrs(e, &reader, &mut minion_stats)?;
-                    }
-                }
+            Ok(Event::Empty(ref e)) if in_build => {
+                let name = e.name();
+                let tag = std::str::from_utf8(name.as_ref())
+                    .context("invalid UTF-8 XML tag while reading embedded Build stats")?;
+                record_embedded_stat_tag(
+                    tag,
+                    e,
+                    &reader,
+                    want_player,
+                    want_minion,
+                    &mut player_stats,
+                    &mut minion_stats,
+                )?;
             }
             Ok(Event::End(_)) => {
                 if in_build {
@@ -422,6 +341,23 @@ fn parse_embedded_build_stats_inner(
     }
 
     Ok((player_stats, minion_stats))
+}
+
+fn record_embedded_stat_tag(
+    tag: &str,
+    e: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+    want_player: bool,
+    want_minion: bool,
+    player_stats: &mut BTreeMap<String, String>,
+    minion_stats: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    if want_player && tag == "PlayerStat" {
+        extract_player_stat_attrs(e, reader, player_stats)?;
+    } else if want_minion && tag == "MinionStat" {
+        extract_player_stat_attrs(e, reader, minion_stats)?;
+    }
+    Ok(())
 }
 
 fn extract_player_stat_attrs(
@@ -501,73 +437,73 @@ fn verify_stat_map_parity(
     let mut checked = 0usize;
     let mut skipped_nested = Vec::new();
     let mut mismatches = Vec::new();
+    let mut push_mismatch = |stat: &str,
+                             expected: &str,
+                             worker_value: Option<String>,
+                             rel: Option<f64>,
+                             reason: &str| {
+        mismatches.push(PlayerStatMismatch {
+            stat: stat.to_string(),
+            embedded_value: expected.to_string(),
+            worker_value,
+            rel_delta: rel,
+            reason: reason.to_string(),
+        });
+    };
 
     for (stat, raw_expected) in embedded {
         if let Some(actual_scalar) = outputs.and_then(|m| m.get(stat)) {
             checked += 1;
             match actual_scalar {
-                OutputScalar::Number(actual_num) => {
-                    match parse_lua_number(raw_expected) {
-                        Some(expected_num) => {
-                            if !values_match_6_sig_figs(*actual_num, expected_num) {
-                                let scale = actual_num.abs().max(expected_num.abs());
-                                let rel = if scale > 0.0 {
-                                    Some((actual_num - expected_num).abs() / scale)
-                                } else {
-                                    Some(0.0)
-                                };
-                                mismatches.push(PlayerStatMismatch {
-                                    stat: stat.clone(),
-                                    embedded_value: raw_expected.clone(),
-                                    worker_value: Some(actual_num.to_string()),
-                                    rel_delta: rel,
-                                    reason: "numeric value differs beyond 6 significant figures"
-                                        .to_string(),
-                                });
-                            }
-                        }
-                        None => {
-                            mismatches.push(PlayerStatMismatch {
-                            stat: stat.clone(),
-                            embedded_value: raw_expected.clone(),
-                            worker_value: Some(actual_num.to_string()),
-                            rel_delta: None,
-                            reason: "embedded stat value is not numeric while worker output is numeric".to_string(),
-                        });
+                OutputScalar::Number(actual_num) => match parse_lua_number(raw_expected) {
+                    Some(expected_num) => {
+                        if !values_match_6_sig_figs(*actual_num, expected_num) {
+                            push_mismatch(
+                                stat,
+                                raw_expected,
+                                Some(actual_num.to_string()),
+                                Some(rel_delta(*actual_num, expected_num)),
+                                "numeric value differs beyond 6 significant figures",
+                            );
                         }
                     }
-                }
+                    None => push_mismatch(
+                        stat,
+                        raw_expected,
+                        Some(actual_num.to_string()),
+                        None,
+                        "embedded stat value is not numeric while worker output is numeric",
+                    ),
+                },
                 OutputScalar::Bool(actual_bool) => {
                     let expected_bool = raw_expected.eq_ignore_ascii_case("true");
-                    if !raw_expected.eq_ignore_ascii_case("true")
-                        && !raw_expected.eq_ignore_ascii_case("false")
-                    {
-                        mismatches.push(PlayerStatMismatch {
-                            stat: stat.clone(),
-                            embedded_value: raw_expected.clone(),
-                            worker_value: Some(actual_bool.to_string()),
-                            rel_delta: None,
-                            reason: "type mismatch (expected bool)".to_string(),
-                        });
+                    if !expected_bool && !raw_expected.eq_ignore_ascii_case("false") {
+                        push_mismatch(
+                            stat,
+                            raw_expected,
+                            Some(actual_bool.to_string()),
+                            None,
+                            "type mismatch (expected bool)",
+                        );
                     } else if *actual_bool != expected_bool {
-                        mismatches.push(PlayerStatMismatch {
-                            stat: stat.clone(),
-                            embedded_value: raw_expected.clone(),
-                            worker_value: Some(actual_bool.to_string()),
-                            rel_delta: None,
-                            reason: "boolean value mismatch".to_string(),
-                        });
+                        push_mismatch(
+                            stat,
+                            raw_expected,
+                            Some(actual_bool.to_string()),
+                            None,
+                            "boolean value mismatch",
+                        );
                     }
                 }
                 OutputScalar::String(actual_str) => {
                     if actual_str != raw_expected {
-                        mismatches.push(PlayerStatMismatch {
-                            stat: stat.clone(),
-                            embedded_value: raw_expected.clone(),
-                            worker_value: Some(actual_str.clone()),
-                            rel_delta: None,
-                            reason: "string value mismatch".to_string(),
-                        });
+                        push_mismatch(
+                            stat,
+                            raw_expected,
+                            Some(actual_str.clone()),
+                            None,
+                            "string value mismatch",
+                        );
                     }
                 }
             }
@@ -585,24 +521,18 @@ fn verify_stat_map_parity(
                 _ => false,
             };
             if !matches {
-                mismatches.push(PlayerStatMismatch {
-                    stat: stat.clone(),
-                    embedded_value: raw_expected.clone(),
-                    worker_value: Some(actual_nf.clone()),
-                    rel_delta: None,
-                    reason: "non-finite value mismatch".to_string(),
-                });
+                push_mismatch(
+                    stat,
+                    raw_expected,
+                    Some(actual_nf.clone()),
+                    None,
+                    "non-finite value mismatch",
+                );
             }
         } else if skipped_keys.contains(&stat.as_str()) {
             skipped_nested.push(stat.clone());
         } else {
-            mismatches.push(PlayerStatMismatch {
-                stat: stat.clone(),
-                embedded_value: raw_expected.clone(),
-                worker_value: None,
-                rel_delta: None,
-                reason: missing_reason.to_string(),
-            });
+            push_mismatch(stat, raw_expected, None, None, missing_reason);
         }
     }
 
@@ -634,108 +564,30 @@ pub fn diff_snapshots(expected: &FixtureSnapshot, actual: &FixtureSnapshot) -> V
     let mut diffs = Vec::new();
 
     if expected.weapon_set != actual.weapon_set {
-        diffs.push(OutputDiff {
-            key: "$weapon_set".to_string(),
-            kind: DiffKind::Changed,
-            expected: Some(expected.weapon_set.to_string()),
-            actual: Some(actual.weapon_set.to_string()),
-            rel_delta: None,
-        });
+        diffs.push(OutputDiff::changed_values(
+            "$weapon_set",
+            expected.weapon_set.to_string(),
+            actual.weapon_set.to_string(),
+            None,
+        ));
     }
     if expected.main_socket_group != actual.main_socket_group {
-        diffs.push(OutputDiff {
-            key: "$main_socket_group".to_string(),
-            kind: DiffKind::Changed,
-            expected: Some(expected.main_socket_group.to_string()),
-            actual: Some(actual.main_socket_group.to_string()),
-            rel_delta: None,
-        });
+        diffs.push(OutputDiff::changed_values(
+            "$main_socket_group",
+            expected.main_socket_group.to_string(),
+            actual.main_socket_group.to_string(),
+            None,
+        ));
     }
 
-    for (key, exp_val) in &expected.outputs {
-        match actual.outputs.get(key) {
-            None => {
-                if let Some(act_nf) = actual.non_finite_outputs.get(key) {
-                    diffs.push(OutputDiff {
-                        key: key.clone(),
-                        kind: DiffKind::Changed,
-                        expected: Some(format_scalar(exp_val)),
-                        actual: Some(act_nf.clone()),
-                        rel_delta: None,
-                    });
-                } else {
-                    diffs.push(OutputDiff {
-                        key: key.clone(),
-                        kind: DiffKind::Removed,
-                        expected: Some(format_scalar(exp_val)),
-                        actual: None,
-                        rel_delta: None,
-                    });
-                }
-            }
-            Some(act_val) => {
-                if let Some(diff) = compare_scalars(key, exp_val, act_val) {
-                    diffs.push(diff);
-                }
-            }
-        }
-    }
-
-    for (key, act_val) in &actual.outputs {
-        if !expected.outputs.contains_key(key) && !expected.non_finite_outputs.contains_key(key) {
-            diffs.push(OutputDiff {
-                key: key.clone(),
-                kind: DiffKind::Added,
-                expected: None,
-                actual: Some(format_scalar(act_val)),
-                rel_delta: None,
-            });
-        }
-    }
-
-    for (key, exp_nf) in &expected.non_finite_outputs {
-        match actual.non_finite_outputs.get(key) {
-            Some(act_nf) if act_nf == exp_nf => {}
-            Some(act_nf) => diffs.push(OutputDiff {
-                key: key.clone(),
-                kind: DiffKind::Changed,
-                expected: Some(exp_nf.clone()),
-                actual: Some(act_nf.clone()),
-                rel_delta: None,
-            }),
-            None => {
-                if let Some(act_val) = actual.outputs.get(key) {
-                    diffs.push(OutputDiff {
-                        key: key.clone(),
-                        kind: DiffKind::Changed,
-                        expected: Some(exp_nf.clone()),
-                        actual: Some(format_scalar(act_val)),
-                        rel_delta: None,
-                    });
-                } else {
-                    diffs.push(OutputDiff {
-                        key: key.clone(),
-                        kind: DiffKind::Removed,
-                        expected: Some(exp_nf.clone()),
-                        actual: None,
-                        rel_delta: None,
-                    });
-                }
-            }
-        }
-    }
-
-    for (key, act_nf) in &actual.non_finite_outputs {
-        if !expected.non_finite_outputs.contains_key(key) && !expected.outputs.contains_key(key) {
-            diffs.push(OutputDiff {
-                key: key.clone(),
-                kind: DiffKind::Added,
-                expected: None,
-                actual: Some(act_nf.clone()),
-                rel_delta: None,
-            });
-        }
-    }
+    diff_scalar_maps(
+        "",
+        &expected.outputs,
+        &actual.outputs,
+        Some(&expected.non_finite_outputs),
+        Some(&actual.non_finite_outputs),
+        &mut diffs,
+    );
 
     if let Some(exp_skills) = expected.skill_dps.as_deref() {
         let act_skills = actual.skill_dps.as_deref().unwrap_or(&[]);
@@ -752,6 +604,85 @@ pub fn diff_snapshots(expected: &FixtureSnapshot, actual: &FixtureSnapshot) -> V
     diffs
 }
 
+fn diff_scalar_maps(
+    prefix: &str,
+    expected: &BTreeMap<String, OutputScalar>,
+    actual: &BTreeMap<String, OutputScalar>,
+    expected_nf: Option<&BTreeMap<String, String>>,
+    actual_nf: Option<&BTreeMap<String, String>>,
+    diffs: &mut Vec<OutputDiff>,
+) {
+    let fmt_key = |k: &str| {
+        if prefix.is_empty() {
+            k.to_string()
+        } else {
+            format!("{prefix}{k}")
+        }
+    };
+
+    for (key, exp_val) in expected {
+        let full_key = fmt_key(key);
+        match actual.get(key) {
+            None => {
+                if let Some(act_nf) = actual_nf.and_then(|m| m.get(key)) {
+                    diffs.push(OutputDiff::changed_values(
+                        full_key,
+                        format_scalar(exp_val),
+                        act_nf.clone(),
+                        None,
+                    ));
+                } else {
+                    diffs.push(OutputDiff::removed(full_key, format_scalar(exp_val)));
+                }
+            }
+            Some(act_val) => {
+                if let Some(diff) = compare_scalars(&full_key, exp_val, act_val) {
+                    diffs.push(diff);
+                }
+            }
+        }
+    }
+
+    for (key, act_val) in actual {
+        if !expected.contains_key(key) && !expected_nf.is_some_and(|m| m.contains_key(key)) {
+            diffs.push(OutputDiff::added(fmt_key(key), format_scalar(act_val)));
+        }
+    }
+
+    if let (Some(exp_nf_map), Some(act_nf_map)) = (expected_nf, actual_nf) {
+        for (key, exp_nf) in exp_nf_map {
+            let full_key = fmt_key(key);
+            match act_nf_map.get(key) {
+                Some(act_nf) if act_nf == exp_nf => {}
+                Some(act_nf) => diffs.push(OutputDiff::changed_values(
+                    full_key,
+                    exp_nf.clone(),
+                    act_nf.clone(),
+                    None,
+                )),
+                None => {
+                    if let Some(act_val) = actual.get(key) {
+                        diffs.push(OutputDiff::changed_values(
+                            full_key,
+                            exp_nf.clone(),
+                            format_scalar(act_val),
+                            None,
+                        ));
+                    } else {
+                        diffs.push(OutputDiff::removed(full_key, exp_nf.clone()));
+                    }
+                }
+            }
+        }
+
+        for (key, act_nf) in act_nf_map {
+            if !exp_nf_map.contains_key(key) && !expected.contains_key(key) {
+                diffs.push(OutputDiff::added(fmt_key(key), act_nf.clone()));
+            }
+        }
+    }
+}
+
 fn diff_skill_dps(
     expected: &[SkillDpsEntry],
     actual: &[SkillDpsEntry],
@@ -760,86 +691,46 @@ fn diff_skill_dps(
     let max_len = expected.len().max(actual.len());
     for idx in 0..max_len {
         match (expected.get(idx), actual.get(idx)) {
-            (Some(e), None) => diffs.push(OutputDiff {
-                key: format!("skill_dps[{idx}]"),
-                kind: DiffKind::Removed,
-                expected: Some(format_skill_dps_entry(e)),
-                actual: None,
-                rel_delta: None,
-            }),
-            (None, Some(a)) => diffs.push(OutputDiff {
-                key: format!("skill_dps[{idx}]"),
-                kind: DiffKind::Added,
-                expected: None,
-                actual: Some(format_skill_dps_entry(a)),
-                rel_delta: None,
-            }),
+            (Some(e), None) => diffs.push(OutputDiff::removed(
+                format!("skill_dps[{idx}]"),
+                format_skill_dps_entry(e),
+            )),
+            (None, Some(a)) => diffs.push(OutputDiff::added(
+                format!("skill_dps[{idx}]"),
+                format_skill_dps_entry(a),
+            )),
             (Some(e), Some(a)) => {
                 if e.name != a.name {
-                    diffs.push(OutputDiff {
-                        key: format!("skill_dps[{idx}].name"),
-                        kind: DiffKind::Changed,
-                        expected: Some(e.name.clone()),
-                        actual: Some(a.name.clone()),
-                        rel_delta: None,
-                    });
+                    diffs.push(OutputDiff::changed_values(
+                        format!("skill_dps[{idx}].name"),
+                        e.name.clone(),
+                        a.name.clone(),
+                        None,
+                    ));
                 }
-                if !values_match_6_sig_figs(a.dps, e.dps) {
-                    let scale = a.dps.abs().max(e.dps.abs());
-                    let rel = if scale > 0.0 {
-                        Some((a.dps - e.dps).abs() / scale)
-                    } else {
-                        Some(0.0)
-                    };
-                    diffs.push(OutputDiff {
-                        key: format!("skill_dps[{idx}].dps"),
-                        kind: DiffKind::Changed,
-                        expected: Some(e.dps.to_string()),
-                        actual: Some(a.dps.to_string()),
-                        rel_delta: rel,
-                    });
+                for (field, exp_v, act_v) in [("dps", e.dps, a.dps), ("count", e.count, a.count)] {
+                    if !values_match_6_sig_figs(act_v, exp_v) {
+                        diffs.push(OutputDiff::changed_values(
+                            format!("skill_dps[{idx}].{field}"),
+                            exp_v.to_string(),
+                            act_v.to_string(),
+                            Some(rel_delta(act_v, exp_v)),
+                        ));
+                    }
                 }
-                if !values_match_6_sig_figs(a.count, e.count) {
-                    let scale = a.count.abs().max(e.count.abs());
-                    let rel = if scale > 0.0 {
-                        Some((a.count - e.count).abs() / scale)
-                    } else {
-                        Some(0.0)
-                    };
-                    diffs.push(OutputDiff {
-                        key: format!("skill_dps[{idx}].count"),
-                        kind: DiffKind::Changed,
-                        expected: Some(e.count.to_string()),
-                        actual: Some(a.count.to_string()),
-                        rel_delta: rel,
-                    });
-                }
-                if e.trigger != a.trigger {
-                    diffs.push(OutputDiff {
-                        key: format!("skill_dps[{idx}].trigger"),
-                        kind: DiffKind::Changed,
-                        expected: e.trigger.clone(),
-                        actual: a.trigger.clone(),
-                        rel_delta: None,
-                    });
-                }
-                if e.skill_part != a.skill_part {
-                    diffs.push(OutputDiff {
-                        key: format!("skill_dps[{idx}].skill_part"),
-                        kind: DiffKind::Changed,
-                        expected: e.skill_part.clone(),
-                        actual: a.skill_part.clone(),
-                        rel_delta: None,
-                    });
-                }
-                if e.source != a.source {
-                    diffs.push(OutputDiff {
-                        key: format!("skill_dps[{idx}].source"),
-                        kind: DiffKind::Changed,
-                        expected: e.source.clone(),
-                        actual: a.source.clone(),
-                        rel_delta: None,
-                    });
+                for (field, exp_opt, act_opt) in [
+                    ("trigger", &e.trigger, &a.trigger),
+                    ("skill_part", &e.skill_part, &a.skill_part),
+                    ("source", &e.source, &a.source),
+                ] {
+                    if exp_opt != act_opt {
+                        diffs.push(OutputDiff::changed(
+                            format!("skill_dps[{idx}].{field}"),
+                            exp_opt.clone(),
+                            act_opt.clone(),
+                            None,
+                        ));
+                    }
                 }
             }
             (None, None) => {}
@@ -860,75 +751,24 @@ fn diff_minion_outputs(
         (None, None) => {}
         (Some(exp_m), None) => {
             if exp_m.is_empty() {
-                diffs.push(OutputDiff {
-                    key: "minion".to_string(),
-                    kind: DiffKind::Removed,
-                    expected: Some("{}".to_string()),
-                    actual: None,
-                    rel_delta: None,
-                });
+                diffs.push(OutputDiff::removed("minion", "{}"));
             } else {
                 for (k, v) in exp_m {
-                    diffs.push(OutputDiff {
-                        key: format!("minion.{k}"),
-                        kind: DiffKind::Removed,
-                        expected: Some(format_scalar(v)),
-                        actual: None,
-                        rel_delta: None,
-                    });
+                    diffs.push(OutputDiff::removed(format!("minion.{k}"), format_scalar(v)));
                 }
             }
         }
         (None, Some(act_m)) => {
             if act_m.is_empty() {
-                diffs.push(OutputDiff {
-                    key: "minion".to_string(),
-                    kind: DiffKind::Added,
-                    expected: None,
-                    actual: Some("{}".to_string()),
-                    rel_delta: None,
-                });
+                diffs.push(OutputDiff::added("minion", "{}"));
             } else {
                 for (k, v) in act_m {
-                    diffs.push(OutputDiff {
-                        key: format!("minion.{k}"),
-                        kind: DiffKind::Added,
-                        expected: None,
-                        actual: Some(format_scalar(v)),
-                        rel_delta: None,
-                    });
+                    diffs.push(OutputDiff::added(format!("minion.{k}"), format_scalar(v)));
                 }
             }
         }
         (Some(exp_m), Some(act_m)) => {
-            for (k, exp_v) in exp_m {
-                let key = format!("minion.{k}");
-                match act_m.get(k) {
-                    None => diffs.push(OutputDiff {
-                        key,
-                        kind: DiffKind::Removed,
-                        expected: Some(format_scalar(exp_v)),
-                        actual: None,
-                        rel_delta: None,
-                    }),
-                    Some(act_v) => {
-                        if let Some(diff) = compare_scalars(&key, exp_v, act_v) {
-                            diffs.push(diff);
-                        }
-                    }
-                }
-            }
-            for (k, act_v) in act_m {
-                if !exp_m.contains_key(k) {
-                    diffs.push(OutputDiff {
-                        key: format!("minion.{k}"),
-                        kind: DiffKind::Added,
-                        expected: None,
-                        actual: Some(format_scalar(act_v)),
-                        rel_delta: None,
-                    });
-                }
-            }
+            diff_scalar_maps("minion.", exp_m, act_m, None, None, diffs);
         }
     }
 }
@@ -943,30 +783,22 @@ fn compare_scalars(
             if values_match_6_sig_figs(*a, *e) {
                 None
             } else {
-                let scale = a.abs().max(e.abs());
-                let rel = if scale > 0.0 {
-                    Some((a - e).abs() / scale)
-                } else {
-                    Some(0.0)
-                };
-                Some(OutputDiff {
-                    key: key.to_string(),
-                    kind: DiffKind::Changed,
-                    expected: Some(e.to_string()),
-                    actual: Some(a.to_string()),
-                    rel_delta: rel,
-                })
+                Some(OutputDiff::changed_values(
+                    key,
+                    e.to_string(),
+                    a.to_string(),
+                    Some(rel_delta(*a, *e)),
+                ))
             }
         }
         (OutputScalar::Bool(e), OutputScalar::Bool(a)) if e == a => None,
         (OutputScalar::String(e), OutputScalar::String(a)) if e == a => None,
-        _ => Some(OutputDiff {
-            key: key.to_string(),
-            kind: DiffKind::Changed,
-            expected: Some(format_scalar(expected)),
-            actual: Some(format_scalar(actual)),
-            rel_delta: None,
-        }),
+        _ => Some(OutputDiff::changed_values(
+            key,
+            format_scalar(expected),
+            format_scalar(actual),
+            None,
+        )),
     }
 }
 
@@ -1013,9 +845,10 @@ pub fn discover_fixtures(fixtures_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Run the regression suite across every fixture in `tests/fixtures/regress/` (or a custom directory)
-/// using a single persistent [`PobSupervisor`].
-pub fn run_regress(paths: &WorkspacePaths, opts: &RegressOptions) -> Result<RegressReport> {
+fn prepare_regress_inputs(
+    paths: &WorkspacePaths,
+    opts: &RegressOptions,
+) -> Result<(UpstreamPins, PathBuf, PathBuf, Vec<PathBuf>)> {
     let lock = paths.load_vendor_lock()?;
     let upstream = UpstreamPins::from_lock(&lock);
 
@@ -1033,7 +866,18 @@ pub fn run_regress(paths: &WorkspacePaths, opts: &RegressOptions) -> Result<Regr
         );
     }
 
-    let mut sup = PobSupervisor::new(paths.clone(), opts.boot_timeout, opts.request_timeout)?;
+    Ok((upstream, fixtures_dir, snapshots_dir, fixture_paths))
+}
+
+fn run_regress_prepared(
+    paths: &WorkspacePaths,
+    sup: &mut PobSupervisor,
+    opts: &RegressOptions,
+    upstream: UpstreamPins,
+    fixtures_dir: PathBuf,
+    snapshots_dir: PathBuf,
+    fixture_paths: Vec<PathBuf>,
+) -> RegressReport {
     let worker = sup
         .boot_info()
         .map(|b| b.hello.clone())
@@ -1044,27 +888,26 @@ pub fn run_regress(paths: &WorkspacePaths, opts: &RegressOptions) -> Result<Regr
             pob2_version: String::new(),
         });
 
-    let mut results = Vec::with_capacity(fixture_paths.len());
-    for path in &fixture_paths {
-        let res = evaluate_regression_fixture(
-            paths,
-            &mut sup,
-            path,
-            &snapshots_dir,
-            &upstream,
-            &worker,
-            opts.update_baseline,
-        );
-        results.push(res);
-    }
-
-    let _ = sup.shutdown();
+    let results: Vec<FixtureRegressResult> = fixture_paths
+        .iter()
+        .map(|path| {
+            evaluate_regression_fixture(
+                paths,
+                sup,
+                path,
+                &snapshots_dir,
+                &upstream,
+                &worker,
+                opts.update_baseline,
+            )
+        })
+        .collect();
 
     let total_fixtures = results.len();
     let passed_fixtures = results.iter().filter(|r| r.ok).count();
     let failed_fixtures = total_fixtures - passed_fixtures;
 
-    Ok(RegressReport {
+    RegressReport {
         ok: failed_fixtures == 0,
         updated_baselines: opts.update_baseline,
         fixtures_dir: fixtures_dir.display().to_string(),
@@ -1074,7 +917,46 @@ pub fn run_regress(paths: &WorkspacePaths, opts: &RegressOptions) -> Result<Regr
         passed_fixtures,
         failed_fixtures,
         fixtures: results,
-    })
+    }
+}
+
+/// Run the regression suite across every fixture in `tests/fixtures/regress/` (or a custom directory)
+/// using an already-running [`PobSupervisor`].
+pub fn run_regress_with_supervisor(
+    paths: &WorkspacePaths,
+    sup: &mut PobSupervisor,
+    opts: &RegressOptions,
+) -> Result<RegressReport> {
+    let (upstream, fixtures_dir, snapshots_dir, fixture_paths) =
+        prepare_regress_inputs(paths, opts)?;
+    Ok(run_regress_prepared(
+        paths,
+        sup,
+        opts,
+        upstream,
+        fixtures_dir,
+        snapshots_dir,
+        fixture_paths,
+    ))
+}
+
+/// Run the regression suite across every fixture in `tests/fixtures/regress/` (or a custom directory)
+/// using a single persistent [`PobSupervisor`].
+pub fn run_regress(paths: &WorkspacePaths, opts: &RegressOptions) -> Result<RegressReport> {
+    let (upstream, fixtures_dir, snapshots_dir, fixture_paths) =
+        prepare_regress_inputs(paths, opts)?;
+    let mut sup = PobSupervisor::new(paths.clone(), opts.boot_timeout, opts.request_timeout)?;
+    let report = run_regress_prepared(
+        paths,
+        &mut sup,
+        opts,
+        upstream,
+        fixtures_dir,
+        snapshots_dir,
+        fixture_paths,
+    );
+    let _ = sup.shutdown();
+    Ok(report)
 }
 
 fn evaluate_regression_fixture(
@@ -1092,7 +974,8 @@ fn evaluate_regression_fixture(
         .unwrap_or("unknown")
         .to_string();
     let baseline_path = snapshots_dir.join(format!("{fixture_name}.json"));
-    let baseline_path_str = baseline_path.display().to_string();
+    let mut res =
+        FixtureRegressResult::new(fixture_name.clone(), baseline_path.display().to_string());
 
     let fixture_str = fixture_path.display().to_string();
     let resolved = match try_resolve_raw_xml_fast(&fixture_str).and_then(|opt| match opt {
@@ -1100,99 +983,47 @@ fn evaluate_regression_fixture(
         None => resolve_build_input_in_workspace(&fixture_str, None, Some(paths)),
     }) {
         Ok(r) => r,
-        Err(err) => {
-            return FixtureRegressResult {
-                fixture: fixture_name,
-                input_format: None,
-                ok: false,
-                baseline_path: baseline_path_str,
-                baseline_status: BaselineStatus::Error,
-                baseline_pob2_rev: None,
-                load_ms: 0,
-                eval_ms: 0,
-                output_key_count: 0,
-                diffs: Vec::new(),
-                player_stat_parity: None,
-                minion_stat_parity: None,
-                error: Some(format!("{err:#}")),
-            };
-        }
+        Err(err) => return res.fail(BaselineStatus::Error, format!("{err:#}")),
     };
+    res.input_format = Some(resolved.format);
 
     let load_start = Instant::now();
     if let Err(err) = sup.load_xml(&resolved.xml) {
-        return FixtureRegressResult {
-            fixture: fixture_name,
-            input_format: Some(resolved.format),
-            ok: false,
-            baseline_path: baseline_path_str,
-            baseline_status: BaselineStatus::Error,
-            baseline_pob2_rev: None,
-            load_ms: load_start.elapsed().as_millis() as u64,
-            eval_ms: 0,
-            output_key_count: 0,
-            diffs: Vec::new(),
-            player_stat_parity: None,
-            minion_stat_parity: None,
-            error: Some(err.to_string()),
-        };
+        res.load_ms = load_start.elapsed().as_millis() as u64;
+        return res.fail(BaselineStatus::Error, err.to_string());
     }
-    let load_ms = load_start.elapsed().as_millis() as u64;
+    res.load_ms = load_start.elapsed().as_millis() as u64;
 
     let eval_start = Instant::now();
     let eval = match sup.eval(None, None) {
         Ok(e) => e,
         Err(err) => {
-            return FixtureRegressResult {
-                fixture: fixture_name,
-                input_format: Some(resolved.format),
-                ok: false,
-                baseline_path: baseline_path_str,
-                baseline_status: BaselineStatus::Error,
-                baseline_pob2_rev: None,
-                load_ms,
-                eval_ms: eval_start.elapsed().as_millis() as u64,
-                output_key_count: 0,
-                diffs: Vec::new(),
-                player_stat_parity: None,
-                minion_stat_parity: None,
-                error: Some(err.to_string()),
-            };
+            res.eval_ms = eval_start.elapsed().as_millis() as u64;
+            return res.fail(BaselineStatus::Error, err.to_string());
         }
     };
-    let eval_ms = eval_start.elapsed().as_millis() as u64;
-    let output_key_count = eval.outputs.len();
+    res.eval_ms = eval_start.elapsed().as_millis() as u64;
+    res.output_key_count = eval.outputs.len();
 
-    let (player_stat_parity, minion_stat_parity) = if resolved.format == InputFormat::Pob2Xml {
+    if resolved.format == InputFormat::Pob2Xml {
         match parse_embedded_build_stats_both(&resolved.xml) {
-            Ok((player_emb, minion_emb)) => (
-                (!player_emb.is_empty()).then(|| verify_player_stat_parity(&player_emb, &eval)),
-                (!minion_emb.is_empty()).then(|| verify_minion_stat_parity(&minion_emb, &eval)),
-            ),
+            Ok((player_emb, minion_emb)) => {
+                res.player_stat_parity =
+                    (!player_emb.is_empty()).then(|| verify_player_stat_parity(&player_emb, &eval));
+                res.minion_stat_parity =
+                    (!minion_emb.is_empty()).then(|| verify_minion_stat_parity(&minion_emb, &eval));
+            }
             Err(err) => {
-                return FixtureRegressResult {
-                    fixture: fixture_name,
-                    input_format: Some(resolved.format),
-                    ok: false,
-                    baseline_path: baseline_path_str,
-                    baseline_status: BaselineStatus::Error,
-                    baseline_pob2_rev: None,
-                    load_ms,
-                    eval_ms,
-                    output_key_count,
-                    diffs: Vec::new(),
-                    player_stat_parity: None,
-                    minion_stat_parity: None,
-                    error: Some(format!("failed to parse embedded Build stats: {err}")),
-                };
+                return res.fail(
+                    BaselineStatus::Error,
+                    format!("failed to parse embedded Build stats: {err}"),
+                );
             }
         }
-    } else {
-        (None, None)
-    };
+    }
 
     let current_snapshot = FixtureSnapshot {
-        fixture: fixture_name.clone(),
+        fixture: fixture_name,
         input_format: resolved.format,
         milestone: resolved.milestone,
         upstream: upstream.clone(),
@@ -1215,101 +1046,57 @@ fn evaluate_regression_fixture(
         warnings: eval.warnings,
     };
 
-    let player_parity_ok = player_stat_parity.as_ref().is_none_or(|p| p.ok);
-    let minion_parity_ok = minion_stat_parity.as_ref().is_none_or(|p| p.ok);
+    let player_parity_ok = res.player_stat_parity.as_ref().is_none_or(|p| p.ok);
+    let minion_parity_ok = res.minion_stat_parity.as_ref().is_none_or(|p| p.ok);
     let parity_ok = player_parity_ok && minion_parity_ok;
 
     if update_baseline {
         if let Err(err) = write_snapshot(&baseline_path, &current_snapshot) {
-            return FixtureRegressResult {
-                fixture: fixture_name,
-                input_format: Some(resolved.format),
-                ok: false,
-                baseline_path: baseline_path_str,
-                baseline_status: BaselineStatus::Error,
-                baseline_pob2_rev: None,
-                load_ms,
-                eval_ms,
-                output_key_count,
-                diffs: Vec::new(),
-                player_stat_parity,
-                minion_stat_parity,
-                error: Some(format!("failed to write baseline snapshot: {err}")),
-            };
+            return res.fail(
+                BaselineStatus::Error,
+                format!("failed to write baseline snapshot: {err}"),
+            );
         }
-        return FixtureRegressResult {
-            fixture: fixture_name,
-            input_format: Some(resolved.format),
-            ok: parity_ok,
-            baseline_path: baseline_path_str,
-            baseline_status: BaselineStatus::Updated,
-            baseline_pob2_rev: Some(upstream.pob2_rev.clone()),
-            load_ms,
-            eval_ms,
-            output_key_count,
-            diffs: Vec::new(),
-            player_stat_parity,
-            minion_stat_parity,
-            error: if parity_ok {
-                None
-            } else if !player_parity_ok {
-                Some("embedded PlayerStat parity failed".to_string())
-            } else {
-                Some("embedded MinionStat parity failed".to_string())
-            },
+        res.ok = parity_ok;
+        res.baseline_status = BaselineStatus::Updated;
+        res.baseline_pob2_rev = Some(upstream.pob2_rev.clone());
+        res.error = if parity_ok {
+            None
+        } else if !player_parity_ok {
+            Some("embedded PlayerStat parity failed".to_string())
+        } else {
+            Some("embedded MinionStat parity failed".to_string())
         };
+        return res;
     }
 
     if !baseline_path.is_file() {
-        return FixtureRegressResult {
-            fixture: fixture_name,
-            input_format: Some(resolved.format),
-            ok: false,
-            baseline_path: baseline_path_str,
-            baseline_status: BaselineStatus::Missing,
-            baseline_pob2_rev: None,
-            load_ms,
-            eval_ms,
-            output_key_count,
-            diffs: Vec::new(),
-            player_stat_parity,
-            minion_stat_parity,
-            error: Some(
-                "missing baseline snapshot; run `poe2lab regress --update-baseline` to record it"
-                    .to_string(),
-            ),
-        };
+        return res.fail(
+            BaselineStatus::Missing,
+            "missing baseline snapshot; run `poe2lab regress --update-baseline` to record it",
+        );
     }
 
     let expected_snapshot = match read_snapshot(&baseline_path) {
         Ok(s) => s,
         Err(err) => {
-            return FixtureRegressResult {
-                fixture: fixture_name,
-                input_format: Some(resolved.format),
-                ok: false,
-                baseline_path: baseline_path_str,
-                baseline_status: BaselineStatus::Error,
-                baseline_pob2_rev: None,
-                load_ms,
-                eval_ms,
-                output_key_count,
-                diffs: Vec::new(),
-                player_stat_parity,
-                minion_stat_parity,
-                error: Some(format!("failed to read baseline snapshot: {err}")),
-            };
+            return res.fail(
+                BaselineStatus::Error,
+                format!("failed to read baseline snapshot: {err}"),
+            );
         }
     };
 
     let diffs = diff_snapshots(&expected_snapshot, &current_snapshot);
-    let baseline_status = if diffs.is_empty() {
+    res.baseline_status = if diffs.is_empty() {
         BaselineStatus::Matched
     } else {
         BaselineStatus::Drifted
     };
-    let ok = diffs.is_empty() && parity_ok;
-    let error = if ok {
+    res.ok = diffs.is_empty() && parity_ok;
+    res.baseline_pob2_rev = Some(expected_snapshot.upstream.pob2_rev);
+    res.diffs = diffs;
+    res.error = if res.ok {
         None
     } else if !player_parity_ok {
         Some("embedded PlayerStat parity mismatch".to_string())
@@ -1318,21 +1105,7 @@ fn evaluate_regression_fixture(
     } else {
         Some("outputs drifted from recorded baseline snapshot".to_string())
     };
-    FixtureRegressResult {
-        fixture: fixture_name,
-        input_format: Some(resolved.format),
-        ok,
-        baseline_path: baseline_path_str,
-        baseline_status,
-        baseline_pob2_rev: Some(expected_snapshot.upstream.pob2_rev),
-        load_ms,
-        eval_ms,
-        output_key_count,
-        diffs,
-        player_stat_parity,
-        minion_stat_parity,
-        error,
-    }
+    res
 }
 
 fn write_snapshot(path: &Path, snapshot: &FixtureSnapshot) -> Result<()> {

@@ -152,22 +152,6 @@ impl EngineTreeGrants {
         let mut cache = ParsedItemCache::new();
         infer_from_tree_internal(graph, spec, strict_ws_pool, &items, &mut cache).0
     }
-
-    /// Construct grants from explicit PoB2 engine outputs (for M3.2 guardrail integration).
-    pub fn from_engine_outputs(
-        extra_points: u32,
-        passive_points_to_weapon_set_points: u32,
-        additional_weapon_set: bool,
-        strict_ws_pool: bool,
-    ) -> Self {
-        Self {
-            extra_points,
-            passive_points_to_weapon_set_points,
-            additional_weapon_set,
-            alternate_class_start_nodes: BTreeSet::new(),
-            strict_ws_pool,
-        }
-    }
 }
 
 struct TreeCtx<'a> {
@@ -542,16 +526,8 @@ pub struct TreeValidationReport {
 }
 
 impl TreeValidationReport {
-    pub fn is_legal(&self) -> bool {
-        self.legal
-    }
-
     pub fn has_code(&self, code: ViolationCode) -> bool {
         self.violations.iter().any(|v| v.code == code)
-    }
-
-    pub fn violation_codes(&self) -> Vec<ViolationCode> {
-        self.violations.iter().map(|v| v.code).collect()
     }
 }
 

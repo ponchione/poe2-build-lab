@@ -10,7 +10,8 @@ use crate::pob::EvalOutput;
 use super::output_keys::OutputKeyRegistry;
 use super::profiles::GuardrailProfile;
 use super::types::{
-    AuditFinding, FindingSeverity, is_chaos_inoculation, strip_canonical_entity_prefix,
+    AuditFinding, FindingSeverity, is_chaos_inoculation, resolve_primary_ws,
+    strip_canonical_entity_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,14 +187,7 @@ pub fn run_pass5_resources_with_db(
     let has_claimed_life_sustain =
         spec_has_claimed_resource_sustain(spec, profile, SustainResource::Life, db)?;
 
-    let primary_ws = {
-        let preferred = spec.character.weapon_set.clamp(1, 3);
-        if ws_evals.contains_key(&preferred) {
-            preferred
-        } else {
-            ws_evals.keys().next().copied().unwrap_or(preferred)
-        }
-    };
+    let primary_ws = resolve_primary_ws(spec, ws_evals);
     let milestone_key = if spec.meta.milestone.trim().is_empty() {
         "endgame"
     } else {
@@ -478,68 +472,32 @@ pub fn run_pass5_resources_with_db(
 
     let (max_ehp_swap_drop_pct, max_phys_max_hit_swap_drop_pct, max_elem_max_hit_swap_drop_pct) =
         if ws_reports.len() >= 2 {
-            let max_ehp = ws_reports
-                .iter()
-                .map(|r| r.total_ehp)
-                .fold(0.0_f64, f64::max);
-            let min_ehp = ws_reports
-                .iter()
-                .map(|r| r.total_ehp)
-                .fold(f64::INFINITY, f64::min);
-            let ehp_drop = pct_drop(max_ehp, min_ehp);
-
-            let max_phys = ws_reports
-                .iter()
-                .map(|r| r.phys_max_hit)
-                .fold(0.0_f64, f64::max);
-            let min_phys = ws_reports
-                .iter()
-                .map(|r| r.phys_max_hit)
-                .fold(f64::INFINITY, f64::min);
-            let phys_drop = pct_drop(max_phys, min_phys);
-
-            let max_elem = ws_reports
-                .iter()
-                .map(|r| r.worst_elem_max_hit)
-                .fold(0.0_f64, f64::max);
-            let min_elem = ws_reports
-                .iter()
-                .map(|r| r.worst_elem_max_hit)
-                .fold(f64::INFINITY, f64::min);
-            let elem_drop = pct_drop(max_elem, min_elem);
-
-            if ehp_drop > res_cfg.max_swap_ehp_drop_pct + 1e-6 {
-                findings.push(AuditFinding::error(
-                    5,
+            (
+                check_swap_metric_drop(
+                    &ws_reports,
+                    |r| r.total_ehp,
+                    res_cfg.max_swap_ehp_drop_pct,
                     "SWAP_EHP_DROP_EXCEEDED",
-                    format!(
-                        "weapon-set swap drops TotalEHP by {ehp_drop:.1}% ({max_ehp:.0} -> {min_ehp:.0}), exceeding profile limit {:.1}%",
-                        res_cfg.max_swap_ehp_drop_pct
-                    ),
-                ));
-            }
-            if phys_drop > res_cfg.max_swap_phys_max_hit_drop_pct + 1e-6 {
-                findings.push(AuditFinding::error(
-                    5,
+                    "TotalEHP",
+                    &mut findings,
+                ),
+                check_swap_metric_drop(
+                    &ws_reports,
+                    |r| r.phys_max_hit,
+                    res_cfg.max_swap_phys_max_hit_drop_pct,
                     "SWAP_PHYS_MAX_HIT_DROP_EXCEEDED",
-                    format!(
-                        "weapon-set swap drops PhysicalMaximumHitTaken by {phys_drop:.1}% ({max_phys:.0} -> {min_phys:.0}), exceeding profile limit {:.1}%",
-                        res_cfg.max_swap_phys_max_hit_drop_pct
-                    ),
-                ));
-            }
-            if elem_drop > res_cfg.max_swap_phys_max_hit_drop_pct + 1e-6 {
-                findings.push(AuditFinding::error(
-                    5,
+                    "PhysicalMaximumHitTaken",
+                    &mut findings,
+                ),
+                check_swap_metric_drop(
+                    &ws_reports,
+                    |r| r.worst_elem_max_hit,
+                    res_cfg.max_swap_phys_max_hit_drop_pct,
                     "SWAP_ELEM_MAX_HIT_DROP_EXCEEDED",
-                    format!(
-                        "weapon-set swap drops worst elemental MaximumHitTaken by {elem_drop:.1}% ({max_elem:.0} -> {min_elem:.0}), exceeding profile limit {:.1}%",
-                        res_cfg.max_swap_phys_max_hit_drop_pct
-                    ),
-                ));
-            }
-
-            (ehp_drop, phys_drop, elem_drop)
+                    "worst elemental MaximumHitTaken",
+                    &mut findings,
+                ),
+            )
         } else {
             (0.0, 0.0, 0.0)
         };
@@ -561,6 +519,33 @@ pub fn run_pass5_resources_with_db(
     })
 }
 
+fn check_swap_metric_drop(
+    ws_reports: &[WeaponSetResourceReport],
+    extract: impl Fn(&WeaponSetResourceReport) -> f64,
+    limit_pct: f64,
+    code: &str,
+    label: &str,
+    findings: &mut Vec<AuditFinding>,
+) -> f64 {
+    let (max_val, min_val) = ws_reports
+        .iter()
+        .map(extract)
+        .fold((0.0_f64, f64::INFINITY), |(hi, lo), v| {
+            (hi.max(v), lo.min(v))
+        });
+    let drop = pct_drop(max_val, min_val);
+    if drop > limit_pct + 1e-6 {
+        findings.push(AuditFinding::error(
+            5,
+            code,
+            format!(
+                "weapon-set swap drops {label} by {drop:.1}% ({max_val:.0} -> {min_val:.0}), exceeding profile limit {limit_pct:.1}%"
+            ),
+        ));
+    }
+    drop
+}
+
 fn pct_drop(max_val: f64, min_val: f64) -> f64 {
     if max_val > 0.0 && max_val.is_finite() && min_val.is_finite() {
         ((max_val - min_val) / max_val) * 100.0
@@ -573,6 +558,15 @@ fn pct_drop(max_val: f64, min_val: f64) -> f64 {
 pub(crate) enum SustainResource {
     Mana,
     Life,
+}
+
+impl SustainResource {
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Mana => "mana",
+            Self::Life => "life",
+        }
+    }
 }
 
 pub(crate) fn spec_has_claimed_resource_sustain(
@@ -616,17 +610,6 @@ fn claim_provides_resource_sustain(
         return Ok(false);
     }
 
-    if matches!(
-        kind_lower.as_str(),
-        "item" | "unique" | "flask" | "charm" | "jewel"
-    ) && let Some(item) = spec
-        .items
-        .iter()
-        .find(|it| it.key.eq_ignore_ascii_case(src_id))
-    {
-        return Ok(text_describes_resource_sustain(&item.raw, resource));
-    }
-
     if let Some(db) = db {
         if matches!(kind_lower.as_str(), "gem" | "skill" | "support") {
             if let Some(row) =
@@ -656,24 +639,10 @@ fn claim_provides_resource_sustain(
         return Ok(text_describes_resource_sustain(&item.raw, resource));
     }
 
-    let explicit_var = match resource {
-        SustainResource::Mana => {
-            var_lower.contains("manarecov")
-                || var_lower.contains("manaregen")
-                || var_lower.contains("manaleech")
-                || var_lower.contains("manaflask")
-                || var_lower.contains("manaonkill")
-                || var_lower.contains("manaonhit")
-        }
-        SustainResource::Life => {
-            var_lower.contains("liferecov")
-                || var_lower.contains("liferegen")
-                || var_lower.contains("lifeleech")
-                || var_lower.contains("lifeflask")
-                || var_lower.contains("lifeonkill")
-                || var_lower.contains("lifeonhit")
-        }
-    };
+    let kw = resource.keyword();
+    let explicit_var = ["recov", "regen", "leech", "flask", "onkill", "onhit"]
+        .iter()
+        .any(|suffix| var_lower.contains(&format!("{kw}{suffix}")));
     Ok(explicit_var)
 }
 
@@ -765,30 +734,15 @@ fn line_describes_resource_sustain(line: &str, resource: SustainResource) -> boo
     if has_disqualifier {
         return false;
     }
-    match resource {
-        SustainResource::Mana => {
-            if l.contains("mana flask") {
-                return true;
-            }
-            l.contains("mana")
-                && (l.contains("recover")
-                    || l.contains("regenerat")
-                    || l.contains("leech")
-                    || l.contains("recoup")
-                    || l.contains("restore")
-                    || l.contains("gain "))
-        }
-        SustainResource::Life => {
-            if l.contains("life flask") {
-                return true;
-            }
-            l.contains("life")
-                && (l.contains("recover")
-                    || l.contains("regenerat")
-                    || l.contains("leech")
-                    || l.contains("recoup")
-                    || l.contains("restore")
-                    || l.contains("gain "))
-        }
+    let kw = resource.keyword();
+    if l.contains(&format!("{kw} flask")) {
+        return true;
     }
+    l.contains(kw)
+        && (l.contains("recover")
+            || l.contains("regenerat")
+            || l.contains("leech")
+            || l.contains("recoup")
+            || l.contains("restore")
+            || l.contains("gain "))
 }

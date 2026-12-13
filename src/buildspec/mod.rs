@@ -19,11 +19,10 @@ use crate::config::WorkspacePaths;
 
 pub use schema::{
     ASCENDANCIES_1_0, AilmentAnswer, AscendancyInfo, AttributeOverrides, BuildSpec,
-    BuildSpecOverride, CLASSES_1_0, CharacterOverride, CharacterSpec, ClaimSource, ClassInfo,
-    ConfigValue, CustomModifierBlock, GemSpec, ItemSpec, MetaOverride, MetaSpec, MilestoneContext,
-    ObjectiveSpec, QUEST_REWARD_CHECKBOXES, QUEST_REWARD_CHOICES, SkillGroup, StarterGearSpec,
-    TreeOverride, TreeSpec, UptimeClaim, lookup_ascendancy, lookup_ascendancy_by_legacy_id,
-    lookup_ascendancy_by_name, lookup_class, lookup_class_by_id,
+    BuildSpecOverride, CLASSES_1_0, CharacterSpec, ClaimSource, ClassInfo, ConfigValue,
+    CustomModifierBlock, GemSpec, ItemSpec, MetaSpec, MilestoneContext, ObjectiveSpec,
+    QUEST_REWARD_CHECKBOXES, QUEST_REWARD_CHOICES, SkillGroup, StarterGearSpec, TreeSpec,
+    UptimeClaim, lookup_ascendancy, lookup_ascendancy_by_name, lookup_class,
 };
 pub use share_code::{decode_share_code, encode_share_code};
 pub use xml::{

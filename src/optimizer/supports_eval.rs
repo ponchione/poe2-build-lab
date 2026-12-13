@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use crate::copilot::MetricDelta;
 use crate::db::CoverageOverallStatus;
@@ -33,35 +33,32 @@ pub(crate) struct SupportMetrics {
 
 impl SupportMetrics {
     pub(crate) fn from_eval(keys: &OutputKeyRegistry, eval: &EvalOutput) -> Result<Self> {
-        Self::from_maps(
+        Self::from_readers(
             keys,
-            &eval.outputs,
-            &eval.non_finite_outputs,
             eval.minion_outputs.as_ref(),
+            |k| Ok(keys.optional_f64(eval, k)?),
+            |k| Ok(keys.require_f64(eval, k)?),
+            |p, fb| Ok(keys.require_f64_with_fallback(eval, p, fb)?),
         )
     }
 
     pub(crate) fn from_delta(keys: &OutputKeyRegistry, delta: &DeltaResult) -> Result<Self> {
-        Self::from_maps(
+        Self::from_readers(
             keys,
-            &delta.outputs,
-            &delta.non_finite_outputs,
             delta.minion_outputs.as_ref(),
+            |k| keys.optional_delta_f64(delta, k),
+            |k| keys.require_delta_f64(delta, k),
+            |p, fb| keys.require_delta_f64_with_fallback(delta, p, fb),
         )
     }
 
-    fn from_maps(
+    fn from_readers(
         keys: &OutputKeyRegistry,
-        outputs: &BTreeMap<String, OutputScalar>,
-        non_finite: &BTreeMap<String, String>,
         minion_outputs: Option<&BTreeMap<String, OutputScalar>>,
+        opt: impl Fn(&str) -> Result<Option<f64>>,
+        req: impl Fn(&str) -> Result<f64>,
+        req_fb: impl Fn(&str, &str) -> Result<f64>,
     ) -> Result<Self> {
-        let opt = |k: &str| map_optional_f64(keys, outputs, non_finite, k);
-        let req = |k: &str| {
-            opt(k)?.ok_or_else(|| anyhow::anyhow!("output missing verified numeric key '{k}'"))
-        };
-        let req_fb = |p: &str, fb: &str| map_require_f64_fallback(keys, outputs, non_finite, p, fb);
-
         let player_combined = opt("CombinedDPS")?.unwrap_or(0.0);
         let player_total = opt("TotalDPS")?.unwrap_or(0.0);
         let player_dot = opt("TotalDotDPS")?.unwrap_or(0.0);
@@ -128,8 +125,6 @@ pub(crate) fn evaluate_support_candidates_batched(
                 level: Some(level),
                 quality: Some(opts.quality),
                 enabled: Some(true),
-                count: None,
-                slot_name: None,
             }),
             include_swap_gem_coverage: Some(true),
             ..Default::default()
@@ -351,74 +346,11 @@ fn compute_support_score(
     }
 }
 
-fn map_lookup_f64(
-    outputs: &BTreeMap<String, OutputScalar>,
-    non_finite: &BTreeMap<String, String>,
-    key: &str,
-) -> Option<f64> {
-    if let Some(v) = outputs.get(key).and_then(OutputScalar::as_f64) {
-        return Some(v);
-    }
-    match non_finite.get(key).map(String::as_str) {
-        Some("inf") => Some(f64::INFINITY),
-        Some("-inf") => Some(f64::NEG_INFINITY),
-        Some("nan") => Some(f64::NAN),
-        _ => None,
-    }
-}
-
-fn map_optional_f64(
-    keys: &OutputKeyRegistry,
-    outputs: &BTreeMap<String, OutputScalar>,
-    non_finite: &BTreeMap<String, String>,
-    key: &str,
-) -> Result<Option<f64>> {
-    let meta = keys
-        .meta(key)
-        .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
-    if meta.value_type != "number" {
-        bail!(
-            "output key '{key}' is not numeric (type={})",
-            meta.value_type
-        );
-    }
-    Ok(map_lookup_f64(outputs, non_finite, key))
-}
-
-fn map_require_f64_fallback(
-    keys: &OutputKeyRegistry,
-    outputs: &BTreeMap<String, OutputScalar>,
-    non_finite: &BTreeMap<String, String>,
-    primary: &str,
-    fallback: &str,
-) -> Result<f64> {
-    if !keys.is_verified(primary) {
-        bail!("output key '{primary}' is not recorded in output_keys.json");
-    }
-    if !keys.is_verified(fallback) {
-        bail!("output key '{fallback}' is not recorded in output_keys.json");
-    }
-    if let Some(v) = map_lookup_f64(outputs, non_finite, primary) {
-        return Ok(v);
-    }
-    map_lookup_f64(outputs, non_finite, fallback).ok_or_else(|| {
-        anyhow::anyhow!("output missing verified key '{primary}' and fallback '{fallback}'")
-    })
-}
-
 fn minion_optional_f64(
     keys: &OutputKeyRegistry,
     minion: &BTreeMap<String, OutputScalar>,
     key: &str,
 ) -> Result<Option<f64>> {
-    let meta = keys
-        .meta(key)
-        .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
-    if meta.value_type != "number" {
-        bail!(
-            "output key '{key}' is not numeric (type={})",
-            meta.value_type
-        );
-    }
+    keys.verify_numeric_key(key)?;
     Ok(minion.get(key).and_then(OutputScalar::as_f64))
 }

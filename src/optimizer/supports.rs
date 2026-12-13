@@ -93,7 +93,6 @@ pub struct SupportCandidate {
     pub gem_id: String,
     pub pob_id: String,
     pub variant_id: Option<String>,
-    pub granted_effect_id: String,
     pub name: String,
     pub gem_families: Vec<String>,
     pub tier: Option<f64>,
@@ -106,10 +105,7 @@ pub struct SupportCandidate {
     #[serde(default)]
     pub support_gems_only: bool,
     #[serde(default)]
-    pub cannot_be_supported: bool,
-    #[serde(default)]
     pub is_trigger: bool,
-    pub description: String,
     pub conditional_padding: bool,
     pub conditional_lines: Vec<String>,
     pub coverage_status: CoverageOverallStatus,
@@ -122,11 +118,9 @@ pub struct SupportCandidate {
 pub struct CompatibleSupportsScan {
     pub total_supports_in_db: usize,
     pub active_skill_ids: Vec<String>,
-    pub effective_skill_types: BTreeSet<String>,
     pub compatible: Vec<SupportCandidate>,
     pub skipped_existing_or_family_count: usize,
     pub skipped_incompatible_count: usize,
-    pub skipped_overlay_only_count: usize,
 }
 
 /// Single evaluated support gem with exact Tier B PoB2 deltas and anti-padding flags.
@@ -218,7 +212,6 @@ struct ActiveEffectContext {
     minion_skill_types: BTreeSet<String>,
     cannot_be_supported: bool,
     has_gem_data: bool,
-    is_player_actor: bool,
 }
 
 impl ActiveEffectContext {
@@ -235,7 +228,6 @@ impl ActiveEffectContext {
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
             has_gem_data,
-            is_player_actor: true,
         }
     }
 }
@@ -246,7 +238,6 @@ struct GroupSupportRule {
     add_skill_types: Vec<String>,
     ignore_minion_types: bool,
     support_gems_only: bool,
-    is_trigger: bool,
 }
 
 impl From<&SupportCandidate> for GroupSupportRule {
@@ -257,7 +248,6 @@ impl From<&SupportCandidate> for GroupSupportRule {
             add_skill_types: s.add_skill_types.clone(),
             ignore_minion_types: s.ignore_minion_types,
             support_gems_only: s.support_gems_only,
-            is_trigger: s.is_trigger,
         }
     }
 }
@@ -267,16 +257,12 @@ fn can_support_flags_and_types(
     exclude_skill_types: &[String],
     ignore_minion_types: bool,
     support_gems_only: bool,
-    is_trigger: bool,
     active: &ActiveEffectContext,
 ) -> bool {
     if active.cannot_be_supported {
         return false;
     }
     if support_gems_only && !active.has_gem_data {
-        return false;
-    }
-    if is_trigger && !active.is_player_actor {
         return false;
     }
     let minion_types = if active.minion_skill_types.is_empty() {
@@ -299,7 +285,6 @@ fn can_rule_support_active(rule: &GroupSupportRule, active: &ActiveEffectContext
         &rule.exclude_skill_types,
         rule.ignore_minion_types,
         rule.support_gems_only,
-        rule.is_trigger,
         active,
     )
 }
@@ -310,7 +295,6 @@ fn can_support_active_effect(support: &SupportCandidate, active: &ActiveEffectCo
         &support.exclude_skill_types,
         support.ignore_minion_types,
         support.support_gems_only,
-        support.is_trigger,
         active,
     )
 }
@@ -342,10 +326,6 @@ fn collect_active_entity_effects(
                         .unwrap_or(false),
                     support_gems_only: ge
                         .get("support_gems_only")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false),
-                    is_trigger: ge
-                        .get("is_trigger")
                         .and_then(JsonValue::as_bool)
                         .unwrap_or(false),
                 });
@@ -441,7 +421,6 @@ pub fn compatible_supports_for_group(
         bail!("socket group contains no enabled active skill gem found in data/poe2.db");
     }
 
-    let mut effective_skill_types: BTreeSet<String> = BTreeSet::new();
     for active in &mut active_effects {
         let mut pending: Vec<usize> = (0..group_support_rules.len()).collect();
         loop {
@@ -464,17 +443,14 @@ pub fn compatible_supports_for_group(
                 break;
             }
         }
-        effective_skill_types.extend(active.effective_skill_types.iter().cloned());
     }
 
     let mut compatible: Vec<SupportCandidate> = Vec::new();
     let mut skipped_existing_or_family_count = 0usize;
     let mut skipped_incompatible_count = 0usize;
-    let mut skipped_overlay_only_count = 0usize;
 
     for sup in all_supports {
         if sup.pob_id.is_empty() {
-            skipped_overlay_only_count += 1;
             continue;
         }
         if skip_same_family {
@@ -503,18 +479,15 @@ pub fn compatible_supports_for_group(
     Ok(CompatibleSupportsScan {
         total_supports_in_db,
         active_skill_ids,
-        effective_skill_types,
         compatible,
         skipped_existing_or_family_count,
         skipped_incompatible_count,
-        skipped_overlay_only_count,
     })
 }
 
 /// Tests every PoB2-accepted support gem for a single socket group via batched Tier A `delta`
 /// (`DeltaOverride.swap_gem`) and reports exact DPS, Spirit, Mana, and attribute deltas plus
 /// conditional-padding and coverage flags (§6.10).
-#[allow(clippy::too_many_arguments)]
 pub fn rank_supports(
     sup: &mut PobSupervisor,
     db: &IndexDb,
@@ -761,11 +734,6 @@ fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let granted_effect_id = obj
-            .get("granted_effect_id")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_string();
 
         let gem_families = extract_gem_families(obj.get("gem_family"));
         let tier = obj.get("tier").and_then(JsonValue::as_f64);
@@ -784,10 +752,6 @@ fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
             .get("support_gems_only")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
-        let cannot_be_supported = obj
-            .get("cannot_be_supported")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
         let is_trigger = obj
             .get("is_trigger")
             .and_then(JsonValue::as_bool)
@@ -795,8 +759,7 @@ fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
         let description = obj
             .get("description")
             .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
 
         let cov_rows = coverage_by_id
             .get(&gem_id)
@@ -809,14 +772,13 @@ fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
             .map(|c| c.line.clone())
             .collect();
 
-        let conditional_lines = collect_support_conditional_lines(obj, &description);
+        let conditional_lines = collect_support_conditional_lines(obj, description);
         let conditional_padding = !conditional_lines.is_empty();
 
         out.push(SupportCandidate {
             gem_id,
             pob_id,
             variant_id,
-            granted_effect_id,
             name,
             gem_families,
             tier,
@@ -826,9 +788,7 @@ fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
             add_skill_types,
             ignore_minion_types,
             support_gems_only,
-            cannot_be_supported,
             is_trigger,
-            description,
             conditional_padding,
             conditional_lines,
             coverage_status,

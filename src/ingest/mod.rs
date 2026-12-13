@@ -18,7 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use rusqlite::params;
 
-use crate::config::WorkspacePaths;
+use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::db::{
     CoverageStatusCounts, IndexDb, SCHEMA_VERSION, default_db_path, default_overlay_path,
     dump_script_path, skilltree_data_path,
@@ -28,12 +28,8 @@ use lua_dump::LuaGamedataDump;
 use overlay::apply_overlay;
 use skilltree::insert_skilltree;
 use skilltree_schema::SkilltreeExport;
-use tables::{
-    insert_bases, insert_config_options, insert_gems, insert_inventory_slots, insert_mods,
-    insert_quest_rewards, insert_skills, insert_uniques,
-};
+use tables::TableInserter;
 use types::IngestTally;
-use util::utc_now_iso8601;
 
 pub use overlay::{OverlayCoverageLine, OverlayEntity, OverlayFile};
 pub(crate) use overlay_enrich::{extract_overlay_unique_lines_from_raw, strip_leading_pob_tags};
@@ -162,14 +158,18 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
             }
         }
 
-        insert_gems(&tx, &dump.gems, &mut tally)?;
-        insert_skills(&tx, &dump.skills, &mut tally)?;
-        insert_uniques(&tx, &dump.uniques, &mut tally)?;
-        insert_bases(&tx, &dump.bases, &mut tally)?;
-        let mods_by_category = insert_mods(&tx, &dump.mods, &mut tally)?;
-        insert_quest_rewards(&tx, &dump.quest_rewards, &mut tally)?;
-        insert_config_options(&tx, &dump.config_options, &mut tally)?;
-        insert_inventory_slots(&tx, &dump.inventory_slots, &mut tally)?;
+        let mods_by_category = {
+            let mut inserter = TableInserter::new(&tx, &mut tally)?;
+            inserter.insert_gems(&dump.gems)?;
+            inserter.insert_skills(&dump.skills)?;
+            inserter.insert_uniques(&dump.uniques)?;
+            inserter.insert_bases(&dump.bases)?;
+            let mods_by_category = inserter.insert_mods(&dump.mods)?;
+            inserter.insert_quest_rewards(&dump.quest_rewards)?;
+            inserter.insert_config_options(&dump.config_options)?;
+            inserter.insert_inventory_slots(&dump.inventory_slots)?;
+            mods_by_category
+        };
 
         let (passive_counts, playable_classes, ascendancy_count) =
             insert_skilltree(&tx, skilltree, &dump.tree, &mut tally)?;

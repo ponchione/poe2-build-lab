@@ -10,27 +10,20 @@ pub fn does_type_expression_match(
     skill_types: &BTreeSet<String>,
     minion_types: Option<&BTreeSet<String>>,
 ) -> bool {
-    if check_types.len() <= 32 {
-        let mut stack = [false; 32];
+    let eval = |stack: &mut [bool]| -> bool {
         let mut len = 0usize;
         for token in check_types {
             match token.as_str() {
-                "OR" => {
+                "OR" | "AND" => {
                     if len >= 2 {
                         let rhs = stack[len - 1];
                         let lhs = stack[len - 2];
                         len -= 1;
-                        stack[len - 1] = lhs || rhs;
-                    } else {
-                        len = 0;
-                    }
-                }
-                "AND" => {
-                    if len >= 2 {
-                        let rhs = stack[len - 1];
-                        let lhs = stack[len - 2];
-                        len -= 1;
-                        stack[len - 1] = lhs && rhs;
+                        stack[len - 1] = if token == "OR" {
+                            lhs || rhs
+                        } else {
+                            lhs && rhs
+                        };
                     } else {
                         len = 0;
                     }
@@ -41,42 +34,22 @@ pub fn does_type_expression_match(
                     }
                 }
                 skill_type => {
-                    let matched = skill_types.contains(skill_type)
+                    stack[len] = skill_types.contains(skill_type)
                         || minion_types.is_some_and(|m| m.contains(skill_type));
-                    stack[len] = matched;
                     len += 1;
                 }
             }
         }
-        return stack[..len].iter().any(|&v| v);
-    }
+        stack[..len].iter().any(|&v| v)
+    };
 
-    let mut stack: Vec<bool> = Vec::with_capacity(check_types.len());
-    for token in check_types {
-        match token.as_str() {
-            "OR" => {
-                if let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) {
-                    stack.push(lhs || rhs);
-                }
-            }
-            "AND" => {
-                if let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) {
-                    stack.push(lhs && rhs);
-                }
-            }
-            "NOT" => {
-                if let Some(top) = stack.last_mut() {
-                    *top = !*top;
-                }
-            }
-            skill_type => {
-                let matched = skill_types.contains(skill_type)
-                    || minion_types.is_some_and(|m| m.contains(skill_type));
-                stack.push(matched);
-            }
-        }
+    if check_types.len() <= 32 {
+        let mut buf = [false; 32];
+        eval(&mut buf)
+    } else {
+        let mut buf = vec![false; check_types.len()];
+        eval(&mut buf)
     }
-    stack.into_iter().any(|v| v)
 }
 
 /// Evaluates PoB2 support `require_skill_types` and `exclude_skill_types` rules against an active

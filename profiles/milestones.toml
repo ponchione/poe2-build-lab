@@ -27,7 +27,6 @@ enemy_is_boss = "Boss"
 ascendancy_points = 0
 max_gem_level = 5
 max_support_gems = 2
-provisional_q7 = true
 
 [milestones.act1.quest_rewards]
 "questAct 1ClearfellBeira" = true
@@ -50,7 +49,6 @@ enemy_is_boss = "Boss"
 ascendancy_points = 2
 max_gem_level = 10
 max_support_gems = 3
-provisional_q7 = true
 
 [milestones.act3.quest_rewards]
 "questAct 1ClearfellBeira" = true
@@ -73,7 +71,6 @@ enemy_is_boss = "Boss"
 ascendancy_points = 4
 max_gem_level = 14
 max_support_gems = 3
-provisional_q7 = true
 
 [milestones.act6.quest_rewards]
 "questAct 1ClearfellBeira" = true
@@ -96,7 +93,6 @@ enemy_is_boss = "Boss"
 ascendancy_points = 6
 max_gem_level = 18
 max_support_gems = 4
-provisional_q7 = true
 
 [milestones.early-maps.quest_rewards]
 "questAct 1ClearfellBeira" = true
@@ -119,7 +115,6 @@ enemy_is_boss = "Pinnacle"
 ascendancy_points = 8
 max_gem_level = 20
 max_support_gems = 5
-provisional_q7 = true
 
 [milestones.endgame.quest_rewards]
 "questAct 1ClearfellBeira" = true

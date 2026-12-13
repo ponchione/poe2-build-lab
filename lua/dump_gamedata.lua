@@ -1,17 +1,7 @@
--- lua/dump_gamedata.lua
--- One-shot headless PathOfBuilding-PoE2 gamedata dumper for `poe2lab ingest` (§6.9).
--- Runs inside `.runtime/bin/luajit` with CWD = `vendor/PathOfBuilding-PoE2/src`,
--- matching `lua/pob2_worker.lua`'s runtime environment without modifying `vendor/`.
---
--- Usage:
---   luajit /abs/path/to/lua/dump_gamedata.lua [output_json_path]
--- When `output_json_path` is omitted, writes JSON to stdout.
-
 local stdout = io.stdout
 local stderr = io.stderr
 local output_path = arg and arg[1] or nil
 
--- Route all PoB2 startup/runtime prints to stderr so stdout stays pure JSON.
 _G.print = function(...)
 	local n = select("#", ...)
 	local parts = {}
@@ -22,23 +12,19 @@ _G.print = function(...)
 	stderr:flush()
 end
 
--- Boot unmodified HeadlessWrapper.lua.
 dofile("HeadlessWrapper.lua")
 
--- Abort loudly on any startup error recorded in promptMsg.
 if __mainObject__ and __mainObject__.promptMsg then
 	stderr:write("[dump_gamedata] PoB2 startup promptMsg: ", tostring(__mainObject__.promptMsg), "\n")
 	stderr:flush()
 	os.exit(2)
 end
 
--- Never allow PoB2 devMode to touch files inside vendor/.
 if main then
 	main.disableDevAutoSave = true
 	main.saveNewModCache = false
 end
 
--- Disable stubbed Inflate/Deflate so no silent compression fallback can occur.
 _G.Inflate = function()
 	error("Inflate is disabled in dump_gamedata.lua", 2)
 end
@@ -104,8 +90,6 @@ local function is_finite_number(v)
 	return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
 end
 
--- Safely convert arbitrary PoB2 Lua tables into JSON-serializable values,
--- stripping functions/userdata/cycles and enforcing deterministic key types.
 local function sanitize_value(v, depth, seen)
 	depth = depth or 0
 	if depth > 10 then
@@ -129,7 +113,6 @@ local function sanitize_value(v, depth, seen)
 	end
 	seen[v] = true
 
-	-- Detect pure 1..N array vs object.
 	local max_idx = 0
 	local count = 0
 	local all_int_keys = true
@@ -178,7 +161,6 @@ local function pob2_version_string()
 	return tostring(num)
 end
 
--- Build reverse map for SkillType enum values (deterministic: prefer shortest/alphabetical name).
 local skill_type_names = {}
 if type(SkillType) == "table" then
 	for _, k in ipairs(sorted_keys(SkillType)) do
@@ -240,10 +222,6 @@ local function sorted_true_keys(tbl)
 	end
 	return out
 end
-
--- ---------------------------------------------------------------------------
--- 1. Gems & Standalone Skills (with Q8 stat coverage)
--- ---------------------------------------------------------------------------
 
 local describe_stats = data and data.describeStats
 local skill_stat_map = (data and data.skillStatMap) or {}
@@ -352,8 +330,6 @@ local function extract_granted_effect_details(ge, gem_for_display)
 				describe_error = tostring(stats)
 			end
 
-			-- M6: Also evaluate `ge.qualityStats` at Q20 so endgame gems with unmapped
-			-- quality stats never falsely report `full` coverage.
 			if q20_instance then
 				local ok_q20_stats, q20_stats = pcall(
 					calcLib.buildSkillInstanceStats,
@@ -480,7 +456,6 @@ local function dump_gems_and_skills()
 	local gems_out = json_array()
 	local gem_granted_ids = {}
 
-	-- Sort gems deterministically by gameId.
 	local gem_entries = {}
 	for pob_id, gem in pairs(data.gems or {}) do
 		gem_entries[#gem_entries + 1] = { pob_id = pob_id, gem = gem }
@@ -509,9 +484,6 @@ local function dump_gems_and_skills()
 			idx = idx + 1
 		end
 
-		-- C6: Collect all granted effects from `gem.grantedEffectList` (matching
-		-- `lua/pob2_worker.lua:collect_gem_coverage`) so multi-effect gems aggregate
-		-- all stat_sets, coverage_lines, descriptions, and per-effect compatibility info.
 		local effects = {}
 		local seen_effects = {}
 		local function add_effect(eff)
@@ -637,7 +609,6 @@ local function dump_gems_and_skills()
 		}
 	end
 
-	-- Standalone skills in data.skills not directly linked as a gem's primary grantedEffectId.
 	local skills_out = json_array()
 	for _, skill_id in ipairs(sorted_keys(data.skills or {})) do
 		if not gem_granted_ids[skill_id] then
@@ -673,10 +644,6 @@ local function dump_gems_and_skills()
 
 	return gems_out, skills_out
 end
-
--- ---------------------------------------------------------------------------
--- 2. Uniques (enriched via already-loaded main.uniqueDB.list)
--- ---------------------------------------------------------------------------
 
 local ITEM_MOD_LINE_LISTS = {
 	"buffModLines",
@@ -804,7 +771,6 @@ local function copy_flat_array(tbl)
 end
 
 local function dump_uniques()
-	-- Reuse already-parsed Item objects from main.uniqueDB.list (populated during boot).
 	local unique_db = (main and main.uniqueDB and main.uniqueDB.list) or {}
 
 	local uniques_out = json_array()
@@ -817,12 +783,10 @@ local function dump_uniques()
 				local line1, line2 = raw:match("^([^\r\n]+)[\r\n]+([^\r\n]+)")
 				local item = (line1 and line2) and unique_db[line1 .. ", " .. line2] or nil
 				if not item then
-					-- Fallback for uniques with Variant/tag directives on line 2 or special characters.
 					item = new("Item"):Item(raw, "UNIQUE", true)
 				end
 				local full_name = (item and item.name) or (category .. ":" .. tostring(idx))
 				local title = (item and item.title) or full_name
-				-- Guarantee uniqueness of id even if upstream ever adds a duplicate.
 				local unique_id = full_name
 				if seen_ids[unique_id] then
 					seen_ids[unique_id] = seen_ids[unique_id] + 1
@@ -867,10 +831,6 @@ local function dump_uniques()
 	end)
 	return uniques_out
 end
-
--- ---------------------------------------------------------------------------
--- 3. Mod parsing helper (uses ModCache first; memoizes ranged templates)
--- ---------------------------------------------------------------------------
 
 local function classify_mod_parse(list, extra)
 	if not list or #list == 0 then
@@ -919,17 +879,12 @@ local function check_mod_line_coverage(line, allow_range_memo)
 	return { line = line, status = status, extra = extra_str }
 end
 
--- ---------------------------------------------------------------------------
--- 4. Bases (data.itemBases + Data/Bases/traptool.lua)
--- ---------------------------------------------------------------------------
-
 local function dump_bases()
 	local merged = {}
 	for id, base in pairs(data.itemBases or {}) do
 		merged[id] = base
 	end
 
-	-- Also load Data/Bases/traptool.lua (present in vendor/Data/Bases but not yet in Data.lua itemTypes).
 	local ok_trap, trap_loader = pcall(LoadModule, "Data/Bases/traptool")
 	if ok_trap and type(trap_loader) == "function" then
 		local trap_bases = {}
@@ -985,10 +940,6 @@ local function dump_bases()
 
 	return bases_out
 end
-
--- ---------------------------------------------------------------------------
--- 5. Item Mods (Item, Charm, Flask, Jewel, Runes, Corruption, Desecrated, Exclusive, IncursionLimb)
--- ---------------------------------------------------------------------------
 
 local MOD_CATEGORIES = {
 	"Item",
@@ -1095,10 +1046,6 @@ local function dump_mods()
 
 	return mods_out
 end
-
--- ---------------------------------------------------------------------------
--- 6. Quest Rewards, Config Options, Inventory Slots
--- ---------------------------------------------------------------------------
 
 local function dump_quest_rewards()
 	local out = json_array()
@@ -1230,10 +1177,6 @@ local function dump_inventory_slots()
 	return out
 end
 
--- ---------------------------------------------------------------------------
--- 7. Passive Tree Coverage & PoB2 Class Metadata
--- ---------------------------------------------------------------------------
-
 local function extract_node_mod_coverage(node)
 	local lines = json_array()
 	local inspected_mods = false
@@ -1256,13 +1199,6 @@ local function extract_node_mod_coverage(node)
 				local full_line = table.concat(line_parts, " ")
 				local status
 				local extra = nil
-				-- Match F1's lua/pob2_worker.lua passive coverage rules (H8):
-				-- - nil or empty mod list (`#m.list == 0`) is unparsed ("none"), fixing 167
-				--   zero-mod `m.extra` lines (e.g. node 31288 Impale Magnitude) while keeping
-				--   generic attribute placeholders (`+5 to any Attribute`) aligned with their
-				--   allocated runtime Str/Dex/Int options.
-				-- - non-empty `m.list` with `m.extra` is "partial" (PassiveTree.lua:535 drops
-				--   `m.extra` lines; Pass 1 and synergy both treat "partial" as unverified).
 				if not m.list or (#m.list == 0 and not (is_attribute and not m.extra)) then
 					status = "none"
 					any_none = true
@@ -1285,9 +1221,6 @@ local function extract_node_mod_coverage(node)
 			i = i + 1
 		end
 	end
-	-- Derive unknown/extra from actual parsed mods when inspected, falling back to rawget
-	-- so metatable __index never leaks base flags onto clean overrides like Witch 64046
-	-- (Entropy) or Druid 5777 (Natural Essence) (H8).
 	local has_unknown = any_none or (not inspected_mods and not not (node and rawget(node, "unknown")))
 	local has_extra = any_partial or (not inspected_mods and not not (node and rawget(node, "extra")))
 	return {
@@ -1303,7 +1236,6 @@ local function dump_tree_metadata_and_coverage()
 		error("main.tree[" .. tostring(latestTreeVersion) .. "] is not loaded", 2)
 	end
 
-	-- Map ascendancy display name -> internalId (e.g. "Abyssal Lich" -> "Witch3b").
 	local asc_name_to_internal = {}
 	local classes_out = json_array()
 
@@ -1318,9 +1250,7 @@ local function dump_tree_metadata_and_coverage()
 					asc_name_to_internal[asc.name] = tostring(internal_id)
 					ascs_out[#ascs_out + 1] = {
 						ascend_class_id = asc_idx,
-						id = tostring(asc.id or asc.name),
 						internal_id = tostring(internal_id),
-						name = tostring(asc.name),
 						start_node_id = asc.startNodeId,
 					}
 				end
@@ -1354,8 +1284,10 @@ local function dump_tree_metadata_and_coverage()
 				local opt = node.options[opt_key]
 				local eff_id = tostring(opt.effectId or opt_key)
 				local vcov = extract_node_mod_coverage(opt)
-				vcov.name = tostring(opt.name or "")
-				variants[eff_id] = vcov
+				variants[eff_id] = {
+					name = tostring(opt.name or ""),
+					lines = vcov.lines,
+				}
 			end
 			entry.variants = variants
 		end
@@ -1364,15 +1296,10 @@ local function dump_tree_metadata_and_coverage()
 	end
 
 	return {
-		tree_version = tostring(latestTreeVersion),
 		classes = classes_out,
 		passive_coverage = passive_coverage,
 	}
 end
-
--- ---------------------------------------------------------------------------
--- Assemble and write JSON dump
--- ---------------------------------------------------------------------------
 
 local mod_cache_entries = 0
 if modLib and modLib.parseModCache then

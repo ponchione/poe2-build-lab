@@ -100,14 +100,6 @@ fn extract_entity_text_lines(kind: &str, name: &str, raw: &LeanEntityJson) -> Ve
                     push_split_lines(&mut out, l, false);
                 }
             }
-            if out.is_empty() || raw.has_overlay {
-                if let Some(body) = raw.body.as_deref() {
-                    push_split_lines(&mut out, body, true);
-                }
-                for l in &raw.lines {
-                    push_split_lines(&mut out, l, true);
-                }
-            }
         }
         "unique" => {
             for list in [
@@ -138,20 +130,6 @@ fn extract_entity_text_lines(kind: &str, name: &str, raw: &LeanEntityJson) -> Ve
                     push_split_lines(&mut out, &l, false);
                 }
             }
-            if out.is_empty() || raw.has_overlay {
-                if let Some(body) = raw.body.as_deref() {
-                    push_split_lines(&mut out, body, true);
-                }
-                for l in &raw.lines {
-                    push_split_lines(&mut out, l, true);
-                }
-                for s in [raw.implicit.as_deref(), raw.stat.as_deref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    push_split_lines(&mut out, s, true);
-                }
-            }
         }
         "passive" => {
             if !raw.clean_stats.is_empty() {
@@ -172,16 +150,24 @@ fn extract_entity_text_lines(kind: &str, name: &str, raw: &LeanEntityJson) -> Ve
                     }
                 }
             }
-            if out.is_empty() || raw.has_overlay {
-                if let Some(body) = raw.body.as_deref() {
-                    push_split_lines(&mut out, body, true);
-                }
-                for l in &raw.lines {
-                    push_split_lines(&mut out, l, true);
-                }
+        }
+        _ => return out,
+    }
+    if out.is_empty() || raw.has_overlay {
+        if let Some(body) = raw.body.as_deref() {
+            push_split_lines(&mut out, body, true);
+        }
+        for l in &raw.lines {
+            push_split_lines(&mut out, l, true);
+        }
+        if kind == "unique" {
+            for s in [raw.implicit.as_deref(), raw.stat.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                push_split_lines(&mut out, s, true);
             }
         }
-        _ => {}
     }
     out
 }

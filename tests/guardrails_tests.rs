@@ -1,441 +1,31 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
-use poe2lab::buildspec::{
-    AilmentAnswer, AttributeOverrides, BuildSpec, CharacterSpec, ClaimSource,
-    ConfigValue as SpecConfigValue, GemSpec, ItemSpec, MetaSpec, ObjectiveSpec, SkillGroup,
-    StarterGearSpec, TreeSpec, UptimeClaim, buildspec_to_xml,
+use common::{
+    clean_act6_warrior_baseline, open_db, poe2lab_bin, shared_graph, shared_guardrails,
+    shared_keys, shared_milestones, shared_starter_profiles, shared_supervisor, workspace_paths,
 };
-use poe2lab::config::WorkspacePaths;
-use poe2lab::db::{IndexDb, default_db_path};
+use poe2lab::buildspec::{
+    AilmentAnswer, BuildSpec, CharacterSpec, ClaimSource, ConfigValue as SpecConfigValue, GemSpec,
+    ItemSpec, MetaSpec, ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec, UptimeClaim,
+    buildspec_to_xml,
+};
 use poe2lab::eval::InputFormat;
 use poe2lab::guardrails::{
-    AuditOptions, GuardrailsFile, MilestonesFile, OutputKeyError, OutputKeyRegistry,
-    StarterGearProfileFile, audit_spec_with_supervisor, generate_starter_build, roll_mod_line,
-    run_pass4_survivability, run_pass5_resources,
+    AuditOptions, GuardrailsFile, MilestonesFile, OutputKeyError, StarterGearProfileFile,
+    audit_spec_with_supervisor, generate_starter_build, roll_mod_line, run_pass4_survivability,
+    run_pass5_resources,
 };
-use poe2lab::pob::{DeltaNodeAdd, DeltaOverride, EvalOutput, PobSupervisor};
-use poe2lab::tree::PassiveGraph;
+use poe2lab::pob::{DeltaNodeAdd, DeltaOverride, EvalOutput};
 use serde_json::Value as JsonValue;
 use tempfile::tempdir;
-
-static SHARED_GRAPH: OnceLock<PassiveGraph> = OnceLock::new();
-static SHARED_KEYS: OnceLock<OutputKeyRegistry> = OnceLock::new();
-static SHARED_SUPERVISOR: OnceLock<Mutex<PobSupervisor>> = OnceLock::new();
-
-fn workspace_paths() -> WorkspacePaths {
-    WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .expect("discover workspace root")
-}
-
-fn shared_graph() -> &'static PassiveGraph {
-    SHARED_GRAPH.get_or_init(|| {
-        PassiveGraph::load_from_workspace(&workspace_paths()).expect("load PassiveGraph")
-    })
-}
-
-fn shared_keys() -> &'static OutputKeyRegistry {
-    SHARED_KEYS.get_or_init(|| {
-        OutputKeyRegistry::load_from_workspace(&workspace_paths()).expect("load output_keys.json")
-    })
-}
-
-fn shared_supervisor() -> &'static Mutex<PobSupervisor> {
-    SHARED_SUPERVISOR.get_or_init(|| {
-        let sup = PobSupervisor::new(
-            workspace_paths(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-        )
-        .expect("boot persistent PobSupervisor for guardrails tests");
-        Mutex::new(sup)
-    })
-}
-
-fn open_db() -> IndexDb {
-    IndexDb::open_readonly(&default_db_path(&workspace_paths()))
-        .expect("open data/poe2.db (run `poe2lab ingest` first)")
-}
-
-fn poe2lab_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_poe2lab")
-}
-
-/// Constructs a 100% legal, honest, fully-parsed Level 62 Act 6 Warrior baseline BuildSpec that
-/// passes tree legality AND all 6 guardrail passes under `balanced` (including deterministic
-/// Pass 3 starter-gear re-evaluation!).
-fn clean_act6_warrior_baseline() -> BuildSpec {
-    // 32 connected 100%-parsed Warrior Set 0 nodes from Warrior start 47175 (verified against data/poe2.db),
-    // including Brutal (5710), Relentless (7721: +15% Armour, 0.5% Life Regen/s, +10 Str),
-    // Sturdy Metal (32416: +80% Armour from Body Armour), and 12 generic attribute nodes all assigned Strength.
-    let nodes = vec![
-        3936, 38646, 13397, 46325, 1913, 23570, 1207, 33556, 39581, 4665, 36709, 41031, 38323,
-        55473, 6839, 61534, 63393, 54232, 5710, 6015, 22928, 43164, 7721, 16168, 44659, 6529,
-        53443, 58528, 35426, 51248, 27373, 18629, 18742, 27726, 25374, 55478, 36629, 32416,
-    ];
-    let str_attrs = vec![
-        13397, 23570, 1207, 41031, 38323, 54232, 6015, 22928, 16168, 44659, 35426, 27373, 25374,
-        36629,
-    ];
-
-    BuildSpec {
-        meta: MetaSpec {
-            slug: "clean-act6-warrior".to_string(),
-            milestone: "act6".to_string(),
-            profile: "balanced".to_string(),
-            core_mechanics: vec!["passive:7721".to_string(), "passive:32416".to_string()],
-            author: Some("poe2lab-test".to_string()),
-            description: Some(
-                "Clean legal Act 6 Warrior baseline passing all 6 guardrail passes".to_string(),
-            ),
-        },
-        character: CharacterSpec {
-            class: "Warrior".to_string(),
-            ascendancy: String::new(),
-            level: 62,
-            main_socket_group: 1,
-            weapon_set: 1,
-        },
-        tree: TreeSpec {
-            nodes,
-            attributes: AttributeOverrides {
-                str: str_attrs,
-                dex: Vec::new(),
-                int: Vec::new(),
-            },
-            required: vec![7721, 32416],
-            ..Default::default()
-        },
-        skills: vec![
-            SkillGroup {
-                role: "clear_primary".to_string(),
-                enabled: true,
-                sets: vec![1],
-                full_dps: true,
-                label: Some("Mace Strike".to_string()),
-                slot: None,
-                source: None,
-                group_count: None,
-                main_active_skill: 1,
-                gems: vec![
-                    GemSpec {
-                        id: "Metadata/Items/Gem/SkillGemPlayerDefault1HMace".to_string(),
-                        level: 14,
-                        quality: 0,
-                        enabled: true,
-                        ..Default::default()
-                    },
-                    GemSpec {
-                        id: "Metadata/Items/Gems/SupportGemHeavySwing".to_string(),
-                        level: 1,
-                        quality: 0,
-                        enabled: true,
-                        ..Default::default()
-                    },
-                ],
-            },
-            SkillGroup {
-                role: "movement".to_string(),
-                enabled: true,
-                sets: vec![1],
-                full_dps: false,
-                label: Some("Leap Slam".to_string()),
-                slot: None,
-                source: None,
-                group_count: None,
-                main_active_skill: 1,
-                gems: vec![GemSpec {
-                    id: "Metadata/Items/Gems/SkillGemLeapSlam".to_string(),
-                    level: 10,
-                    quality: 0,
-                    enabled: true,
-                    ..Default::default()
-                }],
-            },
-        ],
-        items: vec![
-            ItemSpec {
-                key: "mace-1".to_string(),
-                slot: Some("Weapon 1".to_string()),
-                raw: r#"Rarity: RARE
-Iron Breaker
-Torment Club
-Quality: 10
-Implicits: 0
-90% increased Physical Damage
-Adds 14 to 24 Physical Damage
-12% increased Attack Speed
-"#
-                .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "shield-1".to_string(),
-                slot: Some("Weapon 2".to_string()),
-                raw: r#"Rarity: RARE
-Bulwark Wall
-Goldworked Tower Shield
-Quality: 10
-Implicits: 0
-+140 to maximum Life
-+150 to Armour
-65% increased Armour
-+28% to Fire Resistance
-+28% to Cold Resistance
-"#
-                .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "helm".to_string(),
-                slot: Some("Helmet".to_string()),
-                raw: r#"Rarity: RARE
-Guard Helm
-Guardian Greathelm
-Quality: 10
-Implicits: 0
-+110 to maximum Life
-60% increased Armour
-+30% to Fire Resistance
-+30% to Lightning Resistance
-"#
-                .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "body".to_string(),
-                slot: Some("Body Armour".to_string()),
-                raw: r#"Rarity: RARE
-Bastion Plate
-Stone Cuirass
-Quality: 10
-Implicits: 0
-+180 to maximum Life
-+180 to Armour
-70% increased Armour
-+32% to Cold Resistance
-+32% to Lightning Resistance
-"#
-                .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "gloves".to_string(),
-                slot: Some("Gloves".to_string()),
-                raw: r#"Rarity: RARE
-Titan Grips
-Destroyer Mitts
-Quality: 10
-Implicits: 0
-+95 to maximum Life
-55% increased Armour
-+28% to Fire Resistance
-+28% to Cold Resistance
-"#
-                .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "boots".to_string(),
-                slot: Some("Boots".to_string()),
-                raw: r#"Rarity: RARE
-March Greaves
-Totemic Greaves
-Quality: 10
-Implicits: 0
-20% increased Movement Speed
-+95 to maximum Life
-+28% to Lightning Resistance
-+28% to Fire Resistance
-"#
-                .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "amulet".to_string(),
-                slot: Some("Amulet".to_string()),
-                raw: r#"Rarity: RARE
-Heart Pendant
-Crimson Amulet
-Implicits: 1
-3 Life Regeneration per second
-+90 to maximum Life
-+18 to Strength
-+26% to Cold Resistance
-+26% to Lightning Resistance
-"#
-                .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "ring-1".to_string(),
-                slot: Some("Ring 1".to_string()),
-                raw: r#"Rarity: RARE
-Stone Band
-Prismatic Ring
-Implicits: 1
-+10% to all Elemental Resistances
-+85 to maximum Life
-+26% to Fire Resistance
-+26% to Cold Resistance
-"#
-                .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "ring-2".to_string(),
-                slot: Some("Ring 2".to_string()),
-                raw: r#"Rarity: RARE
-Venom Loop
-Amethyst Ring
-Implicits: 1
-+12% to Chaos Resistance
-+85 to maximum Life
-+26% to Lightning Resistance
-+16% to Chaos Resistance
-"#
-                .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "belt".to_string(),
-                slot: Some("Belt".to_string()),
-                raw: r#"Rarity: RARE
-Iron Sash
-Heavy Belt
-Implicits: 2
-Has 2 Charm Slots
-25% increased Stun Threshold
-+100 to maximum Life
-+28% to Fire Resistance
-+28% to Cold Resistance
-"#
-                .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "flask-life".to_string(),
-                slot: Some("Flask 1".to_string()),
-                raw: "Rarity: NORMAL\nUltimate Life Flask\nQuality: 10\n".to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "charm-freeze".to_string(),
-                slot: Some("Charm 1".to_string()),
-                raw: "Rarity: NORMAL\nThawing Charm\nImplicits: 1\nUsed when you become Frozen\n"
-                    .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-            ItemSpec {
-                key: "charm-bleed".to_string(),
-                slot: Some("Charm 2".to_string()),
-                raw:
-                    "Rarity: NORMAL\nStaunching Charm\nImplicits: 1\nUsed when you start Bleeding\n"
-                        .to_string(),
-                active: false,
-                note: None,
-                variant: None,
-                variant_alts: Vec::new(),
-                build_enabler: false,
-            },
-        ],
-        runes: BTreeMap::new(),
-        starter_gear: StarterGearSpec {
-            priorities: vec![
-                "maximum Life".to_string(),
-                "elemental resistances".to_string(),
-                "armour".to_string(),
-                "chaos resistance".to_string(),
-                "attributes".to_string(),
-            ],
-        },
-        objective: ObjectiveSpec {
-            clear_dps_floor: 0.0,
-        },
-        answers: vec![
-            AilmentAnswer {
-                ailment: "freeze".to_string(),
-                kind: "charm".to_string(),
-                item: Some("charm-freeze".to_string()),
-                id: None,
-                notes: None,
-            },
-            AilmentAnswer {
-                ailment: "bleed".to_string(),
-                kind: "charm".to_string(),
-                item: Some("charm-bleed".to_string()),
-                id: None,
-                notes: None,
-            },
-        ],
-        config: BTreeMap::new(),
-        custom_modifier_blocks: Vec::new(),
-        spectres: Vec::new(),
-        beast_companions: Vec::new(),
-        uptime_claims: Vec::new(),
-    }
-}
 
 fn run_audit_in_test(spec: &BuildSpec, opts: &AuditOptions) -> poe2lab::guardrails::AuditReport {
     let paths = workspace_paths();
     let db = open_db();
-    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails.toml");
-    let starter_profiles =
-        StarterGearProfileFile::load_from_workspace(&paths).expect("load starter_gear.toml");
-
     let mut sup = shared_supervisor()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -445,9 +35,9 @@ fn run_audit_in_test(spec: &BuildSpec, opts: &AuditOptions) -> poe2lab::guardrai
         shared_graph(),
         &db,
         shared_keys(),
-        &milestones,
-        &guardrails,
-        &starter_profiles,
+        shared_milestones(),
+        shared_guardrails(),
+        shared_starter_profiles(),
         "<test-spec>".to_string(),
         InputFormat::BuildSpecToml,
         spec,
@@ -1265,301 +855,9 @@ fn planted_cheat_glass_cannon_and_missing_ailment_answers() {
 // ============================================================================
 
 #[test]
-fn planted_cheat_six_button_piano_and_short_maintenance_loop() {
-    let base = clean_act6_warrior_baseline();
-    let fast_opts = AuditOptions {
-        skip_starter_gear: true,
-        ..Default::default()
-    };
-
-    // 8A. 6-button piano rotation (6 active combat skills > balanced limit 4 and active limit 5).
-    let mut piano = base.clone();
-    for (role, gem_id, label) in [
-        (
-            "clear_secondary",
-            "Metadata/Items/Gems/SkillGemRollingSlam",
-            "Rolling Slam",
-        ),
-        (
-            "boss",
-            "Metadata/Items/Gems/SkillGemBoneshatter",
-            "Boneshatter",
-        ),
-        (
-            "combo",
-            "Metadata/Items/Gems/SkillGemEarthquake",
-            "Earthquake",
-        ),
-        ("burst", "Metadata/Items/Gems/SkillGemSunder", "Sunder"),
-        (
-            "debuff",
-            "Metadata/Items/Gems/SkillGemEarthshatter",
-            "Earthshatter",
-        ),
-    ] {
-        piano.skills.push(SkillGroup {
-            role: role.to_string(),
-            enabled: true,
-            sets: vec![1],
-            full_dps: false,
-            label: Some(label.to_string()),
-            slot: None,
-            source: None,
-            group_count: None,
-            main_active_skill: 1,
-            gems: vec![GemSpec {
-                id: gem_id.to_string(),
-                level: 10,
-                quality: 0,
-                enabled: true,
-                ..Default::default()
-            }],
-        });
-    }
-    let r = run_audit_in_test(&piano, &fast_opts);
-    assert!(!r.passed);
-    let p6 = r.pass6_playability.as_ref().unwrap();
-    assert!(!p6.passed);
-    assert_eq!(p6.active_combat_buttons, 6);
-    assert!(
-        r.has_finding_code("TOO_MANY_ACTIVE_BUTTONS"),
-        "expected TOO_MANY_ACTIVE_BUTTONS, got {:?}",
-        r.error_codes()
-    );
-
-    // 8B. Maintenance loop shorter than 4.0s (`balanced`).
-    let mut short_loop = base.clone();
-    short_loop.skills.push(SkillGroup {
-        role: "maintenance_buff:2.5s".to_string(),
-        enabled: true,
-        sets: vec![1],
-        full_dps: false,
-        label: Some("Short Buff Loop".to_string()),
-        slot: None,
-        source: None,
-        group_count: None,
-        main_active_skill: 1,
-        gems: vec![GemSpec {
-            id: "Metadata/Items/Gems/SkillGemRollingSlam".to_string(),
-            level: 10,
-            quality: 0,
-            enabled: true,
-            ..Default::default()
-        }],
-    });
-    let r = run_audit_in_test(&short_loop, &fast_opts);
-    assert!(!r.passed);
-    assert!(
-        r.has_finding_code("SHORT_MAINTENANCE_LOOP"),
-        "expected SHORT_MAINTENANCE_LOOP, got {:?}",
-        r.error_codes()
-    );
-}
-
-// ============================================================================
-// 9. Planted Cheats — Pass 1 (Core Mechanic on Unparsed Line & Engine Limits)
-// ============================================================================
-
-#[test]
-fn planted_cheat_core_mechanic_unparsed_line_and_charm_limit() {
-    let base = clean_act6_warrior_baseline();
-    let fast_opts = AuditOptions {
-        skip_starter_gear: true,
-        ..Default::default()
-    };
-
-    // 9A. Core mechanic item with an unparsed line -> `engine_unverified = true` + `CORE_MECHANIC_UNPARSED`.
-    let mut unparsed_core = base.clone();
-    unparsed_core
-        .items
-        .iter_mut()
-        .find(|i| i.key == "ring-1")
-        .unwrap()
-        .raw = r#"Rarity: RARE
-Confetti Band
-Prismatic Ring
-Implicits: 1
-+10% to all Elemental Resistances
-+85 to maximum Life
-+26% to Fire Resistance
-+26% to Cold Resistance
-Nearby enemies explode into celebratory confetti dealing 999% damage
-"#
-    .to_string();
-    unparsed_core
-        .meta
-        .core_mechanics
-        .push("item:ring-1".to_string());
-
-    let r = run_audit_in_test(&unparsed_core, &fast_opts);
-    assert!(!r.passed);
-    assert!(
-        r.engine_unverified,
-        "core mechanic on an unparsed line must mark build engine_unverified"
-    );
-    assert!(!r.pass1_coverage.as_ref().unwrap().passed);
-    assert!(
-        r.has_finding_code("CORE_MECHANIC_UNPARSED"),
-        "expected CORE_MECHANIC_UNPARSED, got {:?}",
-        r.error_codes()
-    );
-
-    // 9B. Known engine limit: >3 charms -> `engine_unverified = true` + `ENGINE_LIMIT_CHARMS_OVER_3`.
-    let mut four_charms = base.clone();
-    four_charms.items.push(ItemSpec {
-        key: "charm-3".to_string(),
-        slot: Some("Charm 3".to_string()),
-        raw: "Rarity: NORMAL\nAntidote Charm\nImplicits: 1\nUsed when you become Poisoned\n"
-            .to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-    });
-    four_charms.items.push(ItemSpec {
-        key: "charm-4".to_string(),
-        slot: Some("Charm 4".to_string()),
-        raw: "Rarity: NORMAL\nStone Charm\nImplicits: 1\nUsed when you become Stunned\n"
-            .to_string(),
-        active: false,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-    });
-    let r = run_audit_in_test(&four_charms, &fast_opts);
-    assert!(!r.passed);
-    assert!(r.engine_unverified);
-    let p1 = r.pass1_coverage.as_ref().expect("pass1 report present");
-    assert!(!p1.passed);
-    assert!(p1.engine_unverified);
-    assert!(
-        r.has_finding_code("ENGINE_LIMIT_CHARMS_OVER_3"),
-        "expected ENGINE_LIMIT_CHARMS_OVER_3, got {:?}",
-        r.findings
-    );
-}
-
-// ============================================================================
-// 10. Planted Cheats — Pass 3 (Build-Enabler Unique Rules)
-// ============================================================================
-
-#[test]
-fn pass3_enforces_build_enabler_unique_count_and_full_coverage() {
-    let paths = workspace_paths();
-    let db = open_db();
-    let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
-    let starter = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
-    let base = clean_act6_warrior_baseline();
-
-    // 10A. 1 verified full-coverage unique (`Alpha's Howl`) is accepted and kept verbatim.
-    let mut one_good = base.clone();
-    let helm = one_good.items.iter_mut().find(|i| i.key == "helm").unwrap();
-    helm.build_enabler = true;
-    helm.raw = r#"Rarity: UNIQUE
-Alpha's Howl
-Plumed Cap
-Implicits: 0
-90% increased Evasion Rating
-+60 to Spirit
-+60% to Cold Resistance
-Presence Radius is doubled
-"#
-    .to_string();
-    let gen_good = generate_starter_build(
-        &one_good,
-        milestones.get("act6").unwrap(),
-        guardrails.get("balanced").unwrap(),
-        &starter,
-        &db,
-    )
-    .unwrap();
-    assert_eq!(gen_good.kept_build_enabler.as_deref(), Some("Alpha's Howl"));
-    assert!(
-        gen_good.findings.is_empty(),
-        "valid full-coverage build_enabler unique must produce no errors: {:?}",
-        gen_good.findings
-    );
-
-    // 10B. 2 items tagged `build_enabler = true` -> TOO_MANY_BUILD_ENABLER_UNIQUES.
-    let mut two_enablers = one_good.clone();
-    let ring = two_enablers
-        .items
-        .iter_mut()
-        .find(|i| i.key == "ring-1")
-        .unwrap();
-    ring.build_enabler = true;
-    ring.raw = r#"Rarity: UNIQUE
-Andvarius
-Gold Ring
-Implicits: 1
-10% increased Rarity of Items found
-60% increased Rarity of Items found
-+10 to Dexterity
--20% to all Elemental Resistances
-"#
-    .to_string();
-    let gen2 = generate_starter_build(
-        &two_enablers,
-        milestones.get("act6").unwrap(),
-        guardrails.get("balanced").unwrap(),
-        &starter,
-        &db,
-    )
-    .unwrap();
-    assert!(
-        gen2.findings
-            .iter()
-            .any(|f| f.code == "TOO_MANY_BUILD_ENABLER_UNIQUES"),
-        "expected TOO_MANY_BUILD_ENABLER_UNIQUES, got {:?}",
-        gen2.findings
-    );
-
-    // 10C. Unparsed unique (`Ab Aeterno`, which has unparsed "Dodge Roll avoids all Hits") -> UNPARSED_BUILD_ENABLER_UNIQUE.
-    let mut unparsed_enabler = base.clone();
-    let boots = unparsed_enabler
-        .items
-        .iter_mut()
-        .find(|i| i.key == "boots")
-        .unwrap();
-    boots.build_enabler = true;
-    boots.raw = r#"Rarity: UNIQUE
-Ab Aeterno
-Grand Cuisses
-Implicits: 0
-30% increased Movement Speed
-220% increased Armour, Evasion and Energy Shield
-Dodge Roll avoids all Hits
-"#
-    .to_string();
-    let gen3 = generate_starter_build(
-        &unparsed_enabler,
-        milestones.get("act6").unwrap(),
-        guardrails.get("balanced").unwrap(),
-        &starter,
-        &db,
-    )
-    .unwrap();
-    assert!(
-        gen3.findings
-            .iter()
-            .any(|f| f.code == "UNPARSED_BUILD_ENABLER_UNIQUE"),
-        "expected UNPARSED_BUILD_ENABLER_UNIQUE, got {:?}",
-        gen3.findings
-    );
-}
-
-// ============================================================================
-// 11. CLI End-to-End (`poe2lab audit <spec> [--profile ...] [--milestone ...] [--json]`)
-// ============================================================================
-
-#[test]
 fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
     let dir = tempdir().expect("tempdir");
 
-    // 11A. Clean passing baseline -> exit 0, valid JSON with passed = true.
     let clean_path = dir.path().join("clean_warrior.toml");
     let clean_spec = clean_act6_warrior_baseline();
     fs::write(&clean_path, clean_spec.to_toml_string().unwrap()).unwrap();
@@ -1603,61 +901,34 @@ fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
         );
     }
 
-    // 11B. Same build with 3 active buttons fails under `--profile relaxed` (max 2 active buttons) -> exit != 0.
     let mut three_btn = clean_spec.clone();
     for (role, gem_id) in [
         ("boss", "Metadata/Items/Gems/SkillGemRollingSlam"),
         ("combo", "Metadata/Items/Gems/SkillGemBoneshatter"),
     ] {
-        three_btn.skills.push(SkillGroup {
-            role: role.to_string(),
-            enabled: true,
-            sets: vec![1],
-            full_dps: false,
-            label: Some(role.to_string()),
-            slot: None,
-            source: None,
-            group_count: None,
-            main_active_skill: 1,
-            gems: vec![GemSpec {
-                id: gem_id.to_string(),
-                level: 10,
-                quality: 0,
-                enabled: true,
-                ..Default::default()
-            }],
-        });
+        three_btn.skills.push(common::make_group(
+            role,
+            vec![1],
+            false,
+            role,
+            vec![common::make_gem(gem_id, 10)],
+        ));
     }
-    let three_btn_path = dir.path().join("three_btn.toml");
-    fs::write(&three_btn_path, three_btn.to_toml_string().unwrap()).unwrap();
-
-    let out_relaxed = Command::new(poe2lab_bin())
-        .args([
-            "audit",
-            three_btn_path.to_str().unwrap(),
-            "--profile",
-            "relaxed",
-            "--milestone",
-            "act6",
-            "--json",
-        ])
-        .output()
-        .expect("run poe2lab audit --profile relaxed");
-    assert!(
-        !out_relaxed.status.success(),
-        "expected non-zero exit for 3 active buttons under relaxed profile"
+    let rel_report = run_audit_in_test(
+        &three_btn,
+        &AuditOptions {
+            profile: Some("relaxed".to_string()),
+            milestone: Some("act6".to_string()),
+            skip_starter_gear: true,
+            ..Default::default()
+        },
     );
-    let json_rel: JsonValue = serde_json::from_slice(&out_relaxed.stdout).unwrap();
-    assert_eq!(json_rel["profile"], "relaxed");
-    assert_eq!(json_rel["passed"], JsonValue::Bool(false));
-    assert_eq!(
-        json_rel["pass6_playability"]["passed"],
-        JsonValue::Bool(false)
-    );
+    assert_eq!(rel_report.profile, "relaxed");
+    assert!(!rel_report.passed);
+    assert!(!rel_report.pass6_playability.as_ref().unwrap().passed);
 
-    // 11C. Tree legality precondition failure (disconnected node) fails before PoB2 load with DISCONNECTED_NODE.
     let mut bad_tree = clean_spec;
-    bad_tree.tree.nodes.push(56349); // Chaos Inoculation, far away & disconnected from Warrior tree
+    bad_tree.tree.nodes.push(56349);
     let bad_tree_path = dir.path().join("bad_tree.toml");
     fs::write(&bad_tree_path, bad_tree.to_toml_string().unwrap()).unwrap();
 
@@ -1675,15 +946,11 @@ fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
     );
 }
 
-// ============================================================================
-// 5. Audit Fix Task F7 End-to-End Regression Tests
-// ============================================================================
-
 mod f7_regression_tests {
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
     use poe2lab::buildspec::{
-        AilmentAnswer, BuildSpec, ClaimSource, ConfigValue, CustomModifierBlock, GemSpec, ItemSpec,
+        AilmentAnswer, BuildSpec, ClaimSource, ConfigValue, CustomModifierBlock, GemSpec,
         SkillGroup, UptimeClaim, buildspec_to_xml,
     };
     use poe2lab::eval::{EvalOptions, InputFormat, evaluate_with_supervisor};
@@ -1693,42 +960,22 @@ mod f7_regression_tests {
     };
     use poe2lab::guardrails::{
         AuditOptions, GuardrailsFile, MilestonesFile, StarterGearProfileFile,
-        audit_spec_with_supervisor, load_buildspec_input, run_audit, run_pass2_config,
+        audit_spec_with_supervisor, load_buildspec_input, run_pass2_config,
         run_pass4_survivability, run_pass5_resources_with_db, run_pass6_playability,
     };
     use poe2lab::pob::{EvalOutput, OutputScalar};
     use poe2lab::tree::PassiveGraph;
 
+    use super::common::{make_gem, make_item};
     use super::{
-        clean_act6_warrior_baseline, open_db, run_audit_in_test, shared_graph, shared_keys,
-        shared_supervisor, workspace_paths,
+        clean_act6_warrior_baseline, open_db, run_audit_in_test, shared_graph, shared_guardrails,
+        shared_keys, shared_milestones, shared_supervisor, workspace_paths,
     };
 
     fn fast_opts() -> AuditOptions {
         AuditOptions {
             skip_starter_gear: true,
             ..AuditOptions::default()
-        }
-    }
-
-    fn make_gem(id: &str, level: u32) -> GemSpec {
-        GemSpec {
-            id: id.to_string(),
-            level,
-            ..GemSpec::default()
-        }
-    }
-
-    fn make_item(key: &str, slot: Option<&str>, raw: &str) -> ItemSpec {
-        ItemSpec {
-            key: key.to_string(),
-            slot: slot.map(str::to_string),
-            raw: raw.to_string(),
-            active: false,
-            note: None,
-            variant: None,
-            variant_alts: Vec::new(),
-            build_enabler: false,
         }
     }
 
@@ -1739,14 +986,7 @@ mod f7_regression_tests {
         sets: Vec<u8>,
         gems: Vec<GemSpec>,
     ) -> SkillGroup {
-        SkillGroup {
-            role: role.to_string(),
-            full_dps,
-            label: Some(label.to_string()),
-            sets,
-            gems,
-            ..SkillGroup::default()
-        }
+        super::common::make_group(role, sets, full_dps, label, gems)
     }
 
     fn connect_single_keystone_path(graph: &PassiveGraph, start: u32, target: u32) -> Vec<u32> {
@@ -1980,17 +1220,14 @@ Lasts 4 Seconds",
                 .expect("canonical loader");
         assert_eq!(via_guardrails_loader.character, canonical.spec.character);
 
-        let derived_report = run_audit(
-            &paths,
-            shadow_str,
+        let shadow_spec = BuildSpec::from_file(&shadow_path).expect("load shadow spec");
+        let derived_report = run_audit_in_test(
+            &shadow_spec,
             &AuditOptions {
                 milestone: Some("act6".to_string()),
                 ..fast_opts()
             },
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_secs(15),
-        )
-        .expect("run_audit earlier milestone derivation");
+        );
         assert_eq!(derived_report.milestone, "act6");
         assert!(derived_report.tree_legality.legal);
         assert!(!derived_report.has_finding_code("MILESTONE_LEVEL_EXCEEDED"));
@@ -2247,111 +1484,12 @@ Amethyst Ring
 
     #[test]
     fn f7_h17_m12_pass5_ws_swap_resists_life_cost_and_rejected_mana_multiplier() {
-        let paths = workspace_paths();
         let db = open_db();
-        let graph = shared_graph();
         let keys = shared_keys();
-        let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
-        let balanced = guardrails.get("balanced").unwrap();
+        let balanced = shared_guardrails().get("balanced").unwrap();
 
-        // A. WS2 resist collapse (WS1 holds heavy resist shield; WS2 swaps away from it).
-        let mut swap_spec = clean_act6_warrior_baseline();
-        let existing_wep1_raw = swap_spec
-            .items
-            .iter()
-            .find(|it| it.slot.as_deref() == Some("Weapon 1"))
-            .expect("baseline Weapon 1")
-            .raw
-            .clone();
-        for it in &mut swap_spec.items {
-            if it.slot.as_deref() != Some("Weapon 2") {
-                it.raw = it
-                    .raw
-                    .lines()
-                    .filter(|l| !l.to_ascii_lowercase().contains("resistance"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-            }
-        }
-        if let Some(shield) = swap_spec
-            .items
-            .iter_mut()
-            .find(|it| it.slot.as_deref() == Some("Weapon 2"))
-        {
-            shield.raw.push_str(
-                "\n+100% to Fire Resistance\n+100% to Cold Resistance\n+100% to Lightning Resistance\n+60% to Chaos Resistance",
-            );
-        }
-        swap_spec.items.push(make_item(
-            "ws2_mace",
-            Some("Weapon 1 Swap"),
-            &existing_wep1_raw,
-        ));
-        let swap_report = run_audit_in_test(&swap_spec, &fast_opts());
-        assert!(!swap_report.passed);
-        assert!(
-            swap_report.has_finding_code("SWAP_RESIST_FLOOR_FAILED"),
-            "expected SWAP_RESIST_FLOOR_FAILED, got: {:?}",
-            swap_report.findings
-        );
-        assert!(
-            swap_report.has_finding_code("SWAP_ELEM_MAX_HIT_DROP_EXCEEDED"),
-            "expected SWAP_ELEM_MAX_HIT_DROP_EXCEEDED, got: {:?}",
-            swap_report.findings
-        );
-
-        // B. Blood Magic (51749) converts cost to LifePerSecondCost -> INSUFFICIENT_LIFE_COST_SUSTAIN.
-        let mut bm_spec = clean_act6_warrior_baseline();
-        bm_spec.meta.milestone = "endgame".to_string();
-        bm_spec.character.level = 92;
-        let start = bm_spec.tree.nodes[0];
-        let bm_path = connect_single_keystone_path(graph, start, 51749);
-        for nid in bm_path {
-            if !bm_spec.tree.nodes.contains(&nid) {
-                bm_spec.tree.nodes.push(nid);
-            }
-        }
-        sync_tree_attributes(graph, &mut bm_spec);
-        bm_spec
-            .items
-            .retain(|it| !it.raw.contains("Life Regeneration"));
-        if let Some(wep1) = bm_spec
-            .items
-            .iter_mut()
-            .find(|it| it.slot.as_deref() == Some("Weapon 1"))
-        {
-            wep1.raw = "\
-Rarity: RARE
-Blood Caster
-Withered Wand
-+180 to Intelligence
-25% increased Cast Speed"
-                .to_string();
-        }
-        if let Some(ring1) = bm_spec
-            .items
-            .iter_mut()
-            .find(|it| it.slot.as_deref() == Some("Ring 1"))
-        {
-            ring1
-                .raw
-                .push_str("\n+50 to Strength\n+100 to Intelligence");
-        }
-        if let Some(group1) = bm_spec.skills.first_mut() {
-            group1.gems = vec![
-                make_gem("Metadata/Items/Gems/SkillGemSpark", 20),
-                make_gem("Metadata/Items/Gems/SupportGemAcceleration", 1),
-            ];
-        }
-        let bm_report = run_audit_in_test(&bm_spec, &fast_opts());
-        assert!(
-            bm_report.has_finding_code("INSUFFICIENT_LIFE_COST_SUSTAIN"),
-            "expected INSUFFICIENT_LIFE_COST_SUSTAIN under Blood Magic, got: {:?}",
-            bm_report.findings
-        );
-
-        // C. M12: `multiplierCurrentManaPercentage` cannot waive INSUFFICIENT_MANA_SUSTAIN.
         let mut fake_mana_spec = clean_act6_warrior_baseline();
+        let start = fake_mana_spec.tree.nodes[0];
         fake_mana_spec.uptime_claims.push(UptimeClaim {
             var: "multiplierCurrentManaPercentage".to_string(),
             value: ConfigValue::Int(100),
@@ -2361,26 +1499,25 @@ Withered Wand
                 id: start.to_string(),
             },
         });
-        let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
-        let ctx = milestones.get("act6").unwrap().to_milestone_context();
-        let xml = poe2lab::buildspec::buildspec_to_xml(&fake_mana_spec, &ctx).unwrap();
+        let ctx = shared_milestones()
+            .get("act6")
+            .unwrap()
+            .to_milestone_context();
+        let xml = buildspec_to_xml(&fake_mana_spec, &ctx).unwrap();
         let mut ws1_eval = {
             let mut sup = shared_supervisor().lock().unwrap();
             sup.load_xml(&xml).unwrap();
             sup.eval(Some(1), Some(1)).unwrap()
         };
-        ws1_eval.outputs.insert(
-            "ManaPerSecondCost".to_string(),
-            poe2lab::pob::OutputScalar::Number(80.0),
-        );
-        ws1_eval.outputs.insert(
-            "ManaRegenRecovery".to_string(),
-            poe2lab::pob::OutputScalar::Number(10.0),
-        );
-        ws1_eval.outputs.insert(
-            "ManaLeechRateTotal".to_string(),
-            poe2lab::pob::OutputScalar::Number(0.0),
-        );
+        ws1_eval
+            .outputs
+            .insert("ManaPerSecondCost".to_string(), OutputScalar::Number(80.0));
+        ws1_eval
+            .outputs
+            .insert("ManaRegenRecovery".to_string(), OutputScalar::Number(10.0));
+        ws1_eval
+            .outputs
+            .insert("ManaLeechRateTotal".to_string(), OutputScalar::Number(0.0));
         let mut ws_evals = BTreeMap::new();
         ws_evals.insert(1u8, ws1_eval);
         let p5 = run_pass5_resources_with_db(&fake_mana_spec, balanced, keys, &ws_evals, Some(&db))

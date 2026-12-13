@@ -10,8 +10,8 @@ use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml, load_build
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::guardrails::{
-    AuditReport, GuardrailsFile, MilestonesFile, OutputKeyRegistry, Pass4SurvivabilityReport,
-    SurvivabilityFloors, primary_skill_group_for_ws, run_pass4_survivability,
+    AuditReport, GuardrailsFile, OutputKeyRegistry, Pass4SurvivabilityReport, SurvivabilityFloors,
+    primary_skill_group_for_ws, run_pass4_survivability,
 };
 use crate::pob::{EvalRequestOptions, PobSupervisor};
 use crate::tree::PassiveGraph;
@@ -85,7 +85,6 @@ pub struct DeathLogResources<'a> {
     pub db: Option<&'a IndexDb>,
     pub keys: Option<&'a OutputKeyRegistry>,
     pub guardrails: Option<&'a GuardrailsFile>,
-    pub milestones: Option<&'a MilestonesFile>,
 }
 
 /// Pre-parsed inputs and resolved audit/profile state shared between [`prepare_death_log`] and

@@ -53,10 +53,6 @@ pub struct DeltaSwapGem {
     pub quality: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub count: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -99,8 +95,6 @@ pub struct DeltaOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_ehp: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conditions: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_mods: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enemy_is_boss: Option<String>,
@@ -133,14 +127,6 @@ pub struct DeltaResult {
 impl DeltaResult {
     pub fn get_f64(&self, key: &str) -> Option<f64> {
         lookup_output_f64(&self.outputs, &self.non_finite_outputs, key)
-    }
-
-    pub fn get_bool(&self, key: &str) -> Option<bool> {
-        self.outputs.get(key).and_then(OutputScalar::as_bool)
-    }
-
-    pub fn get_str(&self, key: &str) -> Option<&str> {
-        self.outputs.get(key).and_then(OutputScalar::as_str)
     }
 }
 

@@ -90,7 +90,6 @@ pub(super) fn collect_direct_expansion_candidates(
             base_snapshots_for_check: current_snapshots.clone(),
             current_snapshots,
             max_len,
-            blocked_targets: tier_c_blocked_expand_targets.get(&ws),
             record_all_rejects_as_deprioritized: true,
         };
         let first_len = bundles.len().min(window_size);
@@ -358,7 +357,6 @@ pub(super) fn collect_paired_split_candidates(
                 base_snapshots_for_check: base_snaps_for_check,
                 current_snapshots,
                 max_len,
-                blocked_targets: None,
                 record_all_rejects_as_deprioritized: false,
             };
             let window_cands = scan_expansion_windows_for_ws(

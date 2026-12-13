@@ -24,7 +24,7 @@ pub use steiner::{
 pub use weapon_set::{
     LeafBranchCandidate, WeaponSetMoveKind, WeaponSetSplitMove, WeaponSetSplitOptions,
     WeaponSetSplitReport, WsExpansionBundle, enumerate_set0_leaf_branches,
-    enumerate_ws_expansion_bundles, optimize_weapon_set_split,
+    optimize_weapon_set_split,
 };
 
 /// Top-level JSON report emitted by `poe2lab check-tree <spec> [--milestone M] --json`

@@ -37,20 +37,6 @@ impl OutputScalar {
             _ => None,
         }
     }
-
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(v) => Some(v.as_str()),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -321,14 +307,6 @@ impl EvalOutput {
     pub fn get_f64(&self, key: &str) -> Option<f64> {
         lookup_output_f64(&self.outputs, &self.non_finite_outputs, key)
     }
-
-    pub fn get_bool(&self, key: &str) -> Option<bool> {
-        self.outputs.get(key).and_then(OutputScalar::as_bool)
-    }
-
-    pub fn get_str(&self, key: &str) -> Option<&str> {
-        self.outputs.get(key).and_then(OutputScalar::as_str)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,12 +386,7 @@ pub enum DebugFaultKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
-    PromptError {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-    },
     Inflate,
-    Deflate,
     BusyWait {
         ms: u64,
     },

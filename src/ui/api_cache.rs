@@ -228,12 +228,11 @@ mod tests {
 
     use super::*;
     use crate::buildspec::{CharacterSpec, MetaSpec};
+    use crate::guardrails::has_sibling_milestone_override;
     use crate::pob::OutputScalar;
     use crate::ui::api::HeadlineStats;
-    use crate::ui::api::api_pool::{
-        accepts_gzip, etag_matches, file_sig, fnv1a_64, has_sibling_milestone_override,
-        sibling_overrides_sig,
-    };
+    use crate::ui::api::api_pool::{file_sig, sibling_overrides_sig};
+    use crate::ui::server::http_cache::{accepts_gzip, etag_matches, fnv1a_64};
 
     fn dummy_overview_core(full_dps: f64) -> CachedOverviewCore {
         CachedOverviewCore {

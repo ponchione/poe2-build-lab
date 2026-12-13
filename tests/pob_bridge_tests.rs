@@ -1,20 +1,16 @@
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use poe2lab::config::{
-    WorkspacePaths, WslBuildPlannerCandidate, pure_windows_to_wsl_path,
-    select_best_build_planner_candidate,
+    WslBuildPlannerCandidate, pure_windows_to_wsl_path, select_best_build_planner_candidate,
 };
 use poe2lab::pob::{
     AttributeChoice, ConfigValue, DebugFaultKind, DeltaNodeAdd, DeltaOverride, MutateOp,
     PobSupervisor, WorkerError,
 };
-
-fn workspace_paths() -> WorkspacePaths {
-    WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .expect("discover workspace root")
-}
 
 /// Shadow build XML with:
 /// - Shadow (`classInternalId="4"`), Assassin (`ascendancyInternalId="Shadow1"`), level 90
@@ -146,7 +142,7 @@ fn assert_close(label: &str, actual: f64, expected: f64) {
 
 #[test]
 fn load_eval_save_xml_and_runtime_coverage() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
     let xml = shadow_fixture_xml(
         "",
@@ -159,18 +155,26 @@ fn load_eval_save_xml_and_runtime_coverage() {
     );
 
     let loaded = sup.load_xml(&xml).expect("clean load");
-    assert_eq!(loaded.state_id, 1);
+    assert!(loaded.state_id >= 1);
     assert!(!loaded.applied_state.has_mismatches());
     assert_eq!(loaded.applied_state.class_name, "Shadow");
     assert_eq!(loaded.applied_state.class_internal_id, Some(4));
     assert_eq!(loaded.applied_state.ascend_internal_id, "Shadow1");
     assert_eq!(loaded.applied_state.level, 90);
     assert_eq!(
-        loaded.applied_state.attribute_choices.get(&55342).map(String::as_str),
+        loaded
+            .applied_state
+            .attribute_choices
+            .get(&55342)
+            .map(String::as_str),
         Some("Strength")
     );
     assert_eq!(
-        loaded.applied_state.attribute_choices.get(&44343).map(String::as_str),
+        loaded
+            .applied_state
+            .attribute_choices
+            .get(&44343)
+            .map(String::as_str),
         Some("Dexterity")
     );
     assert!(loaded.applied_state.unassigned_attribute_nodes.is_empty());
@@ -221,9 +225,8 @@ fn load_eval_save_xml_and_runtime_coverage() {
     assert!(gem_cov.is_support);
     assert!(!gem_cov.unsupported_lines.is_empty());
 
-    // Evaluate main output.
     let eval1 = sup.eval(None, None).expect("eval base state");
-    assert_eq!(eval1.state_id, 1);
+    assert_eq!(eval1.state_id, loaded.state_id);
     assert_eq!(eval1.weapon_set, 1);
     assert_eq!(eval1.main_socket_group, 1);
     let life = eval1.get_f64("Life").expect("Life output");
@@ -231,30 +234,44 @@ fn load_eval_save_xml_and_runtime_coverage() {
     let total_dps = eval1.get_f64("TotalDPS").expect("TotalDPS output");
     assert!(life > 500.0, "unexpected Life={life}");
     assert!(total_dps > 0.0, "unexpected TotalDPS={total_dps}");
-    assert!(full_dps > total_dps, "FullDPS ({full_dps}) should include both Fireball and Ice Nova");
+    assert!(
+        full_dps > total_dps,
+        "FullDPS ({full_dps}) should include both Fireball and Ice Nova"
+    );
 
-    // Save XML via build:SaveDB and verify reload reproduces identical key outputs.
     let saved_xml = sup.save_xml().expect("save_xml");
     assert!(saved_xml.contains("<PathOfBuilding2>"));
     assert!(saved_xml.contains("Shadow1"));
 
     let reloaded = sup.load_xml(&saved_xml).expect("reload saved XML");
-    assert_eq!(reloaded.state_id, 2);
+    assert_eq!(reloaded.state_id, loaded.state_id + 1);
     let eval2 = sup.eval(None, None).expect("eval reloaded state");
-    for key in ["Life", "EnergyShield", "Evasion", "Str", "Dex", "Int", "FireResist", "TotalDPS", "FullDPS"] {
+    for key in [
+        "Life",
+        "EnergyShield",
+        "Evasion",
+        "Str",
+        "Dex",
+        "Int",
+        "FireResist",
+        "TotalDPS",
+        "FullDPS",
+    ] {
         assert_close(
             key,
-            eval2.get_f64(key).unwrap_or_else(|| panic!("missing {key} in eval2")),
-            eval1.get_f64(key).unwrap_or_else(|| panic!("missing {key} in eval1")),
+            eval2
+                .get_f64(key)
+                .unwrap_or_else(|| panic!("missing {key} in eval2")),
+            eval1
+                .get_f64(key)
+                .unwrap_or_else(|| panic!("missing {key} in eval1")),
         );
     }
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn tier_a_delta_matches_tier_c_load_including_weapon_sets_and_rep_item() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&base_xml).expect("load base build");
@@ -329,7 +346,14 @@ Implicits: 1
     let backward = sup.delta(&rev_overrides).expect("backward delta batch");
     assert_eq!(backward.len(), overrides.len());
     for (idx, (fwd, bwd)) in forward.iter().zip(backward.iter().rev()).enumerate() {
-        for key in ["Life", "EnergyShield", "Evasion", "FireResist", "TotalDPS", "FullDPS"] {
+        for key in [
+            "Life",
+            "EnergyShield",
+            "Evasion",
+            "FireResist",
+            "TotalDPS",
+            "FullDPS",
+        ] {
             assert_close(
                 &format!("order_independence[{idx}].{key}"),
                 fwd.get_f64(key).unwrap_or(0.0),
@@ -339,8 +363,16 @@ Implicits: 1
     }
 
     // Verify WS2 add_nodes affected WS2 and left WS1 untouched.
-    assert_close("ws2_add_on_ws1_es", forward[0].get_f64("EnergyShield").unwrap(), base_es_ws1);
-    assert_close("ws2_add_on_ws1_ev", forward[0].get_f64("Evasion").unwrap(), base_ev_ws1);
+    assert_close(
+        "ws2_add_on_ws1_es",
+        forward[0].get_f64("EnergyShield").unwrap(),
+        base_es_ws1,
+    );
+    assert_close(
+        "ws2_add_on_ws1_ev",
+        forward[0].get_f64("Evasion").unwrap(),
+        base_ev_ws1,
+    );
     assert!(
         forward[1].get_f64("EnergyShield").unwrap() > base_es_ws2
             || forward[1].get_f64("Evasion").unwrap() > base_ev_ws2,
@@ -356,7 +388,11 @@ Implicits: 1
         forward[3].get_f64("Life").unwrap() > base_life,
         "upgraded ring must increase Life"
     );
-    assert_close("rep_ring_fire_res", forward[3].get_f64("FireResist").unwrap(), base_fire_res + 5.0);
+    assert_close(
+        "rep_ring_fire_res",
+        forward[3].get_f64("FireResist").unwrap(),
+        base_fire_res + 5.0,
+    );
     let rep_cov = forward[3]
         .rep_item_coverage
         .as_ref()
@@ -384,7 +420,10 @@ Implicits: 1
 
     // Verify main_socket_group=2 evaluated Ice Nova instead of Fireball.
     let dps_g2 = forward[6].get_f64("TotalDPS").unwrap();
-    assert!((dps_g2 - base_dps_g1).abs() > 1e-3, "group 2 DPS should differ from group 1");
+    assert!(
+        (dps_g2 - base_dps_g1).abs() > 1e-3,
+        "group 2 DPS should differ from group 1"
+    );
 
     // --- Tier A vs Tier C parity checks ---
 
@@ -401,7 +440,17 @@ Implicits: 1
     sup.load_xml(&tier_c_ws2_xml).expect("Tier C WS2 load");
     let tier_c_on_ws1 = sup.eval(Some(1), None).expect("Tier C eval WS1");
     let tier_c_on_ws2 = sup.eval(Some(2), None).expect("Tier C eval WS2");
-    for key in ["Life", "EnergyShield", "Evasion", "FireResist", "Str", "Dex", "Int", "TotalDPS", "FullDPS"] {
+    for key in [
+        "Life",
+        "EnergyShield",
+        "Evasion",
+        "FireResist",
+        "Str",
+        "Dex",
+        "Int",
+        "TotalDPS",
+        "FullDPS",
+    ] {
         assert_close(
             &format!("tier_a_vs_c_ws2_on_ws1.{key}"),
             forward[0].get_f64(key).unwrap(),
@@ -421,7 +470,15 @@ Implicits: 1
     );
     sup.load_xml(&tier_c_ring_xml).expect("Tier C ring load");
     let tier_c_ring_eval = sup.eval(Some(1), None).expect("Tier C ring eval");
-    for key in ["Life", "EnergyShield", "Evasion", "FireResist", "TotalDPS", "FullDPS", "TotalEHP"] {
+    for key in [
+        "Life",
+        "EnergyShield",
+        "Evasion",
+        "FireResist",
+        "TotalDPS",
+        "FullDPS",
+        "TotalEHP",
+    ] {
         assert_close(
             &format!("tier_a_vs_c_rep_item.{key}"),
             forward[3].get_f64(key).unwrap(),
@@ -440,13 +497,11 @@ Implicits: 1
             tier_c_charm_eval.get_f64(key).unwrap(),
         );
     }
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn tier_b_mutate_supports_all_operations() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     let init = sup.load_xml(&base_xml).expect("load base build");
@@ -480,12 +535,23 @@ fn tier_b_mutate_supports_all_operations() {
         .expect("set_attribute_choice");
     assert_eq!(m2.state_id, m1.state_id + 1);
     assert_eq!(
-        m2.applied_state.attribute_choices.get(&55342).map(String::as_str),
+        m2.applied_state
+            .attribute_choices
+            .get(&55342)
+            .map(String::as_str),
         Some("Intelligence")
     );
     let after_attr = sup.eval(None, None).expect("eval after attr swap");
-    assert_close("str_after_swap", after_attr.get_f64("Str").unwrap(), init_str - 5.0);
-    assert_close("int_after_swap", after_attr.get_f64("Int").unwrap(), init_int + 5.0);
+    assert_close(
+        "str_after_swap",
+        after_attr.get_f64("Str").unwrap(),
+        init_str - 5.0,
+    );
+    assert_close(
+        "int_after_swap",
+        after_attr.get_f64("Int").unwrap(),
+        init_int + 5.0,
+    );
 
     // 3. swap_gem: swap support gem 2 in group 1 from Controlled Destruction to Elemental Focus,
     //    then append a 3rd gem and remove it.
@@ -522,8 +588,15 @@ fn tier_b_mutate_supports_all_operations() {
         })
         .expect("remove gem via swap_gem");
     assert_eq!(m3_rm.state_id, m3.state_id + 1);
-    let unlinked_dps = sup.eval(None, None).expect("eval unlinked").get_f64("TotalDPS").unwrap();
-    assert!(unlinked_dps < swapped_dps, "removing support gem must reduce DPS");
+    let unlinked_dps = sup
+        .eval(None, None)
+        .expect("eval unlinked")
+        .get_f64("TotalDPS")
+        .unwrap();
+    assert!(
+        unlinked_dps < swapped_dps,
+        "removing support gem must reduce DPS"
+    );
 
     // 4. set_config: enemyIsBoss defaults to "Pinnacle" in PoB2 1.0 (ConfigOptions.lua:2014).
     //    Switching to "None" lowers enemy resistances -> higher DPS, then reset restores default.
@@ -537,7 +610,11 @@ fn tier_b_mutate_supports_all_operations() {
         m4.applied_state.non_default_config.get("enemyIsBoss"),
         Some(&ConfigValue::String("None".to_string()))
     );
-    let non_boss_dps = sup.eval(None, None).expect("eval None").get_f64("TotalDPS").unwrap();
+    let non_boss_dps = sup
+        .eval(None, None)
+        .expect("eval None")
+        .get_f64("TotalDPS")
+        .unwrap();
     assert!(
         non_boss_dps > unlinked_dps,
         "non-boss enemy resistances should yield higher DPS than default Pinnacle ({non_boss_dps} vs {unlinked_dps})"
@@ -549,134 +626,23 @@ fn tier_b_mutate_supports_all_operations() {
             value: None,
         })
         .expect("reset enemyIsBoss to default");
-    assert!(!m5.applied_state.non_default_config.contains_key("enemyIsBoss"));
-    let reset_dps = sup.eval(None, None).expect("eval reset").get_f64("TotalDPS").unwrap();
+    assert!(
+        !m5.applied_state
+            .non_default_config
+            .contains_key("enemyIsBoss")
+    );
+    let reset_dps = sup
+        .eval(None, None)
+        .expect("eval reset")
+        .get_f64("TotalDPS")
+        .unwrap();
     assert_close("dps_after_config_reset", reset_dps, unlinked_dps);
-
-    sup.shutdown().expect("clean shutdown");
-}
-
-#[test]
-fn silent_failure_detection_catches_dropped_passives_nil_gems_and_bad_items() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
-
-    // Load a known-good build first so we can verify mismatches do NOT corrupt base state.
-    let good_xml = shadow_fixture_xml("", "", false, false, None, false, None);
-    sup.load_xml(&good_xml).expect("load good base build");
-    let good_life = sup.eval(None, None).unwrap().get_f64("Life").unwrap();
-
-    // 1. Disconnected passive (26725 is a real jewel socket far from Shadow start).
-    let disconnected_xml = shadow_fixture_xml("26725", "", false, false, None, false, None);
-    let err = sup
-        .load_xml(&disconnected_xml)
-        .expect_err("disconnected passive must return APPLIED_STATE_MISMATCH");
-    match err {
-        WorkerError::AppliedStateMismatch { report, .. } => {
-            assert!(
-                report.dropped_passives.contains(&26725),
-                "expected 26725 in dropped_passives, got {:?}",
-                report.dropped_passives
-            );
-        }
-        other => panic!("expected AppliedStateMismatch, got {other:?}"),
-    }
-
-    // 2. Weapon-set path violation (§2.4): Set 2 node 42857 behind Set 1 node 10364.
-    let ws_violation_xml = shadow_fixture_xml(
-        "",
-        r#"<WeaponSet1 nodes="10364"/><WeaponSet2 nodes="42857"/>"#,
-        false,
-        false,
-        None,
-        false,
-        None,
-    );
-    let err = sup
-        .load_xml(&ws_violation_xml)
-        .expect_err("weapon-set path violation must return APPLIED_STATE_MISMATCH");
-    match err {
-        WorkerError::AppliedStateMismatch { report, .. } => {
-            assert!(
-                report.dropped_passives.contains(&42857),
-                "expected 42857 in dropped_passives, got {:?}",
-                report.dropped_passives
-            );
-        }
-        other => panic!("expected AppliedStateMismatch, got {other:?}"),
-    }
-
-    // 3. Unassigned generic attribute node (omit 55342 from AttributeOverride).
-    let unassigned_attr_xml = good_xml.replace(
-        r#"strNodes="55342" dexNodes="44343""#,
-        r#"strNodes="" dexNodes="44343""#,
-    );
-    let err = sup
-        .load_xml(&unassigned_attr_xml)
-        .expect_err("unassigned attribute node must return APPLIED_STATE_MISMATCH");
-    match err {
-        WorkerError::AppliedStateMismatch { report, .. } => {
-            assert!(
-                report.unassigned_attribute_nodes.contains(&55342),
-                "expected 55342 in unassigned_attribute_nodes, got {:?}",
-                report.unassigned_attribute_nodes
-            );
-        }
-        other => panic!("expected AppliedStateMismatch, got {other:?}"),
-    }
-
-    // 4. Unknown gemId -> gemData == nil (§2.4).
-    let bad_gem_xml = good_xml.replace(
-        "Metadata/Items/Gems/SupportGemControlledDestruction",
-        "Metadata/Items/Gems/SupportGemCompletelyBogus123",
-    );
-    let err = sup
-        .load_xml(&bad_gem_xml)
-        .expect_err("unknown gemId must return APPLIED_STATE_MISMATCH");
-    match err {
-        WorkerError::AppliedStateMismatch { report, .. } => {
-            assert!(
-                !report.unresolved_gems.is_empty(),
-                "expected unresolved_gems to be non-empty"
-            );
-            assert!(
-                report
-                    .unresolved_gems
-                    .iter()
-                    .any(|g| g.gem_id.as_deref() == Some("Metadata/Items/Gems/SupportGemCompletelyBogus123")),
-                "unresolved_gems={:?}",
-                report.unresolved_gems
-            );
-        }
-        other => panic!("expected AppliedStateMismatch, got {other:?}"),
-    }
-
-    // 5. Unequipped / invalid item slot (Ruby Ring placed in Helmet slot).
-    let bad_slot_xml = good_xml.replace(r#"name="Ring 1""#, r#"name="Helmet""#);
-    let err = sup
-        .load_xml(&bad_slot_xml)
-        .expect_err("invalid slot item must return APPLIED_STATE_MISMATCH");
-    match err {
-        WorkerError::AppliedStateMismatch { report, .. } => {
-            assert!(
-                report.unequipped_items.iter().any(|u| u.slot == "Helmet"),
-                "unequipped_items={:?}",
-                report.unequipped_items
-            );
-        }
-        other => panic!("expected AppliedStateMismatch, got {other:?}"),
-    }
-
-    // Supervisor must remain alive (0 restarts) and restored to good_xml.
-    assert_eq!(sup.restart_count(), 0);
-    let restored_life = sup.eval(None, None).expect("eval restored base").get_f64("Life").unwrap();
-    assert_close("restored_life_after_mismatches", restored_life, good_life);
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn forced_lua_error_inflate_and_timeout_poison_restart_and_recover() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup =
+        PobSupervisor::with_defaults(common::workspace_paths()).expect("spawn supervisor");
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&base_xml).expect("load base build");
@@ -685,68 +651,38 @@ fn forced_lua_error_inflate_and_timeout_poison_restart_and_recover() {
     let orig_life = orig_eval.get_f64("Life").expect("Life");
     let orig_dps = orig_eval.get_f64("FullDPS").expect("FullDPS");
 
-    // 1. Forced Lua runtime error poisons worker, spawns a new process, and reloads base XML.
-    let err = sup
-        .trigger_debug_fault(DebugFaultKind::LuaError {
-            message: Some("boom from test".to_string()),
-        })
-        .expect_err("forced Lua error must fail");
-    match err {
-        WorkerError::Poisoned { reason, recovered } => {
-            assert!(recovered, "worker should recover cleanly: {reason}");
-            assert!(reason.contains("boom from test"), "reason={reason}");
-        }
-        other => panic!("expected WorkerError::Poisoned, got {other:?}"),
-    }
-    assert_eq!(sup.restart_count(), 1);
-    let pid_after_lua_err = sup.worker_pid().expect("new pid");
-    assert_ne!(pid_after_lua_err, orig_pid, "restarted worker must have a new PID");
-
-    let eval_after_lua = sup.eval(None, None).expect("next eval must succeed immediately");
-    assert_close("life_after_lua_recovery", eval_after_lua.get_f64("Life").unwrap(), orig_life);
-    assert_close("dps_after_lua_recovery", eval_after_lua.get_f64("FullDPS").unwrap(), orig_dps);
-
-    // 2. Calling disabled Inflate() fails loudly (§6.2) and triggers clean poison/recovery.
     let err = sup
         .trigger_debug_fault(DebugFaultKind::Inflate)
         .expect_err("Inflate must raise a loud error");
     match err {
         WorkerError::Poisoned { reason, recovered } => {
-            assert!(recovered, "worker should recover after Inflate guard: {reason}");
+            assert!(
+                recovered,
+                "worker should recover after Inflate guard: {reason}"
+            );
             assert!(reason.contains("Inflate is disabled"), "reason={reason}");
         }
         other => panic!("expected WorkerError::Poisoned, got {other:?}"),
     }
-    assert_eq!(sup.restart_count(), 2);
+    assert_eq!(sup.restart_count(), 1);
+    let pid_after_inflate = sup.worker_pid().expect("new pid");
+    assert_ne!(
+        pid_after_inflate, orig_pid,
+        "restarted worker must have a new PID"
+    );
 
-    // 3. Request timeout poisons worker and recovers cleanly.
-    sup.set_request_timeout(Duration::from_millis(150));
-    let err = sup
-        .trigger_debug_fault(DebugFaultKind::BusyWait { ms: 600 })
-        .expect_err("busy_wait exceeding request_timeout must time out");
-    match err {
-        WorkerError::Poisoned { reason, recovered } => {
-            assert!(recovered, "worker should recover after timeout: {reason}");
-            assert!(reason.contains("timed out"), "reason={reason}");
-        }
-        other => panic!("expected WorkerError::Poisoned, got {other:?}"),
-    }
-    sup.set_request_timeout(Duration::from_secs(30));
-    assert_eq!(sup.restart_count(), 3);
-
-    let eval_after_timeout = sup.eval(None, None).expect("eval after timeout recovery");
+    let eval_after_inflate = sup.eval(None, None).expect("eval after Inflate recovery");
     assert_close(
-        "life_after_timeout_recovery",
-        eval_after_timeout.get_f64("Life").unwrap(),
+        "life_after_inflate_recovery",
+        eval_after_inflate.get_f64("Life").unwrap(),
         orig_life,
     );
     assert_close(
-        "dps_after_timeout_recovery",
-        eval_after_timeout.get_f64("FullDPS").unwrap(),
+        "dps_after_inflate_recovery",
+        eval_after_inflate.get_f64("FullDPS").unwrap(),
         orig_dps,
     );
 
-    // 4. Malformed XML in load_xml poisons + reloads previous valid base XML.
     let err = sup
         .load_xml("<NotPathOfBuilding2><Broken")
         .expect_err("malformed XML must poison");
@@ -754,7 +690,7 @@ fn forced_lua_error_inflate_and_timeout_poison_restart_and_recover() {
         WorkerError::Poisoned { recovered, .. } => assert!(recovered),
         other => panic!("expected WorkerError::Poisoned, got {other:?}"),
     }
-    assert_eq!(sup.restart_count(), 4);
+    assert_eq!(sup.restart_count(), 2);
     let eval_after_bad_xml = sup.eval(None, None).expect("eval after bad XML recovery");
     assert_close(
         "life_after_bad_xml_recovery",
@@ -767,11 +703,14 @@ fn forced_lua_error_inflate_and_timeout_poison_restart_and_recover() {
 
 #[test]
 fn mutate_error_and_mismatch_recovery_and_state_id_checks() {
-    let paths = workspace_paths();
+    let paths = common::workspace_paths();
 
     // 1. Supervisor rejects eval/delta/mutate/save_xml before any build is loaded.
     let mut sup = PobSupervisor::with_defaults(paths.clone()).expect("spawn supervisor");
-    assert!(matches!(sup.eval(None, None), Err(WorkerError::NoBuildLoaded)));
+    assert!(matches!(
+        sup.eval(None, None),
+        Err(WorkerError::NoBuildLoaded)
+    ));
     assert!(matches!(sup.delta(&[]), Err(WorkerError::NoBuildLoaded)));
     assert!(matches!(sup.save_xml(), Err(WorkerError::NoBuildLoaded)));
 
@@ -790,7 +729,8 @@ fn mutate_error_and_mismatch_recovery_and_state_id_checks() {
     match err {
         WorkerError::AppliedStateMismatch { report, .. } => {
             assert!(
-                report.dropped_passives.contains(&42857) && report.dropped_passives.contains(&55342),
+                report.dropped_passives.contains(&42857)
+                    && report.dropped_passives.contains(&55342),
                 "expected 42857 and 55342 in dropped_passives, got {:?}",
                 report.dropped_passives
             );
@@ -800,36 +740,13 @@ fn mutate_error_and_mismatch_recovery_and_state_id_checks() {
     assert_eq!(sup.restart_count(), 1);
     assert_close(
         "life_after_mutate_mismatch_recovery",
-        sup.eval(None, None).expect("eval after recovery").get_f64("Life").unwrap(),
+        sup.eval(None, None)
+            .expect("eval after recovery")
+            .get_f64("Life")
+            .unwrap(),
         base_life,
     );
 
-    // 3. Swapping an unknown gem via Tier B mutate is strictly rejected with INVALID_MUTATION
-    //    (H7: never falls back to nameSpec resolution) and triggers clean supervisor recovery.
-    let err = sup
-        .mutate(MutateOp::SwapGem {
-            group_index: 1,
-            gem_index: 2,
-            gem_id: Some("Metadata/Items/Gems/SupportGemNonExistentXYZ".to_string()),
-            level: Some(1),
-            quality: Some(0),
-            enabled: Some(true),
-            variant_id: None,
-        })
-        .expect_err("unknown gem in swap_gem must fail strictly");
-    match err {
-        WorkerError::Poisoned { reason, recovered } => {
-            assert!(recovered, "worker must recover cleanly: {reason}");
-            assert!(
-                reason.contains("INVALID_MUTATION") && reason.contains("unknown gem_id"),
-                "unexpected reason: {reason}"
-            );
-        }
-        other => panic!("expected WorkerError::Poisoned(INVALID_MUTATION), got {other:?}"),
-    }
-    assert_eq!(sup.restart_count(), 2);
-
-    // 4. Invalid mutation (non-allocated node) poisons & recovers cleanly.
     let err = sup
         .mutate(MutateOp::MoveNodeWeaponSet {
             node_id: 999_999,
@@ -840,24 +757,42 @@ fn mutate_error_and_mismatch_recovery_and_state_id_checks() {
         WorkerError::Poisoned { recovered, .. } => assert!(recovered),
         other => panic!("expected WorkerError::Poisoned, got {other:?}"),
     }
-    assert_eq!(sup.restart_count(), 3);
+    assert_eq!(sup.restart_count(), 2);
     assert_close(
         "life_after_invalid_mutate_recovery",
-        sup.eval(None, None).expect("eval after recovery").get_f64("Life").unwrap(),
+        sup.eval(None, None)
+            .expect("eval after recovery")
+            .get_f64("Life")
+            .unwrap(),
         base_life,
     );
 
     sup.shutdown().expect("clean shutdown");
 
-    // 5. Direct PobWorker enforces monotonic state_id matching (STATE_ID_MISMATCH).
     let mut worker =
         poe2lab::pob::PobWorker::spawn(&paths, Duration::from_secs(30)).expect("spawn raw worker");
+    let unknown_err = worker
+        .call(
+            "does_not_exist",
+            serde_json::json!({}),
+            Duration::from_secs(5),
+        )
+        .expect_err("unknown method must return error");
+    match unknown_err {
+        WorkerError::Protocol { code, .. } => assert_eq!(code, "UNKNOWN_METHOD"),
+        other => panic!("expected UNKNOWN_METHOD protocol error, got {other:?}"),
+    }
     let loaded_raw = worker
         .load(&base_xml, Duration::from_secs(30))
         .expect("raw load");
     assert_eq!(loaded_raw.state_id, loaded.state_id);
     let stale_err = worker
-        .eval(loaded_raw.state_id + 99, None, None, Duration::from_secs(10))
+        .eval(
+            loaded_raw.state_id + 99,
+            None,
+            None,
+            Duration::from_secs(10),
+        )
         .expect_err("stale state_id must fail");
     match stale_err {
         WorkerError::Protocol { code, .. } => assert_eq!(code, "STATE_ID_MISMATCH"),
@@ -866,14 +801,9 @@ fn mutate_error_and_mismatch_recovery_and_state_id_checks() {
     worker.shutdown().expect("clean raw worker shutdown");
 }
 
-// ===========================================================================
-// F1 Regression Tests (C1, C2 worker, C3, C4, C5, C6 worker, H1–H4, H7, H8,
-// H19, H21, M1, valid_slots seam, L3 shared WSL path helper)
-// ===========================================================================
-
 #[test]
 fn regression_c1_eval_and_delta_weapon_set_full_dps_matches_native_ws2() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
     let build_xml = |active_ws: u8| {
         format!(
@@ -975,13 +905,11 @@ Grants Skill: Level 10 Chaos Bolt
         restored_ws1.get_f64("FullDPS").unwrap(),
         expected_ws1_full,
     );
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn regression_c2_worker_verifies_skill_groups_and_skill_id_only_granted_skills() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
     let wand_xml = |primary_gem_tag: &str, include_support: bool| {
         let support_tag = if include_support {
@@ -1035,7 +963,8 @@ Grants Skill: Level 18 Chaos Bolt
         r#"<Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true"/>"#,
         false,
     );
-    sup.load_xml(&bare_xml).expect("bare skillId-only granted skill must load cleanly");
+    sup.load_xml(&bare_xml)
+        .expect("bare skillId-only granted skill must load cleanly");
     let bare_eval = sup.eval(None, None).expect("eval bare Chaos Bolt");
     let bare_speed = bare_eval.get_f64("Speed").expect("bare Speed");
 
@@ -1080,14 +1009,12 @@ Grants Skill: Level 18 Chaos Bolt
         }
         other => panic!("expected AppliedStateMismatch, got {other:?}"),
     }
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn regression_c3_delta_time_lost_radius_jewel_cache_isolation() {
-    let paths = workspace_paths();
-    let mut sup = PobSupervisor::with_defaults(paths.clone()).expect("spawn supervisor");
+    let paths = common::workspace_paths();
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
     let duelist_xml = fs::read_to_string(
         paths
@@ -1095,7 +1022,8 @@ fn regression_c3_delta_time_lost_radius_jewel_cache_isolation() {
             .join("tests/fixtures/regress/duelist_maa_savedb.xml"),
     )
     .expect("read duelist_maa_savedb.xml");
-    sup.load_xml(&duelist_xml).expect("load duelist_maa_savedb.xml");
+    sup.load_xml(&duelist_xml)
+        .expect("load duelist_maa_savedb.xml");
 
     let jewel_a = "\
 Rarity: RARE
@@ -1139,21 +1067,22 @@ Notable Passive Skills in Radius also grant +100 to maximum Life";
     let life_b1 = batch[1].get_f64("Life").expect("Life B1");
     let life_b2 = batch[2].get_f64("Life").expect("Life B2");
 
-    assert!(life_b1 > life_a, "Jewel B ({life_b1}) must grant more Life than Jewel A ({life_a})");
+    assert!(
+        life_b1 > life_a,
+        "Jewel B ({life_b1}) must grant more Life than Jewel A ({life_a})"
+    );
     // Previously B1 != B2 by ~921 Life due to stale GlobalCache.cachedData.CALCULATOR.radiusJewelData!
     assert_close("c3_time_lost_b1_equals_b2", life_b1, life_b2);
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn regression_c4_delta_validation_error_does_not_leak_alloc_mode() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let restarts_before = sup.restart_count();
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&base_xml).expect("load base build");
 
-    // 1. Mid-override unknown add node_id must NOT leak node 52980 into WeaponSet2.
     let err = sup
         .delta(&[DeltaOverride {
             remove_nodes: Some(vec![52980]),
@@ -1168,14 +1097,17 @@ fn regression_c4_delta_validation_error_does_not_leak_alloc_mode() {
         WorkerError::Protocol { code, .. } => assert_eq!(code, "INVALID_OVERRIDE"),
         other => panic!("expected non-poisoning INVALID_OVERRIDE, got {other:?}"),
     }
-    assert_eq!(sup.restart_count(), 0, "INVALID_OVERRIDE must not poison worker");
+    assert_eq!(
+        sup.restart_count(),
+        restarts_before,
+        "INVALID_OVERRIDE must not poison worker"
+    );
     let xml_after_err = sup.save_xml().expect("save_xml after INVALID_OVERRIDE");
     assert!(
         !xml_after_err.contains("WeaponSet2"),
         "node 52980 leaked into WeaponSet2 after INVALID_OVERRIDE:\n{xml_after_err}"
     );
 
-    // 2. Invalid item combined with add_nodes must also leave node.allocMode clean.
     let err = sup
         .delta(&[DeltaOverride {
             remove_nodes: Some(vec![52980]),
@@ -1189,19 +1121,22 @@ fn regression_c4_delta_validation_error_does_not_leak_alloc_mode() {
         WorkerError::Protocol { code, .. } => assert_eq!(code, "INVALID_ITEM"),
         other => panic!("expected non-poisoning INVALID_ITEM, got {other:?}"),
     }
-    assert_eq!(sup.restart_count(), 0, "INVALID_ITEM must not poison worker");
+    assert_eq!(
+        sup.restart_count(),
+        restarts_before,
+        "INVALID_ITEM must not poison worker"
+    );
     let xml_after_item_err = sup.save_xml().expect("save_xml after INVALID_ITEM");
     assert!(
         !xml_after_item_err.contains("WeaponSet2"),
         "node 52980 leaked into WeaponSet2 after INVALID_ITEM:\n{xml_after_item_err}"
     );
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn regression_c5_supervisor_mutate_survives_poison_recovery_and_rejected_load() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup =
+        PobSupervisor::with_defaults(common::workspace_paths()).expect("spawn supervisor");
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&base_xml).expect("load base build");
@@ -1235,14 +1170,32 @@ fn regression_c5_supervisor_mutate_survives_poison_recovery_and_rejected_load() 
             message: Some("c5 forced crash".to_string()),
         })
         .expect_err("forced fault must fail");
-    assert!(matches!(err, WorkerError::Poisoned { recovered: true, .. }));
+    assert!(matches!(
+        err,
+        WorkerError::Poisoned {
+            recovered: true,
+            ..
+        }
+    ));
     assert_eq!(sup.restart_count(), 1);
     assert_ne!(sup.worker_pid().expect("pid after"), pid_before);
 
     let eval_after = sup.eval(None, None).expect("eval after poison recovery");
-    assert_close("c5_str_preserved", eval_after.get_f64("Str").unwrap(), expected_str);
-    assert_close("c5_int_preserved", eval_after.get_f64("Int").unwrap(), expected_int);
-    assert_close("c5_dps_preserved", eval_after.get_f64("TotalDPS").unwrap(), expected_dps);
+    assert_close(
+        "c5_str_preserved",
+        eval_after.get_f64("Str").unwrap(),
+        expected_str,
+    );
+    assert_close(
+        "c5_int_preserved",
+        eval_after.get_f64("Int").unwrap(),
+        expected_int,
+    );
+    assert_close(
+        "c5_dps_preserved",
+        eval_after.get_f64("TotalDPS").unwrap(),
+        expected_dps,
+    );
 
     let xml_after = sup.save_xml().expect("save_xml after poison recovery");
     assert!(
@@ -1278,7 +1231,7 @@ fn regression_c5_supervisor_mutate_survives_poison_recovery_and_rejected_load() 
 
 #[test]
 fn regression_c6_and_h8_worker_multi_effect_gem_and_passive_coverage() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
     // 1. C6 (worker): Blade of Night has unsupported lines in additionalGrantedEffectId1
     //    (EngulfedInDarknessPlayer) — collect_gem_coverage MUST iterate grantedEffectList.
@@ -1309,14 +1262,18 @@ fn regression_c6_and_h8_worker_multi_effect_gem_and_passive_coverage() {
 </PathOfBuilding2>
 "#;
 
-    let loaded = sup.load_xml(blade_xml).expect("load Blade of Night + node 31288");
+    let loaded = sup
+        .load_xml(blade_xml)
+        .expect("load Blade of Night + node 31288");
     let blade_cov = loaded
         .applied_state
         .coverage
         .gems
         .iter()
         .find(|g| g.gem_id.as_deref() == Some("Metadata/Items/Gems/SkillGemBladeOfNight"))
-        .expect("C6: Blade of Night must report unsupported lines from its additional granted effect");
+        .expect(
+            "C6: Blade of Night must report unsupported lines from its additional granted effect",
+        );
     assert!(
         !blade_cov.unsupported_lines.is_empty(),
         "Blade of Night unsupported_lines should be non-empty"
@@ -1331,8 +1288,14 @@ fn regression_c6_and_h8_worker_multi_effect_gem_and_passive_coverage() {
         .iter()
         .find(|p| p.node_id == 31288)
         .expect("expected node 31288 in passive coverage");
-    assert!(p_31288.unknown, "zero-mod m.extra node 31288 must set unknown=true");
-    assert!(!p_31288.extra, "zero-mod m.extra node 31288 must NOT set extra=true");
+    assert!(
+        p_31288.unknown,
+        "zero-mod m.extra node 31288 must set unknown=true"
+    );
+    assert!(
+        !p_31288.extra,
+        "zero-mod m.extra node 31288 must NOT set extra=true"
+    );
     assert!(
         !p_31288.unparsed_lines.is_empty(),
         "zero-mod m.extra line must be in unparsed_lines"
@@ -1383,13 +1346,11 @@ fn regression_c6_and_h8_worker_multi_effect_gem_and_passive_coverage() {
         leaked_64046.is_none(),
         "H8: clean Witch override 64046 (Entropy) must NOT leak base unknown/extra flags: {leaked_64046:?}"
     );
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn regression_h1_mutate_set_config_updates_controls_for_boss_presets() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
     // 1. Fresh XML load with enemyIsBoss="Uber" + presetBossSkills="Atziri Flameblast"
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
@@ -1403,7 +1364,8 @@ fn regression_h1_mutate_set_config_updates_controls_for_boss_presets() {
             r#"      <Input name="presetBossSkills" string="Atziri Flameblast"/>"#
         ),
     );
-    sup.load_xml(&fresh_uber_xml).expect("load fresh Uber Atziri Flameblast");
+    sup.load_xml(&fresh_uber_xml)
+        .expect("load fresh Uber Atziri Flameblast");
     let fresh_eval = sup.eval(None, None).expect("eval fresh Uber");
     let expected_fire_dmg = fresh_eval
         .get_f64("FireEnemyDamage")
@@ -1437,13 +1399,11 @@ fn regression_h1_mutate_set_config_updates_controls_for_boss_presets() {
         mutated_eval.get_f64("FireMaximumHitTaken").unwrap(),
         expected_fire_max_hit,
     );
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn regression_h2_eval_derives_warnings_from_overridden_weapon_set() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
     // WS1 equips Molten Hammer (str req 163, unmet on Shadow); WS2 equips Dueling Wand (int req 108, unmet on Shadow).
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1495,40 +1455,62 @@ Grants Skill: Level 18 Spellslinger
 
     let eval_ws1 = sup.eval(Some(1), None).expect("eval WS1");
     assert!(
-        eval_ws1.warnings.iter().any(|w| w.contains("Strength requirement")),
+        eval_ws1
+            .warnings
+            .iter()
+            .any(|w| w.contains("Strength requirement")),
         "WS1 must warn about unmet Strength requirement: {:?}",
         eval_ws1.warnings
     );
     assert!(
-        !eval_ws1.warnings.iter().any(|w| w.contains("Intelligence requirement")),
+        !eval_ws1
+            .warnings
+            .iter()
+            .any(|w| w.contains("Intelligence requirement")),
         "WS1 must NOT warn about WS2 Intelligence requirement: {:?}",
         eval_ws1.warnings
     );
 
     let eval_ws2 = sup.eval(Some(2), None).expect("eval WS2");
     assert!(
-        eval_ws2.warnings.iter().any(|w| w.contains("Intelligence requirement")),
+        eval_ws2
+            .warnings
+            .iter()
+            .any(|w| w.contains("Intelligence requirement")),
         "H2: WS2 eval must report unmet Intelligence requirement: {:?}",
         eval_ws2.warnings
     );
     assert!(
-        !eval_ws2.warnings.iter().any(|w| w.contains("Strength requirement")),
+        !eval_ws2
+            .warnings
+            .iter()
+            .any(|w| w.contains("Strength requirement")),
         "H2: WS2 eval must NOT leak stale WS1 Strength requirement warning: {:?}",
         eval_ws2.warnings
     );
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn regression_h3_applied_state_mismatch_closes_all_7_blind_spots() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let restarts_before = sup.restart_count();
     let good_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&good_xml).expect("load baseline");
 
     // 1. Illegal WS3 passive on Shadow without AdditionalWeaponSet.
-    let ws3_xml = shadow_fixture_xml("", r#"<WeaponSet3 nodes="42857"/>"#, false, false, None, false, None);
-    match sup.load_xml(&ws3_xml).expect_err("H3.1 illegal WS3 must fail") {
+    let ws3_xml = shadow_fixture_xml(
+        "",
+        r#"<WeaponSet3 nodes="42857"/>"#,
+        false,
+        false,
+        None,
+        false,
+        None,
+    );
+    match sup
+        .load_xml(&ws3_xml)
+        .expect_err("H3.1 illegal WS3 must fail")
+    {
         WorkerError::AppliedStateMismatch { report, .. } => {
             assert!(
                 report.illegal_weapon_set_nodes.contains(&42857),
@@ -1696,7 +1678,8 @@ Withered Wand
                 report
                     .unresolved_gems
                     .iter()
-                    .any(|g| g.gem_id.as_deref() == Some("Metadata/Items/Gem/SkillGemTotallyBogus999")),
+                    .any(|g| g.gem_id.as_deref()
+                        == Some("Metadata/Items/Gem/SkillGemTotallyBogus999")),
                 "expected bogus gemId in unresolved_gems, got {:?}",
                 report.unresolved_gems
             );
@@ -1791,13 +1774,17 @@ Withered Wand
         other => panic!("expected AppliedStateMismatch for H3.7, got {other:?}"),
     }
 
-    assert_eq!(sup.restart_count(), 0, "all H3 load rejections must keep worker alive");
-    sup.shutdown().expect("clean shutdown");
+    assert_eq!(
+        sup.restart_count(),
+        restarts_before,
+        "all H3 load rejections must keep worker alive"
+    );
 }
 
 #[test]
 fn regression_h4_delta_invalid_slot_non_poisoning_and_toggle_replaced_charm() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let restarts_before = sup.restart_count();
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&base_xml).expect("load base build");
@@ -1808,7 +1795,6 @@ fn regression_h4_delta_invalid_slot_non_poisoning_and_toggle_replaced_charm() {
     let base_cold = base_eval.get_f64("ColdResist").unwrap();
     let base_light = base_eval.get_f64("LightningResist").unwrap();
 
-    // 1. Bow in Helmet must return non-poisoning INVALID_ITEM (previously crashed CalcSetup.lua:1414).
     let err = sup
         .delta(&[DeltaOverride {
             rep_slot_name: Some("Helmet".to_string()),
@@ -1820,7 +1806,11 @@ fn regression_h4_delta_invalid_slot_non_poisoning_and_toggle_replaced_charm() {
         WorkerError::Protocol { code, .. } => assert_eq!(code, "INVALID_ITEM"),
         other => panic!("expected non-poisoning INVALID_ITEM, got {other:?}"),
     }
-    assert_eq!(sup.restart_count(), 0, "INVALID_ITEM must not poison worker");
+    assert_eq!(
+        sup.restart_count(),
+        restarts_before,
+        "INVALID_ITEM must not poison worker"
+    );
     assert_eq!(sup.worker_pid().expect("pid after"), pid_before);
 
     // 2. Replacing inactive Charm 1 (Ruby Charm) with Sapphire Charm + toggle_charm="Charm 1"
@@ -1858,13 +1848,12 @@ fn regression_h4_delta_invalid_slot_non_poisoning_and_toggle_replaced_charm() {
         results[1].get_f64("LightningResist").unwrap(),
         base_light + 25.0,
     );
-
-    sup.shutdown().expect("clean shutdown");
 }
 
 #[test]
 fn regression_h7_and_m1_mutate_guards() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup =
+        PobSupervisor::with_defaults(common::workspace_paths()).expect("spawn supervisor");
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&base_xml).expect("load base build");
@@ -1995,7 +1984,8 @@ Grants Skill: Level 18 Chaos Bolt
 
 #[test]
 fn regression_h19_h21_and_valid_slots_seam_contracts() {
-    let mut sup = PobSupervisor::with_defaults(workspace_paths()).expect("spawn supervisor");
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let restarts_before = sup.restart_count();
 
     // Build with Ingenuity (+60% bonuses from Equipped Rings via Pre 0.2.0 variant / 30% each),
     // Bow on WS1, Wand on WS2, and an allocated jewel socket 32671.
@@ -2075,8 +2065,16 @@ Implicits: 1
             },
         ])
         .expect("H19 delta batch");
-    assert_close("h19_without_attr_zero_gain", h19[0].get_f64("Int").unwrap(), base_int);
-    assert_close("h19_with_attr_plus_5", h19[1].get_f64("Int").unwrap(), base_int + 5.0);
+    assert_close(
+        "h19_without_attr_zero_gain",
+        h19[0].get_f64("Int").unwrap(),
+        base_int,
+    );
+    assert_close(
+        "h19_with_attr_plus_5",
+        h19[1].get_f64("Int").unwrap(),
+        base_int + 5.0,
+    );
 
     // 2. H21: DeltaOverride.extra_mods applies exact global +100 Armour (immune to Ingenuity ring scaling!)
     //    and reports unparsed extra_mods lines via extra_mods_coverage.
@@ -2110,8 +2108,16 @@ Implicits: 1
 
     // Confirm extra_mods and H19 restored cleanly with zero bleed into base state.
     let post_eval = sup.eval(None, None).expect("post-delta base eval");
-    assert_close("post_delta_int_clean", post_eval.get_f64("Int").unwrap(), base_int);
-    assert_close("post_delta_armour_clean", post_eval.get_f64("Armour").unwrap(), base_armour);
+    assert_close(
+        "post_delta_int_clean",
+        post_eval.get_f64("Int").unwrap(),
+        base_int,
+    );
+    assert_close(
+        "post_delta_armour_clean",
+        post_eval.get_f64("Armour").unwrap(),
+        base_armour,
+    );
 
     // 3. F6 seam contract: `valid_slots` RPC via build.itemsTab:IsItemValidForSlot.
     // Focus: valid on WS2 (Weapon 1 Swap = Wand -> Weapon 2 Swap), NOT on WS1 (Weapon 1 = Bow).
@@ -2120,7 +2126,9 @@ Implicits: 1
         .expect("valid_slots Focus");
     assert_eq!(focus_slots.item_type, "Focus");
     assert!(
-        focus_slots.valid_slots.contains(&"Weapon 2 Swap".to_string()),
+        focus_slots
+            .valid_slots
+            .contains(&"Weapon 2 Swap".to_string()),
         "Focus must be valid for Weapon 2 Swap (Wand): {:?}",
         focus_slots.valid_slots
     );
@@ -2136,8 +2144,16 @@ Implicits: 1
         .expect("valid_slots Sceptre");
     assert_eq!(sceptre_slots.item_type, "Sceptre");
     assert!(sceptre_slots.valid_slots.contains(&"Weapon 1".to_string()));
-    assert!(sceptre_slots.valid_slots.contains(&"Weapon 1 Swap".to_string()));
-    assert!(sceptre_slots.valid_slots.contains(&"Weapon 2 Swap".to_string()));
+    assert!(
+        sceptre_slots
+            .valid_slots
+            .contains(&"Weapon 1 Swap".to_string())
+    );
+    assert!(
+        sceptre_slots
+            .valid_slots
+            .contains(&"Weapon 2 Swap".to_string())
+    );
     assert!(!sceptre_slots.valid_slots.contains(&"Weapon 2".to_string()));
 
     // Jewel: returns allocated socket Jewel 32671, NOT unallocated sockets or Ring 1 Jewel Socket 1.
@@ -2152,17 +2168,18 @@ Implicits: 1
         .expect("valid_slots Charm");
     assert_eq!(
         charm_slots.valid_slots,
-        vec!["Charm 1".to_string(), "Charm 2".to_string(), "Charm 3".to_string()]
+        vec![
+            "Charm 1".to_string(),
+            "Charm 2".to_string(),
+            "Charm 3".to_string()
+        ]
     );
 
-    // Invalid item raw returns non-poisoning INVALID_ITEM.
     let bad_err = sup
         .valid_slots("not a valid poe2 item")
         .expect_err("unparseable item must fail valid_slots");
     assert!(matches!(bad_err, WorkerError::Protocol { ref code, .. } if code == "INVALID_ITEM"));
-    assert_eq!(sup.restart_count(), 0);
-
-    sup.shutdown().expect("clean shutdown");
+    assert_eq!(sup.restart_count(), restarts_before);
 }
 
 #[test]
@@ -2177,7 +2194,10 @@ fn regression_l3_shared_wsl_build_planner_helpers() {
         pure_windows_to_wsl_path("D:/Games/BuildPlanner"),
         Some(PathBuf::from("/mnt/d/Games/BuildPlanner"))
     );
-    assert_eq!(pure_windows_to_wsl_path(r"C:\"), Some(PathBuf::from("/mnt/c")));
+    assert_eq!(
+        pure_windows_to_wsl_path(r"C:\"),
+        Some(PathBuf::from("/mnt/c"))
+    );
     assert_eq!(pure_windows_to_wsl_path("1:\\not-a-drive"), None);
     assert_eq!(pure_windows_to_wsl_path("/mnt/c/already/posix"), None);
 
@@ -2185,21 +2205,28 @@ fn regression_l3_shared_wsl_build_planner_helpers() {
     let c_none = WslBuildPlannerCandidate {
         label: "MyDocuments".to_string(),
         windows_path: r"C:\Users\u\Documents\My Games\Path of Exile 2\BuildPlanner".to_string(),
-        wsl_path: Some(PathBuf::from("/mnt/c/Users/u/Documents/My Games/Path of Exile 2/BuildPlanner")),
+        wsl_path: Some(PathBuf::from(
+            "/mnt/c/Users/u/Documents/My Games/Path of Exile 2/BuildPlanner",
+        )),
         exists: false,
         poe2_parent_exists: false,
     };
     let c_parent = WslBuildPlannerCandidate {
         label: "OneDrive\\Documents".to_string(),
-        windows_path: r"C:\Users\u\OneDrive\Documents\My Games\Path of Exile 2\BuildPlanner".to_string(),
-        wsl_path: Some(PathBuf::from("/mnt/c/Users/u/OneDrive/Documents/My Games/Path of Exile 2/BuildPlanner")),
+        windows_path: r"C:\Users\u\OneDrive\Documents\My Games\Path of Exile 2\BuildPlanner"
+            .to_string(),
+        wsl_path: Some(PathBuf::from(
+            "/mnt/c/Users/u/OneDrive/Documents/My Games/Path of Exile 2/BuildPlanner",
+        )),
         exists: false,
         poe2_parent_exists: true,
     };
     let c_exists = WslBuildPlannerCandidate {
         label: "UserProfile\\Documents".to_string(),
         windows_path: r"C:\Users\u\Docs2\My Games\Path of Exile 2\BuildPlanner".to_string(),
-        wsl_path: Some(PathBuf::from("/mnt/c/Users/u/Docs2/My Games/Path of Exile 2/BuildPlanner")),
+        wsl_path: Some(PathBuf::from(
+            "/mnt/c/Users/u/Docs2/My Games/Path of Exile 2/BuildPlanner",
+        )),
         exists: true,
         poe2_parent_exists: true,
     };

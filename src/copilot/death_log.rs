@@ -1,14 +1,13 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::WorkspacePaths;
+use crate::character::jsonl::{append_jsonl_record, read_jsonl_records};
+use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::guardrails::{MaxHitCheck, Pass4SurvivabilityReport, ResistCheck, SurvivabilityFloors};
 use crate::pob::PobSupervisor;
 use crate::tree::PassiveGraph;
@@ -18,6 +17,7 @@ pub use super::death_eval::{
     DeathLogResources, PreparedDeathLog, prepare_death_log, prepare_death_log_with_resources,
     summarize_death_history_from_path,
 };
+use super::item_eval::opt_json_f64;
 
 pub const DEATH_LOG_SCHEMA_VERSION: u32 = 1;
 
@@ -120,15 +120,6 @@ impl FromStr for DeathDamageKind {
 pub enum FloorRelevance {
     Primary,
     Secondary,
-}
-
-impl FloorRelevance {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Primary => "primary",
-            Self::Secondary => "secondary",
-        }
-    }
 }
 
 /// One Pass 4 survivability floor / defensive layer implicated by a death event.
@@ -330,7 +321,7 @@ pub fn finish_death_log(
 
     let entry = DeathLogEntry {
         schema_version: DEATH_LOG_SCHEMA_VERSION,
-        timestamp_utc: current_utc_timestamp(),
+        timestamp_utc: utc_now_iso8601(),
         build_slug: slug.clone(),
         build_input: build_source,
         profile: effective_profile,
@@ -432,44 +423,12 @@ pub fn record_death(
 
 /// Append a single JSONL record to `log_path`, creating parent directories if needed.
 pub fn append_death_entry(log_path: &Path, entry: &DeathLogEntry) -> Result<()> {
-    if let Some(parent) = log_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    let line = serde_json::to_string(entry).context("failed to serialize DeathLogEntry to JSON")?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .with_context(|| format!("failed to open {} for append", log_path.display()))?;
-    writeln!(file, "{line}")
-        .with_context(|| format!("failed to write death entry to {}", log_path.display()))?;
-    file.flush()
-        .with_context(|| format!("failed to flush {}", log_path.display()))?;
-    Ok(())
+    append_jsonl_record(log_path, entry, "DeathLogEntry")
 }
 
 /// Read and parse every JSONL record from `log_path`.
 pub fn read_death_entries(log_path: &Path) -> Result<Vec<DeathLogEntry>> {
-    if !log_path.is_file() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(log_path)
-        .with_context(|| format!("failed to read death log {}", log_path.display()))?;
-    let mut out = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed: DeathLogEntry = serde_json::from_str(trimmed).with_context(|| {
-            format!("invalid JSONL record at {}:{}", log_path.display(), idx + 1)
-        })?;
-        out.push(parsed);
-    }
-    Ok(out)
+    read_jsonl_records(log_path, "death log")
 }
 
 /// Aggregate logged death entries into counts by damage type, hit/dot kind, and primary floor.
@@ -987,50 +946,107 @@ fn find_resist<'a>(p4: &'a Pass4SurvivabilityReport, dmg_type: &str) -> Option<&
         .find(|r| r.damage_type.eq_ignore_ascii_case(dmg_type))
 }
 
-fn implicate_phys_max_hit(
+type FloorEvalSnapshot = (Option<f64>, Option<String>, Option<bool>, Vec<String>);
+
+fn build_implicated_floor(
+    floor_key: impl Into<String>,
+    layer: impl Into<String>,
     relevance: FloorRelevance,
-    floors: &SurvivabilityFloors,
-    pass4: Option<&Pass4SurvivabilityReport>,
+    floor_requirement: impl Into<String>,
+    floor_value: Option<f64>,
+    eval: Option<FloorEvalSnapshot>,
     rationale: &str,
 ) -> ImplicatedFloor {
-    let (current_value, current_summary, floor_passed, finding_codes) = if let Some(p4) = pass4
-        && let Some(mh) = find_max_hit(p4, "Physical")
-    {
-        let passed = mh.max_hit + 1e-6 >= floors.phys_max_hit;
-        let codes = if passed {
-            vec![]
-        } else {
-            vec!["BELOW_PHYS_MAX_HIT_FLOOR".to_string()]
-        };
-        (
-            Some(mh.max_hit),
-            Some(format!(
-                "{:.0} ({:.2}x EnemyDamage {:.0}; Armour={:.0}, Evasion={:.0})",
-                mh.max_hit,
-                mh.max_hit_to_enemy_damage_ratio,
-                mh.enemy_damage,
-                p4.armour,
-                p4.evasion
-            )),
-            Some(passed),
-            codes,
-        )
-    } else {
-        (None, None, None, vec![])
-    };
-
+    let (current_value, current_summary, floor_passed, finding_codes) =
+        eval.unwrap_or((None, None, None, Vec::new()));
     ImplicatedFloor {
-        floor_key: "phys_max_hit".to_string(),
-        layer: "Physical Max Hit".to_string(),
+        floor_key: floor_key.into(),
+        layer: layer.into(),
         relevance,
-        floor_requirement: format!(">= {:.0}", floors.phys_max_hit),
-        floor_value: Some(floors.phys_max_hit),
+        floor_requirement: floor_requirement.into(),
+        floor_value,
         current_value,
         current_summary,
         floor_passed,
         finding_codes,
         rationale: rationale.to_string(),
     }
+}
+
+fn single_code_if_failed(passed: bool, code: &str) -> Vec<String> {
+    if passed {
+        Vec::new()
+    } else {
+        vec![code.to_string()]
+    }
+}
+
+fn implicate_max_hit_floor(
+    floor_key: &str,
+    dmg_type: &str,
+    floor: f64,
+    fail_code: &str,
+    relevance: FloorRelevance,
+    pass4: Option<&Pass4SurvivabilityReport>,
+    rationale: &str,
+) -> ImplicatedFloor {
+    let eval = pass4
+        .and_then(|p4| find_max_hit(p4, dmg_type).map(|mh| (p4, mh)))
+        .map(|(p4, mh)| {
+            let is_ci = dmg_type.eq_ignore_ascii_case("Chaos")
+                && (p4.chaos_inoculation
+                    || (mh.max_hit.is_infinite() && mh.max_hit.is_sign_positive()));
+            let summary = if is_ci {
+                "Immune (Chaos Inoculation)".to_string()
+            } else if dmg_type.eq_ignore_ascii_case("Physical") {
+                format!(
+                    "{:.0} ({:.2}x EnemyDamage {:.0}; Armour={:.0}, Evasion={:.0})",
+                    mh.max_hit,
+                    mh.max_hit_to_enemy_damage_ratio,
+                    mh.enemy_damage,
+                    p4.armour,
+                    p4.evasion
+                )
+            } else {
+                format!(
+                    "{:.0} ({:.2}x EnemyDamage {:.0})",
+                    mh.max_hit, mh.max_hit_to_enemy_damage_ratio, mh.enemy_damage
+                )
+            };
+            let passed = is_ci || mh.max_hit + 1e-6 >= floor;
+            (
+                Some(mh.max_hit),
+                Some(summary),
+                Some(passed),
+                single_code_if_failed(passed, fail_code),
+            )
+        });
+    build_implicated_floor(
+        floor_key,
+        format!("{dmg_type} Max Hit"),
+        relevance,
+        format!(">= {floor:.0}"),
+        Some(floor),
+        eval,
+        rationale,
+    )
+}
+
+fn implicate_phys_max_hit(
+    relevance: FloorRelevance,
+    floors: &SurvivabilityFloors,
+    pass4: Option<&Pass4SurvivabilityReport>,
+    rationale: &str,
+) -> ImplicatedFloor {
+    implicate_max_hit_floor(
+        "phys_max_hit",
+        "Physical",
+        floors.phys_max_hit,
+        "BELOW_PHYS_MAX_HIT_FLOOR",
+        relevance,
+        pass4,
+        rationale,
+    )
 }
 
 fn implicate_elem_max_hit(
@@ -1040,40 +1056,15 @@ fn implicate_elem_max_hit(
     pass4: Option<&Pass4SurvivabilityReport>,
     rationale: &str,
 ) -> ImplicatedFloor {
-    let (current_value, current_summary, floor_passed, finding_codes) = if let Some(p4) = pass4
-        && let Some(mh) = find_max_hit(p4, elem)
-    {
-        let passed = mh.max_hit + 1e-6 >= floors.elem_max_hit;
-        let codes = if passed {
-            vec![]
-        } else {
-            vec!["BELOW_ELEM_MAX_HIT_FLOOR".to_string()]
-        };
-        (
-            Some(mh.max_hit),
-            Some(format!(
-                "{:.0} ({:.2}x EnemyDamage {:.0})",
-                mh.max_hit, mh.max_hit_to_enemy_damage_ratio, mh.enemy_damage
-            )),
-            Some(passed),
-            codes,
-        )
-    } else {
-        (None, None, None, vec![])
-    };
-
-    ImplicatedFloor {
-        floor_key: "elem_max_hit".to_string(),
-        layer: format!("{elem} Max Hit"),
+    implicate_max_hit_floor(
+        "elem_max_hit",
+        elem,
+        floors.elem_max_hit,
+        "BELOW_ELEM_MAX_HIT_FLOOR",
         relevance,
-        floor_requirement: format!(">= {:.0}", floors.elem_max_hit),
-        floor_value: Some(floors.elem_max_hit),
-        current_value,
-        current_summary,
-        floor_passed,
-        finding_codes,
-        rationale: rationale.to_string(),
-    }
+        pass4,
+        rationale,
+    )
 }
 
 fn implicate_chaos_max_hit(
@@ -1082,42 +1073,15 @@ fn implicate_chaos_max_hit(
     pass4: Option<&Pass4SurvivabilityReport>,
     rationale: &str,
 ) -> ImplicatedFloor {
-    let (current_value, current_summary, floor_passed, finding_codes) = if let Some(p4) = pass4
-        && let Some(mh) = find_max_hit(p4, "Chaos")
-    {
-        let is_ci_or_pos_inf =
-            p4.chaos_inoculation || (mh.max_hit.is_infinite() && mh.max_hit.is_sign_positive());
-        let summary = if is_ci_or_pos_inf {
-            "Immune (Chaos Inoculation)".to_string()
-        } else {
-            format!(
-                "{:.0} ({:.2}x EnemyDamage {:.0})",
-                mh.max_hit, mh.max_hit_to_enemy_damage_ratio, mh.enemy_damage
-            )
-        };
-        let passed = is_ci_or_pos_inf || mh.max_hit + 1e-6 >= floors.chaos_max_hit;
-        let codes = if passed {
-            vec![]
-        } else {
-            vec!["BELOW_CHAOS_MAX_HIT_FLOOR".to_string()]
-        };
-        (Some(mh.max_hit), Some(summary), Some(passed), codes)
-    } else {
-        (None, None, None, vec![])
-    };
-
-    ImplicatedFloor {
-        floor_key: "chaos_max_hit".to_string(),
-        layer: "Chaos Max Hit".to_string(),
+    implicate_max_hit_floor(
+        "chaos_max_hit",
+        "Chaos",
+        floors.chaos_max_hit,
+        "BELOW_CHAOS_MAX_HIT_FLOOR",
         relevance,
-        floor_requirement: format!(">= {:.0}", floors.chaos_max_hit),
-        floor_value: Some(floors.chaos_max_hit),
-        current_value,
-        current_summary,
-        floor_passed,
-        finding_codes,
-        rationale: rationale.to_string(),
-    }
+        pass4,
+        rationale,
+    )
 }
 
 fn implicate_elem_resist(
@@ -1132,21 +1096,16 @@ fn implicate_elem_resist(
     } else {
         format!(">= {:.0}%", floors.elem_resist_min)
     };
-    let (current_value, current_summary, floor_passed, finding_codes) = if let Some(p4) = pass4
-        && let Some(rc) = find_resist(p4, elem)
-    {
-        let is_capped = rc.capped && rc.missing_resist <= 1e-6;
+    let eval = pass4.and_then(|p4| find_resist(p4, elem)).map(|rc| {
         let passed = if floors.elem_capped {
-            is_capped
+            rc.capped && rc.missing_resist <= 1e-6
         } else {
             rc.resist + 1e-6 >= floors.elem_resist_min
         };
-        let codes = if passed {
-            vec![]
-        } else if floors.elem_capped {
-            vec!["UNCAPPED_ELEMENTAL_RESIST".to_string()]
+        let code = if floors.elem_capped {
+            "UNCAPPED_ELEMENTAL_RESIST"
         } else {
-            vec!["BELOW_ELEMENTAL_RESIST_FLOOR".to_string()]
+            "BELOW_ELEMENTAL_RESIST_FLOOR"
         };
         (
             Some(rc.resist),
@@ -1155,24 +1114,18 @@ fn implicate_elem_resist(
                 rc.resist, rc.cap, rc.missing_resist, rc.overcap
             )),
             Some(passed),
-            codes,
+            single_code_if_failed(passed, code),
         )
-    } else {
-        (None, None, None, vec![])
-    };
-
-    ImplicatedFloor {
-        floor_key: "elem_resist".to_string(),
-        layer: format!("{elem} Resistance"),
+    });
+    build_implicated_floor(
+        "elem_resist",
+        format!("{elem} Resistance"),
         relevance,
-        floor_requirement: req_str,
-        floor_value: Some(floors.elem_resist_min),
-        current_value,
-        current_summary,
-        floor_passed,
-        finding_codes,
-        rationale: rationale.to_string(),
-    }
+        req_str,
+        Some(floors.elem_resist_min),
+        eval,
+        rationale,
+    )
 }
 
 fn implicate_elem_overcap(
@@ -1182,12 +1135,10 @@ fn implicate_elem_overcap(
     pass4: Option<&Pass4SurvivabilityReport>,
     rationale: &str,
 ) -> ImplicatedFloor {
-    let (current_value, current_summary, floor_passed, finding_codes) = if let Some(p4) = pass4
-        && let Some(rc) = find_resist(p4, elem)
-    {
+    let eval = pass4.and_then(|p4| find_resist(p4, elem)).map(|rc| {
         let passed = rc.overcap + 1e-6 >= floors.elem_overcap_min;
         let codes = if passed || floors.elem_overcap_min <= 0.0 {
-            vec![]
+            Vec::new()
         } else {
             vec!["BELOW_ELEMENTAL_OVERCAP_FLOOR".to_string()]
         };
@@ -1200,22 +1151,16 @@ fn implicate_elem_overcap(
             Some(passed),
             codes,
         )
-    } else {
-        (None, None, None, vec![])
-    };
-
-    ImplicatedFloor {
-        floor_key: "elem_overcap".to_string(),
-        layer: format!("{elem} Resistance Overcap"),
+    });
+    build_implicated_floor(
+        "elem_overcap",
+        format!("{elem} Resistance Overcap"),
         relevance,
-        floor_requirement: format!(">= +{:.0}% overcap", floors.elem_overcap_min),
-        floor_value: Some(floors.elem_overcap_min),
-        current_value,
-        current_summary,
-        floor_passed,
-        finding_codes,
-        rationale: rationale.to_string(),
-    }
+        format!(">= +{:.0}% overcap", floors.elem_overcap_min),
+        Some(floors.elem_overcap_min),
+        eval,
+        rationale,
+    )
 }
 
 fn implicate_chaos_resist(
@@ -1229,48 +1174,44 @@ fn implicate_chaos_resist(
     } else {
         format!(">= {:.0}% (or Chaos Inoculation)", floors.chaos_resist_min)
     };
-    let (current_value, current_summary, floor_passed, finding_codes) = if let Some(p4) = pass4
-        && let Some(rc) = find_resist(p4, "Chaos")
-    {
-        let is_capped = rc.capped && rc.missing_resist <= 1e-6;
-        let passed = p4.chaos_inoculation
-            || if floors.chaos_capped_or_ci {
-                is_capped
+    let eval = pass4
+        .and_then(|p4| find_resist(p4, "Chaos").map(|rc| (p4, rc)))
+        .map(|(p4, rc)| {
+            let passed = p4.chaos_inoculation
+                || if floors.chaos_capped_or_ci {
+                    rc.capped && rc.missing_resist <= 1e-6
+                } else {
+                    rc.resist + 1e-6 >= floors.chaos_resist_min
+                };
+            let code = if floors.chaos_capped_or_ci {
+                "UNCAPPED_CHAOS_RESIST"
             } else {
-                rc.resist + 1e-6 >= floors.chaos_resist_min
+                "BELOW_CHAOS_RESIST_FLOOR"
             };
-        let codes = if passed {
-            vec![]
-        } else if floors.chaos_capped_or_ci {
-            vec!["UNCAPPED_CHAOS_RESIST".to_string()]
-        } else {
-            vec!["BELOW_CHAOS_RESIST_FLOOR".to_string()]
-        };
-        let summary = if p4.chaos_inoculation {
-            "Chaos Inoculation (Chaos immune)".to_string()
-        } else {
-            format!(
-                "{:.0}% (cap {:.0}%, missing {:.0}%)",
-                rc.resist, rc.cap, rc.missing_resist
+            let summary = if p4.chaos_inoculation {
+                "Chaos Inoculation (Chaos immune)".to_string()
+            } else {
+                format!(
+                    "{:.0}% (cap {:.0}%, missing {:.0}%)",
+                    rc.resist, rc.cap, rc.missing_resist
+                )
+            };
+            (
+                Some(rc.resist),
+                Some(summary),
+                Some(passed),
+                single_code_if_failed(passed, code),
             )
-        };
-        (Some(rc.resist), Some(summary), Some(passed), codes)
-    } else {
-        (None, None, None, vec![])
-    };
-
-    ImplicatedFloor {
-        floor_key: "chaos_resist".to_string(),
-        layer: "Chaos Resistance".to_string(),
+        });
+    build_implicated_floor(
+        "chaos_resist",
+        "Chaos Resistance",
         relevance,
-        floor_requirement: req_str,
-        floor_value: Some(floors.chaos_resist_min),
-        current_value,
-        current_summary,
-        floor_passed,
-        finding_codes,
-        rationale: rationale.to_string(),
-    }
+        req_str,
+        Some(floors.chaos_resist_min),
+        eval,
+        rationale,
+    )
 }
 
 fn implicate_recovery(
@@ -1290,7 +1231,7 @@ fn implicate_recovery(
         "no hard milestone recovery floor".to_string()
     };
 
-    let (current_value, current_summary, floor_passed, finding_codes) = if let Some(p4) = pass4 {
+    let eval = pass4.map(|p4| {
         let rec = &p4.recovery;
         let mut codes = Vec::new();
         if floors.require_net_positive_regen && rec.net_regen < -1e-6 {
@@ -1326,22 +1267,16 @@ fn implicate_recovery(
             Some(passed),
             codes,
         )
-    } else {
-        (None, None, None, vec![])
-    };
-
-    ImplicatedFloor {
-        floor_key: "recovery".to_string(),
-        layer: "Sustained Recovery".to_string(),
+    });
+    build_implicated_floor(
+        "recovery",
+        "Sustained Recovery",
         relevance,
-        floor_requirement: req_str,
-        floor_value: Some(floors.min_recovery_pct_of_pool),
-        current_value,
-        current_summary,
-        floor_passed,
-        finding_codes,
-        rationale: rationale.to_string(),
-    }
+        req_str,
+        Some(floors.min_recovery_pct_of_pool),
+        eval,
+        rationale,
+    )
 }
 
 fn implicate_ailment(
@@ -1361,20 +1296,19 @@ fn implicate_ailment(
         format!("'{ailment}' answer optional at this milestone (recommended after death)")
     };
 
-    let (current_summary, floor_passed, finding_codes) = if let Some(p4) = pass4 {
+    let eval = pass4.map(|p4| {
         if let Some(check) = p4
             .ailment_answers
             .iter()
             .find(|a| a.ailment.eq_ignore_ascii_case(ailment))
         {
-            let codes = if check.answered {
-                vec![]
-            } else if check.source == "missing" {
-                vec!["MISSING_AILMENT_ANSWER".to_string()]
+            let code = if check.source == "missing" {
+                "MISSING_AILMENT_ANSWER"
             } else {
-                vec!["UNVERIFIED_AILMENT_ANSWER".to_string()]
+                "UNVERIFIED_AILMENT_ANSWER"
             };
             (
+                None,
                 Some(format!(
                     "{} ({}: {})",
                     if check.answered {
@@ -1386,39 +1320,33 @@ fn implicate_ailment(
                     check.detail
                 )),
                 Some(check.answered),
-                codes,
+                single_code_if_failed(check.answered, code),
             )
         } else {
             (
+                None,
                 Some("not checked in current milestone required_ailments".to_string()),
                 None,
-                vec![],
+                Vec::new(),
             )
         }
-    } else {
-        (None, None, vec![])
+    });
+
+    let mut chars = ailment.chars();
+    let title_case = match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
     };
 
-    let title_case = {
-        let mut chars = ailment.chars();
-        match chars.next() {
-            Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-            None => String::new(),
-        }
-    };
-
-    ImplicatedFloor {
-        floor_key: format!("ailment:{}", ailment.to_ascii_lowercase()),
-        layer: format!("{title_case} Answer"),
+    build_implicated_floor(
+        format!("ailment:{}", ailment.to_ascii_lowercase()),
+        format!("{title_case} Answer"),
         relevance,
-        floor_requirement: req_str,
-        floor_value: None,
-        current_value: None,
-        current_summary,
-        floor_passed,
-        finding_codes,
-        rationale: rationale.to_string(),
-    }
+        req_str,
+        None,
+        eval,
+        rationale,
+    )
 }
 
 struct AreaModAnalysis {
@@ -1535,84 +1463,10 @@ fn build_recommendation(
     )
 }
 
-fn current_utc_timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format_unix_secs_utc(secs)
-}
-
-/// Formats a Unix timestamp (seconds since 1970-01-01T00:00:00Z) as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`)
-/// using Howard Hinnant's exact civil-from-days Gregorian conversion.
-pub fn format_unix_secs_utc(unix_secs: u64) -> String {
-    let days = (unix_secs / 86_400) as i64;
-    let rem = unix_secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
-mod opt_json_f64 {
-    use serde::{Deserialize, Deserializer, Serializer, de};
-
-    pub fn serialize<S>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            None => serializer.serialize_none(),
-            Some(v) if v.is_finite() => serializer.serialize_f64(*v),
-            Some(v) if v.is_infinite() && v.is_sign_positive() => serializer.serialize_str("inf"),
-            Some(v) if v.is_infinite() => serializer.serialize_str("-inf"),
-            Some(_) => serializer.serialize_str("nan"),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum RawOptF64 {
-            Num(f64),
-            Str(String),
-        }
-
-        let opt = Option::<RawOptF64>::deserialize(deserializer)?;
-        match opt {
-            None => Ok(None),
-            Some(RawOptF64::Num(v)) => Ok(Some(v)),
-            Some(RawOptF64::Str(s)) => match s.as_str() {
-                "inf" | "+inf" | "Infinity" => Ok(Some(f64::INFINITY)),
-                "-inf" | "-Infinity" => Ok(Some(f64::NEG_INFINITY)),
-                "nan" | "NaN" => Ok(Some(f64::NAN)),
-                other => other
-                    .parse::<f64>()
-                    .map(Some)
-                    .map_err(|_| de::Error::custom(format!("invalid float '{other}'"))),
-            },
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::format_unix_secs_utc;
 
     #[test]
     fn utc_timestamp_formatting_matches_known_dates() {

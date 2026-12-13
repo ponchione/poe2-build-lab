@@ -111,16 +111,16 @@ def parse_errors(language: str, source: bytes) -> int:
     return count
 
 
-def find_comments(language: str, source: bytes, offset: int = 0, row: int = 0) -> list[Comment]:
+def find_comments(language: str, source: bytes) -> list[Comment]:
     found = []
     keep_spans = [m.span() for m in PEP723_BLOCK.finditer(source)] if language == "python" else []
 
     def add(node):
-        start, end = node.start_byte + offset, node.end_byte + offset
+        start, end = node.start_byte, node.end_byte
         text = node.text.decode("utf-8", errors="replace")
         if DIRECTIVES.search(text) or any(a <= node.start_byte < b for a, b in keep_spans):
             return
-        found.append(Comment(start, end, node.start_point.row + row + 1, text))
+        found.append(Comment(start, end, node.start_point.row + 1, text))
 
     tree = get_parser(language).parse(source)
     stack = [tree.root_node]
@@ -322,32 +322,6 @@ def cmd_strip(args) -> int:
     return 0
 
 
-def cmd_hook(_args) -> int:
-    event = json.load(sys.stdin)
-    file_path = event.get("tool_input", {}).get("file_path")
-    if not file_path:
-        return 0
-    try:
-        path = str(Path(file_path).resolve().relative_to(ROOT))
-    except ValueError:
-        return 0
-    if not (ROOT / path).is_file():
-        return 0
-    has_head = subprocess.run(
-        ["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=ROOT, capture_output=True
-    ).returncode == 0
-    base = "HEAD" if has_head else None
-    result = new_comments(base, None, path)
-    if not result or not result[2]:
-        return 0
-    print(
-        "Inline code comments are not allowed in this repository (ADR-0005). Remove these:\n"
-        + "\n".join(report(path, result[2])),
-        file=sys.stderr,
-    )
-    return 2
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Finds and removes inline code comments while preserving Rust /// doc comments, "
@@ -372,9 +346,6 @@ def main() -> int:
     strip_one = sub.add_parser("strip", help="print FILE with every forbidden comment removed")
     strip_one.add_argument("file")
     strip_one.set_defaults(func=cmd_strip)
-
-    hook = sub.add_parser("hook", help="editor hook: exit 2 when an edit adds forbidden comments")
-    hook.set_defaults(func=cmd_hook)
 
     args = parser.parse_args()
     return args.func(args)

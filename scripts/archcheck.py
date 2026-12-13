@@ -47,7 +47,6 @@ RUST_MOD_LAYER = {
     "lib": 4,
     "main": 4,
 }
-RUST_FILE_LAYER_OVERRIDE = {"src/tree/weapon_set.rs": 3}
 
 COVERAGE_ROOTS = ("src", "lua", "web", "profiles", "overlays")
 DOC_PATH_DOCS = ("AGENTS.md", "README.md")
@@ -303,9 +302,7 @@ def check_rust_layers(ratchets: dict) -> list[str]:
         rel = str(p.relative_to(ROOT))
         text = p.read_text(encoding="utf-8")
         prod = re.split(r"(?m)^#\[cfg\(test\)\]", text, maxsplit=1)[0]
-        if rel in RUST_FILE_LAYER_OVERRIDE:
-            sl = RUST_FILE_LAYER_OVERRIDE[rel]
-        elif rel.startswith("src/tree/weapon_set/"):
+        if rel.startswith("src/tree/weapon_set/"):
             sl = 3
         else:
             mod = Path(rel).parts[1].removesuffix(".rs")
@@ -357,11 +354,19 @@ def check_file_sizes(ratchets: dict) -> list[str]:
                 )
     for stale in sorted(set(ceilings) - seen):
         errors.append(f"ratchets.yaml: stale file_lines entry {stale!r} no longer exists")
+    tightenable = [
+        f"{rel} ({len((ROOT / rel).read_text(encoding='utf-8').splitlines())} <= {default_cap})"
+        for rel in sorted(set(ceilings) & seen)
+        if len((ROOT / rel).read_text(encoding="utf-8").splitlines()) <= default_cap
+    ]
+    if tightenable:
+        print(f"note: file_lines entries now within default cap {default_cap}: {', '.join(tightenable)}", file=sys.stderr)
     return errors
 
 
 def normalize_api_route(route: str) -> str:
     route = route.split("?", 1)[0]
+    route = re.sub(r"\$\{buildQuery\(.*\)\}$", "", route)
     route = re.sub(r"\$\{[^}]+\}$", "", route)
     route = re.sub(r"\$\{[^}]+\}", ":param", route)
     route = re.sub(r"\{[^}]+\}", ":param", route)
@@ -372,22 +377,26 @@ def normalize_api_route(route: str) -> str:
 def check_web_api_seam() -> list[str]:
     errors: list[str] = []
     server_rs = ROOT / "src/ui/server.rs"
-    api_js = ROOT / "web/api.js"
-    if not server_rs.is_file() or not api_js.is_file():
+    if not server_rs.is_file():
         return errors
     server_text = server_rs.read_text(encoding="utf-8")
     rust_routes = {
         normalize_api_route("/api" + m.group(1))
         for m in re.finditer(r'\.route\(\s*"(/[^"]+)"', server_text)
     }
-    js_text = api_js.read_text(encoding="utf-8")
-    js_routes = {
-        normalize_api_route(m.group(1))
-        for m in re.finditer(r"""requestJson\(\s*['"`](/api/[^'"`\s]+)['"`]""", js_text)
-    }
+    js_routes: set[str] = set()
+    route_re = re.compile(
+        r"""(?:requestJson|companionRequestJson|EventSourceCtor)\(\s*['"`](/api/(?:[^'"`\\]|\\.)+)['"`]"""
+    )
+    for rel in ("web/api.js", "web/companion_api.js"):
+        js_file = ROOT / rel
+        if not js_file.is_file():
+            continue
+        for m in route_re.finditer(js_file.read_text(encoding="utf-8")):
+            js_routes.add(normalize_api_route(m.group(1)))
     missing = sorted(js_routes - rust_routes)
     for route in missing:
-        errors.append(f"web/api.js fetches {route!r} which is not registered in src/ui/server.rs")
+        errors.append(f"web client fetches {route!r} which is not registered in src/ui/server.rs")
     return errors
 
 

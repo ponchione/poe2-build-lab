@@ -133,7 +133,6 @@ pub(crate) struct CachedBuildContext {
     pub(crate) resolved_milestone: Option<String>,
     pub(crate) spec: BuildSpec,
     pub(crate) xml: String,
-    pub(crate) xml_hash: u64,
     loaded_state: Option<WorkerStateKey>,
     pub(crate) baselines: BTreeMap<(u8, usize), EvalOutput>,
 }
@@ -155,41 +154,28 @@ impl ItemEvalSession {
         Self::default()
     }
 
-    pub fn with_shared_metadata(upstream: UpstreamPins, keys: OutputKeyRegistry) -> Self {
-        Self {
-            upstream: Some(upstream),
-            keys: Some(keys),
-            cached_build: None,
-            offhand_type_cache: BTreeMap::new(),
-        }
-    }
-
     pub fn set_shared_metadata(&mut self, upstream: UpstreamPins, keys: OutputKeyRegistry) {
         self.upstream = Some(upstream);
         self.keys = Some(keys);
     }
 
-    pub fn invalidate(&mut self) {
-        self.cached_build = None;
-        self.offhand_type_cache.clear();
+    #[cfg(test)]
+    pub(super) fn cached_xml_hash(&self) -> Option<u64> {
+        self.cached_build
+            .as_ref()
+            .map(|b| fnv1a_64(b.xml.as_bytes()))
     }
 
-    pub fn cached_xml_hash(&self) -> Option<u64> {
-        self.cached_build.as_ref().map(|b| b.xml_hash)
-    }
-
-    pub fn cached_state_id(&self) -> Option<u64> {
+    #[cfg(test)]
+    pub(super) fn cached_state_id(&self) -> Option<u64> {
         self.cached_build
             .as_ref()
             .and_then(|b| b.loaded_state.map(|s| s.state_id))
     }
 
-    pub fn cached_baseline_count(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn cached_baseline_count(&self) -> usize {
         self.cached_build.as_ref().map_or(0, |b| b.baselines.len())
-    }
-
-    pub fn cached_offhand_count(&self) -> usize {
-        self.offhand_type_cache.len()
     }
 
     pub(crate) fn ensure_metadata(&mut self, paths: &WorkspacePaths) -> Result<()> {
@@ -242,7 +228,6 @@ impl ItemEvalSession {
                         })?;
                 (Some(loaded_build.milestone.clone()), rendered)
             };
-            let xml_hash = fnv1a_64(xml.as_bytes());
             self.cached_build = Some(CachedBuildContext {
                 build_input: build_input.to_string(),
                 milestone_override: milestone.map(ToOwned::to_owned),
@@ -252,7 +237,6 @@ impl ItemEvalSession {
                 resolved_milestone,
                 spec: loaded_build.spec,
                 xml,
-                xml_hash,
                 loaded_state: None,
                 baselines: BTreeMap::new(),
             });
@@ -343,13 +327,18 @@ fn collect_tracked_files(
                 && let Some(parent) = candidate.parent()
             {
                 let stem = candidate.file_stem().and_then(|s| s.to_str());
+                let mut track_prefix = |prefix: &str| {
+                    for ext in ["toml", "json"] {
+                        tracked.push(TrackedFile::capture(
+                            parent.join(format!("{prefix}.{ms}.{ext}")),
+                        ));
+                    }
+                };
                 if let Some(s) = stem.filter(|s| !s.is_empty()) {
-                    tracked.push(TrackedFile::capture(parent.join(format!("{s}.{ms}.toml"))));
-                    tracked.push(TrackedFile::capture(parent.join(format!("{s}.{ms}.json"))));
+                    track_prefix(s);
                 }
                 if stem != Some("spec") {
-                    tracked.push(TrackedFile::capture(parent.join(format!("spec.{ms}.toml"))));
-                    tracked.push(TrackedFile::capture(parent.join(format!("spec.{ms}.json"))));
+                    track_prefix("spec");
                 }
             }
         }

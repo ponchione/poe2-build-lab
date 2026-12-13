@@ -12,11 +12,11 @@ use crate::db::{IndexDb, default_db_path};
 use crate::pob::{DeltaOverride, DeltaRequestOptions, EvalOutput, HelloFrame, PobSupervisor};
 use crate::tree::{PassiveGraph, TreeValidationReport};
 
-use super::milestone_staging::{canonical_milestone_index, find_sibling_override};
+use super::milestone_staging::{canonical_milestone_index, has_sibling_milestone_override};
 use super::output_keys::OutputKeyRegistry;
 use super::pass1_coverage::Pass1CoverageReport;
 use super::profiles::{GuardrailsFile, MilestoneProfile, MilestonesFile, StarterGearProfileFile};
-use super::types::AuditFinding;
+use super::types::{AuditFinding, is_item_equipped_or_socketed};
 use super::{
     AuditContext, AuditOptions, AuditReport, AuditWithEval, audit_spec_with_eval_and_context,
 };
@@ -88,7 +88,8 @@ pub(crate) fn enforce_milestone_gem_and_support_caps(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_illegal_tree_audit(
+pub(crate) fn build_early_exit_audit(
+    engine_unverified: bool,
     source: String,
     input_format: InputFormat,
     profile: String,
@@ -96,19 +97,13 @@ pub(crate) fn build_illegal_tree_audit(
     upstream: UpstreamPins,
     worker: Option<HelloFrame>,
     tree_legality: TreeValidationReport,
-    mut findings: Vec<AuditFinding>,
+    pass1_coverage: Option<Pass1CoverageReport>,
+    findings: Vec<AuditFinding>,
 ) -> AuditWithEval {
-    for v in &tree_legality.violations {
-        findings.push(AuditFinding::error(
-            0,
-            v.code.as_str(),
-            format!("[Tree Rule {}] {}", v.rule, v.message),
-        ));
-    }
     AuditWithEval {
         report: AuditReport {
             passed: false,
-            engine_unverified: false,
+            engine_unverified,
             input: source,
             input_format,
             profile,
@@ -118,7 +113,7 @@ pub(crate) fn build_illegal_tree_audit(
             tree_legality,
             headline_metrics: None,
             burst_metrics: None,
-            pass1_coverage: None,
+            pass1_coverage,
             pass2_config: None,
             pass3_starter_gear: None,
             pass4_survivability: None,
@@ -127,25 +122,16 @@ pub(crate) fn build_illegal_tree_audit(
             findings,
         },
         primary_eval: None,
-        applied_state: None,
         headline_spec: None,
         starter_spec: None,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_charm_limit_audit(
+pub(crate) fn build_charm_limit_pass1(
     working_spec: &BuildSpec,
     msg: String,
-    source: String,
-    input_format: InputFormat,
-    profile: String,
-    milestone: String,
-    upstream: UpstreamPins,
-    worker: Option<HelloFrame>,
-    tree_legality: TreeValidationReport,
-    mut findings: Vec<AuditFinding>,
-) -> AuditWithEval {
+    findings: &mut Vec<AuditFinding>,
+) -> Pass1CoverageReport {
     let total_passives = working_spec.tree.nodes.len()
         + working_spec.tree.weapon_set_1.len()
         + working_spec.tree.weapon_set_2.len()
@@ -153,10 +139,7 @@ pub(crate) fn build_charm_limit_audit(
     let total_items = working_spec
         .items
         .iter()
-        .filter(|it| {
-            it.slot.as_deref().is_some_and(|s| !s.is_empty())
-                || working_spec.tree.jewels.values().any(|k| k == &it.key)
-        })
+        .filter(|it| is_item_equipped_or_socketed(working_spec, it))
         .count();
     let total_gems = working_spec
         .skills
@@ -166,7 +149,8 @@ pub(crate) fn build_charm_limit_audit(
         .filter(|g| g.enabled)
         .count();
     let charm_finding = AuditFinding::error(1, "ENGINE_LIMIT_CHARMS_OVER_3", msg.clone());
-    let pass1 = Pass1CoverageReport {
+    findings.push(charm_finding.clone());
+    Pass1CoverageReport {
         passed: false,
         engine_unverified: true,
         total_passives,
@@ -177,34 +161,7 @@ pub(crate) fn build_charm_limit_audit(
         gem_issues: Vec::new(),
         core_mechanics: Vec::new(),
         engine_limits_hit: vec![msg],
-        findings: vec![charm_finding.clone()],
-    };
-    findings.push(charm_finding);
-    AuditWithEval {
-        report: AuditReport {
-            passed: false,
-            engine_unverified: true,
-            input: source,
-            input_format,
-            profile,
-            milestone,
-            upstream,
-            worker,
-            tree_legality,
-            headline_metrics: None,
-            burst_metrics: None,
-            pass1_coverage: Some(pass1),
-            pass2_config: None,
-            pass3_starter_gear: None,
-            pass4_survivability: None,
-            pass5_resources: None,
-            pass6_playability: None,
-            findings,
-        },
-        primary_eval: None,
-        applied_state: None,
-        headline_spec: None,
-        starter_spec: None,
+        findings: vec![charm_finding],
     }
 }
 
@@ -271,6 +228,44 @@ pub(crate) fn collect_maintenance_durations(
     Ok(maint_durations)
 }
 
+/// Restores the base milestone on a loaded `BuildSpec` when an earlier milestone was requested
+/// without a sibling override file, allowing `audit_spec_with_eval_and_context` to derive the
+/// requested earlier milestone cleanly rather than treating the spec as already staged.
+pub fn apply_requested_milestone_if_needed(
+    spec: &mut BuildSpec,
+    format: InputFormat,
+    spec_path: Option<&Path>,
+    milestones: &MilestonesFile,
+    requested_milestone: Option<&str>,
+) -> Result<()> {
+    let Some(req_milestone) = requested_milestone else {
+        return Ok(());
+    };
+    match format {
+        InputFormat::BuildSpecToml | InputFormat::BuildSpecJson => {
+            if let Some(src_path) = spec_path
+                && src_path.is_file()
+                && !has_sibling_milestone_override(src_path, req_milestone)
+            {
+                let base_spec = BuildSpec::from_file(src_path)?;
+                spec.meta.milestone = base_spec.meta.milestone;
+            }
+        }
+        InputFormat::Pob2Xml | InputFormat::ShareCode => {
+            if let (Some(req_pos), Some(end_pos)) = (
+                canonical_milestone_index(req_milestone),
+                canonical_milestone_index("endgame"),
+            ) && req_pos < end_pos
+                && let Ok(target_profile) = milestones.get(req_milestone)
+                && spec.character.level > target_profile.level
+            {
+                spec.meta.milestone = "endgame".to_string();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Top-level convenience entry point: spawns a [`PobSupervisor`] concurrently with workspace
 /// profiles / DB / passive graph / verified `output_keys.json`, audits `input`, and shuts down.
 pub fn run_audit(
@@ -292,7 +287,7 @@ pub fn run_audit(
                     .as_deref(),
                 Some("toml" | "json")
             )
-            && find_sibling_override(input_path, req_m).is_none()
+            && !has_sibling_milestone_override(input_path, req_m)
     });
     let loader_milestone = if skip_loader_milestone {
         None
@@ -315,29 +310,14 @@ pub fn run_audit(
             let guardrails = GuardrailsFile::load_from_workspace(paths)?;
             let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
 
-            if !skip_loader_milestone && let Some(req_milestone) = opts.milestone.as_deref() {
-                match loaded.format {
-                    InputFormat::BuildSpecToml | InputFormat::BuildSpecJson => {
-                        let src_path = Path::new(&loaded.source);
-                        if src_path.is_file()
-                            && find_sibling_override(src_path, req_milestone).is_none()
-                        {
-                            let base_spec = BuildSpec::from_file(src_path)?;
-                            loaded.spec.meta.milestone = base_spec.meta.milestone;
-                        }
-                    }
-                    InputFormat::Pob2Xml | InputFormat::ShareCode => {
-                        if let (Some(req_pos), Some(end_pos)) = (
-                            canonical_milestone_index(req_milestone),
-                            canonical_milestone_index("endgame"),
-                        ) && req_pos < end_pos
-                            && let Ok(target_profile) = milestones.get(req_milestone)
-                            && loaded.spec.character.level > target_profile.level
-                        {
-                            loaded.spec.meta.milestone = "endgame".to_string();
-                        }
-                    }
-                }
+            if !skip_loader_milestone {
+                apply_requested_milestone_if_needed(
+                    &mut loaded.spec,
+                    loaded.format,
+                    Some(Path::new(&loaded.source)),
+                    &milestones,
+                    opts.milestone.as_deref(),
+                )?;
             }
 
             Ok((

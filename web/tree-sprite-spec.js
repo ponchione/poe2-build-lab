@@ -163,30 +163,6 @@ export function splitRequiredAtlasNames(geometry, { isOffline = false, offlineAs
   };
 }
 
-export function collectRequiredAtlasNames(geometry, opts = {}) {
-  const { priority, deferred } = splitRequiredAtlasNames(geometry, opts);
-  return priority.concat(deferred);
-}
-
-export function hitTestSpriteNode(nodes, wx, wy, scale = 0.08, spritesReady = false) {
-  let best = null;
-  let bestDistSq = Infinity;
-  const minHitPx = 10 / Math.max(0.01, scale);
-  for (const node of nodes) {
-    if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) continue;
-    const baseR = spritesReady ? resolveNodeSpriteDimensions(node).frameRadius : 24;
-    const hitR = Math.max(baseR * 1.08, minHitPx);
-    const dx = wx - node.x;
-    const dy = wy - node.y;
-    const dSq = dx * dx + dy * dy;
-    if (dSq <= hitR * hitR && dSq < bestDistSq) {
-      bestDistSq = dSq;
-      best = node;
-    }
-  }
-  return best;
-}
-
 export function createAtlasRegistry({
   isOffline = false,
   offlineAssets = null,

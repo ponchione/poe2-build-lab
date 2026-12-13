@@ -123,9 +123,7 @@ pub struct McpServer {
     paths: WorkspacePaths,
     config: McpServerConfig,
     cache: McpSessionCache,
-    initialized: bool,
     protocol_version: String,
-    client_info: Option<ImplementationInfo>,
 }
 
 impl McpServer {
@@ -147,22 +145,8 @@ impl McpServer {
             paths,
             config,
             cache: McpSessionCache::with_supervisor(supervisor),
-            initialized: false,
             protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
-            client_info: None,
         })
-    }
-
-    pub fn is_initialized(&self) -> bool {
-        self.initialized
-    }
-
-    pub fn protocol_version(&self) -> &str {
-        &self.protocol_version
-    }
-
-    pub fn client_info(&self) -> Option<&ImplementationInfo> {
-        self.client_info.as_ref()
     }
 
     /// PID of the currently running persistent PoB2 LuaJIT worker, if booted.
@@ -232,12 +216,6 @@ impl McpServer {
             .map(OutboundResponse::into_json_rpc_response)
     }
 
-    /// Dispatches a parsed JSON-RPC 2.0 message according to the MCP specification.
-    pub fn handle_message(&mut self, msg: JsonRpcMessage) -> Option<JsonRpcResponse> {
-        self.handle_message_outbound(msg)
-            .map(OutboundResponse::into_json_rpc_response)
-    }
-
     fn handle_line_outbound(&mut self, line: &str) -> Option<OutboundResponse> {
         match JsonRpcMessage::parse_line(line) {
             Ok(msg) => self.handle_message_outbound(msg),
@@ -256,7 +234,6 @@ impl McpServer {
         if msg.is_notification() {
             match method {
                 "notifications/initialized" | "initialized" => {
-                    self.initialized = true;
                     info!(
                         protocol_version = %self.protocol_version,
                         "MCP client sent notifications/initialized"
@@ -275,11 +252,9 @@ impl McpServer {
         let id = msg.id.expect("request message has id");
         let response = match method {
             "initialize" => self.handle_initialize(id, msg.params),
-            "notifications/initialized" | "initialized" => {
-                self.initialized = true;
+            "notifications/initialized" | "initialized" | "ping" => {
                 OutboundResponse::Json(JsonRpcResponse::success(id, empty_object()))
             }
-            "ping" => OutboundResponse::Json(JsonRpcResponse::success(id, empty_object())),
             "tools/list" => self.handle_tools_list(id, msg.params),
             "tools/call" => self.handle_tools_call(id, msg.params),
             other => OutboundResponse::Json(JsonRpcResponse::error(
@@ -314,8 +289,6 @@ impl McpServer {
 
         let negotiated = negotiate_protocol_version(parsed.protocol_version.as_deref());
         self.protocol_version = negotiated.clone();
-        self.client_info = parsed.client_info;
-        self.initialized = true;
 
         let result = InitializeResult {
             protocol_version: negotiated,

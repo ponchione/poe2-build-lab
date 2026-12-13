@@ -5,54 +5,16 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
-use axum::http::{HeaderMap, header};
 
 use crate::db::IndexDb;
 
 const MAX_IDLE_DB_CONNS: usize = 8;
-
-pub(super) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x00000100000001b3);
-    }
-    hash
-}
 
 fn fnv1a_feed_u64(hash: &mut u64, value: u64) {
     for b in value.to_le_bytes() {
         *hash ^= u64::from(b);
         *hash = hash.wrapping_mul(0x00000100000001b3);
     }
-}
-
-pub(super) fn accepts_gzip(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|raw| {
-            raw.split(',').any(|part| {
-                let mut segs = part.split(';');
-                let enc = segs.next().unwrap_or("").trim();
-                enc.eq_ignore_ascii_case("gzip")
-                    && !segs.any(|p| p.trim().eq_ignore_ascii_case("q=0"))
-            })
-        })
-}
-
-pub(super) fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
-    let Some(raw) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    let target = etag.strip_prefix("W/").unwrap_or(etag);
-    raw.split(',').any(|item| {
-        let trimmed = item.trim();
-        trimmed == "*" || trimmed.strip_prefix("W/").unwrap_or(trimmed) == target
-    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -123,22 +85,6 @@ pub(super) fn sibling_overrides_sig(char_dir: &Path) -> u64 {
         fnv1a_feed_u64(&mut hash, sig.ino);
     }
     hash
-}
-
-pub(super) fn has_sibling_milestone_override(spec_path: &Path, milestone: &str) -> bool {
-    let Some(parent) = spec_path.parent() else {
-        return false;
-    };
-    let stem = spec_path.file_stem().and_then(|s| s.to_str());
-    if let Some(s) = stem.filter(|s| !s.is_empty())
-        && (parent.join(format!("{s}.{milestone}.toml")).is_file()
-            || parent.join(format!("{s}.{milestone}.json")).is_file())
-    {
-        return true;
-    }
-    stem != Some("spec")
-        && (parent.join(format!("spec.{milestone}.toml")).is_file()
-            || parent.join(format!("spec.{milestone}.json")).is_file())
 }
 
 /// Lightweight checkout pool of read-only [`IndexDb`] handles eliminating SQLite mutex contention.

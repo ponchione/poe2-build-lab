@@ -38,16 +38,6 @@ pub enum SynergyRole {
     Both,
 }
 
-impl SynergyRole {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Enabler => "enabler",
-            Self::Payoff => "payoff",
-            Self::Both => "both",
-        }
-    }
-}
-
 /// Concrete entity participating in a synergy pair.
 ///
 /// `(kind, id, scope)` is always the exact primary key in `data/poe2.db`'s `entities` table.

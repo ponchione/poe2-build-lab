@@ -187,46 +187,24 @@ fn compute_swap_drops(snaps: &BTreeMap<u8, WsSnapshot>) -> (f64, f64, f64) {
     if snaps.len() < 2 {
         return (0.0, 0.0, 0.0);
     }
-    let max_ehp = snaps.values().map(|s| s.total_ehp).fold(0.0_f64, f64::max);
-    let min_ehp = snaps
-        .values()
-        .map(|s| s.total_ehp)
-        .fold(f64::INFINITY, f64::min);
-    let ehp_drop = if max_ehp > 0.0 && max_ehp.is_finite() && min_ehp.is_finite() {
-        ((max_ehp - min_ehp) / max_ehp) * 100.0
-    } else {
-        0.0
+    let drop_pct = |get: fn(&WsSnapshot) -> f64| -> f64 {
+        let (max_v, min_v) = snaps
+            .values()
+            .map(get)
+            .fold((0.0_f64, f64::INFINITY), |(hi, lo), v| {
+                (hi.max(v), lo.min(v))
+            });
+        if max_v > 0.0 && max_v.is_finite() && min_v.is_finite() {
+            ((max_v - min_v) / max_v) * 100.0
+        } else {
+            0.0
+        }
     };
-
-    let max_phys = snaps
-        .values()
-        .map(|s| s.phys_max_hit)
-        .fold(0.0_f64, f64::max);
-    let min_phys = snaps
-        .values()
-        .map(|s| s.phys_max_hit)
-        .fold(f64::INFINITY, f64::min);
-    let phys_drop = if max_phys > 0.0 && max_phys.is_finite() && min_phys.is_finite() {
-        ((max_phys - min_phys) / max_phys) * 100.0
-    } else {
-        0.0
-    };
-
-    let max_elem = snaps
-        .values()
-        .map(WsSnapshot::worst_elem_max_hit)
-        .fold(0.0_f64, f64::max);
-    let min_elem = snaps
-        .values()
-        .map(WsSnapshot::worst_elem_max_hit)
-        .fold(f64::INFINITY, f64::min);
-    let elem_drop = if max_elem > 0.0 && max_elem.is_finite() && min_elem.is_finite() {
-        ((max_elem - min_elem) / max_elem) * 100.0
-    } else {
-        0.0
-    };
-
-    (ehp_drop, phys_drop, elem_drop)
+    (
+        drop_pct(|s| s.total_ehp),
+        drop_pct(|s| s.phys_max_hit),
+        drop_pct(WsSnapshot::worst_elem_max_hit),
+    )
 }
 
 pub(super) fn combat_dps_gain_pct(

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
@@ -7,8 +6,7 @@ use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::config::WorkspacePaths;
-use crate::db::{CoverageStatusCounts, IndexDb, skilltree_data_path};
+use crate::db::{CoverageStatusCounts, IndexDb};
 use crate::tree::{AscendancyTreeInfo, ClassTreeInfo, PassiveGraph, PassiveNode};
 
 use super::server::http_cache::{content_weak_etag, gzip_fast};
@@ -98,16 +96,6 @@ pub struct TreeGeometryCache {
 }
 
 impl TreeGeometryCache {
-    /// Load static connection arc metadata from `data.json` and coverage + anoint recipes from
-    /// `data/poe2.db`, precomputing the 5,695 cleaned undirected edges from `graph`.
-    pub fn load(paths: &WorkspacePaths, graph: &PassiveGraph, db: &IndexDb) -> Result<Self> {
-        let data_path = skilltree_data_path(paths);
-        let bytes = fs::read(&data_path)
-            .with_context(|| format!("failed to read passive tree data {}", data_path.display()))?;
-        Self::load_from_data_json_bytes(&bytes, graph, db)
-            .with_context(|| format!("failed to parse passive tree data {}", data_path.display()))
-    }
-
     /// Build [`TreeGeometryCache`] from already-loaded `data.json` bytes to avoid reading and
     /// parsing the 5 MB file multiple times during server startup.
     pub fn load_from_data_json_bytes(

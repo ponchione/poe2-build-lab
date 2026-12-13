@@ -15,6 +15,7 @@ mod output_proj;
 mod pipeline;
 mod services;
 mod solve;
+mod stages;
 mod supports_eval;
 mod types;
 
@@ -37,8 +38,7 @@ pub use helpers::write_buildspec_file;
 pub use pipeline::{optimize_spec_with_supervisor, run_optimize};
 pub use sensitivity::{
     ProbeCategory, ProbeSensitivityResult, RankedStatWeight, SensitivityOptions, SensitivityProbe,
-    SensitivityReport, SensitivitySortBy, append_probe_mod_to_item_raw, default_sensitivity_probes,
-    run_sensitivity_report,
+    SensitivityReport, SensitivitySortBy, default_sensitivity_probes, run_sensitivity_report,
 };
 pub use services::{
     run_sensitivity_service, run_supports_service, sensitivity_with_supervisor,

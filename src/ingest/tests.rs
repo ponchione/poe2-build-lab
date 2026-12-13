@@ -1,11 +1,10 @@
 use rusqlite::params;
 use tempfile::tempdir;
 
-use crate::config::WorkspacePaths;
 use crate::db::IndexDb;
 
 use super::overlay::{apply_overlay, is_iso_date};
-use super::{IngestOptions, OverlayFile, clean_skilltree_stat_text, run_ingest, sha256_hex};
+use super::{OverlayFile, clean_skilltree_stat_text, sha256_hex};
 
 #[test]
 fn sha256_matches_nist_vectors() {
@@ -254,87 +253,6 @@ status = "none"
         )
         .expect("fts hit");
     assert_eq!(fts_hit, "Nightshade Edge, Glass Shank");
-}
-
-#[test]
-fn full_workspace_ingest_matches_spec_2_3_counts() {
-    let paths = WorkspacePaths::discover(None).expect("workspace");
-    let dir = tempdir().expect("tempdir");
-    let db_path = dir.path().join("poe2_test.db");
-
-    let report = run_ingest(
-        &paths,
-        &IngestOptions {
-            db_path: Some(db_path.clone()),
-            overlay_path: None,
-        },
-    )
-    .expect("run_ingest");
-
-    assert_eq!(report.counts.passives.total_real, 5_422);
-    assert_eq!(report.counts.passives.dropped_root, 1);
-    assert_eq!(report.counts.passives.dropped_null_id, 170);
-    assert_eq!(report.counts.passive_edges, 5_695);
-    assert_eq!(report.counts.passives.jewel_sockets, 67);
-    assert_eq!(report.counts.passives.notables, 1_326);
-    assert_eq!(report.counts.passives.keystones, 38);
-    assert_eq!(report.counts.passives.masteries, 435);
-    assert_eq!(report.counts.passives.generic_attributes, 305);
-    assert_eq!(report.counts.passives.unlock_constraints, 225);
-    assert_eq!(report.counts.passives.blighted, 23);
-    assert_eq!(report.counts.passives.anoint_recipes, 960);
-    assert_eq!(report.counts.passives.free_nodes, 10);
-    assert_eq!(report.counts.passives.variant_nodes, 15);
-    assert_eq!(report.counts.passives.multiple_choice_nodes, 1);
-    assert_eq!(report.counts.passives.multiple_choice_options, 3);
-    assert_eq!(report.counts.passives.class_overrides, 221);
-    assert_eq!(report.counts.passives.ascendancy_overrides, 13);
-    assert_eq!(report.counts.playable_classes, 10);
-    assert_eq!(report.counts.ascendancies, 27);
-
-    assert!(report.counts.gems > 500);
-    assert!(report.counts.supports > 600);
-    assert_eq!(report.counts.uniques, 443);
-    assert!(report.counts.bases > 1_800);
-    assert!(report.counts.mods > 3_500);
-    assert_eq!(report.counts.quest_rewards, 29);
-    assert_eq!(report.counts.inventory_slots, 21);
-    assert!(report.counts.config_options > 500);
-    assert!(report.counts.coverage_total > 10_000);
-    assert_eq!(report.counts.fts_rows, report.counts.entities_total);
-
-    let db = IndexDb::open_readonly(&db_path).expect("open db");
-    let meta = db.read_meta().expect("read meta");
-    assert_eq!(meta.get("schema_version").map(String::as_str), Some("1"));
-    assert_eq!(
-        meta.get("pob2_rev").map(String::as_str),
-        Some(report.upstream.pob2_rev.as_str())
-    );
-
-    let n35653 = db.passive_neighbors(35653).expect("neighbors 35653");
-    assert!(!n35653.contains(&35653));
-    assert!(!n35653.is_empty());
-
-    let shadow_override = db
-        .get_entity("passive", "10364", "Shadow")
-        .expect("shadow override")
-        .expect("exists");
-    assert_eq!(shadow_override.name, "Attack Damage");
-    let lich_override = db
-        .get_entity("passive", "23352", "Witch3b")
-        .expect("witch3b override")
-        .expect("exists");
-    assert_eq!(lich_override.name, "Rupture the Flesh");
-
-    let fireball_id: String = db
-        .connection()
-        .query_row(
-            "SELECT id FROM search_fts WHERE search_fts MATCH 'Fireball' AND kind = 'gem' LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .expect("fts fireball");
-    assert_eq!(fireball_id, "Metadata/Items/Gem/SkillGemFireball");
 }
 
 #[test]

@@ -363,14 +363,6 @@ impl ClientLogTailer {
         Ok((Self::open(path)?, recent))
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn read_recent_state(&self) -> Result<ClientLogRecentState> {
-        read_recent_state(&self.path, RECENT_STATE_TAIL_BYTES)
-    }
-
     fn reset_cursor(&mut self) {
         self.offset = 0;
         self.partial_line.clear();

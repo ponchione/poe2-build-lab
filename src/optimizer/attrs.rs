@@ -148,7 +148,6 @@ pub(crate) struct EvalSnapshot {
 ///    `TotalEHP` / Life+ES pool) without re-introducing any attribute deficit.
 ///
 /// Re-verifies the final spec via Tier C `load_xml` and §6.4 `validate_tree`.
-#[allow(clippy::too_many_arguments)]
 pub fn solve_attributes(
     graph: &PassiveGraph,
     spec: &BuildSpec,
@@ -167,14 +166,9 @@ pub fn solve_attributes(
     let (_, initial_validation) =
         validate_tree_inferred(graph, &current_spec, &milestone_ctx, config.strict_ws_pool);
     if !initial_validation.legal {
-        let msgs: Vec<String> = initial_validation
-            .violations
-            .iter()
-            .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
-            .collect();
         bail!(
             "solve_attributes precondition failed: starting tree is illegal: {}",
-            msgs.join("; ")
+            format_tree_violations(&initial_validation)
         );
     }
 
@@ -219,95 +213,18 @@ pub fn solve_attributes(
             include_minion,
         );
 
-        let mut rounds = 0usize;
-        while !state.deficits.all_requirements_met && rounds < config.max_rounds {
-            rounds += 1;
-            let reps = representative_nodes(&generic_nodes, &assignments, has_radius_jewels);
-            let mut probe_meta: Vec<(GenericAttrNode, AttributeChoice, AttributeChoice)> =
-                Vec::new();
-            let mut trials: Vec<Vec<(GenericAttrNode, AttributeChoice)>> = Vec::new();
-            for &(node, from_attr) in &reps {
-                for to_attr in ALL_ATTRS {
-                    if to_attr == from_attr {
-                        continue;
-                    }
-                    if state.deficits.affected_deficit(node.weapon_set, to_attr) <= ATTR_EPS
-                        && state.deficits.req_warning_count == 0
-                    {
-                        continue;
-                    }
-                    probe_meta.push((node, from_attr, to_attr));
-                    trials.push(vec![(node, to_attr)]);
-                }
-            }
-            if trials.is_empty() {
-                break;
-            }
-            let snaps = eval_attr_trials_batched(
-                sup,
-                &delta_ctx,
-                &generic_nodes,
-                &loaded_base,
-                &assignments,
-                &trials,
-            )?;
-
-            let mut best_move: Option<(
-                GenericAttrNode,
-                AttributeChoice,
-                AttributeChoice,
-                EvalSnapshot,
-            )> = None;
-            for ((node, from_attr, to_attr), cand) in probe_meta.into_iter().zip(snaps) {
-                let reduces_deficit =
-                    cand.deficits.total_deficit + ATTR_EPS < state.deficits.total_deficit;
-                let reduces_warnings = cand.deficits.total_deficit
-                    <= state.deficits.total_deficit + ATTR_EPS
-                    && cand.deficits.req_warning_count < state.deficits.req_warning_count;
-                if !reduces_deficit && !reduces_warnings {
-                    continue;
-                }
-                let better = match &best_move {
-                    None => true,
-                    Some((prev_node, _, prev_to, prev_snap)) => {
-                        compare_deficit_phase_candidates(
-                            &cand,
-                            to_attr,
-                            node.node_id,
-                            prev_snap,
-                            *prev_to,
-                            prev_node.node_id,
-                        ) == Ordering::Greater
-                    }
-                };
-                if better {
-                    best_move = Some((node, from_attr, to_attr, cand));
-                }
-            }
-
-            let Some((win_node, from_attr, to_attr, win_snap)) = best_move else {
-                break;
-            };
-
-            assignments.insert(win_node.node_id, to_attr);
-            changes_made += 1;
-            state = win_snap;
-
-            if !has_radius_jewels && !state.deficits.all_requirements_met {
-                fast_forward_phase1_symmetric(
-                    sup,
-                    &delta_ctx,
-                    &generic_nodes,
-                    &loaded_base,
-                    &mut assignments,
-                    &mut state,
-                    &mut changes_made,
-                    win_node.weapon_set,
-                    from_attr,
-                    to_attr,
-                )?;
-            }
-        }
+        run_deficit_reduction_loop(
+            sup,
+            &delta_ctx,
+            &generic_nodes,
+            &loaded_base,
+            &mut assignments,
+            &mut state,
+            &mut changes_made,
+            has_radius_jewels,
+            config.max_rounds,
+            None,
+        )?;
 
         let locked_deficit = state.deficits.total_deficit;
         let locked_warnings = state.deficits.req_warning_count;
@@ -407,34 +324,15 @@ pub fn solve_attributes(
         }
     }
 
-    let mut str_nodes = Vec::new();
-    let mut dex_nodes = Vec::new();
-    let mut int_nodes = Vec::new();
-    for (&nid, &attr) in &assignments {
-        match attr {
-            AttributeChoice::Strength => str_nodes.push(nid),
-            AttributeChoice::Dexterity => dex_nodes.push(nid),
-            AttributeChoice::Intelligence => int_nodes.push(nid),
-        }
-    }
-    let final_counts = (str_nodes.len(), dex_nodes.len(), int_nodes.len());
-    current_spec.tree.attributes = AttributeOverrides {
-        str: str_nodes,
-        dex: dex_nodes,
-        int: int_nodes,
-    };
+    let (overrides, final_counts) = assignments_to_overrides(&assignments);
+    current_spec.tree.attributes = overrides;
 
     let (_, tree_validation) =
         validate_tree_inferred(graph, &current_spec, &milestone_ctx, config.strict_ws_pool);
     if !tree_validation.legal {
-        let msgs: Vec<String> = tree_validation
-            .violations
-            .iter()
-            .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
-            .collect();
         bail!(
             "solve_attributes invariant violated: final tree failed legality: {}",
-            msgs.join("; ")
+            format_tree_violations(&tree_validation)
         );
     }
 
@@ -565,28 +463,22 @@ pub fn solve_attributes_joint(
     let starter_before = starter_state.deficits.clone();
 
     if starter_before.all_requirements_met {
-        return Ok(JointAttributeSolveResult {
-            accepted: false,
-            spec: working_target,
-            changes_made: 0,
-            starter_before: starter_before.clone(),
-            starter_after: starter_before,
-            target_before: target_before.clone(),
-            target_after: target_before,
-        });
+        return Ok(rejected_joint_result(
+            working_target,
+            starter_before.clone(),
+            starter_before,
+            target_before,
+        ));
     }
 
     let generic_nodes = collect_allocated_generic_nodes(graph, &working_starter);
     if generic_nodes.is_empty() {
-        return Ok(JointAttributeSolveResult {
-            accepted: false,
-            spec: working_target,
-            changes_made: 0,
-            starter_before: starter_before.clone(),
-            starter_after: starter_before,
-            target_before: target_before.clone(),
-            target_after: target_before,
-        });
+        return Ok(rejected_joint_result(
+            working_target,
+            starter_before.clone(),
+            starter_before,
+            target_before,
+        ));
     }
 
     let has_radius_jewels = spec_has_potential_radius_jewel(&working_starter)
@@ -606,123 +498,30 @@ pub fn solve_attributes_joint(
         true,
     );
 
-    let mut rounds = 0usize;
-    while !starter_state.deficits.all_requirements_met && rounds < config.max_rounds {
-        rounds += 1;
-        let reps = representative_nodes(&generic_nodes, &assignments, has_radius_jewels);
-        let mut probe_meta: Vec<(GenericAttrNode, AttributeChoice, AttributeChoice)> = Vec::new();
-        let mut trials: Vec<Vec<(GenericAttrNode, AttributeChoice)>> = Vec::new();
-
-        for &(node, from_attr) in &reps {
-            let target_headroom =
-                target_surplus_budget.min_affected_surplus(node.weapon_set, from_attr);
-            if !has_radius_jewels && target_headroom < 5.0 - ATTR_EPS {
-                continue;
-            }
-            for to_attr in ALL_ATTRS {
-                if to_attr == from_attr {
-                    continue;
-                }
-                if starter_state
-                    .deficits
-                    .affected_deficit(node.weapon_set, to_attr)
-                    <= ATTR_EPS
-                    && starter_state.deficits.req_warning_count == 0
-                {
-                    continue;
-                }
-                probe_meta.push((node, from_attr, to_attr));
-                trials.push(vec![(node, to_attr)]);
-            }
-        }
-        if trials.is_empty() {
-            break;
-        }
-        let snaps = eval_attr_trials_batched(
-            sup,
-            &starter_delta_ctx,
-            &generic_nodes,
-            &loaded_base,
-            &assignments,
-            &trials,
-        )?;
-
-        let mut best_move: Option<(
-            GenericAttrNode,
-            AttributeChoice,
-            AttributeChoice,
-            EvalSnapshot,
-        )> = None;
-        for ((node, from_attr, to_attr), cand) in probe_meta.into_iter().zip(snaps) {
-            let reduces_deficit =
-                cand.deficits.total_deficit + ATTR_EPS < starter_state.deficits.total_deficit;
-            let reduces_warnings = cand.deficits.total_deficit
-                <= starter_state.deficits.total_deficit + ATTR_EPS
-                && cand.deficits.req_warning_count < starter_state.deficits.req_warning_count;
-            if !reduces_deficit && !reduces_warnings {
-                continue;
-            }
-            let better = match &best_move {
-                None => true,
-                Some((prev_node, _, prev_to, prev_snap)) => {
-                    compare_deficit_phase_candidates(
-                        &cand,
-                        to_attr,
-                        node.node_id,
-                        prev_snap,
-                        *prev_to,
-                        prev_node.node_id,
-                    ) == Ordering::Greater
-                }
-            };
-            if better {
-                best_move = Some((node, from_attr, to_attr, cand));
-            }
-        }
-
-        let Some((win_node, from_attr, to_attr, win_snap)) = best_move else {
-            break;
-        };
-
-        assignments.insert(win_node.node_id, to_attr);
-        changes_made += 1;
-        starter_state = win_snap;
-        adjust_surplus_budget(
-            &mut target_surplus_budget,
-            win_node.weapon_set,
-            from_attr,
-            to_attr,
-        );
-    }
+    run_deficit_reduction_loop(
+        sup,
+        &starter_delta_ctx,
+        &generic_nodes,
+        &loaded_base,
+        &mut assignments,
+        &mut starter_state,
+        &mut changes_made,
+        has_radius_jewels,
+        config.max_rounds,
+        Some(&mut target_surplus_budget),
+    )?;
 
     if changes_made == 0 {
-        return Ok(JointAttributeSolveResult {
-            accepted: false,
-            spec: working_target,
-            changes_made: 0,
+        return Ok(rejected_joint_result(
+            working_target,
             starter_before,
-            starter_after: starter_state.deficits,
-            target_before: target_before.clone(),
-            target_after: target_before,
-        });
+            starter_state.deficits,
+            target_before,
+        ));
     }
 
     let mut candidate_target = working_target.clone();
-    let mut str_nodes = Vec::new();
-    let mut dex_nodes = Vec::new();
-    let mut int_nodes = Vec::new();
-    for (&nid, &attr) in &assignments {
-        match attr {
-            AttributeChoice::Strength => str_nodes.push(nid),
-            AttributeChoice::Dexterity => dex_nodes.push(nid),
-            AttributeChoice::Intelligence => int_nodes.push(nid),
-        }
-    }
-    candidate_target.tree.attributes = AttributeOverrides {
-        str: str_nodes,
-        dex: dex_nodes,
-        int: int_nodes,
-    };
+    candidate_target.tree.attributes = assignments_to_overrides(&assignments).0;
 
     if !validate_tree_inferred(
         graph,
@@ -733,15 +532,12 @@ pub fn solve_attributes_joint(
     .1
     .legal
     {
-        return Ok(JointAttributeSolveResult {
-            accepted: false,
-            spec: working_target,
-            changes_made: 0,
+        return Ok(rejected_joint_result(
+            working_target,
             starter_before,
-            starter_after: starter_state.deficits,
-            target_before: target_before.clone(),
-            target_after: target_before,
-        });
+            starter_state.deficits,
+            target_before,
+        ));
     }
 
     let target_after = {
@@ -778,16 +574,175 @@ pub fn solve_attributes_joint(
             target_after,
         })
     } else {
-        Ok(JointAttributeSolveResult {
-            accepted: false,
-            spec: working_target,
-            changes_made: 0,
+        Ok(rejected_joint_result(
+            working_target,
             starter_before,
-            starter_after: starter_state.deficits,
-            target_before: target_before.clone(),
-            target_after: target_before,
-        })
+            starter_state.deficits,
+            target_before,
+        ))
     }
+}
+
+fn rejected_joint_result(
+    spec: BuildSpec,
+    starter_before: AttributeDeficitSnapshot,
+    starter_after: AttributeDeficitSnapshot,
+    target_before: AttributeDeficitSnapshot,
+) -> JointAttributeSolveResult {
+    JointAttributeSolveResult {
+        accepted: false,
+        spec,
+        changes_made: 0,
+        starter_before,
+        starter_after,
+        target_after: target_before.clone(),
+        target_before,
+    }
+}
+
+fn format_tree_violations(report: &TreeValidationReport) -> String {
+    report
+        .violations
+        .iter()
+        .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn assignments_to_overrides(
+    assignments: &BTreeMap<u32, AttributeChoice>,
+) -> (AttributeOverrides, (usize, usize, usize)) {
+    let mut str_nodes = Vec::new();
+    let mut dex_nodes = Vec::new();
+    let mut int_nodes = Vec::new();
+    for (&nid, &attr) in assignments {
+        match attr {
+            AttributeChoice::Strength => str_nodes.push(nid),
+            AttributeChoice::Dexterity => dex_nodes.push(nid),
+            AttributeChoice::Intelligence => int_nodes.push(nid),
+        }
+    }
+    let counts = (str_nodes.len(), dex_nodes.len(), int_nodes.len());
+    (
+        AttributeOverrides {
+            str: str_nodes,
+            dex: dex_nodes,
+            int: int_nodes,
+        },
+        counts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_deficit_reduction_loop(
+    sup: &mut PobSupervisor,
+    delta_ctx: &AttrDeltaContext<'_>,
+    generic_nodes: &[GenericAttrNode],
+    loaded_base: &BTreeMap<u32, AttributeChoice>,
+    assignments: &mut BTreeMap<u32, AttributeChoice>,
+    state: &mut EvalSnapshot,
+    changes_made: &mut usize,
+    has_radius_jewels: bool,
+    max_rounds: usize,
+    mut target_surplus_budget: Option<&mut AttributeDeficitSnapshot>,
+) -> Result<()> {
+    let mut rounds = 0usize;
+    while !state.deficits.all_requirements_met && rounds < max_rounds {
+        rounds += 1;
+        let reps = representative_nodes(generic_nodes, assignments, has_radius_jewels);
+        let mut probe_meta: Vec<(GenericAttrNode, AttributeChoice, AttributeChoice)> = Vec::new();
+        let mut trials: Vec<Vec<(GenericAttrNode, AttributeChoice)>> = Vec::new();
+        for &(node, from_attr) in &reps {
+            if let Some(budget) = target_surplus_budget.as_deref()
+                && !has_radius_jewels
+                && budget.min_affected_surplus(node.weapon_set, from_attr) < 5.0 - ATTR_EPS
+            {
+                continue;
+            }
+            for to_attr in ALL_ATTRS {
+                if to_attr == from_attr {
+                    continue;
+                }
+                if state.deficits.affected_deficit(node.weapon_set, to_attr) <= ATTR_EPS
+                    && state.deficits.req_warning_count == 0
+                {
+                    continue;
+                }
+                probe_meta.push((node, from_attr, to_attr));
+                trials.push(vec![(node, to_attr)]);
+            }
+        }
+        if trials.is_empty() {
+            break;
+        }
+        let snaps = eval_attr_trials_batched(
+            sup,
+            delta_ctx,
+            generic_nodes,
+            loaded_base,
+            assignments,
+            &trials,
+        )?;
+
+        let mut best_move: Option<(
+            GenericAttrNode,
+            AttributeChoice,
+            AttributeChoice,
+            EvalSnapshot,
+        )> = None;
+        for ((node, from_attr, to_attr), cand) in probe_meta.into_iter().zip(snaps) {
+            let reduces_deficit =
+                cand.deficits.total_deficit + ATTR_EPS < state.deficits.total_deficit;
+            let reduces_warnings = cand.deficits.total_deficit
+                <= state.deficits.total_deficit + ATTR_EPS
+                && cand.deficits.req_warning_count < state.deficits.req_warning_count;
+            if !reduces_deficit && !reduces_warnings {
+                continue;
+            }
+            let better = match &best_move {
+                None => true,
+                Some((prev_node, _, prev_to, prev_snap)) => {
+                    compare_deficit_phase_candidates(
+                        &cand,
+                        to_attr,
+                        node.node_id,
+                        prev_snap,
+                        *prev_to,
+                        prev_node.node_id,
+                    ) == Ordering::Greater
+                }
+            };
+            if better {
+                best_move = Some((node, from_attr, to_attr, cand));
+            }
+        }
+
+        let Some((win_node, from_attr, to_attr, win_snap)) = best_move else {
+            break;
+        };
+
+        assignments.insert(win_node.node_id, to_attr);
+        *changes_made += 1;
+        *state = win_snap;
+
+        if let Some(budget) = target_surplus_budget.as_deref_mut() {
+            adjust_surplus_budget(budget, win_node.weapon_set, from_attr, to_attr);
+        } else if !has_radius_jewels && !state.deficits.all_requirements_met {
+            fast_forward_phase1_symmetric(
+                sup,
+                delta_ctx,
+                generic_nodes,
+                loaded_base,
+                assignments,
+                state,
+                changes_made,
+                win_node.weapon_set,
+                from_attr,
+                to_attr,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn adjust_surplus_budget(
@@ -898,17 +853,11 @@ fn representative_nodes(
     reps
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_initial_attr_state(
+fn eval_weapon_sets(
     sup: &mut PobSupervisor,
     boss_spec: &BuildSpec,
-    milestone_ctx: &crate::buildspec::MilestoneContext,
     used_ws: &[u8],
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    has_claimed_mana: bool,
-) -> Result<(EvalSnapshot, Option<f64>, bool)> {
+) -> Result<BTreeMap<u8, EvalOutput>> {
     let eval_opts = objective_eval_opts(true, true);
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
     for &ws in used_ws {
@@ -920,6 +869,21 @@ fn evaluate_initial_attr_state(
             })?;
         ws_evals.insert(ws, eval_out);
     }
+    Ok(ws_evals)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_initial_attr_state(
+    sup: &mut PobSupervisor,
+    boss_spec: &BuildSpec,
+    milestone_ctx: &crate::buildspec::MilestoneContext,
+    used_ws: &[u8],
+    profile: &GuardrailProfile,
+    floors: &SurvivabilityFloors,
+    keys: &OutputKeyRegistry,
+    has_claimed_mana: bool,
+) -> Result<(EvalSnapshot, Option<f64>, bool)> {
+    let ws_evals = eval_weapon_sets(sup, boss_spec, used_ws)?;
 
     let primary_ws = if ws_evals.contains_key(&boss_spec.character.weapon_set) {
         boss_spec.character.weapon_set
@@ -976,18 +940,7 @@ fn evaluate_current_state_with_exact_clear(
     has_claimed_mana: bool,
     clear_none_dps: Option<f64>,
 ) -> Result<EvalSnapshot> {
-    let eval_opts = objective_eval_opts(true, true);
-    let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
-    for &ws in used_ws {
-        let group_idx = primary_skill_group_for_ws(boss_spec, ws);
-        let eval_out = sup
-            .eval_with_options(Some(ws), Some(group_idx), &eval_opts)
-            .with_context(|| {
-                format!("PoB2 eval failed on weapon set {ws} during attribute solve")
-            })?;
-        ws_evals.insert(ws, eval_out);
-    }
-
+    let ws_evals = eval_weapon_sets(sup, boss_spec, used_ws)?;
     build_eval_snapshot(
         boss_spec,
         used_ws,
@@ -998,6 +951,57 @@ fn evaluate_current_state_with_exact_clear(
         has_claimed_mana,
         clear_none_dps,
     )
+}
+
+pub(crate) fn build_ws_attr_state(
+    weapon_set: u8,
+    req: impl Fn(&str) -> Result<f64>,
+    req_fb: impl Fn(&str, &str) -> Result<f64>,
+    warnings: &[String],
+) -> Result<WeaponSetAttrState> {
+    let str_val = req("Str")?;
+    let dex_val = req("Dex")?;
+    let int_val = req("Int")?;
+    let req_str = req_fb("ReqStr", "ReqStrString")?;
+    let req_dex = req_fb("ReqDex", "ReqDexString")?;
+    let req_int = req_fb("ReqInt", "ReqIntString")?;
+    let requirement_warnings = warnings
+        .iter()
+        .filter(|w| is_attr_requirement_warning(w))
+        .cloned()
+        .collect();
+    Ok(WeaponSetAttrState {
+        weapon_set,
+        str_val,
+        dex_val,
+        int_val,
+        req_str,
+        req_dex,
+        req_int,
+        str_deficit: (req_str - str_val).max(0.0),
+        dex_deficit: (req_dex - dex_val).max(0.0),
+        int_deficit: (req_int - int_val).max(0.0),
+        requirement_warnings,
+    })
+}
+
+pub(crate) fn assemble_deficit_snapshot(
+    per_weapon_set: BTreeMap<u8, WeaponSetAttrState>,
+) -> AttributeDeficitSnapshot {
+    let total_deficit: f64 = per_weapon_set
+        .values()
+        .map(|st| st.str_deficit + st.dex_deficit + st.int_deficit)
+        .sum();
+    let req_warning_count: usize = per_weapon_set
+        .values()
+        .map(|st| st.requirement_warnings.len())
+        .sum();
+    AttributeDeficitSnapshot {
+        per_weapon_set,
+        total_deficit,
+        req_warning_count,
+        all_requirements_met: total_deficit <= ATTR_EPS && req_warning_count == 0,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1012,55 +1016,18 @@ fn build_eval_snapshot(
     clear_none_dps: Option<f64>,
 ) -> Result<EvalSnapshot> {
     let mut per_weapon_set = BTreeMap::new();
-    let mut total_deficit = 0.0;
-    let mut req_warning_count = 0usize;
-
     for (&ws, eval) in ws_evals {
-        let str_val = keys.require_f64(eval, "Str")?;
-        let dex_val = keys.require_f64(eval, "Dex")?;
-        let int_val = keys.require_f64(eval, "Int")?;
-        let req_str = keys.require_f64_with_fallback(eval, "ReqStr", "ReqStrString")?;
-        let req_dex = keys.require_f64_with_fallback(eval, "ReqDex", "ReqDexString")?;
-        let req_int = keys.require_f64_with_fallback(eval, "ReqInt", "ReqIntString")?;
-
-        let str_deficit = (req_str - str_val).max(0.0);
-        let dex_deficit = (req_dex - dex_val).max(0.0);
-        let int_deficit = (req_int - int_val).max(0.0);
-
-        let req_warnings: Vec<String> = eval
-            .warnings
-            .iter()
-            .filter(|w| is_attr_requirement_warning(w))
-            .cloned()
-            .collect();
-
-        total_deficit += str_deficit + dex_deficit + int_deficit;
-        req_warning_count += req_warnings.len();
-
         per_weapon_set.insert(
             ws,
-            WeaponSetAttrState {
-                weapon_set: ws,
-                str_val,
-                dex_val,
-                int_val,
-                req_str,
-                req_dex,
-                req_int,
-                str_deficit,
-                dex_deficit,
-                int_deficit,
-                requirement_warnings: req_warnings,
-            },
+            build_ws_attr_state(
+                ws,
+                |k| Ok(keys.require_f64(eval, k)?),
+                |p, fb| Ok(keys.require_f64_with_fallback(eval, p, fb)?),
+                &eval.warnings,
+            )?,
         );
     }
-
-    let deficits = AttributeDeficitSnapshot {
-        per_weapon_set,
-        total_deficit,
-        req_warning_count,
-        all_requirements_met: total_deficit <= ATTR_EPS && req_warning_count == 0,
-    };
+    let deficits = assemble_deficit_snapshot(per_weapon_set);
 
     let primary_ws = if ws_evals.contains_key(&boss_spec.character.weapon_set) {
         boss_spec.character.weapon_set
@@ -1084,7 +1051,7 @@ fn build_eval_snapshot(
     Ok(EvalSnapshot { deficits, metrics })
 }
 
-pub(crate) fn is_attr_requirement_warning(w: &str) -> bool {
+fn is_attr_requirement_warning(w: &str) -> bool {
     let l = w.to_ascii_lowercase();
     l.contains("do not meet")
         || l.contains("strength requirement")
@@ -1101,7 +1068,6 @@ fn compare_deficit_phase_candidates(
     b_attr: AttributeChoice,
     b_node: u32,
 ) -> Ordering {
-    // 1. Lower total deficit wins.
     if (a.deficits.total_deficit - b.deficits.total_deficit).abs() > ATTR_EPS {
         return if a.deficits.total_deficit < b.deficits.total_deficit {
             Ordering::Greater
@@ -1109,19 +1075,16 @@ fn compare_deficit_phase_candidates(
             Ordering::Less
         };
     }
-    // 2. Fewer PoB2 requirement warnings wins.
     if a.deficits.req_warning_count != b.deficits.req_warning_count {
         return b
             .deficits
             .req_warning_count
             .cmp(&a.deficits.req_warning_count);
     }
-    // 3. Better objective metrics wins.
     let obj_cmp = compare_objective_metrics(&a.metrics, &b.metrics);
     if obj_cmp != Ordering::Equal {
         return obj_cmp;
     }
-    // 4. Deterministic tie-break: canonical attribute order, then lowest node ID.
     attr_rank(b_attr)
         .cmp(&attr_rank(a_attr))
         .then_with(|| b_node.cmp(&a_node))

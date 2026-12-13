@@ -1,5 +1,7 @@
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -8,51 +10,15 @@ use poe2lab::buildspec::{
 };
 use poe2lab::character::{
     CreateCharacterOptions, SaveSnapshotOptions, SlotDiffKind, SnapshotDiffOptions,
-    SnapshotDiffReport, character_dir, create_character, diff_snapshots, list_snapshots,
-    load_character, save_snapshot,
+    SnapshotDiffReport, character_dir, create_character, diff_snapshots_with_supervisor,
+    list_snapshots, load_character, save_snapshot_with_supervisor,
 };
-use poe2lab::config::WorkspacePaths;
-use poe2lab::eval::{EvalOptions, evaluate_input};
+use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
 use poe2lab::mcp::{McpServer, McpServerConfig};
-use poe2lab::tree::PassiveGraph;
 use serde_json::{Value as JsonValue, json};
-use tempfile::{TempDir, tempdir};
-
-fn repo_paths() -> WorkspacePaths {
-    WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .expect("discover workspace paths")
-}
-
-fn fixture_path(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(rel)
-}
-
-fn poe2lab_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_poe2lab")
-}
-
-fn create_temp_workspace() -> (TempDir, WorkspacePaths) {
-    let real = repo_paths();
-    let dir = tempdir().expect("tempdir");
-    let root = dir.path();
-
-    fs::copy(real.root.join("vendor.lock"), root.join("vendor.lock")).expect("copy vendor.lock");
-    for name in ["vendor", ".runtime", "lua", "profiles", "data", "tests"] {
-        let src = real.root.join(name);
-        if src.exists() {
-            std::os::unix::fs::symlink(&src, root.join(name))
-                .unwrap_or_else(|e| panic!("symlink {name}: {e}"));
-        }
-    }
-    let ws = WorkspacePaths::discover(Some(root)).expect("discover temp workspace");
-    (dir, ws)
-}
 
 fn run_cli_json(root: &Path, args: &[&str]) -> JsonValue {
-    let out = Command::new(poe2lab_bin())
+    let out = Command::new(common::poe2lab_bin())
         .arg("--root")
         .arg(root)
         .arg("--json")
@@ -73,7 +39,7 @@ fn run_cli_json(root: &Path, args: &[&str]) -> JsonValue {
 
 #[test]
 fn snapshot_save_list_immutability_and_share_code_import() {
-    let (_tmp, paths) = create_temp_workspace();
+    let (_tmp, paths) = common::create_temp_workspace();
     create_character(
         &paths,
         CreateCharacterOptions {
@@ -84,18 +50,21 @@ fn snapshot_save_list_immutability_and_share_code_import() {
     )
     .expect("create Lv1 Shadow");
 
+    let mut sup = common::shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     // 1. Save snapshot #1 from a Level 92 PoB2 XML fixture -> updates current_level to 92.
-    let xml_fixture = fixture_path("regress/shadow_infiltrator_savedb.xml");
-    let snap1 = save_snapshot(
+    let xml_fixture = common::fixture_path("regress/shadow_infiltrator_savedb.xml");
+    let snap1 = save_snapshot_with_supervisor(
         &paths,
+        &mut sup,
         &SaveSnapshotOptions {
             char_slug: Some("shadow-snap".to_string()),
             from: Some(xml_fixture.display().to_string()),
             note: Some("Act 6 / Endgame XML import".to_string()),
             ..Default::default()
         },
-        Duration::from_secs(30),
-        Duration::from_secs(30),
     )
     .expect("save snapshot #1");
 
@@ -110,7 +79,7 @@ fn snapshot_save_list_immutability_and_share_code_import() {
     // 2. Save snapshot #2 from a lower-level share code -> must NOT reduce current_level below 92,
     //    and snap-0001 must remain immutable.
     let loaded = load_buildspec_input(
-        &fixture_path("regress/shadow_infiltrator_endgame.toml")
+        &common::fixture_path("regress/shadow_infiltrator_endgame.toml")
             .display()
             .to_string(),
         None,
@@ -122,23 +91,25 @@ fn snapshot_save_list_immutability_and_share_code_import() {
     let xml_78 = buildspec_to_xml(&lv78_spec, &loaded.milestone_context).expect("xml 78");
     let code_78 = encode_share_code(&xml_78).expect("encode share code");
 
-    let snap2 = save_snapshot(
+    let snap2 = save_snapshot_with_supervisor(
         &paths,
+        &mut sup,
         &SaveSnapshotOptions {
             char_slug: Some("shadow-snap".to_string()),
             from: Some(code_78),
             note: Some("Share code Lv 78".to_string()),
             ..Default::default()
         },
-        Duration::from_secs(30),
-        Duration::from_secs(30),
     )
     .expect("save snapshot #2");
 
     assert_eq!(snap2.entry.id, "snap-0002");
     assert_eq!(snap2.entry.level, 78);
     assert!(!snap2.character_level_updated);
-    assert_eq!(load_character(&paths, "shadow-snap").unwrap().current_level, 92);
+    assert_eq!(
+        load_character(&paths, "shadow-snap").unwrap().current_level,
+        92
+    );
     assert_eq!(
         fs::read(&snap1.entry.path).expect("re-read snap1"),
         snap1_bytes_before,
@@ -152,16 +123,15 @@ fn snapshot_save_list_immutability_and_share_code_import() {
     assert_eq!(list_rep.snapshots[1].id, "snap-0002");
 
     // 3. Reject cross-class snapshot.
-    let duelist_fixture = fixture_path("regress/duelist_maa_triset.toml");
-    let err = save_snapshot(
+    let duelist_fixture = common::fixture_path("regress/duelist_maa_triset.toml");
+    let err = save_snapshot_with_supervisor(
         &paths,
+        &mut sup,
         &SaveSnapshotOptions {
             char_slug: Some("shadow-snap".to_string()),
             from: Some(duelist_fixture.display().to_string()),
             ..Default::default()
         },
-        Duration::from_secs(30),
-        Duration::from_secs(30),
     )
     .expect_err("must reject wrong-class snapshot");
     assert!(err.to_string().contains("does not match"));
@@ -169,9 +139,9 @@ fn snapshot_save_list_immutability_and_share_code_import() {
 
 #[test]
 fn snapshot_diff_parity_passives_gems_and_slots() {
-    let (_tmp, paths) = create_temp_workspace();
-    let shadow_fixture = fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+    let (_tmp, paths) = common::create_temp_workspace();
+    let shadow_fixture = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let graph = common::shared_graph();
 
     // 1. Create character whose `planned` (`spec.toml`) is the reference Lv92 Shadow.
     create_character(
@@ -186,18 +156,25 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
 
     // 2. Construct an earlier `live` snapshot with known passive, gem, and gear diffs:
     //    - Remove leaf WS1 node 48658 and leaf Set 0 node 630 (Wait: verify removal stays connected in tree!)
-    let planned_path = character_dir(&paths, "shadow-diff").unwrap().join("spec.toml");
+    let planned_path = character_dir(&paths, "shadow-diff")
+        .unwrap()
+        .join("spec.toml");
     let mut live_spec = BuildSpec::from_file(&planned_path).expect("read planned spec");
 
     // Remove a leaf WS1 node (`48658`) from live so `planned` shows `+48658` added.
     let removed_ws1_node = 48658u32;
     assert!(live_spec.tree.weapon_set_1.contains(&removed_ws1_node));
-    live_spec.tree.weapon_set_1.retain(|&id| id != removed_ws1_node);
+    live_spec
+        .tree
+        .weapon_set_1
+        .retain(|&id| id != removed_ws1_node);
 
     // Lower Fireball gem level (20 -> 18) and remove SupportGemControlledDestruction in Group 1,
     // plus add a temporary Herald/leveling group in `live` so `planned` shows it removed.
     live_spec.skills[0].gems[0].level = 18;
-    live_spec.skills[0].gems.retain(|g| !g.id.contains("ControlledDestruction"));
+    live_spec.skills[0]
+        .gems
+        .retain(|g| !g.id.contains("ControlledDestruction"));
     live_spec.skills.push(SkillGroup {
         role: "utility".to_string(),
         enabled: true,
@@ -243,36 +220,41 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
     let snap_id = saved_json["entry"]["id"].as_str().unwrap().to_string();
 
     // 3. Run `diff_snapshots` (`live` -> `planned`) via library, CLI, and MCP and compare against direct PoB2 evals!
-    let live_path = character_dir(&paths, "shadow-diff").unwrap().join("live.toml");
-    let eval_live = evaluate_input(
-        &paths,
-        &live_path.display().to_string(),
-        &EvalOptions::default(),
-        Duration::from_secs(30),
-        Duration::from_secs(30),
-    )
-    .expect("eval live");
-    let eval_planned = evaluate_input(
-        &paths,
-        &planned_path.display().to_string(),
-        &EvalOptions::default(),
-        Duration::from_secs(30),
-        Duration::from_secs(30),
-    )
-    .expect("eval planned");
-
-    let diff_lib = diff_snapshots(
-        &paths,
-        &SnapshotDiffOptions {
-            char_slug: Some("shadow-diff".to_string()),
-            from: Some("live".to_string()),
-            to: Some("planned".to_string()),
-            milestone: None,
-        },
-        Duration::from_secs(30),
-        Duration::from_secs(30),
-    )
-    .expect("diff_snapshots");
+    let live_path = character_dir(&paths, "shadow-diff")
+        .unwrap()
+        .join("live.toml");
+    let (eval_live, eval_planned, diff_lib) = {
+        let mut sup = common::shared_supervisor()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let eval_live = evaluate_with_supervisor(
+            &paths,
+            &mut sup,
+            &live_path.display().to_string(),
+            &EvalOptions::default(),
+        )
+        .expect("eval live");
+        let eval_planned = evaluate_with_supervisor(
+            &paths,
+            &mut sup,
+            &planned_path.display().to_string(),
+            &EvalOptions::default(),
+        )
+        .expect("eval planned");
+        let diff_lib = diff_snapshots_with_supervisor(
+            &paths,
+            &mut sup,
+            graph,
+            &SnapshotDiffOptions {
+                char_slug: Some("shadow-diff".to_string()),
+                from: Some("live".to_string()),
+                to: Some("planned".to_string()),
+                milestone: None,
+            },
+        )
+        .expect("diff_snapshots");
+        (eval_live, eval_planned, diff_lib)
+    };
 
     // Exact PoB2 DPS, EHP, Max Hit, Spirit, Mana parity
     let expected_full_dps_delta =
@@ -329,7 +311,9 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
             .gems
             .changed
             .iter()
-            .any(|g| g.gem_id.contains("SkillGemFireball") && g.from_level == 18 && g.to_level == 20)
+            .any(|g| g.gem_id.contains("SkillGemFireball")
+                && g.from_level == 18
+                && g.to_level == 20)
     );
 
     // Slot diffs: Helmet changed
@@ -349,9 +333,7 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
         &["snapshot", "diff", "--from", &snap_id, "--to", "planned"],
     ))
     .expect("parse CLI snapshot diff");
-    assert!(
-        (diff_cli.dps.full_dps.delta - diff_lib.dps.full_dps.delta).abs() < 1e-3
-    );
+    assert!((diff_cli.dps.full_dps.delta - diff_lib.dps.full_dps.delta).abs() < 1e-3);
 
     // MCP `snapshot_diff` parity
     let mut server = McpServer::new(
@@ -386,10 +368,9 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
             .to_string(),
         )
         .expect("mcp snapshot_diff");
-    let mcp_diff: SnapshotDiffReport = serde_json::from_value(
-        mcp_diff_resp.result.as_ref().unwrap()["structuredContent"].clone(),
-    )
-    .expect("parse MCP SnapshotDiffReport");
+    let mcp_diff: SnapshotDiffReport =
+        serde_json::from_value(mcp_diff_resp.result.as_ref().unwrap()["structuredContent"].clone())
+            .expect("parse MCP SnapshotDiffReport");
     assert!((mcp_diff.dps.full_dps.delta - diff_lib.dps.full_dps.delta).abs() < 1e-3);
     assert_eq!(mcp_diff.passives, diff_lib.passives);
     assert_eq!(mcp_diff.gems, diff_lib.gems);

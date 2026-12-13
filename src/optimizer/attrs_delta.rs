@@ -10,8 +10,8 @@ use crate::guardrails::{
 use crate::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, PobSupervisor};
 
 use super::attrs::{
-    ATTR_EPS, AttributeDeficitSnapshot, EvalSnapshot, GenericAttrNode, WeaponSetAttrState,
-    compare_objective_metrics, is_attr_requirement_warning,
+    ATTR_EPS, EvalSnapshot, GenericAttrNode, assemble_deficit_snapshot, build_ws_attr_state,
+    compare_objective_metrics,
 };
 use super::greedy::{
     delta_combined_or_minion_dps, evaluate_delta_objective, find_clear_primary_group,
@@ -213,8 +213,6 @@ fn decode_trial_snapshot(
     clear_extra_res: Option<&DeltaResult>,
 ) -> Result<EvalSnapshot> {
     let mut per_weapon_set = BTreeMap::new();
-    let mut total_deficit = 0.0;
-    let mut req_warning_count = 0usize;
     let mut primary_res: Option<&DeltaResult> = None;
     let mut shared_clear_res: Option<&DeltaResult> = None;
 
@@ -225,54 +223,18 @@ fn decode_trial_snapshot(
         if clear_info == Some((group_idx, ws)) {
             shared_clear_res = Some(res);
         }
-
-        let str_val = delta_req_f64(ctx.keys, res, "Str")?;
-        let dex_val = delta_req_f64(ctx.keys, res, "Dex")?;
-        let int_val = delta_req_f64(ctx.keys, res, "Int")?;
-        let req_str = delta_req_f64_fallback(ctx.keys, res, "ReqStr", "ReqStrString")?;
-        let req_dex = delta_req_f64_fallback(ctx.keys, res, "ReqDex", "ReqDexString")?;
-        let req_int = delta_req_f64_fallback(ctx.keys, res, "ReqInt", "ReqIntString")?;
-
-        let str_deficit = (req_str - str_val).max(0.0);
-        let dex_deficit = (req_dex - dex_val).max(0.0);
-        let int_deficit = (req_int - int_val).max(0.0);
-
-        let req_warnings: Vec<String> = res
-            .requirement_warnings
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter(|w| is_attr_requirement_warning(w))
-            .cloned()
-            .collect();
-
-        total_deficit += str_deficit + dex_deficit + int_deficit;
-        req_warning_count += req_warnings.len();
-
         per_weapon_set.insert(
             ws,
-            WeaponSetAttrState {
-                weapon_set: ws,
-                str_val,
-                dex_val,
-                int_val,
-                req_str,
-                req_dex,
-                req_int,
-                str_deficit,
-                dex_deficit,
-                int_deficit,
-                requirement_warnings: req_warnings,
-            },
+            build_ws_attr_state(
+                ws,
+                |k| ctx.keys.require_delta_f64(res, k),
+                |p, fb| ctx.keys.require_delta_f64_with_fallback(res, p, fb),
+                res.requirement_warnings.as_deref().unwrap_or(&[]),
+            )?,
         );
     }
 
-    let deficits = AttributeDeficitSnapshot {
-        per_weapon_set,
-        total_deficit,
-        req_warning_count,
-        all_requirements_met: total_deficit <= ATTR_EPS && req_warning_count == 0,
-    };
+    let deficits = assemble_deficit_snapshot(per_weapon_set);
 
     let clear_none_est = if let Some(cr) = clear_extra_res.or(shared_clear_res) {
         let boss_clear = delta_combined_or_minion_dps(ctx.keys, cr)?;
@@ -293,40 +255,6 @@ fn decode_trial_snapshot(
     )?;
 
     Ok(EvalSnapshot { deficits, metrics })
-}
-
-fn delta_req_f64(keys: &OutputKeyRegistry, res: &DeltaResult, key: &str) -> Result<f64> {
-    let meta = keys
-        .meta(key)
-        .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
-    if meta.value_type != "number" {
-        bail!(
-            "output key '{key}' is not numeric (type={})",
-            meta.value_type
-        );
-    }
-    res.get_f64(key)
-        .ok_or_else(|| anyhow::anyhow!("delta output missing verified numeric key '{key}'"))
-}
-
-fn delta_req_f64_fallback(
-    keys: &OutputKeyRegistry,
-    res: &DeltaResult,
-    primary: &str,
-    fallback: &str,
-) -> Result<f64> {
-    if !keys.is_verified(primary) {
-        bail!("output key '{primary}' is not recorded in output_keys.json");
-    }
-    if !keys.is_verified(fallback) {
-        bail!("output key '{fallback}' is not recorded in output_keys.json");
-    }
-    if let Some(v) = res.get_f64(primary) {
-        return Ok(v);
-    }
-    res.get_f64(fallback).ok_or_else(|| {
-        anyhow::anyhow!("delta output missing verified key '{primary}' and fallback '{fallback}'")
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -5,11 +5,11 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::config::pure_windows_to_wsl_path;
 use crate::config::{
     WorkspacePaths, build_planner_candidates_from_roots, discover_wsl_build_planner_dir,
-    select_best_build_planner_candidate,
+    select_best_build_planner_candidate, windows_to_wsl_path,
 };
-pub use crate::config::{pure_windows_to_wsl_path, windows_to_wsl_path};
 
 /// Environment variable overriding the Windows `BuildPlanner` install path.
 pub const BUILD_PLANNER_DIR_ENV: &str = "POE2LAB_BUILD_PLANNER_DIR";
@@ -180,7 +180,6 @@ pub fn resolve_build_planner_dir(
     paths: &WorkspacePaths,
     explicit_dir: Option<&Path>,
 ) -> Result<ResolvedInstallDir, InstallError> {
-    // 1. Explicit CLI flag
     if let Some(dir) = explicit_dir {
         let (norm, win) = normalize_install_path(&dir.to_string_lossy());
         return Ok(ResolvedInstallDir {
@@ -190,7 +189,6 @@ pub fn resolve_build_planner_dir(
         });
     }
 
-    // 2. Environment variable override
     if let Ok(env_val) = std::env::var(BUILD_PLANNER_DIR_ENV) {
         let trimmed = env_val.trim();
         if !trimmed.is_empty() {
@@ -203,7 +201,6 @@ pub fn resolve_build_planner_dir(
         }
     }
 
-    // 3. Workspace config override (`poe2lab.toml`)
     if let Some((norm, win)) = load_config_build_planner_dir(&paths.root)? {
         return Ok(ResolvedInstallDir {
             path: norm,
@@ -227,7 +224,6 @@ pub fn resolve_build_planner_dir(
         });
     }
 
-    // 5. Fallback via `USERPROFILE` env var using the shared candidate selector (L3)
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let trimmed = profile.trim();
         if !trimmed.is_empty() {

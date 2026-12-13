@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tracing::warn;
 
-use crate::buildspec::{BuildSpec, ConfigValue, buildspec_to_xml, load_buildspec_input};
+use crate::buildspec::{BuildSpec, buildspec_to_xml, load_buildspec_input};
 use crate::character::{
     CharacterProfile, CreateCharacterOptions, UpdateCharacterOptions, character_dir,
     create_character, current_utc_iso8601, diff_passive_trees, get_active_character,
@@ -36,7 +36,7 @@ use crate::export::{
 use crate::guardrails::{
     AuditContext, AuditOptions, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
     StarterGearProfileFile, audit_spec_with_eval_and_context, derive_milestone_tree_only,
-    primary_skill_group_for_ws,
+    has_sibling_milestone_override, primary_skill_group_for_ws,
 };
 use crate::optimizer::{
     SensitivityOptions, SensitivityServiceReport, SupportRankOptions, SupportsServiceReport,
@@ -62,12 +62,10 @@ use self::api_cache::{
     CachedOverviewCore, CachedPreviewBaseline, EVAL_PREVIEW_OUTPUT_KEYS, OverviewCache,
     OverviewCacheKey, PreviewBaselineCache, PreviewBaselineKey, PreviewMetrics,
 };
-use self::api_pool::{
-    IndexDbPool, accepts_gzip, etag_matches, file_sig, fnv1a_64, has_sibling_milestone_override,
-    sibling_overrides_sig,
-};
+use self::api_pool::{IndexDbPool, file_sig, sibling_overrides_sig};
 use super::companion::{BuildAutoInstallEvent, CompanionState};
 use super::geometry::TreeGeometryCache;
+use super::server::http_cache::{accepts_gzip, etag_matches, fnv1a_64};
 
 /// Reloadable game data and static index bundle swapped atomically on upstream apply.
 pub struct LoadedGameResources {
@@ -1743,7 +1741,6 @@ fn death_log_sync(
             db: Some(&db),
             keys: Some(&res.keys),
             guardrails: Some(&res.guardrails),
-            milestones: Some(&res.milestones),
         };
         let mut sup = lock_ready_supervisor(state)?;
         record_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
@@ -1751,6 +1748,3 @@ fn death_log_sync(
     };
     Ok(report)
 }
-
-#[allow(dead_code)]
-fn _config_value_ref(_: &ConfigValue) {}

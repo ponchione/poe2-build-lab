@@ -10,8 +10,9 @@ use crate::tree::PassiveGraph;
 
 use super::profiles::{GuardrailProfile, MilestoneProfile};
 use super::types::{
-    AuditFinding, EvalMetricsSummary, is_flask_or_charm_slot, parse_raw_item_header,
-    strip_canonical_entity_prefix,
+    AuditFinding, EvalMetricsSummary, collect_allocated_passives, is_flask_or_charm_slot,
+    is_item_equipped_or_socketed, item_matches_target, resolve_ascendancy_id,
+    resolve_gem_or_skill_candidate_ids, strip_canonical_entity_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,55 +214,29 @@ pub fn run_pass2_config(
     let mut unclaimed_config_keys: Vec<String> = Vec::new();
     for key in &all_checked_keys {
         if key == "resistancePenalty" {
-            if let Some(applied) = applied_state.non_default_config.get(key)
-                && !pob_value_matches_i64(applied, i64::from(milestone.resistance_penalty))
-            {
-                findings.push(AuditFinding::error(
-                    2,
-                    "MILESTONE_BASELINE_TAMPERED",
-                    format!(
-                        "config 'resistancePenalty' applied as {:?}, but milestone '{}' requires {}",
-                        applied, milestone.name, milestone.resistance_penalty
-                    ),
-                ));
-            } else if let Some(spec_v) = spec.config.get(key)
-                && !spec_value_matches_i64(spec_v, i64::from(milestone.resistance_penalty))
-            {
-                findings.push(AuditFinding::error(
-                    2,
-                    "MILESTONE_BASELINE_TAMPERED",
-                    format!(
-                        "spec.config overrides 'resistancePenalty' to {:?}, but milestone '{}' requires {}",
-                        spec_v, milestone.name, milestone.resistance_penalty
-                    ),
-                ));
-            }
+            check_milestone_baseline_override(
+                key,
+                &milestone.name,
+                milestone.resistance_penalty.to_string(),
+                applied_state.non_default_config.get(key),
+                spec.config.get(key),
+                |v| pob_value_matches_i64(v, i64::from(milestone.resistance_penalty)),
+                |v| spec_value_matches_i64(v, i64::from(milestone.resistance_penalty)),
+                &mut findings,
+            );
             continue;
         }
         if key == "enemyIsBoss" {
-            if let Some(applied) = applied_state.non_default_config.get(key)
-                && !pob_value_matches_str(applied, &milestone.enemy_is_boss)
-            {
-                findings.push(AuditFinding::error(
-                    2,
-                    "MILESTONE_BASELINE_TAMPERED",
-                    format!(
-                        "config 'enemyIsBoss' applied as {:?}, but milestone '{}' requires '{}'",
-                        applied, milestone.name, milestone.enemy_is_boss
-                    ),
-                ));
-            } else if let Some(spec_v) = spec.config.get(key)
-                && !spec_value_matches_str(spec_v, &milestone.enemy_is_boss)
-            {
-                findings.push(AuditFinding::error(
-                    2,
-                    "MILESTONE_BASELINE_TAMPERED",
-                    format!(
-                        "spec.config overrides 'enemyIsBoss' to {:?}, but milestone '{}' requires '{}'",
-                        spec_v, milestone.name, milestone.enemy_is_boss
-                    ),
-                ));
-            }
+            check_milestone_baseline_override(
+                key,
+                &milestone.name,
+                format!("'{}'", milestone.enemy_is_boss),
+                applied_state.non_default_config.get(key),
+                spec.config.get(key),
+                |v| pob_value_matches_str(v, &milestone.enemy_is_boss),
+                |v| spec_value_matches_str(v, &milestone.enemy_is_boss),
+                &mut findings,
+            );
             continue;
         }
         if let Some(&expected_enabled) = milestone.quest_rewards.get(key) {
@@ -497,15 +472,7 @@ pub(crate) fn verify_claim_source(
 
     match kind.as_str() {
         "gem" | "support" => {
-            let mut valid_ids: BTreeSet<String> = BTreeSet::new();
-            valid_ids.insert(target.to_string());
-            let mut stmt = db.connection().prepare_cached(
-                "SELECT id FROM entities WHERE kind IN ('gem', 'support') AND name = ?1 COLLATE NOCASE",
-            )?;
-            let rows = stmt.query_map([target], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                valid_ids.insert(row?);
-            }
+            let valid_ids = resolve_gem_or_skill_candidate_ids(db, target, false)?;
             for group in &spec.skills {
                 if !group.enabled {
                     continue;
@@ -528,25 +495,13 @@ pub(crate) fn verify_claim_source(
             Ok(false)
         }
         "passive" | "node" | "keystone" | "notable" | "ascendancy" => {
-            let mut alloc: BTreeSet<u32> = BTreeSet::new();
-            alloc.extend(spec.tree.nodes.iter().copied());
-            alloc.extend(spec.tree.weapon_set_1.iter().copied());
-            alloc.extend(spec.tree.weapon_set_2.iter().copied());
-            alloc.extend(spec.tree.weapon_set_3.iter().copied());
-            if let Some(cls) = graph.class(&spec.character.class) {
-                alloc.insert(cls.start_node_id);
-                if !spec.character.ascendancy.is_empty()
-                    && let Some(asc) = graph.ascendancy(&spec.character.ascendancy)
-                {
-                    alloc.insert(asc.start_node_id);
-                }
-            }
+            let alloc = collect_allocated_passives(spec, Some(graph));
 
             if let Ok(nid) = target.parse::<u32>() {
                 return Ok(alloc.contains(&nid));
             }
             let cls_name = Some(spec.character.class.as_str());
-            let asc_opt = resolve_asc_id(graph, &spec.character.ascendancy);
+            let asc_opt = resolve_ascendancy_id(graph, &spec.character.ascendancy);
             for &nid in &alloc {
                 if let Some(node) = graph.resolve_node_ref(nid, cls_name, asc_opt)
                     && (node.name.eq_ignore_ascii_case(target)
@@ -565,31 +520,9 @@ pub(crate) fn verify_claim_source(
             }
             Ok(false)
         }
-        "item" | "unique" | "flask" | "charm" | "jewel" => {
-            for item in &spec.items {
-                let equipped_or_socketed = item.slot.as_deref().is_some_and(|s| !s.is_empty())
-                    || spec.tree.jewels.values().any(|k| k == &item.key);
-                if !equipped_or_socketed {
-                    continue;
-                }
-                let (_rarity, title, base) = parse_raw_item_header(&item.raw);
-                if item.key.eq_ignore_ascii_case(target)
-                    || item
-                        .slot
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(target))
-                    || title
-                        .as_deref()
-                        .is_some_and(|t| t.eq_ignore_ascii_case(target))
-                    || base
-                        .as_deref()
-                        .is_some_and(|b| b.eq_ignore_ascii_case(target))
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
+        "item" | "unique" | "flask" | "charm" | "jewel" => Ok(spec.items.iter().any(|item| {
+            is_item_equipped_or_socketed(spec, item) && item_matches_target(item, target)
+        })),
         _ => Ok(false),
     }
 }
@@ -621,22 +554,75 @@ fn is_claim_for_flask_or_charm(spec: &BuildSpec, claim: &UptimeClaim) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn check_milestone_baseline_override(
+    key: &str,
+    milestone_name: &str,
+    expected_display: String,
+    applied: Option<&PobConfigValue>,
+    spec_val: Option<&SpecConfigValue>,
+    pob_matches: impl FnOnce(&PobConfigValue) -> bool,
+    spec_matches: impl FnOnce(&SpecConfigValue) -> bool,
+    findings: &mut Vec<AuditFinding>,
+) {
+    if let Some(applied) = applied
+        && !pob_matches(applied)
+    {
+        findings.push(AuditFinding::error(
+            2,
+            "MILESTONE_BASELINE_TAMPERED",
+            format!(
+                "config '{key}' applied as {applied:?}, but milestone '{milestone_name}' requires {expected_display}"
+            ),
+        ));
+    } else if let Some(spec_v) = spec_val
+        && !spec_matches(spec_v)
+    {
+        findings.push(AuditFinding::error(
+            2,
+            "MILESTONE_BASELINE_TAMPERED",
+            format!(
+                "spec.config overrides '{key}' to {spec_v:?}, but milestone '{milestone_name}' requires {expected_display}"
+            ),
+        ));
+    }
+}
+
+fn append_conditional_json_lines(json: &serde_json::Value, lines: &mut Vec<String>) {
+    if let Some(desc) = json.get("description").and_then(serde_json::Value::as_str)
+        && is_conditional_stat_line(desc)
+        && !lines.iter().any(|existing| existing == desc)
+    {
+        lines.push(desc.to_string());
+    }
+    if let Some(cov) = json
+        .get("coverage_lines")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in cov {
+            if let Some(l) = item.get("line").and_then(serde_json::Value::as_str)
+                && is_conditional_stat_line(l)
+            {
+                let clean = l.replace('\n', " ");
+                if !lines.contains(&clean) {
+                    lines.push(clean);
+                }
+            }
+        }
+    }
+}
+
 fn collect_conditional_review(
     spec: &BuildSpec,
     graph: &PassiveGraph,
     db: &IndexDb,
 ) -> Result<Vec<ConditionalEntityReview>> {
     let mut out: Vec<ConditionalEntityReview> = Vec::new();
-
-    let mut passive_ids: BTreeSet<u32> = BTreeSet::new();
-    passive_ids.extend(spec.tree.nodes.iter().copied());
-    passive_ids.extend(spec.tree.weapon_set_1.iter().copied());
-    passive_ids.extend(spec.tree.weapon_set_2.iter().copied());
-    passive_ids.extend(spec.tree.weapon_set_3.iter().copied());
+    let passive_ids = collect_allocated_passives(spec, None);
 
     let cls_opt =
         (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
-    let asc_opt = resolve_asc_id(graph, &spec.character.ascendancy);
+    let asc_opt = resolve_ascendancy_id(graph, &spec.character.ascendancy);
     for nid in passive_ids {
         let nid_str = nid.to_string();
         let (name, cond_lines): (String, Vec<String>) =
@@ -685,59 +671,14 @@ fn collect_conditional_review(
             }
             if let Some(row) = db.get_entity("support", &gem.id, "")? {
                 let mut lines: Vec<String> = Vec::new();
-                if let Some(desc) = row
-                    .json
-                    .get("description")
-                    .and_then(serde_json::Value::as_str)
-                    && is_conditional_stat_line(desc)
-                {
-                    lines.push(desc.to_string());
-                }
-                if let Some(cov) = row
-                    .json
-                    .get("coverage_lines")
-                    .and_then(serde_json::Value::as_array)
-                {
-                    for item in cov {
-                        if let Some(l) = item.get("line").and_then(serde_json::Value::as_str)
-                            && is_conditional_stat_line(l)
-                            && !lines.iter().any(|existing| existing == l)
-                        {
-                            lines.push(l.replace('\n', " "));
-                        }
-                    }
-                }
+                append_conditional_json_lines(&row.json, &mut lines);
                 if let Some(skill_id) = row
                     .json
                     .get("granted_effect_id")
                     .and_then(serde_json::Value::as_str)
                     && let Some(skill_row) = db.get_entity("skill", skill_id, "")?
                 {
-                    if let Some(desc) = skill_row
-                        .json
-                        .get("description")
-                        .and_then(serde_json::Value::as_str)
-                        && is_conditional_stat_line(desc)
-                        && !lines.iter().any(|existing| existing == desc)
-                    {
-                        lines.push(desc.to_string());
-                    }
-                    if let Some(cov) = skill_row
-                        .json
-                        .get("coverage_lines")
-                        .and_then(serde_json::Value::as_array)
-                    {
-                        for item in cov {
-                            if let Some(l) = item.get("line").and_then(serde_json::Value::as_str)
-                                && is_conditional_stat_line(l)
-                            {
-                                let clean = l.replace('\n', " ");
-                                if !lines.contains(&clean) {
-                                    lines.push(clean);
-                                }
-                            }
-                        }
-                    }
+                    append_conditional_json_lines(&skill_row.json, &mut lines);
                 }
                 if !lines.is_empty() {
                     out.push(ConditionalEntityReview {
@@ -752,20 +693,6 @@ fn collect_conditional_review(
     }
 
     Ok(out)
-}
-
-fn resolve_asc_id<'a>(graph: &'a PassiveGraph, asc: &'a str) -> Option<&'a str> {
-    let trimmed = asc.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(
-        graph
-            .ascendancy(trimmed)
-            .or_else(|| graph.ascendancy_by_name(trimmed))
-            .map(|a| a.id.as_str())
-            .unwrap_or(trimmed),
-    )
 }
 
 fn is_conditional_stat_line(line: &str) -> bool {

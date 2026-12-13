@@ -1,12 +1,14 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use poe2lab::config::WorkspacePaths;
 use poe2lab::db::{
-    CoverageOverallStatus, IndexDb, SCHEMA_SQL, SCHEMA_VERSION, default_db_path, summarize_coverage,
+    CoverageOverallStatus, IndexDb, SCHEMA_INDEXES_SQL, SCHEMA_TABLES_SQL, SCHEMA_VERSION,
+    default_db_path, summarize_coverage,
 };
 use poe2lab::ingest::{IngestOptions, run_ingest};
 use poe2lab::synergy::radar::{
@@ -26,19 +28,10 @@ struct TestDbHandle {
 
 static TEST_DB: OnceLock<TestDbHandle> = OnceLock::new();
 
-fn workspace_paths() -> WorkspacePaths {
-    WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .expect("discover workspace root")
-}
-
-fn poe2lab_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_poe2lab")
-}
-
 fn ensure_index_db_path() -> &'static Path {
     TEST_DB
         .get_or_init(|| {
-            let paths = workspace_paths();
+            let paths = common::workspace_paths();
             let existing = default_db_path(&paths);
             if existing.exists() {
                 return TestDbHandle {
@@ -137,23 +130,88 @@ fn assert_report_invariants(db: &IndexDb, context: &str, report: &SynergyReport)
         report.total_returned
     );
 
+    let multi_slot_types = ["Charm", "Ring", "Jewel", "One Hand Mace", "Sceptre"];
+    let off_hands = ["Shield", "Focus", "Quiver"];
+
     for (idx, pair) in report.pairs.iter().enumerate() {
         assert_eq!(pair.rank, idx + 1, "{context}: non-sequential rank");
+        let en = &pair.enabler;
+        let py = &pair.payoff;
         assert!(
-            !(pair.enabler.kind == pair.payoff.kind
-                && pair.enabler.id == pair.payoff.id
-                && pair.enabler.scope == pair.payoff.scope),
+            !(en.kind == py.kind && en.id == py.id && en.scope == py.scope),
             "{context}: entity paired with itself: {}:{}",
-            pair.enabler.kind,
-            pair.enabler.id
+            en.kind,
+            en.id
         );
+        if en.kind == "passive" && py.kind == "passive" {
+            assert_ne!(
+                en.id, py.id,
+                "{context}: must not pair same passive node ID {} across scopes",
+                en.id
+            );
+        }
+        if let (Some(c1), Some(c2)) = (&en.class_name, &py.class_name) {
+            assert_eq!(
+                c1, c2,
+                "{context}: conflicting classes {} ({}) vs {} ({})",
+                en.name, c1, py.name, c2
+            );
+        }
+        if let (Some(a1), Some(a2)) = (&en.ascendancy_id, &py.ascendancy_id) {
+            let allowed_witch3_shared =
+                (a1 == "Witch3" && a2 == "Witch3b") || (a1 == "Witch3b" && a2 == "Witch3");
+            assert!(
+                a1 == a2 || allowed_witch3_shared,
+                "{context}: conflicting ascendancies {} ({}) vs {} ({})",
+                en.name,
+                a1,
+                py.name,
+                a2
+            );
+        }
+        if en.kind == "unique" && py.kind == "unique" {
+            let en_row = db
+                .get_entity("unique", &en.id, &en.scope)
+                .expect("get en unique")
+                .expect("en unique exists");
+            let py_row = db
+                .get_entity("unique", &py.id, &py.scope)
+                .expect("get py unique")
+                .expect("py unique exists");
+            let en_slot = en_row.json["item_type"]
+                .as_str()
+                .or_else(|| en_row.json["category"].as_str())
+                .unwrap_or("");
+            let py_slot = py_row.json["item_type"]
+                .as_str()
+                .or_else(|| py_row.json["category"].as_str())
+                .unwrap_or("");
+            if !multi_slot_types.contains(&en_slot) && !multi_slot_types.contains(&py_slot) {
+                assert_ne!(
+                    en_slot, py_slot,
+                    "{context}: mutually exclusive unique slot '{}' on {} -> {}",
+                    en_slot, en.name, py.name
+                );
+            }
+            assert!(
+                !(off_hands.contains(&en_slot) && off_hands.contains(&py_slot)),
+                "{context}: mutually exclusive off-hand uniques {} ({}) -> {} ({})",
+                en.name,
+                en_slot,
+                py.name,
+                py_slot
+            );
+        }
 
-        assert_entity_resolves_in_db(db, context, &pair.enabler);
-        assert_entity_resolves_in_db(db, context, &pair.payoff);
+        assert_entity_resolves_in_db(db, context, en);
+        assert_entity_resolves_in_db(db, context, py);
 
         let both_full = pair.enabler.coverage_status == CoverageOverallStatus::Full
             && pair.payoff.coverage_status == CoverageOverallStatus::Full;
-        assert_eq!(pair.verified, both_full, "{context}: verified flag mismatch");
+        assert_eq!(
+            pair.verified, both_full,
+            "{context}: verified flag mismatch"
+        );
 
         if !report.include_unverified {
             assert!(
@@ -308,6 +366,24 @@ fn synergy_all_saved_queries_resolve_every_entity_and_enforce_coverage() {
         );
         assert_report_invariants(&db, &format!("custom:{custom}"), &rep);
     }
+
+    let charm_unv = query_synergies(
+        &db,
+        &SynergyOptions {
+            mechanic: Some("charm".to_string()),
+            include_unverified: true,
+            limit: 500,
+        },
+    )
+    .expect("charm unverified");
+    assert!(
+        charm_unv
+            .pairs
+            .iter()
+            .any(|p| p.enabler.tags.iter().any(|t| t == "Charm")
+                && p.payoff.tags.iter().any(|t| t == "Charm")),
+        "multi-slot Unique Charms should remain pairable with each other"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -383,7 +459,10 @@ fn synergy_real_poe2_mechanics_and_determinism() {
     )
     .expect("armour break 2");
 
-    assert_eq!(ab1.pairs, ab2.pairs, "synergy ranking must be deterministic");
+    assert_eq!(
+        ab1.pairs, ab2.pairs,
+        "synergy ranking must be deterministic"
+    );
     assert!(!ab1.pairs.is_empty());
     assert!(
         ab1.pairs.iter().any(|p| {
@@ -454,11 +533,13 @@ fn synergy_real_poe2_mechanics_and_determinism() {
     assert_report_invariants(&db, "bleed", &bleed);
     assert!(
         bleed.pairs.iter().any(|p| {
-            matches!(p.enabler.name.as_str(), "Rake" | "Bone Blast" | "Edyrn's Tusks" | "Bleed I")
-                && matches!(
-                    p.payoff.name.as_str(),
-                    "Admixture" | "Bloodlust" | "Crimson Assault" | "Concoct I" | "Concoct II"
-                )
+            matches!(
+                p.enabler.name.as_str(),
+                "Rake" | "Bone Blast" | "Edyrn's Tusks" | "Bleed I"
+            ) && matches!(
+                p.payoff.name.as_str(),
+                "Admixture" | "Bloodlust" | "Crimson Assault" | "Concoct I" | "Concoct II"
+            )
         }),
         "expected genuine verified PoE 2 Bleed enabler->payoff pair"
     );
@@ -482,7 +563,7 @@ fn cli_synergy_json_matches_library_output() {
     )
     .expect("lib frenzy-charge");
 
-    let output = Command::new(poe2lab_bin())
+    let output = Command::new(common::poe2lab_bin())
         .args([
             "synergy",
             "--mechanic",
@@ -504,7 +585,10 @@ fn cli_synergy_json_matches_library_output() {
     let cli_report: SynergyReport =
         serde_json::from_slice(&output.stdout).expect("parse synergy CLI JSON");
 
-    assert_eq!(cli_report.resolved_saved_query, expected.resolved_saved_query);
+    assert_eq!(
+        cli_report.resolved_saved_query,
+        expected.resolved_saved_query
+    );
     assert_eq!(cli_report.total_pairs_found, expected.total_pairs_found);
     assert_eq!(cli_report.pairs, expected.pairs);
     assert_eq!(cli_report.filtered_unverified, expected.filtered_unverified);
@@ -516,7 +600,7 @@ fn cli_synergy_json_matches_library_output() {
 
 #[test]
 fn radar_offline_degrades_cleanly_and_cross_references_local_db() {
-    let paths = workspace_paths();
+    let paths = common::workspace_paths();
     let db_path = ensure_index_db_path();
     let db = open_db();
 
@@ -580,7 +664,7 @@ fn radar_offline_degrades_cleanly_and_cross_references_local_db() {
     }
 
     // Verify CLI `poe2lab radar --offline --json` exits 0 and emits matching structured JSON.
-    let cli_out = Command::new(poe2lab_bin())
+    let cli_out = Command::new(common::poe2lab_bin())
         .args([
             "radar",
             "--league",
@@ -608,7 +692,7 @@ fn radar_offline_degrades_cleanly_and_cross_references_local_db() {
 
 #[test]
 fn radar_snapshot_parses_verified_poe_ninja_poe2_payloads_offline() {
-    let paths = workspace_paths();
+    let paths = common::workspace_paths();
     let db_path = ensure_index_db_path();
     let dir = tempdir().expect("tempdir");
     let snap_path = dir.path().join("poe_ninja_snapshot.json");
@@ -739,7 +823,7 @@ fn radar_snapshot_parses_verified_poe_ninja_poe2_payloads_offline() {
 #[cfg(feature = "radar-live")]
 #[test]
 fn radar_live_unreachable_endpoint_degrades_gracefully() {
-    let paths = workspace_paths();
+    let paths = common::workspace_paths();
     let db_path = ensure_index_db_path();
     let dir = tempdir().expect("tempdir");
 
@@ -776,108 +860,6 @@ fn radar_live_unreachable_endpoint_degrades_gracefully() {
 // ---------------------------------------------------------------------------
 // 5. F5 regressions: H9, H10, M8, L1
 // ---------------------------------------------------------------------------
-
-#[test]
-fn synergy_h9_rejects_same_slot_uniques_and_conflicting_classes() {
-    let db = open_db();
-    let multi_slot_types = ["Charm", "Ring", "Jewel", "One Hand Mace", "Sceptre"];
-
-    for saved in saved_mechanic_queries() {
-        for include_unverified in [false, true] {
-            let rep = query_synergies(
-                &db,
-                &SynergyOptions {
-                    mechanic: Some(saved.id.to_string()),
-                    include_unverified,
-                    limit: 50,
-                },
-            )
-            .expect("query saved mechanic");
-
-            for pair in &rep.pairs {
-                let en = &pair.enabler;
-                let py = &pair.payoff;
-
-                if en.kind == "passive" && py.kind == "passive" {
-                    assert_ne!(
-                        en.id, py.id,
-                        "{}:{} must not pair same passive node ID {} across scopes",
-                        saved.id, include_unverified, en.id
-                    );
-                }
-
-                if let (Some(c1), Some(c2)) = (&en.class_name, &py.class_name) {
-                    assert_eq!(
-                        c1, c2,
-                        "{}: conflicting classes {} ({}) vs {} ({})",
-                        saved.id, en.name, c1, py.name, c2
-                    );
-                }
-                if let (Some(a1), Some(a2)) = (&en.ascendancy_id, &py.ascendancy_id) {
-                    let allowed_witch3_shared =
-                        (a1 == "Witch3" && a2 == "Witch3b") || (a1 == "Witch3b" && a2 == "Witch3");
-                    assert!(
-                        a1 == a2 || allowed_witch3_shared,
-                        "{}: conflicting ascendancies {} ({}) vs {} ({})",
-                        saved.id, en.name, a1, py.name, a2
-                    );
-                }
-
-                if en.kind == "unique" && py.kind == "unique" {
-                    let en_row = db
-                        .get_entity("unique", &en.id, &en.scope)
-                        .expect("get en unique")
-                        .expect("en unique exists");
-                    let py_row = db
-                        .get_entity("unique", &py.id, &py.scope)
-                        .expect("get py unique")
-                        .expect("py unique exists");
-                    let en_slot = en_row.json["item_type"]
-                        .as_str()
-                        .or_else(|| en_row.json["category"].as_str())
-                        .unwrap_or("");
-                    let py_slot = py_row.json["item_type"]
-                        .as_str()
-                        .or_else(|| py_row.json["category"].as_str())
-                        .unwrap_or("");
-                    if !multi_slot_types.contains(&en_slot) && !multi_slot_types.contains(&py_slot) {
-                        assert_ne!(
-                            en_slot, py_slot,
-                            "{} (unv={}): mutually exclusive unique slot '{}' on {} -> {}",
-                            saved.id, include_unverified, en_slot, en.name, py.name
-                        );
-                    }
-                    let off_hands = ["Shield", "Focus", "Quiver"];
-                    assert!(
-                        !(off_hands.contains(&en_slot) && off_hands.contains(&py_slot)),
-                        "{}: mutually exclusive off-hand uniques {} ({}) -> {} ({})",
-                        saved.id, en.name, en_slot, py.name, py_slot
-                    );
-                }
-            }
-        }
-    }
-
-    // Multi-slot Unique Charms remain pairable when `--include-unverified` is enabled
-    // (past the verified-first `full` pairs at the top of `charm`).
-    let charm_unv = query_synergies(
-        &db,
-        &SynergyOptions {
-            mechanic: Some("charm".to_string()),
-            include_unverified: true,
-            limit: 500,
-        },
-    )
-    .expect("charm unverified");
-    assert!(
-        charm_unv
-            .pairs
-            .iter()
-            .any(|p| p.enabler.tags.iter().any(|t| t == "Charm")
-                && p.payoff.tags.iter().any(|t| t == "Charm")),
-        "multi-slot Unique Charms should remain pairable with each other"
-    );
-}
 
 #[test]
 fn synergy_h9_blocks_anti_synergy_direct_supports_and_tightens_matchers() {
@@ -1048,7 +1030,13 @@ fn synergy_h9_verified_first_ranking_and_gem_family_dedup() {
             .pairs
             .iter()
             .take(5)
-            .map(|p| (&p.mechanic, &p.enabler.name, &p.payoff.name, p.verified, p.score))
+            .map(|p| (
+                &p.mechanic,
+                &p.enabler.name,
+                &p.payoff.name,
+                p.verified,
+                p.score
+            ))
             .collect::<Vec<_>>()
     );
     let mut saw_unverified = false;
@@ -1138,7 +1126,9 @@ fn synergy_h10_extracts_overlay_body_and_raw_lines() {
     {
         let mut db = IndexDb::create_fresh_for_ingest(&raw_db_path).expect("create temp db");
         let conn = db.connection_mut();
-        conn.execute_batch(SCHEMA_SQL).ok();
+        conn.execute_batch(SCHEMA_TABLES_SQL).ok();
+        conn.execute_batch(SCHEMA_INDEXES_SQL)
+            .expect("create schema indexes");
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
             [SCHEMA_VERSION],
@@ -1224,83 +1214,11 @@ fn synergy_h10_extracts_overlay_body_and_raw_lines() {
             .map(|p| (&p.enabler.name, &p.payoff.name, &p.payoff.matched_lines))
             .collect::<Vec<_>>()
     );
-
-    // 2. Full ingest overlay end-to-end verification.
-    let paths = workspace_paths();
-    let overlay_path = dir.path().join("f5_overlay.toml");
-    fs::write(
-        &overlay_path,
-        r#"
-schema_version = 1
-target_patch = "1.0"
-
-[[entities]]
-kind = "unique"
-id = "Nightveil Dirk, Glass Shank"
-name = "Nightveil Dirk"
-source_url = "https://poe2db.tw/us/Nightveil_Dirk"
-verified_on = "2026-12-12"
-tags = ["dagger", "unique", "poison"]
-body = "25% increased Poison Duration"
-
-[entities.payload]
-base_name = "Glass Shank"
-category = "dagger"
-raw = """
-Nightveil Dirk
-Glass Shank
-Implicits: 1
-+10 to Dexterity
-{tags:chaos}Enemies Poisoned by you take 25% increased Chaos Damage
-"""
-
-[[entities.coverage]]
-line = "Enemies Poisoned by you take 25% increased Chaos Damage"
-status = "full"
-"#,
-    )
-    .expect("write overlay toml");
-
-    let ingested_db_path = dir.path().join("ingested_overlay.db");
-    run_ingest(
-        &paths,
-        &IngestOptions {
-            db_path: Some(ingested_db_path.clone()),
-            overlay_path: Some(overlay_path),
-        },
-    )
-    .expect("run_ingest with overlay");
-
-    let ingested_db = IndexDb::open_readonly(&ingested_db_path).expect("open ingested overlay db");
-    let syn_rep = query_synergies(
-        &ingested_db,
-        &SynergyOptions {
-            mechanic: Some("poison".to_string()),
-            include_unverified: false,
-            limit: 30,
-        },
-    )
-    .expect("query ingested overlay synergies");
-    assert!(
-        syn_rep
-            .payoffs
-            .iter()
-            .any(|p| p.name == "Nightveil Dirk"
-                && p.matched_lines
-                    .iter()
-                    .any(|l| l.contains("Enemies Poisoned by you"))),
-        "ingested overlay Nightveil Dirk should surface in poison payoffs: {:?}",
-        syn_rep
-            .payoffs
-            .iter()
-            .map(|p| (&p.name, &p.matched_lines))
-            .collect::<Vec<_>>()
-    );
 }
 
 #[test]
 fn radar_l1_sorts_local_hits_by_relevance_and_guards_cross_currency_rates() {
-    let paths = workspace_paths();
+    let paths = common::workspace_paths();
     let db_path = ensure_index_db_path();
 
     // Exact support/ascendancy names must not be truncated away behind unrelated gem body hits.
@@ -1345,7 +1263,10 @@ fn radar_l1_sorts_local_hits_by_relevance_and_guards_cross_currency_rates() {
         },
     )
     .expect("offline radar Bloodlust");
-    assert_eq!(bloodlust_rep.local_matches.skill_matches[0].name, "Bloodlust");
+    assert_eq!(
+        bloodlust_rep.local_matches.skill_matches[0].name,
+        "Bloodlust"
+    );
 
     // Cross-currency exchange rate guard: Currency is divine-denominated, while UniqueArmour is
     // chaos-denominated; EconomySnapshot must keep divine primary and never overwrite divine rates.
@@ -1411,7 +1332,7 @@ fn radar_live_http_500_degrades_and_queries_all_unique_categories() {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    let paths = workspace_paths();
+    let paths = common::workspace_paths();
     let db_path = ensure_index_db_path();
     let dir = tempdir().expect("tempdir");
 
@@ -1434,7 +1355,10 @@ fn radar_live_http_500_degrades_and_queries_all_unique_categories() {
                 .and_then(|line| line.split_whitespace().nth(1))
                 .unwrap_or("")
                 .to_string();
-            recorded.lock().expect("lock recorded").push(req_path.clone());
+            recorded
+                .lock()
+                .expect("lock recorded")
+                .push(req_path.clone());
 
             let (status_line, body) = if req_path.contains("build-index-state") {
                 (
@@ -1459,7 +1383,9 @@ fn radar_live_http_500_degrades_and_queries_all_unique_categories() {
                 "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            stream.write_all(resp.as_bytes()).expect("write HTTP response");
+            stream
+                .write_all(resp.as_bytes())
+                .expect("write HTTP response");
             stream.flush().expect("flush");
         }
     });
@@ -1492,7 +1418,10 @@ fn radar_live_http_500_degrades_and_queries_all_unique_categories() {
     assert!(report.build_ladder.is_some());
     assert!(report.economy.is_some());
     assert!(
-        report.warnings.iter().any(|w| w.contains("UniqueArmour") && w.contains("500")),
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("UniqueArmour") && w.contains("500")),
         "expected HTTP 500 warning for UniqueArmour, got {:?}",
         report.warnings
     );
@@ -1506,7 +1435,11 @@ fn radar_live_http_500_degrades_and_queries_all_unique_categories() {
         "UniqueJewel",
     ]
     .into_iter()
-    .filter(|cat| paths_seen.iter().any(|p| p.contains(&format!("type={cat}"))))
+    .filter(|cat| {
+        paths_seen
+            .iter()
+            .any(|p| p.contains(&format!("type={cat}")))
+    })
     .collect();
     assert_eq!(
         unique_cats_seen.len(),

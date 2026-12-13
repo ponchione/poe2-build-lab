@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Statement, params};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::db::CoverageStatusCounts;
@@ -11,6 +11,121 @@ use super::skilltree_schema::{
     LuaTreeAscendancy, LuaTreeClass, LuaTreeDump, SkilltreeAscendancy, SkilltreeExport,
 };
 use super::types::{IngestTally, PassiveCounts};
+
+struct OverrideWriter<'a, 'b, 'c> {
+    ent: Statement<'a>,
+    cov: Statement<'a>,
+    fts: Statement<'a>,
+    skilltree: &'a SkilltreeExport,
+    lua_tree: &'a LuaTreeDump,
+    index: &'a BasePassiveIndex<'b>,
+    tally: &'c mut IngestTally,
+}
+
+impl<'a, 'b, 'c> OverrideWriter<'a, 'b, 'c> {
+    fn insert_passive_override(
+        &mut self,
+        class_name: &str,
+        asc: Option<(&str, &str)>,
+        target: (&str, u32),
+        override_skill_id: u32,
+        base_obj: &JsonMap<String, JsonValue>,
+    ) -> Result<Option<CoverageStatusCounts>> {
+        let (target_str, target_id) = target;
+        let (scope_kind, scope) = match asc {
+            Some((aid, _)) => ("ascendancy", aid),
+            None => ("class", class_name),
+        };
+        let Some(ov_obj) = self
+            .skilltree
+            .skill_overrides
+            .get(&override_skill_id.to_string())
+            .and_then(JsonValue::as_object)
+        else {
+            bail!(
+                "missing skillOverrides entry {override_skill_id} referenced by {scope_kind} {scope} node {target_id}"
+            );
+        };
+
+        let (mut merged_obj, ov_name, clean_stats) =
+            merge_passive_override(base_obj, ov_obj, class_name, asc, override_skill_id);
+
+        let mut ov_summary = None;
+        if let Some(ov_cov) = self
+            .lua_tree
+            .passive_coverage
+            .get(target_str)
+            .and_then(|nc| nc.overrides.get(scope))
+        {
+            let mut summary = CoverageStatusCounts::default();
+            for line in &ov_cov.lines {
+                self.cov.execute(params![
+                    "passive",
+                    target_str,
+                    scope,
+                    &line.line,
+                    &line.status
+                ])?;
+                self.tally.record_coverage("passive", &line.status);
+                match line.status.as_str() {
+                    "full" => summary.full += 1,
+                    "partial" => summary.partial += 1,
+                    "none" => summary.none += 1,
+                    _ => {}
+                }
+            }
+            merged_obj.insert(
+                "coverage_summary".to_string(),
+                json!({
+                    "unknown": ov_cov.unknown,
+                    "extra": ov_cov.extra,
+                    "full": summary.full,
+                    "partial": summary.partial,
+                    "none": summary.none,
+                }),
+            );
+            ov_summary = Some(summary);
+        }
+
+        let payload = serde_json::to_string(&merged_obj)?;
+        self.ent
+            .execute(params!["passive", target_str, &ov_name, scope, &payload])?;
+        self.tally.record_entity("passive");
+
+        let tags_asc = asc
+            .map(|(aid, _)| aid)
+            .or_else(|| merged_obj.get("ascendancyId").and_then(JsonValue::as_str));
+        let tags_str = build_passive_tags(
+            &merged_obj,
+            tags_asc,
+            &self.index.asc_id_to_meta,
+            Some(scope),
+        );
+        let body_str = clean_stats.join("\n");
+        self.fts.execute(params![
+            "passive", target_str, scope, &ov_name, &tags_str, &body_str
+        ])?;
+        self.tally.record_fts();
+        Ok(ov_summary)
+    }
+}
+
+fn add_unoverridden_cov(
+    nodes: &BTreeSet<u32>,
+    overridden: &BTreeSet<u32>,
+    node_cov_by_id: &HashMap<u32, CoverageStatusCounts>,
+    total: &mut CoverageStatusCounts,
+) {
+    for &nid in nodes {
+        if !overridden.contains(&nid)
+            && let Some(nc) = node_cov_by_id.get(&nid)
+        {
+            total.full += nc.full;
+            total.partial += nc.partial;
+            total.none += nc.none;
+        }
+    }
+}
 
 pub(super) fn insert_overrides_and_ascendancies(
     conn: &Connection,
@@ -30,16 +145,21 @@ pub(super) fn insert_overrides_and_ascendancies(
         }
     }
 
-    let mut ent_stmt = conn.prepare(
-        "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
-    let mut cov_stmt = conn.prepare(
-        "INSERT INTO coverage (kind, id, scope, line, status) VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
-    let mut fts_stmt = conn.prepare(
-        "INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?;
-
+    let mut writer = OverrideWriter {
+        ent: conn.prepare(
+            "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?,
+        cov: conn.prepare(
+            "INSERT INTO coverage (kind, id, scope, line, status) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?,
+        fts: conn.prepare(
+            "INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?,
+        skilltree,
+        lua_tree,
+        index,
+        tally,
+    };
     let mut playable_classes = 0usize;
     let mut ascendancy_count = 0usize;
 
@@ -63,80 +183,13 @@ pub(super) fn insert_overrides_and_ascendancies(
                 counts.skipped_missing_override_targets += 1;
                 continue;
             };
-            let Some(ov_obj) = skilltree
-                .skill_overrides
-                .get(&override_skill_id.to_string())
-                .and_then(JsonValue::as_object)
-            else {
-                bail!(
-                    "missing skillOverrides entry {} referenced by class {} node {}",
-                    override_skill_id,
-                    cls.name,
-                    target_id
-                );
-            };
-
-            let (mut merged_obj, ov_name, clean_stats) = merge_passive_override(
-                base_obj,
-                ov_obj,
-                "class",
+            writer.insert_passive_override(
                 &cls.name,
                 None,
-                None,
+                (target_str, target_id),
                 override_skill_id,
-            );
-
-            if let Some(ov_cov) = lua_tree
-                .passive_coverage
-                .get(target_str)
-                .and_then(|nc| nc.overrides.get(&cls.name))
-            {
-                let mut summary = CoverageStatusCounts::default();
-                for line in &ov_cov.lines {
-                    cov_stmt.execute(params![
-                        "passive",
-                        target_str,
-                        &cls.name,
-                        &line.line,
-                        &line.status
-                    ])?;
-                    tally.record_coverage("passive", &line.status);
-                    match line.status.as_str() {
-                        "full" => summary.full += 1,
-                        "partial" => summary.partial += 1,
-                        "none" => summary.none += 1,
-                        _ => {}
-                    }
-                }
-                merged_obj.insert(
-                    "coverage_summary".to_string(),
-                    json!({
-                        "unknown": ov_cov.unknown,
-                        "extra": ov_cov.extra,
-                        "full": summary.full,
-                        "partial": summary.partial,
-                        "none": summary.none,
-                    }),
-                );
-            }
-
-            let payload = serde_json::to_string(&merged_obj)?;
-            ent_stmt.execute(params![
-                "passive", target_str, &ov_name, &cls.name, &payload
-            ])?;
-            tally.record_entity("passive");
-
-            let tags_str = build_passive_tags(
-                &merged_obj,
-                merged_obj.get("ascendancyId").and_then(JsonValue::as_str),
-                &index.asc_id_to_meta,
-                Some(&cls.name),
-            );
-            let body_str = clean_stats.join("\n");
-            fts_stmt.execute(params![
-                "passive", target_str, &cls.name, &ov_name, &tags_str, &body_str
-            ])?;
-            tally.record_fts();
+                base_obj,
+            )?;
             counts.class_overrides += 1;
         }
 
@@ -164,88 +217,23 @@ pub(super) fn insert_overrides_and_ascendancies(
                 {
                     inferred_parent_asc = Some(parent_aid.to_string());
                 }
-                let Some(ov_obj) = skilltree
-                    .skill_overrides
-                    .get(&override_skill_id.to_string())
-                    .and_then(JsonValue::as_object)
-                else {
-                    bail!(
-                        "missing skillOverrides entry {} referenced by ascendancy {} node {}",
-                        override_skill_id,
-                        asc.id,
-                        target_id
-                    );
-                };
-
-                let (mut merged_obj, ov_name, clean_stats) = merge_passive_override(
-                    base_obj,
-                    ov_obj,
-                    "ascendancy",
+                if let Some(summary) = writer.insert_passive_override(
                     &cls.name,
-                    Some(&asc.id),
-                    Some(asc_name),
+                    Some((&asc.id, asc_name)),
+                    (target_str, target_id),
                     override_skill_id,
-                );
-
-                if let Some(ov_cov) = lua_tree
-                    .passive_coverage
-                    .get(target_str)
-                    .and_then(|nc| nc.overrides.get(&asc.id))
-                {
-                    let mut summary = CoverageStatusCounts::default();
-                    for line in &ov_cov.lines {
-                        cov_stmt.execute(params![
-                            "passive",
-                            target_str,
-                            &asc.id,
-                            &line.line,
-                            &line.status
-                        ])?;
-                        tally.record_coverage("passive", &line.status);
-                        match line.status.as_str() {
-                            "full" => summary.full += 1,
-                            "partial" => summary.partial += 1,
-                            "none" => summary.none += 1,
-                            _ => {}
-                        }
-                    }
+                    base_obj,
+                )? {
                     asc_override_cov.full += summary.full;
                     asc_override_cov.partial += summary.partial;
                     asc_override_cov.none += summary.none;
-                    merged_obj.insert(
-                        "coverage_summary".to_string(),
-                        json!({
-                            "unknown": ov_cov.unknown,
-                            "extra": ov_cov.extra,
-                            "full": summary.full,
-                            "partial": summary.partial,
-                            "none": summary.none,
-                        }),
-                    );
                 }
-
-                let payload = serde_json::to_string(&merged_obj)?;
-                ent_stmt.execute(params!["passive", target_str, &ov_name, &asc.id, &payload])?;
-                tally.record_entity("passive");
-
-                let tags_str = build_passive_tags(
-                    &merged_obj,
-                    Some(&asc.id),
-                    &index.asc_id_to_meta,
-                    Some(&asc.id),
-                );
-                let body_str = clean_stats.join("\n");
-                fts_stmt.execute(params![
-                    "passive", target_str, &asc.id, &ov_name, &tags_str, &body_str
-                ])?;
-                tally.record_fts();
                 counts.ascendancy_overrides += 1;
             }
 
             let pob_asc = pob_asc_by_internal.get(asc.id.as_str()).map(|(_, a)| *a);
-            let direct_nodes = index.asc_nodes_by_id.get(&asc.id);
             let (base_asc_id, start_node_id, node_count, cov_summary) = if let Some(nodes) =
-                direct_nodes
+                index.asc_nodes_by_id.get(&asc.id)
                 && !nodes.is_empty()
             {
                 let start_id = pob_asc
@@ -258,38 +246,30 @@ pub(super) fn insert_overrides_and_ascendancies(
                         .cloned()
                         .unwrap_or_default()
                 } else {
-                    let mut total_cov = asc_override_cov.clone();
-                    for &nid in nodes {
-                        if !overridden_target_ids.contains(&nid)
-                            && let Some(nc) = index.node_cov_by_id.get(&nid)
-                        {
-                            total_cov.full += nc.full;
-                            total_cov.partial += nc.partial;
-                            total_cov.none += nc.none;
-                        }
-                    }
-                    total_cov
+                    let mut total = asc_override_cov.clone();
+                    add_unoverridden_cov(
+                        nodes,
+                        &overridden_target_ids,
+                        &index.node_cov_by_id,
+                        &mut total,
+                    );
+                    total
                 };
                 (asc.id.clone(), start_id, nodes.len(), cov)
             } else {
-                let parent_id = inferred_parent_asc
-                    .clone()
-                    .unwrap_or_else(|| asc.id.clone());
+                let parent_id = inferred_parent_asc.unwrap_or_else(|| asc.id.clone());
                 let mut effective_nodes = index
                     .asc_nodes_by_id
                     .get(&parent_id)
                     .cloned()
                     .unwrap_or_default();
-                let mut total_cov = asc_override_cov.clone();
-                for &nid in &effective_nodes {
-                    if !overridden_target_ids.contains(&nid)
-                        && let Some(nc) = index.node_cov_by_id.get(&nid)
-                    {
-                        total_cov.full += nc.full;
-                        total_cov.partial += nc.partial;
-                        total_cov.none += nc.none;
-                    }
-                }
+                let mut total = asc_override_cov.clone();
+                add_unoverridden_cov(
+                    &effective_nodes,
+                    &overridden_target_ids,
+                    &index.node_cov_by_id,
+                    &mut total,
+                );
                 effective_nodes.extend(overridden_target_ids.iter().copied());
                 let start_id = pob_asc
                     .and_then(|a| a.start_node_id)
@@ -300,7 +280,7 @@ pub(super) fn insert_overrides_and_ascendancies(
                             .get(parent_id.as_str())
                             .and_then(|(_, pa)| pa.start_node_id)
                     });
-                (parent_id, start_id, effective_nodes.len(), total_cov)
+                (parent_id, start_id, effective_nodes.len(), total)
             };
             let asc_json = json!({
                 "id": asc.id,
@@ -316,18 +296,18 @@ pub(super) fn insert_overrides_and_ascendancies(
                 "coverage_summary": cov_summary,
             });
             let payload = serde_json::to_string(&asc_json)?;
-            ent_stmt.execute(params![
+            writer.ent.execute(params![
                 "ascendancy",
                 &asc.id,
                 asc_name,
                 &cls.name,
                 &payload
             ])?;
-            tally.record_entity("ascendancy");
+            writer.tally.record_entity("ascendancy");
 
             let tags_str = format!("ascendancy {} {}", cls.name, asc.id);
-            let body_str = format!("{} ascendancy for {}", asc_name, cls.name);
-            fts_stmt.execute(params![
+            let body_str = format!("{asc_name} ascendancy for {}", cls.name);
+            writer.fts.execute(params![
                 "ascendancy",
                 &asc.id,
                 &cls.name,
@@ -335,7 +315,7 @@ pub(super) fn insert_overrides_and_ascendancies(
                 &tags_str,
                 &body_str
             ])?;
-            tally.record_fts();
+            writer.tally.record_fts();
         }
     }
 
@@ -345,10 +325,8 @@ pub(super) fn insert_overrides_and_ascendancies(
 fn merge_passive_override(
     base_obj: &JsonMap<String, JsonValue>,
     ov_obj: &JsonMap<String, JsonValue>,
-    scope_kind: &str,
     class_name: &str,
-    ascendancy_id: Option<&str>,
-    ascendancy_name: Option<&str>,
+    asc: Option<(&str, &str)>,
     override_skill_id: u32,
 ) -> (JsonMap<String, JsonValue>, String, Vec<String>) {
     let mut merged = base_obj.clone();
@@ -361,13 +339,12 @@ fn merge_passive_override(
     if let Some(ov_id) = ov_obj.get("id").cloned() {
         merged.insert("override_id".to_string(), ov_id);
     }
+    let scope_kind = if asc.is_some() { "ascendancy" } else { "class" };
     merged.insert("override_skill".to_string(), json!(override_skill_id));
     merged.insert("scope_kind".to_string(), json!(scope_kind));
     merged.insert("scope_class".to_string(), json!(class_name));
-    if let Some(aid) = ascendancy_id {
+    if let Some((aid, aname)) = asc {
         merged.insert("ascendancyId".to_string(), json!(aid));
-    }
-    if let Some(aname) = ascendancy_name {
         merged.insert("ascendancy_name".to_string(), json!(aname));
     }
 

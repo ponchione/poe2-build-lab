@@ -206,6 +206,15 @@ pub fn validate_ggg_build_json(raw_json: &str) -> Result<Build> {
     Ok(parsed)
 }
 
+fn validate_level_interval(label: &str, id: &str, interval: Option<[u8; 2]>) -> Result<()> {
+    if let Some([lo, hi]) = interval
+        && (lo > hi || hi > 100)
+    {
+        bail!("{label} (`{id}`) has invalid level_interval [{lo}, {hi}]");
+    }
+    Ok(())
+}
+
 /// Validates domain invariants on a [`Build`] document per §2.6:
 /// - non-empty `name`
 /// - `weapon_set` strictly within `0..=2`
@@ -230,14 +239,7 @@ pub fn validate_ggg_build(build: &Build) -> Result<()> {
                         obj.id
                     );
                 }
-                if let Some([lo, hi]) = obj.level_interval
-                    && (lo > hi || hi > 100)
-                {
-                    bail!(
-                        "passives[{idx}] (`{}`) has invalid level_interval [{lo}, {hi}]",
-                        obj.id
-                    );
-                }
+                validate_level_interval(&format!("passives[{idx}]"), &obj.id, obj.level_interval)?;
             }
         }
     }
@@ -248,27 +250,18 @@ pub fn validate_ggg_build(build: &Build) -> Result<()> {
                 bail!("skills[{idx}] has an empty `id`");
             }
             if let Some(obj) = entry.as_object() {
-                if let Some([lo, hi]) = obj.level_interval
-                    && (lo > hi || hi > 100)
-                {
-                    bail!(
-                        "skills[{idx}] (`{}`) has invalid level_interval [{lo}, {hi}]",
-                        obj.id
-                    );
-                }
+                validate_level_interval(&format!("skills[{idx}]"), &obj.id, obj.level_interval)?;
                 if let Some(supports) = &obj.support_skills {
                     for (sidx, sup) in supports.iter().enumerate() {
                         if sup.id().trim().is_empty() {
                             bail!("skills[{idx}].support_skills[{sidx}] has an empty `id`");
                         }
-                        if let BuildSupportEntry::Object(sobj) = sup
-                            && let Some([lo, hi]) = sobj.level_interval
-                            && (lo > hi || hi > 100)
-                        {
-                            bail!(
-                                "skills[{idx}].support_skills[{sidx}] (`{}`) has invalid level_interval [{lo}, {hi}]",
-                                sobj.id
-                            );
+                        if let BuildSupportEntry::Object(sobj) = sup {
+                            validate_level_interval(
+                                &format!("skills[{idx}].support_skills[{sidx}]"),
+                                &sobj.id,
+                                sobj.level_interval,
+                            )?;
                         }
                     }
                 }
@@ -281,14 +274,11 @@ pub fn validate_ggg_build(build: &Build) -> Result<()> {
             if slot.inventory_id.trim().is_empty() {
                 bail!("inventory_slots[{idx}] has an empty `inventory_id`");
             }
-            if let Some([lo, hi]) = slot.level_interval
-                && (lo > hi || hi > 100)
-            {
-                bail!(
-                    "inventory_slots[{idx}] (`{}`) has invalid level_interval [{lo}, {hi}]",
-                    slot.inventory_id
-                );
-            }
+            validate_level_interval(
+                &format!("inventory_slots[{idx}]"),
+                &slot.inventory_id,
+                slot.level_interval,
+            )?;
         }
     }
 
@@ -1035,25 +1025,17 @@ fn is_valid_poe2_markup_tag(tag: &str) -> bool {
     if trimmed.is_empty() || trimmed != tag {
         return false;
     }
-    if let Some(inner) = trimmed
-        .strip_prefix("rgb(")
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        let nums: Vec<&str> = inner.split(',').collect();
-        return nums.len() == 3
-            && nums
-                .iter()
-                .all(|n| !n.trim().is_empty() && n.trim().chars().all(|c| c.is_ascii_digit()));
-    }
-    if let Some(inner) = trimmed
-        .strip_prefix("rgba(")
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        let nums: Vec<&str> = inner.split(',').collect();
-        return nums.len() == 4
-            && nums
-                .iter()
-                .all(|n| !n.trim().is_empty() && n.trim().chars().all(|c| c.is_ascii_digit()));
+    for (prefix, count) in [("rgb(", 3), ("rgba(", 4)] {
+        if let Some(inner) = trimmed
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            let nums: Vec<&str> = inner.split(',').collect();
+            return nums.len() == count
+                && nums
+                    .iter()
+                    .all(|n| !n.trim().is_empty() && n.trim().chars().all(|c| c.is_ascii_digit()));
+        }
     }
     let mut chars = trimmed.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -1074,23 +1056,8 @@ struct ParsedItemText {
 }
 
 fn is_known_pob_mod_tag(tag_lower: &str) -> bool {
-    matches!(
-        tag_lower,
-        "crafted"
-            | "enchant"
-            | "fractured"
-            | "desecrated"
-            | "rune"
-            | "custom"
-            | "scourge"
-            | "crucible"
-            | "mutated"
-            | "exarch"
-            | "eater"
-            | "synthesis"
-            | "implicit"
-            | "unscalable"
-    ) || tag_lower.starts_with("range:")
+    is_known_clipboard_line_flag(tag_lower)
+        || tag_lower.starts_with("range:")
         || tag_lower.starts_with("variant:")
         || tag_lower.starts_with("tags:")
         || tag_lower.starts_with("radius:")

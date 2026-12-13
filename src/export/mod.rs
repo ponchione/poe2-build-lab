@@ -14,7 +14,9 @@ use crate::buildspec::{buildspec_to_xml, encode_share_code, load_buildspec_input
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::eval::{InputFormat, UpstreamPins};
-use crate::guardrails::{GuardrailsFile, MilestonesFile, StarterGearProfileFile};
+use crate::guardrails::{
+    GuardrailsFile, MilestonesFile, StarterGearProfileFile, has_sibling_milestone_override,
+};
 use crate::tree::{PassiveGraph, TreeValidationReport, TreeViolation, validate_tree_inferred};
 
 pub use ggg_build::{
@@ -28,7 +30,7 @@ pub use install::{
     BUILD_PLANNER_DIR_ENV, InstallError, InstallPathSource, InstallReport, InstalledFileRecord,
     ResolvedInstallDir, WORKSPACE_CONFIG_FILENAME, install_build_files,
     load_config_build_planner_dir, normalize_install_path, pure_windows_to_wsl_path,
-    resolve_build_planner_dir, windows_to_wsl_path,
+    resolve_build_planner_dir,
 };
 pub use staging::{
     CANONICAL_MILESTONES, MilestoneVariantSource, StagedBuildArtifact, StagedMilestoneSpec,
@@ -349,18 +351,6 @@ pub fn run_export_with_resources(
         warnings: all_warnings,
         install: install_report,
     })
-}
-
-fn has_sibling_milestone_override(base_path: &Path, milestone: &str) -> bool {
-    let Some(parent) = base_path.parent() else {
-        return false;
-    };
-    let stem = base_path.file_stem().and_then(|s| s.to_str());
-    let has_for = |prefix: &str| {
-        parent.join(format!("{prefix}.{milestone}.toml")).is_file()
-            || parent.join(format!("{prefix}.{milestone}.json")).is_file()
-    };
-    stem.filter(|s| !s.is_empty()).is_some_and(has_for) || (stem != Some("spec") && has_for("spec"))
 }
 
 fn enforce_export_tree_legality(

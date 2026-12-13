@@ -24,13 +24,13 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{BuildSpec, InputFormat, buildspec_to_xml};
 use crate::config::{UpstreamPins, WorkspacePaths};
 use crate::db::{ExportIndex, IndexDb};
-use crate::pob::{AppliedStateReport, EvalOutput, EvalRequestOptions, HelloFrame, PobSupervisor};
+use crate::pob::{EvalOutput, EvalRequestOptions, HelloFrame, PobSupervisor};
 use crate::tree::{PassiveGraph, TreeValidationReport, validate_tree_inferred};
 
 pub use milestone_staging::{
     CANONICAL_MILESTONES, MilestoneVariantSource, StagedMilestoneSpec, canonical_milestone_index,
     canonical_milestone_rank, derive_milestone_tree_only, derive_milestone_variant,
-    derive_milestone_variant_opt_index,
+    derive_milestone_variant_opt_index, has_sibling_milestone_override,
 };
 pub use output_keys::{OutputKeyError, OutputKeyRegistry, output_keys_fixture_path};
 pub use pass1_coverage::{CoreMechanicCheck, Pass1CoverageReport, run_pass1_coverage};
@@ -49,10 +49,7 @@ pub use pass5_resources::{
     Pass5ResourcesReport, WeaponSetResourceReport, active_weapon_sets_for_spec,
     primary_skill_group_for_ws, run_pass5_resources, run_pass5_resources_with_db,
 };
-pub use pass6_playability::{
-    Pass6PlayabilityReport, SkillPlayabilityEntry, non_persistent_maintenance_group_indices,
-    run_pass6_playability,
-};
+pub use pass6_playability::{Pass6PlayabilityReport, SkillPlayabilityEntry, run_pass6_playability};
 pub use profiles::{
     BenchmarkJewelTemplate, ConfigGuardrailSettings, GuardrailProfile, GuardrailsFile,
     MilestoneProfile, MilestonesFile, PlayabilityGuardrailSettings, ResourceGuardrailSettings,
@@ -60,7 +57,7 @@ pub use profiles::{
     SurvivabilityFloors, guardrails_profile_path, milestones_profile_path,
     starter_gear_profile_path,
 };
-pub use runner::run_audit;
+pub use runner::{apply_requested_milestone_if_needed, run_audit};
 pub use types::{AuditFinding, EvalMetricsSummary, FindingSeverity};
 
 use pass3_starter_gear::run_pass3_starter_gear_with_spec;
@@ -69,9 +66,10 @@ use playability_caps::{
     inspect_all_group_capabilities, non_persistent_maintenance_group_indices_from_caps,
 };
 use runner::{
-    build_charm_limit_audit, build_illegal_tree_audit, collect_maintenance_durations,
+    build_charm_limit_pass1, build_early_exit_audit, collect_maintenance_durations,
     enforce_milestone_gem_and_support_caps,
 };
+use types::resolve_primary_ws;
 
 #[derive(Debug, Clone)]
 pub struct AuditOptions {
@@ -107,13 +105,12 @@ pub struct AuditContext<'a> {
     pub skip_milestone_db_verify: bool,
 }
 
-/// Full [`AuditReport`] paired with the primary headline [`EvalOutput`], [`AppliedStateReport`],
+/// Full [`AuditReport`] paired with the primary headline [`EvalOutput`],
 /// headline `BuildSpec`, and Pass 3 starter `BuildSpec` captured before worker teardown/switch.
 #[derive(Debug, Clone)]
 pub struct AuditWithEval {
     pub report: AuditReport,
     pub primary_eval: Option<EvalOutput>,
-    pub applied_state: Option<AppliedStateReport>,
     pub headline_spec: Option<BuildSpec>,
     pub starter_spec: Option<BuildSpec>,
 }
@@ -211,7 +208,7 @@ pub fn audit_spec_with_supervisor(
 }
 
 /// Runs the full §6.6 guardrail audit on a `BuildSpec` using an already-running [`PobSupervisor`],
-/// returning both the [`AuditReport`] and captured primary headline evaluation / applied state /
+/// returning both the [`AuditReport`] and captured primary headline evaluation /
 /// Pass 3 starter spec before worker state changes.
 #[allow(clippy::too_many_arguments)]
 pub fn audit_spec_with_eval_and_context(
@@ -301,7 +298,15 @@ pub fn audit_spec_with_eval_and_context(
     let (_, tree_legality) =
         validate_tree_inferred(graph, &working_spec, &milestone_ctx, opts.strict_ws_pool);
     if !tree_legality.legal {
-        return Ok(build_illegal_tree_audit(
+        for v in &tree_legality.violations {
+            all_findings.push(AuditFinding::error(
+                0,
+                v.code.as_str(),
+                format!("[Tree Rule {}] {}", v.rule, v.message),
+            ));
+        }
+        return Ok(build_early_exit_audit(
+            false,
             source,
             input_format,
             effective_profile_name.to_string(),
@@ -309,14 +314,15 @@ pub fn audit_spec_with_eval_and_context(
             upstream,
             worker_hello,
             tree_legality,
+            None,
             all_findings,
         ));
     }
 
     if let Some(msg) = pass1_coverage::check_charm_limit_violation(&working_spec) {
-        return Ok(build_charm_limit_audit(
-            &working_spec,
-            msg,
+        let pass1 = build_charm_limit_pass1(&working_spec, msg, &mut all_findings);
+        return Ok(build_early_exit_audit(
+            true,
             source,
             input_format,
             effective_profile_name.to_string(),
@@ -324,6 +330,7 @@ pub fn audit_spec_with_eval_and_context(
             upstream,
             worker_hello,
             tree_legality,
+            Some(pass1),
             all_findings,
         ));
     }
@@ -382,7 +389,7 @@ pub fn audit_spec_with_eval_and_context(
         ..Default::default()
     };
 
-    let (headline_spec, burst_metrics, applied_state) =
+    let (headline_spec, burst_metrics) =
         if let Some(headline_override) = pass2_analysis.headline_spec_override.take() {
             let primary_ws = working_spec.character.weapon_set.clamp(1, 3);
             let primary_group = primary_skill_group_for_ws(&working_spec, primary_ws);
@@ -395,16 +402,11 @@ pub fn audit_spec_with_eval_and_context(
 
             let headline_xml = buildspec_to_xml(&headline_override, &milestone_ctx)
                 .context("failed to render headline-only BuildSpec XML")?;
-            let headline_load = sup
-                .ensure_loaded_xml(&headline_xml)
+            sup.ensure_loaded_xml(&headline_xml)
                 .context("failed to load headline-only BuildSpec into PoB2")?;
-            (
-                headline_override,
-                Some(burst_summary),
-                headline_load.applied_state,
-            )
+            (headline_override, Some(burst_summary))
         } else {
-            (working_spec, None, full_load.applied_state)
+            (working_spec, None)
         };
 
     all_findings.extend(pass2_analysis.report.findings.clone());
@@ -419,11 +421,7 @@ pub fn audit_spec_with_eval_and_context(
         ws_evals.insert(ws, eval_out);
     }
 
-    let primary_ws = if ws_evals.contains_key(&headline_spec.character.weapon_set) {
-        headline_spec.character.weapon_set
-    } else {
-        used_ws[0]
-    };
+    let primary_ws = resolve_primary_ws(&headline_spec, &ws_evals);
     let primary_eval = ws_evals
         .get(&primary_ws)
         .expect("primary weapon set evaluated")
@@ -527,7 +525,6 @@ pub fn audit_spec_with_eval_and_context(
             findings: all_findings,
         },
         primary_eval: Some(primary_eval),
-        applied_state: Some(applied_state),
         headline_spec: Some(headline_spec),
         starter_spec,
     })

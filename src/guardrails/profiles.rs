@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::MilestoneContext;
@@ -21,13 +22,25 @@ pub fn starter_gear_profile_path(paths: &WorkspacePaths) -> PathBuf {
     paths.root.join("profiles").join("starter_gear.toml")
 }
 
-// ---------------------------------------------------------------------------
-// profiles/milestones.toml (§6.5)
-// ---------------------------------------------------------------------------
+fn load_toml_file<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let text =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+fn lookup_profile_entry<'a, T>(
+    map: &'a BTreeMap<String, T>,
+    key: &str,
+    label: &str,
+) -> Result<&'a T> {
+    map.get(key).ok_or_else(|| {
+        let valid: Vec<&str> = map.keys().map(String::as_str).collect();
+        anyhow::anyhow!("{label} '{}' (available: {})", key, valid.join(", "))
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MilestonesFile {
-    pub schema_version: u32,
     pub default_milestone: String,
     pub milestones: BTreeMap<String, MilestoneProfile>,
 }
@@ -43,8 +56,6 @@ pub struct MilestoneProfile {
     pub ascendancy_points: u8,
     pub max_gem_level: u32,
     pub max_support_gems: u32,
-    #[serde(default)]
-    pub provisional_q7: bool,
     #[serde(default)]
     pub quest_rewards: BTreeMap<String, bool>,
 }
@@ -67,9 +78,7 @@ impl MilestoneProfile {
 
 impl MilestonesFile {
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+        load_toml_file(path)
     }
 
     pub fn load_from_workspace(paths: &WorkspacePaths) -> Result<Self> {
@@ -77,14 +86,7 @@ impl MilestonesFile {
     }
 
     pub fn get(&self, name: &str) -> Result<&MilestoneProfile> {
-        self.milestones.get(name).ok_or_else(|| {
-            let valid: Vec<&str> = self.milestones.keys().map(String::as_str).collect();
-            anyhow::anyhow!(
-                "unknown milestone '{}' (available: {})",
-                name,
-                valid.join(", ")
-            )
-        })
+        lookup_profile_entry(&self.milestones, name, "unknown milestone")
     }
 
     /// Cross-verify that every milestone's `quest_weapon_set_points`, `resistance_penalty`,
@@ -194,20 +196,14 @@ impl MilestonesFile {
     }
 }
 
-// ---------------------------------------------------------------------------
-// profiles/guardrails.toml (§6.6)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GuardrailsFile {
-    pub schema_version: u32,
     pub default_profile: String,
     pub profiles: BTreeMap<String, GuardrailProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GuardrailProfile {
-    pub description: String,
     pub config: ConfigGuardrailSettings,
     pub starter_gear: StarterGearGuardrailSettings,
     pub resources: ResourceGuardrailSettings,
@@ -265,9 +261,7 @@ pub struct SurvivabilityFloors {
 
 impl GuardrailsFile {
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+        load_toml_file(path)
     }
 
     pub fn load_from_workspace(paths: &WorkspacePaths) -> Result<Self> {
@@ -275,37 +269,22 @@ impl GuardrailsFile {
     }
 
     pub fn get(&self, name: &str) -> Result<&GuardrailProfile> {
-        self.profiles.get(name).ok_or_else(|| {
-            let valid: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
-            anyhow::anyhow!(
-                "unknown guardrail profile '{}' (available: {})",
-                name,
-                valid.join(", ")
-            )
-        })
+        lookup_profile_entry(&self.profiles, name, "unknown guardrail profile")
     }
 }
 
 impl GuardrailProfile {
     pub fn survivability_for_milestone(&self, milestone: &str) -> Result<&SurvivabilityFloors> {
-        self.survivability.get(milestone).ok_or_else(|| {
-            let valid: Vec<&str> = self.survivability.keys().map(String::as_str).collect();
-            anyhow::anyhow!(
-                "guardrail profile missing survivability floors for milestone '{}' (available: {})",
-                milestone,
-                valid.join(", ")
-            )
-        })
+        lookup_profile_entry(
+            &self.survivability,
+            milestone,
+            "guardrail profile missing survivability floors for milestone",
+        )
     }
 }
 
-// ---------------------------------------------------------------------------
-// profiles/starter_gear.toml (§6.6 Pass 3 & §6.10 benchmark jewels)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StarterGearProfileFile {
-    pub schema_version: u32,
     pub milestones: BTreeMap<String, StarterGearMilestoneTemplate>,
     pub priority_mappings: BTreeMap<String, Vec<String>>,
     pub slot_fallback_groups: BTreeMap<String, Vec<String>>,
@@ -327,18 +306,13 @@ pub struct StarterGearMilestoneTemplate {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BenchmarkJewelTemplate {
     pub base_name: String,
-    pub base_id: String,
-    pub base_tag: String,
-    pub title: String,
     pub mod_ids: Vec<String>,
     pub raw: String,
 }
 
 impl StarterGearProfileFile {
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+        load_toml_file(path)
     }
 
     pub fn load_from_workspace(paths: &WorkspacePaths) -> Result<Self> {
@@ -346,14 +320,11 @@ impl StarterGearProfileFile {
     }
 
     pub fn for_milestone(&self, milestone: &str) -> Result<&StarterGearMilestoneTemplate> {
-        self.milestones.get(milestone).ok_or_else(|| {
-            let valid: Vec<&str> = self.milestones.keys().map(String::as_str).collect();
-            anyhow::anyhow!(
-                "starter_gear.toml missing milestone '{}' (available: {})",
-                milestone,
-                valid.join(", ")
-            )
-        })
+        lookup_profile_entry(
+            &self.milestones,
+            milestone,
+            "starter_gear.toml missing milestone",
+        )
     }
 
     /// Resolve a fixed benchmark rare jewel by base name (`"Ruby"`, `"Emerald"`, `"Sapphire"`)

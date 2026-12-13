@@ -67,14 +67,12 @@ fn insert_coverage_count(
     }
 }
 
-pub(super) fn preload_coverage_counts(db: &IndexDb) -> Result<CoverageMap> {
-    let mut stmt = db.connection().prepare_cached(
-        "SELECT kind, id, scope, status, COUNT(*) \
-         FROM coverage \
-         WHERE kind IN ('gem', 'support', 'unique', 'passive') \
-         GROUP BY kind, id, scope, status",
-    )?;
-    let rows = stmt.query_map([], |r| {
+fn collect_coverage_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    query_params: impl rusqlite::Params,
+    map: &mut CoverageMap,
+) -> Result<()> {
+    let rows = stmt.query_map(query_params, |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -83,11 +81,22 @@ pub(super) fn preload_coverage_counts(db: &IndexDb) -> Result<CoverageMap> {
             r.get::<_, i64>(4)? as usize,
         ))
     })?;
-    let mut map: CoverageMap = HashMap::with_capacity(4);
     for row in rows {
         let (kind, id, scope, status, count) = row?;
-        insert_coverage_count(&mut map, kind, id, scope, &status, count);
+        insert_coverage_count(map, kind, id, scope, &status, count);
     }
+    Ok(())
+}
+
+pub(super) fn preload_coverage_counts(db: &IndexDb) -> Result<CoverageMap> {
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT kind, id, scope, status, COUNT(*) \
+         FROM coverage \
+         WHERE kind IN ('gem', 'support', 'unique', 'passive') \
+         GROUP BY kind, id, scope, status",
+    )?;
+    let mut map: CoverageMap = HashMap::with_capacity(4);
+    collect_coverage_rows(&mut stmt, [], &mut map)?;
     Ok(map)
 }
 
@@ -113,28 +122,13 @@ fn load_coverage_counts_for_rows(
             bind_vals.push(scope.as_str());
         }
         sql.push_str(" GROUP BY kind, id, scope, status");
-        let mut collect_rows = |stmt: &mut rusqlite::Statement<'_>| -> Result<()> {
-            let rows = stmt.query_map(params_from_iter(bind_vals.iter().copied()), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)? as usize,
-                ))
-            })?;
-            for row in rows {
-                let (kind, id, scope, status, count) = row?;
-                insert_coverage_count(&mut map, kind, id, scope, &status, count);
-            }
-            Ok(())
-        };
+        let query_params = params_from_iter(bind_vals.iter().copied());
         if chunk.len() == CHUNK_SIZE {
             let mut stmt = db.connection().prepare_cached(&sql)?;
-            collect_rows(&mut stmt)?;
+            collect_coverage_rows(&mut stmt, query_params, &mut map)?;
         } else {
             let mut stmt = db.connection().prepare(&sql)?;
-            collect_rows(&mut stmt)?;
+            collect_coverage_rows(&mut stmt, query_params, &mut map)?;
         }
     }
     Ok(map)

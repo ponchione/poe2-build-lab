@@ -111,7 +111,7 @@ for repo in vendor/PathOfBuilding-PoE2 vendor/poe2-skilltree-export; do
     fi
 done
 
-step_rust() {
+step_rust_lint() {
     local rs_files=()
     local f fmt_tmp
     while IFS= read -r f; do
@@ -133,6 +133,10 @@ step_rust() {
     fi
     cargo clippy --all-targets -- -D warnings
     cargo clippy --features radar-live --all-targets -- -D warnings
+}
+
+step_rust() {
+    step_rust_lint
     cargo test --lib
 }
 
@@ -152,7 +156,7 @@ step_web() {
 }
 
 step_rust_full() {
-    step_rust
+    step_rust_lint
     cargo test
     cargo run --quiet -- doctor --json > /dev/null
     cargo run --quiet -- regress --json > /dev/null

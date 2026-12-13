@@ -95,14 +95,6 @@ impl PobSupervisor {
         Self::spawn_background(paths, DEFAULT_BOOT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.worker.is_some()
-            || self
-                .pending_boot
-                .as_ref()
-                .is_some_and(JoinHandle::is_finished)
-    }
-
     pub fn ensure_ready(&mut self) -> Result<&WorkerBootInfo, WorkerError> {
         self.ensure_worker()?;
         Ok(self.worker.as_ref().expect("worker ensured").boot_info())
@@ -126,10 +118,6 @@ impl PobSupervisor {
 
     pub fn restart_count(&self) -> u64 {
         self.restart_count
-    }
-
-    pub fn last_base_xml(&self) -> Option<&str> {
-        self.last_base_xml.as_deref()
     }
 
     pub fn committed_mutations(&self) -> &[MutateOp] {
@@ -158,20 +146,6 @@ impl PobSupervisor {
     /// dropped passives, left generic attributes unassigned, failed to resolve gems, or failed
     /// to equip items (§6.2).
     pub fn load_xml(&mut self, xml: &str) -> Result<LoadResult, WorkerError> {
-        self.load_xml_inner(xml, true)
-    }
-
-    /// Loads a build XML without failing on `APPLIED_STATE_MISMATCH`.
-    /// Lua runtime errors, XML parse errors, and timeouts still poison and restart the worker.
-    pub fn load_xml_unchecked(&mut self, xml: &str) -> Result<LoadResult, WorkerError> {
-        self.load_xml_inner(xml, false)
-    }
-
-    fn load_xml_inner(
-        &mut self,
-        xml: &str,
-        enforce_match: bool,
-    ) -> Result<LoadResult, WorkerError> {
         self.cached_load = None;
         self.ensure_worker()?;
         let timeout = self.request_timeout;
@@ -183,7 +157,7 @@ impl PobSupervisor {
 
         match load_res {
             Ok(result) => {
-                if enforce_match && result.applied_state.has_mismatches() {
+                if result.applied_state.has_mismatches() {
                     if let (Some(worker), Some(prev_xml)) =
                         (self.worker.as_mut(), self.last_base_xml.as_deref())
                     {
@@ -214,9 +188,7 @@ impl PobSupervisor {
                 self.current_state_id = Some(result.state_id);
                 self.last_base_xml = Some(xml.to_string());
                 self.committed_mutations.clear();
-                if enforce_match {
-                    self.cached_load = Some((hash_xml(xml), result.clone()));
-                }
+                self.cached_load = Some((hash_xml(xml), result.clone()));
                 Ok(result)
             }
             Err(err) => Err(self.poison_and_recover(format!("load failed: {err}"))),
@@ -343,8 +315,8 @@ impl PobSupervisor {
         self.handle_non_mutating_result("valid_slots", res)
     }
 
-    /// Triggers a deterministic worker fault (Lua error, prompt error, Inflate/Deflate guard,
-    /// or busy-wait timeout) to exercise poison/restart/reload recovery in tests.
+    /// Triggers a deterministic worker fault (Lua error, Inflate guard, or busy-wait timeout)
+    /// to exercise poison/restart/reload recovery in tests.
     pub fn trigger_debug_fault(
         &mut self,
         fault: DebugFaultKind,

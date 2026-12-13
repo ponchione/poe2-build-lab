@@ -26,8 +26,8 @@ Pairs headless `PathOfBuilding-PoE2` (`LuaJIT`) calculations with a Rust 1.0 pas
    ```
 5. **Launch live co-pilot tools:**
    ```bash
-   make ui
-   make watch
+   make play
+   make install-desktop-shortcut
    ```
 
 ## Architecture & Commands

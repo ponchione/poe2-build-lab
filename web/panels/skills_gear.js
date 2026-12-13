@@ -6,25 +6,10 @@ import {
   escapeHtml,
   formatCompactNumber,
   formatSignedDelta,
+  formatSkillRole,
   formatVerdictBadge,
   parseRawItemHeader,
 } from '../core.js';
-
-const SKILL_ROLE_LABELS = {
-  CLEAR_PRIMARY: 'Clear',
-  CLEAR: 'Clear',
-  BOSS: 'Boss',
-  SINGLE_TARGET: 'Boss',
-  MAINTENANCE_BUFF: 'Buff',
-  BUFF: 'Buff',
-  DEBUFF: 'Debuff',
-  UTILITY: 'Utility',
-  MOVEMENT: 'Movement',
-  PERSISTENT: 'Persistent',
-  AURA: 'Aura',
-  CURSE: 'Curse',
-  GUARD: 'Guard',
-};
 
 const GEAR_HEADER_PREFIXES = [
   'Item Class:',
@@ -45,19 +30,6 @@ const GEAR_HEADER_PREFIXES = [
   'League:',
   'ArmourData:',
 ];
-
-export function formatSkillRole(role) {
-  const raw = String(role || '').trim();
-  if (!raw) return '';
-  const base = raw.split(':')[0].trim().toUpperCase();
-  if (SKILL_ROLE_LABELS[base]) return SKILL_ROLE_LABELS[base];
-  return base
-    .toLowerCase()
-    .split('_')
-    .filter(Boolean)
-    .map((w) => w[0].toUpperCase() + w.slice(1))
-    .join(' ');
-}
 
 export function formatWeaponSetsLabel(sets) {
   const list = Array.isArray(sets) && sets.length ? sets : [1];

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "radar-live")]
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -14,14 +15,14 @@ use crate::db::{
 /// Default PoE 2 v1.0 Softcore Trade league (`AGENTS.md`).
 pub const DEFAULT_LEAGUE: &str = "Conquerors of Wraeclast";
 
-/// Default `poe.ninja` origin for PoE 2 endpoints (Q11).
-pub const DEFAULT_POE_NINJA_BASE_URL: &str = "https://poe.ninja";
+#[cfg(feature = "radar-live")]
+const DEFAULT_POE_NINJA_BASE_URL: &str = "https://poe.ninja";
 
-/// Local cache TTL matching poe.ninja's 5-minute public `Cache-Control` window.
-pub const DEFAULT_CACHE_TTL_SECS: u64 = 300;
+#[cfg(feature = "radar-live")]
+const DEFAULT_CACHE_TTL_SECS: u64 = 300;
 
-/// Descriptive User-Agent per poe.ninja API guidance.
-pub const RADAR_USER_AGENT: &str = "poe2-build-lab/0.1.0 (local PoE 2 build-crafting toolkit)";
+#[cfg(feature = "radar-live")]
+const RADAR_USER_AGENT: &str = "poe2-build-lab/0.1.0 (local PoE 2 build-crafting toolkit)";
 
 /// Options controlling `poe2lab radar` (§6.11, Q11).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,49 +196,47 @@ pub struct RadarReport {
     pub warnings: Vec<String>,
 }
 
-/// Optional bundle format accepted by `--snapshot <file>` for deterministic offline testing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RadarSnapshotBundle {
+struct RadarSnapshotBundle {
     #[serde(default)]
-    pub build_index_state: Option<BuildIndexStatePayload>,
+    build_index_state: Option<BuildIndexStatePayload>,
     #[serde(default)]
-    pub exchange_overviews: BTreeMap<String, ExchangeOverviewPayload>,
-}
-
-/// JSON payload from `GET /poe2/api/data/build-index-state`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BuildIndexStatePayload {
-    #[serde(default)]
-    pub league_builds: Vec<LeagueBuildEntry>,
+    exchange_overviews: BTreeMap<String, ExchangeOverviewPayload>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LeagueBuildEntry {
+struct BuildIndexStatePayload {
     #[serde(default)]
-    pub league_name: String,
-    #[serde(default)]
-    pub league_url: String,
-    #[serde(default)]
-    pub total: u64,
-    #[serde(default)]
-    pub hardcore: bool,
-    #[serde(default)]
-    pub frozen: bool,
-    #[serde(default)]
-    pub statistics: Vec<LeagueClassStatistic>,
+    league_builds: Vec<LeagueBuildEntry>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LeagueClassStatistic {
+struct LeagueBuildEntry {
     #[serde(default)]
-    pub class: String,
+    league_name: String,
     #[serde(default)]
-    pub percentage: f64,
+    league_url: String,
     #[serde(default)]
-    pub trend: f64,
+    total: u64,
+    #[serde(default)]
+    hardcore: bool,
+    #[serde(default)]
+    frozen: bool,
+    #[serde(default)]
+    statistics: Vec<LeagueClassStatistic>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeagueClassStatistic {
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    percentage: f64,
+    #[serde(default)]
+    trend: f64,
 }
 
 /// JSON payload from `GET /poe2/api/economy/exchange/current/overview?league=...&type=...`.
@@ -479,8 +478,7 @@ fn assemble_from_payloads(
     }
 }
 
-/// Extracts a league's ladder class/ascendancy popularity snapshot from `build-index-state`.
-pub fn parse_build_index_state(
+fn parse_build_index_state(
     payload: &BuildIndexStatePayload,
     league: &str,
     skill_query: Option<&str>,
@@ -687,8 +685,7 @@ pub fn parse_exchange_overviews(
     }
 }
 
-/// Classifies a ladder percentage share into an easy-to-read originality/meta tier.
-pub fn classify_rarity_tier(percentage: f64) -> &'static str {
+fn classify_rarity_tier(percentage: f64) -> &'static str {
     if percentage >= 7.0 {
         "meta"
     } else if percentage >= 4.0 {
@@ -700,20 +697,20 @@ pub fn classify_rarity_tier(percentage: f64) -> &'static str {
     }
 }
 
-fn round_2(v: f64) -> f64 {
+fn round_dp(v: f64, factor: f64) -> f64 {
     if v.is_finite() {
-        (v * 100.0).round() / 100.0
+        (v * factor).round() / factor
     } else {
         0.0
     }
 }
 
+fn round_2(v: f64) -> f64 {
+    round_dp(v, 100.0)
+}
+
 fn round_4(v: f64) -> f64 {
-    if v.is_finite() {
-        (v * 10_000.0).round() / 10_000.0
-    } else {
-        0.0
-    }
+    round_dp(v, 10_000.0)
 }
 
 fn lookup_local_index(
@@ -732,79 +729,55 @@ fn lookup_local_index(
         return LocalIndexLookup::default();
     };
 
-    let mut out = LocalIndexLookup {
+    LocalIndexLookup {
         db_available: true,
-        ..Default::default()
-    };
-
-    if let Some(q) = skill_query {
-        let mut ranked_hits: Vec<(u8, f64, LocalEntityMatch)> = Vec::new();
-        for kind in ["gem", "support", "ascendancy"] {
-            if let Ok(resp) = db.query(
-                q,
-                &QueryOptions {
-                    kind: Some(kind.to_string()),
-                    scope: None,
-                    limit: 5,
-                },
-            ) {
-                for h in resp.hits {
-                    let tier = local_match_relevance_tier(q, &h.name, &h.id);
-                    ranked_hits.push((
-                        tier,
-                        h.score,
-                        LocalEntityMatch {
-                            kind: h.kind,
-                            id: h.id,
-                            scope: h.scope,
-                            name: h.name,
-                            coverage_status: h.coverage_status,
-                            coverage_counts: h.coverage_counts,
-                            tags: h.tags,
-                        },
-                    ));
-                }
-            }
-        }
-        sort_and_truncate_local_matches(&mut ranked_hits, 8);
-        out.skill_matches = ranked_hits.into_iter().map(|(_, _, m)| m).collect();
+        skill_matches: skill_query
+            .map(|q| query_local_matches(&db, q, &["gem", "support", "ascendancy"], 5, 8))
+            .unwrap_or_default(),
+        unique_matches: unique_query
+            .map(|q| query_local_matches(&db, q, &["unique"], 8, 8))
+            .unwrap_or_default(),
     }
+}
 
-    if let Some(q) = unique_query
-        && let Ok(resp) = db.query(
-            q,
+fn query_local_matches(
+    db: &IndexDb,
+    query: &str,
+    kinds: &[&str],
+    per_kind_limit: usize,
+    max_results: usize,
+) -> Vec<LocalEntityMatch> {
+    let mut ranked_hits: Vec<(u8, f64, LocalEntityMatch)> = Vec::new();
+    for &kind in kinds {
+        let Ok(resp) = db.query(
+            query,
             &QueryOptions {
-                kind: Some("unique".to_string()),
+                kind: Some(kind.to_string()),
                 scope: None,
-                limit: 8,
+                limit: per_kind_limit,
             },
-        )
-    {
-        let mut ranked_hits: Vec<(u8, f64, LocalEntityMatch)> = resp
-            .hits
-            .into_iter()
-            .map(|h| {
-                let tier = local_match_relevance_tier(q, &h.name, &h.id);
-                (
-                    tier,
-                    h.score,
-                    LocalEntityMatch {
-                        kind: h.kind,
-                        id: h.id,
-                        scope: h.scope,
-                        name: h.name,
-                        coverage_status: h.coverage_status,
-                        coverage_counts: h.coverage_counts,
-                        tags: h.tags,
-                    },
-                )
-            })
-            .collect();
-        sort_and_truncate_local_matches(&mut ranked_hits, 8);
-        out.unique_matches = ranked_hits.into_iter().map(|(_, _, m)| m).collect();
+        ) else {
+            continue;
+        };
+        for h in resp.hits {
+            let tier = local_match_relevance_tier(query, &h.name, &h.id);
+            ranked_hits.push((
+                tier,
+                h.score,
+                LocalEntityMatch {
+                    kind: h.kind,
+                    id: h.id,
+                    scope: h.scope,
+                    name: h.name,
+                    coverage_status: h.coverage_status,
+                    coverage_counts: h.coverage_counts,
+                    tags: h.tags,
+                },
+            ));
+        }
     }
-
-    out
+    sort_and_truncate_local_matches(&mut ranked_hits, max_results);
+    ranked_hits.into_iter().map(|(_, _, m)| m).collect()
 }
 
 fn local_match_relevance_tier(query: &str, name: &str, id: &str) -> u8 {
@@ -837,8 +810,8 @@ fn sort_and_truncate_local_matches(
     ranked_hits.truncate(limit);
 }
 
-/// Checks whether a cached file exists and is within `ttl`.
-pub fn read_fresh_cache(path: &Path, ttl: Duration) -> Option<String> {
+#[cfg(feature = "radar-live")]
+fn read_fresh_cache(path: &Path, ttl: Duration) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
     let age = SystemTime::now().duration_since(modified).ok()?;
@@ -848,8 +821,8 @@ pub fn read_fresh_cache(path: &Path, ttl: Duration) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-/// Persists a cache file best-effort (never failing the command on cache write issues).
-pub fn write_cache_best_effort(path: &Path, body: &str) {
+#[cfg(feature = "radar-live")]
+fn write_cache_best_effort(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }

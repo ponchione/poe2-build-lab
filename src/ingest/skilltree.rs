@@ -249,7 +249,6 @@ fn insert_base_passives(
                     tally.record_coverage("passive", &line.status);
                     variant_body_lines.push(line.line.clone());
                 }
-                let _ = (vcov.unknown, vcov.extra);
             }
         }
 

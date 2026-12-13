@@ -9,8 +9,7 @@ use crate::pob::EvalOutput;
 
 use super::output_keys::OutputKeyRegistry;
 use super::playability_caps::{
-    GroupDbCapabilities, inspect_all_group_capabilities, inspect_group_db_capabilities,
-    non_persistent_maintenance_group_indices_from_caps, parse_role_and_loop_secs,
+    GroupDbCapabilities, inspect_group_db_capabilities, parse_role_and_loop_secs,
 };
 use super::profiles::GuardrailProfile;
 use super::types::{AuditFinding, FindingSeverity};
@@ -282,16 +281,4 @@ pub(crate) fn run_pass6_playability_with_durations(
         skills: skills_out,
         findings,
     })
-}
-
-/// Returns 1-based group indices for enabled non-persistent maintenance skill groups that may need
-/// a PoB2 `Duration` lookup.
-pub fn non_persistent_maintenance_group_indices(
-    spec: &BuildSpec,
-    db: &IndexDb,
-) -> Result<Vec<usize>> {
-    let caps = inspect_all_group_capabilities(spec, db)?;
-    Ok(non_persistent_maintenance_group_indices_from_caps(
-        spec, &caps,
-    ))
 }

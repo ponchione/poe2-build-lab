@@ -112,15 +112,10 @@ pub fn classify_clipboard_payload(source_app: Option<&str>, text: &str) -> Clipb
 }
 
 fn contains_url_scheme(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    for idx in 0..bytes.len() {
-        if starts_with_ascii_ci(&text[idx..], "http://")
+    text.char_indices().any(|(idx, _)| {
+        starts_with_ascii_ci(&text[idx..], "http://")
             || starts_with_ascii_ci(&text[idx..], "https://")
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 fn extract_valid_rarity(line: &str) -> Option<&str> {
@@ -365,5 +360,19 @@ mod tests {
             "{\"Item Class\": \"Helmets\"}\nRarity: Rare"
         ));
         assert!(!is_poe2_item_clipboard("   \r\n\t  "));
+    }
+
+    #[test]
+    fn contains_url_scheme_handles_multibyte_utf8_without_panicking() {
+        assert!(!contains_url_scheme("Éclipse — Sécrétions de Wraeclast"));
+        assert!(contains_url_scheme(
+            "Éclipse — https://poe2db.tw/item/example"
+        ));
+        assert!(contains_url_scheme("—HTTP://example.com"));
+        let item_utf8 = "Item Class: Helmets\nRarity: Rare\nÉclipse — Visage\n--------\n+50 Life";
+        assert!(matches!(
+            classify_clipboard_payload(Some("PathOfExile"), item_utf8),
+            ClipboardPayload::Poe2Item(_)
+        ));
     }
 }

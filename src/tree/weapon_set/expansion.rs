@@ -12,9 +12,8 @@ use super::eval::{check_pass5_snapshots, combat_dps_gain_pct, no_combat_set_regr
 use super::snapshot::{WsSnapshot, ws_delta_options};
 use super::types::{CandidateMovePlan, SplitEnv, WsExpansionBundle};
 
-/// Enumerates unallocated shortest-path leaf bundles attached to `(Set 0 \ excluded_set0) ∪ WS[target_ws]`
-/// that can legally be allocated into `target_ws` within `max_bundle_size` points.
-pub fn enumerate_ws_expansion_bundles(
+#[cfg(test)]
+pub(super) fn enumerate_ws_expansion_bundles(
     graph: &PassiveGraph,
     spec: &BuildSpec,
     grants: &EngineTreeGrants,
@@ -224,7 +223,6 @@ pub(super) struct ExpansionScanRequest<'a> {
     pub(super) base_snapshots_for_check: BTreeMap<u8, WsSnapshot>,
     pub(super) current_snapshots: &'a BTreeMap<u8, WsSnapshot>,
     pub(super) max_len: usize,
-    pub(super) blocked_targets: Option<&'a BTreeSet<u32>>,
     pub(super) record_all_rejects_as_deprioritized: bool,
 }
 
@@ -321,9 +319,6 @@ where
         req.excluded_set0,
         req.max_len,
     );
-    if let Some(blocked) = req.blocked_targets {
-        bundles.retain(|b| !blocked.contains(&b.target_node_id));
-    }
     if bundles.is_empty() {
         return Ok(Vec::new());
     }

@@ -30,9 +30,8 @@ pub(super) fn enumerate_next_ascendancy_branches_impl(
     alloc: &BTreeSet<u32>,
     variants: &BTreeMap<u32, u32>,
     remaining: u32,
-    core_only: bool,
-    gating_variants: Option<&BTreeSet<(u32, u32)>>,
-    locked_variants: Option<&BTreeMap<u32, u32>>,
+    gating_variants: &BTreeSet<(u32, u32)>,
+    locked_variants: &BTreeMap<u32, u32>,
 ) -> Vec<(Vec<u32>, BTreeMap<u32, u32>)> {
     let mut used_mc_parents: BTreeSet<u32> = BTreeSet::new();
     for &nid in alloc {
@@ -42,10 +41,6 @@ pub(super) fn enumerate_next_ascendancy_branches_impl(
             used_mc_parents.insert(parent);
         }
     }
-    let used_masteries: usize = alloc
-        .iter()
-        .filter(|&&nid| is_duelist_weapon_mastery(graph, nid))
-        .count();
 
     let mut dist: BTreeMap<u32, u32> = BTreeMap::new();
     let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
@@ -67,8 +62,7 @@ pub(super) fn enumerate_next_ascendancy_branches_impl(
             let Some(node) = graph.node(v) else {
                 continue;
             };
-            if core_only && (node.is_multiple_choice_option || is_duelist_weapon_mastery(graph, v))
-            {
+            if node.is_multiple_choice_option || is_duelist_weapon_mastery(graph, v) {
                 continue;
             }
             if let Some(mc_parent) = node.multiple_choice_parent
@@ -90,20 +84,13 @@ pub(super) fn enumerate_next_ascendancy_branches_impl(
             {
                 continue;
             }
-            let step_cost = if node.is_free || node.is_multiple_choice_option {
-                0
-            } else {
-                1
-            };
+            let step_cost = u32::from(!node.is_free);
             if d + step_cost > remaining {
                 continue;
             }
             dist.insert(v, d + step_cost);
             parent.insert(v, u);
-            if !node.is_notable
-                && !node.is_multiple_choice_option
-                && !is_duelist_weapon_mastery(graph, v)
-            {
+            if !node.is_notable {
                 queue.push_back(v);
             }
         }
@@ -117,10 +104,7 @@ pub(super) fn enumerate_next_ascendancy_branches_impl(
         let Some(node) = graph.node(nid) else {
             continue;
         };
-        if !node.is_notable && !node.is_multiple_choice_option && !node.is_free {
-            continue;
-        }
-        if core_only && (node.is_multiple_choice_option || is_duelist_weapon_mastery(graph, nid)) {
+        if !node.is_notable && !node.is_free {
             continue;
         }
 
@@ -144,19 +128,6 @@ pub(super) fn enumerate_next_ascendancy_branches_impl(
             continue;
         }
 
-        let added_masteries = path
-            .iter()
-            .filter(|&&pid| is_duelist_weapon_mastery(graph, pid))
-            .count();
-        if added_masteries > 0 {
-            let mut combined = alloc.clone();
-            combined.extend(path.iter().copied());
-            let mastery_cap = max_duelist_weapon_masteries(graph, &combined);
-            if used_masteries + added_masteries > mastery_cap {
-                continue;
-            }
-        }
-
         let variant_nodes: Vec<&PassiveNode> = path
             .iter()
             .filter_map(|&pid| graph.node(pid))
@@ -171,26 +142,19 @@ pub(super) fn enumerate_next_ascendancy_branches_impl(
                 let mut effects: Vec<u32> =
                     vn.variant_effects.iter().map(|e| e.effect_id).collect();
                 effects.sort_unstable();
-                if core_only {
-                    let gating = gating_variants.map(|gv| {
-                        effects
-                            .iter()
-                            .copied()
-                            .filter(|eff| gv.contains(&(vn.skill_id, *eff)))
-                            .collect::<Vec<u32>>()
-                    });
-                    if let Some(g) = gating
-                        && !g.is_empty()
-                    {
-                        effects = g;
-                    } else if let Some(&locked) =
-                        locked_variants.and_then(|lv| lv.get(&vn.skill_id))
-                        && effects.contains(&locked)
-                    {
-                        effects = vec![locked];
-                    } else if let Some(&first) = effects.first() {
-                        effects = vec![first];
-                    }
+                let gating: Vec<u32> = effects
+                    .iter()
+                    .copied()
+                    .filter(|eff| gating_variants.contains(&(vn.skill_id, *eff)))
+                    .collect();
+                if !gating.is_empty() {
+                    effects = gating;
+                } else if let Some(&locked) = locked_variants.get(&vn.skill_id)
+                    && effects.contains(&locked)
+                {
+                    effects = vec![locked];
+                } else if let Some(&first) = effects.first() {
+                    effects = vec![first];
                 }
                 let mut next = Vec::new();
                 for base_map in &combos {

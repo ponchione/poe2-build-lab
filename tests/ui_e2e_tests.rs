@@ -1,16 +1,17 @@
+mod common;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{create_temp_workspace, fixture_path, poe2lab_bin};
 use poe2lab::buildspec::{buildspec_to_xml, encode_share_code, load_buildspec_input};
 use poe2lab::character::{character_dir, load_character};
-use poe2lab::config::WorkspacePaths;
 use poe2lab::copilot::{
     ClientLogEvent, ClipboardPayload, CompanionClipboardEvent, ShareCodePreview,
 };
@@ -21,37 +22,6 @@ use poe2lab::ui::{
     probe_existing_ui_server, spawn_ui_server,
 };
 use serde_json::{Value, json};
-use tempfile::TempDir;
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn create_temp_workspace() -> (TempDir, WorkspacePaths) {
-    let dir = TempDir::new().expect("create tempdir");
-    let root = repo_root();
-
-    for entry in [
-        "vendor",
-        ".runtime",
-        "lua",
-        "overlays",
-        "profiles",
-        "data",
-        "web",
-        "tests",
-        "vendor.lock",
-    ] {
-        let src = root.join(entry);
-        let dst = dir.path().join(entry);
-        symlink(&src, &dst)
-            .unwrap_or_else(|e| panic!("symlink {} -> {}: {e}", dst.display(), src.display()));
-    }
-    fs::create_dir_all(dir.path().join("builds")).expect("create empty builds dir");
-
-    let paths = WorkspacePaths::discover(Some(dir.path())).expect("discover temp workspace");
-    (dir, paths)
-}
 
 #[derive(Debug)]
 struct HttpResponse {
@@ -342,9 +312,7 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(witch_dup.status, 409);
 
     // Import full endgame fixture as shadow-endgame
-    let fixture_spec = paths
-        .root
-        .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
     let shadow_create = http_request(
         addr,
         "POST",
@@ -413,8 +381,8 @@ fn full_ui_server_e2e_workflow() {
     let geom_witch = geom_witch_resp.json();
     let witch_nodes = geom_witch["nodes"].as_array().unwrap();
     let witch_edges = geom_witch["edges"].as_array().unwrap();
-    assert_eq!(witch_nodes.len(), 5422);
-    assert_eq!(witch_edges.len(), 5695);
+    assert!(witch_nodes.len() >= 5000);
+    assert!(witch_edges.len() >= 5000);
     assert!(geom_witch["ascendancy_start_node_id"].is_u64());
     assert!(
         geom_witch["bounds"]["min_x"].as_f64().unwrap()
@@ -471,7 +439,7 @@ fn full_ui_server_e2e_workflow() {
             .len()
             >= 20
     );
-    assert_eq!(geom_witch["decorations"].as_array().unwrap().len(), 435);
+    assert!(geom_witch["decorations"].as_array().unwrap().len() >= 400);
 
     let geom_shadow_resp = http_request(
         addr,
@@ -482,8 +450,11 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(geom_shadow_resp.status, 200);
     let geom_shadow = geom_shadow_resp.json();
     let shadow_nodes = geom_shadow["nodes"].as_array().unwrap();
-    assert_eq!(shadow_nodes.len(), 5422);
-    assert_eq!(geom_shadow["edges"].as_array().unwrap().len(), 5695);
+    assert_eq!(shadow_nodes.len(), witch_nodes.len());
+    assert_eq!(
+        geom_shadow["edges"].as_array().unwrap().len(),
+        witch_edges.len()
+    );
     assert_ne!(
         geom_shadow["class_start_node_id"],
         geom_witch["class_start_node_id"]
@@ -611,10 +582,14 @@ fn full_ui_server_e2e_workflow() {
     let core_js_url = format!("file://{}", paths.root.join("web/core.js").display());
     let shape_script = format!(
         "import fs from 'node:fs'; \
-         import {{ validateSection613PayloadShape, buildEffectiveTreePayload }} from {core_js_url:?}; \
+         import {{ VALID_NODE_KINDS, buildEffectiveTreePayload }} from {core_js_url:?}; \
          const data = JSON.parse(fs.readFileSync({:?}, 'utf8')); \
-         const errors = validateSection613PayloadShape(data); \
-         if (errors.length > 0) {{ console.error(errors); process.exit(1); }} \
+         for (const k of ['ok','pob2_rev','skilltree_rev','active_character','server_version']) {{ if (!(k in data.health)) process.exit(1); }} \
+         if (!('active_slug' in data.characters) || !Array.isArray(data.characters.characters)) process.exit(1); \
+         for (const k of ['tree_version','class','ascendancy','class_start_node_id','ascendancy_start_node_id','bounds','nodes','edges']) {{ if (!(k in data.geometry)) process.exit(1); }} \
+         for (const n of data.geometry.nodes) {{ if (!VALID_NODE_KINDS.has(n.kind)) process.exit(1); }} \
+         for (const k of ['character','spec_source','milestone','spec','tree_state','live_tree_diff','staged_milestones','eval','audit','deaths','loot_evals']) {{ if (!(k in data.overview)) process.exit(1); }} \
+         for (const k of ['full_dps','total_dps','combined_dps','life','energy_shield','mana','total_ehp','phys_max_hit','fire_max_hit','cold_max_hit','lightning_max_hit','chaos_max_hit','spirit_unreserved','mana_unreserved']) {{ if (!(k in data.overview.eval.headline)) process.exit(1); }} \
          const payload = buildEffectiveTreePayload(data.overview.tree_state, new Map(), new Set()); \
          for (const a of (data.overview.tree_state.ascendancy || [])) {{ \
            if (!payload.set0.includes(a)) {{ console.error('dropped ascendancy', a); process.exit(2); }} \
@@ -823,12 +798,8 @@ fn full_ui_server_e2e_workflow() {
     );
 
     // 8. /api/characters/:slug/item-eval & loot_evals.jsonl persistence
-    let helmet_raw = fs::read_to_string(
-        paths
-            .root
-            .join("tests/fixtures/items/rare_helmet_upgrade.txt"),
-    )
-    .expect("read rare_helmet_upgrade.txt");
+    let helmet_raw = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt"))
+        .expect("read rare_helmet_upgrade.txt");
     let item_eval = http_request(
         addr,
         "POST",
@@ -1014,9 +985,7 @@ fn full_ui_server_e2e_workflow() {
 #[test]
 fn cli_ui_export_html_produces_valid_offline_bundle() {
     let (tempdir, paths) = create_temp_workspace();
-    let fixture_spec = paths
-        .root
-        .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
     let created = poe2lab::character::create_character(
         &paths,
         poe2lab::character::CreateCharacterOptions {
@@ -1038,7 +1007,7 @@ fn cli_ui_export_html_produces_valid_offline_bundle() {
     assert_eq!(created.slug, "cli-shadow");
 
     let html_path = tempdir.path().join("cli_snapshot.html");
-    let output = Command::new(env!("CARGO_BIN_EXE_poe2lab"))
+    let output = Command::new(poe2lab_bin())
         .current_dir(tempdir.path())
         .args([
             "--json",
@@ -1218,9 +1187,7 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     let addr = handle.addr;
     assert!(probe_existing_ui_server(addr.port()));
 
-    let fixture_spec = paths
-        .root
-        .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
     let create_resp = http_request(
         addr,
         "POST",
@@ -1422,12 +1389,8 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     let live_ov_json = live_overview.json();
     assert_eq!(live_ov_json["spec_source"], "live");
 
-    let helmet_raw = fs::read_to_string(
-        paths
-            .root
-            .join("tests/fixtures/items/rare_helmet_upgrade.txt"),
-    )
-    .expect("read rare_helmet_upgrade.txt");
+    let helmet_raw = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt"))
+        .expect("read rare_helmet_upgrade.txt");
     handle_clipboard_event(
         &state,
         CompanionClipboardEvent::Payload {

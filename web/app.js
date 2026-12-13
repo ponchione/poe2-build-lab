@@ -310,8 +310,7 @@ export async function bootstrapApp() {
     }
     if (e.key === 'f' || e.key === 'F') {
       e.preventDefault();
-      if (typeof treeCanvas.fitAllocated === 'function') treeCanvas.fitAllocated();
-      else document.querySelector('[data-tree-action="fit"], [data-action="fit-allocated"]')?.click();
+      treeCanvas.fitAllocated();
       return;
     }
     if (e.key === ']') { e.preventDefault(); toggleInspectorDock(); return; }
@@ -321,11 +320,7 @@ export async function bootstrapApp() {
         searchEl.value = '';
         searchEl.dispatchEvent(new Event('input', { bubbles: true }));
       }
-      if (typeof treeCanvas.clearPreview === 'function') treeCanvas.clearPreview();
-      else {
-        document.querySelector('[data-action="clear-preview"]')?.click();
-        document.querySelector('[data-tree-action="preview"][aria-pressed="true"], [data-action="toggle-preview"][aria-pressed="true"]')?.click();
-      }
+      treeCanvas.clearPreview();
     }
   });
 

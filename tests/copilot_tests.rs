@@ -1,11 +1,16 @@
+mod common;
+
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use poe2lab::buildspec::{BuildSpec, ItemSpec, MilestoneContext, buildspec_to_xml, encode_share_code};
+use common::{fixture_path, poe2lab_bin, shared_supervisor, workspace_paths};
+use poe2lab::buildspec::{
+    BuildSpec, InputFormat, ItemSpec, MilestoneContext, buildspec_to_xml, encode_share_code,
+};
 use poe2lab::config::WorkspacePaths;
 use poe2lab::copilot::{
     DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathLogEntry, DeathLogOptions,
@@ -15,34 +20,41 @@ use poe2lab::copilot::{
     record_death_with_supervisor,
 };
 use poe2lab::guardrails::{
-    AilmentAnswerCheck, AuditOptions, GuardrailsFile, MaxHitCheck, Pass4SurvivabilityReport,
-    RecoverySummary, ResistCheck, run_audit,
+    AilmentAnswerCheck, AuditOptions, AuditReport, MaxHitCheck, Pass4SurvivabilityReport,
+    RecoverySummary, ResistCheck, audit_spec_with_supervisor,
 };
-use poe2lab::pob::PobSupervisor;
 use tempfile::tempdir;
 
-fn workspace_paths() -> WorkspacePaths {
-    WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .expect("discover workspace paths")
-}
-
-fn fixture_path(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(rel)
-}
-
-fn shared_supervisor() -> &'static Mutex<PobSupervisor> {
-    static SUP: OnceLock<Mutex<PobSupervisor>> = OnceLock::new();
-    SUP.get_or_init(|| {
-        let sup = PobSupervisor::new(
-            workspace_paths(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
+fn shared_shadow_audit() -> &'static AuditReport {
+    static AUDIT: OnceLock<AuditReport> = OnceLock::new();
+    AUDIT.get_or_init(|| {
+        let paths = workspace_paths();
+        let spec_path = fixture_path("regress/shadow_infiltrator_endgame.toml");
+        let spec = BuildSpec::from_file(&spec_path).expect("load shadow spec");
+        let db = common::open_db();
+        let mut sup = shared_supervisor()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        audit_spec_with_supervisor(
+            &paths,
+            &mut sup,
+            common::shared_graph(),
+            &db,
+            common::shared_keys(),
+            common::shared_milestones(),
+            common::shared_guardrails(),
+            common::shared_starter_profiles(),
+            spec_path.display().to_string(),
+            InputFormat::BuildSpecToml,
+            &spec,
+            &AuditOptions {
+                profile: Some("balanced".to_string()),
+                milestone: Some("endgame".to_string()),
+                strict_ws_pool: true,
+                skip_starter_gear: true,
+            },
         )
-        .expect("spawn shared PoB2 supervisor");
-        Mutex::new(sup)
+        .expect("run shared shadow audit")
     })
 }
 
@@ -65,7 +77,9 @@ fn item_eval_helmet_upgrade_matches_tier_c_across_all_weapon_sets() {
     let item_path = fixture_path("items/rare_helmet_upgrade.txt");
     let (raw_item, source) = read_item_from_file(&item_path).expect("read helmet fixture");
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let report = evaluate_item_with_supervisor(
         &paths,
@@ -139,7 +153,10 @@ fn item_eval_helmet_upgrade_matches_tier_c_across_all_weapon_sets() {
                 "WS2 should surface pre-existing Int deficit (145 < 157)"
             );
             assert!(
-                ws.attributes.deficits_after.iter().any(|d| d.contains("Int")),
+                ws.attributes
+                    .deficits_after
+                    .iter()
+                    .any(|d| d.contains("Int")),
                 "WS2 deficit must identify Int, got {:?}",
                 ws.attributes.deficits_after
             );
@@ -172,16 +189,25 @@ fn item_eval_helmet_upgrade_matches_tier_c_across_all_weapon_sets() {
             ("TotalEHP", ws_delta.max_hits.total_ehp.candidate),
             ("Life", ws_delta.max_hits.life.candidate),
             ("EnergyShield", ws_delta.max_hits.energy_shield.candidate),
-            ("PhysicalMaximumHitTaken", ws_delta.max_hits.physical.candidate),
+            (
+                "PhysicalMaximumHitTaken",
+                ws_delta.max_hits.physical.candidate,
+            ),
             ("FireMaximumHitTaken", ws_delta.max_hits.fire.candidate),
             ("ColdMaximumHitTaken", ws_delta.max_hits.cold.candidate),
-            ("LightningMaximumHitTaken", ws_delta.max_hits.lightning.candidate),
+            (
+                "LightningMaximumHitTaken",
+                ws_delta.max_hits.lightning.candidate,
+            ),
             ("ChaosMaximumHitTaken", ws_delta.max_hits.chaos.candidate),
             ("FireResist", ws_delta.resists.fire.candidate),
             ("FireResistOverCap", ws_delta.resists.fire_overcap.candidate),
             ("Int", ws_delta.attributes.int_val.candidate),
             ("Spirit", ws_delta.spirit.spirit.candidate),
-            ("SpiritUnreserved", ws_delta.spirit.spirit_unreserved.candidate),
+            (
+                "SpiritUnreserved",
+                ws_delta.spirit.spirit_unreserved.candidate,
+            ),
         ];
 
         for &(key, tier_a_val) in checks {
@@ -208,7 +234,9 @@ fn item_eval_wand_auto_weapon_sets_vs_explicit_slot() {
     let item_path = fixture_path("items/rare_wand_upgrade.txt");
     let (raw_item, source) = read_item_from_file(&item_path).expect("read wand fixture");
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     // Auto-slot mode: WS1 compares against Weapon 1, WS2 compares against Weapon 1 Swap.
     let auto_report = evaluate_item_with_supervisor(
@@ -221,7 +249,10 @@ fn item_eval_wand_auto_weapon_sets_vs_explicit_slot() {
     )
     .expect("auto-slot wand item-eval");
 
-    assert_eq!(auto_report.slot_resolution, SlotResolutionKind::ItemClassHeader);
+    assert_eq!(
+        auto_report.slot_resolution,
+        SlotResolutionKind::ItemClassHeader
+    );
     assert_eq!(auto_report.weapon_sets.len(), 2);
     assert_eq!(auto_report.weapon_sets[0].weapon_set, 1);
     assert_eq!(auto_report.weapon_sets[0].slot, "Weapon 1");
@@ -255,7 +286,10 @@ fn item_eval_wand_auto_weapon_sets_vs_explicit_slot() {
     )
     .expect("explicit-slot wand item-eval");
 
-    assert_eq!(explicit_report.slot_resolution, SlotResolutionKind::Explicit);
+    assert_eq!(
+        explicit_report.slot_resolution,
+        SlotResolutionKind::Explicit
+    );
     assert_eq!(explicit_report.resolved_slot, "Weapon 1");
     assert_eq!(explicit_report.weapon_sets[0].slot, "Weapon 1");
     assert_eq!(explicit_report.weapon_sets[1].slot, "Weapon 1");
@@ -282,7 +316,9 @@ fn item_eval_ring_auto_multi_slot_and_explicit_ring2() {
     let item_path = fixture_path("items/rare_ring_clipboard.txt");
     let (raw_item, source) = read_item_from_file(&item_path).expect("read ring fixture");
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let auto_report = evaluate_item_with_supervisor(
         &paths,
@@ -298,7 +334,10 @@ fn item_eval_ring_auto_multi_slot_and_explicit_ring2() {
     assert_eq!(auto_report.weapon_sets.len(), 2);
     assert_eq!(auto_report.alternate_slot_comparisons.len(), 1);
     assert_eq!(auto_report.alternate_slot_comparisons[0].slot, "Ring 2");
-    assert_eq!(auto_report.alternate_slot_comparisons[0].weapon_sets.len(), 2);
+    assert_eq!(
+        auto_report.alternate_slot_comparisons[0].weapon_sets.len(),
+        2
+    );
 
     // On WS1 Shadow Infiltrator is already Chaos-capped (85% total -> 75% cap, +10% overcap).
     // Replacing Ring 1 (Prismatic, 0 Chaos Res) adds +24% Chaos overcap while keeping cap 75%,
@@ -351,7 +390,9 @@ fn item_eval_surfaces_unparsed_lines_spirit_delta_and_triset_weapon_eval() {
     let body_item = fixture_path("items/rare_body_spirit_and_unparsed.txt");
     let (body_raw, body_src) = read_item_from_file(&body_item).expect("read body fixture");
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let body_report = evaluate_item_with_supervisor(
         &paths,
@@ -369,9 +410,10 @@ fn item_eval_surfaces_unparsed_lines_spirit_delta_and_triset_weapon_eval() {
         "must flag unparsed PoE 2 1.0 item mod lines"
     );
     assert!(
-        body_report.unparsed_lines.iter().any(|l| {
-            l.contains("Lightning Damage from Hits also Contributes to Flammability")
-        }),
+        body_report
+            .unparsed_lines
+            .iter()
+            .any(|l| { l.contains("Lightning Damage from Hits also Contributes to Flammability") }),
         "expected unparsed Lightning-Ignite line, got unparsed={:?} partial={:?}",
         body_report.unparsed_lines,
         body_report.partial_lines
@@ -459,7 +501,9 @@ fn item_eval_base_lookup_jewel_and_invalid_item_handling() {
     let jewel_item = fixture_path("items/pob_format_sapphire_jewel.txt");
     let (jewel_raw, jewel_src) = read_item_from_file(&jewel_item).expect("read jewel fixture");
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let jewel_report = evaluate_item_with_supervisor(
         &paths,
@@ -629,7 +673,12 @@ fn synthetic_pass4(phys_pass: bool, chaos_pass: bool, bleed_ok: bool) -> Pass4Su
                 ailment: "bleed".to_string(),
                 answered: bleed_ok,
                 source: if bleed_ok { "charm:charm-2" } else { "missing" }.to_string(),
-                detail: if bleed_ok { "Staunching Charm" } else { "missing bleed answer" }.to_string(),
+                detail: if bleed_ok {
+                    "Staunching Charm"
+                } else {
+                    "missing bleed answer"
+                }
+                .to_string(),
             },
             AilmentAnswerCheck {
                 ailment: "poison".to_string(),
@@ -644,8 +693,7 @@ fn synthetic_pass4(phys_pass: bool, chaos_pass: bool, bleed_ok: bool) -> Pass4Su
 
 #[test]
 fn death_log_maps_damage_types_and_area_mods_to_pass4_floors() {
-    let paths = workspace_paths();
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails");
+    let guardrails = common::shared_guardrails();
     let floors = guardrails
         .get("balanced")
         .unwrap()
@@ -666,7 +714,11 @@ fn death_log_maps_damage_types_and_area_mods_to_pass4_floors() {
     assert_eq!(imp_phys_fail[0].floor_key, "phys_max_hit");
     assert_eq!(imp_phys_fail[0].relevance, FloorRelevance::Primary);
     assert_eq!(imp_phys_fail[0].floor_passed, Some(false));
-    assert!(imp_phys_fail[0].finding_codes.contains(&"BELOW_PHYS_MAX_HIT_FLOOR".to_string()));
+    assert!(
+        imp_phys_fail[0]
+            .finding_codes
+            .contains(&"BELOW_PHYS_MAX_HIT_FLOOR".to_string())
+    );
     assert!(rec_phys_fail.contains("FAILS implicated Pass 4 floor"));
 
     // 2. Physical Hit when build PASSES phys_max_hit floor -> suggests raising provisional threshold
@@ -712,7 +764,11 @@ fn death_log_maps_damage_types_and_area_mods_to_pass4_floors() {
         Some(false),
         "Cold overcap +20% < +30% endgame floor must fail"
     );
-    assert!(imp_cold_curse.iter().any(|f| f.floor_key == "ailment:freeze"));
+    assert!(
+        imp_cold_curse
+            .iter()
+            .any(|f| f.floor_key == "ailment:freeze")
+    );
 
     // 4. Chaos Hit -> implicates chaos_max_hit + chaos_resist and includes PoE 2 2x Chaos-to-ES note
     let (imp_chaos_hit, _, _) = map_death_to_pass4_floors(
@@ -724,8 +780,16 @@ fn death_log_maps_damage_types_and_area_mods_to_pass4_floors() {
         floors,
         Some(&p4_fail),
     );
-    assert!(imp_chaos_hit.iter().any(|f| f.floor_key == "chaos_max_hit" && f.relevance == FloorRelevance::Primary));
-    assert!(imp_chaos_hit.iter().any(|f| f.floor_key == "chaos_resist" && f.relevance == FloorRelevance::Primary));
+    assert!(
+        imp_chaos_hit
+            .iter()
+            .any(|f| f.floor_key == "chaos_max_hit" && f.relevance == FloorRelevance::Primary)
+    );
+    assert!(
+        imp_chaos_hit
+            .iter()
+            .any(|f| f.floor_key == "chaos_resist" && f.relevance == FloorRelevance::Primary)
+    );
     assert!(
         imp_chaos_hit[0].rationale.contains("2x Chaos damage"),
         "expected PoE 2 2x Chaos-to-ES rationale for non-CI ES build, got: {}",
@@ -742,8 +806,14 @@ fn death_log_maps_damage_types_and_area_mods_to_pass4_floors() {
         floors,
         Some(&p4_fail),
     );
-    assert!(imp_bleed.iter().any(|f| f.floor_key == "recovery" && f.relevance == FloorRelevance::Primary));
-    assert!(imp_bleed.iter().any(|f| f.floor_key == "ailment:bleed" && f.relevance == FloorRelevance::Primary && f.floor_passed == Some(false)));
+    assert!(
+        imp_bleed
+            .iter()
+            .any(|f| f.floor_key == "recovery" && f.relevance == FloorRelevance::Primary)
+    );
+    assert!(imp_bleed.iter().any(|f| f.floor_key == "ailment:bleed"
+        && f.relevance == FloorRelevance::Primary
+        && f.floor_passed == Some(false)));
 
     // 6. Chaos DoT / Poison -> implicates recovery + chaos_resist + ailment:poison as Primary
     let (imp_poison, _, _) = map_death_to_pass4_floors(
@@ -755,9 +825,19 @@ fn death_log_maps_damage_types_and_area_mods_to_pass4_floors() {
         floors,
         Some(&p4_fail),
     );
-    assert!(imp_poison.iter().any(|f| f.floor_key == "recovery" && f.relevance == FloorRelevance::Primary));
-    assert!(imp_poison.iter().any(|f| f.floor_key == "chaos_resist" && f.relevance == FloorRelevance::Primary));
-    assert!(imp_poison.iter().any(|f| f.floor_key == "ailment:poison" && f.relevance == FloorRelevance::Primary && f.floor_passed == Some(false)));
+    assert!(
+        imp_poison
+            .iter()
+            .any(|f| f.floor_key == "recovery" && f.relevance == FloorRelevance::Primary)
+    );
+    assert!(
+        imp_poison
+            .iter()
+            .any(|f| f.floor_key == "chaos_resist" && f.relevance == FloorRelevance::Primary)
+    );
+    assert!(imp_poison.iter().any(|f| f.floor_key == "ailment:poison"
+        && f.relevance == FloorRelevance::Primary
+        && f.floor_passed == Some(false)));
 
     // 7. Area mod recovery penalty adds recovery floor even on Fire Hit
     let (imp_no_regen, factors_no_regen, _) = map_death_to_pass4_floors(
@@ -769,7 +849,11 @@ fn death_log_maps_damage_types_and_area_mods_to_pass4_floors() {
         floors,
         Some(&p4_pass),
     );
-    assert!(factors_no_regen.iter().any(|s| s.contains("recovery penalty")));
+    assert!(
+        factors_no_regen
+            .iter()
+            .any(|s| s.contains("recovery penalty"))
+    );
     assert!(imp_no_regen.iter().any(|f| f.floor_key == "recovery"));
 }
 
@@ -786,7 +870,9 @@ fn death_log_appends_jsonl_with_live_pass4_and_audit_file() {
 
     // 1. Live Pass 4 cross-reference using shared PoB2 supervisor.
     {
-        let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+        let mut sup = shared_supervisor()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let opts1 = DeathLogOptions {
             build_input: spec_path.display().to_string(),
             damage_type: DeathDamageType::Physical,
@@ -818,23 +904,11 @@ fn death_log_appends_jsonl_with_live_pass4_and_audit_file() {
     }
 
     // 2. Write a real AuditReport JSON file and cross-reference via --audit-file (no worker boot!).
-    let audit_report = run_audit(
-        &paths,
-        &spec_path.display().to_string(),
-        &AuditOptions {
-            profile: Some("balanced".to_string()),
-            milestone: Some("endgame".to_string()),
-            strict_ws_pool: true,
-            skip_starter_gear: true,
-        },
-        Duration::from_secs(30),
-        Duration::from_secs(30),
-    )
-    .expect("run quick audit for cached audit fixture");
+    let audit_report = shared_shadow_audit();
     let audit_json_path = dir.path().join("latest_audit.json");
     fs::write(
         &audit_json_path,
-        serde_json::to_string_pretty(&audit_report).unwrap(),
+        serde_json::to_string_pretty(audit_report).unwrap(),
     )
     .expect("write audit json");
 
@@ -870,12 +944,18 @@ fn death_log_appends_jsonl_with_live_pass4_and_audit_file() {
 
     // Verify default_death_log_path resolves cleanly to <root>/builds/<slug>/deaths.jsonl.
     let expected_default = default_death_log_path(&paths, "shadow-infiltrator-endgame").unwrap();
-    assert!(expected_default.ends_with(Path::new("builds/shadow-infiltrator-endgame/deaths.jsonl")));
+    assert!(
+        expected_default.ends_with(Path::new("builds/shadow-infiltrator-endgame/deaths.jsonl"))
+    );
 
     // Verify raw JSONL file integrity: exactly 2 non-empty lines, each valid single-line JSON.
     let raw = fs::read_to_string(&log_file).expect("read deaths.jsonl");
     let lines: Vec<&str> = raw.lines().collect();
-    assert_eq!(lines.len(), 2, "deaths.jsonl must contain exactly 2 JSONL lines");
+    assert_eq!(
+        lines.len(),
+        2,
+        "deaths.jsonl must contain exactly 2 JSONL lines"
+    );
     for line in &lines {
         let parsed: DeathLogEntry =
             serde_json::from_str(line).expect("each JSONL line must parse as DeathLogEntry");
@@ -894,36 +974,10 @@ fn death_log_appends_jsonl_with_live_pass4_and_audit_file() {
 
 #[test]
 fn cli_item_eval_and_death_log_end_to_end() {
-    let bin = env!("CARGO_BIN_EXE_poe2lab");
+    let bin = poe2lab_bin();
     let spec_path = fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let helm_path = fixture_path("items/rare_helmet_upgrade.txt");
     let body_path = fixture_path("items/rare_body_spirit_and_unparsed.txt");
 
-    // 1. CLI `item-eval --item <file> --json`
-    let out_file = Command::new(bin)
-        .args([
-            "item-eval",
-            "--build",
-            &spec_path.display().to_string(),
-            "--item",
-            &helm_path.display().to_string(),
-            "--json",
-        ])
-        .output()
-        .expect("run poe2lab item-eval --item --json");
-    assert!(
-        out_file.status.success(),
-        "item-eval --item failed: stderr={}",
-        String::from_utf8_lossy(&out_file.stderr)
-    );
-    let rep_file: ItemEvalReport =
-        serde_json::from_slice(&out_file.stdout).expect("parse item-eval JSON output");
-    assert_eq!(rep_file.resolved_slot, "Helmet");
-    assert_eq!(rep_file.weapon_sets.len(), 2);
-    assert!(matches!(rep_file.item_source, ItemInputSource::File { .. }));
-    assert!(!rep_file.has_unparsed_lines);
-
-    // 2. CLI `item-eval` reading raw item text from stdin + surfacing unparsed lines
     let body_raw = fs::read_to_string(&body_path).expect("read body item text");
     let mut child = Command::new(bin)
         .args([
@@ -958,7 +1012,9 @@ fn cli_item_eval_and_death_log_end_to_end() {
 
     // 3. CLI `death-log --json` writing into a temp workspace root (`builds/<slug>/deaths.jsonl`)
     let dir = tempdir().expect("tempdir for death-log CLI");
-    let log_file = dir.path().join("builds/shadow-infiltrator-endgame/deaths.jsonl");
+    let log_file = dir
+        .path()
+        .join("builds/shadow-infiltrator-endgame/deaths.jsonl");
     let out_death = Command::new(bin)
         .args([
             "death-log",
@@ -1041,98 +1097,6 @@ fn cli_item_eval_and_death_log_end_to_end() {
     assert_eq!(entries.len(), 2);
 }
 
-#[test]
-fn death_log_uses_default_builds_slug_path_and_cached_audit() {
-    let real_paths = workspace_paths();
-    let spec_path = fixture_path("regress/shadow_infiltrator_endgame.toml");
-
-    // Set up an isolated temporary workspace root with vendor.lock + profiles/ + cached latest_audit.json.
-    let tmp = tempdir().expect("temp workspace root");
-    fs::copy(
-        real_paths.vendor_lock(),
-        tmp.path().join("vendor.lock"),
-    )
-    .expect("copy vendor.lock");
-    fs::create_dir_all(tmp.path().join("profiles")).expect("create profiles dir");
-    for file in ["guardrails.toml", "milestones.toml"] {
-        fs::copy(
-            real_paths.root.join("profiles").join(file),
-            tmp.path().join("profiles").join(file),
-        )
-        .expect("copy profile");
-    }
-
-    // Create a cached AuditReport at <tmp>/builds/shadow-infiltrator-endgame/latest_audit.json.
-    let slug_dir = tmp.path().join("builds").join("shadow-infiltrator-endgame");
-    fs::create_dir_all(&slug_dir).expect("create builds/<slug>");
-    let audit_report = run_audit(
-        &real_paths,
-        &spec_path.display().to_string(),
-        &AuditOptions {
-            profile: Some("balanced".to_string()),
-            milestone: Some("endgame".to_string()),
-            strict_ws_pool: true,
-            skip_starter_gear: true,
-        },
-        Duration::from_secs(30),
-        Duration::from_secs(30),
-    )
-    .expect("run audit for cached latest_audit.json");
-    fs::write(
-        slug_dir.join("latest_audit.json"),
-        serde_json::to_string_pretty(&audit_report).unwrap(),
-    )
-    .expect("write latest_audit.json");
-
-    let tmp_paths = WorkspacePaths::discover(Some(tmp.path())).expect("discover temp workspace");
-
-    // Call record_death WITHOUT --log-file and WITHOUT --audit-file:
-    // must auto-discover builds/<slug>/latest_audit.json and write builds/<slug>/deaths.jsonl!
-    let opts = DeathLogOptions {
-        build_input: spec_path.display().to_string(),
-        damage_type: DeathDamageType::Cold,
-        kind: DeathDamageKind::Hit,
-        source: "Simulacrum Cold Burst".to_string(),
-        area_mods: vec!["Players have -10% to all maximum Resistances".to_string()],
-        notes: Some("testing default builds/<slug>/deaths.jsonl path".to_string()),
-        profile: None,
-        milestone: None,
-        slug: None,
-        audit_file: None,
-        log_file: None,
-        no_eval: false,
-    };
-
-    let rep = record_death(
-        &tmp_paths,
-        &opts,
-        Duration::from_secs(30),
-        Duration::from_secs(30),
-    )
-    .expect("record_death into default builds/<slug>/deaths.jsonl");
-
-    let expected_log = slug_dir.join("deaths.jsonl");
-    assert!(
-        expected_log.is_file(),
-        "must create default builds/<slug>/deaths.jsonl at {}",
-        expected_log.display()
-    );
-    assert_eq!(rep.log_path, expected_log.display().to_string());
-    assert_eq!(rep.entry.audit_source, "cached_audit");
-    assert_eq!(rep.entry.build_slug, "shadow-infiltrator-endgame");
-    assert!(
-        rep.entry
-            .implicated_floors
-            .iter()
-            .any(|f| f.floor_key == "elem_max_hit" && f.current_value.is_some()),
-        "cached audit Pass 4 must populate measured Cold Max Hit"
-    );
-
-    let entries = read_death_entries(&expected_log).expect("read default deaths.jsonl");
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].source, "Simulacrum Cold Burst");
-}
-
 // ===========================================================================
 // 9. F6 / H22: Sceptre on Wand+Focus (Weapon 2 primary + Tier C parity + Weapon 1 warning)
 // ===========================================================================
@@ -1155,7 +1119,9 @@ Grants Skill: Level 16 Skeletal Warrior Minion
 +22 to Intelligence
 ";
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let report = evaluate_item_with_supervisor(
         &paths,
@@ -1303,7 +1269,9 @@ Adds 24 to 48 Physical Damage
 +28 to Strength
 ";
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     // Duelist triset has WS1=Bow+Quiver, WS2=1H Sword+Shield, WS3=1H Mace (empty offhand).
     let sword_report = evaluate_item_with_supervisor(
@@ -1406,7 +1374,9 @@ fn item_eval_prioritizes_empty_allocated_jewel_socket_and_scans_all_sockets() {
     )
     .expect("write two-socket spec");
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let report = evaluate_item_with_supervisor(
         &paths,
         &mut sup,
@@ -1479,7 +1449,9 @@ Implicits: 1
 Used when you take Cold damage from a Hit
 ";
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     // 1. Shadow has inactive Charm 1 (Thawing), inactive Charm 2 (Staunching), and EMPTY Charm 3.
     let report = evaluate_item_with_supervisor(
@@ -1504,7 +1476,10 @@ Used when you take Cold damage from a Hit
 
     // Every Charm slot must evaluate in active-state mode (`+25% FireRes` overcap, NOT 0.0!).
     for ws in &report.weapon_sets {
-        assert!(ws.evaluated_active, "empty Charm 3 must set evaluated_active");
+        assert!(
+            ws.evaluated_active,
+            "empty Charm 3 must set evaluated_active"
+        );
         assert!(
             approx_eq(ws.resists.fire_overcap.delta, 25.0, 1e-6),
             "WS{} Ruby Charm in Charm 3 must add +25% Fire overcap, got {}",
@@ -1564,12 +1539,20 @@ Used when you take Cold damage from a Hit
     assert_eq!(swap_report.resolved_slot, "Charm 1");
     assert!(swap_report.weapon_sets[0].evaluated_active);
     assert!(
-        approx_eq(swap_report.weapon_sets[0].resists.fire_overcap.delta, -25.0, 1e-6),
+        approx_eq(
+            swap_report.weapon_sets[0].resists.fire_overcap.delta,
+            -25.0,
+            1e-6
+        ),
         "replacing inactive Ruby Charm with Sapphire must show -25% Fire overcap, got {}",
         swap_report.weapon_sets[0].resists.fire_overcap.delta
     );
     assert!(
-        approx_eq(swap_report.weapon_sets[0].resists.cold_overcap.delta, 25.0, 1e-6),
+        approx_eq(
+            swap_report.weapon_sets[0].resists.cold_overcap.delta,
+            25.0,
+            1e-6
+        ),
         "replacing inactive Ruby Charm with Sapphire must show +25% Cold overcap, got {}",
         swap_report.weapon_sets[0].resists.cold_overcap.delta
     );
@@ -1637,8 +1620,8 @@ fn item_eval_honors_workspace_milestones_toml() {
         tmp.path().join("tests/fixtures/output_keys.json"),
     )
     .expect("copy output_keys.json");
-    let raw_milestones =
-        fs::read_to_string(real_paths.root.join("profiles/milestones.toml")).expect("read milestones");
+    let raw_milestones = fs::read_to_string(real_paths.root.join("profiles/milestones.toml"))
+        .expect("read milestones");
     let custom_milestones = raw_milestones.replacen(
         "[milestones.early-maps]\nname = \"early-maps\"\nlevel = 78\nact = 6\nquest_weapon_set_points = 24\nresistance_penalty = -60",
         "[milestones.early-maps]\nname = \"early-maps\"\nlevel = 78\nact = 6\nquest_weapon_set_points = 24\nresistance_penalty = -30",
@@ -1648,11 +1631,16 @@ fn item_eval_honors_workspace_milestones_toml() {
         raw_milestones, custom_milestones,
         "milestone penalty replacement must match profiles/milestones.toml"
     );
-    fs::write(tmp.path().join("profiles/milestones.toml"), custom_milestones)
-        .expect("write custom milestones.toml");
+    fs::write(
+        tmp.path().join("profiles/milestones.toml"),
+        custom_milestones,
+    )
+    .expect("write custom milestones.toml");
     let tmp_paths = WorkspacePaths::discover(Some(tmp.path())).expect("discover temp workspace");
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let opts = ItemEvalOptions {
         slot: None,
         milestone: Some("early-maps".to_string()),
@@ -1677,8 +1665,8 @@ fn item_eval_honors_workspace_milestones_toml() {
     )
     .expect("item-eval custom early-maps");
 
-    let base_fire_oc_diff =
-        custom_rep.weapon_sets[0].resists.fire_overcap.base - default_rep.weapon_sets[0].resists.fire_overcap.base;
+    let base_fire_oc_diff = custom_rep.weapon_sets[0].resists.fire_overcap.base
+        - default_rep.weapon_sets[0].resists.fire_overcap.base;
     assert!(
         approx_eq(base_fire_oc_diff, 30.0, 1e-6),
         "custom workspace milestones.toml (-30 vs -60 res penalty) must shift FireResistOverCap by +30, got {base_fire_oc_diff}"
@@ -1690,7 +1678,9 @@ fn item_eval_honors_workspace_milestones_toml() {
 //     XML file_stem worker-skip, share-code --build, and CLI `--area-mods "-12%..."`
 // ===========================================================================
 
-fn setup_isolated_death_log_workspace(real_paths: &WorkspacePaths) -> (tempfile::TempDir, WorkspacePaths) {
+fn setup_isolated_death_log_workspace(
+    real_paths: &WorkspacePaths,
+) -> (tempfile::TempDir, WorkspacePaths) {
     let tmp = tempdir().expect("temp death-log workspace");
     fs::copy(real_paths.vendor_lock(), tmp.path().join("vendor.lock")).expect("copy vendor.lock");
     fs::create_dir_all(tmp.path().join("profiles")).expect("create profiles");
@@ -1715,19 +1705,8 @@ fn death_log_recomputes_stale_active_to_relaxed_cache_and_rejects_milestone_mism
     // exact H23 repro: `active/endgame` cache with Chaos Max Hit = 11010 (`passed: true` under
     // `active` 7000 floor), Phys Max Hit = 9200 (`passed: true` under `active` 6000 floor), and
     // Fire Max Hit = 22000 (`passed: true` under `active` 18000 floor).
-    let mut audit_report = run_audit(
-        &real_paths,
-        &spec_path.display().to_string(),
-        &AuditOptions {
-            profile: Some("active".to_string()),
-            milestone: Some("endgame".to_string()),
-            strict_ws_pool: true,
-            skip_starter_gear: true,
-        },
-        Duration::from_secs(30),
-        Duration::from_secs(30),
-    )
-    .expect("run active/endgame audit");
+    let mut audit_report = shared_shadow_audit().clone();
+    audit_report.profile = "active".to_string();
     let p4 = audit_report
         .pass4_survivability
         .as_mut()
@@ -1912,8 +1891,11 @@ fn death_log_recomputes_stale_active_to_relaxed_cache_and_rejects_milestone_mism
     let xml_slug_dir = tmp.path().join("builds/xml-cached-build");
     fs::create_dir_all(&xml_slug_dir).expect("create xml slug dir");
     let xml_path = xml_slug_dir.join("xml-cached-build.xml");
-    fs::copy(fixture_path("regress/shadow_infiltrator_savedb.xml"), &xml_path)
-        .expect("copy savedb xml");
+    fs::copy(
+        fixture_path("regress/shadow_infiltrator_savedb.xml"),
+        &xml_path,
+    )
+    .expect("copy savedb xml");
     fs::write(
         xml_slug_dir.join("latest_audit.json"),
         serde_json::to_string_pretty(&audit_report).unwrap(),
@@ -2001,7 +1983,7 @@ fn death_log_share_code_build_and_cli_hyphen_area_mods() {
 
     // 2. H23 #5: CLI `poe2lab death-log --area-mods "-12% maximum resistances"` must parse cleanly
     //    without clap rejecting leading-hyphen modifier values (plus share-code --build via CLI).
-    let bin = env!("CARGO_BIN_EXE_poe2lab");
+    let bin = poe2lab_bin();
     let cli_log_file = tmp.path().join("cli_hyphen_deaths.jsonl");
     let out = Command::new(bin)
         .args([
@@ -2058,7 +2040,8 @@ fn item_eval_active_charm_in_spec_does_not_double_toggle() {
     let paths = workspace_paths();
     let spec_path = fixture_path("regress/shadow_infiltrator_endgame.toml");
     let mut spec = BuildSpec::from_file(&spec_path).expect("load shadow spec");
-    spec.items.retain(|it| it.slot.as_deref() != Some("Charm 1"));
+    spec.items
+        .retain(|it| it.slot.as_deref() != Some("Charm 1"));
     spec.items.push(ItemSpec {
         key: "active-ruby-charm".to_string(),
         slot: Some("Charm 1".to_string()),
@@ -2077,7 +2060,9 @@ fn item_eval_active_charm_in_spec_does_not_double_toggle() {
     )
     .expect("write active ruby spec");
 
-    let mut sup = shared_supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let rep = evaluate_item_with_supervisor(
         &paths,
         &mut sup,

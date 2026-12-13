@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
-
 use anyhow::Result;
 
 use crate::buildspec::BuildSpec;
 use crate::db::IndexDb;
 
-use super::types::{parse_raw_item_header, strip_canonical_entity_prefix};
+use super::types::{
+    parse_raw_item_header, resolve_gem_or_skill_candidate_ids, strip_canonical_entity_prefix,
+};
 
 pub(crate) fn verify_enabled_gem_with_ailment(
     spec: &BuildSpec,
@@ -18,16 +18,7 @@ pub(crate) fn verify_enabled_gem_with_ailment(
         return Ok(false);
     }
 
-    let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
-    candidate_ids.insert(norm_ref.to_string());
-    if let Ok(mut stmt) = db.connection().prepare_cached(
-        "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND name = ?1 COLLATE NOCASE",
-    ) {
-        let rows = stmt.query_map([norm_ref], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            candidate_ids.insert(row?);
-        }
-    }
+    let candidate_ids = resolve_gem_or_skill_candidate_ids(db, norm_ref, true)?;
 
     let mut matched_ids: Vec<(String, bool)> = Vec::new();
     for group in &spec.skills {

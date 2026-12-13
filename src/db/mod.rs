@@ -20,9 +20,7 @@ pub use query::{
     QueryOptions, QueryResponse, ResolvedClassScope, UnlockConstraintInfo, UnlockRequirementNode,
     build_fts5_match_expr, normalize_entity_kind, summarize_coverage,
 };
-pub use schema::{
-    SCHEMA_INDEXES_SQL, SCHEMA_SQL, SCHEMA_TABLES_SQL, SCHEMA_VERSION, VALID_ENTITY_KINDS,
-};
+pub use schema::{SCHEMA_INDEXES_SQL, SCHEMA_TABLES_SQL, SCHEMA_VERSION, VALID_ENTITY_KINDS};
 pub use skill_types::{does_type_expression_match, matches_support_type_rules};
 
 pub fn default_db_path(paths: &WorkspacePaths) -> PathBuf {
@@ -275,14 +273,6 @@ impl IndexDb {
             out.push(row?);
         }
         Ok(out)
-    }
-
-    pub fn count_passive_edges(&self) -> Result<usize> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT COUNT(*) FROM passive_edges")?;
-        let count: i64 = stmt.query_row([], |r| r.get(0))?;
-        Ok(count as usize)
     }
 
     pub fn count_fts_rows(&self) -> Result<usize> {

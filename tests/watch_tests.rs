@@ -1,6 +1,8 @@
+mod common;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -11,118 +13,26 @@ use poe2lab::character::{
     create_character, list_characters, load_character, match_character_for_game_event,
     update_character,
 };
-use poe2lab::config::WorkspacePaths;
 use poe2lab::copilot::{
     ClientLogEvent, ClientLogTailer, ClipboardFrame, ClipboardPayload, ItemEvalOptions,
     ItemInputSource, LootEvalRecord, LootEvalVerdict, WatchDirReport, WatchOptions,
     append_loot_eval, build_watcher_script, classify_clipboard_payload, classify_item_eval_verdict,
-    decode_clipboard_frame, discover_client_txt_with, evaluate_item, infer_milestone_from_area,
-    is_allowed_clipboard_process, is_poe2_item_clipboard, load_loot_evals, parse_client_log_line,
-    parse_steam_library_folders_vdf, run_watch_dir, run_watch_once,
+    decode_clipboard_frame, discover_client_txt_with, evaluate_item_with_supervisor,
+    infer_milestone_from_area, is_allowed_clipboard_process, load_loot_evals,
+    parse_client_log_line, parse_steam_library_folders_vdf, run_watch_dir, run_watch_once,
 };
-use tempfile::{TempDir, tempdir};
-
-fn repo_paths() -> WorkspacePaths {
-    WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .expect("discover workspace paths")
-}
-
-fn fixture_path(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join(rel)
-}
-
-fn poe2lab_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_poe2lab")
-}
-
-fn create_temp_workspace() -> (TempDir, WorkspacePaths) {
-    let real = repo_paths();
-    let dir = tempdir().expect("tempdir");
-    let root = dir.path();
-
-    fs::copy(real.root.join("vendor.lock"), root.join("vendor.lock")).expect("copy vendor.lock");
-    for name in ["vendor", ".runtime", "lua", "profiles", "data", "tests"] {
-        let src = real.root.join(name);
-        if src.exists() {
-            std::os::unix::fs::symlink(&src, root.join(name))
-                .unwrap_or_else(|e| panic!("symlink {name}: {e}"));
-        }
-    }
-    let ws = WorkspacePaths::discover(Some(root)).expect("discover temp workspace");
-    (dir, ws)
-}
-
-#[test]
-fn clipboard_item_detection_handles_poe2_and_pob2_formats() {
-    let helm = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
-    assert!(is_poe2_item_clipboard(&helm));
-
-    let jewel = fs::read_to_string(fixture_path("items/pob_format_sapphire_jewel.txt")).unwrap();
-    assert!(is_poe2_item_clipboard(&jewel));
-
-    // UTF-8 BOM + CRLF should still be recognized.
-    let bom_crlf = format!("\u{feff}{}", helm.replace('\n', "\r\n"));
-    assert!(is_poe2_item_clipboard(&bom_crlf));
-
-    // Non-items must be rejected cleanly.
-    assert!(!is_poe2_item_clipboard(""));
-    assert!(!is_poe2_item_clipboard("   \n  "));
-    assert!(!is_poe2_item_clipboard("Item Class: Helmets"));
-    assert!(!is_poe2_item_clipboard(
-        "Just some random clipboard notes\nsecond line"
-    ));
-    assert!(!is_poe2_item_clipboard(
-        "<PathOfBuilding2><Build/></PathOfBuilding2>"
-    ));
-    assert!(!is_poe2_item_clipboard("{\"rarity\": \"rare\"}"));
-}
+use tempfile::tempdir;
 
 #[test]
 fn verdict_classification_covers_upgrade_downgrade_sidegrade_and_warning() {
-    let paths = repo_paths();
-    let shadow_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let boot = Duration::from_secs(30);
-    let req = Duration::from_secs(30);
-
-    // 1. Clean upgrade helmet -> Upgrade
-    let helm_raw = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
-    let helm_rep = evaluate_item(
-        &paths,
-        &shadow_spec.display().to_string(),
-        &helm_raw,
-        ItemInputSource::Inline,
-        &ItemEvalOptions::default(),
-        boot,
-        req,
-    )
-    .expect("eval upgrade helmet");
-    assert_eq!(
-        classify_item_eval_verdict(&helm_rep),
-        LootEvalVerdict::Upgrade
-    );
-
-    // 2. Body armour with unparsed PoE 2 1.0 mod lines -> Warning
-    let body_raw =
-        fs::read_to_string(fixture_path("items/rare_body_spirit_and_unparsed.txt")).unwrap();
-    let body_rep = evaluate_item(
-        &paths,
-        &shadow_spec.display().to_string(),
-        &body_raw,
-        ItemInputSource::Inline,
-        &ItemEvalOptions::default(),
-        boot,
-        req,
-    )
-    .expect("eval unparsed body");
-    assert_eq!(
-        classify_item_eval_verdict(&body_rep),
-        LootEvalVerdict::Warning
-    );
-
-    // 3. Synthetic downgrade helmet (same Int as equipped, much lower life and no resists) -> Downgrade
+    let paths = common::workspace_paths();
+    let shadow_spec = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let helm_raw =
+        fs::read_to_string(common::fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
+    let body_raw = fs::read_to_string(common::fixture_path(
+        "items/rare_body_spirit_and_unparsed.txt",
+    ))
+    .unwrap();
     let weak_helm = "\
 Item Class: Helmets
 Rarity: Rare
@@ -134,16 +44,49 @@ Requires: Level 10
 +10 to maximum Life
 +24 to Intelligence
 ";
-    let weak_rep = evaluate_item(
-        &paths,
-        &shadow_spec.display().to_string(),
-        weak_helm,
-        ItemInputSource::Inline,
-        &ItemEvalOptions::default(),
-        boot,
-        req,
-    )
-    .expect("eval downgrade helmet");
+
+    let (helm_rep, body_rep, weak_rep) = {
+        let mut sup = common::shared_supervisor()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let helm_rep = evaluate_item_with_supervisor(
+            &paths,
+            &mut sup,
+            &shadow_spec.display().to_string(),
+            &helm_raw,
+            ItemInputSource::Inline,
+            &ItemEvalOptions::default(),
+        )
+        .expect("eval upgrade helmet");
+        let body_rep = evaluate_item_with_supervisor(
+            &paths,
+            &mut sup,
+            &shadow_spec.display().to_string(),
+            &body_raw,
+            ItemInputSource::Inline,
+            &ItemEvalOptions::default(),
+        )
+        .expect("eval unparsed body");
+        let weak_rep = evaluate_item_with_supervisor(
+            &paths,
+            &mut sup,
+            &shadow_spec.display().to_string(),
+            weak_helm,
+            ItemInputSource::Inline,
+            &ItemEvalOptions::default(),
+        )
+        .expect("eval downgrade helmet");
+        (helm_rep, body_rep, weak_rep)
+    };
+
+    assert_eq!(
+        classify_item_eval_verdict(&helm_rep),
+        LootEvalVerdict::Upgrade
+    );
+    assert_eq!(
+        classify_item_eval_verdict(&body_rep),
+        LootEvalVerdict::Warning
+    );
     assert_eq!(
         classify_item_eval_verdict(&weak_rep),
         LootEvalVerdict::Downgrade
@@ -184,8 +127,8 @@ Requires: Level 10
 
 #[test]
 fn watch_from_dir_deduplicates_skips_non_items_and_logs_jsonl() {
-    let (_tmp, paths) = create_temp_workspace();
-    let shadow_fixture = fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let (_tmp, paths) = common::create_temp_workspace();
+    let shadow_fixture = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
 
     create_character(
         &paths,
@@ -200,8 +143,11 @@ fn watch_from_dir_deduplicates_skips_non_items_and_logs_jsonl() {
     let drop_dir = _tmp.path().join("drops");
     fs::create_dir_all(&drop_dir).expect("create drop dir");
 
-    let helm = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
-    let body = fs::read_to_string(fixture_path("items/rare_body_spirit_and_unparsed.txt")).unwrap();
+    let helm = fs::read_to_string(common::fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
+    let body = fs::read_to_string(common::fixture_path(
+        "items/rare_body_spirit_and_unparsed.txt",
+    ))
+    .unwrap();
     let downgrade_helm = "\
 Item Class: Helmets
 Rarity: Rare
@@ -306,7 +252,7 @@ Requires: Level 10
     assert_eq!(load_loot_evals(&paths, "shadow-watch").unwrap().len(), 5);
 
     // 4. CLI `poe2lab watch --char shadow-watch --from-dir <dir> --json`
-    let out = Command::new(poe2lab_bin())
+    let out = Command::new(common::poe2lab_bin())
         .args([
             "--root",
             &paths.root.display().to_string(),
@@ -362,7 +308,7 @@ fn foreground_gate_script_and_frame_decoding_cover_allowed_ignored_and_legacy_fr
         ClipboardFrame::IgnoredApp("chrome".to_string())
     );
 
-    let helm = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
+    let helm = fs::read_to_string(common::fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
     let app_b64 = base64::engine::general_purpose::STANDARD.encode("PathOfExileSteam");
     let text_b64 = base64::engine::general_purpose::STANDARD.encode(helm.as_bytes());
 
@@ -391,7 +337,7 @@ fn foreground_gate_script_and_frame_decoding_cover_allowed_ignored_and_legacy_fr
 
 #[test]
 fn classify_clipboard_payload_filters_items_share_codes_and_noise() {
-    let helm = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
+    let helm = fs::read_to_string(common::fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
     assert_eq!(
         classify_clipboard_payload(Some("PathOfExileSteam"), &helm),
         ClipboardPayload::Poe2Item(helm.clone())
@@ -401,7 +347,8 @@ fn classify_clipboard_payload_filters_items_share_codes_and_noise() {
         ClipboardPayload::Poe2Item(helm.clone())
     );
 
-    let jewel = fs::read_to_string(fixture_path("items/pob_format_sapphire_jewel.txt")).unwrap();
+    let jewel =
+        fs::read_to_string(common::fixture_path("items/pob_format_sapphire_jewel.txt")).unwrap();
     assert_eq!(
         classify_clipboard_payload(Some("Path of Building"), &jewel),
         ClipboardPayload::Poe2Item(jewel.clone())
@@ -457,7 +404,10 @@ fn classify_clipboard_payload_filters_items_share_codes_and_noise() {
         );
     }
 
-    let xml = fs::read_to_string(fixture_path("regress/shadow_infiltrator_savedb.xml")).unwrap();
+    let xml = fs::read_to_string(common::fixture_path(
+        "regress/shadow_infiltrator_savedb.xml",
+    ))
+    .unwrap();
     let share_code = encode_share_code(&xml).expect("encode PoB2 share code");
     match classify_clipboard_payload(Some("Path of Building"), &share_code) {
         ClipboardPayload::Pob2ShareCode { code, preview } => {
@@ -733,7 +683,7 @@ fn client_log_tailer_and_steam_vdf_discovery_handle_append_rotation_and_recent_s
 
 #[test]
 fn character_in_game_name_persistence_and_game_event_matching_safety() {
-    let (_tmp, paths) = create_temp_workspace();
+    let (_tmp, paths) = common::create_temp_workspace();
 
     let sorc = create_character(
         &paths,

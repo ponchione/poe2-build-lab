@@ -16,22 +16,22 @@ import {
   computeOrbitArcGeometry,
   computeTreeBounds,
   escapeHtml,
-  filterTreeNodes,
   fitBoundsCamera,
   formatAnointRecipe,
+  formatAscendancyName,
   formatCompactNumber,
   formatSignedDelta,
+  formatSkillRole,
   formatUnlockConstraints,
   formatVerdictBadge,
   getFallbackFloors,
   getMilestoneViewState,
   getNodeVisualSpec,
-  hitTestNode,
+  isPointerOutsideRect,
   parseRawItemHeader,
   resolveNodeAllocation,
   resolveRovingIndex,
   screenToWorld,
-  validateSection613PayloadShape,
   worldToScreen,
   zoomCameraAtPoint,
 } from './core.js';
@@ -54,10 +54,8 @@ import {
 } from './companion_api.js';
 import {
   ATTRIBUTE_ICON_PATHS,
-  collectRequiredAtlasNames,
   computeMainCircleAngle,
   filterVisibleAscendancyPlates,
-  hitTestSpriteNode,
   resolveNodeFrameKey,
   resolveNodeIconPath,
   resolveNodeSpriteDimensions,
@@ -72,31 +70,229 @@ import {
 } from './tree-spatial.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { isEditableTarget } from './app.js';
-import { formatAscendancyName, formatCharacterOptionLabel, isPointerOutsideRect } from './panels/header.js';
+import { formatCharacterOptionLabel } from './panels/header.js';
 import { buildDeathRecapPrefill } from './panels/copilot.js';
-import {
-  extractGearCardModLines,
-  formatSkillRole,
-  formatWeaponSetsLabel,
-} from './panels/skills_gear.js';
+import { extractGearCardModLines, formatWeaponSetsLabel } from './panels/skills_gear.js';
 import { formatCountLabel, formatMaxHitRatioMeta, mountStatsPanel } from './panels/stats.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const mockFixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'mock_fixture.json'), 'utf8'));
+
+function buildTestFixture() {
+  const nodes = [
+    { id: 54447, string_id: 'witch_start', name: 'Witch', x: 0, y: 0, kind: 'class_start', stats: [], coverage: 'full' },
+    { id: 51184, string_id: 'spell_damage_small', name: 'Spell Damage', x: 100, y: 0, kind: 'small', stats: ['12% increased Spell Damage'], coverage: 'full' },
+    { id: 22419, string_id: 'life_recoup_small', name: 'Life Recoup', x: 0, y: 100, kind: 'small', stats: ['6% of Damage taken Recouped as Life'], coverage: 'full' },
+    { id: 57513, string_id: 'eldritch_battery', name: 'Eldritch Battery', x: 240, y: 120, kind: 'keystone', stats: ['Converts all Energy Shield to Mana'], coverage: 'full' },
+    { id: 42077, string_id: 'sanguine_notable', name: 'Open Mind', x: -160, y: 140, kind: 'notable', stats: ['25% increased Mana Regeneration Rate'], anoint_recipe: ['LiquidEnvy', 'DilutedLiquidGreed'], coverage: 'full' },
+    { id: 13511, string_id: 'jewel_socket_1', name: 'Jewel Socket', x: 280, y: -120, kind: 'jewel', stats: [], coverage: 'full' },
+    { id: 60101, string_id: 'attr_highway_1', name: 'Attribute', x: 180, y: 0, kind: 'attribute', stats: ['+5 to any Attribute'], coverage: 'full' },
+    { id: 59822, string_id: 'blood_mage_start', name: 'Blood Mage', x: -260, y: -220, kind: 'asc_start', ascendancy_id: 'Witch2', stats: [], coverage: 'full' },
+    { id: 8415, string_id: 'sanguimancy', name: 'Sanguimancy', x: -340, y: -280, kind: 'notable', ascendancy_id: 'Witch2', stats: ['Skills gain a Base Life Cost equal to Base Mana Cost'], coverage: 'full' },
+    { id: 60201, string_id: 'ws1_branch', name: 'Fire Mastery', x: 320, y: 40, kind: 'small', stats: ['10% increased Fire Damage'], coverage: 'full' },
+    { id: 60202, string_id: 'ws2_branch', name: 'Cold Mastery', x: 340, y: 90, kind: 'small', stats: ['10% increased Cold Damage'], coverage: 'full' },
+    { id: 60301, string_id: 'variant_node', name: 'Variant', x: -120, y: -80, kind: 'variant', stats: ['Adaptive'], coverage: 'full' },
+    { id: 60302, string_id: 'choice_node', name: 'Choice', x: -180, y: -80, kind: 'choice', stats: ['Choose one'], coverage: 'full' },
+    { id: 60303, string_id: 'choice_opt', name: 'Choice Option', x: -220, y: -80, kind: 'choice_option', stats: ['Option A'], coverage: 'full' },
+  ];
+  const edges = [
+    { from: 54447, to: 51184, orbit: 0, orbit_x: null, orbit_y: null },
+    { from: 51184, to: 22419, orbit: 3, orbit_x: 0, orbit_y: 0 },
+    { from: 51184, to: 57513, orbit: 0, orbit_x: null, orbit_y: null },
+    { from: 59822, to: 8415, orbit: 0, orbit_x: null, orbit_y: null },
+  ];
+  const bounds = computeTreeBounds(nodes);
+  const geometry = {
+    tree_version: '1_0',
+    class: 'Witch',
+    ascendancy: 'Witch2',
+    class_start_node_id: 54447,
+    ascendancy_start_node_id: 59822,
+    bounds,
+    nodes,
+    edges,
+  };
+  const treeState = {
+    set0: [54447, 51184, 57513, 60101],
+    weapon_set_1: [60201],
+    weapon_set_2: [60202],
+    weapon_set_3: [],
+    ascendancy: [59822, 8415],
+    anointed: [42077],
+    attributes: { str: [], dex: [], int: [60101] },
+    variants: {},
+    allocation_order: [54447, 51184, 60101, 57513],
+  };
+  const character = {
+    slug: 'witch-bloodmage-sanguine',
+    display_name: 'Sanguine Blood Mage',
+    class: 'Witch',
+    ascendancy: 'Witch2',
+    current_level: 92,
+    current_milestone: 'endgame',
+    guardrail_profile: 'balanced',
+    active_spec: 'spec.toml',
+  };
+  const overview = {
+    character,
+    spec_source: 'planned',
+    milestone: 'endgame',
+    spec: {
+      items: [
+        {
+          slot: 'Weapon 1',
+          raw: 'Rarity: RARE\nBloodspike Spire\nAttuned Wand\nImplicits: 0\n+60% increased Spell Damage',
+        },
+      ],
+    },
+    tree_state: treeState,
+    live_tree_diff: {
+      only_in_planned: [57513],
+      only_in_live: [22419],
+      planned_total: 4,
+      live_total: 4,
+    },
+    staged_milestones: [
+      { milestone: 'act1', level: 16, set0: [54447, 51184], weapon_set_1: [], weapon_set_2: [], weapon_set_3: [], ascendancy: [] },
+      { milestone: 'act3', level: 40, set0: [54447, 51184, 60101], weapon_set_1: [], weapon_set_2: [], weapon_set_3: [], ascendancy: [59822] },
+      { milestone: 'act6', level: 62, set0: [54447, 51184, 60101], weapon_set_1: [60201], weapon_set_2: [], weapon_set_3: [], ascendancy: [59822, 8415] },
+      { milestone: 'early-maps', level: 78, set0: [54447, 51184, 60101, 57513], weapon_set_1: [60201], weapon_set_2: [60202], weapon_set_3: [], ascendancy: [59822, 8415] },
+      { milestone: 'endgame', level: 92, set0: [54447, 51184, 60101, 57513], weapon_set_1: [60201], weapon_set_2: [60202], weapon_set_3: [], ascendancy: [59822, 8415] },
+    ],
+    eval: {
+      headline: {
+        full_dps: 168420.5,
+        total_dps: 152000,
+        combined_dps: 168420.5,
+        life: 3200,
+        energy_shield: 1400,
+        mana: 900,
+        total_ehp: 44120,
+        phys_max_hit: 10840,
+        fire_max_hit: 26900,
+        cold_max_hit: 26900,
+        lightning_max_hit: 26900,
+        chaos_max_hit: 11200,
+        fire_res: 76,
+        cold_res: 75,
+        lightning_res: 78,
+        chaos_res: 75,
+        spirit_unreserved: 24,
+        mana_unreserved: 412,
+        mana_regen: 48,
+        life_regen: 120,
+        str: 40,
+        dex: 50,
+        int: 210,
+        crit_chance: 35,
+        crit_multi: 320,
+      },
+    },
+    audit: {
+      passed: true,
+      engine_unverified: false,
+      profile: 'balanced',
+      milestone: 'endgame',
+      tree_legality: { legal: true, violations: [] },
+      pass1_coverage: { passed: true, total_passives: 6, total_items: 1, total_gems: 1, core_mechanics: [], passive_issues: [], item_issues: [], gem_issues: [] },
+      pass2_config: {
+        passed: true,
+        headline_min_uptime: 0.7,
+        claims: [{ var: 'usePowerCharges', source_kind: 'gem', source_id: 'ProfaneRitual', uptime: 0.9, included_in_headline: true }],
+        conditional_reviews: [],
+      },
+      pass3_starter_gear: { passed: true, item_level: 82, affix_count: 4, generated_items: [], build_enablers_declared: 0 },
+      pass4_survivability: {
+        passed: true,
+        max_hits: [
+          { damage_type: 'physical', max_hit: 10840, floor: 8000, passed: true, max_hit_to_enemy_damage_ratio: 3.39, enemy_damage: 3200 },
+          { damage_type: 'fire', max_hit: 26900, floor: 20000, passed: true },
+          { damage_type: 'cold', max_hit: 26900, floor: 20000, passed: true },
+          { damage_type: 'lightning', max_hit: 26900, floor: 20000, passed: true },
+          { damage_type: 'chaos', max_hit: 11200, floor: 8000, passed: true },
+        ],
+        ailment_answers: [],
+      },
+      pass5_resources: { passed: true, weapon_sets: [] },
+      pass6_playability: {
+        passed: true,
+        clear_buttons: 1,
+        max_clear_buttons: 2,
+        active_combat_buttons: 2,
+        max_active_combat_buttons: 4,
+        skills: [{ label: 'Bonestorm', declared_role: 'CLEAR_PRIMARY', is_persistent_gem: false }],
+      },
+      findings: [],
+    },
+    deaths: [{ timestamp_utc: '2026-12-13T10:00:00Z', damage_type: 'physical', kind: 'hit', source: 'Boss Slam' }],
+    loot_evals: [{ id: 'eval-1', item_name: 'Storm Wand', verdict: 'upgrade', dps_delta_pct: 7.4 }],
+  };
+  return {
+    health: { ok: true, pob2_rev: 'abc1234', skilltree_rev: 'def5678', active_character: character.slug, server_version: '0.1.0' },
+    characters: { active_slug: character.slug, characters: [character] },
+    geometry,
+    overview,
+  };
+}
+
+function bruteHitTestNode(nodes, wx, wy, scale, spritesReady) {
+  let best = null;
+  let bestDistSq = Infinity;
+  const minHitPx = 10 / Math.max(0.01, scale);
+  for (const node of nodes) {
+    if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) continue;
+    const hitR = spritesReady
+      ? Math.max(resolveNodeSpriteDimensions(node).frameRadius * 1.08, minHitPx)
+      : Math.max(getNodeVisualSpec(node.kind).radius * 1.45, minHitPx);
+    const dx = wx - node.x;
+    const dy = wy - node.y;
+    const dSq = dx * dx + dy * dy;
+    if (dSq <= hitR * hitR && dSq < bestDistSq) {
+      bestDistSq = dSq;
+      best = node;
+    }
+  }
+  return best;
+}
+
+function bruteFilterTreeNodes(nodes, query, limit = 25) {
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return { matchedIds: new Set(), results: [] };
+  const scored = [];
+  for (const node of nodes) {
+    const name = (node.name || '').toLowerCase();
+    const idStr = String(node.id);
+    const stringId = (node.string_id || '').toLowerCase();
+    const statsJoined = (node.stats || []).join(' ').toLowerCase();
+    const recipeJoined = (node.anoint_recipe || []).join(' ').toLowerCase();
+    let score = 0;
+    if (idStr === q) score = 100;
+    else if (name === q) score = 95;
+    else if (name.startsWith(q)) score = 80;
+    else if (name.includes(q)) score = 60;
+    else if (statsJoined.includes(q)) score = 40;
+    else if (recipeJoined.includes(q) || stringId.includes(q)) score = 25;
+    if (score > 0) {
+      if (node.kind === 'keystone') score += 8;
+      else if (node.kind === 'notable') score += 5;
+      scored.push({ node, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.node.id - b.node.id);
+  return {
+    matchedIds: new Set(scored.map((s) => s.node.id)),
+    results: scored.slice(0, limit).map((s) => s.node),
+  };
+}
+
+const testFixture = buildTestFixture();
 
 test('Syntax check: every .js and .mjs file under web/ passes node --check', () => {
   const files = [
-    path.join(__dirname, 'core.js'),
-    path.join(__dirname, 'api.js'),
-    path.join(__dirname, 'companion_api.js'),
-    path.join(__dirname, 'tree-sprite-spec.js'),
-    path.join(__dirname, 'tree-spatial.js'),
-    path.join(__dirname, 'tree-sprites.js'),
-    path.join(__dirname, 'tree-scene.js'),
-    path.join(__dirname, 'tree-canvas.js'),
-    path.join(__dirname, 'app.js'),
-    path.join(__dirname, 'ui.test.mjs'),
+    ...fs
+      .readdirSync(__dirname)
+      .filter((f) => f.endsWith('.js') || f.endsWith('.mjs'))
+      .map((f) => path.join(__dirname, f)),
     ...fs
       .readdirSync(path.join(__dirname, 'panels'))
       .filter((f) => f.endsWith('.js'))
@@ -109,30 +305,29 @@ test('Syntax check: every .js and .mjs file under web/ passes node --check', () 
   }
 });
 
-test('mock_fixture.json strictly conforms to §6.13 geometry, overview, audit, and Witch/Blood Mage data', () => {
-  const errors = validateSection613PayloadShape(mockFixture);
-  assert.deepEqual(errors, [], `Schema errors: ${errors.join('; ')}`);
+test('Test fixture covers all 10 node kinds, curved orbital edges, milestones, and overview shape', () => {
+  const kinds = new Set(testFixture.geometry.nodes.map((n) => n.kind));
+  for (const kind of VALID_NODE_KINDS) {
+    assert.ok(kinds.has(kind), `missing node kind ${kind}`);
+  }
+  assert.equal(testFixture.geometry.class, 'Witch');
+  assert.equal(testFixture.geometry.ascendancy, 'Witch2');
+  assert.equal(testFixture.geometry.class_start_node_id, 54447);
+  assert.equal(testFixture.geometry.ascendancy_start_node_id, 59822);
+  assert.ok(testFixture.geometry.edges.some((e) => e.orbit_x !== null && e.orbit_y !== null));
 
-  assert.equal(mockFixture.geometry.class, 'Witch');
-  assert.equal(mockFixture.geometry.ascendancy, 'Witch2');
-  assert.equal(mockFixture.geometry.class_start_node_id, 54447);
-  assert.equal(mockFixture.geometry.ascendancy_start_node_id, 59822);
-  assert.ok(mockFixture.geometry.nodes.length >= 150);
-  assert.ok(mockFixture.geometry.edges.some((e) => e.orbit_x !== null && e.orbit_y !== null));
-
-  const milestoneNames = mockFixture.overview.staged_milestones.map((m) => m.milestone);
+  const milestoneNames = testFixture.overview.staged_milestones.map((m) => m.milestone);
   assert.deepEqual(milestoneNames, MILESTONES_ORDER);
-  assert.ok(mockFixture.overview.audit && mockFixture.overview.audit.passed === true);
-  assert.ok(mockFixture.overview.deaths.length >= 1);
-  assert.ok(mockFixture.overview.loot_evals.length >= 1);
+  assert.ok(testFixture.overview.audit && testFixture.overview.audit.passed === true);
+  assert.ok(testFixture.overview.deaths.length >= 1);
+  assert.ok(testFixture.overview.loot_evals.length >= 1);
 });
 
 test('Geometry math: bounds, curved orbital arcs, degenerate fallbacks, camera zoom & hit-testing', () => {
-  const bounds = computeTreeBounds(mockFixture.geometry.nodes);
-  assert.equal(bounds.min_x, mockFixture.geometry.bounds.min_x);
-  assert.equal(bounds.max_y, mockFixture.geometry.bounds.max_y);
+  const bounds = computeTreeBounds(testFixture.geometry.nodes);
+  assert.equal(bounds.min_x, testFixture.geometry.bounds.min_x);
+  assert.equal(bounds.max_y, testFixture.geometry.bounds.max_y);
 
-  // Valid orbital arc on circle centered at (0, 0), radius 100
   const nA = { id: 1, x: 100, y: 0 };
   const nB = { id: 2, x: 0, y: 100 };
   const arc = computeOrbitArcGeometry(nA, nB, { from: 1, to: 2, orbit: 3, orbit_x: 0, orbit_y: 0 });
@@ -141,25 +336,21 @@ test('Geometry math: bounds, curved orbital arcs, degenerate fallbacks, camera z
   assert.ok(arc.sweepAngle <= Math.PI);
   assert.equal(arc.anticlockwise, false);
 
-  // Shorter arc going clockwise (-90deg)
   const nC = { id: 3, x: 0, y: -100 };
   const arcCCW = computeOrbitArcGeometry(nA, nC, { from: 1, to: 3, orbit: 3, orbit_x: 0, orbit_y: 0 });
   assert.equal(arcCCW.type, 'arc');
   assert.equal(arcCCW.anticlockwise, true);
 
-  // Real curved edge from mock_fixture.json
-  const curvedEdge = mockFixture.geometry.edges.find((e) => e.orbit_x !== null && e.orbit_y !== null);
-  const nodeMap = new Map(mockFixture.geometry.nodes.map((n) => [n.id, n]));
+  const curvedEdge = testFixture.geometry.edges.find((e) => e.orbit_x !== null && e.orbit_y !== null);
+  const nodeMap = new Map(testFixture.geometry.nodes.map((n) => [n.id, n]));
   const realArc = computeOrbitArcGeometry(nodeMap.get(curvedEdge.from), nodeMap.get(curvedEdge.to), curvedEdge);
   assert.equal(realArc.type, 'arc');
   assert.ok(realArc.radius > 10);
 
-  // Degenerate / collinear / null orbit fallbacks must return straight line
   assert.equal(computeOrbitArcGeometry(nA, nB, { orbit_x: null, orbit_y: null }).type, 'line');
   assert.equal(computeOrbitArcGeometry(nA, { id: 4, x: -100, y: 0 }, { orbit_x: 0, orbit_y: 0 }).type, 'line');
   assert.equal(computeOrbitArcGeometry(nA, { id: 5, x: 500, y: 0 }, { orbit_x: 0, orbit_y: 0 }).type, 'line');
 
-  // Camera zoom pins world coordinate under cursor
   const cam0 = fitBoundsCamera(bounds, 1000, 800, 60);
   const cursorScreen = { x: 320, y: 240 };
   const worldBefore = screenToWorld(cursorScreen.x, cursorScreen.y, cam0);
@@ -170,13 +361,12 @@ test('Geometry math: bounds, curved orbital arcs, degenerate fallbacks, camera z
   const backScreen = worldToScreen(worldAfter.x, worldAfter.y, cam1);
   assert.ok(Math.abs(backScreen.x - cursorScreen.x) < 1e-6);
 
-  // Hit-testing finds start node
+  const spatial = createNodeSpatialIndex(testFixture.geometry.nodes, 256);
   const startNode = nodeMap.get(54447);
-  const hit = hitTestNode(mockFixture.geometry.nodes, startNode.x + 2, startNode.y - 2, 0.1);
+  const hit = querySpatialHitNode(spatial, startNode.x + 2, startNode.y - 2, 0.1, false);
   assert.equal(hit?.id, 54447);
-  assert.equal(hitTestNode(mockFixture.geometry.nodes, 999999, 999999, 0.1), null);
+  assert.equal(querySpatialHitNode(spatial, 999999, 999999, 0.1, false), null);
 
-  // All 10 §6.13 node kinds have distinct visual descriptors
   for (const kind of VALID_NODE_KINDS) {
     const spec = getNodeVisualSpec(kind);
     assert.ok(spec.radius > 0 && spec.shape && spec.label);
@@ -187,31 +377,29 @@ test('Live vs Planned diff, milestone scrubbing, allocation colors, and preview 
   const diffNull = computeLivePlannedDiff(null);
   assert.equal(diffNull.available, false);
 
-  const diff = computeLivePlannedDiff(mockFixture.overview.live_tree_diff);
+  const diff = computeLivePlannedDiff(testFixture.overview.live_tree_diff);
   assert.equal(diff.available, true);
   assert.ok(diff.onlyInPlanned.has(57513));
   assert.ok(diff.onlyInLive.has(22419));
 
-  // Scrub milestone slider from act1 to endgame
-  const act1View = getMilestoneViewState(mockFixture.overview, 'act1');
+  const act1View = getMilestoneViewState(testFixture.overview, 'act1');
   assert.equal(act1View.isScrubbed, true);
   assert.equal(act1View.level, 16);
   assert.ok(act1View.set0.has(51184));
   assert.ok(!act1View.set0.has(57513));
 
-  const endgameView = getMilestoneViewState(mockFixture.overview, 'endgame');
+  const endgameView = getMilestoneViewState(testFixture.overview, 'endgame');
   assert.equal(endgameView.isScrubbed, false);
   assert.ok(endgameView.set0.has(57513));
 
-  // Color allocation checks: Set 0 (gold), WS1 (crimson), WS2 (cyan), WS3 (violet), Anointed, Diff
   const allocSet0 = resolveNodeAllocation(51184, endgameView, { classStartId: 54447 });
   assert.equal(allocSet0.color, NODE_COLORS.set0);
 
-  const ws1Id = mockFixture.overview.tree_state.weapon_set_1[0];
+  const ws1Id = testFixture.overview.tree_state.weapon_set_1[0];
   const allocWs1 = resolveNodeAllocation(ws1Id, endgameView, { classStartId: 54447 });
   assert.equal(allocWs1.color, NODE_COLORS.ws1);
 
-  const ws2Id = mockFixture.overview.tree_state.weapon_set_2[0];
+  const ws2Id = testFixture.overview.tree_state.weapon_set_2[0];
   const allocWs2 = resolveNodeAllocation(ws2Id, endgameView, { classStartId: 54447 });
   assert.equal(allocWs2.color, NODE_COLORS.ws2);
 
@@ -232,7 +420,6 @@ test('Live vs Planned diff, milestone scrubbing, allocation colors, and preview 
   assert.equal(allocDiffRespec.diffState, 'removed_live');
   assert.equal(allocDiffRespec.color, NODE_COLORS.diffRespec);
 
-  // Preview staging builders
   const pendingAdd = new Map([[999, { id: 999, weapon_set: 2, attribute: 'int' }]]);
   const pendingRemove = new Set([ws1Id]);
   const previewReq = buildEvalPreviewRequest(pendingAdd, pendingRemove, 'endgame');
@@ -242,24 +429,25 @@ test('Live vs Planned diff, milestone scrubbing, allocation colors, and preview 
     milestone: 'endgame',
   });
 
-  const savePayload = buildEffectiveTreePayload(mockFixture.overview.tree_state, pendingAdd, pendingRemove, 'endgame');
+  const savePayload = buildEffectiveTreePayload(testFixture.overview.tree_state, pendingAdd, pendingRemove, 'endgame');
   assert.ok(savePayload.weapon_set_2.includes(999));
   assert.ok(!savePayload.weapon_set_1.includes(ws1Id));
   assert.ok(savePayload.attributes.int.includes(999));
 });
 
 test('Search filtering, tooltip formatters, escaping, and verdict badges', () => {
-  const search = filterTreeNodes(mockFixture.geometry.nodes, 'Eldritch');
+  const prepared = prepareTreeGeometry(testFixture.geometry);
+  const search = filterPreparedTreeNodes(prepared.preparedNodes, 'Eldritch');
   assert.ok(search.matchedIds.has(57513));
   assert.equal(search.results[0].id, 57513);
 
-  const statSearch = filterTreeNodes(mockFixture.geometry.nodes, 'Recoup');
+  const statSearch = filterPreparedTreeNodes(prepared.preparedNodes, 'Recoup');
   assert.ok(statSearch.matchedIds.size >= 1);
 
   assert.equal(cleanStatText('[EnergyShield|Energy Shield]'), 'Energy Shield');
   assert.deepEqual(formatAnointRecipe(['LiquidEnvy', 'DilutedLiquidGreed']), ['Liquid Envy', 'Diluted Liquid Greed']);
 
-  const nodeMap = new Map(mockFixture.geometry.nodes.map((n) => [n.id, n]));
+  const nodeMap = new Map(testFixture.geometry.nodes.map((n) => [n.id, n]));
   const constraints = formatUnlockConstraints([8415], nodeMap);
   assert.equal(constraints[0], 'Requires node: Sanguimancy (#8415)');
 
@@ -271,22 +459,21 @@ test('Search filtering, tooltip formatters, escaping, and verdict badges', () =>
   assert.deepEqual(formatVerdictBadge('warning'), { text: 'WARNING', tone: 'warn' });
   assert.deepEqual(formatVerdictBadge('downgrade'), { text: 'DOWNGRADE', tone: 'bad' });
 
-  const parsed = parseRawItemHeader(mockFixture.overview.spec.items[0].raw);
+  const parsed = parseRawItemHeader(testFixture.overview.spec.items[0].raw);
   assert.equal(parsed.rarity, 'RARE');
   assert.equal(parsed.title, 'Bloodspike Spire');
   assert.equal(parsed.baseName, 'Attuned Wand');
   assert.equal(getFallbackFloors('balanced', 'endgame').phys, 8000);
 });
 
-test('Bootstrap detection & 3-mode API client conformance to §6.13', async () => {
-  // 1. Offline mode detection and zero fetch calls
+test('Bootstrap detection & live/offline API client conformance', async () => {
   const offlineWin = {
     __POE2LAB_BOOTSTRAP__: {
       offline: true,
-      characters: mockFixture.characters.characters,
-      active_slug: mockFixture.characters.active_slug,
-      geometry: mockFixture.geometry,
-      overview: mockFixture.overview,
+      characters: testFixture.characters.characters,
+      active_slug: testFixture.characters.active_slug,
+      geometry: testFixture.geometry,
+      overview: testFixture.overview,
     },
     location: { search: '' },
   };
@@ -315,17 +502,6 @@ test('Bootstrap detection & 3-mode API client conformance to §6.13', async () =
   await assert.rejects(() => offlineApi.evalPreview('witch-bloodmage-sanguine', {}), (err) => err instanceof ApiError && err.code === 'OFFLINE_READ_ONLY');
   await assert.rejects(() => offlineApi.saveTree('witch-bloodmage-sanguine', {}), (err) => err instanceof ApiError && err.code === 'OFFLINE_READ_ONLY');
 
-  // 2. Demo mode detection & local fixture operations
-  const demoDet = detectBootstrapMode({ location: { search: '?demo=1' } });
-  assert.equal(demoDet.mode, 'demo');
-  const demoApi = createApiClient({ mode: 'demo', demoFixtureData: mockFixture });
-  const demoPreview = await demoApi.evalPreview('witch-bloodmage-sanguine', {
-    add_nodes: [{ id: 13511, weapon_set: 1 }],
-    remove_nodes: [],
-  });
-  assert.equal(demoPreview.legal, false); // Jewel socket in WS1 must fail legality rule 2
-
-  // 3. Live mode exact §6.13 URL / method / body verification
   const liveDet = detectBootstrapMode({ location: { search: '' } });
   assert.equal(liveDet.mode, 'live');
 
@@ -530,12 +706,11 @@ test('Official tree sprite spec & offline base64 atlas store resolve frames, ico
   assert.equal(store.hasCoreReady(), true);
   assert.equal(store.getSprite('frame', 'frame:NotableFrameAllocated')?.w, 76);
   assert.equal(store.getSkillSprite({ kind: 'notable' }, 'Art/test.png', true)?.w, 49);
-  assert.ok(
-    collectRequiredAtlasNames(
-      { backgrounds: { center: { atlas: 'background-witch' }, ascendancies: plates } },
-      { isOffline: false }
-    ).includes('background-witch')
+  const split = splitRequiredAtlasNames(
+    { backgrounds: { center: { atlas: 'background-witch' }, ascendancies: plates } },
+    { isOffline: false }
   );
+  assert.ok(split.priority.concat(split.deferred).includes('background-witch'));
 });
 
 test('Panel formatting helpers: human ascendancy names, skill roles, weapon sets, gear mod stripping, pluralization, and Pass 0 blocked state', () => {
@@ -607,13 +782,13 @@ test('Panel formatting helpers: human ascendancy names, skill roles, weapon sets
 
   const statsBox = { innerHTML: '' };
   const statsPanel = mountStatsPanel(statsBox);
-  statsPanel.render(mockFixture.overview);
+  statsPanel.render(testFixture.overview);
   assert.ok(statsBox.innerHTML.includes('1 claim'));
   assert.equal(statsBox.innerHTML.includes('1 claims'), false);
   assert.ok(statsBox.innerHTML.includes('3.39× vs hit'));
 
   const pass0FailOverview = {
-    ...mockFixture.overview,
+    ...testFixture.overview,
     audit: {
       passed: false,
       engine_unverified: false,
@@ -650,18 +825,16 @@ test('Panel formatting helpers: human ascendancy names, skill roles, weapon sets
 });
 
 test('Spatial hash grid hit-test parity, precomputed search index, atlas priority, and deduplicated offline bootstrap', async () => {
-  const nodes = mockFixture.geometry.nodes;
+  const nodes = testFixture.geometry.nodes;
   const spatial = createNodeSpatialIndex(nodes, 256);
 
   for (const scale of [0.03, 0.08, 0.22]) {
     for (const spritesReady of [false, true]) {
-      for (const node of nodes.slice(0, 60)) {
+      for (const node of nodes) {
         for (const [dx, dy] of [[0, 0], [8, -6], [-12, 11]]) {
           const wx = node.x + dx;
           const wy = node.y + dy;
-          const expected = spritesReady
-            ? hitTestSpriteNode(nodes, wx, wy, scale, true)
-            : hitTestNode(nodes, wx, wy, scale);
+          const expected = bruteHitTestNode(nodes, wx, wy, scale, spritesReady);
           const actual = querySpatialHitNode(spatial, wx, wy, scale, spritesReady);
           assert.equal(actual?.id ?? null, expected?.id ?? null);
         }
@@ -670,9 +843,9 @@ test('Spatial hash grid hit-test parity, precomputed search index, atlas priorit
     }
   }
 
-  const prepared = prepareTreeGeometry(mockFixture.geometry);
+  const prepared = prepareTreeGeometry(testFixture.geometry);
   for (const q of ['Eldritch', 'Recoup', '54447', 'Liquid', 'nonexistent_xyz']) {
-    const linear = filterTreeNodes(nodes, q, 20);
+    const linear = bruteFilterTreeNodes(nodes, q, 20);
     const fast = filterPreparedTreeNodes(prepared.preparedNodes, q, 20);
     assert.deepEqual(
       fast.results.map((n) => n.id),
@@ -704,9 +877,9 @@ test('Spatial hash grid hit-test parity, precomputed search index, atlas priorit
     pob2_rev: 'abc1234',
     skilltree_rev: 'def5678',
     active_slug: 'witch-bloodmage-sanguine',
-    characters: mockFixture.characters.characters,
-    geometries: { 'Witch:Witch2': mockFixture.geometry },
-    overviews: { 'witch-bloodmage-sanguine': mockFixture.overview },
+    characters: testFixture.characters.characters,
+    geometries: { 'Witch:Witch2': testFixture.geometry },
+    overviews: { 'witch-bloodmage-sanguine': testFixture.overview },
   };
   const dedupApi = createApiClient({
     mode: 'offline',
@@ -719,9 +892,9 @@ test('Spatial hash grid hit-test parity, precomputed search index, atlas priorit
   const health = await dedupApi.getHealth();
   assert.equal(health.skilltree_rev, 'def5678');
   const geom = await dedupApi.getTreeGeometry('Witch', 'Witch2');
-  assert.equal(geom, mockFixture.geometry);
+  assert.equal(geom, testFixture.geometry);
   const ov = await dedupApi.getOverview('witch-bloodmage-sanguine');
-  assert.equal(ov.eval.headline.full_dps, mockFixture.overview.eval.headline.full_dps);
+  assert.equal(ov.eval.headline.full_dps, testFixture.overview.eval.headline.full_dps);
   assert.equal(fetchCalls, 0);
 });
 
@@ -753,7 +926,7 @@ test('Roving focus index navigation and dialog backdrop hit-testing behave corre
   assert.equal(isPointerOutsideRect(null, 0, 0), false);
 
   const statsBox = { innerHTML: '' };
-  const overviewWithPartial = structuredClone(mockFixture.overview);
+  const overviewWithPartial = structuredClone(testFixture.overview);
   overviewWithPartial.audit.pass1_coverage.passive_issues = [
     { node_id: 42, name: 'Test Node', unparsed_lines: [], partial_lines: [{ line: '+10% test mod', extra: 'if recent' }] },
   ];
@@ -764,14 +937,13 @@ test('Roving focus index navigation and dialog backdrop hit-testing behave corre
   assert.ok(!statsBox.innerHTML.includes('[object Object]'));
 });
 
-test('Companion SSE state reducer, banner/upstream/death formatters, and live vs demo/offline client isolation', async () => {
+test('Companion SSE state reducer, banner/upstream/death formatters, and live vs offline client isolation', async () => {
   assert.equal(COMPANION_SSE_EVENTS.length, 8);
 
   let state = createDefaultCompanionState();
   assert.equal(hasCompanionAlert(state), false);
   assert.equal(getCompanionIndicator(state, 'open', 'live').label, 'Idle');
   assert.equal(getCompanionIndicator(state, 'open', 'offline').label, 'Offline');
-  assert.equal(getCompanionIndicator(state, 'open', 'demo').label, 'Demo');
 
   state = applyCompanionSseEvent(state, 'companion_state', {
     companion_mode: true,
@@ -876,33 +1048,31 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
   assert.ok(qualHtml.includes('gem full +6 (200→206)'));
   assert.ok(qualHtml.includes('Unparsed 3→1'));
 
-  for (const nonLiveMode of ['demo', 'offline']) {
-    let fetchCount = 0;
-    let sseCount = 0;
-    const client = createCompanionClient({
-      mode: nonLiveMode,
-      fetchFn: async () => {
-        fetchCount += 1;
-        throw new Error('unexpected fetch in non-live mode');
-      },
-      EventSourceCtor: class UnexpectedEventSource {
-        constructor() {
-          sseCount += 1;
-          throw new Error('unexpected EventSource in non-live mode');
-        }
-      },
-    });
-    const sub = client.subscribe({ onEvent: () => {} });
-    sub.close();
-    const st = await client.getStatus();
-    assert.equal(st.companion_mode, false);
-    const up = await client.getUpstreamStatus();
-    assert.equal(up.update_available, false);
-    await assert.rejects(() => client.updateCompanion({ watch_enabled: true }), (err) => err instanceof ApiError && err.code === 'COMPANION_LIVE_ONLY');
-    await assert.rejects(() => client.shutdownSession(), (err) => err instanceof ApiError && err.code === 'COMPANION_LIVE_ONLY');
-    assert.equal(fetchCount, 0);
-    assert.equal(sseCount, 0);
-  }
+  let fetchCount = 0;
+  let sseCount = 0;
+  const offlineClient = createCompanionClient({
+    mode: 'offline',
+    fetchFn: async () => {
+      fetchCount += 1;
+      throw new Error('unexpected fetch in offline mode');
+    },
+    EventSourceCtor: class UnexpectedEventSource {
+      constructor() {
+        sseCount += 1;
+        throw new Error('unexpected EventSource in offline mode');
+      }
+    },
+  });
+  const offSub = offlineClient.subscribe({ onEvent: () => {} });
+  offSub.close();
+  const st = await offlineClient.getStatus();
+  assert.equal(st.companion_mode, false);
+  const up = await offlineClient.getUpstreamStatus();
+  assert.equal(up.update_available, false);
+  await assert.rejects(() => offlineClient.updateCompanion({ watch_enabled: true }), (err) => err instanceof ApiError && err.code === 'COMPANION_LIVE_ONLY');
+  await assert.rejects(() => offlineClient.shutdownSession(), (err) => err instanceof ApiError && err.code === 'COMPANION_LIVE_ONLY');
+  assert.equal(fetchCount, 0);
+  assert.equal(sseCount, 0);
 
   const calls = [];
   let createdEs = null;

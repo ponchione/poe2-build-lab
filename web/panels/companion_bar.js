@@ -2,7 +2,7 @@
  * Live Companion header trigger, anchored control popover, share-code banner, and SSE workbench bridge.
  */
 
-import { escapeHtml } from '../core.js';
+import { escapeHtml, isPointerOutsideRect } from '../core.js';
 import {
   applyCompanionSseEvent,
   createCompanionClient,
@@ -153,10 +153,7 @@ export function mountCompanionControls({
 
   if (shutdownDialog && typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
     let pressedOut = false;
-    const isOut = (e) => {
-      const r = shutdownDialog.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
+    const isOut = (e) => isPointerOutsideRect(shutdownDialog.getBoundingClientRect(), e.clientX, e.clientY);
     shutdownDialog.addEventListener('pointerdown', (e) => { pressedOut = isOut(e); });
     shutdownDialog.addEventListener('pointerup', (e) => { if (pressedOut && isOut(e)) shutdownDialog.close(); pressedOut = false; });
   }
@@ -306,7 +303,6 @@ export function mountCompanionControls({
 
   render();
   return {
-    getState: () => status,
     setState,
     applyEvent(eventName, payload) {
       status = applyCompanionSseEvent(status, eventName, payload);

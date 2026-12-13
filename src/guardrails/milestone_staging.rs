@@ -22,10 +22,7 @@ pub fn canonical_milestone_index(milestone: &str) -> Option<usize> {
 }
 
 pub fn canonical_milestone_rank(milestone: &str) -> usize {
-    CANONICAL_MILESTONES
-        .iter()
-        .position(|&m| m == milestone)
-        .unwrap_or(usize::MAX)
+    canonical_milestone_index(milestone).unwrap_or(usize::MAX)
 }
 
 /// How a milestone's `BuildSpec` was produced during staging.
@@ -153,7 +150,7 @@ fn derive_milestone_variant_inner(
         target_spec.meta.milestone.trim()
     };
 
-    if let Some(base_path) = base_spec_path
+    let (source, spec) = if let Some(base_path) = base_spec_path
         && let Some(override_path) = find_sibling_override(base_path, &milestone_profile.name)
     {
         let ov = BuildSpecOverride::from_file(&override_path).with_context(|| {
@@ -231,87 +228,70 @@ fn derive_milestone_variant_inner(
             spec = derived;
         }
 
-        let ctx = milestone_profile.to_milestone_context();
-        let (_, tree_validation) = validate_tree_inferred(graph, &spec, &ctx, strict_ws_pool);
-        return Ok(StagedMilestoneSpec {
-            index: stage_index,
-            milestone: milestone_profile.name.clone(),
-            level: spec.character.level,
-            source: MilestoneVariantSource::OverrideFile(override_path.display().to_string()),
+        (
+            MilestoneVariantSource::OverrideFile(override_path.display().to_string()),
             spec,
-            tree_validation,
-        });
-    }
-
-    if milestone_profile.name == target_milestone {
+        )
+    } else if milestone_profile.name == target_milestone {
         let mut spec = target_spec.clone();
         spec.meta.milestone = milestone_profile.name.clone();
-        let ctx = milestone_profile.to_milestone_context();
-        let (_, tree_validation) = validate_tree_inferred(graph, &spec, &ctx, strict_ws_pool);
-        return Ok(StagedMilestoneSpec {
-            index: stage_index,
-            milestone: milestone_profile.name.clone(),
-            level: spec.character.level,
-            source: MilestoneVariantSource::TargetSpec,
-            spec,
-            tree_validation,
-        });
-    }
-
-    let derived_opts = if tree_only {
-        DerivePrefixOptions::tree_only(None)
+        (MilestoneVariantSource::TargetSpec, spec)
     } else {
-        DerivePrefixOptions::all()
+        let derived_opts = if tree_only {
+            DerivePrefixOptions::tree_only(None)
+        } else {
+            DerivePrefixOptions::all()
+        };
+        let derived = build_derived_prefix_spec_with_options(
+            target_spec,
+            milestone_profile,
+            guardrail_profile,
+            starter_profiles,
+            graph,
+            index,
+            db,
+            strict_ws_pool,
+            derived_opts,
+        )?;
+        (MilestoneVariantSource::DerivedPrefix, derived)
     };
-    let derived = build_derived_prefix_spec_with_options(
-        target_spec,
-        milestone_profile,
-        guardrail_profile,
-        starter_profiles,
-        graph,
-        index,
-        db,
-        strict_ws_pool,
-        derived_opts,
-    )?;
 
     let ctx = milestone_profile.to_milestone_context();
-    let (_, tree_validation) = validate_tree_inferred(graph, &derived, &ctx, strict_ws_pool);
-
+    let (_, tree_validation) = validate_tree_inferred(graph, &spec, &ctx, strict_ws_pool);
     Ok(StagedMilestoneSpec {
         index: stage_index,
         milestone: milestone_profile.name.clone(),
-        level: derived.character.level,
-        source: MilestoneVariantSource::DerivedPrefix,
-        spec: derived,
+        level: spec.character.level,
+        source,
+        spec,
         tree_validation,
     })
+}
+
+/// Returns true if a sibling `<stem>.<milestone>.toml/.json` or `spec.<milestone>.toml/.json`
+/// override file exists alongside `spec_path`.
+pub fn has_sibling_milestone_override(spec_path: &Path, milestone: &str) -> bool {
+    find_sibling_override(spec_path, milestone).is_some()
 }
 
 pub(crate) fn find_sibling_override(base_path: &Path, milestone: &str) -> Option<PathBuf> {
     let parent = base_path.parent()?;
     let stem = base_path.file_stem().and_then(|s| s.to_str());
-    if let Some(s) = stem.filter(|s| !s.is_empty()) {
-        let toml_path = parent.join(format!("{s}.{milestone}.toml"));
-        if toml_path.is_file() {
-            return Some(toml_path);
-        }
-        let json_path = parent.join(format!("{s}.{milestone}.json"));
-        if json_path.is_file() {
-            return Some(json_path);
-        }
-    }
-    if stem != Some("spec") {
-        let toml_path = parent.join(format!("spec.{milestone}.toml"));
-        if toml_path.is_file() {
-            return Some(toml_path);
-        }
-        let json_path = parent.join(format!("spec.{milestone}.json"));
-        if json_path.is_file() {
-            return Some(json_path);
-        }
-    }
-    None
+    let find_for = |prefix: &str| {
+        ["toml", "json"]
+            .into_iter()
+            .map(|ext| parent.join(format!("{prefix}.{milestone}.{ext}")))
+            .find(|p| p.is_file())
+    };
+    stem.filter(|s| !s.is_empty())
+        .and_then(find_for)
+        .or_else(|| {
+            if stem != Some("spec") {
+                find_for("spec")
+            } else {
+                None
+            }
+        })
 }
 
 #[cfg(test)]

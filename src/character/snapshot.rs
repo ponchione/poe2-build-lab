@@ -19,9 +19,10 @@ use crate::eval::{EvalOptions, UpstreamPins, evaluate_loaded_with_supervisor};
 use crate::pob::{EvalRequestOptions, PobSupervisor};
 use crate::tree::PassiveGraph;
 
+use super::jsonl::{append_jsonl_record, count_jsonl_records, read_jsonl_records};
 use super::store::{
-    character_dir, count_jsonl_records, current_utc_iso8601, load_character,
-    resolve_ascendancy_for_class, resolve_character_slug, save_character, validate_slug,
+    character_dir, current_utc_iso8601, load_character, resolve_ascendancy_for_class,
+    resolve_character_slug, save_character, validate_slug,
 };
 
 const SNAPSHOT_VALIDATE_EVAL_OPTS: EvalRequestOptions<'static> = EvalRequestOptions {
@@ -383,14 +384,7 @@ pub fn save_snapshot_with_supervisor(
         note,
     };
 
-    let line = serde_json::to_string(&entry).context("failed to serialize SnapshotEntry")?;
-    let mut index_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&index_path)
-        .with_context(|| format!("failed to open {} for append", index_path.display()))?;
-    writeln!(index_file, "{line}")
-        .with_context(|| format!("failed to append snapshot index {}", index_path.display()))?;
+    append_jsonl_record(&index_path, &entry, "SnapshotEntry")?;
 
     let mut level_updated = false;
     if spec.character.level > profile.current_level {
@@ -735,26 +729,7 @@ fn load_snapshot_buildspec(
 }
 
 fn read_snapshot_entries(index_path: &Path) -> Result<Vec<SnapshotEntry>> {
-    if !index_path.is_file() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(index_path)
-        .with_context(|| format!("failed to read {}", index_path.display()))?;
-    raw.lines()
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            let trimmed = line.trim();
-            (!trimmed.is_empty()).then(|| {
-                serde_json::from_str(trimmed).with_context(|| {
-                    format!(
-                        "failed to parse snapshot index line {} in {}",
-                        idx + 1,
-                        index_path.display()
-                    )
-                })
-            })
-        })
-        .collect()
+    read_jsonl_records(index_path, "snapshot index")
 }
 
 fn count_allocated_non_start_passives(spec: &BuildSpec, class_start: u32) -> usize {

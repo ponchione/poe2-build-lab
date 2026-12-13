@@ -220,7 +220,7 @@ primitives:
 
   - id: workbench-ui
     layer: L4
-    summary: Loopback Axum HTTP/REST workbench server, passive tree orbital geometry API, zero-bundler ES6 Canvas frontend, and self-contained offline HTML exporter.
+    summary: Loopback Axum HTTP/REST + live companion SSE server, passive tree orbital geometry & sprite API, zero-bundler ES6 Canvas frontend, desktop launcher, and self-contained offline HTML exporter.
     reversibility: two_way_door
     paths:
       - "src/ui/**"
@@ -232,10 +232,10 @@ primitives:
     invariants:
       - "HTTP server binds strictly to 127.0.0.1 and offloads blocking PoB2 worker calls via tokio::task::spawn_blocking."
       - "web/ remains zero-bundler vanilla ES6 with zero external CDN dependencies and passes node --test web/ui.test.mjs."
-      - "Every /api/* route fetched by web/ exists in src/ui/api.rs, and --export-html produces a valid self-contained offline bundle."
+      - "Every /api/* route fetched by web/api.js and web/companion_api.js is registered in src/ui/server.rs, and --export-html produces a valid self-contained offline bundle."
       - "Web UI work consults .agents/skills/modern-web-guidance/SKILL.md first for HTML/CSS/DOM patterns while keeping ADR-0006 zero-bundler/offline rules authoritative."
     avoid:
-      - "Binding to 0.0.0.0, introducing npm build toolchains or CDN URLs into web/, or drifting REST field names between web/ and src/ui/api.rs."
+      - "Binding to 0.0.0.0, introducing npm build toolchains or CDN URLs into web/, or drifting REST/SSE routes between web/ and src/ui/server.rs."
     adrs: ["ADR-0006"]
 
   - id: cli-mcp

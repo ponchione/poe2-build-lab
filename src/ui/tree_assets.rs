@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
@@ -109,15 +108,6 @@ pub(crate) struct TreeVisualCatalog {
 }
 
 impl TreeVisualCatalog {
-    /// Parse visual metadata from `vendor/poe2-skilltree-export/data.json` on disk.
-    #[allow(dead_code)]
-    pub(crate) fn load_from_data_json(path: &Path, graph: &PassiveGraph) -> Result<Self> {
-        let bytes = fs::read(path)
-            .with_context(|| format!("failed to read passive tree data {}", path.display()))?;
-        Self::from_data_json_bytes(&bytes, graph)
-            .with_context(|| format!("failed to parse passive tree data {}", path.display()))
-    }
-
     /// Parse connections, node/override icons, cluster medallions, and background plates from
     /// raw `vendor/poe2-skilltree-export/data.json` bytes.
     pub(crate) fn from_data_json_bytes(bytes: &[u8], graph: &PassiveGraph) -> Result<Self> {

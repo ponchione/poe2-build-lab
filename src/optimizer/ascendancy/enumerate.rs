@@ -63,9 +63,8 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
             alloc,
             variants,
             remaining,
-            true,
-            Some(gating_variants),
-            Some(locked_variants),
+            gating_variants,
+            locked_variants,
         );
 
         if expansions.is_empty() {

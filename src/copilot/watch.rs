@@ -1,26 +1,25 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::character::store::count_jsonl_records;
+use crate::character::jsonl::{append_jsonl_record, count_jsonl_records, read_jsonl_records};
 use crate::character::{ResolvedSpecTarget, character_dir, resolve_spec_target, validate_slug};
-use crate::config::WorkspacePaths;
+use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::pob::PobSupervisor;
 
-pub use super::clipboard::read_windows_clipboard_raw;
-use super::clipboard::{ClipboardPollEvent, ClipboardPoller};
-pub use super::clipboard_filter::is_poe2_item_clipboard;
-use super::clipboard_filter::{ClipboardPayload, classify_clipboard_payload, starts_with_ascii_ci};
+use super::clipboard::{ClipboardPollEvent, ClipboardPoller, read_windows_clipboard_raw};
+use super::clipboard_filter::{
+    ClipboardPayload, classify_clipboard_payload, is_poe2_item_clipboard, starts_with_ascii_ci,
+};
 
 use super::{
     AttributeDeltas, ItemEvalOptions, ItemEvalReport, ItemEvalSession, ItemInputSource,
     MetricDelta, SpiritDeltas, WeaponSetItemDelta, evaluate_item_with_session,
-    format_unix_secs_utc, normalize_raw_item_text,
+    normalize_raw_item_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,21 +152,7 @@ pub fn default_loot_evals_path(paths: &WorkspacePaths, slug: &str) -> Result<Pat
 
 /// Append a [`LootEvalRecord`] to an explicit JSONL path, creating parent directories if needed.
 pub fn append_loot_eval_to_path(log_path: &Path, record: &LootEvalRecord) -> Result<()> {
-    if let Some(parent) = log_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    let line = serde_json::to_string(record).context("failed to serialize LootEvalRecord")?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .with_context(|| format!("failed to open {} for append", log_path.display()))?;
-    writeln!(file, "{line}")
-        .with_context(|| format!("failed to write loot eval to {}", log_path.display()))?;
-    Ok(())
+    append_jsonl_record(log_path, record, "LootEvalRecord")
 }
 
 /// Append a [`LootEvalRecord`] to `builds/<slug>/loot_evals.jsonl` and return the path.
@@ -183,27 +168,7 @@ pub fn append_loot_eval(
 
 /// Read all [`LootEvalRecord`] entries from an explicit JSONL path.
 pub fn read_loot_evals_from_path(log_path: &Path) -> Result<Vec<LootEvalRecord>> {
-    if !log_path.is_file() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(log_path)
-        .with_context(|| format!("failed to read {}", log_path.display()))?;
-    let mut records = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let rec: LootEvalRecord = serde_json::from_str(trimmed).with_context(|| {
-            format!(
-                "failed to parse LootEvalRecord on line {} of {}",
-                idx + 1,
-                log_path.display()
-            )
-        })?;
-        records.push(rec);
-    }
-    Ok(records)
+    read_jsonl_records(log_path, "LootEvalRecord")
 }
 
 /// Load all [`LootEvalRecord`] entries from `builds/<slug>/loot_evals.jsonl`.
@@ -218,11 +183,7 @@ pub fn build_loot_eval_record(
     raw_text: String,
     report: ItemEvalReport,
 ) -> LootEvalRecord {
-    let unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let timestamp = format_unix_secs_utc(unix_secs);
+    let timestamp = utc_now_iso8601();
     let verdict = classify_item_eval_verdict(&report);
     let (dps_delta_pct, phys_max_hit_delta_pct, ehp_delta_pct) = summarize_headline_pcts(&report);
 
@@ -249,15 +210,10 @@ pub fn build_loot_eval_record(
     }
 }
 
-/// Evaluate a single clipboard snapshot (or explicit `raw_override` for offline tests) against
-/// the target character, logging to `loot_evals.jsonl` if it is a valid PoE 2 item.
-pub fn run_watch_once(
+fn resolve_watch_target(
     paths: &WorkspacePaths,
     opts: &WatchOptions,
-    raw_override: Option<&str>,
-    boot_timeout: Duration,
-    request_timeout: Duration,
-) -> Result<Option<LootEvalRecord>> {
+) -> Result<(ResolvedSpecTarget, String, PathBuf)> {
     let target = resolve_spec_target(paths, None, opts.char_slug.as_deref())?;
     let slug = target
         .slug
@@ -267,6 +223,19 @@ pub fn run_watch_once(
         Some(p) => p.clone(),
         None => default_loot_evals_path(paths, &slug)?,
     };
+    Ok((target, slug, log_path))
+}
+
+/// Evaluate a single clipboard snapshot (or explicit `raw_override` for offline tests) against
+/// the target character, logging to `loot_evals.jsonl` if it is a valid PoE 2 item.
+pub fn run_watch_once(
+    paths: &WorkspacePaths,
+    opts: &WatchOptions,
+    raw_override: Option<&str>,
+    boot_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Option<LootEvalRecord>> {
+    let (target, _slug, log_path) = resolve_watch_target(paths, opts)?;
 
     let (raw_text, item_source) = match raw_override {
         Some(txt) => (txt.to_string(), ItemInputSource::Inline),
@@ -312,15 +281,7 @@ pub fn run_watch_dir(
     if !dir.is_dir() {
         bail!("watch --from-dir {} is not a directory", dir.display());
     }
-    let target = resolve_spec_target(paths, None, opts.char_slug.as_deref())?;
-    let slug = target
-        .slug
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("watch requires a character workspace"))?;
-    let log_path = match &opts.log_file {
-        Some(p) => p.clone(),
-        None => default_loot_evals_path(paths, &slug)?,
-    };
+    let (target, slug, log_path) = resolve_watch_target(paths, opts)?;
 
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .with_context(|| format!("failed to read {}", dir.display()))?
@@ -428,15 +389,7 @@ pub fn run_watch_loop<F>(
 where
     F: FnMut(&LootEvalRecord),
 {
-    let target = resolve_spec_target(paths, None, opts.char_slug.as_deref())?;
-    let slug = target
-        .slug
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("watch requires a character workspace"))?;
-    let log_path = match &opts.log_file {
-        Some(p) => p.clone(),
-        None => default_loot_evals_path(paths, &slug)?,
-    };
+    let (target, _slug, log_path) = resolve_watch_target(paths, opts)?;
 
     let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
     let mut session = ItemEvalSession::new();

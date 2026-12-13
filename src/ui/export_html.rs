@@ -38,10 +38,6 @@ pub struct OfflineBootstrapPayload {
     pub skilltree_rev: String,
     pub active_slug: Option<String>,
     pub characters: Vec<CharacterSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry: Option<TreeGeometryResponse>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overview: Option<OverviewResponse>,
     pub geometries: BTreeMap<String, TreeGeometryResponse>,
     pub overviews: BTreeMap<String, OverviewResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,8 +301,6 @@ pub fn export_standalone_html(
         skilltree_rev: res.upstream.skilltree_rev.clone(),
         active_slug: active_slug.clone(),
         characters: characters.clone(),
-        geometry: None,
-        overview: None,
         geometries,
         overviews,
         tree_assets,

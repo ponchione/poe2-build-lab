@@ -18,8 +18,6 @@ pub struct OverlayFile {
     pub schema_version: u32,
     pub target_patch: String,
     #[serde(default)]
-    pub notes: String,
-    #[serde(default)]
     pub entities: Vec<OverlayEntity>,
 }
 

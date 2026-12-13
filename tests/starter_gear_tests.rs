@@ -1,73 +1,23 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
+use common::{
+    load_fixture_spec, open_db, shared_graph, shared_guardrails, shared_keys, shared_milestones,
+    shared_starter_profiles, shared_supervisor, workspace_paths,
+};
 use poe2lab::buildspec::{
     BuildSpec, ClaimSource, ConfigValue as SpecConfigValue, GemSpec, ItemSpec, SkillGroup,
     UptimeClaim,
 };
-use poe2lab::config::WorkspacePaths;
 use poe2lab::db::{IndexDb, default_db_path};
-use poe2lab::guardrails::{
-    FindingSeverity, GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
-    generate_starter_build, run_pass3_starter_gear,
-};
-use poe2lab::pob::PobSupervisor;
-use poe2lab::tree::PassiveGraph;
+use poe2lab::guardrails::{FindingSeverity, generate_starter_build, run_pass3_starter_gear};
 use serde_json::Value as JsonValue;
 use tempfile::tempdir;
 
-static SHARED_GRAPH: OnceLock<PassiveGraph> = OnceLock::new();
-static SHARED_KEYS: OnceLock<OutputKeyRegistry> = OnceLock::new();
-static SHARED_SUPERVISOR: OnceLock<Mutex<PobSupervisor>> = OnceLock::new();
-
-fn workspace_paths() -> WorkspacePaths {
-    WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .expect("discover workspace root")
-}
-
-fn shared_graph() -> &'static PassiveGraph {
-    SHARED_GRAPH.get_or_init(|| {
-        PassiveGraph::load_from_workspace(&workspace_paths()).expect("load PassiveGraph")
-    })
-}
-
-fn shared_keys() -> &'static OutputKeyRegistry {
-    SHARED_KEYS.get_or_init(|| {
-        OutputKeyRegistry::load_from_workspace(&workspace_paths()).expect("load output_keys.json")
-    })
-}
-
-fn shared_supervisor() -> &'static Mutex<PobSupervisor> {
-    SHARED_SUPERVISOR.get_or_init(|| {
-        let sup = PobSupervisor::new(
-            workspace_paths(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-        )
-        .expect("boot persistent PobSupervisor for starter_gear_tests");
-        Mutex::new(sup)
-    })
-}
-
-fn open_db() -> IndexDb {
-    IndexDb::open_readonly(&default_db_path(&workspace_paths()))
-        .expect("open data/poe2.db (run `poe2lab ingest` first)")
-}
-
 fn load_shadow_fixture() -> BuildSpec {
-    let paths = workspace_paths();
-    BuildSpec::from_file(
-        &paths
-            .root
-            .join("tests")
-            .join("fixtures")
-            .join("regress")
-            .join("shadow_infiltrator_endgame.toml"),
-    )
-    .expect("load shadow_infiltrator_endgame.toml")
+    load_fixture_spec("regress/shadow_infiltrator_endgame.toml")
 }
 
 fn load_mod_types_map(db: &IndexDb) -> BTreeMap<String, String> {
@@ -138,11 +88,10 @@ fn has_unparsed_base_implicit(db: &IndexDb, base_name: &str) -> bool {
 
 #[test]
 fn c9_quarterstaff_warstaff_routes_to_weapon_attack_and_picks_clean_base() {
-    let paths = workspace_paths();
     let db = open_db();
-    let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
-    let starter = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter = shared_starter_profiles();
 
     // Use defensive priorities so weapon crafting depends on fallback_category_for_base!
     let mut spec = load_shadow_fixture();
@@ -215,7 +164,7 @@ Implicits: 1
         &spec,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         &db,
     )
     .expect("generate starter build for Quarterstaff");
@@ -270,7 +219,7 @@ Implicits: 1
         &spec,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         shared_keys(),
         shared_graph(),
         &db,
@@ -301,11 +250,10 @@ Implicits: 1
 
 #[test]
 fn c9_spear_fallback_picks_highest_req_level_and_preserves_in_level_spears() {
-    let paths = workspace_paths();
     let db = open_db();
-    let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
-    let starter = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter = shared_starter_profiles();
 
     let mut spec = load_shadow_fixture();
     spec.starter_gear.priorities = vec![
@@ -365,7 +313,7 @@ Strikes are Ancestrally Boosted, no more than once every 6 seconds
             &spec,
             milestones.get(mname).unwrap(),
             guardrails.get("balanced").unwrap(),
-            &starter,
+            starter,
             &db,
         )
         .unwrap();
@@ -405,7 +353,7 @@ Grants Skill: Spear Throw
         &spec,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         &db,
     )
     .unwrap();
@@ -433,7 +381,7 @@ Grants Skill: Spear Throw
         &spec,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         shared_keys(),
         shared_graph(),
         &db,
@@ -462,11 +410,10 @@ Grants Skill: Spear Throw
 
 #[test]
 fn c9_sceptre_routes_to_weapon_sceptre_with_spirit_minion_aura_and_attributes() {
-    let paths = workspace_paths();
     let db = open_db();
-    let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
-    let starter = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter = shared_starter_profiles();
 
     let mut spec = load_shadow_fixture();
     spec.meta.milestone = "early-maps".to_string();
@@ -517,7 +464,7 @@ Grants Skill: Level 18 Skeletal Warrior Minion
         &spec,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         &db,
     )
     .expect("generate starter build for Sceptre");
@@ -564,7 +511,7 @@ Grants Skill: Level 18 Skeletal Warrior Minion
         &spec_attr,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         &db,
     )
     .unwrap();
@@ -598,7 +545,7 @@ Grants Skill: Level 18 Skeletal Warrior Minion
         &spec,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         shared_keys(),
         shared_graph(),
         &db,
@@ -633,9 +580,9 @@ Grants Skill: Level 18 Skeletal Warrior Minion
 fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
     let paths = workspace_paths();
     let db = open_db();
-    let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
-    let starter = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter = shared_starter_profiles();
 
     // 1. Real DB check at endgame (max_prefixes=3, max_suffixes=3) with spell+ES priorities.
     let mut spec = load_shadow_fixture();
@@ -649,7 +596,7 @@ fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
         &spec,
         milestones.get("endgame").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         &db,
     )
     .unwrap();
@@ -727,7 +674,7 @@ fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
         &spec_3p,
         milestones.get("endgame").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         &rw_db,
     )
     .unwrap();
@@ -772,7 +719,7 @@ fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
         &spec_2s,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         &rw_db,
     )
     .unwrap();
@@ -791,8 +738,16 @@ fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
         .iter()
         .filter(|id| rw_mod_types.get(*id).is_some_and(|t| t == "Suffix"))
         .count();
-    assert_eq!(p_count_2s, 2, "early-maps Focus P={p_count_2s}: {:?}", focus_2s.mod_ids);
-    assert_eq!(s_count_2s, 2, "early-maps Focus S={s_count_2s}: {:?}", focus_2s.mod_ids);
+    assert_eq!(
+        p_count_2s, 2,
+        "early-maps Focus P={p_count_2s}: {:?}",
+        focus_2s.mod_ids
+    );
+    assert_eq!(
+        s_count_2s, 2,
+        "early-maps Focus S={s_count_2s}: {:?}",
+        focus_2s.mod_ids
+    );
     assert!(
         focus_2s
             .mod_ids
@@ -809,11 +764,10 @@ fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
 
 #[test]
 fn m11_fixed_one_charm_belts_keep_single_charm_slot_while_ranged_belts_scale() {
-    let paths = workspace_paths();
     let db = open_db();
-    let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
-    let starter = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter = shared_starter_profiles();
 
     // Fixed-1-charm clean belts: Invoking Belt, Sinew Belt, Forking Belt (all req_level 32).
     for fixed_belt in ["Invoking Belt", "Sinew Belt", "Forking Belt"] {
@@ -832,7 +786,7 @@ fn m11_fixed_one_charm_belts_keep_single_charm_slot_while_ranged_belts_scale() {
                 &spec,
                 milestones.get(mname).unwrap(),
                 guardrails.get("balanced").unwrap(),
-                &starter,
+                starter,
                 &db,
             )
             .unwrap();
@@ -866,7 +820,7 @@ fn m11_fixed_one_charm_belts_keep_single_charm_slot_while_ranged_belts_scale() {
             &spec_ranged,
             milestones.get(mname).unwrap(),
             guardrails.get("balanced").unwrap(),
-            &starter,
+            starter,
             &db,
         )
         .unwrap();
@@ -890,11 +844,10 @@ fn m11_fixed_one_charm_belts_keep_single_charm_slot_while_ranged_belts_scale() {
 
 #[test]
 fn h16_normalizes_non_enabler_unique_charms_and_strips_dropped_claim_config_vars() {
-    let paths = workspace_paths();
     let db = open_db();
-    let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
-    let starter = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter = shared_starter_profiles();
 
     let mut spec = load_shadow_fixture();
     spec.meta.milestone = "early-maps".to_string(); // max_charms = 2
@@ -952,7 +905,11 @@ Defend with 200% of Armour during effect
     });
 
     // Unique Flask in Flask 1 (should normalize to NORMAL with active=false).
-    let f1 = spec.items.iter_mut().find(|i| i.key == "flask-life").unwrap();
+    let f1 = spec
+        .items
+        .iter_mut()
+        .find(|i| i.key == "flask-life")
+        .unwrap();
     f1.active = true;
     f1.raw = r#"Rarity: UNIQUE
 Olroth's Resolve
@@ -1037,7 +994,7 @@ Excess Life Recovery added as Guard for 10 seconds
         &spec,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         &db,
     )
     .expect("generate starter build with unique charms & config claims");
@@ -1049,11 +1006,18 @@ Excess Life Recovery added as Guard for 10 seconds
         .iter()
         .find(|i| i.key == "charm-1")
         .expect("charm-1 kept within max_charms=2");
-    assert!(gen_c1.raw.starts_with("Rarity: NORMAL\nDousing Charm\n"), "got:\n{}", gen_c1.raw);
+    assert!(
+        gen_c1.raw.starts_with("Rarity: NORMAL\nDousing Charm\n"),
+        "got:\n{}",
+        gen_c1.raw
+    );
     assert!(!gen_c1.raw.contains("Beira's Anguish"));
     assert!(!gen_c1.raw.contains("Ignited Ground"));
     assert!(gen_c1.raw.contains("Used when you become Ignited"));
-    assert!(!gen_c1.active, "normalized unique charm must have active=false");
+    assert!(
+        !gen_c1.active,
+        "normalized unique charm must have active=false"
+    );
     assert!(gen_c1.variant.is_none());
 
     let gen_c2 = generated
@@ -1062,13 +1026,24 @@ Excess Life Recovery added as Guard for 10 seconds
         .iter()
         .find(|i| i.key == "charm-2")
         .expect("charm-2 kept within max_charms=2");
-    assert!(gen_c2.raw.starts_with("Rarity: NORMAL\nStone Charm\n"), "got:\n{}", gen_c2.raw);
+    assert!(
+        gen_c2.raw.starts_with("Rarity: NORMAL\nStone Charm\n"),
+        "got:\n{}",
+        gen_c2.raw
+    );
     assert!(!gen_c2.raw.contains("For Utopia"));
     assert!(!gen_c2.raw.contains("200% of Armour"));
-    assert!(!gen_c2.active, "normalized unique charm must have active=false");
+    assert!(
+        !gen_c2.active,
+        "normalized unique charm must have active=false"
+    );
 
     assert!(
-        !generated.starter_spec.items.iter().any(|i| i.key == "charm-3"),
+        !generated
+            .starter_spec
+            .items
+            .iter()
+            .any(|i| i.key == "charm-3"),
         "charm-3 beyond early-maps max_charms=2 must be omitted"
     );
 
@@ -1079,7 +1054,11 @@ Excess Life Recovery added as Guard for 10 seconds
         .iter()
         .find(|i| i.key == "flask-life")
         .unwrap();
-    assert!(gen_f1.raw.starts_with("Rarity: NORMAL\nUltimate Life Flask\n"));
+    assert!(
+        gen_f1
+            .raw
+            .starts_with("Rarity: NORMAL\nUltimate Life Flask\n")
+    );
     assert!(!gen_f1.raw.contains("Olroth's Resolve"));
     assert!(!gen_f1.active);
 
@@ -1106,7 +1085,10 @@ Excess Life Recovery added as Guard for 10 seconds
             "dropped claim config var '{dropped}' leaked into starter_spec.config"
         );
     }
-    for kept in ["conditionEnemyChilled", "conditionEnemyExitedPresenceRecently"] {
+    for kept in [
+        "conditionEnemyChilled",
+        "conditionEnemyExitedPresenceRecently",
+    ] {
         assert!(
             remaining_vars.contains(kept),
             "valid claim '{kept}' should be retained in starter_spec.uptime_claims"
@@ -1119,9 +1101,9 @@ Excess Life Recovery added as Guard for 10 seconds
 
     // 4. Live PoB2 check: starter DPS with stripped ring-1 Shock claim equals clean baseline without it.
     let mut clean_baseline = spec.clone();
-    clean_baseline.uptime_claims.retain(|c| {
-        matches!(c.source.kind.as_str(), "gem" | "unique")
-    });
+    clean_baseline
+        .uptime_claims
+        .retain(|c| matches!(c.source.kind.as_str(), "gem" | "unique"));
     clean_baseline
         .config
         .retain(|k, _| k == "conditionEnemyChilled" || k == "conditionEnemyExitedPresenceRecently");
@@ -1133,7 +1115,7 @@ Excess Life Recovery added as Guard for 10 seconds
         &spec,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         shared_keys(),
         shared_graph(),
         &db,
@@ -1144,7 +1126,7 @@ Excess Life Recovery added as Guard for 10 seconds
         &clean_baseline,
         milestones.get("early-maps").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         shared_keys(),
         shared_graph(),
         &db,
@@ -1152,12 +1134,18 @@ Excess Life Recovery added as Guard for 10 seconds
     )
     .unwrap();
 
-    let metrics_leaked = rep_leaked
-        .metrics
-        .unwrap_or_else(|| panic!("expected metrics on leaked spec; findings={:?}", rep_leaked.findings));
-    let metrics_clean = rep_clean
-        .metrics
-        .unwrap_or_else(|| panic!("expected metrics on clean spec; findings={:?}", rep_clean.findings));
+    let metrics_leaked = rep_leaked.metrics.unwrap_or_else(|| {
+        panic!(
+            "expected metrics on leaked spec; findings={:?}",
+            rep_leaked.findings
+        )
+    });
+    let metrics_clean = rep_clean.metrics.unwrap_or_else(|| {
+        panic!(
+            "expected metrics on clean spec; findings={:?}",
+            rep_clean.findings
+        )
+    });
     let dps_leaked = metrics_leaked.full_dps;
     let dps_clean = metrics_clean.full_dps;
     assert!(
@@ -1172,11 +1160,10 @@ Excess Life Recovery added as Guard for 10 seconds
 
 #[test]
 fn h16_runtime_unparsed_build_enabler_unique_rejects_title_base_coverage_name() {
-    let paths = workspace_paths();
     let db = open_db();
-    let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
-    let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
-    let starter = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter = shared_starter_profiles();
 
     // Alpha's Howl passes DB `verify_build_enabler_unique` (full coverage in poe2.db),
     // but PoB2 reports `ic.name = "Alpha's Howl, Plumed Cap"` at runtime. Injecting an
@@ -1203,7 +1190,7 @@ Nearby enemies explode into celebratory confetti dealing 999% damage
         &spec,
         milestones.get("endgame").unwrap(),
         guardrails.get("balanced").unwrap(),
-        &starter,
+        starter,
         shared_keys(),
         shared_graph(),
         &db,
@@ -1219,7 +1206,8 @@ Nearby enemies explode into celebratory confetti dealing 999% damage
         report
             .findings
             .iter()
-            .any(|f| f.code == "UNPARSED_BUILD_ENABLER_UNIQUE" && f.severity == FindingSeverity::Error),
+            .any(|f| f.code == "UNPARSED_BUILD_ENABLER_UNIQUE"
+                && f.severity == FindingSeverity::Error),
         "expected Error UNPARSED_BUILD_ENABLER_UNIQUE when PoB2 returns 'Alpha's Howl, Plumed Cap', got findings: {:?}",
         report.findings
     );

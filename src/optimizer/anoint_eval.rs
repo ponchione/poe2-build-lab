@@ -33,16 +33,16 @@ pub(crate) struct AnointMetrics {
 impl AnointMetrics {
     pub(crate) fn from_delta(keys: &OutputKeyRegistry, res: &DeltaResult) -> Result<Self> {
         Ok(Self {
-            full_dps: delta_optional_f64(keys, res, "FullDPS")?.unwrap_or(0.0),
-            combined_dps: delta_optional_f64(keys, res, "CombinedDPS")?.unwrap_or(0.0),
-            total_ehp: delta_require_f64(keys, res, "TotalEHP")?,
-            life: delta_require_f64(keys, res, "Life")?,
-            energy_shield: delta_require_f64(keys, res, "EnergyShield")?,
-            phys_max_hit: delta_require_f64(keys, res, "PhysicalMaximumHitTaken")?,
-            str_val: delta_require_f64(keys, res, "Str")?,
-            dex_val: delta_require_f64(keys, res, "Dex")?,
-            int_val: delta_require_f64(keys, res, "Int")?,
-            spirit: delta_require_f64(keys, res, "Spirit")?,
+            full_dps: keys.optional_delta_f64(res, "FullDPS")?.unwrap_or(0.0),
+            combined_dps: keys.optional_delta_f64(res, "CombinedDPS")?.unwrap_or(0.0),
+            total_ehp: keys.require_delta_f64(res, "TotalEHP")?,
+            life: keys.require_delta_f64(res, "Life")?,
+            energy_shield: keys.require_delta_f64(res, "EnergyShield")?,
+            phys_max_hit: keys.require_delta_f64(res, "PhysicalMaximumHitTaken")?,
+            str_val: keys.require_delta_f64(res, "Str")?,
+            dex_val: keys.require_delta_f64(res, "Dex")?,
+            int_val: keys.require_delta_f64(res, "Int")?,
+            spirit: keys.require_delta_f64(res, "Spirit")?,
         })
     }
 }
@@ -109,8 +109,12 @@ pub(crate) fn evaluate_anoint_candidates(
             overrides.extend(chunk.iter().map(|c| make_override(Some(c.node_id), true)));
             let results = run_anoint_delta(sup, &overrides, &dps_opts, "DPS pre-pass")?;
             let cand_results = if include_base {
-                base_full = delta_optional_f64(keys, &results[0], "FullDPS")?.unwrap_or(0.0);
-                base_comb = delta_optional_f64(keys, &results[0], "CombinedDPS")?.unwrap_or(0.0);
+                base_full = keys
+                    .optional_delta_f64(&results[0], "FullDPS")?
+                    .unwrap_or(0.0);
+                base_comb = keys
+                    .optional_delta_f64(&results[0], "CombinedDPS")?
+                    .unwrap_or(0.0);
                 &results[1..]
             } else {
                 &results[..]
@@ -120,11 +124,11 @@ pub(crate) fn evaluate_anoint_candidates(
             for (local_i, res) in cand_results.iter().enumerate() {
                 let fd = MetricDelta::compute(
                     base_full,
-                    delta_optional_f64(keys, res, "FullDPS")?.unwrap_or(0.0),
+                    keys.optional_delta_f64(res, "FullDPS")?.unwrap_or(0.0),
                 );
                 let cd = MetricDelta::compute(
                     base_comb,
-                    delta_optional_f64(keys, res, "CombinedDPS")?.unwrap_or(0.0),
+                    keys.optional_delta_f64(res, "CombinedDPS")?.unwrap_or(0.0),
                 );
                 let score =
                     compute_anoint_score(opts.metric, has_full_dps_groups, &fd, &cd, &zero_ehp);
@@ -423,26 +427,4 @@ pub(crate) fn verify_anoint_tier_c(
     }
 
     Ok(out)
-}
-
-fn delta_optional_f64(
-    keys: &OutputKeyRegistry,
-    delta: &DeltaResult,
-    key: &str,
-) -> Result<Option<f64>> {
-    let meta = keys
-        .meta(key)
-        .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
-    if meta.value_type != "number" {
-        bail!(
-            "output key '{key}' is not numeric (type={})",
-            meta.value_type
-        );
-    }
-    Ok(delta.get_f64(key))
-}
-
-fn delta_require_f64(keys: &OutputKeyRegistry, delta: &DeltaResult, key: &str) -> Result<f64> {
-    delta_optional_f64(keys, delta, key)?
-        .ok_or_else(|| anyhow::anyhow!("delta output missing verified numeric key '{key}'"))
 }

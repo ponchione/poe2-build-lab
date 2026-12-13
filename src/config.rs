@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -82,24 +83,16 @@ impl WorkspacePaths {
         self.root.join("vendor.lock")
     }
 
-    pub fn runtime_dir(&self) -> PathBuf {
-        self.root.join(".runtime")
-    }
-
     pub fn luajit_bin(&self) -> PathBuf {
-        self.runtime_dir().join("bin").join("luajit")
+        self.root.join(".runtime/bin/luajit")
     }
 
     pub fn luautf8_lib_dir(&self) -> PathBuf {
-        self.runtime_dir().join("lib")
+        self.root.join(".runtime/lib")
     }
 
     pub fn luautf8_lib(&self) -> PathBuf {
         self.luautf8_lib_dir().join("lua-utf8.so")
-    }
-
-    pub fn runtime_manifest(&self) -> PathBuf {
-        self.runtime_dir().join("manifest.json")
     }
 
     pub fn pob2_dir(&self) -> PathBuf {
@@ -134,7 +127,7 @@ impl WorkspacePaths {
     }
 
     pub fn load_runtime_manifest(&self) -> Result<RuntimeManifest> {
-        let path = self.runtime_manifest();
+        let path = self.root.join(".runtime/manifest.json");
         let text = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
@@ -152,7 +145,7 @@ pub struct WslBuildPlannerCandidate {
 }
 
 /// Result of probing WSL2 PowerShell interop for Windows `BuildPlanner` directories.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WslBuildPlannerDiscovery {
     pub powershell_reachable: bool,
     pub windows_user_profile: Option<String>,
@@ -176,10 +169,12 @@ pub fn pure_windows_to_wsl_path(win_path: &str) -> Option<PathBuf> {
         let drive = (bytes[0] as char).to_ascii_lowercase();
         let rest = trimmed[3..].replace('\\', "/");
         let rest = rest.trim_start_matches('/');
-        if rest.is_empty() {
-            return Some(PathBuf::from(format!("/mnt/{drive}")));
-        }
-        return Some(PathBuf::from(format!("/mnt/{drive}/{rest}")));
+        let path = if rest.is_empty() {
+            format!("/mnt/{drive}")
+        } else {
+            format!("/mnt/{drive}/{rest}")
+        };
+        return Some(PathBuf::from(path));
     }
     None
 }
@@ -196,35 +191,27 @@ fn mnt_drive_exists(drive: char) -> bool {
     })
 }
 
-fn windows_to_wsl_path_with<F, G>(
+fn windows_to_wsl_path_with(
     win_path: &str,
-    drive_mounted: F,
-    run_wslpath: G,
-) -> Option<PathBuf>
-where
-    F: FnOnce(char) -> bool,
-    G: FnOnce(&str) -> Option<PathBuf>,
-{
+    drive_mounted: impl FnOnce(char) -> bool,
+    run_wslpath: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Option<PathBuf> {
     let trimmed = win_path.trim();
     if trimmed.is_empty() {
         return None;
     }
-
     let pure = pure_windows_to_wsl_path(trimmed);
-    if let Some(ref candidate) = pure {
-        let drive = (trimmed.as_bytes()[0] as char).to_ascii_lowercase();
-        if drive_mounted(drive) {
-            return Some(candidate.clone());
-        }
+    if let Some(ref candidate) = pure
+        && drive_mounted((trimmed.as_bytes()[0] as char).to_ascii_lowercase())
+    {
+        return Some(candidate.clone());
     }
-
     run_wslpath(trimmed).or(pure)
 }
 
 fn run_wslpath_u(trimmed: &str) -> Option<PathBuf> {
     let out = Command::new("wslpath")
-        .arg("-u")
-        .arg(trimmed)
+        .args(["-u", trimmed])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -241,38 +228,61 @@ pub fn windows_to_wsl_path(win_path: &str) -> Option<PathBuf> {
     windows_to_wsl_path_with(win_path, mnt_drive_exists, run_wslpath_u)
 }
 
+/// Formats a Unix timestamp (seconds since 1970-01-01T00:00:00Z) as ISO-8601 UTC
+/// (`YYYY-MM-DDTHH:MM:SSZ`) using Howard Hinnant's civil-from-days conversion.
+pub fn format_unix_secs_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Returns the current UTC wall-clock timestamp formatted as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn utc_now_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_unix_secs_utc(secs)
+}
+
 /// Build deduplicated Windows `BuildPlanner` candidate paths from `%USERPROFILE%` and `MyDocuments`.
 pub fn build_planner_candidates_from_roots(
     user_profile: Option<&str>,
     documents: Option<&str>,
 ) -> Vec<WslBuildPlannerCandidate> {
-    let mut raw_candidates: Vec<(String, String)> = Vec::new();
+    const SUFFIX: &str = r"\My Games\Path of Exile 2\BuildPlanner";
+    let mut raw: Vec<(&str, String)> = Vec::new();
+    let mut push = |label, path: String| {
+        if !raw.iter().any(|(_, p)| p.eq_ignore_ascii_case(&path)) {
+            raw.push((label, path));
+        }
+    };
     if let Some(docs) = documents.map(str::trim).filter(|s| !s.is_empty()) {
-        raw_candidates.push((
-            "MyDocuments".to_string(),
-            format!("{docs}\\My Games\\Path of Exile 2\\BuildPlanner"),
-        ));
+        push("MyDocuments", format!("{docs}{SUFFIX}"));
     }
     if let Some(prof) = user_profile.map(str::trim).filter(|s| !s.is_empty()) {
-        let default_docs = format!("{prof}\\Documents\\My Games\\Path of Exile 2\\BuildPlanner");
-        if !raw_candidates
-            .iter()
-            .any(|(_, p)| p.eq_ignore_ascii_case(&default_docs))
-        {
-            raw_candidates.push(("UserProfile\\Documents".to_string(), default_docs));
-        }
-        let onedrive_docs =
-            format!("{prof}\\OneDrive\\Documents\\My Games\\Path of Exile 2\\BuildPlanner");
-        if !raw_candidates
-            .iter()
-            .any(|(_, p)| p.eq_ignore_ascii_case(&onedrive_docs))
-        {
-            raw_candidates.push(("OneDrive\\Documents".to_string(), onedrive_docs));
-        }
+        push(
+            r"UserProfile\Documents",
+            format!(r"{prof}\Documents{SUFFIX}"),
+        );
+        push(
+            r"OneDrive\Documents",
+            format!(r"{prof}\OneDrive\Documents{SUFFIX}"),
+        );
     }
 
-    raw_candidates
-        .into_iter()
+    raw.into_iter()
         .map(|(label, win_path)| {
             let wsl_path = windows_to_wsl_path(&win_path);
             let exists = wsl_path.as_deref().is_some_and(Path::is_dir);
@@ -281,7 +291,7 @@ pub fn build_planner_candidates_from_roots(
                 .and_then(Path::parent)
                 .is_some_and(Path::is_dir);
             WslBuildPlannerCandidate {
-                label,
+                label: label.to_string(),
                 windows_path: win_path,
                 wsl_path,
                 exists,
@@ -312,6 +322,10 @@ pub fn select_best_build_planner_candidate(
 /// Probe Windows `%USERPROFILE%` and `MyDocuments` through `powershell.exe` to discover the
 /// PoE 2 `BuildPlanner` directory on WSL2 hosts (shared by `doctor` and `export --install`, L3).
 pub fn discover_wsl_build_planner_dir() -> WslBuildPlannerDiscovery {
+    let fail = |error| WslBuildPlannerDiscovery {
+        error: Some(error),
+        ..Default::default()
+    };
     let ps_cmd = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -322,45 +336,22 @@ pub fn discover_wsl_build_planner_dir() -> WslBuildPlannerDiscovery {
         .output();
 
     let Ok(output) = ps_cmd else {
-        return WslBuildPlannerDiscovery {
-            powershell_reachable: false,
-            windows_user_profile: None,
-            windows_documents: None,
-            candidates: Vec::new(),
-            selected: None,
-            build_planner_exists: false,
-            error: Some("powershell.exe not found on PATH".to_string()),
-        };
+        return fail("powershell.exe not found on PATH".to_string());
     };
-
     if !output.status.success() {
-        return WslBuildPlannerDiscovery {
-            powershell_reachable: false,
-            windows_user_profile: None,
-            windows_documents: None,
-            candidates: Vec::new(),
-            selected: None,
-            build_planner_exists: false,
-            error: Some(format!(
-                "powershell.exe exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )),
-        };
+        return fail(format!(
+            "powershell.exe exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
 
     let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let mut parts = raw.splitn(2, '|');
-    let user_profile = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let documents = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let mut parts = raw
+        .splitn(2, '|')
+        .map(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
+    let user_profile = parts.next().flatten();
+    let documents = parts.next().flatten();
 
     let candidates =
         build_planner_candidates_from_roots(user_profile.as_deref(), documents.as_deref());
@@ -445,5 +436,7 @@ mod tests {
         );
         assert_eq!(unc, Some(PathBuf::from("/home/mitch")));
         assert_eq!(windows_to_wsl_path("   "), None);
+        assert_eq!(format_unix_secs_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_secs_utc(1_709_210_096), "2024-02-29T12:34:56Z");
     }
 }

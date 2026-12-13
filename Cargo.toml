@@ -10,25 +10,26 @@ radar-live = ["dep:reqwest"]
 
 [dependencies]
 anyhow = "1.0"
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.0"
 futures-core = "0.3"
 quick-xml = "0.37"
-rand = "0.9"
+rand = { version = "0.9", default-features = false, features = ["std_rng"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "io-util", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "sync", "time"] }
 toml = "0.8"
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 tempfile = "3.15"
+tokio = { version = "1", features = ["io-util"] }
 
 [lints.clippy]
 dbg_macro = "warn"

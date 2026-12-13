@@ -18,14 +18,19 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::config::WorkspacePaths;
+use crate::db::{IndexDb, default_db_path};
 use crate::doctor::{DoctorReport, run_doctor};
 
 #[derive(Debug, Parser)]
-#[command(name = "poe2lab", version, about = "Deterministic Path of Exile 2 v1.0 build-crafting toolkit")]
+#[command(
+    name = "poe2lab",
+    version,
+    about = "Deterministic Path of Exile 2 v1.0 build-crafting toolkit"
+)]
 pub struct Cli {
     /// Override workspace root directory (defaults to searching upward for vendor.lock)
     #[arg(long, global = true)]
@@ -129,6 +134,20 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Mcp(args) => mcp::run(&paths, args),
         Commands::Ui(args) => ui::run(&paths, args, cli.json),
     }
+}
+
+pub(super) fn open_index_db(
+    paths: &WorkspacePaths,
+    db_override: Option<PathBuf>,
+) -> Result<IndexDb> {
+    let db_path = db_override.unwrap_or_else(|| default_db_path(paths));
+    if !db_path.exists() {
+        bail!(
+            "mechanics index {} does not exist; run 'poe2lab ingest' first",
+            db_path.display()
+        );
+    }
+    IndexDb::open_readonly(&db_path)
 }
 
 fn print_doctor_pretty(r: &DoctorReport) {

@@ -1,14 +1,18 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
+use crate::eval::InputFormat;
 use crate::guardrails::{
-    AuditFinding, FindingSeverity, Pass1CoverageReport, pass1_coverage, run_pass1_coverage,
+    AuditFinding, FindingSeverity, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
+    Pass1CoverageReport, StarterGearProfileFile, load_buildspec_input, pass1_coverage,
+    run_pass1_coverage,
 };
 use crate::pob::PobSupervisor;
 use crate::tree::{
@@ -39,6 +43,77 @@ pub fn write_buildspec_file(spec: &BuildSpec, path: &Path) -> Result<()> {
     };
     fs::write(path, body)
         .with_context(|| format!("failed to write BuildSpec to {}", path.display()))
+}
+
+pub(super) fn write_optional_buildspec(
+    spec: &BuildSpec,
+    out_spec_path: Option<&Path>,
+) -> Result<Option<String>> {
+    let Some(out_path) = out_spec_path else {
+        return Ok(None);
+    };
+    write_buildspec_file(spec, out_path)?;
+    Ok(Some(out_path.display().to_string()))
+}
+
+pub(super) struct OptimizerWorkspace {
+    pub(super) source: String,
+    pub(super) input_format: InputFormat,
+    pub(super) spec: BuildSpec,
+    pub(super) graph: PassiveGraph,
+    pub(super) db: IndexDb,
+    pub(super) keys: OutputKeyRegistry,
+    pub(super) milestones: MilestonesFile,
+    pub(super) guardrails: GuardrailsFile,
+    pub(super) starter_profiles: StarterGearProfileFile,
+}
+
+impl OptimizerWorkspace {
+    pub(super) fn load(
+        paths: &WorkspacePaths,
+        input: &str,
+        milestone_override: Option<&str>,
+    ) -> Result<Self> {
+        let (source, input_format, spec) = load_buildspec_input(input, milestone_override)?;
+        let graph = PassiveGraph::load_from_workspace(paths)?;
+        let db = open_index_db(paths)?;
+        let keys = OutputKeyRegistry::load_from_workspace(paths)?;
+        let milestones = MilestonesFile::load_from_workspace(paths)?;
+        let guardrails = GuardrailsFile::load_from_workspace(paths)?;
+        let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
+        Ok(Self {
+            source,
+            input_format,
+            spec,
+            graph,
+            db,
+            keys,
+            milestones,
+            guardrails,
+            starter_profiles,
+        })
+    }
+}
+
+pub(super) fn with_booted_supervisor<T, R>(
+    paths: &WorkspacePaths,
+    boot_timeout: Duration,
+    request_timeout: Duration,
+    load: impl FnOnce() -> Result<T>,
+    run: impl FnOnce(&mut PobSupervisor, T) -> Result<R>,
+) -> Result<R> {
+    let (mut sup, loaded) = std::thread::scope(|s| -> Result<_> {
+        let sup_handle =
+            s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
+        let loaded = load()?;
+        let sup = sup_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("PoB2 worker boot thread panicked"))??;
+        Ok((sup, loaded))
+    })?;
+    let res = run(&mut sup, loaded);
+    let _ = sup.shutdown();
+    res
 }
 
 pub(super) fn validate_exploration_noise(noise: f64) -> Result<()> {

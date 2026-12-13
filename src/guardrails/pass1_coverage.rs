@@ -8,7 +8,11 @@ use crate::db::IndexDb;
 use crate::pob::{CoverageReport, GemCoverage, ItemCoverage, PassiveCoverage};
 use crate::tree::PassiveGraph;
 
-use super::types::{AuditFinding, parse_charm_slot_index, parse_raw_item_header};
+use super::types::{
+    AuditFinding, collect_allocated_passives, is_item_equipped_or_socketed, item_matches_header,
+    jewel_slots_for_item_key, parse_charm_slot_index, parse_raw_item_header, resolve_ascendancy_id,
+    resolve_gem_or_skill_candidate_ids,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreMechanicCheck {
@@ -61,19 +65,7 @@ pub fn run_pass1_coverage(
     let mut engine_limits_hit: Vec<String> = Vec::new();
     let mut engine_unverified = false;
 
-    let mut allocated_passives: BTreeSet<u32> = BTreeSet::new();
-    allocated_passives.extend(spec.tree.nodes.iter().copied());
-    allocated_passives.extend(spec.tree.weapon_set_1.iter().copied());
-    allocated_passives.extend(spec.tree.weapon_set_2.iter().copied());
-    allocated_passives.extend(spec.tree.weapon_set_3.iter().copied());
-    if let Some(cls) = graph.class(&spec.character.class) {
-        allocated_passives.insert(cls.start_node_id);
-        if !spec.character.ascendancy.is_empty()
-            && let Some(asc) = graph.ascendancy(&spec.character.ascendancy)
-        {
-            allocated_passives.insert(asc.start_node_id);
-        }
-    }
+    let allocated_passives = collect_allocated_passives(spec, Some(graph));
 
     for entry in &spec.meta.core_mechanics {
         let trimmed = entry.trim();
@@ -160,9 +152,7 @@ pub fn run_pass1_coverage(
     }
 
     for item in &spec.items {
-        let is_equipped_or_socketed = item.slot.as_deref().is_some_and(|s| !s.is_empty())
-            || spec.tree.jewels.values().any(|k| k == &item.key);
-        if !is_equipped_or_socketed {
+        if !is_item_equipped_or_socketed(spec, item) {
             continue;
         }
         let (rarity, title, base) = parse_raw_item_header(&item.raw);
@@ -286,9 +276,7 @@ fn strip_anoint_tags(line: &str) -> &str {
 
 fn item_allocates_passive_name(spec: &BuildSpec, target: &str) -> bool {
     for item in &spec.items {
-        let equipped = item.slot.as_deref().is_some_and(|s| !s.is_empty())
-            || spec.tree.jewels.values().any(|k| k == &item.key);
-        if !equipped {
+        if !is_item_equipped_or_socketed(spec, item) {
             continue;
         }
         for line in item.raw.lines() {
@@ -314,13 +302,7 @@ fn check_core_passive(
 ) -> CoreMechanicCheck {
     let cls_opt =
         (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
-    let asc_opt = (!spec.character.ascendancy.trim().is_empty()).then(|| {
-        graph
-            .ascendancy(&spec.character.ascendancy)
-            .or_else(|| graph.ascendancy_by_name(&spec.character.ascendancy))
-            .map(|a| a.id.as_str())
-            .unwrap_or(spec.character.ascendancy.as_str())
-    });
+    let asc_opt = resolve_ascendancy_id(graph, &spec.character.ascendancy);
 
     let mut matched_ids: BTreeSet<u32> = BTreeSet::new();
     let mut anoint_present = false;
@@ -413,16 +395,7 @@ fn check_core_gem(
     coverage: &CoverageReport,
     db: &IndexDb,
 ) -> Result<CoreMechanicCheck> {
-    let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
-    candidate_ids.insert(target.to_string());
-    if let Ok(mut stmt) = db.connection().prepare_cached(
-        "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND name = ?1 COLLATE NOCASE",
-    ) {
-        let rows = stmt.query_map([target], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            candidate_ids.insert(row?);
-        }
-    }
+    let candidate_ids = resolve_gem_or_skill_candidate_ids(db, target, true)?;
 
     let mut present_in_build = false;
     for group in &spec.skills {
@@ -502,31 +475,14 @@ fn check_core_item(
 ) -> CoreMechanicCheck {
     let mut matched_items: Vec<MatchedCoreItem> = Vec::new();
     for (idx, item) in spec.items.iter().enumerate() {
-        let jewel_slots: Vec<String> = spec
-            .tree
-            .jewels
-            .iter()
-            .filter(|(_, k)| *k == &item.key)
-            .map(|(nid, _)| format!("Jewel {nid}"))
-            .collect();
+        let jewel_slots = jewel_slots_for_item_key(spec, &item.key);
         let is_equipped_or_socketed =
             item.slot.as_deref().is_some_and(|s| !s.is_empty()) || !jewel_slots.is_empty();
         if !is_equipped_or_socketed {
             continue;
         }
         let (_rarity, title, base) = parse_raw_item_header(&item.raw);
-        let key_match = item.key.eq_ignore_ascii_case(target);
-        let slot_match = item
-            .slot
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case(target));
-        let title_match = title
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case(target));
-        let base_match = base
-            .as_deref()
-            .is_some_and(|b| b.eq_ignore_ascii_case(target));
-        if key_match || slot_match || title_match || base_match {
+        if item_matches_header(item, title.as_deref(), base.as_deref(), target) {
             matched_items.push(MatchedCoreItem {
                 item_id: (idx + 1) as u32,
                 slot: item.slot.clone(),

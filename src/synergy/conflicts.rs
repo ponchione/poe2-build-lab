@@ -135,53 +135,36 @@ pub(super) fn derive_unique_slot(
     base_name: Option<&str>,
 ) -> Option<UniqueEquipSlot> {
     let key = item_type.or(category)?;
-    if key.eq_ignore_ascii_case("amulet") {
-        Some(UniqueEquipSlot::Amulet)
-    } else if key.eq_ignore_ascii_case("belt") {
-        Some(UniqueEquipSlot::Belt)
-    } else if key.eq_ignore_ascii_case("body armour") || key.eq_ignore_ascii_case("body") {
-        Some(UniqueEquipSlot::BodyArmour)
-    } else if key.eq_ignore_ascii_case("boots") {
-        Some(UniqueEquipSlot::Boots)
-    } else if key.eq_ignore_ascii_case("gloves") {
-        Some(UniqueEquipSlot::Gloves)
-    } else if key.eq_ignore_ascii_case("helmet") {
-        Some(UniqueEquipSlot::Helmet)
-    } else if key.eq_ignore_ascii_case("shield") {
-        Some(UniqueEquipSlot::Shield)
-    } else if key.eq_ignore_ascii_case("focus") {
-        Some(UniqueEquipSlot::Focus)
-    } else if key.eq_ignore_ascii_case("quiver") {
-        Some(UniqueEquipSlot::Quiver)
-    } else if key.eq_ignore_ascii_case("flask") {
-        let b = base_name?.to_ascii_lowercase();
-        if b.contains("life flask") {
-            Some(UniqueEquipSlot::LifeFlask)
-        } else if b.contains("mana flask") {
-            Some(UniqueEquipSlot::ManaFlask)
-        } else {
-            None
+    match key.to_ascii_lowercase().as_str() {
+        "amulet" => Some(UniqueEquipSlot::Amulet),
+        "belt" => Some(UniqueEquipSlot::Belt),
+        "body armour" | "body" => Some(UniqueEquipSlot::BodyArmour),
+        "boots" => Some(UniqueEquipSlot::Boots),
+        "gloves" => Some(UniqueEquipSlot::Gloves),
+        "helmet" => Some(UniqueEquipSlot::Helmet),
+        "shield" => Some(UniqueEquipSlot::Shield),
+        "focus" => Some(UniqueEquipSlot::Focus),
+        "quiver" => Some(UniqueEquipSlot::Quiver),
+        "flask" => {
+            let b = base_name?.to_ascii_lowercase();
+            if b.contains("life flask") {
+                Some(UniqueEquipSlot::LifeFlask)
+            } else if b.contains("mana flask") {
+                Some(UniqueEquipSlot::ManaFlask)
+            } else {
+                None
+            }
         }
-    } else if key.eq_ignore_ascii_case("spear") {
-        Some(UniqueEquipSlot::Spear)
-    } else if key.eq_ignore_ascii_case("wand") {
-        Some(UniqueEquipSlot::Wand)
-    } else if key.eq_ignore_ascii_case("one hand mace") {
-        Some(UniqueEquipSlot::OneHandMace)
-    } else if key.eq_ignore_ascii_case("sceptre") {
-        Some(UniqueEquipSlot::Sceptre)
-    } else if key.eq_ignore_ascii_case("bow") {
-        Some(UniqueEquipSlot::Bow)
-    } else if key.eq_ignore_ascii_case("crossbow") {
-        Some(UniqueEquipSlot::Crossbow)
-    } else if key.eq_ignore_ascii_case("staff") {
-        Some(UniqueEquipSlot::Staff)
-    } else if key.eq_ignore_ascii_case("talisman") {
-        Some(UniqueEquipSlot::Talisman)
-    } else if key.eq_ignore_ascii_case("two hand mace") {
-        Some(UniqueEquipSlot::TwoHandMace)
-    } else {
-        None
+        "spear" => Some(UniqueEquipSlot::Spear),
+        "wand" => Some(UniqueEquipSlot::Wand),
+        "one hand mace" => Some(UniqueEquipSlot::OneHandMace),
+        "sceptre" => Some(UniqueEquipSlot::Sceptre),
+        "bow" => Some(UniqueEquipSlot::Bow),
+        "crossbow" => Some(UniqueEquipSlot::Crossbow),
+        "staff" => Some(UniqueEquipSlot::Staff),
+        "talisman" => Some(UniqueEquipSlot::Talisman),
+        "two hand mace" => Some(UniqueEquipSlot::TwoHandMace),
+        _ => None,
     }
 }
 

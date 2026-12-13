@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -32,7 +32,6 @@ struct LeanInventorySlot<'a> {
 
 #[derive(Debug, Clone)]
 pub struct PassiveDbRecord {
-    pub skill_id: u32,
     pub string_id: String,
     pub name: String,
 }
@@ -40,7 +39,6 @@ pub struct PassiveDbRecord {
 #[derive(Debug, Clone)]
 pub struct GemDbRecord {
     pub id: String,
-    pub pob_id: Option<String>,
     pub name: String,
     pub is_support: bool,
     pub is_meta: bool,
@@ -48,7 +46,6 @@ pub struct GemDbRecord {
 
 #[derive(Debug, Clone)]
 pub struct InventorySlotMapping {
-    pub slot_name: String,
     pub inventory_id: String,
     pub slot_x: u32,
 }
@@ -63,7 +60,6 @@ pub struct ExportIndex {
     pub inventory_slots: HashMap<String, InventorySlotMapping>,
     pub inventory_slots_lower: HashMap<String, InventorySlotMapping>,
     pub bases_lower: HashSet<String>,
-    pub base_names_lower: Vec<String>,
     pub uniques_lower: HashSet<String>,
 }
 
@@ -90,14 +86,7 @@ impl ExportIndex {
                 if let Ok(skill_id) = id_str.parse::<u32>()
                     && let Some(string_id) = string_id_opt.filter(|s| !s.is_empty())
                 {
-                    passives.insert(
-                        skill_id,
-                        PassiveDbRecord {
-                            skill_id,
-                            string_id,
-                            name,
-                        },
-                    );
+                    passives.insert(skill_id, PassiveDbRecord { string_id, name });
                 }
             }
         }
@@ -133,20 +122,17 @@ impl ExportIndex {
                 let meta: LeanGemMeta<'_> = serde_json::from_str(&json_str)
                     .with_context(|| format!("invalid JSON for {kind}:{id}"))?;
                 let is_support = kind == "support" || meta.is_support.unwrap_or(false);
-                let pob_id = meta.pob_id.as_deref().map(ToOwned::to_owned);
                 let is_meta = is_meta_gem(&meta);
-
-                if let Some(ref pid) = pob_id
-                    && pid != &id
+                if let Some(pid) = meta.pob_id.as_deref()
+                    && pid != id
                 {
-                    pob_id_to_game_id.insert(pid.clone(), id.clone());
+                    pob_id_to_game_id.insert(pid.to_owned(), id.clone());
                 }
 
                 gems_by_id.insert(
                     id.clone(),
                     GemDbRecord {
                         id,
-                        pob_id,
                         name,
                         is_support,
                         is_meta,
@@ -170,7 +156,6 @@ impl ExportIndex {
                 let slot_x = slot.slot_x.unwrap_or(0) as u32;
                 if !inventory_id.is_empty() {
                     let mapping = InventorySlotMapping {
-                        slot_name: slot_name.clone(),
                         inventory_id,
                         slot_x,
                     };
@@ -181,7 +166,6 @@ impl ExportIndex {
         }
 
         let mut bases_lower = HashSet::with_capacity(4096);
-        let mut base_names_set = BTreeSet::new();
         {
             let mut stmt =
                 conn.prepare_cached("SELECT id, name FROM entities WHERE kind = 'base'")?;
@@ -192,13 +176,10 @@ impl ExportIndex {
                 bases_lower.insert(id.to_ascii_lowercase());
                 let name_lower = name.trim().to_ascii_lowercase();
                 if !name_lower.is_empty() {
-                    bases_lower.insert(name_lower.clone());
-                    base_names_set.insert(name_lower);
+                    bases_lower.insert(name_lower);
                 }
             }
         }
-        let mut base_names_lower: Vec<String> = base_names_set.into_iter().collect();
-        base_names_lower.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
         let mut uniques_lower = HashSet::with_capacity(4096);
         {
@@ -231,7 +212,6 @@ impl ExportIndex {
             inventory_slots,
             inventory_slots_lower,
             bases_lower,
-            base_names_lower,
             uniques_lower,
         })
     }
@@ -252,11 +232,6 @@ impl ExportIndex {
             self.inventory_slots_lower
                 .get(&trimmed.to_ascii_lowercase())
         })
-    }
-
-    pub fn has_base(&self, base_name: &str) -> bool {
-        self.bases_lower
-            .contains(&base_name.trim().to_ascii_lowercase())
     }
 
     /// Resolve a Magic item's full name (e.g. `"Bubbling Ultimate Life Flask of the Brewer"`)
@@ -412,7 +387,6 @@ mod tests {
             inventory_slots: HashMap::new(),
             inventory_slots_lower: HashMap::new(),
             bases_lower,
-            base_names_lower: bases.iter().map(|s| (*s).to_string()).collect(),
             uniques_lower: HashSet::new(),
         };
 

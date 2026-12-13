@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -11,8 +10,7 @@ use crate::buildspec::{
     MilestoneContext, ObjectiveSpec, StarterGearSpec, TreeSpec, load_buildspec_input,
     lookup_ascendancy, lookup_ascendancy_by_name, lookup_class,
 };
-use crate::config::WorkspacePaths;
-use crate::copilot::format_unix_secs_utc;
+use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::guardrails::{GuardrailsFile, guardrails_profile_path};
 use crate::synergy::radar::DEFAULT_LEAGUE;
 
@@ -25,6 +23,13 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
     "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
+
+pub(crate) fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(stem))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterProfile {
@@ -188,10 +193,8 @@ pub fn validate_slug(slug: &str) -> Result<String> {
             "invalid character slug '{slug}': must match [a-z0-9_-]+ (lowercase ASCII letters, digits, '-' or '_')"
         );
     }
-    let stem = slug.split('.').next().unwrap_or(slug);
-    let lower_stem = stem.to_ascii_lowercase();
-    if WINDOWS_RESERVED_NAMES.contains(&lower_stem.as_str()) {
-        bail!("invalid character slug '{slug}': '{stem}' is a Windows reserved filename");
+    if WINDOWS_RESERVED_NAMES.contains(&slug) {
+        bail!("invalid character slug '{slug}': '{slug}' is a Windows reserved filename");
     }
     Ok(slug.to_string())
 }
@@ -214,11 +217,7 @@ pub fn active_character_file(paths: &WorkspacePaths) -> PathBuf {
 
 /// Return the current UTC timestamp formatted as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn current_utc_iso8601() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format_unix_secs_utc(secs)
+    utc_now_iso8601()
 }
 
 fn read_active_slug_raw(paths: &WorkspacePaths) -> Result<Option<String>> {
@@ -861,10 +860,7 @@ pub fn summarize_profile(
     }
 }
 
-#[path = "jsonl.rs"]
-mod jsonl;
-pub use super::matching::match_character_for_game_event;
-pub use jsonl::count_jsonl_records;
+pub use super::jsonl::count_jsonl_records;
 
 pub fn resolve_playable_class(class_raw: &str) -> Result<&'static ClassInfo> {
     let trimmed = class_raw.trim();

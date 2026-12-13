@@ -735,8 +735,8 @@ async function measureLayoutAtViewport(cdp, width, height) {
     const toolbar = document.querySelector('.tree-toolbar');
     const searchInput = document.querySelector('[data-tree-search]');
     const searchContainer =
-      document.querySelector('.tree-search, .tree-search-box') ||
-      searchInput?.closest('.tree-search, .tree-search-box, .search-input-wrap') ||
+      document.querySelector('.tree-search') ||
+      searchInput?.closest('.tree-search, .search-input-wrap') ||
       searchInput;
     const legend = document.querySelector('.tree-legend, [data-tree-legend]');
     const milestoneBar = document.querySelector(
@@ -1058,26 +1058,30 @@ async function main() {
     }
     assertPageHealthy('live', liveHydration, liveInspection, cdp.collectors);
 
-    const liveSummary = {
-      url: uiServer.listening.url,
-      server_boot_ms: serverBootMs,
-      hydration_ms: liveHydration.hydrationMs,
-      canvas: liveInspection.canvasStats,
-      layouts: liveInspection.layouts.map((l) => ({
+    const summarizeRun = (hydration, inspection, collectors, extra) => ({
+      ...extra,
+      hydration_ms: hydration.hydrationMs,
+      canvas: inspection.canvasStats,
+      layouts: inspection.layouts.map((l) => ({
         viewport: l.viewport,
         header_height: l.header.rect?.height ?? null,
         toolbar_buttons: l.toolbar.buttonCount,
       })),
-      requests: cdp.collectors.requests.length,
-      console_errors: cdp.collectors.consoleErrors.length,
-      exceptions: cdp.collectors.exceptions.length,
-      page_errors: liveInspection.pageErrors.length,
+      requests: collectors.requests.length,
+      console_errors: collectors.consoleErrors.length,
+      exceptions: collectors.exceptions.length,
+      page_errors: inspection.pageErrors.length,
       resize_observer_errors:
-        cdp.collectors.resizeObserverErrors.length +
-        liveInspection.pageErrors.filter(isResizeObserverLoopError).length,
-      api_failures: cdp.collectors.apiFailures.length,
-      http_errors: cdp.collectors.httpErrors.length,
-    };
+        collectors.resizeObserverErrors.length +
+        inspection.pageErrors.filter(isResizeObserverLoopError).length,
+      api_failures: collectors.apiFailures.length,
+      http_errors: collectors.httpErrors.length,
+    });
+
+    const liveSummary = summarizeRun(liveHydration, liveInspection, cdp.collectors, {
+      url: uiServer.listening.url,
+      server_boot_ms: serverBootMs,
+    });
 
     const offlineHtmlPath = path.join(tmpDir, 'offline.html');
     const exportStart = performance.now();
@@ -1115,28 +1119,12 @@ async function main() {
     }
     assertPageHealthy('offline', offlineHydration, offlineInspection, cdp.collectors);
 
-    const offlineSummary = {
+    const offlineSummary = summarizeRun(offlineHydration, offlineInspection, cdp.collectors, {
       export_ms: exportMs,
       bytes: fileBytes,
       characters_embedded: exportReport.characters_embedded,
-      hydration_ms: offlineHydration.hydrationMs,
-      canvas: offlineInspection.canvasStats,
-      layouts: offlineInspection.layouts.map((l) => ({
-        viewport: l.viewport,
-        header_height: l.header.rect?.height ?? null,
-        toolbar_buttons: l.toolbar.buttonCount,
-      })),
-      requests: cdp.collectors.requests.length,
       external_requests: externalRequests.length,
-      console_errors: cdp.collectors.consoleErrors.length,
-      exceptions: cdp.collectors.exceptions.length,
-      page_errors: offlineInspection.pageErrors.length,
-      resize_observer_errors:
-        cdp.collectors.resizeObserverErrors.length +
-        offlineInspection.pageErrors.filter(isResizeObserverLoopError).length,
-      api_failures: cdp.collectors.apiFailures.length,
-      http_errors: cdp.collectors.httpErrors.length,
-    };
+    });
 
     const report = {
       ok: true,

@@ -275,7 +275,6 @@ pub struct PassiveGraph {
     ascendancy_nodes_by_asc: HashMap<String, Vec<u32>>,
     class_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>>,
     asc_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>>,
-    asc_only_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>>,
     classes: BTreeMap<String, ClassTreeInfo>,
     ascendancies: BTreeMap<String, AscendancyTreeInfo>,
     skill_overrides: HashMap<u32, SkillOverride>,
@@ -644,8 +643,6 @@ impl PassiveGraph {
         let mut ascendancies: BTreeMap<String, AscendancyTreeInfo> = BTreeMap::new();
         let mut class_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>> = HashMap::new();
         let mut asc_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>> = HashMap::new();
-        let mut asc_only_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>> =
-            HashMap::new();
 
         for (idx, cls) in raw.classes.into_iter().enumerate() {
             let integer_id = idx as u32;
@@ -705,7 +702,6 @@ impl PassiveGraph {
                 let mut asc_overrides = BTreeMap::new();
                 let mut asc_precomp: HashMap<u32, PassiveNode> =
                     HashMap::with_capacity(raw_asc_ov.len());
-                let mut asc_only_precomp: HashMap<u32, PassiveNode> = HashMap::new();
                 for (target_str, ov_id) in raw_asc_ov {
                     if let Ok(target_id) = target_str.parse::<u32>()
                         && let Some(base_idx) = lookup_idx(target_id)
@@ -719,23 +715,14 @@ impl PassiveGraph {
                             );
                         };
                         asc_overrides.insert(target_id, ov_id);
-                        let base_node = &nodes_dense[base_idx as usize];
-                        if let Some(cls_node) = cls_precomp.get(&target_id) {
-                            asc_precomp
-                                .insert(target_id, cls_node.with_override(ov, Some(&asc.id)));
-                            asc_only_precomp
-                                .insert(target_id, base_node.with_override(ov, Some(&asc.id)));
-                        } else {
-                            asc_precomp
-                                .insert(target_id, base_node.with_override(ov, Some(&asc.id)));
-                        }
+                        let base_node = cls_precomp
+                            .get(&target_id)
+                            .unwrap_or(&nodes_dense[base_idx as usize]);
+                        asc_precomp.insert(target_id, base_node.with_override(ov, Some(&asc.id)));
                     }
                 }
                 if !asc_precomp.is_empty() {
                     asc_overridden_nodes.insert(asc.id.clone(), asc_precomp);
-                }
-                if !asc_only_precomp.is_empty() {
-                    asc_only_overridden_nodes.insert(asc.id.clone(), asc_only_precomp);
                 }
 
                 let (base_ascendancy_id, asc_start_node_id) = if let Some(&start_id) =
@@ -869,7 +856,6 @@ impl PassiveGraph {
             ascendancy_nodes_by_asc,
             class_overridden_nodes,
             asc_overridden_nodes,
-            asc_only_overridden_nodes,
             classes,
             ascendancies,
             skill_overrides,
@@ -963,10 +949,6 @@ impl PassiveGraph {
                 .values()
                 .find(|c| c.name.eq_ignore_ascii_case(name))
         })
-    }
-
-    pub fn class_by_integer_id(&self, integer_id: u32) -> Option<&ClassTreeInfo> {
-        self.classes.values().find(|c| c.integer_id == integer_id)
     }
 
     pub fn ascendancies(&self) -> &BTreeMap<String, AscendancyTreeInfo> {
@@ -1141,16 +1123,6 @@ impl PassiveGraph {
             && let Some(asc_map) = self.asc_overridden_nodes.get(aid)
             && let Some(ov) = asc_map.get(&node_id)
         {
-            if let Some(only_map) = self.asc_only_overridden_nodes.get(aid)
-                && let Some(only_ov) = only_map.get(&node_id)
-                && let Some(asc_info) = self.ascendancies.get(aid)
-            {
-                let same_class = class_name
-                    .is_some_and(|c| c.eq_ignore_ascii_case(asc_info.class_name.as_str()));
-                if !same_class {
-                    return Some(only_ov);
-                }
-            }
             return Some(ov);
         }
         if let Some(cname) = class_name {
@@ -1173,24 +1145,6 @@ impl PassiveGraph {
         class_name: Option<&str>,
         ascendancy_id: Option<&str>,
     ) -> Option<Cow<'a, PassiveNode>> {
-        if let Some(aid) = ascendancy_id
-            && let Some(asc_info) = self.ascendancies.get(aid)
-            && let Some(asc_ov_id) = asc_info.override_pairs.get(&node_id).copied()
-            && let Some(cname) = class_name
-            && !cname.eq_ignore_ascii_case(asc_info.class_name.as_str())
-            && let Some(cls_info) = self.class(cname)
-            && let Some(&cls_ov_id) = cls_info.override_pairs.get(&node_id)
-            && let (Some(base), Some(cls_ov), Some(asc_ov)) = (
-                self.node(node_id),
-                self.skill_overrides.get(&cls_ov_id),
-                self.skill_overrides.get(&asc_ov_id),
-            )
-        {
-            let resolved = base
-                .with_override(cls_ov, None)
-                .with_override(asc_ov, Some(asc_info.id.as_str()));
-            return Some(Cow::Owned(resolved));
-        }
         self.resolve_node_ref(node_id, class_name, ascendancy_id)
             .map(Cow::Borrowed)
     }

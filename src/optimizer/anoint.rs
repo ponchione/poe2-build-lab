@@ -301,7 +301,6 @@ pub fn load_anointable_notables(db: &IndexDb) -> Result<Vec<AnointCandidate>> {
 /// Ranks unallocated notables that carry a Distilled Emotion `recipe` in `data/poe2.db` via
 /// Tier A `addNodes` (anointed node ID key) and returns top recommendations with emotion recipes
 /// (§6.10 step 6).
-#[allow(clippy::too_many_arguments)]
 pub fn propose_anoints(
     sup: &mut PobSupervisor,
     db: &IndexDb,

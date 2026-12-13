@@ -850,477 +850,350 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
     let mut buf = Vec::with_capacity(1024);
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => {
-                let name_bytes = e.name();
-                let tag = std::str::from_utf8(name_bytes.as_ref()).map_err(|err| {
-                    BuildSpecError::XmlParse(format!("invalid UTF-8 tag name: {err}"))
-                })?;
-                let parent = stack.last().copied();
-                let next_section = match (parent, tag) {
-                    (None, "PathOfBuilding2") => {
-                        saw_root = true;
-                        Section::Root
-                    }
-                    (None, other) => {
-                        return Err(BuildSpecError::InvalidXml(format!(
-                            "expected <PathOfBuilding2> root element, found <{other}>"
-                        )));
-                    }
-                    (Some(Section::Root), "Build") => {
-                        apply_build_attrs(
-                            e,
-                            &reader,
-                            &mut build_level,
-                            &mut build_class_name,
-                            &mut build_ascend_name,
-                            &mut build_main_socket_group,
-                        )?;
-                        Section::Build
-                    }
-                    (Some(Section::Build), "Spectre") => {
-                        if let Some(id) = attr_non_empty_string(e, &reader, "id")? {
-                            spectres.push(id);
+        let mut close_section = false;
+        {
+            let event = reader.read_event_into(&mut buf);
+            match &event {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                    let is_empty = matches!(event, Ok(Event::Empty(_)));
+                    let name_bytes = e.name();
+                    let tag = std::str::from_utf8(name_bytes.as_ref()).map_err(|err| {
+                        BuildSpecError::XmlParse(format!("invalid UTF-8 tag name: {err}"))
+                    })?;
+                    let parent = stack.last().copied();
+                    let next_section = match (parent, tag) {
+                        (None, "PathOfBuilding2") => {
+                            saw_root = true;
+                            Section::Root
                         }
-                        Section::Ignored
-                    }
-                    (Some(Section::Build), "BeastCompanion") => {
-                        if let Some(id) = attr_non_empty_string(e, &reader, "id")? {
-                            beast_companions.push(id);
+                        (None, other) => {
+                            let slash = if is_empty { "/" } else { "" };
+                            return Err(BuildSpecError::InvalidXml(format!(
+                                "expected <PathOfBuilding2> root element, found <{other}{slash}>"
+                            )));
                         }
-                        Section::Ignored
-                    }
-                    (Some(Section::Root), "Tree") => {
-                        if let Some(v) = attr_usize(e, &reader, "activeSpec")? {
-                            active_spec_idx = v;
-                        }
-                        Section::Tree
-                    }
-                    (Some(Section::Tree), "Spec") | (Some(Section::Root), "Spec") => {
-                        cur_spec = Some(parse_spec_attrs(e, &reader)?);
-                        Section::Spec
-                    }
-                    (Some(Section::Spec), "Sockets") => Section::SpecSockets,
-                    (Some(Section::Spec), "Overrides") => Section::SpecOverrides,
-                    (Some(Section::Spec), tag) if tag.starts_with("WeaponSet") => {
-                        if let Some(spec) = cur_spec.as_mut() {
-                            apply_weapon_set_tag(tag, e, &reader, spec)?;
-                        }
-                        Section::Ignored
-                    }
-                    (Some(Section::SpecSockets), "Socket") => {
-                        if let Some(spec) = cur_spec.as_mut() {
-                            apply_socket_attrs(e, &reader, spec)?;
-                        }
-                        Section::Ignored
-                    }
-                    (Some(Section::SpecOverrides), "AttributeOverride") => {
-                        if let Some(spec) = cur_spec.as_mut() {
-                            apply_attribute_override_attrs(e, &reader, spec)?;
-                        }
-                        Section::Ignored
-                    }
-                    (Some(Section::SpecOverrides), "VariantOverride") => {
-                        if let Some(spec) = cur_spec.as_mut() {
-                            apply_variant_override_attrs(e, &reader, spec)?;
-                        }
-                        Section::Ignored
-                    }
-                    (Some(Section::Root), "Skills") => {
-                        if let Some(v) = attr_u32(e, &reader, "activeSkillSet")? {
-                            active_skill_set_id = v;
-                        }
-                        Section::Skills
-                    }
-                    (Some(Section::Skills), "SkillSet") => {
-                        let id = attr_u32(e, &reader, "id")?.unwrap_or(1);
-                        cur_skill_set = Some(ParsedSkillSetXml {
-                            id,
-                            skills: Vec::new(),
-                        });
-                        Section::SkillSet
-                    }
-                    (Some(Section::Skills), "Skill") | (Some(Section::SkillSet), "Skill") => {
-                        let (skill, removed) = parse_skill_attrs(e, &reader)?;
-                        cur_skill_removed = removed;
-                        cur_skill = Some(skill);
-                        Section::Skill
-                    }
-                    (Some(Section::Skill), "Gem") => {
-                        cur_gem = Some(parse_gem_attrs(e, &reader)?);
-                        Section::Gem
-                    }
-                    (Some(Section::Gem), "StatSetIndex") => {
-                        if let Some(gem) = cur_gem.as_mut() {
-                            apply_stat_set_attrs(e, &reader, &mut gem.stat_set)?;
-                        }
-                        Section::Ignored
-                    }
-                    (Some(Section::Gem), "StatSetCalcsIndex") => {
-                        if let Some(gem) = cur_gem.as_mut() {
-                            apply_stat_set_attrs(e, &reader, &mut gem.stat_set_calcs)?;
-                        }
-                        Section::Ignored
-                    }
-                    (Some(Section::Gem), "MinionSkillIndexLookup") => {
-                        cur_minion_lookup_ge = attr_non_empty_string(e, &reader, "grantedEffect")?;
-                        Section::MinionSkillIndexLookup
-                    }
-                    (Some(Section::Gem), "MinionSkillIndexLookupCalcs") => {
-                        cur_minion_lookup_ge = attr_non_empty_string(e, &reader, "grantedEffect")?;
-                        Section::MinionSkillIndexLookupCalcs
-                    }
-                    (Some(Section::MinionSkillIndexLookup), "MinionSkillIndexMap") => {
-                        if let (Some(gem), Some(ge)) =
-                            (cur_gem.as_mut(), cur_minion_lookup_ge.as_deref())
-                        {
-                            apply_minion_skill_map_attrs(
+                        (Some(Section::Root), "Build") => {
+                            apply_build_attrs(
                                 e,
                                 &reader,
-                                ge,
-                                &mut gem.minion_skill_stat_set_lookup,
+                                &mut build_level,
+                                &mut build_class_name,
+                                &mut build_ascend_name,
+                                &mut build_main_socket_group,
                             )?;
+                            Section::Build
                         }
-                        Section::Ignored
-                    }
-                    (Some(Section::MinionSkillIndexLookupCalcs), "MinionSkillIndexMap") => {
-                        if let (Some(gem), Some(ge)) =
-                            (cur_gem.as_mut(), cur_minion_lookup_ge.as_deref())
-                        {
-                            apply_minion_skill_map_attrs(
-                                e,
-                                &reader,
-                                ge,
-                                &mut gem.minion_skill_stat_set_lookup_calcs,
-                            )?;
+                        (Some(Section::Build), "Spectre") => {
+                            if let Some(id) = attr_non_empty_string(e, &reader, "id")? {
+                                spectres.push(id);
+                            }
+                            Section::Ignored
                         }
-                        Section::Ignored
-                    }
-                    (Some(Section::Root), "Items") => {
-                        let (active_id, ws) = parse_items_header_attrs(e, &reader)?;
-                        if let Some(v) = active_id {
-                            active_item_set_id = v;
+                        (Some(Section::Build), "BeastCompanion") => {
+                            if let Some(id) = attr_non_empty_string(e, &reader, "id")? {
+                                beast_companions.push(id);
+                            }
+                            Section::Ignored
                         }
-                        items_weapon_set = ws;
-                        Section::Items
-                    }
-                    (Some(Section::Items), "Item") => {
-                        cur_item = Some(parse_item_attrs(e, &reader)?);
-                        cur_item_text.clear();
-                        Section::Item
-                    }
-                    (Some(Section::Items), "ItemSet") => {
-                        cur_item_set = Some(parse_item_set_attrs(e, &reader)?);
-                        Section::ItemSet
-                    }
-                    (Some(Section::Items), "Slot") => {
-                        if let Some(slot) = parse_slot_attrs(e, &reader)? {
-                            legacy_slots.push(slot);
+                        (Some(Section::Root), "Tree") => {
+                            if let Some(v) = attr_usize(e, &reader, "activeSpec")? {
+                                active_spec_idx = v;
+                            }
+                            Section::Tree
                         }
-                        Section::Ignored
-                    }
-                    (Some(Section::ItemSet), "Slot") => {
-                        if let (Some(set), Some(slot)) =
-                            (cur_item_set.as_mut(), parse_slot_attrs(e, &reader)?)
-                        {
-                            set.slots.push(slot);
+                        (Some(Section::Tree), "Spec") | (Some(Section::Root), "Spec") => {
+                            cur_spec = Some(parse_spec_attrs(e, &reader)?);
+                            Section::Spec
                         }
-                        Section::Ignored
-                    }
-                    (Some(Section::ItemSet), "RuneSlot") => {
-                        if let Some(set) = cur_item_set.as_mut() {
-                            apply_rune_slot_attrs(e, &reader, &mut set.runes)?;
+                        (Some(Section::Spec), "Sockets") => Section::SpecSockets,
+                        (Some(Section::Spec), "Overrides") => Section::SpecOverrides,
+                        (Some(Section::Spec), tag) if tag.starts_with("WeaponSet") => {
+                            if let Some(spec) = cur_spec.as_mut() {
+                                apply_weapon_set_tag(tag, e, &reader, spec)?;
+                            }
+                            Section::Ignored
                         }
-                        Section::Ignored
-                    }
-                    (Some(Section::Root), "Config") => {
-                        if let Some(v) = attr_u32(e, &reader, "activeConfigSet")? {
-                            active_config_set_id = v;
+                        (Some(Section::SpecSockets), "Socket") => {
+                            if let Some(spec) = cur_spec.as_mut() {
+                                apply_socket_attrs(e, &reader, spec)?;
+                            }
+                            Section::Ignored
                         }
-                        Section::Config
-                    }
-                    (Some(Section::Config), "ConfigSet") => {
-                        let id = attr_u32(e, &reader, "id")?.unwrap_or(1);
-                        cur_config_set = Some(ParsedConfigSetXml {
-                            id,
-                            inputs: BTreeMap::new(),
-                            custom_modifier_blocks: Vec::new(),
-                        });
-                        Section::ConfigSet
-                    }
-                    (Some(Section::Config), "Input") => {
-                        apply_config_input_attrs(e, &reader, &mut legacy_inputs)?;
-                        Section::Ignored
-                    }
-                    (Some(Section::ConfigSet), "Input") => {
-                        if let Some(set) = cur_config_set.as_mut() {
-                            apply_config_input_attrs(e, &reader, &mut set.inputs)?;
+                        (Some(Section::SpecOverrides), "AttributeOverride") => {
+                            if let Some(spec) = cur_spec.as_mut() {
+                                apply_attribute_override_attrs(e, &reader, spec)?;
+                            }
+                            Section::Ignored
                         }
-                        Section::Ignored
+                        (Some(Section::SpecOverrides), "VariantOverride") => {
+                            if let Some(spec) = cur_spec.as_mut() {
+                                apply_variant_override_attrs(e, &reader, spec)?;
+                            }
+                            Section::Ignored
+                        }
+                        (Some(Section::Root), "Skills") => {
+                            if let Some(v) = attr_u32(e, &reader, "activeSkillSet")? {
+                                active_skill_set_id = v;
+                            }
+                            Section::Skills
+                        }
+                        (Some(Section::Skills), "SkillSet") => {
+                            let id = attr_u32(e, &reader, "id")?.unwrap_or(1);
+                            cur_skill_set = Some(ParsedSkillSetXml {
+                                id,
+                                skills: Vec::new(),
+                            });
+                            Section::SkillSet
+                        }
+                        (Some(Section::Skills), "Skill") | (Some(Section::SkillSet), "Skill") => {
+                            let (skill, removed) = parse_skill_attrs(e, &reader)?;
+                            cur_skill_removed = removed;
+                            cur_skill = Some(skill);
+                            Section::Skill
+                        }
+                        (Some(Section::Skill), "Gem") => {
+                            cur_gem = Some(parse_gem_attrs(e, &reader)?);
+                            Section::Gem
+                        }
+                        (Some(Section::Gem), "StatSetIndex") => {
+                            if let Some(gem) = cur_gem.as_mut() {
+                                apply_stat_set_attrs(e, &reader, &mut gem.stat_set)?;
+                            }
+                            Section::Ignored
+                        }
+                        (Some(Section::Gem), "StatSetCalcsIndex") => {
+                            if let Some(gem) = cur_gem.as_mut() {
+                                apply_stat_set_attrs(e, &reader, &mut gem.stat_set_calcs)?;
+                            }
+                            Section::Ignored
+                        }
+                        (Some(Section::Gem), "MinionSkillIndexLookup") => {
+                            cur_minion_lookup_ge =
+                                attr_non_empty_string(e, &reader, "grantedEffect")?;
+                            Section::MinionSkillIndexLookup
+                        }
+                        (Some(Section::Gem), "MinionSkillIndexLookupCalcs") => {
+                            cur_minion_lookup_ge =
+                                attr_non_empty_string(e, &reader, "grantedEffect")?;
+                            Section::MinionSkillIndexLookupCalcs
+                        }
+                        (Some(Section::MinionSkillIndexLookup), "MinionSkillIndexMap") => {
+                            if let (Some(gem), Some(ge)) =
+                                (cur_gem.as_mut(), cur_minion_lookup_ge.as_deref())
+                            {
+                                apply_minion_skill_map_attrs(
+                                    e,
+                                    &reader,
+                                    ge,
+                                    &mut gem.minion_skill_stat_set_lookup,
+                                )?;
+                            }
+                            Section::Ignored
+                        }
+                        (Some(Section::MinionSkillIndexLookupCalcs), "MinionSkillIndexMap") => {
+                            if let (Some(gem), Some(ge)) =
+                                (cur_gem.as_mut(), cur_minion_lookup_ge.as_deref())
+                            {
+                                apply_minion_skill_map_attrs(
+                                    e,
+                                    &reader,
+                                    ge,
+                                    &mut gem.minion_skill_stat_set_lookup_calcs,
+                                )?;
+                            }
+                            Section::Ignored
+                        }
+                        (Some(Section::Root), "Items") => {
+                            let (active_id, ws) = parse_items_header_attrs(e, &reader)?;
+                            if let Some(v) = active_id {
+                                active_item_set_id = v;
+                            }
+                            items_weapon_set = ws;
+                            Section::Items
+                        }
+                        (Some(Section::Items), "Item") => {
+                            cur_item = Some(parse_item_attrs(e, &reader)?);
+                            cur_item_text.clear();
+                            Section::Item
+                        }
+                        (Some(Section::Items), "ItemSet") => {
+                            cur_item_set = Some(parse_item_set_attrs(e, &reader)?);
+                            Section::ItemSet
+                        }
+                        (Some(Section::Items), "Slot") => {
+                            if let Some(slot) = parse_slot_attrs(e, &reader)? {
+                                legacy_slots.push(slot);
+                            }
+                            Section::Ignored
+                        }
+                        (Some(Section::ItemSet), "Slot") => {
+                            if let (Some(set), Some(slot)) =
+                                (cur_item_set.as_mut(), parse_slot_attrs(e, &reader)?)
+                            {
+                                set.slots.push(slot);
+                            }
+                            Section::Ignored
+                        }
+                        (Some(Section::ItemSet), "RuneSlot") => {
+                            if let Some(set) = cur_item_set.as_mut() {
+                                apply_rune_slot_attrs(e, &reader, &mut set.runes)?;
+                            }
+                            Section::Ignored
+                        }
+                        (Some(Section::Root), "Config") => {
+                            if let Some(v) = attr_u32(e, &reader, "activeConfigSet")? {
+                                active_config_set_id = v;
+                            }
+                            Section::Config
+                        }
+                        (Some(Section::Config), "ConfigSet") => {
+                            let id = attr_u32(e, &reader, "id")?.unwrap_or(1);
+                            cur_config_set = Some(ParsedConfigSetXml {
+                                id,
+                                inputs: BTreeMap::new(),
+                                custom_modifier_blocks: Vec::new(),
+                            });
+                            Section::ConfigSet
+                        }
+                        (Some(Section::Config), "Input") => {
+                            apply_config_input_attrs(e, &reader, &mut legacy_inputs)?;
+                            Section::Ignored
+                        }
+                        (Some(Section::ConfigSet), "Input") => {
+                            if let Some(set) = cur_config_set.as_mut() {
+                                apply_config_input_attrs(e, &reader, &mut set.inputs)?;
+                            }
+                            Section::Ignored
+                        }
+                        (Some(Section::Config), "CustomModifierBlock")
+                        | (Some(Section::ConfigSet), "CustomModifierBlock") => {
+                            cur_custom_mod = Some(parse_custom_mod_attrs(e, &reader)?);
+                            cur_custom_mod_text.clear();
+                            Section::CustomModifierBlock
+                        }
+                        _ => Section::Ignored,
+                    };
+                    stack.push(next_section);
+                    close_section = is_empty;
+                }
+                Ok(Event::Text(e)) => match stack.last().copied() {
+                    Some(Section::Item) => {
+                        let text = e.unescape().map_err(|err| {
+                            BuildSpecError::XmlParse(format!("failed to unescape item text: {err}"))
+                        })?;
+                        cur_item_text.push_str(&text);
                     }
-                    (Some(Section::Config), "CustomModifierBlock")
-                    | (Some(Section::ConfigSet), "CustomModifierBlock") => {
-                        cur_custom_mod = Some(parse_custom_mod_attrs(e, &reader)?);
-                        cur_custom_mod_text.clear();
-                        Section::CustomModifierBlock
+                    Some(Section::CustomModifierBlock) => {
+                        let text = e.unescape().map_err(|err| {
+                            BuildSpecError::XmlParse(format!(
+                                "failed to unescape custom modifier text: {err}"
+                            ))
+                        })?;
+                        cur_custom_mod_text.push_str(&text);
                     }
-                    _ => Section::Ignored,
-                };
-                stack.push(next_section);
+                    _ => {}
+                },
+                Ok(Event::CData(e)) => match stack.last().copied() {
+                    Some(Section::Item) => {
+                        let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
+                            BuildSpecError::XmlParse(format!("invalid UTF-8 in CDATA: {err}"))
+                        })?;
+                        cur_item_text.push_str(text);
+                    }
+                    Some(Section::CustomModifierBlock) => {
+                        let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
+                            BuildSpecError::XmlParse(format!("invalid UTF-8 in CDATA: {err}"))
+                        })?;
+                        cur_custom_mod_text.push_str(text);
+                    }
+                    _ => {}
+                },
+                Ok(Event::End(_)) => {
+                    close_section = true;
+                }
+                Ok(Event::Eof) => break,
+                Ok(_) => {}
+                Err(err) => {
+                    return Err(BuildSpecError::XmlParse(format!(
+                        "XML parse error at byte {}: {err}",
+                        reader.error_position()
+                    )));
+                }
             }
-            Ok(Event::Empty(ref e)) => {
-                let name_bytes = e.name();
-                let tag = std::str::from_utf8(name_bytes.as_ref()).map_err(|err| {
-                    BuildSpecError::XmlParse(format!("invalid UTF-8 tag name: {err}"))
-                })?;
-                let parent = stack.last().copied();
-                match (parent, tag) {
-                    (None, "PathOfBuilding2") => {
-                        saw_root = true;
+        }
+        if close_section && let Some(popped) = stack.pop() {
+            match popped {
+                Section::Spec => {
+                    if let Some(spec) = cur_spec.take() {
+                        specs.push(spec);
                     }
-                    (None, other) => {
-                        return Err(BuildSpecError::InvalidXml(format!(
-                            "expected <PathOfBuilding2> root element, found <{other}/>"
-                        )));
+                }
+                Section::MinionSkillIndexLookup | Section::MinionSkillIndexLookupCalcs => {
+                    cur_minion_lookup_ge = None;
+                }
+                Section::Gem => {
+                    if let (Some(skill), Some(gem)) = (cur_skill.as_mut(), cur_gem.take()) {
+                        skill.gems.push(gem);
                     }
-                    (Some(Section::Root), "Build") => {
-                        apply_build_attrs(
-                            e,
-                            &reader,
-                            &mut build_level,
-                            &mut build_class_name,
-                            &mut build_ascend_name,
-                            &mut build_main_socket_group,
-                        )?;
-                    }
-                    (Some(Section::Build), "Spectre") => {
-                        if let Some(id) = attr_non_empty_string(e, &reader, "id")? {
-                            spectres.push(id);
-                        }
-                    }
-                    (Some(Section::Build), "BeastCompanion") => {
-                        if let Some(id) = attr_non_empty_string(e, &reader, "id")? {
-                            beast_companions.push(id);
-                        }
-                    }
-                    (Some(Section::Tree), "Spec") | (Some(Section::Root), "Spec") => {
-                        specs.push(parse_spec_attrs(e, &reader)?);
-                    }
-                    (Some(Section::Spec), tag) if tag.starts_with("WeaponSet") => {
-                        if let Some(spec) = cur_spec.as_mut() {
-                            apply_weapon_set_tag(tag, e, &reader, spec)?;
-                        }
-                    }
-                    (Some(Section::SpecSockets), "Socket") => {
-                        if let Some(spec) = cur_spec.as_mut() {
-                            apply_socket_attrs(e, &reader, spec)?;
-                        }
-                    }
-                    (Some(Section::SpecOverrides), "AttributeOverride") => {
-                        if let Some(spec) = cur_spec.as_mut() {
-                            apply_attribute_override_attrs(e, &reader, spec)?;
-                        }
-                    }
-                    (Some(Section::SpecOverrides), "VariantOverride") => {
-                        if let Some(spec) = cur_spec.as_mut() {
-                            apply_variant_override_attrs(e, &reader, spec)?;
-                        }
-                    }
-                    (Some(Section::Skills), "Skill") => {
-                        let (skill, removed) = parse_skill_attrs(e, &reader)?;
-                        if !removed {
+                }
+                Section::Skill => {
+                    if let Some(skill) = cur_skill.take()
+                        && !cur_skill_removed
+                    {
+                        if let Some(set) = cur_skill_set.as_mut() {
+                            set.skills.push(skill);
+                        } else {
                             legacy_skills.push(skill);
                         }
                     }
-                    (Some(Section::SkillSet), "Skill") => {
-                        let (skill, removed) = parse_skill_attrs(e, &reader)?;
-                        if !removed && let Some(set) = cur_skill_set.as_mut() {
-                            set.skills.push(skill);
-                        }
-                    }
-                    (Some(Section::Skill), "Gem") => {
-                        if let Some(skill) = cur_skill.as_mut() {
-                            skill.gems.push(parse_gem_attrs(e, &reader)?);
-                        }
-                    }
-                    (Some(Section::Gem), "StatSetIndex") => {
-                        if let Some(gem) = cur_gem.as_mut() {
-                            apply_stat_set_attrs(e, &reader, &mut gem.stat_set)?;
-                        }
-                    }
-                    (Some(Section::Gem), "StatSetCalcsIndex") => {
-                        if let Some(gem) = cur_gem.as_mut() {
-                            apply_stat_set_attrs(e, &reader, &mut gem.stat_set_calcs)?;
-                        }
-                    }
-                    (Some(Section::MinionSkillIndexLookup), "MinionSkillIndexMap") => {
-                        if let (Some(gem), Some(ge)) =
-                            (cur_gem.as_mut(), cur_minion_lookup_ge.as_deref())
-                        {
-                            apply_minion_skill_map_attrs(
-                                e,
-                                &reader,
-                                ge,
-                                &mut gem.minion_skill_stat_set_lookup,
-                            )?;
-                        }
-                    }
-                    (Some(Section::MinionSkillIndexLookupCalcs), "MinionSkillIndexMap") => {
-                        if let (Some(gem), Some(ge)) =
-                            (cur_gem.as_mut(), cur_minion_lookup_ge.as_deref())
-                        {
-                            apply_minion_skill_map_attrs(
-                                e,
-                                &reader,
-                                ge,
-                                &mut gem.minion_skill_stat_set_lookup_calcs,
-                            )?;
-                        }
-                    }
-                    (Some(Section::Items), "Slot") => {
-                        if let Some(slot) = parse_slot_attrs(e, &reader)? {
-                            legacy_slots.push(slot);
-                        }
-                    }
-                    (Some(Section::ItemSet), "Slot") => {
-                        if let (Some(set), Some(slot)) =
-                            (cur_item_set.as_mut(), parse_slot_attrs(e, &reader)?)
-                        {
-                            set.slots.push(slot);
-                        }
-                    }
-                    (Some(Section::ItemSet), "RuneSlot") => {
-                        if let Some(set) = cur_item_set.as_mut() {
-                            apply_rune_slot_attrs(e, &reader, &mut set.runes)?;
-                        }
-                    }
-                    (Some(Section::Config), "Input") => {
-                        apply_config_input_attrs(e, &reader, &mut legacy_inputs)?;
-                    }
-                    (Some(Section::ConfigSet), "Input") => {
-                        if let Some(set) = cur_config_set.as_mut() {
-                            apply_config_input_attrs(e, &reader, &mut set.inputs)?;
-                        }
-                    }
-                    _ => {}
+                    cur_skill_removed = false;
                 }
-            }
-            Ok(Event::Text(ref e)) => match stack.last().copied() {
-                Some(Section::Item) => {
-                    let text = e.unescape().map_err(|err| {
-                        BuildSpecError::XmlParse(format!("failed to unescape item text: {err}"))
-                    })?;
-                    cur_item_text.push_str(&text);
+                Section::SkillSet => {
+                    if let Some(set) = cur_skill_set.take() {
+                        skill_sets.push(set);
+                    }
                 }
-                Some(Section::CustomModifierBlock) => {
-                    let text = e.unescape().map_err(|err| {
-                        BuildSpecError::XmlParse(format!(
-                            "failed to unescape custom modifier text: {err}"
-                        ))
-                    })?;
-                    cur_custom_mod_text.push_str(&text);
+                Section::Item => {
+                    if let Some(mut item) = cur_item.take() {
+                        normalize_item_raw_into(&cur_item_text, &mut item.raw, false);
+                        parsed_items.push(item);
+                    }
+                    cur_item_text.clear();
+                }
+                Section::ItemSet => {
+                    if let Some(set) = cur_item_set.take() {
+                        item_sets.push(set);
+                    }
+                }
+                Section::CustomModifierBlock => {
+                    if let Some((title, enabled)) = cur_custom_mod.take() {
+                        let mut normalized = String::new();
+                        normalize_custom_mod_text_into(
+                            &cur_custom_mod_text,
+                            &mut normalized,
+                            false,
+                        );
+                        if !normalized.is_empty() {
+                            let block = CustomModifierBlock {
+                                title,
+                                enabled,
+                                text: normalized,
+                            };
+                            if let Some(set) = cur_config_set.as_mut() {
+                                set.custom_modifier_blocks.push(block);
+                            } else {
+                                legacy_custom_mod_blocks.push(block);
+                            }
+                        }
+                    }
+                    cur_custom_mod_text.clear();
+                }
+                Section::ConfigSet => {
+                    if let Some(set) = cur_config_set.take() {
+                        config_sets.push(set);
+                    }
                 }
                 _ => {}
-            },
-            Ok(Event::CData(ref e)) => match stack.last().copied() {
-                Some(Section::Item) => {
-                    let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
-                        BuildSpecError::XmlParse(format!("invalid UTF-8 in CDATA: {err}"))
-                    })?;
-                    cur_item_text.push_str(text);
-                }
-                Some(Section::CustomModifierBlock) => {
-                    let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
-                        BuildSpecError::XmlParse(format!("invalid UTF-8 in CDATA: {err}"))
-                    })?;
-                    cur_custom_mod_text.push_str(text);
-                }
-                _ => {}
-            },
-            Ok(Event::End(_)) => {
-                if let Some(popped) = stack.pop() {
-                    match popped {
-                        Section::Spec => {
-                            if let Some(spec) = cur_spec.take() {
-                                specs.push(spec);
-                            }
-                        }
-                        Section::MinionSkillIndexLookup | Section::MinionSkillIndexLookupCalcs => {
-                            cur_minion_lookup_ge = None;
-                        }
-                        Section::Gem => {
-                            if let (Some(skill), Some(gem)) = (cur_skill.as_mut(), cur_gem.take()) {
-                                skill.gems.push(gem);
-                            }
-                        }
-                        Section::Skill => {
-                            if let Some(skill) = cur_skill.take()
-                                && !cur_skill_removed
-                            {
-                                if let Some(set) = cur_skill_set.as_mut() {
-                                    set.skills.push(skill);
-                                } else {
-                                    legacy_skills.push(skill);
-                                }
-                            }
-                            cur_skill_removed = false;
-                        }
-                        Section::SkillSet => {
-                            if let Some(set) = cur_skill_set.take() {
-                                skill_sets.push(set);
-                            }
-                        }
-                        Section::Item => {
-                            if let Some(mut item) = cur_item.take() {
-                                normalize_item_raw_into(&cur_item_text, &mut item.raw, false);
-                                parsed_items.push(item);
-                            }
-                            cur_item_text.clear();
-                        }
-                        Section::ItemSet => {
-                            if let Some(set) = cur_item_set.take() {
-                                item_sets.push(set);
-                            }
-                        }
-                        Section::CustomModifierBlock => {
-                            if let Some((title, enabled)) = cur_custom_mod.take() {
-                                let mut normalized = String::new();
-                                normalize_custom_mod_text_into(
-                                    &cur_custom_mod_text,
-                                    &mut normalized,
-                                    false,
-                                );
-                                if !normalized.is_empty() {
-                                    let block = CustomModifierBlock {
-                                        title,
-                                        enabled,
-                                        text: normalized,
-                                    };
-                                    if let Some(set) = cur_config_set.as_mut() {
-                                        set.custom_modifier_blocks.push(block);
-                                    } else {
-                                        legacy_custom_mod_blocks.push(block);
-                                    }
-                                }
-                            }
-                            cur_custom_mod_text.clear();
-                        }
-                        Section::ConfigSet => {
-                            if let Some(set) = cur_config_set.take() {
-                                config_sets.push(set);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(err) => {
-                return Err(BuildSpecError::XmlParse(format!(
-                    "XML parse error at byte {}: {err}",
-                    reader.error_position()
-                )));
             }
         }
         buf.clear();

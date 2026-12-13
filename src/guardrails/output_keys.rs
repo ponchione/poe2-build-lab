@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::WorkspacePaths;
-use crate::pob::EvalOutput;
+use crate::pob::{DeltaResult, EvalOutput};
 
 pub fn output_keys_fixture_path(paths: &WorkspacePaths) -> PathBuf {
     paths
@@ -32,27 +32,14 @@ pub enum OutputKeyError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputKeyMeta {
     pub value_type: String,
-    pub always_present: bool,
-    #[serde(default)]
-    pub present_in: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputKeysFixture {
-    pub schema_version: u32,
-    pub pob2_version: String,
-    pub tree_version: String,
-    #[serde(default)]
-    pub guardrail_keys: BTreeMap<String, Vec<String>>,
     pub keys: BTreeMap<String, OutputKeyMeta>,
 }
 
 /// Authoritative registry of PoB2 `mainOutput` keys verified in `tests/fixtures/output_keys.json`.
-///
-/// Every guardrail pass reads PoB2 outputs strictly through this registry so:
-/// 1. Reading an unverified / typoed key is rejected immediately (`UnverifiedKey`).
-/// 2. Missing keys in a PoB2 `EvalOutput` fail the audit loudly (`MissingOutputKey`) instead of
-///    silently defaulting to zero and letting a broken evaluation pass (§6.6).
 #[derive(Debug, Clone)]
 pub struct OutputKeyRegistry {
     fixture: OutputKeysFixture,
@@ -79,8 +66,66 @@ impl OutputKeyRegistry {
         self.fixture.keys.get(key)
     }
 
-    pub fn fixture(&self) -> &OutputKeysFixture {
-        &self.fixture
+    pub fn len(&self) -> usize {
+        self.fixture.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fixture.keys.is_empty()
+    }
+
+    pub(crate) fn verify_numeric_key(&self, key: &str) -> std::result::Result<(), OutputKeyError> {
+        let meta = self
+            .fixture
+            .keys
+            .get(key)
+            .ok_or_else(|| OutputKeyError::UnverifiedKey {
+                key: key.to_string(),
+            })?;
+        if meta.value_type != "number" {
+            return Err(OutputKeyError::WrongValueType {
+                key: key.to_string(),
+                expected: "number",
+            });
+        }
+        Ok(())
+    }
+
+    fn require_scalar_f64(
+        &self,
+        key: &str,
+        value: Option<f64>,
+    ) -> std::result::Result<f64, OutputKeyError> {
+        self.verify_numeric_key(key)?;
+        value.ok_or_else(|| OutputKeyError::MissingOutputKey {
+            key: key.to_string(),
+        })
+    }
+
+    fn require_scalar_f64_with_fallback(
+        &self,
+        primary_key: &str,
+        fallback_key: &str,
+        get: impl Fn(&str) -> Option<f64>,
+    ) -> std::result::Result<f64, OutputKeyError> {
+        self.verify_numeric_key(primary_key)?;
+        self.verify_numeric_key(fallback_key)?;
+
+        if let Some(v) = get(primary_key) {
+            return Ok(v);
+        }
+        get(fallback_key).ok_or_else(|| OutputKeyError::MissingOutputKey {
+            key: format!("{primary_key} (and fallback {fallback_key})"),
+        })
+    }
+
+    fn optional_scalar_f64(
+        &self,
+        key: &str,
+        value: Option<f64>,
+    ) -> std::result::Result<Option<f64>, OutputKeyError> {
+        self.verify_numeric_key(key)?;
+        Ok(value)
     }
 
     /// Reads a verified numeric output key (including non-finite values such as `+inf` for CI
@@ -90,118 +135,52 @@ impl OutputKeyRegistry {
         eval: &EvalOutput,
         key: &str,
     ) -> std::result::Result<f64, OutputKeyError> {
-        let meta = self
-            .fixture
-            .keys
-            .get(key)
-            .ok_or_else(|| OutputKeyError::UnverifiedKey {
-                key: key.to_string(),
-            })?;
-        if meta.value_type != "number" {
-            return Err(OutputKeyError::WrongValueType {
-                key: key.to_string(),
-                expected: "number",
-            });
-        }
-        eval.get_f64(key)
-            .ok_or_else(|| OutputKeyError::MissingOutputKey {
-                key: key.to_string(),
-            })
+        self.require_scalar_f64(key, eval.get_f64(key))
     }
 
-    /// Reads a verified conditional numeric key (e.g. `ReqStr` or `ReqInt`, which PoB2 only emits
-    /// when > 0), falling back to a verified always-present numeric companion key (e.g.
-    /// `ReqStrString`, `ReqIntString`). Fails loudly if either key is unverified or if both are
-    /// absent from `eval`.
+    /// Reads a verified conditional numeric key (e.g. `ReqStr` or `ReqInt`), falling back to a
+    /// verified always-present numeric companion key. Fails loudly if unverified or both absent.
     pub fn require_f64_with_fallback(
         &self,
         eval: &EvalOutput,
         primary_key: &str,
         fallback_key: &str,
     ) -> std::result::Result<f64, OutputKeyError> {
-        let primary_meta =
-            self.fixture
-                .keys
-                .get(primary_key)
-                .ok_or_else(|| OutputKeyError::UnverifiedKey {
-                    key: primary_key.to_string(),
-                })?;
-        if primary_meta.value_type != "number" {
-            return Err(OutputKeyError::WrongValueType {
-                key: primary_key.to_string(),
-                expected: "number",
-            });
-        }
-        let fallback_meta =
-            self.fixture
-                .keys
-                .get(fallback_key)
-                .ok_or_else(|| OutputKeyError::UnverifiedKey {
-                    key: fallback_key.to_string(),
-                })?;
-        if fallback_meta.value_type != "number" {
-            return Err(OutputKeyError::WrongValueType {
-                key: fallback_key.to_string(),
-                expected: "number",
-            });
-        }
-
-        if let Some(v) = eval.get_f64(primary_key) {
-            return Ok(v);
-        }
-        eval.get_f64(fallback_key)
-            .ok_or_else(|| OutputKeyError::MissingOutputKey {
-                key: format!("{primary_key} (and fallback {fallback_key})"),
-            })
+        self.require_scalar_f64_with_fallback(primary_key, fallback_key, |k| eval.get_f64(k))
     }
 
-    /// Reads a verified optional numeric key that PoB2 only populates when applicable (for example
-    /// `LifeFlaskRecovery`, which PoB2 leaves `nil` when no Life Flask is equipped, such as on a
-    /// Chaos Inoculation character). Still fails loudly with [`OutputKeyError::UnverifiedKey`] if
-    /// `key` is not recorded in `tests/fixtures/output_keys.json`.
+    /// Reads a verified optional numeric key that PoB2 only populates when applicable.
     pub fn optional_f64(
         &self,
         eval: &EvalOutput,
         key: &str,
     ) -> std::result::Result<Option<f64>, OutputKeyError> {
-        let meta = self
-            .fixture
-            .keys
-            .get(key)
-            .ok_or_else(|| OutputKeyError::UnverifiedKey {
-                key: key.to_string(),
-            })?;
-        if meta.value_type != "number" {
-            return Err(OutputKeyError::WrongValueType {
-                key: key.to_string(),
-                expected: "number",
-            });
-        }
-        Ok(eval.get_f64(key))
+        self.optional_scalar_f64(key, eval.get_f64(key))
     }
 
-    /// Reads a verified boolean output key. Fails loudly if unverified or absent.
-    pub fn require_bool(
+    /// Reads a verified numeric output key from a [`DeltaResult`]. Fails loudly if unverified,
+    /// wrong type, or absent from `delta`.
+    pub fn require_delta_f64(&self, delta: &DeltaResult, key: &str) -> Result<f64> {
+        self.require_scalar_f64(key, delta.get_f64(key))
+            .map_err(anyhow::Error::from)
+    }
+
+    /// Reads a verified optional numeric output key from a [`DeltaResult`]. Fails loudly if
+    /// unverified or wrong type.
+    pub fn optional_delta_f64(&self, delta: &DeltaResult, key: &str) -> Result<Option<f64>> {
+        self.optional_scalar_f64(key, delta.get_f64(key))
+            .map_err(anyhow::Error::from)
+    }
+
+    /// Reads a verified conditional numeric key from a [`DeltaResult`], falling back to a verified
+    /// companion key. Fails loudly if either key is unverified/wrong type or both are absent.
+    pub fn require_delta_f64_with_fallback(
         &self,
-        eval: &EvalOutput,
-        key: &str,
-    ) -> std::result::Result<bool, OutputKeyError> {
-        let meta = self
-            .fixture
-            .keys
-            .get(key)
-            .ok_or_else(|| OutputKeyError::UnverifiedKey {
-                key: key.to_string(),
-            })?;
-        if meta.value_type != "bool" {
-            return Err(OutputKeyError::WrongValueType {
-                key: key.to_string(),
-                expected: "bool",
-            });
-        }
-        eval.get_bool(key)
-            .ok_or_else(|| OutputKeyError::MissingOutputKey {
-                key: key.to_string(),
-            })
+        delta: &DeltaResult,
+        primary_key: &str,
+        fallback_key: &str,
+    ) -> Result<f64> {
+        self.require_scalar_f64_with_fallback(primary_key, fallback_key, |k| delta.get_f64(k))
+            .map_err(anyhow::Error::from)
     }
 }

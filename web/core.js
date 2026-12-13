@@ -122,7 +122,7 @@ export const CLASSES_1_0 = [
 /**
  * Fallback Pass 4 survivability floors from `profiles/guardrails.toml` when audit is absent.
  */
-export const PASS4_FLOORS = {
+const PASS4_FLOORS = {
   balanced: {
     act1: { phys: 250, elem: 350, chaos: 200, elem_res: 0, chaos_res: -100, overcap: 0, recovery_pct: 0 },
     act3: { phys: 900, elem: 1500, chaos: 700, elem_res: 35, chaos_res: -50, overcap: 0, recovery_pct: 0 },
@@ -192,7 +192,54 @@ export const VALID_NODE_KINDS = new Set([
   'choice_option',
 ]);
 
-export const VALID_COVERAGE_STATUSES = new Set(['full', 'partial', 'none']);
+const SKILL_ROLE_LABELS = {
+  CLEAR_PRIMARY: 'Clear',
+  CLEAR: 'Clear',
+  BOSS: 'Boss',
+  SINGLE_TARGET: 'Boss',
+  MAINTENANCE_BUFF: 'Buff',
+  BUFF: 'Buff',
+  DEBUFF: 'Debuff',
+  UTILITY: 'Utility',
+  MOVEMENT: 'Movement',
+  PERSISTENT: 'Persistent',
+  AURA: 'Aura',
+  CURSE: 'Curse',
+  GUARD: 'Guard',
+};
+
+export function formatAscendancyName(ascendancy, className = '') {
+  const raw = String(ascendancy || '').trim();
+  if (!raw) return '';
+  const cls = className ? CLASSES_1_0.find((c) => c.name === className) : null;
+  if (cls) {
+    const match = cls.ascendancies.find((a) => a.id === raw || a.name === raw);
+    if (match) return match.name;
+  }
+  for (const entry of CLASSES_1_0) {
+    const match = entry.ascendancies.find((a) => a.id === raw || a.name === raw);
+    if (match) return match.name;
+  }
+  return raw;
+}
+
+export function formatSkillRole(role) {
+  const raw = String(role || '').trim();
+  if (!raw) return '';
+  const base = raw.split(':')[0].trim().toUpperCase();
+  if (SKILL_ROLE_LABELS[base]) return SKILL_ROLE_LABELS[base];
+  return base
+    .toLowerCase()
+    .split('_')
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+export function isPointerOutsideRect(rect, clientX, clientY) {
+  if (!rect) return false;
+  return clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom;
+}
 
 /**
  * Escapes HTML special characters so dynamic data never causes XSS.
@@ -381,29 +428,6 @@ export function getNodeVisualSpec(kind) {
   }
 }
 
-/**
- * Finds the closest node within hit-test radius in world coordinates.
- */
-export function hitTestNode(nodes, wx, wy, scale = 0.08) {
-  let best = null;
-  let bestDist = Infinity;
-  const minHitPx = 10 / Math.max(0.01, scale);
-  for (const node of nodes) {
-    if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) continue;
-    const spec = getNodeVisualSpec(node.kind);
-    const hitR = Math.max(spec.radius * 1.45, minHitPx);
-    const d = Math.hypot(wx - node.x, wy - node.y);
-    if (d <= hitR && d < bestDist) {
-      bestDist = d;
-      best = node;
-    }
-  }
-  return best;
-}
-
-/**
- * Computes live-vs-planned diff sets cleanly from `overview.live_tree_diff`.
- */
 export function computeLivePlannedDiff(liveTreeDiff) {
   if (!liveTreeDiff) {
     return {
@@ -565,47 +589,6 @@ export function resolveNodeAllocation(nodeId, viewState, {
   };
 }
 
-/**
- * Filters passive tree nodes by query text matching name, stats, string_id, anoint recipe, or node ID.
- */
-export function filterTreeNodes(nodes, query, limit = 25) {
-  const q = (query || '').trim().toLowerCase();
-  if (!q) {
-    return { matchedIds: new Set(), results: [] };
-  }
-  const scored = [];
-  for (const node of nodes) {
-    const name = (node.name || '').toLowerCase();
-    const idStr = String(node.id);
-    const stringId = (node.string_id || '').toLowerCase();
-    const statsJoined = (node.stats || []).join(' ').toLowerCase();
-    const recipeJoined = (node.anoint_recipe || []).join(' ').toLowerCase();
-
-    let score = 0;
-    if (idStr === q) score = 100;
-    else if (name === q) score = 95;
-    else if (name.startsWith(q)) score = 80;
-    else if (name.includes(q)) score = 60;
-    else if (statsJoined.includes(q)) score = 40;
-    else if (recipeJoined.includes(q) || stringId.includes(q)) score = 25;
-
-    if (score > 0) {
-      if (node.kind === 'keystone') score += 8;
-      else if (node.kind === 'notable') score += 5;
-      scored.push({ node, score });
-    }
-  }
-  scored.sort((a, b) => b.score - a.score || a.node.id - b.node.id);
-  const matchedIds = new Set(scored.map((s) => s.node.id));
-  return {
-    matchedIds,
-    results: scored.slice(0, limit).map((s) => s.node),
-  };
-}
-
-/**
- * Builds the `POST /api/characters/:slug/eval-preview` request body from pending preview edits.
- */
 export function buildEvalPreviewRequest(pendingAdd, pendingRemove, milestone = null) {
   const add_nodes = [];
   for (const entry of pendingAdd.values()) {
@@ -833,129 +816,3 @@ export function parseRawItemHeader(raw) {
   };
 }
 
-/**
- * Validates that a mock fixture or geometry/overview response conforms to §6.13 required shape.
- */
-export function validateSection613PayloadShape(fixture) {
-  const errors = [];
-  if (!fixture || typeof fixture !== 'object') {
-    return ['fixture must be an object'];
-  }
-  const { health, characters, geometry, overview } = fixture;
-
-  for (const k of ['ok', 'pob2_rev', 'skilltree_rev', 'active_character', 'server_version']) {
-    if (!(k in (health || {}))) errors.push(`health missing field: ${k}`);
-  }
-  if (!characters || !('active_slug' in characters) || !Array.isArray(characters.characters)) {
-    errors.push('characters must have active_slug and characters[]');
-  }
-  if (!geometry) {
-    errors.push('geometry missing');
-  } else {
-    for (const k of ['tree_version', 'class', 'ascendancy', 'class_start_node_id', 'ascendancy_start_node_id', 'bounds', 'nodes', 'edges']) {
-      if (!(k in geometry)) errors.push(`geometry missing field: ${k}`);
-    }
-    if (geometry.bounds) {
-      for (const bk of ['min_x', 'min_y', 'max_x', 'max_y']) {
-        if (typeof geometry.bounds[bk] !== 'number') errors.push(`geometry.bounds.${bk} must be number`);
-      }
-    }
-    if (Array.isArray(geometry.nodes)) {
-      for (const n of geometry.nodes) {
-        for (const nk of ['id', 'string_id', 'name', 'x', 'y', 'kind', 'stats', 'coverage']) {
-          if (!(nk in n)) {
-            errors.push(`geometry.node(${n?.id}) missing ${nk}`);
-            break;
-          }
-        }
-        if (!VALID_NODE_KINDS.has(n.kind)) {
-          errors.push(`geometry.node(${n.id}) invalid kind: ${n.kind}`);
-        }
-        if (!VALID_COVERAGE_STATUSES.has(n.coverage)) {
-          errors.push(`geometry.node(${n.id}) invalid coverage: ${n.coverage}`);
-        }
-      }
-    }
-    if (Array.isArray(geometry.edges)) {
-      for (const e of geometry.edges) {
-        for (const ek of ['from', 'to', 'orbit', 'orbit_x', 'orbit_y']) {
-          if (!(ek in e)) {
-            errors.push(`geometry.edge missing ${ek}`);
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  // /api/characters/:slug/overview
-  if (!overview) {
-    errors.push('overview missing');
-  } else {
-    for (const k of [
-      'character',
-      'spec_source',
-      'milestone',
-      'spec',
-      'tree_state',
-      'live_tree_diff',
-      'staged_milestones',
-      'eval',
-      'audit',
-      'deaths',
-      'loot_evals',
-    ]) {
-      if (!(k in overview)) errors.push(`overview missing field: ${k}`);
-    }
-    if (overview.tree_state) {
-      for (const tk of [
-        'set0',
-        'weapon_set_1',
-        'weapon_set_2',
-        'weapon_set_3',
-        'ascendancy',
-        'anointed',
-        'attributes',
-        'variants',
-        'allocation_order',
-      ]) {
-        if (!(tk in overview.tree_state)) errors.push(`overview.tree_state missing ${tk}`);
-      }
-    }
-    if (overview.eval?.headline) {
-      for (const hk of [
-        'full_dps',
-        'total_dps',
-        'combined_dps',
-        'life',
-        'energy_shield',
-        'mana',
-        'total_ehp',
-        'phys_max_hit',
-        'fire_max_hit',
-        'cold_max_hit',
-        'lightning_max_hit',
-        'chaos_max_hit',
-        'fire_res',
-        'cold_res',
-        'lightning_res',
-        'chaos_res',
-        'spirit_unreserved',
-        'mana_unreserved',
-        'mana_regen',
-        'life_regen',
-        'str',
-        'dex',
-        'int',
-        'crit_chance',
-        'crit_multi',
-      ]) {
-        if (!(hk in overview.eval.headline)) errors.push(`overview.eval.headline missing ${hk}`);
-      }
-    } else {
-      errors.push('overview.eval.headline missing');
-    }
-  }
-
-  return errors;
-}

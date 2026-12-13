@@ -43,8 +43,6 @@ pub(super) struct LuaNodeCoverage {
 pub(super) struct LuaVariantCoverage {
     #[serde(default)]
     pub(super) name: String,
-    pub(super) unknown: bool,
-    pub(super) extra: bool,
     #[serde(default)]
     pub(super) lines: Vec<LuaCoverageLine>,
 }

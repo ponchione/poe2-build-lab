@@ -39,30 +39,37 @@ impl DbFileStamp {
         let meta = fs::metadata(path)
             .with_context(|| format!("failed to stat mechanics index {}", path.display()))?;
         #[cfg(unix)]
-        {
+        let (dev, ino) = {
             use std::os::unix::fs::MetadataExt;
-            Ok(Self {
-                path: path.to_path_buf(),
-                len: meta.len(),
-                modified: meta.modified().ok(),
-                dev: meta.dev(),
-                ino: meta.ino(),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(Self {
-                path: path.to_path_buf(),
-                len: meta.len(),
-                modified: meta.modified().ok(),
-            })
-        }
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
     }
 }
 
 pub(crate) struct CachedIndexDb {
     stamp: DbFileStamp,
     pub(crate) db: IndexDb,
+}
+
+pub(crate) struct AuditResources<'a> {
+    pub(crate) sup: &'a mut PobSupervisor,
+    pub(crate) graph: &'a PassiveGraph,
+    pub(crate) db: &'a IndexDb,
+    pub(crate) keys: &'a OutputKeyRegistry,
+    pub(crate) milestones: &'a MilestonesFile,
+    pub(crate) guardrails: &'a GuardrailsFile,
+    pub(crate) starter_profiles: &'a StarterGearProfileFile,
+    pub(crate) upstream: Option<&'a UpstreamPins>,
+    pub(crate) export_index: Option<&'a ExportIndex>,
 }
 
 /// Long-lived per-session resource cache owned by [`super::server::McpServer`], reusing one
@@ -124,6 +131,23 @@ impl McpSessionCache {
                 .starter_profiles
                 .as_ref()
                 .expect("starter profiles ensured"),
+        }
+    }
+
+    pub(crate) fn audit_resources(&mut self) -> AuditResources<'_> {
+        AuditResources {
+            sup: self.supervisor.as_mut().expect("supervisor ensured"),
+            graph: self.graph.as_ref().expect("graph ensured"),
+            db: &self.default_db.as_ref().expect("default db ensured").db,
+            keys: self.keys.as_ref().expect("keys ensured"),
+            milestones: self.milestones.as_ref().expect("milestones ensured"),
+            guardrails: self.guardrails.as_ref().expect("guardrails ensured"),
+            starter_profiles: self
+                .starter_profiles
+                .as_ref()
+                .expect("starter profiles ensured"),
+            upstream: self.upstream.as_ref(),
+            export_index: self.export_index.as_ref(),
         }
     }
 }
@@ -195,15 +219,11 @@ impl<'a> ToolExecutionContext<'a> {
     pub(crate) fn ensure_default_db(&mut self) -> Result<&IndexDb> {
         let db_path = default_db_path(self.paths);
         let stamp = DbFileStamp::read(&db_path)?;
-        if !self
-            .cache
-            .default_db
-            .as_ref()
-            .is_some_and(|c| c.stamp == stamp)
-        {
+        let cache = &mut *self.cache;
+        if !cache.default_db.as_ref().is_some_and(|c| c.stamp == stamp) {
             let db = IndexDb::open_readonly(&db_path)?;
-            self.cache.default_db = Some(CachedIndexDb { stamp, db });
-            self.cache.export_index = None;
+            cache.default_db = Some(CachedIndexDb { stamp, db });
+            cache.export_index = None;
         }
         Ok(self.cache.default_db())
     }
@@ -214,21 +234,12 @@ impl<'a> ToolExecutionContext<'a> {
             return self.ensure_default_db();
         };
         let stamp = DbFileStamp::read(override_path)?;
-        if !self
-            .cache
-            .override_db
-            .as_ref()
-            .is_some_and(|c| c.stamp == stamp)
-        {
+        let slot = &mut self.cache.override_db;
+        if !slot.as_ref().is_some_and(|c| c.stamp == stamp) {
             let db = IndexDb::open_readonly(override_path)?;
-            self.cache.override_db = Some(CachedIndexDb { stamp, db });
+            *slot = Some(CachedIndexDb { stamp, db });
         }
-        Ok(&self
-            .cache
-            .override_db
-            .as_ref()
-            .expect("override db ensured")
-            .db)
+        Ok(&slot.as_ref().expect("override db ensured").db)
     }
 
     pub(crate) fn ensure_keys(&mut self) -> Result<()> {
@@ -260,22 +271,23 @@ impl<'a> ToolExecutionContext<'a> {
         Ok(())
     }
 
-    pub(crate) fn ensure_item_eval_session(&mut self) -> Result<()> {
+    fn ensure_upstream(&mut self) -> Result<()> {
         if self.cache.upstream.is_none() {
             let lock = self.paths.load_vendor_lock()?;
             self.cache.upstream = Some(UpstreamPins::from_lock(&lock));
         }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_item_eval_session(&mut self) -> Result<()> {
+        self.ensure_upstream()?;
         self.ensure_keys()?;
         if !self.cache.item_session_seeded {
-            let upstream = self
-                .cache
-                .upstream
-                .as_ref()
-                .expect("upstream ensured")
-                .clone();
-            let keys = self.cache.keys.as_ref().expect("keys ensured").clone();
-            self.cache.item_session.set_shared_metadata(upstream, keys);
-            self.cache.item_session_seeded = true;
+            let cache = &mut *self.cache;
+            let upstream = cache.upstream.as_ref().expect("upstream ensured").clone();
+            let keys = cache.keys.as_ref().expect("keys ensured").clone();
+            cache.item_session.set_shared_metadata(upstream, keys);
+            cache.item_session_seeded = true;
         }
         self.ensure_supervisor()?;
         Ok(())
@@ -285,10 +297,7 @@ impl<'a> ToolExecutionContext<'a> {
         self.ensure_supervisor_and_graph()?;
         self.ensure_default_db()?;
         self.ensure_keys()?;
-        if self.cache.upstream.is_none() {
-            let lock = self.paths.load_vendor_lock()?;
-            self.cache.upstream = Some(UpstreamPins::from_lock(&lock));
-        }
+        self.ensure_upstream()?;
         let _ = self.ensure_milestones()?;
         self.ensure_guardrails()?;
         self.ensure_starter_profiles()?;
@@ -392,7 +401,6 @@ impl<'a> ToolExecutionContext<'a> {
                 db: cache.default_db.as_ref().map(|c| &c.db),
                 keys: cache.keys.as_ref(),
                 guardrails: cache.guardrails.as_ref(),
-                milestones: cache.milestones.as_ref(),
             };
             finish_death_log(paths, Some(sup), opts, prepared, &resources)
         })

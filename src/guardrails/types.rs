@@ -1,7 +1,13 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::buildspec::{BuildSpec, ItemSpec};
+use crate::db::IndexDb;
 use crate::guardrails::output_keys::{OutputKeyError, OutputKeyRegistry};
 use crate::pob::EvalOutput;
+use crate::tree::PassiveGraph;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,13 +100,6 @@ impl EvalMetricsSummary {
             spirit_unreserved: keys.require_f64(eval, "SpiritUnreserved")?,
             mana_unreserved: keys.require_f64(eval, "ManaUnreserved")?,
         })
-    }
-
-    pub fn from_eval(
-        keys: &OutputKeyRegistry,
-        eval: &EvalOutput,
-    ) -> std::result::Result<Self, OutputKeyError> {
-        Self::extract(keys, eval)
     }
 }
 
@@ -289,4 +288,107 @@ pub fn parse_charm_slot_index(slot: &str) -> Option<usize> {
     let lower = slot.trim().to_ascii_lowercase();
     let rest = lower.strip_prefix("charm ")?;
     rest.trim().parse::<usize>().ok()
+}
+
+pub(crate) fn collect_allocated_passives(
+    spec: &BuildSpec,
+    graph: Option<&PassiveGraph>,
+) -> BTreeSet<u32> {
+    let mut alloc: BTreeSet<u32> = spec
+        .tree
+        .nodes
+        .iter()
+        .chain(spec.tree.weapon_set_1.iter())
+        .chain(spec.tree.weapon_set_2.iter())
+        .chain(spec.tree.weapon_set_3.iter())
+        .copied()
+        .collect();
+    if let Some(graph) = graph
+        && let Some(cls) = graph.class(&spec.character.class)
+    {
+        alloc.insert(cls.start_node_id);
+        if !spec.character.ascendancy.is_empty()
+            && let Some(asc) = graph.ascendancy(&spec.character.ascendancy)
+        {
+            alloc.insert(asc.start_node_id);
+        }
+    }
+    alloc
+}
+
+pub(crate) fn resolve_ascendancy_id<'a>(graph: &'a PassiveGraph, asc: &'a str) -> Option<&'a str> {
+    let trimmed = asc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(
+        graph
+            .ascendancy(trimmed)
+            .or_else(|| graph.ascendancy_by_name(trimmed))
+            .map(|a| a.id.as_str())
+            .unwrap_or(trimmed),
+    )
+}
+
+pub(crate) fn is_item_equipped_or_socketed(spec: &BuildSpec, item: &ItemSpec) -> bool {
+    item.slot.as_deref().is_some_and(|s| !s.is_empty())
+        || spec.tree.jewels.values().any(|k| k == &item.key)
+}
+
+pub(crate) fn jewel_slots_for_item_key(spec: &BuildSpec, key: &str) -> Vec<String> {
+    spec.tree
+        .jewels
+        .iter()
+        .filter(|(_, jk)| jk.as_str() == key)
+        .map(|(nid, _)| format!("Jewel {nid}"))
+        .collect()
+}
+
+pub(crate) fn item_matches_header(
+    item: &ItemSpec,
+    title: Option<&str>,
+    base: Option<&str>,
+    target: &str,
+) -> bool {
+    item.key.eq_ignore_ascii_case(target)
+        || item
+            .slot
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(target))
+        || title.is_some_and(|t| t.eq_ignore_ascii_case(target))
+        || base.is_some_and(|b| b.eq_ignore_ascii_case(target))
+}
+
+pub(crate) fn item_matches_target(item: &ItemSpec, target: &str) -> bool {
+    let (_rarity, title, base) = parse_raw_item_header(&item.raw);
+    item_matches_header(item, title.as_deref(), base.as_deref(), target)
+}
+
+pub(crate) fn resolve_gem_or_skill_candidate_ids(
+    db: &IndexDb,
+    target: &str,
+    include_skills: bool,
+) -> Result<BTreeSet<String>> {
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    ids.insert(target.to_string());
+    let sql = if include_skills {
+        "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND name = ?1 COLLATE NOCASE"
+    } else {
+        "SELECT id FROM entities WHERE kind IN ('gem', 'support') AND name = ?1 COLLATE NOCASE"
+    };
+    let mut stmt = db.connection().prepare_cached(sql)?;
+    let rows = stmt.query_map([target], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        ids.insert(row?);
+    }
+    Ok(ids)
+}
+
+pub(crate) fn resolve_primary_ws<T>(spec: &BuildSpec, ws_evals: &BTreeMap<u8, T>) -> u8 {
+    let preferred = spec.character.weapon_set.clamp(1, 3);
+    if ws_evals.contains_key(&preferred) {
+        preferred
+    } else {
+        ws_evals.keys().next().copied().unwrap_or(preferred)
+    }
 }

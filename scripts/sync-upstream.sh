@@ -182,6 +182,5 @@ echo "  PathOfBuilding-PoE2:   $(git -C "${VENDOR_DIR}/PathOfBuilding-PoE2" rev-
 
 if [[ "${UPDATE_MODE}" -eq 1 ]]; then
   echo ""
-  echo "Updated vendor.lock. Next: run regression verification once M1 is available:"
-  echo "  cargo run -- regress"
+  echo "Updated vendor.lock. Next: run 'make ingest && make regress' (or use 'make bump-upstream')."
 fi

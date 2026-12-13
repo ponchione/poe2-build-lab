@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::config::WorkspacePaths;
@@ -321,7 +322,7 @@ pub fn lookup_class(name: &str) -> Option<&'static ClassInfo> {
         .find(|c| c.name.eq_ignore_ascii_case(name))
 }
 
-pub fn lookup_class_by_id(integer_id: u32) -> Option<&'static ClassInfo> {
+pub(super) fn lookup_class_by_id(integer_id: u32) -> Option<&'static ClassInfo> {
     CLASSES_1_0.iter().find(|c| c.integer_id == integer_id)
 }
 
@@ -337,7 +338,7 @@ pub fn lookup_ascendancy_by_name(display_name: &str) -> Option<&'static Ascendan
         .find(|a| a.display_name.eq_ignore_ascii_case(display_name))
 }
 
-pub fn lookup_ascendancy_by_legacy_id(
+pub(super) fn lookup_ascendancy_by_legacy_id(
     class_name: &str,
     ascend_class_id: u32,
 ) -> Option<&'static AscendancyInfo> {
@@ -381,11 +382,6 @@ impl MilestoneContext {
             }
         };
 
-        let mut quest_rewards = BTreeMap::new();
-        for &(quest_act, key) in QUEST_REWARD_CHECKBOXES {
-            quest_rewards.insert(key.to_string(), quest_act <= act);
-        }
-
         Ok(Self {
             name: name.to_string(),
             level,
@@ -394,7 +390,7 @@ impl MilestoneContext {
             resistance_penalty: res_penalty,
             enemy_is_boss: enemy_is_boss.to_string(),
             ascendancy_points: asc_points,
-            quest_rewards,
+            quest_rewards: default_quest_rewards_for_act(act),
         })
     }
 
@@ -411,38 +407,10 @@ impl MilestoneContext {
         name: &str,
         paths: Option<&WorkspacePaths>,
     ) -> Result<Self, BuildSpecError> {
-        if let Some(ws) = paths {
-            let profile_path = ws.root.join("profiles").join("milestones.toml");
-            if profile_path.is_file() {
-                let file = WorkspaceMilestonesToml::load(&profile_path)?;
-                let entry =
-                    file.milestones
-                        .get(name)
-                        .ok_or_else(|| BuildSpecError::UnknownMilestone {
-                            milestone: name.to_string(),
-                        })?;
-                return Ok(entry.to_context(name));
-            }
+        match WorkspaceMilestonesToml::load_for_workspace(paths)? {
+            Some(file) => file.resolve_context(name),
+            None => Self::for_milestone(name),
         }
-        Self::for_milestone(name)
-    }
-
-    /// Return the default milestone name from `<paths.root>/profiles/milestones.toml` if present,
-    /// or `"endgame"` otherwise.
-    pub fn default_milestone_for_workspace(
-        paths: Option<&WorkspacePaths>,
-    ) -> Result<String, BuildSpecError> {
-        if let Some(ws) = paths {
-            let profile_path = ws.root.join("profiles").join("milestones.toml");
-            if profile_path.is_file() {
-                let file = WorkspaceMilestonesToml::load(&profile_path)?;
-                let default = file.default_milestone.trim();
-                if !default.is_empty() {
-                    return Ok(default.to_string());
-                }
-            }
-        }
-        Ok(default_milestone())
     }
 
     pub(crate) fn resolve_effective_for_workspace(
@@ -451,17 +419,7 @@ impl MilestoneContext {
         is_xml_or_code: bool,
         paths: Option<&WorkspacePaths>,
     ) -> Result<(String, Self), BuildSpecError> {
-        let ws_file = if let Some(ws) = paths {
-            let profile_path = ws.root.join("profiles").join("milestones.toml");
-            if profile_path.is_file() {
-                Some(WorkspaceMilestonesToml::load(&profile_path)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
+        let ws_file = WorkspaceMilestonesToml::load_for_workspace(paths)?;
         let default_ms = ws_file
             .as_ref()
             .map(|f| f.default_milestone.trim())
@@ -484,13 +442,7 @@ impl MilestoneContext {
         };
 
         let ctx = match ws_file {
-            Some(file) => file
-                .milestones
-                .get(&effective)
-                .ok_or_else(|| BuildSpecError::UnknownMilestone {
-                    milestone: effective.clone(),
-                })?
-                .to_context(&effective),
+            Some(file) => file.resolve_context(&effective)?,
             None => Self::for_milestone(&effective)?,
         };
 
@@ -549,6 +501,13 @@ struct WorkspaceMilestoneEntry {
     quest_rewards: BTreeMap<String, bool>,
 }
 
+fn default_quest_rewards_for_act(act: u8) -> BTreeMap<String, bool> {
+    QUEST_REWARD_CHECKBOXES
+        .iter()
+        .map(|&(quest_act, key)| (key.to_string(), quest_act <= act))
+        .collect()
+}
+
 impl WorkspaceMilestonesToml {
     fn load(path: &Path) -> Result<Self, BuildSpecError> {
         let text = fs::read_to_string(path).map_err(|source| BuildSpecError::Io {
@@ -556,6 +515,28 @@ impl WorkspaceMilestonesToml {
             source,
         })?;
         toml::from_str(&text).map_err(|e| BuildSpecError::TomlParse(e.to_string()))
+    }
+
+    fn load_for_workspace(paths: Option<&WorkspacePaths>) -> Result<Option<Self>, BuildSpecError> {
+        let Some(ws) = paths else {
+            return Ok(None);
+        };
+        let profile_path = ws.root.join("profiles").join("milestones.toml");
+        if profile_path.is_file() {
+            Ok(Some(Self::load(&profile_path)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn resolve_context(&self, name: &str) -> Result<MilestoneContext, BuildSpecError> {
+        let entry = self
+            .milestones
+            .get(name)
+            .ok_or_else(|| BuildSpecError::UnknownMilestone {
+                milestone: name.to_string(),
+            })?;
+        Ok(entry.to_context(name))
     }
 }
 
@@ -567,11 +548,7 @@ impl WorkspaceMilestoneEntry {
             self.name.clone()
         };
         let quest_rewards = if self.quest_rewards.is_empty() {
-            let mut defaults = BTreeMap::new();
-            for &(quest_act, qkey) in QUEST_REWARD_CHECKBOXES {
-                defaults.insert(qkey.to_string(), quest_act <= self.act);
-            }
-            defaults
+            default_quest_rewards_for_act(self.act)
         } else {
             self.quest_rewards.clone()
         };
@@ -1053,15 +1030,7 @@ impl BuildSpec {
 
     /// Load a `BuildSpec` from a `.toml` or `.json` file.
     pub fn from_file(path: &Path) -> Result<Self, BuildSpecError> {
-        let text = fs::read_to_string(path).map_err(|source| BuildSpecError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        match path.extension().and_then(|s| s.to_str()) {
-            Some("toml") => Self::from_toml_str(&text),
-            Some("json") => Self::from_json_str(&text),
-            _ => Self::from_toml_str(&text).or_else(|_| Self::from_json_str(&text)),
-        }
+        load_toml_or_json(path)
     }
 
     /// Load a base `BuildSpec` and, if `milestone` is `Some(m)`, merge a sibling
@@ -1223,15 +1192,22 @@ impl BuildSpecOverride {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, BuildSpecError> {
-        let text = fs::read_to_string(path).map_err(|source| BuildSpecError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        match path.extension().and_then(|s| s.to_str()) {
-            Some("toml") => Self::from_toml_str(&text),
-            Some("json") => Self::from_json_str(&text),
-            _ => Self::from_toml_str(&text).or_else(|_| Self::from_json_str(&text)),
-        }
+        load_toml_or_json(path)
+    }
+}
+
+fn load_toml_or_json<T: DeserializeOwned>(path: &Path) -> Result<T, BuildSpecError> {
+    let text = fs::read_to_string(path).map_err(|source| BuildSpecError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let parse_toml = || toml::from_str(&text).map_err(|e| BuildSpecError::TomlParse(e.to_string()));
+    let parse_json =
+        || serde_json::from_str(&text).map_err(|e| BuildSpecError::JsonParse(e.to_string()));
+    match path.extension().and_then(|s| s.to_str()) {
+        Some("toml") => parse_toml(),
+        Some("json") => parse_json(),
+        _ => parse_toml().or_else(|_| parse_json()),
     }
 }
 

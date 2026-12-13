@@ -18,8 +18,8 @@ use crate::pob::{
     PobSupervisor, ValidSlotsResult,
 };
 
+use super::clipboard::read_windows_clipboard_raw;
 use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession};
-use super::watch::read_windows_clipboard_raw;
 
 /// Origin of the raw item text passed to `poe2lab item-eval`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,10 +581,6 @@ pub fn evaluate_item(
     res
 }
 
-// ---------------------------------------------------------------------------
-// Metric extraction (strictly verified against tests/fixtures/output_keys.json)
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy)]
 enum MetricBaseline<'a> {
     Eval(&'a EvalOutput),
@@ -595,7 +591,7 @@ impl MetricBaseline<'_> {
     fn require_f64(&self, keys: &OutputKeyRegistry, key: &str) -> Result<f64> {
         match self {
             Self::Eval(eval) => keys.require_f64(eval, key).map_err(anyhow::Error::from),
-            Self::Delta(delta) => require_delta_f64(keys, delta, key),
+            Self::Delta(delta) => keys.require_delta_f64(delta, key),
         }
     }
 
@@ -609,14 +605,14 @@ impl MetricBaseline<'_> {
             Self::Eval(eval) => keys
                 .require_f64_with_fallback(eval, primary, fallback)
                 .map_err(anyhow::Error::from),
-            Self::Delta(delta) => require_delta_f64_with_fallback(keys, delta, primary, fallback),
+            Self::Delta(delta) => keys.require_delta_f64_with_fallback(delta, primary, fallback),
         }
     }
 
     fn optional_f64(&self, keys: &OutputKeyRegistry, key: &str) -> Result<Option<f64>> {
         match self {
             Self::Eval(eval) => keys.optional_f64(eval, key).map_err(anyhow::Error::from),
-            Self::Delta(delta) => optional_delta_f64(keys, delta, key),
+            Self::Delta(delta) => keys.optional_delta_f64(delta, key),
         }
     }
 }
@@ -637,7 +633,8 @@ fn build_weapon_set_delta(
         let b = base
             .require_f64(keys, key)
             .with_context(|| format!("missing verified baseline key '{key}'"))?;
-        let c = require_delta_f64(keys, cand, key)
+        let c = keys
+            .require_delta_f64(cand, key)
             .with_context(|| format!("missing verified candidate key '{key}'"))?;
         Ok(MetricDelta::compute(b, c))
     };
@@ -646,20 +643,19 @@ fn build_weapon_set_delta(
         let b = base
             .require_f64_with_fallback(keys, primary, fallback)
             .with_context(|| format!("missing verified baseline key '{primary}'/'{fallback}'"))?;
-        let c = require_delta_f64_with_fallback(keys, cand, primary, fallback)
+        let c = keys
+            .require_delta_f64_with_fallback(cand, primary, fallback)
             .with_context(|| format!("missing verified candidate key '{primary}'/'{fallback}'"))?;
         Ok(MetricDelta::compute(b, c))
     };
 
     let md_dps = |key: &str| -> Result<MetricDelta> {
-        // DPS keys (`FullDPS`, `CombinedDPS`, `TotalDPS`, `TotalDotDPS`) are verified against
-        // `output_keys.json` and default to `0.0` when a weapon swap renders the active skill
-        // unusable on that weapon set (e.g. testing a Bow in a melee Cyclone/Leap Slam set).
         let b = base
             .optional_f64(keys, key)
             .with_context(|| format!("unverified baseline DPS key '{key}'"))?
             .unwrap_or(0.0);
-        let c = optional_delta_f64(keys, cand, key)
+        let c = keys
+            .optional_delta_f64(cand, key)
             .with_context(|| format!("unverified candidate DPS key '{key}'"))?
             .unwrap_or(0.0);
         Ok(MetricDelta::compute(b, c))
@@ -773,62 +769,6 @@ fn build_weapon_set_delta(
         spirit,
     })
 }
-
-fn optional_delta_f64(
-    keys: &OutputKeyRegistry,
-    delta: &DeltaResult,
-    key: &str,
-) -> Result<Option<f64>> {
-    let meta = keys
-        .meta(key)
-        .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
-    if meta.value_type != "number" {
-        bail!(
-            "output key '{key}' is not numeric (type={})",
-            meta.value_type
-        );
-    }
-    Ok(delta.get_f64(key))
-}
-
-fn require_delta_f64(keys: &OutputKeyRegistry, delta: &DeltaResult, key: &str) -> Result<f64> {
-    let meta = keys
-        .meta(key)
-        .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
-    if meta.value_type != "number" {
-        bail!(
-            "output key '{key}' is not numeric (type={})",
-            meta.value_type
-        );
-    }
-    delta
-        .get_f64(key)
-        .ok_or_else(|| anyhow::anyhow!("delta output missing verified numeric key '{key}'"))
-}
-
-fn require_delta_f64_with_fallback(
-    keys: &OutputKeyRegistry,
-    delta: &DeltaResult,
-    primary: &str,
-    fallback: &str,
-) -> Result<f64> {
-    if !keys.is_verified(primary) {
-        bail!("output key '{primary}' is not recorded in output_keys.json");
-    }
-    if !keys.is_verified(fallback) {
-        bail!("output key '{fallback}' is not recorded in output_keys.json");
-    }
-    if let Some(v) = delta.get_f64(primary) {
-        return Ok(v);
-    }
-    delta.get_f64(fallback).ok_or_else(|| {
-        anyhow::anyhow!("delta output missing verified key '{primary}' and fallback '{fallback}'")
-    })
-}
-
-// ---------------------------------------------------------------------------
-// PoB2-authoritative slot routing (`PobSupervisor::valid_slots`, H22)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SlotTarget {
@@ -1337,21 +1277,16 @@ fn extract_item_class_header(raw: &str) -> Option<String> {
     }
 }
 
-/// Extract header name lines (rarity + up to 2 title/base lines) strictly for display naming —
-/// never parses modifiers.
-fn extract_header_candidates(raw: &str) -> (String, Vec<String>) {
-    let mut rarity = String::new();
+/// Extract up to 2 header title/base lines strictly for display naming — never parses modifiers.
+fn extract_header_candidates(raw: &str) -> Vec<String> {
     let mut names = Vec::new();
 
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.starts_with("Item Class:") || line.starts_with("item class:") {
-            continue;
-        }
-        if let Some(rest) = line
-            .strip_prefix("Rarity:")
-            .or_else(|| line.strip_prefix("rarity:"))
+        if line.starts_with("Item Class:")
+            || line.starts_with("item class:")
+            || line.starts_with("Rarity:")
+            || line.starts_with("rarity:")
         {
-            rarity = rest.trim().to_ascii_uppercase();
             continue;
         }
         if line == "--------"
@@ -1372,11 +1307,11 @@ fn extract_header_candidates(raw: &str) -> (String, Vec<String>) {
         }
     }
 
-    (rarity, names)
+    names
 }
 
 fn display_name_from_header(raw: &str) -> String {
-    let (_rarity, names) = extract_header_candidates(raw);
+    let names = extract_header_candidates(raw);
     match names.len() {
         0 => "Candidate Item".to_string(),
         1 => names[0].clone(),
@@ -1399,8 +1334,31 @@ fn equipped_item_label_for_slot(spec: &BuildSpec, slot_name: &str) -> Option<Str
 
 /// JSON-safe `f64` codec that emits ordinary JSON numbers for all finite values while preserving
 /// `+inf`/`-inf` (such as Chaos Inoculation `ChaosMaximumHitTaken`) across JSON round-trips.
-mod json_f64 {
+pub(super) mod json_f64 {
     use serde::{Deserialize, Deserializer, Serializer, de};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    pub(super) enum RawJsonF64 {
+        Num(f64),
+        Str(String),
+    }
+
+    impl RawJsonF64 {
+        pub(super) fn into_f64<E: de::Error>(self) -> Result<f64, E> {
+            match self {
+                Self::Num(v) => Ok(v),
+                Self::Str(s) => match s.as_str() {
+                    "inf" | "+inf" | "Infinity" => Ok(f64::INFINITY),
+                    "-inf" | "-Infinity" => Ok(f64::NEG_INFINITY),
+                    "nan" | "NaN" => Ok(f64::NAN),
+                    other => other
+                        .parse::<f64>()
+                        .map_err(|_| de::Error::custom(format!("invalid float '{other}'"))),
+                },
+            }
+        }
+    }
 
     pub fn serialize<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -1409,11 +1367,11 @@ mod json_f64 {
         if value.is_finite() {
             serializer.serialize_f64(*value)
         } else if value.is_infinite() {
-            if value.is_sign_positive() {
-                serializer.serialize_str("inf")
+            serializer.serialize_str(if value.is_sign_positive() {
+                "inf"
             } else {
-                serializer.serialize_str("-inf")
-            }
+                "-inf"
+            })
         } else {
             serializer.serialize_str("nan")
         }
@@ -1423,24 +1381,32 @@ mod json_f64 {
     where
         D: Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum RawF64 {
-            Num(f64),
-            Str(String),
-        }
+        RawJsonF64::deserialize(deserializer)?.into_f64()
+    }
+}
 
-        match RawF64::deserialize(deserializer)? {
-            RawF64::Num(v) => Ok(v),
-            RawF64::Str(s) => match s.as_str() {
-                "inf" | "+inf" | "Infinity" => Ok(f64::INFINITY),
-                "-inf" | "-Infinity" => Ok(f64::NEG_INFINITY),
-                "nan" | "NaN" => Ok(f64::NAN),
-                other => other
-                    .parse::<f64>()
-                    .map_err(|_| de::Error::custom(format!("invalid float '{other}'"))),
-            },
+pub(super) mod opt_json_f64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::json_f64::{self, RawJsonF64};
+
+    pub fn serialize<S>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            None => serializer.serialize_none(),
+            Some(v) => json_f64::serialize(v, serializer),
         }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<RawJsonF64>::deserialize(deserializer)?
+            .map(RawJsonF64::into_f64)
+            .transpose()
     }
 }
 

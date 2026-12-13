@@ -3,6 +3,156 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use crate::buildspec::BuildSpec;
 use crate::tree::{PassiveGraph, PassiveNode};
 
+#[derive(Clone, Copy)]
+enum PrefixMode<'a> {
+    Ascendancy { asc_id: &'a str, cap: u32 },
+    MainSet0 { asc_id: Option<&'a str>, cap: u32 },
+    WeaponSet { asc_id: Option<&'a str>, cap: u32 },
+}
+
+struct PrefixWalker<'a> {
+    graph: &'a PassiveGraph,
+    variants: &'a BTreeMap<u32, u32>,
+    mode: PrefixMode<'a>,
+    bfs_dist: HashMap<u32, usize>,
+    allocated: BTreeSet<u32>,
+    combined_check: BTreeSet<u32>,
+    chosen_mc_parents: BTreeSet<u32>,
+    kept: Vec<u32>,
+    used: u32,
+}
+
+impl<'a> PrefixWalker<'a> {
+    fn new(
+        graph: &'a PassiveGraph,
+        target_spec: &'a BuildSpec,
+        seeds: &[u32],
+        extra_check: Option<&BTreeSet<u32>>,
+        candidate_set: &BTreeSet<u32>,
+        mode: PrefixMode<'a>,
+    ) -> Self {
+        let allocated: BTreeSet<u32> = seeds.iter().copied().collect();
+        let mut combined_check = allocated.clone();
+        if let Some(extra) = extra_check {
+            combined_check.extend(extra.iter().copied());
+        }
+        Self {
+            graph,
+            variants: &target_spec.tree.variants,
+            mode,
+            bfs_dist: compute_bfs_distances(graph, seeds, candidate_set),
+            allocated,
+            combined_check,
+            chosen_mc_parents: BTreeSet::new(),
+            kept: Vec::new(),
+            used: 0,
+        }
+    }
+
+    fn can_allocate(&self, nid: u32, extra_ok: impl FnOnce(&PassiveNode) -> bool) -> Option<u32> {
+        if self.allocated.contains(&nid) || !self.bfs_dist.contains_key(&nid) {
+            return None;
+        }
+        if !self
+            .graph
+            .neighbors(nid)
+            .iter()
+            .any(|n| self.allocated.contains(n))
+        {
+            return None;
+        }
+        let node = self.graph.node(nid)?;
+        let (asc_id, cap, free_mc, enforce_mc) = match self.mode {
+            PrefixMode::Ascendancy { asc_id, cap } => (Some(asc_id), cap, true, true),
+            PrefixMode::MainSet0 { asc_id, cap } => (asc_id, cap, false, true),
+            PrefixMode::WeaponSet { asc_id, cap } => (asc_id, cap, false, false),
+        };
+        let cost = u32::from(!node.is_free && !(free_mc && node.is_multiple_choice_option));
+        if self.used + cost > cap
+            || !constraints_satisfied(node, &self.combined_check, asc_id, self.variants)
+        {
+            return None;
+        }
+        if enforce_mc && node.is_multiple_choice_option {
+            let parent = node.multiple_choice_parent?;
+            if !self.allocated.contains(&parent) || self.chosen_mc_parents.contains(&parent) {
+                return None;
+            }
+        }
+        extra_ok(node).then_some(cost)
+    }
+
+    fn commit(&mut self, nid: u32, cost: u32, on_commit: impl FnOnce(u32, &PassiveNode)) {
+        self.used += cost;
+        let node = self.graph.node(nid).expect("chosen exists");
+        if !matches!(self.mode, PrefixMode::WeaponSet { .. })
+            && node.is_multiple_choice_option
+            && let Some(parent) = node.multiple_choice_parent
+        {
+            self.chosen_mc_parents.insert(parent);
+        }
+        on_commit(nid, node);
+        self.allocated.insert(nid);
+        self.combined_check.insert(nid);
+        self.kept.push(nid);
+    }
+
+    fn run_greedy_bfs<S>(
+        &mut self,
+        candidate_set: &BTreeSet<u32>,
+        target_order: &HashMap<u32, usize>,
+        state: &mut S,
+        mut extra_ok: impl FnMut(&PassiveNode, &S) -> bool,
+        mut on_commit: impl FnMut(u32, &PassiveNode, &mut S),
+    ) {
+        loop {
+            let mut best: Option<(usize, usize, u32, u32)> = None;
+            for &nid in candidate_set {
+                let Some(&dist) = self.bfs_dist.get(&nid) else {
+                    continue;
+                };
+                let Some(cost) = self.can_allocate(nid, |node| extra_ok(node, state)) else {
+                    continue;
+                };
+                let key = (dist, target_order[&nid], nid);
+                if best.is_none_or(|(bd, bo, bn, _)| key < (bd, bo, bn)) {
+                    best = Some((key.0, key.1, key.2, cost));
+                }
+            }
+            let Some((_, _, chosen, cost)) = best else {
+                break;
+            };
+            self.commit(chosen, cost, |id, node| on_commit(id, node, state));
+        }
+    }
+}
+
+fn collect_candidates(
+    graph: &PassiveGraph,
+    nodes: &[u32],
+    mut filter: impl FnMut(u32, &PassiveNode) -> bool,
+) -> (HashMap<u32, usize>, BTreeSet<u32>) {
+    let mut target_order: HashMap<u32, usize> = HashMap::new();
+    let mut candidate_set: BTreeSet<u32> = BTreeSet::new();
+    for (idx, &nid) in nodes.iter().enumerate() {
+        if let Some(node) = graph.node(nid)
+            && !node.is_blighted
+            && !node.is_unallocatable()
+            && filter(nid, node)
+        {
+            target_order.entry(nid).or_insert(idx);
+            candidate_set.insert(nid);
+        }
+    }
+    (target_order, candidate_set)
+}
+
+fn is_duelist_weapon_mastery(node: &PassiveNode) -> bool {
+    node.is_free
+        && node.ascendancy_id.as_deref() == Some("Duelist1")
+        && node.name.starts_with("Weapon Mastery:")
+}
+
 /// Select a legal, connected prefix of target ascendancy nodes using BFS from `asc_start`.
 pub(crate) fn select_ascendancy_prefix(
     graph: &PassiveGraph,
@@ -15,115 +165,42 @@ pub(crate) fn select_ascendancy_prefix(
     let Some(asc_info) = graph.ascendancy(asc_id) else {
         return (Vec::new(), BTreeSet::new());
     };
-
-    let mut target_order: HashMap<u32, usize> = HashMap::new();
-    let mut candidate_set: BTreeSet<u32> = BTreeSet::new();
-    for (idx, &nid) in target_spec.tree.nodes.iter().enumerate() {
-        if let Some(node) = graph.node(nid)
-            && !node.is_start_node()
-            && !node.is_blighted
-            && !node.is_unallocatable()
-            && graph.node_belongs_to_ascendancy(node, asc_info)
-        {
-            target_order.entry(nid).or_insert(idx);
-            candidate_set.insert(nid);
-        }
-    }
-
-    let bfs_dist = compute_bfs_distances(graph, &[asc_start], &candidate_set);
-
-    let mut allocated: BTreeSet<u32> = BTreeSet::new();
-    allocated.insert(asc_start);
-    let mut kept: Vec<u32> = Vec::new();
-    let mut asc_used = 0u32;
-    let mut chosen_mc_parents: BTreeSet<u32> = BTreeSet::new();
-    let mut weapon_masteries = 0usize;
-    let mut has_additional_ws = false;
-
-    loop {
-        let mut best: Option<(usize, usize, u32)> = None;
-        for &nid in &candidate_set {
-            if allocated.contains(&nid) {
-                continue;
+    let (target_order, candidate_set) =
+        collect_candidates(graph, &target_spec.tree.nodes, |_, node| {
+            !node.is_start_node() && graph.node_belongs_to_ascendancy(node, asc_info)
+        });
+    let mut walker = PrefixWalker::new(
+        graph,
+        target_spec,
+        &[asc_start],
+        None,
+        &candidate_set,
+        PrefixMode::Ascendancy {
+            asc_id,
+            cap: asc_cap,
+        },
+    );
+    let mut asc_state = (0usize, false);
+    walker.run_greedy_bfs(
+        &candidate_set,
+        &target_order,
+        &mut asc_state,
+        |node, &(wm, extra_ws)| {
+            !is_duelist_weapon_mastery(node) || wm < if extra_ws { 3 } else { 2 }
+        },
+        |chosen, node, (wm, extra_ws)| {
+            if is_duelist_weapon_mastery(node) {
+                *wm += 1;
             }
-            let Some(&dist) = bfs_dist.get(&nid) else {
-                continue;
-            };
-            if !graph
-                .neighbors(nid)
-                .iter()
-                .any(|nbr| allocated.contains(nbr))
+            if graph
+                .resolve_node(chosen, Some(class_name), Some(asc_id))
+                .is_some_and(|r| r.grants_additional_weapon_set)
             {
-                continue;
+                *extra_ws = true;
             }
-            let node = graph.node(nid).expect("candidate exists");
-            let cost = if node.is_free || node.is_multiple_choice_option {
-                0
-            } else {
-                1
-            };
-            if asc_used + cost > asc_cap {
-                continue;
-            }
-            if !constraints_satisfied(node, &allocated, Some(asc_id), &target_spec.tree.variants) {
-                continue;
-            }
-            if node.is_multiple_choice_option {
-                let Some(parent) = node.multiple_choice_parent else {
-                    continue;
-                };
-                if !allocated.contains(&parent) || chosen_mc_parents.contains(&parent) {
-                    continue;
-                }
-            }
-            if node.is_free
-                && node.ascendancy_id.as_deref() == Some("Duelist1")
-                && node.name.starts_with("Weapon Mastery:")
-            {
-                let max_wm = if has_additional_ws { 3 } else { 2 };
-                if weapon_masteries >= max_wm {
-                    continue;
-                }
-            }
-
-            let key = (dist, target_order[&nid], nid);
-            if best.is_none_or(|b| key < b) {
-                best = Some(key);
-            }
-        }
-
-        let Some((_, _, chosen)) = best else {
-            break;
-        };
-
-        let node = graph.node(chosen).expect("chosen exists");
-        let cost = if node.is_free || node.is_multiple_choice_option {
-            0
-        } else {
-            1
-        };
-        asc_used += cost;
-        if node.is_multiple_choice_option
-            && let Some(parent) = node.multiple_choice_parent
-        {
-            chosen_mc_parents.insert(parent);
-        }
-        if node.is_free
-            && node.ascendancy_id.as_deref() == Some("Duelist1")
-            && node.name.starts_with("Weapon Mastery:")
-        {
-            weapon_masteries += 1;
-        }
-        if let Some(resolved) = graph.resolve_node(chosen, Some(class_name), Some(asc_id))
-            && resolved.grants_additional_weapon_set
-        {
-            has_additional_ws = true;
-        }
-        allocated.insert(chosen);
-        kept.push(chosen);
-    }
-
-    (kept, allocated)
+        },
+    );
+    (walker.kept, walker.allocated)
 }
 
 /// Select a legal, connected prefix of Weapon Set 0 main-tree nodes, following
@@ -137,136 +214,47 @@ pub(crate) fn select_main_set0_prefix(
     asc_id: Option<&str>,
     set0_cap: u32,
 ) -> (Vec<u32>, BTreeSet<u32>, u32) {
-    let mut target_order: HashMap<u32, usize> = HashMap::new();
-    let mut candidate_set: BTreeSet<u32> = BTreeSet::new();
-    for (idx, &nid) in target_spec.tree.nodes.iter().enumerate() {
-        if let Some(node) = graph.node(nid)
-            && !node.is_start_node()
-            && !node.is_blighted
-            && !node.is_unallocatable()
-            && node.ascendancy_id.is_none()
-        {
-            target_order.entry(nid).or_insert(idx);
-            candidate_set.insert(nid);
-        }
-    }
-
-    let bfs_dist = compute_bfs_distances(graph, roots, &candidate_set);
-
-    let mut allocated: BTreeSet<u32> = roots.iter().copied().collect();
-    let mut combined_check: BTreeSet<u32> = allocated.union(allocated_asc).copied().collect();
-    let mut kept: Vec<u32> = Vec::new();
-    let mut used = 0u32;
-    let mut chosen_mc_parents: BTreeSet<u32> = BTreeSet::new();
-
-    let is_allocatable_now = |nid: u32,
-                              allocated: &BTreeSet<u32>,
-                              combined_check: &BTreeSet<u32>,
-                              chosen_mc_parents: &BTreeSet<u32>,
-                              used: u32|
-     -> Option<u32> {
-        if allocated.contains(&nid) {
-            return None;
-        }
-        bfs_dist.get(&nid)?;
-        if !graph
-            .neighbors(nid)
-            .iter()
-            .any(|nbr| allocated.contains(nbr))
-        {
-            return None;
-        }
-        let node = graph.node(nid)?;
-        let cost = if node.is_free { 0 } else { 1 };
-        if used + cost > set0_cap {
-            return None;
-        }
-        if !constraints_satisfied(node, combined_check, asc_id, &target_spec.tree.variants) {
-            return None;
-        }
-        if node.is_multiple_choice_option {
-            let parent = node.multiple_choice_parent?;
-            if !allocated.contains(&parent) || chosen_mc_parents.contains(&parent) {
-                return None;
-            }
-        }
-        Some(cost)
-    };
-
+    let (target_order, candidate_set) =
+        collect_candidates(graph, &target_spec.tree.nodes, |_, node| {
+            !node.is_start_node() && node.ascendancy_id.is_none()
+        });
+    let mut walker = PrefixWalker::new(
+        graph,
+        target_spec,
+        roots,
+        Some(allocated_asc),
+        &candidate_set,
+        PrefixMode::MainSet0 {
+            asc_id,
+            cap: set0_cap,
+        },
+    );
     if !target_spec.tree.allocation_order.is_empty() {
-        let mut seen_order = BTreeSet::new();
-        let mut remaining_order: Vec<u32> = target_spec
+        let mut seen = BTreeSet::new();
+        let mut remaining: Vec<u32> = target_spec
             .tree
             .allocation_order
             .iter()
             .copied()
-            .filter(|nid| candidate_set.contains(nid) && seen_order.insert(*nid))
+            .filter(|nid| candidate_set.contains(nid) && seen.insert(*nid))
             .collect();
-
-        while !remaining_order.is_empty() {
-            let mut picked: Option<(usize, u32, u32)> = None;
-            for (pos, &nid) in remaining_order.iter().enumerate() {
-                if let Some(cost) =
-                    is_allocatable_now(nid, &allocated, &combined_check, &chosen_mc_parents, used)
-                {
-                    picked = Some((pos, nid, cost));
-                    break;
-                }
-            }
-            let Some((pos, chosen, cost)) = picked else {
-                break;
-            };
-            remaining_order.remove(pos);
-            used += cost;
-            let node = graph.node(chosen).expect("chosen exists");
-            if node.is_multiple_choice_option
-                && let Some(parent) = node.multiple_choice_parent
-            {
-                chosen_mc_parents.insert(parent);
-            }
-            allocated.insert(chosen);
-            combined_check.insert(chosen);
-            kept.push(chosen);
-        }
-    }
-
-    loop {
-        let mut best: Option<(usize, usize, u32)> = None;
-        for &nid in &candidate_set {
-            let Some(&dist) = bfs_dist.get(&nid) else {
-                continue;
-            };
-            if is_allocatable_now(nid, &allocated, &combined_check, &chosen_mc_parents, used)
-                .is_none()
-            {
-                continue;
-            }
-
-            let key = (dist, target_order[&nid], nid);
-            if best.is_none_or(|b| key < b) {
-                best = Some(key);
-            }
-        }
-
-        let Some((_, _, chosen)) = best else {
-            break;
-        };
-
-        let node = graph.node(chosen).expect("chosen exists");
-        if !node.is_free {
-            used += 1;
-        }
-        if node.is_multiple_choice_option
-            && let Some(parent) = node.multiple_choice_parent
+        while let Some((pos, chosen, cost)) = remaining
+            .iter()
+            .enumerate()
+            .find_map(|(pos, &nid)| walker.can_allocate(nid, |_| true).map(|c| (pos, nid, c)))
         {
-            chosen_mc_parents.insert(parent);
+            remaining.remove(pos);
+            walker.commit(chosen, cost, |_, _| {});
         }
-        allocated.insert(chosen);
-        combined_check.insert(chosen);
-        kept.push(chosen);
     }
-
-    (kept, allocated, used)
+    walker.run_greedy_bfs(
+        &candidate_set,
+        &target_order,
+        &mut (),
+        |_, _| true,
+        |_, _, _| {},
+    );
+    (walker.kept, walker.allocated, walker.used)
 }
 
 /// Select a legal, connected prefix of Weapon Set *i* (`1..=3`) nodes anchored to `allocated_set0`.
@@ -282,76 +270,29 @@ pub(crate) fn select_weapon_set_prefix(
     if max_ws_points == 0 || target_ws_nodes.is_empty() {
         return Vec::new();
     }
-
-    let mut target_order: HashMap<u32, usize> = HashMap::new();
-    let mut candidate_set: BTreeSet<u32> = BTreeSet::new();
-    for (idx, &nid) in target_ws_nodes.iter().enumerate() {
-        if allocated_set0.contains(&nid) {
-            continue;
-        }
-        if let Some(node) = graph.node(nid)
-            && !node.is_global_only()
-            && !node.is_blighted
-            && !node.is_unallocatable()
-        {
-            target_order.entry(nid).or_insert(idx);
-            candidate_set.insert(nid);
-        }
-    }
-
+    let (target_order, candidate_set) = collect_candidates(graph, target_ws_nodes, |nid, node| {
+        !allocated_set0.contains(&nid) && !node.is_global_only()
+    });
     let seeds: Vec<u32> = allocated_set0.iter().copied().collect();
-    let bfs_dist = compute_bfs_distances(graph, &seeds, &candidate_set);
-
-    let mut allocated_ws: BTreeSet<u32> = allocated_set0.clone();
-    let mut combined_check: BTreeSet<u32> = allocated_set0.union(allocated_asc).copied().collect();
-    let mut kept: Vec<u32> = Vec::new();
-    let mut used = 0u32;
-
-    loop {
-        let mut best: Option<(usize, usize, u32)> = None;
-        for &nid in &candidate_set {
-            if allocated_ws.contains(&nid) {
-                continue;
-            }
-            let Some(&dist) = bfs_dist.get(&nid) else {
-                continue;
-            };
-            if !graph
-                .neighbors(nid)
-                .iter()
-                .any(|nbr| allocated_ws.contains(nbr))
-            {
-                continue;
-            }
-            let node = graph.node(nid).expect("candidate exists");
-            let cost = if node.is_free { 0 } else { 1 };
-            if used + cost > max_ws_points {
-                continue;
-            }
-            if !constraints_satisfied(node, &combined_check, asc_id, &target_spec.tree.variants) {
-                continue;
-            }
-
-            let key = (dist, target_order[&nid], nid);
-            if best.is_none_or(|b| key < b) {
-                best = Some(key);
-            }
-        }
-
-        let Some((_, _, chosen)) = best else {
-            break;
-        };
-
-        let node = graph.node(chosen).expect("chosen exists");
-        if !node.is_free {
-            used += 1;
-        }
-        allocated_ws.insert(chosen);
-        combined_check.insert(chosen);
-        kept.push(chosen);
-    }
-
-    kept
+    let mut walker = PrefixWalker::new(
+        graph,
+        target_spec,
+        &seeds,
+        Some(allocated_asc),
+        &candidate_set,
+        PrefixMode::WeaponSet {
+            asc_id,
+            cap: max_ws_points,
+        },
+    );
+    walker.run_greedy_bfs(
+        &candidate_set,
+        &target_order,
+        &mut (),
+        |_, _| true,
+        |_, _, _| {},
+    );
+    walker.kept
 }
 
 fn constraints_satisfied(

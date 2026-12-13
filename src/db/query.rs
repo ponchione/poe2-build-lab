@@ -1069,16 +1069,7 @@ impl IndexDb {
                     let (nid, _, _, eff, base) = ranked.remove(0);
                     let others = ranked
                         .into_iter()
-                        .map(|(onid, _, _, oeff, _)| NodeMatchRef {
-                            node_id: onid,
-                            name: oeff.name,
-                            scope: oeff.scope,
-                            passive_kind: oeff
-                                .json
-                                .as_object()
-                                .map(|o| classify_passive_kind(o).to_string())
-                                .unwrap_or_else(|| "small".to_string()),
-                        })
+                        .map(|(onid, _, _, oeff, _)| entity_to_match_ref(onid, oeff))
                         .collect();
                     return Ok((nid, eff, base, others));
                 }
@@ -1106,16 +1097,7 @@ impl IndexDb {
                 let (nid, row) = base_matches.remove(0);
                 let others = base_matches
                     .into_iter()
-                    .map(|(onid, orow)| NodeMatchRef {
-                        node_id: onid,
-                        name: orow.name,
-                        scope: orow.scope,
-                        passive_kind: orow
-                            .json
-                            .as_object()
-                            .map(|o| classify_passive_kind(o).to_string())
-                            .unwrap_or_else(|| "small".to_string()),
-                    })
+                    .map(|(onid, orow)| entity_to_match_ref(onid, orow))
                     .collect();
                 return Ok((nid, row.clone(), row, others));
             }
@@ -1133,22 +1115,12 @@ impl IndexDb {
                     .unwrap_or_else(|| eff.clone());
                 let others = override_matches
                     .into_iter()
-                    .map(|(onid, orow)| NodeMatchRef {
-                        node_id: onid,
-                        name: orow.name,
-                        scope: orow.scope,
-                        passive_kind: orow
-                            .json
-                            .as_object()
-                            .map(|o| classify_passive_kind(o).to_string())
-                            .unwrap_or_else(|| "small".to_string()),
-                    })
+                    .map(|(onid, orow)| entity_to_match_ref(onid, orow))
                     .collect();
                 return Ok((nid, eff, base, others));
             }
         }
 
-        // No exact match: offer helpful FTS5 passive suggestions in the error message.
         let suggestions = self
             .query(
                 name_query,
@@ -1216,12 +1188,14 @@ impl IndexDb {
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (name, scope, json_str) = row?;
-            let val: JsonValue = serde_json::from_str(&json_str)?;
+            let (name, scope, raw_json) = row?;
+            let val: JsonValue = serde_json::from_str(&raw_json)?;
             let obj = val.as_object();
             out.push(NodeOverrideSummary {
                 scope,
-                scope_kind: obj.and_then(|o| json_str_val(o, "scope_kind")),
+                scope_kind: obj
+                    .and_then(|o| json_str(o, "scope_kind"))
+                    .map(ToString::to_string),
                 name,
                 stats: obj.map(extract_passive_clean_stats).unwrap_or_default(),
                 override_skill: obj.and_then(|o| json_u32(o, "override_skill")),
@@ -1365,6 +1339,19 @@ fn build_query_hit_with_coverage(
     }
 }
 
+fn entity_to_match_ref(node_id: u32, row: EntityRow) -> NodeMatchRef {
+    NodeMatchRef {
+        node_id,
+        name: row.name,
+        scope: row.scope,
+        passive_kind: row
+            .json
+            .as_object()
+            .map(|o| classify_passive_kind(o).to_string())
+            .unwrap_or_else(|| "small".to_string()),
+    }
+}
+
 fn round_score(score: f64) -> f64 {
     if score.is_finite() {
         (score * 1000.0).round() / 1000.0
@@ -1381,10 +1368,6 @@ pub(crate) fn json_str<'a>(obj: &'a JsonMap<String, JsonValue>, key: &str) -> Op
     obj.get(key)
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
-}
-
-fn json_str_val(obj: &JsonMap<String, JsonValue>, key: &str) -> Option<String> {
-    json_str(obj, key).map(ToString::to_string)
 }
 
 fn json_u32(obj: &JsonMap<String, JsonValue>, key: &str) -> Option<u32> {

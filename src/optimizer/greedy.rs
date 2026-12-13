@@ -16,6 +16,7 @@ use crate::guardrails::{
     BenchmarkJewelTemplate, GuardrailProfile, MilestoneProfile, OutputKeyRegistry,
     StarterGearProfileFile, SurvivabilityFloors, primary_skill_group_for_ws,
 };
+use crate::pob::protocol::lookup_output_f64;
 use crate::pob::{
     AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput, OutputScalar,
     PobSupervisor,
@@ -38,40 +39,6 @@ use super::output_proj::{
 };
 
 const SCORE_EPS: f64 = 1e-9;
-
-pub(crate) fn optional_verified_f64(
-    keys: &OutputKeyRegistry,
-    outputs: &BTreeMap<String, OutputScalar>,
-    non_finite: &BTreeMap<String, String>,
-    key: &str,
-) -> Result<Option<f64>> {
-    let meta = keys.meta(key).ok_or_else(|| {
-        anyhow::anyhow!("output key '{key}' is not recorded in tests/fixtures/output_keys.json")
-    })?;
-    if meta.value_type != "number" {
-        bail!(
-            "output key '{key}' has value_type '{}', expected 'number'",
-            meta.value_type
-        );
-    }
-    Ok(lookup_scalar_f64(outputs, non_finite, key))
-}
-
-fn lookup_scalar_f64(
-    outputs: &BTreeMap<String, OutputScalar>,
-    non_finite: &BTreeMap<String, String>,
-    key: &str,
-) -> Option<f64> {
-    if let Some(v) = outputs.get(key).and_then(OutputScalar::as_f64) {
-        return Some(v);
-    }
-    match non_finite.get(key).map(String::as_str) {
-        Some("inf") => Some(f64::INFINITY),
-        Some("-inf") => Some(f64::NEG_INFINITY),
-        Some("nan") => Some(f64::NAN),
-        _ => None,
-    }
-}
 
 /// Dimensionless guardrail barrier + boss/clear DPS + defensive summary extracted from PoB2
 /// strictly via [`OutputKeyRegistry`] (§6.10 objective).
@@ -100,20 +67,14 @@ pub struct ObjectiveMetrics {
     pub int_deficit: f64,
 }
 
-impl ObjectiveMetrics {
-    pub fn total_attr_deficit(&self) -> f64 {
-        self.str_deficit + self.dex_deficit + self.int_deficit
-    }
-}
-
 /// Extract verified minion DPS fallback when player `CombinedDPS` is zero (H18).
 pub(crate) fn extract_minion_dps(
     keys: &OutputKeyRegistry,
     minion_outputs: &BTreeMap<String, OutputScalar>,
 ) -> Result<f64> {
-    let empty_nf = BTreeMap::new();
     for key in ["CombinedDPS", "TotalDPS", "TotalDotDPS", "AverageDamage"] {
-        if let Some(v) = optional_verified_f64(keys, minion_outputs, &empty_nf, key)?
+        keys.verify_numeric_key(key)?;
+        if let Some(v) = minion_outputs.get(key).and_then(OutputScalar::as_f64)
             && v.is_finite()
             && v > 1e-9
         {
@@ -123,17 +84,15 @@ pub(crate) fn extract_minion_dps(
     Ok(0.0)
 }
 
-pub(crate) fn eval_combined_or_minion_dps(
+fn player_or_minion_dps(
     keys: &OutputKeyRegistry,
-    eval: &EvalOutput,
+    player: f64,
+    minion_outputs: Option<&BTreeMap<String, OutputScalar>>,
 ) -> Result<f64> {
-    let player =
-        optional_verified_f64(keys, &eval.outputs, &eval.non_finite_outputs, "CombinedDPS")?
-            .unwrap_or(0.0);
     if player > 1e-9 {
         return Ok(player);
     }
-    if let Some(m) = eval.minion_outputs.as_ref() {
+    if let Some(m) = minion_outputs {
         let minion = extract_minion_dps(keys, m)?;
         if minion > 1e-9 {
             return Ok(minion);
@@ -142,27 +101,22 @@ pub(crate) fn eval_combined_or_minion_dps(
     Ok(player)
 }
 
+pub(crate) fn eval_combined_or_minion_dps(
+    keys: &OutputKeyRegistry,
+    eval: &EvalOutput,
+) -> Result<f64> {
+    let player = keys.optional_f64(eval, "CombinedDPS")?.unwrap_or(0.0);
+    player_or_minion_dps(keys, player, eval.minion_outputs.as_ref())
+}
+
 pub(crate) fn delta_combined_or_minion_dps(
     keys: &OutputKeyRegistry,
     delta: &DeltaResult,
 ) -> Result<f64> {
-    let player = optional_verified_f64(
-        keys,
-        &delta.outputs,
-        &delta.non_finite_outputs,
-        "CombinedDPS",
-    )?
-    .unwrap_or(0.0);
-    if player > 1e-9 {
-        return Ok(player);
-    }
-    if let Some(m) = delta.minion_outputs.as_ref() {
-        let minion = extract_minion_dps(keys, m)?;
-        if minion > 1e-9 {
-            return Ok(minion);
-        }
-    }
-    Ok(player)
+    let player = keys
+        .optional_delta_f64(delta, "CombinedDPS")?
+        .unwrap_or(0.0);
+    player_or_minion_dps(keys, player, delta.minion_outputs.as_ref())
 }
 
 /// Evaluates the §6.10 feasibility barrier and objective metrics from raw PoB2 output maps
@@ -213,14 +167,14 @@ pub(crate) fn evaluate_outputs_objective_fast(
         validate_objective_keys(keys)?;
     }
     let req = |k: &str| -> Result<f64> {
-        lookup_scalar_f64(outputs, non_finite, k).ok_or_else(|| {
+        lookup_output_f64(outputs, non_finite, k).ok_or_else(|| {
             anyhow::anyhow!("required verified PoB2 output key '{k}' is missing from engine output")
         })
     };
-    let opt = |k: &str| -> f64 { lookup_scalar_f64(outputs, non_finite, k).unwrap_or(0.0) };
+    let opt = |k: &str| -> f64 { lookup_output_f64(outputs, non_finite, k).unwrap_or(0.0) };
     let req_fb = |p: &str, f: &str| -> Result<f64> {
-        lookup_scalar_f64(outputs, non_finite, p)
-            .or_else(|| lookup_scalar_f64(outputs, non_finite, f))
+        lookup_output_f64(outputs, non_finite, p)
+            .or_else(|| lookup_output_f64(outputs, non_finite, f))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "required verified PoB2 output key '{p}' (and fallback '{f}') missing"
@@ -233,10 +187,13 @@ pub(crate) fn evaluate_outputs_objective_fast(
     let combined_dps = if player_combined_dps > 1e-9 {
         player_combined_dps
     } else if let Some(m) = minion_outputs {
-        let empty_nf = BTreeMap::new();
         ["CombinedDPS", "TotalDPS", "TotalDotDPS", "AverageDamage"]
             .into_iter()
-            .find_map(|k| lookup_scalar_f64(m, &empty_nf, k).filter(|v| v.is_finite() && *v > 1e-9))
+            .find_map(|k| {
+                m.get(k)
+                    .and_then(OutputScalar::as_f64)
+                    .filter(|v| v.is_finite() && *v > 1e-9)
+            })
             .unwrap_or(0.0)
     } else {
         player_combined_dps
@@ -961,6 +918,38 @@ pub fn score_candidate_bundles(
     )
 }
 
+struct BundleScoreRequest<'a> {
+    spec: &'a BuildSpec,
+    profile: &'a GuardrailProfile,
+    floors: &'a SurvivabilityFloors,
+    keys: &'a OutputKeyRegistry,
+    base_metrics: &'a ObjectiveMetrics,
+    benchmark_jewel: Option<&'a BenchmarkJewelTemplate>,
+    clear_scaling_ratio: Option<f64>,
+    need_clear_delta: bool,
+    graph: Option<&'a PassiveGraph>,
+    milestone_ctx: Option<&'a MilestoneContext>,
+    pending_adds: &'a [DeltaNodeAdd],
+    include_minion: bool,
+    has_claimed_mana: bool,
+    has_claimed_life: bool,
+    base_raw: Option<&'a BaseRawScalarSnapshot>,
+}
+
+struct GreedyScoringContext<'a> {
+    req: BundleScoreRequest<'a>,
+    max_candidates_per_step: Option<usize>,
+    exploration_noise: f64,
+}
+
+struct GreedySearchState<'a> {
+    rng: &'a mut StdRng,
+    zero_score_targets: &'a mut BTreeSet<u32>,
+    inert_tracker: &'a mut InertTargetTracker,
+    tried_targets: &'a mut BTreeSet<u32>,
+    tier_a_evaluations: &'a mut usize,
+}
+
 /// Context-aware Tier A candidate scorer that passes deficit-targeted attributes on generic
 /// attribute travel nodes (H19) and evaluates `clear_primary` with true `enemyIsBoss = "None"`
 /// (M13, H18) when `milestone_ctx` is provided.
@@ -982,58 +971,41 @@ pub(crate) fn score_candidate_bundles_with_context(
     validate_objective_keys(keys)?;
     let has_claimed_mana = spec_has_claimed_mana_sustain(spec, profile);
     let has_claimed_life = spec_has_claimed_life_sustain(spec, profile);
-    let (scored, _, evals) = score_candidate_bundles_internal(
-        sup,
+    let req = BundleScoreRequest {
         spec,
         profile,
         floors,
         keys,
         base_metrics,
-        bundles,
         benchmark_jewel,
         clear_scaling_ratio,
         need_clear_delta,
         graph,
         milestone_ctx,
-        &[],
-        true,
+        pending_adds: &[],
+        include_minion: true,
         has_claimed_mana,
         has_claimed_life,
-        None,
-        None,
-    )?;
+        base_raw: None,
+    };
+    let (scored, _, evals) = score_candidate_bundles_internal(sup, &req, bundles, None)?;
     Ok((scored, evals))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn score_candidate_bundles_internal(
     sup: &mut PobSupervisor,
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    base_metrics: &ObjectiveMetrics,
+    req: &BundleScoreRequest<'_>,
     bundles: &[PathBundle],
-    benchmark_jewel: Option<&BenchmarkJewelTemplate>,
-    clear_scaling_ratio: Option<f64>,
-    need_clear_delta: bool,
-    graph: Option<&PassiveGraph>,
-    milestone_ctx: Option<&MilestoneContext>,
-    pending_adds: &[DeltaNodeAdd],
-    include_minion: bool,
-    has_claimed_mana: bool,
-    has_claimed_life: bool,
-    base_raw: Option<&BaseRawScalarSnapshot>,
     mut inert_tracker: Option<&mut InertTargetTracker>,
 ) -> Result<(Vec<ScoredBundle>, Vec<BaseRawScalarSnapshot>, usize)> {
     if bundles.is_empty() {
         return Ok((Vec::new(), Vec::new(), 0));
     }
 
-    let primary_ws = spec.character.weapon_set.clamp(1, 3);
-    let primary_group = primary_skill_group_for_ws(spec, primary_ws);
-    let clear_info = find_clear_primary_group(spec);
-    let fallback_attr = fallback_attribute_for_class_name(graph, &spec.character.class);
+    let primary_ws = req.spec.character.weapon_set.clamp(1, 3);
+    let primary_group = primary_skill_group_for_ws(req.spec, primary_ws);
+    let clear_info = find_clear_primary_group(req.spec);
+    let fallback_attr = fallback_attribute_for_class_name(req.graph, &req.spec.character.class);
 
     let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(bundles.len());
     let mut clear_overrides: Vec<DeltaOverride> = Vec::new();
@@ -1041,24 +1013,26 @@ fn score_candidate_bundles_internal(
     let mut chosen_attrs_per_bundle: Vec<BTreeMap<u32, AttributeChoice>> =
         Vec::with_capacity(bundles.len());
 
-    let use_true_none_clear =
-        milestone_ctx.is_some_and(|ctx| !ctx.enemy_is_boss.eq_ignore_ascii_case("None"));
+    let use_true_none_clear = req
+        .milestone_ctx
+        .is_some_and(|ctx| !ctx.enemy_is_boss.eq_ignore_ascii_case("None"));
 
     for bundle in bundles {
         let (bundle_adds, chosen_attrs) =
-            bundle_add_nodes_and_attrs(bundle, base_metrics, fallback_attr);
+            bundle_add_nodes_and_attrs(bundle, req.base_metrics, fallback_attr);
         chosen_attrs_per_bundle.push(chosen_attrs);
 
-        let add_nodes = if pending_adds.is_empty() {
+        let add_nodes = if req.pending_adds.is_empty() {
             bundle_adds
         } else {
-            let mut merged = Vec::with_capacity(pending_adds.len() + bundle_adds.len());
-            merged.extend_from_slice(pending_adds);
+            let mut merged = Vec::with_capacity(req.pending_adds.len() + bundle_adds.len());
+            merged.extend_from_slice(req.pending_adds);
             merged.extend(bundle_adds);
             merged
         };
 
-        let (rep_slot_name, rep_item_raw) = match (bundle.benchmark_socket_id, benchmark_jewel) {
+        let (rep_slot_name, rep_item_raw) = match (bundle.benchmark_socket_id, req.benchmark_jewel)
+        {
             (Some(socket_id), Some(jewel)) => (
                 Some(format!("Jewel {socket_id}")),
                 Some(jewel.raw.trim().to_string()),
@@ -1067,8 +1041,8 @@ fn score_candidate_bundles_internal(
         };
 
         let should_eval_clear = clear_info.is_some()
-            && spec.objective.clear_dps_floor > 0.0
-            && (need_clear_delta || bundle.target_kind == CandidateTargetKind::Keystone);
+            && req.spec.objective.clear_dps_floor > 0.0
+            && (req.need_clear_delta || bundle.target_kind == CandidateTargetKind::Keystone);
 
         if should_eval_clear && let Some((clear_group, clear_ws)) = clear_info {
             let c_idx = clear_overrides.len();
@@ -1108,7 +1082,7 @@ fn score_candidate_bundles_internal(
     overrides.extend(clear_overrides);
     let total_evals = overrides.len();
 
-    let delta_opts = objective_delta_opts(include_minion || clear_len > 0, false);
+    let delta_opts = objective_delta_opts(req.include_minion || clear_len > 0, false);
     let all_results = sup
         .delta_with_options(&overrides, &delta_opts)
         .context("Tier A delta batch failed during greedy candidate scoring")?;
@@ -1131,41 +1105,41 @@ fn score_candidate_bundles_internal(
     {
         let main_res = &main_results[idx];
         let clear_dps_none = if let Some(c_idx) = *clear_idx_opt {
-            let raw_clear = delta_combined_or_minion_dps(keys, &clear_results[c_idx])?;
-            if use_true_none_clear || milestone_ctx.is_some() {
+            let raw_clear = delta_combined_or_minion_dps(req.keys, &clear_results[c_idx])?;
+            if use_true_none_clear || req.milestone_ctx.is_some() {
                 Some(raw_clear)
             } else {
-                Some(raw_clear * clear_scaling_ratio.unwrap_or(1.0))
+                Some(raw_clear * req.clear_scaling_ratio.unwrap_or(1.0))
             }
-        } else if spec.objective.clear_dps_floor > 0.0 {
-            Some(base_metrics.clear_primary_dps)
+        } else if req.spec.objective.clear_dps_floor > 0.0 {
+            Some(req.base_metrics.clear_primary_dps)
         } else {
             None
         };
 
         let metrics = evaluate_outputs_objective_fast(
-            spec,
-            profile,
-            floors,
-            keys,
+            req.spec,
+            req.profile,
+            req.floors,
+            req.keys,
             &main_res.outputs,
             &main_res.non_finite_outputs,
             main_res.minion_outputs.as_ref(),
             clear_dps_none,
-            has_claimed_mana,
-            has_claimed_life,
+            req.has_claimed_mana,
+            req.has_claimed_life,
             true,
         )?;
 
         let cost = bundle.point_cost.max(1) as f64;
         let barrier_reduction_per_point =
-            (base_metrics.barrier_violation - metrics.barrier_violation) / cost;
+            (req.base_metrics.barrier_violation - metrics.barrier_violation) / cost;
         let dps_gain_per_point =
-            finite_delta(metrics.boss_full_dps, base_metrics.boss_full_dps) / cost;
-        let ehp_gain_per_point = finite_delta(metrics.total_ehp, base_metrics.total_ehp) / cost;
+            finite_delta(metrics.boss_full_dps, req.base_metrics.boss_full_dps) / cost;
+        let ehp_gain_per_point = finite_delta(metrics.total_ehp, req.base_metrics.total_ehp) / cost;
 
         let priority_tier = classify_candidate_tier(
-            base_metrics,
+            req.base_metrics,
             &metrics,
             barrier_reduction_per_point,
             dps_gain_per_point,
@@ -1174,7 +1148,7 @@ fn score_candidate_bundles_internal(
 
         if let Some(tracker) = inert_tracker.as_deref_mut() {
             if priority_tier == 0
-                && is_strictly_inert_candidate(base_metrics, &metrics, base_raw, main_res)
+                && is_strictly_inert_candidate(req.base_metrics, &metrics, req.base_raw, main_res)
             {
                 tracker.mark_inert(bundle.target_node_id, bundle.point_cost);
             } else {
@@ -1182,7 +1156,7 @@ fn score_candidate_bundles_internal(
             }
         }
 
-        let joint_benchmark_jewel = match (bundle.benchmark_socket_id, benchmark_jewel) {
+        let joint_benchmark_jewel = match (bundle.benchmark_socket_id, req.benchmark_jewel) {
             (Some(_), Some(j)) => Some(j.base_name.clone()),
             _ => None,
         };
@@ -1323,6 +1297,35 @@ pub fn greedy_fill(
         let mut tried_targets: BTreeSet<u32> = BTreeSet::new();
         let mut chosen: Option<(ScoredBundle, BaseRawScalarSnapshot)> = None;
 
+        let mut scoring_ctx = GreedyScoringContext {
+            req: BundleScoreRequest {
+                spec: &current_spec,
+                profile: guardrail_profile,
+                floors,
+                keys,
+                base_metrics: &base_metrics,
+                benchmark_jewel: Some(&bench_jewel),
+                clear_scaling_ratio: None,
+                need_clear_delta,
+                graph: Some(graph),
+                milestone_ctx: Some(&milestone_ctx),
+                pending_adds: &pending_adds,
+                include_minion,
+                has_claimed_mana,
+                has_claimed_life,
+                base_raw: Some(&base_raw),
+            },
+            max_candidates_per_step: config.max_candidates_per_step,
+            exploration_noise: config.exploration_noise,
+        };
+        let mut search_state = GreedySearchState {
+            rng: &mut rng,
+            zero_score_targets: &mut zero_score_targets,
+            inert_tracker: &mut inert_tracker,
+            tried_targets: &mut tried_targets,
+            tier_a_evaluations: &mut tier_a_evaluations,
+        };
+
         if let Some(ctx) =
             build_frontier_context(graph, &current_spec, &engine_grants, &config.blocked_nodes)
         {
@@ -1341,28 +1344,9 @@ pub fn greedy_fill(
 
             chosen = score_with_inert_fallback(
                 sup,
-                graph,
-                &current_spec,
-                &milestone_ctx,
-                guardrail_profile,
-                floors,
-                keys,
-                &base_metrics,
-                &base_raw,
+                &scoring_ctx,
                 primary_candidates,
-                Some(&bench_jewel),
-                need_clear_delta,
-                &pending_adds,
-                include_minion,
-                has_claimed_mana,
-                has_claimed_life,
-                config.max_candidates_per_step,
-                config.exploration_noise,
-                &mut rng,
-                &mut zero_score_targets,
-                &mut inert_tracker,
-                &mut tried_targets,
-                &mut tier_a_evaluations,
+                &mut search_state,
             )?;
 
             if chosen.is_none() && config.max_bundle_cost < remaining {
@@ -1377,34 +1361,15 @@ pub fn greedy_fill(
                     primary_limit,
                 )
                 .into_iter()
-                .filter(|b| !tried_targets.contains(&b.target_node_id))
+                .filter(|b| !search_state.tried_targets.contains(&b.target_node_id))
                 .collect();
 
                 if !expanded_candidates.is_empty() {
                     chosen = score_with_inert_fallback(
                         sup,
-                        graph,
-                        &current_spec,
-                        &milestone_ctx,
-                        guardrail_profile,
-                        floors,
-                        keys,
-                        &base_metrics,
-                        &base_raw,
+                        &scoring_ctx,
                         expanded_candidates,
-                        Some(&bench_jewel),
-                        need_clear_delta,
-                        &pending_adds,
-                        include_minion,
-                        has_claimed_mana,
-                        has_claimed_life,
-                        config.max_candidates_per_step,
-                        config.exploration_noise,
-                        &mut rng,
-                        &mut zero_score_targets,
-                        &mut inert_tracker,
-                        &mut tried_targets,
-                        &mut tier_a_evaluations,
+                        &mut search_state,
                     )?;
                 }
             }
@@ -1419,31 +1384,8 @@ pub fn greedy_fill(
                 &config.blocked_nodes,
             );
             if !small_cands.is_empty() {
-                chosen = score_with_inert_fallback(
-                    sup,
-                    graph,
-                    &current_spec,
-                    &milestone_ctx,
-                    guardrail_profile,
-                    floors,
-                    keys,
-                    &base_metrics,
-                    &base_raw,
-                    small_cands,
-                    Some(&bench_jewel),
-                    need_clear_delta,
-                    &pending_adds,
-                    include_minion,
-                    has_claimed_mana,
-                    has_claimed_life,
-                    config.max_candidates_per_step,
-                    config.exploration_noise,
-                    &mut rng,
-                    &mut zero_score_targets,
-                    &mut inert_tracker,
-                    &mut tried_targets,
-                    &mut tier_a_evaluations,
-                )?;
+                chosen =
+                    score_with_inert_fallback(sup, &scoring_ctx, small_cands, &mut search_state)?;
             }
         }
 
@@ -1487,30 +1429,19 @@ pub fn greedy_fill(
                     let mut retry_tried = BTreeSet::new();
                     retry_tried.insert(failed_id);
                     zero_score_targets.insert(failed_id);
+                    scoring_ctx.req.need_clear_delta = true;
+                    let mut retry_state = GreedySearchState {
+                        rng: &mut rng,
+                        zero_score_targets: &mut zero_score_targets,
+                        inert_tracker: &mut inert_tracker,
+                        tried_targets: &mut retry_tried,
+                        tier_a_evaluations: &mut tier_a_evaluations,
+                    };
                     chosen = score_with_inert_fallback(
                         sup,
-                        graph,
-                        &current_spec,
-                        &milestone_ctx,
-                        guardrail_profile,
-                        floors,
-                        keys,
-                        &base_metrics,
-                        &base_raw,
+                        &scoring_ctx,
                         retry_candidates,
-                        Some(&bench_jewel),
-                        true,
-                        &pending_adds,
-                        include_minion,
-                        has_claimed_mana,
-                        has_claimed_life,
-                        config.max_candidates_per_step,
-                        config.exploration_noise,
-                        &mut rng,
-                        &mut zero_score_targets,
-                        &mut inert_tracker,
-                        &mut retry_tried,
-                        &mut tier_a_evaluations,
+                        &mut retry_state,
                     )?;
                 } else {
                     w.metrics.clear_primary_dps = true_clear;
@@ -1716,124 +1647,37 @@ fn compute_set0_budget_cap(validation: &TreeValidationReport, custom_max_main: O
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn score_with_inert_fallback(
     sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    spec: &BuildSpec,
-    milestone_ctx: &MilestoneContext,
-    guardrail_profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    base_metrics: &ObjectiveMetrics,
-    base_raw: &BaseRawScalarSnapshot,
+    ctx: &GreedyScoringContext<'_>,
     candidates: Vec<PathBundle>,
-    bench_jewel: Option<&BenchmarkJewelTemplate>,
-    need_clear_delta: bool,
-    pending_adds: &[DeltaNodeAdd],
-    include_minion: bool,
-    has_claimed_mana: bool,
-    has_claimed_life: bool,
-    max_candidates_per_step: Option<usize>,
-    exploration_noise: f64,
-    rng: &mut StdRng,
-    zero_score_targets: &mut BTreeSet<u32>,
-    inert_tracker: &mut InertTargetTracker,
-    tried_targets: &mut BTreeSet<u32>,
-    tier_a_evaluations: &mut usize,
+    state: &mut GreedySearchState<'_>,
 ) -> Result<Option<(ScoredBundle, BaseRawScalarSnapshot)>> {
-    let (active, skipped) = inert_tracker.partition_candidates(candidates);
-    if let Some(win) = score_candidates_in_chunks(
-        sup,
-        graph,
-        spec,
-        milestone_ctx,
-        guardrail_profile,
-        floors,
-        keys,
-        base_metrics,
-        base_raw,
-        active,
-        bench_jewel,
-        need_clear_delta,
-        pending_adds,
-        include_minion,
-        has_claimed_mana,
-        has_claimed_life,
-        max_candidates_per_step,
-        exploration_noise,
-        rng,
-        zero_score_targets,
-        inert_tracker,
-        tried_targets,
-        tier_a_evaluations,
-    )? {
+    let (active, skipped) = state.inert_tracker.partition_candidates(candidates);
+    if let Some(win) = score_candidates_in_chunks(sup, ctx, active, state)? {
         return Ok(Some(win));
     }
     if skipped.is_empty() {
         return Ok(None);
     }
-    score_candidates_in_chunks(
-        sup,
-        graph,
-        spec,
-        milestone_ctx,
-        guardrail_profile,
-        floors,
-        keys,
-        base_metrics,
-        base_raw,
-        skipped,
-        bench_jewel,
-        need_clear_delta,
-        pending_adds,
-        include_minion,
-        has_claimed_mana,
-        has_claimed_life,
-        max_candidates_per_step,
-        exploration_noise,
-        rng,
-        zero_score_targets,
-        inert_tracker,
-        tried_targets,
-        tier_a_evaluations,
-    )
+    score_candidates_in_chunks(sup, ctx, skipped, state)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn score_candidates_in_chunks(
     sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    spec: &BuildSpec,
-    milestone_ctx: &MilestoneContext,
-    guardrail_profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    base_metrics: &ObjectiveMetrics,
-    base_raw: &BaseRawScalarSnapshot,
+    ctx: &GreedyScoringContext<'_>,
     mut candidates: Vec<PathBundle>,
-    bench_jewel: Option<&BenchmarkJewelTemplate>,
-    need_clear_delta: bool,
-    pending_adds: &[DeltaNodeAdd],
-    include_minion: bool,
-    has_claimed_mana: bool,
-    has_claimed_life: bool,
-    max_candidates_per_step: Option<usize>,
-    exploration_noise: f64,
-    rng: &mut StdRng,
-    zero_score_targets: &mut BTreeSet<u32>,
-    inert_tracker: &mut InertTargetTracker,
-    tried_targets: &mut BTreeSet<u32>,
-    tier_a_evaluations: &mut usize,
+    state: &mut GreedySearchState<'_>,
 ) -> Result<Option<(ScoredBundle, BaseRawScalarSnapshot)>> {
     if candidates.is_empty() {
         return Ok(None);
     }
 
     candidates.sort_by(|a, b| {
-        zero_score_targets
+        state
+            .zero_score_targets
             .contains(&a.target_node_id)
-            .cmp(&zero_score_targets.contains(&b.target_node_id))
+            .cmp(&state.zero_score_targets.contains(&b.target_node_id))
             .then_with(|| a.point_cost.cmp(&b.point_cost))
             .then_with(|| {
                 (b.target_kind == CandidateTargetKind::JewelSocket)
@@ -1842,7 +1686,8 @@ fn score_candidates_in_chunks(
             .then_with(|| a.target_node_id.cmp(&b.target_node_id))
     });
 
-    let chunk_size = max_candidates_per_step
+    let chunk_size = ctx
+        .max_candidates_per_step
         .map(|c| c.max(1))
         .unwrap_or(candidates.len())
         .max(1);
@@ -1851,40 +1696,24 @@ fn score_candidates_in_chunks(
         let mut chunk: Vec<PathBundle> = raw_chunk.to_vec();
         chunk.sort_by_key(|b| b.target_node_id);
         for b in &chunk {
-            tried_targets.insert(b.target_node_id);
+            state.tried_targets.insert(b.target_node_id);
         }
 
-        let (scored, raw_snaps, evals) = score_candidate_bundles_internal(
-            sup,
-            spec,
-            guardrail_profile,
-            floors,
-            keys,
-            base_metrics,
-            &chunk,
-            bench_jewel,
-            None,
-            need_clear_delta,
-            Some(graph),
-            Some(milestone_ctx),
-            pending_adds,
-            include_minion,
-            has_claimed_mana,
-            has_claimed_life,
-            Some(base_raw),
-            Some(inert_tracker),
-        )?;
-        *tier_a_evaluations += evals;
+        let (scored, raw_snaps, evals) =
+            score_candidate_bundles_internal(sup, &ctx.req, &chunk, Some(state.inert_tracker))?;
+        *state.tier_a_evaluations += evals;
 
         for s in &scored {
             if s.priority_tier == 0 {
-                zero_score_targets.insert(s.bundle.target_node_id);
+                state.zero_score_targets.insert(s.bundle.target_node_id);
             } else {
-                zero_score_targets.remove(&s.bundle.target_node_id);
+                state.zero_score_targets.remove(&s.bundle.target_node_id);
             }
         }
 
-        if let Some(win_idx) = pick_best_scored_bundle_idx(&scored, exploration_noise, rng) {
+        if let Some(win_idx) =
+            pick_best_scored_bundle_idx(&scored, ctx.exploration_noise, state.rng)
+        {
             return Ok(Some((scored[win_idx].clone(), raw_snaps[win_idx])));
         }
     }

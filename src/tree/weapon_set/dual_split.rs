@@ -106,48 +106,13 @@ pub(super) fn collect_dual_split_candidates(
         }
     }
 
-    let mut candidates = Vec::new();
-    if env.active_sets.len() == 2 {
-        for pair in eligible_pairs {
-            let mut next_snaps = current_snapshots.clone();
-            next_snaps.insert(
-                pair.a.target_ws,
-                remove_snaps[&(pair.b.b_idx, pair.a.target_ws)].clone(),
-            );
-            next_snaps.insert(
-                pair.b.target_ws,
-                remove_snaps[&(pair.a.b_idx, pair.b.target_ws)].clone(),
-            );
+    if eligible_pairs.is_empty() {
+        return Ok(Vec::new());
+    }
 
-            let swap_check = check_pass5_snapshots(
-                &next_snaps,
-                current_snapshots,
-                env.has_claimed_mana_sustain,
-                env.has_claimed_life_sustain,
-                env.profile,
-                env.floors,
-            );
-            if !swap_check.safe {
-                continue;
-            }
-            let gain_pct = combat_dps_gain_pct(current_snapshots, &next_snaps, env.combat_sets);
-            if gain_pct >= -0.05 {
-                let freed = pair
-                    .a
-                    .branch
-                    .node_ids
-                    .len()
-                    .min(pair.b.branch.node_ids.len()) as f64;
-                candidates.push(CandidateMovePlan::DualSplit {
-                    ws_a: pair.a.target_ws,
-                    branch_a: pair.a.branch.clone(),
-                    ws_b: pair.b.target_ws,
-                    branch_b: pair.b.branch.clone(),
-                    priority_score: gain_pct + 0.01 * freed,
-                });
-            }
-        }
-    } else if !eligible_pairs.is_empty() {
+    let is_multi_set = env.active_sets.len() > 2;
+    let mut extra_snaps_by_pair: BTreeMap<(usize, u8), WsSnapshot> = BTreeMap::new();
+    if is_multi_set {
         eligible_pairs.truncate(env.opts.max_paired_branches);
         let mut joint_overrides: Vec<DeltaOverride> = Vec::new();
         let mut joint_meta: Vec<(usize, u8)> = Vec::new();
@@ -172,56 +137,57 @@ pub(super) fn collect_dual_split_candidates(
         let joint_results = sup
             .delta_with_options(&joint_overrides, &delta_opts)
             .context("multi-set DualSplit Tier A delta batch failed")?;
-        let mut extra_snaps_by_pair: BTreeMap<(usize, u8), WsSnapshot> = BTreeMap::new();
         for ((p_idx, extra_ws), res) in joint_meta.into_iter().zip(joint_results.iter()) {
             extra_snaps_by_pair.insert((p_idx, extra_ws), WsSnapshot::from_delta(env.keys, res)?);
         }
+    }
 
-        for (p_idx, pair) in eligible_pairs.iter().enumerate() {
-            let mut next_snaps = current_snapshots.clone();
-            next_snaps.insert(
-                pair.a.target_ws,
-                remove_snaps[&(pair.b.b_idx, pair.a.target_ws)].clone(),
-            );
-            next_snaps.insert(
-                pair.b.target_ws,
-                remove_snaps[&(pair.a.b_idx, pair.b.target_ws)].clone(),
-            );
-            for &extra_ws in &pair.extra_sets {
-                if let Some(s) = extra_snaps_by_pair.get(&(p_idx, extra_ws)) {
-                    next_snaps.insert(extra_ws, s.clone());
-                }
+    let mut candidates = Vec::new();
+    for (p_idx, pair) in eligible_pairs.iter().enumerate() {
+        let mut next_snaps = current_snapshots.clone();
+        next_snaps.insert(
+            pair.a.target_ws,
+            remove_snaps[&(pair.b.b_idx, pair.a.target_ws)].clone(),
+        );
+        next_snaps.insert(
+            pair.b.target_ws,
+            remove_snaps[&(pair.a.b_idx, pair.b.target_ws)].clone(),
+        );
+        for &extra_ws in &pair.extra_sets {
+            if let Some(s) = extra_snaps_by_pair.get(&(p_idx, extra_ws)) {
+                next_snaps.insert(extra_ws, s.clone());
             }
+        }
 
-            let swap_check = check_pass5_snapshots(
-                &next_snaps,
-                current_snapshots,
-                env.has_claimed_mana_sustain,
-                env.has_claimed_life_sustain,
-                env.profile,
-                env.floors,
-            );
-            if !swap_check.safe {
-                continue;
-            }
-            let gain_pct = combat_dps_gain_pct(current_snapshots, &next_snaps, env.combat_sets);
-            if gain_pct >= -0.05
-                && no_combat_set_regressed(current_snapshots, &next_snaps, env.combat_sets, 0.5)
-            {
-                let freed = pair
-                    .a
-                    .branch
-                    .node_ids
-                    .len()
-                    .min(pair.b.branch.node_ids.len()) as f64;
-                candidates.push(CandidateMovePlan::DualSplit {
-                    ws_a: pair.a.target_ws,
-                    branch_a: pair.a.branch.clone(),
-                    ws_b: pair.b.target_ws,
-                    branch_b: pair.b.branch.clone(),
-                    priority_score: gain_pct + 0.01 * freed,
-                });
-            }
+        let swap_check = check_pass5_snapshots(
+            &next_snaps,
+            current_snapshots,
+            env.has_claimed_mana_sustain,
+            env.has_claimed_life_sustain,
+            env.profile,
+            env.floors,
+        );
+        if !swap_check.safe {
+            continue;
+        }
+        let gain_pct = combat_dps_gain_pct(current_snapshots, &next_snaps, env.combat_sets);
+        if gain_pct >= -0.05
+            && (!is_multi_set
+                || no_combat_set_regressed(current_snapshots, &next_snaps, env.combat_sets, 0.5))
+        {
+            let freed = pair
+                .a
+                .branch
+                .node_ids
+                .len()
+                .min(pair.b.branch.node_ids.len()) as f64;
+            candidates.push(CandidateMovePlan::DualSplit {
+                ws_a: pair.a.target_ws,
+                branch_a: pair.a.branch.clone(),
+                ws_b: pair.b.target_ws,
+                branch_b: pair.b.branch.clone(),
+                priority_score: gain_pct + 0.01 * freed,
+            });
         }
     }
 

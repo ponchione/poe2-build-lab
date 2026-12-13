@@ -1645,7 +1645,7 @@ local function make_gem_instance(gem_data, granted_only, opts, attach_support_ef
 		nameSpec = (gem_data and (gem_data.nameSpec or gem_data.name)) or (granted_only and granted_only.name) or "",
 		gemData = gem_data, grantedEffect = gem_data and nil or granted_only, errMsg = nil,
 		level = level, quality = quality, enabled = enabled, enableGlobal1 = true, enableGlobal2 = false,
-		count = opts.count or 1, corrupted = false, corruptLevel = 0,
+		count = 1, corrupted = false, corruptLevel = 0,
 		statSet = {}, statSetCalcs = {}, skillMinionSkillStatSetIndexLookup = {}, skillMinionSkillStatSetIndexLookupCalcs = {},
 	}
 	if attach_support_effect and enabled then
@@ -1930,6 +1930,15 @@ handlers.valid_slots = function(params)
 	}
 end
 
+local function resolve_toggle_item(kind, slot_raw, override, items_tab, idx)
+	local slot_name = tostring(slot_raw)
+	local slot = items_tab.slots[slot_name]
+	if not slot then rpc_error("INVALID_OVERRIDE", s_format("override #%d: unknown %s slot '%s'", idx, kind, slot_name)) end
+	local item = (override.repSlotName == slot_name) and override.repItem or items_tab.items[slot.selItemId]
+	if not item then rpc_error("INVALID_OVERRIDE", s_format("override #%d: no %s equipped in '%s'", idx, kind, slot_name)) end
+	return item
+end
+
 handlers.delta = function(params)
 	require_loaded_state(params)
 	if type(params.overrides) ~= "table" then
@@ -1970,10 +1979,8 @@ handlers.delta = function(params)
 			local add_id_set = nil
 			override.addNodes, pending_add_nodes = {}, {}
 			for _, add_spec in ipairs(entry.add_nodes) do
-				local nid, alloc_mode, attr_choice
-				if type(add_spec) == "number" then nid, alloc_mode = add_spec, 0
-				elseif type(add_spec) == "table" then nid, alloc_mode, attr_choice = add_spec.node_id, add_spec.alloc_mode or 0, add_spec.attribute
-				else rpc_error("INVALID_OVERRIDE", s_format("override #%d: invalid add_nodes element", idx)) end
+				if type(add_spec) ~= "table" then rpc_error("INVALID_OVERRIDE", s_format("override #%d: invalid add_nodes element", idx)) end
+				local nid, alloc_mode, attr_choice = add_spec.node_id, add_spec.alloc_mode or 0, add_spec.attribute
 				if alloc_mode ~= 0 and alloc_mode ~= 1 and alloc_mode ~= 2 and alloc_mode ~= 3 then
 					rpc_error("INVALID_OVERRIDE", s_format("override #%d: invalid alloc_mode %s", idx, tostring(alloc_mode)))
 				end
@@ -1987,7 +1994,7 @@ handlers.delta = function(params)
 					if not add_id_set then
 						add_id_set = {}
 						for _, s in ipairs(entry.add_nodes) do
-							local sid = (type(s) == "number") and s or (type(s) == "table" and s.node_id)
+							local sid = (type(s) == "table") and s.node_id or nil
 							if sid ~= nil then add_id_set[sid] = true end
 						end
 					end
@@ -2037,22 +2044,8 @@ handlers.delta = function(params)
 			end
 		end
 
-		if entry.toggle_flask ~= nil then
-			local slot_name = tostring(entry.toggle_flask)
-			local slot = items_tab.slots[slot_name]
-			if not slot then rpc_error("INVALID_OVERRIDE", s_format("override #%d: unknown flask slot '%s'", idx, slot_name)) end
-			local item = (override.repSlotName == slot_name) and override.repItem or items_tab.items[slot.selItemId]
-			if not item then rpc_error("INVALID_OVERRIDE", s_format("override #%d: no flask equipped in '%s'", idx, slot_name)) end
-			override.toggleFlask = item
-		end
-		if entry.toggle_charm ~= nil then
-			local slot_name = tostring(entry.toggle_charm)
-			local slot = items_tab.slots[slot_name]
-			if not slot then rpc_error("INVALID_OVERRIDE", s_format("override #%d: unknown charm slot '%s'", idx, slot_name)) end
-			local item = (override.repSlotName == slot_name) and override.repItem or items_tab.items[slot.selItemId]
-			if not item then rpc_error("INVALID_OVERRIDE", s_format("override #%d: no charm equipped in '%s'", idx, slot_name)) end
-			override.toggleCharm = item
-		end
+		if entry.toggle_flask ~= nil then override.toggleFlask = resolve_toggle_item("flask", entry.toggle_flask, override, items_tab, idx) end
+		if entry.toggle_charm ~= nil then override.toggleCharm = resolve_toggle_item("charm", entry.toggle_charm, override, items_tab, idx) end
 		if entry.weapon_set ~= nil then
 			local ws = entry.weapon_set
 			if ws ~= 1 and ws ~= 2 and ws ~= 3 then rpc_error("INVALID_OVERRIDE", s_format("override #%d: invalid weapon_set %s", idx, tostring(ws))) end
@@ -2064,10 +2057,6 @@ handlers.delta = function(params)
 				rpc_error("INVALID_OVERRIDE", s_format("override #%d: main_socket_group %s out of range", idx, tostring(msg)))
 			end
 			override.mainSocketGroup = msg
-		end
-		if entry.conditions ~= nil then
-			if type(entry.conditions) ~= "table" then rpc_error("INVALID_OVERRIDE", s_format("override #%d: conditions must be an array", idx)) end
-			override.conditions = entry.conditions
 		end
 		if entry.enemy_is_boss ~= nil then
 			if type(entry.enemy_is_boss) ~= "string" or entry.enemy_is_boss == "" then
@@ -2105,7 +2094,7 @@ handlers.delta = function(params)
 			end
 			pending_swap_gem = {
 				group = group, group_index = sg.group_index, gem_index = sg.gem_index,
-				gem_inst = gem_inst, slot_name = sg.slot_name, include_coverage = not not entry.include_swap_gem_coverage,
+				gem_inst = gem_inst, include_coverage = not not entry.include_swap_gem_coverage,
 			}
 		end
 		if entry.extra_mods ~= nil then
@@ -2183,13 +2172,12 @@ handlers.delta = function(params)
 			for i = 1, #grp.gemList do prev_gems[i] = grp.gemList[i] end
 			local prev_sock_warn = main_env and main_env.itemWarnings and main_env.itemWarnings.socketLimitWarning
 			saved_swap_gem = {
-				group = grp, prev_gems = prev_gems, prev_slot = grp.slot, prev_label = grp.displayLabel,
+				group = grp, prev_gems = prev_gems, prev_label = grp.displayLabel,
 				prev_using_set = grp.usingSkillSet, prev_set1 = grp.set1, prev_set2 = grp.set2, prev_set3 = grp.set3,
 				had_sock_warn = prev_sock_warn ~= nil, prev_sock_warn_len = prev_sock_warn and #prev_sock_warn or 0,
 			}
 			if pending_swap_gem.gem_inst == nil then table.remove(grp.gemList, pending_swap_gem.gem_index)
 			else grp.gemList[pending_swap_gem.gem_index] = pending_swap_gem.gem_inst end
-			if pending_swap_gem.slot_name ~= nil then grp.slot = pending_swap_gem.slot_name end
 			build.skillsTab:ProcessSocketGroup(grp)
 			if pending_swap_gem.include_coverage and pending_swap_gem.gem_inst then
 				local _, cov = inspect_single_gem_coverage(
@@ -2206,7 +2194,7 @@ handlers.delta = function(params)
 			local grp = saved_swap_gem.group
 			for i = #grp.gemList, 1, -1 do grp.gemList[i] = nil end
 			for i = 1, #saved_swap_gem.prev_gems do grp.gemList[i] = saved_swap_gem.prev_gems[i] end
-			grp.slot, grp.displayLabel, grp.usingSkillSet = saved_swap_gem.prev_slot, saved_swap_gem.prev_label, saved_swap_gem.prev_using_set
+			grp.displayLabel, grp.usingSkillSet = saved_swap_gem.prev_label, saved_swap_gem.prev_using_set
 			grp.set1, grp.set2, grp.set3 = saved_swap_gem.prev_set1, saved_swap_gem.prev_set2, saved_swap_gem.prev_set3
 			build.skillsTab:ProcessSocketGroup(grp)
 			if main_env and main_env.itemWarnings then
@@ -2461,13 +2449,8 @@ handlers._debug_fault = function(params)
 	local kind = params.kind or "lua_error"
 	if kind == "lua_error" then
 		error(tostring(params.message or "forced lua error"), 2)
-	elseif kind == "prompt_error" then
-		launch:ShowErrMsg("%s", tostring(params.message or "forced prompt error"))
-		check_pob_errors()
 	elseif kind == "inflate" then
 		return _G.Inflate("test")
-	elseif kind == "deflate" then
-		return _G.Deflate("test")
 	elseif kind == "busy_wait" then
 		local ms = tonumber(params.ms) or 500
 		local start = os.clock()

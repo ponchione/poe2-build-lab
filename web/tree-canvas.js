@@ -184,7 +184,6 @@ export function mountSkillTreeCanvas(container, {
     searchQuery: '',
     searchMatchedIds: new Set(),
     searchMatchedMeta: [],
-    searchResults: [],
     searchDebounceId: null,
     hoveredNodeId: null,
     selectedNodeId: null,
@@ -726,7 +725,6 @@ export function mountSkillTreeCanvas(container, {
     );
     state.searchMatchedIds = matchedIds;
     state.searchMatchedMeta = matchedMeta;
-    state.searchResults = results;
 
     if (!state.searchQuery.trim()) {
       searchCount.textContent = '';
@@ -998,15 +996,5 @@ export function mountSkillTreeCanvas(container, {
 
     fitAllocated,
     clearPreview,
-
-    destroy() {
-      resizeObs.disconnect();
-      window.removeEventListener('scroll', refreshCanvasRect, { capture: true });
-      if (state.previewAbort) state.previewAbort.abort();
-      if (state.searchDebounceId !== null) clearTimeout(state.searchDebounceId);
-      if (state.mouseRafId !== null) cancelAnimationFrame(state.mouseRafId);
-      if (state.rafId !== null) cancelAnimationFrame(state.rafId);
-      if (state.resizeRafId !== null) cancelAnimationFrame(state.resizeRafId);
-    },
   };
 }

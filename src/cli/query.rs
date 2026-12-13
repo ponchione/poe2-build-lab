@@ -1,13 +1,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::Args;
 
 use crate::config::WorkspacePaths;
-use crate::db::{
-    IndexDb, NodeInspection, QueryOptions, QueryResponse, default_db_path,
-};
+use crate::db::{NodeInspection, QueryOptions, QueryResponse};
 
 #[derive(Debug, Args)]
 pub struct QueryArgs {
@@ -47,19 +45,8 @@ pub struct NodeArgs {
     pub db: Option<PathBuf>,
 }
 
-fn open_index_db(paths: &WorkspacePaths, db_override: Option<PathBuf>) -> Result<IndexDb> {
-    let db_path = db_override.unwrap_or_else(|| default_db_path(paths));
-    if !db_path.exists() {
-        bail!(
-            "mechanics index {} does not exist; run 'poe2lab ingest' first",
-            db_path.display()
-        );
-    }
-    IndexDb::open_readonly(&db_path)
-}
-
 pub fn run_query(paths: &WorkspacePaths, args: QueryArgs, json_output: bool) -> Result<ExitCode> {
-    let db = open_index_db(paths, args.db)?;
+    let db = super::open_index_db(paths, args.db)?;
     let query_text = args.text.join(" ");
     let response = db.query(
         &query_text,
@@ -80,7 +67,7 @@ pub fn run_query(paths: &WorkspacePaths, args: QueryArgs, json_output: bool) -> 
 }
 
 pub fn run_node(paths: &WorkspacePaths, args: NodeArgs, json_output: bool) -> Result<ExitCode> {
-    let db = open_index_db(paths, args.db)?;
+    let db = super::open_index_db(paths, args.db)?;
     let target = args.id_or_name.join(" ");
     let inspection = db.inspect_node(&target, args.class.as_deref())?;
 
@@ -175,7 +162,10 @@ fn print_node_pretty(n: &NodeInspection) {
         println!("  grants:     +{gp} Passive Points");
     }
     if let Some(wp) = n.weapon_passive_points_granted {
-        println!("  weapon_pts: +{wp} Weapon Set Points (passive_points_granted={:?})", n.passive_points_granted);
+        println!(
+            "  weapon_pts: +{wp} Weapon Set Points (passive_points_granted={:?})",
+            n.passive_points_granted
+        );
     }
 
     if !n.stats.is_empty() {

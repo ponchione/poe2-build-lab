@@ -74,7 +74,7 @@ impl From<CliSensitivitySort> for SensitivitySortBy {
     }
 }
 
-pub fn parse_exploration_noise(s: &str) -> std::result::Result<f64, String> {
+fn parse_exploration_noise(s: &str) -> std::result::Result<f64, String> {
     let v: f64 = s
         .trim()
         .parse()
@@ -88,7 +88,7 @@ pub fn parse_exploration_noise(s: &str) -> std::result::Result<f64, String> {
 }
 
 #[derive(Debug, Args)]
-pub struct SolveTreeArgs {
+pub struct CommonTreeOptArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
     /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
     pub spec: Option<String>,
@@ -129,10 +129,6 @@ pub struct SolveTreeArgs {
     #[arg(long)]
     pub include_unverified_ascendancy: bool,
 
-    /// Stop after Stage 2 KMB Steiner backbone (skips greedy fill, attributes, and WS split)
-    #[arg(long)]
-    pub backbone_only: bool,
-
     /// Maximum hop-cost per greedy candidate path bundle
     #[arg(long, default_value_t = 10)]
     pub max_bundle_cost: u32,
@@ -156,14 +152,6 @@ pub struct SolveTreeArgs {
     /// Explicit benchmark rare jewel base from profiles/starter_gear.toml (ruby, emerald, sapphire)
     #[arg(long, value_parser = ["ruby", "emerald", "sapphire"])]
     pub benchmark_jewel: Option<String>,
-
-    /// Skip Stage 4 generic attribute solver
-    #[arg(long)]
-    pub skip_attributes: bool,
-
-    /// Also run Stage 5 Weapon-Set split after attribute solving
-    #[arg(long)]
-    pub weapon_set_split: bool,
 
     /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
     #[arg(long, conflicts_with = "no_strict_ws_pool")]
@@ -177,10 +165,6 @@ pub struct SolveTreeArgs {
     #[arg(long)]
     pub allow_unverified: bool,
 
-    /// Write the solved BuildSpec to a .toml or .json file
-    #[arg(long)]
-    pub out: Option<PathBuf>,
-
     /// Timeout in seconds waiting for worker boot
     #[arg(long, default_value_t = 30)]
     pub boot_timeout_secs: u64,
@@ -190,71 +174,46 @@ pub struct SolveTreeArgs {
     pub request_timeout_secs: u64,
 }
 
+impl CommonTreeOptArgs {
+    fn strict_ws_pool(&self) -> bool {
+        self.strict_ws_pool && !self.no_strict_ws_pool
+    }
+
+    fn ascendancy_mode(&self) -> AscendancyMode {
+        if self.enumerate_ascendancy {
+            AscendancyMode::Enumerate
+        } else {
+            AscendancyMode::FromSpec
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SolveTreeArgs {
+    #[command(flatten)]
+    pub common: CommonTreeOptArgs,
+
+    /// Stop after Stage 2 KMB Steiner backbone (skips greedy fill, attributes, and WS split)
+    #[arg(long)]
+    pub backbone_only: bool,
+
+    /// Skip Stage 4 generic attribute solver
+    #[arg(long)]
+    pub skip_attributes: bool,
+
+    /// Also run Stage 5 Weapon-Set split after attribute solving
+    #[arg(long)]
+    pub weapon_set_split: bool,
+
+    /// Write the solved BuildSpec to a .toml or .json file
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
 #[derive(Debug, Args)]
 pub struct OptimizeArgs {
-    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
-    pub spec: Option<String>,
-
-    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
-    #[arg(long = "char")]
-    pub char_slug: Option<String>,
-
-    /// Deterministic RNG seed (recorded in output)
-    #[arg(long, default_value_t = 0)]
-    pub seed: u64,
-
-    /// Milestone checkpoint context (act1, act3, act6, early-maps, endgame)
-    #[arg(long)]
-    pub milestone: Option<String>,
-
-    /// Guardrail profile (balanced, relaxed, active). Defaults to spec.meta.profile or balanced.
-    #[arg(long, value_parser = ["balanced", "relaxed", "active"])]
-    pub profile: Option<String>,
-
-    /// Relative seeded exploration perturbation in [0.0, 0.25] (0.0 = pure deterministic greedy)
-    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true, value_parser = parse_exploration_noise)]
-    pub exploration_noise: f64,
-
-    /// Additional required passive node IDs merged with spec.tree.required (repeatable)
-    #[arg(long = "required")]
-    pub extra_required: Vec<u32>,
-
-    /// Passive node IDs excluded from traversal/allocation (repeatable)
-    #[arg(long = "block")]
-    pub blocked_nodes: Vec<u32>,
-
-    /// Enumerate maximal legal ascendancy allocations instead of preserving spec ascendancy nodes
-    #[arg(long)]
-    pub enumerate_ascendancy: bool,
-
-    /// Include ascendancy nodes with partial/unparsed PoB2 coverage during --enumerate-ascendancy
-    #[arg(long)]
-    pub include_unverified_ascendancy: bool,
-
-    /// Maximum hop-cost per greedy candidate path bundle
-    #[arg(long, default_value_t = 10)]
-    pub max_bundle_cost: u32,
-
-    /// Optional cap on greedy path-bundle candidates scored per iteration
-    #[arg(long)]
-    pub max_candidates: Option<usize>,
-
-    /// Optional cap on Weapon Set 0 main-tree passive points (clamped to milestone legal cap)
-    #[arg(long)]
-    pub max_main_points: Option<u32>,
-
-    /// Exclude Keystones from greedy path-bundle candidates
-    #[arg(long)]
-    pub no_keystones: bool,
-
-    /// Disable 1-hop small passive fallback when no notable/keystone/socket fits remaining budget
-    #[arg(long)]
-    pub no_small_fill: bool,
-
-    /// Explicit benchmark rare jewel base from profiles/starter_gear.toml (ruby, emerald, sapphire)
-    #[arg(long, value_parser = ["ruby", "emerald", "sapphire"])]
-    pub benchmark_jewel: Option<String>,
+    #[command(flatten)]
+    pub common: CommonTreeOptArgs,
 
     /// Skip Stage 5 Weapon-Set split
     #[arg(long)]
@@ -288,29 +247,9 @@ pub struct OptimizeArgs {
     #[arg(long)]
     pub apply_anoint: bool,
 
-    /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
-    #[arg(long, conflicts_with = "no_strict_ws_pool")]
-    pub strict_ws_pool: bool,
-
-    /// Disable §6.4 Rule 3 strict_ws_pool check (default; kept for backwards compatibility)
-    #[arg(long, conflicts_with = "strict_ws_pool")]
-    pub no_strict_ws_pool: bool,
-
-    /// Allow optimizing builds flagged engine_unverified by Pass 1 (exploratory override)
-    #[arg(long)]
-    pub allow_unverified: bool,
-
     /// Write the optimized BuildSpec to a .toml or .json file
     #[arg(long)]
     pub out: Option<PathBuf>,
-
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 60)]
-    pub request_timeout_secs: u64,
 }
 
 #[derive(Debug, Args)]
@@ -424,32 +363,31 @@ pub fn run_solve_tree_cli(
     args: SolveTreeArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
+    let c = args.common;
+    let target = resolve_spec_target(paths, c.spec.as_deref(), c.char_slug.as_deref())?;
+    let ascendancy_mode = c.ascendancy_mode();
+    let strict_ws_pool = c.strict_ws_pool();
     let opts = SolveTreeOptions {
-        profile: args.profile.or(target.default_profile),
-        milestone: args.milestone.or(target.default_milestone),
-        seed: args.seed,
-        exploration_noise: args.exploration_noise,
-        extra_required: args.extra_required,
-        blocked_nodes: args.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
-        ascendancy_mode: if args.enumerate_ascendancy {
-            AscendancyMode::Enumerate
-        } else {
-            AscendancyMode::FromSpec
-        },
-        include_unverified_ascendancy: args.include_unverified_ascendancy,
+        profile: c.profile.or(target.default_profile),
+        milestone: c.milestone.or(target.default_milestone),
+        seed: c.seed,
+        exploration_noise: c.exploration_noise,
+        extra_required: c.extra_required,
+        blocked_nodes: c.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
+        ascendancy_mode,
+        include_unverified_ascendancy: c.include_unverified_ascendancy,
         backbone_only: args.backbone_only,
-        max_bundle_cost: args.max_bundle_cost,
-        max_candidates_per_step: args.max_candidates,
-        max_main_points: args.max_main_points,
-        allow_keystones: !args.no_keystones,
-        fill_remaining_small_nodes: !args.no_small_fill,
-        benchmark_jewel: args.benchmark_jewel,
+        max_bundle_cost: c.max_bundle_cost,
+        max_candidates_per_step: c.max_candidates,
+        max_main_points: c.max_main_points,
+        allow_keystones: !c.no_keystones,
+        fill_remaining_small_nodes: !c.no_small_fill,
+        benchmark_jewel: c.benchmark_jewel,
         skip_attributes: args.skip_attributes,
         run_weapon_set_split: args.weapon_set_split,
         weapon_set_split_options: WeaponSetSplitOptions::default(),
-        strict_ws_pool: args.strict_ws_pool && !args.no_strict_ws_pool,
-        allow_unverified: args.allow_unverified,
+        strict_ws_pool,
+        allow_unverified: c.allow_unverified,
         out_spec_path: args.out,
     };
 
@@ -457,8 +395,8 @@ pub fn run_solve_tree_cli(
         paths,
         &target.input,
         &opts,
-        Duration::from_secs(args.boot_timeout_secs),
-        Duration::from_secs(args.request_timeout_secs),
+        Duration::from_secs(c.boot_timeout_secs),
+        Duration::from_secs(c.request_timeout_secs),
     )?;
 
     if json_output {
@@ -479,8 +417,10 @@ pub fn run_optimize_cli(
     args: OptimizeArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
-    let strict_ws_pool = args.strict_ws_pool && !args.no_strict_ws_pool;
+    let c = args.common;
+    let target = resolve_spec_target(paths, c.spec.as_deref(), c.char_slug.as_deref())?;
+    let ascendancy_mode = c.ascendancy_mode();
+    let strict_ws_pool = c.strict_ws_pool();
     let ws_opts = WeaponSetSplitOptions {
         max_rounds: args.ws_max_rounds,
         max_branch_size: args.ws_max_branch_size,
@@ -495,31 +435,27 @@ pub fn run_optimize_cli(
     };
 
     let opts = OptimizeOptions {
-        profile: args.profile.or(target.default_profile),
-        milestone: args.milestone.or(target.default_milestone),
-        seed: args.seed,
-        exploration_noise: args.exploration_noise,
-        extra_required: args.extra_required,
-        blocked_nodes: args.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
-        ascendancy_mode: if args.enumerate_ascendancy {
-            AscendancyMode::Enumerate
-        } else {
-            AscendancyMode::FromSpec
-        },
-        include_unverified_ascendancy: args.include_unverified_ascendancy,
-        max_bundle_cost: args.max_bundle_cost,
-        max_candidates_per_step: args.max_candidates,
-        max_main_points: args.max_main_points,
-        allow_keystones: !args.no_keystones,
-        fill_remaining_small_nodes: !args.no_small_fill,
-        benchmark_jewel: args.benchmark_jewel,
+        profile: c.profile.or(target.default_profile),
+        milestone: c.milestone.or(target.default_milestone),
+        seed: c.seed,
+        exploration_noise: c.exploration_noise,
+        extra_required: c.extra_required,
+        blocked_nodes: c.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
+        ascendancy_mode,
+        include_unverified_ascendancy: c.include_unverified_ascendancy,
+        max_bundle_cost: c.max_bundle_cost,
+        max_candidates_per_step: c.max_candidates,
+        max_main_points: c.max_main_points,
+        allow_keystones: !c.no_keystones,
+        fill_remaining_small_nodes: !c.no_small_fill,
+        benchmark_jewel: c.benchmark_jewel,
         skip_weapon_set_split: args.skip_weapon_set_split,
         weapon_set_split_options: ws_opts,
         skip_anoint: args.skip_anoint,
         anoint_options: anoint_opts,
         apply_top_anoint: args.apply_anoint,
         strict_ws_pool,
-        allow_unverified: args.allow_unverified,
+        allow_unverified: c.allow_unverified,
         out_spec_path: args.out,
     };
 
@@ -527,8 +463,8 @@ pub fn run_optimize_cli(
         paths,
         &target.input,
         &opts,
-        Duration::from_secs(args.boot_timeout_secs),
-        Duration::from_secs(args.request_timeout_secs),
+        Duration::from_secs(c.boot_timeout_secs),
+        Duration::from_secs(c.request_timeout_secs),
     )?;
 
     if json_output {
@@ -695,7 +631,11 @@ fn print_solve_tree_pretty(r: &SolveTreeReport) {
     }
     println!(
         "  tree:       {} (total={}/{}, set0={}, ws1={}, ws2={}, ws3={}, asc={}/{})",
-        if r.tree_legality.legal { "LEGAL" } else { "ILLEGAL" },
+        if r.tree_legality.legal {
+            "LEGAL"
+        } else {
+            "ILLEGAL"
+        },
         r.tree_legality.budget.total_points_used,
         r.tree_legality.budget.total_points_cap,
         r.tree_legality.budget.main_set0_used,
@@ -745,9 +685,7 @@ fn print_optimize_pretty(r: &OptimizeReport) {
     if let Some(asc) = &r.ascendancy {
         println!(
             "  stage 1:    ascendancy '{}' ({:?}) {}/{} pts (evaluated={})",
-            asc.ascendancy_name
-                .as_deref()
-                .unwrap_or("Unascended"),
+            asc.ascendancy_name.as_deref().unwrap_or("Unascended"),
             asc.mode,
             asc.points_used,
             asc.points_cap,
@@ -802,7 +740,10 @@ fn print_optimize_pretty(r: &OptimizeReport) {
                 an.evaluated_count
             );
         } else {
-            println!("  stage 6:    anoint evaluated={} (no recommendations)", an.evaluated_count);
+            println!(
+                "  stage 6:    anoint evaluated={} (no recommendations)",
+                an.evaluated_count
+            );
         }
     }
     if let Some(obj) = &r.objective {
@@ -821,10 +762,26 @@ fn print_optimize_pretty(r: &OptimizeReport) {
         );
         println!(
             "  audit:      full={} (target={}, starter={}) | tree={} (total={}/{}, asc={}/{})",
-            if obj.passed_full_audit { "PASS" } else { "FAIL" },
-            if obj.passed_target_audit { "PASS" } else { "FAIL" },
-            if obj.passed_starter_audit { "PASS" } else { "FAIL" },
-            if r.tree_legality.legal { "LEGAL" } else { "ILLEGAL" },
+            if obj.passed_full_audit {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            if obj.passed_target_audit {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            if obj.passed_starter_audit {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            if r.tree_legality.legal {
+                "LEGAL"
+            } else {
+                "ILLEGAL"
+            },
             r.tree_legality.budget.total_points_used,
             r.tree_legality.budget.total_points_cap,
             r.tree_legality.budget.ascendancy_points_used,

@@ -102,16 +102,7 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
         } else {
             println!("poe2lab ui already running on {url}");
         }
-        match open_in_browser(&url) {
-            Ok(launcher) => {
-                if !json_output {
-                    println!("opened browser via {launcher}");
-                }
-            }
-            Err(err) => {
-                eprintln!("warning: could not launch browser automatically: {err}");
-            }
-        }
+        launch_browser(&url, json_output);
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -195,16 +186,7 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
         });
 
         if args.open {
-            match open_in_browser(&url) {
-                Ok(launcher) => {
-                    if !json_output {
-                        println!("opened browser via {launcher}");
-                    }
-                }
-                Err(err) => {
-                    eprintln!("warning: could not launch browser automatically: {err}");
-                }
-            }
+            launch_browser(&url, json_output);
         }
 
         tokio::select! {
@@ -221,6 +203,19 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
     shutdown_arc_state(state);
     server_result?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn launch_browser(url: &str, json_output: bool) {
+    match open_in_browser(url) {
+        Ok(launcher) => {
+            if !json_output {
+                println!("opened browser via {launcher}");
+            }
+        }
+        Err(err) => {
+            eprintln!("warning: could not launch browser automatically: {err}");
+        }
+    }
 }
 
 fn shutdown_arc_state(state: Arc<AppState>) {

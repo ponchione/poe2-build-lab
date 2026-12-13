@@ -315,9 +315,6 @@ jewellery = [
 # =============================================================================
 [benchmark_jewels.ruby]
 base_name = "Ruby"
-base_id = "Metadata/Items/Jewels/JewelStr"
-base_tag = "strjewel"
-title = "Benchmark Ruby"
 mod_ids = [
   "JewelArmour",
   "JewelAttackDamage",
@@ -337,9 +334,6 @@ Implicits: 0
 
 [benchmark_jewels.emerald]
 base_name = "Emerald"
-base_id = "Metadata/Items/Jewels/JewelDex"
-base_tag = "dexjewel"
-title = "Benchmark Emerald"
 mod_ids = [
   "JewelEvasion",
   "JewelAttackDamage",
@@ -359,9 +353,6 @@ Implicits: 0
 
 [benchmark_jewels.sapphire]
 base_name = "Sapphire"
-base_id = "Metadata/Items/Jewels/JewelInt"
-base_tag = "intjewel"
-title = "Benchmark Sapphire"
 mod_ids = [
   "JewelEnergyShield",
   "JewelSpellDamage",

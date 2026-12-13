@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::Args;
 
 use crate::config::WorkspacePaths;
-use crate::db::{IndexDb, default_db_path};
 use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, RadarReport, run_radar};
 use crate::synergy::{SynergyOptions, SynergyReport, query_synergies};
 
@@ -68,23 +67,12 @@ pub struct RadarArgs {
     pub db: Option<PathBuf>,
 }
 
-fn open_index_db(paths: &WorkspacePaths, db_override: Option<PathBuf>) -> Result<IndexDb> {
-    let db_path = db_override.unwrap_or_else(|| default_db_path(paths));
-    if !db_path.exists() {
-        bail!(
-            "mechanics index {} does not exist; run 'poe2lab ingest' first",
-            db_path.display()
-        );
-    }
-    IndexDb::open_readonly(&db_path)
-}
-
 pub fn run_synergy(
     paths: &WorkspacePaths,
     args: SynergyArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let db = open_index_db(paths, args.db)?;
+    let db = super::open_index_db(paths, args.db)?;
     let report = query_synergies(
         &db,
         &SynergyOptions {
@@ -134,10 +122,7 @@ pub fn run_radar_cli(
 }
 
 fn print_synergy_pretty(r: &SynergyReport) {
-    let scope_label = r
-        .mechanic_query
-        .as_deref()
-        .unwrap_or("all saved mechanics");
+    let scope_label = r.mechanic_query.as_deref().unwrap_or("all saved mechanics");
     let cov_mode = if r.include_unverified {
         "including unverified"
     } else {
@@ -164,7 +149,11 @@ fn print_synergy_pretty(r: &SynergyReport) {
         println!("  (no enabler↔payoff pairs matched under current coverage filter)");
     } else {
         for pair in &r.pairs {
-            let badge = if pair.verified { "VERIFIED" } else { "UNVERIFIED" };
+            let badge = if pair.verified {
+                "VERIFIED"
+            } else {
+                "UNVERIFIED"
+            };
             let en_scope = if pair.enabler.scope.is_empty() {
                 String::new()
             } else {

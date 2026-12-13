@@ -87,14 +87,6 @@ impl ClipboardPoller {
         }
     }
 
-    pub fn foreground_gate(&self) -> bool {
-        self.foreground_gate
-    }
-
-    pub fn interval(&self) -> Duration {
-        self.interval
-    }
-
     pub fn next_event(&mut self) -> (ClipboardPollEvent, bool) {
         if self.watcher.is_none() && self.use_persistent {
             match ClipboardWatcher::spawn(self.interval_ms, self.foreground_gate) {

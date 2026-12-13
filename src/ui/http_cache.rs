@@ -37,13 +37,17 @@ impl TreeAssetsState {
     }
 }
 
-pub(crate) fn content_weak_etag(bytes: &[u8]) -> String {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
+        hash = hash.wrapping_mul(0x00000100000001b3);
     }
-    format!("W/\"{:x}-{:016x}\"", bytes.len(), hash)
+    hash
+}
+
+pub(crate) fn content_weak_etag(bytes: &[u8]) -> String {
+    format!("W/\"{:x}-{:016x}\"", bytes.len(), fnv1a_64(bytes))
 }
 
 pub(crate) fn gzip_fast(bytes: &[u8]) -> Option<Bytes> {
@@ -91,7 +95,7 @@ fn content_type_for_path(path: &str) -> &'static str {
     }
 }
 
-fn accepts_gzip(headers: &HeaderMap) -> bool {
+pub(crate) fn accepts_gzip(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -105,7 +109,7 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         })
 }
 
-fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+pub(crate) fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
     let Some(raw) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())

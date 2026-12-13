@@ -6,6 +6,7 @@ import {
   escapeHtml,
   formatCompactNumber,
   formatInteger,
+  formatSkillRole,
   getFallbackFloors,
 } from '../core.js';
 
@@ -48,7 +49,7 @@ function formatCoverageIssues(item) {
     .join(', ');
 }
 
-function renderBarRow(label, current, floor, ratioMeta = null, passedOverride = null, colorClass = '') {
+function renderBarRow(label, current, floor, ratioMeta = null, passedOverride = null) {
   const val = Number(current || 0);
   const fl = Number(floor || 0);
   const ratio = fl > 0 ? Math.min(100, (val / fl) * 100) : 100;
@@ -68,7 +69,7 @@ function renderBarRow(label, current, floor, ratioMeta = null, passedOverride = 
         </span>
       </div>
       <div class="bar-track">
-        <div class="bar-fill tone-${statusTone} ${colorClass}" style="width:${ratio.toFixed(1)}%"></div>
+        <div class="bar-fill tone-${statusTone}" style="width:${ratio.toFixed(1)}%"></div>
       </div>
     </div>
   `;
@@ -259,19 +260,6 @@ export function mountStatsPanel(container) {
           )
         : renderBlockedPassRow('Pass 5 · Weapon-Set Swap & Resources');
 
-      const formatPass6Role = (rawRole) => {
-        const key = String(rawRole || '').split(':')[0].trim().toUpperCase();
-        const labels = {
-          CLEAR_PRIMARY: 'Clear',
-          BOSS: 'Boss',
-          MAINTENANCE_BUFF: 'Buff',
-          DEBUFF: 'Debuff',
-          UTILITY: 'Utility',
-          MOVEMENT: 'Movement',
-        };
-        return labels[key] || String(rawRole || '');
-      };
-
       const pass6Html = p6
         ? renderPassAccordion(
             'Pass 6 · Playability & Clunk Budget',
@@ -279,7 +267,7 @@ export function mountStatsPanel(container) {
             `${p6.clear_buttons}/${p6.max_clear_buttons} clear · ${p6.active_combat_buttons}/${p6.max_active_combat_buttons} active`,
             `
               <ul class="compact-list">
-                ${(p6.skills || []).map((s) => `<li><strong>${escapeHtml(s.label)}</strong> <span class="badge badge-neutral">${escapeHtml(formatPass6Role(s.declared_role || s.classification))}</span>${s.is_persistent_gem ? ' <em>(Persistent)</em>' : ''}</li>`).join('')}
+                ${(p6.skills || []).map((s) => `<li><strong>${escapeHtml(s.label)}</strong> <span class="badge badge-neutral">${escapeHtml(formatSkillRole(s.declared_role || s.classification))}</span>${s.is_persistent_gem ? ' <em>(Persistent)</em>' : ''}</li>`).join('')}
               </ul>
             `
           )
