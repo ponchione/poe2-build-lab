@@ -264,6 +264,7 @@ pub fn export_standalone_html(
         characters.first().map(|c| c.slug.clone())
     };
 
+    let res = state.resources();
     let mut geometries: BTreeMap<String, Arc<TreeGeometryResponse>> = BTreeMap::new();
     let mut overviews: BTreeMap<String, OverviewResponse> = BTreeMap::new();
 
@@ -271,8 +272,8 @@ pub fn export_standalone_html(
         let asc_str = summary.ascendancy.as_deref().unwrap_or("");
         let geom_key = format!("{}:{asc_str}", summary.class);
         if let std::collections::btree_map::Entry::Vacant(e) = geometries.entry(geom_key) {
-            let geom = state.geometry_cache.get_or_build(
-                &state.graph,
+            let geom = res.geometry_cache.get_or_build(
+                &res.graph,
                 &summary.class,
                 summary.ascendancy.as_deref(),
             )?;
@@ -298,8 +299,8 @@ pub fn export_standalone_html(
 
     let bootstrap = OfflineBootstrapPayload {
         offline: true,
-        pob2_rev: state.upstream.pob2_rev.clone(),
-        skilltree_rev: state.upstream.skilltree_rev.clone(),
+        pob2_rev: res.upstream.pob2_rev.clone(),
+        skilltree_rev: res.upstream.skilltree_rev.clone(),
         active_slug: active_slug.clone(),
         characters: characters.clone(),
         geometry: None,

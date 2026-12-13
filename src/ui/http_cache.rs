@@ -268,7 +268,7 @@ fn is_compressible_content_type(headers: &HeaderMap) -> bool {
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| {
-            ct.starts_with("text/")
+            (ct.starts_with("text/") && !ct.starts_with("text/event-stream"))
                 || ct.starts_with("application/javascript")
                 || ct.starts_with("application/json")
         })

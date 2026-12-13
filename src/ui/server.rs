@@ -1,6 +1,8 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
@@ -9,7 +11,6 @@ use axum::middleware;
 use axum::response::IntoResponse;
 use axum::routing::{get, patch, post};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 
 #[path = "http_cache.rs"]
 pub(crate) mod http_cache;
@@ -22,11 +23,16 @@ use super::api::{
     patch_character, post_active_character, post_character, post_death_log, post_eval_preview,
     post_export, post_item_eval, post_sensitivity, post_supports, post_tree_save,
 };
+use super::companion::CompanionState;
+use super::companion_routes::{
+    get_companion, get_events, get_upstream_status, post_companion, post_session_shutdown,
+    post_snapshot_clipboard, post_upstream_apply, post_upstream_check,
+};
 
 /// Handle to a running loopback `poe2lab ui` HTTP server (`127.0.0.1:<port>`).
 pub struct UiServerHandle {
     pub addr: SocketAddr,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    companion: Arc<CompanionState>,
     task: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -35,12 +41,20 @@ impl UiServerHandle {
         format!("http://{}", self.addr)
     }
 
-    pub async fn shutdown(mut self) -> Result<()> {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+    /// Await natural server termination (for example, triggered via `POST /api/session/shutdown`)
+    /// and join all companion background threads.
+    pub async fn wait(self) -> Result<()> {
         self.task.await.context("UI server task panicked")??;
+        let companion = self.companion;
+        tokio::task::spawn_blocking(move || companion.join_background_threads())
+            .await
+            .context("companion background join task panicked")?;
         Ok(())
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.companion.request_shutdown();
+        self.wait().await
     }
 }
 
@@ -48,6 +62,12 @@ impl UiServerHandle {
 pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
     let api_router = Router::new()
         .route("/health", get(get_health))
+        .route("/events", get(get_events))
+        .route("/companion", get(get_companion).post(post_companion))
+        .route("/upstream/status", get(get_upstream_status))
+        .route("/upstream/check", post(post_upstream_check))
+        .route("/upstream/apply", post(post_upstream_apply))
+        .route("/session/shutdown", post(post_session_shutdown))
         .route("/characters", get(get_characters).post(post_character))
         .route("/characters/active", post(post_active_character))
         .route("/characters/{slug}", patch(patch_character))
@@ -55,6 +75,10 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/characters/{slug}/overview", get(get_overview))
         .route("/characters/{slug}/eval-preview", post(post_eval_preview))
         .route("/characters/{slug}/tree/save", post(post_tree_save))
+        .route(
+            "/characters/{slug}/snapshot-clipboard",
+            post(post_snapshot_clipboard),
+        )
         .route("/characters/{slug}/item-eval", post(post_item_eval))
         .route("/characters/{slug}/supports", post(post_supports))
         .route("/characters/{slug}/sensitivity", post(post_sensitivity))
@@ -111,13 +135,21 @@ pub async fn spawn_ui_server(state: Arc<AppState>, port: u16) -> Result<UiServer
         .local_addr()
         .context("failed to read bound socket address")?;
 
+    let companion = Arc::clone(&state.companion);
+    let mut shutdown_rx = companion.subscribe_shutdown();
     let app = build_ui_router(state, web_dir);
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     let task = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                while shutdown_rx.changed().await.is_ok() {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
             })
             .await
             .context("axum UI server exited with error")?;
@@ -126,8 +158,56 @@ pub async fn spawn_ui_server(state: Arc<AppState>, port: u16) -> Result<UiServer
 
     Ok(UiServerHandle {
         addr: local_addr,
-        shutdown_tx: Some(shutdown_tx),
+        companion,
         task,
+    })
+}
+
+/// Probe `127.0.0.1:<port>/api/health` to check whether a `poe2lab ui` server is already listening.
+pub fn probe_existing_ui_server(port: u16) -> bool {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(1024);
+    if stream.take(8192).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    is_valid_poe2lab_health_response(&buf)
+}
+
+fn is_valid_poe2lab_health_response(raw: &[u8]) -> bool {
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&raw[..sep]) else {
+        return false;
+    };
+    let Some(status_line) = head.lines().next() else {
+        return false;
+    };
+    if status_line.split_whitespace().nth(1) != Some("200") {
+        return false;
+    }
+    let body = &raw[sep + 4..];
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|val| {
+        val.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+            && val
+                .get("pob2_rev")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && val
+                .get("skilltree_rev")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
     })
 }
 

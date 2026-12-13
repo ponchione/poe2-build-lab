@@ -1,19 +1,39 @@
 pub mod api;
+pub mod companion;
+pub mod companion_routes;
+pub mod companion_runtime;
 pub mod export_html;
 pub mod geometry;
 pub mod open_browser;
 pub mod server;
 pub mod tree_assets;
+pub mod upstream;
 
-pub use api::AppState;
+pub use api::{AppState, LoadedGameResources};
+pub use companion::{
+    BuildAutoInstallEvent, CompanionSseEvent, CompanionState, CompanionStatus, CompanionZone,
+    PendingDeath, PendingShareCode, SnapshotClipboardRequest, UpdateCompanionRequest,
+};
+pub use companion_routes::CompanionEventStream;
+pub use companion_runtime::{
+    CompanionRuntimeConfig, advance_milestone_for_level, handle_client_log_event,
+    handle_clipboard_event, start_companion_runtime,
+};
 pub use export_html::{ExportHtmlReport, OfflineBootstrapPayload, export_standalone_html};
 pub use geometry::{
     GeometryEdge, GeometryNode, GeometryVariantEffect, TreeBounds, TreeGeometryCache,
     TreeGeometryResponse,
 };
 pub use open_browser::open_in_browser;
-pub use server::{UiServerHandle, build_ui_router, spawn_ui_server, wait_for_shutdown_signal};
+pub use server::{
+    UiServerHandle, build_ui_router, probe_existing_ui_server, spawn_ui_server,
+    wait_for_shutdown_signal,
+};
 pub use tree_assets::{
     AscendancyBackgroundPlate, CenterBackgroundPlate, OfflineTreeAssets, TreeBackgrounds,
     TreeDecoration, load_offline_tree_assets,
+};
+pub use upstream::{
+    UpstreamManager, UpstreamStatus, compute_update_available, parse_ls_remote_sha,
+    spawn_startup_upstream_check, trigger_upstream_apply, trigger_upstream_check,
 };

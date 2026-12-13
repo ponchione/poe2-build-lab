@@ -852,6 +852,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "flate2",
+ "futures-core",
  "quick-xml",
  "rand 0.9.5",
  "reqwest",

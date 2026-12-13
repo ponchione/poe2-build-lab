@@ -133,6 +133,8 @@ pub struct PatchCharacterRequest {
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
+    pub in_game_name: Option<String>,
+    #[serde(default)]
     pub ascendancy: Option<String>,
     #[serde(default)]
     pub league: Option<String>,
@@ -327,6 +329,8 @@ pub struct TreeSaveRequest {
     pub variants: BTreeMap<String, u32>,
     #[serde(default)]
     pub milestone: Option<String>,
+    #[serde(default)]
+    pub auto_install: bool,
 }
 
 #[derive(Debug, Deserialize)]

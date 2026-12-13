@@ -13,7 +13,8 @@ use crate::character::{
 };
 use crate::config::WorkspacePaths;
 use crate::ui::{
-    AppState, export_standalone_html, open_in_browser, spawn_ui_server, wait_for_shutdown_signal,
+    AppState, CompanionRuntimeConfig, export_standalone_html, open_in_browser,
+    probe_existing_ui_server, spawn_ui_server, start_companion_runtime, wait_for_shutdown_signal,
 };
 
 #[derive(Debug, Args)]
@@ -29,6 +30,18 @@ pub struct UiArgs {
     /// Open http://127.0.0.1:<port> in the default browser (WSL2 or Linux)
     #[arg(long)]
     pub open: bool,
+
+    /// Start background foreground-gated clipboard watcher, Client.txt tailer, and startup upstream check
+    #[arg(long)]
+    pub companion: bool,
+
+    /// Optional explicit path to Path of Exile 2's Client.txt log file
+    #[arg(long = "client-txt")]
+    pub client_txt: Option<PathBuf>,
+
+    /// Automatically export and install .build into Windows BuildPlanner whenever a legal tree is saved
+    #[arg(long = "auto-install-build")]
+    pub auto_install_build: bool,
 
     /// Export a single self-contained offline HTML snapshot (file:// compatible) and exit
     #[arg(long = "export-html")]
@@ -75,21 +88,66 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
         set_active_character(paths, slug)?;
     }
 
+    if args.open && args.port != 0 && probe_existing_ui_server(args.port) {
+        let url = format!("http://127.0.0.1:{}", args.port);
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "status": "already_running",
+                    "url": url,
+                    "port": args.port,
+                }))?
+            );
+        } else {
+            println!("poe2lab ui already running on {url}");
+        }
+        match open_in_browser(&url) {
+            Ok(launcher) => {
+                if !json_output {
+                    println!("opened browser via {launcher}");
+                }
+            }
+            Err(err) => {
+                eprintln!("warning: could not launch browser automatically: {err}");
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let state = Arc::new(AppState::initialize(
         paths.clone(),
         boot_timeout,
         request_timeout,
     )?);
+    state
+        .companion
+        .set_auto_install_build(args.auto_install_build);
     let active_character = get_active_character(paths)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
+    let companion_enabled = args.companion;
+    let client_txt_override = args.client_txt.clone();
+    let auto_install_build = args.auto_install_build;
+
     let server_result: Result<()> = runtime.block_on(async {
         let handle = spawn_ui_server(Arc::clone(&state), args.port).await?;
         let url = handle.base_url();
         let bound_port = handle.addr.port();
+
+        if companion_enabled {
+            start_companion_runtime(
+                Arc::clone(&state),
+                CompanionRuntimeConfig {
+                    client_txt: client_txt_override,
+                    auto_install_build,
+                    ..Default::default()
+                },
+            );
+        }
 
         if json_output {
             println!(
@@ -99,6 +157,7 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
                     "url": url,
                     "port": bound_port,
                     "active_character": active_character,
+                    "companion": companion_enabled,
                 }))?
             );
         } else {
@@ -106,14 +165,16 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
             if let Some(active) = active_character.as_deref() {
                 println!("active character: {active}");
             }
+            if companion_enabled {
+                println!("companion mode: active (foreground-gated clipboard + Client.txt)");
+            }
             println!("Press Ctrl+C to stop.");
         }
         let _ = io::stdout().flush();
 
         let prewarm_paths = paths.clone();
         let prewarm_active = active_character.clone();
-        let prewarm_graph = Arc::clone(&state.graph);
-        let prewarm_geom = Arc::clone(&state.geometry_cache);
+        let prewarm_res = state.resources();
         tokio::task::spawn_blocking(move || {
             let target = prewarm_active
                 .and_then(|slug| load_character(&prewarm_paths, &slug).ok())
@@ -125,8 +186,8 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
                         .map(|summary| (summary.class, summary.ascendancy))
                 });
             if let Some((class_name, asc_opt)) = target {
-                let _ = prewarm_geom.get_or_build_encoded(
-                    &prewarm_graph,
+                let _ = prewarm_res.geometry_cache.get_or_build_encoded(
+                    &prewarm_res.graph,
                     &class_name,
                     asc_opt.as_deref(),
                 );
@@ -146,17 +207,24 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
             }
         }
 
-        wait_for_shutdown_signal().await;
+        tokio::select! {
+            _ = wait_for_shutdown_signal() => {
+                state.companion.request_shutdown();
+            }
+            _ = state.companion.wait_for_shutdown() => {}
+        }
         handle.shutdown().await?;
         Ok(())
     });
 
+    runtime.shutdown_timeout(Duration::from_secs(2));
     shutdown_arc_state(state);
     server_result?;
     Ok(ExitCode::SUCCESS)
 }
 
 fn shutdown_arc_state(state: Arc<AppState>) {
+    state.companion.join_background_threads();
     if let Ok(owned) = Arc::try_unwrap(state) {
         shutdown_state(owned);
     }

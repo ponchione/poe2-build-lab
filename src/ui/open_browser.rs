@@ -11,9 +11,7 @@ pub struct OpenBrowserCommand {
 
 /// Detect whether the current Linux kernel is running under WSL / WSL2.
 pub fn is_wsl_environment() -> bool {
-    if std::env::var_os("WSL_DISTRO_NAME").is_some()
-        || std::env::var_os("WSL_INTEROP").is_some()
-    {
+    if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some() {
         return true;
     }
     if let Ok(proc_version) = fs::read_to_string("/proc/version") {
@@ -37,10 +35,9 @@ pub fn validate_browser_url(url: &str) -> Result<&str> {
     if !allowed_scheme {
         bail!("refusing to open non-local URL in browser: '{trimmed}'");
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '\'' | '"' | '`' | '$' | ';' | '|' | '&' | '<' | '>'))
-    {
+    if trimmed.chars().any(|c| {
+        c.is_control() || matches!(c, '\'' | '"' | '`' | '$' | ';' | '|' | '&' | '<' | '>')
+    }) {
         bail!("refusing to open URL containing unsafe shell characters: '{trimmed}'");
     }
     Ok(trimmed)

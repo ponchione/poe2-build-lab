@@ -3,7 +3,7 @@ SHELL := /usr/bin/env bash
 
 BASE ?= HEAD
 
-.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck strip-comments doctor regress ingest bump-upstream fmt ui watch
+.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck strip-comments doctor regress ingest bump-upstream fmt ui play install-desktop-shortcut watch
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -49,6 +49,12 @@ fmt: ## Format Rust source files with rustfmt
 
 ui: ## Launch local loopback workbench UI in browser
 	@cargo run -- ui --open
+
+play: ## Launch companion workbench UI with clipboard watcher, Client.txt tailer, and upstream check
+	@cargo run --quiet -- ui --open --companion
+
+install-desktop-shortcut: ## Create PoE2 Build Lab.lnk on Windows Desktop via WSL2 PowerShell
+	@scripts/install-desktop-shortcut.sh
 
 watch: ## Start live Windows clipboard loot watcher for the active character
 	@cargo run -- watch

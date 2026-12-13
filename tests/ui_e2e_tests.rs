@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -8,12 +8,18 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use poe2lab::buildspec::load_buildspec_input;
-use poe2lab::character::character_dir;
+use poe2lab::buildspec::{buildspec_to_xml, encode_share_code, load_buildspec_input};
+use poe2lab::character::{character_dir, load_character};
 use poe2lab::config::WorkspacePaths;
+use poe2lab::copilot::{
+    ClientLogEvent, ClipboardPayload, CompanionClipboardEvent, ShareCodePreview,
+};
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
-use poe2lab::guardrails::primary_skill_group_for_ws;
-use poe2lab::ui::{AppState, export_standalone_html, spawn_ui_server};
+use poe2lab::guardrails::{MilestonesFile, primary_skill_group_for_ws};
+use poe2lab::ui::{
+    AppState, export_standalone_html, handle_client_log_event, handle_clipboard_event,
+    probe_existing_ui_server, spawn_ui_server,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -1058,4 +1064,486 @@ fn cli_ui_export_html_produces_valid_offline_bundle() {
     let html = fs::read_to_string(&html_path).unwrap();
     assert!(html.contains("window.__POE2LAB_BOOTSTRAP__ = "));
     assert!(html.contains("cli-shadow"));
+}
+
+struct SseClient {
+    reader: BufReader<TcpStream>,
+    status: u16,
+    headers: BTreeMap<String, String>,
+    chunked: bool,
+    buf: String,
+}
+
+impl SseClient {
+    fn connect(addr: SocketAddr, path: &str) -> Self {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("SSE connect {addr}: {e}"));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set SSE read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set SSE write timeout");
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nAccept-Encoding: gzip\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).expect("write SSE request");
+        stream.flush().expect("flush SSE request");
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .expect("read SSE status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("SSE HTTP status code")
+            .parse()
+            .expect("numeric SSE status");
+
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read SSE header line");
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let chunked = headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        Self {
+            reader,
+            status,
+            headers,
+            chunked,
+            buf: String::new(),
+        }
+    }
+
+    fn read_chunk(&mut self) -> io::Result<Option<String>> {
+        if !self.chunked {
+            let mut line = String::new();
+            let n = self.reader.read_line(&mut line)?;
+            return Ok((n > 0).then_some(line));
+        }
+        let mut size_line = String::new();
+        let n = self.reader.read_line(&mut size_line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad SSE chunk size {size_line:?}: {e}"),
+            )
+        })?;
+        if size == 0 {
+            let mut trailer = String::new();
+            let _ = self.reader.read_line(&mut trailer);
+            return Ok(None);
+        }
+        let mut data = vec![0u8; size];
+        self.reader.read_exact(&mut data)?;
+        let mut crlf = [0u8; 2];
+        self.reader.read_exact(&mut crlf)?;
+        Ok(Some(String::from_utf8_lossy(&data).into_owned()))
+    }
+
+    fn next_event(&mut self) -> Option<(String, Value)> {
+        loop {
+            if let Some(idx) = self.buf.find("\n\n") {
+                let frame = self.buf[..idx].to_string();
+                self.buf.drain(..idx + 2);
+                let mut event_name = "message".to_string();
+                let mut data_lines = Vec::new();
+                for line in frame.lines() {
+                    if let Some(ev) = line.strip_prefix("event:") {
+                        event_name = ev.trim().to_string();
+                    } else if let Some(d) = line.strip_prefix("data:") {
+                        data_lines.push(d.trim_start());
+                    }
+                }
+                if !data_lines.is_empty() {
+                    let payload: Value = serde_json::from_str(&data_lines.join("\n"))
+                        .unwrap_or_else(|e| panic!("invalid SSE JSON frame {frame:?}: {e}"));
+                    return Some((event_name, payload));
+                }
+                continue;
+            }
+            let chunk = self.read_chunk().expect("read SSE chunk")?;
+            self.buf.push_str(&chunk.replace("\r\n", "\n"));
+        }
+    }
+
+    fn wait_for_event(&mut self, expected: &str) -> Value {
+        for _ in 0..16 {
+            let (name, payload) = self
+                .next_event()
+                .unwrap_or_else(|| panic!("SSE stream ended before event '{expected}'"));
+            if name == expected {
+                return payload;
+            }
+        }
+        panic!("did not observe SSE event '{expected}' within 16 frames");
+    }
+}
+
+#[test]
+fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
+    let (_tempdir, paths) = create_temp_workspace();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let state = Arc::new(
+        AppState::initialize(
+            paths.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .expect("initialize UI AppState"),
+    );
+
+    let handle = rt
+        .block_on(spawn_ui_server(Arc::clone(&state), 0))
+        .expect("spawn loopback UI server");
+    let addr = handle.addr;
+    assert!(probe_existing_ui_server(addr.port()));
+
+    let fixture_spec = paths
+        .root
+        .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    let create_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters",
+        Some(&json!({
+            "slug": "shadow-comp",
+            "display_name": "Shadow Companion",
+            "from": fixture_spec.display().to_string(),
+            "activate": true
+        })),
+    );
+    assert_eq!(create_resp.status, 201, "body={}", create_resp.text());
+
+    let create_leveling = http_request(
+        addr,
+        "POST",
+        "/api/characters",
+        Some(&json!({
+            "slug": "sorc-leveling",
+            "display_name": "Sorc Leveling",
+            "class": "Sorceress",
+            "current_level": 12,
+            "current_milestone": "act1",
+            "activate": false
+        })),
+    );
+    assert_eq!(
+        create_leveling.status,
+        201,
+        "body={}",
+        create_leveling.text()
+    );
+
+    let bind_ign = http_request(
+        addr,
+        "PATCH",
+        "/api/characters/sorc-leveling",
+        Some(&json!({ "in_game_name": "SorcRunner" })),
+    );
+    assert_eq!(bind_ign.status, 200, "body={}", bind_ign.text());
+    assert_eq!(bind_ign.json()["in_game_name"], "SorcRunner");
+
+    let initial_comp = http_request(addr, "GET", "/api/companion", None);
+    assert_eq!(initial_comp.status, 200);
+    let comp_json = initial_comp.json();
+    assert_eq!(comp_json["companion_mode"], false);
+    assert_eq!(comp_json["watch_enabled"], false);
+    assert_eq!(comp_json["auto_install_build"], false);
+    assert_eq!(comp_json["client_log_enabled"], false);
+    assert!(comp_json["pending_share_code"].is_null());
+    assert!(comp_json["pending_death"].is_null());
+
+    let mut sse = SseClient::connect(addr, "/api/events");
+    assert_eq!(sse.status, 200);
+    assert!(
+        sse.headers
+            .get("content-type")
+            .is_some_and(|v| v.starts_with("text/event-stream"))
+    );
+    assert!(!sse.headers.contains_key("content-encoding"));
+
+    let (init_ev, init_payload) = sse.next_event().expect("initial companion_state SSE frame");
+    assert_eq!(init_ev, "companion_state");
+    assert_eq!(init_payload["watch_enabled"], false);
+    assert_eq!(init_payload["auto_install_build"], false);
+
+    let toggled = http_request(
+        addr,
+        "POST",
+        "/api/companion",
+        Some(&json!({
+            "watch_enabled": true,
+            "auto_install_build": true,
+            "client_log_enabled": true
+        })),
+    );
+    assert_eq!(toggled.status, 200, "body={}", toggled.text());
+    let toggled_json = toggled.json();
+    assert_eq!(toggled_json["watch_enabled"], true);
+    assert_eq!(toggled_json["auto_install_build"], true);
+    assert_eq!(toggled_json["client_log_enabled"], true);
+
+    let live_state_ev = sse.wait_for_event("companion_state");
+    assert_eq!(live_state_ev["watch_enabled"], true);
+    assert_eq!(live_state_ev["auto_install_build"], true);
+    assert_eq!(live_state_ev["client_log_enabled"], true);
+
+    handle_client_log_event(
+        &state,
+        ClientLogEvent::ZoneEntered {
+            timestamp: "2026/12/13 14:10:00".to_string(),
+            area_id: "G2_3".to_string(),
+            area_level: 28,
+            inferred_milestone: Some("act3".to_string()),
+        },
+    );
+    let zone_ev = sse.wait_for_event("zone_entered");
+    assert_eq!(zone_ev["area_id"], "G2_3");
+    assert_eq!(zone_ev["area_level"], 28);
+
+    handle_client_log_event(
+        &state,
+        ClientLogEvent::LevelUp {
+            timestamp: "2026/12/13 14:11:00".to_string(),
+            character_name: "SorcRunner".to_string(),
+            class_name: "Sorceress".to_string(),
+            level: 24,
+        },
+    );
+    let lvl_ev = sse.wait_for_event("level_up");
+    assert_eq!(lvl_ev["slug"], "sorc-leveling");
+    assert_eq!(lvl_ev["level"], 24);
+    assert_eq!(lvl_ev["current_milestone"], "act3");
+    assert_eq!(lvl_ev["milestone_updated"], true);
+    let reloaded_prof = load_character(&paths, "sorc-leveling").expect("reload sorc-leveling");
+    assert_eq!(reloaded_prof.current_level, 24);
+    assert_eq!(reloaded_prof.current_milestone, "act3");
+
+    handle_client_log_event(
+        &state,
+        ClientLogEvent::PlayerSlain {
+            timestamp: "2026/12/13 14:12:00".to_string(),
+            character_name: "SorcRunner".to_string(),
+        },
+    );
+    let slain_ev = sse.wait_for_event("player_slain");
+    assert_eq!(slain_ev["slug"], "sorc-leveling");
+    assert_eq!(slain_ev["area_id"], "G2_3");
+    assert_eq!(slain_ev["area_level"], 28);
+
+    let cleared_death = http_request(
+        addr,
+        "POST",
+        "/api/companion",
+        Some(&json!({ "clear_pending_death": true })),
+    );
+    assert_eq!(cleared_death.status, 200);
+    assert!(cleared_death.json()["pending_death"].is_null());
+    let _ = sse.wait_for_event("companion_state");
+
+    let loaded_fixture = load_buildspec_input(
+        &fixture_spec.display().to_string(),
+        Some("endgame"),
+        Some(&paths),
+    )
+    .expect("load fixture spec");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+    let ms_ctx = milestones
+        .get("endgame")
+        .expect("endgame milestone")
+        .to_milestone_context();
+    let fixture_xml = buildspec_to_xml(&loaded_fixture.spec, &ms_ctx).expect("render XML");
+    let real_share_code = encode_share_code(&fixture_xml).expect("encode share code");
+
+    handle_clipboard_event(
+        &state,
+        CompanionClipboardEvent::Payload {
+            source_app: Some("PathOfBuilding".to_string()),
+            payload: ClipboardPayload::Pob2ShareCode {
+                code: real_share_code.clone(),
+                preview: ShareCodePreview {
+                    class: loaded_fixture.spec.character.class.clone(),
+                    ascendancy: Some(loaded_fixture.spec.character.ascendancy.clone()),
+                    level: loaded_fixture.spec.character.level,
+                    passive_count: loaded_fixture.spec.tree.nodes.len(),
+                },
+            },
+        },
+    );
+    let share_ev = sse.wait_for_event("share_code_detected");
+    assert_eq!(share_ev["code"], real_share_code);
+    assert_eq!(share_ev["source_app"], "PathOfBuilding");
+    let live_path = character_dir(&paths, "shadow-comp")
+        .unwrap()
+        .join("live.toml");
+    assert!(!live_path.exists());
+
+    let snap_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-comp/snapshot-clipboard",
+        Some(&json!({ "note": "confirmed from companion test" })),
+    );
+    assert_eq!(snap_resp.status, 200, "body={}", snap_resp.text());
+    let snap_json = snap_resp.json();
+    assert_eq!(snap_json["slug"], "shadow-comp");
+    assert_eq!(snap_json["entry"]["note"], "confirmed from companion test");
+    assert!(live_path.is_file());
+    let after_snap_state = sse.wait_for_event("companion_state");
+    assert!(after_snap_state["pending_share_code"].is_null());
+
+    let live_overview = http_request(
+        addr,
+        "GET",
+        "/api/characters/shadow-comp/overview?spec=live&milestone=endgame",
+        None,
+    );
+    assert_eq!(live_overview.status, 200, "body={}", live_overview.text());
+    let live_ov_json = live_overview.json();
+    assert_eq!(live_ov_json["spec_source"], "live");
+
+    let helmet_raw = fs::read_to_string(
+        paths
+            .root
+            .join("tests/fixtures/items/rare_helmet_upgrade.txt"),
+    )
+    .expect("read rare_helmet_upgrade.txt");
+    handle_clipboard_event(
+        &state,
+        CompanionClipboardEvent::Payload {
+            source_app: Some("PathOfExileSteam".to_string()),
+            payload: ClipboardPayload::Poe2Item(helmet_raw),
+        },
+    );
+    let loot_ev = sse.wait_for_event("loot_eval");
+    assert_eq!(loot_ev["slug"], "shadow-comp");
+    assert!(loot_ev["verdict"].is_string());
+    assert!(
+        character_dir(&paths, "shadow-comp")
+            .unwrap()
+            .join("loot_evals.jsonl")
+            .is_file()
+    );
+
+    let fake_planner_dir = paths.root.join("fake_build_planner");
+    fs::create_dir_all(&fake_planner_dir).expect("create fake_build_planner dir");
+    fs::write(
+        paths.root.join("poe2lab.toml"),
+        format!(
+            "[export]\nbuild_planner_dir = {:?}\n",
+            fake_planner_dir.display().to_string()
+        ),
+    )
+    .expect("write isolated poe2lab.toml");
+
+    let save_body = json!({
+        "set0": live_ov_json["tree_state"]["set0"],
+        "ascendancy": live_ov_json["tree_state"]["ascendancy"],
+        "weapon_set_1": live_ov_json["tree_state"]["weapon_set_1"],
+        "weapon_set_2": live_ov_json["tree_state"]["weapon_set_2"],
+        "weapon_set_3": live_ov_json["tree_state"]["weapon_set_3"],
+        "attributes": live_ov_json["tree_state"]["attributes"],
+        "variants": live_ov_json["tree_state"]["variants"],
+        "milestone": "endgame",
+        "auto_install": true
+    });
+    let save_with_auto = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-comp/tree/save",
+        Some(&save_body),
+    );
+    assert_eq!(save_with_auto.status, 200, "body={}", save_with_auto.text());
+    let auto_ev = sse.wait_for_event("build_auto_installed");
+    assert_eq!(auto_ev["slug"], "shadow-comp");
+    assert_eq!(auto_ev["ok"], true);
+    assert!(!auto_ev["installed_paths"].as_array().unwrap().is_empty());
+
+    let blocking_file = paths.root.join("not_a_directory");
+    fs::write(&blocking_file, "file").expect("write blocking file");
+    fs::write(
+        paths.root.join("poe2lab.toml"),
+        format!(
+            "[export]\nbuild_planner_dir = {:?}\n",
+            blocking_file.display().to_string()
+        ),
+    )
+    .expect("update poe2lab.toml to trigger install error");
+    let save_with_broken_install = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-comp/tree/save",
+        Some(&save_body),
+    );
+    assert_eq!(
+        save_with_broken_install.status,
+        200,
+        "tree save must still succeed if BuildPlanner install fails: {}",
+        save_with_broken_install.text()
+    );
+    let fail_ev = sse.wait_for_event("build_auto_installed");
+    assert_eq!(fail_ev["slug"], "shadow-comp");
+    assert_eq!(fail_ev["ok"], false);
+    assert!(fail_ev["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let upstream_resp = http_request(addr, "GET", "/api/upstream/status", None);
+    assert_eq!(upstream_resp.status, 200);
+    let upstream_json = upstream_resp.json();
+    assert_eq!(upstream_json["checking"], false);
+    assert_eq!(upstream_json["applying"], false);
+    assert_eq!(upstream_json["update_available"], false);
+    assert!(
+        !upstream_json["current_pob2_rev"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !upstream_json["current_skilltree_rev"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    let shutdown_resp = http_request(addr, "POST", "/api/session/shutdown", Some(&json!({})));
+    assert_eq!(shutdown_resp.status, 200, "body={}", shutdown_resp.text());
+    assert_eq!(shutdown_resp.json()["shutting_down"], true);
+
+    assert!(sse.next_event().is_none());
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), handle.wait())
+            .await
+            .expect("server handle must terminate promptly after POST /api/session/shutdown")
+            .expect("clean server exit");
+    });
+
+    assert!(!probe_existing_ui_server(addr.port()));
+
+    if let Ok(owned) = Arc::try_unwrap(state)
+        && let Ok(sup_mutex) = Arc::try_unwrap(owned.supervisor)
+        && let Ok(sup) = sup_mutex.into_inner()
+    {
+        sup.shutdown().expect("shutdown PoB2 supervisor");
+    }
 }

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -66,14 +66,12 @@ use self::api_pool::{
     IndexDbPool, accepts_gzip, etag_matches, file_sig, fnv1a_64, has_sibling_milestone_override,
     sibling_overrides_sig,
 };
+use super::companion::{BuildAutoInstallEvent, CompanionState};
 use super::geometry::TreeGeometryCache;
 
-/// Shared thread-safe application state backing the loopback `poe2lab ui` HTTP server (§6.13).
-pub struct AppState {
-    pub paths: WorkspacePaths,
-    pub supervisor: Arc<Mutex<PobSupervisor>>,
+/// Reloadable game data and static index bundle swapped atomically on upstream apply.
+pub struct LoadedGameResources {
     pub graph: Arc<PassiveGraph>,
-    pub db: Arc<Mutex<IndexDb>>,
     pub geometry_cache: Arc<TreeGeometryCache>,
     pub keys: Arc<OutputKeyRegistry>,
     pub milestones: Arc<MilestonesFile>,
@@ -81,38 +79,28 @@ pub struct AppState {
     pub starter_profiles: Arc<StarterGearProfileFile>,
     pub export_index: Arc<ExportIndex>,
     pub upstream: UpstreamPins,
-    pub boot_timeout: Duration,
-    pub request_timeout: Duration,
     db_pool: Arc<IndexDbPool>,
-    overview_cache: Arc<OverviewCache>,
-    preview_cache: Arc<PreviewBaselineCache>,
-    item_eval_session: Arc<Mutex<ItemEvalSession>>,
 }
 
-impl AppState {
-    /// Load all static indexes in parallel and boot one persistent [`PobSupervisor`]
-    /// in the background for the UI server.
-    pub fn initialize(
-        paths: WorkspacePaths,
-        boot_timeout: Duration,
-        request_timeout: Duration,
-    ) -> Result<Self> {
-        let db_path = default_db_path(&paths);
+impl LoadedGameResources {
+    pub fn load(paths: &WorkspacePaths) -> Result<Self> {
+        let db_path = default_db_path(paths);
         if !db_path.is_file() {
             bail!(
                 "mechanics index not found at {}; run `poe2lab ingest` first",
                 db_path.display()
             );
         }
-        let supervisor =
-            PobSupervisor::spawn_background(paths.clone(), boot_timeout, request_timeout);
-        let data_path = skilltree_data_path(&paths);
+        let data_path = skilltree_data_path(paths);
 
-        let loaded = std::thread::scope(|scope| -> Result<_> {
-            let export_handle = scope.spawn(|| -> Result<(IndexDb, ExportIndex)> {
+        let (
+            (graph, geometry_cache, db_geom),
+            export_index,
+            (upstream, keys, milestones, guardrails, starter_profiles),
+        ) = std::thread::scope(|scope| -> Result<_> {
+            let export_handle = scope.spawn(|| -> Result<ExportIndex> {
                 let db = IndexDb::open_readonly(&db_path)?;
-                let export_index = ExportIndex::load(&db)?;
-                Ok((db, export_index))
+                ExportIndex::load(&db)
             });
             let profiles_handle = scope.spawn(
                 || -> Result<(
@@ -124,10 +112,10 @@ impl AppState {
                 )> {
                     let lock = paths.load_vendor_lock()?;
                     let upstream = UpstreamPins::from_lock(&lock);
-                    let keys = OutputKeyRegistry::load_from_workspace(&paths)?;
-                    let milestones = MilestonesFile::load_from_workspace(&paths)?;
-                    let guardrails = GuardrailsFile::load_from_workspace(&paths)?;
-                    let starter_profiles = StarterGearProfileFile::load_from_workspace(&paths)?;
+                    let keys = OutputKeyRegistry::load_from_workspace(paths)?;
+                    let milestones = MilestonesFile::load_from_workspace(paths)?;
+                    let guardrails = GuardrailsFile::load_from_workspace(paths)?;
+                    let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
                     Ok((upstream, keys, milestones, guardrails, starter_profiles))
                 },
             );
@@ -155,33 +143,12 @@ impl AppState {
                 .join()
                 .map_err(|_| anyhow::anyhow!("profile loader thread panicked"))??;
             Ok(((graph, geometry_cache, db_geom), export_res, profiles_res))
-        });
+        })?;
 
-        let (
-            (graph, geometry_cache, db_geom),
-            (db, export_index),
-            (upstream, keys, milestones, guardrails, starter_profiles),
-        ) = match loaded {
-            Ok(parts) => parts,
-            Err(err) => {
-                let _ = supervisor.shutdown();
-                return Err(err);
-            }
-        };
-
-        if let Err(err) = milestones.verify_against_db(&db_geom) {
-            let _ = supervisor.shutdown();
-            return Err(err);
-        }
-
-        let mut item_eval_session = ItemEvalSession::new();
-        item_eval_session.set_shared_metadata(upstream.clone(), keys.clone());
+        milestones.verify_against_db(&db_geom)?;
 
         Ok(Self {
-            paths,
-            supervisor: Arc::new(Mutex::new(supervisor)),
             graph: Arc::new(graph),
-            db: Arc::new(Mutex::new(db)),
             geometry_cache: Arc::new(geometry_cache),
             keys: Arc::new(keys),
             milestones: Arc::new(milestones),
@@ -189,13 +156,114 @@ impl AppState {
             starter_profiles: Arc::new(starter_profiles),
             export_index: Arc::new(export_index),
             upstream,
+            db_pool: Arc::new(IndexDbPool::with_initial(db_path, db_geom)),
+        })
+    }
+}
+
+/// Shared thread-safe application state backing the loopback `poe2lab ui` HTTP server (§6.13).
+pub struct AppState {
+    pub paths: WorkspacePaths,
+    pub supervisor: Arc<Mutex<PobSupervisor>>,
+    pub boot_timeout: Duration,
+    pub request_timeout: Duration,
+    pub companion: Arc<CompanionState>,
+    resources: Arc<RwLock<Arc<LoadedGameResources>>>,
+    overview_cache: Arc<OverviewCache>,
+    preview_cache: Arc<PreviewBaselineCache>,
+    item_eval_session: Arc<Mutex<ItemEvalSession>>,
+}
+
+impl AppState {
+    /// Load all static indexes in parallel and boot one persistent [`PobSupervisor`]
+    /// in the background for the UI server.
+    pub fn initialize(
+        paths: WorkspacePaths,
+        boot_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self> {
+        let db_path = default_db_path(&paths);
+        if !db_path.is_file() {
+            bail!(
+                "mechanics index not found at {}; run `poe2lab ingest` first",
+                db_path.display()
+            );
+        }
+        let supervisor =
+            PobSupervisor::spawn_background(paths.clone(), boot_timeout, request_timeout);
+
+        let resources = match LoadedGameResources::load(&paths) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let _ = supervisor.shutdown();
+                return Err(err);
+            }
+        };
+
+        let mut item_eval_session = ItemEvalSession::new();
+        item_eval_session
+            .set_shared_metadata(resources.upstream.clone(), (*resources.keys).clone());
+        let companion = Arc::new(CompanionState::new(&resources.upstream));
+
+        Ok(Self {
+            paths,
+            supervisor: Arc::new(Mutex::new(supervisor)),
             boot_timeout,
             request_timeout,
-            db_pool: Arc::new(IndexDbPool::with_initial(db_path, db_geom)),
+            companion,
+            resources: Arc::new(RwLock::new(Arc::new(resources))),
             overview_cache: Arc::new(OverviewCache::new()),
             preview_cache: Arc::new(PreviewBaselineCache::new()),
             item_eval_session: Arc::new(Mutex::new(item_eval_session)),
         })
+    }
+
+    pub fn resources(&self) -> Arc<LoadedGameResources> {
+        self.resources
+            .read()
+            .map(|guard| Arc::clone(&guard))
+            .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner()))
+    }
+
+    pub fn invalidate_overview_cache_slug(&self, slug: &str) {
+        self.overview_cache.invalidate_slug(slug);
+    }
+
+    /// Hot-reload `data/poe2.db`, passive tree graph/geometry, profiles, caches, and `PobSupervisor`
+    /// after `scripts/bump-upstream.sh --apply` updates pinned upstream commits.
+    pub fn reload_after_upstream_apply(&self) -> Result<UpstreamPins> {
+        let fresh = LoadedGameResources::load(&self.paths)?;
+        let new_pins = fresh.upstream.clone();
+        let new_keys = (*fresh.keys).clone();
+        {
+            let mut guard = self
+                .resources
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Arc::new(fresh);
+        }
+        self.overview_cache.clear();
+        self.preview_cache.clear();
+        if let Ok(mut session) = self.item_eval_session.lock() {
+            let mut fresh_session = ItemEvalSession::new();
+            fresh_session.set_shared_metadata(new_pins.clone(), new_keys);
+            *session = fresh_session;
+        }
+        let old_sup = {
+            let mut sup_guard = self
+                .supervisor
+                .lock()
+                .map_err(|_| anyhow::anyhow!("PoB2 supervisor mutex poisoned"))?;
+            let replacement = PobSupervisor::spawn_background(
+                self.paths.clone(),
+                self.boot_timeout,
+                self.request_timeout,
+            );
+            std::mem::replace(&mut *sup_guard, replacement)
+        };
+        let _ = old_sup.shutdown();
+        self.companion.upstream().set_current_pins(&new_pins);
+        Ok(new_pins)
     }
 }
 
@@ -205,10 +273,11 @@ pub async fn get_health(
     let state_cloned = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || -> Result<HealthResponse, ApiError> {
         let active_character = get_active_character(&state_cloned.paths)?;
+        let res = state_cloned.resources();
         Ok(HealthResponse {
             ok: true,
-            pob2_rev: state_cloned.upstream.pob2_rev.clone(),
-            skilltree_rev: state_cloned.upstream.skilltree_rev.clone(),
+            pob2_rev: res.upstream.pob2_rev.clone(),
+            skilltree_rev: res.upstream.skilltree_rev.clone(),
             active_character,
             server_version: env!("CARGO_PKG_VERSION").to_string(),
         })
@@ -318,7 +387,10 @@ pub async fn patch_character(
 
         let opts = UpdateCharacterOptions {
             display_name: body.display_name,
-            in_game_name: None,
+            in_game_name: body.in_game_name.map(|raw| {
+                let t = raw.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }),
             ascendancy: body.ascendancy.map(|raw| {
                 let t = raw.trim().to_string();
                 if t.is_empty() { None } else { Some(t) }
@@ -368,9 +440,10 @@ pub async fn get_tree_geometry(
             }
         };
 
-        let (_, raw, gz, etag) = state_cloned
+        let res = state_cloned.resources();
+        let (_, raw, gz, etag) = res
             .geometry_cache
-            .get_or_build_encoded(&state_cloned.graph, &class_name, asc_opt.as_deref())
+            .get_or_build_encoded(&res.graph, &class_name, asc_opt.as_deref())
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         Ok::<_, ApiError>((raw, gz, etag))
     })
@@ -526,7 +599,7 @@ pub async fn get_search(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let pool = Arc::clone(&state.db_pool);
+    let pool = Arc::clone(&state.resources().db_pool);
     let resp = tokio::task::spawn_blocking(move || {
         let db = pool.checkout()?;
         db.query(
@@ -558,7 +631,7 @@ pub async fn get_synergy(
         include_unverified: query.include_unverified.unwrap_or(false),
         limit: query.limit.unwrap_or(20).clamp(1, 100),
     };
-    let pool = Arc::clone(&state.db_pool);
+    let pool = Arc::clone(&state.resources().db_pool);
     let resp = tokio::task::spawn_blocking(move || {
         let db = pool.checkout()?;
         query_synergies(&db, &opts)
@@ -606,7 +679,9 @@ fn resolve_char_profile_and_spec_path(
     Ok((clean_slug, profile, spec_path, norm_source))
 }
 
-fn lock_ready_supervisor(state: &AppState) -> Result<MutexGuard<'_, PobSupervisor>, ApiError> {
+pub(crate) fn lock_ready_supervisor(
+    state: &AppState,
+) -> Result<MutexGuard<'_, PobSupervisor>, ApiError> {
     let mut sup = state
         .supervisor
         .lock()
@@ -614,6 +689,16 @@ fn lock_ready_supervisor(state: &AppState) -> Result<MutexGuard<'_, PobSuperviso
     sup.ensure_ready()
         .map_err(|e| anyhow::anyhow!("failed to boot persistent PoB2 worker: {e}"))?;
     Ok(sup)
+}
+
+pub(crate) fn api_error_message(err: &ApiError) -> String {
+    match err {
+        ApiError::BadRequest(msg)
+        | ApiError::NotFound(msg)
+        | ApiError::Conflict(msg)
+        | ApiError::TreeIllegal { message: msg, .. } => msg.clone(),
+        ApiError::Internal(e) => format!("{e:#}"),
+    }
 }
 
 fn read_recent_copilot_logs(
@@ -641,8 +726,8 @@ pub fn compute_overview_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or(&profile.current_milestone)
         .to_string();
-    state
-        .milestones
+    let res = state.resources();
+    res.milestones
         .get(&effective_milestone)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
 
@@ -693,21 +778,21 @@ pub fn compute_overview_sync(
             skip_starter_gear: false,
         };
         let audit_ctx = AuditContext {
-            upstream: Some(&state.upstream),
-            export_index: Some(&state.export_index),
+            upstream: Some(&res.upstream),
+            export_index: Some(&res.export_index),
             skip_milestone_db_verify: true,
         };
         let audit_with_eval = {
-            let db = state.db_pool.checkout()?;
+            let db = res.db_pool.checkout()?;
             match audit_spec_with_eval_and_context(
                 &state.paths,
                 &mut sup,
-                &state.graph,
+                &res.graph,
                 &db,
-                &state.keys,
-                &state.milestones,
-                &state.guardrails,
-                &state.starter_profiles,
+                &res.keys,
+                &res.milestones,
+                &res.guardrails,
+                &res.starter_profiles,
                 loaded.source.clone(),
                 loaded.format,
                 &loaded.spec,
@@ -745,7 +830,7 @@ pub fn compute_overview_sync(
                 main_socket_group: Some(primary_group),
             };
             let eval_report =
-                evaluate_loaded_with_supervisor(&mut sup, &loaded, &state.upstream, &eval_opts)
+                evaluate_loaded_with_supervisor(&mut sup, &loaded, &res.upstream, &eval_opts)
                     .with_context(|| {
                         format!("failed to evaluate '{clean_slug}' for overview ({norm_source})")
                     })?;
@@ -760,11 +845,11 @@ pub fn compute_overview_sync(
     };
 
     let spec = loaded.spec;
-    let staged_milestones = build_staged_milestones_sync(state, &spec, &spec_path, &profile)?;
-    let tree_state = build_overview_tree_state(&state.graph, &spec, &eval_passive_cov);
+    let staged_milestones = build_staged_milestones_sync(&res, &spec, &spec_path, &profile)?;
+    let tree_state = build_overview_tree_state(&res.graph, &spec, &eval_passive_cov);
     let live_tree_diff = compute_live_tree_diff(
         &char_dir,
-        &state.graph,
+        &res.graph,
         &norm_source,
         &spec_path,
         &effective_milestone,
@@ -806,7 +891,7 @@ pub fn compute_overview_sync(
 }
 
 fn build_staged_milestones_sync(
-    state: &AppState,
+    res: &LoadedGameResources,
     spec: &BuildSpec,
     spec_path: &Path,
     profile: &CharacterProfile,
@@ -816,20 +901,14 @@ fn build_staged_milestones_sync(
     } else {
         spec.meta.milestone.trim()
     };
-    let milestone_names = resolve_milestones_to_stage(&state.milestones, target_milestone, None)?;
+    let milestone_names = resolve_milestones_to_stage(&res.milestones, target_milestone, None)?;
 
     let mut staged = Vec::with_capacity(milestone_names.len());
     for (idx, ms_name) in milestone_names.iter().enumerate() {
-        let ms_profile = state.milestones.get(ms_name)?;
-        let derived = derive_milestone_tree_only(
-            spec,
-            Some(spec_path),
-            ms_profile,
-            &state.graph,
-            false,
-            idx,
-        )?;
-        let (set0, ascendancy) = split_set0_and_ascendancy(&state.graph, &derived.spec);
+        let ms_profile = res.milestones.get(ms_name)?;
+        let derived =
+            derive_milestone_tree_only(spec, Some(spec_path), ms_profile, &res.graph, false, idx)?;
+        let (set0, ascendancy) = split_set0_and_ascendancy(&res.graph, &derived.spec);
         let ws_max = derived
             .spec
             .tree
@@ -1068,7 +1147,8 @@ fn eval_preview_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or(&profile.current_milestone)
         .to_string();
-    let ms_profile = state
+    let res = state.resources();
+    let ms_profile = res
         .milestones
         .get(&effective_milestone)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
@@ -1152,7 +1232,7 @@ fn eval_preview_sync(
     }
 
     let (_, cand_validation) =
-        validate_tree_inferred(&state.graph, &candidate_spec, &milestone_ctx, false);
+        validate_tree_inferred(&res.graph, &candidate_spec, &milestone_ctx, false);
 
     let target_ws = if edited_non_zero_ws.len() == 1 {
         *edited_non_zero_ws.iter().next().expect("single ws")
@@ -1163,7 +1243,7 @@ fn eval_preview_sync(
 
     if !cand_validation.legal {
         let (_, base_validation) =
-            validate_tree_inferred(&state.graph, &base_spec, &milestone_ctx, false);
+            validate_tree_inferred(&res.graph, &base_spec, &milestone_ctx, false);
         let mut points_delta = cand_validation.budget.total_points_used as i64
             - base_validation.budget.total_points_used as i64;
         if points_delta == 0 {
@@ -1193,7 +1273,7 @@ fn eval_preview_sync(
         (cached.base_points_used, cached.base_asc_points_used)
     } else {
         let (_, base_validation) =
-            validate_tree_inferred(&state.graph, &base_spec, &milestone_ctx, false);
+            validate_tree_inferred(&res.graph, &base_spec, &milestone_ctx, false);
         (
             base_validation.budget.total_points_used,
             base_validation.budget.ascendancy_points_used,
@@ -1292,6 +1372,7 @@ fn save_tree_sync(
     slug: &str,
     body: TreeSaveRequest,
 ) -> Result<OverviewResponse, ApiError> {
+    let should_auto_install = body.auto_install || state.companion.auto_install_build();
     let (clean_slug, mut profile, spec_path, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
     let effective_milestone = body
@@ -1301,7 +1382,8 @@ fn save_tree_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or(&profile.current_milestone)
         .to_string();
-    let ms_profile = state
+    let res = state.resources();
+    let ms_profile = res
         .milestones
         .get(&effective_milestone)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
@@ -1340,7 +1422,7 @@ fn save_tree_sync(
     candidate_spec.tree.variants = parsed_variants;
 
     let (_, validation) =
-        validate_tree_inferred(&state.graph, &candidate_spec, &milestone_ctx, false);
+        validate_tree_inferred(&res.graph, &candidate_spec, &milestone_ctx, false);
     if !validation.legal {
         let summary = validation
             .violations
@@ -1378,6 +1460,33 @@ fn save_tree_sync(
     save_character(&state.paths, &profile)?;
     state.overview_cache.invalidate_slug(&clean_slug);
 
+    if should_auto_install {
+        let auto_req = ExportRequest {
+            install: true,
+            create_dir: true,
+            install_dir: None,
+        };
+        let event = match export_sync(state, &clean_slug, auto_req) {
+            Ok(exp) => BuildAutoInstallEvent {
+                slug: clean_slug.clone(),
+                ok: true,
+                installed_paths: exp.installed_paths,
+                error: None,
+            },
+            Err(err) => {
+                let msg = api_error_message(&err);
+                warn!(slug = %clean_slug, error = %msg, "auto-install .build after tree save failed");
+                BuildAutoInstallEvent {
+                    slug: clean_slug.clone(),
+                    ok: false,
+                    installed_paths: Vec::new(),
+                    error: Some(msg),
+                }
+            }
+        };
+        state.companion.record_auto_install(event);
+    }
+
     compute_overview_sync(state, &clean_slug, "planned", Some(&effective_milestone))
 }
 
@@ -1385,6 +1494,15 @@ fn item_eval_sync(
     state: &AppState,
     slug: &str,
     body: ItemEvalRequest,
+) -> Result<ItemEvalUiResponse, ApiError> {
+    evaluate_and_record_item_sync(state, slug, &body.raw_text, body.slot.as_deref())
+}
+
+pub(crate) fn evaluate_and_record_item_sync(
+    state: &AppState,
+    slug: &str,
+    raw_text: &str,
+    slot: Option<&str>,
 ) -> Result<ItemEvalUiResponse, ApiError> {
     let (clean_slug, profile, spec_path, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
@@ -1395,12 +1513,10 @@ fn item_eval_sync(
         spec_path
     };
 
-    let normalized = normalize_raw_item_text(&body.raw_text)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let normalized =
+        normalize_raw_item_text(raw_text).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     let opts = ItemEvalOptions {
-        slot: body
-            .slot
-            .as_deref()
+        slot: slot
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
@@ -1472,15 +1588,16 @@ fn supports_sync(
         ..Default::default()
     };
 
+    let res = state.resources();
     let mut sup = lock_ready_supervisor(state)?;
-    let db = state.db_pool.checkout()?;
+    let db = res.db_pool.checkout()?;
 
     supports_with_supervisor(
         &state.paths,
         &mut sup,
         &db,
-        &state.keys,
-        &state.milestones,
+        &res.keys,
+        &res.milestones,
         loaded.source,
         loaded.format,
         &loaded.spec,
@@ -1516,13 +1633,14 @@ fn sensitivity_sync(
         ..Default::default()
     };
 
+    let res = state.resources();
     let mut sup = lock_ready_supervisor(state)?;
 
     sensitivity_with_supervisor(
         &state.paths,
         &mut sup,
-        &state.keys,
-        &state.milestones,
+        &res.keys,
+        &res.milestones,
         loaded.source,
         loaded.format,
         &loaded.spec,
@@ -1547,14 +1665,15 @@ fn export_sync(
         ..Default::default()
     };
 
-    let db = state.db_pool.checkout()?;
+    let res = state.resources();
+    let db = res.db_pool.checkout()?;
     let resources = ExportResources {
         db: &db,
-        index: &state.export_index,
-        graph: &state.graph,
-        milestones: &state.milestones,
-        guardrails: &state.guardrails,
-        starter_profile: &state.starter_profiles,
+        index: &res.export_index,
+        graph: &res.graph,
+        milestones: &res.milestones,
+        guardrails: &res.guardrails,
+        starter_profile: &res.starter_profiles,
     };
     let report = run_export_with_resources(
         &state.paths,
@@ -1616,14 +1735,15 @@ fn death_log_sync(
         no_eval: false,
     };
 
+    let res = state.resources();
     let report = {
-        let db = state.db_pool.checkout()?;
+        let db = res.db_pool.checkout()?;
         let resources = DeathLogResources {
-            graph: Some(&state.graph),
+            graph: Some(&res.graph),
             db: Some(&db),
-            keys: Some(&state.keys),
-            guardrails: Some(&state.guardrails),
-            milestones: Some(&state.milestones),
+            keys: Some(&res.keys),
+            guardrails: Some(&res.guardrails),
+            milestones: Some(&res.milestones),
         };
         let mut sup = lock_ready_supervisor(state)?;
         record_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)

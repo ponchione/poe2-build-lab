@@ -90,6 +90,12 @@ impl OverviewCache {
         }
     }
 
+    pub(super) fn clear(&self) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
+        }
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.read().map(|g| g.len()).unwrap_or(0)
@@ -202,6 +208,12 @@ impl PreviewBaselineCache {
                 guard.clear();
             }
             guard.insert(key, value);
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
         }
     }
 }
