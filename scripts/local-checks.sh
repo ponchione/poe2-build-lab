@@ -113,11 +113,23 @@ done
 
 step_rust() {
     local rs_files=()
+    local f fmt_tmp
     while IFS= read -r f; do
         [[ "$f" == *.rs && -f "$f" ]] && rs_files+=("$f")
     done <<< "$changed"
     if ((${#rs_files[@]})); then
-        rustfmt --edition 2024 --check "${rs_files[@]}"
+        for f in "${rs_files[@]}"; do
+            fmt_tmp="$(mktemp)"
+            if ! rustfmt --edition 2024 --emit stdout --config-path rustfmt.toml < "$f" > "$fmt_tmp"; then
+                rm -f "$fmt_tmp"
+                return 1
+            fi
+            if ! diff -u --label "$f" --label "$f (rustfmt)" "$f" "$fmt_tmp"; then
+                rm -f "$fmt_tmp"
+                return 1
+            fi
+            rm -f "$fmt_tmp"
+        done
     fi
     cargo clippy --all-targets -- -D warnings
     cargo clippy --features radar-live --all-targets -- -D warnings

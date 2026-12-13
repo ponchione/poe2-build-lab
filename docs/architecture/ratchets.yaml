@@ -25,7 +25,6 @@ file_lines:
   src/optimizer/anoint.rs: 909
   src/optimizer/attrs.rs: 1200
   src/optimizer/greedy.rs: 2501
-  src/optimizer/mod.rs: 3013
   src/optimizer/sensitivity.rs: 654
   src/optimizer/supports.rs: 1168
   src/pob/protocol.rs: 526
