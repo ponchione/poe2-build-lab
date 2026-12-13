@@ -3,7 +3,7 @@ SHELL := /usr/bin/env bash
 
 BASE ?= HEAD
 
-.PHONY: help check check-full check-all promises archcheck strip-comments doctor regress ingest bump-upstream fmt ui watch
+.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck strip-comments doctor regress ingest bump-upstream fmt ui watch
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -16,6 +16,12 @@ check-full: ## Full diff-classified local checks including integration tests and
 
 check-all: ## Force all local checks regardless of git diff
 	@scripts/local-checks.sh --all $(BASE)
+
+check-deep: ## Run PoB2 worker perf/RSS budgets and headless browser UI smoke
+	@scripts/deep-checks.sh
+
+ui-smoke: ## Run headless browser smoke checks for live poe2lab ui and --export-html
+	@node scripts/ui-smoke.mjs
 
 promises: ## Run executable build-truth promises (fail if any promise skips or regresses)
 	@scripts/promises.sh
