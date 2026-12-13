@@ -63,7 +63,9 @@ use self::api_cache::{
     CachedOverviewCore, CachedPreviewBaseline, EVAL_PREVIEW_OUTPUT_KEYS, OverviewCache,
     OverviewCacheKey, PreviewBaselineCache, PreviewBaselineKey, PreviewMetrics,
 };
-use self::api_pool::{IndexDbPool, file_sig, sibling_overrides_sig};
+use self::api_pool::{
+    IndexDbPool, file_sig, load_overview_spec, sibling_overrides_sig, strip_braces_prefix,
+};
 use super::companion::{BuildAutoInstallEvent, CompanionState};
 use super::geometry::TreeGeometryCache;
 use super::server::http_cache::{accepts_gzip, etag_matches, fnv1a_64};
@@ -726,7 +728,8 @@ pub fn compute_overview_sync(
         .unwrap_or(&profile.current_milestone)
         .to_string();
     let res = state.resources();
-    res.milestones
+    let ms_profile = res
+        .milestones
         .get(&effective_milestone)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
 
@@ -759,13 +762,8 @@ pub fn compute_overview_sync(
         });
     }
 
-    let spec_path_str = spec_path.display().to_string();
-    let loaded = load_buildspec_input(
-        &spec_path_str,
-        Some(&effective_milestone),
-        Some(&state.paths),
-    )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let loaded = load_overview_spec(&spec_path, &effective_milestone, ms_profile, &state.paths)
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
 
     let (audit_report, eval_outputs, eval_warnings, eval_passive_cov) = {
         let mut sup = lock_ready_supervisor(state)?;
@@ -773,8 +771,7 @@ pub fn compute_overview_sync(
         let audit_opts = AuditOptions {
             profile: Some(profile.guardrail_profile.clone()),
             milestone: Some(effective_milestone.clone()),
-            strict_ws_pool: true,
-            skip_starter_gear: false,
+            ..AuditOptions::default()
         };
         let audit_ctx = AuditContext {
             upstream: Some(&res.upstream),
@@ -1034,16 +1031,6 @@ fn build_overview_tree_state(
         variants,
         allocation_order,
     }
-}
-
-fn strip_braces_prefix(mut s: &str) -> &str {
-    while s.starts_with('{') {
-        let Some(end) = s.find('}') else {
-            break;
-        };
-        s = s[end + 1..].trim_start();
-    }
-    s
 }
 
 fn compute_live_tree_diff(

@@ -498,8 +498,43 @@ fn full_ui_server_e2e_workflow() {
     );
     assert!(overview["audit"]["pass1_coverage"].is_object());
     assert!(overview["audit"]["pass6_playability"].is_object());
+    assert_eq!(
+        overview["audit"]["tree_legality"]["budget"]["strict_ws_pool"],
+        false
+    );
     assert_eq!(overview["staged_milestones"].as_array().unwrap().len(), 5);
     assert!(overview["live_tree_diff"].is_null());
+
+    let act1_overview_resp = http_request(
+        addr,
+        "GET",
+        "/api/characters/shadow-endgame/overview?spec=planned&milestone=act1",
+        None,
+    );
+    assert_eq!(
+        act1_overview_resp.status,
+        200,
+        "body={}",
+        act1_overview_resp.text()
+    );
+    let act1_overview = act1_overview_resp.json();
+    assert_eq!(act1_overview["milestone"], "act1");
+    assert_eq!(
+        act1_overview["staged_milestones"].as_array().unwrap().len(),
+        5
+    );
+    assert_eq!(act1_overview["audit"]["milestone"], "act1");
+    assert_eq!(act1_overview["audit"]["tree_legality"]["legal"], true);
+    assert_eq!(
+        act1_overview["audit"]["tree_legality"]["budget"]["strict_ws_pool"],
+        false
+    );
+    assert_eq!(
+        act1_overview["audit"]["tree_legality"]["budget"]["main_set0_used"],
+        19
+    );
+    assert!(act1_overview["audit"]["pass1_coverage"].is_object());
+    assert!(act1_overview["audit"]["pass6_playability"].is_object());
 
     // Build lookup maps from Shadow geometry and current tree_state for real graph-connected node tests
     let shadow_node_map: HashMap<u32, &Value> = shadow_nodes

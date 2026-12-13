@@ -876,12 +876,15 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     strip_ephemeral_fields(&mut cli_sup, &["duration_ms"]);
     assert_eq!(mcp_sup, cli_sup, "MCP `supports` must match CLI `--json`");
 
-    // 6. `audit` (default strict_ws_pool = false matches CLI `--no-strict-ws-pool`, and
-    //    explicit strict_ws_pool = true matches CLI default)
     let mcp_audit = client.call_tool_json("audit", json!({ "spec": shadow_fixture }));
     assert_eq!(
         mcp_audit["tree_legality"]["budget"]["strict_ws_pool"],
         false
+    );
+    let cli_audit_default = run_cli_json(&["audit", &shadow_fixture], true);
+    assert_eq!(
+        mcp_audit, cli_audit_default,
+        "MCP `audit` (default strict_ws_pool=false) must match CLI default `--json`"
     );
     let cli_audit_no_strict =
         run_cli_json(&["audit", &shadow_fixture, "--no-strict-ws-pool"], true);
@@ -897,6 +900,11 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     assert_eq!(
         mcp_audit_strict["tree_legality"]["budget"]["strict_ws_pool"],
         true
+    );
+    let cli_audit_strict = run_cli_json(&["audit", &shadow_fixture, "--strict-ws-pool"], true);
+    assert_eq!(
+        mcp_audit_strict, cli_audit_strict,
+        "MCP `audit` (strict_ws_pool=true) must match CLI `--strict-ws-pool --json`"
     );
     assert_eq!(mcp_audit_strict["milestone"], mcp_audit["milestone"]);
 

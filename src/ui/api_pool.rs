@@ -6,7 +6,10 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
 
+use crate::buildspec::{LoadedBuildSpec, load_buildspec_input};
+use crate::config::WorkspacePaths;
 use crate::db::IndexDb;
+use crate::guardrails::{MilestoneProfile, has_sibling_milestone_override};
 
 const MAX_IDLE_DB_CONNS: usize = 8;
 
@@ -138,4 +141,34 @@ impl Drop for PooledIndexDb {
             guard.push(db);
         }
     }
+}
+
+pub(super) fn load_overview_spec(
+    spec_path: &Path,
+    effective_milestone: &str,
+    ms_profile: &MilestoneProfile,
+    paths: &WorkspacePaths,
+) -> Result<LoadedBuildSpec> {
+    let spec_path_str = spec_path.display().to_string();
+    let has_override = has_sibling_milestone_override(spec_path, effective_milestone);
+    let mut loaded = load_buildspec_input(
+        &spec_path_str,
+        has_override.then_some(effective_milestone),
+        Some(paths),
+    )?;
+    if !has_override {
+        loaded.milestone = effective_milestone.to_string();
+        loaded.milestone_context = ms_profile.to_milestone_context();
+    }
+    Ok(loaded)
+}
+
+pub(super) fn strip_braces_prefix(mut s: &str) -> &str {
+    while s.starts_with('{') {
+        let Some(end) = s.find('}') else {
+            break;
+        };
+        s = s[end + 1..].trim_start();
+    }
+    s
 }

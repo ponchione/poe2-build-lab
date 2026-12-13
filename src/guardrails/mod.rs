@@ -71,7 +71,7 @@ use runner::{
 };
 use types::resolve_primary_ws;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AuditOptions {
     /// Override guardrail profile (`balanced`, `relaxed`, `active`).
     /// Defaults to `spec.meta.profile` (or `"balanced"` if empty).
@@ -79,21 +79,10 @@ pub struct AuditOptions {
     /// Override milestone (`act1`, `act3`, `act6`, `early-maps`, `endgame`).
     /// Defaults to `spec.meta.milestone` (or `"endgame"` if empty).
     pub milestone: Option<String>,
-    /// Enforce §6.4 Rule 3 `strict_ws_pool` check (default `true`).
+    /// Enforce §6.4 Rule 3 `strict_ws_pool` check (default `false`, aligned with F4).
     pub strict_ws_pool: bool,
     /// Skip Pass 3 starter-gear re-evaluation (default `false`; always `false` in CLI).
     pub skip_starter_gear: bool,
-}
-
-impl Default for AuditOptions {
-    fn default() -> Self {
-        Self {
-            profile: None,
-            milestone: None,
-            strict_ws_pool: true,
-            skip_starter_gear: false,
-        }
-    }
 }
 
 /// Optional pre-loaded context passed to [`audit_spec_with_eval_and_context`] to avoid redundant

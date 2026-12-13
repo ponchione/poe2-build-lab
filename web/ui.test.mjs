@@ -785,12 +785,99 @@ test('Panel formatting helpers: human ascendancy names, skill roles, weapon sets
   assert.ok(ratioMeta.title.includes('3.39×'));
   assert.ok(ratioMeta.title.includes('3,200'));
 
-  const statsBox = { innerHTML: '' };
+  const listeners = new Map();
+  const makeChip = (key, disabled = false) => {
+    const attrs = {
+      'aria-expanded': 'false',
+      ...(disabled ? { 'aria-disabled': 'true' } : {}),
+    };
+    const el = {
+      dataset: { auditPass: key },
+      focused: false,
+      getAttribute: (name) => attrs[name] ?? null,
+      setAttribute: (name, value) => {
+        attrs[name] = String(value);
+      },
+      focus: () => {
+        el.focused = true;
+      },
+      closest: (sel) => {
+        if (sel === '[data-audit-pass]') return el;
+        if (sel === '[data-audit-card]') return statsBox;
+        return null;
+      },
+    };
+    return el;
+  };
+  const makePanel = (key) => {
+    const el = {
+      dataset: { auditPanel: key },
+      hidden: 'until-found',
+      removeAttribute: (name) => {
+        if (name === 'hidden') el.hidden = false;
+      },
+      closest: (sel) => {
+        if (sel === '[data-audit-panel]') return el;
+        if (sel === '[data-audit-card]') return statsBox;
+        return null;
+      },
+    };
+    return el;
+  };
+  let mockChips = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((k) => makeChip(k));
+  let mockPanels = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((k) => makePanel(k));
+  const statsBox = {
+    innerHTML: '',
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    querySelectorAll: (sel) => {
+      if (sel === '[data-audit-pass]') return mockChips;
+      if (sel === '[data-audit-panel]') return mockPanels;
+      return [];
+    },
+    querySelector: (sel) => {
+      const m = /^\[data-audit-pass="([^"]+)"\]$/.exec(sel);
+      return m ? mockChips.find((c) => c.dataset.auditPass === m[1]) || null : null;
+    },
+  };
   const statsPanel = mountStatsPanel(statsBox);
   statsPanel.render(testFixture.overview);
+  assert.ok(statsBox.innerHTML.includes('data-audit-chip-bar'));
   assert.ok(statsBox.innerHTML.includes('1 claim'));
   assert.equal(statsBox.innerHTML.includes('1 claims'), false);
   assert.ok(statsBox.innerHTML.includes('3.39× vs hit'));
+  assert.equal((statsBox.innerHTML.match(/hidden="until-found"/g) || []).length, 6);
+
+  listeners.get('click')({ target: mockChips[1] });
+  assert.equal(mockChips[1].getAttribute('aria-expanded'), 'true');
+  assert.equal(mockPanels[1].hidden, false);
+  assert.equal(mockPanels[0].hidden, 'until-found');
+
+  listeners.get('click')({ target: mockChips[3] });
+  assert.equal(mockChips[1].getAttribute('aria-expanded'), 'false');
+  assert.equal(mockChips[3].getAttribute('aria-expanded'), 'true');
+  assert.equal(mockPanels[1].hidden, 'until-found');
+  assert.equal(mockPanels[3].hidden, false);
+
+  listeners.get('click')({ target: mockChips[3] });
+  assert.equal(mockChips[3].getAttribute('aria-expanded'), 'false');
+  assert.equal(mockPanels[3].hidden, 'until-found');
+
+  listeners.get('beforematch')({ target: mockPanels[4] });
+  assert.equal(mockChips[4].getAttribute('aria-expanded'), 'true');
+  assert.equal(mockPanels[4].hidden, false);
+
+  let escPrevented = false;
+  listeners.get('keydown')({
+    key: 'Escape',
+    target: mockPanels[4],
+    preventDefault: () => {
+      escPrevented = true;
+    },
+  });
+  assert.equal(escPrevented, true);
+  assert.equal(mockChips[4].getAttribute('aria-expanded'), 'false');
+  assert.equal(mockPanels[4].hidden, 'until-found');
+  assert.equal(mockChips[4].focused, true);
 
   const pass0FailOverview = {
     ...testFixture.overview,
@@ -815,10 +902,15 @@ test('Panel formatting helpers: human ascendancy names, skill roles, weapon sets
   statsPanel.render(pass0FailOverview);
   assert.ok(statsBox.innerHTML.includes('data-tree-legality-banner'));
   assert.ok(statsBox.innerHTML.includes('POINT_BUDGET_EXCEEDED'));
+  assert.equal(statsBox.innerHTML.includes('data-audit-panel'), false);
   for (let i = 1; i <= 6; i += 1) {
-    assert.ok(statsBox.innerHTML.includes(`Pass ${i} ·`), `Expected blocked row for Pass ${i}`);
+    assert.ok(statsBox.innerHTML.includes(`Pass ${i} ·`), `Expected blocked chip for Pass ${i}`);
   }
   assert.equal((statsBox.innerHTML.match(/BLOCKED/g) || []).length >= 6, true);
+  mockChips = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((k) => makeChip(k, true));
+  mockPanels = [];
+  listeners.get('click')({ target: mockChips[0] });
+  assert.equal(mockChips[0].getAttribute('aria-expanded'), 'false');
 
   assert.equal(isEditableTarget({ tagName: 'INPUT' }), true);
   assert.equal(isEditableTarget({ tagName: 'TEXTAREA' }), true);

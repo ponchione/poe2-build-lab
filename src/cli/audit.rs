@@ -27,8 +27,12 @@ pub struct AuditArgs {
     #[arg(long)]
     pub milestone: Option<String>,
 
-    /// Disable §6.4 Rule 3 strict_ws_pool check (m <= max(0, level - 1 + E - C))
-    #[arg(long)]
+    /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
+    #[arg(long, conflicts_with = "no_strict_ws_pool")]
+    pub strict_ws_pool: bool,
+
+    /// Disable §6.4 Rule 3 strict_ws_pool check (default; kept for backwards compatibility)
+    #[arg(long, conflicts_with = "strict_ws_pool")]
     pub no_strict_ws_pool: bool,
 
     /// Timeout in seconds waiting for worker boot
@@ -45,7 +49,7 @@ pub fn run(paths: &WorkspacePaths, args: AuditArgs, json_output: bool) -> Result
     let opts = AuditOptions {
         profile: args.profile.or(target.default_profile),
         milestone: args.milestone.or(target.default_milestone),
-        strict_ws_pool: !args.no_strict_ws_pool,
+        strict_ws_pool: args.strict_ws_pool && !args.no_strict_ws_pool,
         skip_starter_gear: false,
     };
 
@@ -82,11 +86,7 @@ fn print_audit_pretty(r: &AuditReport) {
         "poe2lab audit: {badge} (profile={}, milestone={})",
         r.profile, r.milestone
     );
-    println!(
-        "  input:      {} ({})",
-        r.input,
-        r.input_format.as_str()
-    );
+    println!("  input:      {} ({})", r.input, r.input_format.as_str());
     println!(
         "  upstream:   pob2={} skilltree={}",
         &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
@@ -94,7 +94,11 @@ fn print_audit_pretty(r: &AuditReport) {
     );
     println!(
         "  tree:       {} (points={}/{}, asc={}/{})",
-        if r.tree_legality.legal { "LEGAL" } else { "ILLEGAL" },
+        if r.tree_legality.legal {
+            "LEGAL"
+        } else {
+            "ILLEGAL"
+        },
         r.tree_legality.budget.total_points_used,
         r.tree_legality.budget.total_points_cap,
         r.tree_legality.budget.ascendancy_points_used,

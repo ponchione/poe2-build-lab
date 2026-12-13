@@ -2266,3 +2266,135 @@ fn guardrails_derive_milestone_variant_with_db_export_index_caps_tree_and_gems()
         act1.max_support_gems
     );
 }
+
+#[test]
+fn audit_default_allows_quest_points_on_set0_and_strict_ws_pool_is_opt_in() {
+    assert!(!AuditOptions::default().strict_ws_pool);
+
+    let paths = workspace_paths();
+    let graph = shared_graph();
+    let db = open_db();
+    let index = poe2lab::db::ExportIndex::load(&db).expect("load ExportIndex");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails");
+    let starters = StarterGearProfileFile::load_from_workspace(&paths).expect("load starter gear");
+
+    let base = clean_act6_warrior_baseline();
+    let act1 = milestones.get("act1").expect("act1 milestone");
+    let balanced = guardrails.get("balanced").expect("balanced profile");
+    let staged = poe2lab::guardrails::derive_milestone_variant(
+        &base, None, act1, balanced, &starters, graph, &index, &db, false, 0,
+    )
+    .expect("derive act1 milestone variant with strict_ws_pool=false");
+    assert!(staged.tree_validation.legal);
+    assert_eq!(staged.tree_validation.budget.main_set0_used, 19);
+    assert_eq!(staged.tree_validation.budget.total_points_cap, 19);
+    assert_eq!(staged.tree_validation.budget.strict_main_set0_cap, 15);
+
+    let default_report = run_audit_in_test(
+        &staged.spec,
+        &AuditOptions {
+            milestone: Some("act1".to_string()),
+            skip_starter_gear: true,
+            ..AuditOptions::default()
+        },
+    );
+    assert!(
+        default_report.tree_legality.legal,
+        "default audit must accept 19 Set-0 passives at Act 1 lv16 (15 + Q=4): {:?}",
+        default_report.tree_legality.violations
+    );
+    assert!(!default_report.tree_legality.budget.strict_ws_pool);
+    assert!(default_report.pass1_coverage.is_some());
+    assert!(default_report.pass6_playability.is_some());
+
+    let strict_report = run_audit_in_test(
+        &staged.spec,
+        &AuditOptions {
+            milestone: Some("act1".to_string()),
+            strict_ws_pool: true,
+            skip_starter_gear: true,
+            ..AuditOptions::default()
+        },
+    );
+    assert!(!strict_report.tree_legality.legal);
+    assert!(strict_report.tree_legality.budget.strict_ws_pool);
+    assert!(strict_report.has_finding_code("STRICT_WS_POOL_OVERSPENT"));
+    assert!(strict_report.pass1_coverage.is_none());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec_path = dir.path().join("act1_warrior_19pts.toml");
+    fs::write(&spec_path, staged.spec.to_toml_string().unwrap()).unwrap();
+    let spec_str = spec_path.to_str().unwrap();
+
+    let out_def = Command::new(poe2lab_bin())
+        .args(["audit", spec_str, "--milestone", "act1", "--json"])
+        .output()
+        .expect("run poe2lab audit default");
+    let json_def: JsonValue = serde_json::from_slice(&out_def.stdout).expect("parse default json");
+    assert_eq!(json_def["tree_legality"]["legal"], JsonValue::Bool(true));
+    assert_eq!(
+        json_def["tree_legality"]["budget"]["strict_ws_pool"],
+        JsonValue::Bool(false)
+    );
+    assert!(json_def["pass1_coverage"].is_object());
+
+    let out_no_strict = Command::new(poe2lab_bin())
+        .args([
+            "audit",
+            spec_str,
+            "--milestone",
+            "act1",
+            "--no-strict-ws-pool",
+            "--json",
+        ])
+        .output()
+        .expect("run poe2lab audit --no-strict-ws-pool");
+    let json_no_strict: JsonValue =
+        serde_json::from_slice(&out_no_strict.stdout).expect("parse no-strict json");
+    assert_eq!(
+        json_no_strict["tree_legality"]["legal"],
+        JsonValue::Bool(true)
+    );
+    assert_eq!(
+        json_no_strict["tree_legality"]["budget"]["strict_ws_pool"],
+        JsonValue::Bool(false)
+    );
+
+    let out_strict = Command::new(poe2lab_bin())
+        .args([
+            "audit",
+            spec_str,
+            "--milestone",
+            "act1",
+            "--strict-ws-pool",
+            "--json",
+        ])
+        .output()
+        .expect("run poe2lab audit --strict-ws-pool");
+    assert!(!out_strict.status.success());
+    let json_strict: JsonValue =
+        serde_json::from_slice(&out_strict.stdout).expect("parse strict json");
+    assert_eq!(
+        json_strict["tree_legality"]["legal"],
+        JsonValue::Bool(false)
+    );
+    assert_eq!(
+        json_strict["tree_legality"]["budget"]["strict_ws_pool"],
+        JsonValue::Bool(true)
+    );
+    assert!(json_strict["pass1_coverage"].is_null());
+    assert!(
+        json_strict["tree_legality"]["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["code"] == "STRICT_WS_POOL_OVERSPENT")
+    );
+
+    let out_conflict = Command::new(poe2lab_bin())
+        .args(["audit", spec_str, "--strict-ws-pool", "--no-strict-ws-pool"])
+        .output()
+        .expect("run poe2lab audit conflicting strict flags");
+    assert!(!out_conflict.status.success());
+}
