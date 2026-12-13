@@ -47,8 +47,8 @@
 		<PlayerStat stat="FireMaximumHitTaken" value="12207"/>
 		<PlayerStat stat="ColdMaximumHitTaken" value="12207"/>
 		<PlayerStat stat="ChaosMaximumHitTaken" value="11010"/>
-		<PlayerStat stat="Darkness" value="0"/>
-		<PlayerStat stat="ReservedDarkness" value="0"/>
+		<PlayerStat stat="Nightguard" value="0"/>
+		<PlayerStat stat="ReservedNightguard" value="0"/>
 		<PlayerStat stat="Spirit" value="185"/>
 		<PlayerStat stat="SpiritUnreserved" value="155"/>
 		<PlayerStat stat="SpiritUnreservedPercent" value="83.783783783784"/>
@@ -120,7 +120,7 @@
 		<PlayerStat stat="EnduranceCharges" value="0"/>
 		<PlayerStat stat="EnduranceChargesMax" value="3"/>
 		<Buffs buffList="" combatList="" curseList=""/>
-		<TimelessData devotionVariant1="1" devotionVariant2="1" searchList="" searchListFallback=""/>
+		<TimelessData devotionVariant1="1" devotionVariant2="1" searchList="" searchListFallback="" socketFilterDistance="0"/>
 	</Build>
 	<Calcs>
 		<Input name="misc_buffMode" string="EFFECTIVE"/>
@@ -138,6 +138,7 @@
 		<Section collapsed="false" id="Poison" subsection="Poison"/>
 		<Section collapsed="false" id="Ignite" subsection="Ignite"/>
 		<Section collapsed="false" id="Decay" subsection="Decay"/>
+		<Section collapsed="false" id="DecayDebuff" subsection="DecayDebuff"/>
 		<Section collapsed="false" id="LeechGain" subsection="LeechGainonHit"/>
 		<Section collapsed="false" id="EleAilments" subsection="NonDamagingAilments"/>
 		<Section collapsed="false" id="MiscEffects" subsection="OtherEffects"/>
@@ -520,6 +521,8 @@ Implicits: 0
 			<Slot itemId="0" itemPbURL="" name="Arm 2"/>
 			<Slot itemId="0" itemPbURL="" name="Leg 1"/>
 			<Slot itemId="0" itemPbURL="" name="Leg 2"/>
+			<Slot itemId="0" itemPbURL="" name="Prospero&apos;s Coin 1"/>
+			<Slot itemId="0" itemPbURL="" name="Prospero&apos;s Coin 2"/>
 			<SocketIdURL itemPbURL="" name="Jewel 32671" nodeId="32671"/>
 			<RuneSlot runeName="None" slotName="Helmet Rune #1"/>
 			<RuneSlot runeName="None" slotName="Body Armour Rune #1"/>
@@ -553,14 +556,14 @@ Implicits: 0
 			<Skill enabled="true" includeInFullDPS="false" label="Ghost Dance" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="true" set2="true" set3="false">
 				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="false" enabled="true" gemId="Metadata/Items/Gems/SkillGemGhostDance" level="20" nameSpec="Ghost Dance" quality="0" skillId="GhostDancePlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="GhostDance"/>
 			</Skill>
-			<Skill enabled="true" includeInFullDPS="nil" label="" mainActiveSkill="1" mainActiveSkillCalcs="nil" set1="true" set2="true" set3="true" source="Tree:38263">
-				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gems/SkillGemAscendancyDartTraps" level="20" nameSpec="Dart Traps" quality="0" skillId="ReleaseDartsPlayer" variantId="AscendancyReleaseDarts"/>
+			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="true" set2="true" set3="true" source="Tree:38263">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gems/SkillGemAscendancyDartTraps" level="20" nameSpec="Dart Traps" quality="0" skillId="ReleaseDartsPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="AscendancyReleaseDarts"/>
 			</Skill>
-			<Skill enabled="true" includeInFullDPS="nil" label="" mainActiveSkill="1" mainActiveSkillCalcs="nil" set1="true" set2="false" set3="false" slot="Weapon 1" source="Item:1:Ember Rod, Dueling Wand">
-				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemSpellslinger" level="18" nameSpec="Spellslinger" quality="0" skillId="MetaSpellslingerPlayer" variantId="Spellslinger"/>
+			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="true" set2="false" set3="false" slot="Weapon 1" source="Item:1:Ember Rod, Dueling Wand">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemSpellslinger" level="18" nameSpec="Spellslinger" quality="0" skillId="MetaSpellslingerPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="Spellslinger"/>
 			</Skill>
-			<Skill enabled="true" includeInFullDPS="nil" label="" mainActiveSkill="1" mainActiveSkillCalcs="nil" set1="false" set2="true" set3="false" slot="Weapon 1 Swap" source="Item:3:Rime Sceptre, Attuned Wand">
-				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemManaDrain" level="15" nameSpec="Mana Drain" quality="0" skillId="ManaDrainPlayer" variantId="ManaDrain"/>
+			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="false" set2="true" set3="false" slot="Weapon 1 Swap" source="Item:3:Rime Sceptre, Attuned Wand">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemManaDrain" level="15" nameSpec="Mana Drain" quality="0" skillId="ManaDrainPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="ManaDrain"/>
 			</Skill>
 		</SkillSet>
 	</Skills>

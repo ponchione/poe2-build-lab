@@ -3,7 +3,7 @@
   "input_format": "pob2_xml",
   "milestone": null,
   "upstream": {
-    "pob2_rev": "dcfa74d121b8c4763270b2524bf000428176a774",
+    "pob2_rev": "868135ae474ee4014a32e3bd6a4a1d7a6e1ad4e9",
     "skilltree_rev": "73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18",
     "luajit_rev": "2460b3ff93a1c955de3d62cfc825de7d68dc272e",
     "luautf8_rev": "1bb70d45208d4033dcc75efee968be70534dd3ab"
@@ -186,7 +186,6 @@
     "CurseEffectOnSelf": 100.0,
     "DamageReductionMax": 90.0,
     "DamageTakenOnBlock": 0.0,
-    "Darkness": 0.0,
     "DebuffExpirationModifier": 100.0,
     "DebuffExpirationRate": 0.0,
     "DeflectChance": 0.0,
@@ -323,7 +322,7 @@
     "FrenzyChargesMin": 0.0,
     "FrostShieldDamageMitigation": 0.0,
     "FrostShieldLife": 0.0,
-    "FullDPS": 2036.0630264545,
+    "FullDPS": 2631.6369905294,
     "FullDotDPS": 0.0,
     "FullLifePercentage": 100.0,
     "Gear:Armour": 1441.0,
@@ -505,6 +504,7 @@
     "MovementSpeedMod": 1.2,
     "MovementSpeedWhileUsingSkill": 0.36,
     "MovementSpeedWhileUsingSkillPercent": 30.0,
+    "Nightguard": 0.0,
     "NumberOfDamagingHits": 3.3446926355033,
     "NumberOfMitigatedDamagingHits": 3.3446926355033,
     "OffensiveWarcryEffect": 1.0,
@@ -586,7 +586,7 @@
     "ReqStrString": 137.0,
     "ReservationDPS": 0.0,
     "ReservationDpsMultiplier": 1.0,
-    "ReservedDarkness": 0.0,
+    "ReservedNightguard": 0.0,
     "SecondMinimalMaximumHitTaken": 8600.0,
     "SelfBleedDuration": 100.0,
     "SelfBleedEffect": 100.0,
@@ -689,7 +689,7 @@
     "TotemLightningResistTotal": 40.0,
     "Tribute": 0.0,
     "TwoAdditionalProjectiles": 0.0,
-    "UnreservedDarkness": 0.0,
+    "UnreservedNightguard": 0.0,
     "UntypedNotHitChance": 0.0,
     "UtilityFlaskChargeGen": 0.0,
     "VaalArcticArmourLife": 0.0,
@@ -738,9 +738,27 @@
     "totalTakenHit": 642.80944
   },
   "non_finite_outputs": {},
+  "skill_dps": [
+    {
+      "name": "Lightning Arrow",
+      "dps": 2033.6880264545,
+      "count": 1.0,
+      "trigger": null,
+      "skill_part": null,
+      "source": null
+    },
+    {
+      "name": "Cyclone",
+      "dps": 597.94896407491,
+      "count": 1.0,
+      "trigger": null,
+      "skill_part": null,
+      "source": null
+    }
+  ],
   "coverage_summary": {
     "total_passives": 85,
-    "passive_issues": 3,
+    "passive_issues": 2,
     "total_items": 17,
     "item_issues": 3,
     "total_gems": 10,

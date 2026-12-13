@@ -4,7 +4,7 @@
 [pob2]
 repo = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2.git"
 branch = "dev"
-rev = "dcfa74d121b8c4763270b2524bf000428176a774"
+rev = "868135ae474ee4014a32e3bd6a4a1d7a6e1ad4e9"
 
 [skilltree]
 repo = "https://github.com/grindinggear/poe2-skilltree-export.git"

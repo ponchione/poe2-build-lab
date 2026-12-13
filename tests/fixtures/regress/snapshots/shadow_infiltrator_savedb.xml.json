@@ -3,7 +3,7 @@
   "input_format": "pob2_xml",
   "milestone": null,
   "upstream": {
-    "pob2_rev": "dcfa74d121b8c4763270b2524bf000428176a774",
+    "pob2_rev": "868135ae474ee4014a32e3bd6a4a1d7a6e1ad4e9",
     "skilltree_rev": "73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18",
     "luajit_rev": "2460b3ff93a1c955de3d62cfc825de7d68dc272e",
     "luautf8_rev": "1bb70d45208d4033dcc75efee968be70534dd3ab"
@@ -226,7 +226,6 @@
     "CurseEffectOnSelf": 100.0,
     "DamageReductionMax": 90.0,
     "DamageTakenOnBlock": 0.0,
-    "Darkness": 0.0,
     "DebuffExpirationModifier": 100.0,
     "DebuffExpirationRate": 0.0,
     "DeflectChance": 0.0,
@@ -682,6 +681,7 @@
     "MovementSpeedMod": 1.261,
     "MovementSpeedWhileUsingSkill": 0.3783,
     "MovementSpeedWhileUsingSkillPercent": 30.0,
+    "Nightguard": 0.0,
     "NumberOfDamagingHits": 1.7544352800327,
     "NumberOfMitigatedDamagingHits": 1.7544352800327,
     "OffensiveWarcryEffect": 1.0,
@@ -779,7 +779,7 @@
     "ReqStrString": 0.0,
     "ReservationDPS": 0.0,
     "ReservationDpsMultiplier": 1.0,
-    "ReservedDarkness": 0.0,
+    "ReservedNightguard": 0.0,
     "SappedChance": 0.0,
     "ScaledDamageEffect": 1.0,
     "ScorchChance": 0.0,
@@ -894,7 +894,7 @@
     "TripleDamageChanceOnCrit": 0.0,
     "TripleDamageEffect": 0.0,
     "TwoAdditionalProjectiles": 10.0,
-    "UnreservedDarkness": 0.0,
+    "UnreservedNightguard": 0.0,
     "UntypedNotHitChance": 0.0,
     "UtilityFlaskChargeGen": 0.3,
     "VaalArcticArmourLife": 0.0,
@@ -948,6 +948,40 @@
     "totalTakenHit": 1892.599495
   },
   "non_finite_outputs": {},
+  "skill_dps": [
+    {
+      "name": "Ice Nova",
+      "dps": 1088.89176,
+      "count": 1.0,
+      "trigger": null,
+      "skill_part": null,
+      "source": null
+    },
+    {
+      "name": "Fireball",
+      "dps": 620.125,
+      "count": 1.0,
+      "trigger": null,
+      "skill_part": null,
+      "source": null
+    },
+    {
+      "name": "Spark",
+      "dps": 387.627152,
+      "count": 1.0,
+      "trigger": null,
+      "skill_part": null,
+      "source": null
+    },
+    {
+      "name": "Best Ignite DPS",
+      "dps": 18.984245473542,
+      "count": 1.0,
+      "trigger": null,
+      "skill_part": null,
+      "source": "Fireball"
+    }
+  ],
   "coverage_summary": {
     "total_passives": 104,
     "passive_issues": 10,

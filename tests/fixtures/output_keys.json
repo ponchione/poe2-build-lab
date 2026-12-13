@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream": {
-    "pob2_rev": "dcfa74d121b8c4763270b2524bf000428176a774",
+    "pob2_rev": "868135ae474ee4014a32e3bd6a4a1d7a6e1ad4e9",
     "skilltree_rev": "73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18",
     "luajit_rev": "2460b3ff93a1c955de3d62cfc825de7d68dc272e",
     "luautf8_rev": "1bb70d45208d4033dcc75efee968be70534dd3ab"
@@ -15,7 +15,7 @@
     "duelist_maa_triset:ws2",
     "duelist_maa_triset:ws3"
   ],
-  "total_keys": 974,
+  "total_keys": 973,
   "common_keys_count": 665,
   "guardrail_keys": {
     "pass4_survivability": [
@@ -113,8 +113,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "AccuracyHitChance": {
@@ -241,8 +240,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "AncestralEmpowermentCombinedDamageEffect": {
@@ -250,8 +248,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "AncestralEmpowermentDamageEffect": {
@@ -259,8 +256,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "AnyAegis": {
@@ -512,8 +508,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "AverageNotHitChance": {
@@ -730,8 +725,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "BleedChanceOnHit": {
@@ -739,8 +733,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "BlindAvoidChance": {
@@ -858,8 +851,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "BoostedAttackUptimeRatio": {
@@ -878,8 +870,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "BrutalCharges": {
@@ -920,8 +911,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "Chain": {
@@ -1024,8 +1014,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosCritMax": {
@@ -1033,8 +1022,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosCritMin": {
@@ -1042,8 +1030,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosDamageReduction": {
@@ -1172,8 +1159,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosLifeRecoup": {
@@ -1214,8 +1200,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosMaxBase": {
@@ -1223,8 +1208,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosMaxOnWeapon 1": {
@@ -1250,8 +1234,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosMinBase": {
@@ -1259,8 +1242,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosMinOnWeapon 1": {
@@ -1297,8 +1279,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosRecoupableDamageTaken": {
@@ -1402,8 +1383,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosStoredCritMax": {
@@ -1411,8 +1391,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosStoredCritMin": {
@@ -1420,8 +1399,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosStoredHitAvg": {
@@ -1429,8 +1407,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosStoredHitMax": {
@@ -1438,8 +1415,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosStoredHitMin": {
@@ -1447,8 +1423,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosSummedMaxBase": {
@@ -1456,8 +1431,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosSummedMinBase": {
@@ -1465,8 +1439,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChaosTakenDamage": {
@@ -1589,8 +1562,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ChillChanceOnHit": {
@@ -1598,8 +1570,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdAegis": {
@@ -1662,8 +1633,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdCritMax": {
@@ -1671,8 +1641,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdCritMin": {
@@ -1680,8 +1649,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdDamageReduction": {
@@ -1817,8 +1785,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdLifeRecoup": {
@@ -1859,8 +1826,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdMaxBase": {
@@ -1868,8 +1834,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdMaximumHitTaken": {
@@ -1888,8 +1853,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdMinBase": {
@@ -1897,8 +1861,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdMindOverMatter": {
@@ -2024,8 +1987,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdStoredCritMax": {
@@ -2033,8 +1995,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdStoredCritMin": {
@@ -2042,8 +2003,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdStoredHitAvg": {
@@ -2051,8 +2011,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdStoredHitMax": {
@@ -2060,8 +2019,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdStoredHitMin": {
@@ -2069,8 +2027,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdSummedMaxBase": {
@@ -2078,8 +2035,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdSummedMinBase": {
@@ -2087,8 +2043,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ColdTakenDamage": {
@@ -2283,8 +2238,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "CritExtraDamageReduction": {
@@ -2398,17 +2352,6 @@
       ]
     },
     "DamageTakenOnBlock": {
-      "value_type": "number",
-      "always_present": true,
-      "present_in": [
-        "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws1",
-        "duelist_maa_triset:ws2",
-        "duelist_maa_triset:ws3"
-      ]
-    },
-    "Darkness": {
       "value_type": "number",
       "always_present": true,
       "present_in": [
@@ -2560,8 +2503,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "DoubleDamageChanceOnCrit": {
@@ -2569,8 +2511,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "DoubleDamageEffect": {
@@ -2578,8 +2519,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "DpsMultiplier": {
@@ -2913,8 +2853,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnemyLifeRegen": {
@@ -2922,8 +2861,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnemyManaRegen": {
@@ -2931,8 +2869,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnemyMarkLimit": {
@@ -2951,8 +2888,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnemyStunThresholdMod": {
@@ -2960,8 +2896,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShield": {
@@ -2991,8 +2926,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechAmountAvg": {
@@ -3011,8 +2945,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechAmountCritMax": {
@@ -3020,8 +2953,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechAmountCritMin": {
@@ -3029,8 +2961,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechAmountHitAvg": {
@@ -3038,8 +2969,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechAmountHitMax": {
@@ -3047,8 +2977,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechAmountHitMin": {
@@ -3056,8 +2985,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechAmountInstant": {
@@ -3098,8 +3026,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechBaseMax": {
@@ -3107,8 +3034,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechBaseMin": {
@@ -3116,8 +3042,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechCritActiveChance": {
@@ -3125,8 +3050,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechDuration": {
@@ -3145,8 +3069,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechFromCold": {
@@ -3154,8 +3077,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechFromFire": {
@@ -3163,8 +3085,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechFromLightning": {
@@ -3172,8 +3093,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechFromPhysical": {
@@ -3181,8 +3101,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "EnergyShieldLeechGainPerHit": {
@@ -3682,8 +3601,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireCritMax": {
@@ -3691,8 +3609,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireCritMin": {
@@ -3700,8 +3617,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireDamageReduction": {
@@ -3837,8 +3753,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireLifeRecoup": {
@@ -3879,8 +3794,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireMaxBase": {
@@ -3888,8 +3802,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireMaximumHitTaken": {
@@ -3908,8 +3821,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireMinBase": {
@@ -3917,8 +3829,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireMindOverMatter": {
@@ -4044,8 +3955,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireStoredCritMax": {
@@ -4053,8 +3963,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireStoredCritMin": {
@@ -4062,8 +3971,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireStoredHitAvg": {
@@ -4071,8 +3979,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireStoredHitMax": {
@@ -4080,8 +3987,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireStoredHitMin": {
@@ -4089,8 +3995,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireSummedMaxBase": {
@@ -4098,8 +4003,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireSummedMinBase": {
@@ -4107,8 +4011,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FireTakenDamage": {
@@ -4215,8 +4118,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FlaskChargeGen": {
@@ -4291,8 +4193,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FreezeChanceOnHit": {
@@ -4300,24 +4201,21 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "FreezeColdMax": {
       "value_type": "number",
       "always_present": false,
       "present_in": [
-        "shadow_infiltrator_endgame:ws1",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws1"
       ]
     },
     "FreezeColdMin": {
       "value_type": "number",
       "always_present": false,
       "present_in": [
-        "shadow_infiltrator_endgame:ws1",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws1"
       ]
     },
     "FreezeDurationMod": {
@@ -4578,8 +4476,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "HeavyStunChaosMin": {
@@ -4587,8 +4484,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "HeavyStunFireMax": {
@@ -4596,8 +4492,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "HeavyStunFireMin": {
@@ -4605,8 +4500,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "HeavyStunLightningMax": {
@@ -4614,8 +4508,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "HeavyStunLightningMin": {
@@ -4623,8 +4516,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "HeavyStunPhysicalMax": {
@@ -4632,8 +4524,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "HeavyStunPhysicalMin": {
@@ -4641,8 +4532,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "HitChance": {
@@ -4679,8 +4569,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "IgniteChanceOnHit": {
@@ -4688,8 +4577,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "IgniteChancePerHit": {
@@ -4731,16 +4619,14 @@
       "value_type": "number",
       "always_present": false,
       "present_in": [
-        "shadow_infiltrator_endgame:ws1",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws1"
       ]
     },
     "IgniteFireMin": {
       "value_type": "number",
       "always_present": false,
       "present_in": [
-        "shadow_infiltrator_endgame:ws1",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws1"
       ]
     },
     "IgniteMagnitudeEffect": {
@@ -4812,8 +4698,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "InspirationCharges": {
@@ -4912,8 +4797,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "KnockbackChanceOnCrit": {
@@ -4921,8 +4805,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "KnockbackChanceOnHit": {
@@ -4930,8 +4813,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "Life": {
@@ -5046,8 +4928,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechAmountAvg": {
@@ -5066,8 +4947,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechAmountCritMax": {
@@ -5075,8 +4955,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechAmountCritMin": {
@@ -5084,8 +4963,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechAmountHitAvg": {
@@ -5093,8 +4971,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechAmountHitMax": {
@@ -5102,8 +4979,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechAmountHitMin": {
@@ -5111,8 +4987,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechAmountInstant": {
@@ -5153,8 +5028,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechBaseMax": {
@@ -5162,8 +5036,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechBaseMin": {
@@ -5171,8 +5044,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechCritActiveChance": {
@@ -5180,8 +5052,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechDuration": {
@@ -5200,8 +5071,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechFromCold": {
@@ -5209,8 +5079,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechFromFire": {
@@ -5218,8 +5087,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechFromLightning": {
@@ -5227,8 +5095,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechFromPhysical": {
@@ -5236,8 +5103,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LifeLeechGainPerHit": {
@@ -5668,8 +5534,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningCritMax": {
@@ -5677,8 +5542,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningCritMin": {
@@ -5686,8 +5550,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningDamageReduction": {
@@ -5816,8 +5679,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningLifeRecoup": {
@@ -5858,8 +5720,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningMaxBase": {
@@ -5867,8 +5728,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningMaxOnWeapon 1": {
@@ -5894,8 +5754,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningMinBase": {
@@ -5903,8 +5762,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningMinOnWeapon 1": {
@@ -6037,8 +5895,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningStoredCritMax": {
@@ -6046,8 +5903,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningStoredCritMin": {
@@ -6055,8 +5911,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningStoredHitAvg": {
@@ -6064,8 +5919,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningStoredHitMax": {
@@ -6073,8 +5927,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningStoredHitMin": {
@@ -6082,8 +5935,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningSummedMaxBase": {
@@ -6091,8 +5943,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningSummedMinBase": {
@@ -6100,8 +5951,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "LightningTakenDamage": {
@@ -6423,8 +6273,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechAmountAvg": {
@@ -6443,8 +6292,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechAmountCritMax": {
@@ -6452,8 +6300,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechAmountCritMin": {
@@ -6461,8 +6308,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechAmountHitAvg": {
@@ -6470,8 +6316,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechAmountHitMax": {
@@ -6479,8 +6324,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechAmountHitMin": {
@@ -6488,8 +6332,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechAmountInstant": {
@@ -6530,8 +6373,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechBaseMax": {
@@ -6539,8 +6381,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechBaseMin": {
@@ -6548,8 +6389,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechCritActiveChance": {
@@ -6557,8 +6397,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechDuration": {
@@ -6577,8 +6416,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechFromCold": {
@@ -6586,8 +6424,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechFromFire": {
@@ -6595,8 +6432,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechFromLightning": {
@@ -6604,8 +6440,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechFromPhysical": {
@@ -6613,8 +6448,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ManaLeechGainPerHit": {
@@ -7154,6 +6988,17 @@
         "duelist_maa_triset:ws2"
       ]
     },
+    "Nightguard": {
+      "value_type": "number",
+      "always_present": true,
+      "present_in": [
+        "shadow_infiltrator_endgame:ws1",
+        "shadow_infiltrator_endgame:ws2",
+        "duelist_maa_triset:ws1",
+        "duelist_maa_triset:ws2",
+        "duelist_maa_triset:ws3"
+      ]
+    },
     "NumberOfDamagingHits": {
       "value_type": "number",
       "always_present": true,
@@ -7255,8 +7100,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalCritMax": {
@@ -7264,8 +7108,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalCritMin": {
@@ -7273,8 +7116,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalDamageReduction": {
@@ -7308,13 +7150,6 @@
         "duelist_maa_triset:ws1",
         "duelist_maa_triset:ws2",
         "duelist_maa_triset:ws3"
-      ]
-    },
-    "PhysicalEffMult": {
-      "value_type": "number",
-      "always_present": false,
-      "present_in": [
-        "duelist_maa_triset:ws2"
       ]
     },
     "PhysicalEffectiveAppliedArmour": {
@@ -7410,8 +7245,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalLifeRecoup": {
@@ -7452,8 +7286,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalMaxBase": {
@@ -7461,8 +7294,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalMaxOnWeapon 1": {
@@ -7490,8 +7322,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalMinBase": {
@@ -7499,8 +7330,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalMinOnWeapon 1": {
@@ -7591,8 +7421,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalStoredCritMax": {
@@ -7600,8 +7429,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalStoredCritMin": {
@@ -7609,8 +7437,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalStoredHitAvg": {
@@ -7618,8 +7445,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalStoredHitMax": {
@@ -7627,8 +7453,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalStoredHitMin": {
@@ -7636,8 +7461,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalSummedMaxBase": {
@@ -7645,8 +7469,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalSummedMinBase": {
@@ -7654,8 +7477,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PhysicalTakenDamage": {
@@ -7797,8 +7619,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PoisonChanceOnHit": {
@@ -7806,8 +7627,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PowerCharges": {
@@ -7858,8 +7678,7 @@
       "value_type": "number",
       "always_present": false,
       "present_in": [
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "PreEffectiveCritChance": {
@@ -8213,7 +8032,7 @@
         "duelist_maa_triset:ws3"
       ]
     },
-    "ReservedDarkness": {
+    "ReservedNightguard": {
       "value_type": "number",
       "always_present": true,
       "present_in": [
@@ -8229,8 +8048,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ScaledDamageEffect": {
@@ -8238,8 +8056,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ScorchChance": {
@@ -8247,8 +8064,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "SecondMinimalMaximumHitTaken": {
@@ -8450,8 +8266,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ShockChanceOnHit": {
@@ -8459,8 +8274,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ShockDuration": {
@@ -8481,16 +8295,14 @@
       "value_type": "number",
       "always_present": false,
       "present_in": [
-        "shadow_infiltrator_endgame:ws1",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws1"
       ]
     },
     "ShockLightningMin": {
       "value_type": "number",
       "always_present": false,
       "present_in": [
-        "shadow_infiltrator_endgame:ws1",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws1"
       ]
     },
     "ShowBlockEffect": {
@@ -9243,8 +9055,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "TotalMin": {
@@ -9252,8 +9063,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "TotalNumberOfHits": {
@@ -9448,8 +9258,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "TripleDamageChanceOnCrit": {
@@ -9457,8 +9266,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "TripleDamageEffect": {
@@ -9466,8 +9274,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "TwoAdditionalProjectiles": {
@@ -9478,7 +9285,7 @@
         "duelist_maa_triset:ws1"
       ]
     },
-    "UnreservedDarkness": {
+    "UnreservedNightguard": {
       "value_type": "number",
       "always_present": true,
       "present_in": [
@@ -9785,8 +9592,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "anyRecoup": {
@@ -9805,8 +9611,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "ehpSectionAnySpecificTypes": {
@@ -9825,8 +9630,7 @@
       "always_present": false,
       "present_in": [
         "shadow_infiltrator_endgame:ws1",
-        "shadow_infiltrator_endgame:ws2",
-        "duelist_maa_triset:ws2"
+        "shadow_infiltrator_endgame:ws2"
       ]
     },
     "enemySkillTime": {

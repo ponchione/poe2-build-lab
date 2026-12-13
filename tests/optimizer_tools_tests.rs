@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use poe2lab::buildspec::{BuildSpec, GemSpec, ItemSpec, MilestoneContext, SkillGroup};
 use poe2lab::config::WorkspacePaths;
-use poe2lab::db::{CoverageOverallStatus, IndexDb, default_db_path};
+use poe2lab::db::{CoverageOverallStatus, IndexDb, SCHEMA_VERSION, default_db_path};
 use poe2lab::guardrails::{GuardrailsFile, MilestonesFile, OutputKeyRegistry};
 use poe2lab::optimizer::{
     AnointMetric, AnointOptions, ProbeCategory, SensitivityOptions, SensitivityProbe,
@@ -155,7 +155,10 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
     assert!(!fb_ids.contains("Metadata/Items/Gem/SupportGemAbidingHex"));
     // Conditional supports should be flagged via index.
     assert!(
-        fb_scan.compatible.iter().any(|s| s.conditional_padding && !s.conditional_lines.is_empty()),
+        fb_scan
+            .compatible
+            .iter()
+            .any(|s| s.conditional_padding && !s.conditional_lines.is_empty()),
         "expected at least one conditional-padding support flagged in Fireball scan"
     );
 
@@ -186,8 +189,8 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
         }],
         ..Default::default()
     };
-    let sniper_scan =
-        compatible_supports_for_group(&db, &sniper_group, None, true).expect("scan Skeletal Sniper");
+    let sniper_scan = compatible_supports_for_group(&db, &sniper_group, None, true)
+        .expect("scan Skeletal Sniper");
     let sniper_ids: BTreeSet<&str> = sniper_scan
         .compatible
         .iter()
@@ -246,8 +249,8 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
         ],
         ..Default::default()
     };
-    let coc_scan =
-        compatible_supports_for_group(&db, &coc_fb_group, None, true).expect("scan [CoC, Fireball]");
+    let coc_scan = compatible_supports_for_group(&db, &coc_fb_group, None, true)
+        .expect("scan [CoC, Fireball]");
     let coc_ids: BTreeSet<&str> = coc_scan
         .compatible
         .iter()
@@ -430,17 +433,22 @@ fn set0_leaf_branch_enumeration_only_emits_strictly_legal_moves() {
             let bset: BTreeSet<u32> = branch.node_ids.iter().copied().collect();
             trial.tree.nodes.retain(|n| !bset.contains(n));
             if ws == 1 {
-                trial.tree.weapon_set_1.extend(branch.node_ids.iter().copied());
+                trial
+                    .tree
+                    .weapon_set_1
+                    .extend(branch.node_ids.iter().copied());
             } else {
-                trial.tree.weapon_set_2.extend(branch.node_ids.iter().copied());
+                trial
+                    .tree
+                    .weapon_set_2
+                    .extend(branch.node_ids.iter().copied());
             }
             let trial_grants = EngineTreeGrants::infer_from_tree(&graph, &trial);
             let report = validate_tree(&graph, &trial, &ctx, &trial_grants);
             assert!(
                 report.legal,
                 "moving enumerated leaf branch {:?} to WS{ws} produced illegal tree: {:?}",
-                branch.node_ids,
-                report.violations
+                branch.node_ids, report.violations
             );
         }
     }
@@ -609,7 +617,10 @@ fn weapon_set_split_respects_legality_pass5_swap_safety_and_is_deterministic() {
     let base_leg = validate_tree(
         &graph,
         &tight,
-        &milestones.get("endgame").expect("endgame").to_milestone_context(),
+        &milestones
+            .get("endgame")
+            .expect("endgame")
+            .to_milestone_context(),
         &base_grants,
     );
     let tight_level = (base_leg
@@ -665,9 +676,21 @@ fn weapon_set_split_respects_legality_pass5_swap_safety_and_is_deterministic() {
     // Single-weapon-set build should cleanly skip without error or changes.
     let mut single_ws = shadow.clone();
     let removed_ws2: BTreeSet<u32> = single_ws.tree.weapon_set_2.drain(..).collect();
-    single_ws.tree.attributes.str.retain(|n| !removed_ws2.contains(n));
-    single_ws.tree.attributes.dex.retain(|n| !removed_ws2.contains(n));
-    single_ws.tree.attributes.int.retain(|n| !removed_ws2.contains(n));
+    single_ws
+        .tree
+        .attributes
+        .str
+        .retain(|n| !removed_ws2.contains(n));
+    single_ws
+        .tree
+        .attributes
+        .dex
+        .retain(|n| !removed_ws2.contains(n));
+    single_ws
+        .tree
+        .attributes
+        .int
+        .retain(|n| !removed_ws2.contains(n));
     single_ws.items.retain(|it| {
         !matches!(
             it.slot.as_deref(),
@@ -920,9 +943,7 @@ fn anoint_proposer_ranks_unallocated_notables_with_valid_recipes_and_tier_c_pari
     assert!(
         tc.verified,
         "top anoint '{}' ({}) failed Tier C Amulet verification: {:?}",
-        tc.name,
-        tc.node_id,
-        tc.note
+        tc.name, tc.node_id, tc.note
     );
     let tc_full = tc.tier_c_full_dps.expect("tier_c_full_dps");
     let tier_a_full = top.full_dps.candidate;
@@ -949,8 +970,15 @@ fn anoint_proposer_ranks_unallocated_notables_with_valid_recipes_and_tier_c_pari
         verify_top_with_tier_c: false,
         ..Default::default()
     };
-    let re_report = propose_anoints(&mut sup, &db, &keys, &milestones, &pre_anointed, &subset_opts)
-        .expect("re-propose anoints over pre-anointed amulet");
+    let re_report = propose_anoints(
+        &mut sup,
+        &db,
+        &keys,
+        &milestones,
+        &pre_anointed,
+        &subset_opts,
+    )
+    .expect("re-propose anoints over pre-anointed amulet");
     assert!(
         re_report.existing_anoint_node_ids.contains(&second.node_id),
         "expected existing amulet anoint {} to be detected",
@@ -1018,7 +1046,9 @@ fn anoint_proposer_handles_utf8_enchant_and_clipboard_anoints_without_double_ano
         .iter_mut()
         .find(|it| it.slot.as_deref() == Some("Amulet"))
         .expect("amulet");
-    amulet_ench.raw = amulet_ench.raw.replace("Dusk Pendant", "aaaaaaaaaéxx Pendant");
+    amulet_ench.raw = amulet_ench
+        .raw
+        .replace("Dusk Pendant", "aaaaaaaaaéxx Pendant");
     amulet_ench.raw = apply_anoint_line_to_item_raw(&amulet_ench.raw, &second.name);
     assert!(
         amulet_ench
@@ -1139,7 +1169,9 @@ fn support_ranker_ranks_legal_supports_via_tier_b_with_resource_and_conditional_
     for cond in fb_scan
         .compatible
         .iter()
-        .filter(|c| c.conditional_padding && c.gem_id != "Metadata/Items/Gem/SupportGemBoneShrapnel")
+        .filter(|c| {
+            c.conditional_padding && c.gem_id != "Metadata/Items/Gem/SupportGemBoneShrapnel"
+        })
         .take(3)
     {
         if !selected.contains(&cond.gem_id) {
@@ -1235,10 +1267,7 @@ fn support_ranker_ranks_legal_supports_via_tier_b_with_resource_and_conditional_
         myst2.spirit_cost_delta
     );
 
-    // 3. Verify resilience when an upstream PoB2 Lua bug triggers on a support (Bone Shrapnel
-    //    hits nil corpseExplosionLifeMultiplier in CalcOffence.lua:2564): supervisor poisons,
-    //    recovers, records the error in `skipped_errors`, and still ranks the remaining supports.
-    let recovery_opts = SupportRankOptions {
+    let bone_opts = SupportRankOptions {
         group_index: 1,
         metric: SupportRankMetric::CombinedDps,
         top_n: 5,
@@ -1248,8 +1277,79 @@ fn support_ranker_ranks_legal_supports_via_tier_b_with_resource_and_conditional_
         ]),
         ..Default::default()
     };
-    let rec_rep = rank_supports(&mut sup, &db, &keys, &milestones, &shadow, &recovery_opts)
-        .expect("rank_supports recovers from upstream PoB2 crash");
+    let bone_rep = rank_supports(&mut sup, &db, &keys, &milestones, &shadow, &bone_opts)
+        .expect("rank_supports evaluates Bone Shrapnel cleanly after upstream fix");
+    assert!(
+        bone_rep.skipped_errors.is_empty(),
+        "expected zero skipped_errors for Bone Shrapnel, got {:?}",
+        bone_rep.skipped_errors
+    );
+    assert_eq!(bone_rep.rankings.len(), 2);
+
+    let recovery_dir = tempfile::tempdir().expect("tempdir for recovery db");
+    let recovery_db_path = recovery_dir.path().join("recovery.db");
+    {
+        let mut rdb = IndexDb::create_fresh_for_ingest(&recovery_db_path).expect("create temp db");
+        rdb.connection()
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
+                [SCHEMA_VERSION],
+            )
+            .expect("insert schema_version");
+        for (kind, id) in [
+            ("gem", "Metadata/Items/Gem/SkillGemFireball"),
+            (
+                "support",
+                "Metadata/Items/Gems/SupportGemControlledDestruction",
+            ),
+            ("support", "Metadata/Items/Gems/SupportGemElementalFocus"),
+        ] {
+            if let Some(row) = db.get_entity(kind, id, "").expect("fetch real entity") {
+                rdb.connection_mut()
+                    .execute(
+                        "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        rusqlite::params![
+                            row.kind,
+                            row.id,
+                            row.name,
+                            row.scope,
+                            row.json.to_string(),
+                        ],
+                    )
+                    .expect("insert real entity");
+            }
+        }
+        rdb.connection_mut()
+            .execute(
+                "INSERT INTO entities (kind, id, name, scope, json) VALUES ('support', ?1, 'Synthetic Broken Support', '', ?2)",
+                rusqlite::params![
+                    "Metadata/Items/Gems/SupportGemSyntheticInvalid",
+                    r#"{"id":"Metadata/Items/Gems/SupportGemSyntheticInvalid","pob_id":"Metadata/Items/Gems/SupportGemSyntheticInvalid","granted_effect_id":"SupportSyntheticInvalid","name":"Synthetic Broken Support","natural_max_level":1,"require_skill_types":[],"exclude_skill_types":[],"add_skill_types":[],"description":""}"#,
+                ],
+            )
+            .expect("insert synthetic broken support");
+        rdb.finalize_for_rename().expect("finalize recovery db");
+    }
+    let recovery_db = IndexDb::open_readonly(&recovery_db_path).expect("open recovery db");
+    let recovery_opts = SupportRankOptions {
+        group_index: 1,
+        metric: SupportRankMetric::CombinedDps,
+        top_n: 5,
+        candidate_support_ids: Some(vec![
+            "Metadata/Items/Gems/SupportGemSyntheticInvalid".to_string(),
+            "Metadata/Items/Gems/SupportGemElementalFocus".to_string(),
+        ]),
+        ..Default::default()
+    };
+    let rec_rep = rank_supports(
+        &mut sup,
+        &recovery_db,
+        &keys,
+        &milestones,
+        &shadow,
+        &recovery_opts,
+    )
+    .expect("rank_supports recovers from worker SwapGem error");
     assert_eq!(rec_rep.skipped_errors.len(), 1);
     assert_eq!(rec_rep.rankings.len(), 1);
     assert_eq!(
@@ -1452,7 +1552,9 @@ fn sensitivity_report_produces_reproducible_weights_with_clean_probe_parsing() {
 
     // 3. Verify empty Belt slot works cleanly via distortion-free `extra_mods` probes.
     let mut no_belt = shadow.clone();
-    no_belt.items.retain(|it| it.slot.as_deref() != Some("Belt"));
+    no_belt
+        .items
+        .retain(|it| it.slot.as_deref() != Some("Belt"));
     let empty_carrier_rep = run_sensitivity_report(&mut sup, &keys, &milestones, &no_belt, &opts)
         .expect("sensitivity report with empty Belt slot");
     assert_eq!(empty_carrier_rep.carrier_slot, "extra_mods");
@@ -1543,7 +1645,9 @@ Mirrored
 
     // Case 1: Ingenuity in Belt (must not scale +100 Armour to +130/+160).
     let mut ing_spec = shadow.clone();
-    ing_spec.items.retain(|it| it.slot.as_deref() != Some("Belt"));
+    ing_spec
+        .items
+        .retain(|it| it.slot.as_deref() != Some("Belt"));
     ing_spec.items.push(ItemSpec {
         key: "ingenuity-belt".to_string(),
         slot: Some("Belt".to_string()),
@@ -1565,7 +1669,9 @@ Mirrored
 
     // Case 2: Kalandra's Touch in Ring 2 (must not double +100 Armour to +200).
     let mut kal_spec = shadow.clone();
-    kal_spec.items.retain(|it| it.slot.as_deref() != Some("Ring 2"));
+    kal_spec
+        .items
+        .retain(|it| it.slot.as_deref() != Some("Ring 2"));
     kal_spec.items.push(ItemSpec {
         key: "kalandra-ring".to_string(),
         slot: Some("Ring 2".to_string()),
