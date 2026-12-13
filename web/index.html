@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>poe2-build-lab · Conquerors of Wraeclast 1.0 Workbench</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <div id="header-mount"></div>
+
+      <main class="workspace-grid">
+        <section class="tree-pane" aria-label="Passive Skill Tree Canvas">
+          <div id="tree-mount" class="tree-mount"></div>
+          <div id="empty-state-mount" class="empty-overlay hidden"></div>
+        </section>
+
+        <aside class="inspector-dock" aria-label="Build Inspector Workbench">
+          <nav class="inspector-tabs" role="tablist" aria-label="Workbench Panels">
+            <button type="button" class="tab-btn active" data-workbench-tab="stats" role="tab" aria-selected="true">Stats &amp; Audit</button>
+            <button type="button" class="tab-btn" data-workbench-tab="skills" role="tab" aria-selected="false">Skills &amp; Gear</button>
+            <button type="button" class="tab-btn" data-workbench-tab="copilot" role="tab" aria-selected="false">Co-Pilot</button>
+            <button type="button" class="tab-btn" data-workbench-tab="explorer" role="tab" aria-selected="false">Explorer</button>
+          </nav>
+
+          <div class="inspector-body">
+            <div id="panel-stats" class="tab-panel" data-tab-panel="stats" role="tabpanel"></div>
+            <div id="panel-skills" class="tab-panel hidden" data-tab-panel="skills" role="tabpanel"></div>
+            <div id="panel-copilot" class="tab-panel hidden" data-tab-panel="copilot" role="tabpanel"></div>
+            <div id="panel-explorer" class="tab-panel hidden" data-tab-panel="explorer" role="tabpanel"></div>
+          </div>
+        </aside>
+      </main>
+
+      <div id="toast-mount" class="toast-stack" aria-live="polite"></div>
+    </div>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
