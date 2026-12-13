@@ -23,6 +23,25 @@ pub struct RepoPin {
     pub rev: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamPins {
+    pub pob2_rev: String,
+    pub skilltree_rev: String,
+    pub luajit_rev: String,
+    pub luautf8_rev: String,
+}
+
+impl UpstreamPins {
+    pub fn from_lock(lock: &VendorLock) -> Self {
+        Self {
+            pob2_rev: lock.pob2.rev.clone(),
+            skilltree_rev: lock.skilltree.rev.clone(),
+            luajit_rev: lock.luajit.rev.clone(),
+            luautf8_rev: lock.luautf8.rev.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeManifest {
     pub luajit_rev: String,
@@ -319,5 +338,36 @@ pub fn discover_wsl_build_planner_dir() -> WslBuildPlannerDiscovery {
         selected,
         build_planner_exists,
         error: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_pins_from_lock_preserves_all_revisions() {
+        let pin = |rev: &str| RepoPin {
+            repo: "https://example.invalid/repo.git".to_string(),
+            branch: Some("main".to_string()),
+            tag: None,
+            rev: rev.to_string(),
+        };
+        let lock = VendorLock {
+            pob2: pin("pob2-sha-111"),
+            skilltree: pin("tree-sha-222"),
+            luajit: pin("luajit-sha-333"),
+            luautf8: pin("utf8-sha-444"),
+        };
+
+        let pins = UpstreamPins::from_lock(&lock);
+        assert_eq!(pins.pob2_rev, "pob2-sha-111");
+        assert_eq!(pins.skilltree_rev, "tree-sha-222");
+        assert_eq!(pins.luajit_rev, "luajit-sha-333");
+        assert_eq!(pins.luautf8_rev, "utf8-sha-444");
+
+        let json = serde_json::to_string(&pins).expect("serialize UpstreamPins");
+        let parsed: UpstreamPins = serde_json::from_str(&json).expect("deserialize UpstreamPins");
+        assert_eq!(parsed, pins);
     }
 }

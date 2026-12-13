@@ -94,11 +94,8 @@ pub fn run_pass2_config(
     let mut findings: Vec<AuditFinding> = Vec::new();
     let min_uptime = profile.config.headline_min_uptime;
 
-    // 1. Load lawful quest option choices from `data/poe2.db`.
     let quest_options = load_quest_options_from_db(db)?;
 
-    // 2. Reject custom config mods (from PoB2 applied_state AND preserved spec.custom_modifier_blocks)
-    //    unless explicitly allowed by profile (H5).
     let mut custom_mods: Vec<String> = Vec::new();
     for cm in &applied_state.custom_mods {
         let trimmed = cm.trim();
@@ -126,7 +123,6 @@ pub fn run_pass2_config(
         ));
     }
 
-    // 3. Validate all declared `uptime_claims` (unique var, uptime range, source present & enabled).
     let mut var_counts: BTreeMap<String, usize> = BTreeMap::new();
     for claim in &spec.uptime_claims {
         *var_counts.entry(claim.var.trim().to_string()).or_insert(0) += 1;
@@ -148,7 +144,8 @@ pub fn run_pass2_config(
                 "uptime_claims entry has an empty config var name",
             ));
         }
-        let is_duplicate_occurrence = var_non_empty && !seen_claim_vars.insert(trimmed_var.to_string());
+        let is_duplicate_occurrence =
+            var_non_empty && !seen_claim_vars.insert(trimmed_var.to_string());
         if is_duplicate_occurrence {
             findings.push(AuditFinding::error(
                 2,
@@ -209,13 +206,12 @@ pub fn run_pass2_config(
         });
     }
 
-    // 4. Inspect every non-default config key from PoB2 applied_state AND explicit `spec.config`.
-    let mut all_checked_keys: BTreeSet<String> = applied_state.non_default_config.keys().cloned().collect();
+    let mut all_checked_keys: BTreeSet<String> =
+        applied_state.non_default_config.keys().cloned().collect();
     all_checked_keys.extend(spec.config.keys().cloned());
 
     let mut unclaimed_config_keys: Vec<String> = Vec::new();
     for key in &all_checked_keys {
-        // 4a. Milestone baseline keys.
         if key == "resistancePenalty" {
             if let Some(applied) = applied_state.non_default_config.get(key)
                 && !pob_value_matches_i64(applied, i64::from(milestone.resistance_penalty))
@@ -290,7 +286,6 @@ pub fn run_pass2_config(
             continue;
         }
 
-        // 4b. Lawful quest option rewards (verified against `data/poe2.db` and `milestone.act`).
         if let Some(qopt) = quest_options.get(key) {
             let chosen = applied_state
                 .non_default_config
@@ -333,9 +328,6 @@ pub fn run_pass2_config(
             continue;
         }
 
-        // 4c. Any other non-default config key MUST be backed by a valid uptime_claim.
-        // Skip keys that only appeared in `spec.config` with a falsy/default value and were NOT
-        // reported as non-default by PoB2.
         let is_non_default_in_pob = applied_state.non_default_config.contains_key(key);
         let is_explicit_non_false = spec.config.get(key).is_some_and(|v| !is_falsy_spec_val(v));
         if !is_non_default_in_pob && !is_explicit_non_false {
@@ -360,12 +352,10 @@ pub fn run_pass2_config(
                 ),
             ));
         } else if !valid_claims_by_var.contains_key(key) {
-            // Invalid source / invalid uptime was already recorded above.
             unclaimed_config_keys.push(key.clone());
         }
     }
 
-    // 5. Check every active Flask / Charm toggle (`item.active == true`).
     let mut unclaimed_flask_or_charm_slots: Vec<String> = Vec::new();
     let mut burst_only_item_keys: BTreeSet<String> = BTreeSet::new();
 
@@ -403,7 +393,6 @@ pub fn run_pass2_config(
         }
     }
 
-    // 6. Build headline-only spec if any valid claim is burst-only (`uptime < headline_min_uptime`).
     let has_burst_separation = !burst_only_vars.is_empty() || !burst_only_item_keys.is_empty();
     let headline_spec_override = if has_burst_separation {
         let mut headline_spec = spec.clone();
@@ -433,7 +422,6 @@ pub fn run_pass2_config(
         None
     };
 
-    // 7. Collect conditional supports and passives for review via `data/poe2.db`.
     let conditional_review = collect_conditional_review(spec, graph, db)?;
 
     let passed = findings
@@ -528,9 +516,10 @@ pub(crate) fn verify_claim_source(
                     }
                     let id_matches = !gem.id.is_empty()
                         && valid_ids.iter().any(|id| id.eq_ignore_ascii_case(&gem.id));
-                    let skill_id_matches = gem.skill_id.as_deref().is_some_and(|sid| {
-                        valid_ids.iter().any(|id| id.eq_ignore_ascii_case(sid))
-                    });
+                    let skill_id_matches = gem
+                        .skill_id
+                        .as_deref()
+                        .is_some_and(|sid| valid_ids.iter().any(|id| id.eq_ignore_ascii_case(sid)));
                     if id_matches || skill_id_matches {
                         return Ok(true);
                     }
@@ -570,7 +559,6 @@ pub(crate) fn verify_claim_source(
                     return Ok(true);
                 }
             }
-            // Also check item-granted passives ("Allocates <Name>").
             let alloc_phrase = format!("allocates {}", target.to_ascii_lowercase());
             for item in &spec.items {
                 if item.slot.as_deref().is_some_and(|s| !s.is_empty())
@@ -631,9 +619,9 @@ fn claim_matches_item(claim: &UptimeClaim, item_key: &str, slot: &str) -> bool {
 
 fn is_claim_for_flask_or_charm(spec: &BuildSpec, claim: &UptimeClaim) -> bool {
     spec.items.iter().any(|item| {
-        item.slot
-            .as_deref()
-            .is_some_and(|slot| is_flask_or_charm_slot(slot) && claim_matches_item(claim, &item.key, slot))
+        item.slot.as_deref().is_some_and(|slot| {
+            is_flask_or_charm_slot(slot) && claim_matches_item(claim, &item.key, slot)
+        })
     })
 }
 
@@ -644,7 +632,6 @@ fn collect_conditional_review(
 ) -> Result<Vec<ConditionalEntityReview>> {
     let mut out: Vec<ConditionalEntityReview> = Vec::new();
 
-    // 1. Inspect allocated passives in class/ascendancy resolved scope.
     let mut passive_ids: BTreeSet<u32> = BTreeSet::new();
     passive_ids.extend(spec.tree.nodes.iter().copied());
     passive_ids.extend(spec.tree.weapon_set_1.iter().copied());
@@ -657,7 +644,6 @@ fn collect_conditional_review(
         Some(spec.character.ascendancy.as_str())
     };
     for nid in passive_ids {
-        // Prefer inspect_node from db to reflect class overridePairs and exact DB stats.
         let nid_str = nid.to_string();
         let (name, stats) = match db.inspect_node(&nid_str, cls_scope) {
             Ok(insp) => (insp.name, insp.stats),
@@ -691,7 +677,6 @@ fn collect_conditional_review(
         }
     }
 
-    // 2. Inspect enabled support gems via `data/poe2.db`.
     let mut seen_supports: BTreeSet<String> = BTreeSet::new();
     for group in &spec.skills {
         if !group.enabled {
@@ -703,7 +688,10 @@ fn collect_conditional_review(
             }
             if let Some(row) = db.get_entity("support", &gem.id, "")? {
                 let mut lines: Vec<String> = Vec::new();
-                if let Some(desc) = row.json.get("description").and_then(serde_json::Value::as_str)
+                if let Some(desc) = row
+                    .json
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
                     && is_conditional_stat_line(desc)
                 {
                     lines.push(desc.to_string());

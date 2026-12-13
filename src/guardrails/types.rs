@@ -183,7 +183,9 @@ pub fn detect_staged_channel_dps_inflation(
 }
 
 /// Convenience wrapper over [`EvalOutput`] for [`detect_staged_channel_dps_inflation`].
-pub fn detect_staged_channel_dps_from_eval(eval: &EvalOutput) -> Option<StagedChannelDpsDiagnostic> {
+pub fn detect_staged_channel_dps_from_eval(
+    eval: &EvalOutput,
+) -> Option<StagedChannelDpsDiagnostic> {
     detect_staged_channel_dps_inflation(
         eval.get_f64("ChannelTime"),
         eval.get_f64("Speed"),
@@ -268,7 +270,11 @@ pub fn parse_raw_item_header(raw: &str) -> (String, Option<String>, Option<Strin
     match name_lines.len() {
         0 => (rarity, None, None),
         1 => (rarity, None, Some(name_lines[0].clone())),
-        _ => (rarity, Some(name_lines[0].clone()), Some(name_lines[1].clone())),
+        _ => (
+            rarity,
+            Some(name_lines[0].clone()),
+            Some(name_lines[1].clone()),
+        ),
     }
 }
 

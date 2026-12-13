@@ -400,9 +400,8 @@ impl IndexDb {
 
         // 1. Exact ID lookup (handles queries like `50042` or `Metadata/Items/Gem/SkillGemFireball`).
         {
-            let mut sql = String::from(
-                "SELECT kind, id, name, scope, json FROM entities WHERE id = ?1",
-            );
+            let mut sql =
+                String::from("SELECT kind, id, name, scope, json FROM entities WHERE id = ?1");
             let mut bind: Vec<rusqlite::types::Value> =
                 vec![rusqlite::types::Value::Text(query_trimmed.to_string())];
             if let Some(ref k) = kind {
@@ -434,17 +433,11 @@ impl IndexDb {
                 let (ekind, eid, ename, escope, json_str) = row?;
                 let key = (ekind.clone(), eid.clone(), escope.clone());
                 if seen.insert(key) {
-                    let json_val: JsonValue = serde_json::from_str(&json_str).with_context(|| {
-                        format!("invalid JSON payload for {ekind}:{eid}:{escope}")
-                    })?;
-                    hits.push(self.build_query_hit(
-                        ekind,
-                        eid,
-                        ename,
-                        escope,
-                        1000.0,
-                        &json_val,
-                    )?);
+                    let json_val: JsonValue =
+                        serde_json::from_str(&json_str).with_context(|| {
+                            format!("invalid JSON payload for {ekind}:{eid}:{escope}")
+                        })?;
+                    hits.push(self.build_query_hit(ekind, eid, ename, escope, 1000.0, &json_val)?);
                 }
             }
         }
@@ -514,9 +507,10 @@ impl IndexDb {
                 let (ekind, eid, ename, escope, json_str, score) = row?;
                 let key = (ekind.clone(), eid.clone(), escope.clone());
                 if seen.insert(key) {
-                    let json_val: JsonValue = serde_json::from_str(&json_str).with_context(|| {
-                        format!("invalid JSON payload for {ekind}:{eid}:{escope}")
-                    })?;
+                    let json_val: JsonValue =
+                        serde_json::from_str(&json_str).with_context(|| {
+                            format!("invalid JSON payload for {ekind}:{eid}:{escope}")
+                        })?;
                     hits.push(self.build_query_hit(ekind, eid, ename, escope, score, &json_val)?);
                 }
             }
@@ -650,11 +644,8 @@ impl IndexDb {
                 let base = self
                     .get_entity("passive", &id_str, "")?
                     .ok_or_else(|| anyhow::anyhow!("passive node {parsed_id} not found"))?;
-                let effective = self.resolve_effective_passive(
-                    &id_str,
-                    &base,
-                    resolved_class.as_ref(),
-                )?;
+                let effective =
+                    self.resolve_effective_passive(&id_str, &base, resolved_class.as_ref())?;
                 (parsed_id, effective, base, Vec::new())
             } else {
                 self.resolve_passive_by_name(trimmed, resolved_class.as_ref())?
@@ -692,11 +683,8 @@ impl IndexDb {
         for nbr_id in neighbor_ids {
             let nbr_str = nbr_id.to_string();
             if let Some(nbr_base) = self.get_entity("passive", &nbr_str, "")? {
-                let nbr_eff = self.resolve_effective_passive(
-                    &nbr_str,
-                    &nbr_base,
-                    resolved_class.as_ref(),
-                )?;
+                let nbr_eff =
+                    self.resolve_effective_passive(&nbr_str, &nbr_base, resolved_class.as_ref())?;
                 let nbr_kind = nbr_eff
                     .json
                     .as_object()
@@ -746,8 +734,14 @@ impl IndexDb {
             .get("coverage_summary")
             .and_then(JsonValue::as_object)
             .map(|cs| NodeCoverageFlags {
-                unknown: cs.get("unknown").and_then(JsonValue::as_bool).unwrap_or(false),
-                extra: cs.get("extra").and_then(JsonValue::as_bool).unwrap_or(false),
+                unknown: cs
+                    .get("unknown")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+                extra: cs
+                    .get("extra")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
             })
             .unwrap_or(NodeCoverageFlags {
                 unknown: coverage_counts.none > 0,
@@ -897,8 +891,7 @@ impl IndexDb {
                 };
                 let effective = self.resolve_effective_passive(&row.id, &base, Some(cs))?;
                 let effective_name_matches = effective.name.eq_ignore_ascii_case(name_query);
-                let compat_rank =
-                    passive_class_compat_rank(&effective, cs, base_asc_id.as_deref());
+                let compat_rank = passive_class_compat_rank(&effective, cs, base_asc_id.as_deref());
                 candidates.insert(nid, (effective_name_matches, compat_rank, effective, base));
             }
 
@@ -1079,9 +1072,7 @@ impl IndexDb {
                 scope,
                 scope_kind: obj.and_then(|o| json_str_val(o, "scope_kind")),
                 name,
-                stats: obj
-                    .map(extract_passive_clean_stats)
-                    .unwrap_or_default(),
+                stats: obj.map(extract_passive_clean_stats).unwrap_or_default(),
                 override_skill: obj.and_then(|o| json_u32(o, "override_skill")),
             });
         }
@@ -1307,7 +1298,9 @@ fn passive_class_compat_rank(
 
     if let Some(req_asc) = class_scope.ascendancy_id.as_deref() {
         if effective.scope.eq_ignore_ascii_case(req_asc)
-            || effective.scope.eq_ignore_ascii_case(&class_scope.class_name)
+            || effective
+                .scope
+                .eq_ignore_ascii_case(&class_scope.class_name)
             || node_asc.is_some_and(|a| a.eq_ignore_ascii_case(req_asc))
         {
             0
@@ -1321,7 +1314,10 @@ fn passive_class_compat_rank(
         } else {
             3
         }
-    } else if effective.scope.eq_ignore_ascii_case(&class_scope.class_name) {
+    } else if effective
+        .scope
+        .eq_ignore_ascii_case(&class_scope.class_name)
+    {
         0
     } else if node_asc.is_none()
         || node_asc_cls.is_some_and(|c| c.eq_ignore_ascii_case(&class_scope.class_name))
@@ -1634,7 +1630,10 @@ fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonValue {
 
     match kind {
         "passive" => {
-            meta.insert("passive_kind".to_string(), json!(classify_passive_kind(obj)));
+            meta.insert(
+                "passive_kind".to_string(),
+                json!(classify_passive_kind(obj)),
+            );
             copy_if_present(&mut meta, "skill", "node_id");
             copy_if_present(&mut meta, "id", "ggg_id");
             copy_if_present(&mut meta, "ascendancyId", "ascendancy_id");

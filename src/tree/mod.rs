@@ -7,8 +7,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{InputFormat, load_buildspec_input};
-use crate::config::WorkspacePaths;
-use crate::eval::UpstreamPins;
+use crate::config::{UpstreamPins, WorkspacePaths};
 
 pub use graph::{
     AscendancyTreeInfo, ClassTreeInfo, GraphStats, PassiveGraph, PassiveNode, SkillOverride,
@@ -55,7 +54,12 @@ pub fn check_tree(
     let loaded = load_buildspec_input(input, milestone, Some(paths))?;
     let engine_grants =
         EngineTreeGrants::infer_from_tree_with_strict(graph, &loaded.spec, strict_ws_pool);
-    let report = validate_tree(graph, &loaded.spec, &loaded.milestone_context, &engine_grants);
+    let report = validate_tree(
+        graph,
+        &loaded.spec,
+        &loaded.milestone_context,
+        &engine_grants,
+    );
     Ok(CheckTreeCliReport {
         input: loaded.source,
         input_format: loaded.format,

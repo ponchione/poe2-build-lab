@@ -61,7 +61,6 @@ pub fn run_pass1_coverage(
     let mut engine_limits_hit: Vec<String> = Vec::new();
     let mut engine_unverified = false;
 
-    // Collect allocated passive IDs (including implied class/ascendancy start).
     let mut allocated_passives: BTreeSet<u32> = BTreeSet::new();
     allocated_passives.extend(spec.tree.nodes.iter().copied());
     allocated_passives.extend(spec.tree.weapon_set_1.iter().copied());
@@ -76,7 +75,6 @@ pub fn run_pass1_coverage(
         }
     }
 
-    // 1. Check each declared `core_mechanics` entry against runtime coverage.
     for entry in &spec.meta.core_mechanics {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
@@ -90,7 +88,6 @@ pub fn run_pass1_coverage(
             "gem" | "support" => check_core_gem(trimmed, &kind, &target, spec, coverage, db)?,
             "item" | "unique" => check_core_item(trimmed, &kind, &target, spec, coverage),
             _ => {
-                // Unprefixed: try passive numeric ID or name first, then gem, then item.
                 if target.parse::<u32>().is_ok() {
                     check_core_passive(trimmed, &target, spec, &allocated_passives, coverage, graph)
                 } else {
@@ -105,8 +102,7 @@ pub fn run_pass1_coverage(
                     if passive_chk.present_in_build {
                         passive_chk
                     } else {
-                        let gem_chk =
-                            check_core_gem(trimmed, "gem", &target, spec, coverage, db)?;
+                        let gem_chk = check_core_gem(trimmed, "gem", &target, spec, coverage, db)?;
                         if gem_chk.present_in_build {
                             gem_chk
                         } else {
@@ -157,15 +153,12 @@ pub fn run_pass1_coverage(
         core_checks.push(check);
     }
 
-    // 2. Check known PoB2 engine limits (§2.4, §8 Q13).
-    // 2a. Charms capped at 3 (CalcPerform.lua:1836; slots Charm 1..3 only).
     if let Some(msg) = check_charm_limit_violation(spec) {
         engine_unverified = true;
         engine_limits_hit.push(msg.clone());
         findings.push(AuditFinding::error(1, "ENGINE_LIMIT_CHARMS_OVER_3", msg));
     }
 
-    // 2b. Timeless jewels (§8 Q13: Inflate is disabled headless and lookup tables are absent).
     let timeless_unique_names = load_timeless_unique_names(db)?;
     for item in &spec.items {
         let is_equipped_or_socketed = item.slot.as_deref().is_some_and(|s| !s.is_empty())
@@ -182,9 +175,7 @@ pub fn run_pass1_coverage(
             .is_some_and(|t| timeless_unique_names.contains(&t.to_ascii_lowercase()));
         if is_timeless_base || is_timeless_unique {
             engine_unverified = true;
-            let label = title
-                .or(base)
-                .unwrap_or_else(|| item.key.clone());
+            let label = title.or(base).unwrap_or_else(|| item.key.clone());
             let msg = format!(
                 "item '{}' ({label}) is a Timeless Jewel, which cannot be verified headless (§8 Q13)",
                 item.key
@@ -194,7 +185,6 @@ pub fn run_pass1_coverage(
         }
     }
 
-    // 3. Surface non-core unparsed/partial lines transparently as informational findings.
     if !coverage.passives.is_empty() || !coverage.items.is_empty() || !coverage.gems.is_empty() {
         findings.push(AuditFinding::info(
             1,
@@ -257,7 +247,10 @@ pub(crate) fn check_charm_limit_violation(spec: &BuildSpec) -> Option<String> {
 fn split_core_mechanic(raw: &str) -> (String, String) {
     if let Some((prefix, rest)) = raw.split_once(':') {
         let p = prefix.trim().to_ascii_lowercase();
-        if matches!(p.as_str(), "gem" | "support" | "passive" | "item" | "unique") {
+        if matches!(
+            p.as_str(),
+            "gem" | "support" | "passive" | "item" | "unique"
+        ) {
             return (p, rest.trim().to_string());
         }
     }
@@ -315,7 +308,8 @@ fn check_core_passive(
     coverage: &CoverageReport,
     graph: &PassiveGraph,
 ) -> CoreMechanicCheck {
-    let cls_opt = (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
+    let cls_opt =
+        (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
     let asc_opt = (!spec.character.ascendancy.trim().is_empty())
         .then_some(spec.character.ascendancy.as_str());
 
@@ -368,7 +362,10 @@ fn check_core_passive(
     for nid in &matched_ids {
         if let Some(pc) = coverage.passives.iter().find(|p| p.node_id == *nid) {
             for line in &pc.unparsed_lines {
-                issues.push(format!("passive {} ('{}') unparsed: {line}", pc.node_id, pc.name));
+                issues.push(format!(
+                    "passive {} ('{}') unparsed: {line}",
+                    pc.node_id, pc.name
+                ));
             }
             for pl in &pc.partial_lines {
                 issues.push(format!(
@@ -385,9 +382,7 @@ fn check_core_passive(
         }
     }
     if !present_in_build {
-        issues.push(format!(
-            "passive '{target}' is not allocated in the build"
-        ));
+        issues.push(format!("passive '{target}' is not allocated in the build"));
     }
 
     CoreMechanicCheck {
@@ -408,7 +403,6 @@ fn check_core_gem(
     coverage: &CoverageReport,
     db: &IndexDb,
 ) -> Result<CoreMechanicCheck> {
-    // Also allow matching by display name via `data/poe2.db`.
     let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
     candidate_ids.insert(target.to_string());
     if let Ok(mut stmt) = db.connection().prepare(
@@ -430,7 +424,9 @@ fn check_core_gem(
                 continue;
             }
             let id_hit = !gem.id.is_empty()
-                && candidate_ids.iter().any(|c| c.eq_ignore_ascii_case(&gem.id));
+                && candidate_ids
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&gem.id));
             let skill_id_hit = gem
                 .skill_id
                 .as_deref()
@@ -563,7 +559,9 @@ fn check_core_item(
         }
     }
     if !present_in_build {
-        issues.push(format!("item '{target}' is not equipped/socketed in the build"));
+        issues.push(format!(
+            "item '{target}' is not equipped/socketed in the build"
+        ));
     }
 
     CoreMechanicCheck {

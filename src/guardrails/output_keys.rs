@@ -85,7 +85,11 @@ impl OutputKeyRegistry {
 
     /// Reads a verified numeric output key (including non-finite values such as `+inf` for CI
     /// `ChaosMaximumHitTaken`). Fails loudly if the key is unverified or absent from `eval`.
-    pub fn require_f64(&self, eval: &EvalOutput, key: &str) -> std::result::Result<f64, OutputKeyError> {
+    pub fn require_f64(
+        &self,
+        eval: &EvalOutput,
+        key: &str,
+    ) -> std::result::Result<f64, OutputKeyError> {
         let meta = self
             .fixture
             .keys
@@ -99,9 +103,10 @@ impl OutputKeyRegistry {
                 expected: "number",
             });
         }
-        eval.get_f64(key).ok_or_else(|| OutputKeyError::MissingOutputKey {
-            key: key.to_string(),
-        })
+        eval.get_f64(key)
+            .ok_or_else(|| OutputKeyError::MissingOutputKey {
+                key: key.to_string(),
+            })
     }
 
     /// Reads a verified conditional numeric key (e.g. `ReqStr` or `ReqInt`, which PoB2 only emits

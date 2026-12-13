@@ -82,29 +82,36 @@ pub fn active_weapon_sets_for_spec(spec: &BuildSpec) -> Vec<u8> {
     sets.insert(spec.character.weapon_set.clamp(1, 3));
 
     if !spec.tree.weapon_set_1.is_empty()
-        || spec.items.iter().any(|it| {
-            matches!(it.slot.as_deref(), Some("Weapon 1" | "Weapon 2"))
-        })
+        || spec
+            .items
+            .iter()
+            .any(|it| matches!(it.slot.as_deref(), Some("Weapon 1" | "Weapon 2")))
     {
         sets.insert(1);
     }
 
-    let has_ws2_items = spec.items.iter().any(|it| {
-        matches!(it.slot.as_deref(), Some("Weapon 1 Swap" | "Weapon 2 Swap"))
-    });
-    let has_ws2_dedicated_skill = spec.skills.iter().any(|g| {
-        g.enabled && g.sets.contains(&2) && !g.sets.contains(&1)
-    });
+    let has_ws2_items = spec
+        .items
+        .iter()
+        .any(|it| matches!(it.slot.as_deref(), Some("Weapon 1 Swap" | "Weapon 2 Swap")));
+    let has_ws2_dedicated_skill = spec
+        .skills
+        .iter()
+        .any(|g| g.enabled && g.sets.contains(&2) && !g.sets.contains(&1));
     if !spec.tree.weapon_set_2.is_empty() || has_ws2_items || has_ws2_dedicated_skill {
         sets.insert(2);
     }
 
     let has_ws3_items = spec.items.iter().any(|it| {
-        matches!(it.slot.as_deref(), Some("Weapon 1 Set 3" | "Weapon 2 Set 3"))
+        matches!(
+            it.slot.as_deref(),
+            Some("Weapon 1 Set 3" | "Weapon 2 Set 3")
+        )
     });
-    let has_ws3_dedicated_skill = spec.skills.iter().any(|g| {
-        g.enabled && g.sets.contains(&3) && !g.sets.contains(&1)
-    });
+    let has_ws3_dedicated_skill = spec
+        .skills
+        .iter()
+        .any(|g| g.enabled && g.sets.contains(&3) && !g.sets.contains(&1));
     if !spec.tree.weapon_set_3.is_empty() || has_ws3_items || has_ws3_dedicated_skill {
         sets.insert(3);
     }
@@ -119,7 +126,6 @@ pub fn primary_skill_group_for_ws(spec: &BuildSpec, weapon_set: u8) -> usize {
         g.enabled && (g.sets.is_empty() || g.sets.contains(&weapon_set))
     };
 
-    // 1. Prefer a skill group exclusively bound to this weapon set with full_dps or combat role.
     if let Some((idx, _)) = spec.skills.iter().enumerate().find(|(_, g)| {
         matches_ws(g)
             && g.sets.len() == 1
@@ -129,7 +135,6 @@ pub fn primary_skill_group_for_ws(spec: &BuildSpec, weapon_set: u8) -> usize {
         return idx + 1;
     }
 
-    // 2. Next prefer any enabled group with `full_dps = true` active on this weapon set.
     if let Some((idx, _)) = spec
         .skills
         .iter()
@@ -139,13 +144,7 @@ pub fn primary_skill_group_for_ws(spec: &BuildSpec, weapon_set: u8) -> usize {
         return idx + 1;
     }
 
-    // 3. Next prefer any enabled group active on this weapon set.
-    if let Some((idx, _)) = spec
-        .skills
-        .iter()
-        .enumerate()
-        .find(|(_, g)| matches_ws(g))
-    {
+    if let Some((idx, _)) = spec.skills.iter().enumerate().find(|(_, g)| matches_ws(g)) {
         return idx + 1;
     }
 
@@ -223,14 +222,16 @@ pub fn run_pass5_resources_with_db(
         let req_dex = keys.require_f64_with_fallback(eval, "ReqDex", "ReqDexString")?;
         let req_int = keys.require_f64_with_fallback(eval, "ReqInt", "ReqIntString")?;
 
-        // Disabled/unusable skill groups omit `CalcOffence.lua` cost/leech outputs; default to 0.0
-        // so `PRIMARY_SKILL_DISABLED_OR_ZERO_DPS` surfaces cleanly without crashing Pass 5.
         let mana_per_second_cost = keys.optional_f64(eval, "ManaPerSecondCost")?.unwrap_or(0.0);
         let mana_regen_recovery = keys.require_f64(eval, "ManaRegenRecovery")?;
-        let mana_leech_rate = keys.optional_f64(eval, "ManaLeechRateTotal")?.unwrap_or(0.0);
+        let mana_leech_rate = keys
+            .optional_f64(eval, "ManaLeechRateTotal")?
+            .unwrap_or(0.0);
         let life_per_second_cost = keys.optional_f64(eval, "LifePerSecondCost")?.unwrap_or(0.0);
         let life_regen_recovery = keys.require_f64(eval, "LifeRegenRecovery")?;
-        let life_leech_rate = keys.optional_f64(eval, "LifeLeechRateTotal")?.unwrap_or(0.0);
+        let life_leech_rate = keys
+            .optional_f64(eval, "LifeLeechRateTotal")?
+            .unwrap_or(0.0);
         let life = keys.require_f64(eval, "Life")?;
         let total_ehp = keys.require_f64(eval, "TotalEHP")?;
         let phys_max_hit = keys.require_f64(eval, "PhysicalMaximumHitTaken")?;
@@ -295,9 +296,7 @@ pub fn run_pass5_resources_with_db(
                 findings.push(AuditFinding::error(
                     5,
                     "UNMET_ATTRIBUTE_REQUIREMENT",
-                    format!(
-                        "Weapon Set {ws}: Strength {str_val:.0} is below ReqStr {req_str:.0}"
-                    ),
+                    format!("Weapon Set {ws}: Strength {str_val:.0} is below ReqStr {req_str:.0}"),
                 ));
             }
             if dex_val + 1e-6 < req_dex {
@@ -305,9 +304,7 @@ pub fn run_pass5_resources_with_db(
                 findings.push(AuditFinding::error(
                     5,
                     "UNMET_ATTRIBUTE_REQUIREMENT",
-                    format!(
-                        "Weapon Set {ws}: Dexterity {dex_val:.0} is below ReqDex {req_dex:.0}"
-                    ),
+                    format!("Weapon Set {ws}: Dexterity {dex_val:.0} is below ReqDex {req_dex:.0}"),
                 ));
             }
             if int_val + 1e-6 < req_int {
@@ -349,8 +346,7 @@ pub fn run_pass5_resources_with_db(
             ));
         }
 
-        let chaos_inoculation =
-            is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
+        let chaos_inoculation = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
         let life_recovery = life_regen_recovery + life_leech_rate;
         let ci_life_cost_fatal = chaos_inoculation && life_per_second_cost > 1e-6;
         let life_sustain_covered = !ci_life_cost_fatal
@@ -378,7 +374,6 @@ pub fn run_pass5_resources_with_db(
             ));
         }
 
-        // Secondary weapon-set resist caps & overcaps must not collapse during swap (H17).
         if ws != primary_ws
             && let Some(floors) = milestone_floors
         {
@@ -481,7 +476,6 @@ pub fn run_pass5_resources_with_db(
         });
     }
 
-    // Weapon-set swap EHP / PhysMaxHit / worst-ElemMaxHit drop check across all used weapon sets.
     let (max_ehp_swap_drop_pct, max_phys_max_hit_swap_drop_pct, max_elem_max_hit_swap_drop_pct) =
         if ws_reports.len() >= 2 {
             let max_ehp = ws_reports
@@ -625,7 +619,10 @@ fn claim_provides_resource_sustain(
     if matches!(
         kind_lower.as_str(),
         "item" | "unique" | "flask" | "charm" | "jewel"
-    ) && let Some(item) = spec.items.iter().find(|it| it.key.eq_ignore_ascii_case(src_id))
+    ) && let Some(item) = spec
+        .items
+        .iter()
+        .find(|it| it.key.eq_ignore_ascii_case(src_id))
     {
         return Ok(text_describes_resource_sustain(&item.raw, resource));
     }
@@ -651,10 +648,11 @@ fn claim_provides_resource_sustain(
         }
     }
 
-    // Fallback when caller did not supply IndexDb or used an item without matching key:
-    // still inspect matching items by key, and otherwise require explicit sustain var tokens
-    // rather than bare `"mana"` / `"life"` substrings.
-    if let Some(item) = spec.items.iter().find(|it| it.key.eq_ignore_ascii_case(src_id)) {
+    if let Some(item) = spec
+        .items
+        .iter()
+        .find(|it| it.key.eq_ignore_ascii_case(src_id))
+    {
         return Ok(text_describes_resource_sustain(&item.raw, resource));
     }
 

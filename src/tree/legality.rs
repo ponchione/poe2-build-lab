@@ -11,7 +11,6 @@ use super::graph::{AscendancyTreeInfo, PassiveGraph, PassiveNode, VariantRequire
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ViolationCode {
-    // Structural / identity pre-checks (rule 0)
     UnknownClass,
     UnknownAscendancy,
     AscendancyClassMismatch,
@@ -24,30 +23,23 @@ pub enum ViolationCode {
     WrongAscendancyNode,
     InvalidJewelSocket,
 
-    // Rule 1: Connectivity
     DisconnectedNode,
     WeaponSetPathViolation,
 
-    // Rule 2: Global nodes
     GlobalNodeInWeaponSet,
 
-    // Rule 3: Point budget
     PassivePointsOverspent,
     WeaponSetPointsOverspent,
     StrictWsPoolOverspent,
 
-    // Rule 4: Weapon Set 3 legality
     WeaponSet3NotUnlocked,
 
-    // Rule 5: Ascendancy points & ascendancy stat-text limits
     AscendancyPointsOverspent,
     WeaponMasteryLimitExceeded,
 
-    // Rule 6: unlockConstraint gates & variant requirements
     UnlockConstraintUnmet,
     VariantRequirementUnmet,
 
-    // Rule 7: Choices (attributes, variants, multiple-choice parents)
     UnassignedAttributeNode,
     ConflictingAttributeChoice,
     InvalidAttributeChoice,
@@ -56,7 +48,6 @@ pub enum ViolationCode {
     MultipleChoiceLimitExceeded,
     MultipleChoiceMissingParent,
 
-    // Rule 8: Item-granted (isBlighted) nodes
     ItemGrantedNodeInTree,
 }
 
@@ -162,8 +153,6 @@ impl EngineTreeGrants {
                 .filter(|a| a.class_name == class_info.name)
         };
 
-        // Collect uniquely-assigned node allocations, excluding nodes that conflict across
-        // weapon sets or violate Rule 2 (global nodes in WS1..3) so illegal nodes cannot grant.
         let mut alloc_mode: BTreeMap<u32, u8> = BTreeMap::new();
         let mut conflicted: BTreeSet<u32> = BTreeSet::new();
         for (mode, list) in [
@@ -211,14 +200,9 @@ impl EngineTreeGrants {
             })
             .collect();
 
-        let items_by_key: HashMap<&str, &ItemSpec> = spec
-            .items
-            .iter()
-            .map(|it| (it.key.as_str(), it))
-            .collect();
+        let items_by_key: HashMap<&str, &ItemSpec> =
+            spec.items.iter().map(|it| (it.key.as_str(), it)).collect();
 
-        // 1. Fixed-point reachability over Set-0 ascendancy nodes, enforcing unlockConstraint,
-        //    variantRequirement, and multipleChoiceParent (L2).
         let mut reachable_asc: BTreeSet<u32> = BTreeSet::new();
         let mut granted_node_ids: BTreeSet<u32> = BTreeSet::new();
         let mut entwined_keystone_radii: Vec<usize> = Vec::new();
@@ -228,9 +212,7 @@ impl EngineTreeGrants {
                 if nid == asc.start_node_id {
                     continue;
                 }
-                if let Some(node) =
-                    graph.resolve_node(nid, Some(&class_info.name), Some(&asc.id))
-                {
+                if let Some(node) = graph.resolve_node(nid, Some(&class_info.name), Some(&asc.id)) {
                     apply_node_grants(graph, spec, &node, &mut grants);
                     if let Some(ri) = node.allocate_from_keystone_radius_index
                         && !entwined_keystone_radii.contains(&ri)
@@ -242,12 +224,11 @@ impl EngineTreeGrants {
             }
         }
 
-        // 2. Fixed-point reachability over main-tree Set 0 nodes, respecting WS0-only paths,
-        //    unlockConstraint, Split Personality alternate class starts, and PoB2 radius
-        //    allocators (Entwined Realities, From Nothing, Controlled Metamorphosis).
         let mut main_roots: Vec<u32> = vec![class_info.start_node_id];
         for &alt_start in &grants.alternate_class_start_nodes {
-            if graph.node(alt_start).is_some_and(PassiveNode::is_class_start)
+            if graph
+                .node(alt_start)
+                .is_some_and(PassiveNode::is_class_start)
                 && !main_roots.contains(&alt_start)
             {
                 main_roots.push(alt_start);
@@ -263,7 +244,6 @@ impl EngineTreeGrants {
             let prev_set0_len = reachable_set0.len();
             let prev_rad_len = radius_allocatable.len();
 
-            // Fixed-point Set-0 BFS respecting unlockConstraint & variantRequirement.
             let mut set0_next = reachable_set0.clone();
             for _ in 0..8 {
                 let bfs_set0 = bfs_reachable(graph, &main_roots, |nid| {
@@ -309,7 +289,6 @@ impl EngineTreeGrants {
             }
             reachable_set0 = set0_next;
 
-            // Evaluate active jewels in connected Set-0 ordinary jewel sockets (H12).
             let active_jewels = collect_active_socketed_jewels(
                 graph,
                 spec,
@@ -320,7 +299,9 @@ impl EngineTreeGrants {
             for (socket_id, parsed) in &active_jewels {
                 for cls_name in &parsed.alternate_class_starts {
                     if let Some(alt_start) = graph.start_node_for_class_name(cls_name)
-                        && graph.node(alt_start).is_some_and(PassiveNode::is_class_start)
+                        && graph
+                            .node(alt_start)
+                            .is_some_and(PassiveNode::is_class_start)
                     {
                         grants.alternate_class_start_nodes.insert(alt_start);
                         if !main_roots.contains(&alt_start) {
@@ -331,7 +312,6 @@ impl EngineTreeGrants {
                 collect_jewel_radius_nodes(graph, *socket_id, parsed, &mut radius_allocatable);
             }
 
-            // Evaluate Entwined Realities (`AllocateFromNodeRadius` on allocated Keystones).
             let mut keystone_radii = entwined_keystone_radii.clone();
             for &nid in &reachable_set0 {
                 if let Some(node) = graph.resolve_node(nid, Some(&class_info.name), asc_id_opt)
@@ -356,7 +336,6 @@ impl EngineTreeGrants {
             }
         }
 
-        // Apply grants from connected Set-0 main-tree nodes first.
         for &nid in &reachable_set0 {
             if main_roots.contains(&nid) || granted_node_ids.contains(&nid) {
                 continue;
@@ -367,9 +346,6 @@ impl EngineTreeGrants {
             }
         }
 
-        // Also inspect legal WS1..3 main-tree nodes (Set 0 ∪ Set i, with WS-compatible
-        // unlockConstraint and AdditionalWeaponSet guard for WS3) in case a main-tree
-        // non-global node grants points in future patches.
         let max_ws: u8 = if grants.additional_weapon_set { 3 } else { 2 };
         for ws_mode in 1..=max_ws {
             let mut ws_set: BTreeSet<u32> = BTreeSet::new();
@@ -467,8 +443,6 @@ fn apply_node_grants(
         }
     }
 
-    // Apply active variant effect grants (e.g. Pathfinder `Path Seeker` -> +4 passive points
-    // and AlternateClassStart for Sorceress/Warrior).
     if node.is_multiple_choice_variant
         && let Some(&effect_id) = spec.tree.variants.get(&node.skill_id)
         && let Some(eff) = node.variant_effect(effect_id)
@@ -549,8 +523,6 @@ pub fn validate_tree(
     let c = engine_grants.passive_points_to_weapon_set_points;
     let total_cap = level_points + q + e;
     let ws_cap = q + c;
-    // H14: Never subtract converted `C` (e.g. Witchhunter Weapon Master C=100, Manifold Master C=6)
-    // from Set 0 cap; converted points remain usable in Set 0 per PoB2 `Build.lua:1060-1078`.
     let strict_main_cap = level_points + e;
     let asc_cap = u32::from(milestone.ascendancy_points.min(8));
 
@@ -569,9 +541,6 @@ pub fn validate_tree(
         ..Default::default()
     };
 
-    // -----------------------------------------------------------------------
-    // 0. Identity & level pre-checks
-    // -----------------------------------------------------------------------
     if spec.character.level == 0 || spec.character.level > 100 {
         violations.push(TreeViolation {
             rule: 0,
@@ -643,15 +612,9 @@ pub fn validate_tree(
             .map(|n| n.name.clone())
             .unwrap_or_else(|| "?".to_string())
     };
-    let items_by_key: HashMap<&str, &ItemSpec> = spec
-        .items
-        .iter()
-        .map(|it| (it.key.as_str(), it))
-        .collect();
+    let items_by_key: HashMap<&str, &ItemSpec> =
+        spec.items.iter().map(|it| (it.key.as_str(), it)).collect();
 
-    // -----------------------------------------------------------------------
-    // Collect & classify all requested nodes across Set 0 and Weapon Sets 1-3
-    // -----------------------------------------------------------------------
     let mut alloc_mode: BTreeMap<u32, u8> = BTreeMap::new();
     let mut conflicting_nodes: BTreeMap<u32, BTreeSet<u8>> = BTreeMap::new();
     let mut duplicate_nodes: BTreeSet<(u32, u8)> = BTreeSet::new();
@@ -703,7 +666,6 @@ pub fn validate_tree(
         });
     }
 
-    // Separate valid, class-legal nodes from unknown / blighted / mastery / foreign nodes.
     let mut valid_alloc: BTreeMap<u32, u8> = BTreeMap::new();
     let mut blighted_in_tree: Vec<u32> = Vec::new();
 
@@ -718,13 +680,11 @@ pub fn validate_tree(
             continue;
         };
 
-        // Rule 8: Item-granted (`isBlighted`) nodes never appear in `tree.nodes` / weapon sets.
         if node.is_blighted {
             blighted_in_tree.push(nid);
             continue;
         }
 
-        // Unallocatable mastery (`OnlyImage`) or blank placeholder notables.
         if node.is_unallocatable() {
             let kind_desc = if node.is_mastery {
                 "mastery (OnlyImage)"
@@ -743,7 +703,6 @@ pub fn validate_tree(
             continue;
         }
 
-        // Foreign class start node.
         if node.is_class_start() && nid != class_info.start_node_id {
             violations.push(TreeViolation {
                 rule: 0,
@@ -759,7 +718,6 @@ pub fn validate_tree(
             continue;
         }
 
-        // Ascendancy start or ascendancy node belonging to no/wrong ascendancy.
         if node.is_ascendancy_start {
             if asc_info.is_none_or(|a| nid != a.start_node_id) {
                 violations.push(TreeViolation {
@@ -794,7 +752,6 @@ pub fn validate_tree(
         valid_alloc.insert(nid, mode);
     }
 
-    // Emit Rule 8 violations cleanly.
     if !blighted_in_tree.is_empty() {
         for nid in blighted_in_tree {
             let name = resolved_node_name(nid);
@@ -809,9 +766,6 @@ pub fn validate_tree(
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Rule 2: Global nodes (keystones, jewel sockets, ascendancy nodes always Set 0)
-    // -----------------------------------------------------------------------
     for (&nid, &mode) in &valid_alloc {
         if mode > 0 {
             let node = graph.node(nid).expect("validated node exists");
@@ -838,9 +792,6 @@ pub fn validate_tree(
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Rule 4: Weapon Set 3 legality (requires AdditionalWeaponSet)
-    // -----------------------------------------------------------------------
     let ws3_nodes: Vec<u32> = spec
         .tree
         .weapon_set_3
@@ -867,12 +818,6 @@ pub fn validate_tree(
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Rule 1: Connectivity (Set 0 through Set 0; Set i through Set 0 ∪ Set i;
-    //         ascendancy nodes from ascendancy start; plus Split Personality
-    //         alternate starts and PoB2 radius allocation: Entwined Realities,
-    //         From Nothing, Controlled Metamorphosis — H12)
-    // -----------------------------------------------------------------------
     let reachable_asc_strict: BTreeSet<u32> = asc_info
         .map(|asc| compute_reachable_asc_strict(graph, spec, asc, &valid_alloc))
         .unwrap_or_default();
@@ -894,7 +839,9 @@ pub fn validate_tree(
     {
         let mut main_roots: Vec<u32> = vec![class_info.start_node_id];
         for &alt_start in &engine_grants.alternate_class_start_nodes {
-            if graph.node(alt_start).is_some_and(PassiveNode::is_class_start)
+            if graph
+                .node(alt_start)
+                .is_some_and(PassiveNode::is_class_start)
                 && !main_roots.contains(&alt_start)
             {
                 main_roots.push(alt_start);
@@ -937,7 +884,9 @@ pub fn validate_tree(
             for (socket_id, parsed) in &active_jewels {
                 for cls_name in &parsed.alternate_class_starts {
                     if let Some(alt_start) = graph.start_node_for_class_name(cls_name)
-                        && graph.node(alt_start).is_some_and(PassiveNode::is_class_start)
+                        && graph
+                            .node(alt_start)
+                            .is_some_and(PassiveNode::is_class_start)
                         && !main_roots.contains(&alt_start)
                     {
                         main_roots.push(alt_start);
@@ -1048,7 +997,6 @@ pub fn validate_tree(
             });
         }
 
-        // Ascendancy subgraph connectivity from ascendancy start.
         if let Some(asc) = asc_info {
             let reachable_asc = bfs_reachable(graph, &[asc.start_node_id], |nid| {
                 valid_alloc.contains_key(&nid)
@@ -1084,9 +1032,6 @@ pub fn validate_tree(
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Rules 3 & 5: Passive point budget & Ascendancy point budget
-    // -----------------------------------------------------------------------
     let mut main_set0_used = 0u32;
     let mut ws1_used = 0u32;
     let mut ws2_used = 0u32;
@@ -1140,7 +1085,6 @@ pub fn validate_tree(
     budget.free_nodes_allocated = free_allocated;
     budget.multiple_choice_options_allocated = mc_opts_allocated;
 
-    // Rule 3a: m + max(w_i) <= (level - 1) + Q + E
     if total_used > total_cap {
         violations.push(TreeViolation {
             rule: 3,
@@ -1153,7 +1097,6 @@ pub fn validate_tree(
         });
     }
 
-    // Rule 3b: each w_i <= Q + C
     for (set_num, used, raw_nodes) in [
         (1u8, ws1_used, &spec.tree.weapon_set_1),
         (2u8, ws2_used, &spec.tree.weapon_set_2),
@@ -1174,7 +1117,6 @@ pub fn validate_tree(
         }
     }
 
-    // Rule 3c: opt-in strict_ws_pool -> m <= level - 1 + E (never subtracting converted C, H14)
     if engine_grants.strict_ws_pool && main_set0_used > strict_main_cap {
         violations.push(TreeViolation {
             rule: 3,
@@ -1187,7 +1129,6 @@ pub fn validate_tree(
         });
     }
 
-    // Rule 5a: Ascendancy points <= min(milestone.ascendancy_points, 8)
     if asc_used > asc_cap {
         violations.push(TreeViolation {
             rule: 5,
@@ -1200,9 +1141,6 @@ pub fn validate_tree(
         });
     }
 
-    // Rule 5b (§6.4 stat-text count limit for Master at Arms):
-    // Manifold Master (50042): "Select 1 free Weapon Mastery for each Weapon Set" -> at most 3
-    // with AdditionalWeaponSet (or 2 otherwise).
     let max_weapon_masteries = if engine_grants.additional_weapon_set {
         3usize
     } else {
@@ -1220,9 +1158,6 @@ pub fn validate_tree(
         });
     }
 
-    // -----------------------------------------------------------------------
-    // Rule 6: unlockConstraint gates (WS-mode aware, H13) & variant requirements
-    // -----------------------------------------------------------------------
     for (&nid, &node_mode) in &valid_alloc {
         let node = graph.node(nid).expect("validated node");
 
@@ -1239,17 +1174,19 @@ pub fn validate_tree(
                 match valid_alloc.get(&req_id).copied() {
                     None => missing_reqs.push(req_id),
                     Some(req_mode) => {
-                        let compatible =
-                            req_mode == 0 || (node_mode > 0 && req_mode == node_mode);
+                        let compatible = req_mode == 0 || (node_mode > 0 && req_mode == node_mode);
                         if !compatible {
                             ws_incompatible_reqs.push((req_id, req_mode));
                         }
                     }
                 }
             }
-            let asc_unmet = node.unlock_constraint_ascendancy.as_deref().is_some_and(|req_asc| {
-                asc_info.is_none_or(|a| a.id != req_asc && a.base_ascendancy_id != req_asc)
-            });
+            let asc_unmet = node
+                .unlock_constraint_ascendancy
+                .as_deref()
+                .is_some_and(|req_asc| {
+                    asc_info.is_none_or(|a| a.id != req_asc && a.base_ascendancy_id != req_asc)
+                });
 
             if !missing_reqs.is_empty() || !ws_incompatible_reqs.is_empty() || asc_unmet {
                 let mut detail_parts = Vec::new();
@@ -1305,7 +1242,8 @@ pub fn validate_tree(
         }) = node.variant_requirement
         {
             let parent_mode = valid_alloc.get(&parent_node_id).copied();
-            let parent_alloc = parent_mode.is_some_and(|pm| pm == 0 || (node_mode > 0 && pm == node_mode));
+            let parent_alloc =
+                parent_mode.is_some_and(|pm| pm == 0 || (node_mode > 0 && pm == node_mode));
             let chosen_eff = spec.tree.variants.get(&parent_node_id).copied();
             if !parent_alloc || chosen_eff != Some(effect_id) {
                 let eff_name = graph
@@ -1325,10 +1263,6 @@ pub fn validate_tree(
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Rule 7: Choices (generic attributes, variant nodes, multiple-choice parents)
-    // -----------------------------------------------------------------------
-    // 7a. Generic attributes
     let mut attr_choices: BTreeMap<u32, &'static str> = BTreeMap::new();
     let mut conflicting_attrs: BTreeMap<u32, Vec<&'static str>> = BTreeMap::new();
     for (attr_name, list) in [
@@ -1419,7 +1353,6 @@ pub fn validate_tree(
         }
     }
 
-    // 7b. Variant nodes (`isMultipleChoiceVariant`)
     for &nid in valid_alloc.keys() {
         let node = graph.node(nid).expect("validated node");
         if node.is_multiple_choice_variant {
@@ -1495,7 +1428,6 @@ pub fn validate_tree(
         }
     }
 
-    // 7c. Multiple-choice parents & options (`isMultipleChoice` / `isMultipleChoiceOption`)
     for &nid in valid_alloc.keys() {
         let node = graph.node(nid).expect("validated node");
         if node.is_multiple_choice {
@@ -1538,9 +1470,6 @@ pub fn validate_tree(
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Jewel socket sanity & Rule 8 Sinister socket gating (H13)
-    // -----------------------------------------------------------------------
     let granted_blighted_sockets = collect_granted_blighted_sockets(
         graph,
         spec,
@@ -1684,10 +1613,6 @@ fn weapon_set_label(mode: u8) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PoB2 item tree-effect parsing & radius / Sinister / strict reachability helpers
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default)]
 struct ParsedItemTreeEffects {
     title: String,
@@ -1727,7 +1652,9 @@ fn compute_reachable_asc_strict(
                         && graph.node_belongs_to_ascendancy(n, asc)
                         && n.unlock_constraint_ascendancy
                             .as_deref()
-                            .is_none_or(|req_asc| req_asc == asc.id || req_asc == asc.base_ascendancy_id)
+                            .is_none_or(|req_asc| {
+                                req_asc == asc.id || req_asc == asc.base_ascendancy_id
+                            })
                         && n.unlock_constraint_nodes
                             .iter()
                             .all(|req| *req == asc.start_node_id || reachable.contains(req))
@@ -1759,9 +1686,13 @@ fn node_constraints_met_in_sets(
     reachable_set0: &BTreeSet<u32>,
     reachable_ws: Option<&BTreeSet<u32>>,
 ) -> bool {
-    if node.unlock_constraint_ascendancy.as_deref().is_some_and(|req_asc| {
-        asc_info.is_none_or(|a| a.id != req_asc && a.base_ascendancy_id != req_asc)
-    }) {
+    if node
+        .unlock_constraint_ascendancy
+        .as_deref()
+        .is_some_and(|req_asc| {
+            asc_info.is_none_or(|a| a.id != req_asc && a.base_ascendancy_id != req_asc)
+        })
+    {
         return false;
     }
     for &req_id in &node.unlock_constraint_nodes {
@@ -1913,7 +1844,6 @@ fn collect_granted_blighted_sockets(
         }
     };
 
-    // Equipped gear slots (e.g. Amulet with `{enchant}Allocates Zarokh's Gift`).
     for item in &spec.items {
         if item.slot.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             let parsed = parse_item_tree_effects(item);
@@ -1921,14 +1851,9 @@ fn collect_granted_blighted_sockets(
         }
     }
 
-    // Active jewels in connected non-blighted sockets (e.g. `Voices` in an ordinary socket).
-    for (_, parsed) in collect_active_socketed_jewels(
-        graph,
-        spec,
-        items_by_key,
-        reachable_set0,
-        reachable_asc,
-    ) {
+    for (_, parsed) in
+        collect_active_socketed_jewels(graph, spec, items_by_key, reachable_set0, reachable_asc)
+    {
         apply_parsed(&parsed);
     }
 
@@ -2009,8 +1934,6 @@ fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects {
         }
     }
 
-    // PoB2 `Item.lua:418-426` & `ItemsTab.lua:1232`: `Selected Variant:` overrides XML `variant`;
-    // when variants exist and neither is set, PoB2 defaults to `#self.variantList` (the last variant).
     let selected_variant = {
         let base = explicit_variant.or(item.variant);
         if variant_count > 0 {
@@ -2020,7 +1943,11 @@ fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects {
         }
     };
     let selected_version = if version_count > 0 {
-        Some(explicit_version.unwrap_or(version_count).clamp(1, version_count))
+        Some(
+            explicit_version
+                .unwrap_or(version_count)
+                .clamp(1, version_count),
+        )
     } else {
         explicit_version
     };
@@ -2045,7 +1972,6 @@ fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects {
             continue;
         }
 
-        // 1. AlternateClassStart (Split Personality, ModParser.lua:2840-2841)
         if let Some(after_the) = lower
             .strip_prefix("can allocate passive skills from the ")
             .or_else(|| lower.strip_prefix("can allocate passives from the "))
@@ -2056,13 +1982,11 @@ fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects {
             continue;
         }
 
-        // 2. Intuitive Leap-like (Controlled Metamorphosis, ModParser.lua:5630)
         if lower == "passives in radius can be allocated without being connected to your tree" {
             out.intuitive_leap_like = true;
             continue;
         }
 
-        // 3. Variable ring radius index (Controlled Metamorphosis, ModParser.lua:5631-5643)
         let ring_idx = match lower.as_str() {
             "only affects passives in very small ring" => Some(5),
             "affects passives in small ring" | "only affects passives in small ring" => Some(6),
@@ -2083,7 +2007,6 @@ fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects {
             continue;
         }
 
-        // 4. From Nothing (ModParser.lua:5626-5629)
         if let Some(rest) = lower.strip_prefix("passives in radius of ")
             && let Some(ks_name) =
                 rest.strip_suffix(" can be allocated without being connected to your tree")
@@ -2093,8 +2016,6 @@ fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects {
             continue;
         }
 
-        // 5. GrantedPassive: Voices Sinister Jewel Sockets & named anoints like Zarokh's Gift
-        //    (ModParser.lua:5980-5981, PassiveSpec.lua:1261-1313)
         if let Some(rest) = lower.strip_prefix("allocates ") {
             let rest_trimmed = rest.trim();
             if let Some(num_str) = rest_trimmed

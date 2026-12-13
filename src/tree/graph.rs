@@ -307,10 +307,8 @@ impl PassiveGraph {
                 .parse()
                 .with_context(|| format!("non-numeric skillOverrides key '{key}'"))?;
             let stats = extract_raw_stats(obj);
-            let clean_stats: Vec<String> = stats
-                .iter()
-                .map(|s| clean_skilltree_stat_text(s))
-                .collect();
+            let clean_stats: Vec<String> =
+                stats.iter().map(|s| clean_skilltree_stat_text(s)).collect();
             let grants_additional_weapon_set = has_additional_weapon_set_stat(&clean_stats);
             let alternate_class_starts = extract_alternate_class_starts(&clean_stats);
             let allocate_from_keystone_radius_index =
@@ -419,10 +417,8 @@ impl PassiveGraph {
                                 .collect()
                         })
                         .unwrap_or_else(|| ov.map(|o| o.stats.clone()).unwrap_or_default());
-                    let clean_stats: Vec<String> = stats
-                        .iter()
-                        .map(|s| clean_skilltree_stat_text(s))
-                        .collect();
+                    let clean_stats: Vec<String> =
+                        stats.iter().map(|s| clean_skilltree_stat_text(s)).collect();
                     let alt_starts = ov
                         .map(|o| o.alternate_class_starts.clone())
                         .filter(|v| !v.is_empty())
@@ -464,17 +460,15 @@ impl PassiveGraph {
             }
 
             let stats = extract_raw_stats(obj);
-            let clean_stats: Vec<String> = stats
-                .iter()
-                .map(|s| clean_skilltree_stat_text(s))
-                .collect();
+            let clean_stats: Vec<String> =
+                stats.iter().map(|s| clean_skilltree_stat_text(s)).collect();
 
             // PoB2 marks blank Warband placeholder notables with `variantRequirement.effectId == nil`
             // and unconditionally deallocates them (`PassiveSpec.lua:1609`).
             let is_blank_placeholder = string_id.contains("BlankNotable")
-                || clean_stats
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case("Select a Warband to reveal new Passive Skills"));
+                || clean_stats.iter().any(|s| {
+                    s.eq_ignore_ascii_case("Select a Warband to reveal new Passive Skills")
+                });
 
             let recipe = obj
                 .get("recipe")
@@ -643,11 +637,12 @@ impl PassiveGraph {
                 // Derive base ascendancy ID and start node directly from data.json.
                 // Override-only ascendancies (like Witch3b / Abyssal Lich) share the ascendancy
                 // subgraph of the nodes they override (Witch3 / start 23710).
-                let (base_ascendancy_id, asc_start_node_id) =
-                    if let Some(&start_id) = asc_id_to_start.get(&asc.id) {
-                        (asc.id.clone(), start_id)
-                    } else {
-                        let inferred_base = asc_overrides
+                let (base_ascendancy_id, asc_start_node_id) = if let Some(&start_id) =
+                    asc_id_to_start.get(&asc.id)
+                {
+                    (asc.id.clone(), start_id)
+                } else {
+                    let inferred_base = asc_overrides
                             .keys()
                             .filter_map(|nid| nodes.get(nid)?.ascendancy_id.clone())
                             .next()
@@ -657,15 +652,15 @@ impl PassiveGraph {
                                     asc.id
                                 )
                             })?;
-                        let &start_id = asc_id_to_start.get(&inferred_base).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "ascendancy '{}' inferred base '{}' has no start node",
-                                asc.id,
-                                inferred_base
-                            )
-                        })?;
-                        (inferred_base, start_id)
-                    };
+                    let &start_id = asc_id_to_start.get(&inferred_base).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "ascendancy '{}' inferred base '{}' has no start node",
+                            asc.id,
+                            inferred_base
+                        )
+                    })?;
+                    (inferred_base, start_id)
+                };
 
                 class_asc_ids.push(asc.id.clone());
                 ascendancies.insert(
@@ -729,9 +724,11 @@ impl PassiveGraph {
             let group_pos = json_u32(obj, "group")
                 .and_then(|gid| raw.groups.get(&gid.to_string()))
                 .map(|g| ((g.x * 100.0).round() / 100.0, (g.y * 100.0).round() / 100.0));
-            if let (Some((gx, gy)), Some(orbit), Some(oidx)) =
-                (group_pos, json_u32(obj, "orbit"), json_u32(obj, "orbitIndex"))
-                && let Some(&radius) = POB_ORBIT_RADII.get(orbit as usize)
+            if let (Some((gx, gy)), Some(orbit), Some(oidx)) = (
+                group_pos,
+                json_u32(obj, "orbit"),
+                json_u32(obj, "orbitIndex"),
+            ) && let Some(&radius) = POB_ORBIT_RADII.get(orbit as usize)
                 && let Some(angle) = orbit_angles
                     .get(orbit as usize)
                     .and_then(|arr| arr.get(oidx as usize))
@@ -1019,11 +1016,7 @@ impl PassiveGraph {
 
     /// Returns a new [`PassiveGraph`] with the class's `overridePairs`, then the optional
     /// ascendancy's `overridePairs`, materialized as content replacement. Edges are untouched.
-    pub fn apply_overrides(
-        &self,
-        class_name: &str,
-        ascendancy_id: Option<&str>,
-    ) -> Result<Self> {
+    pub fn apply_overrides(&self, class_name: &str, ascendancy_id: Option<&str>) -> Result<Self> {
         let cls = self
             .class(class_name)
             .ok_or_else(|| anyhow::anyhow!("unknown or unplayable class '{class_name}'"))?;
@@ -1047,17 +1040,19 @@ impl PassiveGraph {
 
         let mut out = self.clone();
         for (&target_id, &ov_id) in &cls.override_pairs {
-            if let (Some(node), Some(ov)) =
-                (out.nodes.get_mut(&target_id), self.skill_overrides.get(&ov_id))
-            {
+            if let (Some(node), Some(ov)) = (
+                out.nodes.get_mut(&target_id),
+                self.skill_overrides.get(&ov_id),
+            ) {
                 *node = node.with_override(ov, None);
             }
         }
         if let Some(asc_info) = asc {
             for (&target_id, &ov_id) in &asc_info.override_pairs {
-                if let (Some(node), Some(ov)) =
-                    (out.nodes.get_mut(&target_id), self.skill_overrides.get(&ov_id))
-                {
+                if let (Some(node), Some(ov)) = (
+                    out.nodes.get_mut(&target_id),
+                    self.skill_overrides.get(&ov_id),
+                ) {
                     *node = node.with_override(ov, Some(asc_info.id.as_str()));
                 }
             }
@@ -1209,7 +1204,9 @@ fn json_bool(obj: &JsonMap<String, JsonValue>, key: &str) -> bool {
 }
 
 fn json_str(obj: &JsonMap<String, JsonValue>, key: &str) -> Option<String> {
-    obj.get(key).and_then(JsonValue::as_str).map(ToString::to_string)
+    obj.get(key)
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string)
 }
 
 fn json_u32(obj: &JsonMap<String, JsonValue>, key: &str) -> Option<u32> {
@@ -1245,9 +1242,10 @@ fn extract_class_start_indices(obj: &JsonMap<String, JsonValue>) -> Vec<u32> {
 /// Detects PoB2 `ModParser.lua:3263`: `"gain an additional weapon set"`.
 fn has_additional_weapon_set_stat(clean_stats: &[String]) -> bool {
     clean_stats.iter().any(|entry| {
-        entry
-            .lines()
-            .any(|line| line.trim().eq_ignore_ascii_case("Gain an additional Weapon Set"))
+        entry.lines().any(|line| {
+            line.trim()
+                .eq_ignore_ascii_case("Gain an additional Weapon Set")
+        })
     })
 }
 

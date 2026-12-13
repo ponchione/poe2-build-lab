@@ -139,7 +139,10 @@ impl MilestonesFile {
             .context("data/poe2.db missing config_option 'resistancePenalty'")?;
         let res_pen_json: serde_json::Value = serde_json::from_str(&res_pen_json_str)?;
         let mut allowed_penalties: BTreeSet<i32> = BTreeSet::new();
-        if let Some(list) = res_pen_json.get("list").and_then(serde_json::Value::as_array) {
+        if let Some(list) = res_pen_json
+            .get("list")
+            .and_then(serde_json::Value::as_array)
+        {
             for item in list {
                 if let Some(v) = item.get("val").and_then(serde_json::Value::as_i64) {
                     allowed_penalties.insert(v as i32);

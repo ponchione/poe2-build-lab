@@ -115,7 +115,6 @@ pub fn generate_starter_build(
     let template = starter_profiles.for_milestone(&milestone.name)?;
     let mut findings: Vec<AuditFinding> = Vec::new();
 
-    // 1. Validate `build_enabler` unique items (<= max_build_enabler_uniques, exists in DB, 100% parsed).
     let enabler_indices: Vec<usize> = headline_spec
         .items
         .iter()
@@ -154,11 +153,9 @@ pub fn generate_starter_build(
         }
     }
 
-    // 2. Load base catalog & full-coverage Item mod pool from `data/poe2.db`.
     let bases = load_bases_from_db(db)?;
     let mods_by_group = load_full_coverage_item_mods_from_db(db)?;
 
-    // 3. Build deterministic starter item list.
     let socketed_jewel_keys: BTreeSet<&str> = headline_spec
         .tree
         .jewels
@@ -176,7 +173,6 @@ pub fn generate_starter_build(
     let mut kept_verbatim_items: Vec<&ItemSpec> = Vec::new();
 
     for (idx, item) in headline_spec.items.iter().enumerate() {
-        // Keep the single verified build_enabler unique verbatim.
         if valid_enabler_idx == Some(idx) {
             let (_r, title, base) = parse_raw_item_header(&item.raw);
             starter_spec.items.push(item.clone());
@@ -193,7 +189,6 @@ pub fn generate_starter_build(
             continue;
         }
 
-        // Socketed passive-tree jewels -> fixed benchmark rare jewel from starter_gear.toml.
         if socketed_jewel_keys.contains(item.key.as_str()) {
             let (_r, _title, base) = parse_raw_item_header(&item.raw);
             let jewel_base = base.as_deref().unwrap_or("Ruby");
@@ -228,11 +223,9 @@ pub fn generate_starter_build(
         }
 
         let Some(slot) = item.slot.as_deref().filter(|s| !s.is_empty()) else {
-            // Unequipped non-jewel item: omit in starter spec.
             continue;
         };
 
-        // Flasks: normalize to baseline `Rarity: NORMAL` flask.
         if slot.trim().to_ascii_lowercase().starts_with("flask ") {
             let (rarity, _title, base) = parse_raw_item_header(&item.raw);
             let base_name = resolve_special_base_entry(base.as_deref(), "Flask", &bases)
@@ -248,10 +241,7 @@ pub fn generate_starter_build(
             } else {
                 kept_verbatim_items.push(item);
             }
-            new_item.raw = format!(
-                "Rarity: NORMAL\n{base_name}\nQuality: {}",
-                template.quality
-            );
+            new_item.raw = format!("Rarity: NORMAL\n{base_name}\nQuality: {}", template.quality);
             starter_spec.items.push(new_item);
             generated_items.push(GeneratedStarterItem {
                 key: item.key.clone(),
@@ -265,8 +255,6 @@ pub fn generate_starter_build(
             continue;
         }
 
-        // Charms: normalize non-enabler charms (including Unique/Magic) to `Rarity: NORMAL`
-        // up to milestone `max_charms`.
         if parse_charm_slot_index(slot).is_some()
             || slot.trim().to_ascii_lowercase().contains("charm")
         {
@@ -324,7 +312,6 @@ pub fn generate_starter_build(
             continue;
         }
 
-        // Standard equipment slot -> deterministic rare from `data/poe2.db`.
         let slot_idx = equip_slot_counter;
         equip_slot_counter += 1;
 
@@ -368,10 +355,6 @@ pub fn generate_starter_build(
         });
     }
 
-    // Drop uptime claims whose source was a replaced target item (non-enabler, replaced jewel,
-    // normalized Unique/Magic flask or charm, or omitted charm beyond `max_charms`) and strip
-    // their config vars from `starter_spec.config` so conditional target buffs never leak into
-    // starter-gear evaluation.
     let enabler_jewel_slots: Vec<String> = valid_enabler_idx
         .map(|i| {
             let key = &headline_spec.items[i].key;
@@ -481,7 +464,6 @@ pub fn run_pass3_starter_gear(
         }
     };
 
-    // Check runtime coverage of kept build_enabler unique & generated starter rares.
     let enabler_starter_entry = generated
         .starter_spec
         .items
@@ -545,7 +527,6 @@ pub fn run_pass3_starter_gear(
         ));
     }
 
-    // Evaluate all used weapon sets in starter gear.
     let used_ws = active_weapon_sets_for_spec(&generated.starter_spec);
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
     for &ws in &used_ws {
@@ -568,7 +549,6 @@ pub fn run_pass3_starter_gear(
     let metrics = EvalMetricsSummary::extract(keys, primary_eval)
         .map_err(|e| anyhow::anyhow!("Pass 3 output key check failed: {e}"))?;
 
-    // Run Pass 4 survivability & Pass 5 resource checks on starter gear.
     let floors = profile.survivability_for_milestone(&milestone.name)?;
     let starter_surv = run_pass4_survivability(
         &generated.starter_spec,
@@ -578,12 +558,7 @@ pub fn run_pass3_starter_gear(
         graph,
         db,
     )?;
-    let starter_res = run_pass5_resources(
-        &generated.starter_spec,
-        profile,
-        keys,
-        &ws_evals,
-    )?;
+    let starter_res = run_pass5_resources(&generated.starter_spec, profile, keys, &ws_evals)?;
 
     if profile.starter_gear.enforce_survivability_floors && !starter_surv.passed {
         let err_codes: Vec<&str> = starter_surv
@@ -775,9 +750,7 @@ fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
     Ok(out)
 }
 
-fn load_full_coverage_item_mods_from_db(
-    db: &IndexDb,
-) -> Result<BTreeMap<String, Vec<DbModEntry>>> {
+fn load_full_coverage_item_mods_from_db(db: &IndexDb) -> Result<BTreeMap<String, Vec<DbModEntry>>> {
     let mut stmt = db.connection().prepare(
         "SELECT id, json FROM entities WHERE kind = 'mod' AND scope = 'Item' ORDER BY id",
     )?;
@@ -794,11 +767,9 @@ fn load_full_coverage_item_mods_from_db(
             .and_then(serde_json::Value::as_array);
         let all_full = cov.is_some_and(|arr| {
             !arr.is_empty()
-                && arr.iter().all(|c| {
-                    c.get("status")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("full")
-                })
+                && arr
+                    .iter()
+                    .all(|c| c.get("status").and_then(serde_json::Value::as_str) == Some("full"))
         });
         if !all_full {
             continue;
@@ -816,11 +787,7 @@ fn load_full_coverage_item_mods_from_db(
         let weight_val: Vec<i64> = val
             .get("weight_val")
             .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_i64)
-                    .collect()
-            })
+            .map(|arr| arr.iter().filter_map(serde_json::Value::as_i64).collect())
             .unwrap_or_default();
         if !weight_val.iter().any(|&v| v > 0) {
             continue;
@@ -896,7 +863,6 @@ fn coverage_name_matches_title(ic_name: &str, title: &str) -> bool {
     if ic_trimmed.eq_ignore_ascii_case(title_trimmed) {
         return true;
     }
-    // PoB2 `Classes/Item.lua:1453` sets `self.name = self.title .. ", " .. self.baseName`.
     if let Some((ic_title, _base)) = ic_trimmed.rsplit_once(',')
         && ic_title.trim().eq_ignore_ascii_case(title_trimmed)
     {
@@ -949,7 +915,12 @@ fn resolve_special_base_entry<'a>(
     let lower = bn.to_ascii_lowercase();
     candidates()
         .filter(|b| contains_word_bounded(&lower, &b.name.to_ascii_lowercase()))
-        .max_by(|a, b| a.name.len().cmp(&b.name.len()).then_with(|| b.name.cmp(&a.name)))
+        .max_by(|a, b| {
+            a.name
+                .len()
+                .cmp(&b.name.len())
+                .then_with(|| b.name.cmp(&a.name))
+        })
 }
 
 fn select_starter_base(
@@ -962,7 +933,9 @@ fn select_starter_base(
     let orig_base = orig_base_name.as_deref().and_then(|bn| {
         bases
             .iter()
-            .find(|b| !b.hidden && !b.tags.contains("not_for_sale") && b.name.eq_ignore_ascii_case(bn))
+            .find(|b| {
+                !b.hidden && !b.tags.contains("not_for_sale") && b.name.eq_ignore_ascii_case(bn)
+            })
             .or_else(|| bases.iter().find(|b| b.name.eq_ignore_ascii_case(bn)))
     });
 
@@ -978,11 +951,6 @@ fn select_starter_base(
             && b.req_level <= item_level
     });
 
-    // Preserve the exact base when it is selectable and within the milestone item level
-    // (preserves archetype-defining implicits like Solar Amulet, Amethyst Ring, Heavy Belt,
-    // Invoking Belt, Striking Spear, etc.). Reject unparsed orig_base whenever a clean base of
-    // the same `(type, sub_type)` exists within `item_level`, while preserving types like
-    // Spears where every base carries an unparsed implicit skill (`Grants Skill: Spear Throw`).
     if let Some(ob) = orig_base
         && is_selectable_base(ob)
         && ob.req_level <= item_level
@@ -991,20 +959,20 @@ fn select_starter_base(
         return Ok(ob.clone());
     }
 
-    // 1. Clean base matching exact (type, sub_type) with req_level <= item_level, picking highest req_level.
     if let Some(b) = bases
         .iter()
         .filter(|b| is_clean_base(b))
         .filter(|b| b.item_type == target_type && b.sub_type.as_deref() == target_sub)
         .filter(|b| b.req_level <= item_level)
-        .max_by(|a, b| a.req_level.cmp(&b.req_level).then_with(|| b.name.cmp(&a.name)))
+        .max_by(|a, b| {
+            a.req_level
+                .cmp(&b.req_level)
+                .then_with(|| b.name.cmp(&a.name))
+        })
     {
         return Ok(b.clone());
     }
 
-    // 2. Selectable base matching exact (type, sub_type) with req_level <= item_level ignoring
-    //    `has_unparsed_implicit` (e.g. Spears whose implicit `Grants Skill: Spear Throw` is
-    //    unparsed), picking highest req_level and fewest unparsed implicits instead of Lv1.
     if let Some(b) = bases
         .iter()
         .filter(|b| is_selectable_base(b))
@@ -1020,18 +988,20 @@ fn select_starter_base(
         return Ok(b.clone());
     }
 
-    // 3. Clean fallback: same type (relaxing sub_type) with req_level <= item_level.
     if let Some(b) = bases
         .iter()
         .filter(|b| is_clean_base(b))
         .filter(|b| b.item_type == target_type)
         .filter(|b| b.req_level <= item_level)
-        .max_by(|a, b| a.req_level.cmp(&b.req_level).then_with(|| b.name.cmp(&a.name)))
+        .max_by(|a, b| {
+            a.req_level
+                .cmp(&b.req_level)
+                .then_with(|| b.name.cmp(&a.name))
+        })
     {
         return Ok(b.clone());
     }
 
-    // 4. Selectable fallback: same type (relaxing sub_type) with req_level <= item_level.
     if let Some(b) = bases
         .iter()
         .filter(|b| is_selectable_base(b))
@@ -1047,16 +1017,23 @@ fn select_starter_base(
         return Ok(b.clone());
     }
 
-    // 5. Final fallback when no base of `target_type` satisfies `req_level <= item_level`.
     if let Some(b) = bases
         .iter()
         .filter(|b| is_selectable_base(b) && b.item_type == target_type)
-        .min_by(|a, b| a.req_level.cmp(&b.req_level).then_with(|| a.name.cmp(&b.name)))
+        .min_by(|a, b| {
+            a.req_level
+                .cmp(&b.req_level)
+                .then_with(|| a.name.cmp(&b.name))
+        })
         .or_else(|| {
             bases
                 .iter()
                 .filter(|b| b.item_type == target_type)
-                .min_by(|a, b| a.req_level.cmp(&b.req_level).then_with(|| a.name.cmp(&b.name)))
+                .min_by(|a, b| {
+                    a.req_level
+                        .cmp(&b.req_level)
+                        .then_with(|| a.name.cmp(&b.name))
+                })
         })
     {
         return Ok(b.clone());
@@ -1092,20 +1069,22 @@ fn craft_deterministic_rare(
     starter_profiles: &StarterGearProfileFile,
     mods_by_group: &BTreeMap<String, Vec<DbModEntry>>,
 ) -> (String, Vec<String>, Vec<String>) {
-    // 1. Build ordered candidate mod groups from `spec.starter_gear.priorities` + slot fallbacks.
     let mut candidate_groups: Vec<String> = Vec::new();
     let mut seen_groups: BTreeSet<String> = BTreeSet::new();
 
-    // For boots, always prioritize MovementVelocity first if not already listed, so starter boots are playable.
-    if base.item_type == "Boots" && !spec.starter_gear.priorities.iter().any(|p| p.to_ascii_lowercase().contains("movement")) {
+    if base.item_type == "Boots"
+        && !spec
+            .starter_gear
+            .priorities
+            .iter()
+            .any(|p| p.to_ascii_lowercase().contains("movement"))
+    {
         seen_groups.insert("MovementVelocity".to_string());
         candidate_groups.push("MovementVelocity".to_string());
     }
 
     for prio in &spec.starter_gear.priorities {
         let mut expanded = expand_priority_groups(prio, starter_profiles);
-        // Rotate single elemental resistances deterministically across slots so starter gear
-        // balances Fire/Cold/Lightning rather than stacking one element on every piece.
         rotate_elemental_resist_groups(&mut expanded, slot_idx);
         rotate_attribute_groups(&mut expanded, slot_idx, &spec.character.class);
         for g in expanded {
@@ -1127,7 +1106,6 @@ fn craft_deterministic_rare(
         }
     }
 
-    // 2. Select up to `template.affix_count` mods respecting Prefix/Suffix caps & unique groups.
     let max_prefixes = template.max_prefixes.min(3);
     let max_suffixes = template.max_suffixes.min(3);
     let mut prefix_count = 0usize;
@@ -1164,13 +1142,11 @@ fn craft_deterministic_rare(
             continue;
         }
 
-        // Sort tiers deterministically ascending by (level, max numeric value, id).
         eligible.sort_by(|a, b| {
             a.level
                 .cmp(&b.level)
                 .then_with(|| {
-                    max_line_roll_upper(&a.lines)
-                        .total_cmp(&max_line_roll_upper(&b.lines))
+                    max_line_roll_upper(&a.lines).total_cmp(&max_line_roll_upper(&b.lines))
                 })
                 .then_with(|| a.id.cmp(&b.id))
         });
@@ -1192,7 +1168,6 @@ fn craft_deterministic_rare(
         }
     }
 
-    // 3. Roll base implicits deterministically (respecting milestone charm slot budget on belts).
     let mut rolled_implicits: Vec<String> = Vec::new();
     for imp in &base.implicit_lines {
         if imp.contains("{variant:") {
@@ -1210,7 +1185,6 @@ fn craft_deterministic_rare(
         }
     }
 
-    // 4. Emit PoB2-compatible Rare item text.
     let title = format!("Starter {}", slot.replace(' ', ""));
     let mut raw = String::new();
     raw.push_str("Rarity: RARE\n");
@@ -1236,7 +1210,10 @@ fn craft_deterministic_rare(
 }
 
 fn supports_quality(item_type: &str) -> bool {
-    !matches!(item_type, "Amulet" | "Ring" | "Belt" | "Quiver" | "Jewel" | "Charm")
+    !matches!(
+        item_type,
+        "Amulet" | "Ring" | "Belt" | "Quiver" | "Jewel" | "Charm"
+    )
 }
 
 fn expand_priority_groups(
@@ -1247,7 +1224,6 @@ fn expand_priority_groups(
     if let Some(groups) = starter_profiles.priority_mappings.get(&key) {
         return groups.clone();
     }
-    // Partial substring match against configured priority keys (deterministic BTreeMap order).
     let mut matched = Vec::new();
     for (k, groups) in &starter_profiles.priority_mappings {
         if key.contains(k.as_str()) || k.contains(key.as_str()) {
@@ -1372,7 +1348,6 @@ fn try_roll_range_expr(inner: &str, frac: f64) -> Option<String> {
         let factor = 10_f64.powi(decimals as i32);
         let rounded = (val * factor).round() / factor;
         let formatted = format!("{rounded:.prec$}", prec = decimals);
-        // Trim trailing `.0` if exact integer? Keep clean decimal formatting without trailing zeros.
         Some(trim_trailing_decimal_zeros(&formatted))
     }
 }

@@ -381,8 +381,9 @@ Has 2 Charm Slots
             ItemSpec {
                 key: "charm-bleed".to_string(),
                 slot: Some("Charm 2".to_string()),
-                raw: "Rarity: NORMAL\nStaunching Charm\nImplicits: 1\nUsed when you start Bleeding\n"
-                    .to_string(),
+                raw:
+                    "Rarity: NORMAL\nStaunching Charm\nImplicits: 1\nUsed when you start Bleeding\n"
+                        .to_string(),
                 active: false,
                 note: None,
                 variant: None,
@@ -482,7 +483,10 @@ fn profiles_match_poe2_db_and_spec_thresholds() {
     assert_eq!(milestones.get("act1").unwrap().resistance_penalty, 0);
     assert_eq!(milestones.get("act3").unwrap().resistance_penalty, -20);
     assert_eq!(milestones.get("act6").unwrap().resistance_penalty, -50);
-    assert_eq!(milestones.get("early-maps").unwrap().resistance_penalty, -60);
+    assert_eq!(
+        milestones.get("early-maps").unwrap().resistance_penalty,
+        -60
+    );
     assert_eq!(milestones.get("endgame").unwrap().resistance_penalty, -60);
 
     // 2. guardrails.toml defines balanced, relaxed, active matching §6.6 numbers.
@@ -527,9 +531,7 @@ fn profiles_match_poe2_db_and_spec_thresholds() {
             .connection()
             .prepare("SELECT json FROM entities WHERE kind = 'mod' AND scope = 'Item'")
             .unwrap();
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
         for row in rows {
             let v: JsonValue = serde_json::from_str(&row.unwrap()).unwrap();
             if let Some(g) = v.get("group").and_then(JsonValue::as_str) {
@@ -570,7 +572,11 @@ fn profiles_match_poe2_db_and_spec_thresholds() {
             .benchmark_jewels
             .get(key)
             .unwrap_or_else(|| panic!("missing benchmark jewel {key}"));
-        assert_eq!(j.mod_ids.len(), 4, "benchmark jewel {key} should have 4 mods");
+        assert_eq!(
+            j.mod_ids.len(),
+            4,
+            "benchmark jewel {key} should have 4 mods"
+        );
         for mid in &j.mod_ids {
             let row = db
                 .get_entity("mod", mid, "Jewel")
@@ -726,7 +732,9 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         "PoE 2 resistancePenalty applies to Elemental resists only (Chaos stays 0%); got act1={chaos_act1}, endgame={chaos_eg}"
     );
     assert!(
-        keys.require_f64(&eval_endgame, "MissingFireResist").unwrap() > 0.0,
+        keys.require_f64(&eval_endgame, "MissingFireResist")
+            .unwrap()
+            > 0.0,
         "uncapped FireResist must report MissingFireResist > 0"
     );
 
@@ -744,7 +752,8 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
     assert!((base_chaos_mh - base_life).abs() <= 2.0);
 
     // Equip a flat +1000 Energy Shield ring via Tier A delta (0 Armour, 0% Chaos Resist).
-    let es_ring = "Rarity: RARE\nES Probe\nGold Ring\nImplicits: 0\n+1000 to maximum Energy Shield\n";
+    let es_ring =
+        "Rarity: RARE\nES Probe\nGold Ring\nImplicits: 0\n+1000 to maximum Energy Shield\n";
     let deltas = sup
         .delta(&[
             DeltaOverride {
@@ -836,7 +845,10 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         .expect("Pass 4 on CI eval");
     assert!(p4_ci.chaos_inoculation, "Pass 4 must detect PoE 2 CI");
     assert!(
-        !p4_ci.findings.iter().any(|f| f.code == "UNCAPPED_CHAOS_RESIST" || f.code == "BELOW_CHAOS_MAX_HIT_FLOOR"),
+        !p4_ci
+            .findings
+            .iter()
+            .any(|f| f.code == "UNCAPPED_CHAOS_RESIST" || f.code == "BELOW_CHAOS_MAX_HIT_FLOOR"),
         "CI must satisfy Chaos cap and Chaos Max Hit floors: {:?}",
         p4_ci.findings
     );
@@ -858,9 +870,9 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
     // => 10*H^2 - 10*Life*H - A*Life = 0 => H = (10*Life + sqrt(100*Life^2 + 40*A*Life)) / 20.
     let armour_val = deltas[2].get_f64("Armour").unwrap();
     let phys_with_armour = deltas[2].get_f64("PhysicalMaximumHitTaken").unwrap();
-    let expected_poe2_phys_mh =
-        (10.0 * base_life + (100.0 * base_life * base_life + 40.0 * armour_val * base_life).sqrt())
-            / 20.0;
+    let expected_poe2_phys_mh = (10.0 * base_life
+        + (100.0 * base_life * base_life + 40.0 * armour_val * base_life).sqrt())
+        / 20.0;
     assert!(
         (phys_with_armour - expected_poe2_phys_mh).abs() <= 5.0,
         "expected PoE 2 ArmourRatio=10 PhysMaxHit ~{expected_poe2_phys_mh:.1} (Life={base_life}, Armour={armour_val}), got {phys_with_armour:.1}"
@@ -1048,7 +1060,10 @@ fn planted_cheat_unclaimed_config_toggle_and_burst_separation() {
     );
     let p2 = r.pass2_config.as_ref().unwrap();
     assert!(p2.has_burst_separation);
-    assert!(p2.burst_only_vars.contains(&"conditionEnemyShocked".to_string()));
+    assert!(
+        p2.burst_only_vars
+            .contains(&"conditionEnemyShocked".to_string())
+    );
     let headline = r.headline_metrics.as_ref().unwrap();
     let burst = r
         .burst_metrics
@@ -1147,8 +1162,9 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
     bad_swap.items.push(ItemSpec {
         key: "mace-ws2".to_string(),
         slot: Some("Weapon 1 Swap".to_string()),
-        raw: "Rarity: RARE\nSwap Stick\nBrigand Mace\nImplicits: 0\n50% increased Physical Damage\n"
-            .to_string(),
+        raw:
+            "Rarity: RARE\nSwap Stick\nBrigand Mace\nImplicits: 0\n50% increased Physical Damage\n"
+                .to_string(),
         active: false,
         note: None,
         variant: None,
@@ -1354,7 +1370,12 @@ fn planted_cheat_core_mechanic_unparsed_line_and_charm_limit() {
 
     // 9A. Core mechanic item with an unparsed line -> `engine_unverified = true` + `CORE_MECHANIC_UNPARSED`.
     let mut unparsed_core = base.clone();
-    unparsed_core.items.iter_mut().find(|i| i.key == "ring-1").unwrap().raw = r#"Rarity: RARE
+    unparsed_core
+        .items
+        .iter_mut()
+        .find(|i| i.key == "ring-1")
+        .unwrap()
+        .raw = r#"Rarity: RARE
 Confetti Band
 Prismatic Ring
 Implicits: 1
@@ -1561,8 +1582,7 @@ fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
         String::from_utf8_lossy(&out.stderr),
         String::from_utf8_lossy(&out.stdout)
     );
-    let json: JsonValue =
-        serde_json::from_slice(&out.stdout).expect("parse audit --json output");
+    let json: JsonValue = serde_json::from_slice(&out.stdout).expect("parse audit --json output");
     assert_eq!(json["passed"], JsonValue::Bool(true));
     assert_eq!(json["engine_unverified"], JsonValue::Bool(false));
     assert_eq!(json["profile"], "balanced");
@@ -1630,7 +1650,10 @@ fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
     let json_rel: JsonValue = serde_json::from_slice(&out_relaxed.stdout).unwrap();
     assert_eq!(json_rel["profile"], "relaxed");
     assert_eq!(json_rel["passed"], JsonValue::Bool(false));
-    assert_eq!(json_rel["pass6_playability"]["passed"], JsonValue::Bool(false));
+    assert_eq!(
+        json_rel["pass6_playability"]["passed"],
+        JsonValue::Bool(false)
+    );
 
     // 11C. Tree legality precondition failure (disconnected node) fails before PoB2 load with DISCONNECTED_NODE.
     let mut bad_tree = clean_spec;
@@ -1651,7 +1674,6 @@ fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
         "precondition failure must stop before running PoB2 passes"
     );
 }
-
 
 // ============================================================================
 // 5. Audit Fix Task F7 End-to-End Regression Tests
@@ -1710,7 +1732,13 @@ mod f7_regression_tests {
         }
     }
 
-    fn make_group(role: &str, full_dps: bool, label: &str, sets: Vec<u8>, gems: Vec<GemSpec>) -> SkillGroup {
+    fn make_group(
+        role: &str,
+        full_dps: bool,
+        label: &str,
+        sets: Vec<u8>,
+        gems: Vec<GemSpec>,
+    ) -> SkillGroup {
         SkillGroup {
             role: role.to_string(),
             full_dps,
@@ -1784,9 +1812,7 @@ mod f7_regression_tests {
             .copied()
             .collect();
         for id in alloc {
-            if !chosen.contains(&id)
-                && graph.node(id).is_some_and(|n| n.is_generic_attribute)
-            {
+            if !chosen.contains(&id) && graph.node(id).is_some_and(|n| n.is_generic_attribute) {
                 if spec.character.class.eq_ignore_ascii_case("Warrior") {
                     spec.tree.attributes.str.push(id);
                 } else {
@@ -2113,7 +2139,11 @@ Amethyst Ring
                 "expected fake '{ail}' answer to be rejected: {check:?}"
             );
         }
-        assert!(p4.findings.iter().any(|f| f.code == "MISSING_AILMENT_ANSWER"));
+        assert!(
+            p4.findings
+                .iter()
+                .any(|f| f.code == "MISSING_AILMENT_ANSWER")
+        );
 
         // M12 + C10: Naked Chaos Inoculation (Life=1, EnergyShield < 50% elem_max_hit floor)
         // must NOT satisfy stun/freeze thresholds when StunAvoidChance/FreezeAvoidChance < 100.
@@ -2303,7 +2333,9 @@ Withered Wand
             .iter_mut()
             .find(|it| it.slot.as_deref() == Some("Ring 1"))
         {
-            ring1.raw.push_str("\n+50 to Strength\n+100 to Intelligence");
+            ring1
+                .raw
+                .push_str("\n+50 to Strength\n+100 to Intelligence");
         }
         if let Some(group1) = bm_spec.skills.first_mut() {
             group1.gems = vec![
@@ -2554,7 +2586,10 @@ Withered Wand
         let p5_ok =
             run_pass5_resources_with_db(&spec, balanced, keys, &ws_evals, Some(&db)).unwrap();
         assert!(
-            !p5_ok.findings.iter().any(|f| f.code == "CI_LIFE_COST_FATAL"),
+            !p5_ok
+                .findings
+                .iter()
+                .any(|f| f.code == "CI_LIFE_COST_FATAL"),
             "CI with LifePerSecondCost == 0 must not trigger CI_LIFE_COST_FATAL: {:?}",
             p5_ok.findings
         );
@@ -2742,15 +2777,8 @@ Withered Wand
                 },
             },
         ];
-        let p2_bad = run_pass2_config(
-            &bad_spec,
-            act6,
-            balanced,
-            &loaded.applied_state,
-            graph,
-            &db,
-        )
-        .unwrap();
+        let p2_bad =
+            run_pass2_config(&bad_spec, act6, balanced, &loaded.applied_state, graph, &db).unwrap();
         assert!(!p2_bad.report.passed);
         assert!(
             p2_bad.report.claims.iter().all(|c| !c.source_verified),
@@ -2870,9 +2898,9 @@ Withered Wand
                 fb_spec.tree.attributes.int.push(nid);
             }
         }
-        fb_spec.items.retain(|it| {
-            !matches!(it.slot.as_deref(), Some("Weapon 1" | "Weapon 2"))
-        });
+        fb_spec
+            .items
+            .retain(|it| !matches!(it.slot.as_deref(), Some("Weapon 1" | "Weapon 2")));
         fb_spec.items.push(make_item(
             "wand-1",
             Some("Weapon 1"),
@@ -2925,7 +2953,10 @@ Withered Wand
         let ch_time = eval_rep.get_f64("ChannelTime").unwrap();
         let expected_eff = avg_dmg / ch_time;
 
-        assert!(raw_full > expected_eff * 5.0, "expected ~10x raw FullDPS={raw_full} vs effective={expected_eff}");
+        assert!(
+            raw_full > expected_eff * 5.0,
+            "expected ~10x raw FullDPS={raw_full} vs effective={expected_eff}"
+        );
         assert!(
             eval_rep
                 .effective_channel_dps
@@ -2942,8 +2973,14 @@ Withered Wand
             eval_rep.warnings
         );
         let headline = audit_rep.headline_metrics.as_ref().unwrap();
-        assert_eq!(headline.full_dps, raw_full, "raw PoB2 FullDPS parity must stay untouched");
-        assert_eq!(headline.total_dps, raw_total, "raw PoB2 TotalDPS parity must stay untouched");
+        assert_eq!(
+            headline.full_dps, raw_full,
+            "raw PoB2 FullDPS parity must stay untouched"
+        );
+        assert_eq!(
+            headline.total_dps, raw_total,
+            "raw PoB2 TotalDPS parity must stay untouched"
+        );
         assert!(
             headline
                 .effective_channel_dps
@@ -2972,8 +3009,9 @@ Withered Wand
             )];
             let normal_xml = buildspec_to_xml(&normal_spec, &endgame_ctx).unwrap();
             let mut sup = shared_supervisor().lock().unwrap();
-            let ev = evaluate_with_supervisor(&paths, &mut sup, &normal_xml, &EvalOptions::default())
-                .unwrap();
+            let ev =
+                evaluate_with_supervisor(&paths, &mut sup, &normal_xml, &EvalOptions::default())
+                    .unwrap();
             assert!(
                 ev.effective_channel_dps.is_none(),
                 "{label} must not populate effective_channel_dps: {:?}",
@@ -2989,7 +3027,11 @@ Withered Wand
             let raw_eval = sup.eval(Some(1), Some(1)).unwrap();
             let p4 = run_pass4_survivability(
                 &normal_spec,
-                guardrails.get("balanced").unwrap().survivability_for_milestone("endgame").unwrap(),
+                guardrails
+                    .get("balanced")
+                    .unwrap()
+                    .survivability_for_milestone("endgame")
+                    .unwrap(),
                 keys,
                 &raw_eval,
                 graph,
@@ -3005,4 +3047,85 @@ Withered Wand
             );
         }
     }
+}
+
+#[test]
+fn guardrails_derive_milestone_variant_with_db_export_index_caps_tree_and_gems() {
+    let paths = workspace_paths();
+    let graph = shared_graph();
+    let db = open_db();
+    let index = poe2lab::db::ExportIndex::load(&db).expect("load ExportIndex from db");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails");
+    let starters = StarterGearProfileFile::load_from_workspace(&paths).expect("load starter gear");
+
+    assert_eq!(
+        poe2lab::guardrails::CANONICAL_MILESTONES.first(),
+        Some(&"act1")
+    );
+    assert_eq!(
+        poe2lab::guardrails::CANONICAL_MILESTONES.last(),
+        Some(&"endgame")
+    );
+    assert!(
+        index
+            .resolve_gem("Metadata/Items/Gems/SupportGemHeavySwing")
+            .is_some_and(|g| g.is_support)
+    );
+    assert!(
+        index
+            .resolve_base("MAGIC", "Bubbling Ultimate Life Flask of the Brewer")
+            .is_some()
+    );
+
+    let mut base = clean_act6_warrior_baseline();
+    for sup_id in [
+        "Metadata/Items/Gems/SupportGemBrutality",
+        "Metadata/Items/Gems/SupportGemAcceleration",
+    ] {
+        base.skills[0].gems.push(GemSpec {
+            id: sup_id.to_string(),
+            level: 1,
+            quality: 0,
+            enabled: true,
+            ..Default::default()
+        });
+    }
+
+    let act1 = milestones.get("act1").expect("act1 milestone");
+    let balanced = guardrails.get("balanced").expect("balanced profile");
+    let staged = poe2lab::guardrails::derive_milestone_variant(
+        &base, None, act1, balanced, &starters, graph, &index, &db, true, 0,
+    )
+    .expect("derive act1 milestone variant");
+
+    assert_eq!(
+        staged.source,
+        poe2lab::guardrails::MilestoneVariantSource::DerivedPrefix
+    );
+    assert!(
+        staged.tree_validation.legal,
+        "derived act1 tree must be legal: {:?}",
+        staged.tree_validation.violations
+    );
+    assert_eq!(staged.level, act1.level);
+    assert!(staged.spec.tree.nodes.len() < base.tree.nodes.len());
+    assert!(
+        staged
+            .spec
+            .skills
+            .iter()
+            .flat_map(|g| g.gems.iter())
+            .all(|gem| gem.level <= act1.max_gem_level)
+    );
+    let act1_supports = staged.spec.skills[0]
+        .gems
+        .iter()
+        .filter(|g| g.enabled && index.resolve_gem(&g.id).is_some_and(|rec| rec.is_support))
+        .count();
+    assert!(
+        act1_supports <= act1.max_support_gems as usize,
+        "expected <= {} supports for act1, got {act1_supports}",
+        act1.max_support_gems
+    );
 }

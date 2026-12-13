@@ -1,3 +1,4 @@
+mod queries;
 pub mod radar;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -9,286 +10,14 @@ use serde_json::Value as JsonValue;
 
 use crate::db::{
     CoverageOverallStatus, CoverageStatusCounts, IndexDb, build_fts5_match_expr,
+    does_type_expression_match,
 };
 use crate::ingest::{
     clean_skilltree_stat_text, extract_overlay_unique_lines_from_raw, strip_leading_pob_tags,
 };
-use crate::optimizer::supports::does_type_expression_match;
 
-/// A saved SQLite/FTS5 mechanic query executed live against `data/poe2.db` (§6.11).
-#[derive(Debug, Clone, Copy)]
-pub struct SavedMechanicQuery {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub fts_expr: &'static str,
-    pub match_terms: &'static [&'static str],
-    pub aliases: &'static [&'static str],
-    pub defensive_mechanic: bool,
-}
-
-const SAVED_MECHANIC_QUERIES: &[SavedMechanicQuery] = &[
-    SavedMechanicQuery {
-        id: "armour-break",
-        label: "Armour Break",
-        fts_expr: "\"armour\" AND (\"break\" OR \"broken\" OR \"breaking\")",
-        match_terms: &["break", "broken", "breaking", "armour"],
-        aliases: &["armour break", "broken armour", "break armour", "armor break"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "bleed",
-        label: "Bleed",
-        fts_expr: "\"bleed\" OR \"bleeding\" OR \"blood loss\" OR \"incision\"",
-        match_terms: &["bleed", "blood loss", "incision", "aggravat"],
-        aliases: &["bleeding", "blood loss", "aggravate bleed"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "poison",
-        label: "Poison",
-        fts_expr: "\"poison\" OR \"poisoned\" OR \"poisoning\"",
-        match_terms: &["poison"],
-        aliases: &["poisoned", "poisoning"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "ignite",
-        label: "Ignite",
-        fts_expr: "\"ignite\" OR \"ignited\" OR \"igniting\" OR \"flammability\"",
-        match_terms: &["ignit", "flammability", "burn"],
-        aliases: &["ignited", "igniting", "flammability", "burn", "burning"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "freeze",
-        label: "Freeze",
-        fts_expr: "\"freeze\" OR \"frozen\" OR \"freezing\" OR \"shatter\" OR \"shattering\"",
-        match_terms: &["freez", "frozen", "shatter"],
-        aliases: &["frozen", "freezing", "shatter"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "shock",
-        label: "Shock",
-        fts_expr: "\"shock\" OR \"shocked\" OR \"shocking\"",
-        match_terms: &["shock"],
-        aliases: &["shocked", "shocking"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "electrocute",
-        label: "Electrocute",
-        fts_expr: "\"electrocute\" OR \"electrocuted\" OR \"electrocuting\"",
-        match_terms: &["electrocut"],
-        aliases: &["electrocuted", "electrocuting"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "pin",
-        label: "Pin",
-        fts_expr: "\"pin\" OR \"pinned\" OR \"pinning\"",
-        match_terms: &["pin", "pinned", "pinning"],
-        aliases: &["pinned", "pinning"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "frenzy-charge",
-        label: "Frenzy Charge",
-        fts_expr: "\"frenzy\" AND (\"charge\" OR \"charges\")",
-        match_terms: &["frenzy charge"],
-        aliases: &["frenzy", "frenzy charge", "frenzy charges"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "power-charge",
-        label: "Power Charge",
-        fts_expr: "\"power\" AND (\"charge\" OR \"charges\")",
-        match_terms: &["power charge"],
-        aliases: &["power", "power charge", "power charges"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "endurance-charge",
-        label: "Endurance Charge",
-        fts_expr: "\"endurance\" AND (\"charge\" OR \"charges\")",
-        match_terms: &["endurance charge"],
-        aliases: &["endurance", "endurance charge", "endurance charges"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "rage",
-        label: "Rage",
-        fts_expr: "\"rage\"",
-        match_terms: &["rage"],
-        aliases: &[],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "thorns",
-        label: "Thorns",
-        fts_expr: "\"thorns\"",
-        match_terms: &["thorns", "retaliat"],
-        aliases: &["retaliate"],
-        defensive_mechanic: true,
-    },
-    SavedMechanicQuery {
-        id: "curse",
-        label: "Curse",
-        fts_expr: "\"curse\" OR \"cursed\" OR \"curses\"",
-        match_terms: &["curse"],
-        aliases: &["cursed", "curses", "hex"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "wither",
-        label: "Wither",
-        fts_expr: "\"wither\" OR \"withered\" OR \"withering\"",
-        match_terms: &["wither"],
-        aliases: &["withered", "withering"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "exposure",
-        label: "Exposure",
-        fts_expr: "\"exposure\"",
-        match_terms: &["exposure"],
-        aliases: &[],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "stun",
-        label: "Stun",
-        fts_expr: "\"stun\" OR \"stunned\" OR \"stunning\"",
-        match_terms: &["stun"],
-        aliases: &["heavy stun", "stunned", "stunning"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "critical",
-        label: "Critical Hit",
-        fts_expr: "\"critical\"",
-        match_terms: &["critical"],
-        aliases: &["crit", "critical hit", "critical hits"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "remnant",
-        label: "Remnant & Infusion",
-        fts_expr: "\"remnant\" OR \"remnants\" OR \"infusion\"",
-        match_terms: &["remnant", "infusion"],
-        aliases: &["remnants", "infusion", "infusions"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "minion",
-        label: "Minion & Companion",
-        fts_expr: "\"minion\" OR \"minions\" OR \"companion\" OR \"companions\"",
-        match_terms: &["minion", "companion", "offering"],
-        aliases: &["minions", "companion", "companions"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "totem",
-        label: "Totem",
-        fts_expr: "\"totem\" OR \"totems\"",
-        match_terms: &["totem"],
-        aliases: &["totems"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "presence",
-        label: "Presence",
-        fts_expr: "\"presence\"",
-        match_terms: &["presence"],
-        aliases: &[],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "block",
-        label: "Block & Parry",
-        fts_expr: "\"block\" OR \"blocking\" OR \"parry\" OR \"parried\"",
-        match_terms: &["block", "parr"],
-        aliases: &["blocking", "parry", "parried"],
-        defensive_mechanic: true,
-    },
-    SavedMechanicQuery {
-        id: "charm",
-        label: "Charm",
-        fts_expr: "\"charm\" OR \"charms\"",
-        match_terms: &["charm"],
-        aliases: &["charms"],
-        defensive_mechanic: true,
-    },
-    SavedMechanicQuery {
-        id: "blind",
-        label: "Blind",
-        fts_expr: "\"blind\" OR \"blinded\" OR \"blinding\"",
-        match_terms: &["blind"],
-        aliases: &["blinded", "blinding"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "corpse",
-        label: "Corpse",
-        fts_expr: "\"corpse\" OR \"corpses\"",
-        match_terms: &["corpse"],
-        aliases: &["corpses"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "stealth",
-        label: "Stealth & Ambush",
-        fts_expr: "\"stealth\" OR \"ambush\" OR \"ambushing\"",
-        match_terms: &["stealth", "ambush"],
-        aliases: &["ambush", "ambushing"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "impale",
-        label: "Impale",
-        fts_expr: "\"impale\" OR \"impaled\" OR \"impaling\"",
-        match_terms: &["impal"],
-        aliases: &["impaled", "impaling"],
-        defensive_mechanic: false,
-    },
-    SavedMechanicQuery {
-        id: "weapon-set",
-        label: "Weapon Set",
-        fts_expr: "(\"weapon\" AND \"set\") OR (\"weapon\" AND \"swap\")",
-        match_terms: &["weapon set", "weapon swap"],
-        aliases: &["weapon set", "weapon swap", "swap"],
-        defensive_mechanic: true,
-    },
-];
-
-/// Returns all built-in saved SQLite/FTS5 mechanic queries.
-pub fn saved_mechanic_queries() -> &'static [SavedMechanicQuery] {
-    SAVED_MECHANIC_QUERIES
-}
-
-/// Resolves a user-provided mechanic string against the saved queries by ID, label, or alias.
-pub fn resolve_saved_mechanic(term: &str) -> Option<&'static SavedMechanicQuery> {
-    let needle = normalize_mechanic_key(term);
-    if needle.is_empty() {
-        return None;
-    }
-    SAVED_MECHANIC_QUERIES.iter().find(|q| {
-        normalize_mechanic_key(q.id) == needle
-            || normalize_mechanic_key(q.label) == needle
-            || q.aliases
-                .iter()
-                .any(|a| normalize_mechanic_key(a) == needle)
-    })
-}
-
-fn normalize_mechanic_key(s: &str) -> String {
-    s.trim()
-        .to_ascii_lowercase()
-        .replace(['_', '-'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+use queries::{SAVED_MECHANIC_QUERIES, normalize_mechanic_key};
+pub use queries::{SavedMechanicQuery, resolve_saved_mechanic, saved_mechanic_queries};
 
 /// Options controlling `poe2lab synergy` (§6.11).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,7 +183,12 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
     let coverage_map = preload_coverage_counts(db)?;
     let passive_overrides = preload_passive_overrides(db)?;
 
-    if let Some(raw_term) = opts.mechanic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_term) = opts
+        .mechanic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let (mechanic_id, label, fts_expr, match_terms, defensive_mechanic, saved_id) =
             if let Some(saved) = resolve_saved_mechanic(raw_term) {
                 (
@@ -475,7 +209,13 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
                 let is_def = terms.iter().any(|t| {
                     matches!(
                         t.as_str(),
-                        "block" | "parry" | "charm" | "armour" | "evasion" | "threshold" | "defence"
+                        "block"
+                            | "parry"
+                            | "charm"
+                            | "armour"
+                            | "evasion"
+                            | "threshold"
+                            | "defence"
                     )
                 });
                 (
@@ -508,16 +248,8 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
         let verified_returned = pairs.iter().filter(|p| p.verified).count();
         let unverified_returned = pairs.len() - verified_returned;
 
-        let enablers = eval
-            .enablers
-            .into_iter()
-            .take(opts.limit.max(10))
-            .collect();
-        let payoffs = eval
-            .payoffs
-            .into_iter()
-            .take(opts.limit.max(10))
-            .collect();
+        let enablers = eval.enablers.into_iter().take(opts.limit.max(10)).collect();
+        let payoffs = eval.payoffs.into_iter().take(opts.limit.max(10)).collect();
 
         Ok(SynergyReport {
             mechanic_query: Some(raw_term.to_string()),
@@ -709,9 +441,9 @@ struct CandidateRecord {
 type PassiveOverrideMap = HashMap<String, HashSet<String>>;
 
 fn preload_passive_overrides(db: &IndexDb) -> Result<PassiveOverrideMap> {
-    let mut stmt = db.connection().prepare(
-        "SELECT id, scope FROM entities WHERE kind = 'passive' AND scope != ''",
-    )?;
+    let mut stmt = db
+        .connection()
+        .prepare("SELECT id, scope FROM entities WHERE kind = 'passive' AND scope != ''")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut map: PassiveOverrideMap = HashMap::new();
     for row in rows {
@@ -982,13 +714,21 @@ fn evaluate_single_mechanic(
         &candidates,
         &enabler_indices,
         MAX_SIDE_CANDIDATES,
-        if include_unverified { MAX_UNVERIFIED_SIDE } else { 0 },
+        if include_unverified {
+            MAX_UNVERIFIED_SIDE
+        } else {
+            0
+        },
     );
     let paired_payoffs = select_side_candidates(
         &candidates,
         &payoff_indices,
         MAX_SIDE_CANDIDATES,
-        if include_unverified { MAX_UNVERIFIED_SIDE } else { 0 },
+        if include_unverified {
+            MAX_UNVERIFIED_SIDE
+        } else {
+            0
+        },
     );
 
     let mut raw_pairs: Vec<RankedPairCandidate> = Vec::new();
@@ -1112,8 +852,16 @@ fn compare_side_candidates(
 ) -> std::cmp::Ordering {
     let a_full = a.entity.coverage_status == CoverageOverallStatus::Full;
     let b_full = b.entity.coverage_status == CoverageOverallStatus::Full;
-    let a_score = if is_enabler { a.enabler_score } else { a.payoff_score };
-    let b_score = if is_enabler { b.enabler_score } else { b.payoff_score };
+    let a_score = if is_enabler {
+        a.enabler_score
+    } else {
+        a.payoff_score
+    };
+    let b_score = if is_enabler {
+        b.enabler_score
+    } else {
+        b.payoff_score
+    };
     b_full
         .cmp(&a_full)
         .then_with(|| b_score.total_cmp(&a_score))
@@ -1201,8 +949,10 @@ fn entities_conflict(
         return true;
     }
 
-    if let (Some(c1), Some(c2)) = (en.entity.class_name.as_deref(), py.entity.class_name.as_deref())
-        && !c1.eq_ignore_ascii_case(c2)
+    if let (Some(c1), Some(c2)) = (
+        en.entity.class_name.as_deref(),
+        py.entity.class_name.as_deref(),
+    ) && !c1.eq_ignore_ascii_case(c2)
     {
         return true;
     }
@@ -1420,13 +1170,23 @@ fn build_synergy_pair(
     if !shared_tags.is_empty() {
         rationale_parts.push(format!(
             "shared tags: {}",
-            shared_tags.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+            shared_tags
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     if !shared_terms.is_empty() {
         rationale_parts.push(format!(
             "shared mechanics: {}",
-            shared_terms.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+            shared_terms
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
 
@@ -1454,7 +1214,10 @@ fn build_synergy_pair(
                 py.entity.coverage_counts.none
             ));
         }
-        Some(format!("unverified PoB2 coverage on {}", sides.join(" and ")))
+        Some(format!(
+            "unverified PoB2 coverage on {}",
+            sides.join(" and ")
+        ))
     };
 
     Some(SynergyPair {
@@ -1499,10 +1262,18 @@ fn check_gem_support_compatibility(en: &CandidateRecord, py: &CandidateRecord) -
 fn cross_category_bonus(a: &str, b: &str) -> f64 {
     let pair = if a <= b { (a, b) } else { (b, a) };
     match pair {
-        ("gem", "unique") | ("gem", "keystone") | ("ascendancy_notable", "gem") | ("ascendancy_option", "gem") => 4.2,
+        ("gem", "unique")
+        | ("gem", "keystone")
+        | ("ascendancy_notable", "gem")
+        | ("ascendancy_option", "gem") => 4.2,
         ("gem", "gem") | ("gem", "support") | ("gem", "notable") => 3.5,
-        ("keystone", "unique") | ("ascendancy_notable", "unique") | ("ascendancy_option", "unique") | ("support", "unique") => 3.4,
-        ("ascendancy_notable", "keystone") | ("ascendancy_notable", "support") | ("keystone", "support") => 3.1,
+        ("keystone", "unique")
+        | ("ascendancy_notable", "unique")
+        | ("ascendancy_option", "unique")
+        | ("support", "unique") => 3.4,
+        ("ascendancy_notable", "keystone")
+        | ("ascendancy_notable", "support")
+        | ("keystone", "support") => 3.1,
         ("notable", "unique") | ("notable", "support") | ("keystone", "notable") => 2.4,
         ("ascendancy_notable", "notable") | ("ascendancy_option", "notable") => 2.2,
         ("unique", "unique") => 2.0,
@@ -1787,7 +1558,9 @@ fn classify_candidate_role(input: RoleClassifierInput<'_>) -> Option<RoleClassif
         payoff_score += 2.0;
     }
     if has_tag("remnant")
-        && match_terms.iter().any(|t| t.contains("remnant") || t.contains("infusion"))
+        && match_terms
+            .iter()
+            .any(|t| t.contains("remnant") || t.contains("infusion"))
         && push_unique_reason(&mut enabler_reasons, "tag:remnant")
     {
         enabler_score += 1.5;
@@ -1805,10 +1578,21 @@ fn classify_candidate_role(input: RoleClassifierInput<'_>) -> Option<RoleClassif
         // --- Payoff cues ---
         if contains_any(
             &lower,
-            &["consume ", "consumes ", "consuming ", "consumed ", "expend ", "expending "],
+            &[
+                "consume ",
+                "consumes ",
+                "consuming ",
+                "consumed ",
+                "expend ",
+                "expending ",
+            ],
         ) && !contains_any(
             &lower,
-            &["cannot consume ", "prevents them from consuming ", "prevents it from consuming "],
+            &[
+                "cannot consume ",
+                "prevents them from consuming ",
+                "prevents it from consuming ",
+            ],
         ) && push_unique_reason(&mut payoff_reasons, "consumes mechanic")
         {
             payoff_score += 4.5;
@@ -1875,8 +1659,10 @@ fn classify_candidate_role(input: RoleClassifierInput<'_>) -> Option<RoleClassif
                 "enemies which are primed",
                 "while primed",
             ],
-        ) && push_unique_reason(&mut payoff_reasons, "scales/triggers against affected targets")
-        {
+        ) && push_unique_reason(
+            &mut payoff_reasons,
+            "scales/triggers against affected targets",
+        ) {
             payoff_score += 4.0;
         }
         if contains_any(
@@ -1947,7 +1733,10 @@ fn classify_candidate_role(input: RoleClassifierInput<'_>) -> Option<RoleClassif
                 "critical damage bonus",
             ],
         ) || is_enemy_damage_taken_line(&lower))
-            && push_unique_reason(&mut payoff_reasons, "amplifies mechanic payoff/damage taken")
+            && push_unique_reason(
+                &mut payoff_reasons,
+                "amplifies mechanic payoff/damage taken",
+            )
         {
             payoff_score += 2.6;
         }
@@ -2099,8 +1888,10 @@ fn classify_candidate_role(input: RoleClassifierInput<'_>) -> Option<RoleClassif
         {
             enabler_score += 4.0;
         }
-        if contains_any(&lower, &["increased critical hit chance", "base critical hit chance"])
-            && !lower.contains("cannot deal critical")
+        if contains_any(
+            &lower,
+            &["increased critical hit chance", "base critical hit chance"],
+        ) && !lower.contains("cannot deal critical")
             && push_unique_reason(&mut enabler_reasons, "enables critical hits")
         {
             enabler_score += 3.0;
@@ -2110,8 +1901,10 @@ fn classify_candidate_role(input: RoleClassifierInput<'_>) -> Option<RoleClassif
         {
             enabler_score += 3.0;
         }
-        if contains_any(&lower, &["charm charges", "charm slots", "additional charm"])
-            && push_unique_reason(&mut enabler_reasons, "enables charm uptime/capacity")
+        if contains_any(
+            &lower,
+            &["charm charges", "charm slots", "additional charm"],
+        ) && push_unique_reason(&mut enabler_reasons, "enables charm uptime/capacity")
         {
             enabler_score += 3.0;
         }
@@ -2327,7 +2120,10 @@ fn support_blocks_mechanic(
         let lower = line.to_ascii_lowercase();
         for sentence in lower.split(['.', ';', '\n']) {
             let s = sentence.trim();
-            if s.is_empty() || s.starts_with("cannot support ") || s.starts_with("does not support ") {
+            if s.is_empty()
+                || s.starts_with("cannot support ")
+                || s.starts_with("does not support ")
+            {
                 continue;
             }
             for prefix in BLOCKER_PREFIXES {
@@ -2354,10 +2150,8 @@ fn blocker_clause_matches_mechanic(
     if line_matches_any_term(clause, match_terms) {
         return true;
     }
-    if matches!(
-        mechanic_id,
-        "ignite" | "freeze" | "shock" | "electrocute"
-    ) && clause.contains("elemental ailment")
+    if matches!(mechanic_id, "ignite" | "freeze" | "shock" | "electrocute")
+        && clause.contains("elemental ailment")
     {
         return true;
     }
@@ -2778,7 +2572,15 @@ fn collect_domain_terms(name: &str, lines: &[String], tags: &[String]) -> BTreeS
         ("freeze", &["freeze", "frozen", "shatter"]),
         ("shock", &["shock"]),
         ("electrocute", &["electrocut"]),
-        ("armour_break", &["broken armour", "break armour", "breaks armour", "armour break"]),
+        (
+            "armour_break",
+            &[
+                "broken armour",
+                "break armour",
+                "breaks armour",
+                "armour break",
+            ],
+        ),
         ("pin", &["pinning", "pinned", "pin buildup"]),
         ("stun", &["stun"]),
         ("critical", &["critical"]),
@@ -2804,7 +2606,10 @@ fn collect_domain_terms(name: &str, lines: &[String], tags: &[String]) -> BTreeS
         ("attack", &["attack"]),
         ("spell", &["spell"]),
         ("melee", &["melee", "strike", "slam"]),
-        ("projectile", &["projectile", "bow", "crossbow", "spear", "bolt", "arrow"]),
+        (
+            "projectile",
+            &["projectile", "bow", "crossbow", "spear", "bolt", "arrow"],
+        ),
         ("energy_shield", &["energy shield"]),
         ("life", &["maximum life", "life flask", "life leech"]),
         ("mana", &["maximum mana", "mana flask"]),

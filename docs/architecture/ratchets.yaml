@@ -11,16 +11,16 @@ file_lines:
   src/copilot/death_log.rs: 1771
   src/copilot/item_eval.rs: 1499
   src/copilot/watch.rs: 664
-  src/db/mod.rs: 524
-  src/db/query.rs: 1833
-  src/export/ggg_build.rs: 1901
-  src/export/staging.rs: 1446
-  src/guardrails/mod.rs: 686
-  src/guardrails/pass1_coverage.rs: 598
-  src/guardrails/pass2_config.rs: 849
-  src/guardrails/pass3_starter_gear.rs: 1414
-  src/guardrails/pass4_survivability.rs: 1205
-  src/guardrails/pass5_resources.rs: 798
+  src/db/mod.rs: 523
+  src/db/query.rs: 1832
+  src/export/ggg_build.rs: 1498
+  src/export/staging.rs: 500
+  src/guardrails/mod.rs: 662
+  src/guardrails/pass1_coverage.rs: 596
+  src/guardrails/pass2_config.rs: 837
+  src/guardrails/pass3_starter_gear.rs: 1389
+  src/guardrails/pass4_survivability.rs: 981
+  src/guardrails/pass5_resources.rs: 796
   src/ingest/mod.rs: 3000
   src/mcp/tools.rs: 2534
   src/optimizer/anoint.rs: 909
@@ -28,21 +28,18 @@ file_lines:
   src/optimizer/greedy.rs: 2501
   src/optimizer/mod.rs: 3013
   src/optimizer/sensitivity.rs: 654
-  src/optimizer/supports.rs: 1216
+  src/optimizer/supports.rs: 1168
   src/pob/protocol.rs: 526
   src/regress.rs: 1353
-  src/synergy/mod.rs: 2932
-  src/synergy/radar.rs: 1182
-  src/tree/graph.rs: 1358
-  src/tree/legality.rs: 2241
-  src/tree/steiner.rs: 1157
-  src/tree/weapon_set.rs: 2705
+  src/synergy/mod.rs: 2737
+  src/synergy/radar.rs: 1163
+  src/tree/graph.rs: 1356
+  src/tree/legality.rs: 2162
+  src/tree/steiner.rs: 1127
+  src/tree/weapon_set.rs: 2643
   src/ui/api.rs: 1791
   src/ui/geometry.rs: 491
   web/api.js: 566
   web/core.js: 962
   web/tree-canvas.js: 1118
-legacy_layer_edges:
-  - "src/guardrails/mod.rs -> export"
-  - "src/synergy/mod.rs -> optimizer"
-  - "src/tree/mod.rs -> eval"
+legacy_layer_edges: []

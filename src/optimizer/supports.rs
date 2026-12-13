@@ -6,9 +6,13 @@ use serde_json::Value as JsonValue;
 
 use crate::buildspec::{BuildSpec, SkillGroup, buildspec_to_xml};
 use crate::copilot::MetricDelta;
-use crate::db::{CoverageOverallStatus, CoverageRow, IndexDb, summarize_coverage};
+use crate::db::{
+    CoverageOverallStatus, CoverageRow, IndexDb, matches_support_type_rules, summarize_coverage,
+};
 use crate::guardrails::{MilestonesFile, OutputKeyRegistry};
 use crate::pob::{EvalOutput, MutateOp, OutputScalar, PobSupervisor};
+
+pub use crate::db::does_type_expression_match;
 
 /// Primary DPS metric used to rank candidate support gems (§6.10).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,67 +192,6 @@ pub struct SupportRankReport {
     pub rankings: Vec<SupportEvaluation>,
 }
 
-/// Exact Rust port of PoB2's `calcLib.doesTypeExpressionMatch` (`Modules/CalcTools.lua:81-105`).
-///
-/// Evaluates a postfix boolean expression over `SkillType` names with `"OR"`, `"AND"`, and `"NOT"`
-/// operators against `skill_types` (and optional `minion_types`). Any truthy value left on the
-/// stack at the end produces `true`.
-pub fn does_type_expression_match(
-    check_types: &[String],
-    skill_types: &BTreeSet<String>,
-    minion_types: Option<&BTreeSet<String>>,
-) -> bool {
-    let mut stack: Vec<bool> = Vec::with_capacity(check_types.len());
-    for token in check_types {
-        match token.as_str() {
-            "OR" => {
-                if let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) {
-                    stack.push(lhs || rhs);
-                }
-            }
-            "AND" => {
-                if let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) {
-                    stack.push(lhs && rhs);
-                }
-            }
-            "NOT" => {
-                if let Some(top) = stack.last_mut() {
-                    *top = !*top;
-                }
-            }
-            skill_type => {
-                let matched = skill_types.contains(skill_type)
-                    || minion_types.is_some_and(|m| m.contains(skill_type));
-                stack.push(matched);
-            }
-        }
-    }
-    stack.into_iter().any(|v| v)
-}
-
-fn matches_support_type_rules(
-    require_skill_types: &[String],
-    exclude_skill_types: &[String],
-    ignore_minion_types: bool,
-    effective_skill_types: &BTreeSet<String>,
-    effective_minion_types: Option<&BTreeSet<String>>,
-) -> bool {
-    if !exclude_skill_types.is_empty()
-        && does_type_expression_match(exclude_skill_types, effective_skill_types, None)
-    {
-        return false;
-    }
-    if require_skill_types.is_empty() {
-        return true;
-    }
-    let minion_types = if ignore_minion_types {
-        None
-    } else {
-        effective_minion_types
-    };
-    does_type_expression_match(require_skill_types, effective_skill_types, minion_types)
-}
-
 /// Checks whether `support` can support an active skill with `effective_skill_types` (and optional
 /// `effective_minion_types`), mirroring `calcLib.canGrantedEffectSupportActiveSkill`
 /// (`Modules/CalcTools.lua:108-133`).
@@ -425,10 +368,8 @@ pub fn compatible_supports_for_group(
     // 1. Load all supports and their coverage rows from `data/poe2.db`.
     let all_supports = load_all_supports_from_db(db)?;
     let total_supports_in_db = all_supports.len();
-    let supports_by_id: BTreeMap<String, &SupportCandidate> = all_supports
-        .iter()
-        .map(|s| (s.gem_id.clone(), s))
-        .collect();
+    let supports_by_id: BTreeMap<String, &SupportCandidate> =
+        all_supports.iter().map(|s| (s.gem_id.clone(), s)).collect();
 
     // 2. Partition existing enabled gems in `group` into per-effect active contexts and support rules.
     let mut active_skill_ids: Vec<String> = Vec::new();
@@ -633,7 +574,8 @@ pub fn rank_supports(
     });
 
     // Scan compatible supports via `data/poe2.db`.
-    let scan = compatible_supports_for_group(db, group, opts.replace_gem_index, opts.skip_same_family)?;
+    let scan =
+        compatible_supports_for_group(db, group, opts.replace_gem_index, opts.skip_same_family)?;
     let compatible_count = scan.compatible.len();
 
     let filter_ids: Option<BTreeSet<String>> = opts
@@ -721,7 +663,10 @@ pub fn rank_supports(
         let cand_eval = match sup.eval(Some(weapon_set), Some(opts.group_index)) {
             Ok(ev) => ev,
             Err(err) => {
-                skipped_errors.push(format!("{} ({}): eval failed: {err}", cand.name, cand.gem_id));
+                skipped_errors.push(format!(
+                    "{} ({}): eval failed: {err}",
+                    cand.name, cand.gem_id
+                ));
                 slot_populated = opts.replace_gem_index.is_some();
                 let _ = sup.load_xml(&base_xml);
                 continue;
@@ -949,7 +894,10 @@ fn minion_optional_f64(
         .meta(key)
         .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
     if meta.value_type != "number" {
-        bail!("output key '{key}' is not numeric (type={})", meta.value_type);
+        bail!(
+            "output key '{key}' is not numeric (type={})",
+            meta.value_type
+        );
     }
     Ok(minion.get(key).and_then(OutputScalar::as_f64))
 }
@@ -967,7 +915,11 @@ fn compute_support_score(
         SupportRankMetric::TotalDps => total_dps.delta,
         SupportRankMetric::TotalDotDps => total_dot_dps.delta,
     };
-    if raw.is_finite() { raw } else { f64::NEG_INFINITY }
+    if raw.is_finite() {
+        raw
+    } else {
+        f64::NEG_INFINITY
+    }
 }
 
 fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {

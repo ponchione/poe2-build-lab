@@ -1,4 +1,6 @@
+pub mod export_index;
 pub mod query;
+pub mod skill_types;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,12 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::WorkspacePaths;
 
+pub use export_index::{ExportIndex, GemDbRecord, InventorySlotMapping, PassiveDbRecord};
 pub use query::{
     CoverageLine, CoverageOverallStatus, NodeCoverageFlags, NodeFlags, NodeInspection,
     NodeMatchRef, NodeNeighbor, NodeOverrideSummary, NodeVariantInfo, OverrideBaseInfo, QueryHit,
     QueryOptions, QueryResponse, ResolvedClassScope, UnlockConstraintInfo, UnlockRequirementNode,
     build_fts5_match_expr, normalize_entity_kind, summarize_coverage,
 };
+pub use skill_types::{does_type_expression_match, matches_support_type_rules};
 
 /// Current SQLite mechanics-index schema version stored in `meta.schema_version`.
 pub const SCHEMA_VERSION: &str = "1";
@@ -425,7 +429,6 @@ mod tests {
             )
             .expect("insert fts");
 
-        // Self-loop or inverted edge violates CHECK (from_id < to_id).
         assert!(
             db.connection()
                 .execute(
@@ -456,7 +459,6 @@ mod tests {
             )
             .expect("insert valid edge 2");
 
-        // Invalid coverage status violates CHECK.
         assert!(
             db.connection()
                 .execute(
@@ -472,7 +474,6 @@ mod tests {
         assert_eq!(ro.passive_neighbors(100).expect("neighbors"), vec![50, 200]);
         assert_eq!(ro.passive_neighbors(200).expect("neighbors"), vec![100]);
 
-        // Verify FTS5 MATCH works with UNINDEXED filter columns.
         let hit: String = ro
             .connection()
             .query_row(
@@ -488,7 +489,6 @@ mod tests {
     fn open_readonly_validates_meta_schema_version() {
         let dir = tempdir().expect("tempdir");
 
-        // 1. Missing schema_version row must be rejected.
         let missing_path = dir.path().join("missing_version.db");
         let db_missing = IndexDb::create_fresh_for_ingest(&missing_path).expect("create db");
         db_missing.finalize_for_rename().expect("finalize");
@@ -501,7 +501,6 @@ mod tests {
             "expected schema_version error, got: {err}"
         );
 
-        // 2. Wrong schema_version must be rejected.
         let wrong_path = dir.path().join("wrong_version.db");
         let db_wrong = IndexDb::create_fresh_for_ingest(&wrong_path).expect("create db");
         db_wrong

@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
 
 use crate::buildspec::{BuildSpec, GemSpec, ItemSpec, lookup_ascendancy, lookup_class};
-use crate::db::IndexDb;
 use crate::guardrails::types::parse_charm_slot_index;
 use crate::tree::PassiveGraph;
+
+pub use crate::db::{ExportIndex, GemDbRecord, InventorySlotMapping, PassiveDbRecord};
 
 // ---------------------------------------------------------------------------
 // Strict GGG `.build` v1 Schema (`docs/SPEC.md` §2.6)
@@ -329,362 +329,6 @@ pub struct ExportWarning {
     pub message: String,
 }
 
-// ---------------------------------------------------------------------------
-// Index Cache Loaded from `data/poe2.db`
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct PassiveDbRecord {
-    pub skill_id: u32,
-    pub string_id: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct GemDbRecord {
-    pub id: String,
-    pub pob_id: Option<String>,
-    pub name: String,
-    pub is_support: bool,
-    pub is_meta: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct InventorySlotMapping {
-    pub slot_name: String,
-    pub inventory_id: String,
-    pub slot_x: u32,
-}
-
-/// Pre-loaded lookup tables from `data/poe2.db` used by the `.build` serializer and stager.
-#[derive(Debug, Clone)]
-pub struct ExportIndex {
-    pub passives: HashMap<u32, PassiveDbRecord>,
-    pub ascendancies: HashMap<String, String>,
-    pub gems_by_id: HashMap<String, GemDbRecord>,
-    pub pob_id_to_game_id: HashMap<String, String>,
-    pub inventory_slots: HashMap<String, InventorySlotMapping>,
-    pub inventory_slots_lower: HashMap<String, InventorySlotMapping>,
-    pub bases_lower: HashSet<String>,
-    pub base_names_lower: Vec<String>,
-    pub uniques_lower: HashSet<String>,
-}
-
-impl ExportIndex {
-    /// Load all entity lookup tables required for `.build` export from `data/poe2.db`.
-    pub fn load(db: &IndexDb) -> Result<Self> {
-        let conn = db.connection();
-
-        // 1. Base passives (`scope = ''`) — `json.id` is the authoritative base string ID from `data.json`.
-        let mut passives = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, json_extract(json, '$.id') \
-                 FROM entities WHERE kind = 'passive' AND scope = ''",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (id_str, name, string_id_opt) = row?;
-                if let Ok(skill_id) = id_str.parse::<u32>()
-                    && let Some(string_id) = string_id_opt.filter(|s| !s.is_empty())
-                {
-                    passives.insert(
-                        skill_id,
-                        PassiveDbRecord {
-                            skill_id,
-                            string_id,
-                            name,
-                        },
-                    );
-                }
-            }
-        }
-
-        // 2. Named ascendancies.
-        let mut ascendancies = HashMap::new();
-        {
-            let mut stmt = conn.prepare("SELECT id, name FROM entities WHERE kind = 'ascendancy'")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (id, name) = row?;
-                ascendancies.insert(id, name);
-            }
-        }
-
-        // 3. Gems & supports (with Meta detection and `pob_id -> gameId` alias table).
-        let mut gems_by_id = HashMap::new();
-        let mut pob_id_to_game_id = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT kind, id, name, json FROM entities WHERE kind IN ('gem', 'support')",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (kind, id, name, json_str) = row?;
-                let val: JsonValue = serde_json::from_str(&json_str)
-                    .with_context(|| format!("invalid JSON for {kind}:{id}"))?;
-                let is_support = kind == "support"
-                    || val
-                        .get("is_support")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false);
-                let pob_id = val
-                    .get("pob_id")
-                    .and_then(JsonValue::as_str)
-                    .map(ToOwned::to_owned);
-                let is_meta = is_meta_gem_json(&val);
-
-                if let Some(ref pid) = pob_id
-                    && pid != &id
-                {
-                    pob_id_to_game_id.insert(pid.clone(), id.clone());
-                }
-
-                gems_by_id.insert(
-                    id.clone(),
-                    GemDbRecord {
-                        id,
-                        pob_id,
-                        name,
-                        is_support,
-                        is_meta,
-                    },
-                );
-            }
-        }
-
-        // 4. Inventory slots from `Data/InventorySlots.lua`.
-        let mut inventory_slots = HashMap::new();
-        let mut inventory_slots_lower = HashMap::new();
-        {
-            let mut stmt =
-                conn.prepare("SELECT id, json FROM entities WHERE kind = 'inventory_slot'")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (slot_name, json_str) = row?;
-                let val: JsonValue = serde_json::from_str(&json_str)
-                    .with_context(|| format!("invalid JSON for inventory_slot:{slot_name}"))?;
-                let inventory_id = val
-                    .get("id")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let slot_x = val.get("slot_x").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
-                if !inventory_id.is_empty() {
-                    let mapping = InventorySlotMapping {
-                        slot_name: slot_name.clone(),
-                        inventory_id,
-                        slot_x,
-                    };
-                    inventory_slots_lower.insert(slot_name.to_ascii_lowercase(), mapping.clone());
-                    inventory_slots.insert(slot_name, mapping);
-                }
-            }
-        }
-
-        // 5. Item bases.
-        let mut bases_lower = HashSet::new();
-        let mut base_names_set = BTreeSet::new();
-        {
-            let mut stmt = conn.prepare("SELECT id, name FROM entities WHERE kind = 'base'")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (id, name) = row?;
-                bases_lower.insert(id.to_ascii_lowercase());
-                let name_lower = name.trim().to_ascii_lowercase();
-                if !name_lower.is_empty() {
-                    bases_lower.insert(name_lower.clone());
-                    base_names_set.insert(name_lower);
-                }
-            }
-        }
-        // Longest-first order ensures longest word-bounded Magic base match wins (M15).
-        let mut base_names_lower: Vec<String> = base_names_set.into_iter().collect();
-        base_names_lower.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-
-        // 6. Unique items.
-        let mut uniques_lower = HashSet::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, json_extract(json, '$.full_name') \
-                 FROM entities WHERE kind = 'unique'",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, name, full_name) = row?;
-                uniques_lower.insert(id.to_ascii_lowercase());
-                uniques_lower.insert(name.to_ascii_lowercase());
-                if let Some(full) = full_name {
-                    uniques_lower.insert(full.to_ascii_lowercase());
-                }
-            }
-        }
-
-        Ok(Self {
-            passives,
-            ascendancies,
-            gems_by_id,
-            pob_id_to_game_id,
-            inventory_slots,
-            inventory_slots_lower,
-            bases_lower,
-            base_names_lower,
-            uniques_lower,
-        })
-    }
-
-    /// Resolve a gem by its canonical GGG `gameId` or fallback PoB2 table `pob_id`.
-    pub fn resolve_gem(&self, id: &str) -> Option<&GemDbRecord> {
-        if let Some(rec) = self.gems_by_id.get(id) {
-            return Some(rec);
-        }
-        let canonical = self.pob_id_to_game_id.get(id)?;
-        self.gems_by_id.get(canonical)
-    }
-
-    /// Resolve a PoB2 slot name (e.g. `"Weapon 1"`, `"Charm 2"`) to its GGG `.build` mapping.
-    pub fn resolve_inventory_slot(&self, slot_name: &str) -> Option<&InventorySlotMapping> {
-        let trimmed = slot_name.trim();
-        self.inventory_slots
-            .get(trimmed)
-            .or_else(|| self.inventory_slots_lower.get(&trimmed.to_ascii_lowercase()))
-    }
-
-    pub fn has_base(&self, base_name: &str) -> bool {
-        self.bases_lower
-            .contains(&base_name.trim().to_ascii_lowercase())
-    }
-
-    /// Resolve a Magic item's full name (e.g. `"Bubbling Ultimate Life Flask of the Brewer"`)
-    /// to its underlying PoE 2 base name via longest word-bounded match (`docs/AUDIT.md` M15).
-    pub fn resolve_magic_base(&self, magic_name: &str) -> Option<&str> {
-        let trimmed = magic_name.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let stripped = lower.strip_prefix("superior ").unwrap_or(&lower);
-        if let Some(exact) = self.bases_lower.get(stripped) {
-            return Some(exact.as_str());
-        }
-        for base in &self.base_names_lower {
-            if contains_word_bounded(stripped, base) {
-                return Some(base.as_str());
-            }
-        }
-        None
-    }
-
-    /// Resolve an item's base name taking its `rarity` into account (exact match for Rare/Unique,
-    /// `"Superior "` stripping for Normal/Magic, and longest word-bounded match for Magic).
-    pub fn resolve_base(&self, rarity: &str, base_name: &str) -> Option<&str> {
-        let trimmed = base_name.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(exact) = self.bases_lower.get(&lower) {
-            return Some(exact.as_str());
-        }
-        // Same-named bases saved with a parenthetical variant, e.g. `"Shrine Sceptre (Purity of Fire)"`.
-        if let Some(no_paren) = strip_trailing_paren(&lower)
-            && let Some(exact) = self.bases_lower.get(no_paren)
-        {
-            return Some(exact.as_str());
-        }
-        if rarity.eq_ignore_ascii_case("NORMAL") || rarity.eq_ignore_ascii_case("MAGIC") {
-            let no_sup = lower.strip_prefix("superior ").unwrap_or(&lower);
-            if let Some(exact) = self.bases_lower.get(no_sup) {
-                return Some(exact.as_str());
-            }
-            if let Some(no_paren) = strip_trailing_paren(no_sup)
-                && let Some(exact) = self.bases_lower.get(no_paren)
-            {
-                return Some(exact.as_str());
-            }
-        }
-        if rarity.eq_ignore_ascii_case("MAGIC") {
-            return self.resolve_magic_base(trimmed);
-        }
-        None
-    }
-
-    pub fn has_unique(&self, unique_name: &str) -> bool {
-        self.uniques_lower
-            .contains(&unique_name.trim().to_ascii_lowercase())
-    }
-}
-
-fn is_meta_gem_json(val: &JsonValue) -> bool {
-    if val
-        .get("gem_type")
-        .and_then(JsonValue::as_str)
-        .is_some_and(|gt| gt.eq_ignore_ascii_case("Meta"))
-    {
-        return true;
-    }
-    if val
-        .get("tags")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("meta")))
-        })
-    {
-        return true;
-    }
-    if val
-        .get("skill_types")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("Meta")))
-        })
-    {
-        return true;
-    }
-    if val
-        .get("tag_string")
-        .and_then(JsonValue::as_str)
-        .is_some_and(|ts| {
-            ts.split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("meta"))
-        })
-    {
-        return true;
-    }
-    false
-}
-
-// ---------------------------------------------------------------------------
-// Options & Output of Direct Rust `.build` Serialization
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default)]
 pub struct SerializeBuildOptions {
     /// Override `.build` `name` field (defaults to `spec.meta.slug` or `"Unnamed Build"`).
@@ -786,11 +430,8 @@ pub fn serialize_ggg_build(
     };
 
     // Index items by key for jewel socket resolution.
-    let items_by_key: HashMap<&str, &ItemSpec> = spec
-        .items
-        .iter()
-        .map(|it| (it.key.as_str(), it))
-        .collect();
+    let items_by_key: HashMap<&str, &ItemSpec> =
+        spec.items.iter().map(|it| (it.key.as_str(), it)).collect();
 
     // 2. Passives (base `data.json` `id` strings, WS 0..=2, attribute/variant/jewel notes, WS3 warnings).
     let passives = build_passives(
@@ -821,8 +462,8 @@ pub fn serialize_ggg_build(
     };
 
     validate_ggg_build(&build)?;
-    let json = serde_json::to_string_pretty(&build)
-        .context("failed to serialize GGG .build JSON")?;
+    let json =
+        serde_json::to_string_pretty(&build).context("failed to serialize GGG .build JSON")?;
 
     Ok(SerializedGggBuild {
         build,
@@ -954,15 +595,9 @@ fn build_passives(
 
         // Variant choice note (§6.7).
         if let Some(&effect_id) = spec.tree.variants.get(&nid) {
-            let resolved = graph.resolve_node(
-                nid,
-                Some(spec.character.class.as_str()),
-                valid_ascendancy,
-            );
-            if let Some(eff) = resolved
-                .as_ref()
-                .and_then(|n| n.variant_effect(effect_id))
-            {
+            let resolved =
+                graph.resolve_node(nid, Some(spec.character.class.as_str()), valid_ascendancy);
+            if let Some(eff) = resolved.as_ref().and_then(|n| n.variant_effect(effect_id)) {
                 let mut lines = vec![format!("Variant: <b>{{{}}}", strip_braces(&eff.name))];
                 for st in &eff.clean_stats {
                     for sub in st.lines() {
@@ -1024,7 +659,10 @@ fn build_passives(
     }
 
     // Deterministic canonical ordering by passive string ID then weapon set.
-    out.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.weapon_set.cmp(&b.weapon_set)));
+    out.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| a.weapon_set.cmp(&b.weapon_set))
+    });
     out.into_iter().map(BuildPassiveEntry::Object).collect()
 }
 
@@ -1230,12 +868,8 @@ fn build_inventory_slots(
 ) -> Vec<BuildInventorySlot> {
     let milestone_label = opts.milestone_label.clone();
 
-    let socketed_jewel_keys: HashSet<&str> = spec
-        .tree
-        .jewels
-        .values()
-        .map(String::as_str)
-        .collect();
+    let socketed_jewel_keys: HashSet<&str> =
+        spec.tree.jewels.values().map(String::as_str).collect();
 
     // Map `spec.runes` entries like `"Helmet Rune #1" -> "Desert Rune"` onto their slot name.
     let mut runes_by_slot: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1448,46 +1082,6 @@ fn looks_like_support_gem_spec(gem: &GemSpec) -> bool {
     gem.skill_id.is_none() && gem.id.to_ascii_lowercase().contains("support")
 }
 
-fn strip_trailing_paren(s: &str) -> Option<&str> {
-    let trimmed = s.trim_end();
-    if !trimmed.ends_with(')') {
-        return None;
-    }
-    let open = trimmed.rfind(" (")?;
-    Some(trimmed[..open].trim_end())
-}
-
-fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    let mut offset = 0;
-    while let Some(rel) = haystack[offset..].find(needle) {
-        let start = offset + rel;
-        let end = start + needle.len();
-        let left_ok = start == 0
-            || haystack[..start]
-                .chars()
-                .next_back()
-                .is_some_and(is_base_word_boundary);
-        let right_ok = end == haystack.len()
-            || haystack[end..]
-                .chars()
-                .next()
-                .is_some_and(is_base_word_boundary);
-        if left_ok && right_ok {
-            return true;
-        }
-        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
-        offset = start + step;
-    }
-    false
-}
-
-fn is_base_word_boundary(c: char) -> bool {
-    !c.is_alphanumeric() && c != '-' && c != '\'' && c != '_'
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedItemText {
     rarity: String,
@@ -1608,9 +1202,7 @@ fn strip_pob_color_escapes(s: &str) -> String {
         if bytes[i] == b'^' {
             if i + 7 < bytes.len()
                 && bytes[i + 1] == b'x'
-                && bytes[i + 2..i + 8]
-                    .iter()
-                    .all(|b| b.is_ascii_hexdigit())
+                && bytes[i + 2..i + 8].iter().all(|b| b.is_ascii_hexdigit())
             {
                 i += 8;
                 continue;
@@ -1872,7 +1464,12 @@ pub fn format_item_additional_text(item: &ItemSpec, slot_runes: &[String]) -> St
     parts.push(format!("{color_tag}{{<b>{{{header_name}}}}}"));
 
     // 2. Author note if provided (preserving valid PoE 2 markup tags while stripping stray braces).
-    if let Some(note) = item.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(note) = item
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let sanitized = sanitize_note_preserving_markup(note);
         if !sanitized.is_empty() {
             parts.push(format!("<i>{{{sanitized}}}"));

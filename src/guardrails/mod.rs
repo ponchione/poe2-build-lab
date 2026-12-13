@@ -1,3 +1,7 @@
+mod ailment_match;
+mod milestone_prefix;
+pub mod milestone_staging;
+mod milestone_tree;
 pub mod output_keys;
 pub mod pass1_coverage;
 pub mod pass2_config;
@@ -16,13 +20,15 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, InputFormat, buildspec_to_xml};
-use crate::config::WorkspacePaths;
-use crate::db::{IndexDb, default_db_path};
-use crate::eval::UpstreamPins;
-use crate::export::{CANONICAL_MILESTONES, ExportIndex, derive_milestone_variant};
+use crate::config::{UpstreamPins, WorkspacePaths};
+use crate::db::{ExportIndex, IndexDb, default_db_path};
 use crate::pob::{EvalOutput, HelloFrame, PobSupervisor};
 use crate::tree::{EngineTreeGrants, PassiveGraph, TreeValidationReport, validate_tree};
 
+pub use milestone_staging::{
+    CANONICAL_MILESTONES, MilestoneVariantSource, StagedMilestoneSpec, canonical_milestone_index,
+    canonical_milestone_rank, derive_milestone_variant,
+};
 pub use output_keys::{OutputKeyError, OutputKeyRegistry, output_keys_fixture_path};
 pub use pass1_coverage::{CoreMechanicCheck, Pass1CoverageReport, run_pass1_coverage};
 pub use pass2_config::{
@@ -133,30 +139,6 @@ pub fn load_buildspec_input(
 ) -> Result<(String, InputFormat, BuildSpec)> {
     let loaded = crate::buildspec::load_buildspec_input(input, milestone, None)?;
     Ok((loaded.source, loaded.format, loaded.spec))
-}
-
-fn canonical_milestone_index(milestone: &str) -> Option<usize> {
-    let target = milestone.trim();
-    CANONICAL_MILESTONES
-        .iter()
-        .position(|&m| m.eq_ignore_ascii_case(target))
-}
-
-fn has_sibling_milestone_override(base_path: &Path, milestone: &str) -> bool {
-    let Some(parent) = base_path.parent() else {
-        return false;
-    };
-    let stem = base_path.file_stem().and_then(|s| s.to_str());
-    let mut candidates = Vec::new();
-    if let Some(s) = stem.filter(|s| !s.is_empty()) {
-        candidates.push(parent.join(format!("{s}.{milestone}.toml")));
-        candidates.push(parent.join(format!("{s}.{milestone}.json")));
-    }
-    if stem != Some("spec") {
-        candidates.push(parent.join(format!("spec.{milestone}.toml")));
-        candidates.push(parent.join(format!("spec.{milestone}.json")));
-    }
-    candidates.into_iter().any(|p| p.is_file())
 }
 
 fn is_gem_support_in_db(gem_id: &str, db: &IndexDb) -> Result<bool> {
@@ -436,7 +418,9 @@ pub fn audit_spec_with_supervisor(
     // passive point warnings.
     for warn in &full_load.applied_state.warnings {
         let lower = warn.to_ascii_lowercase();
-        if lower.contains("passive") && (lower.contains("exceed") || lower.contains("too many") || lower.contains("point")) {
+        if lower.contains("passive")
+            && (lower.contains("exceed") || lower.contains("too many") || lower.contains("point"))
+        {
             all_findings.push(AuditFinding::error(
                 0,
                 "POB_PASSIVE_POINT_WARNING",
@@ -463,26 +447,25 @@ pub fn audit_spec_with_supervisor(
     // If Pass 2 separated burst-only claims (< headline_min_uptime), capture burst metrics from the
     // full-claims load, then reload the clean headline spec (burst-only claims switched off) so
     // headline metrics, Pass 4, and Pass 5 reflect ONLY honest headline uptime!
-    let (headline_spec, burst_metrics) = if let Some(headline_override) =
-        pass2_analysis.headline_spec_override.take()
-    {
-        let primary_ws = working_spec.character.weapon_set.clamp(1, 3);
-        let primary_group = primary_skill_group_for_ws(&working_spec, primary_ws);
-        let burst_eval = sup
-            .eval(Some(primary_ws), Some(primary_group))
-            .context("failed to evaluate burst metrics in PoB2")?;
-        let burst_summary = EvalMetricsSummary::extract(keys, &burst_eval)
-            .map_err(|e| anyhow::anyhow!("burst output key check failed: {e}"))?;
-        pass2_analysis.report.burst_metrics = Some(burst_summary.clone());
+    let (headline_spec, burst_metrics) =
+        if let Some(headline_override) = pass2_analysis.headline_spec_override.take() {
+            let primary_ws = working_spec.character.weapon_set.clamp(1, 3);
+            let primary_group = primary_skill_group_for_ws(&working_spec, primary_ws);
+            let burst_eval = sup
+                .eval(Some(primary_ws), Some(primary_group))
+                .context("failed to evaluate burst metrics in PoB2")?;
+            let burst_summary = EvalMetricsSummary::extract(keys, &burst_eval)
+                .map_err(|e| anyhow::anyhow!("burst output key check failed: {e}"))?;
+            pass2_analysis.report.burst_metrics = Some(burst_summary.clone());
 
-        let headline_xml = buildspec_to_xml(&headline_override, &milestone_ctx)
-            .context("failed to render headline-only BuildSpec XML")?;
-        sup.load_xml(&headline_xml)
-            .context("failed to load headline-only BuildSpec into PoB2")?;
-        (headline_override, Some(burst_summary))
-    } else {
-        (working_spec, None)
-    };
+            let headline_xml = buildspec_to_xml(&headline_override, &milestone_ctx)
+                .context("failed to render headline-only BuildSpec XML")?;
+            sup.load_xml(&headline_xml)
+                .context("failed to load headline-only BuildSpec into PoB2")?;
+            (headline_override, Some(burst_summary))
+        } else {
+            (working_spec, None)
+        };
 
     all_findings.extend(pass2_analysis.report.findings.clone());
 
@@ -543,17 +526,11 @@ pub fn audit_spec_with_supervisor(
 
     // Pass 4 — Survivability floors (on headline primary weapon set)
     let floors = guardrail_profile.survivability_for_milestone(effective_milestone)?;
-    let pass4 =
-        run_pass4_survivability(&headline_spec, floors, keys, primary_eval, graph, db)?;
+    let pass4 = run_pass4_survivability(&headline_spec, floors, keys, primary_eval, graph, db)?;
 
     // Pass 5 — Dual / multi-weapon-set resources (across all used weapon sets)
-    let pass5 = run_pass5_resources_with_db(
-        &headline_spec,
-        guardrail_profile,
-        keys,
-        &ws_evals,
-        Some(db),
-    )?;
+    let pass5 =
+        run_pass5_resources_with_db(&headline_spec, guardrail_profile, keys, &ws_evals, Some(db))?;
 
     // Pass 6 — Playability
     let pass6 = run_pass6_playability(&headline_spec, guardrail_profile, keys, &maint_evals, db)?;
@@ -626,15 +603,12 @@ pub fn run_audit(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<AuditReport> {
-    let mut loaded = crate::buildspec::load_buildspec_input(
-        input,
-        opts.milestone.as_deref(),
-        Some(paths),
-    )?;
+    let mut loaded =
+        crate::buildspec::load_buildspec_input(input, opts.milestone.as_deref(), Some(paths))?;
     let graph = PassiveGraph::load_from_workspace(paths)?;
-    let db = IndexDb::open_readonly(&default_db_path(paths)).with_context(|| {
-        "failed to open data/poe2.db (run `poe2lab ingest` first to build the mechanics index)"
-    })?;
+    let db = IndexDb::open_readonly(&default_db_path(paths)).with_context(
+        || "failed to open data/poe2.db (run `poe2lab ingest` first to build the mechanics index)",
+    )?;
     let keys = OutputKeyRegistry::load_from_workspace(paths)?;
     let milestones = MilestonesFile::load_from_workspace(paths)?;
     let guardrails = GuardrailsFile::load_from_workspace(paths)?;
@@ -647,7 +621,9 @@ pub fn run_audit(
         match loaded.format {
             InputFormat::BuildSpecToml | InputFormat::BuildSpecJson => {
                 let src_path = Path::new(&loaded.source);
-                if src_path.is_file() && !has_sibling_milestone_override(src_path, req_milestone) {
+                if src_path.is_file()
+                    && milestone_staging::find_sibling_override(src_path, req_milestone).is_none()
+                {
                     let base_spec = BuildSpec::from_file(src_path)?;
                     loaded.spec.meta.milestone = base_spec.meta.milestone;
                 }

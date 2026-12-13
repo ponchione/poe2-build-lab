@@ -78,97 +78,96 @@ pub fn run_pass6_playability(
         let raw_role = group.role.trim();
         let (role_base, explicit_loop_secs) = parse_role_and_loop_secs(raw_role, group);
 
-        let (classification, counts_clear, counts_active, check_maintenance_loop) =
-            match role_base.as_str() {
-                "clear_primary" | "clear_secondary" | "clear" => {
-                    ("clear", true, true, false)
+        let (classification, counts_clear, counts_active, check_maintenance_loop) = match role_base
+            .as_str()
+        {
+            "clear_primary" | "clear_secondary" | "clear" => ("clear", true, true, false),
+            "boss" | "boss_primary" | "boss_secondary" | "single_target" | "combat" | "curse"
+            | "mark" | "debuff" | "warcry" | "burst" | "combo" | "utility" | "active_buff" => {
+                ("active_combat", false, true, false)
+            }
+            "maintenance_buff" | "maintenance" | "maintenance_loop" | "buff" => {
+                if is_persistent && explicit_loop_secs.is_none() {
+                    ("persistent_buff", false, false, false)
+                } else {
+                    ("active_maintenance", false, true, true)
                 }
-                "boss" | "boss_primary" | "boss_secondary" | "single_target" | "combat"
-                | "curse" | "mark" | "debuff" | "warcry" | "burst" | "combo" | "utility"
-                | "active_buff" => ("active_combat", false, true, false),
-                "maintenance_buff" | "maintenance" | "maintenance_loop" | "buff" => {
-                    if is_persistent && explicit_loop_secs.is_none() {
-                        ("persistent_buff", false, false, false)
-                    } else {
-                        ("active_maintenance", false, true, true)
-                    }
-                }
-                "movement" | "travel" => {
-                    if !caps.is_movement {
-                        findings.push(AuditFinding::error(
+            }
+            "movement" | "travel" => {
+                if !caps.is_movement {
+                    findings.push(AuditFinding::error(
                             6,
                             "UNVERIFIED_EXEMPT_SKILL_ROLE",
                             format!(
                                 "skill group {group_idx} ('{label}') declares exempt role '{raw_role}', but no enabled gem in the group has movement/travel tags in data/poe2.db"
                             ),
                         ));
-                        ("active_combat", false, true, false)
-                    } else if group.full_dps {
-                        ("movement_combat", false, true, false)
-                    } else {
-                        ("movement", false, false, false)
-                    }
+                    ("active_combat", false, true, false)
+                } else if group.full_dps {
+                    ("movement_combat", false, true, false)
+                } else {
+                    ("movement", false, false, false)
                 }
-                "aura" | "herald" | "persistent" | "spirit_buff" | "triggered" | "meta"
-                | "passive" => {
-                    let verified = match role_base.as_str() {
-                        "aura" => caps.is_aura || caps.is_persistent,
-                        "herald" => caps.is_herald || caps.is_persistent,
-                        "persistent" | "spirit_buff" => caps.is_persistent,
-                        "triggered" | "meta" => caps.is_triggered_or_meta,
-                        "passive" => {
-                            caps.is_persistent
-                                || caps.is_triggered_or_meta
-                                || caps.no_attack_or_cast_time
-                        }
-                        _ => false,
-                    };
-                    if verified {
-                        ("persistent_or_passive", false, false, false)
-                    } else {
-                        findings.push(AuditFinding::error(
+            }
+            "aura" | "herald" | "persistent" | "spirit_buff" | "triggered" | "meta" | "passive" => {
+                let verified = match role_base.as_str() {
+                    "aura" => caps.is_aura || caps.is_persistent,
+                    "herald" => caps.is_herald || caps.is_persistent,
+                    "persistent" | "spirit_buff" => caps.is_persistent,
+                    "triggered" | "meta" => caps.is_triggered_or_meta,
+                    "passive" => {
+                        caps.is_persistent
+                            || caps.is_triggered_or_meta
+                            || caps.no_attack_or_cast_time
+                    }
+                    _ => false,
+                };
+                if verified {
+                    ("persistent_or_passive", false, false, false)
+                } else {
+                    findings.push(AuditFinding::error(
                             6,
                             "UNVERIFIED_EXEMPT_SKILL_ROLE",
                             format!(
                                 "skill group {group_idx} ('{label}') declares exempt role '{raw_role}', which is not backed by active gem tags/skill_types in data/poe2.db"
                             ),
                         ));
-                        ("active_combat", false, true, false)
-                    }
+                    ("active_combat", false, true, false)
                 }
-                "" => {
-                    if is_persistent {
-                        ("persistent_or_passive", false, false, false)
-                    } else {
-                        findings.push(AuditFinding::warning(
+            }
+            "" => {
+                if is_persistent {
+                    ("persistent_or_passive", false, false, false)
+                } else {
+                    findings.push(AuditFinding::warning(
                             6,
                             "UNDECLARED_SKILL_ROLE",
                             format!(
                                 "skill group {group_idx} ('{label}') has no declared `role`; counted conservatively as an active combat button"
                             ),
                         ));
-                        ("undeclared_active", false, true, false)
-                    }
+                    ("undeclared_active", false, true, false)
                 }
-                other => {
-                    if other.starts_with("clear") {
-                        ("clear", true, true, false)
-                    } else {
-                        findings.push(AuditFinding::warning(
+            }
+            other => {
+                if other.starts_with("clear") {
+                    ("clear", true, true, false)
+                } else {
+                    findings.push(AuditFinding::warning(
                             6,
                             "UNKNOWN_SKILL_ROLE",
                             format!(
                                 "skill group {group_idx} ('{label}') declares unrecognized role '{raw_role}'; falling back to DB/active classification"
                             ),
                         ));
-                        if is_persistent {
-                            ("persistent_or_passive", false, false, false)
-                        } else {
-                            ("active_combat", false, true, false)
-                        }
+                    if is_persistent {
+                        ("persistent_or_passive", false, false, false)
+                    } else {
+                        ("active_combat", false, true, false)
                     }
                 }
-            };
+            }
+        };
 
         if counts_clear {
             clear_buttons += 1;
@@ -184,7 +183,8 @@ pub fn run_pass6_playability(
         }
 
         let mut loop_secs = explicit_loop_secs;
-        if check_maintenance_loop && loop_secs.is_none()
+        if check_maintenance_loop
+            && loop_secs.is_none()
             && let Some(eval_out) = maintenance_evals.get(&group_idx)
             && keys.is_verified("Duration")
             && let Some(dur) = eval_out.get_f64("Duration")
@@ -414,11 +414,11 @@ fn parse_role_and_loop_secs(raw_role: &str, group: &SkillGroup) -> (String, Opti
         return (base.trim().to_string(), secs);
     }
     // Also inspect gem notes or group label for an explicit `loop:<N>s` hint.
-    let note_secs = group.gems.iter().find_map(|g| {
-        g.note
-            .as_deref()
-            .and_then(extract_loop_seconds_hint)
-    }).or_else(|| group.label.as_deref().and_then(extract_loop_seconds_hint));
+    let note_secs = group
+        .gems
+        .iter()
+        .find_map(|g| g.note.as_deref().and_then(extract_loop_seconds_hint))
+        .or_else(|| group.label.as_deref().and_then(extract_loop_seconds_hint));
     (lower, note_secs)
 }
 
@@ -435,6 +435,13 @@ fn extract_loop_seconds_hint(text: &str) -> Option<f64> {
 }
 
 fn parse_seconds_token(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim().trim_end_matches("secs").trim_end_matches("sec").trim_end_matches('s');
-    trimmed.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+    let trimmed = raw
+        .trim()
+        .trim_end_matches("secs")
+        .trim_end_matches("sec")
+        .trim_end_matches('s');
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
 }

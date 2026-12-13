@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, buildspec_to_xml};
-use crate::config::{VendorLock, WorkspacePaths};
+use crate::config::WorkspacePaths;
 use crate::guardrails::types::detect_staged_channel_dps_from_eval;
 use crate::pob::{
     ConfigValue, CoverageReport, EvalOutput, HelloFrame, LoadResult, OutputScalar, PobSupervisor,
@@ -13,25 +13,7 @@ use crate::pob::{
 };
 
 pub use crate::buildspec::{InputFormat, LoadedBuildSpec, load_buildspec_input};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpstreamPins {
-    pub pob2_rev: String,
-    pub skilltree_rev: String,
-    pub luajit_rev: String,
-    pub luautf8_rev: String,
-}
-
-impl UpstreamPins {
-    pub fn from_lock(lock: &VendorLock) -> Self {
-        Self {
-            pob2_rev: lock.pob2.rev.clone(),
-            skilltree_rev: lock.skilltree.rev.clone(),
-            luajit_rev: lock.luajit.rev.clone(),
-            luautf8_rev: lock.luautf8.rev.clone(),
-        }
-    }
-}
+pub use crate::config::UpstreamPins;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedBuildInput {
@@ -143,10 +125,7 @@ pub fn resolve_build_input_in_workspace(
 
 /// Resolve a CLI or API build input (`spec.toml`, `spec.json`, `.xml`, file containing a share
 /// code, raw inline XML, or raw PoB2 share code) into PoB2 XML ready for `PobSupervisor::load_xml`.
-pub fn resolve_build_input(
-    input: &str,
-    milestone: Option<&str>,
-) -> Result<ResolvedBuildInput> {
+pub fn resolve_build_input(input: &str, milestone: Option<&str>) -> Result<ResolvedBuildInput> {
     resolve_build_input_in_workspace(input, milestone, None)
 }
 
@@ -192,7 +171,10 @@ pub fn evaluate_with_supervisor(
     let effective_channel_dps = staged_diag.map(|d| d.effective_channel_dps);
     let mut warnings = eval.warnings;
     if let Some(diag) = staged_diag {
-        warnings.push(format!("STAGED_CHANNEL_DPS_INFLATED: {}", diag.warning_message()));
+        warnings.push(format!(
+            "STAGED_CHANNEL_DPS_INFLATED: {}",
+            diag.warning_message()
+        ));
     }
 
     let applied = loaded.applied_state;

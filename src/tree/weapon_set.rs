@@ -17,7 +17,9 @@ use crate::optimizer::greedy::{
     assign_deficit_attributes, default_attribute_for_class, delta_combined_or_minion_dps,
     eval_combined_or_minion_dps, set_generic_attribute_choice,
 };
-use crate::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput, PobSupervisor};
+use crate::pob::{
+    AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput, PobSupervisor,
+};
 use crate::tree::{EngineTreeGrants, PassiveGraph, TreeValidationReport, validate_tree};
 
 /// Options controlling the §6.10 step 5 weapon-set split pass.
@@ -211,7 +213,9 @@ impl WsSnapshot {
             energy_shield: keys.require_f64(eval, "EnergyShield")?,
             life_regen_recovery: keys.require_f64(eval, "LifeRegenRecovery")?,
             es_regen_recovery: keys.require_f64(eval, "EnergyShieldRegenRecovery")?,
-            life_leech_rate: keys.optional_f64(eval, "LifeLeechRateTotal")?.unwrap_or(0.0),
+            life_leech_rate: keys
+                .optional_f64(eval, "LifeLeechRateTotal")?
+                .unwrap_or(0.0),
             es_leech_rate: keys
                 .optional_f64(eval, "EnergyShieldLeechRateTotal")?
                 .unwrap_or(0.0),
@@ -226,7 +230,9 @@ impl WsSnapshot {
             req_int: keys.require_f64_with_fallback(eval, "ReqInt", "ReqIntString")?,
             mana_per_second_cost: keys.optional_f64(eval, "ManaPerSecondCost")?.unwrap_or(0.0),
             mana_regen_recovery: keys.require_f64(eval, "ManaRegenRecovery")?,
-            mana_leech_rate: keys.optional_f64(eval, "ManaLeechRateTotal")?.unwrap_or(0.0),
+            mana_leech_rate: keys
+                .optional_f64(eval, "ManaLeechRateTotal")?
+                .unwrap_or(0.0),
             life_per_second_cost: keys.optional_f64(eval, "LifePerSecondCost")?.unwrap_or(0.0),
         })
     }
@@ -278,7 +284,9 @@ impl WsSnapshot {
     }
 
     fn worst_elem_max_hit(&self) -> f64 {
-        self.fire_max_hit.min(self.cold_max_hit).min(self.light_max_hit)
+        self.fire_max_hit
+            .min(self.cold_max_hit)
+            .min(self.light_max_hit)
     }
 
     fn mana_recovery(&self) -> f64 {
@@ -557,7 +565,6 @@ pub fn enumerate_set0_leaf_branches(
         BTreeSet::new()
     };
 
-    // Map node_id -> set of allocated nodes that depend on it via unlockConstraint / variant / MC.
     let mut external_dependents: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for &nid in &all_alloc {
         if let Some(node) = graph.node(nid) {
@@ -587,8 +594,6 @@ pub fn enumerate_set0_leaf_branches(
             continue;
         }
 
-        // Compute exact Set 0 cut-branch rooted at `root_u`: every Set 0 main node unreachable
-        // from class start(s) once `root_u` is removed from Set 0.
         let reachable_without_u = bfs_reachable(graph, &main_roots, |nid| {
             nid != root_u && set0_main.contains(&nid)
         });
@@ -607,7 +612,6 @@ pub fn enumerate_set0_leaf_branches(
 
         let branch_set: BTreeSet<u32> = branch.iter().copied().collect();
 
-        // Check Rule 2 (no global-only nodes in branch) and protected required nodes.
         let mut valid_branch = true;
         for &nid in &branch {
             let Some(node) = graph.node(nid) else {
@@ -618,12 +622,10 @@ pub fn enumerate_set0_leaf_branches(
                 valid_branch = false;
                 break;
             }
-            // Do not move a node if another node outside this branch (and outside target_ws)
-            // depends on it via unlockConstraint / variant / multiple-choice parent.
             if let Some(deps) = external_dependents.get(&nid)
-                && deps
-                    .iter()
-                    .any(|dep| !branch_set.contains(dep) && !ws_sets[target_ws as usize].contains(dep))
+                && deps.iter().any(|dep| {
+                    !branch_set.contains(dep) && !ws_sets[target_ws as usize].contains(dep)
+                })
             {
                 valid_branch = false;
                 break;
@@ -633,8 +635,6 @@ pub fn enumerate_set0_leaf_branches(
             continue;
         }
 
-        // Rule 1 check for every OTHER weapon set k != target_ws:
-        // all WS[k] nodes must remain reachable through (Set 0 \ branch) ∪ WS[k].
         for (k, ws_set) in ws_sets.iter().enumerate().skip(1) {
             if k == target_ws as usize || ws_set.is_empty() {
                 continue;
@@ -651,8 +651,6 @@ pub fn enumerate_set0_leaf_branches(
             continue;
         }
 
-        // Rule 1 check for target_ws: branch + existing WS[target_ws] must all be reachable
-        // through (Set 0 \ branch) ∪ WS[target_ws] ∪ branch.
         let reachable_target = bfs_reachable(graph, &main_roots, |nid| {
             set0_main.contains(&nid) || ws_sets[target_ws as usize].contains(&nid)
         });
@@ -759,8 +757,6 @@ fn enumerate_all_ws_expansion_bundles(
         _ => BTreeSet::new(),
     };
 
-    // Nodes already allocated anywhere in the spec (including excluded_set0 which are moving to
-    // another WS in a paired split) cannot be allocated into target_ws!
     let mut occupied: BTreeSet<u32> = BTreeSet::new();
     occupied.extend(spec.tree.nodes.iter().copied());
     occupied.extend(spec.tree.weapon_set_1.iter().copied());
@@ -768,22 +764,18 @@ fn enumerate_all_ws_expansion_bundles(
     occupied.extend(spec.tree.weapon_set_3.iter().copied());
     occupied.extend(excluded_set0.iter().copied());
 
-    // Effective anchors for WS[target_ws]: main_roots + active Set 0 + existing WS[target_ws].
     let mut anchors: BTreeSet<u32> = BTreeSet::new();
     anchors.extend(main_roots.iter().copied());
     anchors.extend(set0_active.iter().copied());
     anchors.extend(target_ws_set.iter().copied());
 
-    // Nodes allocated on this WS for unlockConstraint checks.
     let mut available_for_constraints: BTreeSet<u32> = anchors.clone();
-    // Ascendancy nodes in Set 0 are also active on all weapon sets.
     for &nid in &spec.tree.nodes {
         if graph.node(nid).is_some_and(|n| n.ascendancy_id.is_some()) {
             available_for_constraints.insert(nid);
         }
     }
 
-    // Multi-source BFS up to depth `max_bundle_size` from `anchors`.
     let mut dist: BTreeMap<u32, usize> = BTreeMap::new();
     let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
     let mut queue: VecDeque<u32> = VecDeque::new();
@@ -822,13 +814,10 @@ fn enumerate_all_ws_expansion_bundles(
         let Some(resolved) = graph.resolve_node(target_id, Some(&class_info.name), asc_opt) else {
             continue;
         };
-        // Prioritize notables (any distance 1..=max_bundle_size) and direct distance-1 non-attribute
-        // small passives so we discover rich weapon-set clusters cleanly.
         if !resolved.is_notable && (d > 1 || resolved.is_generic_attribute) {
             continue;
         }
 
-        // Reconstruct path from target back to anchor.
         let mut path: Vec<u32> = Vec::with_capacity(d);
         let mut cur = target_id;
         while !anchors.contains(&cur) {
@@ -867,8 +856,6 @@ fn order_expansion_bundles_for_ws(
     bundles: &mut [WsExpansionBundle],
     deprioritized_targets: Option<&BTreeSet<u32>>,
 ) {
-    // Deterministic priority: fresh candidates before previously zero/rejected targets,
-    // then notables first, shorter paths first, lower node ID first.
     bundles.sort_by(|a, b| {
         let a_dep = deprioritized_targets.is_some_and(|s| s.contains(&a.target_node_id));
         let b_dep = deprioritized_targets.is_some_and(|s| s.contains(&b.target_node_id));
@@ -936,7 +923,6 @@ pub fn optimize_weapon_set_split(
     let floors = profile.survivability_for_milestone(effective_milestone)?;
     let db_opt = IndexDb::open_readonly(&default_db_path(paths)).ok();
 
-    // Precondition: validate input tree legality before touching PoB2.
     let initial_grants =
         EngineTreeGrants::infer_from_tree_with_strict(graph, base_spec, opts.strict_ws_pool);
     let initial_legality = validate_tree(graph, base_spec, &milestone_ctx, &initial_grants);
@@ -952,7 +938,6 @@ pub fn optimize_weapon_set_split(
         );
     }
 
-    // Determine active & combat weapon sets.
     let mut active_sets = if opts.target_weapon_sets.is_empty() {
         active_weapon_sets_for_spec(base_spec)
     } else {
@@ -960,14 +945,14 @@ pub fn optimize_weapon_set_split(
         s.extend(active_weapon_sets_for_spec(base_spec));
         s.into_iter().collect()
     };
-    active_sets.retain(|&ws| (1..=2).contains(&ws) || (ws == 3 && initial_grants.additional_weapon_set));
+    active_sets
+        .retain(|&ws| (1..=2).contains(&ws) || (ws == 3 && initial_grants.additional_weapon_set));
     if active_sets.is_empty() {
         active_sets.push(1);
     }
 
     let combat_sets = identify_combat_weapon_sets(base_spec, &active_sets);
 
-    // Load baseline build via Tier C and evaluate every active weapon set.
     let TierCWeaponSetEval {
         snapshots: mut current_snapshots,
         pass5: baseline_pass5,
@@ -1060,8 +1045,6 @@ pub fn optimize_weapon_set_split(
     let mut tier_c_retried_this_round = false;
     let mut consecutive_dual_splits_without_expand = 0usize;
 
-    // Scale round budget beyond default 6 rounds when spare WS/cap points remain (H14),
-    // while strictly honoring explicit small test round limits (`max_rounds < 6`).
     let effective_max_rounds = if opts.max_rounds >= 6 {
         opts.max_rounds.saturating_add(32)
     } else {
@@ -1083,8 +1066,11 @@ pub fn optimize_weapon_set_split(
                 break;
             }
         }
-        let grants =
-            EngineTreeGrants::infer_from_tree_with_strict(graph, &current_spec, opts.strict_ws_pool);
+        let grants = EngineTreeGrants::infer_from_tree_with_strict(
+            graph,
+            &current_spec,
+            opts.strict_ws_pool,
+        );
         let budget = &current_legality.budget;
         let can_refill_later = opts.allow_ws_expansion
             && opts.max_expansion_candidates_per_set > 0
@@ -1096,11 +1082,6 @@ pub fn optimize_weapon_set_split(
 
         let mut candidates: Vec<CandidateMovePlan> = Vec::new();
 
-        // -------------------------------------------------------------------
-        // 1. Free / spare WS expansion (uses asymmetric WS headroom or remaining budget)
-        //    Pages deterministically in windows of `max_expansion_candidates_per_set`
-        //    so zero-DPS / Pass-5-rejected notables never starve valid expansions.
-        // -------------------------------------------------------------------
         if opts.allow_ws_expansion && opts.max_expansion_candidates_per_set > 0 {
             let empty_excl = BTreeSet::new();
             for &ws in &combat_sets {
@@ -1147,9 +1128,6 @@ pub fn optimize_weapon_set_split(
             }
         }
 
-        // -------------------------------------------------------------------
-        // 2. Enumerate Set 0 movable leaf branches & batch-evaluate removing each on active sets
-        // -------------------------------------------------------------------
         let mut branches_by_target: BTreeMap<u8, Vec<LeafBranchCandidate>> = BTreeMap::new();
         let mut unique_branches: Vec<Vec<u32>> = Vec::new();
         let mut unique_branch_idx: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
@@ -1179,7 +1157,6 @@ pub fn optimize_weapon_set_split(
             branches_by_target.insert(target_ws, branches);
         }
 
-        // Evaluate `remove_nodes = branch` across every active weapon set in one Tier A batch.
         let mut remove_snaps: BTreeMap<(usize, u8), WsSnapshot> = BTreeMap::new();
         if !unique_branches.is_empty() {
             let mut batch_meta: Vec<(usize, u8)> = Vec::new();
@@ -1206,10 +1183,6 @@ pub fn optimize_weapon_set_split(
             }
         }
 
-        // Classify Set 0 -> WS[target_ws] candidates:
-        // (a) pure moves that already strictly gain DPS,
-        // (b) clean specialization candidates (Pass-5-safe, tiny/zero loss on other sets) for
-        //     paired counter-set expansion and dual-branch split.
         struct CleanBranch {
             target_ws: u8,
             branch: LeafBranchCandidate,
@@ -1222,8 +1195,6 @@ pub fn optimize_weapon_set_split(
         for (&target_ws, branches) in &branches_by_target {
             for branch in branches {
                 let b_idx = unique_branch_idx[&branch.node_ids];
-                // Moving `branch` from Set 0 -> target_ws leaves target_ws unchanged and removes
-                // `branch` from every other active set j != target_ws.
                 let mut next_snaps = current_snapshots.clone();
                 for &ws in &active_sets {
                     if ws != target_ws {
@@ -1242,8 +1213,7 @@ pub fn optimize_weapon_set_split(
                     continue;
                 }
 
-                let gain_pct =
-                    combat_dps_gain_pct(&current_snapshots, &next_snaps, &combat_sets);
+                let gain_pct = combat_dps_gain_pct(&current_snapshots, &next_snaps, &combat_sets);
                 if gain_pct >= opts.min_dps_gain_pct
                     && no_combat_set_regressed(&current_snapshots, &next_snaps, &combat_sets, 0.5)
                 {
@@ -1254,8 +1224,6 @@ pub fn optimize_weapon_set_split(
                     });
                 }
 
-                // Also retain as a clean specialization branch if removing it from other combat
-                // sets loses at most 3.0% per set (e.g. Fire nodes removed from Cold WS2 lose 0%).
                 if no_combat_set_regressed(&current_snapshots, &next_snaps, &combat_sets, 3.0) {
                     clean_branches.push(CleanBranch {
                         target_ws,
@@ -1267,8 +1235,6 @@ pub fn optimize_weapon_set_split(
             }
         }
 
-        // Deterministic ranking of clean Set 0 specialization branches: highest (least-negative)
-        // other-set delta first, larger freed branch next, lower node IDs last.
         clean_branches.sort_by(|a, b| {
             b.other_dps_delta_pct
                 .total_cmp(&a.other_dps_delta_pct)
@@ -1277,11 +1243,6 @@ pub fn optimize_weapon_set_split(
                 .then_with(|| a.branch.node_ids.cmp(&b.branch.node_ids))
         });
 
-        // -------------------------------------------------------------------
-        // 3. Paired Split + Counter-Set Expansion:
-        //    Move Set 0 branch B -> WS_i AND allocate specialized branch A -> WS_j
-        //    using the freed weapon-set points at ZERO net total-point increase!
-        // -------------------------------------------------------------------
         if opts.allow_ws_expansion
             && opts.max_expansion_candidates_per_set > 0
             && !clean_branches.is_empty()
@@ -1334,13 +1295,15 @@ pub fn optimize_weapon_set_split(
                         deprioritized,
                         None,
                         false,
-                        |bundle, chosen_attributes, priority_score| CandidateMovePlan::PairedSplit {
-                            moved_to_ws: cb.target_ws,
-                            branch: cb.branch.clone(),
-                            added_to_ws: other_ws,
-                            bundle,
-                            chosen_attributes,
-                            priority_score,
+                        |bundle, chosen_attributes, priority_score| {
+                            CandidateMovePlan::PairedSplit {
+                                moved_to_ws: cb.target_ws,
+                                branch: cb.branch.clone(),
+                                added_to_ws: other_ws,
+                                bundle,
+                                chosen_attributes,
+                                priority_score,
+                            }
                         },
                     )
                     .with_context(|| {
@@ -1354,11 +1317,6 @@ pub fn optimize_weapon_set_split(
             }
         }
 
-        // -------------------------------------------------------------------
-        // 4. Dual Set 0 Split: disjoint zero-loss branches B_a -> WS_a and B_b -> WS_b
-        //    (generalized to >= 2 active weapon sets including 3-WS Duelist, M14).
-        //    Only proposed when subsequent rounds can expand into freed WS budget.
-        // -------------------------------------------------------------------
         let all_combat_already_at_max_branch_headroom = current_legality.budget.total_points_used
             < starting_total_points
             && combat_sets
@@ -1487,7 +1445,8 @@ pub fn optimize_weapon_set_split(
                     .context("multi-set DualSplit Tier A delta batch failed")?;
                 let mut extra_snaps_by_pair: BTreeMap<(usize, u8), WsSnapshot> = BTreeMap::new();
                 for ((p_idx, extra_ws), res) in joint_meta.into_iter().zip(joint_results.iter()) {
-                    extra_snaps_by_pair.insert((p_idx, extra_ws), WsSnapshot::from_delta(keys, res)?);
+                    extra_snaps_by_pair
+                        .insert((p_idx, extra_ws), WsSnapshot::from_delta(keys, res)?);
                 }
 
                 for (p_idx, pair) in eligible_pairs.iter().enumerate() {
@@ -1520,7 +1479,12 @@ pub fn optimize_weapon_set_split(
                     let gain_pct =
                         combat_dps_gain_pct(&current_snapshots, &next_snaps, &combat_sets);
                     if gain_pct >= -0.05
-                        && no_combat_set_regressed(&current_snapshots, &next_snaps, &combat_sets, 0.5)
+                        && no_combat_set_regressed(
+                            &current_snapshots,
+                            &next_snaps,
+                            &combat_sets,
+                            0.5,
+                        )
                     {
                         let freed = pair
                             .a
@@ -1551,14 +1515,12 @@ pub fn optimize_weapon_set_split(
             break;
         }
 
-        // Deterministic sort: highest priority score first, deterministic structural tie-break.
         candidates.sort_by(|a, b| {
             b.priority_score()
                 .total_cmp(&a.priority_score())
                 .then_with(|| a.tie_break_key().cmp(&b.tie_break_key()))
         });
 
-        // Try candidates in ranked order until one passes strict validate_tree + Tier C verification.
         let mut accepted_in_round = false;
         let mut tried_tier_c_expand_rejects: Vec<(u8, u32)> = Vec::new();
         for cand in candidates.into_iter().take(6) {
@@ -1669,7 +1631,6 @@ pub fn optimize_weapon_set_split(
                 continue;
             }
 
-            // Tier C re-verification (§6.2): load full XML and verify Pass 4 + Pass 5 safety across all active weapon sets.
             let tier_c_res = evaluate_tier_c_weapon_sets(
                 sup,
                 graph,
@@ -1687,7 +1648,6 @@ pub fn optimize_weapon_set_split(
                 pass4_passed: new_pass4_passed,
             }) = tier_c_res
             else {
-                // Reload current incumbent so worker stays synchronized.
                 let _ = reload_spec_into_supervisor(sup, &current_spec, &milestone_ctx);
                 if let Some(ek) = expand_key {
                     tried_tier_c_expand_rejects.push(ek);
@@ -1715,8 +1675,7 @@ pub fn optimize_weapon_set_split(
                 continue;
             }
 
-            let actual_gain_pct =
-                combat_dps_gain_pct(&current_snapshots, &new_snaps, &combat_sets);
+            let actual_gain_pct = combat_dps_gain_pct(&current_snapshots, &new_snaps, &combat_sets);
             let is_dual = matches!(cand, CandidateMovePlan::DualSplit { .. });
             let gain_ok = if is_dual {
                 actual_gain_pct >= -0.05
@@ -1824,12 +1783,9 @@ pub fn optimize_weapon_set_split(
         round += 1;
     }
 
-    // Never return a tree with fewer total_points_used than it started with (or with a trailing
-    // unrefilled DualBranchSplit that lost points and net DPS vs the last valid checkpoint).
     let shed_below_start = current_legality.budget.total_points_used < starting_total_points;
     let trailing_unrefilled_dual = accepted_moves.len() > checkpoint.accepted_moves_len
-        && current_legality.budget.total_points_used
-            < checkpoint.legality.budget.total_points_used
+        && current_legality.budget.total_points_used < checkpoint.legality.budget.total_points_used
         && combat_dps_gain_pct(&checkpoint.snapshots, &current_snapshots, &combat_sets) <= 0.0;
     if shed_below_start || trailing_unrefilled_dual {
         current_spec = checkpoint.spec;
@@ -1882,10 +1838,6 @@ pub fn optimize_weapon_set_split(
         notes,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
 
 fn reload_spec_into_supervisor(
     sup: &mut PobSupervisor,
@@ -2028,7 +1980,9 @@ fn available_ws_points_for_set(budget: &crate::tree::PointBudgetSummary, ws: u8)
     let used_ws = ws_used_for_set(budget, ws);
     let per_set_rem = budget.weapon_set_cap.saturating_sub(used_ws);
     let free_up_to_max = budget.max_weapon_set_used.saturating_sub(used_ws);
-    let global_rem = budget.total_points_cap.saturating_sub(budget.total_points_used);
+    let global_rem = budget
+        .total_points_cap
+        .saturating_sub(budget.total_points_used);
     per_set_rem.min(free_up_to_max + global_rem) as usize
 }
 
@@ -2193,14 +2147,8 @@ where
     if max_len == 0 || window_size == 0 {
         return Ok(Vec::new());
     }
-    let mut bundles = enumerate_all_ws_expansion_bundles(
-        graph,
-        spec,
-        grants,
-        target_ws,
-        excluded_set0,
-        max_len,
-    );
+    let mut bundles =
+        enumerate_all_ws_expansion_bundles(graph, spec, grants, target_ws, excluded_set0, max_len);
     if let Some(blocked) = blocked_targets {
         bundles.retain(|b| !blocked.contains(&b.target_node_id));
     }
@@ -2392,7 +2340,6 @@ fn check_pass5_snapshots(
             }
         }
 
-        // Enforce Pass 4 survivability floors across every active weapon set (C12).
         let (cand_res_def, cand_mh_def, cand_rec_def) = snap.pass4_deficits(floors);
         let cand_barrier = cand_res_def + cand_mh_def + cand_rec_def;
         let (base_res_def, base_mh_def, base_rec_def) = baseline
@@ -2420,10 +2367,7 @@ fn compute_swap_drops(snaps: &BTreeMap<u8, WsSnapshot>) -> (f64, f64, f64) {
     if snaps.len() < 2 {
         return (0.0, 0.0, 0.0);
     }
-    let max_ehp = snaps
-        .values()
-        .map(|s| s.total_ehp)
-        .fold(0.0_f64, f64::max);
+    let max_ehp = snaps.values().map(|s| s.total_ehp).fold(0.0_f64, f64::max);
     let min_ehp = snaps
         .values()
         .map(|s| s.total_ehp)
@@ -2513,7 +2457,10 @@ fn delta_optional_f64(
         .meta(key)
         .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
     if meta.value_type != "number" {
-        bail!("output key '{key}' is not numeric (type={})", meta.value_type);
+        bail!(
+            "output key '{key}' is not numeric (type={})",
+            meta.value_type
+        );
     }
     Ok(delta.get_f64(key))
 }
@@ -2571,8 +2518,7 @@ mod tests {
         let empty_excl = BTreeSet::new();
 
         assert!(
-            enumerate_ws_expansion_bundles(&graph, &spec, &grants, 1, &empty_excl, 4, 0)
-                .is_empty()
+            enumerate_ws_expansion_bundles(&graph, &spec, &grants, 1, &empty_excl, 4, 0).is_empty()
         );
 
         let all_bundles =
@@ -2583,8 +2529,7 @@ mod tests {
             all_bundles.len()
         );
 
-        let window0 =
-            enumerate_ws_expansion_bundles(&graph, &spec, &grants, 1, &empty_excl, 4, 8);
+        let window0 = enumerate_ws_expansion_bundles(&graph, &spec, &grants, 1, &empty_excl, 4, 8);
         assert_eq!(window0.len(), 8);
         assert_eq!(window0, all_bundles[..8]);
 
@@ -2616,18 +2561,11 @@ mod tests {
             .find(|b| b.node_ids.iter().all(|id| !branch_a.node_ids.contains(id)))
             .expect("disjoint ws2 branch")
             .clone();
-        let bundle = enumerate_ws_expansion_bundles(
-            &graph,
-            &spec,
-            &grants,
-            1,
-            &BTreeSet::new(),
-            4,
-            1,
-        )
-        .into_iter()
-        .next()
-        .expect("expansion bundle");
+        let bundle =
+            enumerate_ws_expansion_bundles(&graph, &spec, &grants, 1, &BTreeSet::new(), 4, 1)
+                .into_iter()
+                .next()
+                .expect("expansion bundle");
 
         let a_len = non_free_node_count(&graph, &branch_a.node_ids);
         let b_len = non_free_node_count(&graph, &branch_b.node_ids);

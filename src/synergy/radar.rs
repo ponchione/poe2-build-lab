@@ -195,10 +195,6 @@ pub struct RadarReport {
     pub warnings: Vec<String>,
 }
 
-// ---------------------------------------------------------------------------
-// Wire schemas verified against live poe.ninja PoE 2 v1.0 endpoints (Q11)
-// ---------------------------------------------------------------------------
-
 /// Optional bundle format accepted by `--snapshot <file>` for deterministic offline testing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RadarSnapshotBundle {
@@ -300,10 +296,6 @@ pub struct ExchangeRawItem {
     pub category: String,
 }
 
-// ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
-
 /// Runs `poe2lab radar`, cross-referencing `data/poe2.db` and (when enabled & reachable)
 /// querying `poe.ninja`'s PoE 2 v1.0 endpoints with clean offline/degraded fallback (§6.11, Q11).
 pub fn run_radar(paths: &WorkspacePaths, opts: &RadarOptions) -> Result<RadarReport> {
@@ -339,13 +331,15 @@ pub fn run_radar(paths: &WorkspacePaths, opts: &RadarOptions) -> Result<RadarRep
 
     let live_feature_enabled = cfg!(feature = "radar-live");
 
-    // 1. Explicit local snapshot bundle (always works offline and deterministically in tests).
     if let Some(snapshot_path) = opts.snapshot.as_deref() {
         let raw = fs::read_to_string(snapshot_path).with_context(|| {
             format!("failed to read radar snapshot {}", snapshot_path.display())
         })?;
         let bundle: RadarSnapshotBundle = serde_json::from_str(&raw).with_context(|| {
-            format!("failed to parse radar snapshot JSON {}", snapshot_path.display())
+            format!(
+                "failed to parse radar snapshot JSON {}",
+                snapshot_path.display()
+            )
         })?;
         return Ok(assemble_from_payloads(
             RadarStatus::Snapshot,
@@ -363,7 +357,6 @@ pub fn run_radar(paths: &WorkspacePaths, opts: &RadarOptions) -> Result<RadarRep
         ));
     }
 
-    // 2. Offline mode (either `--offline` requested or compiled without `--features radar-live`).
     if opts.offline || !live_feature_enabled {
         let mut warnings = Vec::new();
         if opts.offline {
@@ -391,7 +384,6 @@ pub fn run_radar(paths: &WorkspacePaths, opts: &RadarOptions) -> Result<RadarRep
         });
     }
 
-    // 3. Live mode (compiled with `--features radar-live` and not `--offline`).
     #[cfg(feature = "radar-live")]
     {
         Ok(fetch_live_or_degraded(
@@ -409,10 +401,6 @@ pub fn run_radar(paths: &WorkspacePaths, opts: &RadarOptions) -> Result<RadarRep
     unreachable!("handled by !live_feature_enabled branch above")
 }
 
-// ---------------------------------------------------------------------------
-// Payload parsing & report assembly (compiled under all feature sets)
-// ---------------------------------------------------------------------------
-
 #[allow(clippy::too_many_arguments)]
 fn assemble_from_payloads(
     base_status: RadarStatus,
@@ -429,21 +417,18 @@ fn assemble_from_payloads(
     mut warnings: Vec<String>,
 ) -> RadarReport {
     let build_ladder = match build_state {
-        Some(payload) => match parse_build_index_state(
-            payload,
-            &league,
-            skill_query.as_deref(),
-            ladder_source,
-        ) {
-            Some(ladder) => Some(ladder),
-            None => {
-                warnings.push(format!(
+        Some(payload) => {
+            match parse_build_index_state(payload, &league, skill_query.as_deref(), ladder_source) {
+                Some(ladder) => Some(ladder),
+                None => {
+                    warnings.push(format!(
                     "League '{}' not found in poe.ninja build-index-state (available leagues may differ or not yet be indexed).",
                     league
                 ));
-                None
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
 
@@ -543,8 +528,8 @@ pub fn parse_build_index_state(
         frozen: entry.frozen,
         class_distribution,
         matching_classes,
-        skill_rarity_status:
-            "per_skill_api_unavailable_showing_league_class_popularity".to_string(),
+        skill_rarity_status: "per_skill_api_unavailable_showing_league_class_popularity"
+            .to_string(),
         source: source.to_string(),
     })
 }
@@ -556,9 +541,6 @@ pub fn parse_exchange_overviews(
     unique_query: Option<&str>,
     source: &str,
 ) -> EconomySnapshot {
-    // Anchor canonical primary/secondary currency from the Currency overview when populated
-    // (or the first populated overview), and only merge rates denominated in the same primary
-    // currency so cross-currency overviews never overwrite each other (L1).
     let anchor_payload = overviews
         .get("Currency")
         .filter(|p| !p.core.primary.is_empty() && !p.lines.is_empty())
@@ -601,7 +583,10 @@ pub fn parse_exchange_overviews(
 
         let mut item_meta: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
         for item in &payload.items {
-            item_meta.insert(item.id.as_str(), (item.name.as_str(), item.category.as_str()));
+            item_meta.insert(
+                item.id.as_str(),
+                (item.name.as_str(), item.category.as_str()),
+            );
         }
         for item in &payload.core.items {
             item_meta
@@ -673,7 +658,6 @@ pub fn parse_exchange_overviews(
             })
             .collect()
     } else {
-        // Without a specific filter, return the top exchange items by volume as market context.
         all_lines
     };
 
@@ -731,10 +715,6 @@ fn round_4(v: f64) -> f64 {
         0.0
     }
 }
-
-// ---------------------------------------------------------------------------
-// Local index lookup (`data/poe2.db`)
-// ---------------------------------------------------------------------------
 
 fn lookup_local_index(
     paths: &WorkspacePaths,
@@ -876,10 +856,6 @@ pub fn write_cache_best_effort(path: &Path, body: &str) {
     let _ = fs::write(path, body);
 }
 
-// ---------------------------------------------------------------------------
-// Live HTTP client behind optional `radar-live` feature (`reqwest`)
-// ---------------------------------------------------------------------------
-
 #[cfg(feature = "radar-live")]
 fn fetch_live_or_degraded(
     paths: &WorkspacePaths,
@@ -930,7 +906,6 @@ fn fetch_live_or_degraded(
     let mut used_cache = false;
     let mut any_fetch_failed = false;
 
-    // 1. Fetch build-index-state (league totals + class/ascendancy popularity).
     let ladder_url = format!("{base_url}/poe2/api/data/build-index-state");
     let ladder_cache = cache_dir.join("build-index-state.json");
     let (build_state, ladder_source): (Option<BuildIndexStatePayload>, &'static str) =
@@ -953,7 +928,6 @@ fn fetch_live_or_degraded(
             }
         };
 
-    // 2. Fetch relevant PoE 2 Currency Exchange categories.
     let mut categories: Vec<&str> = vec!["Currency"];
     if skill_query.is_some() || unique_query.is_some() {
         categories.push("LineageSupportGems");
@@ -1133,9 +1107,13 @@ mod tests {
         )
         .expect("parse payload");
 
-        let ladder =
-            parse_build_index_state(&payload, "Conquerors of Wraeclast", Some("infiltrator"), "test")
-                .expect("league matched");
+        let ladder = parse_build_index_state(
+            &payload,
+            "Conquerors of Wraeclast",
+            Some("infiltrator"),
+            "test",
+        )
+        .expect("league matched");
         assert_eq!(ladder.total_characters, 108_140);
         assert_eq!(ladder.class_distribution[0].class_name, "Duelist");
         assert_eq!(ladder.class_distribution[0].rarity_tier, "meta");
@@ -1170,7 +1148,10 @@ mod tests {
 
         let mut map = BTreeMap::new();
         map.insert("LineageSupportGems".to_string(), payload);
-        map.insert("UniqueArmour".to_string(), ExchangeOverviewPayload::default());
+        map.insert(
+            "UniqueArmour".to_string(),
+            ExchangeOverviewPayload::default(),
+        );
 
         let econ = parse_exchange_overviews(&map, Some("Ahn's Citadel"), None, "test");
         assert_eq!(econ.matched_items.len(), 1);
