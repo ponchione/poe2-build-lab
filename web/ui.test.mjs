@@ -38,6 +38,21 @@ import {
 
 import { ApiError, createApiClient, detectBootstrapMode } from './api.js';
 import {
+  COMPANION_SSE_EVENTS,
+  applyCompanionSseEvent,
+  createCompanionClient,
+  createDefaultCompanionState,
+  formatAutoInstallSummary,
+  formatCompanionZone,
+  formatLootEvalNotification,
+  formatPendingDeathToast,
+  formatShareCodeBanner,
+  getCompanionIndicator,
+  hasCompanionAlert,
+  renderUpstreamQualificationHtml,
+  summarizeUpstreamQualification,
+} from './companion_api.js';
+import {
   ATTRIBUTE_ICON_PATHS,
   collectRequiredAtlasNames,
   computeMainCircleAngle,
@@ -58,6 +73,7 @@ import {
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { isEditableTarget } from './app.js';
 import { formatAscendancyName, formatCharacterOptionLabel, isPointerOutsideRect } from './panels/header.js';
+import { buildDeathRecapPrefill } from './panels/copilot.js';
 import {
   extractGearCardModLines,
   formatSkillRole,
@@ -73,6 +89,7 @@ test('Syntax check: every .js and .mjs file under web/ passes node --check', () 
   const files = [
     path.join(__dirname, 'core.js'),
     path.join(__dirname, 'api.js'),
+    path.join(__dirname, 'companion_api.js'),
     path.join(__dirname, 'tree-sprite-spec.js'),
     path.join(__dirname, 'tree-spatial.js'),
     path.join(__dirname, 'tree-sprites.js'),
@@ -376,8 +393,10 @@ test('Bootstrap detection & 3-mode API client conformance to §6.13', async () =
 });
 
 test('All UI ES6 modules import cleanly without DOM globals and contain zero external CDN links', async () => {
-  const [appMod, spriteSpecMod, spatialMod, spritesMod, sceneMod, treeMod, headerMod, statsMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
+  const [appMod, compApiMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, sceneMod, treeMod, headerMod, statsMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
     import('./app.js'),
+    import('./companion_api.js'),
+    import('./panels/companion_bar.js'),
     import('./tree-sprite-spec.js'),
     import('./tree-spatial.js'),
     import('./tree-sprites.js'),
@@ -391,6 +410,9 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   ]);
 
   assert.equal(typeof appMod.bootstrapApp, 'function');
+  assert.equal(typeof compApiMod.createCompanionClient, 'function');
+  assert.equal(typeof compBarMod.mountCompanionControls, 'function');
+  assert.equal(typeof compBarMod.wireCompanionWorkbench, 'function');
   assert.equal(typeof spriteSpecMod.resolveNodeFrameKey, 'function');
   assert.equal(typeof spatialMod.createNodeSpatialIndex, 'function');
   assert.equal(typeof spritesMod.createTreeSpriteStore, 'function');
@@ -740,4 +762,221 @@ test('Roving focus index navigation and dialog backdrop hit-testing behave corre
   assert.ok(statsBox.innerHTML.includes('<th scope="col">Var</th>'));
   assert.ok(statsBox.innerHTML.includes('+10% test mod (extra: if recent)'));
   assert.ok(!statsBox.innerHTML.includes('[object Object]'));
+});
+
+test('Companion SSE state reducer, banner/upstream/death formatters, and live vs demo/offline client isolation', async () => {
+  assert.equal(COMPANION_SSE_EVENTS.length, 8);
+
+  let state = createDefaultCompanionState();
+  assert.equal(hasCompanionAlert(state), false);
+  assert.equal(getCompanionIndicator(state, 'open', 'live').label, 'Idle');
+  assert.equal(getCompanionIndicator(state, 'open', 'offline').label, 'Offline');
+  assert.equal(getCompanionIndicator(state, 'open', 'demo').label, 'Demo');
+
+  state = applyCompanionSseEvent(state, 'companion_state', {
+    companion_mode: true,
+    watch_enabled: true,
+    auto_install_build: true,
+    client_log_enabled: true,
+    client_log_attached: true,
+    upstream: {
+      update_available: true,
+      current_pob2_rev: '1111111aaaa',
+      remote_pob2_rev: '2222222bbbb',
+      current_skilltree_rev: '3333333cccc',
+      remote_skilltree_rev: '3333333cccc',
+    },
+  });
+  assert.equal(getCompanionIndicator(state, 'open', 'live').label, 'Live');
+  assert.equal(hasCompanionAlert(state), true);
+
+  state = applyCompanionSseEvent(state, 'zone_entered', {
+    timestamp: '2026/12/13 14:10:00',
+    area_id: 'G1_3',
+    area_level: 3,
+    inferred_milestone: 'act1',
+  });
+  assert.equal(formatCompanionZone(state.current_zone), 'G1_3 · Lv 3');
+
+  const pendingShare = {
+    code: 'eNrt',
+    source_app: 'PathOfBuilding',
+    preview: { class: 'Sorceress', ascendancy: 'Sorceress3', level: 42, passive_count: 37 },
+    detected_at: '2026-12-13T14:15:00Z',
+  };
+  state = applyCompanionSseEvent(state, 'share_code_detected', pendingShare);
+  assert.equal(
+    formatShareCodeBanner(state.pending_share_code),
+    'Detected PoB2 Share Code: Lv42 Sorceress/Disciple of Varashta (37 passives)'
+  );
+
+  const lootToast = formatLootEvalNotification({
+    slug: 'sorc-varashta',
+    verdict: 'upgrade',
+    record: { item_name: 'Stormcaller Wand', dps_delta_pct: 12.34, phys_max_hit_delta_pct: 1.5 },
+  });
+  assert.equal(lootToast.tone, 'good');
+  assert.equal(lootToast.message, 'UPGRADE · Stormcaller Wand · DPS +12.3% · Max Hit +1.5%');
+  assert.equal(
+    formatLootEvalNotification({ verdict: 'warning', record: { base_type: 'Attuned Wand', dps_delta_pct: -2.0 } }).tone,
+    'warn'
+  );
+
+  const pendingDeath = {
+    timestamp: '2026/12/13 14:20:00',
+    character_name: 'SorcRunner',
+    slug: 'sorc-varashta',
+    area_id: 'G2_3',
+    area_level: 28,
+  };
+  state = applyCompanionSseEvent(state, 'player_slain', pendingDeath);
+  assert.equal(formatPendingDeathToast(state.pending_death), 'Slain in G2_3 (Lv 28) — Pre-fill Death Recap');
+  const prefill = buildDeathRecapPrefill(pendingDeath);
+  assert.equal(prefill.source, 'Slain in G2_3 (Lv 28)');
+  assert.ok(prefill.notes.includes('Zone: G2_3 (Lv 28)'));
+  assert.ok(prefill.notes.includes('SorcRunner'));
+
+  state = applyCompanionSseEvent(state, 'build_auto_installed', {
+    slug: 'sorc-varashta',
+    ok: true,
+    installed_paths: ['/mnt/c/BuildPlanner/sorc.build'],
+    error: null,
+  });
+  assert.equal(formatAutoInstallSummary(state.last_auto_install), 'Last install (sorc-varashta): 1 file synced');
+
+  const qualReport = {
+    doctor_ok: true,
+    ingest_ok: true,
+    regress_ok: true,
+    coverage_delta: { gem: { full: { before: 200, after: 206, delta: 6 } } },
+    superseded_overlays: ['skill:old_gem'],
+    regress: { ok: true, passed: 5, failed: 0 },
+    live_characters: [
+      {
+        slug: 'alpha-other',
+        milestone: 'endgame',
+        before: { full_dps: 50000, total_ehp: 18000, unparsed_lines: 0 },
+        after: { full_dps: 50000, total_ehp: 18000, unparsed_lines: 0 },
+      },
+      {
+        slug: 'sorc-varashta',
+        milestone: 'act1',
+        before: { full_dps: 1450, total_ehp: 4200, unparsed_lines: 3 },
+        after: { full_dps: 1620, total_ehp: 4350, unparsed_lines: 1 },
+      },
+    ],
+  };
+  const summary = summarizeUpstreamQualification(qualReport);
+  assert.equal(summary.doctorOk, true);
+  assert.equal(summary.coverageChanges[0], 'gem full +6 (200→206)');
+  assert.equal(summary.characters[0].slug, 'sorc-varashta');
+  assert.equal(summary.characters[0].unparsedAfter, 1);
+  const qualHtml = renderUpstreamQualificationHtml(qualReport);
+  assert.ok(qualHtml.includes('sorc-varashta'));
+  assert.ok(qualHtml.includes('gem full +6 (200→206)'));
+  assert.ok(qualHtml.includes('Unparsed 3→1'));
+
+  for (const nonLiveMode of ['demo', 'offline']) {
+    let fetchCount = 0;
+    let sseCount = 0;
+    const client = createCompanionClient({
+      mode: nonLiveMode,
+      fetchFn: async () => {
+        fetchCount += 1;
+        throw new Error('unexpected fetch in non-live mode');
+      },
+      EventSourceCtor: class UnexpectedEventSource {
+        constructor() {
+          sseCount += 1;
+          throw new Error('unexpected EventSource in non-live mode');
+        }
+      },
+    });
+    const sub = client.subscribe({ onEvent: () => {} });
+    sub.close();
+    const st = await client.getStatus();
+    assert.equal(st.companion_mode, false);
+    const up = await client.getUpstreamStatus();
+    assert.equal(up.update_available, false);
+    await assert.rejects(() => client.updateCompanion({ watch_enabled: true }), (err) => err instanceof ApiError && err.code === 'COMPANION_LIVE_ONLY');
+    await assert.rejects(() => client.shutdownSession(), (err) => err instanceof ApiError && err.code === 'COMPANION_LIVE_ONLY');
+    assert.equal(fetchCount, 0);
+    assert.equal(sseCount, 0);
+  }
+
+  const calls = [];
+  let createdEs = null;
+  const winListeners = new Map();
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.closed = false;
+      this.handlers = new Map();
+      createdEs = this;
+    }
+    addEventListener(type, fn) {
+      this.handlers.set(type, fn);
+    }
+    removeEventListener(type, fn) {
+      if (this.handlers.get(type) === fn) this.handlers.delete(type);
+    }
+    emit(type, data) {
+      this.handlers.get(type)?.({ data: typeof data === 'string' ? data : JSON.stringify(data) });
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  const liveClient = createCompanionClient({
+    mode: 'live',
+    EventSourceCtor: FakeEventSource,
+    windowObj: {
+      addEventListener: (ev, fn) => winListeners.set(ev, fn),
+      removeEventListener: (ev) => winListeners.delete(ev),
+    },
+    fetchFn: async (url, init = {}) => {
+      calls.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    },
+  });
+
+  const seenEvents = [];
+  let connState = null;
+  const sub = liveClient.subscribe({
+    onEvent: (name, payload) => seenEvents.push([name, payload]),
+    onConnectionChange: (s) => { connState = s; },
+  });
+  assert.equal(createdEs.url, '/api/events');
+  createdEs.handlers.get('open')?.();
+  assert.equal(connState, 'open');
+  createdEs.emit('zone_entered', { area_id: 'G1_3', area_level: 3 });
+  createdEs.emit('loot_eval', { slug: 'sorc-varashta', verdict: 'upgrade' });
+  assert.deepEqual(seenEvents.map((e) => e[0]), ['zone_entered', 'loot_eval']);
+
+  winListeners.get('pagehide')?.();
+  assert.equal(createdEs.closed, true);
+  sub.close();
+
+  await liveClient.getStatus();
+  await liveClient.updateCompanion({ watch_enabled: true, auto_install_build: true });
+  await liveClient.snapshotClipboard('sorc-varashta', { note: 'live sync' });
+  await liveClient.getUpstreamStatus();
+  await liveClient.checkUpstream();
+  await liveClient.applyUpstream();
+  await liveClient.shutdownSession();
+
+  assert.deepEqual(
+    calls.map((c) => `${c.method} ${c.url}`),
+    [
+      'GET /api/companion',
+      'POST /api/companion',
+      'POST /api/characters/sorc-varashta/snapshot-clipboard',
+      'GET /api/upstream/status',
+      'POST /api/upstream/check',
+      'POST /api/upstream/apply',
+      'POST /api/session/shutdown',
+    ]
+  );
 });

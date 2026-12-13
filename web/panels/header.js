@@ -152,6 +152,7 @@ export function mountHeaderPanel(container, { mode = 'live', onSwitchCharacter, 
         <div class="header-actions">
           <button type="button" class="btn btn-sm" data-action="copy-pob2" title="Generate and copy PoB2 Share Code">Copy PoB2</button>
           <button type="button" class="btn btn-sm btn-gold" data-action="install-build" title="Export & install .build files into Windows BuildPlanner">Install .build</button>
+          <span class="companion-trigger-slot" data-companion-trigger-slot></span>
         </div>
       </div>
     </header>
@@ -426,6 +427,10 @@ export function mountHeaderPanel(container, { mode = 'live', onSwitchCharacter, 
       if (isOffline) return;
       newCharErr.classList.add('hidden');
       openModalDialog(modal);
+    },
+
+    getCompanionTriggerMount() {
+      return container.querySelector('[data-companion-trigger-slot]');
     },
   };
 }

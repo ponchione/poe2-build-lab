@@ -4,6 +4,7 @@
 
 import { createApiClient, detectBootstrapMode } from './api.js';
 import { escapeHtml, resolveRovingIndex } from './core.js';
+import { wireCompanionWorkbench } from './panels/companion_bar.js';
 import { mountCopilotPanel } from './panels/copilot.js';
 import { mountExplorerPanel } from './panels/explorer.js';
 import { mountHeaderPanel } from './panels/header.js';
@@ -14,13 +15,9 @@ import { mountSkillTreeCanvas } from './tree-canvas.js';
 export function isEditableTarget(target) {
   if (!target) return false;
   const tag = String(target.tagName || '').toUpperCase();
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
-  if (target.isContentEditable) return true;
-  if (typeof target.getAttribute === 'function') {
-    const ce = target.getAttribute('contenteditable');
-    if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
-  }
-  return false;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return true;
+  const ce = typeof target.getAttribute === 'function' ? target.getAttribute('contenteditable') : null;
+  return ce === '' || ce === 'true' || ce === 'plaintext-only';
 }
 
 export async function bootstrapApp() {
@@ -43,16 +40,9 @@ export async function bootstrapApp() {
   const tabPanels = Array.from(document.querySelectorAll('[data-tab-panel]'));
 
   const appState = {
-    booting: true,
-    health: null,
-    charactersResp: { active_slug: null, characters: [] },
-    activeSlug: null,
-    specSource: 'planned',
-    milestone: 'endgame',
-    guardrailProfile: 'balanced',
-    geometry: null,
-    overview: null,
-    activeTab: 'stats',
+    booting: true, health: null, charactersResp: { active_slug: null, characters: [] },
+    activeSlug: null, specSource: 'planned', milestone: 'endgame', guardrailProfile: 'balanced',
+    geometry: null, overview: null, activeTab: 'stats',
   };
 
   const geometryCache = new Map();
@@ -64,6 +54,7 @@ export async function bootstrapApp() {
   function invalidateOverviewCache(slug) {
     for (const k of overviewCache.keys()) if (!slug || k.startsWith(`${slug}|`)) overviewCache.delete(k);
   }
+  function invalidateAllCaches() { overviewCache.clear(); geometryCache.clear(); }
 
   function showLoadingOverlay(message = 'Loading passive skill tree and PoB2 evaluation...') {
     if (!emptyMount) return;
@@ -71,7 +62,7 @@ export async function bootstrapApp() {
     emptyMount.innerHTML = `<div class="loading-card" role="status" aria-live="polite"><div class="loading-spinner" aria-hidden="true"></div><div class="loading-title">Loading Workbench</div><div class="loading-sub">${escapeHtml(message)}</div></div>`;
   }
 
-  function showToast(message, tone = 'info') {
+  function showToast(message, tone = 'info', action = null) {
     if (!toastMount) return;
     const item = document.createElement('div');
     item.className = `toast toast-${tone}`;
@@ -82,13 +73,16 @@ export async function bootstrapApp() {
     closeBtn.className = 'toast-close';
     closeBtn.setAttribute('aria-label', 'Dismiss notification');
     closeBtn.textContent = '✕';
-    item.append(textEl, closeBtn);
-    toastMount.appendChild(item);
-    if (typeof document.ariaNotify === 'function') document.ariaNotify(message);
-
     let timer = null;
     const dismiss = () => { clearTimeout(timer); item.remove(); };
-    const arm = () => { clearTimeout(timer); timer = setTimeout(dismiss, 3600); };
+    if (action?.label && typeof action.onClick === 'function') {
+      const actBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'btn btn-xs toast-action', textContent: action.label });
+      actBtn.addEventListener('click', () => { dismiss(); action.onClick(); });
+      item.append(textEl, actBtn, closeBtn);
+    } else item.append(textEl, closeBtn);
+    toastMount.appendChild(item);
+    if (typeof document.ariaNotify === 'function') document.ariaNotify(action?.label ? `${message}. Actions available` : message);
+    const arm = () => { clearTimeout(timer); timer = setTimeout(dismiss, action?.label ? 6000 : 3600); };
     closeBtn.addEventListener('click', dismiss);
     item.addEventListener('mouseenter', () => clearTimeout(timer));
     item.addEventListener('mouseleave', () => { if (!item.contains(document.activeElement)) arm(); });
@@ -130,10 +124,7 @@ export async function bootstrapApp() {
       toggleDockBtn.innerHTML = `<span aria-hidden="true">${isCollapsed ? '⟨' : '⟩'}</span>`;
     }
   }
-
-  function toggleInspectorDock() {
-    if (workspaceGrid) setDockCollapsed(!workspaceGrid.classList.contains('dock-collapsed'));
-  }
+  const toggleInspectorDock = () => { if (workspaceGrid) setDockCollapsed(!workspaceGrid.classList.contains('dock-collapsed')); };
 
   showLoadingOverlay();
   tabBtns.forEach((btn) => btn.addEventListener('click', () => setWorkbenchTab(btn.dataset.workbenchTab)));
@@ -255,8 +246,10 @@ export async function bootstrapApp() {
     },
   });
 
+  let companion = null;
   const copilotPanel = mountCopilotPanel(document.getElementById('panel-copilot'), {
     isOffline: api.isOffline,
+    onDismissPendingDeath: () => companion?.clearPendingDeath(),
     onLogDeath: async (body) => {
       if (!appState.activeSlug) return null;
       const res = await api.logDeath(appState.activeSlug, body);
@@ -301,11 +294,15 @@ export async function bootstrapApp() {
     onFocusNode: (nodeId) => treeCanvas.focusNode(nodeId),
   });
 
+  companion = wireCompanionWorkbench({
+    mode, headerPanel, copilotPanel, appState, api,
+    invalidateOverviewCache, invalidateAllCaches, loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
+  });
+
   window.addEventListener('keydown', (e) => {
     if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
-
-    if (document.querySelector('dialog:modal, dialog[open]')) return;
-
+    if (document.querySelector('dialog:modal, dialog[open], .companion-popover.is-open')) return;
+    try { if (document.getElementById('companion-popover')?.matches(':popover-open')) return; } catch {}
     if (e.key === '/') {
       const searchEl = document.querySelector('[data-tree-search]');
       if (searchEl) { e.preventDefault(); searchEl.focus(); searchEl.select?.(); }
