@@ -1,0 +1,251 @@
+version: 1
+primitives:
+  - id: factory-gates
+    layer: L0
+    summary: Local verification gates, AST comment enforcement, architecture map checks, executable promises, and upstream replay harness.
+    reversibility: one_way_door
+    paths:
+      - "Makefile"
+      - "rustfmt.toml"
+      - "AGENTS.md"
+      - "docs/architecture/**"
+      - "docs/adr/**"
+      - "scripts/strip-comments.py"
+      - "scripts/strip-comments-fixtures/**"
+      - "scripts/archcheck.py"
+      - "scripts/local-checks.sh"
+      - "scripts/promises.sh"
+      - "scripts/bump-upstream.sh"
+    entrypoint: "Makefile"
+    depends_on: []
+    invariants:
+      - "Every architectural rule or invariant lives in code, YAML catalogs, frontmatter ADRs, or tests rather than sprawling prose."
+      - "No inline code comments are added in .rs, .lua, .js/.mjs, .sh, or .py files (Rust /// doc comments, Python docstrings, and tool directives stay)."
+      - "Named tests in scripts/promises.sh cannot be skipped, deselected, or weakened to pass a check."
+    avoid:
+      - "Writing long narrative plans/audits under docs/ or adding inline clippy/comment suppressions without updating central config."
+    adrs: ["ADR-0001", "ADR-0005"]
+
+  - id: workspace-config
+    layer: L0
+    summary: Workspace path discovery, pinned upstream lockfile, LuaJIT runtime bootstrap, and WSL2 BuildPlanner discovery.
+    reversibility: one_way_door
+    paths:
+      - "src/config.rs"
+      - "vendor.lock"
+      - "scripts/sync-upstream.sh"
+      - "scripts/setup-luajit.sh"
+    entrypoint: "src/config.rs"
+    depends_on: []
+    invariants:
+      - "Upstream PathOfBuilding-PoE2, poe2-skilltree-export, LuaJIT, and luautf8 commits are strictly pinned in vendor.lock."
+      - "vendor/ stays read-only and git-clean before and after every worker boot and test run."
+      - "Live character files under builds/ remain gitignored so branch and worktree operations never clobber gameplay progress."
+    avoid:
+      - "Using distro luajit packages, mutating files under vendor/, or setting REGENERATE_MOD_CACHE=1."
+    adrs: ["ADR-0002"]
+
+  - id: buildspec-codec
+    layer: L0
+    summary: Typed BuildSpec schema (TOML/JSON), PoB2 save-XML serializer/parser, and zlib+base64url share-code codec.
+    reversibility: two_way_door
+    paths:
+      - "src/buildspec/**"
+    entrypoint: "src/buildspec/mod.rs"
+    depends_on: ["workspace-config"]
+    invariants:
+      - "BuildSpec -> XML -> PoB2 load -> save_xml -> BuildSpec round-trips preserve passives, weapon sets, attribute/variant overrides, skills, skillId-granted skills, items, and configs."
+      - "XML rendering always emits explicit milestone resistancePenalty, quest reward flags, and enemyIsBoss rather than relying on PoB2 defaults."
+      - "Item/tree/Default-Attack granted skills keep explicit skill_id separate from gem_id so CalcSetup never deletes their supports."
+    avoid:
+      - "Conflating skillId into gemId or letting XML serialization omit any of strNodes/dexNodes/intNodes."
+    adrs: ["ADR-0003"]
+
+  - id: pob-bridge
+    layer: L1
+    summary: Persistent headless LuaJIT PoB2 JSON-lines worker and Rust supervisor with crash poisoning and state recovery.
+    reversibility: one_way_door
+    paths:
+      - "lua/pob2_worker.lua"
+      - "src/pob/**"
+    entrypoint: "src/pob/supervisor.rs"
+    depends_on: ["workspace-config"]
+    invariants:
+      - "Worker runs in vendor/PathOfBuilding-PoE2/src with REGENERATE_MOD_CACHE and CI unset and replaces print before loading HeadlessWrapper.lua."
+      - "Every load/mutate returns an applied-state report verified for silent drops (APPLIED_STATE_MISMATCH); delta clears GlobalCache.cachedData.CALCULATOR and restores activeItemSet.weaponSet and node.allocMode unconditionally."
+      - "Supervisor tracks committed mutations and replays them after poison/restart so state never silently reverts."
+    avoid:
+      - "Trusting PoB2 output without applied-state echo, mutating node.allocMode before validating overrides, or leaking worker state across delta batches."
+    adrs: ["ADR-0002", "ADR-0003"]
+
+  - id: gamedata-index
+    layer: L1
+    summary: PoB2 table dumper, curated 1.0 overlay merge, and atomic SQLite + FTS5 mechanics and coverage index.
+    reversibility: two_way_door
+    paths:
+      - "lua/dump_gamedata.lua"
+      - "src/ingest/**"
+      - "src/db/**"
+      - "overlays/**"
+    entrypoint: "src/ingest/mod.rs"
+    depends_on: ["workspace-config"]
+    invariants:
+      - "data/poe2.db is built atomically from pinned vendor/ tables plus overlays/patch_1_0.toml, with upstream winning whenever an entity exists."
+      - "Multi-effect gems aggregate all grantedEffectList stat sets and coverage lines so static coverage agrees with pob2_worker runtime flags."
+      - "Passive graph ingestion drops root, null-id placeholders, mastery nodes/edges, and self-loop 35653 to match PoB2 exactly."
+    avoid:
+      - "Hardcoding PoE 2 numbers in Rust instead of reading vendor/ or data/poe2.db, or inspecting only grantedEffect[1]."
+    adrs: ["ADR-0002", "ADR-0004"]
+
+  - id: passive-tree
+    layer: L1
+    summary: PoE 2 v1.0 passive skill tree graph, class/ascendancy overridePairs resolution, 8-rule legality validator, and Steiner backbone solver.
+    reversibility: one_way_door
+    paths:
+      - "src/tree/mod.rs"
+      - "src/tree/graph.rs"
+      - "src/tree/legality.rs"
+      - "src/tree/steiner.rs"
+    entrypoint: "src/tree/legality.rs"
+    depends_on: ["workspace-config", "buildspec-codec", "gamedata-index"]
+    invariants:
+      - "PassiveGraph applies class then ascendancy overridePairs as content replacement without altering graph edges."
+      - "validate_tree enforces all 8 PoE 2 v1.0 legality rules (connectivity, global Set 0 nodes, point budgets, WS3 grant, ascendancy points, unlockConstraint, attribute/variant/choice rules, no blighted nodes in tree.nodes)."
+      - "Illegal trees fail loudly before PoB2 evaluation or export."
+    avoid:
+      - "Relying on PoB2 to reject disconnected, overspent, or illegal weapon-set passives, or resolving node text without class/ascendancy overrides."
+    adrs: ["ADR-0004"]
+
+  - id: eval-regress
+    layer: L2
+    summary: High-level build evaluation entrypoints and pinned upstream regression snapshot comparison.
+    reversibility: two_way_door
+    paths:
+      - "src/eval.rs"
+      - "src/regress.rs"
+    entrypoint: "src/eval.rs"
+    depends_on: ["workspace-config", "buildspec-codec", "pob-bridge"]
+    invariants:
+      - "Every evaluation records vendor.lock upstream SHAs, fails loudly on APPLIED_STATE_MISMATCH, and surfaces runtime unparsed coverage lines."
+      - "poe2lab regress verifies exact parity against tests/fixtures/regress/ snapshots and embedded PlayerStat values."
+    avoid:
+      - "Silently ignoring missing output keys or evaluating builds without recording upstream SHAs."
+    adrs: ["ADR-0003"]
+
+  - id: guardrails
+    layer: L2
+    summary: Six-pass Anti-PoB-Warrior audit engine and tunable milestone, starter-gear, and survivability profiles.
+    reversibility: one_way_door
+    paths:
+      - "src/guardrails/**"
+      - "profiles/**"
+    entrypoint: "src/guardrails/mod.rs"
+    depends_on: ["workspace-config", "buildspec-codec", "pob-bridge", "gamedata-index", "passive-tree", "eval-regress"]
+    invariants:
+      - "Pass 1 surfaces all unparsed/partial lines on core_mechanics (with class/ascendancy overrides) and never certifies unparsed mechanics as verified."
+      - "Pass 2 rejects unbacked conditional buffs/debuffs; Pass 3 verifies starter-tier gear viability across all weapon classes; Pass 4 enforces Phys/Ele/Chaos Max Hit, recovery (including CI/Eternal Youth), and genuine ailment answers; Pass 5 enforces Spirit/Mana/Life cost/Attributes; Pass 6 enforces clunk budget."
+      - "Every guardrail pass has negative test coverage proving violations actually fail the audit."
+    avoid:
+      - "Allowing PoB-warrior toggles without generators, crashing on optional nil keys like EnergyShieldRecharge under Eternal Youth, or passing bare keywords as ailment immunity."
+    adrs: ["ADR-0004"]
+
+  - id: synergy-radar
+    layer: L2
+    summary: Coverage-filtered SQLite/FTS5 synergy discovery queries and optional poe.ninja Softcore Trade popularity/pricing radar.
+    reversibility: two_way_door
+    paths:
+      - "src/synergy/**"
+    entrypoint: "src/synergy/mod.rs"
+    depends_on: ["workspace-config", "gamedata-index"]
+    invariants:
+      - "Synergy queries default to entities with full PoB2 coverage and exclude mutually exclusive slot/ascendancy conflicts and anti-synergy gem restrictions."
+      - "Radar degrades cleanly offline when the radar-live feature is disabled or network is unavailable."
+    avoid:
+      - "Ranking unparsed mechanics alongside verified PoB2 synergies or recommending impossible dual-slot/dual-ascendancy pairs."
+    adrs: ["ADR-0004"]
+
+  - id: optimizer
+    layer: L3
+    summary: Guardrail-constrained build optimizer (ascendancy enumeration, greedy fill, attribute solver, weapon-set splitting, anoints, support ranking, affix sensitivity).
+    reversibility: two_way_door
+    paths:
+      - "src/optimizer/**"
+      - "src/tree/weapon_set.rs"
+    entrypoint: "src/optimizer/mod.rs"
+    depends_on: ["workspace-config", "buildspec-codec", "pob-bridge", "gamedata-index", "passive-tree", "eval-regress", "guardrails"]
+    invariants:
+      - "Every candidate tree returned by solve-tree and optimize passes 8-rule tree legality, respects Pass 4 survivability floors, and never strands available passive points unspent."
+      - "Tier A delta candidates are cross-verified by Tier C full load/audit before final emission."
+      - "Anoint handling parses UTF-8 safely without raw byte slicing and replaces existing {enchant}/(enchant) lines in place without double-anointing."
+    avoid:
+      - "Optimizing DPS while eroding Set 0 defensive floors, stranding weapon-set points, or indexing UTF-8 item text by raw byte offset."
+    adrs: ["ADR-0003", "ADR-0004"]
+
+  - id: exporter
+    layer: L3
+    summary: Strict GGG .build v1 JSON serializer, campaign-to-endgame milestone staging, PoB2 share code output, and WSL2 BuildPlanner installer.
+    reversibility: two_way_door
+    paths:
+      - "src/export/**"
+    entrypoint: "src/export/mod.rs"
+    depends_on: ["workspace-config", "buildspec-codec", "gamedata-index", "passive-tree", "eval-regress", "guardrails"]
+    invariants:
+      - "Exporter refuses to write or install illegal passive trees and validates character slugs against path traversal."
+      - "Emitted .build JSON strictly conforms to GGG Build v1 schema with staged level_interval milestones."
+    avoid:
+      - "Exporting with exit code 0 when tree legality fails or accepting unvalidated slugs into filesystem paths."
+    adrs: ["ADR-0003"]
+
+  - id: character-copilot
+    layer: L3
+    summary: Multi-character profile store, immutable live-vs-planned snapshots/diff, Ctrl+C item evaluation, clipboard loot watcher, and 1.0 Death Recap logger.
+    reversibility: two_way_door
+    paths:
+      - "src/character/**"
+      - "src/copilot/**"
+    entrypoint: "src/character/store.rs"
+    depends_on: ["workspace-config", "buildspec-codec", "pob-bridge", "gamedata-index", "passive-tree", "eval-regress", "guardrails", "synergy-radar"]
+    invariants:
+      - "Character slugs strictly match [a-z0-9_-] and reject traversal/reserved names; active resolution follows --char > POE2LAB_CHAR > builds/.active."
+      - "item-eval and watch evaluate real PoE 2 item text via persistent PobSupervisor across active weapon sets without silently unequipping valid offhands or skipping empty jewel sockets."
+      - "death-log evaluates current build floors accurately without stale cached pass verdicts."
+    avoid:
+      - "Reading stale cached floor_passed flags in death-log or mutating planned specs during live snapshot capture."
+    adrs: ["ADR-0004"]
+
+  - id: workbench-ui
+    layer: L4
+    summary: Loopback Axum HTTP/REST workbench server, passive tree orbital geometry API, zero-bundler ES6 Canvas frontend, and self-contained offline HTML exporter.
+    reversibility: two_way_door
+    paths:
+      - "src/ui/**"
+      - "web/**"
+    entrypoint: "src/ui/server.rs"
+    depends_on: ["workspace-config", "buildspec-codec", "pob-bridge", "gamedata-index", "passive-tree", "eval-regress", "guardrails", "synergy-radar", "optimizer", "exporter", "character-copilot"]
+    invariants:
+      - "HTTP server binds strictly to 127.0.0.1 and offloads blocking PoB2 worker calls via tokio::task::spawn_blocking."
+      - "web/ remains zero-bundler vanilla ES6 with zero external CDN dependencies and passes node --test web/ui.test.mjs."
+      - "Every /api/* route fetched by web/ exists in src/ui/api.rs, and --export-html produces a valid self-contained offline bundle."
+    avoid:
+      - "Binding to 0.0.0.0, introducing npm build toolchains or CDN URLs into web/, or drifting REST field names between web/ and src/ui/api.rs."
+    adrs: ["ADR-0006"]
+
+  - id: cli-mcp
+    layer: L4
+    summary: JSON-first Clap CLI binary, environment doctor, and thin local stdio MCP JSON-RPC 2.0 server sharing one persistent PoB2 worker.
+    reversibility: two_way_door
+    paths:
+      - "src/main.rs"
+      - "src/lib.rs"
+      - "src/doctor.rs"
+      - "src/cli/**"
+      - "src/mcp/**"
+    entrypoint: "src/cli/mod.rs"
+    depends_on: ["workspace-config", "buildspec-codec", "pob-bridge", "gamedata-index", "passive-tree", "eval-regress", "guardrails", "synergy-radar", "optimizer", "exporter", "character-copilot", "workbench-ui"]
+    invariants:
+      - "CLI --json and MCP tool responses wrap the same library services with verified JSON parity."
+      - "MCP keeps one persistent PobSupervisor alive across calls with zero per-call LuaJIT reboot overhead."
+      - "Rust /// doc comments on clap commands and flags are preserved as runtime --help text."
+    avoid:
+      - "Duplicating business logic inside CLI/MCP adapters or spawning a fresh LuaJIT worker per MCP tool call."
+    adrs: ["ADR-0002", "ADR-0005"]

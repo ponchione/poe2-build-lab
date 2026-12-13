@@ -6,6 +6,11 @@ data/
 *.sqlite
 *.sqlite3
 
+# Live personal character builds & local worktrees
+builds/*
+!builds/.gitkeep
+.worktrees/
+
 # Rust
 /target/
 
