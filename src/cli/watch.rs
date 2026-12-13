@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Args;
+use tracing::info;
 
 use crate::config::WorkspacePaths;
 use crate::copilot::{
@@ -96,6 +97,12 @@ pub fn run(paths: &WorkspacePaths, args: WatchArgs, json_output: bool) -> Result
         return Ok(ExitCode::SUCCESS);
     }
 
+    info!(
+        target: "poe2lab::watch",
+        interval_ms = opts.interval_ms,
+        char_slug = opts.char_slug.as_deref().unwrap_or(""),
+        "starting clipboard loot watcher"
+    );
     if !json_output {
         eprintln!(
             "poe2lab watch: polling Windows clipboard every {} ms (Ctrl+C to stop)...",
@@ -110,6 +117,13 @@ pub fn run(paths: &WorkspacePaths, args: WatchArgs, json_output: bool) -> Result
         boot_timeout,
         request_timeout,
         |record| {
+            info!(
+                target: "poe2lab::watch",
+                item = %record.item_name,
+                verdict = %record.verdict.as_str(),
+                slot = %record.slot,
+                "evaluated clipboard item"
+            );
             if json_output {
                 if let Ok(line) = serde_json::to_string(record) {
                     println!("{line}");

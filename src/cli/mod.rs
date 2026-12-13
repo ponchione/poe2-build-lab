@@ -40,8 +40,41 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Override structured JSONL application log file path (pass "off" to disable file logging)
+    #[arg(long = "app-log-file", global = true)]
+    pub app_log_file: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Commands,
+}
+
+impl Commands {
+    pub fn command_name(&self) -> &'static str {
+        match self {
+            Self::Doctor { .. } => "doctor",
+            Self::Eval(_) => "eval",
+            Self::Regress(_) => "regress",
+            Self::Ingest(_) => "ingest",
+            Self::Query(_) => "query",
+            Self::Node(_) => "node",
+            Self::CheckTree(_) => "check-tree",
+            Self::Audit(_) => "audit",
+            Self::Export(_) => "export",
+            Self::ItemEval(_) => "item-eval",
+            Self::DeathLog(_) => "death-log",
+            Self::SolveTree(_) => "solve-tree",
+            Self::Optimize(_) => "optimize",
+            Self::Supports(_) => "supports",
+            Self::Sensitivity(_) => "sensitivity",
+            Self::Synergy(_) => "synergy",
+            Self::Radar(_) => "radar",
+            Self::Char(_) => "char",
+            Self::Snapshot(_) => "snapshot",
+            Self::Watch(_) => "watch",
+            Self::Mcp(_) => "mcp",
+            Self::Ui(_) => "ui",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

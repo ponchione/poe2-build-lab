@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
+use tracing::{debug, info, warn};
 
 use crate::copilot::ShareCodePreview;
 use crate::eval::UpstreamPins;
@@ -108,6 +109,8 @@ pub struct CompanionSseEvent {
 struct CompanionInner {
     client_txt_path: Option<String>,
     client_log_attached: bool,
+    client_log_missing_logged: bool,
+    last_clipboard_warning: Option<String>,
     current_zone: Option<CompanionZone>,
     pending_share_code: Option<PendingShareCode>,
     pending_death: Option<PendingDeath>,
@@ -259,6 +262,13 @@ impl CompanionState {
         if let Some(enabled) = req.client_log_enabled {
             self.client_log_enabled.store(enabled, Ordering::Relaxed);
         }
+        info!(
+            target: "poe2lab::companion",
+            watch_enabled = ?req.watch_enabled,
+            auto_install_build = ?req.auto_install_build,
+            client_log_enabled = ?req.client_log_enabled,
+            "updated companion settings"
+        );
         {
             let mut guard = self
                 .inner
@@ -280,6 +290,39 @@ impl CompanionState {
         if let Ok(mut guard) = self.inner.lock() {
             guard.client_txt_path = path;
             guard.client_log_attached = attached;
+            if attached {
+                guard.client_log_missing_logged = false;
+            }
+        }
+    }
+
+    pub fn log_client_txt_missing_once(&self, explicit_path: Option<&str>) {
+        if let Ok(mut guard) = self.inner.lock()
+            && !guard.client_log_missing_logged
+        {
+            guard.client_log_missing_logged = true;
+            warn!(
+                target: "poe2lab::companion",
+                explicit_path = explicit_path.unwrap_or(""),
+                "Client.txt not found; polling for discovery"
+            );
+        }
+    }
+
+    pub fn log_clipboard_warning(&self, msg: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.last_clipboard_warning.as_deref() != Some(msg) {
+                guard.last_clipboard_warning = Some(msg.to_string());
+                warn!(target: "poe2lab::companion", warning = %msg, "clipboard watcher warning");
+            } else {
+                debug!(target: "poe2lab::companion", warning = %msg, "clipboard watcher warning");
+            }
+        }
+    }
+
+    pub fn clear_clipboard_warning(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_clipboard_warning = None;
         }
     }
 

@@ -1,8 +1,6 @@
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use tracing::warn;
-
 use crate::config::WorkspacePaths;
 
 use super::protocol::{
@@ -10,7 +8,8 @@ use super::protocol::{
     EvalRequestOptions, LoadResult, MutateOp, ValidSlotsResult, WorkerBootInfo,
 };
 use super::recovery::{
-    hash_xml, is_poisoning_error, record_committed_mutation, reload_and_replay,
+    WorkerDiagnostics, build_worker_diagnostics, hash_xml, is_poisoning_error,
+    log_applied_state_mismatch, log_worker_poison, record_committed_mutation, reload_and_replay,
     spawn_and_replay_replacement,
 };
 use super::{PobWorker, WorkerError};
@@ -124,6 +123,20 @@ impl PobSupervisor {
         &self.committed_mutations
     }
 
+    pub fn diagnostics_snapshot(&self) -> WorkerDiagnostics {
+        let ready = self.worker.is_some()
+            || self
+                .pending_boot
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished);
+        build_worker_diagnostics(
+            self.worker.as_ref(),
+            ready,
+            self.restart_count,
+            self.current_state_id,
+        )
+    }
+
     /// Returns the cached verified [`LoadResult`] if `xml` is already loaded cleanly with zero
     /// pending mutations; otherwise reloads via [`Self::load_xml`].
     pub fn ensure_loaded_xml(&mut self, xml: &str) -> Result<LoadResult, WorkerError> {
@@ -158,6 +171,10 @@ impl PobSupervisor {
         match load_res {
             Ok(result) => {
                 if result.applied_state.has_mismatches() {
+                    log_applied_state_mismatch(
+                        result.state_id,
+                        &result.applied_state.mismatch_summary(),
+                    );
                     if let (Some(worker), Some(prev_xml)) =
                         (self.worker.as_mut(), self.last_base_xml.as_deref())
                     {
@@ -379,7 +396,7 @@ impl PobSupervisor {
     }
 
     fn poison_and_recover(&mut self, reason: String) -> WorkerError {
-        warn!(reason = %reason, "poisoning PoB2 worker and restarting");
+        log_worker_poison(self.worker.as_ref(), self.restart_count, &reason);
         self.worker.take();
         self.pending_boot.take();
         self.current_state_id = None;

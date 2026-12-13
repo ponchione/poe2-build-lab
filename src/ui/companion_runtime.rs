@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::character::{
     UpdateCharacterOptions, current_utc_iso8601, get_active_character, list_characters,
@@ -150,9 +150,11 @@ fn attach_client_log(
     explicit_path: Option<&std::path::Path>,
 ) -> Option<ClientLogTailer> {
     let Some(found) = discover_client_txt(explicit_path) else {
+        let explicit_str = explicit_path.map(|p| p.display().to_string());
         state
             .companion
-            .set_client_log_attached(explicit_path.map(|p| p.display().to_string()), false);
+            .log_client_txt_missing_once(explicit_str.as_deref());
+        state.companion.set_client_log_attached(explicit_str, false);
         return None;
     };
 
@@ -182,6 +184,7 @@ fn attach_client_log(
 
     match ClientLogTailer::open(&found) {
         Ok(tailer) => {
+            info!(target: "poe2lab::companion", path = %path_str, "attached Client.txt tailer");
             state
                 .companion
                 .set_client_log_attached(Some(path_str), true);
@@ -211,14 +214,20 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
             ClipboardPayload::Poe2Item(raw_text) => {
                 let slug = match get_active_character(&state.paths) {
                     Ok(Some(slug)) => slug,
-                    Ok(None) => return,
+                    Ok(None) => {
+                        warn!(target: "poe2lab::companion", "ignored clipboard PoE2 item: no active character selected");
+                        return;
+                    }
                     Err(err) => {
+                        warn!(target: "poe2lab::companion", error = %err, "failed to resolve active character for clipboard item");
                         state.companion.set_last_error(Some(format!("{err:#}")));
                         return;
                     }
                 };
                 match evaluate_and_record_item_sync(state, &slug, &raw_text, None) {
                     Ok(resp) => {
+                        state.companion.clear_clipboard_warning();
+                        info!(target: "poe2lab::companion", slug = %slug, item = %resp.record.item_name, verdict = ?resp.verdict, "evaluated clipboard item");
                         state.invalidate_overview_cache_slug(&slug);
                         state.companion.set_last_error(None);
                         state.companion.broadcast_json(
@@ -238,6 +247,7 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                 }
             }
             ClipboardPayload::Pob2ShareCode { code, preview } => {
+                info!(target: "poe2lab::companion", source_app = source_app.as_deref().unwrap_or(""), class = %preview.class, level = preview.level, passives = preview.passive_count, "detected PoB2 share code");
                 let pending = PendingShareCode {
                     code,
                     source_app,
@@ -249,11 +259,15 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                     .companion
                     .broadcast_json("share_code_detected", &pending);
             }
-            ClipboardPayload::Ignored => {}
+            ClipboardPayload::Ignored => {
+                debug!(target: "poe2lab::companion", source_app = source_app.as_deref().unwrap_or(""), "ignored non-PoE2 clipboard payload");
+            }
         },
-        CompanionClipboardEvent::IgnoredApp(_) => {}
+        CompanionClipboardEvent::IgnoredApp(app) => {
+            debug!(target: "poe2lab::companion", app = %app, "ignored clipboard from non-PoE2 app");
+        }
         CompanionClipboardEvent::Warning(msg) => {
-            debug!(warning = %msg, "clipboard watcher warning");
+            state.companion.log_clipboard_warning(&msg);
         }
     }
 }
@@ -274,6 +288,7 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
                 area_level,
                 inferred_milestone,
             };
+            info!(target: "poe2lab::companion", area_id = %zone.area_id, area_level = zone.area_level, milestone = zone.inferred_milestone.as_deref().unwrap_or(""), "zone entered");
             state.companion.set_current_zone(zone.clone());
             state.companion.broadcast_json("zone_entered", &zone);
         }
@@ -297,6 +312,7 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             let Some(matched) =
                 match_character_for_game_event(&chars, &character_name, Some(&class_name))
             else {
+                warn!(target: "poe2lab::companion", ign = %character_name, class = %class_name, level, "Client.txt level-up did not match any character profile");
                 return;
             };
             let Ok(profile) = load_character(&state.paths, &matched.slug) else {
@@ -320,6 +336,7 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             };
             match update_character(&state.paths, &matched.slug, opts) {
                 Ok(updated) => {
+                    info!(target: "poe2lab::companion", slug = %updated.slug, level = updated.current_level, milestone = %updated.current_milestone, "auto-updated character level from Client.txt");
                     state.invalidate_overview_cache_slug(&matched.slug);
                     state.companion.broadcast_json(
                         "level_up",

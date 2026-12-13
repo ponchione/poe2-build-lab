@@ -29,6 +29,7 @@ use super::companion_routes::{
     get_companion, get_events, get_upstream_status, post_companion, post_session_shutdown,
     post_snapshot_clipboard, post_upstream_apply, post_upstream_check,
 };
+use super::diagnostics::{get_diagnostics, get_logs, http_logging_middleware, post_client_log};
 
 /// Handle to a running loopback `poe2lab ui` HTTP server (`127.0.0.1:<port>`).
 pub struct UiServerHandle {
@@ -63,6 +64,9 @@ impl UiServerHandle {
 pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
     let api_router = Router::new()
         .route("/health", get(get_health))
+        .route("/diagnostics", get(get_diagnostics))
+        .route("/logs", get(get_logs))
+        .route("/client-log", post(post_client_log))
         .route("/events", get(get_events))
         .route("/companion", get(get_companion).post(post_companion))
         .route("/upstream/status", get(get_upstream_status))
@@ -108,6 +112,10 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .nest("/tree-assets", tree_assets_router)
         .fallback_service(static_router)
         .layer(middleware::from_fn(gzip_response_middleware))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            http_logging_middleware,
+        ))
         .with_state(state)
 }
 

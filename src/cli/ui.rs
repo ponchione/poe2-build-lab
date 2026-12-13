@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Args;
 use serde_json::json;
+use tracing::{info, warn};
 
 use crate::character::{
     get_active_character, list_characters, load_character, set_active_character,
@@ -140,6 +141,18 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
             );
         }
 
+        let log_file = state.log_store.log_file_string();
+        info!(
+            target: "poe2lab::ui",
+            url = %url,
+            port = bound_port,
+            active_character = active_character.as_deref().unwrap_or(""),
+            companion = companion_enabled,
+            auto_install_build,
+            log_file = log_file.as_deref().unwrap_or("disabled"),
+            "UI server listening"
+        );
+
         if json_output {
             println!(
                 "{}",
@@ -149,6 +162,7 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
                     "port": bound_port,
                     "active_character": active_character,
                     "companion": companion_enabled,
+                    "log_file": log_file,
                 }))?
             );
         } else {
@@ -158,6 +172,9 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
             }
             if companion_enabled {
                 println!("companion mode: active (foreground-gated clipboard + Client.txt)");
+            }
+            if let Some(path) = log_file.as_deref() {
+                println!("log file:   {path}");
             }
             println!("Press Ctrl+C to stop.");
         }
@@ -191,9 +208,12 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
 
         tokio::select! {
             _ = wait_for_shutdown_signal() => {
+                info!(target: "poe2lab::ui", reason = "signal", "UI server shutting down");
                 state.companion.request_shutdown();
             }
-            _ = state.companion.wait_for_shutdown() => {}
+            _ = state.companion.wait_for_shutdown() => {
+                info!(target: "poe2lab::ui", reason = "api", "UI server shutting down");
+            }
         }
         handle.shutdown().await?;
         Ok(())
@@ -213,6 +233,7 @@ fn launch_browser(url: &str, json_output: bool) {
             }
         }
         Err(err) => {
+            warn!(target: "poe2lab::ui", error = %err, "could not launch browser automatically");
             eprintln!("warning: could not launch browser automatically: {err}");
         }
     }

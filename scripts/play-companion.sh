@@ -7,8 +7,9 @@ cd "$root"
 
 port="${POE2LAB_PORT:-3737}"
 verify_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo "$root/.git")/poe2-verify"
-mkdir -p "$verify_dir"
+mkdir -p "$verify_dir/logs"
 log_file="$verify_dir/companion-launch.log"
+app_log_file="${POE2LAB_LOG_FILE:-$verify_dir/logs/app.jsonl}"
 
 open_url() {
     local url="http://127.0.0.1:${port}"
@@ -54,13 +55,13 @@ if [[ -z "$bin" ]]; then
 fi
 
 set +e
-"$bin" ui --port "$port" --open --companion 2>&1 | tee "$log_file"
+POE2LAB_LOG_FILE="$app_log_file" "$bin" ui --port "$port" --open --companion 2>&1 | tee "$log_file"
 rc="${PIPESTATUS[0]}"
 set -e
 
 if ((rc != 0)); then
     echo ""
-    echo "poe2lab exited with status $rc (log: $log_file)."
+    echo "poe2lab exited with status $rc (launch log: $log_file, app log: $app_log_file)."
     if [[ -t 0 ]]; then
         read -r -p "Press Enter to close..."
     fi

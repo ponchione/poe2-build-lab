@@ -38,6 +38,7 @@ use crate::guardrails::{
     StarterGearProfileFile, audit_spec_with_eval_and_context, derive_milestone_tree_only,
     has_sibling_milestone_override, primary_skill_group_for_ws,
 };
+use crate::logging::LogStore;
 use crate::optimizer::{
     SensitivityOptions, SensitivityServiceReport, SupportRankOptions, SupportsServiceReport,
     sensitivity_with_supervisor, supports_with_supervisor,
@@ -166,6 +167,7 @@ pub struct AppState {
     pub boot_timeout: Duration,
     pub request_timeout: Duration,
     pub companion: Arc<CompanionState>,
+    pub log_store: Arc<LogStore>,
     resources: Arc<RwLock<Arc<LoadedGameResources>>>,
     overview_cache: Arc<OverviewCache>,
     preview_cache: Arc<PreviewBaselineCache>,
@@ -201,14 +203,13 @@ impl AppState {
         let mut item_eval_session = ItemEvalSession::new();
         item_eval_session
             .set_shared_metadata(resources.upstream.clone(), (*resources.keys).clone());
-        let companion = Arc::new(CompanionState::new(&resources.upstream));
-
         Ok(Self {
             paths,
             supervisor: Arc::new(Mutex::new(supervisor)),
             boot_timeout,
             request_timeout,
-            companion,
+            companion: Arc::new(CompanionState::new(&resources.upstream)),
+            log_store: super::diagnostics::default_ui_log_store(),
             resources: Arc::new(RwLock::new(Arc::new(resources))),
             overview_cache: Arc::new(OverviewCache::new()),
             preview_cache: Arc::new(PreviewBaselineCache::new()),

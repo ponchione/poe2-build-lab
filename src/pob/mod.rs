@@ -7,7 +7,6 @@ pub mod supervisor;
 mod tests;
 mod visitors;
 
-use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -27,6 +26,7 @@ pub use protocol::{
     SaveXmlResult, SkillDpsEntry, UnequippedItem, UnresolvedGem, UnsupportedGemLine,
     ValidSlotsResult, WeaponSetMismatch, WorkerBootInfo,
 };
+pub use recovery::WorkerDiagnostics;
 pub use rpc::WorkerError;
 use rpc::{
     DeltaParams, EmptyParams, EvalParams, LoadParams, MutateParams, RpcErrorBody, RpcRequestRef,
@@ -45,6 +45,7 @@ pub struct PobWorker {
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
     recycle_tx: mpsc::Sender<String>,
     write_buf: Vec<u8>,
+    stderr_buf: Arc<Mutex<String>>,
     next_id: u64,
     boot_info: WorkerBootInfo,
 }
@@ -84,6 +85,7 @@ impl PobWorker {
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
+                recovery::log_worker_stderr_line(&line);
                 if let Ok(mut buf) = stderr_clone.lock()
                     && buf.len() < 64 * 1024
                 {
@@ -162,7 +164,8 @@ impl PobWorker {
         let _ = recycle_tx.send(hello_line);
 
         let boot_ms = start.elapsed().as_millis() as u64;
-        let rss_mb = read_process_rss_mb(child.id());
+        let rss_mb = recovery::read_process_rss_mb(child.id());
+        recovery::log_worker_boot(child.id(), boot_ms, rss_mb);
 
         Ok(Self {
             child,
@@ -170,6 +173,7 @@ impl PobWorker {
             stdout_rx: rx,
             recycle_tx,
             write_buf: Vec::with_capacity(DEFAULT_WRITE_CAPACITY),
+            stderr_buf,
             next_id: 1,
             boot_info: WorkerBootInfo {
                 hello,
@@ -187,6 +191,13 @@ impl PobWorker {
         &self.boot_info
     }
 
+    pub(crate) fn stderr_snapshot(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
     pub fn call_typed<P: Serialize, R: DeserializeOwned>(
         &mut self,
         method: &str,
@@ -195,7 +206,19 @@ impl PobWorker {
     ) -> Result<R, WorkerError> {
         let id = self.next_id;
         self.next_id += 1;
+        let started = Instant::now();
+        let out = self.call_typed_inner(id, method, params, timeout);
+        recovery::log_rpc_outcome(method, id, started.elapsed().as_millis() as u64, &out);
+        out
+    }
 
+    fn call_typed_inner<P: Serialize, R: DeserializeOwned>(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: &P,
+        timeout: Duration,
+    ) -> Result<R, WorkerError> {
         self.write_buf.clear();
         let req = RpcRequestRef { id, method, params };
         serde_json::to_writer(&mut self.write_buf, &req)
@@ -405,15 +428,4 @@ impl Drop for PobWorker {
             let _ = self.child.wait();
         }
     }
-}
-
-fn read_process_rss_mb(pid: u32) -> Option<f64> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some((kb / 1024.0 * 10.0).round() / 10.0);
-        }
-    }
-    None
 }

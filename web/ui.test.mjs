@@ -38,6 +38,11 @@ import {
 
 import { ApiError, createApiClient, detectBootstrapMode } from './api.js';
 import {
+  CLIENT_LOG_ENDPOINT,
+  createClientLogger,
+  installGlobalClientLogger,
+} from './client_log.js';
+import {
   COMPANION_SSE_EVENTS,
   applyCompanionSseEvent,
   createCompanionClient,
@@ -1251,4 +1256,89 @@ test('Layout focus normalization, readable zone/auto-logged death helpers, updat
   assert.ok(panelBox.innerHTML.includes('data-death-tagger="death-auto-1"'));
   assert.ok(panelBox.innerHTML.includes('data-death-manual-drawer>'));
   assert.ok(!panelBox.innerHTML.includes('data-death-manual-drawer open>'));
+});
+
+test('Client logger batches via fetchLater, falls back with low-priority keepalive, and no-ops offline', () => {
+  const scheduled = [];
+  let now = 1_000;
+  let currentActivated = false;
+
+  const logger = createClientLogger({
+    mode: 'live',
+    batchWindowMs: 1200,
+    dedupeWindowMs: 4000,
+    nowFn: () => now,
+    fetchLaterFn: (url, init) => {
+      const rec = { url, init, aborted: false };
+      init.signal?.addEventListener('abort', () => { rec.aborted = true; });
+      scheduled.push(rec);
+      return { get activated() { return currentActivated; } };
+    },
+  });
+
+  assert.equal(logger.report({ level: 'error', kind: 'window_error', message: 'boom 1' }), true);
+  assert.equal(logger.report({ level: 'error', kind: 'window_error', message: 'boom 1' }), false);
+  assert.equal(logger.report({ level: 'warn', kind: 'api_error', url: CLIENT_LOG_ENDPOINT, message: 'ignore self' }), false);
+  assert.equal(logger.reportApiError({ url: '/api/characters/x/overview', method: 'GET', status: 500, code: 'INTERNAL_ERROR', message: 'worker crashed' }), true);
+
+  assert.equal(scheduled.length, 2);
+  assert.equal(scheduled[0].aborted, true);
+  assert.equal(scheduled[1].aborted, false);
+  assert.equal(scheduled[1].init.activateAfter, 1200);
+  const batch1 = JSON.parse(scheduled[1].init.body);
+  assert.equal(batch1.events.length, 2);
+  assert.equal(batch1.events[0].kind, 'window_error');
+  assert.equal(batch1.events[1].code, 'INTERNAL_ERROR');
+
+  currentActivated = true;
+  now += 6_000;
+  assert.equal(logger.reportSseState('reconnecting'), true);
+  const batch2 = JSON.parse(scheduled[2].init.body);
+  assert.equal(batch2.events.length, 1);
+  assert.equal(batch2.events[0].kind, 'sse_state');
+
+  const offlineLogger = createClientLogger({
+    mode: 'offline',
+    fetchLaterFn: () => { throw new Error('offline mode must not call fetchLater'); },
+  });
+  assert.equal(offlineLogger.report({ level: 'error', kind: 'window_error', message: 'ignored' }), false);
+
+  const fallbackCalls = [];
+  const docListeners = new Map();
+  const fakeDoc = {
+    visibilityState: 'visible',
+    addEventListener: (ev, fn) => docListeners.set(ev, fn),
+    removeEventListener: (ev) => docListeners.delete(ev),
+  };
+  const fallbackLogger = createClientLogger({
+    mode: 'live',
+    batchWindowMs: 60_000,
+    documentObj: fakeDoc,
+    fetchLaterFn: undefined,
+    fetchFn: async (url, init) => {
+      fallbackCalls.push({ url, init });
+      return new Response('', { status: 202 });
+    },
+  });
+
+  const winListeners = new Map();
+  const fakeWin = {
+    location: { href: 'http://127.0.0.1:3737/' },
+    addEventListener: (ev, fn) => winListeners.set(ev, fn),
+    removeEventListener: (ev) => winListeners.delete(ev),
+  };
+  const uninstall = installGlobalClientLogger(fallbackLogger, { windowObj: fakeWin });
+  winListeners.get('unhandledrejection')?.({ reason: new ApiError('save failed', { status: 422, code: 'TREE_ILLEGAL' }) });
+  fakeDoc.visibilityState = 'hidden';
+  docListeners.get('visibilitychange')?.();
+  uninstall();
+  fallbackLogger.dispose();
+
+  assert.equal(fallbackCalls.length, 1);
+  assert.equal(fallbackCalls[0].url, CLIENT_LOG_ENDPOINT);
+  assert.equal(fallbackCalls[0].init.keepalive, true);
+  assert.equal(fallbackCalls[0].init.priority, 'low');
+  const fbBody = JSON.parse(fallbackCalls[0].init.body);
+  assert.equal(fbBody.events[0].kind, 'unhandled_rejection');
+  assert.equal(fbBody.events[0].code, 'TREE_ILLEGAL');
 });

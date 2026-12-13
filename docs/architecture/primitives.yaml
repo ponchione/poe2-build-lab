@@ -37,6 +37,7 @@ primitives:
     reversibility: one_way_door
     paths:
       - "src/config.rs"
+      - "src/logging/**"
       - "vendor.lock"
       - "scripts/sync-upstream.sh"
       - "scripts/setup-luajit.sh"
@@ -46,6 +47,7 @@ primitives:
       - "Upstream PathOfBuilding-PoE2, poe2-skilltree-export, LuaJIT, and luautf8 commits are strictly pinned in vendor.lock."
       - "vendor/ stays read-only and git-clean before and after every worker boot and test run."
       - "Live character files under builds/ remain gitignored so branch and worktree operations never clobber gameplay progress."
+      - "Structured JSONL application logs default to <git-common-dir>/poe2-verify/logs/app.jsonl with size rotation and never dump raw non-PoE clipboard text."
     avoid:
       - "Using distro luajit packages, mutating files under vendor/, or setting REGENERATE_MOD_CACHE=1."
     adrs: ["ADR-0002"]

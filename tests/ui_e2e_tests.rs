@@ -17,6 +17,7 @@ use poe2lab::copilot::{
 };
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
 use poe2lab::guardrails::{MilestonesFile, primary_skill_group_for_ws};
+use poe2lab::logging::LogStore;
 use poe2lab::ui::{
     AppState, export_standalone_html, handle_client_log_event, handle_clipboard_event,
     probe_existing_ui_server, spawn_ui_server,
@@ -1549,6 +1550,123 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
 
     assert!(!probe_existing_ui_server(addr.port()));
 
+    if let Ok(owned) = Arc::try_unwrap(state)
+        && let Ok(sup_mutex) = Arc::try_unwrap(owned.supervisor)
+        && let Ok(sup) = sup_mutex.into_inner()
+    {
+        sup.shutdown().expect("shutdown PoB2 supervisor");
+    }
+}
+
+#[test]
+fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
+    let (_dir, paths) = create_temp_workspace();
+    let log_path = paths.root.join("app.jsonl");
+    let store = Arc::new(LogStore::new("ui", Some(log_path.clone())));
+    let state = Arc::new(
+        AppState::initialize(paths, Duration::from_secs(30), Duration::from_secs(30))
+            .expect("initialize AppState")
+            .with_log_store(store),
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let handle = rt
+        .block_on(spawn_ui_server(Arc::clone(&state), 0))
+        .expect("spawn loopback UI server");
+    let addr = handle.addr;
+
+    let missing = http_request(addr, "GET", "/api/characters/no-such-char/overview", None);
+    assert_eq!(missing.status, 404);
+    assert!(missing.headers.contains_key("x-request-id"));
+
+    let ingest = http_request(
+        addr,
+        "POST",
+        "/api/client-log",
+        Some(&json!({
+            "events": [
+                {
+                    "level": "error",
+                    "kind": "window_error",
+                    "message": "TypeError: canvas ctx null",
+                    "url": "http://127.0.0.1:3737/tree-canvas.js",
+                    "line": 42,
+                    "col": 9,
+                    "stack": "TypeError: canvas ctx null\n at render (tree-canvas.js:42:9)",
+                    "page_session_id": "pg-test-1"
+                },
+                {
+                    "level": "warn",
+                    "kind": "sprite_error",
+                    "message": "Tree sprite asset failed (skills): manifest missing",
+                    "url": "/tree-assets/skills.json"
+                }
+            ]
+        })),
+    );
+    assert_eq!(ingest.status, 202, "body={}", ingest.text());
+    assert_eq!(ingest.json()["accepted"], 2);
+    assert_eq!(ingest.json()["dropped"], 0);
+
+    let logs_before_diag = http_request(addr, "GET", "/api/logs?level=warn", None);
+    assert_eq!(logs_before_diag.status, 200);
+    let logs_json = logs_before_diag.json();
+    assert_eq!(logs_json["warn_count"], 2);
+    assert_eq!(logs_json["error_count"], 1);
+    assert_eq!(logs_json["client_error_count"], 2);
+    let entries = logs_json["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["target"], "poe2lab::http");
+    assert_eq!(entries[0]["fields"]["error_code"], "NOT_FOUND");
+    assert_eq!(entries[1]["target"], "poe2lab::browser");
+    assert_eq!(entries[1]["level"], "ERROR");
+    assert_eq!(entries[2]["fields"]["kind"], "sprite_error");
+
+    let first_seq = entries[0]["seq"].as_u64().expect("seq");
+    let browser_after = http_request(
+        addr,
+        "GET",
+        &format!("/api/logs?since_seq={first_seq}&target=browser&level=error"),
+        None,
+    );
+    assert_eq!(browser_after.status, 200);
+    let filtered = browser_after.json()["entries"]
+        .as_array()
+        .expect("filtered array")
+        .clone();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["message"], "TypeError: canvas ctx null");
+
+    let diag = http_request(addr, "GET", "/api/diagnostics", None);
+    assert_eq!(diag.status, 200);
+    let diag_json = diag.json();
+    assert_eq!(diag_json["ok"], true);
+    assert_eq!(
+        diag_json["logs"]["log_file"],
+        log_path.display().to_string()
+    );
+    assert_eq!(diag_json["logs"]["error_count"], 1);
+    assert_eq!(diag_json["logs"]["client_error_count"], 2);
+    assert!(diag_json["worker"]["lock_busy"].is_boolean());
+
+    let logs_after_polls = http_request(addr, "GET", "/api/logs?level=info", None);
+    assert_eq!(
+        logs_after_polls.json()["latest_seq"],
+        logs_json["latest_seq"],
+        "polling /api/logs and /api/diagnostics must not spam log entries"
+    );
+
+    let raw_jsonl = fs::read_to_string(&log_path).expect("read jsonl file");
+    let file_lines: Vec<Value> = raw_jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
+        .collect();
+    assert_eq!(file_lines.len(), 3);
+
+    rt.block_on(handle.shutdown()).expect("shutdown UI server");
     if let Ok(owned) = Arc::try_unwrap(state)
         && let Ok(sup_mutex) = Arc::try_unwrap(owned.supervisor)
         && let Ok(sup) = sup_mutex.into_inner()

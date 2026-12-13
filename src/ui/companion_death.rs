@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use serde_json::json;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::character::{list_characters, match_character_for_game_event};
 use crate::copilot::{
@@ -105,6 +105,7 @@ pub fn handle_companion_player_slain(state: &AppState, timestamp: String, charac
     let Some(matched) =
         match_character_for_game_event(&chars, &character_name, known_class.as_deref())
     else {
+        warn!(target: "poe2lab::companion", ign = %character_name, "Client.txt PlayerSlain did not match any character profile");
         return;
     };
     let zone = state.companion.current_zone();
@@ -115,7 +116,16 @@ pub fn handle_companion_player_slain(state: &AppState, timestamp: String, charac
         &timestamp,
         zone.as_ref(),
     ) {
-        Ok(report) => Some(report.entry),
+        Ok(report) => {
+            info!(
+                target: "poe2lab::companion",
+                slug = %matched.slug,
+                ign = %character_name,
+                area_id = zone.as_ref().map(|z| z.area_id.as_str()).unwrap_or(""),
+                "auto-logged player slain from Client.txt"
+            );
+            Some(report.entry)
+        }
         Err(err) => {
             let msg = api_error_message(&err);
             warn!(slug = %matched.slug, error = %msg, "auto death-log failed");

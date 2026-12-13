@@ -3,6 +3,7 @@
  */
 
 import { ApiError, fetchJson } from './api.js';
+import { getActiveClientLogger } from './client_log.js';
 import { escapeHtml, formatAscendancyName, formatCompactNumber, formatVerdictBadge } from './core.js';
 
 export const COMPANION_SSE_EVENTS = Object.freeze([
@@ -306,7 +307,11 @@ export function createCompanionClient({
       let closed = false;
       const handleOpen = () => { if (!closed) onConnectionChange?.('open'); };
       const handleError = () => {
-        if (!closed) onConnectionChange?.(source.readyState === 2 ? 'closed' : 'reconnecting');
+        if (!closed) {
+          const nextState = source.readyState === 2 ? 'closed' : 'reconnecting';
+          getActiveClientLogger()?.reportSseState(nextState);
+          onConnectionChange?.(nextState);
+        }
       };
       const listeners = [];
       for (const eventName of COMPANION_SSE_EVENTS) {

@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::{Value as JsonValue, json};
@@ -343,9 +343,14 @@ impl McpServer {
             cache: &mut self.cache,
         };
 
+        let started = Instant::now();
         match dispatch_tool(&mut ctx, &call.name, call.arguments) {
-            Ok(result) => OutboundResponse::CallTool { id, result },
+            Ok(result) => {
+                info!(target: "poe2lab::mcp", tool = %call.name, elapsed_ms = started.elapsed().as_millis() as u64, "MCP tool completed");
+                OutboundResponse::CallTool { id, result }
+            }
             Err(ToolDispatchError::UnknownTool(name)) => {
+                warn!(target: "poe2lab::mcp", tool = %name, "MCP unknown tool requested");
                 OutboundResponse::Json(JsonRpcResponse::error(
                     id,
                     ERR_INVALID_PARAMS,
@@ -354,10 +359,11 @@ impl McpServer {
                 ))
             }
             Err(ToolDispatchError::InvalidArguments(msg)) => {
+                warn!(target: "poe2lab::mcp", tool = %call.name, error = %msg, "MCP invalid tool arguments");
                 OutboundResponse::Json(JsonRpcResponse::error(id, ERR_INVALID_PARAMS, msg, None))
             }
             Err(ToolDispatchError::ExecutionFailed(err)) => {
-                warn!(tool = %call.name, error = %err, "MCP tool execution failed");
+                warn!(target: "poe2lab::mcp", tool = %call.name, elapsed_ms = started.elapsed().as_millis() as u64, error = %err, "MCP tool execution failed");
                 let result = CallToolResult::tool_error(format!("{err:#}"));
                 OutboundResponse::CallTool { id, result }
             }

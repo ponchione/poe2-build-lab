@@ -3,6 +3,7 @@
  */
 
 import { createApiClient, detectBootstrapMode } from './api.js';
+import { createClientLogger, installGlobalClientLogger, setActiveClientLogger } from './client_log.js';
 import { escapeHtml, resolveRovingIndex } from './core.js';
 import { wireCompanionWorkbench } from './panels/companion_bar.js';
 import { mountCopilotPanel } from './panels/copilot.js';
@@ -26,6 +27,8 @@ export async function bootstrapApp() {
   if (appRoot) appRoot.dataset.booting = '1';
 
   const { mode, bootstrap } = detectBootstrapMode(window);
+  const clientLogger = setActiveClientLogger(createClientLogger({ mode }));
+  installGlobalClientLogger(clientLogger);
   const api = createApiClient({ mode, bootstrap });
 
   const headerMount = document.getElementById('header-mount');
@@ -370,6 +373,7 @@ export async function bootstrapApp() {
       }
       syncAllPanels({ preserveCamera, updateSkillsPanel });
     } catch (err) {
+      clientLogger.report({ level: 'error', kind: 'overview_error', message: err?.message || 'Failed to load build overview', stack: err?.stack, code: err?.code, status: err?.status });
       if (seq === activeLoadSeq) showToast(err.message || 'Failed to load build overview', 'bad');
     }
   }
@@ -420,6 +424,7 @@ export async function bootstrapApp() {
     await loadActiveCharacter({ preserveCamera: false });
   } catch (err) {
     appState.booting = false;
+    clientLogger.report({ level: 'error', kind: 'bootstrap_error', message: err?.message || String(err), stack: err?.stack, code: err?.code, status: err?.status });
     showToast(`Bootstrap error: ${err.message || String(err)}`, 'bad');
     syncAllPanels();
   } finally {

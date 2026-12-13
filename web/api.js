@@ -1,3 +1,5 @@
+import { getActiveClientLogger } from './client_log.js';
+
 export class ApiError extends Error {
   constructor(message, { status = 0, code = 'API_ERROR', violations = [], data = null } = {}) {
     super(message);
@@ -48,6 +50,9 @@ export async function fetchJson(fetchFn, url, options = {}) {
     ...options,
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  }).catch((err) => {
+    getActiveClientLogger()?.reportApiError({ url, method: options.method || 'GET', status: 0, code: 'NETWORK_ERROR', message: err?.message || String(err) });
+    throw err;
   });
   const text = await res.text();
   let payload = null;
@@ -65,12 +70,9 @@ export async function fetchJson(fetchFn, url, options = {}) {
       payload?.message ||
       (violations.length ? violations[0].message : null) ||
       `HTTP ${res.status} from ${url}`;
-    throw new ApiError(msg, {
-      status: res.status,
-      code: payload?.code || (res.status === 422 ? 'TREE_ILLEGAL' : 'HTTP_ERROR'),
-      violations,
-      data: payload,
-    });
+    const code = payload?.code || (res.status === 422 ? 'TREE_ILLEGAL' : 'HTTP_ERROR');
+    getActiveClientLogger()?.reportApiError({ url, method: options.method || 'GET', status: res.status, code, message: msg });
+    throw new ApiError(msg, { status: res.status, code, violations, data: payload });
   }
   return payload;
 }

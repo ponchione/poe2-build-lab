@@ -28,6 +28,7 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 RUST_MOD_LAYER = {
     "config": 0,
     "buildspec": 0,
+    "logging": 0,
     "pob": 1,
     "ingest": 1,
     "db": 1,

@@ -1,3 +1,5 @@
+import { getActiveClientLogger } from './client_log.js';
+
 export const CORE_SPRITE_ATLASES = [
   'background',
   'group-background',
@@ -212,6 +214,7 @@ export function createAtlasRegistry({
     };
     img.onerror = () => {
       entry.failed = true;
+      getActiveClientLogger()?.reportSpriteError({ atlas: name, url, reason: 'image load failed' });
       markSettled(name, isPriority, false);
     };
     img.src = url;
@@ -249,6 +252,7 @@ export function createAtlasRegistry({
       Promise.all([manifestPromise, bitmapPromise]).then(([manifest, bitmap]) => {
         if (!manifest?.frames) {
           entry.failed = true;
+          getActiveClientLogger()?.reportSpriteError({ atlas: name, url: jsonUrl, reason: 'manifest missing' });
           markSettled(name, isPriority, false);
           return;
         }
@@ -266,6 +270,7 @@ export function createAtlasRegistry({
     manifestPromise.then((manifest) => {
       if (!manifest?.frames) {
         entry.failed = true;
+        getActiveClientLogger()?.reportSpriteError({ atlas: name, url: jsonUrl, reason: 'manifest missing' });
         markSettled(name, isPriority, false);
         return;
       }

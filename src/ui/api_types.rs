@@ -14,6 +14,12 @@ use crate::guardrails::AuditReport;
 use crate::pob::OutputScalar;
 use crate::tree::TreeViolation;
 
+#[derive(Debug, Clone)]
+pub(crate) struct LoggedApiError {
+    pub code: &'static str,
+    pub message: String,
+}
+
 #[derive(Debug)]
 pub enum ApiError {
     BadRequest(String),
@@ -32,45 +38,50 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+fn json_error_response(status: StatusCode, code: &'static str, message: String) -> Response {
+    let mut resp = (
+        status,
+        Json(serde_json::json!({ "error": message, "code": code })),
+    )
+        .into_response();
+    resp.extensions_mut()
+        .insert(LoggedApiError { code, message });
+    resp
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
-            Self::BadRequest(msg) => (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": msg, "code": "BAD_REQUEST" })),
-            )
-                .into_response(),
-            Self::NotFound(msg) => (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": msg, "code": "NOT_FOUND" })),
-            )
-                .into_response(),
-            Self::Conflict(msg) => (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({ "error": msg, "code": "CONFLICT" })),
-            )
-                .into_response(),
+            Self::BadRequest(msg) => {
+                json_error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", msg)
+            }
+            Self::NotFound(msg) => json_error_response(StatusCode::NOT_FOUND, "NOT_FOUND", msg),
+            Self::Conflict(msg) => json_error_response(StatusCode::CONFLICT, "CONFLICT", msg),
             Self::TreeIllegal {
                 message,
                 violations,
-            } => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error": message,
-                    "code": "TREE_ILLEGAL",
-                    "legal": false,
-                    "violations": violations,
-                })),
-            )
-                .into_response(),
-            Self::Internal(err) => (
+            } => {
+                let mut resp = (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "error": message,
+                        "code": "TREE_ILLEGAL",
+                        "legal": false,
+                        "violations": violations,
+                    })),
+                )
+                    .into_response();
+                resp.extensions_mut().insert(LoggedApiError {
+                    code: "TREE_ILLEGAL",
+                    message,
+                });
+                resp
+            }
+            Self::Internal(err) => json_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": format!("{err:#}"),
-                    "code": "INTERNAL_ERROR",
-                })),
-            )
-                .into_response(),
+                "INTERNAL_ERROR",
+                format!("{err:#}"),
+            ),
         }
     }
 }

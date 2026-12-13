@@ -3,6 +3,7 @@ pub mod companion;
 pub mod companion_death;
 pub mod companion_routes;
 pub mod companion_runtime;
+pub mod diagnostics;
 pub mod export_html;
 pub mod geometry;
 pub mod open_browser;
@@ -20,6 +21,9 @@ pub use companion_routes::CompanionEventStream;
 pub use companion_runtime::{
     CompanionRuntimeConfig, advance_milestone_for_level, handle_client_log_event,
     handle_clipboard_event, start_companion_runtime,
+};
+pub use diagnostics::{
+    ClientLogEventInput, ClientLogPayload, DiagnosticsResponse, LogsQuery, WorkerDiagnosticsView,
 };
 pub use export_html::{ExportHtmlReport, OfflineBootstrapPayload, export_standalone_html};
 pub use geometry::{

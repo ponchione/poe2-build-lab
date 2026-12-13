@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::character::current_utc_iso8601;
 use crate::eval::UpstreamPins;
@@ -124,6 +124,7 @@ pub fn spawn_startup_upstream_check(state: Arc<AppState>) {
             }
         };
         let snap = finish_startup_probe(&state, remote_pob2, remote_skilltree);
+        info!(target: "poe2lab::upstream", update_available = snap.update_available, "startup upstream check finished");
         state.companion.broadcast_json("upstream_status", &snap);
     });
 }
@@ -178,6 +179,11 @@ pub fn trigger_upstream_check(state: Arc<AppState>) -> UpstreamStatus {
             guard.checked_at = Some(current_utc_iso8601());
             apply_report_metadata(&mut guard, report);
             guard.last_error = run_res.err();
+            if let Some(err) = guard.last_error.as_deref() {
+                warn!(target: "poe2lab::upstream", error = %err, "upstream qualification check failed");
+            } else {
+                info!(target: "poe2lab::upstream", update_available = guard.update_available, "upstream qualification check completed");
+            }
             guard.clone()
         };
         state.companion.broadcast_json("upstream_status", &snap);
@@ -212,8 +218,12 @@ pub fn trigger_upstream_apply(state: Arc<AppState>) -> UpstreamStatus {
             guard.checked_at = Some(current_utc_iso8601());
             apply_report_metadata(&mut guard, report);
             match (run_res, reload_res) {
-                (Err(err), _) => guard.last_error = Some(err),
+                (Err(err), _) => {
+                    warn!(target: "poe2lab::upstream", error = %err, "upstream apply script failed");
+                    guard.last_error = Some(err);
+                }
                 (Ok(()), Some(Ok(new_pins))) => {
+                    info!(target: "poe2lab::upstream", pob2_rev = %new_pins.pob2_rev, skilltree_rev = %new_pins.skilltree_rev, "upstream applied and hot-reloaded");
                     guard.current_pob2_rev = new_pins.pob2_rev.clone();
                     guard.current_skilltree_rev = new_pins.skilltree_rev.clone();
                     guard.remote_pob2_rev = Some(new_pins.pob2_rev);
