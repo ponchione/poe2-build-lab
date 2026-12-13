@@ -6,29 +6,11 @@
  */
 
 import {
-  MILESTONE_LABELS,
-  NODE_COLORS,
-  buildEffectiveTreePayload,
-  buildEvalPreviewRequest,
-  cleanStatText,
-  computeLivePlannedDiff,
-  computeOrbitArcGeometry,
-  computeTreeBounds,
-  escapeHtml,
-  filterTreeNodes,
-  fitBoundsCamera,
-  formatAnointRecipe,
-  formatInteger,
-  formatSignedDelta,
-  formatUnlockConstraints,
-  formatVerdictBadge,
-  getMilestoneViewState,
-  getNodeVisualSpec,
-  hitTestNode,
-  resolveNodeAllocation,
-  screenToWorld,
-  worldToScreen,
-  zoomCameraAtPoint,
+  MILESTONE_LABELS, NODE_COLORS, buildEffectiveTreePayload, buildEvalPreviewRequest, cleanStatText,
+  computeLivePlannedDiff, computeOrbitArcGeometry, computeTreeBounds, escapeHtml, filterTreeNodes,
+  fitBoundsCamera, formatAnointRecipe, formatSignedDelta, formatUnlockConstraints, formatVerdictBadge,
+  getMilestoneViewState, getNodeVisualSpec, hitTestNode, resolveNodeAllocation, screenToWorld,
+  worldToScreen, zoomCameraAtPoint,
 } from './core.js';
 
 import { hitTestSpriteNode, resolveNodeSpriteDimensions } from './tree-sprite-spec.js';
@@ -45,13 +27,23 @@ export function mountSkillTreeCanvas(container, {
     <div class="tree-stage">
       <canvas class="tree-canvas" aria-label="Interactive PoE 2 Passive Skill Tree"></canvas>
 
-      <div class="tree-toolbar" role="toolbar" aria-label="Skill tree controls">
-        <button type="button" class="btn btn-sm" data-action="center-start" title="Center on Class Start (0)">Center Start</button>
-        <button type="button" class="btn btn-sm" data-action="fit-allocated" title="Fit Allocated Nodes (F)">Fit Allocated</button>
-        <button type="button" class="btn btn-sm" data-action="zoom-asc" title="Zoom to Ascendancy Tree">Zoom Ascendancy</button>
-        <button type="button" class="btn btn-sm" data-action="toggle-diff" aria-pressed="false" title="Highlight Live vs Planned Tree Differences">Live vs Planned Diff</button>
-        <button type="button" class="btn btn-sm" data-action="toggle-preview" aria-pressed="false" title="Toggle Interactive What-If Preview Mode">What-If Preview</button>
-        <button type="button" class="btn btn-sm" data-action="reset-view" title="Fit Entire Loaded Tree">Reset</button>
+      <div class="tree-hud-top">
+        <div class="tree-toolbar" role="toolbar" aria-label="Skill tree controls">
+          <button type="button" class="btn btn-sm" data-action="center-start" title="Center on Class Start (0)">Start</button>
+          <button type="button" class="btn btn-sm" data-action="fit-allocated" title="Fit Allocated Nodes (F)">Fit</button>
+          <button type="button" class="btn btn-sm" data-action="zoom-asc" title="Zoom to Ascendancy Tree">Asc</button>
+          <button type="button" class="btn btn-sm" data-action="toggle-diff" aria-pressed="false" title="Live vs Planned Diff — highlight differences between live and planned trees">Diff</button>
+          <button type="button" class="btn btn-sm" data-action="toggle-preview" aria-pressed="false" title="What-If Preview — click nodes to measure live PoB2 deltas">What-If</button>
+          <button type="button" class="btn btn-sm" data-action="reset-view" title="Reset View — fit entire loaded tree">Reset</button>
+        </div>
+
+        <div class="tree-search">
+          <div class="search-input-wrap">
+            <input type="search" class="input input-sm" data-tree-search placeholder="Search passives or stats..." aria-label="Search skill tree nodes" />
+            <span class="search-count" data-search-count></span>
+          </div>
+          <div class="search-results hidden" data-search-results role="listbox"></div>
+        </div>
       </div>
 
       <div class="tree-preview-controls hidden" data-preview-controls>
@@ -76,35 +68,37 @@ export function mountSkillTreeCanvas(container, {
         <span class="hint-text">Click nodes to stage add/remove</span>
       </div>
 
-      <div class="tree-search-box">
-        <div class="search-input-wrap">
-          <input type="search" class="input input-sm" data-tree-search placeholder="Search passive name or stat..." aria-label="Search skill tree nodes" />
-          <span class="search-count" data-search-count></span>
-        </div>
-        <div class="search-results hidden" data-search-results role="listbox"></div>
-      </div>
+      <div class="tree-hud-bottom">
+        <details class="tree-legend" data-tree-legend>
+          <summary class="legend-summary">
+            <span class="legend-dots" aria-hidden="true">
+              <i class="dot" style="background:${NODE_COLORS.set0}"></i>
+              <i class="dot" style="background:${NODE_COLORS.ws1}"></i>
+              <i class="dot" style="background:${NODE_COLORS.ws2}"></i>
+              <i class="dot" style="background:${NODE_COLORS.ws3}"></i>
+            </span>
+            <span>Legend</span>
+          </summary>
+          <div class="legend-items">
+            <span><i class="dot" style="background:${NODE_COLORS.set0}"></i>Set 0</span>
+            <span><i class="dot" style="background:${NODE_COLORS.ws1}"></i>WS 1</span>
+            <span><i class="dot" style="background:${NODE_COLORS.ws2}"></i>WS 2</span>
+            <span><i class="dot" style="background:${NODE_COLORS.ws3}"></i>WS 3</span>
+            <span><i class="dot" style="background:${NODE_COLORS.anointed}"></i>Anointed</span>
+            <span><i class="dot" style="background:${NODE_COLORS.diffAdd}"></i>Next</span>
+            <span><i class="dot" style="background:${NODE_COLORS.diffRespec}"></i>Respec</span>
+          </div>
+        </details>
 
-      <div class="tree-legend" data-tree-legend>
-        <div class="legend-title">Allocation Legend</div>
-        <div class="legend-items">
-          <span><i class="dot" style="background:${NODE_COLORS.set0}"></i>Set 0</span>
-          <span><i class="dot" style="background:${NODE_COLORS.ws1}"></i>WS 1</span>
-          <span><i class="dot" style="background:${NODE_COLORS.ws2}"></i>WS 2</span>
-          <span><i class="dot" style="background:${NODE_COLORS.ws3}"></i>WS 3</span>
-          <span><i class="dot" style="background:${NODE_COLORS.anointed}"></i>Anointed</span>
-          <span><i class="dot" style="background:${NODE_COLORS.diffAdd}"></i>Next (Planned)</span>
-          <span><i class="dot" style="background:${NODE_COLORS.diffRespec}"></i>Respec (Live)</span>
+        <div class="milestone-bar hidden" data-milestone-scrubber>
+          <div class="scrubber-header">
+            <span class="scrubber-label">Milestone</span>
+            <span class="scrubber-meta" data-scrubber-meta>Endgame · Lv 92 · 0 pts</span>
+            <button type="button" class="btn btn-xs hidden" data-action="load-milestone-overview" title="Reload full PoB2 eval & audit for this milestone">Eval Milestone</button>
+          </div>
+          <input type="range" min="0" max="0" step="1" value="0" data-milestone-range aria-label="Leveling milestone scrubber" />
+          <div class="scrubber-ticks" data-scrubber-ticks></div>
         </div>
-      </div>
-
-      <div class="milestone-scrubber hidden" data-milestone-scrubber>
-        <div class="scrubber-header">
-          <span class="scrubber-label">Leveling Milestone</span>
-          <span class="scrubber-meta" data-scrubber-meta>Endgame · Lv 92 · 0 pts</span>
-          <button type="button" class="btn btn-xs hidden" data-action="load-milestone-overview" title="Reload full PoB2 eval & audit for this milestone">Eval Milestone</button>
-        </div>
-        <input type="range" min="0" max="0" step="1" value="0" data-milestone-range aria-label="Leveling milestone scrubber" />
-        <div class="scrubber-ticks" data-scrubber-ticks></div>
       </div>
 
       <div class="preview-hud hidden" data-preview-hud role="status" aria-live="polite"></div>
@@ -175,6 +169,7 @@ export function mountSkillTreeCanvas(container, {
     lastMouseX: 0,
     lastMouseY: 0,
     rafId: null,
+    resizeRafId: null,
     pulsePhase: 0,
   };
 
@@ -183,24 +178,38 @@ export function mountSkillTreeCanvas(container, {
     const w = Math.max(300, Math.floor(rect.width));
     const h = Math.max(300, Math.floor(rect.height));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.floor(w * dpr);
-    canvas.height = Math.floor(h * dpr);
+    const backingW = Math.floor(w * dpr);
+    const backingH = Math.floor(h * dpr);
+    if (state.cam.viewW === w && state.cam.viewH === h && canvas.width === backingW && canvas.height === backingH) {
+      return;
+    }
+    canvas.width = backingW;
+    canvas.height = backingH;
     canvas.style.width = `${w}px`;
     canvas.style.height = `${h}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     state.cam.viewW = w;
     state.cam.viewH = h;
-    scheduleDraw();
+    draw();
   }
 
-  const resizeObs = new ResizeObserver(resizeCanvas);
-  resizeObs.observe(stage);
+  function scheduleResize() {
+    if (state.resizeRafId !== null) return;
+    state.resizeRafId = requestAnimationFrame(() => {
+      state.resizeRafId = null;
+      resizeCanvas();
+    });
+  }
 
   const spriteStore = createTreeSpriteStore({
     isOffline,
     offlineAssets: treeAssets,
     onAssetReady: () => scheduleDraw(),
   });
+
+  const resizeObs = new ResizeObserver(scheduleResize);
+  resizeObs.observe(stage);
+  resizeCanvas();
 
   function scheduleDraw(needsAnimation = false) {
     if (state.rafId !== null) return;
@@ -399,37 +408,88 @@ export function mountSkillTreeCanvas(container, {
         drawVectorFallbackNode(ctx, node, pos.x, pos.y, r, alloc, { isHovered, isSelected });
       }
 
-      const labelOffset = drewSprite ? spriteFrameR + 6 : r + 11;
-      const labelZoomThreshold =
-        drewSprite && !alloc.allocated && (node.kind === 'notable' || node.kind === 'jewel')
-          ? Math.max(spec.showLabelZoom, 0.15)
-          : spec.showLabelZoom;
-      const hideStartText = drewSprite && node.kind === 'class_start' && !isHovered && !isSearchMatch;
-      if (
-        !hideStartText &&
-        (scale >= labelZoomThreshold || isHovered || isSearchMatch) &&
-        node.name &&
-        node.kind !== 'attribute'
-      ) {
-        labelQueue.push({
-          name: cleanStatText(node.name),
-          x: pos.x,
-          y: pos.y + labelOffset,
-          highlighted: alloc.allocated || isHovered || isSearchMatch,
-        });
-      }
+      const candidate = resolveLabelCandidate(node, alloc, spec, pos, drewSprite ? spriteFrameR + 6 : r + 11, {
+        isHovered,
+        isSelected,
+        isSearchMatch,
+      }, scale, drewSprite);
+      if (candidate) labelQueue.push(candidate);
     }
 
-    if (labelQueue.length > 0) {
-      ctx.font = '600 11px system-ui, -apple-system, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      for (const lbl of labelQueue) {
-        ctx.fillStyle = 'rgba(8, 11, 16, 0.84)';
-        ctx.fillText(lbl.name, lbl.x + 1, lbl.y + 1);
-        ctx.fillStyle = lbl.highlighted ? '#f3e7c9' : '#9aa8c2';
-        ctx.fillText(lbl.name, lbl.x, lbl.y);
-      }
+    if (labelQueue.length > 0) drawPassiveLabels(labelQueue);
+  }
+
+  function resolveLabelCandidate(node, alloc, spec, pos, labelOffset, { isHovered, isSelected, isSearchMatch }, scale, drewSprite) {
+    if (!node.name) return null;
+    if (node.kind === 'attribute' && !isHovered && !isSearchMatch) return null;
+    if (drewSprite && node.kind === 'class_start' && !isHovered && !isSearchMatch) return null;
+
+    const isMajor = node.kind === 'notable' || node.kind === 'variant' || node.kind === 'choice' || node.kind === 'choice_option';
+    let threshold = spec.showLabelZoom;
+    if (alloc.allocated) {
+      if (node.kind === 'keystone') threshold = 0.03;
+      else if (isMajor || node.kind === 'asc_start') threshold = 0.05;
+    } else if (isMajor) threshold = Math.max(spec.showLabelZoom, 0.2);
+    else if (node.kind === 'jewel') threshold = Math.max(spec.showLabelZoom, 0.22);
+    else if (node.kind === 'keystone') threshold = 0.055;
+    else if (node.kind === 'small') threshold = 0.28;
+
+    if (!isHovered && !isSearchMatch && !isSelected && scale < threshold) return null;
+
+    let priority = 10;
+    if (isHovered) priority = 100;
+    else if (isSearchMatch) priority = 90;
+    else if (isSelected) priority = 85;
+    else if (alloc.allocated && node.kind === 'keystone') priority = 80;
+    else if (alloc.allocated && (isMajor || node.kind === 'asc_start')) priority = 70;
+    else if (node.kind === 'keystone') priority = 60;
+    else if (alloc.allocated) priority = 50;
+    else if (node.kind === 'notable') priority = 30;
+
+    return {
+      name: cleanStatText(node.name),
+      x: pos.x,
+      y: pos.y + labelOffset,
+      priority,
+      force: isHovered,
+      isHovered,
+      isSearchMatch,
+      highlighted: alloc.allocated || isHovered || isSearchMatch || node.kind === 'keystone',
+    };
+  }
+
+  function drawPassiveLabels(labelQueue) {
+    labelQueue.sort((a, b) => b.priority - a.priority);
+    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const placed = [];
+    const visible = [];
+    const boxH = 17;
+    for (const lbl of labelQueue) {
+      const boxW = ctx.measureText(lbl.name).width + 12;
+      const x1 = lbl.x - boxW / 2;
+      const y1 = lbl.y;
+      const x2 = x1 + boxW;
+      const y2 = y1 + boxH;
+      if (!lbl.force && placed.some((b) => x1 - 3 < b.x2 && x2 + 3 > b.x1 && y1 - 2 < b.y2 && y2 + 2 > b.y1)) continue;
+      placed.push({ x1, y1, x2, y2 });
+      visible.push({ ...lbl, x1, y1, boxW, boxH });
+    }
+    for (let i = visible.length - 1; i >= 0; i -= 1) {
+      const lbl = visible[i];
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(lbl.x1, lbl.y1, lbl.boxW, lbl.boxH, 4);
+      else ctx.rect(lbl.x1, lbl.y1, lbl.boxW, lbl.boxH);
+      ctx.fillStyle = lbl.highlighted ? 'rgba(7, 10, 16, 0.88)' : 'rgba(7, 10, 16, 0.78)';
+      ctx.fill();
+      ctx.strokeStyle = lbl.isSearchMatch
+        ? 'rgba(253, 224, 71, 0.75)'
+        : lbl.isHovered ? 'rgba(224, 184, 97, 0.9)' : lbl.highlighted ? 'rgba(224, 184, 97, 0.34)' : 'rgba(148, 163, 184, 0.22)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = lbl.isSearchMatch ? '#fef08a' : lbl.isHovered ? '#fff6db' : lbl.highlighted ? '#f3e7c9' : '#a7b4cc';
+      ctx.fillText(lbl.name, lbl.x, lbl.y1 + lbl.boxH / 2 + 0.5);
     }
   }
 
@@ -513,13 +573,15 @@ export function mountSkillTreeCanvas(container, {
       ? `<div class="tt-hint">${alloc.allocated ? 'Click to stage removal' : 'Click to stage allocation'}</div>`
       : '';
 
+    const metaFooter = `<div class="tt-meta-footer mono">#${node.id}${node.string_id ? ` · ${escapeHtml(node.string_id)}` : ''}</div>`;
+
     tooltipEl.innerHTML = `
       <div class="tt-header">
-        <div>
+        <div class="tt-heading">
           <div class="tt-title">${escapeHtml(node.name || `Node #${node.id}`)}</div>
-          <div class="tt-sub">${escapeHtml(spec.label)} · #${node.id} · <code>${escapeHtml(node.string_id || '')}</code></div>
+          <div class="tt-sub">${escapeHtml(spec.label)}</div>
         </div>
-        <span class="badge badge-${cov.tone}" title="PoB2 model coverage">PoB2: ${cov.text}</span>
+        <span class="badge badge-${cov.tone} tt-cov-badge" title="PoB2 model coverage">PoB2: ${cov.text}</span>
       </div>
       ${statusBadge ? `<div class="tt-badges">${statusBadge}</div>` : ''}
       ${statsHtml}
@@ -527,6 +589,7 @@ export function mountSkillTreeCanvas(container, {
       ${anointHtml}
       ${variantHtml}
       ${previewHint}
+      ${metaFooter}
     `;
     tooltipEl.classList.remove('hidden');
 
@@ -731,65 +794,63 @@ export function mountSkillTreeCanvas(container, {
     scheduleDraw();
   }
 
+  function selectMilestone(milestone) {
+    if (!milestone) return;
+    state.scrubbedMilestone = milestone;
+    renderMilestoneScrubber();
+    scheduleDraw();
+  }
+
   function renderMilestoneScrubber() {
-    const staged = Array.isArray(state.overview?.staged_milestones) ? state.overview.staged_milestones : [];
-    if (staged.length === 0) {
+    if (!state.overview) {
       scrubberEl.classList.add('hidden');
       return;
     }
+    const staged = Array.isArray(state.overview.staged_milestones) ? state.overview.staged_milestones : [];
+    const compact = staged.length <= 1;
     scrubberEl.classList.remove('hidden');
-    scrubberRange.max = String(staged.length - 1);
-    const activeName = state.scrubbedMilestone || state.overview?.milestone || staged[staged.length - 1].milestone;
-    let idx = staged.findIndex((m) => m.milestone === activeName);
-    if (idx < 0) idx = staged.length - 1;
-    scrubberRange.value = String(idx);
+    scrubberEl.classList.toggle('milestone-compact', compact);
+    scrubberRange.classList.toggle('hidden', compact);
+    scrubberTicks.classList.toggle('hidden', compact);
 
     const view = getActiveViewState();
-    const label = MILESTONE_LABELS[view.milestone] || view.milestone;
-    scrubberMeta.textContent = `${label} · Lv ${view.level} · ${view.pointCount} pts`;
-    btnLoadMilestoneEval.classList.toggle('hidden', isOffline || !view.isScrubbed || !onSelectMilestoneOverview);
+    scrubberMeta.textContent = `${MILESTONE_LABELS[view.milestone] || view.milestone} · Lv ${view.level} · ${view.pointCount} pts`;
+    btnLoadMilestoneEval.classList.toggle('hidden', compact || isOffline || !view.isScrubbed || !onSelectMilestoneOverview);
+
+    if (compact) {
+      scrubberRange.max = '0';
+      scrubberRange.value = '0';
+      scrubberTicks.innerHTML = '';
+      return;
+    }
+
+    scrubberRange.max = String(staged.length - 1);
+    const activeName = state.scrubbedMilestone || state.overview?.milestone || staged[staged.length - 1].milestone;
+    const foundIdx = staged.findIndex((m) => m.milestone === activeName);
+    const idx = foundIdx < 0 ? staged.length - 1 : foundIdx;
+    scrubberRange.value = String(idx);
 
     scrubberTicks.innerHTML = staged
-      .map((m, i) => {
-        const active = i === idx ? 'active' : '';
-        return `<button type="button" class="tick-btn ${active}" data-tick-idx="${i}">${escapeHtml(MILESTONE_LABELS[m.milestone] || m.milestone)}</button>`;
-      })
+      .map((m, i) => `<button type="button" class="tick-btn ${i === idx ? 'active' : ''}" data-tick-idx="${i}">${escapeHtml(MILESTONE_LABELS[m.milestone] || m.milestone)}</button>`)
       .join('');
 
     scrubberTicks.querySelectorAll('.tick-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const i = Number(btn.dataset.tickIdx);
-        const item = staged[i];
-        if (item) {
-          state.scrubbedMilestone = item.milestone;
-          renderMilestoneScrubber();
-          scheduleDraw();
-        }
-      });
+      btn.addEventListener('click', () => selectMilestone(staged[Number(btn.dataset.tickIdx)]?.milestone));
     });
   }
 
   scrubberRange.addEventListener('input', () => {
     const staged = state.overview?.staged_milestones || [];
-    const idx = Number(scrubberRange.value);
-    if (staged[idx]) {
-      state.scrubbedMilestone = staged[idx].milestone;
-      renderMilestoneScrubber();
-      scheduleDraw();
-    }
+    selectMilestone(staged[Number(scrubberRange.value)]?.milestone);
   });
 
   btnLoadMilestoneEval.addEventListener('click', () => {
-    if (state.scrubbedMilestone && onSelectMilestoneOverview) {
-      onSelectMilestoneOverview(state.scrubbedMilestone);
-    }
+    if (state.scrubbedMilestone && onSelectMilestoneOverview) onSelectMilestoneOverview(state.scrubbedMilestone);
   });
 
-  // Search events
   function updateSearch() {
     state.searchQuery = searchInput.value;
-    const nodes = state.geometry?.nodes || [];
-    const { matchedIds, results } = filterTreeNodes(nodes, state.searchQuery, 20);
+    const { matchedIds, results } = filterTreeNodes(state.geometry?.nodes || [], state.searchQuery, 20);
     state.searchMatchedIds = matchedIds;
     state.searchResults = results;
 
@@ -802,28 +863,16 @@ export function mountSkillTreeCanvas(container, {
         searchResultsEl.innerHTML = `<div class="search-empty">No nodes match "${escapeHtml(state.searchQuery)}"</div>`;
       } else {
         searchResultsEl.innerHTML = results
-          .map(
-            (n) => `
-            <button type="button" class="search-result-item" data-jump-id="${n.id}">
-              <span class="sr-name">${escapeHtml(n.name || `#${n.id}`)}</span>
-              <span class="sr-meta">${escapeHtml(n.kind)} · #${n.id}</span>
-            </button>
-          `
-          )
+          .map((n) => `<button type="button" class="search-result-item" data-jump-id="${n.id}"><span class="sr-name">${escapeHtml(n.name || `#${n.id}`)}</span><span class="sr-meta">${escapeHtml(n.kind)} · #${n.id}</span></button>`)
           .join('');
         searchResultsEl.querySelectorAll('[data-jump-id]').forEach((btn) => {
           btn.addEventListener('click', () => {
             const target = state.nodeById.get(Number(btn.dataset.jumpId));
-            if (target) {
-              state.selectedNodeId = target.id;
-              animateCameraTo({
-                x: target.x,
-                y: target.y,
-                scale: Math.max(state.cam.scale, 0.16),
-              });
-              renderTooltip(target, state.cam.viewW / 2, state.cam.viewH / 2);
-              searchResultsEl.classList.add('hidden');
-            }
+            if (!target) return;
+            state.selectedNodeId = target.id;
+            animateCameraTo({ x: target.x, y: target.y, scale: Math.max(state.cam.scale, 0.16) });
+            renderTooltip(target, state.cam.viewW / 2, state.cam.viewH / 2);
+            searchResultsEl.classList.add('hidden');
           });
         });
       }
@@ -837,9 +886,7 @@ export function mountSkillTreeCanvas(container, {
     if (state.searchQuery.trim()) searchResultsEl.classList.remove('hidden');
   });
   document.addEventListener('click', (e) => {
-    if (!e.target.closest?.('.tree-search-box')) {
-      searchResultsEl.classList.add('hidden');
-    }
+    if (!e.target.closest?.('.tree-search')) searchResultsEl.classList.add('hidden');
   });
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
@@ -852,17 +899,13 @@ export function mountSkillTreeCanvas(container, {
     }
   });
 
-  // Canvas pointer & wheel interactions
   canvas.addEventListener(
     'wheel',
     (e) => {
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
-      const sx = e.clientX - rect.left;
-      const sy = e.clientY - rect.top;
-      const factor = e.deltaY < 0 ? 1.16 : 1 / 1.16;
       state.animTarget = null;
-      state.cam = zoomCameraAtPoint(state.cam, sx, sy, factor);
+      state.cam = zoomCameraAtPoint(state.cam, e.clientX - rect.left, e.clientY - rect.top, e.deltaY < 0 ? 1.16 : 1 / 1.16);
       scheduleDraw();
     },
     { passive: false }
@@ -879,6 +922,26 @@ export function mountSkillTreeCanvas(container, {
     state.camStartY = state.cam.y;
     stage.classList.add('dragging');
   });
+
+  function hitTestAtScreen(sx, sy) {
+    if (!state.geometry) return null;
+    const world = screenToWorld(sx, sy, state.cam);
+    return spriteStore.hasCoreReady()
+      ? hitTestSpriteNode(state.geometry.nodes, world.x, world.y, state.cam.scale, true)
+      : hitTestNode(state.geometry.nodes, world.x, world.y, state.cam.scale);
+  }
+
+  function collectAllocatedNodes(geometry, viewState, includeAscendancy) {
+    return geometry.nodes.filter(
+      (n) =>
+        n.id === geometry.class_start_node_id ||
+        viewState.set0.has(n.id) ||
+        viewState.ws1.has(n.id) ||
+        viewState.ws2.has(n.id) ||
+        viewState.ws3.has(n.id) ||
+        (includeAscendancy && viewState.ascendancy.has(n.id))
+    );
+  }
 
   window.addEventListener('mousemove', (e) => {
     const rect = canvas.getBoundingClientRect();
@@ -907,12 +970,7 @@ export function mountSkillTreeCanvas(container, {
       return;
     }
 
-    const world = screenToWorld(sx, sy, state.cam);
-    const hit = state.geometry
-      ? spriteStore.hasCoreReady()
-        ? hitTestSpriteNode(state.geometry.nodes, world.x, world.y, state.cam.scale, true)
-        : hitTestNode(state.geometry.nodes, world.x, world.y, state.cam.scale)
-      : null;
+    const hit = hitTestAtScreen(sx, sy);
     const nextHoverId = hit ? hit.id : null;
     if (nextHoverId !== state.hoveredNodeId) {
       state.hoveredNodeId = nextHoverId;
@@ -930,40 +988,21 @@ export function mountSkillTreeCanvas(container, {
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
-      if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height && state.geometry) {
-        const world = screenToWorld(sx, sy, state.cam);
-        const hit = spriteStore.hasCoreReady()
-          ? hitTestSpriteNode(state.geometry.nodes, world.x, world.y, state.cam.scale, true)
-          : hitTestNode(state.geometry.nodes, world.x, world.y, state.cam.scale);
-        handleNodeClick(hit);
+      if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
+        handleNodeClick(hitTestAtScreen(sx, sy));
       }
     }
   });
 
-  // Camera toolbar helpers
   function centerOnStart() {
     if (!state.geometry) return;
     const startNode = state.nodeById.get(state.geometry.class_start_node_id);
-    if (!startNode) return;
-    animateCameraTo({ x: startNode.x, y: startNode.y, scale: 0.13 });
+    if (startNode) animateCameraTo({ x: startNode.x, y: startNode.y, scale: 0.13 });
   }
 
   function fitAllocated() {
     if (!state.geometry) return;
-    const viewState = getActiveViewState();
-    const allocNodes = [];
-    for (const n of state.geometry.nodes) {
-      if (
-        n.id === state.geometry.class_start_node_id ||
-        viewState.set0.has(n.id) ||
-        viewState.ws1.has(n.id) ||
-        viewState.ws2.has(n.id) ||
-        viewState.ws3.has(n.id) ||
-        viewState.ascendancy.has(n.id)
-      ) {
-        allocNodes.push(n);
-      }
-    }
+    const allocNodes = collectAllocatedNodes(state.geometry, getActiveViewState(), true);
     const bounds = allocNodes.length > 1 ? computeTreeBounds(allocNodes) : state.bounds;
     animateCameraTo(fitBoundsCamera(bounds, state.cam.viewW, state.cam.viewH, 80));
   }
@@ -1015,8 +1054,8 @@ export function mountSkillTreeCanvas(container, {
       const hasDiff = Boolean(overview?.live_tree_diff);
       btnToggleDiff.disabled = !hasDiff;
       btnToggleDiff.title = hasDiff
-        ? 'Highlight Live vs Planned Tree Differences'
-        : 'Live snapshot not saved yet for diff comparison';
+        ? 'Live vs Planned Diff — highlight nodes added in Planned or to respec from Live'
+        : 'Live vs Planned Diff disabled: capture a live character snapshot first to compare trees';
       if (!hasDiff && state.showDiff) {
         state.showDiff = false;
         btnToggleDiff.setAttribute('aria-pressed', 'false');
@@ -1024,15 +1063,7 @@ export function mountSkillTreeCanvas(container, {
       }
 
       if (!preserveCamera && geometry?.nodes?.length) {
-        const viewState = getActiveViewState();
-        const allocNodes = geometry.nodes.filter(
-          (n) =>
-            n.id === geometry.class_start_node_id ||
-            viewState.set0.has(n.id) ||
-            viewState.ws1.has(n.id) ||
-            viewState.ws2.has(n.id) ||
-            viewState.ws3.has(n.id)
-        );
+        const allocNodes = collectAllocatedNodes(geometry, getActiveViewState(), false);
         const initBounds = allocNodes.length > 2 ? computeTreeBounds(allocNodes) : state.bounds;
         state.cam = fitBoundsCamera(initBounds, state.cam.viewW, state.cam.viewH, 80);
       }
@@ -1053,6 +1084,7 @@ export function mountSkillTreeCanvas(container, {
     destroy() {
       resizeObs.disconnect();
       if (state.rafId !== null) cancelAnimationFrame(state.rafId);
+      if (state.resizeRafId !== null) cancelAnimationFrame(state.resizeRafId);
     },
   };
 }
