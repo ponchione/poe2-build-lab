@@ -6,6 +6,7 @@ Local build-crafting toolkit and live co-pilot for **Path of Exile 2 v1.0 (*Conq
 
 - `docs/architecture/primitives.yaml` — canonical L0–L4 building blocks, paths, entrypoints, and invariants.
 - `docs/adr/` — active architecture decisions (`ADR-0001`..`ADR-0006`) and `forbid_patterns`.
+- `.agents/skills/modern-web-guidance/SKILL.md` — Chrome `modern-web-guidance` skill (pinned CLI `1.0.0`, telemetry off; symlinked at `.claude/skills/modern-web-guidance/SKILL.md`); consult first for `web/` HTML/CSS/DOM work.
 - `Makefile` — local verification gates, upstream bump harness, and runtime helpers.
 - `vendor.lock` — pinned commits for `PathOfBuilding-PoE2`, `poe2-skilltree-export`, `LuaJIT`, and `luautf8`.
 

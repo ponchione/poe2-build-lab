@@ -29,4 +29,5 @@ Serve `web/` as zero-bundler vanilla ES6 modules from a loopback-only (`127.0.0.
 
 ## Consequences for Agents
 - Never add `package.json` dependencies, external CDN links, or non-loopback binds to `web/` or `src/ui/`.
+- Consult `.agents/skills/modern-web-guidance/SKILL.md` (symlinked at `.claude/skills/modern-web-guidance/SKILL.md`) before implementing or changing HTML/CSS/DOM patterns in `web/`, keeping zero-bundler offline rules authoritative over any bundler/polyfill advice.
 - Whenever adding or renaming an endpoint in `web/api.js` or `src/ui/api.rs`, keep both sides in lockstep so `scripts/archcheck.py` and `tests/ui_e2e_tests.rs` stay green.

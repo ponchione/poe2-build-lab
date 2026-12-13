@@ -61,6 +61,8 @@ DOC_TRACKED_PREFIXES = (
     "profiles/",
     "overlays/",
     "tests/",
+    ".agents/",
+    ".claude/",
 )
 DOC_TRACKED_EXACT = {"Makefile", "Cargo.toml", "vendor.lock", "rustfmt.toml", "AGENTS.md", "README.md"}
 
@@ -389,6 +391,42 @@ def check_web_api_seam() -> list[str]:
     return errors
 
 
+def check_skills() -> list[str]:
+    errors: list[str] = []
+    for root_name in (".agents/skills", ".claude/skills"):
+        base = ROOT / root_name
+        if not base.is_dir():
+            continue
+        for skill_dir in sorted(base.iterdir()):
+            if skill_dir.is_symlink() and not skill_dir.exists():
+                errors.append(f"{root_name}/{skill_dir.name}: dangling skill symlink")
+                continue
+            if not skill_dir.is_dir():
+                continue
+            skill_file = skill_dir / "SKILL.md"
+            if skill_file.is_symlink() and not skill_file.exists():
+                errors.append(f"{root_name}/{skill_dir.name}/SKILL.md: dangling symlink")
+                continue
+            if not skill_file.is_file():
+                errors.append(f"{root_name}/{skill_dir.name}: missing SKILL.md")
+                continue
+            resolved = skill_file.resolve()
+            if not resolved.is_relative_to(ROOT):
+                errors.append(f"{root_name}/{skill_dir.name}/SKILL.md: resolves outside repository")
+                continue
+            data, _body, fm_errors = parse_adr_frontmatter(skill_file)
+            errors.extend(fm_errors)
+            name = data.get("name")
+            if not isinstance(name, str) or name.strip() != skill_dir.name:
+                errors.append(
+                    f"{root_name}/{skill_dir.name}/SKILL.md: frontmatter name {name!r} must match directory {skill_dir.name!r}"
+                )
+            desc = data.get("description")
+            if not isinstance(desc, str) or not desc.strip():
+                errors.append(f"{root_name}/{skill_dir.name}/SKILL.md: missing frontmatter description")
+    return errors
+
+
 def check_doc_paths() -> list[str]:
     errors: list[str] = []
     doc_files = [ROOT / p for p in DOC_PATH_DOCS if (ROOT / p).is_file()]
@@ -546,6 +584,7 @@ def main() -> int:
     errors.extend(check_rust_layers(ratchets))
     errors.extend(check_file_sizes(ratchets))
     errors.extend(check_web_api_seam())
+    errors.extend(check_skills())
     errors.extend(check_doc_paths())
     if args.base:
         errors.extend(check_forbid_patterns(args.base, args.head, primitives, adrs))
