@@ -1,28 +1,22 @@
-/**
- * Live Gameplay Co-Pilot Panel: `poe2lab watch` loot drop history + 1.0 Death Recap log & form.
- */
-
 import {
   escapeHtml,
   formatSignedDelta,
   formatVerdictBadge,
 } from '../core.js';
 
-const DAMAGE_TYPES = [
-  'physical',
-  'fire',
-  'cold',
-  'lightning',
-  'chaos',
-  'elemental',
-  'bleed',
-  'poison',
-  'ignite',
-  'freeze',
-  'stun',
-  'mixed',
-  'unknown',
-];
+const DAMAGE_TYPES = ['physical', 'fire', 'cold', 'lightning', 'chaos', 'elemental', 'bleed', 'poison', 'ignite', 'freeze', 'stun', 'mixed', 'unknown'];
+
+export const QUICK_DEATH_DAMAGE_TAGS = Object.freeze([
+  { value: 'physical', label: 'Phys' }, { value: 'fire', label: 'Fire' }, { value: 'cold', label: 'Cold' },
+  { value: 'lightning', label: 'Light' }, { value: 'chaos', label: 'Chaos' }, { value: 'bleed', label: 'Bleed' },
+  { value: 'poison', label: 'Poison' }, { value: 'ignite', label: 'Ignite' }, { value: 'freeze', label: 'Freeze' },
+  { value: 'stun', label: 'Stun' },
+]);
+
+export function getDeathEntryKey(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  return String(entry.id || entry.timestamp_utc || '').trim();
+}
 
 function formatShortTime(iso) {
   if (!iso) return '—';
@@ -33,36 +27,43 @@ function formatShortTime(iso) {
 
 export function buildDeathRecapPrefill(pendingDeath) {
   if (!pendingDeath || typeof pendingDeath !== 'object') return null;
-  const areaId = String(pendingDeath.area_id || '').trim();
+  const areaLabel = String(pendingDeath.area_name || pendingDeath.area_id || '').trim();
   const hasLevel = pendingDeath.area_level !== null && pendingDeath.area_level !== undefined && pendingDeath.area_level !== '';
   const areaLevel = hasLevel ? Number(pendingDeath.area_level) : null;
   const charName = String(pendingDeath.character_name || '').trim();
-  const zonePart = areaId
+  const zonePart = areaLabel
     ? areaLevel !== null && !Number.isNaN(areaLevel)
-      ? `${areaId} (Lv ${areaLevel})`
-      : areaId
+      ? `${areaLabel} (Lv ${areaLevel})`
+      : areaLabel
     : areaLevel !== null && !Number.isNaN(areaLevel)
       ? `Lv ${areaLevel}`
       : '';
   const noteParts = [];
   if (zonePart) noteParts.push(`Zone: ${zonePart}`);
+  if (pendingDeath.area_name && pendingDeath.area_id) noteParts.push(`Area ID: ${pendingDeath.area_id}`);
   if (charName) noteParts.push(`Character: ${charName}`);
   if (pendingDeath.timestamp) noteParts.push(`Captured: ${pendingDeath.timestamp}`);
+  const isAutoLogged = Boolean(pendingDeath.entry || pendingDeath.death_id);
+  const verb = isAutoLogged ? 'Death logged' : 'Slain';
+  const suffix = isAutoLogged ? 'Tag damage type below' : 'Pre-fill Death Recap';
   return {
     source: zonePart ? `Slain in ${zonePart}` : '',
     notes: noteParts.join(' · '),
     zoneLabel: zonePart || 'Unknown zone',
-    bannerText: areaId && areaLevel !== null && !Number.isNaN(areaLevel)
-      ? `Slain in ${areaId} (Lv ${areaLevel}) — Pre-fill Death Recap`
-      : areaId
-        ? `Slain in ${areaId} — Pre-fill Death Recap`
-        : `Slain${charName ? ` (${charName})` : ''} — Pre-fill Death Recap`,
+    isAutoLogged,
+    deathId: pendingDeath.death_id || pendingDeath.entry?.id || pendingDeath.entry?.timestamp_utc || null,
+    bannerText: areaLabel && areaLevel !== null && !Number.isNaN(areaLevel)
+      ? `${verb} in ${areaLabel} (Lv ${areaLevel}) — ${suffix}`
+      : areaLabel
+        ? `${verb} in ${areaLabel} — ${suffix}`
+        : `${verb}${charName ? ` (${charName})` : ''} — ${suffix}`,
   };
 }
 
 export function mountCopilotPanel(container, {
   isOffline = false,
   onLogDeath,
+  onUpdateDeath,
   onDismissPendingDeath,
 } = {}) {
   let currentOverview = null;
@@ -70,6 +71,11 @@ export function mountCopilotPanel(container, {
   let draftValues = null;
   let submitting = false;
   let formError = null;
+  let manualDrawerOpen = false;
+  let expandedTagDeathId = null;
+  let highlightedDeathId = null;
+  let updatingDeathId = null;
+  let tagError = null;
 
   function captureFormDraft() {
     const form = container?.querySelector?.('[data-death-form]');
@@ -88,6 +94,7 @@ export function mountCopilotPanel(container, {
   function applyPrefillDraft(pending, { focus = false } = {}) {
     const prefill = buildDeathRecapPrefill(pending);
     if (!prefill) return;
+    manualDrawerOpen = true;
     draftValues = {
       damage_type: draftValues?.damage_type || 'physical',
       kind: draftValues?.kind || 'hit',
@@ -101,6 +108,79 @@ export function mountCopilotPanel(container, {
       sourceInput?.focus?.();
       sourceInput?.select?.();
     }
+  }
+
+  function focusEntry(deathId) {
+    if (!deathId) return;
+    highlightedDeathId = deathId;
+    expandedTagDeathId = deathId;
+    render();
+    const card = container?.querySelector?.(`[data-death-card="${CSS.escape ? CSS.escape(deathId) : deathId}"]`);
+    card?.scrollIntoView?.({ block: 'nearest' });
+    card?.querySelector?.('[data-death-tag-dmg]')?.focus?.();
+  }
+
+  function renderDeathCard(d) {
+    const entryKey = getDeathEntryKey(d);
+    const dmg = String(d.damage_type || 'unknown').toLowerCase();
+    const kind = String(d.kind || 'hit').toLowerCase();
+    const isUnknown = dmg === 'unknown';
+    const isUpdating = Boolean(entryKey && updatingDeathId === entryKey);
+    const canTag = !isOffline && Boolean(onUpdateDeath) && Boolean(entryKey);
+    const showTagger = canTag && (isUnknown || expandedTagDeathId === entryKey);
+    const isHighlighted = Boolean(entryKey && highlightedDeathId === entryKey);
+
+    const taggerHtml = showTagger
+      ? `
+        <div class="death-quick-tagger" data-death-tagger="${escapeHtml(entryKey)}">
+          <div class="death-tagger-head">
+            <span>${isUpdating ? 'Re-analyzing Pass 4 floors...' : 'Tag fatal damage (optional, from PoE 2 Death Summary)'}</span>
+            <div class="inline-join">
+              <button type="button" class="chip-btn death-tag-chip ${kind === 'hit' ? 'active' : ''}" data-death-tag-kind="hit" data-death-id="${escapeHtml(entryKey)}" aria-pressed="${kind === 'hit'}" ${isUpdating ? 'disabled' : ''}>Hit</button>
+              <button type="button" class="chip-btn death-tag-chip ${kind === 'dot' ? 'active' : ''}" data-death-tag-kind="dot" data-death-id="${escapeHtml(entryKey)}" aria-pressed="${kind === 'dot'}" ${isUpdating ? 'disabled' : ''}>DoT</button>
+            </div>
+          </div>
+          <div class="death-tag-chips">
+            ${QUICK_DEATH_DAMAGE_TAGS.map((tag) => `<button type="button" class="chip-btn death-tag-chip ${dmg === tag.value ? 'active' : ''}" data-death-tag-dmg="${tag.value}" data-death-id="${escapeHtml(entryKey)}" aria-pressed="${dmg === tag.value}" ${isUpdating ? 'disabled' : ''}>${escapeHtml(tag.label)}</button>`).join('')}
+          </div>
+        </div>
+      `
+      : '';
+
+    return `
+      <div class="death-card ${isHighlighted ? 'is-highlighted' : ''}" data-death-card="${escapeHtml(entryKey)}">
+        <div class="death-head">
+          <div class="death-head-left">
+            <span class="badge badge-${isUnknown ? 'warn' : 'bad'}">${escapeHtml(dmg.toUpperCase())}</span>
+            <span class="badge badge-neutral">${escapeHtml(kind.toUpperCase())}</span>
+            ${d.auto_logged ? `<span class="badge badge-accent">AUTO</span>` : ''}
+            <strong>${escapeHtml(d.source || 'Unknown Source')}</strong>
+          </div>
+          <div class="inline-join">
+            ${canTag && !isUnknown ? `<button type="button" class="btn btn-xs" data-toggle-death-tagger="${escapeHtml(entryKey)}" aria-expanded="${showTagger}">${showTagger ? 'Done' : 'Tag'}</button>` : ''}
+            <span class="muted mono">${escapeHtml(formatShortTime(d.timestamp_utc))}</span>
+          </div>
+        </div>
+        ${(d.area_mods || []).length ? `<div class="death-mods">Area mods: ${d.area_mods.map((m) => `<span class="tag-chip">${escapeHtml(m)}</span>`).join(' ')}</div>` : ''}
+        ${d.notes ? `<div class="death-notes">${escapeHtml(d.notes)}</div>` : ''}
+        ${(d.implicated_floors || []).length ? `
+          <div class="death-floors">
+            ${d.implicated_floors
+              .map(
+                (fl) => `
+              <div class="floor-chip ${fl.floor_passed === false ? 'fail' : 'ok'}">
+                <strong>${escapeHtml(fl.layer || fl.floor_key)}</strong>
+                <span class="mono">${fl.current_value != null ? Math.round(fl.current_value).toLocaleString('en-US') : escapeHtml(fl.current_summary || '—')} (${escapeHtml(fl.floor_requirement || '')})</span>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        ` : ''}
+        ${d.recommendation ? `<div class="death-rec"><strong>Co-Pilot:</strong> ${escapeHtml(d.recommendation)}</div>` : ''}
+        ${taggerHtml}
+      </div>
+    `;
   }
 
   function render() {
@@ -119,8 +199,8 @@ export function mountCopilotPanel(container, {
 
     const lootHtml = lootEvals.length
       ? `
-        <div class="table-wrap">
-          <table class="data-table">
+        <div class="table-wrap loot-table-wrap" tabindex="0" role="region" aria-labelledby="loot-history-heading">
+          <table class="data-table loot-table">
             <thead>
               <tr><th scope="col">Verdict</th><th scope="col">Item</th><th scope="col">Slot</th><th scope="col">DPS Δ</th><th scope="col">Phys Max Δ</th><th scope="col">EHP Δ</th></tr>
             </thead>
@@ -132,11 +212,11 @@ export function mountCopilotPanel(container, {
                   return `
                     <tr>
                       <td><span class="badge badge-${badge.tone}">${badge.text}</span></td>
-                      <td>
+                      <th scope="row">
                         <strong>${escapeHtml(ev.item_name || ev.base_type || 'Item')}</strong>
                         ${ev.base_type && ev.item_name !== ev.base_type ? `<div class="muted small-code">${escapeHtml(ev.base_type)}</div>` : ''}
                         ${unparsedCount > 0 ? `<div class="tone-warn small-code">${unparsedCount} unparsed ${unparsedCount === 1 ? 'line' : 'lines'}</div>` : ''}
-                      </td>
+                      </th>
                       <td>${escapeHtml(ev.slot || '—')}</td>
                       <td class="mono ${(ev.dps_delta_pct || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${ev.dps_delta_pct != null ? `${ev.dps_delta_pct >= 0 ? '+' : ''}${Number(ev.dps_delta_pct).toFixed(1)}%` : '—'}</td>
                       <td class="mono">${ev.phys_max_hit_delta_pct != null ? formatSignedDelta(ev.phys_max_hit_delta_pct, null, '%') : '—'}</td>
@@ -149,43 +229,11 @@ export function mountCopilotPanel(container, {
           </table>
         </div>
       `
-      : `<div class="panel-muted">No evaluated drops yet. Run <code class="cmd-pill">poe2lab watch</code> while playing or test an item in Skills &amp; Gear.</div>`;
+      : `<div class="panel-muted">No evaluated drops yet. Copy an item in PoE 2 while Companion is live, or paste one in Skills &amp; Gear.</div>`;
 
     const deathsHtml = deaths.length
-      ? deaths
-          .map(
-            (d) => `
-          <div class="death-card">
-            <div class="death-head">
-              <div>
-                <span class="badge badge-bad">${escapeHtml(String(d.damage_type || 'unknown').toUpperCase())}</span>
-                <span class="badge badge-neutral">${escapeHtml(String(d.kind || 'hit').toUpperCase())}</span>
-                <strong>${escapeHtml(d.source || 'Unknown Source')}</strong>
-              </div>
-              <span class="muted mono">${escapeHtml(formatShortTime(d.timestamp_utc))}</span>
-            </div>
-            ${(d.area_mods || []).length ? `<div class="death-mods">Area mods: ${d.area_mods.map((m) => `<span class="tag-chip">${escapeHtml(m)}</span>`).join(' ')}</div>` : ''}
-            ${d.notes ? `<div class="death-notes">${escapeHtml(d.notes)}</div>` : ''}
-            ${(d.implicated_floors || []).length ? `
-              <div class="death-floors">
-                ${d.implicated_floors
-                  .map(
-                    (fl) => `
-                  <div class="floor-chip ${fl.floor_passed === false ? 'fail' : 'ok'}">
-                    <strong>${escapeHtml(fl.layer || fl.floor_key)}</strong>
-                    <span class="mono">${fl.current_value != null ? Math.round(fl.current_value).toLocaleString('en-US') : escapeHtml(fl.current_summary || '—')} (${escapeHtml(fl.floor_requirement || '')})</span>
-                  </div>
-                `
-                  )
-                  .join('')}
-              </div>
-            ` : ''}
-            ${d.recommendation ? `<div class="death-rec"><strong>Co-Pilot:</strong> ${escapeHtml(d.recommendation)}</div>` : ''}
-          </div>
-        `
-          )
-          .join('')
-      : `<div class="panel-muted">No deaths logged yet. Stay safe out there, Exile.</div>`;
+      ? deaths.map(renderDeathCard).join('')
+      : `<div class="panel-muted">No deaths logged yet. Deaths detected in <code>Client.txt</code> are logged automatically.</div>`;
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
     const prefillInfo = !isOffline ? buildDeathRecapPrefill(pendingDeath) : null;
@@ -193,85 +241,108 @@ export function mountCopilotPanel(container, {
       ? `
         <div class="pending-death-banner" data-pending-death-banner role="status">
           <button type="button" class="pending-death-trigger" data-prefill-death>
-            <span class="badge badge-bad">Slain</span>
+            <span class="badge badge-${prefillInfo.isAutoLogged ? 'warn' : 'bad'}">${prefillInfo.isAutoLogged ? 'Auto-Logged' : 'Slain'}</span>
             <span>${escapeHtml(prefillInfo.bannerText)}</span>
           </button>
           <button type="button" class="btn btn-xs" data-dismiss-death aria-label="Dismiss death alert">Dismiss</button>
         </div>
       `
       : '';
+
     const selDamage = draftValues?.damage_type || 'physical';
     const selKind = draftValues?.kind || 'hit';
     const valSource = draftValues?.source || '';
     const valMods = draftValues?.area_mods || '';
     const valNotes = draftValues?.notes || '';
+    const drawerIsOpen = manualDrawerOpen || Boolean(formError) || submitting;
 
     container.innerHTML = `
       <div class="panel-stack">
         <div class="card">
           <div class="card-header-row">
-            <h2 class="card-title">Loot Evaluation History (${lootEvals.length})</h2>
+            <h2 id="loot-history-heading" class="card-title">Loot Evaluation History (${lootEvals.length})</h2>
             <span class="muted small-code">Clipboard &amp; Item Tester</span>
           </div>
           ${lootHtml}
         </div>
 
         <div class="card">
-          <h2 class="card-title">Log Death Recap</h2>
-          ${pendingBannerHtml}
-          ${formError ? `<div class="alert alert-bad" role="alert">${escapeHtml(formError)}</div>` : ''}
-          <form class="death-form" data-death-form>
-            <div class="form-grid">
-              <label class="field">
-                <span>Damage Type</span>
-                <select name="damage_type" class="select select-sm" ${isOffline ? 'disabled' : ''}>
-                  ${DAMAGE_TYPES.map((t) => `<option value="${t}" ${t === selDamage ? 'selected' : ''}>${escapeHtml(t[0].toUpperCase() + t.slice(1))}</option>`).join('')}
-                </select>
-              </label>
-              <label class="field">
-                <span>Kind</span>
-                <select name="kind" class="select select-sm" ${isOffline ? 'disabled' : ''}>
-                  <option value="hit" ${selKind === 'hit' ? 'selected' : ''}>Hit</option>
-                  <option value="dot" ${selKind === 'dot' ? 'selected' : ''}>Damage Over Time (DoT)</option>
-                </select>
-              </label>
-              <label class="field field-wide">
-                <span>Fatal Source / Boss Move</span>
-                <input type="text" name="source" class="input input-sm" required value="${escapeHtml(valSource)}" placeholder="e.g. Zarokh slam / Ground degen" ${isOffline ? 'disabled' : ''} />
-              </label>
-              <label class="field field-wide">
-                <span>Area Mods (comma-separated)</span>
-                <input type="text" name="area_mods" class="input input-sm" value="${escapeHtml(valMods)}" placeholder="e.g. -12% max res, monsters deal extra chaos" ${isOffline ? 'disabled' : ''} />
-              </label>
-              <label class="field field-wide">
-                <span>Notes</span>
-                <input type="text" name="notes" class="input input-sm" value="${escapeHtml(valNotes)}" placeholder="Optional positioning / flask / charm notes" ${isOffline ? 'disabled' : ''} />
-              </label>
-            </div>
-            <div class="form-row-end">
-              <button type="submit" class="btn btn-sm btn-primary" ${disabledAttr} ${submitting ? 'disabled' : ''}>
-                ${submitting ? 'Logging...' : 'Log Death & Analyze Floors'}
-              </button>
-            </div>
-          </form>
-        </div>
-
-        <div class="card">
           <div class="card-header-row">
             <h2 class="card-title">Death Recap Log (${deaths.length})</h2>
+            <span class="muted small-code">Auto-logged via Client.txt</span>
           </div>
+          ${pendingBannerHtml}
+          ${tagError ? `<div class="alert alert-bad" role="alert">${escapeHtml(tagError)}</div>` : ''}
           <div class="deaths-list">${deathsHtml}</div>
         </div>
+
+        <details class="card drawer-card" data-death-manual-drawer${drawerIsOpen ? ' open' : ''}>
+          <summary class="drawer-summary">
+            <span class="card-title">Log Death Manually</span>
+            <span class="muted small-code">Boss move / area mods</span>
+          </summary>
+          <div class="drawer-body">
+            ${formError ? `<div class="alert alert-bad" role="alert">${escapeHtml(formError)}</div>` : ''}
+            <form class="death-form" data-death-form>
+              <div class="form-grid">
+                <label class="field"><span>Damage Type</span><select name="damage_type" class="select select-sm" ${isOffline ? 'disabled' : ''}>${DAMAGE_TYPES.map((t) => `<option value="${t}" ${t === selDamage ? 'selected' : ''}>${escapeHtml(t[0].toUpperCase() + t.slice(1))}</option>`).join('')}</select></label>
+                <label class="field"><span>Kind</span><select name="kind" class="select select-sm" ${isOffline ? 'disabled' : ''}><option value="hit" ${selKind === 'hit' ? 'selected' : ''}>Hit</option><option value="dot" ${selKind === 'dot' ? 'selected' : ''}>Damage Over Time (DoT)</option></select></label>
+                <label class="field field-wide"><span>Fatal Source / Boss Move</span><input type="text" name="source" class="input input-sm" required value="${escapeHtml(valSource)}" placeholder="e.g. Zarokh slam / Ground degen" ${isOffline ? 'disabled' : ''} /></label>
+                <label class="field field-wide"><span>Area Mods (comma-separated)</span><input type="text" name="area_mods" class="input input-sm" value="${escapeHtml(valMods)}" placeholder="e.g. -12% max res, monsters deal extra chaos" ${isOffline ? 'disabled' : ''} /></label>
+                <label class="field field-wide"><span>Notes</span><input type="text" name="notes" class="input input-sm" value="${escapeHtml(valNotes)}" placeholder="Optional positioning / flask / charm notes" ${isOffline ? 'disabled' : ''} /></label>
+              </div>
+              <div class="form-row-end"><button type="submit" class="btn btn-sm btn-primary" ${disabledAttr} ${submitting ? 'disabled' : ''}>${submitting ? 'Logging...' : 'Log Death & Analyze Floors'}</button></div>
+            </form>
+          </div>
+        </details>
       </div>
     `;
 
+    const drawerEl = container.querySelector('[data-death-manual-drawer]');
+    drawerEl?.addEventListener('toggle', () => { manualDrawerOpen = drawerEl.open; });
+
     container.querySelector('[data-prefill-death]')?.addEventListener('click', () => {
-      applyPrefillDraft(pendingDeath, { focus: true });
+      if (prefillInfo?.isAutoLogged && prefillInfo.deathId) focusEntry(prefillInfo.deathId);
+      else applyPrefillDraft(pendingDeath, { focus: true });
     });
     container.querySelector('[data-dismiss-death]')?.addEventListener('click', async () => {
       pendingDeath = null;
       render();
       await onDismissPendingDeath?.();
+    });
+
+    container.querySelectorAll('[data-toggle-death-tagger]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.toggleDeathTagger;
+        expandedTagDeathId = expandedTagDeathId === id ? null : id;
+        render();
+      });
+    });
+
+    const handleQuickTag = async (deathId, patch) => {
+      if (isOffline || !onUpdateDeath || !deathId || updatingDeathId) return;
+      updatingDeathId = deathId;
+      tagError = null;
+      render();
+      try {
+        await onUpdateDeath(deathId, patch);
+        if (patch.damage_type && expandedTagDeathId === deathId) expandedTagDeathId = null;
+        if (pendingDeath && (pendingDeath.death_id === deathId || pendingDeath.entry?.id === deathId)) {
+          pendingDeath = null;
+        }
+      } catch (err) {
+        tagError = err.message || 'Failed to update death tag';
+      } finally {
+        updatingDeathId = null;
+        render();
+      }
+    };
+
+    container.querySelectorAll('[data-death-tag-dmg]').forEach((btn) => {
+      btn.addEventListener('click', () => handleQuickTag(btn.dataset.deathId, { damage_type: btn.dataset.deathTagDmg }));
+    });
+    container.querySelectorAll('[data-death-tag-kind]').forEach((btn) => {
+      btn.addEventListener('click', () => handleQuickTag(btn.dataset.deathId, { kind: btn.dataset.deathTagKind }));
     });
 
     const form = container.querySelector('[data-death-form]');
@@ -280,9 +351,7 @@ export function mountCopilotPanel(container, {
       if (isOffline || !onLogDeath) return;
       const fd = new FormData(form);
       const areaModsStr = String(fd.get('area_mods') || '').trim();
-      const area_mods = areaModsStr
-        ? areaModsStr.split(',').map((s) => s.trim()).filter(Boolean)
-        : [];
+      const area_mods = areaModsStr ? areaModsStr.split(',').map((s) => s.trim()).filter(Boolean) : [];
       const payload = {
         damage_type: String(fd.get('damage_type') || 'physical'),
         kind: String(fd.get('kind') || 'hit'),
@@ -303,6 +372,7 @@ export function mountCopilotPanel(container, {
       try {
         await onLogDeath(payload);
         draftValues = null;
+        manualDrawerOpen = false;
         if (pendingDeath) {
           pendingDeath = null;
           await onDismissPendingDeath?.();
@@ -321,6 +391,7 @@ export function mountCopilotPanel(container, {
       captureFormDraft();
       currentOverview = overview;
       formError = null;
+      tagError = null;
       render();
     },
     setPendingDeath(pending) {
@@ -331,6 +402,9 @@ export function mountCopilotPanel(container, {
     prefillFromPendingDeath(pending) {
       if (pending) pendingDeath = pending;
       applyPrefillDraft(pendingDeath, { focus: true });
+    },
+    focusDeathEntry(deathId) {
+      focusEntry(deathId);
     },
   };
 }

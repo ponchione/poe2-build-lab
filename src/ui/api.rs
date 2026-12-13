@@ -77,7 +77,7 @@ pub struct LoadedGameResources {
     pub starter_profiles: Arc<StarterGearProfileFile>,
     pub export_index: Arc<ExportIndex>,
     pub upstream: UpstreamPins,
-    db_pool: Arc<IndexDbPool>,
+    pub(crate) db_pool: Arc<IndexDbPool>,
 }
 
 impl LoadedGameResources {
@@ -644,7 +644,7 @@ pub async fn get_synergy(
 // Synchronous Service Implementations (executed inside spawn_blocking)
 // ---------------------------------------------------------------------------
 
-fn resolve_char_profile_and_spec_path(
+pub(crate) fn resolve_char_profile_and_spec_path(
     paths: &WorkspacePaths,
     slug: &str,
     spec_source: &str,
@@ -1717,7 +1717,6 @@ fn death_log_sync(
             "death source must not be empty".to_string(),
         ));
     }
-
     let opts = DeathLogOptions {
         build_input: spec_path.display().to_string(),
         damage_type,
@@ -1732,7 +1731,6 @@ fn death_log_sync(
         log_file: Some(default_death_log_path(&state.paths, &clean_slug)?),
         no_eval: false,
     };
-
     let res = state.resources();
     let report = {
         let db = res.db_pool.checkout()?;
@@ -1746,5 +1744,6 @@ fn death_log_sync(
         record_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
     };
+    state.invalidate_overview_cache_slug(&clean_slug);
     Ok(report)
 }

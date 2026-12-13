@@ -1290,6 +1290,17 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
 
     handle_client_log_event(
         &state,
+        ClientLogEvent::SceneChanged {
+            timestamp: "2026/12/13 14:10:01".to_string(),
+            area_name: "Vastiri Outskirts".to_string(),
+        },
+    );
+    let named_zone_ev = sse.wait_for_event("zone_entered");
+    assert_eq!(named_zone_ev["area_id"], "G2_3");
+    assert_eq!(named_zone_ev["area_name"], "Vastiri Outskirts");
+
+    handle_client_log_event(
+        &state,
         ClientLogEvent::LevelUp {
             timestamp: "2026/12/13 14:11:00".to_string(),
             character_name: "SorcRunner".to_string(),
@@ -1316,7 +1327,42 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     let slain_ev = sse.wait_for_event("player_slain");
     assert_eq!(slain_ev["slug"], "sorc-leveling");
     assert_eq!(slain_ev["area_id"], "G2_3");
+    assert_eq!(slain_ev["area_name"], "Vastiri Outskirts");
     assert_eq!(slain_ev["area_level"], 28);
+    assert_eq!(slain_ev["entry"]["auto_logged"], true);
+    assert_eq!(slain_ev["entry"]["damage_type"], "unknown");
+    assert_eq!(slain_ev["entry"]["source"], "Vastiri Outskirts (Lv 28)");
+    assert!(
+        !slain_ev["entry"]["implicated_floors"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let death_id = slain_ev["death_id"].as_str().expect("auto-logged death_id");
+
+    let patched_death = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/characters/sorc-leveling/deaths/{death_id}"),
+        Some(&json!({ "damage_type": "chaos", "kind": "dot" })),
+    );
+    assert_eq!(patched_death.status, 200, "body={}", patched_death.text());
+    let patched_json = patched_death.json();
+    assert_eq!(patched_json["entry"]["id"], death_id);
+    assert_eq!(patched_json["entry"]["damage_type"], "chaos");
+    assert_eq!(patched_json["entry"]["kind"], "dot");
+    assert_eq!(patched_json["entry"]["auto_logged"], true);
+    assert!(
+        patched_json["entry"]["implicated_floors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["floor_key"] == "chaos_resist")
+    );
+    let _ = sse.wait_for_event("companion_state");
+    let updated_ev = sse.wait_for_event("death_updated");
+    assert_eq!(updated_ev["slug"], "sorc-leveling");
+    assert_eq!(updated_ev["entry"]["damage_type"], "chaos");
 
     let cleared_death = http_request(
         addr,

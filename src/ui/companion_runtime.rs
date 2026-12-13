@@ -19,7 +19,8 @@ use crate::copilot::{
 use crate::guardrails::MilestonesFile;
 
 use super::api::{AppState, api_error_message, evaluate_and_record_item_sync};
-use super::companion::{CompanionZone, PendingDeath, PendingShareCode};
+use super::companion::{CompanionZone, PendingShareCode};
+use super::companion_death::handle_companion_player_slain;
 use super::upstream::spawn_startup_upstream_check;
 
 const CLIENT_LOG_REDISCOVER_INTERVAL: Duration = Duration::from_secs(5);
@@ -157,6 +158,9 @@ fn attach_client_log(
 
     let path_str = found.display().to_string();
     if let Ok(recent) = read_recent_state(&found, RECENT_STATE_TAIL_BYTES) {
+        for (name, class_name) in &recent.known_characters {
+            state.companion.remember_ign_class(name, class_name);
+        }
         if let (Some(name), Some(class_name)) = (
             recent.character_name.as_deref(),
             recent.class_name.as_deref(),
@@ -169,6 +173,7 @@ fn attach_client_log(
                     .last_event_timestamp
                     .unwrap_or_else(current_utc_iso8601),
                 area_id,
+                area_name: recent.area_name,
                 area_level,
                 inferred_milestone: recent.inferred_milestone,
             });
@@ -265,11 +270,17 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             let zone = CompanionZone {
                 timestamp,
                 area_id,
+                area_name: None,
                 area_level,
                 inferred_milestone,
             };
             state.companion.set_current_zone(zone.clone());
             state.companion.broadcast_json("zone_entered", &zone);
+        }
+        ClientLogEvent::SceneChanged { area_name, .. } => {
+            if let Some(zone) = state.companion.update_current_zone_name(area_name) {
+                state.companion.broadcast_json("zone_entered", &zone);
+            }
         }
         ClientLogEvent::LevelUp {
             timestamp,
@@ -334,25 +345,7 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             timestamp,
             character_name,
         } => {
-            let Ok(chars) = list_characters(&state.paths, false) else {
-                return;
-            };
-            let known_class = state.companion.lookup_ign_class(&character_name);
-            let Some(matched) =
-                match_character_for_game_event(&chars, &character_name, known_class.as_deref())
-            else {
-                return;
-            };
-            let zone = state.companion.current_zone();
-            let pending = PendingDeath {
-                timestamp,
-                character_name,
-                slug: Some(matched.slug.clone()),
-                area_id: zone.as_ref().map(|z| z.area_id.clone()),
-                area_level: zone.as_ref().map(|z| z.area_level),
-            };
-            state.companion.set_pending_death(pending.clone());
-            state.companion.broadcast_json("player_slain", &pending);
+            handle_companion_player_slain(state, timestamp, character_name);
         }
         ClientLogEvent::Connected { .. } => {}
     }

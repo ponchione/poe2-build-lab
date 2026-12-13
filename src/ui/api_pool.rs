@@ -88,7 +88,7 @@ pub(super) fn sibling_overrides_sig(char_dir: &Path) -> u64 {
 }
 
 /// Lightweight checkout pool of read-only [`IndexDb`] handles eliminating SQLite mutex contention.
-pub(super) struct IndexDbPool {
+pub(crate) struct IndexDbPool {
     path: PathBuf,
     idle: Mutex<Vec<IndexDb>>,
 }
@@ -103,7 +103,7 @@ impl IndexDbPool {
         }
     }
 
-    pub(super) fn checkout(self: &Arc<Self>) -> Result<PooledIndexDb> {
+    pub(crate) fn checkout(self: &Arc<Self>) -> Result<PooledIndexDb> {
         let reused = self.idle.lock().ok().and_then(|mut guard| guard.pop());
         let db = match reused {
             Some(existing) => existing,
@@ -116,7 +116,7 @@ impl IndexDbPool {
     }
 }
 
-pub(super) struct PooledIndexDb {
+pub(crate) struct PooledIndexDb {
     pool: Arc<IndexDbPool>,
     db: Option<IndexDb>,
 }

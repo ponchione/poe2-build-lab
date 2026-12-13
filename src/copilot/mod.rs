@@ -1,8 +1,10 @@
 pub mod client_log;
+mod client_log_discover;
 pub mod clipboard;
 pub mod clipboard_filter;
 mod death_eval;
 pub mod death_log;
+mod death_update;
 pub mod item_eval;
 pub mod item_session;
 #[cfg(test)]
@@ -29,11 +31,12 @@ pub use clipboard_filter::{
 pub use death_log::{
     DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathHistorySummary, DeathLogEntry,
     DeathLogOptions, DeathLogReport, DeathLogResources, FloorRelevance, ImplicatedFloor,
-    PreparedDeathLog, append_death_entry, default_death_log_path, finish_death_log,
-    map_death_to_pass4_floors, parse_area_mods, prepare_death_log,
-    prepare_death_log_with_resources, read_death_entries, record_death,
-    record_death_with_resources, record_death_with_supervisor, summarize_death_history,
-    summarize_death_history_from_path, validate_slug,
+    PreparedDeathLog, UpdateDeathEntryPatch, append_death_entry, default_death_log_path,
+    finish_death_log, map_death_to_pass4_floors, parse_area_mods, prepare_death_log,
+    prepare_death_log_with_resources, read_death_entries, record_auto_death_with_resources,
+    record_death, record_death_with_resources, record_death_with_supervisor,
+    summarize_death_history, summarize_death_history_from_path, update_death_entry_with_resources,
+    validate_slug, write_death_entries_atomic,
 };
 pub use item_eval::{
     AttributeDeltas, DpsDeltas, ItemEvalOptions, ItemEvalReport, ItemInputSource, MaxHitDeltas,

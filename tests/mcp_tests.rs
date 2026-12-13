@@ -660,10 +660,22 @@ fn mcp_non_pob_tools_match_cli_json() {
         false,
     );
     assert!(mcp_log_path.is_file());
+    assert!(
+        mcp_death_noeval["entry"]["id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("death-"))
+    );
+    assert!(
+        cli_death_noeval["entry"]["id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("death-"))
+    );
     strip_ephemeral_fields(&mut mcp_death_noeval, &["log_path"]);
     strip_ephemeral_fields(&mut cli_death_noeval, &["log_path"]);
     strip_nested_field(&mut mcp_death_noeval, &["entry", "timestamp_utc"]);
     strip_nested_field(&mut cli_death_noeval, &["entry", "timestamp_utc"]);
+    strip_nested_field(&mut mcp_death_noeval, &["entry", "id"]);
+    strip_nested_field(&mut cli_death_noeval, &["entry", "id"]);
     assert_eq!(
         mcp_death_noeval, cli_death_noeval,
         "MCP `death_log` (no_eval) must match CLI `--json`"
@@ -922,10 +934,22 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
         false,
     );
     assert_eq!(mcp_death_live["entry"]["audit_source"], "live_pass4");
+    assert!(
+        mcp_death_live["entry"]["id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("death-"))
+    );
+    assert!(
+        cli_death_live["entry"]["id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("death-"))
+    );
     strip_ephemeral_fields(&mut mcp_death_live, &["log_path"]);
     strip_ephemeral_fields(&mut cli_death_live, &["log_path"]);
     strip_nested_field(&mut mcp_death_live, &["entry", "timestamp_utc"]);
     strip_nested_field(&mut cli_death_live, &["entry", "timestamp_utc"]);
+    strip_nested_field(&mut mcp_death_live, &["entry", "id"]);
+    strip_nested_field(&mut cli_death_live, &["entry", "id"]);
     assert_eq!(
         mcp_death_live, cli_death_live,
         "MCP `death_log` (live Pass 4) must match CLI `--json`"

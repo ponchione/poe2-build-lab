@@ -24,6 +24,7 @@ use super::api::{
     post_export, post_item_eval, post_sensitivity, post_supports, post_tree_save,
 };
 use super::companion::CompanionState;
+use super::companion_death::patch_death_log;
 use super::companion_routes::{
     get_companion, get_events, get_upstream_status, post_companion, post_session_shutdown,
     post_snapshot_clipboard, post_upstream_apply, post_upstream_check,
@@ -84,6 +85,10 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/characters/{slug}/sensitivity", post(post_sensitivity))
         .route("/characters/{slug}/export", post(post_export))
         .route("/characters/{slug}/deaths", post(post_death_log))
+        .route(
+            "/characters/{slug}/deaths/{death_id}",
+            patch(patch_death_log),
+        )
         .route("/search", get(get_search))
         .route("/synergy", get(get_synergy))
         .fallback(api_not_found);

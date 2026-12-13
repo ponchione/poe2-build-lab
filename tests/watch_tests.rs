@@ -475,6 +475,29 @@ fn client_log_parser_and_milestone_inference_handle_real_poe2_1_0_lines() {
         })
     );
 
+    let scene = parse_client_log_line(
+        "2026/12/12 20:25:42 165355109 775ae813 [INFO Client 18828] [SCENE] Set Source [Mud Burrow]\r\n",
+    );
+    assert_eq!(
+        scene,
+        Some(ClientLogEvent::SceneChanged {
+            timestamp: "2026/12/12 20:25:42".to_string(),
+            area_name: "Mud Burrow".to_string(),
+        })
+    );
+    assert_eq!(
+        parse_client_log_line(
+            "2026/12/12 20:25:42 165355109 775ae813 [INFO Client 18828] [SCENE] Set Source [(null)]\r\n"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_client_log_line(
+            "2026/12/12 20:11:32 164505640 775ae813 [INFO Client 18828] [SCENE] Set Source [Act 1]\r\n"
+        ),
+        None
+    );
+
     let death = parse_client_log_line(
         "2026/12/12 20:31:00 165672000 3ef23181 [INFO Client 18828] : plenx has been slain.\r\n",
     );
@@ -540,7 +563,8 @@ fn client_log_tailer_and_steam_vdf_discovery_handle_append_rotation_and_recent_s
         "2026/12/12 19:19:15 161368312 3ef23181 [INFO Client 18828] : Ulydea (Witch) is now level 2\r\n",
         "2026/12/12 20:04:29 164082593 3ef23181 [INFO Client 18828] : plenx (Sorceress) is now level 4\r\n",
         "2026/12/12 20:05:00 164100000 3ef23181 [INFO Client 18828] : plenx has been slain.\r\n",
-        "2026/12/12 20:07:16 164249828 2caa05ff [DEBUG Client 18828] Generating level 15 area \"G1_town\" with seed 1\r\n"
+        "2026/12/12 20:07:16 164249828 2caa05ff [DEBUG Client 18828] Generating level 15 area \"G1_town\" with seed 1\r\n",
+        "2026/12/12 20:07:16 164249859 775ae813 [INFO Client 18828] [SCENE] Set Source [Clearfell Encampment]\r\n"
     );
     fs::write(&log_path, initial).expect("write initial Client.txt");
 
@@ -550,7 +574,9 @@ fn client_log_tailer_and_steam_vdf_discovery_handle_append_rotation_and_recent_s
     assert_eq!(recent.class_name.as_deref(), Some("Sorceress"));
     assert_eq!(recent.level, Some(4));
     assert_eq!(recent.area_id.as_deref(), Some("G1_town"));
+    assert_eq!(recent.area_name.as_deref(), Some("Clearfell Encampment"));
     assert_eq!(recent.area_level, Some(15));
+    assert_eq!(recent.known_characters.len(), 2);
     assert_eq!(recent.inferred_milestone.as_deref(), Some("act1"));
     assert_eq!(
         recent.last_connected_host.as_deref(),

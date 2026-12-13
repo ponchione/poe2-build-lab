@@ -12,6 +12,7 @@ export const COMPANION_SSE_EVENTS = Object.freeze([
   'zone_entered',
   'level_up',
   'player_slain',
+  'death_updated',
   'upstream_status',
   'build_auto_installed',
 ]);
@@ -78,6 +79,11 @@ export function applyCompanionSseEvent(prevState, eventName, payload) {
       return { ...base, current_zone: payload };
     case 'player_slain':
       return { ...base, pending_death: payload };
+    case 'death_updated': {
+      const updatedId = payload?.entry?.id || payload?.entry?.timestamp_utc || null;
+      const matchesPending = updatedId && base.pending_death?.death_id === updatedId;
+      return matchesPending ? { ...base, pending_death: null } : base;
+    }
     case 'upstream_status':
       return { ...base, upstream: { ...base.upstream, ...payload } };
     case 'build_auto_installed':
@@ -114,8 +120,10 @@ export function getCompanionIndicator(status, connectionState = 'connecting', mo
 }
 
 export function formatCompanionZone(zone) {
-  if (!zone || !zone.area_id) return null;
-  return zone.area_level != null ? `${zone.area_id} · Lv ${zone.area_level}` : String(zone.area_id);
+  if (!zone) return null;
+  const label = String(zone.area_name || zone.area_id || '').trim();
+  if (!label) return null;
+  return zone.area_level != null ? `${label} · Lv ${zone.area_level}` : label;
 }
 
 export function formatShareCodeBanner(pending) {
@@ -143,12 +151,16 @@ export function formatLootEvalNotification(payload) {
 
 export function formatPendingDeathToast(pendingDeath) {
   if (!pendingDeath) return '';
-  if (pendingDeath.area_id && pendingDeath.area_level != null) {
-    return `Slain in ${pendingDeath.area_id} (Lv ${pendingDeath.area_level}) — Pre-fill Death Recap`;
+  const areaLabel = String(pendingDeath.area_name || pendingDeath.area_id || '').trim();
+  const isAutoLogged = Boolean(pendingDeath.entry || pendingDeath.death_id);
+  const actionSuffix = isAutoLogged ? 'Tag damage type?' : 'Pre-fill Death Recap';
+  const verb = isAutoLogged ? 'Death logged' : 'Slain';
+  if (areaLabel && pendingDeath.area_level != null) {
+    return `${verb} in ${areaLabel} (Lv ${pendingDeath.area_level}) — ${actionSuffix}`;
   }
-  if (pendingDeath.area_id) return `Slain in ${pendingDeath.area_id} — Pre-fill Death Recap`;
+  if (areaLabel) return `${verb} in ${areaLabel} — ${actionSuffix}`;
   const name = pendingDeath.character_name ? ` (${pendingDeath.character_name})` : '';
-  return `Slain${name} — Pre-fill Death Recap`;
+  return `${verb}${name} — ${actionSuffix}`;
 }
 
 export function summarizeUpstreamQualification(report) {

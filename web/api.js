@@ -213,6 +213,14 @@ export function createApiClient({
       });
     },
 
+    async updateDeath(slug, deathId, body) {
+      requireWritable('Updating death recap');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/deaths/${encodeURIComponent(deathId)}`, {
+        method: 'PATCH',
+        body,
+      });
+    },
+
     async searchIndex({ q, kind = '', limit = 20 } = {}) {
       if (mode === 'offline') {
         throw new ApiError('Server search is unavailable in Offline Snapshot mode.', {

@@ -7,7 +7,7 @@ import { escapeHtml, resolveRovingIndex } from './core.js';
 import { wireCompanionWorkbench } from './panels/companion_bar.js';
 import { mountCopilotPanel } from './panels/copilot.js';
 import { mountExplorerPanel } from './panels/explorer.js';
-import { mountHeaderPanel } from './panels/header.js';
+import { mountHeaderPanel, normalizeLayoutMode } from './panels/header.js';
 import { mountSkillsGearPanel } from './panels/skills_gear.js';
 import { mountStatsPanel } from './panels/stats.js';
 import { mountSkillTreeCanvas } from './tree-canvas.js';
@@ -39,10 +39,15 @@ export async function bootstrapApp() {
   const tabBtns = Array.from(document.querySelectorAll('[data-workbench-tab]'));
   const tabPanels = Array.from(document.querySelectorAll('[data-tab-panel]'));
 
+  let savedLayoutMode = 'split';
+  if (mode !== 'offline') {
+    try { savedLayoutMode = normalizeLayoutMode(window.localStorage?.getItem('poe2lab.layoutMode')); } catch {}
+  }
+
   const appState = {
     booting: true, health: null, charactersResp: { active_slug: null, characters: [] },
     activeSlug: null, specSource: 'planned', milestone: 'endgame', guardrailProfile: 'balanced',
-    geometry: null, overview: null, activeTab: 'stats',
+    geometry: null, overview: null, activeTab: 'stats', layoutMode: savedLayoutMode,
   };
 
   const geometryCache = new Map();
@@ -64,15 +69,10 @@ export async function bootstrapApp() {
 
   function showToast(message, tone = 'info', action = null) {
     if (!toastMount) return;
-    const item = document.createElement('div');
-    item.className = `toast toast-${tone}`;
-    const textEl = document.createElement('span');
-    textEl.textContent = message;
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'toast-close';
+    const item = Object.assign(document.createElement('div'), { className: `toast toast-${tone}` });
+    const textEl = Object.assign(document.createElement('span'), { textContent: message });
+    const closeBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'toast-close', textContent: '✕' });
     closeBtn.setAttribute('aria-label', 'Dismiss notification');
-    closeBtn.textContent = '✕';
     let timer = null;
     const dismiss = () => { clearTimeout(timer); item.remove(); };
     if (action?.label && typeof action.onClick === 'function') {
@@ -101,30 +101,45 @@ export async function bootstrapApp() {
       btn.tabIndex = active ? 0 : -1;
       if (active) activeBtn = btn;
     });
-    tabPanels.forEach((panel) => {
-      const active = panel.dataset.tabPanel === tabName;
-      panel.hidden = active ? false : 'until-found';
-    });
-    if (activeBtn) {
-      activeBtn.scrollIntoView?.({ block: 'nearest', inline: 'nearest', container: 'nearest' });
-      if (moveFocus) activeBtn.focus();
-    }
+    tabPanels.forEach((panel) => { panel.hidden = panel.dataset.tabPanel === tabName ? false : 'until-found'; });
+    if (activeBtn) { activeBtn.scrollIntoView?.({ block: 'nearest', inline: 'nearest', container: 'nearest' }); if (moveFocus) activeBtn.focus(); }
     if (inspectorBody) inspectorBody.scrollTop = 0;
   }
 
-  function setDockCollapsed(collapsed) {
-    if (!workspaceGrid) return;
-    const isCollapsed = Boolean(collapsed);
-    workspaceGrid.classList.toggle('dock-collapsed', isCollapsed);
+  function setLayoutMode(nextMode, { persist = true } = {}) {
+    const clean = normalizeLayoutMode(nextMode);
+    appState.layoutMode = clean;
+    if (workspaceGrid) {
+      workspaceGrid.dataset.layoutMode = clean;
+      workspaceGrid.classList.toggle('dock-collapsed', clean === 'tree');
+      workspaceGrid.classList.toggle('tree-collapsed', clean === 'play');
+    }
     if (toggleDockBtn) {
-      const label = isCollapsed ? 'Expand inspector dock' : 'Collapse inspector dock';
-      toggleDockBtn.setAttribute('aria-expanded', String(!isCollapsed));
+      const dockHidden = clean === 'tree';
+      const label = dockHidden ? 'Expand inspector dock' : 'Collapse inspector dock';
+      toggleDockBtn.setAttribute('aria-expanded', String(!dockHidden));
       toggleDockBtn.setAttribute('aria-label', label);
       toggleDockBtn.title = `${label} (])`;
-      toggleDockBtn.innerHTML = `<span aria-hidden="true">${isCollapsed ? '⟨' : '⟩'}</span>`;
+      toggleDockBtn.innerHTML = `<span aria-hidden="true">${dockHidden ? '⟨' : '⟩'}</span>`;
     }
+    headerPanel?.setLayoutMode?.(clean);
+    if (persist && mode !== 'offline') { try { window.localStorage?.setItem('poe2lab.layoutMode', clean); } catch {} }
   }
-  const toggleInspectorDock = () => { if (workspaceGrid) setDockCollapsed(!workspaceGrid.classList.contains('dock-collapsed')); };
+  const toggleInspectorDock = () => setLayoutMode(appState.layoutMode === 'tree' ? 'split' : 'tree');
+  const toggleTreePane = () => setLayoutMode(appState.layoutMode === 'play' ? 'split' : 'play');
+
+  function upsertOverviewDeath(entry, targetId = null) {
+    if (!entry || !appState.overview) return false;
+    const key = targetId || entry.id || entry.timestamp_utc;
+    const raw = appState.overview.deaths;
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.entries) ? raw.entries : [];
+    const exists = key && list.some((d) => (d.id || d.timestamp_utc) === key);
+    const next = exists ? list.map((d) => ((d.id || d.timestamp_utc) === key ? entry : d)) : [entry, ...list];
+    if (Array.isArray(raw?.entries)) appState.overview.deaths.entries = next;
+    else appState.overview.deaths = next;
+    copilotPanel.update(appState.overview);
+    return true;
+  }
 
   showLoadingOverlay();
   tabBtns.forEach((btn) => btn.addEventListener('click', () => setWorkbenchTab(btn.dataset.workbenchTab)));
@@ -156,10 +171,7 @@ export async function bootstrapApp() {
     const key = `${cls || ''}:${asc || ''}`;
     if (geometryCache.has(key)) return Promise.resolve(geometryCache.get(key));
     if (inflightGeometry.has(key)) return inflightGeometry.get(key);
-    const promise = api.getTreeGeometry(cls, asc || '').then((geom) => {
-      if (geom) geometryCache.set(key, geom);
-      return geom;
-    }).finally(() => inflightGeometry.delete(key));
+    const promise = api.getTreeGeometry(cls, asc || '').then((g) => (g && geometryCache.set(key, g), g)).finally(() => inflightGeometry.delete(key));
     inflightGeometry.set(key, promise);
     return promise;
   }
@@ -168,8 +180,7 @@ export async function bootstrapApp() {
     const key = `${slug}|${spec}|${milestone}|${guardrailProfile}`;
     if (!force && overviewCache.has(key)) return Promise.resolve(overviewCache.get(key));
     if (!force && inflightOverview.has(key)) return inflightOverview.get(key);
-    const promise = api.getOverview(slug, { spec, milestone })
-      .then((ov) => (ov && overviewCache.set(key, ov), ov))
+    const promise = api.getOverview(slug, { spec, milestone }).then((ov) => (ov && overviewCache.set(key, ov), ov))
       .finally(() => { if (inflightOverview.get(key) === promise) inflightOverview.delete(key); });
     inflightOverview.set(key, promise);
     return promise;
@@ -194,30 +205,21 @@ export async function bootstrapApp() {
       await loadActiveCharacter({ preserveCamera: false });
       showToast(`Created profile ${nextSlug}`, 'good');
     },
-    onChangeSpecSource: async (spec) => {
-      if (!spec || spec === appState.specSource) return;
-      appState.specSource = spec;
-      await loadOverviewOnly({ preserveCamera: true });
-    },
+    onChangeSpecSource: async (spec) => { if (spec && spec !== appState.specSource) { appState.specSource = spec; await loadOverviewOnly({ preserveCamera: true }); } },
     onChangeMilestone: async (milestone) => {
       if (!milestone || milestone === appState.milestone) return;
       appState.milestone = milestone;
-      if (appState.activeSlug && !api.isOffline) {
-        await api.patchCharacter(appState.activeSlug, { current_milestone: milestone });
-        invalidateOverviewCache(appState.activeSlug);
-      }
+      if (appState.activeSlug && !api.isOffline) { await api.patchCharacter(appState.activeSlug, { current_milestone: milestone }); invalidateOverviewCache(appState.activeSlug); }
       await loadOverviewOnly({ preserveCamera: true });
     },
     onChangeGuardrail: async (profile) => {
       if (!profile || profile === appState.guardrailProfile) return;
       appState.guardrailProfile = profile;
-      if (appState.activeSlug && !api.isOffline) {
-        await api.patchCharacter(appState.activeSlug, { guardrail_profile: profile });
-        invalidateOverviewCache(appState.activeSlug);
-      }
+      if (appState.activeSlug && !api.isOffline) { await api.patchCharacter(appState.activeSlug, { guardrail_profile: profile }); invalidateOverviewCache(appState.activeSlug); }
       await loadOverviewOnly({ preserveCamera: true, force: true });
       showToast(`Guardrail profile: ${profile}`, 'info');
     },
+    onChangeLayoutMode: (nextMode) => setLayoutMode(nextMode),
     onExportBuild: async ({ install, create_dir }) => {
       if (!appState.activeSlug) return null;
       const res = await api.exportBuild(appState.activeSlug, { install, create_dir });
@@ -250,15 +252,20 @@ export async function bootstrapApp() {
   const copilotPanel = mountCopilotPanel(document.getElementById('panel-copilot'), {
     isOffline: api.isOffline,
     onDismissPendingDeath: () => companion?.clearPendingDeath(),
+    onUpdateDeath: async (deathId, body) => {
+      if (!appState.activeSlug || !deathId) return null;
+      const res = await api.updateDeath(appState.activeSlug, deathId, body);
+      if (!upsertOverviewDeath(res?.entry, deathId)) {
+        invalidateOverviewCache(appState.activeSlug);
+        await loadOverviewOnly({ preserveCamera: true, force: true });
+      }
+      showToast('Updated death tag & Pass 4 floor check', 'good');
+      return res;
+    },
     onLogDeath: async (body) => {
       if (!appState.activeSlug) return null;
       const res = await api.logDeath(appState.activeSlug, body);
-      if (res?.entry && appState.overview) {
-        if (Array.isArray(appState.overview.deaths)) appState.overview.deaths = [res.entry, ...appState.overview.deaths];
-        else if (Array.isArray(appState.overview.deaths?.entries)) appState.overview.deaths.entries = [res.entry, ...appState.overview.deaths.entries];
-        else appState.overview.deaths = [res.entry];
-        copilotPanel.update(appState.overview);
-      } else {
+      if (!upsertOverviewDeath(res?.entry)) {
         invalidateOverviewCache(appState.activeSlug);
         await loadOverviewOnly({ preserveCamera: true, force: true });
       }
@@ -279,30 +286,22 @@ export async function bootstrapApp() {
       syncAllPanels({ preserveCamera: true });
       showToast('Saved updated passive tree to spec.toml', 'good');
     },
-    onSelectMilestoneOverview: async (milestone) => {
-      if (!milestone) return;
-      appState.milestone = milestone;
-      await loadOverviewOnly({ preserveCamera: true });
-      showToast(`Loaded PoB2 eval for ${milestone}`, 'info');
-    },
+    onSelectMilestoneOverview: async (milestone) => { if (!milestone) return; appState.milestone = milestone; await loadOverviewOnly({ preserveCamera: true }); showToast(`Loaded PoB2 eval for ${milestone}`, 'info'); },
   });
 
-  mountExplorerPanel(document.getElementById('panel-explorer'), {
-    isOffline: api.isOffline,
-    onSearch: (opts) => api.searchIndex(opts),
-    onSynergy: (opts) => api.querySynergy(opts),
-    onFocusNode: (nodeId) => treeCanvas.focusNode(nodeId),
-  });
+  mountExplorerPanel(document.getElementById('panel-explorer'), { isOffline: api.isOffline, onSearch: (o) => api.searchIndex(o), onSynergy: (o) => api.querySynergy(o), onFocusNode: (id) => treeCanvas.focusNode(id) });
 
   companion = wireCompanionWorkbench({
     mode, headerPanel, copilotPanel, appState, api,
     invalidateOverviewCache, invalidateAllCaches, loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
   });
 
+  setLayoutMode(appState.layoutMode, { persist: false });
+
   window.addEventListener('keydown', (e) => {
     if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (document.querySelector('dialog:modal, dialog[open], .companion-popover.is-open')) return;
-    try { if (document.getElementById('companion-popover')?.matches(':popover-open')) return; } catch {}
+    if (document.querySelector('dialog:modal, dialog[open], .companion-popover.is-open, .build-menu-popover.is-open')) return;
+    try { if (document.getElementById('companion-popover')?.matches(':popover-open') || document.getElementById('build-menu-popover')?.matches(':popover-open')) return; } catch {}
     if (e.key === '/') {
       const searchEl = document.querySelector('[data-tree-search]');
       if (searchEl) { e.preventDefault(); searchEl.focus(); searchEl.select?.(); }
@@ -314,6 +313,7 @@ export async function bootstrapApp() {
       return;
     }
     if (e.key === ']') { e.preventDefault(); toggleInspectorDock(); return; }
+    if (e.key === '[') { e.preventDefault(); toggleTreePane(); return; }
     if (e.key === 'Escape') {
       const searchEl = document.querySelector('[data-tree-search]');
       if (searchEl?.value) {
@@ -334,13 +334,9 @@ export async function bootstrapApp() {
     }
 
     headerPanel.update({
-      health: appState.health,
-      charactersResp: appState.charactersResp,
-      activeSlug: appState.activeSlug,
-      specSource: appState.specSource,
-      milestone: appState.milestone,
-      guardrailProfile: appState.guardrailProfile,
-      hasLiveSnapshot: Boolean(appState.overview?.live_tree_diff),
+      health: appState.health, charactersResp: appState.charactersResp, activeSlug: appState.activeSlug,
+      specSource: appState.specSource, milestone: appState.milestone, guardrailProfile: appState.guardrailProfile,
+      hasLiveSnapshot: Boolean(appState.overview?.live_tree_diff), layoutMode: appState.layoutMode,
     });
 
     if (emptyMount) {

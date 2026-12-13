@@ -340,6 +340,15 @@ export function wireCompanionWorkbench({
     },
   });
 
+  const upsertDeathFromSse = (slug, entry, deathId) => {
+    if (entry && deathId && slug === appState.activeSlug && appState.overview) {
+      const list = Array.isArray(appState.overview.deaths) ? appState.overview.deaths : [];
+      const exists = list.some((d) => (d.id || d.timestamp_utc) === deathId);
+      appState.overview.deaths = exists ? list.map((d) => ((d.id || d.timestamp_utc) === deathId ? entry : d)) : [entry, ...list];
+      copilotPanel.update(appState.overview);
+    } else if (slug) invalidateOverviewCache(slug);
+  };
+
   if (mode === 'live') {
     subscription = client.subscribe({
       onConnectionChange: (state) => controls.setConnectionState(state),
@@ -375,10 +384,20 @@ export function wireCompanionWorkbench({
           } catch {}
         } else if (eventName === 'player_slain') {
           copilotPanel.setPendingDeath?.(payload);
+          const entry = payload?.entry || null;
+          const deathId = payload?.death_id || entry?.id || entry?.timestamp_utc || null;
+          upsertDeathFromSse(payload?.slug, entry, deathId);
           showToast(formatPendingDeathToast(payload), 'warn', {
-            label: 'Pre-fill',
-            onClick: () => { setWorkbenchTab('copilot'); copilotPanel.prefillFromPendingDeath?.(payload); },
+            label: deathId ? 'Tag' : 'Pre-fill',
+            onClick: () => {
+              setWorkbenchTab('copilot');
+              if (deathId && copilotPanel.focusDeathEntry) copilotPanel.focusDeathEntry(deathId);
+              else copilotPanel.prefillFromPendingDeath?.(payload);
+            },
           });
+        } else if (eventName === 'death_updated') {
+          const entry = payload?.entry || null;
+          upsertDeathFromSse(payload?.slug, entry, entry?.id || entry?.timestamp_utc || null);
         } else if (eventName === 'build_auto_installed') {
           const n = (payload?.installed_paths || []).length;
           showToast(
@@ -414,13 +433,8 @@ export function wireCompanionWorkbench({
     controls,
     async clearPendingDeath() {
       if (mode !== 'live') return;
-      try {
-        const snap = await client.updateCompanion({ clear_pending_death: true });
-        if (snap) controls.setState(snap);
-        copilotPanel.setPendingDeath?.(null);
-      } catch (err) {
-        showToast(err.message || 'Failed to clear pending death', 'bad');
-      }
+      try { const snap = await client.updateCompanion({ clear_pending_death: true }); if (snap) controls.setState(snap); copilotPanel.setPendingDeath?.(null); }
+      catch (err) { showToast(err.message || 'Failed to clear pending death', 'bad'); }
     },
     close: () => subscription?.close(),
   };

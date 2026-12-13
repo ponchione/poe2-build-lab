@@ -18,6 +18,8 @@ const SSE_BROADCAST_CAPACITY: usize = 128;
 pub struct CompanionZone {
     pub timestamp: String,
     pub area_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_name: Option<String>,
     pub area_level: u8,
     pub inferred_milestone: Option<String>,
 }
@@ -31,14 +33,18 @@ pub struct PendingShareCode {
     pub detected_at: String,
 }
 
-/// Unlogged in-game death captured from `Client.txt` `PlayerSlain`.
+/// Unlogged or recently auto-logged in-game death captured from `Client.txt` `PlayerSlain`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingDeath {
     pub timestamp: String,
     pub character_name: String,
     pub slug: Option<String>,
     pub area_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_name: Option<String>,
     pub area_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub death_id: Option<String>,
 }
 
 /// Result of an automatic `.build` export + WSL `BuildPlanner` install after tree save.
@@ -283,6 +289,13 @@ impl CompanionState {
         }
     }
 
+    pub fn update_current_zone_name(&self, area_name: String) -> Option<CompanionZone> {
+        let mut guard = self.inner.lock().ok()?;
+        let zone = guard.current_zone.as_mut()?;
+        zone.area_name = Some(area_name);
+        Some(zone.clone())
+    }
+
     pub fn current_zone(&self) -> Option<CompanionZone> {
         self.inner
             .lock()
@@ -313,6 +326,20 @@ impl CompanionState {
         if let Ok(mut guard) = self.inner.lock() {
             guard.pending_death = Some(pending);
         }
+    }
+
+    pub fn clear_pending_death_if_matches(&self, death_id: &str) -> bool {
+        if let Ok(mut guard) = self.inner.lock()
+            && guard
+                .pending_death
+                .as_ref()
+                .and_then(|p| p.death_id.as_deref())
+                == Some(death_id)
+        {
+            guard.pending_death = None;
+            return true;
+        }
+        false
     }
 
     pub fn record_auto_install(&self, event: BuildAutoInstallEvent) {

@@ -395,6 +395,20 @@ pub struct DeathLogRequest {
     pub notes: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PatchDeathLogRequest {
+    #[serde(default)]
+    pub damage_type: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub area_mods: Option<Vec<String>>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
 fn default_hit_kind() -> String {
     "hit".to_string()
 }

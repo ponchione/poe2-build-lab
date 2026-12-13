@@ -70,8 +70,8 @@ import {
 } from './tree-spatial.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { isEditableTarget } from './app.js';
-import { formatCharacterOptionLabel } from './panels/header.js';
-import { buildDeathRecapPrefill } from './panels/copilot.js';
+import { formatCharacterOptionLabel, normalizeLayoutMode } from './panels/header.js';
+import { buildDeathRecapPrefill, getDeathEntryKey, mountCopilotPanel } from './panels/copilot.js';
 import { extractGearCardModLines, formatWeaponSetsLabel } from './panels/skills_gear.js';
 import { formatCountLabel, formatMaxHitRatioMeta, mountStatsPanel } from './panels/stats.js';
 
@@ -938,7 +938,8 @@ test('Roving focus index navigation and dialog backdrop hit-testing behave corre
 });
 
 test('Companion SSE state reducer, banner/upstream/death formatters, and live vs offline client isolation', async () => {
-  assert.equal(COMPANION_SSE_EVENTS.length, 8);
+  assert.equal(COMPANION_SSE_EVENTS.length, 9);
+  assert.ok(COMPANION_SSE_EVENTS.includes('death_updated'));
 
   let state = createDefaultCompanionState();
   assert.equal(hasCompanionAlert(state), false);
@@ -1149,4 +1150,105 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
       'POST /api/session/shutdown',
     ]
   );
+});
+
+test('Layout focus normalization, readable zone/auto-logged death helpers, updateDeath API, and Co-Pilot drawer/tagger', async () => {
+  assert.equal(normalizeLayoutMode('tree'), 'tree');
+  assert.equal(normalizeLayoutMode('PLAY'), 'play');
+  assert.equal(normalizeLayoutMode('invalid'), 'split');
+
+  assert.equal(
+    formatCompanionZone({ area_id: 'G1_4', area_name: 'The Grelwood', area_level: 4 }),
+    'The Grelwood · Lv 4'
+  );
+  const autoPending = {
+    timestamp: '2026/12/13 14:25:00',
+    character_name: 'plenx',
+    slug: 'sorc-varashta',
+    area_id: 'G1_4',
+    area_name: 'The Grelwood',
+    area_level: 4,
+    death_id: 'death-123-1',
+  };
+  assert.equal(
+    formatPendingDeathToast(autoPending),
+    'Death logged in The Grelwood (Lv 4) — Tag damage type?'
+  );
+  const autoPrefill = buildDeathRecapPrefill(autoPending);
+  assert.equal(autoPrefill.isAutoLogged, true);
+  assert.equal(autoPrefill.deathId, 'death-123-1');
+  assert.equal(autoPrefill.zoneLabel, 'The Grelwood (Lv 4)');
+
+  let sseState = applyCompanionSseEvent(createDefaultCompanionState(), 'player_slain', autoPending);
+  assert.equal(sseState.pending_death?.death_id, 'death-123-1');
+  sseState = applyCompanionSseEvent(sseState, 'death_updated', {
+    slug: 'sorc-varashta',
+    entry: { id: 'death-123-1', damage_type: 'chaos', kind: 'dot' },
+  });
+  assert.equal(sseState.pending_death, null);
+
+  const patchCalls = [];
+  const liveApi = createApiClient({
+    mode: 'live',
+    fetchFn: async (url, init = {}) => {
+      patchCalls.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+      return new Response(
+        JSON.stringify({ entry: { id: 'death-123-1', damage_type: 'chaos', kind: 'dot' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    },
+  });
+  const deathKey = getDeathEntryKey({ id: 'death-123-1', timestamp_utc: '2026-12-13T14:25:00Z' });
+  assert.equal(deathKey, 'death-123-1');
+  const patched = await liveApi.updateDeath('witch-bm', deathKey, { damage_type: 'chaos', kind: 'dot' });
+  assert.equal(patched.entry.damage_type, 'chaos');
+  assert.equal(patched.entry.kind, 'dot');
+  assert.deepEqual(patchCalls, [
+    { url: '/api/characters/witch-bm/deaths/death-123-1', method: 'PATCH', body: { damage_type: 'chaos', kind: 'dot' } },
+  ]);
+  const offlineApi = createApiClient({ mode: 'offline', bootstrap: {} });
+  await assert.rejects(
+    () => offlineApi.updateDeath('witch-bm', deathKey, { damage_type: 'chaos' }),
+    (err) => err instanceof ApiError && err.code === 'OFFLINE_READ_ONLY'
+  );
+
+  const panelBox = {
+    innerHTML: '',
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const copilot = mountCopilotPanel(panelBox, {
+    isOffline: false,
+    onUpdateDeath: async () => ({}),
+    onLogDeath: async () => ({}),
+  });
+  copilot.update({
+    loot_evals: [
+      {
+        verdict: 'upgrade',
+        item_name: 'Dusk Wand',
+        base_type: 'Attuned Wand',
+        slot: 'Weapon 1',
+        dps_delta_pct: 9.4,
+        phys_max_hit_delta_pct: 0,
+        ehp_delta_pct: 1.2,
+      },
+    ],
+    deaths: [
+      {
+        id: 'death-auto-1',
+        timestamp_utc: '2026-12-13T14:25:00Z',
+        damage_type: 'unknown',
+        kind: 'hit',
+        source: 'The Grelwood (Lv 4)',
+        auto_logged: true,
+        implicated_floors: [],
+        recommendation: 'Check floors.',
+      },
+    ],
+  });
+  assert.ok(panelBox.innerHTML.includes('class="table-wrap loot-table-wrap"'));
+  assert.ok(panelBox.innerHTML.includes('data-death-tagger="death-auto-1"'));
+  assert.ok(panelBox.innerHTML.includes('data-death-manual-drawer>'));
+  assert.ok(!panelBox.innerHTML.includes('data-death-manual-drawer open>'));
 });

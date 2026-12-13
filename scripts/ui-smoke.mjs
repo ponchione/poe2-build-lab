@@ -25,6 +25,7 @@ const CLIP_TOLERANCE_PX = 1;
 const DESKTOP_VIEWPORTS = [
   { width: 1440, height: 900 },
   { width: 1280, height: 800 },
+  { width: 1080, height: 1920 },
 ];
 
 function isExecutable(filePath) {

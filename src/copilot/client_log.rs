@@ -7,19 +7,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::pure_windows_to_wsl_path;
+pub use super::client_log_discover::{
+    CLIENT_TXT_ENV, DEFAULT_STEAM_VDF_PATH, discover_client_txt, discover_client_txt_with,
+    parse_steam_library_folders_vdf,
+};
 
-pub const CLIENT_TXT_ENV: &str = "POE2LAB_CLIENT_TXT";
-pub const DEFAULT_STEAM_VDF_PATH: &str =
-    "/mnt/c/Program Files (x86)/Steam/steamapps/libraryfolders.vdf";
 pub const RECENT_STATE_TAIL_BYTES: u64 = 64 * 1024;
-
-const POE2_STEAM_CLIENT_REL: &str = "steamapps/common/Path of Exile 2/logs/Client.txt";
-const FALLBACK_DRIVE_PATHS: &[&str] = &[
-    "SteamLibrary/steamapps/common/Path of Exile 2/logs/Client.txt",
-    "Program Files (x86)/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
-    "Program Files (x86)/Grinding Gear Games/Path of Exile 2/logs/Client.txt",
-];
 
 /// Structured live-game events parsed from Path of Exile 2 v1.0 `Client.txt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +30,10 @@ pub enum ClientLogEvent {
         area_level: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inferred_milestone: Option<String>,
+    },
+    SceneChanged {
+        timestamp: String,
+        area_name: String,
     },
     PlayerSlain {
         timestamp: String,
@@ -60,6 +57,8 @@ pub struct ClientLogRecentState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area_level: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferred_milestone: Option<String>,
@@ -67,94 +66,8 @@ pub struct ClientLogRecentState {
     pub last_connected_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event_timestamp: Option<String>,
-}
-
-/// Parse Steam's `libraryfolders.vdf` content and return deduplicated WSL library root paths.
-pub fn parse_steam_library_folders_vdf(content: &str) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    for line in content.lines() {
-        let tokens = extract_vdf_quoted_tokens(line);
-        if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("path") {
-            let raw = tokens[1].trim();
-            let converted = (!raw.is_empty()).then(|| {
-                pure_windows_to_wsl_path(raw)
-                    .or_else(|| raw.starts_with('/').then(|| PathBuf::from(raw)))
-            });
-            if let Some(Some(path)) = converted
-                && !roots.contains(&path)
-            {
-                roots.push(path);
-            }
-        }
-    }
-    roots
-}
-
-fn extract_vdf_quoted_tokens(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut chars = line.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '"' {
-            continue;
-        }
-        let mut token = String::new();
-        while let Some(inner) = chars.next() {
-            match inner {
-                '\\' => token.push(chars.next().unwrap_or('\\')),
-                '"' => {
-                    tokens.push(token);
-                    break;
-                }
-                other => token.push(other),
-            }
-        }
-    }
-    tokens
-}
-
-/// Auto-discover Path of Exile 2's `Client.txt` using explicit path override, `POE2LAB_CLIENT_TXT`,
-/// Steam `libraryfolders.vdf`, and mounted `/mnt/[c-z]/` fallback paths.
-pub fn discover_client_txt(explicit: Option<&Path>) -> Option<PathBuf> {
-    let env_override = std::env::var(CLIENT_TXT_ENV).ok();
-    discover_client_txt_with(
-        explicit,
-        env_override.as_deref(),
-        Path::new(DEFAULT_STEAM_VDF_PATH),
-        Path::new("/mnt"),
-    )
-}
-
-/// Deterministic, filesystem-injectable version of [`discover_client_txt`] for offline testing.
-pub fn discover_client_txt_with(
-    explicit: Option<&Path>,
-    env_override: Option<&str>,
-    vdf_path: &Path,
-    mnt_root: &Path,
-) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return path.is_file().then(|| path.to_path_buf());
-    }
-    if let Some(raw_env) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        let env_path = PathBuf::from(raw_env);
-        return env_path.is_file().then_some(env_path);
-    }
-    if let Ok(vdf_content) = fs::read_to_string(vdf_path)
-        && let Some(found) = parse_steam_library_folders_vdf(&vdf_content)
-            .into_iter()
-            .map(|lib_root| lib_root.join(POE2_STEAM_CLIENT_REL))
-            .find(|p| p.is_file())
-    {
-        return Some(found);
-    }
-    ('c'..='z')
-        .map(|drive| mnt_root.join(drive.to_string()))
-        .filter(|drive_root| drive_root.is_dir())
-        .flat_map(|drive_root| {
-            FALLBACK_DRIVE_PATHS
-                .iter()
-                .map(move |rel| drive_root.join(rel))
-        })
-        .find(|candidate| candidate.is_file())
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_characters: Vec<(String, String)>,
 }
 
 /// Infer a `profiles/milestones.toml` milestone slug from a PoE 2 `area_id` and `area_level`.
@@ -204,6 +117,15 @@ pub fn parse_client_log_line(line: &str) -> Option<ClientLogEvent> {
             area_id: area_id.to_string(),
             area_level,
             inferred_milestone: infer_milestone_from_area(area_id, area_level).map(str::to_string),
+        });
+    }
+
+    if let Some(scene_rest) = rest.strip_prefix("[SCENE] Set Source [")
+        && let Some(area_name) = scene_rest.strip_suffix(']').map(str::trim)
+    {
+        return is_valid_scene_name(area_name).then(|| ClientLogEvent::SceneChanged {
+            timestamp: timestamp.to_string(),
+            area_name: area_name.to_string(),
         });
     }
 
@@ -268,6 +190,20 @@ fn is_valid_character_token(name: &str) -> bool {
     !name.is_empty() && !name.contains(':') && !name.chars().any(char::is_whitespace)
 }
 
+fn is_valid_scene_name(name: &str) -> bool {
+    if name.is_empty() || (name.starts_with('(') && name.ends_with(')')) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == "world map" || lower == "atlas" {
+        return false;
+    }
+    let act_tail = lower
+        .strip_prefix("cruel act ")
+        .or_else(|| lower.strip_prefix("act "));
+    !act_tail.is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Read up to the last `max_bytes` of `path` and synthesize the most recent live game state
 /// without replaying historical [`ClientLogEvent::PlayerSlain`] events.
 pub fn read_recent_state(path: &Path, max_bytes: u64) -> Result<ClientLogRecentState> {
@@ -302,6 +238,17 @@ pub fn read_recent_state(path: &Path, max_bytes: u64) -> Result<ClientLogRecentS
                 class_name,
                 level,
             } => {
+                if let Some(existing) = state
+                    .known_characters
+                    .iter_mut()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&character_name))
+                {
+                    existing.1 = class_name.clone();
+                } else {
+                    state
+                        .known_characters
+                        .push((character_name.clone(), class_name.clone()));
+                }
                 state.character_name = Some(character_name);
                 state.class_name = Some(class_name);
                 state.level = Some(level);
@@ -314,10 +261,18 @@ pub fn read_recent_state(path: &Path, max_bytes: u64) -> Result<ClientLogRecentS
                 inferred_milestone,
             } => {
                 state.area_id = Some(area_id);
+                state.area_name = None;
                 state.area_level = Some(area_level);
                 if inferred_milestone.is_some() {
                     state.inferred_milestone = inferred_milestone;
                 }
+                state.last_event_timestamp = Some(timestamp);
+            }
+            ClientLogEvent::SceneChanged {
+                timestamp,
+                area_name,
+            } => {
+                state.area_name = Some(area_name);
                 state.last_event_timestamp = Some(timestamp);
             }
             ClientLogEvent::Connected { timestamp, host } => {

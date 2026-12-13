@@ -1,5 +1,6 @@
 pub mod api;
 pub mod companion;
+pub mod companion_death;
 pub mod companion_routes;
 pub mod companion_runtime;
 pub mod export_html;
@@ -14,6 +15,7 @@ pub use companion::{
     BuildAutoInstallEvent, CompanionSseEvent, CompanionState, CompanionStatus, CompanionZone,
     PendingDeath, PendingShareCode, SnapshotClipboardRequest, UpdateCompanionRequest,
 };
+pub use companion_death::{auto_log_companion_death, format_companion_death_source};
 pub use companion_routes::CompanionEventStream;
 pub use companion_runtime::{
     CompanionRuntimeConfig, advance_milestone_for_level, handle_client_log_event,

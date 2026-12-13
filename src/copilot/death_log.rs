@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -10,12 +9,16 @@ use crate::character::jsonl::{append_jsonl_record, read_jsonl_records};
 use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::guardrails::{MaxHitCheck, Pass4SurvivabilityReport, ResistCheck, SurvivabilityFloors};
 use crate::pob::PobSupervisor;
-use crate::tree::PassiveGraph;
 
 use super::death_eval::evaluate_live_pass4;
 pub use super::death_eval::{
     DeathLogResources, PreparedDeathLog, prepare_death_log, prepare_death_log_with_resources,
     summarize_death_history_from_path,
+};
+use super::death_update::next_death_entry_id;
+pub use super::death_update::{
+    UpdateDeathEntryPatch, record_auto_death_with_resources, record_death,
+    update_death_entry_with_resources, write_death_entries_atomic,
 };
 use super::item_eval::opt_json_f64;
 
@@ -154,6 +157,8 @@ pub struct ImplicatedFloor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeathLogEntry {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub timestamp_utc: String,
     pub build_slug: String,
     pub build_input: String,
@@ -166,6 +171,8 @@ pub struct DeathLogEntry {
     pub area_mods: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default)]
+    pub auto_logged: bool,
     pub implicated_floors: Vec<ImplicatedFloor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub area_mod_factors: Vec<String>,
@@ -276,6 +283,17 @@ pub fn finish_death_log(
     prepared: PreparedDeathLog,
     resources: &DeathLogResources<'_>,
 ) -> Result<DeathLogReport> {
+    finish_death_log_inner(paths, sup, opts, prepared, resources, false)
+}
+
+pub(crate) fn finish_death_log_inner(
+    paths: &WorkspacePaths,
+    sup: Option<&mut PobSupervisor>,
+    opts: &DeathLogOptions,
+    prepared: PreparedDeathLog,
+    resources: &DeathLogResources<'_>,
+    auto_logged: bool,
+) -> Result<DeathLogReport> {
     let PreparedDeathLog {
         build_source,
         spec,
@@ -321,6 +339,7 @@ pub fn finish_death_log(
 
     let entry = DeathLogEntry {
         schema_version: DEATH_LOG_SCHEMA_VERSION,
+        id: Some(next_death_entry_id()),
         timestamp_utc: utc_now_iso8601(),
         build_slug: slug.clone(),
         build_input: build_source,
@@ -336,6 +355,7 @@ pub fn finish_death_log(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
+        auto_logged,
         implicated_floors,
         area_mod_factors,
         audit_source,
@@ -376,49 +396,6 @@ pub fn record_death_with_supervisor(
     opts: &DeathLogOptions,
 ) -> Result<DeathLogReport> {
     record_death_with_resources(paths, sup, opts, &DeathLogResources::default())
-}
-
-/// Top-level convenience entry point for `poe2lab death-log`.
-///
-/// Only spawns a [`PobSupervisor`] if no matching-milestone cached audit JSON with Pass 4 data
-/// exists and `opts.no_eval` is false.
-pub fn record_death(
-    paths: &WorkspacePaths,
-    opts: &DeathLogOptions,
-    boot_timeout: Duration,
-    request_timeout: Duration,
-) -> Result<DeathLogReport> {
-    let prepared = prepare_death_log(paths, opts)?;
-    if prepared.needs_live_worker() {
-        let (sup_res, graph_res) = std::thread::scope(|s| {
-            let sup_handle =
-                s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
-            let graph_res = PassiveGraph::load_from_workspace(paths);
-            let sup_res = sup_handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("PoB2 supervisor boot thread panicked"))
-                .and_then(|r| r.map_err(anyhow::Error::from));
-            (sup_res, graph_res)
-        });
-        match (sup_res, graph_res) {
-            (Ok(mut sup), Ok(graph)) => {
-                let resources = DeathLogResources {
-                    graph: Some(&graph),
-                    ..Default::default()
-                };
-                let res = finish_death_log(paths, Some(&mut sup), opts, prepared, &resources);
-                let _ = sup.shutdown();
-                return res;
-            }
-            (Ok(sup), Err(err)) => {
-                let _ = sup.shutdown();
-                return Err(err);
-            }
-            (Err(err), _) => return Err(err),
-        }
-    }
-
-    finish_death_log(paths, None, opts, prepared, &DeathLogResources::default())
 }
 
 /// Append a single JSONL record to `log_path`, creating parent directories if needed.
