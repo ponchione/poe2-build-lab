@@ -3,20 +3,22 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use poe2lab::buildspec::{
-    AttributeOverrides, BuildSpec, GemSpec, ItemSpec, MilestoneContext, SkillGroup,
-    buildspec_to_xml,
+    AttributeOverrides, BuildSpec, ClaimSource, ConfigValue, GemSpec, ItemSpec, MilestoneContext,
+    SkillGroup, UptimeClaim, buildspec_to_xml,
 };
 use poe2lab::config::WorkspacePaths;
+use poe2lab::db::{IndexDb, default_db_path};
 use poe2lab::guardrails::{
     GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
-    primary_skill_group_for_ws,
+    primary_skill_group_for_ws, run_pass4_survivability,
 };
+use poe2lab::optimizer::greedy::evaluate_outputs_objective;
 use poe2lab::optimizer::{
     AttributeSolverConfig, CandidateTargetKind, GreedyFillConfig, boss_scoring_spec,
     enumerate_candidate_bundles, greedy_fill, measure_clear_primary_none_dps,
     score_candidate_bundles, solve_attributes, solve_attributes_joint,
 };
-use poe2lab::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, PobSupervisor};
+use poe2lab::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, OutputScalar, PobSupervisor};
 use poe2lab::tree::{
     EngineTreeGrants, PassiveGraph, SteinerError, SteinerOptions, WeaponSetSplitOptions,
     optimize_weapon_set_split, solve_kmb_steiner_subgraph, solve_steiner_backbone, validate_tree,
@@ -623,12 +625,12 @@ fn test_benchmark_jewel_socket_tier_a_matches_tier_c_and_is_selected_by_greedy()
     }
 
     // 4. Prove `greedy_fill` ACTUALLY SELECTS empty Jewel-behind-Notable socket 32671 and slots
-    //    the fixed benchmark rare jewel cleanly!
+    //    the fixed benchmark rare jewel cleanly (once attribute deficits are resolved, Bug 2)!
     let fill_cfg = GreedyFillConfig {
         seed: 7,
         max_bundle_cost: 6,
         max_candidates_per_step: Some(40),
-        max_main_points: Some(backbone.main_point_cost + 6),
+        max_main_points: Some(backbone.main_point_cost + 14),
         ..Default::default()
     };
     let fill_res = greedy_fill(
@@ -1718,6 +1720,397 @@ fn test_f10_c12_stage5_resist_cap_preservation_3ws_dualsplit_and_joint_attrs() {
         joint_res.starter_after.total_deficit <= joint_res.starter_before.total_deficit + 1e-6,
         "M14: joint solver must not worsen starter deficits"
     );
+
+    let _ = sup.shutdown();
+}
+
+#[test]
+fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+    let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open poe2.db");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output_keys.json");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
+    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails.toml");
+    let balanced = guardrails.get("balanced").unwrap();
+    let endgame_floors = balanced.survivability_for_milestone("endgame").unwrap();
+    let endgame_ctx = milestones.get("endgame").unwrap().to_milestone_context();
+
+    let mut spec = load_fixture_spec("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    spec.objective.clear_dps_floor = 0.0;
+    let mut sup = spawn_supervisor();
+    sup.load_xml(&buildspec_to_xml(&spec, &endgame_ctx).unwrap())
+        .unwrap();
+    let base_eval = sup.eval(Some(1), Some(1)).unwrap();
+    let _ = sup.shutdown();
+
+    // Common capped/healthy baseline overrides so only the tested deficit isolates cleanly.
+    let mut healthy = base_eval.clone();
+    for (k, v) in [
+        ("FireResist", 75.0),
+        ("ColdResist", 75.0),
+        ("LightningResist", 75.0),
+        ("ChaosResist", 75.0),
+        ("FireResistOverCap", 40.0),
+        ("ColdResistOverCap", 40.0),
+        ("LightningResistOverCap", 40.0),
+        ("MissingFireResist", 0.0),
+        ("MissingColdResist", 0.0),
+        ("MissingLightningResist", 0.0),
+        ("MissingChaosResist", 0.0),
+        ("PhysicalMaximumHitTaken", 9000.0),
+        ("FireMaximumHitTaken", 30000.0),
+        ("ColdMaximumHitTaken", 30000.0),
+        ("LightningMaximumHitTaken", 30000.0),
+        ("ChaosMaximumHitTaken", 9000.0),
+        ("Life", 2000.0),
+        ("EnergyShield", 2000.0),
+        ("LifeRegenRecovery", 400.0),
+        ("EnergyShieldRegenRecovery", 400.0),
+        ("LifeLeechRateTotal", 0.0),
+        ("EnergyShieldLeechRateTotal", 0.0),
+        ("EnergyShieldRecharge", 0.0),
+        ("LifeFlaskRecovery", 0.0),
+        ("ManaPerSecondCost", 10.0),
+        ("ManaRegenRecovery", 100.0),
+        ("ManaLeechRateTotal", 0.0),
+        ("LifePerSecondCost", 0.0),
+        ("Str", 200.0),
+        ("Dex", 200.0),
+        ("Int", 200.0),
+        ("ReqStr", 10.0),
+        ("ReqDex", 10.0),
+        ("ReqInt", 10.0),
+        ("SpiritUnreserved", 50.0),
+        ("ManaUnreserved", 500.0),
+    ] {
+        healthy.outputs.insert(k.to_string(), OutputScalar::Number(v));
+    }
+
+    // 1. Bug 2A: Delayed ES recharge alone (>=15% of ES) must NOT satisfy recovery_deficit.
+    let mut delayed_only = healthy.clone();
+    delayed_only
+        .outputs
+        .insert("Life".to_string(), OutputScalar::Number(1.0));
+    delayed_only.outputs.insert(
+        "ChaosMaximumHitTaken".to_string(),
+        OutputScalar::Number(f64::INFINITY),
+    );
+    delayed_only
+        .outputs
+        .insert("EnergyShield".to_string(), OutputScalar::Number(8266.0));
+    delayed_only
+        .outputs
+        .insert("EnergyShieldRecharge".to_string(), OutputScalar::Number(1260.6));
+    delayed_only
+        .outputs
+        .insert("LifeRegenRecovery".to_string(), OutputScalar::Number(0.0));
+    delayed_only.outputs.insert(
+        "EnergyShieldRegenRecovery".to_string(),
+        OutputScalar::Number(0.0),
+    );
+    let p4_delayed =
+        run_pass4_survivability(&spec, endgame_floors, &keys, &delayed_only, &graph, &db).unwrap();
+    let obj_delayed = evaluate_outputs_objective(
+        &spec,
+        balanced,
+        endgame_floors,
+        &keys,
+        &delayed_only.outputs,
+        &delayed_only.non_finite_outputs,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(
+        p4_delayed
+            .findings
+            .iter()
+            .any(|f| f.code == "MISSING_RECOVERY_PLAN")
+            && p4_delayed
+                .findings
+                .iter()
+                .any(|f| f.code == "BELOW_RECOVERY_FLOOR"),
+        "Pass 4 must reject delayed-ES-recharge-only recovery: {:?}",
+        p4_delayed.findings
+    );
+    assert!(
+        obj_delayed.recovery_deficit > 1.0 && !obj_delayed.feasible,
+        "Bug 2: greedy objective must report recovery_deficit > 1.0 on delayed-ES-recharge-only CI build, got {:?}",
+        obj_delayed
+    );
+
+    // 2. Bug 2B: Negative Life regen masked by positive ES regen must fail BOTH Pass 4 and objective.
+    let mut life_degen = healthy.clone();
+    life_degen
+        .outputs
+        .insert("LifeRegenRecovery".to_string(), OutputScalar::Number(-120.0));
+    life_degen.outputs.insert(
+        "EnergyShieldRegenRecovery".to_string(),
+        OutputScalar::Number(1500.0),
+    );
+    let p4_degen =
+        run_pass4_survivability(&spec, endgame_floors, &keys, &life_degen, &graph, &db).unwrap();
+    let obj_degen = evaluate_outputs_objective(
+        &spec,
+        balanced,
+        endgame_floors,
+        &keys,
+        &life_degen.outputs,
+        &life_degen.non_finite_outputs,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(
+        p4_degen
+            .findings
+            .iter()
+            .any(|f| f.code == "NEGATIVE_NET_REGEN"),
+        "Pass 4 must emit NEGATIVE_NET_REGEN when ES regen masks Life degen: {:?}",
+        p4_degen.findings
+    );
+    assert!(
+        obj_degen.recovery_deficit > 0.0 && !obj_degen.feasible,
+        "Bug 2: greedy objective must penalize Life degen even when ES regen > |Life degen|, got {:?}",
+        obj_degen
+    );
+
+    // 3. Bug 2C: Genuine continuous ES regen >= 15% of ES satisfies BOTH Pass 4 and objective.
+    let mut cont_ci = delayed_only.clone();
+    cont_ci
+        .outputs
+        .insert("EnergyShield".to_string(), OutputScalar::Number(8000.0));
+    cont_ci.outputs.insert(
+        "EnergyShieldRegenRecovery".to_string(),
+        OutputScalar::Number(1400.0),
+    );
+    let p4_cont =
+        run_pass4_survivability(&spec, endgame_floors, &keys, &cont_ci, &graph, &db).unwrap();
+    let obj_cont = evaluate_outputs_objective(
+        &spec,
+        balanced,
+        endgame_floors,
+        &keys,
+        &cont_ci.outputs,
+        &cont_ci.non_finite_outputs,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !p4_cont.findings.iter().any(|f| matches!(
+            f.code.as_str(),
+            "MISSING_RECOVERY_PLAN" | "BELOW_RECOVERY_FLOOR" | "NEGATIVE_NET_REGEN"
+        )),
+        "continuous ES regen >= 15% must pass Pass 4 recovery: {:?}",
+        p4_cont.findings
+    );
+    assert_eq!(obj_cont.recovery_deficit, 0.0);
+
+    // 4. Bug 1A: CI + LifePerSecondCost > 0 triggers strong hard barrier even with a life claim.
+    let mut ci_life_cost = cont_ci;
+    ci_life_cost
+        .outputs
+        .insert("LifePerSecondCost".to_string(), OutputScalar::Number(12.0));
+    let mut spec_with_life_claim = spec.clone();
+    spec_with_life_claim.uptime_claims.push(UptimeClaim {
+        var: "conditionFullLife".to_string(),
+        value: ConfigValue::Bool(true),
+        uptime: 1.0,
+        source: ClaimSource {
+            kind: "flask".to_string(),
+            id: "flask:flask-life".to_string(),
+        },
+    });
+    let obj_ci_cost = evaluate_outputs_objective(
+        &spec_with_life_claim,
+        balanced,
+        endgame_floors,
+        &keys,
+        &ci_life_cost.outputs,
+        &ci_life_cost.non_finite_outputs,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(
+        obj_ci_cost.resource_deficit >= 10.0 && !obj_ci_cost.feasible,
+        "Bug 1: CI + LifePerSecondCost > 0 must trigger strong resource_deficit >= 10.0, got {:?}",
+        obj_ci_cost
+    );
+
+    // 5. Bug 1B: Non-CI + LifePerSecondCost > life_regen+leech without claim penalizes resource_deficit.
+    let mut non_ci_life_cost = healthy;
+    non_ci_life_cost
+        .outputs
+        .insert("LifePerSecondCost".to_string(), OutputScalar::Number(40.0));
+    non_ci_life_cost
+        .outputs
+        .insert("LifeRegenRecovery".to_string(), OutputScalar::Number(10.0));
+    let obj_non_ci_cost = evaluate_outputs_objective(
+        &spec,
+        balanced,
+        endgame_floors,
+        &keys,
+        &non_ci_life_cost.outputs,
+        &non_ci_life_cost.non_finite_outputs,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(
+        (obj_non_ci_cost.resource_deficit - 0.75).abs() < 1e-6 && !obj_non_ci_cost.feasible,
+        "Bug 1: expected resource_deficit == 0.75 ((40-10)/40), got {:?}",
+        obj_non_ci_cost
+    );
+}
+
+#[test]
+fn test_m7_bug1_greedy_fill_rejects_life_cost_nodes_on_ci_build() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output_keys.json");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
+    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails.toml");
+    let starter_profiles =
+        StarterGearProfileFile::load_from_workspace(&paths).expect("load starter_gear.toml");
+
+    let endgame_profile = milestones.get("endgame").unwrap();
+    let endgame_ctx = endgame_profile.to_milestone_context();
+    let balanced = guardrails.get("balanced").unwrap();
+
+    // Build a clean legal Lv 92 Witch CI spellcaster whose backbone reaches node 1433
+    // (immediately adjacent to 48530 `8% of Spell Mana Cost Converted to Life Cost` -> 39130 -> 14294 `Sacrificial Blood`).
+    let mut ci_seed = load_fixture_spec("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    ci_seed.character.class = "Witch".to_string();
+    ci_seed.character.ascendancy.clear();
+    ci_seed.tree.nodes.clear();
+    ci_seed.tree.weapon_set_1.clear();
+    ci_seed.tree.weapon_set_2.clear();
+    ci_seed.tree.weapon_set_3.clear();
+    ci_seed.tree.jewels.clear();
+    ci_seed.tree.variants.clear();
+    ci_seed.tree.attributes = AttributeOverrides::default();
+    ci_seed.tree.required = vec![56349, 1433];
+    ci_seed.objective.clear_dps_floor = 0.0;
+    ci_seed.skills = vec![SkillGroup {
+        role: "boss".to_string(),
+        enabled: true,
+        sets: vec![1],
+        full_dps: true,
+        label: Some("Fireball".to_string()),
+        slot: None,
+        source: None,
+        group_count: None,
+        main_active_skill: 1,
+        gems: vec![
+            GemSpec {
+                id: "Metadata/Items/Gem/SkillGemFireball".to_string(),
+                level: 20,
+                quality: 20,
+                enabled: true,
+                ..Default::default()
+            },
+            GemSpec {
+                id: "Metadata/Items/Gems/SupportGemControlledDestruction".to_string(),
+                level: 1,
+                quality: 0,
+                enabled: true,
+                ..Default::default()
+            },
+            GemSpec {
+                id: "Metadata/Items/Gems/SupportGemElementalFocus".to_string(),
+                level: 1,
+                quality: 0,
+                enabled: true,
+                ..Default::default()
+            },
+        ],
+    }];
+    ci_seed.items.retain(|it| {
+        !matches!(
+            it.slot.as_deref(),
+            Some("Weapon 1 Swap" | "Weapon 2 Swap" | "Flask 1")
+        )
+    });
+    if let Some(body) = ci_seed
+        .items
+        .iter_mut()
+        .find(|it| it.slot.as_deref() == Some("Body Armour"))
+    {
+        body.raw = "Rarity: RARE\nAstral Robe\nSacramental Robe\nQuality: 20\nImplicits: 0\n+250 to maximum Energy Shield\n120% increased Energy Shield\n+45 to Spirit\n+40% to Fire Resistance\n+40% to Cold Resistance\n+40% to Lightning Resistance\n+120 to Intelligence\n".to_string();
+    }
+
+    let bb = solve_steiner_backbone(&graph, &ci_seed, &endgame_ctx, &SteinerOptions::default())
+        .expect("Witch CI + 1433 Steiner backbone");
+    let bb_spec = bb.apply_to_spec(&ci_seed, &graph);
+    assert!(bb_spec.tree.nodes.contains(&56349));
+    assert!(bb_spec.tree.nodes.contains(&1433));
+
+    // Verify 14294 (via 48530) is indeed a reachable candidate within 6 hops from the backbone!
+    let grants = EngineTreeGrants::infer_from_tree(&graph, &bb_spec);
+    let cands = enumerate_candidate_bundles(&graph, &bb_spec, &grants, 6, 20, true, &BTreeSet::new());
+    let sacrificial = cands
+        .iter()
+        .find(|b| b.target_node_id == 14294)
+        .expect("Sacrificial Blood (14294) via 48530 must be reachable from 1433 within 6 hops");
+    assert!(
+        sacrificial.nodes.contains(&48530),
+        "path to 14294 must traverse life-cost conversion node 48530: {:?}",
+        sacrificial.nodes
+    );
+
+    let mut sup = spawn_supervisor();
+    let fill_res = greedy_fill(
+        &graph,
+        &bb_spec,
+        endgame_profile,
+        balanced,
+        &starter_profiles,
+        &keys,
+        &mut sup,
+        &GreedyFillConfig {
+            seed: 1,
+            max_bundle_cost: 6,
+            max_candidates_per_step: Some(40),
+            max_main_points: Some(bb.main_point_cost + 10),
+            ..Default::default()
+        },
+    )
+    .expect("greedy_fill on CI spellcaster near 48530/14294");
+
+    assert!(
+        !fill_res.spec.tree.nodes.contains(&48530) && !fill_res.spec.tree.nodes.contains(&14294),
+        "Bug 1: greedy_fill must REJECT life-cost conversion node 48530 / Sacrificial Blood 14294 on CI build! steps={:?}",
+        fill_res
+            .steps
+            .iter()
+            .map(|s| (s.target_node_id, &s.target_name))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !fill_res.steps.is_empty(),
+        "greedy_fill should take non-fatal spell/ES bundles instead of stalling"
+    );
+
+    let final_xml = buildspec_to_xml(&fill_res.spec, &endgame_ctx).unwrap();
+    sup.load_xml(&final_xml).unwrap();
+    let final_eval = sup.eval(Some(1), Some(1)).unwrap();
+    let life_cost = keys
+        .optional_f64(&final_eval, "LifePerSecondCost")
+        .unwrap()
+        .unwrap_or(0.0);
+    assert!(
+        life_cost <= 1e-6,
+        "CI build after greedy_fill must have LifePerSecondCost == 0, got {life_cost}"
+    );
+    assert_eq!(keys.require_f64(&final_eval, "Life").unwrap(), 1.0);
 
     let _ = sup.shutdown();
 }

@@ -10,7 +10,10 @@ use crate::tree::PassiveGraph;
 
 use super::output_keys::OutputKeyRegistry;
 use super::profiles::SurvivabilityFloors;
-use super::types::{AuditFinding, FindingSeverity, parse_charm_slot_index, parse_raw_item_header};
+use super::types::{
+    AuditFinding, FindingSeverity, detect_staged_channel_dps_from_eval, is_chaos_inoculation,
+    parse_charm_slot_index, parse_raw_item_header, strip_canonical_entity_prefix,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResistCheck {
@@ -73,6 +76,78 @@ pub struct Pass4SurvivabilityReport {
     pub ailment_answers: Vec<AilmentAnswerCheck>,
     #[serde(default)]
     pub findings: Vec<AuditFinding>,
+}
+
+/// Shared continuous-recovery evaluation matching Pass 4 M12 semantics so `run_pass4_survivability`
+/// and `greedy.rs` never diverge on delayed `es_recharge` or separate Life/ES net regen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ContinuousRecoveryEval {
+    pub primary_pool: f64,
+    pub net_regen: f64,
+    pub leech_total: f64,
+    pub es_recharge_val: f64,
+    pub total_recovery_per_sec: f64,
+    pub recovery_pct_of_pool: f64,
+    pub has_life_degen: bool,
+    pub has_es_degen: bool,
+    pub has_recovery_plan: bool,
+    pub missing_recovery_floor: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_continuous_recovery(
+    floors: &SurvivabilityFloors,
+    chaos_inoculation: bool,
+    life: f64,
+    energy_shield: f64,
+    life_regen_recovery: f64,
+    es_regen_recovery: f64,
+    es_recharge: f64,
+    life_leech_rate: f64,
+    es_leech_rate: f64,
+    life_flask_recovery: f64,
+) -> ContinuousRecoveryEval {
+    let primary_pool = if chaos_inoculation {
+        energy_shield
+    } else {
+        life + energy_shield
+    };
+    let net_regen = life_regen_recovery + es_regen_recovery;
+    let leech_total = life_leech_rate + es_leech_rate;
+    let es_recharge_val = if energy_shield > 0.0 { es_recharge } else { 0.0 };
+    // M12: delayed ES/Life recharge is strictly excluded from continuous sustained recovery.
+    let total_recovery_per_sec = net_regen + leech_total;
+    let recovery_pct_of_pool = if primary_pool > 0.0 {
+        (total_recovery_per_sec / primary_pool) * 100.0
+    } else {
+        0.0
+    };
+
+    let has_life_degen = floors.require_net_positive_regen && life_regen_recovery < -1e-6;
+    let has_es_degen =
+        floors.require_net_positive_regen && energy_shield > 0.0 && es_regen_recovery < -1e-6;
+
+    let has_continuous_regen =
+        life_regen_recovery > 0.0 || (energy_shield > 0.0 && es_regen_recovery > 0.0);
+    let has_life_flask = !chaos_inoculation && life_flask_recovery > 0.0;
+    let has_recovery_plan =
+        !floors.require_recovery_plan || has_continuous_regen || leech_total > 0.0 || has_life_flask;
+
+    let missing_recovery_floor = floors.min_recovery_pct_of_pool > 0.0
+        && recovery_pct_of_pool + 1e-6 < floors.min_recovery_pct_of_pool;
+
+    ContinuousRecoveryEval {
+        primary_pool,
+        net_regen,
+        leech_total,
+        es_recharge_val,
+        total_recovery_per_sec,
+        recovery_pct_of_pool,
+        has_life_degen,
+        has_es_degen,
+        has_recovery_plan,
+        missing_recovery_floor,
+    }
 }
 
 /// Pass 4 — Survivability floors (§6.6).
@@ -146,13 +221,7 @@ pub fn run_pass4_survivability(
     let bleed_avoid = keys.require_f64(eval, "BleedAvoidChance")?;
     let poison_avoid = keys.require_f64(eval, "PoisonAvoidChance")?;
 
-    // Chaos Inoculation is detected purely from verified engine outputs: in PoE 2 1.0 PoB2
-    // (`ModParser.lua:2449-2453` + `CalcDefence.lua:124-127`), CI sets `Life = 1` and
-    // `ChaosDamageTaken` MORE `-100%` (`ChaosMaximumHitTaken = +inf`) rather than forcing
-    // `ChaosResist = 100`.
-    let chaos_inoculation = life <= 1.0
-        && (chaos_max_hit.is_infinite()
-            || (chaos_res >= 100.0 && missing_chaos.abs() < 1e-6));
+    let chaos_inoculation = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
 
     // 2. Resist checks (caps derived from engine: cap = resist + missing_resist).
     let resists = vec![
@@ -285,95 +354,83 @@ pub fn run_pass4_survivability(
     }
 
     // 4. Recovery checks (M12: check Life & ES net regen separately, and distinguish delayed
-    //    ES/Life recharge from continuous sustained recovery).
-    let primary_pool = if chaos_inoculation {
-        energy_shield
-    } else {
-        life + energy_shield
-    };
-    let net_regen = life_regen_recovery + es_regen_recovery;
-    let leech_total = life_leech_rate + es_leech_rate;
-    let es_recharge_val = if energy_shield > 0.0 { es_recharge } else { 0.0 };
-    let total_recovery_per_sec = net_regen + leech_total;
-    let recovery_pct_of_pool = if primary_pool > 0.0 {
-        (total_recovery_per_sec / primary_pool) * 100.0
-    } else {
-        0.0
-    };
+    //    ES/Life recharge from continuous sustained recovery via shared helper).
+    let rec = compute_continuous_recovery(
+        floors,
+        chaos_inoculation,
+        life,
+        energy_shield,
+        life_regen_recovery,
+        es_regen_recovery,
+        es_recharge,
+        life_leech_rate,
+        es_leech_rate,
+        life_flask_recovery,
+    );
 
-    if floors.require_net_positive_regen {
-        if life_regen_recovery < -1e-6 {
-            findings.push(AuditFinding::error(
-                4,
-                "NEGATIVE_NET_REGEN",
-                format!(
-                    "net Life regeneration is negative ({life_regen_recovery:.1}/s; ES={es_regen_recovery:.1}/s) — Life degen cannot be masked by ES regen"
-                ),
-            ));
-        }
-        if energy_shield > 0.0 && es_regen_recovery < -1e-6 {
-            findings.push(AuditFinding::error(
-                4,
-                "NEGATIVE_NET_REGEN",
-                format!(
-                    "net Energy Shield regeneration is negative ({es_regen_recovery:.1}/s; Life={life_regen_recovery:.1}/s)"
-                ),
-            ));
-        }
-    }
-
-    let has_continuous_regen =
-        life_regen_recovery > 0.0 || (energy_shield > 0.0 && es_regen_recovery > 0.0);
-    let has_life_flask = !chaos_inoculation && life_flask_recovery > 0.0;
-    if floors.require_recovery_plan
-        && !has_continuous_regen
-        && leech_total <= 0.0
-        && !has_life_flask
-    {
+    if rec.has_life_degen {
         findings.push(AuditFinding::error(
             4,
-            "MISSING_RECOVERY_PLAN",
+            "NEGATIVE_NET_REGEN",
             format!(
-                "build has no continuous positive Life/ES regeneration, leech, or usable Life Flask recovery plan (delayed es_recharge={es_recharge_val:.1}/s, life_recharge={life_recharge:.1}/s excluded)"
+                "net Life regeneration is negative ({life_regen_recovery:.1}/s; ES={es_regen_recovery:.1}/s) — Life degen cannot be masked by ES regen"
+            ),
+        ));
+    }
+    if rec.has_es_degen {
+        findings.push(AuditFinding::error(
+            4,
+            "NEGATIVE_NET_REGEN",
+            format!(
+                "net Energy Shield regeneration is negative ({es_regen_recovery:.1}/s; Life={life_regen_recovery:.1}/s)"
             ),
         ));
     }
 
-    if floors.min_recovery_pct_of_pool > 0.0
-        && recovery_pct_of_pool + 1e-6 < floors.min_recovery_pct_of_pool
-    {
+    if !rec.has_recovery_plan {
+        findings.push(AuditFinding::error(
+            4,
+            "MISSING_RECOVERY_PLAN",
+            format!(
+                "build has no continuous positive Life/ES regeneration, leech, or usable Life Flask recovery plan (delayed es_recharge={:.1}/s, life_recharge={life_recharge:.1}/s excluded)",
+                rec.es_recharge_val
+            ),
+        ));
+    }
+
+    if rec.missing_recovery_floor {
         findings.push(AuditFinding::error(
             4,
             "BELOW_RECOVERY_FLOOR",
             format!(
                 "continuous recovery is {:.1}/s ({:.1}% of {:.0} pool), below floor {:.1}%/s (regen={:.1}, leech={:.1}; delayed es_recharge={:.1}, life_recharge={:.1} excluded)",
-                total_recovery_per_sec,
-                recovery_pct_of_pool,
-                primary_pool,
+                rec.total_recovery_per_sec,
+                rec.recovery_pct_of_pool,
+                rec.primary_pool,
                 floors.min_recovery_pct_of_pool,
-                net_regen,
-                leech_total,
-                es_recharge_val,
+                rec.net_regen,
+                rec.leech_total,
+                rec.es_recharge_val,
                 life_recharge
             ),
         ));
     }
 
     let recovery = RecoverySummary {
-        primary_pool,
+        primary_pool: rec.primary_pool,
         life,
         energy_shield,
         chaos_inoculation,
         life_regen_recovery,
         es_regen_recovery,
-        net_regen,
+        net_regen: rec.net_regen,
         life_leech_rate,
         es_leech_rate,
-        es_recharge: es_recharge_val,
+        es_recharge: rec.es_recharge_val,
         life_recharge,
         life_flask_recovery,
-        total_recovery_per_sec,
-        recovery_pct_of_pool,
+        total_recovery_per_sec: rec.total_recovery_per_sec,
+        recovery_pct_of_pool: rec.recovery_pct_of_pool,
     };
 
     // 5. Required ailment answer verification.
@@ -407,6 +464,14 @@ pub fn run_pass4_survivability(
             findings.push(AuditFinding::error(4, code, check.detail.clone()));
         }
         ailment_answers.push(check);
+    }
+
+    if let Some(diag) = detect_staged_channel_dps_from_eval(eval) {
+        findings.push(AuditFinding::warning(
+            2,
+            "STAGED_CHANNEL_DPS_INFLATED",
+            diag.warning_message(),
+        ));
     }
 
     let passed = findings
@@ -771,15 +836,19 @@ fn find_equipped_or_socketed_item<'a>(
     spec: &'a BuildSpec,
     item_ref: &str,
 ) -> Option<&'a crate::buildspec::ItemSpec> {
+    let norm_ref = strip_canonical_entity_prefix("item", item_ref);
+    if norm_ref.is_empty() {
+        return None;
+    }
     spec.items.iter().find(|it| {
         let active_item = it.slot.as_deref().is_some_and(|s| !s.is_empty())
             || spec.tree.jewels.values().any(|k| k == &it.key);
         active_item
-            && (it.key.eq_ignore_ascii_case(item_ref)
+            && (it.key.eq_ignore_ascii_case(norm_ref)
                 || it
                     .slot
                     .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(item_ref)))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(norm_ref)))
     })
 }
 
@@ -854,6 +923,11 @@ fn verify_allocated_passive_with_predicate<F>(
 where
     F: Fn(&str) -> bool,
 {
+    let norm_ref = strip_canonical_entity_prefix("passive", passive_ref);
+    if norm_ref.is_empty() {
+        return Ok(false);
+    }
+
     let mut alloc: BTreeSet<u32> = BTreeSet::new();
     alloc.extend(spec.tree.nodes.iter().copied());
     alloc.extend(spec.tree.weapon_set_1.iter().copied());
@@ -869,13 +943,13 @@ where
     let scope = asc.or(cls);
 
     for &nid in &alloc {
-        let id_matches = passive_ref
+        let id_matches = norm_ref
             .parse::<u32>()
             .is_ok_and(|parsed| parsed == nid);
         let node = graph.resolve_node(nid, cls, asc);
         let name_matches = node
             .as_ref()
-            .is_some_and(|n| n.name.eq_ignore_ascii_case(passive_ref));
+            .is_some_and(|n| n.name.eq_ignore_ascii_case(norm_ref));
         if id_matches || name_matches {
             let stats: Vec<String> = match db.inspect_node(&nid.to_string(), scope) {
                 Ok(insp) => insp.stats,
@@ -895,12 +969,17 @@ fn verify_enabled_gem_with_ailment(
     ail: &str,
     db: &IndexDb,
 ) -> Result<bool> {
+    let norm_ref = strip_canonical_entity_prefix("gem", gem_ref);
+    if norm_ref.is_empty() {
+        return Ok(false);
+    }
+
     let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
-    candidate_ids.insert(gem_ref.to_string());
+    candidate_ids.insert(norm_ref.to_string());
     if let Ok(mut stmt) = db.connection().prepare(
         "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND LOWER(name) = LOWER(?1)",
     ) {
-        let rows = stmt.query_map([gem_ref], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map([norm_ref], |r| r.get::<_, String>(0))?;
         for row in rows {
             candidate_ids.insert(row?);
         }

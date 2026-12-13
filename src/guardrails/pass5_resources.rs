@@ -9,7 +9,9 @@ use crate::pob::EvalOutput;
 
 use super::output_keys::OutputKeyRegistry;
 use super::profiles::GuardrailProfile;
-use super::types::{AuditFinding, FindingSeverity};
+use super::types::{
+    AuditFinding, FindingSeverity, is_chaos_inoculation, strip_canonical_entity_prefix,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeaponSetResourceReport {
@@ -180,32 +182,10 @@ pub fn run_pass5_resources_with_db(
     let mut findings: Vec<AuditFinding> = Vec::new();
     let res_cfg = &profile.resources;
 
-    let has_claimed_mana_sustain = spec
-        .uptime_claims
-        .iter()
-        .try_fold(false, |acc, c| -> Result<bool> {
-            Ok(acc
-                || claim_provides_resource_sustain(
-                    c,
-                    spec,
-                    profile.config.headline_min_uptime,
-                    SustainResource::Mana,
-                    db,
-                )?)
-        })?;
-    let has_claimed_life_sustain = spec
-        .uptime_claims
-        .iter()
-        .try_fold(false, |acc, c| -> Result<bool> {
-            Ok(acc
-                || claim_provides_resource_sustain(
-                    c,
-                    spec,
-                    profile.config.headline_min_uptime,
-                    SustainResource::Life,
-                    db,
-                )?)
-        })?;
+    let has_claimed_mana_sustain =
+        spec_has_claimed_resource_sustain(spec, profile, SustainResource::Mana, db)?;
+    let has_claimed_life_sustain =
+        spec_has_claimed_resource_sustain(spec, profile, SustainResource::Life, db)?;
 
     let primary_ws = {
         let preferred = spec.character.weapon_set.clamp(1, 3);
@@ -369,12 +349,25 @@ pub fn run_pass5_resources_with_db(
             ));
         }
 
+        let chaos_inoculation =
+            is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
         let life_recovery = life_regen_recovery + life_leech_rate;
-        let life_sustain_covered = life_per_second_cost <= 1e-6
-            || life_recovery + 1e-6 >= life_per_second_cost
-            || has_claimed_life_sustain;
+        let ci_life_cost_fatal = chaos_inoculation && life_per_second_cost > 1e-6;
+        let life_sustain_covered = !ci_life_cost_fatal
+            && (life_per_second_cost <= 1e-6
+                || life_recovery + 1e-6 >= life_per_second_cost
+                || has_claimed_life_sustain);
 
-        if res_cfg.require_mana_sustain && !life_sustain_covered {
+        if ci_life_cost_fatal {
+            ws_ok = false;
+            findings.push(AuditFinding::error(
+                5,
+                "CI_LIFE_COST_FATAL",
+                format!(
+                    "Weapon Set {ws}: Chaos Inoculation (Life={life:.0}) cannot pay LifePerSecondCost ({life_per_second_cost:.1}/s)"
+                ),
+            ));
+        } else if res_cfg.require_mana_sustain && !life_sustain_covered {
             ws_ok = false;
             findings.push(AuditFinding::error(
                 5,
@@ -430,9 +423,6 @@ pub fn run_pass5_resources_with_db(
                 }
             }
 
-            let chaos_inoculation = life <= 1.0
-                && (chaos_max_hit.is_infinite()
-                    || (chaos_res >= 100.0 && missing_chaos.abs() < 1e-6));
             if floors.chaos_capped_or_ci {
                 if !chaos_inoculation && missing_chaos > 1e-6 {
                     ws_ok = false;
@@ -586,9 +576,29 @@ fn pct_drop(max_val: f64, min_val: f64) -> f64 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SustainResource {
+pub(crate) enum SustainResource {
     Mana,
     Life,
+}
+
+pub(crate) fn spec_has_claimed_resource_sustain(
+    spec: &BuildSpec,
+    profile: &GuardrailProfile,
+    resource: SustainResource,
+    db: Option<&IndexDb>,
+) -> Result<bool> {
+    spec.uptime_claims
+        .iter()
+        .try_fold(false, |acc, c| -> Result<bool> {
+            Ok(acc
+                || claim_provides_resource_sustain(
+                    c,
+                    spec,
+                    profile.config.headline_min_uptime,
+                    resource,
+                    db,
+                )?)
+        })
 }
 
 fn claim_provides_resource_sustain(
@@ -607,10 +617,15 @@ fn claim_provides_resource_sustain(
     }
 
     let kind_lower = claim.source.kind.trim().to_ascii_lowercase();
-    let src_id = claim.source.id.trim();
+    let src_id = strip_canonical_entity_prefix(&kind_lower, &claim.source.id);
+    if src_id.is_empty() {
+        return Ok(false);
+    }
 
-    if kind_lower == "item"
-        && let Some(item) = spec.items.iter().find(|it| it.key.eq_ignore_ascii_case(src_id))
+    if matches!(
+        kind_lower.as_str(),
+        "item" | "unique" | "flask" | "charm" | "jewel"
+    ) && let Some(item) = spec.items.iter().find(|it| it.key.eq_ignore_ascii_case(src_id))
     {
         return Ok(text_describes_resource_sustain(&item.raw, resource));
     }

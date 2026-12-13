@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, buildspec_to_xml};
 use crate::config::{VendorLock, WorkspacePaths};
+use crate::guardrails::types::detect_staged_channel_dps_from_eval;
 use crate::pob::{
     ConfigValue, CoverageReport, EvalOutput, HelloFrame, LoadResult, OutputScalar, PobSupervisor,
     SkillDpsEntry,
@@ -79,6 +80,8 @@ pub struct EvalReport {
     pub skill_dps: Vec<SkillDpsEntry>,
     pub minion_outputs: Option<BTreeMap<String, OutputScalar>>,
     pub non_default_config: BTreeMap<String, ConfigValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_channel_dps: Option<f64>,
     pub warnings: Vec<String>,
     pub coverage: CoverageReport,
     pub timings_ms: EvalTimings,
@@ -185,6 +188,13 @@ pub fn evaluate_with_supervisor(
             pob2_version: String::new(),
         });
 
+    let staged_diag = detect_staged_channel_dps_from_eval(&eval);
+    let effective_channel_dps = staged_diag.map(|d| d.effective_channel_dps);
+    let mut warnings = eval.warnings;
+    if let Some(diag) = staged_diag {
+        warnings.push(format!("STAGED_CHANNEL_DPS_INFLATED: {}", diag.warning_message()));
+    }
+
     let applied = loaded.applied_state;
     Ok(EvalReport {
         input: resolved.source,
@@ -207,7 +217,8 @@ pub fn evaluate_with_supervisor(
         skill_dps: eval.skill_dps,
         minion_outputs: eval.minion_outputs,
         non_default_config: applied.non_default_config,
-        warnings: eval.warnings,
+        effective_channel_dps,
+        warnings,
         coverage: eval.coverage,
         timings_ms: EvalTimings { load_ms, eval_ms },
     })

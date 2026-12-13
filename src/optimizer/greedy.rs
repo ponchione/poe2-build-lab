@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{
     AttributeOverrides, BuildSpec, ItemSpec, MilestoneContext, buildspec_to_xml,
 };
+use crate::guardrails::pass4_survivability::compute_continuous_recovery;
+use crate::guardrails::pass5_resources::{SustainResource, spec_has_claimed_resource_sustain};
+use crate::guardrails::types::is_chaos_inoculation;
 use crate::guardrails::{
     BenchmarkJewelTemplate, GuardrailProfile, MilestoneProfile, OutputKeyRegistry,
     StarterGearProfileFile, SurvivabilityFloors, primary_skill_group_for_ws,
@@ -189,7 +192,7 @@ pub(crate) fn delta_combined_or_minion_dps(
 /// Evaluates the §6.10 feasibility barrier and objective metrics from raw PoB2 output maps
 /// (`EvalOutput` or `DeltaResult`), using strictly verified keys from `keys`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_outputs_objective(
+pub fn evaluate_outputs_objective(
     spec: &BuildSpec,
     profile: &GuardrailProfile,
     floors: &SurvivabilityFloors,
@@ -254,6 +257,8 @@ pub(crate) fn evaluate_outputs_objective(
         optional_verified_f64(keys, outputs, non_finite, "LifeLeechRateTotal")?.unwrap_or(0.0);
     let es_leech = optional_verified_f64(keys, outputs, non_finite, "EnergyShieldLeechRateTotal")?
         .unwrap_or(0.0);
+    let life_flask_recovery =
+        optional_verified_f64(keys, outputs, non_finite, "LifeFlaskRecovery")?.unwrap_or(0.0);
 
     let spirit_unreserved = require_verified_f64(keys, outputs, non_finite, "SpiritUnreserved")?;
     let mana = optional_verified_f64(keys, outputs, non_finite, "Mana")?.unwrap_or(0.0);
@@ -276,9 +281,10 @@ pub(crate) fn evaluate_outputs_objective(
         optional_verified_f64(keys, outputs, non_finite, "ManaRegenRecovery")?.unwrap_or(0.0);
     let mana_leech =
         optional_verified_f64(keys, outputs, non_finite, "ManaLeechRateTotal")?.unwrap_or(0.0);
+    let life_per_second_cost =
+        optional_verified_f64(keys, outputs, non_finite, "LifePerSecondCost")?.unwrap_or(0.0);
 
-    let ci = life <= 1.0
-        && (chaos_max_hit.is_infinite() || (chaos_res >= 100.0 && missing_chaos.abs() < 1e-6));
+    let ci = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
 
     // 1. Resistance & overcap deficit (Pass 4)
     let mut resist_deficit = 0.0;
@@ -326,38 +332,37 @@ pub(crate) fn evaluate_outputs_objective(
         max_hit_deficit += (floors.chaos_max_hit - chaos_max_hit) / floors.chaos_max_hit;
     }
 
-    // 3. Recovery deficits (Pass 4)
-    let primary_pool = if ci {
-        energy_shield
-    } else {
-        life + energy_shield
-    };
-    let net_regen = life_regen + es_regen;
-    let leech_total = life_leech + es_leech;
-    let es_recharge_contrib = if energy_shield > 0.0 {
-        es_recharge
-    } else {
-        0.0
-    };
-    let total_recovery = net_regen + leech_total + es_recharge_contrib;
-    let recovery_pct = if primary_pool > 0.0 {
-        (total_recovery / primary_pool) * 100.0
-    } else {
-        0.0
-    };
+    // 3. Recovery deficits (Pass 4 M12 shared continuous-recovery math)
+    let rec = compute_continuous_recovery(
+        floors,
+        ci,
+        life,
+        energy_shield,
+        life_regen,
+        es_regen,
+        es_recharge,
+        life_leech,
+        es_leech,
+        life_flask_recovery,
+    );
     let mut recovery_deficit = 0.0;
-    if floors.require_net_positive_regen && net_regen < -1e-6 {
-        recovery_deficit += (-net_regen) / primary_pool.max(100.0);
+    if rec.has_life_degen {
+        recovery_deficit += (-life_regen) / rec.primary_pool.max(100.0);
     }
-    if floors.min_recovery_pct_of_pool > 0.0
-        && recovery_pct + 1e-6 < floors.min_recovery_pct_of_pool
-    {
-        recovery_deficit +=
-            (floors.min_recovery_pct_of_pool - recovery_pct) / floors.min_recovery_pct_of_pool;
+    if rec.has_es_degen {
+        recovery_deficit += (-es_regen) / rec.primary_pool.max(100.0);
+    }
+    if rec.missing_recovery_floor {
+        recovery_deficit += (floors.min_recovery_pct_of_pool - rec.recovery_pct_of_pool)
+            / floors.min_recovery_pct_of_pool;
+    }
+    if !rec.has_recovery_plan {
+        recovery_deficit += if rec.missing_recovery_floor { 0.5 } else { 1.0 };
     }
 
     // 4. Resource & attribute deficits (Pass 5)
     let res_cfg = &profile.resources;
+    let has_claimed_life_sustain = spec_has_claimed_life_sustain(spec, profile);
     let mut resource_deficit = 0.0;
     if res_cfg.require_spirit_non_negative && spirit_unreserved < -1e-6 {
         resource_deficit += (-spirit_unreserved) / 100.0;
@@ -378,6 +383,16 @@ pub(crate) fn evaluate_outputs_objective(
         let mana_recovery = mana_regen + mana_leech;
         if mana_recovery + 1e-6 < mana_cost {
             resource_deficit += (mana_cost - mana_recovery) / mana_cost;
+        }
+    }
+    if ci && life_per_second_cost > 1e-6 {
+        // Chaos Inoculation sets Life = 1 and cannot pay Life costs even with life sustain claims.
+        resource_deficit += 10.0 + life_per_second_cost;
+    } else if res_cfg.require_mana_sustain && !has_claimed_life_sustain && life_per_second_cost > 1e-6
+    {
+        let life_recovery = life_regen + life_leech;
+        if life_recovery + 1e-6 < life_per_second_cost {
+            resource_deficit += (life_per_second_cost - life_recovery) / life_per_second_cost;
         }
     }
 
@@ -419,7 +434,7 @@ pub(crate) fn evaluate_outputs_objective(
     })
 }
 
-pub(crate) fn evaluate_eval_objective(
+pub fn evaluate_eval_objective(
     spec: &BuildSpec,
     profile: &GuardrailProfile,
     floors: &SurvivabilityFloors,
@@ -441,7 +456,7 @@ pub(crate) fn evaluate_eval_objective(
     )
 }
 
-pub(crate) fn evaluate_delta_objective(
+pub fn evaluate_delta_objective(
     spec: &BuildSpec,
     profile: &GuardrailProfile,
     floors: &SurvivabilityFloors,
@@ -510,27 +525,12 @@ pub fn find_clear_primary_group(spec: &BuildSpec) -> Option<(usize, u8)> {
 
 /// Checks whether `spec` declares a headline-uptime mana sustain source (mirroring Pass 5, H17).
 pub(crate) fn spec_has_claimed_mana_sustain(spec: &BuildSpec, profile: &GuardrailProfile) -> bool {
-    spec.uptime_claims.iter().any(|c| {
-        if c.uptime < profile.config.headline_min_uptime {
-            return false;
-        }
-        let v = c.var.trim().to_ascii_lowercase();
-        if v.starts_with("multiplier") {
-            return false;
-        }
-        if spec.items.iter().any(|it| {
-            it.key.eq_ignore_ascii_case(&c.source.id)
-                && it.raw.to_ascii_lowercase().contains("mana flask")
-        }) {
-            return true;
-        }
-        v.contains("manarecov")
-            || v.contains("manaregen")
-            || v.contains("manaleech")
-            || v.contains("manaflask")
-            || v.contains("manaonkill")
-            || v.contains("manaonhit")
-    })
+    spec_has_claimed_resource_sustain(spec, profile, SustainResource::Mana, None).unwrap_or(false)
+}
+
+/// Checks whether `spec` declares a headline-uptime life sustain source (mirroring Pass 5).
+pub(crate) fn spec_has_claimed_life_sustain(spec: &BuildSpec, profile: &GuardrailProfile) -> bool {
+    spec_has_claimed_resource_sustain(spec, profile, SustainResource::Life, None).unwrap_or(false)
 }
 
 /// Measures the exact `CombinedDPS` (falling back to `minion_outputs` for minion skills, H18) of
