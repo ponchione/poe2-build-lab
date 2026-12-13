@@ -246,6 +246,12 @@ fn full_ui_server_e2e_workflow() {
             "js_path={js_path} headers={:?}",
             js_resp.headers
         );
+        assert_eq!(
+            js_resp.headers.get("cache-control").map(String::as_str),
+            Some("no-cache"),
+            "js_path={js_path} headers={:?}",
+            js_resp.headers
+        );
     }
 
     let frame_json_resp = http_request(addr, "GET", "/tree-assets/frame.json", None);
@@ -265,6 +271,13 @@ fn full_ui_server_e2e_workflow() {
             .headers
             .get("content-type")
             .is_some_and(|v| v == "image/webp")
+    );
+    assert_eq!(
+        skills_webp_resp
+            .headers
+            .get("cache-control")
+            .map(String::as_str),
+        Some("public, max-age=86400")
     );
     assert!(skills_webp_resp.body.starts_with(b"RIFF"));
 

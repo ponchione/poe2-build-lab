@@ -89,7 +89,7 @@ async fn normalize_static_mime_types(req: Request, next: Next) -> Response {
     if path.starts_with("/api/") || path == "/api" {
         return res;
     }
-    if !res.status().is_success() {
+    if !res.status().is_success() && res.status() != StatusCode::NOT_MODIFIED {
         return res;
     }
 
@@ -107,16 +107,19 @@ async fn normalize_static_mime_types(req: Request, next: Next) -> Response {
         None
     };
 
-    if let Some(ct) = desired_ct {
+    if res.status().is_success()
+        && let Some(ct) = desired_ct
+    {
         res.headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
     }
-    if path.starts_with("/tree-assets/") {
-        res.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=86400"),
-        );
-    }
+    let cache_control = if path.starts_with("/tree-assets/") {
+        HeaderValue::from_static("public, max-age=86400")
+    } else {
+        HeaderValue::from_static("no-cache")
+    };
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, cache_control);
     res
 }
 
