@@ -19,8 +19,8 @@ Run all listed Done-When checks (including `cargo clippy --all-targets -- -D war
 ```
 
 ### Parallelism & Conflict Rules
-- **Parallel-safe pairs** have strictly disjoint Owned Files: `(M1.1 || M1.2)`, `(M4.1 || M4.2)`, `(M5.1 || M5.2)`, `(M6.1 || M6.2)`.
-- **Shared files (`Cargo.toml`, `src/lib.rs`, `src/cli/mod.rs`):** Only touch them when explicitly listed in your task's **Owned Files**. For `M1.1 || M1.2`, only `M1.2` touches `Cargo.toml`/`src/lib.rs` (adding `quick-xml`, `flate2`, `base64`), keeping the two tasks strictly disjoint with zero unused-dependency warnings.
+- **Parallel-safe pairs** have strictly disjoint Owned Files: `(M1.1 || M1.2)`, `(M4.1 || M4.2)`, `(M5.1 || M5.2)`, `(M6.1 || M6.2)`, `(M8 || M9.1)`.
+- **Shared files (`Cargo.toml`, `src/lib.rs`, `src/cli/mod.rs`):** Only touch them when explicitly listed in your task's **Owned Files**. For `M1.1 || M1.2`, only `M1.2` touches `Cargo.toml`/`src/lib.rs` (adding `quick-xml`, `flate2`, `base64`), keeping the two tasks strictly disjoint with zero unused-dependency warnings. For `M8 || M9.1`, `M8` owns all Rust files while `M9.1` owns `web/` exclusively; `M9.2` runs after both merge.
 - **No modifications inside `vendor/`:** Always keep `git -C vendor/PathOfBuilding-PoE2 status --short` and `git -C vendor/poe2-skilltree-export status --short` empty.
 
 ---
@@ -42,6 +42,8 @@ M0 (done)
                                                                                                                             └── M6.2 (poe2lab mcp)
 M2.2 ── M6.1 (synergy queries + optional poe.ninja radar)
 M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
+M6.2 ── M8 (Multi-character profiles, snapshots/diff & clipboard watch) ──┐
+        M9.1 (Interactive Canvas skill-tree & workbench frontend web/)  ──┴── M9.2 (Local loopback UI server, geometry API, offline HTML & E2E)
 ```
 
 ---
@@ -373,3 +375,110 @@ M4.1 + M5.3 + M6.1 ── M7 (Custom 1.0 build discovery & handoff)
 ## Milestone 7 — Build Discovery & Handoff
 
 - [ ] **M7** — Lock personal playstyle preferences, use `poe2lab` to take 3 original 1.0 build concepts through spec → audit → optimize, pick the winner, export desktop PoB2 share code + Windows `.build` files into `builds/export/`, and switch to live co-pilot mode.
+
+---
+
+## Milestone 8 — Multi-Character Profiles, Live Snapshots & Clipboard Watch
+
+### [ ] M8 — Character Profile Store, Active-Character CLI/MCP Wiring, Snapshot Diff & Live Clipboard Watch
+- **Spec refs:** §6.8, §6.12, §7 (Milestone 8)
+- **Depends on:** `M6.2` + Audit Fixes `F1`–`F12`
+- **Parallel with:** `M9.1` *(strictly disjoint: `M8` owns Rust files only; `M9.1` owns `web/` only)*
+- **Owned files:**
+  - `src/character/mod.rs`, `src/character/store.rs`, `src/character/snapshot.rs`
+  - `src/copilot/watch.rs`, `src/copilot/mod.rs`
+  - `src/cli/character.rs`, `src/cli/snapshot.rs`, `src/cli/watch.rs`
+  - `src/cli/{mod,eval,tree,audit,export,copilot,optimize}.rs`
+  - `src/mcp/tools.rs`, `src/lib.rs`, `src/config.rs` (add `builds_dir()` helper if absent)
+  - `tests/character_tests.rs`, `tests/snapshot_tests.rs`, `tests/watch_tests.rs`
+- **Do NOT edit:** `Cargo.toml`, `web/`, `src/ui/`, `lua/`, `vendor/`
+- **Deliverables & Contract:**
+  1. **Character Profile Store (`src/character/store.rs`):**
+     - `CharacterProfile` (`schema_version = 1`) persisted to `builds/<slug>/character.toml` with strict slug validation (reject `.`, `..`, path separators, Windows reserved names, non-`[a-z0-9_-]` chars).
+     - `builds/.active` active-character pointer; resolution precedence `--char <slug>` > `POE2LAB_CHAR` > `builds/.active`.
+     - Shared `resolve_spec_target(paths, explicit_input, char_override)` helper that resolves explicit file/XML/code OR character slug OR active character, returning the spec path plus character defaults (`current_milestone`, `guardrail_profile`, `slug`).
+     - `char new` bootstraps a valid minimal legal `builds/<slug>/spec.toml` for the chosen playable 1.0 class (or imports `--from <spec|xml|code>`) and optionally sets active (`--activate` or auto-activates when no active character exists).
+     - CLI: `poe2lab char new | list [--include-archived] | use <slug> | show [slug] | update [slug] | archive <slug> [--unarchive]` (all supporting `--json`).
+  2. **Character-Aware Commands & MCP:**
+     - Add optional `--char <slug>` (and active-character fallback when `<spec>` / `--build` is omitted) to `eval`, `check-tree`, `audit`, `export`, `item-eval`, `death-log`, `solve-tree`, `optimize`, `supports`, `sensitivity`. Keep 100% backwards compatibility when an explicit `<spec>` or `--build` path is passed!
+     - Add MCP tools in `src/mcp/tools.rs`: `character_list`, `character_show`, `character_use`, `snapshot_diff` (and optional `char` param on existing build-taking MCP tools).
+  3. **Live Snapshot Save & Diff (`src/character/snapshot.rs`, `poe2lab snapshot`):**
+     - `poe2lab snapshot save [--char <slug>] [--from <spec|xml|code> | --clipboard] [--note "..."]` — parses via `load_buildspec_input`, validates against `PobSupervisor`, writes immutable `builds/<slug>/snapshots/<ts>_<id>.toml`, appends `snapshots/index.jsonl`, and updates `builds/<slug>/live.toml` (plus updates `character.current_level` if higher).
+     - `poe2lab snapshot list [--char <slug>]`
+     - `poe2lab snapshot diff [--char <slug>] [--from live|planned|<id>|<path>] [--to planned|live|<id>|<path>] [--milestone M]` — evaluates both via `PobSupervisor`, returns exact DPS/EHP/Max Hit/Spirit/Mana deltas, added/removed passive node IDs + names (via `PassiveGraph`), gem changes, and slot diffs.
+  4. **Live Clipboard Loot Watcher (`src/copilot/watch.rs`, `poe2lab watch`):**
+     - `LootEvalRecord` schema written to `builds/<slug>/loot_evals.jsonl` (`id`, `timestamp`, `item_name`, `base_type`, `slot`, `verdict`: `upgrade|sidegrade|downgrade|warning`, `dps_delta_pct`, `phys_max_hit_delta_pct`, `ehp_delta_pct`, `unparsed_lines`, `raw_text`, `report`).
+     - `poe2lab watch [--char <slug>] [--interval-ms 400] [--once] [--from-dir <dir>] [--slot <slot>]` — detects PoE 2 item clipboard headers (`Item Class:` / `Rarity:`), deduplicates consecutive identical strings, evaluates via persistent `PobSupervisor` (`item_eval`), computes deterministic verdict (`warning` if unparsed lines on primary mods or missing attributes/Spirit; `upgrade` / `sidegrade` / `downgrade` by DPS & Max Hit deltas), prints crisp terminal summary (or JSONL with `--json`), and appends to `loot_evals.jsonl`. `--from-dir` evaluates every `.txt` file deterministically for offline testing.
+- **Done when:**
+  - `cargo test --test character_tests --test snapshot_tests --test watch_tests` passes (including multi-character CRUD, slug rejection, active-character fallback, snapshot save/diff parity, MCP tool coverage, and deterministic `--from-dir` loot watch + `loot_evals.jsonl` logging).
+  - Full `cargo test` and `cargo clippy --all-targets -- -D warnings` and `cargo clippy --features radar-live --all-targets -- -D warnings` pass with zero warnings; `vendor/` stays clean.
+
+---
+
+## Milestone 9 — Interactive Local Viewer & Visual Skill-Tree Workbench
+
+### [ ] M9.1 — Interactive HTML5 Canvas Skill-Tree & Workbench Frontend (`web/`)
+- **Spec refs:** §6.13, §7 (Milestone 9)
+- **Depends on:** none *(frozen §6.13 REST JSON contract)*
+- **Parallel with:** `M8` *(strictly disjoint: `M9.1` owns `web/` exclusively; zero Rust edits)*
+- **Owned files:**
+  - `web/index.html`
+  - `web/styles.css`
+  - `web/app.js`
+  - `web/tree-canvas.js`
+  - `web/panels/header.js`
+  - `web/panels/stats.js`
+  - `web/panels/skills_gear.js`
+  - `web/panels/copilot.js`
+  - `web/panels/explorer.js`
+  - `web/mock_fixture.json`
+  - `web/ui.test.mjs`
+- **Do NOT edit:** any `.rs` file, `Cargo.toml`, `lua/`, `vendor/`, `docs/`
+- **Deliverables & Contract:**
+  1. **Zero-bundler modular ES6 dark ARPG workbench** adhering strictly to the §6.13 JSON API contract:
+     - Bootstraps cleanly in 3 modes: (a) **Offline snapshot** if `window.__POE2LAB_BOOTSTRAP__` is defined, (b) **Demo mode** when `?demo=1` (loads `web/mock_fixture.json` with realistic Witch/Blood Mage nodes, curved orbit edges, audit passes, gems, gear, deaths, and loot evals), (c) **Live mode** fetching `/api/*` endpoints from §6.13.
+  2. **60fps Interactive Canvas Skill Tree (`web/tree-canvas.js`):**
+     - Mouse-wheel zoom toward cursor, click-and-drag pan, toolbar controls (*Center Start*, *Fit Allocated*, *Zoom Ascendancy*, *Toggle Live vs Planned Diff*, *Reset Preview*).
+     - Renders curved orbital arcs when `orbit_x`/`orbit_y` are present and straight lines otherwise; distinct glyphs & colors for `class_start`, `asc_start`, `small`, `notable`, `keystone`, `jewel`, `attribute` (with Str/Dex/Int badge), `variant`, `choice`/`choice_option`.
+     - Color-codes allocation sets: **Set 0** (gold), **Weapon Set 1** (crimson), **Weapon Set 2** (cyan), **Weapon Set 3** (violet), **Anointed** (amber halo), **Live vs Planned diff** (emerald = next to take, rose = respec).
+     - **Leveling Milestone Slider** scrubbing `overview.staged_milestones` (`Act 1 → Act 3 → Act 6 → Early Maps → Endgame`) directly on the canvas with live point counts.
+     - **Live Node Search & Highlight:** filters by name or stat text, highlights/pulses matches on canvas, and supports click-to-pan to any match.
+     - **Rich Hover Tooltips & Interactive What-If Click Mode:** hovering shows full stats, `unlock_constraints`, `anoint_recipe`, and PoB2 `coverage` badge (`full`/`partial`/`none`). Clicking a node in *Preview Mode* calls `POST /api/characters/:slug/eval-preview` and displays instant `+DPS / +EHP / +Max Hit / +Points` + legality status, with *Apply & Save* (`POST /api/characters/:slug/tree/save`) and *Clear Preview* controls.
+  3. **Workbench Panels (`web/panels/`):**
+     - `header.js`: Character profile switcher dropdown (`GET /api/characters`, `POST /api/characters/active`), *New Character* modal (`POST /api/characters`), spec toggle (`Planned` / `Live`), milestone & guardrail selectors, quick *Copy PoB2 Code* & *Install `.build`* buttons (`POST /api/characters/:slug/export`).
+     - `stats.js`: Headline DPS/EHP/Life/ES/Mana cards, Phys/Fire/Cold/Lightning/Chaos Max Hit bars vs Pass 4 floors (pass/warn/fail), Resist & Overcap badges, Spirit & Mana gauges, full 6-pass Anti-PoB-Warrior Guardrail Audit breakdown & coverage warnings.
+     - `skills_gear.js`: Active skill groups + linked supports, one-click *Rank Supports* (`POST .../supports`) and *Affix Sensitivity* (`POST .../sensitivity`) tables, equipped gear slot cards, and raw `Ctrl+C` item paste box (`POST .../item-eval`) showing instant DPS/Max Hit/Resist deltas.
+     - `copilot.js`: Recent `poe2lab watch` loot drop history table (color-coded Upgrade/Sidegrade/Downgrade) + 1.0 Death Recap log viewer and quick *Log Death* form (`POST .../deaths`).
+     - `explorer.js`: Mechanics & Synergy drawer wrapping `GET /api/search` (FTS5 over gems/supports/uniques/passives) and `GET /api/synergy` (with coverage toggle).
+  4. **Automated Node Test Suite (`web/ui.test.mjs`):** Uses built-in `node:test` (`node --test web/ui.test.mjs`) to verify pure state/geometry/diff/filtering/tooltip/API-client/bootstrap helpers and validate `web/mock_fixture.json` strictly matches §6.13 schemas, plus syntax-checks every `.js` module.
+- **Done when:**
+  - `node --test web/ui.test.mjs` passes 100% with zero external npm dependencies.
+  - All HTML/CSS/JS files are clean, accessible, responsive, and conform strictly to §6.13 API field names.
+
+### [ ] M9.2 — Local Loopback UI Server, Tree Geometry API, Offline HTML Export & E2E (`poe2lab ui`)
+- **Spec refs:** §6.12, §6.13, §7 (Milestone 9)
+- **Depends on:** `M8`, `M9.1` *(sees BOTH merged `src/character/` and merged `web/`)*
+- **Parallel with:** — *(final integration wave)*
+- **Owned files:**
+  - `Cargo.toml`, `Cargo.lock` (add `axum = "0.8"`, `tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }`, `tower-http = { version = "0.6", features = ["fs"] }` — or lean equivalent; keep compile fast and zero warnings)
+  - `src/ui/mod.rs`, `src/ui/geometry.rs`, `src/ui/api.rs`, `src/ui/server.rs`, `src/ui/export_html.rs`, `src/ui/open_browser.rs`
+  - `src/cli/ui.rs`, `src/cli/mod.rs`, `src/lib.rs`, `src/config.rs` (add `web_dir()`)
+  - `tests/ui_e2e_tests.rs`
+- **Do NOT edit:** `lua/`, `vendor/`, `src/pob/`
+- **Deliverables & Contract:**
+  1. **Tree Geometry Extractor (`src/ui/geometry.rs`):**
+     - Reads `vendor/poe2-skilltree-export/data.json` + `PassiveGraph` + `data/poe2.db` (`coverage` + anoint recipes) to emit the exact §6.13 `/api/tree/geometry` payload for any playable 1.0 `(class, ascendancy)` with `overridePairs` applied, real `(x, y)` coordinates, `bounds`, curved orbital `connections` (`orbit`, `orbit_x`, `orbit_y`), and PoB2 coverage badges. Caches per `(class, ascendancy)` in memory.
+  2. **Loopback HTTP Server & REST API (`src/ui/server.rs`, `src/ui/api.rs`):**
+     - Strictly binds to `127.0.0.1:<port>` (default `3737`, supports `--port 0` for ephemeral test port).
+     - Shares one persistent `Arc<Mutex<PobSupervisor>>` + `PassiveGraph` + `IndexDb` across requests (using `tokio::task::spawn_blocking` so PoB2 calls never block the async runtime).
+     - Implements EVERY endpoint in §6.13 (`/api/health`, `/api/characters`, `/api/characters/active`, `/api/characters/:slug`, `/api/tree/geometry`, `/api/characters/:slug/overview`, `/api/characters/:slug/eval-preview`, `/api/characters/:slug/tree/save`, `/api/characters/:slug/item-eval`, `/api/characters/:slug/supports`, `/api/characters/:slug/sensitivity`, `/api/characters/:slug/export`, `/api/characters/:slug/deaths`, `/api/search`, `/api/synergy`) — cross-verified against every `fetch(...)` path and JSON field consumed by `web/` (from `M9.1`)!
+     - Serves `web/` static files at `/` with proper MIME types (`text/html`, `text/css`, `application/javascript`, `application/json`).
+  3. **Browser Auto-Open & Offline HTML Snapshot (`src/ui/open_browser.rs`, `src/ui/export_html.rs`, `src/cli/ui.rs`):**
+     - `poe2lab ui [--port 3737] [--char <slug>] [--open] [--export-html <path>]`
+     - `--open` opens `http://127.0.0.1:<port>` cleanly on WSL2 (`cmd.exe /C start` / `powershell.exe Start-Process`) or Linux (`xdg-open`).
+     - `--export-html <path>` reads `web/` assets, bundles CSS + JS inline (converting ES module imports cleanly or bundling into a single self-contained script), injects `window.__POE2LAB_BOOTSTRAP__` (`offline: true`, character list, geometry, overview) with safe `</script>` escaping, and writes a single offline `.html` file.
+  4. **Full End-to-End Integration Suite (`tests/ui_e2e_tests.rs`):**
+     - Boots the real `axum` server on `127.0.0.1:0` with a temp workspace + real `data/poe2.db` + real `PobSupervisor`.
+     - Verifies: `/api/health`, character create/list/switch, `/api/tree/geometry` for Witch/Blood Mage & Shadow/Infiltrator (exact 5,422 real nodes, valid bounds, curved orbit edges, class overrides), `/overview` (eval + 6-pass audit + staged milestones), `/eval-preview` Tier A what-if node add matching real PoB2 deltas, `/tree/save` rejecting illegal disconnected trees with HTTP 422 and saving legal trees, `/item-eval`, `/deaths`, `/search`, `/synergy`, `/export`, static `web/` serving, AND `--export-html` producing a valid self-contained HTML artifact containing `window.__POE2LAB_BOOTSTRAP__`.
+- **Done when:**
+  - `cargo test --test ui_e2e_tests` passes, `node --test web/ui.test.mjs` passes, full `cargo test` passes, `cargo clippy --all-targets -- -D warnings` & `--features radar-live` pass with 0 warnings, and `vendor/` is clean.

@@ -589,6 +589,49 @@ A worker pool is added here only if one worker makes a full optimization run slo
 - **Radar.** Optional `poe.ninja` client for build rarity and unique prices. The PoE 2 1.0 API shape is unverified (Q11).
 - **MCP.** `poe2lab mcp` exposes the library functions over stdio.
 
+### 6.12 Multi-character profiles, live snapshots & clipboard watch (Milestone 8)
+
+To support playing and theorycrafting multiple characters concurrently without passing explicit build paths on every command:
+
+- **Character workspaces (`builds/<slug>/`):**
+  - Slugs are validated with strict filename-safe rules (`[a-z0-9_-]+`, rejecting `.`/`..`/Windows reserved names).
+  - Each character folder contains:
+    - `character.toml` (`schema_version = 1`): `slug`, `display_name`, `class`, `ascendancy` (optional), `league`, `current_level`, `current_milestone`, `guardrail_profile`, `active_spec` (relative filename, e.g. `"spec.toml"` or `"live.toml"`), `tags`, `notes`, `archived`, `created_at`, `updated_at`.
+    - `spec.toml` (planned target `BuildSpec`) + optional `spec.<milestone>.toml` overrides.
+    - `live.toml` (latest imported in-game character `BuildSpec`) + `snapshots/<timestamp>_<id>.toml` and `snapshots/index.jsonl`.
+    - `deaths.jsonl` (§6.8) and `loot_evals.jsonl` (recent evaluated items from `poe2lab watch` and UI item-eval).
+    - `export/` (§6.7 `.build` & share-code output).
+  - **Active character resolution:** explicit `--char <slug>` > `POE2LAB_CHAR` env var > `builds/.active` file. When `--char` (or active character) is used without an explicit `<spec>` path, commands resolve to `builds/<slug>/<active_spec>` and default `--milestone` / `--profile` from `character.toml`.
+- **Commands:**
+  - `poe2lab char new|list|use|show|update|archive`
+  - `poe2lab snapshot save [--char <slug>] [--from <spec|xml|code> | --clipboard] [--note "..."]`
+  - `poe2lab snapshot list [--char <slug>]`
+  - `poe2lab snapshot diff [--char <slug>] [--from <live|planned|snapshot-id|path>] [--to <planned|live|snapshot-id|path>] [--milestone M]` — evaluates both builds via `PobSupervisor` and diffs headline DPS/EHP/Max Hit/Spirit/Mana, added/removed passives (resolved via `PassiveGraph`), gems, and equipped slots.
+  - `poe2lab watch [--char <slug>] [--interval-ms 400] [--once] [--from-dir <dir>] [--slot <slot>]` — polls Windows clipboard (or fixture directory for offline tests), deduplicates consecutive identical strings, detects PoE 2 item clipboard headers (`Item Class:` / `Rarity:`), runs Tier A `item_eval` on the persistent worker, emits an `upgrade` / `sidegrade` / `downgrade` / `warning` verdict, and appends a `LootEvalRecord` to `builds/<slug>/loot_evals.jsonl`.
+  - Wire `--char <slug>` (with active-character fallback) into `eval`, `check-tree`, `audit`, `export`, `item-eval`, `death-log`, `solve-tree`, `optimize`, `supports`, `sensitivity`, and add MCP tools `character_list`, `character_show`, `character_use`, `snapshot_diff`.
+
+### 6.13 Interactive local viewer & visual skill-tree workbench (Milestone 9)
+
+- **Runtime & security:** `poe2lab ui [--port 3737] [--char <slug>] [--open] [--export-html <path>]` serves a zero-bundler static frontend (`web/`) from a loopback-only (`127.0.0.1:<port>`) Rust HTTP server (`axum` + `tokio`) backed by a persistent `PobSupervisor`, `PassiveGraph`, and `IndexDb`.
+- **Frozen JSON REST API contract** (shared by frontend `M9.1` and backend `M9.2`):
+  - `GET /api/health` → `{ ok, pob2_rev, skilltree_rev, active_character, server_version }`
+  - `GET /api/characters` → `{ active_slug, characters: CharacterSummary[] }`
+  - `POST /api/characters` → creates character (`{ slug, display_name?, class, ascendancy?, current_level?, current_milestone?, guardrail_profile? }`)
+  - `POST /api/characters/active` → `{ slug }` → updates `builds/.active`
+  - `PATCH /api/characters/:slug` → updates character metadata (`display_name`, `ascendancy`, `current_level`, `current_milestone`, `guardrail_profile`, `active_spec`, `notes`)
+  - `GET /api/tree/geometry?class=<Class>&ascendancy=<Asc>` → `{ tree_version, class, ascendancy, class_start_node_id, ascendancy_start_node_id, bounds: { min_x, min_y, max_x, max_y }, nodes: [{ id, string_id, name, x, y, kind, ascendancy_id, stats, unlock_constraints, anoint_recipe, coverage, variant_effects }], edges: [{ from, to, orbit, orbit_x, orbit_y }] }` with class/ascendancy `overridePairs` applied (`kind` in `"class_start" | "asc_start" | "small" | "notable" | "keystone" | "jewel" | "attribute" | "variant" | "choice" | "choice_option"`, `coverage` in `"full" | "partial" | "none"`).
+  - `GET /api/characters/:slug/overview?spec=planned|live&milestone=<M>` → `{ character, spec_source, milestone, spec, tree_state: { set0, weapon_set_1, weapon_set_2, weapon_set_3, ascendancy, anointed, attributes, variants, allocation_order }, live_tree_diff: { only_in_planned, only_in_live } | null, staged_milestones: [{ milestone, level, set0, ascendancy, point_count }], eval: { headline: { full_dps, total_dps, combined_dps, life, energy_shield, mana, total_ehp, phys_max_hit, fire_max_hit, cold_max_hit, lightning_max_hit, chaos_max_hit, fire_res, cold_res, lightning_res, chaos_res, spirit_unreserved, mana_unreserved, mana_regen, life_regen, str, dex, int, crit_chance, crit_multi }, raw_outputs, warnings }, audit, deaths, loot_evals }`.
+  - `POST /api/characters/:slug/eval-preview` → body `{ add_nodes: [{ id, weapon_set, attribute? }], remove_nodes: [id], milestone? }` → validates legality via `validate_tree` + evaluates Tier A `delta`, returning `{ legal, violations, points_delta, deltas: { full_dps, full_dps_pct, total_ehp, total_ehp_pct, phys_max_hit, fire_max_hit, cold_max_hit, lightning_max_hit, chaos_max_hit, life, energy_shield, spirit_unreserved, mana_unreserved } }`.
+  - `POST /api/characters/:slug/tree/save` → body `{ set0, weapon_set_1, weapon_set_2, weapon_set_3, attributes, variants, milestone? }` → validates via `validate_tree` (HTTP 422 with `violations` if illegal), writes `spec.toml`, returns updated overview.
+  - `POST /api/characters/:slug/item-eval` → body `{ raw_text, slot? }` → evaluates item via `PobSupervisor`, logs to `loot_evals.jsonl`, returns `ItemEvalReport` + `verdict`.
+  - `POST /api/characters/:slug/supports` → body `{ group_index?, top? }` → runs Support Ranker.
+  - `POST /api/characters/:slug/sensitivity` → body `{}` → runs Affix Sensitivity probes.
+  - `POST /api/characters/:slug/export` → body `{ install?, create_dir? }` → returns `{ share_code, files, installed_paths, warnings }`.
+  - `POST /api/characters/:slug/deaths` → body `{ damage_type, kind, source, area_mods?, notes? }` → appends death record & returns updated floor analysis.
+  - `GET /api/search?q=<text>&kind=<optional>&limit=<20>` → FTS5 index query results.
+  - `GET /api/synergy?mechanic=<term>&include_unverified=<bool>&limit=<20>` → saved synergy query results.
+- **Offline HTML snapshot:** `poe2lab ui --export-html <out.html> [--char <slug>]` inlines `web/` assets plus `window.__POE2LAB_BOOTSTRAP__` (`{ offline: true, characters, active_slug, geometry, overview }`) into a single self-contained HTML file. The frontend checks `window.__POE2LAB_BOOTSTRAP__` first, falling back to live `/api/*` calls (or `web/mock_fixture.json` when `?demo=1`).
+
 ---
 
 ## 7. Milestones and Acceptance Criteria
@@ -662,6 +705,14 @@ A worker pool is added here only if one worker makes a full optimization run slo
 - Refine the player's archetype preferences.
 - Take three original concepts through spec, audit and optimization.
 - Export the winner as a share code and `.build` files, then move to co-pilot use.
+
+### Milestone 8 — Multi-character profiles, snapshots & clipboard watch
+- **Deliverables:** `src/character/` (`CharacterProfile`, `builds/<slug>/` store, active-character resolver, snapshot save/diff), `src/copilot/watch.rs` (`poe2lab watch` + `loot_evals.jsonl`), `poe2lab char` / `snapshot` / `watch` CLI commands, `--char` support across existing CLI commands & MCP.
+- **Done when:** multiple isolated character profiles (`witch-cannon`, `shadow-test`, etc.) coexist cleanly under `builds/<slug>/`, active-character resolution works across CLI & MCP, `snapshot diff` matches live PoB2 deltas, and `watch` evaluates fixture drop files deterministically and logs verdicts to `loot_evals.jsonl`.
+
+### Milestone 9 — Interactive local viewer & visual skill-tree workbench
+- **Deliverables:** Zero-bundler `web/` HTML5 Canvas interactive skill-tree viewer + multi-panel workbench (`M9.1`), loopback-only `poe2lab ui` Rust HTTP server (`127.0.0.1:<port>`) with 1.0 tree geometry extraction, millisecond Tier A what-if node previews, `--open`, and `--export-html` (`M9.2`).
+- **Done when:** frontend unit/contract tests pass via `node --test`, backend serves all 5,422 nodes + curved orbital edges with class/ascendancy `overridePairs`, what-if `/eval-preview` matches `poe2lab eval`, profile switching & tree saving enforce 8-rule legality, and `--export-html` emits a valid self-contained offline viewer.
 
 ---
 
