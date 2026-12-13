@@ -1,0 +1,13 @@
+Item Class: Jewels
+Rarity: Rare
+Epoch Shard
+Time-Lost Sapphire
+--------
+Radius: Medium
+--------
+Item Level: 82
+--------
+Small Passive Skills in Radius also grant 2% increased Cold Damage
+Notable Passive Skills in Radius also grant 2% increased Cast Speed
+Small Passive Skills in Radius also grant +10 to maximum Energy Shield
+Notable Passive Skills in Radius also grant +20 to maximum Life

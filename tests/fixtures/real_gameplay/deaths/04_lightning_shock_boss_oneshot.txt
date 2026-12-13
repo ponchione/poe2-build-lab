@@ -1,0 +1,15 @@
+PoE 2 Death Recap
+========
+Area: Pinnacle Boss - Xesht Domain
+Profile: balanced
+Milestone: endgame
+Damage Type: lightning
+Kind: hit
+Source: Xesht - Shocking Arc Barrage
+Area Mods: Monsters apply Elemental Exposure on Hit, Monsters have 35% increased Critical Strike Chance
+Expected Primary Floors: elem_max_hit, elem_resist, elem_overcap
+--------
+Lethal Event:
+  -0.0s | Xesht hit you for 9,310 Lightning Damage (Shocked 48%)
+  -0.2s | Shock debuff amplified incoming Lightning damage
+Notes: Boss lightning beam one-shot while shocked

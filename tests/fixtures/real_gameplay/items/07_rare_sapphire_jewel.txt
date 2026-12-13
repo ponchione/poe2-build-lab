@@ -1,0 +1,11 @@
+Item Class: Jewels
+Rarity: Rare
+Aether Prism
+Sapphire
+--------
+Item Level: 82
+--------
+16% increased Spell Damage
+14% increased maximum Energy Shield
+14% increased Critical Hit Chance for Spells
++16% to Critical Damage Bonus for Spells

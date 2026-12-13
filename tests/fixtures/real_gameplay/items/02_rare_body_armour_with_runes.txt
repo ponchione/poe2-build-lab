@@ -1,0 +1,26 @@
+Item Class: Body Armours
+Rarity: Rare
+Dusk Mantle
+Austere Garb
+--------
+Quality: +20% (augmented)
+Evasion Rating: 512 (augmented)
+Energy Shield: 204 (augmented)
+--------
+Requires: Level 80, 67 Dex, 67 Int
+--------
+Sockets: S S
+--------
+Item Level: 82
+--------
++14% to Fire Resistance (rune)
+16% increased Armour, Evasion and Energy Shield (rune)
+--------
+12% reduced Elemental Ailment Duration on you (implicit)
+--------
++138 to maximum Life
+88% increased Evasion and Energy Shield
++48 to Spirit
++40% to Lightning Resistance
++28% to Chaos Resistance
++24 to Intelligence

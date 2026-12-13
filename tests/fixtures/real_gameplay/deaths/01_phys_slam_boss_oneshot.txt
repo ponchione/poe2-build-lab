@@ -1,0 +1,15 @@
+PoE 2 Death Recap
+========
+Area: Tier 15 Waystone - Crypt
+Profile: balanced
+Milestone: endgame
+Damage Type: physical
+Kind: hit
+Source: Arbiter of Ash - Sunder Slam
+Area Mods: Monsters have 40% increased Critical Strike Chance; Monsters deal 25% extra Physical Damage
+Expected Primary Floors: phys_max_hit
+--------
+Lethal Event:
+  -0.0s | Arbiter of Ash hit you for 11,420 Physical Damage (Critical Strike)
+  -0.4s | Heavy Stun buildup reached 100%
+Notes: Missed dodge roll during phase 2 slam telegraph

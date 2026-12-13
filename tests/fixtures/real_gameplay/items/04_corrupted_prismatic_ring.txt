@@ -1,0 +1,21 @@
+Item Class: Rings
+Rarity: Rare
+Blight Gyre
+Prismatic Ring
+--------
+Requires: Level 35
+--------
+Item Level: 82
+--------
++15% to Chaos Resistance (enchant)
+--------
++10% to all Elemental Resistances (implicit)
+--------
++105 to maximum Life
++38% to Fire Resistance
++34% to Lightning Resistance
++24% to Chaos Resistance
+14% increased Cast Speed
++24 to Intelligence
+--------
+Corrupted

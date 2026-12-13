@@ -1,0 +1,15 @@
+PoE 2 Death Recap
+========
+Area: Tier 15 Waystone - Molten Vault
+Profile: balanced
+Milestone: endgame
+Damage Type: ignite
+Kind: dot
+Source: Ignited Burning Ground - Blackjaw Herald
+Area Mods: Players have -10% to all maximum Resistances; Players have 40% less Recovery Rate of Life and Energy Shield
+Expected Primary Floors: recovery, elem_resist, ailment:ignite, elem_overcap
+--------
+Lethal Event:
+  -0.0s | Ignite dealt 2,140 Fire Damage over 1.0s
+  -0.8s | Fire Exposure applied (-20% Fire Resistance)
+Notes: Sustained burning ground drained pool under less recovery mod

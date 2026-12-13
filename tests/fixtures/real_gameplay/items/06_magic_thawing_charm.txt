@@ -1,0 +1,16 @@
+Item Class: Charms
+Rarity: Magic
+Thawing Charm of the Constant
+--------
+Quality: +20% (augmented)
+Lasts 3 Seconds
+Consumes 40 of 40 Charges on use
+Currently has 40 Charges
+--------
+Requires: Level 12
+--------
+Item Level: 75
+--------
+Used when you become Frozen (implicit)
+--------
+28% increased Charges gained

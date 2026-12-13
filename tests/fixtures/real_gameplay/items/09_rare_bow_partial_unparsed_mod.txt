@@ -1,0 +1,17 @@
+Item Class: Bows
+Rarity: Rare
+Tempest Recurve
+Fanatic Bow
+--------
+Quality: +20% (augmented)
+--------
+Requires: Level 79, 163 Dex
+--------
+Item Level: 82
+--------
+142% increased Physical Damage
+Adds 30 to 62 Physical Damage
+Adds 24 to 108 Lightning Damage
+20% increased Attack Speed
++28 to Dexterity
+Bow Attacks have +40% Surpassing chance to fire an additional Projectile

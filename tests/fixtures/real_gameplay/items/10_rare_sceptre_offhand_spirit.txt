@@ -1,0 +1,18 @@
+Item Class: Sceptres
+Rarity: Rare
+Vigil Baton
+Rattling Sceptre
+--------
+Quality: +20% (augmented)
+Spirit: 100
+--------
+Requires: Level 60
+--------
+Item Level: 82
+--------
+Grants Skill: Level 16 Skeletal Warrior Minion
+--------
++34% to Fire Resistance
++30% to Cold Resistance
++26 to Intelligence
++22 to Strength

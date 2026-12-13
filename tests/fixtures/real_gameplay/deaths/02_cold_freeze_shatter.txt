@@ -1,0 +1,15 @@
+PoE 2 Death Recap
+========
+Area: Tier 15 Waystone - Glacial Cavern
+Profile: balanced
+Milestone: endgame
+Damage Type: freeze
+Kind: hit
+Source: Rare Frostbound Ravager - Glacial Nova
+Area Mods: Elemental Weakness, Monsters deal 60% extra Cold Damage
+Expected Primary Floors: ailment:freeze, elem_max_hit, elem_resist, elem_overcap
+--------
+Lethal Event:
+  -0.0s | Frostbound Ravager hit you for 6,840 Cold Damage (Frozen shatter)
+  -0.3s | Freeze threshold exceeded without Thawing Charm charges
+Notes: Frozen in doorway while flanked by cold mortars

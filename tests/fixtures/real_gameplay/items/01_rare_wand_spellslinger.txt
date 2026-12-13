@@ -1,0 +1,18 @@
+Item Class: Wands
+Rarity: Rare
+Solstice Branch
+Dueling Wand
+--------
+Quality: +20% (augmented)
+--------
+Requires: Level 61, 108 Int
+--------
+Item Level: 82
+--------
+Grants Skill: Level 18 Spellslinger
+--------
+112% increased Spell Damage
+62% increased Fire Damage
++4 to Level of all Fire Spell Skills
+24% increased Cast Speed
++30 to Intelligence

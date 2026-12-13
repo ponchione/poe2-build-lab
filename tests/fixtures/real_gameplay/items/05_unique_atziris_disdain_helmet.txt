@@ -1,0 +1,16 @@
+Item Class: Helmets
+Rarity: Unique
+Atziri's Disdain
+Gold Circlet
+--------
+Quality: +20% (augmented)
+Energy Shield: 84 (augmented)
+--------
+Requires: Level 40, 58 Int
+--------
+Item Level: 82
+--------
++88 to maximum Mana
+16% increased Rarity of Items found
+Gain 15% of maximum Life as Extra maximum Energy Shield
+10% of Damage taken bypasses Energy Shield

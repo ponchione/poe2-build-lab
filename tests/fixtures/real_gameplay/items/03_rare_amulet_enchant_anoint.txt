@@ -1,0 +1,19 @@
+Item Class: Amulets
+Rarity: Rare
+Astral Locket
+Solar Amulet
+--------
+Requires: Level 30
+--------
+Item Level: 82
+--------
+{enchant}Allocates Stormcharged
+--------
++15 to Spirit (implicit)
+--------
++95 to maximum Life
++34 to Spirit
++22 to all Attributes
++34% to Fire Resistance
++32% to Cold Resistance
+14% increased Cast Speed

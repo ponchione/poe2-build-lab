@@ -1,0 +1,15 @@
+PoE 2 Death Recap
+========
+Area: Tier 15 Waystone - Mire of Decay
+Profile: balanced
+Milestone: endgame
+Damage Type: chaos
+Kind: dot
+Source: Ritual Altar - Toxic Volatile & Poison Cloud
+Area Mods: Monsters Poison on Hit; Players cannot Regenerate Life, Mana or Energy Shield
+Expected Primary Floors: recovery, chaos_resist, ailment:poison
+--------
+Lethal Event:
+  -0.0s | Stacking Poison dealt 3,420 Chaos Damage over 1.2s (2x vs Energy Shield)
+  -0.5s | Chaos volatile burst stripped Energy Shield
+Notes: Caught inside Ritual ring with stacking poison clouds

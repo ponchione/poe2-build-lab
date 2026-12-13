@@ -108,6 +108,16 @@ step_surfaces() {
     fi
 }
 
+step_scenarios() {
+    run_cargo_promises scenarios_tests \
+        scenario_matrix_tier_a_equals_tier_c_across_all_eight_archetypes \
+        scenario_matrix_xml_round_trip_identity_across_all_eight_archetypes \
+        scenario_matrix_optimizer_non_regression_and_guardrail_safety \
+        scenario_matrix_guardrails_pass1_through_pass6_negative_checks \
+        real_gameplay_items_fixture_bin_sweep \
+        real_gameplay_deaths_fixture_bin_sweep || return 1
+}
+
 step_live_builds() {
     local found=0
     local char_file
@@ -129,7 +139,7 @@ step_live_builds() {
 }
 
 steps=("$@")
-((${#steps[@]})) || steps=(runtime guardrails optimizer surfaces live_builds)
+((${#steps[@]})) || steps=(runtime guardrails optimizer surfaces scenarios live_builds)
 failed=()
 for step in "${steps[@]}"; do
     echo "==> promises: $step" >&2
