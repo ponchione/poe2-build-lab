@@ -72,10 +72,6 @@ pub fn summarize_coverage(rows: &[CoverageRow]) -> (CoverageOverallStatus, Cover
     (status, counts)
 }
 
-// ---------------------------------------------------------------------------
-// FTS5 entity query types (`poe2lab query`)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryOptions {
     pub kind: Option<String>,
@@ -118,10 +114,6 @@ pub struct QueryHit {
     pub coverage_lines: Vec<CoverageLine>,
     pub metadata: JsonValue,
 }
-
-// ---------------------------------------------------------------------------
-// Passive node inspection types (`poe2lab node`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResolvedClassScope {
@@ -242,10 +234,6 @@ pub struct NodeInspection {
     pub other_matches: Vec<NodeMatchRef>,
 }
 
-// ---------------------------------------------------------------------------
-// FTS5 query sanitizer & validator
-// ---------------------------------------------------------------------------
-
 /// Validates and normalizes an optional `--kind` filter against [`VALID_ENTITY_KINDS`].
 pub fn normalize_entity_kind(kind: &str) -> Result<String> {
     let lower = kind.trim().to_ascii_lowercase();
@@ -338,7 +326,6 @@ pub fn build_fts5_match_expr(raw: &str) -> Result<String> {
         }
     }
 
-    // Filter out leading, trailing, or consecutive boolean operators.
     let mut out: Vec<String> = Vec::new();
     let mut pending_op: Option<&'static str> = None;
     for tok in raw_tokens {
@@ -364,16 +351,34 @@ pub fn build_fts5_match_expr(raw: &str) -> Result<String> {
     Ok(out.join(" "))
 }
 
-// ---------------------------------------------------------------------------
-// IndexDb query & node lookup methods
-// ---------------------------------------------------------------------------
+const STATLESS_MASTERY_PASSIVE_SQL: &str = "\
+    (e.kind = 'passive' \
+     AND json_extract(e.json, '$.isMastery') = 1 \
+     AND CASE WHEN json_type(e.json, '$.stats') = 'array' THEN json_array_length(e.json, '$.stats') ELSE 0 END = 0 \
+     AND CASE WHEN json_type(e.json, '$.clean_stats') = 'array' THEN json_array_length(e.json, '$.clean_stats') ELSE 0 END = 0 \
+     AND CASE WHEN json_type(e.json, '$.variantEffects') = 'array' THEN json_array_length(e.json, '$.variantEffects') ELSE 0 END = 0)";
+
+const ENTITY_RANK_TIER_SQL: &str = "\
+    CASE \
+      WHEN e.kind IN ('gem', 'support', 'unique', 'ascendancy') THEN 0 \
+      WHEN e.kind = 'passive' \
+           AND (json_extract(e.json, '$.isKeystone') = 1 \
+                OR json_extract(e.json, '$.isNotable') = 1) THEN 0 \
+      WHEN e.kind != 'passive' THEN 1 \
+      ELSE 2 \
+    END";
+
+fn query_mentions_mastery(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("mastery")
+}
 
 impl IndexDb {
     /// Performs a ranked FTS5 lookup over `search_fts` + `entities` + `coverage` (§6.9).
     ///
     /// Exact `entities.id` matches (subject to `--kind` and `--scope`) are surfaced first,
     /// followed by BM25-ranked FTS5 matches (weighting `name` > `tags` > `body`, with exact
-    /// case-insensitive name boost and deterministic tie-breaking).
+    /// case-insensitive name boost, entity prominence tiering, stat-less mastery placeholder
+    /// exclusion/demotion unless `"mastery"` is queried, and deterministic tie-breaking).
     pub fn query(&self, text: &str, opts: &QueryOptions) -> Result<QueryResponse> {
         let query_trimmed = text.trim();
         let fts_expr = build_fts5_match_expr(query_trimmed)?;
@@ -398,7 +403,6 @@ impl IndexDb {
         let mut hits: Vec<QueryHit> = Vec::new();
         let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
 
-        // 1. Exact ID lookup (handles queries like `50042` or `Metadata/Items/Gem/SkillGemFireball`).
         {
             let mut sql =
                 String::from("SELECT kind, id, name, scope, json FROM entities WHERE id = ?1");
@@ -442,11 +446,8 @@ impl IndexDb {
             }
         }
 
-        // 2. Ranked FTS5 lookup.
         if hits.len() < opts.limit {
             let remaining = opts.limit - hits.len();
-            // Request a slightly larger window when exact-ID hits were prepended so dedup does
-            // not under-fill `opts.limit`.
             let fetch_limit = remaining.saturating_add(hits.len());
 
             let mut sql = String::from(
@@ -472,6 +473,10 @@ impl IndexDb {
                 ));
                 bind.push(rusqlite::types::Value::Text(sc.clone()));
             }
+            if !query_mentions_mastery(query_trimmed) {
+                sql.push_str(" AND NOT ");
+                sql.push_str(STATLESS_MASTERY_PASSIVE_SQL);
+            }
             let exact_name_idx = bind.len() + 1;
             bind.push(rusqlite::types::Value::Text(query_trimmed.to_string()));
             let limit_idx = bind.len() + 1;
@@ -479,7 +484,9 @@ impl IndexDb {
 
             sql.push_str(&format!(
                 " ORDER BY \
+                    CASE WHEN {STATLESS_MASTERY_PASSIVE_SQL} THEN 1 ELSE 0 END ASC, \
                     CASE WHEN LOWER(e.name) = LOWER(?{exact_name_idx}) THEN 0 ELSE 1 END ASC, \
+                    {ENTITY_RANK_TIER_SQL} ASC, \
                     bm25(search_fts, 0.0, 0.0, 0.0, 10.0, 3.0, 1.0) ASC, \
                     CASE WHEN e.scope = '' THEN 0 ELSE 1 END ASC, \
                     e.kind ASC, \
@@ -586,7 +593,6 @@ impl IndexDb {
             classes.insert(cls.clone());
         }
 
-        // 1. Match playable class name (case-insensitive).
         if let Some(canonical_class) = classes
             .iter()
             .find(|c| c.eq_ignore_ascii_case(trimmed))
@@ -600,7 +606,6 @@ impl IndexDb {
             });
         }
 
-        // 2. Match ascendancy internal ID or display name (case-insensitive).
         if let Some((asc_id, asc_name, cls)) = asc_rows
             .iter()
             .find(|(id, name, _)| {
@@ -674,10 +679,8 @@ impl IndexDb {
             None
         };
 
-        // List all available class/ascendancy overrides for this node ID.
         let available_overrides = self.list_passive_overrides(&id_str)?;
 
-        // Neighbors from cleaned undirected `passive_edges`, resolved in the same class view.
         let neighbor_ids = self.passive_neighbors(node_id)?;
         let mut neighbors = Vec::with_capacity(neighbor_ids.len());
         for nbr_id in neighbor_ids {
@@ -706,10 +709,8 @@ impl IndexDb {
             }
         }
 
-        // `unlockConstraint`
         let unlock_constraint = self.extract_unlock_constraint(eff_obj)?;
 
-        // `anoint` recipe
         let anoint_recipe = eff_obj
             .get("recipe")
             .and_then(JsonValue::as_array)
@@ -721,10 +722,8 @@ impl IndexDb {
             })
             .unwrap_or_default();
 
-        // Variant effects + per-variant coverage rows (`scope = "variant:<effectId>"`)
         let variants = self.extract_variants(&id_str, eff_obj)?;
 
-        // Coverage rows for `(passive, id, resolved_scope)`
         let cov_rows = self.entity_coverage("passive", &id_str, &effective_row.scope)?;
         let (coverage_status, coverage_counts) = summarize_coverage(&cov_rows);
         let coverage_lines: Vec<CoverageLine> =
@@ -1164,10 +1163,6 @@ impl IndexDb {
         Ok(out)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Entity extraction helpers (tags, stat text, compact metadata)
-// ---------------------------------------------------------------------------
 
 fn round_score(score: f64) -> f64 {
     if score.is_finite() {

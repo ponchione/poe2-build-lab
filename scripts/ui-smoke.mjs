@@ -19,6 +19,13 @@ const MIN_CANVAS_DIM = 300;
 const MIN_FOREGROUND_PIXELS = 5000;
 const MIN_BRIGHT_PIXELS = 1000;
 const MIN_DISTINCT_FG_COLORS = 20;
+const MAX_DESKTOP_HEADER_HEIGHT = 76;
+const OVERLAP_TOLERANCE_PX = 0.5;
+const CLIP_TOLERANCE_PX = 1;
+const DESKTOP_VIEWPORTS = [
+  { width: 1440, height: 900 },
+  { width: 1280, height: 800 },
+];
 
 function isExecutable(filePath) {
   try {
@@ -272,6 +279,19 @@ async function startUiServer(poe2labBin, tmpDir, timeoutMs = 30000) {
   return { child, listening, getStderr: () => stderrBuf };
 }
 
+function isApiUrl(url) {
+  if (typeof url !== 'string') return false;
+  try {
+    return new URL(url).pathname.startsWith('/api/');
+  } catch {
+    return false;
+  }
+}
+
+function isResizeObserverLoopError(text) {
+  return /ResizeObserver loop/i.test(String(text || ''));
+}
+
 function isImplicitFavicon404(url, status) {
   if (status !== 404 || typeof url !== 'string') return false;
   try {
@@ -388,10 +408,12 @@ async function launchChromiumCdp(chromeBin, profileDir, timeoutMs = 15000) {
     requests: [],
     responses: [],
     httpErrors: [],
+    apiFailures: [],
     loadingFailed: [],
     consoleErrors: [],
     exceptions: [],
     logErrors: [],
+    resizeObserverErrors: [],
   };
 
   function resetCollectors() {
@@ -399,10 +421,12 @@ async function launchChromiumCdp(chromeBin, profileDir, timeoutMs = 15000) {
     collectors.requests.length = 0;
     collectors.responses.length = 0;
     collectors.httpErrors.length = 0;
+    collectors.apiFailures.length = 0;
     collectors.loadingFailed.length = 0;
     collectors.consoleErrors.length = 0;
     collectors.exceptions.length = 0;
     collectors.logErrors.length = 0;
+    collectors.resizeObserverErrors.length = 0;
   }
 
   ws.addEventListener('message', (event) => {
@@ -430,6 +454,9 @@ async function launchChromiumCdp(chromeBin, profileDir, timeoutMs = 15000) {
       const url = resp.url || '';
       const status = Number(resp.status || 0);
       collectors.responses.push({ url, status });
+      if (isApiUrl(url) && (status === 0 || status >= 400)) {
+        collectors.apiFailures.push({ url, status, canceled: false, errorText: `HTTP ${status}` });
+      }
       if (status >= 400 && !isImplicitFavicon404(url, status)) {
         collectors.httpErrors.push({ url, status });
       }
@@ -437,16 +464,23 @@ async function launchChromiumCdp(chromeBin, profileDir, timeoutMs = 15000) {
       const url = requestUrlsById.get(msg.params?.requestId) || '';
       const errorText = msg.params?.errorText || 'loading failed';
       const canceled = Boolean(msg.params?.canceled);
+      if (isApiUrl(url)) {
+        collectors.apiFailures.push({ url, status: 0, canceled, errorText });
+      }
       if (!canceled && !isImplicitFavicon404(url, 404)) {
         collectors.loadingFailed.push({ url, errorText });
       }
     } else if (msg.method === 'Runtime.consoleAPICalled') {
-      if (msg.params?.type === 'error') {
-        const text = (msg.params.args || [])
-          .map((arg) => arg.value ?? arg.description ?? '')
-          .join(' ')
-          .trim();
+      const type = msg.params?.type || '';
+      const text = (msg.params?.args || [])
+        .map((arg) => arg.value ?? arg.description ?? '')
+        .join(' ')
+        .trim();
+      if (type === 'error') {
         collectors.consoleErrors.push(text || 'console.error');
+      }
+      if (isResizeObserverLoopError(text)) {
+        collectors.resizeObserverErrors.push(text);
       }
     } else if (msg.method === 'Runtime.exceptionThrown') {
       const details = msg.params?.exceptionDetails || {};
@@ -455,12 +489,19 @@ async function launchChromiumCdp(chromeBin, profileDir, timeoutMs = 15000) {
         details.text ||
         'uncaught exception';
       collectors.exceptions.push(text);
+      if (isResizeObserverLoopError(text)) {
+        collectors.resizeObserverErrors.push(text);
+      }
     } else if (msg.method === 'Log.entryAdded') {
       const entry = msg.params?.entry || {};
+      const text = entry.text || '';
+      if (isResizeObserverLoopError(text)) {
+        collectors.resizeObserverErrors.push(text);
+      }
       if (entry.level === 'error' && !isImplicitFaviconLogError(entry)) {
         collectors.logErrors.push({
           source: entry.source || 'unknown',
-          text: entry.text || '',
+          text,
           url: entry.url || '',
         });
       }
@@ -499,6 +540,21 @@ async function launchChromiumCdp(chromeBin, profileDir, timeoutMs = 15000) {
   await send('Runtime.enable');
   await send('Network.enable');
   await send('Log.enable');
+  await send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `(() => {
+      const errors = [];
+      window.__POE2LAB_SMOKE_PAGE_ERRORS__ = errors;
+      window.addEventListener('error', (ev) => {
+        const msg = ev?.error?.stack || ev?.message || '';
+        if (msg) errors.push(String(msg));
+      });
+      window.addEventListener('unhandledrejection', (ev) => {
+        const reason = ev?.reason;
+        const msg = reason?.stack || reason?.message || String(reason || 'unhandledrejection');
+        errors.push(msg);
+      });
+    })();`,
+  });
 
   async function close() {
     try {
@@ -620,6 +676,164 @@ async function readCanvasPixelStats(cdp) {
   })()`);
 }
 
+async function setViewport(cdp, width, height) {
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width,
+    height,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  await cdp.evaluate(
+    'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
+    true
+  );
+  await sleep(50);
+}
+
+async function measureLayoutAtViewport(cdp, width, height) {
+  await setViewport(cdp, width, height);
+  return cdp.evaluate(`(() => {
+    const overlapTolerance = ${OVERLAP_TOLERANCE_PX};
+    const clipTolerance = ${CLIP_TOLERANCE_PX};
+    const roundRect = (rect) => ({
+      left: Math.round(rect.left * 10) / 10,
+      top: Math.round(rect.top * 10) / 10,
+      right: Math.round(rect.right * 10) / 10,
+      bottom: Math.round(rect.bottom * 10) / 10,
+      width: Math.round(rect.width * 10) / 10,
+      height: Math.round(rect.height * 10) / 10,
+    });
+    const isVisible = (el) => {
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+        return false;
+      }
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const overlapMetrics = (a, b) => {
+      const x = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      const y = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      return {
+        overlaps: x > overlapTolerance && y > overlapTolerance,
+        overlapX: Math.round(Math.max(0, x) * 10) / 10,
+        overlapY: Math.round(Math.max(0, y) * 10) / 10,
+      };
+    };
+    const clipsOutside = (inner, outer) =>
+      inner.left < outer.left - clipTolerance ||
+      inner.right > outer.right + clipTolerance ||
+      inner.top < outer.top - clipTolerance ||
+      inner.bottom > outer.bottom + clipTolerance;
+
+    const header = document.querySelector('header.workbench-header, header');
+    const pane =
+      document.querySelector('.tree-pane') ||
+      document.querySelector('.tree-stage') ||
+      document.querySelector('canvas.tree-canvas');
+    const toolbar = document.querySelector('.tree-toolbar');
+    const searchInput = document.querySelector('[data-tree-search]');
+    const searchContainer =
+      document.querySelector('.tree-search, .tree-search-box') ||
+      searchInput?.closest('.tree-search, .tree-search-box, .search-input-wrap') ||
+      searchInput;
+    const legend = document.querySelector('.tree-legend, [data-tree-legend]');
+    const milestoneBar = document.querySelector(
+      '.milestone-bar, .milestone-scrubber, [data-milestone-scrubber]'
+    );
+
+    const headerRect = isVisible(header) ? header.getBoundingClientRect() : null;
+    const paneRect = isVisible(pane) ? pane.getBoundingClientRect() : null;
+    const toolbarRect = isVisible(toolbar) ? toolbar.getBoundingClientRect() : null;
+    const searchRect = isVisible(searchContainer) ? searchContainer.getBoundingClientRect() : null;
+    const legendRect = isVisible(legend) ? legend.getBoundingClientRect() : null;
+    const milestoneRect = isVisible(milestoneBar) ? milestoneBar.getBoundingClientRect() : null;
+
+    const toolbarStyle = toolbar ? window.getComputedStyle(toolbar) : null;
+    const toolbarClipsChildren = Boolean(
+      toolbarStyle &&
+        (['hidden', 'clip', 'scroll', 'auto'].includes(toolbarStyle.overflowX) ||
+          ['hidden', 'clip', 'scroll', 'auto'].includes(toolbarStyle.overflowY))
+    );
+
+    const toolbarButtons = toolbar
+      ? Array.from(toolbar.querySelectorAll('button'))
+          .filter((btn) => isVisible(btn))
+          .map((btn) => {
+            const rect = btn.getBoundingClientRect();
+            const clippedPane = paneRect ? clipsOutside(rect, paneRect) : true;
+            const clippedToolbar =
+              toolbarClipsChildren && toolbarRect ? clipsOutside(rect, toolbarRect) : false;
+            return {
+              label: (
+                btn.textContent ||
+                btn.getAttribute('aria-label') ||
+                btn.dataset.action ||
+                ''
+              ).trim(),
+              rect: roundRect(rect),
+              clippedPane,
+              clippedToolbar,
+            };
+          })
+      : [];
+
+    return {
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      header: {
+        found: Boolean(header),
+        visible: Boolean(headerRect),
+        rect: headerRect ? roundRect(headerRect) : null,
+      },
+      pane: {
+        found: Boolean(pane),
+        visible: Boolean(paneRect),
+        rect: paneRect ? roundRect(paneRect) : null,
+      },
+      toolbar: {
+        found: Boolean(toolbar),
+        visible: Boolean(toolbarRect),
+        rect: toolbarRect ? roundRect(toolbarRect) : null,
+        clippedPane: Boolean(toolbarRect && paneRect && clipsOutside(toolbarRect, paneRect)),
+        buttonCount: toolbarButtons.length,
+        clippedButtons: toolbarButtons.filter((b) => b.clippedPane || b.clippedToolbar),
+      },
+      search: {
+        found: Boolean(searchContainer),
+        visible: Boolean(searchRect),
+        rect: searchRect ? roundRect(searchRect) : null,
+      },
+      toolbarSearchOverlap:
+        toolbarRect && searchRect ? overlapMetrics(toolbarRect, searchRect) : null,
+      legend: {
+        found: Boolean(legend),
+        visible: Boolean(legendRect),
+        rect: legendRect ? roundRect(legendRect) : null,
+      },
+      milestoneBar: {
+        found: Boolean(milestoneBar),
+        visible: Boolean(milestoneRect),
+        rect: milestoneRect ? roundRect(milestoneRect) : null,
+      },
+      legendMilestoneOverlap:
+        legendRect && milestoneRect ? overlapMetrics(legendRect, milestoneRect) : null,
+    };
+  })()`);
+}
+
+async function inspectDesktopLayouts(cdp) {
+  const layouts = [];
+  for (const vp of DESKTOP_VIEWPORTS) {
+    layouts.push(await measureLayoutAtViewport(cdp, vp.width, vp.height));
+  }
+  await setViewport(cdp, DESKTOP_VIEWPORTS[0].width, DESKTOP_VIEWPORTS[0].height);
+  const pageErrors = await cdp.evaluate(
+    'Array.isArray(window.__POE2LAB_SMOKE_PAGE_ERRORS__) ? window.__POE2LAB_SMOKE_PAGE_ERRORS__.slice() : []'
+  );
+  return { layouts, pageErrors };
+}
+
 async function inspectCanvasAndPanels(cdp, paintTimeoutMs = 5000) {
   const deadline = performance.now() + paintTimeoutMs;
   let canvasStats = await readCanvasPixelStats(cdp);
@@ -656,22 +870,43 @@ async function inspectCanvasAndPanels(cdp, paintTimeoutMs = 5000) {
     };
   })()`, true);
 
-  return { canvasStats, skillsCheck };
+  const { layouts, pageErrors } = await inspectDesktopLayouts(cdp);
+
+  return { canvasStats, skillsCheck, layouts, pageErrors };
 }
 
 function assertPageHealthy(label, hydration, inspection, collectors) {
   const failures = [];
   const { snapshot } = hydration;
-  const { canvasStats, skillsCheck } = inspection;
+  const { canvasStats, skillsCheck, layouts = [], pageErrors = [] } = inspection;
+
+  const resizeObserverErrors = [
+    ...collectors.resizeObserverErrors,
+    ...pageErrors.filter(isResizeObserverLoopError),
+  ];
+  const otherPageErrors = pageErrors.filter((msg) => !isResizeObserverLoopError(msg));
 
   if (snapshot.badToasts.length > 0) {
     failures.push(`UI error toasts: ${snapshot.badToasts.join('; ')}`);
+  }
+  if (resizeObserverErrors.length > 0) {
+    failures.push(
+      `ResizeObserver loop error(s) (${resizeObserverErrors.length}): ${[...new Set(resizeObserverErrors)].join('; ')}`
+    );
   }
   if (collectors.consoleErrors.length > 0) {
     failures.push(`console errors (${collectors.consoleErrors.length}): ${collectors.consoleErrors.join('; ')}`);
   }
   if (collectors.exceptions.length > 0) {
     failures.push(`uncaught exceptions (${collectors.exceptions.length}): ${collectors.exceptions.join('; ')}`);
+  }
+  if (otherPageErrors.length > 0) {
+    failures.push(`uncaught page errors (${otherPageErrors.length}): ${otherPageErrors.join('; ')}`);
+  }
+  if (collectors.apiFailures.length > 0) {
+    failures.push(
+      `failed or aborted /api/* requests (${collectors.apiFailures.length}): ${JSON.stringify(collectors.apiFailures)}`
+    );
   }
   if (collectors.httpErrors.length > 0) {
     failures.push(`HTTP >=400 responses: ${JSON.stringify(collectors.httpErrors)}`);
@@ -681,6 +916,55 @@ function assertPageHealthy(label, hydration, inspection, collectors) {
   }
   if (collectors.logErrors.length > 0) {
     failures.push(`browser log errors: ${JSON.stringify(collectors.logErrors)}`);
+  }
+  for (const layout of layouts) {
+    const tag = `layout@${layout.viewport.width}x${layout.viewport.height}`;
+    if (!layout.header.found || !layout.header.visible) {
+      failures.push(`${tag}: workbench header missing or hidden`);
+    } else if (layout.header.rect.height > MAX_DESKTOP_HEADER_HEIGHT) {
+      failures.push(
+        `${tag}: header height ${layout.header.rect.height}px exceeds single-row limit ${MAX_DESKTOP_HEADER_HEIGHT}px`
+      );
+    }
+    if (!layout.pane.found || !layout.pane.visible) {
+      failures.push(`${tag}: canvas pane missing or hidden`);
+    }
+    if (!layout.toolbar.found || !layout.toolbar.visible) {
+      failures.push(`${tag}: .tree-toolbar missing or hidden`);
+    } else {
+      if (layout.toolbar.buttonCount === 0) {
+        failures.push(`${tag}: .tree-toolbar has no visible buttons`);
+      }
+      if (layout.toolbar.clippedPane) {
+        failures.push(
+          `${tag}: .tree-toolbar clips outside canvas pane (toolbar=${JSON.stringify(layout.toolbar.rect)}, pane=${JSON.stringify(layout.pane.rect)})`
+        );
+      }
+      if (layout.toolbar.clippedButtons.length > 0) {
+        failures.push(
+          `${tag}: clipped toolbar button(s): ${JSON.stringify(layout.toolbar.clippedButtons)} (pane=${JSON.stringify(layout.pane.rect)})`
+        );
+      }
+    }
+    if (!layout.search.found || !layout.search.visible) {
+      failures.push(`${tag}: node search container (.tree-search / [data-tree-search]) missing or hidden`);
+    }
+    if (layout.toolbarSearchOverlap?.overlaps) {
+      failures.push(
+        `${tag}: .tree-toolbar overlaps node search by ${layout.toolbarSearchOverlap.overlapX}x${layout.toolbarSearchOverlap.overlapY}px (toolbar=${JSON.stringify(layout.toolbar.rect)}, search=${JSON.stringify(layout.search.rect)})`
+      );
+    }
+    if (!layout.legend.found) {
+      failures.push(`${tag}: .tree-legend missing`);
+    }
+    if (!layout.milestoneBar.found || !layout.milestoneBar.visible) {
+      failures.push(`${tag}: milestone bar (.milestone-bar / .milestone-scrubber) missing or hidden`);
+    }
+    if (layout.legendMilestoneOverlap?.overlaps) {
+      failures.push(
+        `${tag}: .tree-legend overlaps milestone bar by ${layout.legendMilestoneOverlap.overlapX}x${layout.legendMilestoneOverlap.overlapY}px (legend=${JSON.stringify(layout.legend.rect)}, milestone=${JSON.stringify(layout.milestoneBar.rect)})`
+      );
+    }
   }
   if (!canvasStats.exists) {
     failures.push('passive tree <canvas> not found');
@@ -756,6 +1040,7 @@ async function main() {
     cdp = await launchChromiumCdp(chromeBin, chromeProfileDir);
 
     cdp.resetCollectors();
+    await setViewport(cdp, DESKTOP_VIEWPORTS[0].width, DESKTOP_VIEWPORTS[0].height);
     await cdp.send('Page.navigate', { url: uiServer.listening.url });
     const liveHydration = await waitForHydration(cdp, 'live');
     const liveInspection = await inspectCanvasAndPanels(cdp);
@@ -778,9 +1063,19 @@ async function main() {
       server_boot_ms: serverBootMs,
       hydration_ms: liveHydration.hydrationMs,
       canvas: liveInspection.canvasStats,
+      layouts: liveInspection.layouts.map((l) => ({
+        viewport: l.viewport,
+        header_height: l.header.rect?.height ?? null,
+        toolbar_buttons: l.toolbar.buttonCount,
+      })),
       requests: cdp.collectors.requests.length,
       console_errors: cdp.collectors.consoleErrors.length,
       exceptions: cdp.collectors.exceptions.length,
+      page_errors: liveInspection.pageErrors.length,
+      resize_observer_errors:
+        cdp.collectors.resizeObserverErrors.length +
+        liveInspection.pageErrors.filter(isResizeObserverLoopError).length,
+      api_failures: cdp.collectors.apiFailures.length,
       http_errors: cdp.collectors.httpErrors.length,
     };
 
@@ -826,10 +1121,20 @@ async function main() {
       characters_embedded: exportReport.characters_embedded,
       hydration_ms: offlineHydration.hydrationMs,
       canvas: offlineInspection.canvasStats,
+      layouts: offlineInspection.layouts.map((l) => ({
+        viewport: l.viewport,
+        header_height: l.header.rect?.height ?? null,
+        toolbar_buttons: l.toolbar.buttonCount,
+      })),
       requests: cdp.collectors.requests.length,
       external_requests: externalRequests.length,
       console_errors: cdp.collectors.consoleErrors.length,
       exceptions: cdp.collectors.exceptions.length,
+      page_errors: offlineInspection.pageErrors.length,
+      resize_observer_errors:
+        cdp.collectors.resizeObserverErrors.length +
+        offlineInspection.pageErrors.filter(isResizeObserverLoopError).length,
+      api_failures: cdp.collectors.apiFailures.length,
       http_errors: cdp.collectors.httpErrors.length,
     };
 
