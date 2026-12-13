@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Args;
 
+use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, FloorRelevance,
@@ -16,8 +17,13 @@ use crate::copilot::{
 #[derive(Debug, Args)]
 pub struct ItemEvalArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
     #[arg(long)]
-    pub build: String,
+    pub build: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
 
     /// Path to a file containing raw PoE 2 / PoB2 item text (or `-` for stdin).
     /// When omitted without `--clipboard`, reads item text from stdin.
@@ -48,8 +54,13 @@ pub struct ItemEvalArgs {
 #[derive(Debug, Args)]
 pub struct DeathLogArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
     #[arg(long)]
-    pub build: String,
+    pub build: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
 
     /// Fatal damage type (physical, fire, cold, lightning, chaos, elemental, bleed, poison, ignite, freeze, stun, mixed, unknown)
     #[arg(long)]
@@ -109,6 +120,7 @@ pub fn run_item_eval(
     args: ItemEvalArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
+    let target = resolve_spec_target(paths, args.build.as_deref(), args.char_slug.as_deref())?;
     let (raw_item, item_source) = if args.clipboard {
         read_item_from_clipboard()?
     } else if let Some(path) = args.item.as_deref() {
@@ -119,12 +131,12 @@ pub fn run_item_eval(
 
     let opts = ItemEvalOptions {
         slot: args.slot,
-        milestone: args.milestone,
+        milestone: args.milestone.or(target.default_milestone),
     };
 
     let report = evaluate_item(
         paths,
-        &args.build,
+        &target.input,
         &raw_item,
         item_source,
         &opts,
@@ -146,19 +158,20 @@ pub fn run_death_log(
     args: DeathLogArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
+    let target = resolve_spec_target(paths, args.build.as_deref(), args.char_slug.as_deref())?;
     let damage_type = DeathDamageType::from_str(&args.damage_type)?;
     let kind = DeathDamageKind::from_str(&args.kind)?;
 
     let opts = DeathLogOptions {
-        build_input: args.build,
+        build_input: target.input,
         damage_type,
         kind,
         source: args.source,
         area_mods: args.area_mods,
         notes: args.notes,
-        profile: args.profile,
-        milestone: args.milestone,
-        slug: args.slug,
+        profile: args.profile.or(target.default_profile),
+        milestone: args.milestone.or(target.default_milestone),
+        slug: args.slug.or(target.slug),
         audit_file: args.audit_file,
         log_file: args.log_file,
         no_eval: args.no_eval,

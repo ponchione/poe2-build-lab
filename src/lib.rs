@@ -1,4 +1,5 @@
 pub mod buildspec;
+pub mod character;
 pub mod cli;
 pub mod config;
 pub mod copilot;

@@ -9,6 +9,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value as JsonValue, json};
 
 use crate::buildspec::{BuildSpec, InputFormat, load_buildspec_input};
+use crate::character::{
+    CharacterListReport, CharacterUseReport, SnapshotDiffOptions, character_dir,
+    diff_snapshots_with_supervisor, get_active_character, list_characters, resolve_spec_target,
+    set_active_character, show_character, validate_slug as validate_character_slug,
+    ResolvedSpecTarget,
+};
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, ItemEvalOptions,
@@ -36,7 +42,7 @@ use crate::tree::{CheckTreeCliReport, PassiveGraph, WeaponSetSplitOptions, check
 
 use super::protocol::{CallToolResult, ToolDefinition};
 
-/// Canonical ordered list of all 15 MCP tools exposed by `poe2lab mcp` (M6.2 + F12).
+/// Canonical ordered list of all 19 MCP tools exposed by `poe2lab mcp` (M6.2 + F12 + M8).
 pub const TOOL_NAMES: &[&str] = &[
     "doctor",
     "query",
@@ -53,6 +59,10 @@ pub const TOOL_NAMES: &[&str] = &[
     "sensitivity",
     "synergy",
     "radar",
+    "character_list",
+    "character_show",
+    "character_use",
+    "snapshot_diff",
 ];
 
 /// Dispatch error separating JSON-RPC protocol/schema errors (`-32602`) from tool runtime errors
@@ -256,7 +266,10 @@ struct NodeToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EvalToolArgs {
-    input: String,
+    #[serde(default)]
+    input: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     #[serde(default)]
     milestone: Option<String>,
     #[serde(default)]
@@ -270,7 +283,10 @@ struct EvalToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckTreeToolArgs {
-    spec: String,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     #[serde(default)]
     milestone: Option<String>,
     #[serde(default)]
@@ -280,7 +296,10 @@ struct CheckTreeToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuditToolArgs {
-    spec: String,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     #[serde(default)]
     profile: Option<String>,
     #[serde(default)]
@@ -294,7 +313,10 @@ struct AuditToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExportToolArgs {
-    spec: String,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     #[serde(default)]
     out: Option<PathBuf>,
     #[serde(default)]
@@ -316,7 +338,10 @@ struct ExportToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ItemEvalToolArgs {
-    build: String,
+    #[serde(default)]
+    build: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     #[serde(default)]
     item: Option<PathBuf>,
     #[serde(default)]
@@ -334,7 +359,10 @@ struct ItemEvalToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeathLogToolArgs {
-    build: String,
+    #[serde(default)]
+    build: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     damage_type: String,
     kind: String,
     source: String,
@@ -361,7 +389,10 @@ struct DeathLogToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SolveTreeToolArgs {
-    spec: String,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     #[serde(default)]
     profile: Option<String>,
     #[serde(default)]
@@ -409,7 +440,10 @@ struct SolveTreeToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OptimizeToolArgs {
-    spec: String,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     #[serde(default)]
     seed: u64,
     #[serde(default)]
@@ -467,7 +501,10 @@ struct OptimizeToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SupportsToolArgs {
-    spec: String,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     #[serde(default = "default_group_1")]
     group: usize,
     #[serde(default)]
@@ -499,7 +536,10 @@ struct SupportsToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SensitivityToolArgs {
-    spec: String,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     #[serde(default)]
     milestone: Option<String>,
     #[serde(default)]
@@ -548,6 +588,41 @@ struct RadarToolArgs {
     timeout_secs: u64,
     #[serde(default)]
     db: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CharacterListToolArgs {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CharacterShowToolArgs {
+    #[serde(default)]
+    slug: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CharacterUseToolArgs {
+    slug: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotDiffToolArgs {
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    milestone: Option<String>,
+    #[serde(default)]
+    request_timeout_secs: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -633,14 +708,19 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "eval".to_string(),
-            description: "Evaluate a BuildSpec (.toml/.json), PoB2 XML (file or inline), or PoB2 share code against the persistent headless PathOfBuilding-PoE2 engine, returning full outputs, warnings, and coverage flags.".to_string(),
+            description: "Evaluate a BuildSpec (.toml/.json), PoB2 XML (file or inline), PoB2 share code, or character profile against the persistent headless PathOfBuilding-PoE2 engine, returning full outputs, warnings, and coverage flags.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "input": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
+                    },
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
                     },
                     "milestone": {
                         "type": "string",
@@ -663,7 +743,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Optional per-request worker RPC timeout override in seconds."
                     }
                 },
-                "required": ["input"],
                 "additionalProperties": false
             }),
         },
@@ -676,7 +755,12 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "spec": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
+                    },
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
                     },
                     "milestone": {
                         "type": "string",
@@ -688,7 +772,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Opt in to Rule 3 strict_ws_pool check (m <= max(0, level - 1 + E))."
                     }
                 },
-                "required": ["spec"],
                 "additionalProperties": false
             }),
         },
@@ -701,7 +784,12 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "spec": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
+                    },
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
                     },
                     "profile": {
                         "type": "string",
@@ -723,7 +811,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Optional per-request worker RPC timeout override in seconds."
                     }
                 },
-                "required": ["spec"],
                 "additionalProperties": false
             }),
         },
@@ -736,7 +823,12 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "spec": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
+                    },
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
                     },
                     "out": {
                         "type": "string",
@@ -776,7 +868,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Opt in to Rule 3 strict_ws_pool check when deriving milestone prefix trees."
                     }
                 },
-                "required": ["spec"],
                 "additionalProperties": false
             }),
         },
@@ -789,7 +880,12 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "build": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
+                    },
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
                     },
                     "item": {
                         "type": "string",
@@ -818,7 +914,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Optional per-request worker RPC timeout override in seconds."
                     }
                 },
-                "required": ["build"],
                 "additionalProperties": false
             }),
         },
@@ -831,7 +926,12 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "build": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
+                    },
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
                     },
                     "damage_type": {
                         "type": "string",
@@ -893,7 +993,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Optional per-request worker RPC timeout override in seconds."
                     }
                 },
-                "required": ["build", "damage_type", "kind", "source"],
+                "required": ["damage_type", "kind", "source"],
                 "additionalProperties": false
             }),
         },
@@ -906,7 +1006,12 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "spec": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
+                    },
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
                     },
                     "profile": {
                         "type": "string",
@@ -1016,7 +1121,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Optional per-request worker RPC timeout override in seconds."
                     }
                 },
-                "required": ["spec"],
                 "additionalProperties": false
             }),
         },
@@ -1029,7 +1133,12 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "spec": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
+                    },
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
                     },
                     "seed": {
                         "type": "integer",
@@ -1168,7 +1277,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Optional per-request worker RPC timeout override in seconds."
                     }
                 },
-                "required": ["spec"],
                 "additionalProperties": false
             }),
         },
@@ -1181,7 +1289,12 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "spec": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
+                    },
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
                     },
                     "group": {
                         "type": "integer",
@@ -1253,7 +1366,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Optional per-request worker RPC timeout override in seconds."
                     }
                 },
-                "required": ["spec"],
                 "additionalProperties": false
             }),
         },
@@ -1266,7 +1378,12 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "spec": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code."
+                        "description": "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active)."
+                    },
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
                     },
                     "milestone": {
                         "type": "string",
@@ -1300,7 +1417,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Optional per-request worker RPC timeout override in seconds."
                     }
                 },
-                "required": ["spec"],
                 "additionalProperties": false
             }),
         },
@@ -1384,6 +1500,84 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "character_list".to_string(),
+            description: "List isolated character workspaces under builds/<slug>/ along with the active character slug.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "include_archived": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include archived character workspaces."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "character_show".to_string(),
+            description: "Inspect a character workspace (character.toml metadata, active spec path, snapshot/death/loot counts). Defaults to POE2LAB_CHAR or builds/.active when slug is omitted.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "slug": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug (defaults to POE2LAB_CHAR or builds/.active)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "character_use".to_string(),
+            description: "Set the active character slug in builds/.active.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "slug": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Character slug to activate."
+                    }
+                },
+                "required": ["slug"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "snapshot_diff".to_string(),
+            description: "Evaluate two character specs/snapshots (defaulting to live vs planned) via the persistent PoB2 worker and return exact DPS, EHP, Max Hit, Spirit, Mana, passive node (resolved via PassiveGraph), gem, and item slot diffs.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "char": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active)."
+                    },
+                    "from": {
+                        "type": "string",
+                        "description": "Baseline endpoint (`live`, `planned`, snapshot ID, or build path; defaults to `live`)."
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Target endpoint (`planned`, `live`, snapshot ID, or build path; defaults to `planned`)."
+                    },
+                    "milestone": {
+                        "type": "string",
+                        "description": "Optional milestone override applied to both builds (act1, act3, act6, early-maps, endgame)."
+                    },
+                    "request_timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional per-request worker RPC timeout override in seconds."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -1457,35 +1651,69 @@ pub fn dispatch_tool(
             validate_weapon_set_opt(args.weapon_set)?;
             validate_positive_usize_opt(args.main_socket_group, "main_socket_group")?;
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
+            let target = resolve_mcp_build_target(
+                ctx.paths,
+                args.input.as_deref(),
+                args.char_slug.as_deref(),
+                "input",
+            )?;
             let opts = EvalOptions {
-                milestone: args.milestone,
+                milestone: args.milestone.or(target.default_milestone),
                 weapon_set: args.weapon_set,
                 main_socket_group: args.main_socket_group,
             };
             let report = ctx
                 .with_supervisor(args.request_timeout_secs, |paths, sup| {
-                    evaluate_with_supervisor(paths, sup, &args.input, &opts)
+                    evaluate_with_supervisor(paths, sup, &target.input, &opts)
                 })
                 .map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
         "check_tree" => {
             let args: CheckTreeToolArgs = parse_tool_args(name, args_value)?;
-            let report = execute_check_tree(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
+            let target = resolve_mcp_build_target(
+                ctx.paths,
+                args.spec.as_deref(),
+                args.char_slug.as_deref(),
+                "spec",
+            )?;
+            let report =
+                execute_check_tree(ctx, target, args).map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
         "audit" => {
             let args: AuditToolArgs = parse_tool_args(name, args_value)?;
             validate_profile_opt(args.profile.as_deref())?;
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let report = execute_audit(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
+            let target = resolve_mcp_build_target(
+                ctx.paths,
+                args.spec.as_deref(),
+                args.char_slug.as_deref(),
+                "spec",
+            )?;
+            let report =
+                execute_audit(ctx, target, args).map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
         "export" => {
             let args: ExportToolArgs = parse_tool_args(name, args_value)?;
+            let target = resolve_mcp_build_target(
+                ctx.paths,
+                args.spec.as_deref(),
+                args.char_slug.as_deref(),
+                "spec",
+            )?;
+            let default_out = match target.slug.as_deref() {
+                Some(slug) => Some(
+                    character_dir(ctx.paths, slug)
+                        .map_err(ToolDispatchError::ExecutionFailed)?
+                        .join("export"),
+                ),
+                None => None,
+            };
             let milestones = args.milestones.and_then(|v| (!v.is_empty()).then_some(v));
             let opts = ExportOptions {
-                out_dir: args.out,
+                out_dir: args.out.or(default_out),
                 milestones,
                 staging_mode: if args.unified_level_interval {
                     StagingMode::UnifiedLevelInterval
@@ -1498,23 +1726,24 @@ pub fn dispatch_tool(
                 link: args.link,
                 strict_ws_pool: args.strict_ws_pool,
             };
-            let report = run_export(ctx.paths, &args.spec, &opts)
+            let report = run_export(ctx.paths, &target.input, &opts)
                 .map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
         "item_eval" => {
             let args: ItemEvalToolArgs = parse_tool_args(name, args_value)?;
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let report = execute_item_eval(ctx, args)?;
+            let target = resolve_mcp_build_target(
+                ctx.paths,
+                args.build.as_deref(),
+                args.char_slug.as_deref(),
+                "build",
+            )?;
+            let report = execute_item_eval(ctx, target, args)?;
             serialize_tool_report(&report)
         }
         "death_log" => {
             let args: DeathLogToolArgs = parse_tool_args(name, args_value)?;
-            if args.build.trim().is_empty() {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'build' must not be empty".to_string(),
-                ));
-            }
             if args.source.trim().is_empty() {
                 return Err(ToolDispatchError::InvalidArguments(
                     "'source' must not be empty".to_string(),
@@ -1526,7 +1755,13 @@ pub fn dispatch_tool(
                 .map_err(|e| ToolDispatchError::InvalidArguments(e.to_string()))?;
             let kind = DeathDamageKind::from_str(&args.kind)
                 .map_err(|e| ToolDispatchError::InvalidArguments(e.to_string()))?;
-            let report = execute_death_log(ctx, args, damage_type, kind)
+            let target = resolve_mcp_build_target(
+                ctx.paths,
+                args.build.as_deref(),
+                args.char_slug.as_deref(),
+                "build",
+            )?;
+            let report = execute_death_log(ctx, target, args, damage_type, kind)
                 .map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
@@ -1536,8 +1771,14 @@ pub fn dispatch_tool(
             validate_benchmark_jewel_opt(args.benchmark_jewel.as_deref())?;
             validate_exploration_noise(args.exploration_noise)?;
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let report =
-                execute_solve_tree(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
+            let target = resolve_mcp_build_target(
+                ctx.paths,
+                args.spec.as_deref(),
+                args.char_slug.as_deref(),
+                "spec",
+            )?;
+            let report = execute_solve_tree(ctx, target, args)
+                .map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
         "optimize" => {
@@ -1546,7 +1787,14 @@ pub fn dispatch_tool(
             validate_benchmark_jewel_opt(args.benchmark_jewel.as_deref())?;
             validate_exploration_noise(args.exploration_noise)?;
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let report = execute_optimize(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
+            let target = resolve_mcp_build_target(
+                ctx.paths,
+                args.spec.as_deref(),
+                args.char_slug.as_deref(),
+                "spec",
+            )?;
+            let report =
+                execute_optimize(ctx, target, args).map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
         "supports" => {
@@ -1559,7 +1807,14 @@ pub fn dispatch_tool(
             validate_positive_usize_opt(args.replace_gem, "replace_gem")?;
             validate_weapon_set_opt(args.weapon_set)?;
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let report = execute_supports(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
+            let target = resolve_mcp_build_target(
+                ctx.paths,
+                args.spec.as_deref(),
+                args.char_slug.as_deref(),
+                "spec",
+            )?;
+            let report =
+                execute_supports(ctx, target, args).map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
         "sensitivity" => {
@@ -1567,8 +1822,14 @@ pub fn dispatch_tool(
             validate_weapon_set_opt(args.weapon_set)?;
             validate_positive_usize_opt(args.group, "group")?;
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let report =
-                execute_sensitivity(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
+            let target = resolve_mcp_build_target(
+                ctx.paths,
+                args.spec.as_deref(),
+                args.char_slug.as_deref(),
+                "spec",
+            )?;
+            let report = execute_sensitivity(ctx, target, args)
+                .map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
         "synergy" => {
@@ -1596,6 +1857,61 @@ pub fn dispatch_tool(
             let report = execute_radar(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
+        "character_list" => {
+            let args: CharacterListToolArgs = parse_tool_args(name, args_value)?;
+            let active_slug = get_active_character(ctx.paths)
+                .map_err(ToolDispatchError::ExecutionFailed)?;
+            let characters = list_characters(ctx.paths, args.include_archived)
+                .map_err(ToolDispatchError::ExecutionFailed)?;
+            serialize_tool_report(&CharacterListReport {
+                active_slug,
+                characters,
+            })
+        }
+        "character_show" => {
+            let args: CharacterShowToolArgs = parse_tool_args(name, args_value)?;
+            if let Some(slug) = args.slug.as_deref()
+                && let Err(err) = validate_character_slug(slug.trim())
+            {
+                return Err(ToolDispatchError::InvalidArguments(err.to_string()));
+            }
+            let report = show_character(ctx.paths, args.slug.as_deref())
+                .map_err(ToolDispatchError::ExecutionFailed)?;
+            serialize_tool_report(&report)
+        }
+        "character_use" => {
+            let args: CharacterUseToolArgs = parse_tool_args(name, args_value)?;
+            if let Err(err) = validate_character_slug(args.slug.trim()) {
+                return Err(ToolDispatchError::InvalidArguments(err.to_string()));
+            }
+            let profile = set_active_character(ctx.paths, args.slug.trim())
+                .map_err(ToolDispatchError::ExecutionFailed)?;
+            serialize_tool_report(&CharacterUseReport {
+                active_slug: profile.slug.clone(),
+                character: profile,
+            })
+        }
+        "snapshot_diff" => {
+            let args: SnapshotDiffToolArgs = parse_tool_args(name, args_value)?;
+            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
+            if let Some(ch) = args.char_slug.as_deref()
+                && let Err(err) = validate_character_slug(ch.trim())
+            {
+                return Err(ToolDispatchError::InvalidArguments(err.to_string()));
+            }
+            let opts = SnapshotDiffOptions {
+                char_slug: args.char_slug,
+                from: args.from,
+                to: args.to,
+                milestone: args.milestone,
+            };
+            let report = ctx
+                .with_supervisor_and_graph(args.request_timeout_secs, |paths, sup, graph| {
+                    diff_snapshots_with_supervisor(paths, sup, graph, &opts)
+                })
+                .map_err(ToolDispatchError::ExecutionFailed)?;
+            serialize_tool_report(&report)
+        }
         unknown => Err(ToolDispatchError::UnknownTool(unknown.to_string())),
     }
 }
@@ -1606,15 +1922,17 @@ pub fn dispatch_tool(
 
 fn execute_check_tree(
     ctx: &mut ToolExecutionContext<'_>,
+    target: ResolvedSpecTarget,
     args: CheckTreeToolArgs,
 ) -> Result<CheckTreeCliReport> {
     let paths = ctx.paths;
     let graph = ctx.ensure_graph()?;
+    let milestone = args.milestone.or(target.default_milestone);
     check_tree(
         paths,
         graph,
-        &args.spec,
-        args.milestone.as_deref(),
+        &target.input,
+        milestone.as_deref(),
         args.strict_ws_pool,
     )
 }
@@ -1645,9 +1963,13 @@ fn has_sibling_milestone_override(base_path: &Path, milestone: &str) -> bool {
 
 fn execute_audit(
     ctx: &mut ToolExecutionContext<'_>,
+    target: ResolvedSpecTarget,
     args: AuditToolArgs,
 ) -> Result<AuditReport> {
-    let mut loaded = load_buildspec_input(&args.spec, args.milestone.as_deref(), Some(ctx.paths))?;
+    let effective_milestone = args.milestone.or(target.default_milestone);
+    let effective_profile = args.profile.or(target.default_profile);
+    let mut loaded =
+        load_buildspec_input(&target.input, effective_milestone.as_deref(), Some(ctx.paths))?;
     let db = open_index_db(ctx.paths, None)?;
     let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
     let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
@@ -1657,7 +1979,7 @@ fn execute_audit(
     // Preserve the spec's original milestone when `args.milestone` was specified without a sibling
     // `<stem>.<m>.toml`/`.json` override so `audit_spec_with_supervisor` knows whether to
     // auto-derive an earlier-milestone prefix variant (matching `run_audit`, H15).
-    if let Some(req_milestone) = args.milestone.as_deref() {
+    if let Some(req_milestone) = effective_milestone.as_deref() {
         match loaded.format {
             InputFormat::BuildSpecToml | InputFormat::BuildSpecJson => {
                 let src_path = Path::new(&loaded.source);
@@ -1681,8 +2003,8 @@ fn execute_audit(
     }
 
     let opts = AuditOptions {
-        profile: args.profile,
-        milestone: args.milestone,
+        profile: effective_profile,
+        milestone: effective_milestone,
         strict_ws_pool: args.strict_ws_pool,
         skip_starter_gear: false,
     };
@@ -1707,6 +2029,7 @@ fn execute_audit(
 
 fn execute_item_eval(
     ctx: &mut ToolExecutionContext<'_>,
+    target: ResolvedSpecTarget,
     args: ItemEvalToolArgs,
 ) -> std::result::Result<crate::copilot::ItemEvalReport, ToolDispatchError> {
     let source_count = usize::from(args.item.is_some())
@@ -1738,11 +2061,11 @@ fn execute_item_eval(
 
     let opts = ItemEvalOptions {
         slot: args.slot,
-        milestone: args.milestone,
+        milestone: args.milestone.or(target.default_milestone),
     };
 
     ctx.with_supervisor(args.request_timeout_secs, |paths, sup| {
-        evaluate_item_with_supervisor(paths, sup, &args.build, &raw_item, item_source, &opts)
+        evaluate_item_with_supervisor(paths, sup, &target.input, &raw_item, item_source, &opts)
     })
     .map_err(ToolDispatchError::ExecutionFailed)
 }
@@ -1810,21 +2133,22 @@ fn death_log_needs_live_worker(paths: &WorkspacePaths, opts: &DeathLogOptions) -
 
 fn execute_death_log(
     ctx: &mut ToolExecutionContext<'_>,
+    target: ResolvedSpecTarget,
     args: DeathLogToolArgs,
     damage_type: DeathDamageType,
     kind: DeathDamageKind,
 ) -> Result<DeathLogReport> {
     let request_timeout_secs = args.request_timeout_secs;
     let opts = DeathLogOptions {
-        build_input: args.build,
+        build_input: target.input,
         damage_type,
         kind,
         source: args.source,
         area_mods: args.area_mods,
         notes: args.notes,
-        profile: args.profile,
-        milestone: args.milestone,
-        slug: args.slug,
+        profile: args.profile.or(target.default_profile),
+        milestone: args.milestone.or(target.default_milestone),
+        slug: args.slug.or(target.slug),
         audit_file: args.audit_file,
         log_file: args.log_file,
         no_eval: args.no_eval,
@@ -1862,9 +2186,13 @@ fn execute_radar(
 
 fn execute_solve_tree(
     ctx: &mut ToolExecutionContext<'_>,
+    target: ResolvedSpecTarget,
     args: SolveTreeToolArgs,
 ) -> Result<crate::optimizer::SolveTreeReport> {
-    let loaded = load_buildspec_input(&args.spec, args.milestone.as_deref(), Some(ctx.paths))?;
+    let effective_milestone = args.milestone.or(target.default_milestone);
+    let effective_profile = args.profile.or(target.default_profile);
+    let loaded =
+        load_buildspec_input(&target.input, effective_milestone.as_deref(), Some(ctx.paths))?;
     let db = open_index_db(ctx.paths, None)?;
     let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
     let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
@@ -1872,8 +2200,8 @@ fn execute_solve_tree(
     let starter_profiles = StarterGearProfileFile::load_from_workspace(ctx.paths)?;
 
     let opts = SolveTreeOptions {
-        profile: args.profile,
-        milestone: args.milestone,
+        profile: effective_profile,
+        milestone: effective_milestone,
         seed: args.seed,
         exploration_noise: args.exploration_noise,
         extra_required: args.extra_required,
@@ -1919,9 +2247,13 @@ fn execute_solve_tree(
 
 fn execute_optimize(
     ctx: &mut ToolExecutionContext<'_>,
+    target: ResolvedSpecTarget,
     args: OptimizeToolArgs,
 ) -> Result<crate::optimizer::OptimizeReport> {
-    let loaded = load_buildspec_input(&args.spec, args.milestone.as_deref(), Some(ctx.paths))?;
+    let effective_milestone = args.milestone.or(target.default_milestone);
+    let effective_profile = args.profile.or(target.default_profile);
+    let loaded =
+        load_buildspec_input(&target.input, effective_milestone.as_deref(), Some(ctx.paths))?;
     let db = open_index_db(ctx.paths, None)?;
     let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
     let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
@@ -1942,8 +2274,8 @@ fn execute_optimize(
     };
 
     let opts = OptimizeOptions {
-        profile: args.profile,
-        milestone: args.milestone,
+        profile: effective_profile,
+        milestone: effective_milestone,
         seed: args.seed,
         exploration_noise: args.exploration_noise,
         extra_required: args.extra_required,
@@ -1990,15 +2322,18 @@ fn execute_optimize(
 
 fn execute_supports(
     ctx: &mut ToolExecutionContext<'_>,
+    target: ResolvedSpecTarget,
     args: SupportsToolArgs,
 ) -> Result<crate::optimizer::SupportsServiceReport> {
-    let loaded = load_buildspec_input(&args.spec, args.milestone.as_deref(), Some(ctx.paths))?;
+    let effective_milestone = args.milestone.or(target.default_milestone);
+    let loaded =
+        load_buildspec_input(&target.input, effective_milestone.as_deref(), Some(ctx.paths))?;
     let db = open_index_db(ctx.paths, None)?;
     let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
     let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
 
     let opts = SupportRankOptions {
-        milestone: args.milestone,
+        milestone: effective_milestone,
         group_index: args.group,
         replace_gem_index: args.replace_gem,
         weapon_set: args.weapon_set,
@@ -2033,14 +2368,17 @@ fn execute_supports(
 
 fn execute_sensitivity(
     ctx: &mut ToolExecutionContext<'_>,
+    target: ResolvedSpecTarget,
     args: SensitivityToolArgs,
 ) -> Result<crate::optimizer::SensitivityServiceReport> {
-    let loaded = load_buildspec_input(&args.spec, args.milestone.as_deref(), Some(ctx.paths))?;
+    let effective_milestone = args.milestone.or(target.default_milestone);
+    let loaded =
+        load_buildspec_input(&target.input, effective_milestone.as_deref(), Some(ctx.paths))?;
     let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
     let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
 
     let opts = SensitivityOptions {
-        milestone: args.milestone,
+        milestone: effective_milestone,
         weapon_set: args.weapon_set,
         main_socket_group: args.group,
         use_full_dps: args.use_full_dps,
@@ -2060,6 +2398,32 @@ fn execute_sensitivity(
             &opts,
         )
     })
+}
+
+fn resolve_mcp_build_target(
+    paths: &WorkspacePaths,
+    explicit: Option<&str>,
+    char_slug: Option<&str>,
+    explicit_field: &str,
+) -> std::result::Result<ResolvedSpecTarget, ToolDispatchError> {
+    if explicit.is_some() && char_slug.is_some() {
+        return Err(ToolDispatchError::InvalidArguments(format!(
+            "cannot specify both '{explicit_field}' and 'char'"
+        )));
+    }
+    if let Some(raw) = explicit
+        && raw.trim().is_empty()
+    {
+        return Err(ToolDispatchError::InvalidArguments(format!(
+            "'{explicit_field}' must not be empty"
+        )));
+    }
+    if let Some(ch) = char_slug
+        && let Err(err) = validate_character_slug(ch.trim())
+    {
+        return Err(ToolDispatchError::InvalidArguments(err.to_string()));
+    }
+    resolve_spec_target(paths, explicit, char_slug).map_err(ToolDispatchError::ExecutionFailed)
 }
 
 // ---------------------------------------------------------------------------

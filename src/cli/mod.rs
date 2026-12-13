@@ -1,4 +1,5 @@
 mod audit;
+mod character;
 mod copilot;
 mod eval;
 mod export;
@@ -7,8 +8,10 @@ mod mcp;
 mod optimize;
 mod query;
 mod regress;
+mod snapshot;
 mod synergy;
 mod tree;
+mod watch;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -75,6 +78,12 @@ pub enum Commands {
     Synergy(synergy::SynergyArgs),
     /// Check Softcore Trade build popularity & exchange pricing via optional poe.ninja client with clean offline fallback (§6.11, Q11)
     Radar(synergy::RadarArgs),
+    /// Manage isolated multi-character workspaces under builds/<slug>/ (§6.12)
+    Char(character::CharArgs),
+    /// Save, list, and diff immutable character build snapshots (§6.12)
+    Snapshot(snapshot::SnapshotArgs),
+    /// Watch Windows clipboard (or --from-dir) for PoE 2 items and log upgrades to loot_evals.jsonl (§6.12)
+    Watch(watch::WatchArgs),
     /// Run a thin local stdio MCP JSON-RPC 2.0 server wrapping poe2lab services with one persistent PoB2 worker (§6.11)
     Mcp(mcp::McpArgs),
 }
@@ -111,6 +120,9 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Sensitivity(args) => optimize::run_sensitivity_cli(&paths, args, cli.json),
         Commands::Synergy(args) => synergy::run_synergy(&paths, args, cli.json),
         Commands::Radar(args) => synergy::run_radar_cli(&paths, args, cli.json),
+        Commands::Char(args) => character::run(&paths, args, cli.json),
+        Commands::Snapshot(args) => snapshot::run(&paths, args, cli.json),
+        Commands::Watch(args) => watch::run(&paths, args, cli.json),
         Commands::Mcp(args) => mcp::run(&paths, args),
     }
 }

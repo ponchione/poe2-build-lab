@@ -4,13 +4,19 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Args;
 
+use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::eval::{EvalOptions, EvalReport, evaluate_input};
 
 #[derive(Debug, Args)]
 pub struct EvalArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    pub input: String,
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
+    pub input: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
 
     /// Milestone checkpoint context (act1, act3, act6, early-maps, endgame)
     #[arg(long)]
@@ -34,14 +40,15 @@ pub struct EvalArgs {
 }
 
 pub fn run(paths: &WorkspacePaths, args: EvalArgs, json_output: bool) -> Result<ExitCode> {
+    let target = resolve_spec_target(paths, args.input.as_deref(), args.char_slug.as_deref())?;
     let opts = EvalOptions {
-        milestone: args.milestone,
+        milestone: args.milestone.or(target.default_milestone),
         weapon_set: args.weapon_set,
         main_socket_group: args.main_socket_group.map(|v| v as usize),
     };
     let report = evaluate_input(
         paths,
-        &args.input,
+        &target.input,
         &opts,
         Duration::from_secs(args.boot_timeout_secs),
         Duration::from_secs(args.request_timeout_secs),

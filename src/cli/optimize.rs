@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 
+use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::copilot::MetricDelta;
 use crate::guardrails::FindingSeverity;
@@ -89,7 +90,12 @@ pub fn parse_exploration_noise(s: &str) -> std::result::Result<f64, String> {
 #[derive(Debug, Args)]
 pub struct SolveTreeArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    pub spec: String,
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
+    pub spec: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
 
     /// Guardrail profile (balanced, relaxed, active). Defaults to spec.meta.profile or balanced.
     #[arg(long, value_parser = ["balanced", "relaxed", "active"])]
@@ -187,7 +193,12 @@ pub struct SolveTreeArgs {
 #[derive(Debug, Args)]
 pub struct OptimizeArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    pub spec: String,
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
+    pub spec: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
 
     /// Deterministic RNG seed (recorded in output)
     #[arg(long, default_value_t = 0)]
@@ -305,7 +316,12 @@ pub struct OptimizeArgs {
 #[derive(Debug, Args)]
 pub struct SupportsArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    pub spec: String,
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
+    pub spec: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
 
     /// 1-based socket group index in spec.skills to rank supports for
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
@@ -367,7 +383,12 @@ pub struct SupportsArgs {
 #[derive(Debug, Args)]
 pub struct SensitivityArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    pub spec: String,
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
+    pub spec: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
 
     /// Milestone checkpoint context (act1, act3, act6, early-maps, endgame)
     #[arg(long)]
@@ -403,9 +424,10 @@ pub fn run_solve_tree_cli(
     args: SolveTreeArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
+    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
     let opts = SolveTreeOptions {
-        profile: args.profile,
-        milestone: args.milestone,
+        profile: args.profile.or(target.default_profile),
+        milestone: args.milestone.or(target.default_milestone),
         seed: args.seed,
         exploration_noise: args.exploration_noise,
         extra_required: args.extra_required,
@@ -433,7 +455,7 @@ pub fn run_solve_tree_cli(
 
     let report = run_solve_tree(
         paths,
-        &args.spec,
+        &target.input,
         &opts,
         Duration::from_secs(args.boot_timeout_secs),
         Duration::from_secs(args.request_timeout_secs),
@@ -457,6 +479,7 @@ pub fn run_optimize_cli(
     args: OptimizeArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
+    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
     let strict_ws_pool = args.strict_ws_pool && !args.no_strict_ws_pool;
     let ws_opts = WeaponSetSplitOptions {
         max_rounds: args.ws_max_rounds,
@@ -472,8 +495,8 @@ pub fn run_optimize_cli(
     };
 
     let opts = OptimizeOptions {
-        profile: args.profile,
-        milestone: args.milestone,
+        profile: args.profile.or(target.default_profile),
+        milestone: args.milestone.or(target.default_milestone),
         seed: args.seed,
         exploration_noise: args.exploration_noise,
         extra_required: args.extra_required,
@@ -502,7 +525,7 @@ pub fn run_optimize_cli(
 
     let report = run_optimize(
         paths,
-        &args.spec,
+        &target.input,
         &opts,
         Duration::from_secs(args.boot_timeout_secs),
         Duration::from_secs(args.request_timeout_secs),
@@ -526,8 +549,9 @@ pub fn run_supports_cli(
     args: SupportsArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
+    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
     let opts = SupportRankOptions {
-        milestone: args.milestone,
+        milestone: args.milestone.or(target.default_milestone),
         group_index: args.group as usize,
         replace_gem_index: args.replace_gem.map(|v| v as usize),
         weapon_set: args.weapon_set,
@@ -547,7 +571,7 @@ pub fn run_supports_cli(
 
     let report = run_supports_service(
         paths,
-        &args.spec,
+        &target.input,
         &opts,
         Duration::from_secs(args.boot_timeout_secs),
         Duration::from_secs(args.request_timeout_secs),
@@ -567,8 +591,9 @@ pub fn run_sensitivity_cli(
     args: SensitivityArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
+    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
     let opts = SensitivityOptions {
-        milestone: args.milestone,
+        milestone: args.milestone.or(target.default_milestone),
         weapon_set: args.weapon_set,
         main_socket_group: args.group.map(|v| v as usize),
         use_full_dps: !args.no_full_dps,
@@ -578,7 +603,7 @@ pub fn run_sensitivity_cli(
 
     let report = run_sensitivity_service(
         paths,
-        &args.spec,
+        &target.input,
         &opts,
         Duration::from_secs(args.boot_timeout_secs),
         Duration::from_secs(args.request_timeout_secs),
