@@ -10,8 +10,7 @@ use poe2lab::buildspec::{
 };
 use poe2lab::config::WorkspacePaths;
 use poe2lab::db::{
-    CoverageOverallStatus, IndexDb, NodeInspection, QueryOptions, QueryResponse,
-    summarize_coverage,
+    CoverageOverallStatus, IndexDb, NodeInspection, QueryOptions, QueryResponse, summarize_coverage,
 };
 use poe2lab::ingest::{IngestOptions, IngestReport, run_ingest};
 use poe2lab::pob::{AppliedStateReport, PassiveCoverage, PobSupervisor};
@@ -112,7 +111,10 @@ fn m2_ingest_reproducible_and_exact_spec_2_3_counts() {
     assert_eq!(meta1["luautf8_rev"], lock.luautf8.rev);
 
     assert_eq!(first.report.counts.passives, report_2.counts.passives);
-    assert_eq!(first.report.counts.passive_edges, report_2.counts.passive_edges);
+    assert_eq!(
+        first.report.counts.passive_edges,
+        report_2.counts.passive_edges
+    );
     assert_eq!(
         db1.count_entities_by_kind().expect("kinds1"),
         db2.count_entities_by_kind().expect("kinds2")
@@ -142,13 +144,15 @@ fn m2_ingest_reproducible_and_exact_spec_2_3_counts() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(edges1, edges2, "passive_edges must be byte-for-byte reproducible");
+    assert_eq!(
+        edges1, edges2,
+        "passive_edges must be byte-for-byte reproducible"
+    );
 
     // 2. Direct SQL verification of every §2.3 passive tree & graph count.
     let conn = db1.connection();
     let sql_count = |sql: &str| -> usize {
-        conn.query_row(sql, [], |r| r.get::<_, i64>(0))
-            .expect(sql) as usize
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0)).expect(sql) as usize
     };
 
     assert_eq!(
@@ -332,7 +336,9 @@ fn m2_ingest_reproducible_and_exact_spec_2_3_counts() {
         )
         .unwrap();
     let qrows = qstmt
-        .query_map([], |r| Ok((r.get::<_, Option<u32>>(0)?, r.get::<_, u32>(1)?)))
+        .query_map([], |r| {
+            Ok((r.get::<_, Option<u32>>(0)?, r.get::<_, u32>(1)?))
+        })
         .unwrap();
     for row in qrows {
         let (act_opt, pts) = row.unwrap();
@@ -487,7 +493,12 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
     );
     // Neighbors of 63064 (30634, 65437) must also show their Shadow-overridden names ("Evasion").
     assert_eq!(from_shadows.neighbors.len(), 2);
-    assert!(from_shadows.neighbors.iter().all(|n| n.name == "Evasion" && n.scope == "Shadow"));
+    assert!(
+        from_shadows
+            .neighbors
+            .iter()
+            .all(|n| n.name == "Evasion" && n.scope == "Shadow")
+    );
 
     // Looking up by Shadow-only override name works both with and without `--class Shadow`.
     let by_ov_name_scoped = db
@@ -530,7 +541,9 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
     );
 
     // Special passive fields: anoint recipe, unlockConstraint, variants, weapon-set grant.
-    let fast_toxins = db.inspect_node("Fast Acting Toxins", None).expect("node 55");
+    let fast_toxins = db
+        .inspect_node("Fast Acting Toxins", None)
+        .expect("node 55");
     assert_eq!(fast_toxins.node_id, 55);
     assert_eq!(
         fast_toxins.anoint_recipe,
@@ -558,12 +571,22 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
     let grand_heist = db.inspect_node("42151", None).expect("node 42151");
     assert!(grand_heist.flags.is_multiple_choice_variant);
     assert_eq!(grand_heist.variants.len(), 3);
-    assert!(grand_heist.variants.iter().any(|v| v.effect_id == 15108
-        && v.coverage_status == CoverageOverallStatus::None));
-    assert!(grand_heist.variants.iter().any(|v| v.effect_id == 42117
-        && v.coverage_status == CoverageOverallStatus::Full));
+    assert!(
+        grand_heist
+            .variants
+            .iter()
+            .any(|v| v.effect_id == 15108 && v.coverage_status == CoverageOverallStatus::None)
+    );
+    assert!(
+        grand_heist
+            .variants
+            .iter()
+            .any(|v| v.effect_id == 42117 && v.coverage_status == CoverageOverallStatus::Full)
+    );
 
-    let manifold = db.inspect_node("Manifold Master", Some("Duelist")).expect("50042");
+    let manifold = db
+        .inspect_node("Manifold Master", Some("Duelist"))
+        .expect("50042");
     assert_eq!(manifold.node_id, 50042);
     assert_eq!(manifold.weapon_passive_points_granted, Some(6));
     assert_eq!(manifold.passive_points_granted, Some(-6));
@@ -589,12 +612,7 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
 /// Shortest-path BFS over `passive_edges` staying inside either the main tree (`asc_filter = None`)
 /// or a single ascendancy (`asc_filter = Some("Shadow1")`), skipping gated/variant/choice nodes
 /// unless explicitly targeted.
-fn bfs_path_in_db(
-    db: &IndexDb,
-    start: u32,
-    target: u32,
-    asc_filter: Option<&str>,
-) -> Vec<u32> {
+fn bfs_path_in_db(db: &IndexDb, start: u32, target: u32, asc_filter: Option<&str>) -> Vec<u32> {
     if start == target {
         return vec![start];
     }
@@ -691,7 +709,11 @@ fn build_connected_spec(
 
     BuildSpec {
         meta: MetaSpec {
-            slug: format!("m2-cov-{}-{}", class_name.to_lowercase(), asc_id.to_lowercase()),
+            slug: format!(
+                "m2-cov-{}-{}",
+                class_name.to_lowercase(),
+                asc_id.to_lowercase()
+            ),
             milestone: "endgame".to_string(),
             profile: "balanced".to_string(),
             ..Default::default()
@@ -921,7 +943,9 @@ fn m2_coverage_table_agrees_with_pob2_worker_runtime_flags() {
         44683,
         "Shadow1",
         5162,
-        &[55208, 56349, 34497, 25520, 14793, 44914, 62431, 56893, 63064, 34168, 36479, 7344],
+        &[
+            55208, 56349, 34497, 25520, 14793, 44914, 62431, 56893, 63064, 34168, 36479, 7344,
+        ],
         &[19530, 12799, 1053, 63282],
     );
     let xml1 = buildspec_to_xml(&shadow_assassin, &ctx_endgame).expect("render shadow1 xml");
@@ -982,7 +1006,9 @@ fn m2_coverage_table_agrees_with_pob2_worker_runtime_flags() {
         50986,
         "Duelist2",
         39383,
-        &[9085, 28492, 33420, 14540, 20827, 64327, 11037, 41210, 44605, 44836, 56910],
+        &[
+            9085, 28492, 33420, 14540, 20827, 64327, 11037, 41210, 44605, 44836, 56910,
+        ],
         &[7040, 39210, 14460, 60095],
     );
     let xml4 = buildspec_to_xml(&duelist_knight, &ctx_endgame).expect("render duelist2 xml");
@@ -1204,7 +1230,12 @@ fn m2_fixed_fts5_query_assertions() {
         )
         .expect("mod query");
     assert_eq!(mod_resp.hits.len(), 5);
-    assert!(mod_resp.hits.iter().all(|h| h.kind == "mod" && h.scope == "Item"));
+    assert!(
+        mod_resp
+            .hits
+            .iter()
+            .all(|h| h.kind == "mod" && h.scope == "Item")
+    );
     assert!(
         mod_resp
             .hits
@@ -1214,7 +1245,10 @@ fn m2_fixed_fts5_query_assertions() {
 
     // Exact ID lookup via `query` works for both numeric passive IDs and gem metadata IDs.
     let by_gem_id = db
-        .query("Metadata/Items/Gem/SkillGemFireball", &QueryOptions::default())
+        .query(
+            "Metadata/Items/Gem/SkillGemFireball",
+            &QueryOptions::default(),
+        )
         .expect("exact gem id query");
     assert_eq!(by_gem_id.hits[0].id, "Metadata/Items/Gem/SkillGemFireball");
     assert_eq!(by_gem_id.hits[0].kind, "gem");
@@ -1486,7 +1520,10 @@ fn m2_f3_c6_m6_h18_multi_effect_gems_q20_and_minion_trigger_fields() {
         blade.coverage_lines
     );
     assert!(
-        blade.stats.iter().any(|s| s.contains("Engulfed in Darkness")),
+        blade
+            .stats
+            .iter()
+            .any(|s| s.contains("Engulfed in Darkness")),
         "expected Grasp of Darkness description/stats on Blade of Night: {:?}",
         blade.stats
     );
@@ -1520,12 +1557,16 @@ fn m2_f3_c6_m6_h18_multi_effect_gems_q20_and_minion_trigger_fields() {
         "C6/M6: Armour Piercing Rounds must include Q20 unmapped Armour Break stat"
     );
     assert!(
-        apr.stats.iter().any(|s| s.contains("Hits Break") && s.contains("Armour")),
+        apr.stats
+            .iter()
+            .any(|s| s.contains("Hits Break") && s.contains("Armour")),
         "C6: Armour Piercing Rounds must surface Projectile stat_set lines: {:?}",
         apr.stats
     );
     assert!(
-        apr.stats.iter().any(|s| s.contains("Bolts loaded per clip")),
+        apr.stats
+            .iter()
+            .any(|s| s.contains("Bolts loaded per clip")),
         "C6: Armour Piercing Rounds must retain Ammunition stat_set lines: {:?}",
         apr.stats
     );
@@ -1859,7 +1900,11 @@ fn m2_f3_h11_m7_unique_buff_lines_multi_variants_and_exclusive_mods() {
 
     // 3. M7: `Exclusive` item mods (6,427) are ingested and searchable under scope `Exclusive`.
     assert_eq!(
-        shared_index().report.counts.mods_by_category.get("Exclusive"),
+        shared_index()
+            .report
+            .counts
+            .mods_by_category
+            .get("Exclusive"),
         Some(&6_427),
         "M7: expected 6,427 Exclusive mods"
     );
@@ -2216,5 +2261,113 @@ status = "full"
     assert!(
         schema_err.contains("schema_version") && schema_err.contains("999"),
         "expected schema_version mismatch error, got: {schema_err}"
+    );
+}
+
+#[test]
+fn m2_fts5_fire_query_ranks_real_entities_ahead_of_mastery_placeholders() {
+    let db = open_shared_db();
+
+    let fire_resp = db
+        .query(
+            "fire",
+            &QueryOptions {
+                kind: None,
+                scope: None,
+                limit: 20,
+            },
+        )
+        .expect("query fire without kind filter");
+    assert_eq!(fire_resp.hits.len(), 20);
+
+    let is_statless_mastery_passive = |h: &poe2lab::db::QueryHit| {
+        h.kind == "passive" && h.tags.iter().any(|t| t == "mastery") && h.stats.is_empty()
+    };
+
+    assert!(
+        !fire_resp.hits.iter().any(is_statless_mastery_passive),
+        "unfiltered 'fire' query must not be flooded by stat-less Fire Mastery placeholders: {:?}",
+        fire_resp
+            .hits
+            .iter()
+            .map(|h| (&h.kind, &h.name, &h.tags, h.stats.len()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        fire_resp.hits.iter().all(|h| !h.stats.is_empty()),
+        "top 'fire' hits should be stat-bearing entities: {:?}",
+        fire_resp
+            .hits
+            .iter()
+            .map(|h| (&h.kind, &h.name, h.stats.len()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        fire_resp.hits.iter().any(|h| h.kind == "gem"),
+        "top 'fire' hits should include Fire gems: {:?}",
+        fire_resp
+            .hits
+            .iter()
+            .map(|h| (&h.kind, &h.name))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        fire_resp.hits.iter().any(|h| h.kind == "support"),
+        "top 'fire' hits should include Fire supports: {:?}",
+        fire_resp
+            .hits
+            .iter()
+            .map(|h| (&h.kind, &h.name))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        fire_resp.hits.iter().any(|h| h.kind == "unique"),
+        "top 'fire' hits should include Fire uniques: {:?}",
+        fire_resp
+            .hits
+            .iter()
+            .map(|h| (&h.kind, &h.name))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        fire_resp.hits.iter().any(|h| {
+            h.kind == "passive"
+                && !h.stats.is_empty()
+                && h.tags.iter().any(|t| t == "notable" || t == "keystone")
+        }),
+        "top 'fire' hits should include stat-bearing Fire notables or keystones: {:?}",
+        fire_resp
+            .hits
+            .iter()
+            .map(|h| (&h.kind, &h.name, &h.tags))
+            .collect::<Vec<_>>()
+    );
+
+    let mastery_resp = db
+        .query(
+            "fire mastery",
+            &QueryOptions {
+                kind: None,
+                scope: None,
+                limit: 20,
+            },
+        )
+        .expect("explicit fire mastery query");
+    assert!(!mastery_resp.hits.is_empty());
+    assert_eq!(
+        mastery_resp.hits[0].kind,
+        "support",
+        "real Fire Mastery support gem must rank ahead of stat-less mastery placeholders: {:?}",
+        mastery_resp
+            .hits
+            .iter()
+            .take(5)
+            .map(|h| (&h.kind, &h.name))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(mastery_resp.hits[0].name, "Fire Mastery");
+    assert!(
+        mastery_resp.hits.iter().any(is_statless_mastery_passive),
+        "explicit 'fire mastery' query should still surface mastery passive nodes below real entities"
     );
 }
