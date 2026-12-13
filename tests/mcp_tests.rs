@@ -287,7 +287,7 @@ fn mcp_stdio_handshake_tools_list_and_error_handling() {
     assert!(ping.get("error").is_none());
     assert_eq!(ping["result"], json!({}));
 
-    // 3. `tools/list` exposes all 15 tools (13 M6.2 + death_log + radar) with strict JSON Schemas.
+    // 3. `tools/list` exposes all 19 tools (13 M6.2 + death_log + radar + 4 M8 character/snapshot) with strict JSON Schemas.
     let list_resp = client.request("tools/list", json!({}));
     assert!(list_resp.get("error").is_none());
     let tools = list_resp["result"]["tools"]
@@ -298,11 +298,11 @@ fn mcp_stdio_handshake_tools_list_and_error_handling() {
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
     assert_eq!(listed_names, TOOL_NAMES);
-    assert_eq!(listed_names.len(), 15);
+    assert_eq!(listed_names.len(), 19);
     assert_eq!(
         listed_names.iter().copied().collect::<BTreeSet<_>>().len(),
-        15,
-        "all 15 tool names must be unique"
+        19,
+        "all 19 tool names must be unique"
     );
 
     for tool in tools {

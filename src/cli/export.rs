@@ -4,13 +4,19 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Args;
 
+use crate::character::{character_dir, resolve_spec_target};
 use crate::config::WorkspacePaths;
 use crate::export::{ExportOptions, ExportReport, StagingMode, run_export_with_legality};
 
 #[derive(Debug, Args)]
 pub struct ExportArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    pub spec: String,
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
+    pub spec: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
 
     /// Override output directory (defaults to builds/<slug>/export/)
     #[arg(long)]
@@ -54,8 +60,13 @@ pub struct ExportArgs {
 }
 
 pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Result<ExitCode> {
+    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
+    let default_out = match target.slug.as_deref() {
+        Some(slug) => Some(character_dir(paths, slug)?.join("export")),
+        None => None,
+    };
     let opts = ExportOptions {
-        out_dir: args.out,
+        out_dir: args.out.or(default_out),
         milestones: if args.milestones.is_empty() {
             None
         } else {
@@ -73,7 +84,7 @@ pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Resul
         strict_ws_pool: args.strict_ws_pool && !args.no_strict_ws_pool,
     };
 
-    let report = run_export_with_legality(paths, &args.spec, &opts, args.allow_illegal)?;
+    let report = run_export_with_legality(paths, &target.input, &opts, args.allow_illegal)?;
 
     if json_output {
         println!("{}", serde_json::to_string_pretty(&report)?);

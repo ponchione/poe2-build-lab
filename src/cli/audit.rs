@@ -4,13 +4,19 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Args;
 
+use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::guardrails::{AuditOptions, AuditReport, FindingSeverity, run_audit};
 
 #[derive(Debug, Args)]
 pub struct AuditArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    pub spec: String,
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
+    pub spec: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
 
     /// Guardrail profile (balanced, relaxed, active). Defaults to spec.meta.profile or balanced.
     #[arg(long, value_parser = ["balanced", "relaxed", "active"])]
@@ -35,16 +41,17 @@ pub struct AuditArgs {
 }
 
 pub fn run(paths: &WorkspacePaths, args: AuditArgs, json_output: bool) -> Result<ExitCode> {
+    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
     let opts = AuditOptions {
-        profile: args.profile,
-        milestone: args.milestone,
+        profile: args.profile.or(target.default_profile),
+        milestone: args.milestone.or(target.default_milestone),
         strict_ws_pool: !args.no_strict_ws_pool,
         skip_starter_gear: false,
     };
 
     let report = run_audit(
         paths,
-        &args.spec,
+        &target.input,
         &opts,
         Duration::from_secs(args.boot_timeout_secs),
         Duration::from_secs(args.request_timeout_secs),

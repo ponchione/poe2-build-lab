@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Args;
 
+use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::tree::{PassiveGraph, check_tree};
 
@@ -11,7 +12,12 @@ pub use crate::tree::CheckTreeCliReport;
 #[derive(Debug, Args)]
 pub struct CheckTreeArgs {
     /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    pub spec: String,
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
+    pub spec: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
 
     /// Milestone checkpoint context (act1, act3, act6, early-maps, endgame).
     /// Defaults to spec.meta.milestone (or endgame for raw XML / share codes).
@@ -32,13 +38,15 @@ pub fn run_check_tree(
     args: CheckTreeArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
+    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
+    let milestone = args.milestone.or(target.default_milestone);
     let graph = PassiveGraph::load_from_workspace(paths)?;
     let strict_ws_pool = args.strict_ws_pool && !args.no_strict_ws_pool;
     let cli_report = check_tree(
         paths,
         &graph,
-        &args.spec,
-        args.milestone.as_deref(),
+        &target.input,
+        milestone.as_deref(),
         strict_ws_pool,
     )?;
     let legal = cli_report.report.legal;
