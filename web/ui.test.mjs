@@ -47,6 +47,14 @@ import {
   resolveSkillSpriteLookupKeys,
 } from './tree-sprite-spec.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
+import { isEditableTarget } from './app.js';
+import { formatAscendancyName, formatCharacterOptionLabel } from './panels/header.js';
+import {
+  extractGearCardModLines,
+  formatSkillRole,
+  formatWeaponSetsLabel,
+} from './panels/skills_gear.js';
+import { formatCountLabel, formatMaxHitRatioMeta, mountStatsPanel } from './panels/stats.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -491,4 +499,115 @@ test('Official tree sprite spec & offline base64 atlas store resolve frames, ico
       { isOffline: false }
     ).includes('background-witch')
   );
+});
+
+test('Panel formatting helpers: human ascendancy names, skill roles, weapon sets, gear mod stripping, pluralization, and Pass 0 blocked state', () => {
+  assert.equal(formatAscendancyName('Sorceress3', 'Sorceress'), 'Disciple of Varashta');
+  assert.equal(formatAscendancyName('Witch2', 'Witch'), 'Blood Mage');
+  assert.equal(formatAscendancyName('Witch3b'), 'Abyssal Lich');
+  assert.equal(formatAscendancyName(''), '');
+
+  const sorcLabel = formatCharacterOptionLabel({
+    slug: 'sorc-varashta',
+    display_name: 'Zero-Djinn Varashta Cannon',
+    class: 'Sorceress',
+    ascendancy: 'Sorceress3',
+    current_level: 16,
+  });
+  assert.ok(sorcLabel.includes('Disciple of Varashta'));
+  assert.ok(sorcLabel.includes('Lv16'));
+  assert.equal(sorcLabel.includes('Sorceress3'), false);
+
+  const baseLabel = formatCharacterOptionLabel({
+    slug: 'new-witch',
+    class: 'Witch',
+    ascendancy: '',
+    current_level: 1,
+  });
+  assert.equal(baseLabel, 'new-witch (Lv1 · Witch)');
+
+  assert.equal(formatSkillRole('CLEAR_PRIMARY'), 'Clear');
+  assert.equal(formatSkillRole('BOSS'), 'Boss');
+  assert.equal(formatSkillRole('MAINTENANCE_BUFF'), 'Buff');
+  assert.equal(formatSkillRole('maintenance_buff:10s'), 'Buff');
+  assert.equal(formatSkillRole('DEBUFF'), 'Debuff');
+  assert.equal(formatSkillRole('UTILITY'), 'Utility');
+  assert.equal(formatWeaponSetsLabel([1]), 'WS 1');
+  assert.equal(formatWeaponSetsLabel([1, 2]), 'WS 1+2');
+
+  const rawItem = [
+    'Item Class: Wands',
+    'Rarity: RARE',
+    'Ember Rod',
+    'Dueling Wand',
+    'Quality: 20',
+    'LevelReq: 61',
+    'Sockets: S S',
+    'Implicits: 1',
+    '--------',
+    '{tags:caster}+72% increased Spell Damage',
+    '+3 to Level of all Fire Spell Skills',
+  ].join('\n');
+  assert.deepEqual(extractGearCardModLines(rawItem), [
+    '+72% increased Spell Damage',
+    '+3 to Level of all Fire Spell Skills',
+  ]);
+
+  assert.equal(formatCountLabel(1, 'claim'), '1 claim');
+  assert.equal(formatCountLabel(0, 'claim'), '0 claims');
+  assert.equal(formatCountLabel(3, 'claim'), '3 claims');
+  assert.equal(formatCountLabel(1, 'affix', 'affixes'), '1 affix');
+  assert.equal(formatCountLabel(4, 'affix', 'affixes'), '4 affixes');
+
+  const ratioMeta = formatMaxHitRatioMeta({
+    damage_type: 'physical',
+    max_hit_to_enemy_damage_ratio: 3.39,
+    enemy_damage: 3200,
+  });
+  assert.equal(ratioMeta.label, '3.39× vs hit');
+  assert.ok(ratioMeta.title.includes('3.39×'));
+  assert.ok(ratioMeta.title.includes('3,200'));
+
+  const statsBox = { innerHTML: '' };
+  const statsPanel = mountStatsPanel(statsBox);
+  statsPanel.render(mockFixture.overview);
+  assert.ok(statsBox.innerHTML.includes('1 claim'));
+  assert.equal(statsBox.innerHTML.includes('1 claims'), false);
+  assert.ok(statsBox.innerHTML.includes('3.39× vs hit'));
+
+  const pass0FailOverview = {
+    ...mockFixture.overview,
+    audit: {
+      passed: false,
+      engine_unverified: false,
+      profile: 'balanced',
+      milestone: 'act1',
+      tree_legality: {
+        legal: false,
+        violations: [{ rule: 3, code: 'POINT_BUDGET_EXCEEDED', message: 'Allocated 24 points > budget 18' }],
+      },
+      pass1_coverage: null,
+      pass2_config: null,
+      pass3_starter_gear: null,
+      pass4_survivability: null,
+      pass5_resources: null,
+      pass6_playability: null,
+      findings: [{ pass: 0, severity: 'error', code: 'POINT_BUDGET_EXCEEDED', message: '[Tree Rule 3] Allocated 24 points > budget 18' }],
+    },
+  };
+  statsPanel.render(pass0FailOverview);
+  assert.ok(statsBox.innerHTML.includes('data-tree-legality-banner'));
+  assert.ok(statsBox.innerHTML.includes('POINT_BUDGET_EXCEEDED'));
+  for (let i = 1; i <= 6; i += 1) {
+    assert.ok(statsBox.innerHTML.includes(`Pass ${i} ·`), `Expected blocked row for Pass ${i}`);
+  }
+  assert.equal((statsBox.innerHTML.match(/BLOCKED/g) || []).length >= 6, true);
+
+  assert.equal(isEditableTarget({ tagName: 'INPUT' }), true);
+  assert.equal(isEditableTarget({ tagName: 'TEXTAREA' }), true);
+  assert.equal(isEditableTarget({ tagName: 'SELECT' }), true);
+  assert.equal(isEditableTarget({ tagName: 'DIV', isContentEditable: true }), true);
+  assert.equal(isEditableTarget({ tagName: 'DIV', isContentEditable: false }), false);
+  assert.equal(isEditableTarget({ tagName: 'BODY' }), false);
+  assert.equal(isEditableTarget(null), false);
 });

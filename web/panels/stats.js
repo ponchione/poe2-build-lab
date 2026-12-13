@@ -9,12 +9,35 @@ import {
   getFallbackFloors,
 } from '../core.js';
 
-function renderBarRow(label, current, floor, ratioStr = '', passedOverride = null, colorClass = '') {
+export function formatCountLabel(count, singular, plural = `${singular}s`) {
+  const n = Number(count || 0);
+  return `${n} ${n === 1 ? singular : plural}`;
+}
+
+export function formatMaxHitRatioMeta(entry) {
+  const ratio = Number(entry?.max_hit_to_enemy_damage_ratio);
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    return { label: '', title: '' };
+  }
+  const dmg = entry?.damage_type ? String(entry.damage_type) : 'enemy';
+  const enemyDmg = Number(entry?.enemy_damage);
+  const ratioText = `${ratio.toFixed(2)}×`;
+  const label = `${ratioText} vs hit`;
+  const title =
+    Number.isFinite(enemyDmg) && enemyDmg > 0
+      ? `Max Hit is ${ratioText} the benchmark ${dmg} enemy hit (${formatInteger(enemyDmg)} dmg)`
+      : `Ratio of build Max Hit to benchmark ${dmg} enemy hit damage`;
+  return { label, title };
+}
+
+function renderBarRow(label, current, floor, ratioMeta = null, passedOverride = null, colorClass = '') {
   const val = Number(current || 0);
   const fl = Number(floor || 0);
   const ratio = fl > 0 ? Math.min(100, (val / fl) * 100) : 100;
   const passed = passedOverride !== null ? passedOverride : val >= fl;
   const statusTone = passed ? 'good' : val >= fl * 0.8 ? 'warn' : 'bad';
+  const ratioLabel = typeof ratioMeta === 'string' ? ratioMeta : ratioMeta?.label || '';
+  const ratioTitle = typeof ratioMeta === 'object' && ratioMeta?.title ? ` title="${escapeHtml(ratioMeta.title)}"` : '';
 
   return `
     <div class="bar-row">
@@ -23,7 +46,7 @@ function renderBarRow(label, current, floor, ratioStr = '', passedOverride = nul
         <span class="bar-values mono">
           <strong class="tone-${statusTone}">${formatInteger(val)}</strong>
           <span class="muted">/ ${formatInteger(fl)}</span>
-          ${ratioStr ? `<span class="ratio-tag">${escapeHtml(ratioStr)}</span>` : ''}
+          ${ratioLabel ? `<span class="ratio-tag"${ratioTitle}>${escapeHtml(ratioLabel)}</span>` : ''}
         </span>
       </div>
       <div class="bar-track">
@@ -49,6 +72,21 @@ function renderPassAccordion(title, passed, summaryHtml, detailsHtml, extraBadge
   `;
 }
 
+function renderBlockedPassRow(title, reason = 'Blocked by Pass 0 · Tree Legality') {
+  return `
+    <details class="audit-pass audit-pass-blocked">
+      <summary class="audit-pass-summary">
+        <span class="badge badge-warn">BLOCKED</span>
+        <span class="audit-pass-title">${escapeHtml(title)}</span>
+        <span class="audit-pass-meta">${escapeHtml(reason)}</span>
+      </summary>
+      <div class="audit-pass-body">
+        <div class="panel-muted">Not evaluated because Pass 0 (Tree Legality) failed. Resolve the passive tree legality violations above to unlock Passes 1–6.</div>
+      </div>
+    </details>
+  `;
+}
+
 export function mountStatsPanel(container) {
   function render(overview) {
     if (!overview) {
@@ -63,7 +101,6 @@ export function mountStatsPanel(container) {
     const floors = getFallbackFloors(profile, milestone);
     const warnings = overview.eval?.warnings || [];
 
-    // Resolve Max Hit checks from Pass 4 audit or fallback headline + floors
     const pass4 = audit?.pass4_survivability || null;
     const maxHitList = pass4?.max_hits?.length
       ? pass4.max_hits
@@ -97,7 +134,7 @@ export function mountStatsPanel(container) {
       auditHtml = `
         <div class="card">
           <div class="card-title">6-Pass Anti-PoB-Warrior Audit</div>
-          <div class="panel-muted">Audit report not available (<code>audit: null</code>). Showing headline PoB2 evaluation &amp; ${escapeHtml(profile)}/${escapeHtml(milestone)} floor targets.</div>
+          <div class="panel-muted">Audit report not available. Showing headline PoB2 evaluation &amp; ${escapeHtml(profile)}/${escapeHtml(milestone)} floor targets.</div>
         </div>
       `;
     } else {
@@ -107,11 +144,28 @@ export function mountStatsPanel(container) {
       const p5 = audit.pass5_resources;
       const p6 = audit.pass6_playability;
 
+      const treeViolations = audit.tree_legality?.violations || [];
+      const pass0Findings = (audit.findings || []).filter((f) => f.pass === 0);
+      const treeLegalityFailed = Boolean(
+        (audit.tree_legality && audit.tree_legality.legal === false) ||
+          (!p1 && !p2 && !p3 && !pass4 && !p5 && !p6 && pass0Findings.length > 0)
+      );
+      const bannerViolations = treeViolations.length ? treeViolations : pass0Findings;
+      const treeLegalityBannerHtml = treeLegalityFailed
+        ? `
+          <div class="alert alert-bad" data-tree-legality-banner>
+            <strong>Pass 0 · Tree Legality Failed (${escapeHtml(formatCountLabel(bannerViolations.length, 'violation'))}):</strong>
+            <div>Passes 1–6 are blocked until tree legality passes. Use <strong>What-If Preview</strong> on the tree canvas or adjust the target <strong>Milestone</strong> to fix over-budget or disconnected nodes, then save.</div>
+            ${bannerViolations.length ? `<ul>${bannerViolations.map((v) => `<li><code>${escapeHtml(v.code || 'TREE_ILLEGAL')}</code> ${escapeHtml(v.message || '')}</li>`).join('')}</ul>` : ''}
+          </div>
+        `
+        : '';
+
       const pass1Html = p1
         ? renderPassAccordion(
             'Pass 1 · Model Coverage',
             p1.passed,
-            `${p1.total_passives} passives · ${p1.total_items} items · ${p1.total_gems} gems`,
+            `${formatCountLabel(p1.total_passives, 'passive')} · ${formatCountLabel(p1.total_items, 'item')} · ${formatCountLabel(p1.total_gems, 'gem')}`,
             `
               ${p1.passive_issues?.length ? `<div class="subhead">Passive Coverage Issues (${p1.passive_issues.length})</div><ul class="compact-list">${p1.passive_issues.map((x) => `<li>${escapeHtml(x.name || `#${x.node_id}`)}: ${escapeHtml([...(x.unparsed_lines || x.unparsed || []), ...(x.partial_lines || x.partial || [])].join(', '))}</li>`).join('')}</ul>` : '<div class="panel-muted">All allocated passives parsed cleanly.</div>'}
               ${p1.item_issues?.length ? `<div class="subhead">Item Coverage Issues (${p1.item_issues.length})</div><ul class="compact-list">${p1.item_issues.map((x) => `<li>${escapeHtml(x.slot || x.name)}: ${escapeHtml([...(x.unparsed_lines || x.unparsed || []), ...(x.partial_lines || x.partial || [])].join(', '))}</li>`).join('')}</ul>` : ''}
@@ -119,38 +173,38 @@ export function mountStatsPanel(container) {
             `,
             p1.engine_unverified ? `<span class="badge badge-bad">UNVERIFIED</span>` : ''
           )
-        : '';
+        : renderBlockedPassRow('Pass 1 · Model Coverage');
 
       const pass2Html = p2
         ? renderPassAccordion(
             'Pass 2 · Honest Config & Uptime',
             p2.passed,
-            `${(p2.claims || []).length} claims · min ${(p2.headline_min_uptime * 100).toFixed(0)}%`,
+            `${formatCountLabel((p2.claims || []).length, 'claim')} · min ${(p2.headline_min_uptime * 100).toFixed(0)}%`,
             `
               ${p2.unclaimed_config_keys?.length ? `<div class="alert alert-bad">Unclaimed config vars: <code>${p2.unclaimed_config_keys.map(escapeHtml).join(', ')}</code></div>` : ''}
               ${(p2.claims || []).length ? `<table class="mini-table"><thead><tr><th>Var</th><th>Source</th><th>Uptime</th><th>Scope</th></tr></thead><tbody>${p2.claims.map((c) => `<tr><td><code>${escapeHtml(c.var)}</code></td><td>${escapeHtml(c.source_kind)}: ${escapeHtml(c.source_id)}</td><td class="mono">${(c.uptime * 100).toFixed(0)}%</td><td><span class="badge badge-${c.included_in_headline ? 'good' : 'warn'}">${c.included_in_headline ? 'Headline' : 'Burst Only'}</span></td></tr>`).join('')}</tbody></table>` : '<div class="panel-muted">Baseline config only (no conditional uptime claims).</div>'}
             `,
             p2.has_burst_separation ? `<span class="badge badge-warn">Burst Split</span>` : ''
           )
-        : '';
+        : renderBlockedPassRow('Pass 2 · Honest Config & Uptime');
 
       const pass3Html = p3
         ? renderPassAccordion(
             'Pass 3 · Starter-Gear Gate',
             p3.passed,
-            `iLvl ${p3.item_level} · ${p3.affix_count} affixes · ${p3.kept_build_enabler || 'Rare only'}`,
+            `iLvl ${p3.item_level} · ${formatCountLabel(p3.affix_count, 'affix', 'affixes')} · ${p3.kept_build_enabler || 'Rare only'}`,
             `
               ${p3.metrics ? `<div class="kv-grid mono"><div><span>Starter DPS</span><strong>${formatCompactNumber(p3.metrics.full_dps)}</strong></div><div><span>Starter EHP</span><strong>${formatCompactNumber(p3.metrics.total_ehp)}</strong></div><div><span>Starter Phys Max</span><strong>${formatInteger(p3.metrics.phys_max_hit)}</strong></div><div><span>Starter Chaos Max</span><strong>${formatInteger(p3.metrics.chaos_max_hit)}</strong></div></div>` : ''}
-              <div class="panel-muted">Generated ${(p3.generated_items || []).length} deterministic milestone gear slots (${p3.build_enablers_declared} build-enabler unique declared).</div>
+              <div class="panel-muted">Generated ${formatCountLabel((p3.generated_items || []).length, 'deterministic milestone gear slot')} (${formatCountLabel(p3.build_enablers_declared, 'build-enabler unique')} declared).</div>
             `
           )
-        : '';
+        : renderBlockedPassRow('Pass 3 · Starter-Gear Gate');
 
       const pass4Html = pass4
         ? renderPassAccordion(
             'Pass 4 · Survivability & Ailments',
             pass4.passed,
-            `Recovery ${pass4.recovery?.recovery_pct_of_pool?.toFixed(1) || '—'}%/s · ${(pass4.ailment_answers || []).filter((a) => a.answered).length}/${(pass4.ailment_answers || []).length} ailments`,
+            `Recovery ${pass4.recovery?.recovery_pct_of_pool?.toFixed(1) || '—'}%/s · ${(pass4.ailment_answers || []).filter((a) => a.answered).length}/${(pass4.ailment_answers || []).length} ${(pass4.ailment_answers || []).length === 1 ? 'ailment' : 'ailments'}`,
             `
               <div class="kv-grid mono">
                 <div><span>Life Regen</span><strong>${formatCompactNumber(pass4.recovery?.life_regen_recovery)}/s</strong></div>
@@ -161,13 +215,13 @@ export function mountStatsPanel(container) {
               ${(pass4.ailment_answers || []).length ? `<div class="ailment-grid">${pass4.ailment_answers.map((a) => `<div class="ailment-chip ${a.answered ? 'ok' : 'fail'}"><strong>${escapeHtml(a.ailment)}</strong><span>${a.answered ? escapeHtml(a.source || 'Covered') : 'Missing answer'}</span></div>`).join('')}</div>` : ''}
             `
           )
-        : '';
+        : renderBlockedPassRow('Pass 4 · Survivability & Ailments');
 
       const pass5Html = p5
         ? renderPassAccordion(
             'Pass 5 · Weapon-Set Swap & Resources',
             p5.passed,
-            `Sets [${(p5.weapon_sets_checked || []).join(', ')}] · Max swap drop ${(p5.max_ehp_swap_drop_pct || 0).toFixed(1)}%`,
+            `WS ${(p5.weapon_sets_checked || [1]).join('+')} · Max swap drop ${(p5.max_ehp_swap_drop_pct || 0).toFixed(1)}%`,
             `
               ${(p5.weapon_sets || []).map((ws) => `
                 <div class="ws-row">
@@ -185,7 +239,20 @@ export function mountStatsPanel(container) {
               `).join('')}
             `
           )
-        : '';
+        : renderBlockedPassRow('Pass 5 · Weapon-Set Swap & Resources');
+
+      const formatPass6Role = (rawRole) => {
+        const key = String(rawRole || '').split(':')[0].trim().toUpperCase();
+        const labels = {
+          CLEAR_PRIMARY: 'Clear',
+          BOSS: 'Boss',
+          MAINTENANCE_BUFF: 'Buff',
+          DEBUFF: 'Debuff',
+          UTILITY: 'Utility',
+          MOVEMENT: 'Movement',
+        };
+        return labels[key] || String(rawRole || '');
+      };
 
       const pass6Html = p6
         ? renderPassAccordion(
@@ -194,17 +261,21 @@ export function mountStatsPanel(container) {
             `${p6.clear_buttons}/${p6.max_clear_buttons} clear · ${p6.active_combat_buttons}/${p6.max_active_combat_buttons} active`,
             `
               <ul class="compact-list">
-                ${(p6.skills || []).map((s) => `<li><strong>${escapeHtml(s.label)}</strong> <span class="badge badge-neutral">${escapeHtml(s.declared_role || s.classification)}</span>${s.is_persistent_gem ? ' <em>(Persistent)</em>' : ''}</li>`).join('')}
+                ${(p6.skills || []).map((s) => `<li><strong>${escapeHtml(s.label)}</strong> <span class="badge badge-neutral">${escapeHtml(formatPass6Role(s.declared_role || s.classification))}</span>${s.is_persistent_gem ? ' <em>(Persistent)</em>' : ''}</li>`).join('')}
               </ul>
             `
           )
-        : '';
+        : renderBlockedPassRow('Pass 6 · Playability & Clunk Budget');
 
-      const findingsHtml = (audit.findings || []).length
+      const visibleFindings = treeLegalityFailed
+        ? (audit.findings || []).filter((f) => f.pass !== 0)
+        : audit.findings || [];
+
+      const findingsHtml = visibleFindings.length
         ? `
-          <div class="subhead">Audit Findings (${audit.findings.length})</div>
+          <div class="subhead">Audit Findings (${visibleFindings.length})</div>
           <ul class="findings-list">
-            ${audit.findings
+            ${visibleFindings
               .map((f) => {
                 const tone = f.severity === 'error' ? 'bad' : f.severity === 'warning' ? 'warn' : 'neutral';
                 return `<li class="finding-item"><span class="badge badge-${tone}">P${f.pass} ${escapeHtml(f.severity)}</span> <code>${escapeHtml(f.code)}</code> ${escapeHtml(f.message)}</li>`;
@@ -220,6 +291,7 @@ export function mountStatsPanel(container) {
             <div class="card-title">6-Pass Anti-PoB-Warrior Audit</div>
             <span class="badge badge-${audit.passed ? 'good' : 'bad'}">${audit.passed ? 'AUDIT PASSED' : 'AUDIT FAILED'}</span>
           </div>
+          ${treeLegalityBannerHtml}
           <div class="audit-passes">
             ${pass1Html}
             ${pass2Html}
@@ -268,16 +340,15 @@ export function mountStatsPanel(container) {
           </div>
           <div class="bars-stack">
             ${maxHitList
-              .map((m) => {
-                const ratioStr = m.max_hit_to_enemy_damage_ratio ? `${Number(m.max_hit_to_enemy_damage_ratio).toFixed(2)}x` : '';
-                return renderBarRow(
+              .map((m) =>
+                renderBarRow(
                   m.damage_type[0].toUpperCase() + m.damage_type.slice(1),
                   m.max_hit,
                   m.floor,
-                  ratioStr,
+                  formatMaxHitRatioMeta(m),
                   m.passed
-                );
-              })
+                )
+              )
               .join('')}
           </div>
         </div>

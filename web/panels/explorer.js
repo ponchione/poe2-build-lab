@@ -32,15 +32,19 @@ export function mountExplorerPanel(container, {
   let searchQuery = '';
   let searchKind = '';
   let searchResp = null;
-  let synergyTerm = 'bleed';
+  let synergyTerm = isOffline ? '' : 'bleed';
+  let synergyAutoRan = false;
   let includeUnverified = false;
   let synergyResp = null;
   let loading = false;
   let errorMsg = null;
 
   function renderSearchResults() {
+    if (loading && subTab === 'search') {
+      return `<div class="panel-muted">Searching index for "${escapeHtml(searchQuery)}"...</div>`;
+    }
     if (!searchResp) {
-      return `<div class="panel-muted">Search PoE 2 v1.0 gems, supports, uniques, mods, passives, and ascendancies from <code>data/poe2.db</code>.</div>`;
+      return `<div class="panel-muted">Search PoE 2 gems, supports, uniques, mods, passives, and ascendancies.</div>`;
     }
     const hits = searchResp.hits || [];
     if (hits.length === 0) {
@@ -75,6 +79,9 @@ export function mountExplorerPanel(container, {
   }
 
   function renderSynergyResults() {
+    if (loading && subTab === 'synergy') {
+      return `<div class="panel-muted">Loading verified synergy pairings for "${escapeHtml(synergyTerm)}"...</div>`;
+    }
     if (!synergyResp) {
       return `<div class="panel-muted">Pick a mechanic chip or type a keyword to find verified enabler + payoff pairings.</div>`;
     }
@@ -82,7 +89,7 @@ export function mountExplorerPanel(container, {
     const excluded = synergyResp.filtered_unverified?.total_filtered || 0;
     const summaryBar = `
       <div class="synergy-meta-bar">
-        <span>Showing <strong>${pairs.length}</strong> pairs (${synergyResp.verified_returned ?? pairs.length} verified)</span>
+        <span>Showing <strong>${pairs.length}</strong> ${pairs.length === 1 ? 'pair' : 'pairs'} (${synergyResp.verified_returned ?? pairs.length} verified)</span>
         ${excluded > 0 ? `<span class="muted">${excluded} unverified hidden</span>` : ''}
       </div>
     `;
@@ -132,10 +139,11 @@ export function mountExplorerPanel(container, {
 
   function render() {
     const offlineBanner = isOffline
-      ? `<div class="alert alert-warn">Offline Snapshot mode: SQLite FTS5 search &amp; synergy database queries require a live <code>poe2lab ui</code> server. Use the canvas search bar to filter loaded passives.</div>`
+      ? `<div class="alert alert-warn">Offline Snapshot mode: Live index search &amp; synergy queries require a running <code>poe2lab ui</code> server. Use the tree search bar to filter loaded passives.</div>`
       : '';
 
     const disabledAttr = isOffline ? 'disabled' : '';
+    const activeChipTerm = !isOffline && (synergyResp || loading) ? synergyTerm : '';
 
     container.innerHTML = `
       <div class="panel-stack">
@@ -143,7 +151,7 @@ export function mountExplorerPanel(container, {
         ${errorMsg ? `<div class="alert alert-bad">${escapeHtml(errorMsg)}</div>` : ''}
 
         <div class="segmented segmented-wide" role="tablist">
-          <button type="button" class="seg-btn ${subTab === 'search' ? 'active' : ''}" data-exp-tab="search" role="tab">Mechanics Search (FTS5)</button>
+          <button type="button" class="seg-btn ${subTab === 'search' ? 'active' : ''}" data-exp-tab="search" role="tab">Index Search</button>
           <button type="button" class="seg-btn ${subTab === 'synergy' ? 'active' : ''}" data-exp-tab="synergy" role="tab">Synergy Explorer</button>
         </div>
 
@@ -153,7 +161,7 @@ export function mountExplorerPanel(container, {
           <div class="card">
             <form class="explorer-form" data-search-form>
               <div class="inline-join">
-                <input type="search" name="q" class="input input-sm" value="${escapeHtml(searchQuery)}" placeholder="e.g. Bonestorm, Sanguimancy, Physical..." ${disabledAttr} />
+                <input type="search" name="q" class="input input-sm" value="${escapeHtml(searchQuery)}" placeholder="Search gems, uniques, notables..." ${disabledAttr} />
                 <select name="kind" class="select select-sm" ${disabledAttr} aria-label="Filter entity kind">
                   ${ENTITY_KINDS.map((k) => `<option value="${k}" ${k === searchKind ? 'selected' : ''}>${k ? k : 'All kinds'}</option>`).join('')}
                 </select>
@@ -176,7 +184,7 @@ export function mountExplorerPanel(container, {
               </label>
             </form>
             <div class="chip-wrap">
-              ${SAVED_MECHANIC_CHIPS.map((m) => `<button type="button" class="chip-btn ${synergyTerm === m ? 'active' : ''}" data-mech-chip="${m}" ${disabledAttr}>${escapeHtml(m)}</button>`).join('')}
+              ${SAVED_MECHANIC_CHIPS.map((m) => `<button type="button" class="chip-btn ${activeChipTerm === m ? 'active' : ''}" data-mech-chip="${m}" ${disabledAttr}>${escapeHtml(m)}</button>`).join('')}
             </div>
             ${renderSynergyResults()}
           </div>
@@ -187,8 +195,15 @@ export function mountExplorerPanel(container, {
 
     container.querySelectorAll('[data-exp-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        subTab = btn.dataset.expTab;
+        const nextTab = btn.dataset.expTab;
+        subTab = nextTab;
         errorMsg = null;
+        if (nextTab === 'synergy' && !isOffline && onSynergy && !synergyAutoRan && !synergyResp) {
+          synergyAutoRan = true;
+          synergyTerm = synergyTerm || 'bleed';
+          runSynergyQuery();
+          return;
+        }
         render();
       });
     });
@@ -221,6 +236,8 @@ export function mountExplorerPanel(container, {
       const fd = new FormData(synForm);
       synergyTerm = String(fd.get('mechanic') || '').trim();
       includeUnverified = Boolean(fd.get('include_unverified'));
+      if (!synergyTerm) return;
+      synergyAutoRan = true;
       await runSynergyQuery();
     });
 
@@ -228,6 +245,7 @@ export function mountExplorerPanel(container, {
       btn.addEventListener('click', async () => {
         if (isOffline || !onSynergy) return;
         synergyTerm = btn.dataset.mechChip;
+        synergyAutoRan = true;
         await runSynergyQuery();
       });
     });

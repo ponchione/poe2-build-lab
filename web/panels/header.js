@@ -11,6 +11,30 @@ import {
   escapeHtml,
 } from '../core.js';
 
+export function formatAscendancyName(ascendancy, className = '') {
+  const raw = String(ascendancy || '').trim();
+  if (!raw) return '';
+  const cls = className ? CLASSES_1_0.find((c) => c.name === className) : null;
+  if (cls) {
+    const match = cls.ascendancies.find((a) => a.id === raw || a.name === raw);
+    if (match) return match.name;
+  }
+  for (const entry of CLASSES_1_0) {
+    const match = entry.ascendancies.find((a) => a.id === raw || a.name === raw);
+    if (match) return match.name;
+  }
+  return raw;
+}
+
+export function formatCharacterOptionLabel(char) {
+  if (!char) return '';
+  const name = char.display_name || char.slug || 'Unnamed';
+  const level = char.current_level || 1;
+  const ascName = formatAscendancyName(char.ascendancy, char.class);
+  const classPart = ascName || char.class || '';
+  return classPart ? `${name} (Lv${level} · ${classPart})` : `${name} (Lv${level})`;
+}
+
 export function mountHeaderPanel(container, {
   mode = 'live',
   onSwitchCharacter,
@@ -21,23 +45,27 @@ export function mountHeaderPanel(container, {
   onExportBuild,
 } = {}) {
   const isOffline = mode === 'offline';
+  let isSyncing = false;
 
   container.innerHTML = `
     <header class="workbench-header">
       <div class="brand-cluster">
         <div class="brand-mark" aria-hidden="true">⚔</div>
         <div class="brand-text">
-          <div class="brand-title">poe2lab <span class="brand-sub">Conquerors of Wraeclast 1.0</span></div>
-          <div class="brand-rev mono" data-health-rev>Connecting...</div>
+          <div class="brand-title">poe2lab <span class="brand-sub">1.0</span></div>
         </div>
-        <span class="mode-badge" data-mode-badge></span>
+        <div class="header-status" data-header-status title="Connecting to poe2lab workbench...">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span class="brand-rev mono" data-health-rev>Connecting...</span>
+        </div>
+        <span class="mode-badge hidden" data-mode-badge></span>
       </div>
 
       <div class="header-controls">
         <label class="control-group">
           <span class="control-label">Character</span>
           <div class="inline-join">
-            <select class="select select-sm" data-char-select aria-label="Active character profile"></select>
+            <select class="select select-sm char-select" data-char-select aria-label="Active character profile"></select>
             <button type="button" class="btn btn-sm" data-action="open-new-char" title="Create new character profile">+ New</button>
           </div>
         </label>
@@ -45,8 +73,8 @@ export function mountHeaderPanel(container, {
         <div class="control-group">
           <span class="control-label">Spec</span>
           <div class="segmented" role="group" aria-label="Spec source">
-            <button type="button" class="seg-btn active" data-spec-btn="planned">Planned</button>
-            <button type="button" class="seg-btn" data-spec-btn="live">Live</button>
+            <button type="button" class="seg-btn active" data-spec-btn="planned" title="Inspect planned build specification (spec.toml)">Planned</button>
+            <button type="button" class="seg-btn" data-spec-btn="live" title="Inspect live character snapshot (live.toml)">Live</button>
           </div>
         </div>
 
@@ -65,7 +93,7 @@ export function mountHeaderPanel(container, {
         </label>
 
         <div class="header-actions">
-          <button type="button" class="btn btn-sm" data-action="copy-pob2" title="Generate and copy PoB2 Share Code">Copy PoB2 Code</button>
+          <button type="button" class="btn btn-sm" data-action="copy-pob2" title="Generate and copy PoB2 Share Code">Copy PoB2</button>
           <button type="button" class="btn btn-sm btn-gold" data-action="install-build" title="Export & install .build files into Windows BuildPlanner">Install .build</button>
         </div>
       </div>
@@ -135,6 +163,7 @@ export function mountHeaderPanel(container, {
   `;
 
   const modeBadge = container.querySelector('[data-mode-badge]');
+  const headerStatus = container.querySelector('[data-header-status]');
   const healthRev = container.querySelector('[data-health-rev]');
   const charSelect = container.querySelector('[data-char-select]');
   const btnNewChar = container.querySelector('[data-action="open-new-char"]');
@@ -154,8 +183,9 @@ export function mountHeaderPanel(container, {
   const exportBody = container.querySelector('[data-export-body]');
 
   if (mode === 'offline') {
-    modeBadge.textContent = 'OFFLINE SNAPSHOT';
+    modeBadge.textContent = 'OFFLINE';
     modeBadge.className = 'mode-badge mode-offline';
+    modeBadge.title = 'Read-only Offline Snapshot bundle';
     btnNewChar.disabled = true;
     btnCopyPob.disabled = true;
     btnInstallBuild.disabled = true;
@@ -163,16 +193,18 @@ export function mountHeaderPanel(container, {
     milestoneSelect.disabled = true;
     specBtns.forEach((b) => {
       b.disabled = true;
+      b.title = 'Disabled in Offline Snapshot mode';
     });
     btnNewChar.title = 'Disabled in Offline Snapshot mode';
     btnCopyPob.title = 'Disabled in Offline Snapshot mode';
     btnInstallBuild.title = 'Disabled in Offline Snapshot mode';
   } else if (mode === 'demo') {
-    modeBadge.textContent = 'DEMO (?demo=1)';
+    modeBadge.textContent = 'DEMO';
     modeBadge.className = 'mode-badge mode-demo';
+    modeBadge.title = 'Interactive Demo fixture mode (?demo=1)';
   } else {
-    modeBadge.textContent = 'LIVE WORKBENCH';
-    modeBadge.className = 'mode-badge mode-live';
+    modeBadge.textContent = '';
+    modeBadge.className = 'mode-badge hidden';
   }
 
   function populateAscendancyOptions() {
@@ -180,7 +212,7 @@ export function mountHeaderPanel(container, {
     const opts = [`<option value="">None (Base Class)</option>`];
     if (cls) {
       for (const a of cls.ascendancies) {
-        opts.push(`<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${escapeHtml(a.id)})</option>`);
+        opts.push(`<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`);
       }
     }
     newAscSelect.innerHTML = opts.join('');
@@ -226,27 +258,27 @@ export function mountHeaderPanel(container, {
   });
 
   charSelect.addEventListener('change', () => {
-    if (!isOffline && onSwitchCharacter && charSelect.value) {
+    if (!isSyncing && !isOffline && onSwitchCharacter && charSelect.value) {
       onSwitchCharacter(charSelect.value);
     }
   });
 
   specBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
-      if (isOffline) return;
+      if (isSyncing || isOffline || btn.disabled) return;
       const spec = btn.dataset.specBtn;
       if (onChangeSpecSource) onChangeSpecSource(spec);
     });
   });
 
   milestoneSelect.addEventListener('change', () => {
-    if (!isOffline && onChangeMilestone) {
+    if (!isSyncing && !isOffline && onChangeMilestone) {
       onChangeMilestone(milestoneSelect.value);
     }
   });
 
   guardrailSelect.addEventListener('change', () => {
-    if (!isOffline && onChangeGuardrail) {
+    if (!isSyncing && !isOffline && onChangeGuardrail) {
       onChangeGuardrail(guardrailSelect.value);
     }
   });
@@ -259,9 +291,7 @@ export function mountHeaderPanel(container, {
       if (!install && res.share_code && navigator.clipboard?.writeText) {
         try {
           await navigator.clipboard.writeText(res.share_code);
-        } catch {
-          // clipboard permission optional; modal still shows code cleanly
-        }
+        } catch {}
       }
       const filesHtml = (res.files || [])
         .map((f) => `<li><code>${escapeHtml(typeof f === 'string' ? f : f.filename || f.path || JSON.stringify(f))}</code></li>`)
@@ -293,35 +323,66 @@ export function mountHeaderPanel(container, {
   btnInstallBuild.addEventListener('click', () => handleExport(true));
 
   return {
-    update({ health, charactersResp, activeSlug, specSource, milestone, guardrailProfile }) {
-      if (health) {
-        const pob = health.pob2_rev ? String(health.pob2_rev).slice(0, 7) : '—';
-        const tree = health.skilltree_rev ? String(health.skilltree_rev).slice(0, 7) : '—';
-        healthRev.textContent = `PoB2 ${pob} · Tree ${tree} · v${health.server_version || '1.0'}`;
+    update({ health, charactersResp, activeSlug, specSource, milestone, guardrailProfile, hasLiveSnapshot = false }) {
+      isSyncing = true;
+      try {
+        if (health) {
+          const pob = health.pob2_rev ? String(health.pob2_rev).slice(0, 7) : '—';
+          const tree = health.skilltree_rev ? String(health.skilltree_rev).slice(0, 7) : '—';
+          const ver = health.server_version || '1.0';
+          healthRev.textContent = `PoB2 ${pob} · Tree ${tree}`;
+          if (headerStatus) {
+            const modeLabel = mode === 'offline' ? 'Offline Snapshot' : mode === 'demo' ? 'Demo Mode' : 'Live Workbench';
+            headerStatus.title = `${modeLabel} · PoB2 ${health.pob2_rev || '—'} · Tree ${health.skilltree_rev || '—'} · v${ver}`;
+          }
+        }
+
+        const chars = charactersResp?.characters || [];
+        const activeChar = chars.find((c) => c.slug === activeSlug) || null;
+        if (chars.length === 0) {
+          charSelect.innerHTML = `<option value="">(No characters yet)</option>`;
+          charSelect.disabled = true;
+        } else {
+          charSelect.disabled = isOffline;
+          charSelect.innerHTML = chars
+            .map((c) => {
+              const label = formatCharacterOptionLabel(c);
+              return `<option value="${escapeHtml(c.slug)}" ${c.slug === activeSlug ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+            })
+            .join('');
+          if (activeSlug) charSelect.value = activeSlug;
+        }
+
+        const hasLiveSpec =
+          typeof activeChar?.has_live_spec === 'boolean'
+            ? activeChar.has_live_spec
+            : Boolean(hasLiveSnapshot);
+
+        specBtns.forEach((btn) => {
+          const isLiveBtn = btn.dataset.specBtn === 'live';
+          const active = btn.dataset.specBtn === (specSource || 'planned');
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-pressed', String(active));
+          if (isOffline) {
+            btn.disabled = true;
+            btn.title = 'Disabled in Offline Snapshot mode';
+          } else if (isLiveBtn && !hasLiveSpec) {
+            btn.disabled = true;
+            btn.title = 'No live.toml snapshot yet — run `poe2lab char snapshot` to compare your live character';
+          } else if (isLiveBtn) {
+            btn.disabled = false;
+            btn.title = 'Inspect live character snapshot (live.toml)';
+          } else {
+            btn.disabled = false;
+            btn.title = 'Inspect planned build specification (spec.toml)';
+          }
+        });
+
+        if (milestone) milestoneSelect.value = milestone;
+        if (guardrailProfile) guardrailSelect.value = guardrailProfile;
+      } finally {
+        isSyncing = false;
       }
-
-      const chars = charactersResp?.characters || [];
-      if (chars.length === 0) {
-        charSelect.innerHTML = `<option value="">(No characters yet)</option>`;
-        charSelect.disabled = true;
-      } else {
-        charSelect.disabled = isOffline;
-        charSelect.innerHTML = chars
-          .map((c) => {
-            const label = `${c.display_name || c.slug} (Lv${c.current_level || 1} ${c.class}${c.ascendancy ? `/${c.ascendancy}` : ''})`;
-            return `<option value="${escapeHtml(c.slug)}" ${c.slug === activeSlug ? 'selected' : ''}>${escapeHtml(label)}</option>`;
-          })
-          .join('');
-      }
-
-      specBtns.forEach((btn) => {
-        const active = btn.dataset.specBtn === (specSource || 'planned');
-        btn.classList.toggle('active', active);
-        btn.setAttribute('aria-pressed', String(active));
-      });
-
-      if (milestone) milestoneSelect.value = milestone;
-      if (guardrailProfile) guardrailSelect.value = guardrailProfile;
     },
 
     openNewCharacterModal() {

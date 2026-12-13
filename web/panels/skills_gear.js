@@ -10,6 +10,75 @@ import {
   parseRawItemHeader,
 } from '../core.js';
 
+const SKILL_ROLE_LABELS = {
+  CLEAR_PRIMARY: 'Clear',
+  CLEAR: 'Clear',
+  BOSS: 'Boss',
+  SINGLE_TARGET: 'Boss',
+  MAINTENANCE_BUFF: 'Buff',
+  BUFF: 'Buff',
+  DEBUFF: 'Debuff',
+  UTILITY: 'Utility',
+  MOVEMENT: 'Movement',
+  PERSISTENT: 'Persistent',
+  AURA: 'Aura',
+  CURSE: 'Curse',
+  GUARD: 'Guard',
+};
+
+const GEAR_HEADER_PREFIXES = [
+  'Item Class:',
+  'Rarity:',
+  'Requires:',
+  'LevelReq:',
+  'Item Level:',
+  'Quality:',
+  'Implicits:',
+  'Sockets:',
+  'Unique ID:',
+  'Variant:',
+  'Selected Variant:',
+  'Has Alt Variant:',
+  'Prefix:',
+  'Suffix:',
+  'Crafted:',
+  'League:',
+  'ArmourData:',
+];
+
+export function formatSkillRole(role) {
+  const raw = String(role || '').trim();
+  if (!raw) return '';
+  const base = raw.split(':')[0].trim().toUpperCase();
+  if (SKILL_ROLE_LABELS[base]) return SKILL_ROLE_LABELS[base];
+  return base
+    .toLowerCase()
+    .split('_')
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+export function formatWeaponSetsLabel(sets) {
+  const list = Array.isArray(sets) && sets.length ? sets : [1];
+  const unique = Array.from(new Set(list.map(Number).filter(Number.isFinite))).sort((a, b) => a - b);
+  return `WS ${(unique.length ? unique : [1]).join('+')}`;
+}
+
+export function extractGearCardModLines(raw, parsed = parseRawItemHeader(raw), maxLines = 6) {
+  return String(raw || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => {
+      if (!l || l === '--------') return false;
+      if (l === parsed.title || l === parsed.baseName) return false;
+      return !GEAR_HEADER_PREFIXES.some((prefix) => l.startsWith(prefix));
+    })
+    .map((l) => l.replace(/^(?:\{[^}]+\}\s*)+/, '').trim())
+    .filter(Boolean)
+    .slice(0, maxLines);
+}
+
 function shortGemName(gem) {
   if (gem.name_spec) return gem.name_spec;
   if (gem.name) return gem.name;
@@ -36,6 +105,7 @@ export function mountSkillsGearPanel(container, {
   let selectedGroupIndex = 1;
   let itemDraftText = '';
   let itemDraftSlot = '';
+  let itemTesterOpen = false;
 
   function renderItemEvalResult() {
     if (!itemEvalResult) return '';
@@ -170,15 +240,16 @@ export function mountSkillsGearPanel(container, {
           .map((grp, idx) => {
             const gNum = idx + 1;
             const label = grp.label || shortGemName(grp.gems?.[0] || {}) || `Group ${gNum}`;
+            const roleLabel = formatSkillRole(grp.role);
             return `
               <div class="skill-group-card ${gNum === selectedGroupIndex ? 'selected' : ''}">
                 <div class="skill-group-head">
                   <div>
                     <strong>#${gNum} ${escapeHtml(label)}</strong>
-                    ${grp.role ? `<span class="badge badge-neutral">${escapeHtml(grp.role)}</span>` : ''}
+                    ${roleLabel ? `<span class="badge badge-neutral">${escapeHtml(roleLabel)}</span>` : ''}
                     ${grp.full_dps ? `<span class="badge badge-gold">FullDPS</span>` : ''}
                   </div>
-                  <span class="mono muted">Sets [${(grp.sets || [1]).join(',')}]</span>
+                  <span class="mono muted">${escapeHtml(formatWeaponSetsLabel(grp.sets))}</span>
                 </div>
                 <div class="gem-pills">
                   ${(grp.gems || [])
@@ -204,22 +275,7 @@ export function mountSkillsGearPanel(container, {
             .map((it) => {
               const parsed = parseRawItemHeader(it.raw || '');
               const rarityClass = `rarity-${parsed.rarity.toLowerCase()}`;
-              const bodyLines = (it.raw || '')
-                .split(/\r?\n/)
-                .map((l) => l.trim())
-                .filter(
-                  (l) =>
-                    l &&
-                    l !== '--------' &&
-                    !l.startsWith('Item Class:') &&
-                    !l.startsWith('Rarity:') &&
-                    !l.startsWith('Requires:') &&
-                    !l.startsWith('Item Level:') &&
-                    !l.startsWith('Quality:') &&
-                    l !== parsed.title &&
-                    l !== parsed.baseName
-                )
-                .slice(0, 6);
+              const bodyLines = extractGearCardModLines(it.raw || '', parsed, 6);
               return `
                 <div class="gear-card ${rarityClass}">
                   <div class="gear-card-head">
@@ -239,6 +295,7 @@ export function mountSkillsGearPanel(container, {
       : `<div class="panel-muted">No equipped items in spec (evaluated against starter-gear templates).</div>`;
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
+    const drawerOpen = itemTesterOpen || loadingAction === 'item' || Boolean(itemEvalResult);
 
     container.innerHTML = `
       <div class="panel-stack">
@@ -264,27 +321,32 @@ export function mountSkillsGearPanel(container, {
           ${renderSensitivityReport()}
         </div>
 
-        <div class="card">
-          <div class="card-title">Raw PoE 2 Item Tester (Ctrl+C Clipboard)</div>
-          <form class="item-eval-form" data-item-eval-form>
-            <textarea class="textarea mono" rows="6" name="raw_text" placeholder="Paste raw PoE 2 Ctrl+C item text here (Item Class: ... / Rarity: ...)" ${isOffline ? 'disabled' : ''}>${escapeHtml(itemDraftText)}</textarea>
-            <div class="form-row-between">
-              <label class="inline-field">
-                <span>Override Slot</span>
-                <select class="select select-sm" name="slot" ${isOffline ? 'disabled' : ''}>
-                  <option value="">Auto-detect from Item Class</option>
-                  ${['Weapon 1', 'Weapon 2', 'Weapon 1 Swap', 'Weapon 2 Swap', 'Helmet', 'Body Armour', 'Gloves', 'Boots', 'Amulet', 'Ring 1', 'Ring 2', 'Belt', 'Charm 1', 'Charm 2', 'Charm 3']
-                    .map((s) => `<option value="${s}" ${itemDraftSlot === s ? 'selected' : ''}>${s}</option>`)
-                    .join('')}
-                </select>
-              </label>
-              <button type="submit" class="btn btn-sm btn-gold" ${disabledAttr} ${loadingAction === 'item' ? 'disabled' : ''}>
-                ${loadingAction === 'item' ? 'Evaluating...' : 'Evaluate vs Equipped'}
-              </button>
-            </div>
-          </form>
-          ${renderItemEvalResult()}
-        </div>
+        <details class="card drawer-card" data-item-tester-drawer${drawerOpen ? ' open' : ''}>
+          <summary class="drawer-summary">
+            <span class="card-title">Raw PoE 2 Item Tester (Ctrl+C)</span>
+            <span class="muted small-code">${itemEvalResult ? 'Result ready' : 'Paste clipboard item'}</span>
+          </summary>
+          <div class="drawer-body">
+            <form class="item-eval-form" data-item-eval-form>
+              <textarea class="textarea mono" rows="6" name="raw_text" placeholder="Paste raw PoE 2 Ctrl+C item text here (Item Class: ... / Rarity: ...)" ${isOffline ? 'disabled' : ''}>${escapeHtml(itemDraftText)}</textarea>
+              <div class="form-row-between">
+                <label class="inline-field">
+                  <span>Override Slot</span>
+                  <select class="select select-sm" name="slot" ${isOffline ? 'disabled' : ''}>
+                    <option value="">Auto-detect from Item Class</option>
+                    ${['Weapon 1', 'Weapon 2', 'Weapon 1 Swap', 'Weapon 2 Swap', 'Helmet', 'Body Armour', 'Gloves', 'Boots', 'Amulet', 'Ring 1', 'Ring 2', 'Belt', 'Charm 1', 'Charm 2', 'Charm 3']
+                      .map((s) => `<option value="${s}" ${itemDraftSlot === s ? 'selected' : ''}>${s}</option>`)
+                      .join('')}
+                  </select>
+                </label>
+                <button type="submit" class="btn btn-sm btn-gold" ${disabledAttr} ${loadingAction === 'item' ? 'disabled' : ''}>
+                  ${loadingAction === 'item' ? 'Evaluating...' : 'Evaluate vs Equipped'}
+                </button>
+              </div>
+            </form>
+            ${renderItemEvalResult()}
+          </div>
+        </details>
 
         <div class="card">
           <div class="card-title">Equipped Gear (${items.length})</div>
@@ -292,6 +354,11 @@ export function mountSkillsGearPanel(container, {
         </div>
       </div>
     `;
+
+    const drawerEl = container.querySelector('[data-item-tester-drawer]');
+    drawerEl?.addEventListener('toggle', () => {
+      itemTesterOpen = drawerEl.open;
+    });
 
     const groupSelect = container.querySelector('[data-support-group-select]');
     groupSelect?.addEventListener('change', () => {
@@ -335,6 +402,7 @@ export function mountSkillsGearPanel(container, {
       const fd = new FormData(itemForm);
       itemDraftText = String(fd.get('raw_text') || '');
       itemDraftSlot = String(fd.get('slot') || '');
+      itemTesterOpen = true;
       if (!itemDraftText.trim()) {
         actionError = 'Paste PoE 2 item text before running evaluation.';
         render();
@@ -359,11 +427,14 @@ export function mountSkillsGearPanel(container, {
 
   return {
     update(overview) {
+      const prevSlug = currentOverview?.character?.slug || null;
+      const nextSlug = overview?.character?.slug || null;
       currentOverview = overview;
       supportReport = null;
       sensitivityReport = null;
       itemEvalResult = null;
       actionError = null;
+      if (prevSlug !== nextSlug) itemTesterOpen = false;
       render();
     },
   };
