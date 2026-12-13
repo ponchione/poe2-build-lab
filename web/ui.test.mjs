@@ -29,6 +29,7 @@ import {
   hitTestNode,
   parseRawItemHeader,
   resolveNodeAllocation,
+  resolveRovingIndex,
   screenToWorld,
   validateSection613PayloadShape,
   worldToScreen,
@@ -56,7 +57,7 @@ import {
 } from './tree-spatial.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { isEditableTarget } from './app.js';
-import { formatAscendancyName, formatCharacterOptionLabel } from './panels/header.js';
+import { formatAscendancyName, formatCharacterOptionLabel, isPointerOutsideRect } from './panels/header.js';
 import {
   extractGearCardModLines,
   formatSkillRole,
@@ -700,4 +701,43 @@ test('Spatial hash grid hit-test parity, precomputed search index, atlas priorit
   const ov = await dedupApi.getOverview('witch-bloodmage-sanguine');
   assert.equal(ov.eval.headline.full_dps, mockFixture.overview.eval.headline.full_dps);
   assert.equal(fetchCalls, 0);
+});
+
+test('Roving focus index navigation and dialog backdrop hit-testing behave correctly across LTR/RTL and boundaries', () => {
+  assert.equal(resolveRovingIndex(0, 4, 'ArrowRight'), 1);
+  assert.equal(resolveRovingIndex(3, 4, 'ArrowRight'), 0);
+  assert.equal(resolveRovingIndex(0, 4, 'ArrowLeft'), 3);
+  assert.equal(resolveRovingIndex(2, 4, 'Home'), 0);
+  assert.equal(resolveRovingIndex(1, 4, 'End'), 3);
+  assert.equal(resolveRovingIndex(1, 4, 'ArrowDown'), -1);
+  assert.equal(resolveRovingIndex(1, 4, 'Tab'), -1);
+  assert.equal(resolveRovingIndex(0, 0, 'ArrowRight'), -1);
+
+  assert.equal(resolveRovingIndex(1, 4, 'ArrowRight', { rtl: true }), 0);
+  assert.equal(resolveRovingIndex(1, 4, 'ArrowLeft', { rtl: true }), 2);
+  assert.equal(resolveRovingIndex(0, 3, 'ArrowDown', { vertical: true }), 1);
+  assert.equal(resolveRovingIndex(0, 3, 'ArrowUp', { vertical: true }), 2);
+  assert.equal(resolveRovingIndex(2, 3, 'ArrowRight', { wrap: false }), 2);
+  assert.equal(resolveRovingIndex(0, 3, 'ArrowLeft', { wrap: false }), 0);
+
+  const rect = { left: 100, right: 640, top: 80, bottom: 420 };
+  assert.equal(isPointerOutsideRect(rect, 300, 200), false);
+  assert.equal(isPointerOutsideRect(rect, 100, 80), false);
+  assert.equal(isPointerOutsideRect(rect, 640, 420), false);
+  assert.equal(isPointerOutsideRect(rect, 99, 200), true);
+  assert.equal(isPointerOutsideRect(rect, 641, 200), true);
+  assert.equal(isPointerOutsideRect(rect, 300, 79), true);
+  assert.equal(isPointerOutsideRect(rect, 300, 421), true);
+  assert.equal(isPointerOutsideRect(null, 0, 0), false);
+
+  const statsBox = { innerHTML: '' };
+  const overviewWithPartial = structuredClone(mockFixture.overview);
+  overviewWithPartial.audit.pass1_coverage.passive_issues = [
+    { node_id: 42, name: 'Test Node', unparsed_lines: [], partial_lines: [{ line: '+10% test mod', extra: 'if recent' }] },
+  ];
+  mountStatsPanel(statsBox).render(overviewWithPartial);
+  assert.ok(statsBox.innerHTML.includes('<h2 class="card-title">'));
+  assert.ok(statsBox.innerHTML.includes('<th scope="col">Var</th>'));
+  assert.ok(statsBox.innerHTML.includes('+10% test mod (extra: if recent)'));
+  assert.ok(!statsBox.innerHTML.includes('[object Object]'));
 });

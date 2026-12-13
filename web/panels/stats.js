@@ -30,6 +30,24 @@ export function formatMaxHitRatioMeta(entry) {
   return { label, title };
 }
 
+function formatCoverageLine(entry) {
+  if (typeof entry === 'string') return entry;
+  if (!entry || typeof entry !== 'object') return '';
+  const base = entry.line || entry.stat || '';
+  return base && entry.extra ? `${base} (extra: ${entry.extra})` : base;
+}
+
+function formatCoverageIssues(item) {
+  return [
+    ...(item.unparsed_lines || item.unparsed || []),
+    ...(item.partial_lines || item.partial || []),
+    ...(item.unsupported_lines || []),
+  ]
+    .map(formatCoverageLine)
+    .filter(Boolean)
+    .join(', ');
+}
+
 function renderBarRow(label, current, floor, ratioMeta = null, passedOverride = null, colorClass = '') {
   const val = Number(current || 0);
   const fl = Number(floor || 0);
@@ -133,7 +151,7 @@ export function mountStatsPanel(container) {
     if (!audit) {
       auditHtml = `
         <div class="card">
-          <div class="card-title">6-Pass Anti-PoB-Warrior Audit</div>
+          <h2 class="card-title">6-Pass Anti-PoB-Warrior Audit</h2>
           <div class="panel-muted">Audit report not available. Showing headline PoB2 evaluation &amp; ${escapeHtml(profile)}/${escapeHtml(milestone)} floor targets.</div>
         </div>
       `;
@@ -167,9 +185,9 @@ export function mountStatsPanel(container) {
             p1.passed,
             `${formatCountLabel(p1.total_passives, 'passive')} · ${formatCountLabel(p1.total_items, 'item')} · ${formatCountLabel(p1.total_gems, 'gem')}`,
             `
-              ${p1.passive_issues?.length ? `<div class="subhead">Passive Coverage Issues (${p1.passive_issues.length})</div><ul class="compact-list">${p1.passive_issues.map((x) => `<li>${escapeHtml(x.name || `#${x.node_id}`)}: ${escapeHtml([...(x.unparsed_lines || x.unparsed || []), ...(x.partial_lines || x.partial || [])].join(', '))}</li>`).join('')}</ul>` : '<div class="panel-muted">All allocated passives parsed cleanly.</div>'}
-              ${p1.item_issues?.length ? `<div class="subhead">Item Coverage Issues (${p1.item_issues.length})</div><ul class="compact-list">${p1.item_issues.map((x) => `<li>${escapeHtml(x.slot || x.name)}: ${escapeHtml([...(x.unparsed_lines || x.unparsed || []), ...(x.partial_lines || x.partial || [])].join(', '))}</li>`).join('')}</ul>` : ''}
-              ${p1.gem_issues?.length ? `<div class="subhead">Gem Coverage Issues (${p1.gem_issues.length})</div><ul class="compact-list">${p1.gem_issues.map((x) => `<li>${escapeHtml(x.name)}: ${escapeHtml((x.unsupported_lines || []).map((u) => (typeof u === 'string' ? u : (u?.line || u?.stat || ''))).filter(Boolean).join(', '))}</li>`).join('')}</ul>` : ''}
+              ${p1.passive_issues?.length ? `<h3 class="subhead">Passive Coverage Issues (${p1.passive_issues.length})</h3><ul class="compact-list">${p1.passive_issues.map((x) => `<li>${escapeHtml(x.name || `#${x.node_id}`)}: ${escapeHtml(formatCoverageIssues(x))}</li>`).join('')}</ul>` : '<div class="panel-muted">All allocated passives parsed cleanly.</div>'}
+              ${p1.item_issues?.length ? `<h3 class="subhead">Item Coverage Issues (${p1.item_issues.length})</h3><ul class="compact-list">${p1.item_issues.map((x) => `<li>${escapeHtml(x.slot || x.name)}: ${escapeHtml(formatCoverageIssues(x))}</li>`).join('')}</ul>` : ''}
+              ${p1.gem_issues?.length ? `<h3 class="subhead">Gem Coverage Issues (${p1.gem_issues.length})</h3><ul class="compact-list">${p1.gem_issues.map((x) => `<li>${escapeHtml(x.name)}: ${escapeHtml(formatCoverageIssues(x))}</li>`).join('')}</ul>` : ''}
             `,
             p1.engine_unverified ? `<span class="badge badge-bad">UNVERIFIED</span>` : ''
           )
@@ -182,7 +200,7 @@ export function mountStatsPanel(container) {
             `${formatCountLabel((p2.claims || []).length, 'claim')} · min ${(p2.headline_min_uptime * 100).toFixed(0)}%`,
             `
               ${p2.unclaimed_config_keys?.length ? `<div class="alert alert-bad">Unclaimed config vars: <code>${p2.unclaimed_config_keys.map(escapeHtml).join(', ')}</code></div>` : ''}
-              ${(p2.claims || []).length ? `<table class="mini-table"><thead><tr><th>Var</th><th>Source</th><th>Uptime</th><th>Scope</th></tr></thead><tbody>${p2.claims.map((c) => `<tr><td><code>${escapeHtml(c.var)}</code></td><td>${escapeHtml(c.source_kind)}: ${escapeHtml(c.source_id)}</td><td class="mono">${(c.uptime * 100).toFixed(0)}%</td><td><span class="badge badge-${c.included_in_headline ? 'good' : 'warn'}">${c.included_in_headline ? 'Headline' : 'Burst Only'}</span></td></tr>`).join('')}</tbody></table>` : '<div class="panel-muted">Baseline config only (no conditional uptime claims).</div>'}
+              ${(p2.claims || []).length ? `<table class="mini-table"><thead><tr><th scope="col">Var</th><th scope="col">Source</th><th scope="col">Uptime</th><th scope="col">Scope</th></tr></thead><tbody>${p2.claims.map((c) => `<tr><td><code>${escapeHtml(c.var)}</code></td><td>${escapeHtml(c.source_kind)}: ${escapeHtml(c.source_id)}</td><td class="mono">${(c.uptime * 100).toFixed(0)}%</td><td><span class="badge badge-${c.included_in_headline ? 'good' : 'warn'}">${c.included_in_headline ? 'Headline' : 'Burst Only'}</span></td></tr>`).join('')}</tbody></table>` : '<div class="panel-muted">Baseline config only (no conditional uptime claims).</div>'}
             `,
             p2.has_burst_separation ? `<span class="badge badge-warn">Burst Split</span>` : ''
           )
@@ -273,7 +291,7 @@ export function mountStatsPanel(container) {
 
       const findingsHtml = visibleFindings.length
         ? `
-          <div class="subhead">Audit Findings (${visibleFindings.length})</div>
+          <h3 class="subhead">Audit Findings (${visibleFindings.length})</h3>
           <ul class="findings-list">
             ${visibleFindings
               .map((f) => {
@@ -288,7 +306,7 @@ export function mountStatsPanel(container) {
       auditHtml = `
         <div class="card">
           <div class="card-header-row">
-            <div class="card-title">6-Pass Anti-PoB-Warrior Audit</div>
+            <h2 class="card-title">6-Pass Anti-PoB-Warrior Audit</h2>
             <span class="badge badge-${audit.passed ? 'good' : 'bad'}">${audit.passed ? 'AUDIT PASSED' : 'AUDIT FAILED'}</span>
           </div>
           ${treeLegalityBannerHtml}
@@ -335,7 +353,7 @@ export function mountStatsPanel(container) {
 
         <div class="card">
           <div class="card-header-row">
-            <div class="card-title">Pass 4 Max Hit vs Floors</div>
+            <h2 class="card-title">Pass 4 Max Hit vs Floors</h2>
             <span class="badge badge-neutral">${escapeHtml(profile)} · ${escapeHtml(milestone)}</span>
           </div>
           <div class="bars-stack">
@@ -354,7 +372,7 @@ export function mountStatsPanel(container) {
         </div>
 
         <div class="card">
-          <div class="card-title">Resistances &amp; Resources</div>
+          <h2 class="card-title">Resistances &amp; Resources</h2>
           <div class="resist-grid">
             ${resistList
               .map((r) => {

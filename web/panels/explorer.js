@@ -2,7 +2,7 @@
  * Mechanics & Synergy Explorer Panel wrapping `GET /api/search` and `GET /api/synergy`.
  */
 
-import { cleanStatText, escapeHtml, formatVerdictBadge } from '../core.js';
+import { cleanStatText, escapeHtml, formatVerdictBadge, resolveRovingIndex } from '../core.js';
 
 const ENTITY_KINDS = ['', 'gem', 'support', 'unique', 'passive', 'ascendancy', 'mod', 'base'];
 
@@ -148,20 +148,20 @@ export function mountExplorerPanel(container, {
     container.innerHTML = `
       <div class="panel-stack">
         ${offlineBanner}
-        ${errorMsg ? `<div class="alert alert-bad">${escapeHtml(errorMsg)}</div>` : ''}
+        ${errorMsg ? `<div class="alert alert-bad" role="alert">${escapeHtml(errorMsg)}</div>` : ''}
 
-        <div class="segmented segmented-wide" role="tablist">
-          <button type="button" class="seg-btn ${subTab === 'search' ? 'active' : ''}" data-exp-tab="search" role="tab">Index Search</button>
-          <button type="button" class="seg-btn ${subTab === 'synergy' ? 'active' : ''}" data-exp-tab="synergy" role="tab">Synergy Explorer</button>
+        <div class="segmented segmented-wide" role="tablist" focusgroup="tablist nomemory" aria-label="Explorer Views" data-exp-tablist>
+          <button type="button" id="exp-tab-search" class="seg-btn ${subTab === 'search' ? 'active' : ''}" data-exp-tab="search" role="tab" aria-selected="${subTab === 'search'}" tabindex="${subTab === 'search' ? '0' : '-1'}"${subTab === 'search' ? ' focusgroupstart' : ''}>Index Search</button>
+          <button type="button" id="exp-tab-synergy" class="seg-btn ${subTab === 'synergy' ? 'active' : ''}" data-exp-tab="synergy" role="tab" aria-selected="${subTab === 'synergy'}" tabindex="${subTab === 'synergy' ? '0' : '-1'}"${subTab === 'synergy' ? ' focusgroupstart' : ''}>Synergy Explorer</button>
         </div>
 
         ${
           subTab === 'search'
             ? `
-          <div class="card">
+          <div class="card" role="tabpanel" aria-labelledby="exp-tab-search">
             <form class="explorer-form" data-search-form>
               <div class="inline-join">
-                <input type="search" name="q" class="input input-sm" value="${escapeHtml(searchQuery)}" placeholder="Search gems, uniques, notables..." ${disabledAttr} />
+                <input type="search" name="q" class="input input-sm" value="${escapeHtml(searchQuery)}" placeholder="Search gems, uniques, notables..." aria-label="Search PoE 2 index" ${disabledAttr} />
                 <select name="kind" class="select select-sm" ${disabledAttr} aria-label="Filter entity kind">
                   ${ENTITY_KINDS.map((k) => `<option value="${k}" ${k === searchKind ? 'selected' : ''}>${k ? k : 'All kinds'}</option>`).join('')}
                 </select>
@@ -172,10 +172,10 @@ export function mountExplorerPanel(container, {
           </div>
         `
             : `
-          <div class="card">
+          <div class="card" role="tabpanel" aria-labelledby="exp-tab-synergy">
             <form class="explorer-form" data-synergy-form>
               <div class="inline-join">
-                <input type="search" name="mechanic" class="input input-sm" value="${escapeHtml(synergyTerm)}" placeholder="Mechanic (bleed, poison, remnant...)" ${disabledAttr} />
+                <input type="search" name="mechanic" class="input input-sm" value="${escapeHtml(synergyTerm)}" placeholder="Mechanic (bleed, poison, remnant...)" aria-label="Synergy mechanic keyword" ${disabledAttr} />
                 <button type="submit" class="btn btn-sm btn-primary" ${disabledAttr} ${loading ? 'disabled' : ''}>${loading ? '...' : 'Query'}</button>
               </div>
               <label class="checkbox-inline">
@@ -193,7 +193,9 @@ export function mountExplorerPanel(container, {
       </div>
     `;
 
-    container.querySelectorAll('[data-exp-tab]').forEach((btn) => {
+    const expTablist = container.querySelector('[data-exp-tablist]');
+    const expTabBtns = Array.from(container.querySelectorAll('[data-exp-tab]'));
+    expTabBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextTab = btn.dataset.expTab;
         subTab = nextTab;
@@ -207,6 +209,18 @@ export function mountExplorerPanel(container, {
         render();
       });
     });
+    if (expTablist && !('focusGroup' in HTMLElement.prototype)) {
+      expTablist.addEventListener('keydown', (e) => {
+        const idx = expTabBtns.indexOf(document.activeElement);
+        if (idx < 0) return;
+        const rtl = getComputedStyle(expTablist).direction === 'rtl';
+        const next = resolveRovingIndex(idx, expTabBtns.length, e.key, { rtl, wrap: true });
+        if (next < 0) return;
+        e.preventDefault();
+        expTabBtns.forEach((b, i) => { b.tabIndex = i === next ? 0 : -1; });
+        expTabBtns[next].focus();
+      });
+    }
 
     const searchForm = container.querySelector('[data-search-form]');
     searchForm?.addEventListener('submit', async (e) => {

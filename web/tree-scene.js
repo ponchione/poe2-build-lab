@@ -407,7 +407,7 @@ export function createTreeSceneRenderer(spriteStore) {
     const { viewW, viewH, scale } = cam;
     if (!prepared || !prepared.preparedNodes.length) {
       spriteStore.drawBackdrop(ctx, cam, prepared?.geometry || null, null);
-      ctx.fillStyle = '#7c8aa5';
+      ctx.fillStyle = '#8a99b3';
       ctx.font = '500 14px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText('No passive tree geometry loaded', viewW / 2, viewH / 2);

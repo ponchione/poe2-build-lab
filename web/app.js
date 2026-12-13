@@ -3,7 +3,7 @@
  */
 
 import { createApiClient, detectBootstrapMode } from './api.js';
-import { escapeHtml } from './core.js';
+import { escapeHtml, resolveRovingIndex } from './core.js';
 import { mountCopilotPanel } from './panels/copilot.js';
 import { mountExplorerPanel } from './panels/explorer.js';
 import { mountHeaderPanel } from './panels/header.js';
@@ -38,12 +38,9 @@ export async function bootstrapApp() {
   const workspaceGrid = document.querySelector('.workspace-grid');
   const inspectorBody = document.querySelector('.inspector-body');
   const toggleDockBtn = document.querySelector('[data-toggle-dock]');
-  const tabBtns = document.querySelectorAll('[data-workbench-tab]');
-  const tabPanels = document.querySelectorAll('[data-tab-panel]');
-  const statsMount = document.getElementById('panel-stats');
-  const skillsMount = document.getElementById('panel-skills');
-  const copilotMount = document.getElementById('panel-copilot');
-  const explorerMount = document.getElementById('panel-explorer');
+  const tablistEl = document.querySelector('.inspector-tabs');
+  const tabBtns = Array.from(document.querySelectorAll('[data-workbench-tab]'));
+  const tabPanels = Array.from(document.querySelectorAll('[data-tab-panel]'));
 
   const appState = {
     booting: true,
@@ -78,21 +75,46 @@ export async function bootstrapApp() {
     if (!toastMount) return;
     const item = document.createElement('div');
     item.className = `toast toast-${tone}`;
-    item.textContent = message;
+    const textEl = document.createElement('span');
+    textEl.textContent = message;
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'toast-close';
+    closeBtn.setAttribute('aria-label', 'Dismiss notification');
+    closeBtn.textContent = '✕';
+    item.append(textEl, closeBtn);
     toastMount.appendChild(item);
-    setTimeout(() => item.remove(), 3600);
+    if (typeof document.ariaNotify === 'function') document.ariaNotify(message);
+
+    let timer = null;
+    const dismiss = () => { clearTimeout(timer); item.remove(); };
+    const arm = () => { clearTimeout(timer); timer = setTimeout(dismiss, 3600); };
+    closeBtn.addEventListener('click', dismiss);
+    item.addEventListener('mouseenter', () => clearTimeout(timer));
+    item.addEventListener('mouseleave', () => { if (!item.contains(document.activeElement)) arm(); });
+    item.addEventListener('focusin', () => clearTimeout(timer));
+    item.addEventListener('focusout', (e) => { if (!item.contains(e.relatedTarget)) arm(); });
+    arm();
   }
 
-  function setWorkbenchTab(tabName) {
+  function setWorkbenchTab(tabName, { moveFocus = false } = {}) {
     appState.activeTab = tabName;
+    let activeBtn = null;
     tabBtns.forEach((btn) => {
       const active = btn.dataset.workbenchTab === tabName;
-      btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
+      btn.toggleAttribute('focusgroupstart', active);
+      btn.tabIndex = active ? 0 : -1;
+      if (active) activeBtn = btn;
     });
     tabPanels.forEach((panel) => {
-      panel.classList.toggle('hidden', panel.dataset.tabPanel !== tabName);
+      const active = panel.dataset.tabPanel === tabName;
+      panel.hidden = active ? false : 'until-found';
     });
+    if (activeBtn) {
+      activeBtn.scrollIntoView?.({ block: 'nearest', inline: 'nearest', container: 'nearest' });
+      if (moveFocus) activeBtn.focus();
+    }
     if (inspectorBody) inspectorBody.scrollTop = 0;
   }
 
@@ -101,9 +123,11 @@ export async function bootstrapApp() {
     const isCollapsed = Boolean(collapsed);
     workspaceGrid.classList.toggle('dock-collapsed', isCollapsed);
     if (toggleDockBtn) {
+      const label = isCollapsed ? 'Expand inspector dock' : 'Collapse inspector dock';
       toggleDockBtn.setAttribute('aria-expanded', String(!isCollapsed));
-      toggleDockBtn.textContent = isCollapsed ? '⟨' : '⟩';
-      toggleDockBtn.title = isCollapsed ? 'Expand Inspector Dock (])' : 'Collapse Inspector Dock (])';
+      toggleDockBtn.setAttribute('aria-label', label);
+      toggleDockBtn.title = `${label} (])`;
+      toggleDockBtn.innerHTML = `<span aria-hidden="true">${isCollapsed ? '⟨' : '⟩'}</span>`;
     }
   }
 
@@ -113,6 +137,28 @@ export async function bootstrapApp() {
 
   showLoadingOverlay();
   tabBtns.forEach((btn) => btn.addEventListener('click', () => setWorkbenchTab(btn.dataset.workbenchTab)));
+  if (tablistEl) {
+    if ('focusGroup' in HTMLElement.prototype) {
+      tablistEl.addEventListener('focusin', (e) => {
+        const tabName = e.target?.dataset?.workbenchTab;
+        if (tabName && tabName !== appState.activeTab) setWorkbenchTab(tabName);
+      });
+    } else {
+      tablistEl.addEventListener('keydown', (e) => {
+        const idx = tabBtns.indexOf(document.activeElement);
+        if (idx < 0) return;
+        const rtl = getComputedStyle(tablistEl).direction === 'rtl';
+        const next = resolveRovingIndex(idx, tabBtns.length, e.key, { rtl, wrap: true });
+        if (next < 0) return;
+        e.preventDefault();
+        setWorkbenchTab(tabBtns[next].dataset.workbenchTab, { moveFocus: true });
+      });
+    }
+  }
+  inspectorBody?.addEventListener('beforematch', (e) => {
+    const panel = e.target?.closest?.('[data-tab-panel]');
+    if (panel?.dataset?.tabPanel) setWorkbenchTab(panel.dataset.tabPanel);
+  });
   toggleDockBtn?.addEventListener('click', () => toggleInspectorDock());
 
   function fetchGeometryOnce(cls, asc = '') {
@@ -189,9 +235,9 @@ export async function bootstrapApp() {
     },
   });
 
-  const statsPanel = mountStatsPanel(statsMount);
+  const statsPanel = mountStatsPanel(document.getElementById('panel-stats'));
 
-  const skillsPanel = mountSkillsGearPanel(skillsMount, {
+  const skillsPanel = mountSkillsGearPanel(document.getElementById('panel-skills'), {
     isOffline: api.isOffline,
     onRankSupports: async (body) => (appState.activeSlug ? api.rankSupports(appState.activeSlug, body) : null),
     onRunSensitivity: async () => (appState.activeSlug ? api.runSensitivity(appState.activeSlug) : null),
@@ -209,7 +255,7 @@ export async function bootstrapApp() {
     },
   });
 
-  const copilotPanel = mountCopilotPanel(copilotMount, {
+  const copilotPanel = mountCopilotPanel(document.getElementById('panel-copilot'), {
     isOffline: api.isOffline,
     onLogDeath: async (body) => {
       if (!appState.activeSlug) return null;
@@ -248,7 +294,7 @@ export async function bootstrapApp() {
     },
   });
 
-  mountExplorerPanel(explorerMount, {
+  mountExplorerPanel(document.getElementById('panel-explorer'), {
     isOffline: api.isOffline,
     onSearch: (opts) => api.searchIndex(opts),
     onSynergy: (opts) => api.querySynergy(opts),
@@ -258,51 +304,30 @@ export async function bootstrapApp() {
   window.addEventListener('keydown', (e) => {
     if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
 
-    const openModal = document.querySelector('.modal-backdrop:not(.hidden)');
-    if (openModal) {
-      if (e.key === 'Escape') openModal.classList.add('hidden');
-      return;
-    }
+    if (document.querySelector('dialog:modal, dialog[open]')) return;
 
     if (e.key === '/') {
       const searchEl = document.querySelector('[data-tree-search]');
-      if (searchEl) {
-        e.preventDefault();
-        searchEl.focus();
-        searchEl.select?.();
-      }
+      if (searchEl) { e.preventDefault(); searchEl.focus(); searchEl.select?.(); }
       return;
     }
-
     if (e.key === 'f' || e.key === 'F') {
       e.preventDefault();
-      if (typeof treeCanvas.fitAllocated === 'function') {
-        treeCanvas.fitAllocated();
-      } else {
-        document.querySelector('[data-tree-action="fit"], [data-action="fit-allocated"]')?.click();
-      }
+      if (typeof treeCanvas.fitAllocated === 'function') treeCanvas.fitAllocated();
+      else document.querySelector('[data-tree-action="fit"], [data-action="fit-allocated"]')?.click();
       return;
     }
-
-    if (e.key === ']') {
-      e.preventDefault();
-      toggleInspectorDock();
-      return;
-    }
-
+    if (e.key === ']') { e.preventDefault(); toggleInspectorDock(); return; }
     if (e.key === 'Escape') {
       const searchEl = document.querySelector('[data-tree-search]');
-      if (searchEl && searchEl.value) {
+      if (searchEl?.value) {
         searchEl.value = '';
         searchEl.dispatchEvent(new Event('input', { bubbles: true }));
       }
-      if (typeof treeCanvas.clearPreview === 'function') {
-        treeCanvas.clearPreview();
-      } else {
+      if (typeof treeCanvas.clearPreview === 'function') treeCanvas.clearPreview();
+      else {
         document.querySelector('[data-action="clear-preview"]')?.click();
-        document.querySelector(
-          '[data-tree-action="preview"][aria-pressed="true"], [data-action="toggle-preview"][aria-pressed="true"]'
-        )?.click();
+        document.querySelector('[data-tree-action="preview"][aria-pressed="true"], [data-action="toggle-preview"][aria-pressed="true"]')?.click();
       }
     }
   });
@@ -330,17 +355,9 @@ export async function bootstrapApp() {
       const isEmpty = !appState.booting && chars.length === 0 && !appState.overview;
       emptyMount.classList.toggle('hidden', !isEmpty);
       if (isEmpty) {
-        emptyMount.innerHTML = `
-          <div class="empty-card">
-            <h2>Welcome to poe2-build-lab</h2>
-            <p>No character profiles exist yet. Create your first Path of Exile 2 v1.0 character to unlock the live skill-tree workbench, 6-pass audit, and co-pilot.</p>
-            <button type="button" class="btn btn-primary" data-empty-create>+ Create Character</button>
-          </div>
-        `;
+        emptyMount.innerHTML = `<div class="empty-card"><h2>Welcome to poe2-build-lab</h2><p>No character profiles exist yet. Create your first Path of Exile 2 v1.0 character to unlock the live skill-tree workbench, 6-pass audit, and co-pilot.</p><button type="button" class="btn btn-primary" data-empty-create>+ Create Character</button></div>`;
         emptyMount.querySelector('[data-empty-create]')?.addEventListener('click', () => headerPanel.openNewCharacterModal());
-      } else if (!appState.booting) {
-        emptyMount.innerHTML = '';
-      }
+      } else if (!appState.booting) emptyMount.innerHTML = '';
     }
 
     treeCanvas.setData({ geometry: appState.geometry, overview: appState.overview, preserveCamera });
@@ -353,13 +370,7 @@ export async function bootstrapApp() {
     if (!appState.activeSlug) return;
     const seq = ++activeLoadSeq;
     try {
-      const overview = await fetchOverviewOnce(
-        appState.activeSlug,
-        appState.specSource,
-        appState.milestone,
-        appState.guardrailProfile,
-        { force }
-      );
+      const overview = await fetchOverviewOnce(appState.activeSlug, appState.specSource, appState.milestone, appState.guardrailProfile, { force });
       if (seq !== activeLoadSeq) return;
       appState.overview = overview;
       const cls = overview?.character?.class || appState.geometry?.class;
@@ -390,9 +401,7 @@ export async function bootstrapApp() {
     appState.activeSlug = activeChar.slug;
     appState.milestone = activeChar.current_milestone || 'endgame';
     appState.guardrailProfile = activeChar.guardrail_profile || 'balanced';
-    if (activeChar.has_live_spec === false && appState.specSource === 'live') {
-      appState.specSource = 'planned';
-    }
+    if (activeChar.has_live_spec === false && appState.specSource === 'live') appState.specSource = 'planned';
 
     let overviewSettled = false;
     const [overview, geometry] = await Promise.all([
@@ -418,11 +427,7 @@ export async function bootstrapApp() {
     const [health, charactersResp] = await Promise.all([api.getHealth(), api.listCharacters()]);
     appState.health = health;
     appState.charactersResp = charactersResp || { active_slug: null, characters: [] };
-    appState.activeSlug =
-      appState.charactersResp.active_slug ||
-      health?.active_character ||
-      appState.charactersResp.characters?.[0]?.slug ||
-      null;
+    appState.activeSlug = appState.charactersResp.active_slug || health?.active_character || appState.charactersResp.characters?.[0]?.slug || null;
 
     await loadActiveCharacter({ preserveCamera: false });
   } catch (err) {
@@ -431,17 +436,11 @@ export async function bootstrapApp() {
     syncAllPanels();
   } finally {
     appState.booting = false;
-    if (appRoot) {
-      delete appRoot.dataset.booting;
-      appRoot.dataset.booted = '1';
-    }
+    if (appRoot) { delete appRoot.dataset.booting; appRoot.dataset.booted = '1'; }
   }
 }
 
 if (typeof document !== 'undefined') {
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => bootstrapApp(), { once: true });
-  } else {
-    bootstrapApp();
-  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => bootstrapApp(), { once: true });
+  else bootstrapApp();
 }

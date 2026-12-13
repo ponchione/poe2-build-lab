@@ -2,12 +2,14 @@ version: 1
 primitives:
   - id: factory-gates
     layer: L0
-    summary: Local verification gates, AST comment enforcement, architecture map checks, executable promises, and upstream replay harness.
+    summary: Local verification gates, AST comment enforcement, architecture map checks, agent skills, executable promises, and upstream replay harness.
     reversibility: one_way_door
     paths:
       - "Makefile"
       - "rustfmt.toml"
       - "AGENTS.md"
+      - ".agents/skills/**"
+      - ".claude/skills/**"
       - "docs/architecture/**"
       - "docs/adr/**"
       - "scripts/strip-comments.py"
@@ -229,6 +231,7 @@ primitives:
       - "HTTP server binds strictly to 127.0.0.1 and offloads blocking PoB2 worker calls via tokio::task::spawn_blocking."
       - "web/ remains zero-bundler vanilla ES6 with zero external CDN dependencies and passes node --test web/ui.test.mjs."
       - "Every /api/* route fetched by web/ exists in src/ui/api.rs, and --export-html produces a valid self-contained offline bundle."
+      - "Web UI work consults .agents/skills/modern-web-guidance/SKILL.md first for HTML/CSS/DOM patterns while keeping ADR-0006 zero-bundler/offline rules authoritative."
     avoid:
       - "Binding to 0.0.0.0, introducing npm build toolchains or CDN URLs into web/, or drifting REST field names between web/ and src/ui/api.rs."
     adrs: ["ADR-0006"]

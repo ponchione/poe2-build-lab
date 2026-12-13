@@ -18,7 +18,7 @@ function drawCircularClippedSprite(ctx, sprite, cx, cy, radius) {
   ctx.beginPath();
   ctx.arc(cx, cy, radius, 0, Math.PI * 2);
   ctx.clip();
-  ctx.fillStyle = '#0c1018';
+  ctx.fillStyle = '#0b1019';
   ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2);
   ctx.drawImage(sprite.image, sprite.x, sprite.y, sprite.w, sprite.h, cx - radius, cy - radius, radius * 2, radius * 2);
   ctx.restore();
@@ -40,13 +40,13 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
     strokeCircleRing(ctx, sx, sy, r * 1.45, alloc.color, 2, Boolean(alloc.previewState));
   }
   if (isHovered || isSelected) {
-    strokeCircleRing(ctx, sx, sy, r * 1.65, isSelected ? '#f8fafc' : 'rgba(248, 250, 252, 0.65)', 1.8);
+    strokeCircleRing(ctx, sx, sy, r * 1.65, isSelected ? '#eef2f8' : 'rgba(238, 242, 248, 0.68)', 1.8);
   }
 
   const fill = alloc.allocated
-    ? '#1d2433'
+    ? '#1c2638'
     : node.kind === 'keystone' || node.kind === 'notable'
-      ? '#161d2b'
+      ? '#141c2b'
       : NODE_COLORS.unallocatedFill;
   const stroke = alloc.allocated || alloc.diffState || alloc.previewState ? alloc.color : NODE_COLORS.unallocatedStroke;
 
@@ -86,7 +86,7 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
   if (node.kind === 'jewel') {
     ctx.beginPath();
     ctx.arc(sx, sy, r * 0.42, 0, Math.PI * 2);
-    ctx.fillStyle = alloc.allocated ? '#38bdf8' : '#253146';
+    ctx.fillStyle = alloc.allocated ? NODE_COLORS.ws2 : '#243148';
     ctx.fill();
   } else if (node.kind === 'attribute') {
     ctx.beginPath();
@@ -98,13 +98,13 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
           ? NODE_COLORS.attrDex
           : alloc.attributeChoice === 'int'
             ? NODE_COLORS.attrInt
-            : '#64748b';
+            : '#8a99b3';
     ctx.fill();
   } else if (node.kind === 'variant') {
     ctx.beginPath();
     ctx.moveTo(sx - r * 0.4, sy);
     ctx.lineTo(sx + r * 0.4, sy);
-    ctx.strokeStyle = '#c084fc';
+    ctx.strokeStyle = NODE_COLORS.ws3;
     ctx.lineWidth = Math.max(1, r * 0.16);
     ctx.stroke();
   } else if (node.kind === 'keystone' && alloc.allocated) {
@@ -176,7 +176,7 @@ export function createTreeSpriteStore({
     tctx.beginPath();
     tctx.arc(r, r, r, 0, Math.PI * 2);
     tctx.clip();
-    tctx.fillStyle = '#0c1018';
+    tctx.fillStyle = '#0b1019';
     tctx.fillRect(0, 0, size, size);
     tctx.drawImage(sprite.image, sprite.x, sprite.y, sprite.w, sprite.h, 0, 0, size, size);
     circularTileCache.set(sprite.cacheKey, tile);
@@ -239,8 +239,8 @@ export function createTreeSpriteStore({
     const { viewW, viewH, scale } = cam;
     if (cachedBgCtx !== ctx || cachedBgW !== viewW || cachedBgH !== viewH) {
       const bg = ctx.createRadialGradient(viewW * 0.5, viewH * 0.45, 40, viewW * 0.5, viewH * 0.5, Math.max(viewW, viewH) * 0.82);
-      bg.addColorStop(0, '#10151f');
-      bg.addColorStop(1, '#06080d');
+      bg.addColorStop(0, '#0f1520');
+      bg.addColorStop(1, '#070a0f');
       cachedBgGrad = bg;
       cachedBgCtx = ctx;
       cachedBgW = viewW;
@@ -335,10 +335,10 @@ export function createTreeSpriteStore({
     if (node.kind === 'class_start') {
       ctx.beginPath();
       ctx.arc(sx, sy, frameR * 0.82, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(224, 184, 97, 0.14)';
+      ctx.fillStyle = 'rgba(226, 188, 103, 0.14)';
       ctx.fill();
       ctx.lineWidth = Math.max(1.8, frameR * 0.14);
-      ctx.strokeStyle = isHovered || isSelected ? '#fef08a' : NODE_COLORS.set0;
+      ctx.strokeStyle = isHovered || isSelected ? NODE_COLORS.searchPulse : NODE_COLORS.set0;
       ctx.stroke();
       return true;
     }
@@ -371,7 +371,7 @@ export function createTreeSpriteStore({
         strokeCircleRing(ctx, sx, sy, frameR * 1.14, alloc.color, 2.2, Boolean(alloc.previewState));
       }
       if (isHovered || isSelected) {
-        strokeCircleRing(ctx, sx, sy, frameR * 1.24, isSelected ? '#f8fafc' : 'rgba(248, 250, 252, 0.72)', 2);
+        strokeCircleRing(ctx, sx, sy, frameR * 1.24, isSelected ? '#eef2f8' : 'rgba(238, 242, 248, 0.72)', 2);
       }
     }
     return true;

@@ -147,17 +147,17 @@ export const PASS4_FLOORS = {
 };
 
 export const NODE_COLORS = {
-  unallocatedEdge: 'rgba(104, 118, 145, 0.28)',
-  unallocatedFill: '#141923',
-  unallocatedStroke: '#4c5973',
-  set0: '#e0b861',       // Gold
-  ws1: '#e14b5a',        // Crimson
-  ws2: '#38bdf8',        // Cyan
-  ws3: '#a855f7',        // Violet
-  ascendancy: '#f5c469', // Warm ascendancy gold
-  anointed: '#f59e0b',   // Amber halo
-  diffAdd: '#34d399',    // Emerald: next to take (only_in_planned)
-  diffRespec: '#fb7185', // Rose: to respec (only_in_live)
+  unallocatedEdge: 'rgba(138, 153, 179, 0.28)',
+  unallocatedFill: '#141c2b',
+  unallocatedStroke: '#52627d',
+  set0: '#e2bc67',
+  ws1: '#e14b5a',
+  ws2: '#38bdf8',
+  ws3: '#c084fc',
+  ascendancy: '#f5ca72',
+  anointed: '#f5b942',
+  diffAdd: '#34d399',
+  diffRespec: '#fb7185',
   previewAdd: '#34d399',
   previewRemove: '#fb7185',
   searchPulse: '#fde047',
@@ -165,6 +165,19 @@ export const NODE_COLORS = {
   attrDex: '#22c55e',
   attrInt: '#38bdf8',
 };
+
+export function resolveRovingIndex(currentIndex, count, key, { rtl = false, vertical = false, wrap = true } = {}) {
+  if (count <= 0) return -1;
+  const nextKey = vertical ? 'ArrowDown' : rtl ? 'ArrowLeft' : 'ArrowRight';
+  const prevKey = vertical ? 'ArrowUp' : rtl ? 'ArrowRight' : 'ArrowLeft';
+  let next = -1;
+  if (key === nextKey) next = currentIndex + 1;
+  else if (key === prevKey) next = currentIndex - 1;
+  else if (key === 'Home') next = 0;
+  else if (key === 'End') next = count - 1;
+  else return -1;
+  return wrap ? ((next % count) + count) % count : Math.max(0, Math.min(count - 1, next));
+}
 
 export const VALID_NODE_KINDS = new Set([
   'class_start',
@@ -830,30 +843,16 @@ export function validateSection613PayloadShape(fixture) {
   }
   const { health, characters, geometry, overview } = fixture;
 
-  // /api/health
   for (const k of ['ok', 'pob2_rev', 'skilltree_rev', 'active_character', 'server_version']) {
     if (!(k in (health || {}))) errors.push(`health missing field: ${k}`);
   }
-
-  // /api/characters
   if (!characters || !('active_slug' in characters) || !Array.isArray(characters.characters)) {
     errors.push('characters must have active_slug and characters[]');
   }
-
-  // /api/tree/geometry
   if (!geometry) {
     errors.push('geometry missing');
   } else {
-    for (const k of [
-      'tree_version',
-      'class',
-      'ascendancy',
-      'class_start_node_id',
-      'ascendancy_start_node_id',
-      'bounds',
-      'nodes',
-      'edges',
-    ]) {
+    for (const k of ['tree_version', 'class', 'ascendancy', 'class_start_node_id', 'ascendancy_start_node_id', 'bounds', 'nodes', 'edges']) {
       if (!(k in geometry)) errors.push(`geometry missing field: ${k}`);
     }
     if (geometry.bounds) {
