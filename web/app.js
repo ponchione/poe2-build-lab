@@ -11,7 +11,23 @@ import { mountSkillsGearPanel } from './panels/skills_gear.js';
 import { mountStatsPanel } from './panels/stats.js';
 import { mountSkillTreeCanvas } from './tree-canvas.js';
 
+export function isEditableTarget(target) {
+  if (!target) return false;
+  const tag = String(target.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (target.isContentEditable) return true;
+  if (typeof target.getAttribute === 'function') {
+    const ce = target.getAttribute('contenteditable');
+    if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+  }
+  return false;
+}
+
 export async function bootstrapApp() {
+  const appRoot = document.getElementById('app');
+  if (appRoot?.dataset.booting === '1' || appRoot?.dataset.booted === '1') return;
+  if (appRoot) appRoot.dataset.booting = '1';
+
   const { mode, bootstrap } = detectBootstrapMode(window);
   const api = createApiClient({ mode, bootstrap });
 
@@ -19,6 +35,9 @@ export async function bootstrapApp() {
   const treeMount = document.getElementById('tree-mount');
   const emptyMount = document.getElementById('empty-state-mount');
   const toastMount = document.getElementById('toast-mount');
+  const workspaceGrid = document.querySelector('.workspace-grid');
+  const inspectorBody = document.querySelector('.inspector-body');
+  const toggleDockBtn = document.querySelector('[data-toggle-dock]');
   const tabBtns = document.querySelectorAll('[data-workbench-tab]');
   const tabPanels = document.querySelectorAll('[data-tab-panel]');
   const statsMount = document.getElementById('panel-stats');
@@ -27,6 +46,7 @@ export async function bootstrapApp() {
   const explorerMount = document.getElementById('panel-explorer');
 
   const appState = {
+    booting: true,
     health: null,
     charactersResp: { active_slug: null, characters: [] },
     activeSlug: null,
@@ -38,15 +58,24 @@ export async function bootstrapApp() {
     activeTab: 'stats',
   };
 
+  const geometryCache = new Map();
+  const inflightGeometry = new Map();
+  const inflightOverview = new Map();
+  let activeLoadSeq = 0;
+
+  function showLoadingOverlay(message = 'Loading passive skill tree and PoB2 evaluation...') {
+    if (!emptyMount) return;
+    emptyMount.classList.remove('hidden');
+    emptyMount.innerHTML = `<div class="loading-card" role="status" aria-live="polite"><div class="loading-spinner" aria-hidden="true"></div><div class="loading-title">Loading Workbench</div><div class="loading-sub">${escapeHtml(message)}</div></div>`;
+  }
+
   function showToast(message, tone = 'info') {
     if (!toastMount) return;
     const item = document.createElement('div');
     item.className = `toast toast-${tone}`;
     item.textContent = message;
     toastMount.appendChild(item);
-    setTimeout(() => {
-      item.remove();
-    }, 3600);
+    setTimeout(() => item.remove(), 3600);
   }
 
   function setWorkbenchTab(tabName) {
@@ -57,18 +86,57 @@ export async function bootstrapApp() {
       btn.setAttribute('aria-selected', String(active));
     });
     tabPanels.forEach((panel) => {
-      const active = panel.dataset.tabPanel === tabName;
-      panel.classList.toggle('hidden', !active);
+      panel.classList.toggle('hidden', panel.dataset.tabPanel !== tabName);
     });
+    if (inspectorBody) inspectorBody.scrollTop = 0;
   }
 
-  tabBtns.forEach((btn) => {
-    btn.addEventListener('click', () => setWorkbenchTab(btn.dataset.workbenchTab));
-  });
+  function setDockCollapsed(collapsed) {
+    if (!workspaceGrid) return;
+    const isCollapsed = Boolean(collapsed);
+    workspaceGrid.classList.toggle('dock-collapsed', isCollapsed);
+    if (toggleDockBtn) {
+      toggleDockBtn.setAttribute('aria-expanded', String(!isCollapsed));
+      toggleDockBtn.textContent = isCollapsed ? '⟨' : '⟩';
+      toggleDockBtn.title = isCollapsed ? 'Expand Inspector Dock (])' : 'Collapse Inspector Dock (])';
+    }
+    window.dispatchEvent(new Event('resize'));
+  }
+
+  function toggleInspectorDock() {
+    if (workspaceGrid) setDockCollapsed(!workspaceGrid.classList.contains('dock-collapsed'));
+  }
+
+  showLoadingOverlay();
+  tabBtns.forEach((btn) => btn.addEventListener('click', () => setWorkbenchTab(btn.dataset.workbenchTab)));
+  toggleDockBtn?.addEventListener('click', () => toggleInspectorDock());
+
+  function fetchGeometryOnce(cls, asc = '') {
+    const key = `${cls || ''}:${asc || ''}`;
+    if (geometryCache.has(key)) return Promise.resolve(geometryCache.get(key));
+    if (inflightGeometry.has(key)) return inflightGeometry.get(key);
+    const promise = api.getTreeGeometry(cls, asc || '').then((geom) => {
+      if (geom) geometryCache.set(key, geom);
+      return geom;
+    }).finally(() => inflightGeometry.delete(key));
+    inflightGeometry.set(key, promise);
+    return promise;
+  }
+
+  function fetchOverviewOnce(slug, spec, milestone, guardrailProfile, { force = false } = {}) {
+    const key = `${slug}|${spec}|${milestone}|${guardrailProfile}`;
+    if (!force && inflightOverview.has(key)) return inflightOverview.get(key);
+    const promise = api.getOverview(slug, { spec, milestone }).finally(() => {
+      if (inflightOverview.get(key) === promise) inflightOverview.delete(key);
+    });
+    inflightOverview.set(key, promise);
+    return promise;
+  }
 
   const headerPanel = mountHeaderPanel(headerMount, {
     mode,
     onSwitchCharacter: async (slug) => {
+      if (!slug || slug === appState.activeSlug) return;
       await api.setActiveCharacter(slug);
       appState.activeSlug = slug;
       await loadActiveCharacter({ preserveCamera: false });
@@ -80,14 +148,17 @@ export async function bootstrapApp() {
       await api.setActiveCharacter(nextSlug);
       appState.charactersResp = await api.listCharacters();
       appState.activeSlug = nextSlug;
+      appState.specSource = 'planned';
       await loadActiveCharacter({ preserveCamera: false });
       showToast(`Created profile ${nextSlug}`, 'good');
     },
     onChangeSpecSource: async (spec) => {
+      if (!spec || spec === appState.specSource) return;
       appState.specSource = spec;
       await loadOverviewOnly({ preserveCamera: true });
     },
     onChangeMilestone: async (milestone) => {
+      if (!milestone || milestone === appState.milestone) return;
       appState.milestone = milestone;
       if (appState.activeSlug && !api.isOffline) {
         await api.patchCharacter(appState.activeSlug, { current_milestone: milestone });
@@ -95,11 +166,12 @@ export async function bootstrapApp() {
       await loadOverviewOnly({ preserveCamera: true });
     },
     onChangeGuardrail: async (profile) => {
+      if (!profile || profile === appState.guardrailProfile) return;
       appState.guardrailProfile = profile;
       if (appState.activeSlug && !api.isOffline) {
         await api.patchCharacter(appState.activeSlug, { guardrail_profile: profile });
       }
-      await loadOverviewOnly({ preserveCamera: true });
+      await loadOverviewOnly({ preserveCamera: true, force: true });
       showToast(`Guardrail profile: ${profile}`, 'info');
     },
     onExportBuild: async ({ install, create_dir }) => {
@@ -114,19 +186,12 @@ export async function bootstrapApp() {
 
   const skillsPanel = mountSkillsGearPanel(skillsMount, {
     isOffline: api.isOffline,
-    onRankSupports: async (body) => {
-      if (!appState.activeSlug) return null;
-      return api.rankSupports(appState.activeSlug, body);
-    },
-    onRunSensitivity: async () => {
-      if (!appState.activeSlug) return null;
-      return api.runSensitivity(appState.activeSlug);
-    },
+    onRankSupports: async (body) => (appState.activeSlug ? api.rankSupports(appState.activeSlug, body) : null),
+    onRunSensitivity: async () => (appState.activeSlug ? api.runSensitivity(appState.activeSlug) : null),
     onEvalItem: async (body) => {
       if (!appState.activeSlug) return null;
       const res = await api.evalItem(appState.activeSlug, body);
-      // Refresh overview so loot_evals history stays synchronized
-      await loadOverviewOnly({ preserveCamera: true, updateSkillsPanel: false });
+      await loadOverviewOnly({ preserveCamera: true, updateSkillsPanel: false, force: true });
       return res;
     },
   });
@@ -136,7 +201,7 @@ export async function bootstrapApp() {
     onLogDeath: async (body) => {
       if (!appState.activeSlug) return null;
       await api.logDeath(appState.activeSlug, body);
-      await loadOverviewOnly({ preserveCamera: true });
+      await loadOverviewOnly({ preserveCamera: true, force: true });
       showToast('Logged death recap & checked Pass 4 floors', 'warn');
     },
   });
@@ -144,18 +209,15 @@ export async function bootstrapApp() {
   const treeCanvas = mountSkillTreeCanvas(treeMount, {
     isOffline: api.isOffline,
     treeAssets: bootstrap?.tree_assets || null,
-    onPreviewEvaluate: async (body) => {
-      if (!appState.activeSlug) return null;
-      return api.evalPreview(appState.activeSlug, body);
-    },
+    onPreviewEvaluate: async (body) => (appState.activeSlug ? api.evalPreview(appState.activeSlug, body) : null),
     onTreeSave: async (body) => {
       if (!appState.activeSlug) return;
-      const updated = await api.saveTree(appState.activeSlug, body);
-      appState.overview = updated;
+      appState.overview = await api.saveTree(appState.activeSlug, body);
       syncAllPanels({ preserveCamera: true });
       showToast('Saved updated passive tree to spec.toml', 'good');
     },
     onSelectMilestoneOverview: async (milestone) => {
+      if (!milestone) return;
       appState.milestone = milestone;
       await loadOverviewOnly({ preserveCamera: true });
       showToast(`Loaded PoB2 eval for ${milestone}`, 'info');
@@ -167,6 +229,58 @@ export async function bootstrapApp() {
     onSearch: (opts) => api.searchIndex(opts),
     onSynergy: (opts) => api.querySynergy(opts),
     onFocusNode: (nodeId) => treeCanvas.focusNode(nodeId),
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+
+    const openModal = document.querySelector('.modal-backdrop:not(.hidden)');
+    if (openModal) {
+      if (e.key === 'Escape') openModal.classList.add('hidden');
+      return;
+    }
+
+    if (e.key === '/') {
+      const searchEl = document.querySelector('[data-tree-search]');
+      if (searchEl) {
+        e.preventDefault();
+        searchEl.focus();
+        searchEl.select?.();
+      }
+      return;
+    }
+
+    if (e.key === 'f' || e.key === 'F') {
+      e.preventDefault();
+      if (typeof treeCanvas.fitAllocated === 'function') {
+        treeCanvas.fitAllocated();
+      } else {
+        document.querySelector('[data-tree-action="fit"], [data-action="fit-allocated"]')?.click();
+      }
+      return;
+    }
+
+    if (e.key === ']') {
+      e.preventDefault();
+      toggleInspectorDock();
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      const searchEl = document.querySelector('[data-tree-search]');
+      if (searchEl && searchEl.value) {
+        searchEl.value = '';
+        searchEl.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      if (typeof treeCanvas.clearPreview === 'function') {
+        treeCanvas.clearPreview();
+      } else {
+        document.querySelector('[data-action="clear-preview"]')?.click();
+        document.querySelector(
+          '[data-tree-action="preview"][aria-pressed="true"], [data-action="toggle-preview"][aria-pressed="true"]'
+        )?.click();
+      }
+    }
   });
 
   function syncAllPanels({ preserveCamera = false, updateSkillsPanel = true } = {}) {
@@ -185,57 +299,63 @@ export async function bootstrapApp() {
       specSource: appState.specSource,
       milestone: appState.milestone,
       guardrailProfile: appState.guardrailProfile,
+      hasLiveSnapshot: Boolean(appState.overview?.live_tree_diff),
     });
 
-    const isEmpty = chars.length === 0 && !appState.overview;
-    emptyMount.classList.toggle('hidden', !isEmpty);
-    if (isEmpty) {
-      emptyMount.innerHTML = `
-        <div class="empty-card">
-          <h2>Welcome to poe2-build-lab</h2>
-          <p>No character profiles exist in <code>builds/</code> yet. Create your first Path of Exile 2 v1.0 character to unlock the live skill-tree workbench, 6-pass audit, and co-pilot.</p>
-          <button type="button" class="btn btn-primary" data-empty-create>+ Create Character</button>
-        </div>
-      `;
-      emptyMount.querySelector('[data-empty-create]')?.addEventListener('click', () => headerPanel.openNewCharacterModal());
+    if (emptyMount) {
+      const isEmpty = !appState.booting && chars.length === 0 && !appState.overview;
+      emptyMount.classList.toggle('hidden', !isEmpty);
+      if (isEmpty) {
+        emptyMount.innerHTML = `
+          <div class="empty-card">
+            <h2>Welcome to poe2-build-lab</h2>
+            <p>No character profiles exist yet. Create your first Path of Exile 2 v1.0 character to unlock the live skill-tree workbench, 6-pass audit, and co-pilot.</p>
+            <button type="button" class="btn btn-primary" data-empty-create>+ Create Character</button>
+          </div>
+        `;
+        emptyMount.querySelector('[data-empty-create]')?.addEventListener('click', () => headerPanel.openNewCharacterModal());
+      } else if (!appState.booting) {
+        emptyMount.innerHTML = '';
+      }
     }
 
-    treeCanvas.setData({
-      geometry: appState.geometry,
-      overview: appState.overview,
-      preserveCamera,
-    });
-
+    treeCanvas.setData({ geometry: appState.geometry, overview: appState.overview, preserveCamera });
     statsPanel.render(appState.overview);
     if (updateSkillsPanel) skillsPanel.update(appState.overview);
     copilotPanel.update(appState.overview);
   }
 
-  async function loadOverviewOnly({ preserveCamera = true, updateSkillsPanel = true } = {}) {
+  async function loadOverviewOnly({ preserveCamera = true, updateSkillsPanel = true, force = false } = {}) {
     if (!appState.activeSlug) return;
+    const seq = ++activeLoadSeq;
     try {
-      const overview = await api.getOverview(appState.activeSlug, {
-        spec: appState.specSource,
-        milestone: appState.milestone,
-      });
+      const overview = await fetchOverviewOnce(
+        appState.activeSlug,
+        appState.specSource,
+        appState.milestone,
+        appState.guardrailProfile,
+        { force }
+      );
+      if (seq !== activeLoadSeq) return;
       appState.overview = overview;
       const cls = overview?.character?.class || appState.geometry?.class;
       const asc = overview?.character?.ascendancy || '';
-      if (
-        cls &&
-        (!appState.geometry || appState.geometry.class !== cls || (appState.geometry.ascendancy || '') !== asc)
-      ) {
-        appState.geometry = await api.getTreeGeometry(cls, asc);
+      if (cls && (!appState.geometry || appState.geometry.class !== cls || (appState.geometry.ascendancy || '') !== asc)) {
+        const geometry = await fetchGeometryOnce(cls, asc);
+        if (seq !== activeLoadSeq) return;
+        appState.geometry = geometry;
       }
       syncAllPanels({ preserveCamera, updateSkillsPanel });
     } catch (err) {
-      showToast(err.message || 'Failed to load build overview', 'bad');
+      if (seq === activeLoadSeq) showToast(err.message || 'Failed to load build overview', 'bad');
     }
   }
 
   async function loadActiveCharacter({ preserveCamera = false } = {}) {
+    const seq = ++activeLoadSeq;
     const chars = appState.charactersResp?.characters || [];
     if (chars.length === 0) {
+      appState.booting = false;
       appState.overview = null;
       appState.geometry = null;
       syncAllPanels({ preserveCamera });
@@ -246,15 +366,17 @@ export async function bootstrapApp() {
     appState.activeSlug = activeChar.slug;
     appState.milestone = activeChar.current_milestone || 'endgame';
     appState.guardrailProfile = activeChar.guardrail_profile || 'balanced';
+    if (activeChar.has_live_spec === false && appState.specSource === 'live') {
+      appState.specSource = 'planned';
+    }
 
     const [overview, geometry] = await Promise.all([
-      api.getOverview(appState.activeSlug, {
-        spec: appState.specSource,
-        milestone: appState.milestone,
-      }),
-      api.getTreeGeometry(activeChar.class, activeChar.ascendancy || ''),
+      fetchOverviewOnce(appState.activeSlug, appState.specSource, appState.milestone, appState.guardrailProfile),
+      fetchGeometryOnce(activeChar.class, activeChar.ascendancy || ''),
     ]);
 
+    if (seq !== activeLoadSeq) return;
+    appState.booting = false;
     appState.overview = overview;
     appState.geometry = geometry;
     syncAllPanels({ preserveCamera });
@@ -272,16 +394,21 @@ export async function bootstrapApp() {
 
     await loadActiveCharacter({ preserveCamera: false });
   } catch (err) {
-    showToast(`Bootstrap error: ${escapeHtml(err.message || String(err))}`, 'bad');
+    appState.booting = false;
+    showToast(`Bootstrap error: ${err.message || String(err)}`, 'bad');
     syncAllPanels();
+  } finally {
+    appState.booting = false;
+    if (appRoot) {
+      delete appRoot.dataset.booting;
+      appRoot.dataset.booted = '1';
+    }
   }
 }
 
 if (typeof document !== 'undefined') {
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-      bootstrapApp();
-    });
+    document.addEventListener('DOMContentLoaded', () => bootstrapApp(), { once: true });
   } else {
     bootstrapApp();
   }

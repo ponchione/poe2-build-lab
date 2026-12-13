@@ -71,7 +71,7 @@ export function mountCopilotPanel(container, {
                       <td>
                         <strong>${escapeHtml(ev.item_name || ev.base_type || 'Item')}</strong>
                         ${ev.base_type && ev.item_name !== ev.base_type ? `<div class="muted small-code">${escapeHtml(ev.base_type)}</div>` : ''}
-                        ${unparsedCount > 0 ? `<div class="tone-warn small-code">${unparsedCount} unparsed line(s)</div>` : ''}
+                        ${unparsedCount > 0 ? `<div class="tone-warn small-code">${unparsedCount} unparsed ${unparsedCount === 1 ? 'line' : 'lines'}</div>` : ''}
                       </td>
                       <td>${escapeHtml(ev.slot || '—')}</td>
                       <td class="mono ${(ev.dps_delta_pct || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${ev.dps_delta_pct != null ? `${ev.dps_delta_pct >= 0 ? '+' : ''}${Number(ev.dps_delta_pct).toFixed(1)}%` : '—'}</td>
@@ -85,7 +85,7 @@ export function mountCopilotPanel(container, {
           </table>
         </div>
       `
-      : `<div class="panel-muted">No evaluated drops logged yet. Run <code>poe2lab watch</code> or evaluate an item in Skills &amp; Gear.</div>`;
+      : `<div class="panel-muted">No evaluated drops yet. Run <code class="cmd-pill">poe2lab watch</code> while playing or test an item in Skills &amp; Gear.</div>`;
 
     const deathsHtml = deaths.length
       ? deaths
@@ -129,14 +129,14 @@ export function mountCopilotPanel(container, {
       <div class="panel-stack">
         <div class="card">
           <div class="card-header-row">
-            <div class="card-title">Watch &amp; Item-Eval History (${lootEvals.length})</div>
-            <span class="muted small-code">builds/${escapeHtml(currentOverview.character?.slug || '')}/loot_evals.jsonl</span>
+            <div class="card-title">Loot Evaluation History (${lootEvals.length})</div>
+            <span class="muted small-code">Clipboard &amp; Item Tester</span>
           </div>
           ${lootHtml}
         </div>
 
         <div class="card">
-          <div class="card-title">Log 1.0 Death Recap</div>
+          <div class="card-title">Log Death Recap</div>
           ${formError ? `<div class="alert alert-bad">${escapeHtml(formError)}</div>` : ''}
           <form class="death-form" data-death-form>
             <div class="form-grid">
