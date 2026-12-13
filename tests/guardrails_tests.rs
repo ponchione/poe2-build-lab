@@ -1662,12 +1662,19 @@ mod f7_regression_tests {
 
     use poe2lab::buildspec::{
         AilmentAnswer, BuildSpec, ClaimSource, ConfigValue, CustomModifierBlock, GemSpec, ItemSpec,
-        SkillGroup, UptimeClaim,
+        SkillGroup, UptimeClaim, buildspec_to_xml,
+    };
+    use poe2lab::eval::{EvalOptions, InputFormat, evaluate_with_supervisor};
+    use poe2lab::guardrails::types::{
+        EvalMetricsSummary, FindingSeverity, detect_staged_channel_dps_from_eval,
+        detect_staged_channel_dps_inflation,
     };
     use poe2lab::guardrails::{
-        AuditOptions, GuardrailsFile, MilestonesFile, load_buildspec_input, run_audit,
+        AuditOptions, GuardrailsFile, MilestonesFile, StarterGearProfileFile,
+        audit_spec_with_supervisor, load_buildspec_input, run_audit, run_pass2_config,
         run_pass4_survivability, run_pass5_resources_with_db, run_pass6_playability,
     };
+    use poe2lab::pob::{EvalOutput, OutputScalar};
     use poe2lab::tree::PassiveGraph;
 
     use super::{
@@ -2457,5 +2464,545 @@ Withered Wand
             entry.maintenance_loop_secs.is_some_and(|d| d > 0.0),
             "expected WS2 maintenance group Duration to be evaluated on WS2: {entry:?}"
         );
+    }
+
+    #[test]
+    fn m7_bug1_ci_life_cost_fatal_unconditional_in_pass5() {
+        let paths = workspace_paths();
+        let db = open_db();
+        let keys = shared_keys();
+        let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
+        let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
+        let balanced = guardrails.get("balanced").unwrap();
+
+        let mut spec = clean_act6_warrior_baseline();
+        // Add a valid high-uptime life sustain claim (`flask:flask-life`): CI must STILL fail unconditionally!
+        spec.uptime_claims.push(UptimeClaim {
+            var: "conditionFullLife".to_string(),
+            value: ConfigValue::Bool(true),
+            uptime: 1.0,
+            source: ClaimSource {
+                kind: "flask".to_string(),
+                id: "flask:flask-life".to_string(),
+            },
+        });
+        let ctx = milestones.get("act6").unwrap().to_milestone_context();
+        let xml = buildspec_to_xml(&spec, &ctx).unwrap();
+        let base_eval = {
+            let mut sup = shared_supervisor().lock().unwrap();
+            sup.load_xml(&xml).unwrap();
+            sup.eval(Some(1), Some(1)).unwrap()
+        };
+
+        let mut ci_eval = base_eval.clone();
+        ci_eval
+            .outputs
+            .insert("Life".to_string(), OutputScalar::Number(1.0));
+        ci_eval.outputs.insert(
+            "ChaosMaximumHitTaken".to_string(),
+            OutputScalar::Number(f64::INFINITY),
+        );
+        ci_eval
+            .outputs
+            .insert("EnergyShield".to_string(), OutputScalar::Number(8000.0));
+        ci_eval
+            .outputs
+            .insert("LifePerSecondCost".to_string(), OutputScalar::Number(12.0));
+        ci_eval
+            .outputs
+            .insert("LifeRegenRecovery".to_string(), OutputScalar::Number(100.0));
+        ci_eval
+            .outputs
+            .insert("LifeLeechRateTotal".to_string(), OutputScalar::Number(50.0));
+
+        let mut ws_evals = BTreeMap::new();
+        ws_evals.insert(1u8, ci_eval.clone());
+
+        let p5 = run_pass5_resources_with_db(&spec, balanced, keys, &ws_evals, Some(&db)).unwrap();
+        assert!(!p5.passed, "CI + LifePerSecondCost > 0 must fail Pass 5");
+        assert!(
+            !p5.weapon_sets[0].life_sustain_covered,
+            "life_sustain_covered must be false on CI with LifePerSecondCost > 0"
+        );
+        assert!(
+            p5.findings.iter().any(|f| f.code == "CI_LIFE_COST_FATAL"),
+            "expected CI_LIFE_COST_FATAL, got: {:?}",
+            p5.findings
+        );
+
+        // Unconditional even if profile disables require_mana_sustain!
+        let mut relaxed_sustain = balanced.clone();
+        relaxed_sustain.resources.require_mana_sustain = false;
+        let p5_uncond =
+            run_pass5_resources_with_db(&spec, &relaxed_sustain, keys, &ws_evals, Some(&db))
+                .unwrap();
+        assert!(!p5_uncond.passed);
+        assert!(
+            p5_uncond
+                .findings
+                .iter()
+                .any(|f| f.code == "CI_LIFE_COST_FATAL"),
+            "CI_LIFE_COST_FATAL must fire unconditionally: {:?}",
+            p5_uncond.findings
+        );
+
+        // Zero LifePerSecondCost on CI must NOT trigger CI_LIFE_COST_FATAL.
+        ci_eval
+            .outputs
+            .insert("LifePerSecondCost".to_string(), OutputScalar::Number(0.0));
+        ws_evals.insert(1u8, ci_eval);
+        let p5_ok =
+            run_pass5_resources_with_db(&spec, balanced, keys, &ws_evals, Some(&db)).unwrap();
+        assert!(
+            !p5_ok.findings.iter().any(|f| f.code == "CI_LIFE_COST_FATAL"),
+            "CI with LifePerSecondCost == 0 must not trigger CI_LIFE_COST_FATAL: {:?}",
+            p5_ok.findings
+        );
+    }
+
+    #[test]
+    fn m7_bug3_pass2_accepts_canonical_entity_prefixes_and_rejects_invalid() {
+        let paths = workspace_paths();
+        let db = open_db();
+        let graph = shared_graph();
+        let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
+        let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
+        let act6 = milestones.get("act6").unwrap();
+        let act6_ctx = act6.to_milestone_context();
+        let balanced = guardrails.get("balanced").unwrap();
+
+        // 1. Canonical `<kind>:<id>` and bare IDs for passive, gem, support, item, flask, charm.
+        let mut valid_spec = clean_act6_warrior_baseline();
+        valid_spec
+            .items
+            .iter_mut()
+            .find(|i| i.key == "flask-life")
+            .unwrap()
+            .active = true;
+        valid_spec.uptime_claims = vec![
+            UptimeClaim {
+                var: "conditionEnemyShocked".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "passive".to_string(),
+                    id: "passive:7721".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "conditionEnemyChilled".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "passive".to_string(),
+                    id: "32416".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "conditionEnemyIgnited".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "notable".to_string(),
+                    id: "Notable:Relentless".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "conditionMoving".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "gem".to_string(),
+                    id: "gem:Metadata/Items/Gem/SkillGemPlayerDefault1HMace".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "conditionFullMana".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "support".to_string(),
+                    id: "support:Heavy Swing".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "conditionLowMana".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "item".to_string(),
+                    id: "item:mace-1".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "conditionHaveEnergyShield".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "charm".to_string(),
+                    id: "charm:charm-freeze".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "conditionFullLife".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "flask".to_string(),
+                    id: "flask:flask-life".to_string(),
+                },
+            },
+        ];
+
+        let loaded = {
+            let mut sup = shared_supervisor().lock().unwrap();
+            let xml = buildspec_to_xml(&valid_spec, &act6_ctx).unwrap();
+            sup.load_xml(&xml).unwrap()
+        };
+        let p2_ok = run_pass2_config(
+            &valid_spec,
+            act6,
+            balanced,
+            &loaded.applied_state,
+            graph,
+            &db,
+        )
+        .unwrap();
+        assert!(
+            p2_ok.report.passed,
+            "canonical <kind>:<id> and bare claim sources must pass Pass 2: {:?}",
+            p2_ok.report.findings
+        );
+        assert!(
+            p2_ok.report.claims.iter().all(|c| c.source_verified),
+            "every canonical and bare claim must be source_verified: {:?}",
+            p2_ok.report.claims
+        );
+        assert!(
+            p2_ok.report.unclaimed_flask_or_charm_slots.is_empty(),
+            "flask:flask-life canonical claim must match active Flask 1: {:?}",
+            p2_ok.report.unclaimed_flask_or_charm_slots
+        );
+
+        // 2. Unallocated, double-prefixed, cross-kind, empty-after-prefix, missing gem/item rejected.
+        let mut bad_spec = clean_act6_warrior_baseline();
+        bad_spec.uptime_claims = vec![
+            UptimeClaim {
+                var: "badUnallocated".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "passive".to_string(),
+                    id: "passive:56349".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "badDoublePrefix".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "passive".to_string(),
+                    id: "passive:passive:7721".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "badCrossKind".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "passive".to_string(),
+                    id: "gem:7721".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "badEmptyRest".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "passive".to_string(),
+                    id: "passive:".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "badMissingGem".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "gem".to_string(),
+                    id: "gem:Metadata/Items/Gems/SkillGemSpark".to_string(),
+                },
+            },
+            UptimeClaim {
+                var: "badMissingItem".to_string(),
+                value: ConfigValue::Bool(true),
+                uptime: 0.9,
+                source: ClaimSource {
+                    kind: "unique".to_string(),
+                    id: "unique:Headhunter".to_string(),
+                },
+            },
+        ];
+        let p2_bad = run_pass2_config(
+            &bad_spec,
+            act6,
+            balanced,
+            &loaded.applied_state,
+            graph,
+            &db,
+        )
+        .unwrap();
+        assert!(!p2_bad.report.passed);
+        assert!(
+            p2_bad.report.claims.iter().all(|c| !c.source_verified),
+            "all invalid claim sources must remain rejected: {:?}",
+            p2_bad.report.claims
+        );
+        let invalid_count = p2_bad
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.code == "INVALID_CLAIM_SOURCE")
+            .count();
+        assert_eq!(invalid_count, 6);
+    }
+
+    #[test]
+    fn m7_bug4_staged_channel_dps_inflation_diagnostic() {
+        let paths = workspace_paths();
+        let db = open_db();
+        let graph = shared_graph();
+        let keys = shared_keys();
+        let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
+        let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
+        let starter_profiles = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
+
+        // 1. Deterministic unit tests on Flameblast 10-stage fixture vs 1-stage vs non-channeled.
+        let diag = detect_staged_channel_dps_inflation(
+            Some(0.96899224806202),
+            Some(10.32),
+            Some(142024.43),
+            Some(1465692.1176),
+            Some(1465692.1176),
+        )
+        .expect("10-stage Flameblast fixture must trigger inflation detector");
+        assert!((diag.effective_channel_dps - 146569.21176).abs() < 1.0);
+        assert!((diag.inflation_factor - 10.0).abs() < 0.01);
+
+        assert!(
+            detect_staged_channel_dps_inflation(
+                Some(1.0 / 10.32),
+                Some(10.32),
+                Some(14202.443),
+                Some(146569.21),
+                Some(146569.21),
+            )
+            .is_none(),
+            "1-stage channel (ChannelTime == 1/Speed) must not trigger inflation warning"
+        );
+        assert!(
+            detect_staged_channel_dps_inflation(
+                None,
+                Some(3.5),
+                Some(10000.0),
+                Some(35000.0),
+                Some(35000.0),
+            )
+            .is_none(),
+            "non-channeled spell without ChannelTime must not trigger"
+        );
+
+        let mut synthetic_eval = EvalOutput {
+            state_id: 1,
+            weapon_set: 1,
+            main_socket_group: 1,
+            outputs: BTreeMap::new(),
+            non_finite_outputs: BTreeMap::new(),
+            skill_dps: Vec::new(),
+            minion_outputs: None,
+            warnings: Vec::new(),
+            coverage: Default::default(),
+        };
+        for (k, v) in [
+            ("FullDPS", 1465692.1176),
+            ("CombinedDPS", 142024.43),
+            ("TotalDPS", 1465692.1176),
+            ("TotalDotDPS", 0.0),
+            ("AverageDamage", 142024.43),
+            ("Speed", 10.32),
+            ("ChannelTime", 0.96899224806202),
+            ("TotalEHP", 20000.0),
+            ("Life", 1.0),
+            ("EnergyShield", 8000.0),
+            ("PhysicalMaximumHitTaken", 8000.0),
+            ("FireMaximumHitTaken", 30000.0),
+            ("ColdMaximumHitTaken", 30000.0),
+            ("LightningMaximumHitTaken", 30000.0),
+            ("ChaosMaximumHitTaken", f64::INFINITY),
+            ("SpiritUnreserved", 100.0),
+            ("ManaUnreserved", 1000.0),
+        ] {
+            synthetic_eval
+                .outputs
+                .insert(k.to_string(), OutputScalar::Number(v));
+        }
+        assert!(detect_staged_channel_dps_from_eval(&synthetic_eval).is_some());
+        let summary = EvalMetricsSummary::extract(keys, &synthetic_eval).unwrap();
+        assert_eq!(summary.full_dps, 1465692.1176);
+        assert_eq!(summary.total_dps, 1465692.1176);
+        assert!(
+            summary
+                .effective_channel_dps
+                .is_some_and(|v| (v - 146569.21176).abs() < 1.0),
+            "expected effective_channel_dps ~146569.2, got {:?}",
+            summary.effective_channel_dps
+        );
+
+        // 2. Live PoB2 integration test: 10-stage Flameblast vs Fireball & Arc.
+        let mut fb_spec = clean_act6_warrior_baseline();
+        fb_spec.meta.milestone = "endgame".to_string();
+        fb_spec.character.class = "Witch".to_string();
+        fb_spec.character.level = 92;
+        fb_spec.tree.nodes = vec![44871, 56216, 9485];
+        fb_spec.tree.attributes = Default::default();
+        fb_spec.tree.required = Vec::new();
+        for &nid in &fb_spec.tree.nodes {
+            if graph.node(nid).is_some_and(|n| n.is_generic_attribute) {
+                fb_spec.tree.attributes.int.push(nid);
+            }
+        }
+        fb_spec.items.retain(|it| {
+            !matches!(it.slot.as_deref(), Some("Weapon 1" | "Weapon 2"))
+        });
+        fb_spec.items.push(make_item(
+            "wand-1",
+            Some("Weapon 1"),
+            "Rarity: RARE\nSolar Spire\nDueling Wand\nQuality: 20\nImplicits: 0\n80% increased Spell Damage\n+3 to Level of all Fire Spell Skills\n20% increased Cast Speed\n+120 to Intelligence\n",
+        ));
+        fb_spec.items.push(make_item(
+            "focus-1",
+            Some("Weapon 2"),
+            "Rarity: RARE\nAegis Mirror\nTasalian Focus\nQuality: 20\nImplicits: 0\n+60 to maximum Energy Shield\n60% increased Spell Damage\n+80 to Intelligence\n",
+        ));
+
+        let mut flameblast_gem = make_gem("Metadata/Items/Gems/SkillGemFlameblast", 20);
+        flameblast_gem.skill_stage_count = Some(10);
+        fb_spec.skills = vec![make_group(
+            "boss",
+            true,
+            "Flameblast 10-Stage",
+            vec![1],
+            vec![flameblast_gem],
+        )];
+
+        let endgame_ctx = milestones.get("endgame").unwrap().to_milestone_context();
+        let fb_xml = buildspec_to_xml(&fb_spec, &endgame_ctx).unwrap();
+
+        let (eval_rep, audit_rep) = {
+            let mut sup = shared_supervisor().lock().unwrap();
+            let ev = evaluate_with_supervisor(&paths, &mut sup, &fb_xml, &EvalOptions::default())
+                .expect("eval 10-stage Flameblast");
+            let au = audit_spec_with_supervisor(
+                &paths,
+                &mut sup,
+                graph,
+                &db,
+                keys,
+                &milestones,
+                &guardrails,
+                &starter_profiles,
+                "flameblast_test.toml".to_string(),
+                InputFormat::BuildSpecToml,
+                &fb_spec,
+                &fast_opts(),
+            )
+            .expect("audit 10-stage Flameblast");
+            (ev, au)
+        };
+
+        let raw_total = eval_rep.get_f64("TotalDPS").unwrap();
+        let raw_full = eval_rep.get_f64("FullDPS").unwrap();
+        let avg_dmg = eval_rep.get_f64("AverageDamage").unwrap();
+        let ch_time = eval_rep.get_f64("ChannelTime").unwrap();
+        let expected_eff = avg_dmg / ch_time;
+
+        assert!(raw_full > expected_eff * 5.0, "expected ~10x raw FullDPS={raw_full} vs effective={expected_eff}");
+        assert!(
+            eval_rep
+                .effective_channel_dps
+                .is_some_and(|v| ((v - expected_eff).abs() / expected_eff) < 1e-6),
+            "EvalReport.effective_channel_dps mismatch: {:?} vs expected {expected_eff}",
+            eval_rep.effective_channel_dps
+        );
+        assert!(
+            eval_rep
+                .warnings
+                .iter()
+                .any(|w| w.contains("STAGED_CHANNEL_DPS_INFLATED")),
+            "expected STAGED_CHANNEL_DPS_INFLATED warning in EvalReport.warnings: {:?}",
+            eval_rep.warnings
+        );
+        let headline = audit_rep.headline_metrics.as_ref().unwrap();
+        assert_eq!(headline.full_dps, raw_full, "raw PoB2 FullDPS parity must stay untouched");
+        assert_eq!(headline.total_dps, raw_total, "raw PoB2 TotalDPS parity must stay untouched");
+        assert!(
+            headline
+                .effective_channel_dps
+                .is_some_and(|v| ((v - expected_eff).abs() / expected_eff) < 1e-6)
+        );
+        let warning_finding = audit_rep
+            .findings
+            .iter()
+            .find(|f| f.code == "STAGED_CHANNEL_DPS_INFLATED")
+            .expect("expected STAGED_CHANNEL_DPS_INFLATED AuditFinding");
+        assert_eq!(warning_finding.severity, FindingSeverity::Warning);
+        assert_eq!(warning_finding.pass, 2);
+
+        // Non-channeled spells (`Fireball`, `Arc`) must NOT trigger STAGED_CHANNEL_DPS_INFLATED.
+        for (label, gem_id) in [
+            ("Fireball", "Metadata/Items/Gem/SkillGemFireball"),
+            ("Arc", "Metadata/Items/Gems/SkillGemArc"),
+        ] {
+            let mut normal_spec = fb_spec.clone();
+            normal_spec.skills = vec![make_group(
+                "boss",
+                true,
+                label,
+                vec![1],
+                vec![make_gem(gem_id, 20)],
+            )];
+            let normal_xml = buildspec_to_xml(&normal_spec, &endgame_ctx).unwrap();
+            let mut sup = shared_supervisor().lock().unwrap();
+            let ev = evaluate_with_supervisor(&paths, &mut sup, &normal_xml, &EvalOptions::default())
+                .unwrap();
+            assert!(
+                ev.effective_channel_dps.is_none(),
+                "{label} must not populate effective_channel_dps: {:?}",
+                ev.effective_channel_dps
+            );
+            assert!(
+                !ev.warnings
+                    .iter()
+                    .any(|w| w.contains("STAGED_CHANNEL_DPS_INFLATED")),
+                "{label} must not emit STAGED_CHANNEL_DPS_INFLATED warning: {:?}",
+                ev.warnings
+            );
+            let raw_eval = sup.eval(Some(1), Some(1)).unwrap();
+            let p4 = run_pass4_survivability(
+                &normal_spec,
+                guardrails.get("balanced").unwrap().survivability_for_milestone("endgame").unwrap(),
+                keys,
+                &raw_eval,
+                graph,
+                &db,
+            )
+            .unwrap();
+            assert!(
+                !p4.findings
+                    .iter()
+                    .any(|f| f.code == "STAGED_CHANNEL_DPS_INFLATED"),
+                "{label} Pass 4 must not emit STAGED_CHANNEL_DPS_INFLATED: {:?}",
+                p4.findings
+            );
+        }
     }
 }

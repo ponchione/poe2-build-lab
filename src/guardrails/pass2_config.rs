@@ -11,6 +11,7 @@ use crate::tree::PassiveGraph;
 use super::profiles::{GuardrailProfile, MilestoneProfile};
 use super::types::{
     AuditFinding, EvalMetricsSummary, is_flask_or_charm_slot, parse_raw_item_header,
+    strip_canonical_entity_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -501,7 +502,7 @@ pub(crate) fn verify_claim_source(
     db: &IndexDb,
 ) -> Result<bool> {
     let kind = claim.source.kind.trim().to_ascii_lowercase();
-    let target = claim.source.id.trim();
+    let target = strip_canonical_entity_prefix(&kind, &claim.source.id);
     if target.is_empty() {
         return Ok(false);
     }
@@ -525,7 +526,12 @@ pub(crate) fn verify_claim_source(
                     if !gem.enabled {
                         continue;
                     }
-                    if valid_ids.iter().any(|id| id.eq_ignore_ascii_case(&gem.id)) {
+                    let id_matches = !gem.id.is_empty()
+                        && valid_ids.iter().any(|id| id.eq_ignore_ascii_case(&gem.id));
+                    let skill_id_matches = gem.skill_id.as_deref().is_some_and(|sid| {
+                        valid_ids.iter().any(|id| id.eq_ignore_ascii_case(sid))
+                    });
+                    if id_matches || skill_id_matches {
                         return Ok(true);
                     }
                 }
@@ -610,6 +616,8 @@ fn claim_matches_item(claim: &UptimeClaim, item_key: &str, slot: &str) -> bool {
     let key_lower = item_key.to_ascii_lowercase();
     let slot_lower = slot.to_ascii_lowercase();
     let slot_compact = slot_lower.replace(' ', "");
+    let source_kind = claim.source.kind.trim().to_ascii_lowercase();
+    let source_id = strip_canonical_entity_prefix(&source_kind, &claim.source.id);
 
     var_lower == key_lower
         || var_lower == slot_lower
@@ -617,11 +625,8 @@ fn claim_matches_item(claim: &UptimeClaim, item_key: &str, slot: &str) -> bool {
         || var_lower == format!("charm:{key_lower}")
         || var_lower == format!("slot:{slot_lower}")
         || var_lower == format!("use{slot_compact}")
-        || claim.source.id.eq_ignore_ascii_case(item_key)
-            && matches!(
-                claim.source.kind.trim().to_ascii_lowercase().as_str(),
-                "flask" | "charm"
-            )
+        || (source_id.eq_ignore_ascii_case(item_key)
+            && matches!(source_kind.as_str(), "flask" | "charm"))
 }
 
 fn is_claim_for_flask_or_charm(spec: &BuildSpec, claim: &UptimeClaim) -> bool {
