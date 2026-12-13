@@ -380,7 +380,7 @@ M6.2 ── M8 (Multi-character profiles, snapshots/diff & clipboard watch) ─�
 
 ## Milestone 8 — Multi-Character Profiles, Live Snapshots & Clipboard Watch
 
-### [ ] M8 — Character Profile Store, Active-Character CLI/MCP Wiring, Snapshot Diff & Live Clipboard Watch
+### [x] M8 — Character Profile Store, Active-Character CLI/MCP Wiring, Snapshot Diff & Live Clipboard Watch
 - **Spec refs:** §6.8, §6.12, §7 (Milestone 8)
 - **Depends on:** `M6.2` + Audit Fixes `F1`–`F12`
 - **Parallel with:** `M9.1` *(strictly disjoint: `M8` owns Rust files only; `M9.1` owns `web/` only)*
@@ -417,7 +417,7 @@ M6.2 ── M8 (Multi-character profiles, snapshots/diff & clipboard watch) ─�
 
 ## Milestone 9 — Interactive Local Viewer & Visual Skill-Tree Workbench
 
-### [ ] M9.1 — Interactive HTML5 Canvas Skill-Tree & Workbench Frontend (`web/`)
+### [x] M9.1 — Interactive HTML5 Canvas Skill-Tree & Workbench Frontend (`web/`)
 - **Spec refs:** §6.13, §7 (Milestone 9)
 - **Depends on:** none *(frozen §6.13 REST JSON contract)*
 - **Parallel with:** `M8` *(strictly disjoint: `M9.1` owns `web/` exclusively; zero Rust edits)*
