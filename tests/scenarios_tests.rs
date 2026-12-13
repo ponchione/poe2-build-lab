@@ -1676,6 +1676,143 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
     assert!(coc_ids.contains("Metadata/Items/Gems/SupportGemElementalFocus"));
     assert!(!coc_ids.contains("Metadata/Items/Gems/SupportGemUnleash"));
 
+    let granted_spec = build_item_granted_skill_spec(graph);
+    let granted_scan = compatible_supports_for_group(&db, &granted_spec.skills[0], None, true)
+        .expect("scan compatible supports for item-granted WeaponGrantedChaosboltPlayer");
+    assert_eq!(
+        granted_scan.active_skill_ids,
+        vec!["WeaponGrantedChaosboltPlayer".to_string()]
+    );
+    assert!(
+        !granted_scan.compatible.is_empty(),
+        "item-granted WeaponGrantedChaosboltPlayer must yield compatible supports"
+    );
+    let granted_ids: BTreeSet<&str> = granted_scan
+        .compatible
+        .iter()
+        .map(|s| s.gem_id.as_str())
+        .collect();
+    assert!(granted_ids.contains("Metadata/Items/Gem/SupportGemConsideredCasting"));
+    assert!(granted_ids.contains("Metadata/Items/Gems/SupportGemChaosMastery"));
+    assert!(!granted_ids.contains("Metadata/Items/Gems/SupportGemArcaneTempo"));
+    assert!(!granted_ids.contains("Metadata/Items/Gems/SupportGemControlledDestruction"));
+
+    let granted_supports = rank_supports(
+        &mut sup,
+        &db,
+        keys,
+        &milestones,
+        &granted_spec,
+        &SupportRankOptions {
+            group_index: 1,
+            metric: SupportRankMetric::CombinedDps,
+            top_n: 5,
+            candidate_support_ids: Some(vec![
+                "Metadata/Items/Gem/SupportGemConsideredCasting".to_string(),
+                "Metadata/Items/Gems/SupportGemChaosMastery".to_string(),
+                "Metadata/Items/Gems/SupportGemChaosInfusion".to_string(),
+            ]),
+            ..Default::default()
+        },
+    )
+    .expect("rank supports on item-granted WeaponGrantedChaosboltPlayer");
+    assert!(
+        granted_supports.skipped_errors.is_empty(),
+        "item-granted Chaos Bolt rank_supports must have empty skipped_errors: {:?}",
+        granted_supports.skipped_errors
+    );
+    assert!(!granted_supports.rankings.is_empty());
+    assert!(
+        granted_supports.rankings[0].combined_dps.delta > 0.0,
+        "top support for item-granted Chaos Bolt must increase CombinedDPS: {:?}",
+        granted_supports.rankings[0]
+    );
+
+    let spellslinger_gem = GemSpec {
+        id: String::new(),
+        skill_id: Some("MetaSpellslingerPlayer".to_string()),
+        level: 10,
+        quality: 0,
+        enabled: true,
+        ..Default::default()
+    };
+    let spellslinger_solo_group = make_group(
+        "triggered",
+        false,
+        "Spellslinger Solo",
+        vec![1],
+        vec![spellslinger_gem.clone()],
+    );
+    let spellslinger_solo_scan =
+        compatible_supports_for_group(&db, &spellslinger_solo_group, None, true)
+            .expect("scan compatible supports for standalone MetaSpellslingerPlayer");
+    assert_eq!(
+        spellslinger_solo_scan.active_skill_ids,
+        vec!["MetaSpellslingerPlayer".to_string()]
+    );
+    assert!(!spellslinger_solo_scan.compatible.is_empty());
+    let spellslinger_solo_ids: BTreeSet<&str> = spellslinger_solo_scan
+        .compatible
+        .iter()
+        .map(|s| s.gem_id.as_str())
+        .collect();
+    assert!(spellslinger_solo_ids.contains("Metadata/Items/Gem/SupportGemCapacitor"));
+    assert!(spellslinger_solo_ids.contains("Metadata/Items/Gem/SupportGemEnergyRetention"));
+
+    let spellslinger_fireball_group = make_group(
+        "triggered",
+        false,
+        "Spellslinger Fireball",
+        vec![1],
+        vec![
+            spellslinger_gem,
+            make_gem("Metadata/Items/Gem/SkillGemFireball", 20),
+        ],
+    );
+    let spellslinger_fb_scan =
+        compatible_supports_for_group(&db, &spellslinger_fireball_group, None, true)
+            .expect("scan compatible supports for MetaSpellslingerPlayer + Fireball");
+    let spellslinger_fb_ids: BTreeSet<&str> = spellslinger_fb_scan
+        .compatible
+        .iter()
+        .map(|s| s.gem_id.as_str())
+        .collect();
+    assert!(spellslinger_fb_ids.contains("Metadata/Items/Gems/SupportGemElementalFocus"));
+    assert!(spellslinger_fb_ids.contains("Metadata/Items/Gem/SupportGemCapacitor"));
+    assert!(
+        !spellslinger_fb_ids.contains("Metadata/Items/Gems/SupportGemUnleash"),
+        "SupportSpellslingerPlayer must add Triggered to socketed Fireball and exclude Unleash"
+    );
+
+    let mana_drain_group = make_group(
+        "utility",
+        false,
+        "Mana Drain Wand",
+        vec![1],
+        vec![GemSpec {
+            id: String::new(),
+            skill_id: Some("ManaDrainPlayer".to_string()),
+            level: 10,
+            quality: 0,
+            enabled: true,
+            ..Default::default()
+        }],
+    );
+    let mana_drain_scan = compatible_supports_for_group(&db, &mana_drain_group, None, true)
+        .expect("scan compatible supports for skill_id-only ManaDrainPlayer");
+    assert_eq!(
+        mana_drain_scan.active_skill_ids,
+        vec!["ManaDrainPlayer".to_string()]
+    );
+    assert!(!mana_drain_scan.compatible.is_empty());
+    let mana_drain_ids: BTreeSet<&str> = mana_drain_scan
+        .compatible
+        .iter()
+        .map(|s| s.gem_id.as_str())
+        .collect();
+    assert!(mana_drain_ids.contains("Metadata/Items/Gems/SupportGemArcaneTempo"));
+    assert!(!mana_drain_ids.contains("Metadata/Items/Gems/SupportGemControlledDestruction"));
+
     let mut shadow_enchant =
         BuildSpec::from_file(&fixture_path("regress/shadow_infiltrator_endgame.toml"))
             .expect("load shadow endgame");
@@ -2549,5 +2686,47 @@ fn real_gameplay_deaths_fixture_bin_sweep() {
             .is_some_and(|s| s.contains("Chaos Inoculation")),
         "CI chaos_resist summary must report Chaos Inoculation: {:?}",
         ci_chaos_res.current_summary
+    );
+
+    let pen_log = dir.path().join("penetration_death.jsonl");
+    let pen_mod = "Monsters penetrate 25% Elemental Resistances";
+    let pen_report = record_death_with_supervisor(
+        &paths,
+        Some(&mut sup),
+        &DeathLogOptions {
+            build_input: spec_path.display().to_string(),
+            damage_type: DeathDamageType::Lightning,
+            kind: DeathDamageKind::Hit,
+            source: "Rare Storm Herald - Arc Burst".to_string(),
+            area_mods: vec![pen_mod.to_string()],
+            notes: Some("Penetration verb phrasing verification".to_string()),
+            profile: Some("balanced".to_string()),
+            milestone: Some("endgame".to_string()),
+            slug: Some("penetration-death-check".to_string()),
+            audit_file: None,
+            log_file: Some(pen_log),
+            no_eval: false,
+        },
+    )
+    .expect("record elemental hit death with Monsters penetrate area mod");
+    assert!(
+        pen_report
+            .entry
+            .area_mod_factors
+            .iter()
+            .any(|f| f.contains("resist/curse pressure") && f.contains(pen_mod)),
+        "expected resist/curse pressure factor for '{pen_mod}', got {:?}",
+        pen_report.entry.area_mod_factors
+    );
+    let pen_overcap = pen_report
+        .entry
+        .implicated_floors
+        .iter()
+        .find(|f| f.floor_key == "elem_overcap")
+        .expect("elem_overcap floor must be implicated on elemental hit death");
+    assert_eq!(
+        pen_overcap.relevance,
+        FloorRelevance::Primary,
+        "Monsters penetrate area mod must elevate elem_overcap to Primary: {pen_overcap:?}"
     );
 }

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -365,13 +366,11 @@ pub fn compatible_supports_for_group(
     replace_gem_index: Option<usize>,
     skip_same_family: bool,
 ) -> Result<CompatibleSupportsScan> {
-    // 1. Load all supports and their coverage rows from `data/poe2.db`.
     let all_supports = load_all_supports_from_db(db)?;
     let total_supports_in_db = all_supports.len();
     let supports_by_id: BTreeMap<String, &SupportCandidate> =
         all_supports.iter().map(|s| (s.gem_id.clone(), s)).collect();
 
-    // 2. Partition existing enabled gems in `group` into per-effect active contexts and support rules.
     let mut active_skill_ids: Vec<String> = Vec::new();
     let mut active_effects: Vec<ActiveEffectContext> = Vec::new();
     let mut existing_support_ids: BTreeSet<String> = BTreeSet::new();
@@ -418,7 +417,7 @@ pub fn compatible_supports_for_group(
                 .filter(|s| !s.is_empty())
                 .or_else(|| (!gem.id.is_empty()).then_some(gem.id.as_str()));
             if let Some(sid) = skill_lookup_id
-                && let Some(skill_row) = db.get_entity("skill", sid, "")?
+                && let Some(entity_json) = resolve_skill_entity_json(db, sid)?
             {
                 active_skill_ids.push(if gem.id.is_empty() {
                     sid.to_string()
@@ -426,7 +425,7 @@ pub fn compatible_supports_for_group(
                     gem.id.clone()
                 });
                 collect_active_entity_effects(
-                    &skill_row.json,
+                    &entity_json,
                     false,
                     &mut active_effects,
                     &mut group_support_rules,
@@ -439,9 +438,6 @@ pub fn compatible_supports_for_group(
         bail!("socket group contains no enabled active skill gem found in data/poe2.db");
     }
 
-    // 3. Apply `add_skill_types` per active effect using the same fixed-point loop as
-    //    `CalcActiveSkill.lua:185-211` (so Meta internal supports tag the triggered spell, not
-    //    the Meta skill itself).
     let mut effective_skill_types: BTreeSet<String> = BTreeSet::new();
     for active in &mut active_effects {
         let mut pending: Vec<usize> = (0..group_support_rules.len()).collect();
@@ -468,7 +464,6 @@ pub fn compatible_supports_for_group(
         effective_skill_types.extend(active.effective_skill_types.iter().cloned());
     }
 
-    // 4. Filter all supports in `data/poe2.db` down to PoB2-accepted legal candidates.
     let mut compatible: Vec<SupportCandidate> = Vec::new();
     let mut skipped_existing_or_family_count = 0usize;
     let mut skipped_incompatible_count = 0usize;
@@ -573,7 +568,6 @@ pub fn rank_supports(
             .clamp(1, 3)
     });
 
-    // Scan compatible supports via `data/poe2.db`.
     let scan =
         compatible_supports_for_group(db, group, opts.replace_gem_index, opts.skip_same_family)?;
     let compatible_count = scan.compatible.len();
@@ -607,9 +601,6 @@ pub fn rank_supports(
         })
         .collect();
 
-    // Load a working clone with `character.weapon_set = weapon_set` and
-    // `character.main_socket_group = group_index` so every `sup.eval(Some(weapon_set), Some(group_index))`
-    // hits the fast `build.calcsTab.mainOutput` path with zero extra `GetMiscCalculator` call!
     let mut eval_spec = spec.clone();
     eval_spec.character.weapon_set = weapon_set;
     eval_spec.character.main_socket_group = opts.group_index as u32;
@@ -624,10 +615,6 @@ pub fn rank_supports(
         .context("failed to evaluate baseline build for support ranker")?;
     let base_snap = SupportMetrics::from_eval(keys, &base_eval)?;
 
-    // Target 1-based gem slot for `MutateOp::SwapGem`:
-    // - Replacing an existing gem -> overwrite `rep_idx` in place.
-    // - Appending a new support -> first candidate appends at `group.gems.len() + 1`, and every
-    //   subsequent candidate overwrites that same slot in place!
     let target_gem_index = opts.replace_gem_index.unwrap_or(group.gems.len() + 1);
     let mut slot_populated = opts.replace_gem_index.is_some();
 
@@ -653,8 +640,6 @@ pub fn rank_supports(
             }
             Err(err) => {
                 skipped_errors.push(format!("{} ({}): {err}", cand.name, cand.gem_id));
-                // Supervisor automatically restarts & reloads `base_xml` on error/mismatch,
-                // so the appended slot is no longer populated.
                 slot_populated = opts.replace_gem_index.is_some();
                 continue;
             }
@@ -675,8 +660,6 @@ pub fn rank_supports(
 
         let cand_snap = SupportMetrics::from_eval(keys, &cand_eval)?;
 
-        // Combine static `data/poe2.db` unsupported lines with live Q8 runtime coverage reported
-        // by PoB2 for the mutated slot.
         let mut unsupported_lines = cand.index_unsupported_lines.clone();
         for gcov in &mut_res.applied_state.coverage.gems {
             if gcov.group_index == opts.group_index && gcov.gem_index == target_gem_index {
@@ -767,7 +750,6 @@ pub fn rank_supports(
         });
     }
 
-    // Cleanly restore original socket group in worker state.
     if opts.replace_gem_index.is_some() {
         let _ = sup.load_xml(&base_xml);
     } else if slot_populated {
@@ -784,7 +766,6 @@ pub fn rank_supports(
 
     let evaluated_count = rankings.len();
 
-    // Deterministic sort: real DPS delta desc, full DPS delta desc, lower Spirit cost asc, gem_id asc.
     rankings.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -822,9 +803,27 @@ pub fn rank_supports(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Internal DB loading, conditional-padding flagging, and metric extraction
-// ---------------------------------------------------------------------------
+fn resolve_skill_entity_json(db: &IndexDb, skill_id: &str) -> Result<Option<JsonValue>> {
+    if let Some(skill_row) = db.get_entity("skill", skill_id, "")? {
+        return Ok(Some(skill_row.json));
+    }
+    let raw: Option<String> = db
+        .connection()
+        .query_row(
+            "SELECT json FROM entities WHERE kind = 'gem' AND scope = '' \
+             AND (json_extract(json, '$.granted_effect_id') = ?1 \
+                  OR EXISTS (SELECT 1 FROM json_each(json, '$.granted_effects') WHERE json_extract(value, '$.id') = ?1)) \
+             ORDER BY CASE WHEN json_extract(json, '$.granted_effect_id') = ?1 THEN 0 ELSE 1 END, id ASC LIMIT 1",
+            params![skill_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|s| {
+        serde_json::from_str(&s)
+            .with_context(|| format!("invalid JSON payload for gem matching '{skill_id}'"))
+    })
+    .transpose()
+}
 
 #[derive(Debug, Clone, Copy)]
 struct SupportMetrics {
@@ -923,7 +922,6 @@ fn compute_support_score(
 }
 
 fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
-    // Preload coverage rows for all `support` entities in one query.
     let mut coverage_by_id: BTreeMap<String, Vec<CoverageRow>> = BTreeMap::new();
     {
         let mut stmt = db.connection().prepare(
