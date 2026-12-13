@@ -1,5 +1,6 @@
 version: 1
 max_lines: 450
+allow_attributes: 51
 file_lines:
   lua/dump_gamedata.lua: 1350
   lua/pob2_worker.lua: 2530
@@ -8,14 +9,14 @@ file_lines:
   src/character/snapshot.rs: 1063
   src/character/store.rs: 1015
   src/cli/optimize.rs: 943
-  src/copilot/death_log.rs: 1503
+  src/copilot/death_log.rs: 1480
   src/copilot/item_eval.rs: 1447
   src/copilot/watch.rs: 609
   src/db/mod.rs: 461
   src/db/query.rs: 1594
   src/export/ggg_build.rs: 1450
   src/export/staging.rs: 462
-  src/guardrails/mod.rs: 531
+  src/guardrails/mod.rs: 520
   src/guardrails/pass1_coverage.rs: 549
   src/guardrails/pass2_config.rs: 757
   src/guardrails/pass3_starter_gear.rs: 1115
@@ -32,7 +33,7 @@ file_lines:
   src/tree/graph.rs: 1290
   src/tree/legality.rs: 2131
   src/tree/steiner.rs: 1127
-  src/ui/api.rs: 1750
+  src/ui/api.rs: 1737
   src/ui/geometry.rs: 473
   web/core.js: 818
   web/tree-canvas.js: 1000

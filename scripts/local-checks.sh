@@ -101,6 +101,9 @@ if [[ -n "$head" ]]; then
 else
     scripts/archcheck.py --base "$base"
 fi
+if grep -Eq '^scripts/archcheck(_test)?\.py$' <<< "$changed" || ((all_mode)); then
+    scripts/archcheck_test.py
+fi
 
 echo "==> vendor" >&2
 for repo in vendor/PathOfBuilding-PoE2 vendor/poe2-skilltree-export; do

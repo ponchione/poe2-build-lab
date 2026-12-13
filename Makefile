@@ -3,7 +3,7 @@ SHELL := /usr/bin/env bash
 
 BASE ?= HEAD
 
-.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck strip-comments doctor regress ingest bump-upstream fmt ui play install-desktop-shortcut watch
+.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck tighten-ratchets strip-comments doctor regress ingest bump-upstream fmt ui play install-desktop-shortcut watch
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -28,6 +28,9 @@ promises: ## Run executable build-truth promises (fail if any promise skips or r
 
 archcheck: ## Validate primitives.yaml, ADRs, layers, ratchets, seams, and test integrity
 	@scripts/archcheck.py --base $(BASE)
+
+tighten-ratchets: ## Lock in shrunken ceilings and removed allows in docs/architecture/ratchets.yaml
+	@scripts/archcheck.py --tighten
 
 strip-comments: ## Remove inline code comments added since BASE (default HEAD)
 	@scripts/strip-comments.py fix $(BASE)

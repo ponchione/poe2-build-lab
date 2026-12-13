@@ -15,6 +15,7 @@ primitives:
       - "scripts/strip-comments.py"
       - "scripts/strip-comments-fixtures/**"
       - "scripts/archcheck.py"
+      - "scripts/archcheck_test.py"
       - "scripts/local-checks.sh"
       - "scripts/deep-checks.sh"
       - "scripts/worker-bench.mjs"
@@ -26,10 +27,11 @@ primitives:
     invariants:
       - "Every architectural rule or invariant lives in code, YAML catalogs, frontmatter ADRs, or tests rather than sprawling prose."
       - "No inline code comments are added in .rs, .lua, .js/.mjs, .sh, or .py files (Rust /// doc comments, Python docstrings, and tool directives stay)."
+      - "Ratchets in docs/architecture/ratchets.yaml are strictly monotonic and zero-slack; superseded code, orphan modules/routes, and legacy compatibility shims are deleted rather than suppressed or wrapped."
       - "Named tests in scripts/promises.sh cannot be skipped, deselected, or weakened to pass a check."
     avoid:
-      - "Writing long narrative plans/audits under docs/ or adding inline clippy/comment suppressions without updating central config."
-    adrs: ["ADR-0001", "ADR-0005"]
+      - "Writing long narrative plans/audits under docs/, adding inline #[allow(...)]/#[deprecated]/#[serde(alias=...)] suppressions or legacy shims, or raising ceilings in docs/architecture/ratchets.yaml."
+    adrs: ["ADR-0001", "ADR-0005", "ADR-0007"]
 
   - id: workspace-config
     layer: L0
