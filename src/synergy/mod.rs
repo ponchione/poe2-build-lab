@@ -2,6 +2,7 @@ mod classifier;
 mod conflicts;
 mod evaluate;
 mod extract;
+mod lean_json;
 mod pairing;
 mod queries;
 pub mod radar;
@@ -10,17 +11,18 @@ mod role_cues;
 mod text_match;
 mod types;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 
 use crate::db::{IndexDb, build_fts5_match_expr};
 
-use evaluate::{evaluate_single_mechanic, preload_coverage_counts, preload_passive_overrides};
-use queries::{SAVED_MECHANIC_QUERIES, normalize_mechanic_key};
-use ranking::{
-    compare_pairs, select_cross_mechanic_pairs, select_diverse_pairs, summarize_excluded,
+use evaluate::{
+    EntityExtractCache, MechanicEvalParams, evaluate_single_mechanic, preload_coverage_counts,
+    preload_passive_overrides,
 };
+use queries::{SAVED_MECHANIC_QUERIES, normalize_mechanic_key};
+use ranking::{compare_pairs, select_cross_mechanic_pairs, summarize_excluded};
 use text_match::extract_custom_match_terms;
 
 pub use queries::{SavedMechanicQuery, resolve_saved_mechanic, saved_mechanic_queries};
@@ -36,8 +38,8 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
         .map(|q| q.id.to_string())
         .collect();
 
-    let coverage_map = preload_coverage_counts(db)?;
     let passive_overrides = preload_passive_overrides(db)?;
+    let mut extract_cache = EntityExtractCache::new();
 
     if let Some(raw_term) = opts
         .mechanic
@@ -86,26 +88,30 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
 
         let eval = evaluate_single_mechanic(
             db,
-            &coverage_map,
+            None,
             &passive_overrides,
-            &mechanic_id,
-            &label,
-            &fts_expr,
-            &match_terms,
-            defensive_mechanic,
-            opts.include_unverified,
+            &mut extract_cache,
+            &MechanicEvalParams {
+                mechanic_id: &mechanic_id,
+                label: &label,
+                fts_expr: &fts_expr,
+                match_terms: &match_terms,
+                defensive_mechanic,
+                include_unverified: opts.include_unverified,
+                pair_limit: opts.limit,
+                max_per_entity: 3,
+                side_return_limit: opts.limit.max(10),
+                compute_excluded_summary: true,
+            },
         )?;
 
-        let total_pairs_found = eval.pairs.len();
-        let mut pairs = select_diverse_pairs(eval.pairs, opts.limit, 3);
+        let total_pairs_found = eval.breakdown.pairs_found;
+        let mut pairs = eval.pairs;
         for (idx, p) in pairs.iter_mut().enumerate() {
             p.rank = idx + 1;
         }
         let verified_returned = pairs.iter().filter(|p| p.verified).count();
         let unverified_returned = pairs.len() - verified_returned;
-
-        let enablers = eval.enablers.into_iter().take(opts.limit.max(10)).collect();
-        let payoffs = eval.payoffs.into_iter().take(opts.limit.max(10)).collect();
 
         Ok(SynergyReport {
             mechanic_query: Some(raw_term.to_string()),
@@ -119,12 +125,14 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
             unverified_returned,
             filtered_unverified: eval.filtered_unverified,
             mechanics: vec![eval.breakdown],
-            enablers,
-            payoffs,
+            enablers: eval.enablers,
+            payoffs: eval.payoffs,
             pairs,
             available_saved_mechanics,
         })
     } else {
+        let coverage_map = preload_coverage_counts(db)?;
+        let per_mech_cap = (opts.limit.max(10) / 3).clamp(3, 8);
         let mut mechanics = Vec::with_capacity(SAVED_MECHANIC_QUERIES.len());
         let mut all_pairs: Vec<SynergyPair> = Vec::new();
         let mut excluded_seen: BTreeMap<(String, String, String), ExcludedEntityRef> =
@@ -134,14 +142,21 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
             let terms: Vec<String> = saved.match_terms.iter().map(|s| (*s).to_string()).collect();
             let eval = evaluate_single_mechanic(
                 db,
-                &coverage_map,
+                Some(&coverage_map),
                 &passive_overrides,
-                saved.id,
-                saved.label,
-                saved.fts_expr,
-                &terms,
-                saved.defensive_mechanic,
-                opts.include_unverified,
+                &mut extract_cache,
+                &MechanicEvalParams {
+                    mechanic_id: saved.id,
+                    label: saved.label,
+                    fts_expr: saved.fts_expr,
+                    match_terms: &terms,
+                    defensive_mechanic: saved.defensive_mechanic,
+                    include_unverified: opts.include_unverified,
+                    pair_limit: per_mech_cap,
+                    max_per_entity: 2,
+                    side_return_limit: 0,
+                    compute_excluded_summary: false,
+                },
             )?;
             for ex in eval.all_excluded {
                 excluded_seen
@@ -149,27 +164,32 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
                     .or_insert(ex);
             }
             mechanics.push(eval.breakdown);
-            let per_mech_cap = (opts.limit.max(10) / 3).clamp(3, 8);
-            all_pairs.extend(select_diverse_pairs(eval.pairs, per_mech_cap, 2));
+            all_pairs.extend(eval.pairs);
         }
 
         all_pairs.sort_by(compare_pairs);
-        let mut seen_pair_entities: BTreeSet<(String, String, String, String, String, String)> =
-            BTreeSet::new();
-        let mut deduped_pairs = Vec::new();
-        for pair in all_pairs {
-            let key = (
-                pair.enabler.kind.clone(),
-                pair.enabler.id.clone(),
-                pair.enabler.scope.clone(),
-                pair.payoff.kind.clone(),
-                pair.payoff.id.clone(),
-                pair.payoff.scope.clone(),
-            );
-            if seen_pair_entities.insert(key) {
-                deduped_pairs.push(pair);
-            }
-        }
+        let keep_flags: Vec<bool> = {
+            let mut seen_pair_entities: HashSet<(&str, &str, &str, &str, &str, &str)> =
+                HashSet::with_capacity(all_pairs.len());
+            all_pairs
+                .iter()
+                .map(|pair| {
+                    seen_pair_entities.insert((
+                        pair.enabler.kind.as_str(),
+                        pair.enabler.id.as_str(),
+                        pair.enabler.scope.as_str(),
+                        pair.payoff.kind.as_str(),
+                        pair.payoff.id.as_str(),
+                        pair.payoff.scope.as_str(),
+                    ))
+                })
+                .collect()
+        };
+        let deduped_pairs: Vec<SynergyPair> = all_pairs
+            .into_iter()
+            .zip(keep_flags)
+            .filter_map(|(pair, keep)| keep.then_some(pair))
+            .collect();
 
         let total_pairs_found = deduped_pairs.len();
         let mut pairs = select_cross_mechanic_pairs(deduped_pairs, opts.limit);
@@ -211,6 +231,7 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
 #[cfg(test)]
 mod tests {
     use super::classifier::{RoleClassifierInput, classify_candidate_role};
+    use super::extract::{DOMAIN_TERMS, collect_domain_terms_mask, materialize_domain_terms};
     use super::text_match::is_self_mitigation_line;
     use super::*;
 
@@ -248,42 +269,167 @@ mod tests {
     #[test]
     fn role_classifier_distinguishes_enabler_and_payoff() {
         let terms = vec!["freez".to_string(), "frozen".to_string()];
+        let en_lines = vec!["100% more Freeze Buildup".to_string()];
+        let en_lower: Vec<String> = en_lines.iter().map(|l| l.to_ascii_lowercase()).collect();
         let enabler = classify_candidate_role(RoleClassifierInput {
             kind: "gem",
             category: "gem",
             mechanic_id: "freeze",
-            name: "Freezing Shards",
-            tags: &["cold".to_string(), "spell".to_string()],
-            all_lines: &["100% more Freeze Buildup".to_string()],
+            name_lower: "freezing shards",
+            tags_lower: &["cold".to_string(), "spell".to_string()],
+            all_lines: &en_lines,
+            all_lines_lower: &en_lower,
             match_terms: &terms,
             defensive_mechanic: false,
         })
         .expect("enabler");
         assert_eq!(enabler.role, SynergyRole::Enabler);
 
+        let py_lines = vec![
+            "Bolts that hit a Frozen enemy Consume the Freeze and cause an explosion of shrapnel."
+                .to_string(),
+        ];
+        let py_lower: Vec<String> = py_lines.iter().map(|l| l.to_ascii_lowercase()).collect();
         let payoff = classify_candidate_role(RoleClassifierInput {
             kind: "gem",
             category: "gem",
             mechanic_id: "freeze",
-            name: "Fragmentation Rounds",
-            tags: &["payoff".to_string(), "projectile".to_string()],
-            all_lines: &["Bolts that hit a Frozen enemy Consume the Freeze and cause an explosion of shrapnel.".to_string()],
+            name_lower: "fragmentation rounds",
+            tags_lower: &["payoff".to_string(), "projectile".to_string()],
+            all_lines: &py_lines,
+            all_lines_lower: &py_lower,
             match_terms: &terms,
             defensive_mechanic: false,
         })
         .expect("payoff");
         assert_eq!(payoff.role, SynergyRole::Payoff);
 
+        let def_lines = vec!["30% increased Freeze Threshold".to_string()];
+        let def_lower: Vec<String> = def_lines.iter().map(|l| l.to_ascii_lowercase()).collect();
         let self_def = classify_candidate_role(RoleClassifierInput {
             kind: "passive",
             category: "notable",
             mechanic_id: "freeze",
-            name: "Chillproof",
-            tags: &["notable".to_string()],
-            all_lines: &["30% increased Freeze Threshold".to_string()],
+            name_lower: "chillproof",
+            tags_lower: &["notable".to_string()],
+            all_lines: &def_lines,
+            all_lines_lower: &def_lower,
             match_terms: &terms,
             defensive_mechanic: false,
         });
         assert!(self_def.is_none());
+    }
+
+    #[test]
+    fn domain_terms_bitmask_preserves_sorted_order_and_intersection() {
+        assert!(DOMAIN_TERMS.len() <= 64);
+        assert!(DOMAIN_TERMS.windows(2).all(|w| w[0].0 < w[1].0));
+
+        let mask_a = collect_domain_terms_mask(
+            "frost bolt",
+            &[
+                "deals cold damage and breaks armour on critical hit".to_string(),
+                "cannot inflict poison".to_string(),
+            ],
+            &["projectile".to_string(), "spell".to_string()],
+        );
+        let mask_b = collect_domain_terms_mask(
+            "shatter lance",
+            &["hits against frozen targets with broken armour".to_string()],
+            &["projectile".to_string()],
+        );
+        let shared = materialize_domain_terms(mask_a & mask_b);
+        assert_eq!(shared, vec!["armour_break", "cold", "projectile"]);
+    }
+
+    #[test]
+    fn role_cues_bitmask_gating_and_scored_pair_selection_parity() {
+        use super::ranking::select_diverse_scored;
+        use super::role_cues::{score_enabler_line, score_payoff_line};
+        use super::types::ScoredPair;
+
+        let mut pmask = 0u16;
+        let mut pscore = 0.0;
+        let mut preasons = Vec::new();
+        score_payoff_line(
+            "consumes freeze to explode",
+            &mut pmask,
+            &mut pscore,
+            &mut preasons,
+        );
+        let first_score = pscore;
+        score_payoff_line(
+            "consuming freeze causes detonation",
+            &mut pmask,
+            &mut pscore,
+            &mut preasons,
+        );
+        assert_eq!(pscore, first_score);
+        assert_eq!(preasons.len(), 2);
+
+        let mut emask = 0u16;
+        let mut escore = 0.0;
+        let mut ereasons = Vec::new();
+        score_enabler_line(
+            "cannot inflict freeze, grants a frenzy charge",
+            &mut emask,
+            &mut escore,
+            &mut ereasons,
+        );
+        assert_eq!(escore, 0.0);
+        score_enabler_line(
+            "hits inflict freeze and 50% more freeze buildup",
+            &mut emask,
+            &mut escore,
+            &mut ereasons,
+        );
+        assert!((escore - 7.2).abs() < 1e-9);
+
+        let scored = vec![
+            ScoredPair {
+                en_idx: 0,
+                py_idx: 1,
+                score: 12.0,
+                verified: true,
+                direct_support_compatible: None,
+                blocked_direct_support: false,
+                shared_terms_mask: 1,
+            },
+            ScoredPair {
+                en_idx: 0,
+                py_idx: 2,
+                score: 11.0,
+                verified: true,
+                direct_support_compatible: None,
+                blocked_direct_support: false,
+                shared_terms_mask: 1,
+            },
+            ScoredPair {
+                en_idx: 3,
+                py_idx: 4,
+                score: 10.0,
+                verified: true,
+                direct_support_compatible: None,
+                blocked_direct_support: false,
+                shared_terms_mask: 1,
+            },
+            ScoredPair {
+                en_idx: 5,
+                py_idx: 6,
+                score: 15.0,
+                verified: false,
+                direct_support_compatible: None,
+                blocked_direct_support: false,
+                shared_terms_mask: 1,
+            },
+        ];
+        let picked = select_diverse_scored(&scored, 3, 1);
+        assert_eq!(
+            picked
+                .iter()
+                .map(|p| (p.en_idx, p.py_idx))
+                .collect::<Vec<_>>(),
+            vec![(0, 1), (3, 4), (0, 2)]
+        );
     }
 }

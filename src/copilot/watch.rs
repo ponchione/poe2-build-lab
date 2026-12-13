@@ -1,19 +1,22 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::character::{
-    ResolvedSpecTarget, character_dir, resolve_spec_target, validate_slug,
-};
+use crate::character::store::count_jsonl_records;
+use crate::character::{ResolvedSpecTarget, character_dir, resolve_spec_target, validate_slug};
 use crate::config::WorkspacePaths;
 use crate::pob::PobSupervisor;
+
+#[path = "clipboard.rs"]
+mod clipboard;
+
+use clipboard::{ClipboardPollEvent, ClipboardPoller, starts_with_ascii_ci};
+pub use clipboard::{is_poe2_item_clipboard, read_windows_clipboard_raw};
 
 use super::{
     AttributeDeltas, ItemEvalOptions, ItemEvalReport, ItemInputSource, MetricDelta, SpiritDeltas,
@@ -90,63 +93,6 @@ pub struct WatchDirReport {
     pub records: Vec<LootEvalRecord>,
     #[serde(default)]
     pub errors: Vec<String>,
-}
-
-/// Read raw text from the Windows clipboard via WSL2 `powershell.exe Get-Clipboard -Raw`.
-/// Returns an empty string if the clipboard has no text.
-pub fn read_windows_clipboard_raw() -> Result<String> {
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
-        ])
-        .output()
-        .context(
-            "failed to run powershell.exe to read Windows clipboard (use --from-dir <dir> when running offline)",
-        )?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!(
-            "powershell.exe Get-Clipboard exited with {}: {}",
-            output.status,
-            if stderr.is_empty() {
-                "unknown error"
-            } else {
-                stderr.as_str()
-            }
-        );
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Detect whether `text` looks like a PoE 2 in-game Ctrl+C item or a PoB2 item block.
-pub fn is_poe2_item_clipboard(text: &str) -> bool {
-    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.len() < 2 {
-        return false;
-    }
-    let first = lines[0];
-    if first.starts_with('<') || first.starts_with('{') || first.starts_with('[') {
-        return false;
-    }
-
-    let l0 = first.to_ascii_lowercase();
-    let l1 = lines[1].to_ascii_lowercase();
-    let has_item_class_then_rarity =
-        l0.starts_with("item class:") && lines.iter().take(3).any(|l| l.to_ascii_lowercase().starts_with("rarity:"));
-    let starts_with_rarity = l0.starts_with("rarity:") && !l1.starts_with("rarity:");
-
-    has_item_class_then_rarity || starts_with_rarity
 }
 
 /// Deterministically classify an [`ItemEvalReport`] into `upgrade`, `sidegrade`, `downgrade`, or
@@ -334,7 +280,14 @@ pub fn run_watch_once(
 
     let normalized = normalize_raw_item_text(&raw_text)?;
     let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
-    let res = evaluate_and_log_item(paths, &mut sup, &target, &log_path, &normalized, item_source, opts);
+    let mut eval_count = count_jsonl_records(&log_path);
+    let ctx = EvalLogCtx {
+        paths,
+        target: &target,
+        log_path: &log_path,
+        opts,
+    };
+    let res = evaluate_and_log_item(&ctx, &mut sup, &mut eval_count, &normalized, item_source);
     let _ = sup.shutdown();
     res.map(Some)
 }
@@ -375,6 +328,13 @@ pub fn run_watch_dir(
     files.sort();
 
     let mut sup: Option<PobSupervisor> = None;
+    let mut eval_count = count_jsonl_records(&log_path);
+    let ctx = EvalLogCtx {
+        paths,
+        target: &target,
+        log_path: &log_path,
+        opts,
+    };
     let mut last_seen: Option<String> = None;
     let mut records = Vec::new();
     let mut errors = Vec::new();
@@ -396,7 +356,7 @@ pub fn run_watch_dir(
         let normalized = match normalize_raw_item_text(&raw) {
             Ok(n) => n,
             Err(err) => {
-                errors.push(format!("{}: {err}", path.display(),));
+                errors.push(format!("{}: {err}", path.display()));
                 continue;
             }
         };
@@ -417,8 +377,7 @@ pub fn run_watch_dir(
         let source = ItemInputSource::File {
             path: path.display().to_string(),
         };
-        match evaluate_and_log_item(paths, active_sup, &target, &log_path, &normalized, source, opts)
-        {
+        match evaluate_and_log_item(&ctx, active_sup, &mut eval_count, &normalized, source) {
             Ok(rec) => records.push(rec),
             Err(err) => errors.push(format!("{}: {err:#}", path.display())),
         }
@@ -465,96 +424,107 @@ where
     };
 
     let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
+    let mut eval_count = count_jsonl_records(&log_path);
+    let ctx = EvalLogCtx {
+        paths,
+        target: &target,
+        log_path: &log_path,
+        opts,
+    };
+    let mut poller = ClipboardPoller::new(opts.interval_ms);
     let mut last_seen: Option<String> = None;
     let mut records = Vec::new();
-    let interval = Duration::from_millis(opts.interval_ms.max(50));
     let mut iteration = 0usize;
 
     loop {
-        if stop_signal.is_some_and(|s| s.load(Ordering::Relaxed)) {
-            break;
-        }
-        if max_iterations.is_some_and(|max| iteration >= max) {
+        if stop_signal.is_some_and(|s| s.load(Ordering::Relaxed))
+            || max_iterations.is_some_and(|max| iteration >= max)
+        {
             break;
         }
         iteration += 1;
 
-        match read_windows_clipboard_raw() {
-            Ok(raw) if is_poe2_item_clipboard(&raw) => {
+        let (event, slept_by_watcher) = poller.next_event();
+        match event {
+            ClipboardPollEvent::Text(raw) if is_poe2_item_clipboard(&raw) => {
                 if let Ok(normalized) = normalize_raw_item_text(&raw)
                     && last_seen.as_deref() != Some(normalized.as_str())
                 {
                     last_seen = Some(normalized.clone());
                     match evaluate_and_log_item(
-                        paths,
+                        &ctx,
                         &mut sup,
-                        &target,
-                        &log_path,
+                        &mut eval_count,
                         &normalized,
                         ItemInputSource::Clipboard,
-                        opts,
                     ) {
                         Ok(rec) => {
                             on_record(&rec);
                             records.push(rec);
                         }
-                        Err(err) => {
-                            eprintln!("watch item-eval warning: {err:#}");
-                        }
+                        Err(err) => eprintln!("watch item-eval warning: {err:#}"),
                     }
                 }
             }
-            Ok(raw) => {
-                let trimmed = raw.trim().to_string();
+            ClipboardPollEvent::Text(raw) => {
+                let trimmed = raw.trim();
                 if !trimmed.is_empty() {
-                    last_seen = Some(trimmed);
+                    last_seen = Some(trimmed.to_string());
                 }
             }
-            Err(err) => {
-                eprintln!("watch clipboard read warning: {err:#}");
-            }
+            ClipboardPollEvent::NoChange => {}
+            ClipboardPollEvent::Warning(msg) => eprintln!("watch clipboard read warning: {msg}"),
         }
 
-        if max_iterations.is_some_and(|max| iteration >= max) {
+        if max_iterations.is_some_and(|max| iteration >= max)
+            || stop_signal.is_some_and(|s| s.load(Ordering::Relaxed))
+        {
             break;
         }
-        if stop_signal.is_some_and(|s| s.load(Ordering::Relaxed)) {
-            break;
-        }
-        thread::sleep(interval);
+        poller.sleep_if_needed(slept_by_watcher);
     }
 
+    drop(poller);
     let _ = sup.shutdown();
     Ok(records)
 }
 
+struct EvalLogCtx<'a> {
+    paths: &'a WorkspacePaths,
+    target: &'a ResolvedSpecTarget,
+    log_path: &'a Path,
+    opts: &'a WatchOptions,
+}
+
 fn evaluate_and_log_item(
-    paths: &WorkspacePaths,
+    ctx: &EvalLogCtx<'_>,
     sup: &mut PobSupervisor,
-    target: &ResolvedSpecTarget,
-    log_path: &Path,
+    eval_count: &mut usize,
     normalized_raw_item: &str,
     item_source: ItemInputSource,
-    opts: &WatchOptions,
 ) -> Result<LootEvalRecord> {
     let eval_opts = ItemEvalOptions {
-        slot: opts.slot.clone(),
-        milestone: opts.milestone.clone().or_else(|| target.default_milestone.clone()),
+        slot: ctx.opts.slot.clone(),
+        milestone: ctx
+            .opts
+            .milestone
+            .clone()
+            .or_else(|| ctx.target.default_milestone.clone()),
     };
 
     let report = evaluate_item_with_supervisor(
-        paths,
+        ctx.paths,
         sup,
-        &target.input,
+        &ctx.target.input,
         normalized_raw_item,
         item_source,
         &eval_opts,
     )?;
 
-    let existing_count = read_loot_evals_from_path(log_path).map(|v| v.len()).unwrap_or(0);
-    let record_id = format!("loot-{:04}", existing_count + 1);
+    let record_id = format!("loot-{:04}", *eval_count + 1);
     let record = build_loot_eval_record(record_id, normalized_raw_item.to_string(), report);
-    append_loot_eval_to_path(log_path, &record)?;
+    append_loot_eval_to_path(ctx.log_path, &record)?;
+    *eval_count += 1;
     Ok(record)
 }
 
@@ -626,28 +596,27 @@ fn summarize_headline_pcts(report: &ItemEvalReport) -> (f64, f64, f64) {
 
 fn extract_base_type(raw_text: &str) -> Option<String> {
     let mut header_lines = Vec::new();
-    for line in raw_text.replace("\r\n", "\n").lines() {
+    for line in raw_text.split(['\n', '\r']) {
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
-        let lower = t.to_ascii_lowercase();
-        if lower.starts_with("item class:") || lower.starts_with("rarity:") {
+        if starts_with_ascii_ci(t, "item class:") || starts_with_ascii_ci(t, "rarity:") {
             continue;
         }
         if t.starts_with("--------")
-            || lower.starts_with("implicits:")
-            || lower.starts_with("quality:")
-            || lower.starts_with("levelreq:")
-            || lower.starts_with("requires:")
-            || lower.starts_with("item level:")
-            || lower.starts_with("unique id:")
-            || lower.starts_with("variant:")
-            || lower.starts_with("selected variant:")
-            || lower.starts_with("sockets:")
-            || lower.starts_with("radius:")
-            || lower.starts_with("limited to:")
-            || lower.starts_with("crafted:")
+            || starts_with_ascii_ci(t, "implicits:")
+            || starts_with_ascii_ci(t, "quality:")
+            || starts_with_ascii_ci(t, "levelreq:")
+            || starts_with_ascii_ci(t, "requires:")
+            || starts_with_ascii_ci(t, "item level:")
+            || starts_with_ascii_ci(t, "unique id:")
+            || starts_with_ascii_ci(t, "variant:")
+            || starts_with_ascii_ci(t, "selected variant:")
+            || starts_with_ascii_ci(t, "sockets:")
+            || starts_with_ascii_ci(t, "radius:")
+            || starts_with_ascii_ci(t, "limited to:")
+            || starts_with_ascii_ci(t, "crafted:")
         {
             break;
         }

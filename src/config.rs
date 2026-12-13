@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -183,25 +184,61 @@ pub fn pure_windows_to_wsl_path(win_path: &str) -> Option<PathBuf> {
     None
 }
 
-/// Convert a Windows path (e.g. `C:\Users\name\Documents\My Games\Path of Exile 2\BuildPlanner`)
-/// into its WSL `/mnt/<drive>/...` path, preferring `wslpath -u` and falling back to
-/// [`pure_windows_to_wsl_path`].
-pub fn windows_to_wsl_path(win_path: &str) -> Option<PathBuf> {
+fn mnt_drive_exists(drive: char) -> bool {
+    static CACHE: [OnceLock<bool>; 26] = [const { OnceLock::new() }; 26];
+    let idx = (drive.to_ascii_lowercase() as u8).wrapping_sub(b'a') as usize;
+    let Some(slot) = CACHE.get(idx) else {
+        return false;
+    };
+    *slot.get_or_init(|| {
+        let mount = [b'/', b'm', b'n', b't', b'/', b'a' + idx as u8];
+        std::str::from_utf8(&mount).is_ok_and(|p| Path::new(p).is_dir())
+    })
+}
+
+fn windows_to_wsl_path_with<F, G>(
+    win_path: &str,
+    drive_mounted: F,
+    run_wslpath: G,
+) -> Option<PathBuf>
+where
+    F: FnOnce(char) -> bool,
+    G: FnOnce(&str) -> Option<PathBuf>,
+{
     let trimmed = win_path.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    if let Ok(out) = Command::new("wslpath").arg("-u").arg(trimmed).output()
-        && out.status.success()
-    {
-        let converted = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !converted.is_empty() {
-            return Some(PathBuf::from(converted));
+    let pure = pure_windows_to_wsl_path(trimmed);
+    if let Some(ref candidate) = pure {
+        let drive = (trimmed.as_bytes()[0] as char).to_ascii_lowercase();
+        if drive_mounted(drive) {
+            return Some(candidate.clone());
         }
     }
 
-    pure_windows_to_wsl_path(trimmed)
+    run_wslpath(trimmed).or(pure)
+}
+
+fn run_wslpath_u(trimmed: &str) -> Option<PathBuf> {
+    let out = Command::new("wslpath")
+        .arg("-u")
+        .arg(trimmed)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let converted = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!converted.is_empty()).then(|| PathBuf::from(converted))
+}
+
+/// Convert a Windows path (e.g. `C:\Users\name\Documents\My Games\Path of Exile 2\BuildPlanner`)
+/// into its WSL `/mnt/<drive>/...` path, using the zero-subprocess [`pure_windows_to_wsl_path`]
+/// fast path whenever `/mnt/<drive>` is mounted and falling back to `wslpath -u` otherwise.
+pub fn windows_to_wsl_path(win_path: &str) -> Option<PathBuf> {
+    windows_to_wsl_path_with(win_path, mnt_drive_exists, run_wslpath_u)
 }
 
 /// Build deduplicated Windows `BuildPlanner` candidate paths from `%USERPROFILE%` and `MyDocuments`.
@@ -369,5 +406,44 @@ mod tests {
         let json = serde_json::to_string(&pins).expect("serialize UpstreamPins");
         let parsed: UpstreamPins = serde_json::from_str(&json).expect("deserialize UpstreamPins");
         assert_eq!(parsed, pins);
+    }
+
+    #[test]
+    fn windows_to_wsl_path_uses_fast_path_for_mounted_drives_and_falls_back_cleanly() {
+        let fast = windows_to_wsl_path_with(
+            r"C:\Users\mitch\Documents\My Games\Path of Exile 2\BuildPlanner",
+            |drive| drive == 'c',
+            |_| panic!("wslpath must not run when /mnt/<drive> is mounted"),
+        );
+        assert_eq!(
+            fast,
+            Some(PathBuf::from(
+                "/mnt/c/Users/mitch/Documents/My Games/Path of Exile 2/BuildPlanner"
+            ))
+        );
+
+        let unmounted_with_wslpath = windows_to_wsl_path_with(
+            r"D:\Games\PoE2",
+            |_| false,
+            |raw| {
+                assert_eq!(raw, r"D:\Games\PoE2");
+                Some(PathBuf::from("/custom/d/Games/PoE2"))
+            },
+        );
+        assert_eq!(
+            unmounted_with_wslpath,
+            Some(PathBuf::from("/custom/d/Games/PoE2"))
+        );
+
+        let unmounted_no_wslpath = windows_to_wsl_path_with("E:/Builds", |_| false, |_| None);
+        assert_eq!(unmounted_no_wslpath, Some(PathBuf::from("/mnt/e/Builds")));
+
+        let unc = windows_to_wsl_path_with(
+            r"\\wsl.localhost\Ubuntu\home\mitch",
+            |_| true,
+            |_| Some(PathBuf::from("/home/mitch")),
+        );
+        assert_eq!(unc, Some(PathBuf::from("/home/mitch")));
+        assert_eq!(windows_to_wsl_path("   "), None);
     }
 }

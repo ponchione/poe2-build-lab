@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
@@ -8,7 +8,7 @@ use crate::db::CoverageStatusCounts;
 
 use super::skilltree_overrides::insert_overrides_and_ascendancies;
 use super::skilltree_schema::{LuaTreeDump, SkilltreeExport};
-use super::types::PassiveCounts;
+use super::types::{IngestTally, PassiveCounts};
 use super::util::clean_skilltree_stat_text;
 
 pub(super) struct BasePassiveIndex<'a> {
@@ -22,24 +22,36 @@ pub(super) struct BasePassiveIndex<'a> {
 
 pub(super) fn insert_skilltree(
     conn: &Connection,
-    skilltree: &SkilltreeExport,
+    mut skilltree: SkilltreeExport,
     lua_tree: &LuaTreeDump,
+    tally: &mut IngestTally,
 ) -> Result<(PassiveCounts, usize, usize)> {
     let mut counts = PassiveCounts::default();
 
     let mut asc_id_to_meta: HashMap<&str, (&str, &str)> = HashMap::new();
+    let mut override_target_ids: HashSet<u32> = HashSet::with_capacity(256);
     for cls in &skilltree.classes {
+        for target_str in cls.override_pairs.keys() {
+            if let Ok(tid) = target_str.parse::<u32>() {
+                override_target_ids.insert(tid);
+            }
+        }
         for asc in &cls.ascendancies {
             if let Some(asc_name) = asc.name.as_deref()
                 && !asc_name.is_empty()
             {
                 asc_id_to_meta.insert(asc.id.as_str(), (asc_name, cls.name.as_str()));
             }
+            for target_str in asc.override_pairs.keys() {
+                if let Ok(tid) = target_str.parse::<u32>() {
+                    override_target_ids.insert(tid);
+                }
+            }
         }
     }
 
-    let real_nodes = collect_real_nodes(skilltree, &mut counts)?;
-    insert_passive_edges(conn, &real_nodes)?;
+    let real_nodes = collect_real_nodes(std::mem::take(&mut skilltree.nodes), &mut counts)?;
+    insert_passive_edges(conn, &real_nodes, tally)?;
 
     let mut index = BasePassiveIndex {
         real_nodes,
@@ -50,24 +62,31 @@ pub(super) fn insert_skilltree(
         node_cov_by_id: HashMap::new(),
     };
 
-    insert_base_passives(conn, lua_tree, &mut index, &mut counts)?;
+    insert_base_passives(
+        conn,
+        lua_tree,
+        &override_target_ids,
+        &mut index,
+        &mut counts,
+        tally,
+    )?;
     let (playable_classes, ascendancy_count) =
-        insert_overrides_and_ascendancies(conn, skilltree, lua_tree, &index, &mut counts)?;
+        insert_overrides_and_ascendancies(conn, &skilltree, lua_tree, &index, &mut counts, tally)?;
 
     Ok((counts, playable_classes, ascendancy_count))
 }
 
 fn collect_real_nodes(
-    skilltree: &SkilltreeExport,
+    raw_nodes: BTreeMap<String, JsonValue>,
     counts: &mut PassiveCounts,
 ) -> Result<BTreeMap<u32, JsonMap<String, JsonValue>>> {
     let mut real_nodes: BTreeMap<u32, JsonMap<String, JsonValue>> = BTreeMap::new();
-    for (key, val) in &skilltree.nodes {
+    for (key, val) in raw_nodes {
         if key == "root" {
             counts.dropped_root += 1;
             continue;
         }
-        let Some(obj) = val.as_object() else {
+        let JsonValue::Object(obj) = val else {
             continue;
         };
         if obj.get("id").is_none_or(JsonValue::is_null) {
@@ -77,7 +96,7 @@ fn collect_real_nodes(
         let skill_id: u32 = key
             .parse()
             .with_context(|| format!("non-numeric real passive key '{key}' in data.json"))?;
-        real_nodes.insert(skill_id, obj.clone());
+        real_nodes.insert(skill_id, obj);
     }
     counts.total_real = real_nodes.len();
     Ok(real_nodes)
@@ -86,6 +105,7 @@ fn collect_real_nodes(
 fn insert_passive_edges(
     conn: &Connection,
     real_nodes: &BTreeMap<u32, JsonMap<String, JsonValue>>,
+    tally: &mut IngestTally,
 ) -> Result<()> {
     let mut edges: BTreeSet<(u32, u32)> = BTreeSet::new();
     for (&u, obj) in real_nodes {
@@ -117,14 +137,17 @@ fn insert_passive_edges(
     for (a, b) in &edges {
         edge_stmt.execute(params![*a, *b])?;
     }
+    tally.passive_edges += edges.len();
     Ok(())
 }
 
 fn insert_base_passives(
     conn: &Connection,
     lua_tree: &LuaTreeDump,
+    override_target_ids: &HashSet<u32>,
     index: &mut BasePassiveIndex<'_>,
     counts: &mut PassiveCounts,
+    tally: &mut IngestTally,
 ) -> Result<()> {
     let mut ent_stmt = conn.prepare(
         "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -136,7 +159,7 @@ fn insert_base_passives(
         "INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
 
-    for (&skill_id, base_obj) in &index.real_nodes {
+    for (&skill_id, base_obj) in &mut index.real_nodes {
         tally_passive_flags(base_obj, counts);
 
         let id_str = skill_id.to_string();
@@ -146,11 +169,18 @@ fn insert_base_passives(
             .unwrap_or("")
             .to_string();
 
-        let mut enriched = base_obj.clone();
-        let clean_stats = extract_clean_stats(base_obj);
+        let preserve_base = override_target_ids.contains(&skill_id);
+        let mut cloned_buf = if preserve_base {
+            Some(base_obj.clone())
+        } else {
+            None
+        };
+        let enriched = cloned_buf.as_mut().unwrap_or(base_obj);
+
+        let clean_stats = extract_clean_stats(enriched);
         enriched.insert("clean_stats".to_string(), json!(clean_stats));
 
-        let asc_id = base_obj
+        let asc_id = enriched
             .get("ascendancyId")
             .and_then(JsonValue::as_str)
             .map(ToString::to_string);
@@ -160,7 +190,7 @@ fn insert_base_passives(
                 .entry(aid.clone())
                 .or_default()
                 .insert(skill_id);
-            if is_json_true(base_obj, "isAscendancyStart") {
+            if is_json_true(enriched, "isAscendancyStart") {
                 index.asc_start_nodes.entry(aid.clone()).or_insert(skill_id);
             }
             if let Some((asc_name, cls_name)) = index.asc_id_to_meta.get(aid.as_str()) {
@@ -174,6 +204,7 @@ fn insert_base_passives(
             let mut summary = CoverageStatusCounts::default();
             for line in &node_cov.lines {
                 cov_stmt.execute(params!["passive", &id_str, "", &line.line, &line.status])?;
+                tally.record_coverage("passive", &line.status);
                 match line.status.as_str() {
                     "full" => summary.full += 1,
                     "partial" => summary.partial += 1,
@@ -215,13 +246,14 @@ fn insert_base_passives(
                         &line.line,
                         &line.status
                     ])?;
+                    tally.record_coverage("passive", &line.status);
                     variant_body_lines.push(line.line.clone());
                 }
                 let _ = (vcov.unknown, vcov.extra);
             }
         }
 
-        if let Some(veffs) = base_obj.get("variantEffects").and_then(JsonValue::as_array) {
+        if let Some(veffs) = enriched.get("variantEffects").and_then(JsonValue::as_array) {
             for eff in veffs {
                 if let Some(stats) = eff.get("stats").and_then(JsonValue::as_array) {
                     for st in stats {
@@ -233,14 +265,16 @@ fn insert_base_passives(
             }
         }
 
-        let payload = serde_json::to_string(&JsonValue::Object(enriched))?;
+        let payload = serde_json::to_string(enriched)?;
         ent_stmt.execute(params!["passive", &id_str, &name, "", &payload])?;
+        tally.record_entity("passive");
 
-        let tags_str = build_passive_tags(base_obj, asc_id.as_deref(), &index.asc_id_to_meta, None);
+        let tags_str = build_passive_tags(enriched, asc_id.as_deref(), &index.asc_id_to_meta, None);
         let mut body_lines = clean_stats;
         body_lines.extend(variant_body_lines);
         let body_str = body_lines.join("\n");
         fts_stmt.execute(params!["passive", &id_str, "", &name, &tags_str, &body_str])?;
+        tally.record_fts();
     }
 
     Ok(())

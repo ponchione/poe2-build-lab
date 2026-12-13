@@ -23,8 +23,7 @@ pub const DEFAULT_GUARDRAIL_PROFILE: &str = "balanced";
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
-    "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8",
-    "lpt9",
+    "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,19 +215,16 @@ pub fn current_utc_iso8601() -> String {
     format_unix_secs_utc(secs)
 }
 
-/// Read the active character slug from `builds/.active`, if present and pointing to an existing
-/// non-archived character.
-pub fn get_active_character(paths: &WorkspacePaths) -> Result<Option<String>> {
+fn read_active_slug_raw(paths: &WorkspacePaths) -> Result<Option<String>> {
     let active_path = active_character_file(paths);
     if !active_path.is_file() {
         return Ok(None);
     }
     let raw = fs::read_to_string(&active_path)
         .with_context(|| format!("failed to read {}", active_path.display()))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let Some(trimmed) = non_empty_trimmed(Some(&raw)) else {
         return Ok(None);
-    }
+    };
     let slug = validate_slug(trimmed).with_context(|| {
         format!(
             "invalid slug in {} (fix or remove {})",
@@ -236,7 +232,16 @@ pub fn get_active_character(paths: &WorkspacePaths) -> Result<Option<String>> {
             active_path.display()
         )
     })?;
-    let profile_path = character_toml_path(paths, &slug)?;
+    Ok(Some(slug))
+}
+
+pub(crate) fn get_active_character_profile(
+    paths: &WorkspacePaths,
+) -> Result<Option<(String, CharacterProfile)>> {
+    let Some(slug) = read_active_slug_raw(paths)? else {
+        return Ok(None);
+    };
+    let profile_path = paths.builds_dir().join(&slug).join("character.toml");
     if !profile_path.is_file() {
         return Ok(None);
     }
@@ -244,7 +249,23 @@ pub fn get_active_character(paths: &WorkspacePaths) -> Result<Option<String>> {
     if profile.archived {
         return Ok(None);
     }
-    Ok(Some(slug))
+    Ok(Some((slug, profile)))
+}
+
+/// Read the active character slug from `builds/.active`, if present and pointing to an existing
+/// non-archived character.
+pub fn get_active_character(paths: &WorkspacePaths) -> Result<Option<String>> {
+    Ok(get_active_character_profile(paths)?.map(|(slug, _)| slug))
+}
+
+fn write_active_character_file(paths: &WorkspacePaths, clean_slug: &str) -> Result<()> {
+    let builds_dir = paths.builds_dir();
+    fs::create_dir_all(&builds_dir)
+        .with_context(|| format!("failed to create {}", builds_dir.display()))?;
+    let active_path = active_character_file(paths);
+    fs::write(&active_path, format!("{clean_slug}\n"))
+        .with_context(|| format!("failed to write {}", active_path.display()))?;
+    Ok(())
 }
 
 /// Set the active character in `builds/.active` after verifying the character exists and is not
@@ -257,12 +278,7 @@ pub fn set_active_character(paths: &WorkspacePaths, slug: &str) -> Result<Charac
             "cannot activate archived character '{clean}'; run 'poe2lab char archive {clean} --unarchive' first"
         );
     }
-    let builds_dir = paths.builds_dir();
-    fs::create_dir_all(&builds_dir)
-        .with_context(|| format!("failed to create {}", builds_dir.display()))?;
-    let active_path = active_character_file(paths);
-    fs::write(&active_path, format!("{clean}\n"))
-        .with_context(|| format!("failed to write {}", active_path.display()))?;
+    write_active_character_file(paths, &clean)?;
     Ok(profile)
 }
 
@@ -273,8 +289,10 @@ pub fn resolve_character_slug(
     char_override: Option<&str>,
 ) -> Result<(String, TargetResolutionSource, CharacterProfile)> {
     let (slug, source) = if let Some(explicit_char) = char_override {
-        let trimmed = explicit_char.trim();
-        (validate_slug(trimmed)?, TargetResolutionSource::CharFlag)
+        (
+            validate_slug(explicit_char.trim())?,
+            TargetResolutionSource::CharFlag,
+        )
     } else if let Ok(env_val) = std::env::var(ACTIVE_CHARACTER_ENV)
         && !env_val.trim().is_empty()
     {
@@ -282,8 +300,8 @@ pub fn resolve_character_slug(
             validate_slug(env_val.trim())?,
             TargetResolutionSource::EnvVar,
         )
-    } else if let Some(active) = get_active_character(paths)? {
-        (active, TargetResolutionSource::ActiveFile)
+    } else if let Some((active, profile)) = get_active_character_profile(paths)? {
+        return Ok((active, TargetResolutionSource::ActiveFile, profile));
     } else {
         bail!(
             "no character specified and no active character is set (pass --char <slug>, set {ACTIVE_CHARACTER_ENV}, or run 'poe2lab char use <slug>')"
@@ -324,20 +342,20 @@ pub fn resolve_spec_target(
         });
     }
 
-    let (slug, source, profile) = resolve_character_slug(paths, char_override).map_err(|err| {
-        if char_override.is_none()
-            && std::env::var(ACTIVE_CHARACTER_ENV)
-                .ok()
-                .is_none_or(|v| v.trim().is_empty())
-            && get_active_character(paths).ok().flatten().is_none()
-        {
-            anyhow::anyhow!(
+    let (slug, source, profile) = if char_override.is_none()
+        && std::env::var(ACTIVE_CHARACTER_ENV)
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+    {
+        match get_active_character_profile(paths) {
+            Ok(Some((slug, profile))) => (slug, TargetResolutionSource::ActiveFile, profile),
+            _ => bail!(
                 "no build input provided and no active character is set (pass a build input, --char <slug>, set {ACTIVE_CHARACTER_ENV}, or run 'poe2lab char use <slug>')"
-            )
-        } else {
-            err
+            ),
         }
-    })?;
+    } else {
+        resolve_character_slug(paths, char_override)?
+    };
 
     let spec_rel = validate_active_spec_relpath(&profile.active_spec)?;
     let spec_path = character_dir(paths, &slug)?.join(&spec_rel);
@@ -368,41 +386,26 @@ pub fn create_character(
     let slug = validate_slug(&opts.slug)?;
     let dir = character_dir(paths, &slug)?;
     if dir.exists() {
-        bail!(
-            "character '{slug}' already exists at {}",
-            dir.display()
-        );
+        bail!("character '{slug}' already exists at {}", dir.display());
     }
 
     let now = current_utc_iso8601();
-    let display_name = opts
-        .display_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| slug.clone());
-    let league = opts
-        .league
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(default_league);
-    let notes = opts
-        .notes
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let display_name = non_empty_trimmed(opts.display_name.as_deref())
+        .map_or_else(|| slug.clone(), ToOwned::to_owned);
+    let league =
+        non_empty_trimmed(opts.league.as_deref()).map_or_else(default_league, ToOwned::to_owned);
+    let notes = non_empty_trimmed(opts.notes.as_deref()).map(ToOwned::to_owned);
     let tags = normalize_tags(&opts.tags);
 
-    let (profile, spec) = if let Some(from_input) = opts.from.as_deref() {
+    let (class_info, asc_info, level, milestone, guardrail_profile, spec) = if let Some(
+        from_input,
+    ) =
+        opts.from.as_deref()
+    {
         let loaded =
             load_buildspec_input(from_input, opts.current_milestone.as_deref(), Some(paths))
                 .with_context(|| format!("failed to import initial build from '{from_input}'"))?;
         let mut spec = loaded.spec;
-
         let class_info = lookup_class(spec.character.class.trim()).ok_or_else(|| {
             anyhow::anyhow!(
                 "imported build has unknown PoE 2 v1.0 class '{}' (supported: {})",
@@ -410,9 +413,7 @@ pub fn create_character(
                 playable_class_names_csv()
             )
         })?;
-
-        if let Some(explicit_class) = opts.class.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
+        if let Some(explicit_class) = non_empty_trimmed(opts.class.as_deref()) {
             let requested_cls = resolve_playable_class(explicit_class)?;
             if requested_cls.name != class_info.name {
                 bail!(
@@ -422,71 +423,38 @@ pub fn create_character(
                 );
             }
         }
-
         let asc_raw = opts
             .ascendancy
             .as_deref()
-            .or_else(|| {
-                let a = spec.character.ascendancy.trim();
-                if a.is_empty() { None } else { Some(a) }
-            });
+            .or_else(|| non_empty_trimmed(Some(&spec.character.ascendancy)));
         let asc_info = resolve_ascendancy_for_class(class_info, asc_raw)?;
-
         let level = opts.current_level.unwrap_or(spec.character.level);
         validate_level(level)?;
-
-        let milestone_raw = opts
-            .current_milestone
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&loaded.milestone);
-        let milestone = validate_milestone_name(paths, milestone_raw)?;
-
-        let profile_raw = opts
-            .guardrail_profile
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let p = spec.meta.profile.trim();
-                if p.is_empty() { None } else { Some(p) }
-            })
+        let milestone = validate_milestone_name(
+            paths,
+            non_empty_trimmed(opts.current_milestone.as_deref()).unwrap_or(&loaded.milestone),
+        )?;
+        let profile_raw = non_empty_trimmed(opts.guardrail_profile.as_deref())
+            .or_else(|| non_empty_trimmed(Some(&spec.meta.profile)))
             .unwrap_or(DEFAULT_GUARDRAIL_PROFILE);
         let guardrail_profile = validate_guardrail_profile(paths, profile_raw)?;
-
         spec.meta.slug = slug.clone();
         spec.meta.milestone = milestone.clone();
         spec.meta.profile = guardrail_profile.clone();
         spec.character.class = class_info.name.to_string();
-        spec.character.ascendancy = asc_info.map_or_else(String::new, |a| a.internal_id.to_string());
+        spec.character.ascendancy =
+            asc_info.map_or_else(String::new, |a| a.internal_id.to_string());
         spec.character.level = level;
-
-        let profile = CharacterProfile {
-            schema_version: CHARACTER_SCHEMA_VERSION,
-            slug: slug.clone(),
-            display_name,
-            class: class_info.name.to_string(),
-            ascendancy: asc_info.map(|a| a.internal_id.to_string()),
-            league,
-            current_level: level,
-            current_milestone: milestone,
+        (
+            class_info,
+            asc_info,
+            level,
+            milestone,
             guardrail_profile,
-            active_spec: DEFAULT_ACTIVE_SPEC.to_string(),
-            tags,
-            notes,
-            archived: false,
-            created_at: now.clone(),
-            updated_at: now,
-        };
-        (profile, spec)
+            spec,
+        )
     } else {
-        let class_raw = opts
-            .class
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
+        let class_raw = non_empty_trimmed(opts.class.as_deref()).ok_or_else(|| {
                 anyhow::anyhow!(
                     "--class is required when creating a character without --from (playable 1.0 classes: {})",
                     playable_class_names_csv()
@@ -496,23 +464,15 @@ pub fn create_character(
         let asc_info = resolve_ascendancy_for_class(class_info, opts.ascendancy.as_deref())?;
         let level = opts.current_level.unwrap_or(1);
         validate_level(level)?;
-
-        let milestone_raw = opts
-            .current_milestone
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("act1");
-        let milestone = validate_milestone_name(paths, milestone_raw)?;
-
-        let profile_raw = opts
-            .guardrail_profile
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_GUARDRAIL_PROFILE);
-        let guardrail_profile = validate_guardrail_profile(paths, profile_raw)?;
-
+        let milestone = validate_milestone_name(
+            paths,
+            non_empty_trimmed(opts.current_milestone.as_deref()).unwrap_or("act1"),
+        )?;
+        let guardrail_profile = validate_guardrail_profile(
+            paths,
+            non_empty_trimmed(opts.guardrail_profile.as_deref())
+                .unwrap_or(DEFAULT_GUARDRAIL_PROFILE),
+        )?;
         let spec = BuildSpec {
             meta: MetaSpec {
                 slug: slug.clone(),
@@ -548,25 +508,32 @@ pub fn create_character(
             beast_companions: Vec::new(),
             uptime_claims: Vec::new(),
         };
-
-        let profile = CharacterProfile {
-            schema_version: CHARACTER_SCHEMA_VERSION,
-            slug: slug.clone(),
-            display_name,
-            class: class_info.name.to_string(),
-            ascendancy: asc_info.map(|a| a.internal_id.to_string()),
-            league,
-            current_level: level,
-            current_milestone: milestone,
+        (
+            class_info,
+            asc_info,
+            level,
+            milestone,
             guardrail_profile,
-            active_spec: DEFAULT_ACTIVE_SPEC.to_string(),
-            tags,
-            notes,
-            archived: false,
-            created_at: now.clone(),
-            updated_at: now,
-        };
-        (profile, spec)
+            spec,
+        )
+    };
+
+    let profile = CharacterProfile {
+        schema_version: CHARACTER_SCHEMA_VERSION,
+        slug: slug.clone(),
+        display_name,
+        class: class_info.name.to_string(),
+        ascendancy: asc_info.map(|a| a.internal_id.to_string()),
+        league,
+        current_level: level,
+        current_milestone: milestone,
+        guardrail_profile,
+        active_spec: DEFAULT_ACTIVE_SPEC.to_string(),
+        tags,
+        notes,
+        archived: false,
+        created_at: now.clone(),
+        updated_at: now,
     };
 
     fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
@@ -584,8 +551,8 @@ pub fn create_character(
         return Err(err);
     }
 
-    if opts.activate || get_active_character(paths)?.is_none() {
-        set_active_character(paths, &slug)?;
+    if opts.activate || get_active_character_profile(paths)?.is_none() {
+        write_active_character_file(paths, &slug)?;
     }
 
     Ok(profile)
@@ -594,7 +561,7 @@ pub fn create_character(
 /// Load `builds/<slug>/character.toml`.
 pub fn load_character(paths: &WorkspacePaths, slug: &str) -> Result<CharacterProfile> {
     let clean = validate_slug(slug)?;
-    let path = character_toml_path(paths, &clean)?;
+    let path = paths.builds_dir().join(&clean).join("character.toml");
     if !path.is_file() {
         bail!("character '{clean}' not found at {}", path.display());
     }
@@ -636,8 +603,7 @@ pub fn save_character(paths: &WorkspacePaths, profile: &CharacterProfile) -> Res
     let path = dir.join("character.toml");
     let toml_text = toml::to_string_pretty(profile)
         .with_context(|| format!("failed to serialize character '{clean}' to TOML"))?;
-    fs::write(&path, toml_text)
-        .with_context(|| format!("failed to write {}", path.display()))?;
+    fs::write(&path, toml_text).with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
 }
 
@@ -648,43 +614,42 @@ pub fn update_character(
     opts: UpdateCharacterOptions,
 ) -> Result<CharacterProfile> {
     let clean = validate_slug(slug)?;
-    let mut profile = load_character(paths, &clean)?;
+    let profile = load_character(paths, &clean)?;
+    update_character_loaded(paths, profile, opts)
+}
+
+pub(crate) fn update_character_loaded(
+    paths: &WorkspacePaths,
+    mut profile: CharacterProfile,
+    opts: UpdateCharacterOptions,
+) -> Result<CharacterProfile> {
+    let clean = validate_slug(&profile.slug)?;
     let class_info = resolve_playable_class(&profile.class)?;
 
     if let Some(name) = opts.display_name {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            bail!("display_name must not be empty");
-        }
+        let trimmed = non_empty_trimmed(Some(&name))
+            .ok_or_else(|| anyhow::anyhow!("display_name must not be empty"))?;
         profile.display_name = trimmed.to_string();
     }
-
     if let Some(asc_opt) = opts.ascendancy {
-        let resolved = resolve_ascendancy_for_class(class_info, asc_opt.as_deref())?;
-        profile.ascendancy = resolved.map(|a| a.internal_id.to_string());
+        profile.ascendancy = resolve_ascendancy_for_class(class_info, asc_opt.as_deref())?
+            .map(|a| a.internal_id.to_string());
     }
-
     if let Some(league) = opts.league {
-        let trimmed = league.trim();
-        if trimmed.is_empty() {
-            bail!("league must not be empty");
-        }
+        let trimmed = non_empty_trimmed(Some(&league))
+            .ok_or_else(|| anyhow::anyhow!("league must not be empty"))?;
         profile.league = trimmed.to_string();
     }
-
     if let Some(level) = opts.current_level {
         validate_level(level)?;
         profile.current_level = level;
     }
-
     if let Some(ms) = opts.current_milestone {
         profile.current_milestone = validate_milestone_name(paths, &ms)?;
     }
-
     if let Some(gp) = opts.guardrail_profile {
         profile.guardrail_profile = validate_guardrail_profile(paths, &gp)?;
     }
-
     if let Some(active_spec) = opts.active_spec {
         let rel = validate_active_spec_relpath(&active_spec)?;
         let candidate = character_dir(paths, &clean)?.join(&rel);
@@ -697,17 +662,11 @@ pub fn update_character(
         }
         profile.active_spec = rel;
     }
-
     if let Some(tags) = opts.tags {
         profile.tags = normalize_tags(&tags);
     }
-
     if let Some(notes_opt) = opts.notes {
-        profile.notes = notes_opt
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+        profile.notes = non_empty_trimmed(notes_opt.as_deref()).map(ToOwned::to_owned);
     }
 
     profile.updated_at = current_utc_iso8601();
@@ -742,45 +701,100 @@ pub fn archive_character(
     Ok(profile)
 }
 
+/// List all character profiles under `builds/*/character.toml` along with the active slug,
+/// reading each `character.toml` at most once.
+pub fn list_characters_report(
+    paths: &WorkspacePaths,
+    include_archived: bool,
+) -> Result<CharacterListReport> {
+    let builds_dir = paths.builds_dir();
+    if !builds_dir.is_dir() {
+        return Ok(CharacterListReport {
+            active_slug: None,
+            characters: Vec::new(),
+        });
+    }
+    let mut active = get_active_character_profile(paths)?;
+    let active_slug = active.as_ref().map(|(s, _)| s.clone());
+
+    let mut characters = Vec::new();
+    for entry in fs::read_dir(&builds_dir)
+        .with_context(|| format!("failed to read {}", builds_dir.display()))?
+    {
+        let path = entry?.path();
+        let Some(name) = path.is_dir().then(|| path.file_name()?.to_str()).flatten() else {
+            continue;
+        };
+        if name.starts_with('.')
+            || validate_slug(name).is_err()
+            || !path.join("character.toml").is_file()
+        {
+            continue;
+        }
+        let (profile, is_active) = if active.as_ref().is_some_and(|(s, _)| s == name) {
+            (active.take().expect("active profile").1, true)
+        } else {
+            (load_character(paths, name)?, false)
+        };
+        if profile.archived && !include_archived {
+            continue;
+        }
+        characters.push(summarize_profile(&path, profile, is_active));
+    }
+
+    characters.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(CharacterListReport {
+        active_slug,
+        characters,
+    })
+}
+
 /// List all character profiles under `builds/*/character.toml`, sorted deterministically by slug.
 pub fn list_characters(
     paths: &WorkspacePaths,
     include_archived: bool,
 ) -> Result<Vec<CharacterSummary>> {
-    let builds_dir = paths.builds_dir();
-    if !builds_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let active_slug = get_active_character(paths)?;
+    Ok(list_characters_report(paths, include_archived)?.characters)
+}
 
-    let mut summaries = Vec::new();
-    for entry in fs::read_dir(&builds_dir)
-        .with_context(|| format!("failed to read {}", builds_dir.display()))?
-    {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') || validate_slug(name).is_err() {
-            continue;
-        }
-        if !path.join("character.toml").is_file() {
-            continue;
-        }
-        let profile = load_character(paths, name)?;
-        if profile.archived && !include_archived {
-            continue;
-        }
-        let is_active = active_slug.as_deref() == Some(profile.slug.as_str());
-        summaries.push(summarize_profile(&path, profile, is_active));
-    }
+pub(crate) fn show_character_profile(
+    paths: &WorkspacePaths,
+    profile: CharacterProfile,
+) -> Result<CharacterShowReport> {
+    let is_active =
+        !profile.archived && read_active_slug_raw(paths)?.as_deref() == Some(profile.slug.as_str());
+    build_show_report(paths, profile, is_active)
+}
 
-    summaries.sort_by(|a, b| a.slug.cmp(&b.slug));
-    Ok(summaries)
+fn count_character_history(dir: &Path) -> (usize, usize, usize) {
+    (
+        count_jsonl_records(&dir.join("snapshots").join("index.jsonl")),
+        count_jsonl_records(&dir.join("deaths.jsonl")),
+        count_jsonl_records(&dir.join("loot_evals.jsonl")),
+    )
+}
+
+fn build_show_report(
+    paths: &WorkspacePaths,
+    profile: CharacterProfile,
+    is_active: bool,
+) -> Result<CharacterShowReport> {
+    let dir = character_dir(paths, &profile.slug)?;
+    let spec_path = dir.join(validate_active_spec_relpath(&profile.active_spec)?);
+    let live_path = dir.join("live.toml");
+    let (snapshot_count, death_count, loot_eval_count) = count_character_history(&dir);
+
+    Ok(CharacterShowReport {
+        active: is_active,
+        character: profile,
+        character_dir: dir.display().to_string(),
+        spec_path: spec_path.display().to_string(),
+        planned_spec_path: dir.join("spec.toml").display().to_string(),
+        live_spec_path: live_path.is_file().then(|| live_path.display().to_string()),
+        snapshot_count,
+        death_count,
+        loot_eval_count,
+    })
 }
 
 /// Build a detailed [`CharacterShowReport`] for `slug` (or the resolved active character if `None`).
@@ -788,43 +802,26 @@ pub fn show_character(
     paths: &WorkspacePaths,
     slug_opt: Option<&str>,
 ) -> Result<CharacterShowReport> {
-    let clean = match slug_opt {
-        Some(s) => validate_slug(s.trim())?,
-        None => {
-            if let Ok(env_val) = std::env::var(ACTIVE_CHARACTER_ENV)
-                && !env_val.trim().is_empty()
-            {
-                validate_slug(env_val.trim())?
-            } else if let Some(active) = get_active_character(paths)? {
-                active
-            } else {
-                bail!(
-                    "no character specified and no active character is set (pass a slug, set {ACTIVE_CHARACTER_ENV}, or run 'poe2lab char use <slug>')"
-                );
-            }
-        }
+    let explicit_slug = match slug_opt {
+        Some(s) => Some(validate_slug(s.trim())?),
+        None => std::env::var(ACTIVE_CHARACTER_ENV)
+            .ok()
+            .and_then(|v| non_empty_trimmed(Some(&v)).map(ToOwned::to_owned))
+            .map(|s| validate_slug(&s))
+            .transpose()?,
     };
 
-    let profile = load_character(paths, &clean)?;
-    let active_slug = get_active_character(paths)?;
-    let is_active = active_slug.as_deref() == Some(profile.slug.as_str());
-    let dir = character_dir(paths, &clean)?;
-    let spec_rel = validate_active_spec_relpath(&profile.active_spec)?;
-    let spec_path = dir.join(&spec_rel);
-    let planned_path = dir.join("spec.toml");
-    let live_path = dir.join("live.toml");
+    if let Some(clean) = explicit_slug {
+        let profile = load_character(paths, &clean)?;
+        return show_character_profile(paths, profile);
+    }
 
-    Ok(CharacterShowReport {
-        active: is_active,
-        character: profile,
-        character_dir: dir.display().to_string(),
-        spec_path: spec_path.display().to_string(),
-        planned_spec_path: planned_path.display().to_string(),
-        live_spec_path: live_path.is_file().then(|| live_path.display().to_string()),
-        snapshot_count: count_jsonl_records(&dir.join("snapshots").join("index.jsonl")),
-        death_count: count_jsonl_records(&dir.join("deaths.jsonl")),
-        loot_eval_count: count_jsonl_records(&dir.join("loot_evals.jsonl")),
-    })
+    let Some((_, profile)) = get_active_character_profile(paths)? else {
+        bail!(
+            "no character specified and no active character is set (pass a slug, set {ACTIVE_CHARACTER_ENV}, or run 'poe2lab char use <slug>')"
+        );
+    };
+    build_show_report(paths, profile, true)
 }
 
 pub fn summarize_profile(
@@ -832,6 +829,7 @@ pub fn summarize_profile(
     profile: CharacterProfile,
     active: bool,
 ) -> CharacterSummary {
+    let (snapshot_count, death_count, loot_eval_count) = count_character_history(char_dir);
     CharacterSummary {
         slug: profile.slug,
         display_name: profile.display_name,
@@ -848,20 +846,17 @@ pub fn summarize_profile(
         active,
         has_planned_spec: char_dir.join("spec.toml").is_file(),
         has_live_spec: char_dir.join("live.toml").is_file(),
-        snapshot_count: count_jsonl_records(&char_dir.join("snapshots").join("index.jsonl")),
-        death_count: count_jsonl_records(&char_dir.join("deaths.jsonl")),
-        loot_eval_count: count_jsonl_records(&char_dir.join("loot_evals.jsonl")),
+        snapshot_count,
+        death_count,
+        loot_eval_count,
         created_at: profile.created_at,
         updated_at: profile.updated_at,
     }
 }
 
-pub fn count_jsonl_records(path: &Path) -> usize {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return 0;
-    };
-    raw.lines().filter(|l| !l.trim().is_empty()).count()
-}
+#[path = "jsonl.rs"]
+mod jsonl;
+pub use jsonl::count_jsonl_records;
 
 pub fn resolve_playable_class(class_raw: &str) -> Result<&'static ClassInfo> {
     let trimmed = class_raw.trim();
@@ -878,13 +873,9 @@ pub fn resolve_ascendancy_for_class(
     class_info: &ClassInfo,
     asc_raw: Option<&str>,
 ) -> Result<Option<&'static AscendancyInfo>> {
-    let Some(raw) = asc_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = non_empty_trimmed(asc_raw).filter(|r| !r.eq_ignore_ascii_case("none")) else {
         return Ok(None);
     };
-    if raw.eq_ignore_ascii_case("none") {
-        return Ok(None);
-    }
-
     let asc = lookup_ascendancy(raw)
         .or_else(|| {
             ASCENDANCIES_1_0
@@ -904,7 +895,6 @@ pub fn resolve_ascendancy_for_class(
                 valid.join(", ")
             )
         })?;
-
     if asc.class_name != class_info.name {
         bail!(
             "ascendancy '{}' ({}) belongs to class '{}', not '{}'",
@@ -966,25 +956,17 @@ pub fn validate_active_spec_relpath(raw: &str) -> Result<String> {
         bail!("active_spec must not be empty");
     }
     if trimmed.contains('\\') || trimmed.starts_with('/') {
-        bail!("invalid active_spec '{trimmed}': must be a relative path within the character folder");
-    }
-    let path = Path::new(trimmed);
-    if path.is_absolute() {
-        bail!("invalid active_spec '{trimmed}': must not be an absolute path");
+        bail!(
+            "invalid active_spec '{trimmed}': must be a relative path within the character folder"
+        );
     }
     let mut parts = Vec::new();
-    for comp in path.components() {
+    for comp in Path::new(trimmed).components() {
         match comp {
-            Component::Normal(seg) => {
-                let s = seg.to_string_lossy();
-                if s.is_empty() {
-                    bail!("invalid active_spec '{trimmed}'");
-                }
-                parts.push(s.into_owned());
+            Component::Normal(seg) if !seg.is_empty() => {
+                parts.push(seg.to_string_lossy().into_owned())
             }
-            _ => {
-                bail!("invalid active_spec '{trimmed}': must not contain '.' or '..' traversal");
-            }
+            _ => bail!("invalid active_spec '{trimmed}': must not contain '.' or '..' traversal"),
         }
     }
     if parts.is_empty() {
@@ -1002,6 +984,10 @@ fn normalize_tags(raw: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn default_league() -> String {

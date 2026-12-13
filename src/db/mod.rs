@@ -1,5 +1,7 @@
 pub mod export_index;
 pub mod query;
+mod query_extract;
+mod schema;
 pub mod skill_types;
 
 use std::collections::BTreeMap;
@@ -18,86 +20,10 @@ pub use query::{
     QueryOptions, QueryResponse, ResolvedClassScope, UnlockConstraintInfo, UnlockRequirementNode,
     build_fts5_match_expr, normalize_entity_kind, summarize_coverage,
 };
+pub use schema::{
+    SCHEMA_INDEXES_SQL, SCHEMA_SQL, SCHEMA_TABLES_SQL, SCHEMA_VERSION, VALID_ENTITY_KINDS,
+};
 pub use skill_types::{does_type_expression_match, matches_support_type_rules};
-
-/// Current SQLite mechanics-index schema version stored in `meta.schema_version`.
-pub const SCHEMA_VERSION: &str = "1";
-
-/// All recognized `entities.kind` values in `data/poe2.db`.
-pub const VALID_ENTITY_KINDS: &[&str] = &[
-    "gem",
-    "support",
-    "skill",
-    "unique",
-    "base",
-    "mod",
-    "passive",
-    "ascendancy",
-    "quest_reward",
-    "inventory_slot",
-    "config_option",
-];
-
-/// SQLite + FTS5 schema definition (§6.9).
-///
-/// Notes:
-/// - `passive_edges` stores the cleaned undirected (symmetric) passive graph from
-///   `vendor/poe2-skilltree-export/data.json` normalized with `from_id < to_id`, matching
-///   PoB2's `spec.nodes[*].linked` (5,695 edges at the locked 1.0 pin).
-/// - `coverage` includes `scope` (defaulting to `""`) so class-overridden passives
-///   (e.g. `scope = "Shadow"`, `"Witch3b"`), variant options (`scope = "variant:<id>"`),
-///   and mod categories (`scope = "Item"`, `"Flask"`, `"Charm"`, ...) never collide.
-/// - `search_fts` indexes `(name, tags, body)` with `kind`, `id`, and `scope` stored as
-///   `UNINDEXED` filter/join columns so BM25 ranks purely on entity text.
-pub const SCHEMA_SQL: &str = r#"
-CREATE TABLE meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE entities (
-    kind TEXT NOT NULL,
-    id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    scope TEXT NOT NULL DEFAULT '',
-    json TEXT NOT NULL,
-    PRIMARY KEY (kind, id, scope)
-);
-
-CREATE INDEX idx_entities_kind ON entities(kind);
-CREATE INDEX idx_entities_kind_name ON entities(kind, name COLLATE NOCASE);
-CREATE INDEX idx_entities_kind_scope ON entities(kind, scope);
-
-CREATE TABLE passive_edges (
-    from_id INTEGER NOT NULL,
-    to_id INTEGER NOT NULL,
-    PRIMARY KEY (from_id, to_id),
-    CHECK (from_id < to_id)
-);
-
-CREATE INDEX idx_passive_edges_to ON passive_edges(to_id);
-
-CREATE TABLE coverage (
-    kind TEXT NOT NULL,
-    id TEXT NOT NULL,
-    scope TEXT NOT NULL DEFAULT '',
-    line TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('full', 'partial', 'none'))
-);
-
-CREATE INDEX idx_coverage_entity ON coverage(kind, id, scope);
-CREATE INDEX idx_coverage_kind_status ON coverage(kind, status);
-
-CREATE VIRTUAL TABLE search_fts USING fts5(
-    kind UNINDEXED,
-    id UNINDEXED,
-    scope UNINDEXED,
-    name,
-    tags,
-    body,
-    tokenize = 'unicode61 remove_diacritics 2'
-);
-"#;
 
 pub fn default_db_path(paths: &WorkspacePaths) -> PathBuf {
     paths.root.join("data").join("poe2.db")
@@ -160,6 +86,13 @@ impl IndexDb {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("failed to open index database {}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;\n\
+             PRAGMA temp_store = MEMORY;\n\
+             PRAGMA cache_size = -32000;\n\
+             PRAGMA mmap_size = 67108864;\n",
+        )
+        .context("failed to configure SQLite read-only pragmas")?;
         let db = Self { conn };
         db.validate_schema_version(path)?;
         Ok(db)
@@ -203,7 +136,7 @@ impl IndexDb {
         Ok(Self { conn })
     }
 
-    /// Creates a brand-new database at `path` initialized with [`SCHEMA_SQL`] and fast
+    /// Creates a brand-new database at `path` initialized with [`SCHEMA_TABLES_SQL`] and fast
     /// bulk-insert pragmas (for writing into a temporary file before atomic rename).
     pub fn create_fresh_for_ingest(path: &Path) -> Result<Self> {
         if path.exists() {
@@ -215,20 +148,35 @@ impl IndexDb {
         conn.execute_batch(
             "PRAGMA journal_mode = OFF;\n\
              PRAGMA synchronous = OFF;\n\
+             PRAGMA locking_mode = EXCLUSIVE;\n\
              PRAGMA temp_store = MEMORY;\n\
              PRAGMA cache_size = -64000;\n",
         )
         .context("failed to configure SQLite ingest pragmas")?;
-        conn.execute_batch(SCHEMA_SQL)
-            .context("failed to initialize poe2.db SQLite + FTS5 schema")?;
+        conn.execute_batch(SCHEMA_TABLES_SQL)
+            .context("failed to initialize poe2.db SQLite + FTS5 tables")?;
         Ok(Self { conn })
     }
 
-    /// Finalizes a freshly built database before closing and renaming into place, ensuring
-    /// DELETE journal mode (no stray `-wal`/`-shm` sidecar files) and updated query stats.
-    pub fn finalize_for_rename(self) -> Result<()> {
+    /// Creates all secondary indexes after bulk inserts have completed.
+    pub fn create_secondary_indexes(&self) -> Result<()> {
         self.conn
-            .execute_batch("PRAGMA journal_mode = DELETE;\nPRAGMA optimize;\n")
+            .execute_batch(SCHEMA_INDEXES_SQL)
+            .context("failed to create poe2.db secondary indexes")
+    }
+
+    /// Finalizes a freshly built database before closing and renaming into place, ensuring
+    /// secondary indexes exist, FTS5 is optimized, locking/journal modes are reset, and
+    /// query statistics are up to date.
+    pub fn finalize_for_rename(self) -> Result<()> {
+        self.create_secondary_indexes()?;
+        self.conn
+            .execute_batch(
+                "INSERT INTO search_fts(search_fts) VALUES('optimize');\n\
+                 PRAGMA locking_mode = NORMAL;\n\
+                 PRAGMA journal_mode = DELETE;\n\
+                 PRAGMA optimize;\n",
+            )
             .context("failed to finalize SQLite database prior to atomic rename")?;
         self.conn
             .close()
@@ -247,7 +195,7 @@ impl IndexDb {
     pub fn read_meta(&self) -> Result<BTreeMap<String, String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT key, value FROM meta ORDER BY key")?;
+            .prepare_cached("SELECT key, value FROM meta ORDER BY key")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -260,21 +208,19 @@ impl IndexDb {
     }
 
     pub fn get_entity(&self, kind: &str, id: &str, scope: &str) -> Result<Option<EntityRow>> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT kind, id, name, scope, json FROM entities WHERE kind = ?1 AND id = ?2 AND scope = ?3",
-                params![kind, id, scope],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                },
-            )
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT kind, id, name, scope, json FROM entities WHERE kind = ?1 AND id = ?2 AND scope = ?3",
+        )?;
+        let row = stmt
+            .query_row(params![kind, id, scope], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
             .optional()?;
         match row {
             Some((kind, id, name, scope, json_str)) => {
@@ -294,9 +240,9 @@ impl IndexDb {
 
     /// Returns all sorted neighbor node IDs for `node_id` from the undirected `passive_edges` table.
     pub fn passive_neighbors(&self, node_id: u32) -> Result<Vec<u32>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT to_id AS neighbor FROM passive_edges WHERE from_id = ?1 \
-             UNION \
+             UNION ALL \
              SELECT from_id AS neighbor FROM passive_edges WHERE to_id = ?1 \
              ORDER BY neighbor",
         )?;
@@ -310,7 +256,7 @@ impl IndexDb {
 
     /// Returns coverage lines recorded for an entity `(kind, id, scope)`.
     pub fn entity_coverage(&self, kind: &str, id: &str, scope: &str) -> Result<Vec<CoverageRow>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT kind, id, scope, line, status FROM coverage \
              WHERE kind = ?1 AND id = ?2 AND scope = ?3 \
              ORDER BY rowid",
@@ -332,23 +278,25 @@ impl IndexDb {
     }
 
     pub fn count_passive_edges(&self) -> Result<usize> {
-        let count: i64 = self
+        let mut stmt = self
             .conn
-            .query_row("SELECT COUNT(*) FROM passive_edges", [], |r| r.get(0))?;
+            .prepare_cached("SELECT COUNT(*) FROM passive_edges")?;
+        let count: i64 = stmt.query_row([], |r| r.get(0))?;
         Ok(count as usize)
     }
 
     pub fn count_fts_rows(&self) -> Result<usize> {
-        let count: i64 = self
+        let mut stmt = self
             .conn
-            .query_row("SELECT COUNT(*) FROM search_fts", [], |r| r.get(0))?;
+            .prepare_cached("SELECT COUNT(*) FROM search_fts")?;
+        let count: i64 = stmt.query_row([], |r| r.get(0))?;
         Ok(count as usize)
     }
 
     pub fn count_entities_by_kind(&self) -> Result<BTreeMap<String, usize>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT kind, COUNT(*) FROM entities GROUP BY kind ORDER BY kind")?;
+            .prepare_cached("SELECT kind, COUNT(*) FROM entities GROUP BY kind ORDER BY kind")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
         let mut out = BTreeMap::new();
         for row in rows {
@@ -359,7 +307,7 @@ impl IndexDb {
     }
 
     pub fn count_coverage_by_kind(&self) -> Result<BTreeMap<String, CoverageStatusCounts>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT kind, status, COUNT(*) FROM coverage GROUP BY kind, status ORDER BY kind",
         )?;
         let rows = stmt.query_map([], |r| {

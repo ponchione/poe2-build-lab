@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::{CoverageOverallStatus, CoverageStatusCounts};
 
 use super::conflicts::UniqueEquipSlot;
+use super::ranking::EntityDedupKey;
 
 /// Options controlling `poe2lab synergy` (§6.11).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,7 +160,8 @@ pub struct SynergyReport {
     pub available_saved_mechanics: Vec<String>,
 }
 
-pub(super) type EntityKey = (String, String, String);
+pub(super) type CoverageMap =
+    HashMap<String, HashMap<String, HashMap<String, CoverageStatusCounts>>>;
 
 /// Preloaded mapping from override scope (e.g. `"Shadow"`, `"Witch3b"`) to overridden passive node IDs.
 pub(super) type PassiveOverrideMap = HashMap<String, HashSet<String>>;
@@ -173,16 +175,27 @@ pub(super) struct MechanicEvaluation {
     pub(super) pairs: Vec<SynergyPair>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ScoredPair {
+    pub(super) en_idx: usize,
+    pub(super) py_idx: usize,
+    pub(super) score: f64,
+    pub(super) verified: bool,
+    pub(super) direct_support_compatible: Option<bool>,
+    pub(super) blocked_direct_support: bool,
+    pub(super) shared_terms_mask: u64,
+}
+
 pub(super) struct CandidateRecord {
     pub(super) entity: SynergyEntity,
     pub(super) enabler_score: f64,
     pub(super) payoff_score: f64,
-    pub(super) all_lines: Vec<String>,
+    pub(super) blocks_mechanic: bool,
+    pub(super) dedup_key: EntityDedupKey,
     pub(super) unique_slot: Option<UniqueEquipSlot>,
-    pub(super) gem_family: Option<String>,
     pub(super) skill_types: BTreeSet<String>,
     pub(super) require_skill_types: Vec<String>,
     pub(super) exclude_skill_types: Vec<String>,
     pub(super) significant_tags: BTreeSet<String>,
-    pub(super) domain_terms: BTreeSet<String>,
+    pub(super) domain_terms_mask: u64,
 }

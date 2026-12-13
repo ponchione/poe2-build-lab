@@ -688,58 +688,26 @@ local ITEM_MOD_LINE_LISTS = {
 }
 
 local function is_legacy_variant_label(label)
-	if type(label) ~= "string" then
-		return false
-	end
-	-- Match upstream legacy markers such as "Pre 0.4.0", "Spirit (Pre 0.2.0)", "Cold (Pre 0.2.1 )",
-	-- bare patch versions ("0.2.0", "0.3.0", "0.5.0"), and PoB2's QoL test variant.
-	-- Never match item mod names like Mageblood's "Legacy of Amethyst" or "Enduring Legacy".
-	if label:find("Pre%s+%d+%.%d+") then
-		return true
-	end
-	if label:match("^%d+%.%d+[%d%.%a]*$") then
-		return true
-	end
-	if label:find("QoL Test Variant", 1, true) then
-		return true
-	end
-	return false
+	if type(label) ~= "string" then return false end
+	return label:find("Pre%s+%d+%.%d+") ~= nil
+		or label:match("^%d+%.%d+[%d%.%a]*$") ~= nil
+		or label:find("QoL Test Variant", 1, true) ~= nil
 end
 
-local function should_include_unique_mod_line(item, ml)
-	if ml.disabled then
+local function should_include_unique_mod_line(item, ml, non_legacy_variant_indices)
+	if ml.disabled then return false end
+	if item.versionList and ml.versionList and (not item.selectedVersion or not ml.versionList[item.selectedVersion]) then
 		return false
 	end
-	if item.versionList and ml.versionList then
-		if not item.selectedVersion or not ml.versionList[item.selectedVersion] then
-			return false
-		end
+	if item.baseList and ml.baseVariantList and (not item.selectedBase or not ml.baseVariantList[item.selectedBase]) then
+		return false
 	end
-	if item.baseList and ml.baseVariantList then
-		if not item.selectedBase or not ml.baseVariantList[item.selectedBase] then
-			return false
-		end
-	end
-	if not ml.variantList then
-		return true
-	end
-	if type(item.variantList) ~= "table" or #item.variantList == 0 then
+	if not ml.variantList then return true end
+	if not non_legacy_variant_indices or #non_legacy_variant_indices == 0 then
 		return not item.CheckModLineVariant or item:CheckModLineVariant(ml)
 	end
-	-- H11: Preserve all non-legacy multi-option variants (e.g. Prism of Belief, Against the
-	-- Darkness, Split Personality, Voices, Rite of Passage, Guiding Palm, Morior Invictus)
-	-- while excluding Pre-patch / legacy version lines.
-	local has_any_non_legacy = false
-	for idx = 1, #item.variantList do
-		if not is_legacy_variant_label(item.variantList[idx]) then
-			has_any_non_legacy = true
-			if ml.variantList[idx] then
-				return true
-			end
-		end
-	end
-	if not has_any_non_legacy then
-		return not item.CheckModLineVariant or item:CheckModLineVariant(ml)
+	for i = 1, #non_legacy_variant_indices do
+		if ml.variantList[non_legacy_variant_indices[i]] then return true end
 	end
 	return false
 end
@@ -753,6 +721,16 @@ local function extract_item_lines_and_coverage(item)
 	local coverage_lines = json_array()
 	local seen_by_list = {}
 	local seen_cov = {}
+	local non_legacy_variant_indices = nil
+	if item and type(item.variantList) == "table" and #item.variantList > 0 then
+		local indices = {}
+		for idx = 1, #item.variantList do
+			if not is_legacy_variant_label(item.variantList[idx]) then
+				indices[#indices + 1] = idx
+			end
+		end
+		non_legacy_variant_indices = indices
+	end
 
 	local function push_unique(dst, bucket, line_text)
 		local key = bucket .. "\0" .. line_text
@@ -766,7 +744,7 @@ local function extract_item_lines_and_coverage(item)
 		local mod_lines = item[list_name]
 		if type(mod_lines) == "table" then
 			for _, ml in ipairs(mod_lines) do
-				if should_include_unique_mod_line(item, ml) then
+				if should_include_unique_mod_line(item, ml, non_legacy_variant_indices) then
 					local line_text = tostring(ml.line or "")
 					if line_text ~= "" then
 						if list_name == "buffModLines" then
@@ -905,18 +883,23 @@ local function classify_mod_parse(list, extra)
 end
 
 local mod_template_memo = {}
+local mod_ranged_memo = {}
 
 local function check_mod_line_coverage(line, allow_range_memo)
 	if type(line) ~= "string" or line == "" then
 		return nil
 	end
 	local ranged = itemLib and itemLib.applyRange and itemLib.applyRange(line, 0.5) or line
+	local exact_hit = mod_ranged_memo[ranged]
+	if exact_hit then
+		return { line = line, status = exact_hit.status, extra = exact_hit.extra }
+	end
 	local cached = modLib and modLib.parseModCache and modLib.parseModCache[ranged]
 	if cached then
 		local status, extra = classify_mod_parse(cached[1], cached[2])
+		mod_ranged_memo[ranged] = { status = status, extra = extra }
 		return { line = line, status = status, extra = extra }
 	end
-
 	if allow_range_memo then
 		local key = (line:gsub("%(%-?[%d%.]+%-%-?[%d%.]+%)", "10"))
 		local hit = mod_template_memo[key]
@@ -925,13 +908,15 @@ local function check_mod_line_coverage(line, allow_range_memo)
 		end
 		local list, extra = modLib.parseMod(ranged)
 		local status, extra_str = classify_mod_parse(list, extra)
-		mod_template_memo[key] = { status = status, extra = extra_str }
-		return { line = line, status = status, extra = extra_str }
-	else
-		local list, extra = modLib.parseMod(ranged)
-		local status, extra_str = classify_mod_parse(list, extra)
+		local entry = { status = status, extra = extra_str }
+		mod_template_memo[key] = entry
+		mod_ranged_memo[ranged] = entry
 		return { line = line, status = status, extra = extra_str }
 	end
+	local list, extra = modLib.parseMod(ranged)
+	local status, extra_str = classify_mod_parse(list, extra)
+	mod_ranged_memo[ranged] = { status = status, extra = extra_str }
+	return { line = line, status = status, extra = extra_str }
 end
 
 -- ---------------------------------------------------------------------------

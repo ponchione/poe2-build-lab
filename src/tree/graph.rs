@@ -1,15 +1,21 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::config::WorkspacePaths;
 use crate::db::skilltree_data_path;
 use crate::ingest::clean_skilltree_stat_text;
+
+use super::raw_tree::{
+    FlexOverridePairs, FlexU32, POB_JEWEL_DISTANCE_MULTIPLIER, POB_JEWEL_RADII, POB_ORBIT_RADII,
+    RawSkilltreeAscendancy, RawSkilltreeExport, VOICES_SINISTER_SOCKET_ALIASES, calc_orbit_angles,
+    extract_allocate_from_keystone_radius, extract_alternate_class_starts,
+    has_additional_weapon_set_stat,
+};
 
 /// A selectable option on an `isMultipleChoiceVariant` passive node (e.g. `The Grand Heist`,
 /// `Lessons in War`, `Path Seeker`).
@@ -242,13 +248,15 @@ pub struct GraphStats {
     pub blank_placeholders: usize,
 }
 
+const DENSE_ID_TABLE_LEN: usize = 65_536;
+
 /// Cleaned PoE 2 v1.0 passive tree graph built from `vendor/poe2-skilltree-export/data.json`
 /// (§2.3, §6.4).
 ///
 /// Invariants at the locked 1.0 pin:
 /// - `nodes` holds all 5,422 real nodes (dropping `root` and the 170 null-id placeholders),
 ///   matching PoB2's `spec.nodes` 1:1.
-/// - `edges` / `adjacency` holds the 5,695 cleaned symmetric undirected edges (dropping mastery
+/// - `edges` / CSR adjacency holds the 5,695 cleaned symmetric undirected edges (dropping mastery
 ///   edges and self-loop 35653), matching PoB2's `spec.nodes[*].linked` 1:1.
 /// - `classes` keeps only the 10 playable classes with ≥1 named ascendancy; `ascendancies` keeps
 ///   only the 27 named ascendancies.
@@ -256,7 +264,18 @@ pub struct GraphStats {
 pub struct PassiveGraph {
     nodes: BTreeMap<u32, PassiveNode>,
     edges: Vec<(u32, u32)>,
-    adjacency: HashMap<u32, Vec<u32>>,
+    id_to_idx: Vec<u16>,
+    id_to_idx_overflow: HashMap<u32, u16>,
+    nodes_dense: Vec<PassiveNode>,
+    adj_offsets: Vec<u32>,
+    adj_targets_id: Vec<u32>,
+    adj_targets_idx: Vec<u16>,
+    pob_positions_dense: Vec<Option<(f64, f64)>>,
+    radius_eligible_by_x: Vec<(f64, f64, u32)>,
+    ascendancy_nodes_by_asc: HashMap<String, Vec<u32>>,
+    class_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>>,
+    asc_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>>,
+    asc_only_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>>,
     classes: BTreeMap<String, ClassTreeInfo>,
     ascendancies: BTreeMap<String, AscendancyTreeInfo>,
     skill_overrides: HashMap<u32, SkillOverride>,
@@ -264,9 +283,6 @@ pub struct PassiveGraph {
     multiple_choice_children: HashMap<u32, Vec<u32>>,
     /// Maps class name (including unplayable names referenced by `AlternateClassStart`) -> start node ID.
     all_class_start_nodes: HashMap<String, u32>,
-    /// PoB2 orbit-derived node coordinates (`PassiveTree.lua:572-577`), used for exact
-    /// `nodesInRadius` parity with PoB2 (`From Nothing`, `Controlled Metamorphosis`, `Entwined Realities`).
-    pob_positions: HashMap<u32, (f64, f64)>,
     /// Lowercased keystone name -> passive node ID (non-blighted keystones).
     keystones_by_lower_name: HashMap<String, u32>,
     /// Ordered `Voices` Sinister Jewel Socket node IDs (`voices_jewel_slot1..5`, `PassiveSpec.lua:1261-1267`).
@@ -296,19 +312,14 @@ impl PassiveGraph {
     }
 
     fn from_raw_export(raw: RawSkilltreeExport) -> Result<Self> {
-        // 1. Parse `skillOverrides` first so variantEffects & overridePairs can reference them.
         let mut skill_overrides: HashMap<u32, SkillOverride> =
             HashMap::with_capacity(raw.skill_overrides.len());
-        for (key, val) in &raw.skill_overrides {
-            let Some(obj) = val.as_object() else {
-                continue;
-            };
-            let skill_id: u32 = key
-                .parse()
-                .with_context(|| format!("non-numeric skillOverrides key '{key}'"))?;
-            let stats = extract_raw_stats(obj);
-            let clean_stats: Vec<String> =
-                stats.iter().map(|s| clean_skilltree_stat_text(s)).collect();
+        for (skill_id, ov) in raw.skill_overrides {
+            let clean_stats: Vec<String> = ov
+                .stats
+                .iter()
+                .map(|s| clean_skilltree_stat_text(s))
+                .collect();
             let grants_additional_weapon_set = has_additional_weapon_set_stat(&clean_stats);
             let alternate_class_starts = extract_alternate_class_starts(&clean_stats);
             let allocate_from_keystone_radius_index =
@@ -317,15 +328,16 @@ impl PassiveGraph {
                 skill_id,
                 SkillOverride {
                     skill_id,
-                    string_id: json_str(obj, "id").unwrap_or_default(),
-                    name: json_str(obj, "name").unwrap_or_default(),
-                    ascendancy_id: json_str(obj, "ascendancyId"),
-                    is_notable: obj.get("isNotable").and_then(JsonValue::as_bool),
-                    is_multiple_choice_option: obj
-                        .get("isMultipleChoiceOption")
-                        .and_then(JsonValue::as_bool),
-                    granted_passive_points: json_u32(obj, "grantedPassivePoints"),
-                    stats,
+                    string_id: ov.id.unwrap_or_default(),
+                    name: ov.name.unwrap_or_default(),
+                    ascendancy_id: ov.ascendancy_id,
+                    is_notable: ov.is_notable,
+                    is_multiple_choice_option: ov.is_multiple_choice_option,
+                    granted_passive_points: ov
+                        .granted_passive_points
+                        .as_ref()
+                        .and_then(FlexU32::to_u32),
+                    stats: ov.stats,
                     clean_stats,
                     grants_additional_weapon_set,
                     alternate_class_starts,
@@ -334,62 +346,123 @@ impl PassiveGraph {
             );
         }
 
-        // 2. Collect all 5,422 real nodes (drop `"root"` and null-id placeholders).
-        let mut raw_real: BTreeMap<u32, &JsonMap<String, JsonValue>> = BTreeMap::new();
-        for (key, val) in &raw.nodes {
-            if key == "root" {
-                continue;
-            }
-            let Some(obj) = val.as_object() else {
-                continue;
-            };
-            if obj.get("id").is_none_or(JsonValue::is_null) {
-                continue;
-            }
-            let skill_id: u32 = key
-                .parse()
-                .with_context(|| format!("non-numeric real passive node key '{key}'"))?;
-            raw_real.insert(skill_id, obj);
-        }
+        let mut raw_real = raw.nodes;
+        raw_real.sort_unstable_by_key(|(id, _)| *id);
 
-        // 3. Map every `variantEffects[].effect` -> owning `isMultipleChoiceVariant` node ID,
-        //    so `unlockConstraint.nodes` entries pointing to variant effect IDs (e.g. Duelist1
-        //    Lessons in War 19007/19993/20051) resolve cleanly into `variant_requirement`.
+        let mut id_to_idx: Vec<u16> = vec![u16::MAX; DENSE_ID_TABLE_LEN];
+        let mut id_to_idx_overflow: HashMap<u32, u16> = HashMap::new();
+        for (idx, (skill_id, _)) in raw_real.iter().enumerate() {
+            let dense_idx = u16::try_from(idx).context("passive node count exceeds u16::MAX")?;
+            if (*skill_id as usize) < DENSE_ID_TABLE_LEN {
+                id_to_idx[*skill_id as usize] = dense_idx;
+            } else {
+                id_to_idx_overflow.insert(*skill_id, dense_idx);
+            }
+        }
+        let lookup_idx = |nid: u32| -> Option<u16> {
+            if (nid as usize) < DENSE_ID_TABLE_LEN {
+                let idx = id_to_idx[nid as usize];
+                if idx != u16::MAX { Some(idx) } else { None }
+            } else {
+                id_to_idx_overflow.get(&nid).copied()
+            }
+        };
+
         let mut variant_effect_owner: HashMap<u32, u32> = HashMap::new();
-        for (&skill_id, obj) in &raw_real {
-            if json_bool(obj, "isMultipleChoiceVariant")
-                && let Some(arr) = obj.get("variantEffects").and_then(JsonValue::as_array)
-            {
-                for eff in arr {
-                    if let Some(eff_id) = eff.get("effect").and_then(json_value_as_u32) {
-                        variant_effect_owner.insert(eff_id, skill_id);
+        let mut orbit_max_index: Vec<u32> = Vec::new();
+        for (skill_id, rn) in &raw_real {
+            if rn.is_multiple_choice_variant {
+                for eff in &rn.variant_effects {
+                    if let Some(eff_id) = eff.effect.as_ref().and_then(FlexU32::to_u32) {
+                        variant_effect_owner.insert(eff_id, *skill_id);
                     }
+                }
+            }
+            if let (Some(orbit), Some(oidx)) = (
+                rn.orbit.as_ref().and_then(FlexU32::to_u32),
+                rn.orbit_index.as_ref().and_then(FlexU32::to_u32),
+            ) {
+                let oi = orbit as usize;
+                if orbit_max_index.len() <= oi {
+                    orbit_max_index.resize(oi + 1, 1);
+                }
+                if oidx > orbit_max_index[oi] {
+                    orbit_max_index[oi] = oidx;
                 }
             }
         }
 
-        // 4. Construct typed `PassiveNode` records + lookup tables for starts & multiple choices.
+        let orbit_angles: Vec<Vec<f64>> = orbit_max_index
+            .iter()
+            .enumerate()
+            .map(|(orbit, &max_idx)| {
+                let count = if orbit == 0 {
+                    max_idx.max(1)
+                } else {
+                    max_idx.max(1).div_ceil(12) * 12
+                };
+                calc_orbit_angles(count)
+            })
+            .collect();
+
         let mut nodes: BTreeMap<u32, PassiveNode> = BTreeMap::new();
+        let mut nodes_dense: Vec<PassiveNode> = Vec::with_capacity(raw_real.len());
+        let mut pob_positions_dense: Vec<Option<(f64, f64)>> = Vec::with_capacity(raw_real.len());
+        let mut raw_adj_edges: Vec<(u32, u32)> = Vec::with_capacity(raw_real.len() * 2);
         let mut class_index_to_start: HashMap<u32, u32> = HashMap::new();
         let mut asc_id_to_start: HashMap<String, u32> = HashMap::new();
         let mut multiple_choice_children: HashMap<u32, Vec<u32>> = HashMap::new();
 
-        for (&skill_id, obj) in &raw_real {
-            let string_id = json_str(obj, "id").unwrap_or_default();
-            let name = json_str(obj, "name").unwrap_or_default();
-            let ascendancy_id = json_str(obj, "ascendancyId");
-            let class_start_indices = extract_class_start_indices(obj);
+        for (skill_id, rn) in raw_real {
+            let pos = if let (Some(gid), Some(orbit), Some(oidx)) = (
+                rn.group.as_ref().and_then(FlexU32::to_u32),
+                rn.orbit.as_ref().and_then(FlexU32::to_u32),
+                rn.orbit_index.as_ref().and_then(FlexU32::to_u32),
+            ) && let Some(g) = raw.groups.get(&gid)
+                && let Some(&radius) = POB_ORBIT_RADII.get(orbit as usize)
+                && let Some(angle) = orbit_angles
+                    .get(orbit as usize)
+                    .and_then(|arr| arr.get(oidx as usize))
+            {
+                let gx = (g.x * 100.0).round() / 100.0;
+                let gy = (g.y * 100.0).round() / 100.0;
+                Some((gx + angle.sin() * radius, gy - angle.cos() * radius))
+            } else if let (Some(x), Some(y)) = (rn.x, rn.y) {
+                Some((x, y))
+            } else {
+                None
+            };
+            pob_positions_dense.push(pos);
+
+            if !rn.is_mastery {
+                for raw_v in rn.in_edges.into_iter().chain(rn.out_edges) {
+                    if let Some(v) = raw_v.to_u32()
+                        && v != skill_id
+                        && lookup_idx(v).is_some()
+                    {
+                        raw_adj_edges.push((skill_id.min(v), skill_id.max(v)));
+                    }
+                }
+            }
+
+            let string_id = rn.id.unwrap_or_default();
+            let name = rn.name;
+            let ascendancy_id = rn.ascendancy_id;
+            let class_start_indices = rn
+                .class_start_index
+                .map_or_else(Vec::new, super::raw_tree::FlexU32List::into_vec);
             for &idx in &class_start_indices {
                 class_index_to_start.insert(idx, skill_id);
             }
-            let is_ascendancy_start = json_bool(obj, "isAscendancyStart");
+            let is_ascendancy_start = rn.is_ascendancy_start;
             if is_ascendancy_start && let Some(ref aid) = ascendancy_id {
                 asc_id_to_start.insert(aid.clone(), skill_id);
             }
 
-            let is_multiple_choice = json_bool(obj, "isMultipleChoice");
-            let is_multiple_choice_option = json_bool(obj, "isMultipleChoiceOption");
-            let multiple_choice_parent = json_u32(obj, "multipleChoiceParent");
+            let is_multiple_choice = rn.is_multiple_choice;
+            let is_multiple_choice_option = rn.is_multiple_choice_option;
+            let multiple_choice_parent =
+                rn.multiple_choice_parent.as_ref().and_then(FlexU32::to_u32);
             if is_multiple_choice_option && let Some(parent_id) = multiple_choice_parent {
                 multiple_choice_children
                     .entry(parent_id)
@@ -397,25 +470,16 @@ impl PassiveGraph {
                     .push(skill_id);
             }
 
-            let is_multiple_choice_variant = json_bool(obj, "isMultipleChoiceVariant");
+            let is_multiple_choice_variant = rn.is_multiple_choice_variant;
             let mut variant_effects = Vec::new();
-            if is_multiple_choice_variant
-                && let Some(arr) = obj.get("variantEffects").and_then(JsonValue::as_array)
-            {
-                for eff in arr {
-                    let Some(eff_id) = eff.get("effect").and_then(json_value_as_u32) else {
+            if is_multiple_choice_variant {
+                for eff in rn.variant_effects {
+                    let Some(eff_id) = eff.effect.as_ref().and_then(FlexU32::to_u32) else {
                         continue;
                     };
                     let ov = skill_overrides.get(&eff_id);
                     let stats: Vec<String> = eff
-                        .get("stats")
-                        .and_then(JsonValue::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(JsonValue::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        })
+                        .stats
                         .unwrap_or_else(|| ov.map(|o| o.stats.clone()).unwrap_or_default());
                     let clean_stats: Vec<String> =
                         stats.iter().map(|s| clean_skilltree_stat_text(s)).collect();
@@ -439,92 +503,81 @@ impl PassiveGraph {
             let mut unlock_constraint_nodes = Vec::new();
             let mut unlock_constraint_ascendancy = None;
             let mut variant_requirement = None;
-            if let Some(uc_obj) = obj.get("unlockConstraint").and_then(JsonValue::as_object) {
-                unlock_constraint_ascendancy = json_str(uc_obj, "ascendancy");
-                if let Some(req_arr) = uc_obj.get("nodes").and_then(JsonValue::as_array) {
-                    for req_val in req_arr {
-                        if let Some(req_id) = json_value_as_u32(req_val) {
-                            if !raw_real.contains_key(&req_id)
-                                && let Some(&parent_node_id) = variant_effect_owner.get(&req_id)
-                            {
-                                variant_requirement = Some(VariantRequirement {
-                                    parent_node_id,
-                                    effect_id: req_id,
-                                });
-                            } else {
-                                unlock_constraint_nodes.push(req_id);
-                            }
+            if let Some(uc) = rn.unlock_constraint {
+                unlock_constraint_ascendancy = uc.ascendancy;
+                for raw_req in uc.nodes {
+                    if let Some(req_id) = raw_req.to_u32() {
+                        if lookup_idx(req_id).is_none()
+                            && let Some(&parent_node_id) = variant_effect_owner.get(&req_id)
+                        {
+                            variant_requirement = Some(VariantRequirement {
+                                parent_node_id,
+                                effect_id: req_id,
+                            });
+                        } else {
+                            unlock_constraint_nodes.push(req_id);
                         }
                     }
                 }
             }
 
-            let stats = extract_raw_stats(obj);
+            let stats = rn.stats;
             let clean_stats: Vec<String> =
                 stats.iter().map(|s| clean_skilltree_stat_text(s)).collect();
-
-            // PoB2 marks blank Warband placeholder notables with `variantRequirement.effectId == nil`
-            // and unconditionally deallocates them (`PassiveSpec.lua:1609`).
             let is_blank_placeholder = string_id.contains("BlankNotable")
                 || clean_stats.iter().any(|s| {
                     s.eq_ignore_ascii_case("Select a Warband to reveal new Passive Skills")
                 });
-
-            let recipe = obj
-                .get("recipe")
-                .and_then(JsonValue::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(JsonValue::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-
             let grants_additional_weapon_set = has_additional_weapon_set_stat(&clean_stats);
             let alternate_class_starts = extract_alternate_class_starts(&clean_stats);
             let allocate_from_keystone_radius_index =
                 extract_allocate_from_keystone_radius(&clean_stats);
 
-            nodes.insert(
+            let node = PassiveNode {
                 skill_id,
-                PassiveNode {
-                    skill_id,
-                    string_id,
-                    name,
-                    ascendancy_id,
-                    class_start_indices,
-                    is_ascendancy_start,
-                    is_notable: json_bool(obj, "isNotable"),
-                    is_keystone: json_bool(obj, "isKeystone"),
-                    is_jewel_socket: json_bool(obj, "isJewelSocket"),
-                    is_mastery: json_bool(obj, "isMastery"),
-                    is_generic_attribute: json_bool(obj, "isGenericAttribute"),
-                    is_blighted: json_bool(obj, "isBlighted"),
-                    is_free: json_bool(obj, "isFree"),
-                    is_multiple_choice,
-                    is_multiple_choice_option,
-                    multiple_choice_parent,
-                    is_multiple_choice_variant,
-                    variant_effects,
-                    unlock_constraint_nodes,
-                    unlock_constraint_ascendancy,
-                    variant_requirement,
-                    is_blank_placeholder,
-                    granted_passive_points: json_u32(obj, "grantedPassivePoints").unwrap_or(0),
-                    weapon_passive_points_granted: json_u32(obj, "weaponPassivePointsGranted")
-                        .unwrap_or(0),
-                    passive_points_granted: json_i32(obj, "passivePointsGranted").unwrap_or(0),
-                    stats,
-                    clean_stats,
-                    recipe,
-                    grants_additional_weapon_set,
-                    alternate_class_starts,
-                    allocate_from_keystone_radius_index,
-                    x: obj.get("x").and_then(JsonValue::as_f64),
-                    y: obj.get("y").and_then(JsonValue::as_f64),
-                },
-            );
+                string_id,
+                name,
+                ascendancy_id,
+                class_start_indices,
+                is_ascendancy_start,
+                is_notable: rn.is_notable,
+                is_keystone: rn.is_keystone,
+                is_jewel_socket: rn.is_jewel_socket,
+                is_mastery: rn.is_mastery,
+                is_generic_attribute: rn.is_generic_attribute,
+                is_blighted: rn.is_blighted,
+                is_free: rn.is_free,
+                is_multiple_choice,
+                is_multiple_choice_option,
+                multiple_choice_parent,
+                is_multiple_choice_variant,
+                variant_effects,
+                unlock_constraint_nodes,
+                unlock_constraint_ascendancy,
+                variant_requirement,
+                is_blank_placeholder,
+                granted_passive_points: rn
+                    .granted_passive_points
+                    .as_ref()
+                    .and_then(FlexU32::to_u32)
+                    .unwrap_or(0),
+                weapon_passive_points_granted: rn
+                    .weapon_passive_points_granted
+                    .as_ref()
+                    .and_then(FlexU32::to_u32)
+                    .unwrap_or(0),
+                passive_points_granted: rn.passive_points_granted.unwrap_or(0),
+                stats,
+                clean_stats,
+                recipe: rn.recipe,
+                grants_additional_weapon_set,
+                alternate_class_starts,
+                allocate_from_keystone_radius_index,
+                x: rn.x,
+                y: rn.y,
+            };
+            nodes.insert(skill_id, node.clone());
+            nodes_dense.push(node);
         }
 
         for children in multiple_choice_children.values_mut() {
@@ -532,56 +585,77 @@ impl PassiveGraph {
             children.dedup();
         }
 
-        // 5. Build cleaned symmetric undirected edge set (drop mastery edges and self-loops).
-        let mut edge_set: BTreeSet<(u32, u32)> = BTreeSet::new();
-        for (&u, obj) in &raw_real {
-            if nodes[&u].is_mastery {
-                continue;
-            }
-            for field in ["in", "out"] {
-                if let Some(arr) = obj.get(field).and_then(JsonValue::as_array) {
-                    for target_val in arr {
-                        if let Some(v) = json_value_as_u32(target_val)
-                            && v != u
-                            && let Some(other) = nodes.get(&v)
-                            && !other.is_mastery
-                        {
-                            edge_set.insert((u.min(v), u.max(v)));
-                        }
+        raw_adj_edges.retain(|&(a, b)| {
+            let ai = lookup_idx(a).expect("a exists") as usize;
+            let bi = lookup_idx(b).expect("b exists") as usize;
+            !nodes_dense[ai].is_mastery && !nodes_dense[bi].is_mastery
+        });
+        raw_adj_edges.sort_unstable();
+        raw_adj_edges.dedup();
+        let edges = raw_adj_edges;
+
+        let n_nodes = nodes_dense.len();
+        let mut degrees = vec![0u32; n_nodes];
+        for &(a, b) in &edges {
+            degrees[lookup_idx(a).expect("a") as usize] += 1;
+            degrees[lookup_idx(b).expect("b") as usize] += 1;
+        }
+        let mut adj_offsets = Vec::with_capacity(n_nodes + 1);
+        let mut acc = 0u32;
+        for &d in &degrees {
+            adj_offsets.push(acc);
+            acc += d;
+        }
+        adj_offsets.push(acc);
+        let mut adj_targets_id = vec![0u32; acc as usize];
+        let mut adj_targets_idx = vec![0u16; acc as usize];
+        let mut cursor = adj_offsets[..n_nodes].to_vec();
+        for &(a, b) in &edges {
+            let ai = lookup_idx(a).expect("a");
+            let bi = lookup_idx(b).expect("b");
+            let pa = cursor[ai as usize] as usize;
+            adj_targets_id[pa] = b;
+            adj_targets_idx[pa] = bi;
+            cursor[ai as usize] += 1;
+            let pb = cursor[bi as usize] as usize;
+            adj_targets_id[pb] = a;
+            adj_targets_idx[pb] = ai;
+            cursor[bi as usize] += 1;
+        }
+        for i in 0..n_nodes {
+            let start = adj_offsets[i] as usize;
+            let end = adj_offsets[i + 1] as usize;
+            if end - start > 1 {
+                let ids_slice = &mut adj_targets_id[start..end];
+                let idxs_slice = &mut adj_targets_idx[start..end];
+                for j in 1..ids_slice.len() {
+                    let mut k = j;
+                    while k > 0 && ids_slice[k - 1] > ids_slice[k] {
+                        ids_slice.swap(k - 1, k);
+                        idxs_slice.swap(k - 1, k);
+                        k -= 1;
                     }
                 }
             }
         }
 
-        let edges: Vec<(u32, u32)> = edge_set.into_iter().collect();
-        let mut adjacency: HashMap<u32, Vec<u32>> = HashMap::with_capacity(nodes.len());
-        for &id in nodes.keys() {
-            adjacency.insert(id, Vec::new());
-        }
-        for &(a, b) in &edges {
-            adjacency.entry(a).or_default().push(b);
-            adjacency.entry(b).or_default().push(a);
-        }
-        for nbrs in adjacency.values_mut() {
-            nbrs.sort_unstable();
-            nbrs.dedup();
-        }
-
-        // 6. Keep only playable classes (≥1 named ascendancy) and only named ascendancies.
-        //    Also record all class names -> start node IDs for `AlternateClassStart` resolution.
         let mut all_class_start_nodes: HashMap<String, u32> = HashMap::new();
         let mut classes: BTreeMap<String, ClassTreeInfo> = BTreeMap::new();
         let mut ascendancies: BTreeMap<String, AscendancyTreeInfo> = BTreeMap::new();
+        let mut class_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>> = HashMap::new();
+        let mut asc_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>> = HashMap::new();
+        let mut asc_only_overridden_nodes: HashMap<String, HashMap<u32, PassiveNode>> =
+            HashMap::new();
 
-        for (idx, cls) in raw.classes.iter().enumerate() {
+        for (idx, cls) in raw.classes.into_iter().enumerate() {
             let integer_id = idx as u32;
             if let Some(&start_id) = class_index_to_start.get(&integer_id) {
                 all_class_start_nodes.insert(cls.name.clone(), start_id);
             }
 
-            let named_ascs: Vec<&RawSkilltreeAscendancy> = cls
+            let named_ascs: Vec<RawSkilltreeAscendancy> = cls
                 .ascendancies
-                .iter()
+                .into_iter()
                 .filter(|a| a.name.as_deref().is_some_and(|n| !n.is_empty()))
                 .collect();
             if named_ascs.is_empty() {
@@ -596,62 +670,91 @@ impl PassiveGraph {
                 )
             })?;
 
-            // Filter class overridePairs to real nodes only (skips e.g. Druid's 2 stale targets).
+            let raw_cls_ov = cls
+                .override_pairs
+                .map_or_else(|| Ok(BTreeMap::new()), FlexOverridePairs::into_pairs)?;
             let mut class_overrides = BTreeMap::new();
-            for (target_str, &ov_id) in &cls.override_pairs {
+            let mut cls_precomp: HashMap<u32, PassiveNode> =
+                HashMap::with_capacity(raw_cls_ov.len());
+            for (target_str, ov_id) in raw_cls_ov {
                 if let Ok(target_id) = target_str.parse::<u32>()
-                    && nodes.contains_key(&target_id)
+                    && let Some(base_idx) = lookup_idx(target_id)
                 {
-                    if !skill_overrides.contains_key(&ov_id) {
+                    let Some(ov) = skill_overrides.get(&ov_id) else {
                         bail!(
                             "missing skillOverrides entry {} referenced by class '{}' node {}",
                             ov_id,
                             cls.name,
                             target_id
                         );
-                    }
+                    };
                     class_overrides.insert(target_id, ov_id);
+                    cls_precomp.insert(
+                        target_id,
+                        nodes_dense[base_idx as usize].with_override(ov, None),
+                    );
                 }
             }
 
             let mut class_asc_ids = Vec::with_capacity(named_ascs.len());
             for asc in named_ascs {
-                let asc_name = asc.name.as_deref().expect("filtered non-empty").to_string();
+                let asc_name = asc.name.expect("filtered non-empty");
+                let raw_asc_ov = asc
+                    .override_pairs
+                    .map_or_else(|| Ok(BTreeMap::new()), FlexOverridePairs::into_pairs)?;
                 let mut asc_overrides = BTreeMap::new();
-                for (target_str, &ov_id) in &asc.override_pairs {
+                let mut asc_precomp: HashMap<u32, PassiveNode> =
+                    HashMap::with_capacity(raw_asc_ov.len());
+                let mut asc_only_precomp: HashMap<u32, PassiveNode> = HashMap::new();
+                for (target_str, ov_id) in raw_asc_ov {
                     if let Ok(target_id) = target_str.parse::<u32>()
-                        && nodes.contains_key(&target_id)
+                        && let Some(base_idx) = lookup_idx(target_id)
                     {
-                        if !skill_overrides.contains_key(&ov_id) {
+                        let Some(ov) = skill_overrides.get(&ov_id) else {
                             bail!(
                                 "missing skillOverrides entry {} referenced by ascendancy '{}' node {}",
                                 ov_id,
                                 asc.id,
                                 target_id
                             );
-                        }
+                        };
                         asc_overrides.insert(target_id, ov_id);
+                        let base_node = &nodes_dense[base_idx as usize];
+                        if let Some(cls_node) = cls_precomp.get(&target_id) {
+                            asc_precomp
+                                .insert(target_id, cls_node.with_override(ov, Some(&asc.id)));
+                            asc_only_precomp
+                                .insert(target_id, base_node.with_override(ov, Some(&asc.id)));
+                        } else {
+                            asc_precomp
+                                .insert(target_id, base_node.with_override(ov, Some(&asc.id)));
+                        }
                     }
                 }
+                if !asc_precomp.is_empty() {
+                    asc_overridden_nodes.insert(asc.id.clone(), asc_precomp);
+                }
+                if !asc_only_precomp.is_empty() {
+                    asc_only_overridden_nodes.insert(asc.id.clone(), asc_only_precomp);
+                }
 
-                // Derive base ascendancy ID and start node directly from data.json.
-                // Override-only ascendancies (like Witch3b / Abyssal Lich) share the ascendancy
-                // subgraph of the nodes they override (Witch3 / start 23710).
                 let (base_ascendancy_id, asc_start_node_id) = if let Some(&start_id) =
                     asc_id_to_start.get(&asc.id)
                 {
                     (asc.id.clone(), start_id)
                 } else {
                     let inferred_base = asc_overrides
-                            .keys()
-                            .filter_map(|nid| nodes.get(nid)?.ascendancy_id.clone())
-                            .next()
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "ascendancy '{}' has no isAscendancyStart node and no overridePairs base",
-                                    asc.id
-                                )
-                            })?;
+                        .keys()
+                        .filter_map(|&nid| {
+                            nodes_dense[lookup_idx(nid)? as usize].ascendancy_id.clone()
+                        })
+                        .next()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "ascendancy '{}' has no isAscendancyStart node and no overridePairs base",
+                                asc.id
+                            )
+                        })?;
                     let &start_id = asc_id_to_start.get(&inferred_base).ok_or_else(|| {
                         anyhow::anyhow!(
                             "ascendancy '{}' inferred base '{}' has no start node",
@@ -676,6 +779,9 @@ impl PassiveGraph {
                 );
             }
 
+            if !cls_precomp.is_empty() {
+                class_overridden_nodes.insert(cls.name.clone(), cls_precomp);
+            }
             classes.insert(
                 cls.name.clone(),
                 ClassTreeInfo {
@@ -691,63 +797,17 @@ impl PassiveGraph {
             );
         }
 
-        // 7. Compute PoB2 orbit-derived node positions (`PassiveTree.lua:572-577`,
-        //    `passivetree_ggg.lua:93-95, 224-225, 467, 550-559`) and keystone / Sinister socket maps.
-        let mut orbit_max_index: Vec<u32> = Vec::new();
-        for obj in raw_real.values() {
-            if let (Some(orbit), Some(oidx)) = (json_u32(obj, "orbit"), json_u32(obj, "orbitIndex"))
-            {
-                let oi = orbit as usize;
-                if orbit_max_index.len() <= oi {
-                    orbit_max_index.resize(oi + 1, 1);
-                }
-                if oidx > orbit_max_index[oi] {
-                    orbit_max_index[oi] = oidx;
-                }
-            }
-        }
-        let orbit_angles: Vec<Vec<f64>> = orbit_max_index
-            .iter()
-            .enumerate()
-            .map(|(orbit, &max_idx)| {
-                let count = if orbit == 0 {
-                    max_idx.max(1)
-                } else {
-                    max_idx.max(1).div_ceil(12) * 12
-                };
-                calc_orbit_angles(count)
-            })
-            .collect();
-
-        let mut pob_positions: HashMap<u32, (f64, f64)> = HashMap::with_capacity(nodes.len());
-        for (&skill_id, obj) in &raw_real {
-            let group_pos = json_u32(obj, "group")
-                .and_then(|gid| raw.groups.get(&gid.to_string()))
-                .map(|g| ((g.x * 100.0).round() / 100.0, (g.y * 100.0).round() / 100.0));
-            if let (Some((gx, gy)), Some(orbit), Some(oidx)) = (
-                group_pos,
-                json_u32(obj, "orbit"),
-                json_u32(obj, "orbitIndex"),
-            ) && let Some(&radius) = POB_ORBIT_RADII.get(orbit as usize)
-                && let Some(angle) = orbit_angles
-                    .get(orbit as usize)
-                    .and_then(|arr| arr.get(oidx as usize))
-            {
-                let px = gx + angle.sin() * radius;
-                let py = gy - angle.cos() * radius;
-                pob_positions.insert(skill_id, (px, py));
-            } else if let (Some(x), Some(y)) = (
-                obj.get("x").and_then(JsonValue::as_f64),
-                obj.get("y").and_then(JsonValue::as_f64),
-            ) {
-                pob_positions.insert(skill_id, (x, y));
-            }
-        }
-
         let mut keystones_by_lower_name: HashMap<String, u32> = HashMap::new();
         let mut blighted_sockets_by_lower_name: HashMap<String, u32> = HashMap::new();
         let mut sinister_by_alias: HashMap<&str, u32> = HashMap::new();
-        for (&nid, node) in &nodes {
+        let mut radius_eligible_by_x: Vec<(f64, f64, u32)> = Vec::with_capacity(n_nodes);
+        let mut nodes_by_raw_asc: HashMap<&str, Vec<u32>> = HashMap::new();
+
+        for (i, node) in nodes_dense.iter().enumerate() {
+            let nid = node.skill_id;
+            if let Some(ref aid) = node.ascendancy_id {
+                nodes_by_raw_asc.entry(aid.as_str()).or_default().push(nid);
+            }
             if node.is_keystone && !node.is_blighted && !node.name.is_empty() {
                 keystones_by_lower_name.insert(node.name.trim().to_ascii_lowercase(), nid);
             }
@@ -760,7 +820,36 @@ impl PassiveGraph {
                     sinister_by_alias.insert(node.string_id.as_str(), nid);
                 }
             }
+            if !node.is_blighted
+                && !node.is_unallocatable()
+                && !node.is_start_node()
+                && !node.is_jewel_socket
+                && node.ascendancy_id.is_none()
+                && let Some((nx, ny)) = pob_positions_dense[i]
+            {
+                radius_eligible_by_x.push((nx, ny, nid));
+            }
         }
+        radius_eligible_by_x
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+        let mut ascendancy_nodes_by_asc: HashMap<String, Vec<u32>> =
+            HashMap::with_capacity(ascendancies.len());
+        for (aid, info) in &ascendancies {
+            let mut list: Vec<u32> = Vec::new();
+            if let Some(direct) = nodes_by_raw_asc.get(aid.as_str()) {
+                list.extend(direct.iter().copied());
+            }
+            if info.base_ascendancy_id != *aid
+                && let Some(base_list) = nodes_by_raw_asc.get(info.base_ascendancy_id.as_str())
+            {
+                list.extend(base_list.iter().copied());
+            }
+            list.sort_unstable();
+            list.dedup();
+            ascendancy_nodes_by_asc.insert(aid.clone(), list);
+        }
+
         let voices_sinister_sockets: Vec<u32> = VOICES_SINISTER_SOCKET_ALIASES
             .iter()
             .filter_map(|alias| sinister_by_alias.get(alias).copied())
@@ -769,13 +858,23 @@ impl PassiveGraph {
         Ok(Self {
             nodes,
             edges,
-            adjacency,
+            id_to_idx,
+            id_to_idx_overflow,
+            nodes_dense,
+            adj_offsets,
+            adj_targets_id,
+            adj_targets_idx,
+            pob_positions_dense,
+            radius_eligible_by_x,
+            ascendancy_nodes_by_asc,
+            class_overridden_nodes,
+            asc_overridden_nodes,
+            asc_only_overridden_nodes,
             classes,
             ascendancies,
             skill_overrides,
             multiple_choice_children,
             all_class_start_nodes,
-            pob_positions,
             keystones_by_lower_name,
             voices_sinister_sockets,
             blighted_sockets_by_lower_name,
@@ -783,11 +882,53 @@ impl PassiveGraph {
     }
 
     pub fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.nodes_dense.len()
     }
 
     pub fn edge_count(&self) -> usize {
         self.edges.len()
+    }
+
+    pub fn dense_len(&self) -> usize {
+        self.nodes_dense.len()
+    }
+
+    #[inline]
+    pub fn node_idx(&self, node_id: u32) -> Option<u16> {
+        if (node_id as usize) < DENSE_ID_TABLE_LEN {
+            let idx = self.id_to_idx[node_id as usize];
+            if idx != u16::MAX { Some(idx) } else { None }
+        } else {
+            self.id_to_idx_overflow.get(&node_id).copied()
+        }
+    }
+
+    #[inline]
+    pub fn node_by_idx(&self, idx: u16) -> &PassiveNode {
+        &self.nodes_dense[idx as usize]
+    }
+
+    #[inline]
+    pub fn neighbor_indices(&self, idx: u16) -> &[u16] {
+        let i = idx as usize;
+        let start = self.adj_offsets[i] as usize;
+        let end = self.adj_offsets[i + 1] as usize;
+        &self.adj_targets_idx[start..end]
+    }
+
+    #[inline]
+    pub fn neighbor_ids_by_idx(&self, idx: u16) -> &[u32] {
+        let i = idx as usize;
+        let start = self.adj_offsets[i] as usize;
+        let end = self.adj_offsets[i + 1] as usize;
+        &self.adj_targets_id[start..end]
+    }
+
+    pub fn ascendancy_nodes(&self, ascendancy_id: &str) -> &[u32] {
+        self.ascendancy_nodes_by_asc
+            .get(ascendancy_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn nodes(&self) -> &BTreeMap<u32, PassiveNode> {
@@ -798,15 +939,18 @@ impl PassiveGraph {
         &self.edges
     }
 
+    #[inline]
     pub fn node(&self, node_id: u32) -> Option<&PassiveNode> {
-        self.nodes.get(&node_id)
+        self.node_idx(node_id)
+            .map(|i| &self.nodes_dense[i as usize])
     }
 
+    #[inline]
     pub fn neighbors(&self, node_id: u32) -> &[u32] {
-        self.adjacency
-            .get(&node_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        match self.node_idx(node_id) {
+            Some(i) => self.neighbor_ids_by_idx(i),
+            None => &[],
+        }
     }
 
     pub fn classes(&self) -> &BTreeMap<String, ClassTreeInfo> {
@@ -866,15 +1010,17 @@ impl PassiveGraph {
 
     /// Returns the PoB2 orbit-derived `(x, y)` position of `node_id` (`PassiveTree.lua:572-577`),
     /// matching PoB2's `nodesInRadius` geometry 1:1.
+    #[inline]
     pub fn pob_position(&self, node_id: u32) -> Option<(f64, f64)> {
-        self.pob_positions.get(&node_id).copied()
+        self.node_idx(node_id)
+            .and_then(|i| self.pob_positions_dense[i as usize])
     }
 
     /// Case-insensitive lookup for a non-blighted Keystone node by display name.
     pub fn keystone_by_name(&self, name: &str) -> Option<&PassiveNode> {
         let key = name.trim().to_ascii_lowercase();
         let &id = self.keystones_by_lower_name.get(&key)?;
-        self.nodes.get(&id)
+        self.node(id)
     }
 
     /// Returns the first `count` `Voices` Sinister Jewel Socket node IDs in PoB2's alias order
@@ -894,12 +1040,17 @@ impl PassiveGraph {
     /// Maps a PoB2 `Radius: <Label>` header label (`"Small"`, `"Medium"`, `"Large"`, `"Very Large"`)
     /// to its 1-based PoB2 `data.jewelRadius` index (`1..=4`, `Data.lua:681-684`).
     pub fn jewel_radius_index_for_label(label: &str) -> Option<usize> {
-        match label.trim().to_ascii_lowercase().as_str() {
-            "small" => Some(1),
-            "medium" => Some(2),
-            "large" => Some(3),
-            "very large" => Some(4),
-            _ => None,
+        let t = label.trim();
+        if t.eq_ignore_ascii_case("small") {
+            Some(1)
+        } else if t.eq_ignore_ascii_case("medium") {
+            Some(2)
+        } else if t.eq_ignore_ascii_case("large") {
+            Some(3)
+        } else if t.eq_ignore_ascii_case("very large") {
+            Some(4)
+        } else {
+            None
         }
     }
 
@@ -907,7 +1058,7 @@ impl PassiveGraph {
     /// (`1..=12`, `Data.lua:679-694`) of ordinary jewel socket `socket_id`, matching
     /// `PassiveTree.lua:371-399` and `PassiveSpec.lua:1677-1690`.
     pub fn nodes_in_socket_radius(&self, socket_id: u32, radius_index: usize) -> Vec<u32> {
-        let Some(socket) = self.nodes.get(&socket_id) else {
+        let Some(socket) = self.node(socket_id) else {
             return Vec::new();
         };
         if !socket.has_jewel_radius() {
@@ -920,7 +1071,7 @@ impl PassiveGraph {
     /// (`1..=12`, `Data.lua:679-694`) of keystone `keystone_id`, matching
     /// `PassiveTree.lua:401-427` and `PassiveSpec.lua:1677, 1697-1723`.
     pub fn nodes_in_keystone_radius(&self, keystone_id: u32, radius_index: usize) -> Vec<u32> {
-        let Some(ks) = self.nodes.get(&keystone_id) else {
+        let Some(ks) = self.node(keystone_id) else {
             return Vec::new();
         };
         if !ks.is_keystone || ks.is_blighted {
@@ -946,21 +1097,15 @@ impl PassiveGraph {
         let (min_x, max_x) = (cx - max_d, cx + max_d);
         let (min_y, max_y) = (cy - max_d, cy + max_d);
 
+        let start = self
+            .radius_eligible_by_x
+            .partition_point(|&(nx, _, _)| nx < min_x);
         let mut out = Vec::new();
-        for (&nid, node) in &self.nodes {
-            if nid == center_id
-                || node.is_blighted
-                || node.is_unallocatable()
-                || node.is_start_node()
-                || node.is_jewel_socket
-                || node.ascendancy_id.is_some()
-            {
-                continue;
+        for &(nx, ny, nid) in &self.radius_eligible_by_x[start..] {
+            if nx > max_x {
+                break;
             }
-            let Some((nx, ny)) = self.pob_position(nid) else {
-                continue;
-            };
-            if nx < min_x || nx > max_x || ny < min_y || ny > max_y {
+            if nid == center_id || ny < min_y || ny > max_y {
                 continue;
             }
             let dx = nx - cx;
@@ -970,6 +1115,7 @@ impl PassiveGraph {
                 out.push(nid);
             }
         }
+        out.sort_unstable();
         out
     }
 
@@ -982,6 +1128,43 @@ impl PassiveGraph {
         }
     }
 
+    /// Zero-clone lookup resolving `node_id` with optional class `overridePairs` applied first,
+    /// then ascendancy `overridePairs` applied second as content replacement.
+    pub fn resolve_node_ref(
+        &self,
+        node_id: u32,
+        class_name: Option<&str>,
+        ascendancy_id: Option<&str>,
+    ) -> Option<&PassiveNode> {
+        let idx = self.node_idx(node_id)?;
+        if let Some(aid) = ascendancy_id
+            && let Some(asc_map) = self.asc_overridden_nodes.get(aid)
+            && let Some(ov) = asc_map.get(&node_id)
+        {
+            if let Some(only_map) = self.asc_only_overridden_nodes.get(aid)
+                && let Some(only_ov) = only_map.get(&node_id)
+                && let Some(asc_info) = self.ascendancies.get(aid)
+            {
+                let same_class = class_name
+                    .is_some_and(|c| c.eq_ignore_ascii_case(asc_info.class_name.as_str()));
+                if !same_class {
+                    return Some(only_ov);
+                }
+            }
+            return Some(ov);
+        }
+        if let Some(cname) = class_name {
+            let cls_map = self.class_overridden_nodes.get(cname).or_else(|| {
+                self.class(cname)
+                    .and_then(|c| self.class_overridden_nodes.get(&c.name))
+            });
+            if let Some(ov) = cls_map.and_then(|m| m.get(&node_id)) {
+                return Some(ov);
+            }
+        }
+        Some(&self.nodes_dense[idx as usize])
+    }
+
     /// Resolves `node_id` with optional class `overridePairs` applied first, then ascendancy
     /// `overridePairs` applied second as content replacement without changing edges (§6.4).
     pub fn resolve_node<'a>(
@@ -990,28 +1173,26 @@ impl PassiveGraph {
         class_name: Option<&str>,
         ascendancy_id: Option<&str>,
     ) -> Option<Cow<'a, PassiveNode>> {
-        let base = self.nodes.get(&node_id)?;
-        let class_ov = class_name
-            .and_then(|c| self.class(c))
-            .and_then(|c| c.override_pairs.get(&node_id).copied())
-            .and_then(|ov_id| self.skill_overrides.get(&ov_id));
-        let asc_info = ascendancy_id.and_then(|a| self.ascendancy(a));
-        let asc_ov = asc_info
-            .and_then(|a| a.override_pairs.get(&node_id).copied())
-            .and_then(|ov_id| self.skill_overrides.get(&ov_id));
-
-        if class_ov.is_none() && asc_ov.is_none() {
-            return Some(Cow::Borrowed(base));
+        if let Some(aid) = ascendancy_id
+            && let Some(asc_info) = self.ascendancies.get(aid)
+            && let Some(asc_ov_id) = asc_info.override_pairs.get(&node_id).copied()
+            && let Some(cname) = class_name
+            && !cname.eq_ignore_ascii_case(asc_info.class_name.as_str())
+            && let Some(cls_info) = self.class(cname)
+            && let Some(&cls_ov_id) = cls_info.override_pairs.get(&node_id)
+            && let (Some(base), Some(cls_ov), Some(asc_ov)) = (
+                self.node(node_id),
+                self.skill_overrides.get(&cls_ov_id),
+                self.skill_overrides.get(&asc_ov_id),
+            )
+        {
+            let resolved = base
+                .with_override(cls_ov, None)
+                .with_override(asc_ov, Some(asc_info.id.as_str()));
+            return Some(Cow::Owned(resolved));
         }
-
-        let mut resolved = base.clone();
-        if let Some(ov) = class_ov {
-            resolved = resolved.with_override(ov, None);
-        }
-        if let Some(ov) = asc_ov {
-            resolved = resolved.with_override(ov, asc_info.map(|a| a.id.as_str()));
-        }
-        Some(Cow::Owned(resolved))
+        self.resolve_node_ref(node_id, class_name, ascendancy_id)
+            .map(Cow::Borrowed)
     }
 
     /// Returns a new [`PassiveGraph`] with the class's `overridePairs`, then the optional
@@ -1044,7 +1225,11 @@ impl PassiveGraph {
                 out.nodes.get_mut(&target_id),
                 self.skill_overrides.get(&ov_id),
             ) {
-                *node = node.with_override(ov, None);
+                let updated = node.with_override(ov, None);
+                *node = updated.clone();
+                if let Some(idx) = out.node_idx(target_id) {
+                    out.nodes_dense[idx as usize] = updated;
+                }
             }
         }
         if let Some(asc_info) = asc {
@@ -1053,7 +1238,11 @@ impl PassiveGraph {
                     out.nodes.get_mut(&target_id),
                     self.skill_overrides.get(&ov_id),
                 ) {
-                    *node = node.with_override(ov, Some(asc_info.id.as_str()));
+                    let updated = node.with_override(ov, Some(asc_info.id.as_str()));
+                    *node = updated.clone();
+                    if let Some(idx) = out.node_idx(target_id) {
+                        out.nodes_dense[idx as usize] = updated;
+                    }
                 }
             }
         }
@@ -1062,295 +1251,86 @@ impl PassiveGraph {
 
     pub fn stats(&self) -> GraphStats {
         let mut s = GraphStats {
-            total_nodes: self.nodes.len(),
+            total_nodes: self.nodes_dense.len(),
             total_edges: self.edges.len(),
             playable_classes: self.classes.len(),
             named_ascendancies: self.ascendancies.len(),
             ..Default::default()
         };
-        for n in self.nodes.values() {
-            if n.is_notable {
-                s.notables += 1;
-            }
-            if n.is_keystone {
-                s.keystones += 1;
-            }
-            if n.is_jewel_socket {
-                s.jewel_sockets += 1;
-            }
-            if n.is_mastery {
-                s.masteries += 1;
-            }
-            if n.is_generic_attribute {
-                s.generic_attributes += 1;
-            }
-            if n.is_blighted {
-                s.blighted += 1;
-            }
-            if n.is_free {
-                s.free_nodes += 1;
-            }
-            if n.is_multiple_choice {
-                s.multiple_choice_parents += 1;
-            }
-            if n.is_multiple_choice_option {
-                s.multiple_choice_options += 1;
-            }
-            if n.is_multiple_choice_variant {
-                s.variant_nodes += 1;
-            }
-            if !n.unlock_constraint_nodes.is_empty() {
-                s.unlock_constraint_nodes += 1;
-            }
-            if n.variant_requirement.is_some() {
-                s.variant_requirement_nodes += 1;
-            }
-            if n.is_blank_placeholder {
-                s.blank_placeholders += 1;
-            }
+        for n in &self.nodes_dense {
+            s.notables += usize::from(n.is_notable);
+            s.keystones += usize::from(n.is_keystone);
+            s.jewel_sockets += usize::from(n.is_jewel_socket);
+            s.masteries += usize::from(n.is_mastery);
+            s.generic_attributes += usize::from(n.is_generic_attribute);
+            s.blighted += usize::from(n.is_blighted);
+            s.free_nodes += usize::from(n.is_free);
+            s.multiple_choice_parents += usize::from(n.is_multiple_choice);
+            s.multiple_choice_options += usize::from(n.is_multiple_choice_option);
+            s.variant_nodes += usize::from(n.is_multiple_choice_variant);
+            s.unlock_constraint_nodes += usize::from(!n.unlock_constraint_nodes.is_empty());
+            s.variant_requirement_nodes += usize::from(n.variant_requirement.is_some());
+            s.blank_placeholders += usize::from(n.is_blank_placeholder);
         }
         s
     }
 }
 
-// ---------------------------------------------------------------------------
-// Raw `data.json` deserialization helpers
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::WorkspacePaths;
 
-#[derive(Debug, Deserialize)]
-struct RawSkilltreeExport {
-    classes: Vec<RawSkilltreeClass>,
-    #[serde(default)]
-    groups: HashMap<String, RawSkilltreeGroup>,
-    nodes: BTreeMap<String, JsonValue>,
-    #[serde(default, rename = "skillOverrides")]
-    skill_overrides: HashMap<String, JsonValue>,
-}
+    #[test]
+    fn dense_graph_index_and_resolve_node_ref_parity() {
+        let paths = WorkspacePaths::discover(None).expect("workspace");
+        let graph = PassiveGraph::load_from_workspace(&paths).expect("load graph");
+        assert_eq!(graph.node_count(), 5_422);
+        assert_eq!(graph.edge_count(), 5_695);
+        assert_eq!(graph.dense_len(), graph.node_count());
 
-#[derive(Debug, Deserialize)]
-struct RawSkilltreeGroup {
-    x: f64,
-    y: f64,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawSkilltreeClass {
-    name: String,
-    #[serde(default)]
-    base_str: u32,
-    #[serde(default)]
-    base_dex: u32,
-    #[serde(default)]
-    base_int: u32,
-    #[serde(default)]
-    ascendancies: Vec<RawSkilltreeAscendancy>,
-    #[serde(
-        default,
-        rename = "overridePairs",
-        deserialize_with = "deserialize_override_pairs"
-    )]
-    override_pairs: BTreeMap<String, u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawSkilltreeAscendancy {
-    id: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(
-        default,
-        rename = "overridePairs",
-        deserialize_with = "deserialize_override_pairs"
-    )]
-    override_pairs: BTreeMap<String, u32>,
-}
-
-fn deserialize_override_pairs<'de, D>(
-    deserializer: D,
-) -> std::result::Result<BTreeMap<String, u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let val = JsonValue::deserialize(deserializer)?;
-    match val {
-        JsonValue::Null => Ok(BTreeMap::new()),
-        JsonValue::Array(arr) if arr.is_empty() => Ok(BTreeMap::new()),
-        JsonValue::Object(map) => {
-            let mut out = BTreeMap::new();
-            for (k, v) in map {
-                let id = json_value_as_u32(&v).ok_or_else(|| {
-                    serde::de::Error::custom(format!("invalid override id for '{k}': {v}"))
-                })?;
-                out.insert(k, id);
+        for (&nid, node) in graph.nodes() {
+            let idx = graph.node_idx(nid).expect("dense idx");
+            assert_eq!(graph.node_by_idx(idx).skill_id, nid);
+            assert_eq!(graph.node(nid).map(|n| n.skill_id), Some(nid));
+            let nbr_ids = graph.neighbors(nid);
+            let nbr_idxs = graph.neighbor_indices(idx);
+            assert_eq!(nbr_ids.len(), nbr_idxs.len());
+            for (&nb_id, &nb_idx) in nbr_ids.iter().zip(nbr_idxs.iter()) {
+                assert_eq!(graph.node_by_idx(nb_idx).skill_id, nb_id);
             }
-            Ok(out)
-        }
-        other => Err(serde::de::Error::custom(format!(
-            "expected object or empty array for overridePairs, got {other}"
-        ))),
-    }
-}
-
-fn json_value_as_u32(val: &JsonValue) -> Option<u32> {
-    match val {
-        JsonValue::Number(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()),
-        JsonValue::String(s) => s.parse::<u32>().ok(),
-        _ => None,
-    }
-}
-
-fn json_bool(obj: &JsonMap<String, JsonValue>, key: &str) -> bool {
-    obj.get(key).and_then(JsonValue::as_bool).unwrap_or(false)
-}
-
-fn json_str(obj: &JsonMap<String, JsonValue>, key: &str) -> Option<String> {
-    obj.get(key)
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string)
-}
-
-fn json_u32(obj: &JsonMap<String, JsonValue>, key: &str) -> Option<u32> {
-    obj.get(key).and_then(json_value_as_u32)
-}
-
-fn json_i32(obj: &JsonMap<String, JsonValue>, key: &str) -> Option<i32> {
-    obj.get(key)
-        .and_then(JsonValue::as_i64)
-        .and_then(|x| i32::try_from(x).ok())
-}
-
-fn extract_raw_stats(obj: &JsonMap<String, JsonValue>) -> Vec<String> {
-    obj.get("stats")
-        .and_then(JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(JsonValue::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn extract_class_start_indices(obj: &JsonMap<String, JsonValue>) -> Vec<u32> {
-    match obj.get("classStartIndex") {
-        Some(JsonValue::Array(arr)) => arr.iter().filter_map(json_value_as_u32).collect(),
-        Some(v) => json_value_as_u32(v).into_iter().collect(),
-        None => Vec::new(),
-    }
-}
-
-/// Detects PoB2 `ModParser.lua:3263`: `"gain an additional weapon set"`.
-fn has_additional_weapon_set_stat(clean_stats: &[String]) -> bool {
-    clean_stats.iter().any(|entry| {
-        entry.lines().any(|line| {
-            line.trim()
-                .eq_ignore_ascii_case("Gain an additional Weapon Set")
-        })
-    })
-}
-
-/// PoB2 `passivetree_ggg.lua:93-95` orbit radii.
-const POB_ORBIT_RADII: [f64; 10] = [
-    0.0, 82.0, 162.0, 335.0, 493.0, 662.0, 846.0, 251.0, 1080.0, 1322.0,
-];
-
-/// PoB2 `data.gameConstants["PassiveTreeJewelDistanceMultiplier"]` (0.84 at 1.0 pin).
-const POB_JEWEL_DISTANCE_MULTIPLIER: f64 = 0.84;
-
-/// PoB2 `Data.lua:679-694` 1-based jewel radii (`1..=12`): `(inner, outer)` before distance multiplier.
-const POB_JEWEL_RADII: [(f64, f64); 12] = [
-    (0.0, 1000.0),    // 1: Small
-    (0.0, 1150.0),    // 2: Medium
-    (0.0, 1300.0),    // 3: Large
-    (0.0, 1500.0),    // 4: Very Large
-    (650.0, 950.0),   // 5: Very Small Ring
-    (800.0, 1100.0),  // 6: Small Ring
-    (950.0, 1250.0),  // 7: Medium-Small Ring
-    (1100.0, 1400.0), // 8: Medium Ring
-    (1250.0, 1550.0), // 9: Medium-Large Ring
-    (1400.0, 1700.0), // 10: Large Ring
-    (1650.0, 1950.0), // 11: Very Large Ring
-    (1800.0, 2100.0), // 12: Massive Ring
-];
-
-/// PoB2 `PassiveSpec.lua:1261-1267` `Voices` Sinister Jewel Socket alias order.
-const VOICES_SINISTER_SOCKET_ALIASES: [&str; 5] = [
-    "voices_jewel_slot1",
-    "voices_jewel_slot2",
-    "voices_jewel_slot3__",
-    "voices_jewel_slot4",
-    "voices_jewel_slot5",
-];
-
-/// Mirrors PoB2 `passivetree_ggg.lua:39-60` `CalcOrbitAngles`.
-fn calc_orbit_angles(nodes_in_orbit: u32) -> Vec<f64> {
-    match nodes_in_orbit {
-        16 => [
-            0.0_f64, 30.0, 45.0, 60.0, 90.0, 120.0, 135.0, 150.0, 180.0, 210.0, 225.0, 240.0,
-            270.0, 300.0, 315.0, 330.0,
-        ]
-        .into_iter()
-        .map(f64::to_radians)
-        .collect(),
-        40 => [
-            0.0_f64, 10.0, 20.0, 30.0, 40.0, 45.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0,
-            120.0, 130.0, 135.0, 140.0, 150.0, 160.0, 170.0, 180.0, 190.0, 200.0, 210.0, 220.0,
-            225.0, 230.0, 240.0, 250.0, 260.0, 270.0, 280.0, 290.0, 300.0, 310.0, 315.0, 320.0,
-            330.0, 340.0, 350.0,
-        ]
-        .into_iter()
-        .map(f64::to_radians)
-        .collect(),
-        n => (0..=n)
-            .map(|i| (360.0 * f64::from(i) / f64::from(n)).to_radians())
-            .collect(),
-    }
-}
-
-/// Detects PoB2 `ModParser.lua:5623`:
-/// `"Non-Keystone Passive Skills in <Label> Radius of allocated Keystone Passive Skills can be allocated without being connected to your tree"`
-/// (e.g. Druid1 Oracle `Entwined Realities` 32905 -> Medium = `Some(2)`).
-fn extract_allocate_from_keystone_radius(clean_stats: &[String]) -> Option<usize> {
-    for entry in clean_stats {
-        for raw_line in entry.lines() {
-            let lower = raw_line.trim().to_ascii_lowercase();
-            if let Some(rest) = lower.strip_prefix("non-keystone passive skills in ")
-                && let Some(label) = rest.strip_suffix(
-                    " radius of allocated keystone passive skills can be allocated without being connected to your tree",
-                )
-                && let Some(idx) = PassiveGraph::jewel_radius_index_for_label(label)
-            {
-                return Some(idx);
+            if let Some(asc_id) = node.ascendancy_id.as_deref() {
+                assert!(graph.ascendancy_nodes(asc_id).contains(&nid));
             }
         }
-    }
-    None
-}
 
-/// Detects PoB2 `ModParser.lua:2840-2841`:
-/// `"Can Allocate Passive( Skill)s from the <Class>'s starting point"`.
-fn extract_alternate_class_starts(clean_stats: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in clean_stats {
-        for raw_line in entry.lines() {
-            let line = raw_line.trim();
-            let lower = line.to_ascii_lowercase();
-            let rest = lower
-                .strip_prefix("can allocate passive skills from the ")
-                .or_else(|| lower.strip_prefix("can allocate passives from the "));
-            if let Some(after_the) = rest
-                && let Some(class_lower) = after_the.strip_suffix("'s starting point")
-                && !class_lower.is_empty()
-            {
-                let mut chars = class_lower.chars();
-                if let Some(first) = chars.next() {
-                    let cap = first.to_uppercase().to_string() + chars.as_str();
-                    if !out.contains(&cap) {
-                        out.push(cap);
-                    }
-                }
+        for (cls, asc) in [
+            (Some("Shadow"), None),
+            (Some("Witch"), Some("Witch3b")),
+            (Some("Mercenary"), Some("Mercenary1")),
+        ] {
+            for &nid in graph.nodes().keys() {
+                let by_ref = graph.resolve_node_ref(nid, cls, asc).expect("ref");
+                let by_val = graph.resolve_node(nid, cls, asc).expect("val");
+                assert_eq!(by_ref.name, by_val.name);
+                assert_eq!(by_ref.stats, by_val.stats);
             }
         }
+
+        let socket_id = graph
+            .nodes()
+            .values()
+            .find(|n| n.has_jewel_radius())
+            .unwrap()
+            .skill_id;
+        let in_large = graph.nodes_in_socket_radius(socket_id, 3);
+        assert!(!in_large.is_empty());
+        let (sx, sy) = graph.pob_position(socket_id).expect("socket pos");
+        let r_sq = 1500.0_f64 * 1500.0_f64;
+        for &cand in &in_large {
+            let (cx, cy) = graph.pob_position(cand).expect("cand pos");
+            let d2 = (cx - sx) * (cx - sx) + (cy - sy) * (cy - sy);
+            assert!(d2 <= r_sq);
+        }
     }
-    out
 }

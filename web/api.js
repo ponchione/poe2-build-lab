@@ -50,7 +50,8 @@ function buildQuery(params) {
 }
 
 function deepClone(obj) {
-  return obj === undefined ? undefined : JSON.parse(JSON.stringify(obj));
+  if (obj === undefined || obj === null) return obj;
+  return typeof structuredClone === 'function' ? structuredClone(obj) : JSON.parse(JSON.stringify(obj));
 }
 
 /**
@@ -129,11 +130,12 @@ export function createApiClient({
 
     async getHealth() {
       if (mode === 'offline') {
+        const firstGeom = bootstrap?.geometry || Object.values(bootstrap?.geometries || {})[0];
         return {
           ok: true,
           offline: true,
           pob2_rev: bootstrap?.pob2_rev || 'offline-snapshot',
-          skilltree_rev: bootstrap?.skilltree_rev || bootstrap?.geometry?.tree_version || '1_0',
+          skilltree_rev: bootstrap?.skilltree_rev || firstGeom?.tree_version || '1_0',
           active_character: bootstrap?.active_slug || null,
           server_version: 'offline-html',
         };
@@ -216,40 +218,30 @@ export function createApiClient({
 
     async getTreeGeometry(className, ascendancy = '') {
       if (mode === 'offline') {
-        if (bootstrap?.geometries && bootstrap.geometries[`${className}:${ascendancy}`]) {
-          return deepClone(bootstrap.geometries[`${className}:${ascendancy}`]);
-        }
-        return deepClone(bootstrap?.geometry || null);
+        const byMap = bootstrap?.geometries;
+        return byMap?.[`${className}:${ascendancy}`] || bootstrap?.geometry || Object.values(byMap || {})[0] || null;
       }
-      if (mode === 'demo') {
-        const fx = await ensureDemoFixture();
-        return deepClone(fx.geometry);
-      }
-      const qs = buildQuery({ class: className, ascendancy });
-      return requestJson(`/api/tree/geometry${qs}`, { method: 'GET' });
+      if (mode === 'demo') return (await ensureDemoFixture()).geometry;
+      return requestJson(`/api/tree/geometry${buildQuery({ class: className, ascendancy })}`, { method: 'GET' });
     },
 
     async getOverview(slug, { spec = 'planned', milestone = 'endgame' } = {}) {
       if (mode === 'offline') {
-        if (bootstrap?.overviews && bootstrap.overviews[slug]) {
-          return deepClone(bootstrap.overviews[slug]);
-        }
-        return deepClone(bootstrap?.overview || null);
+        const byMap = bootstrap?.overviews;
+        return byMap?.[slug] || bootstrap?.overview || byMap?.[bootstrap?.active_slug] || Object.values(byMap || {})[0] || null;
       }
       if (mode === 'demo') {
-        const fx = await ensureDemoFixture();
-        const ov = deepClone(fx.overview);
+        const ov = deepClone((await ensureDemoFixture()).overview);
         ov.spec_source = spec;
         ov.milestone = milestone || ov.milestone;
         return ov;
       }
-      const qs = buildQuery({ spec, milestone });
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/overview${qs}`, {
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/overview${buildQuery({ spec, milestone })}`, {
         method: 'GET',
       });
     },
 
-    async evalPreview(slug, body) {
+    async evalPreview(slug, body, { signal } = {}) {
       requireWritable('What-If preview evaluation');
       if (mode === 'demo') {
         const fx = await ensureDemoFixture();
@@ -307,6 +299,7 @@ export function createApiClient({
       return requestJson(`/api/characters/${encodeURIComponent(slug)}/eval-preview`, {
         method: 'POST',
         body,
+        signal,
       });
     },
 
@@ -385,7 +378,7 @@ export function createApiClient({
             },
           ],
         };
-        fx.overview.loot_evals.unshift({
+        const record = {
           id: `demo-eval-${Date.now()}`,
           timestamp: new Date().toISOString(),
           item_name: report.item_name,
@@ -398,8 +391,9 @@ export function createApiClient({
           unparsed_lines: unparsed,
           raw_text: body.raw_text,
           report,
-        });
-        return { verdict, report };
+        };
+        fx.overview.loot_evals.unshift(record);
+        return { verdict, report, record };
       }
       return requestJson(`/api/characters/${encodeURIComponent(slug)}/item-eval`, {
         method: 'POST',

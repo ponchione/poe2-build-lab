@@ -1,7 +1,9 @@
+use std::borrow::Cow;
+
 use super::role_cues::{push_unique_reason, score_enabler_line, score_payoff_line};
 use super::text_match::{
     is_self_mitigation_line, line_matches_any_term, strip_support_restriction_sentences,
-    support_blocks_mechanic,
+    support_blocks_mechanic_lower,
 };
 use super::types::SynergyRole;
 
@@ -9,6 +11,7 @@ pub(super) struct RoleClassification {
     pub(super) role: SynergyRole,
     pub(super) enabler_score: f64,
     pub(super) payoff_score: f64,
+    pub(super) blocks_mechanic: bool,
     pub(super) matched_lines: Vec<String>,
     pub(super) role_reasons: Vec<String>,
 }
@@ -17,9 +20,10 @@ pub(super) struct RoleClassifierInput<'a> {
     pub(super) kind: &'a str,
     pub(super) category: &'a str,
     pub(super) mechanic_id: &'a str,
-    pub(super) name: &'a str,
-    pub(super) tags: &'a [String],
+    pub(super) name_lower: &'a str,
+    pub(super) tags_lower: &'a [String],
     pub(super) all_lines: &'a [String],
+    pub(super) all_lines_lower: &'a [String],
     pub(super) match_terms: &'a [String],
     pub(super) defensive_mechanic: bool,
 }
@@ -31,19 +35,19 @@ pub(super) fn classify_candidate_role(
         kind,
         category,
         mechanic_id,
-        name,
-        tags,
+        name_lower,
+        tags_lower,
         all_lines,
+        all_lines_lower,
         match_terms,
         defensive_mechanic,
     } = input;
-    let mut matched_lines: Vec<String> = Vec::new();
-    for line in all_lines {
-        let lower = line.to_ascii_lowercase();
-        let searchable = if kind == "support" {
-            strip_support_restriction_sentences(&lower)
+    let mut matched_indices: Vec<usize> = Vec::new();
+    for (idx, lower) in all_lines_lower.iter().enumerate() {
+        let searchable: Cow<'_, str> = if kind == "support" {
+            Cow::Owned(strip_support_restriction_sentences(lower))
         } else {
-            lower.clone()
+            Cow::Borrowed(lower.as_str())
         };
         if searchable.is_empty() || !line_matches_any_term(&searchable, match_terms) {
             continue;
@@ -73,20 +77,18 @@ pub(super) fn classify_candidate_role(
         if searchable.trim() == "cannot block" && line_matches_any_term("block", match_terms) {
             continue;
         }
-        matched_lines.push(line.clone());
+        matched_indices.push(idx);
     }
 
-    let name_lower = name.to_ascii_lowercase();
-    let tag_or_name_matched = line_matches_any_term(&name_lower, match_terms)
-        || tags
-            .iter()
-            .any(|t| line_matches_any_term(&t.to_ascii_lowercase(), match_terms));
-
-    if matched_lines.is_empty() && !tag_or_name_matched {
-        return None;
-    }
-    if matched_lines.is_empty() {
-        matched_lines = all_lines.iter().take(4).cloned().collect();
+    if matched_indices.is_empty() {
+        let tag_or_name_matched = line_matches_any_term(name_lower, match_terms)
+            || tags_lower
+                .iter()
+                .any(|t| line_matches_any_term(t, match_terms));
+        if !tag_or_name_matched {
+            return None;
+        }
+        matched_indices.extend(0..all_lines.len().min(4));
     }
 
     let mut enabler_score = 0.0f64;
@@ -94,7 +96,7 @@ pub(super) fn classify_candidate_role(
     let mut enabler_reasons: Vec<String> = Vec::new();
     let mut payoff_reasons: Vec<String> = Vec::new();
 
-    let has_tag = |needle: &str| tags.iter().any(|t| t.eq_ignore_ascii_case(needle));
+    let has_tag = |needle: &str| tags_lower.iter().any(|t| t == needle);
     if has_tag("payoff") && push_unique_reason(&mut payoff_reasons, "tag:payoff") {
         payoff_score += 4.0;
     }
@@ -113,20 +115,34 @@ pub(super) fn classify_candidate_role(
         enabler_score += 1.5;
     }
 
+    let mut payoff_mask = 0u16;
+    let mut enabler_mask = 0u16;
     let mut non_defensive_lines = 0usize;
-    for line in &matched_lines {
-        let lower = line.to_ascii_lowercase();
+    for &idx in &matched_indices {
+        let lower = &all_lines_lower[idx];
 
-        if !defensive_mechanic && is_self_mitigation_line(&lower) {
+        if !defensive_mechanic && is_self_mitigation_line(lower) {
             continue;
         }
         non_defensive_lines += 1;
 
-        score_payoff_line(&lower, &mut payoff_score, &mut payoff_reasons);
-        score_enabler_line(&lower, &mut enabler_score, &mut enabler_reasons);
+        score_payoff_line(
+            lower,
+            &mut payoff_mask,
+            &mut payoff_score,
+            &mut payoff_reasons,
+        );
+        score_enabler_line(
+            lower,
+            &mut enabler_mask,
+            &mut enabler_score,
+            &mut enabler_reasons,
+        );
     }
 
-    if kind == "support" && support_blocks_mechanic(all_lines, mechanic_id, match_terms) {
+    let blocks_mechanic = kind == "support"
+        && support_blocks_mechanic_lower(all_lines_lower, mechanic_id, match_terms);
+    if blocks_mechanic {
         enabler_score = 0.0;
         enabler_reasons.clear();
     }
@@ -181,7 +197,7 @@ pub(super) fn classify_candidate_role(
     let capped_enabler = enabler_score.min(MAX_ENTITY_ROLE_SCORE);
     let capped_payoff = payoff_score.min(MAX_ENTITY_ROLE_SCORE);
 
-    let mut reasons = Vec::new();
+    let mut reasons = Vec::with_capacity(payoff_reasons.len() + enabler_reasons.len());
     for r in payoff_reasons.into_iter().chain(enabler_reasons) {
         if !reasons.iter().any(|existing| existing == &r) {
             reasons.push(r);
@@ -192,7 +208,12 @@ pub(super) fn classify_candidate_role(
         role,
         enabler_score: capped_enabler,
         payoff_score: capped_payoff,
-        matched_lines: matched_lines.into_iter().take(4).collect(),
+        blocks_mechanic,
+        matched_lines: matched_indices
+            .into_iter()
+            .take(4)
+            .map(|i| all_lines[i].clone())
+            .collect(),
         role_reasons: reasons,
     })
 }

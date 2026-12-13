@@ -17,7 +17,9 @@ const MODULE_ORDER: &[&str] = &[
     "core.js",
     "api.js",
     "tree-sprite-spec.js",
+    "tree-spatial.js",
     "tree-sprites.js",
+    "tree-scene.js",
     "tree-canvas.js",
     "panels/header.js",
     "panels/stats.js",
@@ -34,7 +36,9 @@ pub struct OfflineBootstrapPayload {
     pub skilltree_rev: String,
     pub active_slug: Option<String>,
     pub characters: Vec<CharacterSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry: Option<TreeGeometryResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overview: Option<OverviewResponse>,
     pub geometries: BTreeMap<String, TreeGeometryResponse>,
     pub overviews: BTreeMap<String, OverviewResponse>,
@@ -52,59 +56,94 @@ pub struct ExportHtmlReport {
 
 /// Escape JSON for safe embedding inside an HTML `<script>` element (`</script>` / `<!--` safe).
 pub fn escape_json_for_html_script(raw_json: &str) -> String {
+    let bytes = raw_json.as_bytes();
     let mut out = String::with_capacity(raw_json.len() + 32);
-    for ch in raw_json.chars() {
-        match ch {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(ch),
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let replacement = match bytes[i] {
+            b'<' => Some(("\\u003c", 1)),
+            b'>' => Some(("\\u003e", 1)),
+            b'&' => Some(("\\u0026", 1)),
+            0xE2 if i + 2 < bytes.len() && bytes[i + 1] == 0x80 => match bytes[i + 2] {
+                0xA8 => Some(("\\u2028", 3)),
+                0xA9 => Some(("\\u2029", 3)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((esc, width)) = replacement {
+            out.push_str(&raw_json[last..i]);
+            out.push_str(esc);
+            i += width;
+            last = i;
+        } else {
+            i += 1;
         }
     }
+    if last == 0 {
+        return raw_json.to_string();
+    }
+    out.push_str(&raw_json[last..]);
     out
 }
 
 /// Escape closing `</script` sequences inside bundled inline JS (case-insensitive).
 fn escape_inline_script_closing_tags(js: &str) -> String {
-    let mut out = String::with_capacity(js.len());
     let bytes = js.as_bytes();
     let needle = b"</script";
+    let mut out = String::with_capacity(js.len());
+    let mut last = 0;
     let mut i = 0;
-    while i < bytes.len() {
-        if i + needle.len() <= bytes.len()
-            && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle)
-        {
+    while i + needle.len() <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            out.push_str(&js[last..i]);
             out.push_str("<\\/");
             out.push_str(&js[i + 2..i + needle.len()]);
             i += needle.len();
+            last = i;
         } else {
-            let ch = js[i..].chars().next().expect("valid utf8 boundary");
-            out.push(ch);
-            i += ch.len_utf8();
+            i += 1;
         }
     }
+    if last == 0 {
+        return js.to_string();
+    }
+    out.push_str(&js[last..]);
     out
 }
 
 /// Escape closing `</style` sequences inside inlined CSS (case-insensitive).
 fn escape_inline_style_closing_tags(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
     let bytes = css.as_bytes();
     let needle = b"</style";
+    let mut out = String::with_capacity(css.len());
+    let mut last = 0;
     let mut i = 0;
-    while i < bytes.len() {
-        if i + needle.len() <= bytes.len()
-            && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle)
-        {
+    while i + needle.len() <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            out.push_str(&css[last..i]);
             out.push_str("\\3c /style");
             i += needle.len();
+            last = i;
         } else {
-            let ch = css[i..].chars().next().expect("valid utf8 boundary");
-            out.push(ch);
-            i += ch.len_utf8();
+            i += 1;
         }
+    }
+    if last == 0 {
+        return css.to_string();
+    }
+    out.push_str(&css[last..]);
+    out
+}
+
+fn strip_modulepreload_links(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    for line in html.split_inclusive('\n') {
+        if line.contains(r#"rel="modulepreload""#) || line.contains("rel='modulepreload'") {
+            continue;
+        }
+        out.push_str(line);
     }
     out
 }
@@ -196,6 +235,7 @@ pub fn render_standalone_html(
         );
     }
 
+    let index_html = strip_modulepreload_links(&index_html);
     let with_css = index_html.replacen(css_needle, &style_tag, 1);
     let full_html = with_css.replacen(js_needle, &script_tags, 1);
 
@@ -253,18 +293,6 @@ pub fn export_standalone_html(
         .map(|(k, v)| (k, (*v).clone()))
         .collect();
 
-    let primary_overview = active_slug
-        .as_deref()
-        .and_then(|s| overviews.get(s))
-        .cloned();
-    let primary_geometry = active_slug
-        .as_deref()
-        .and_then(|s| characters.iter().find(|c| c.slug == s))
-        .and_then(|c| {
-            let key = format!("{}:{}", c.class, c.ascendancy.as_deref().unwrap_or(""));
-            geometries.get(&key).cloned()
-        });
-
     let class_names: Vec<&str> = characters.iter().map(|c| c.class.as_str()).collect();
     let tree_assets = load_offline_tree_assets(&state.paths, &class_names)?;
 
@@ -274,8 +302,8 @@ pub fn export_standalone_html(
         skilltree_rev: state.upstream.skilltree_rev.clone(),
         active_slug: active_slug.clone(),
         characters: characters.clone(),
-        geometry: primary_geometry,
-        overview: primary_overview,
+        geometry: None,
+        overview: None,
         geometries,
         overviews,
         tree_assets,
@@ -305,24 +333,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_script_escaping_neutralizes_script_breakout() {
-        let raw = r#"{"notes":"hello </script><script>alert(1)</script> <!-- comment -->"}"#;
+    fn json_script_escaping_neutralizes_script_breakout_and_separators() {
+        let raw = "{\"notes\":\"caf\u{00e9} </script><script>alert(1)</script> <!-- a&b -->\u{2028}x\u{2029}\"}";
         let escaped = escape_json_for_html_script(raw);
         assert!(!escaped.contains("</script>"));
         assert!(!escaped.contains("<script>"));
         assert!(!escaped.contains("<!--"));
+        assert!(escaped.contains("\\u0026"));
+        assert!(escaped.contains("\\u2028"));
+        assert!(escaped.contains("\\u2029"));
         let decoded: serde_json::Value = serde_json::from_str(&escaped).expect("valid JSON");
         assert_eq!(
             decoded["notes"].as_str().unwrap(),
-            "hello </script><script>alert(1)</script> <!-- comment -->"
+            "caf\u{00e9} </script><script>alert(1)</script> <!-- a&b -->\u{2028}x\u{2029}"
         );
     }
 
     #[test]
-    fn inline_script_closing_tag_escaping_is_case_insensitive() {
-        let js = r#"const s = "</SCRIPT><ScRiPt>";"#;
+    fn inline_script_and_style_closing_tag_escaping_is_case_insensitive() {
+        let js = r#"const s = "</SCRIPT><ScRiPt>café</script>";"#;
         let escaped = escape_inline_script_closing_tags(js);
         assert!(!escaped.to_ascii_lowercase().contains("</script"));
         assert!(escaped.contains("<\\/SCRIPT>"));
+        assert!(escaped.contains("café<\\/script>"));
+
+        let css = "body::after { content: '</StYlE>'; }";
+        let escaped_css = escape_inline_style_closing_tags(css);
+        assert!(!escaped_css.to_ascii_lowercase().contains("</style"));
+        assert!(escaped_css.contains("\\3c /style"));
+    }
+
+    #[test]
+    fn modulepreload_links_are_stripped_and_compact_manifest_drops_unused_fields() {
+        let html = "<head>\n  <link rel=\"icon\" href=\"data:,\" />\n  <link rel=\"modulepreload\" href=\"app.js\" />\n  <link rel=\"stylesheet\" href=\"styles.css\" />\n</head>\n";
+        let stripped = strip_modulepreload_links(html);
+        assert!(!stripped.contains("modulepreload"));
+        assert!(stripped.contains(r#"rel="icon""#));
+        assert!(stripped.contains(r#"rel="stylesheet""#));
+
+        let raw_manifest = br#"{
+            "frames": {
+                "frame:Keystone": {
+                    "frame": {"x": 1, "y": 2, "w": 64, "h": 64},
+                    "rotated": false,
+                    "trimmed": true,
+                    "spriteSourceSize": {"x": 0, "y": 0, "w": 64, "h": 64},
+                    "sourceSize": {"w": 64, "h": 64}
+                }
+            },
+            "meta": {"image": "frame.webp"}
+        }"#;
+        let compact =
+            super::super::tree_assets::compact_atlas_manifest(raw_manifest).expect("compact");
+        assert!(compact.get("meta").is_none());
+        assert!(compact["frames"]["frame:Keystone"].get("rotated").is_none());
+        assert_eq!(compact["frames"]["frame:Keystone"]["frame"]["w"], 64);
     }
 }

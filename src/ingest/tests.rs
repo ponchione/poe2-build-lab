@@ -206,8 +206,15 @@ status = "none"
     .expect("parse overlay");
     overlay.validate().expect("valid");
 
-    let summary =
-        apply_overlay(db.connection(), &overlay, "test.toml", "deadbeef").expect("apply overlay");
+    let mut tally = super::types::IngestTally::default();
+    let summary = apply_overlay(
+        db.connection(),
+        &overlay,
+        "test.toml",
+        "deadbeef",
+        &mut tally,
+    )
+    .expect("apply overlay");
     assert_eq!(summary.total_entries, 2);
     assert_eq!(summary.applied, 1);
     assert_eq!(summary.superseded, 1);
@@ -328,4 +335,36 @@ fn full_workspace_ingest_matches_spec_2_3_counts() {
         )
         .expect("fts fireball");
     assert_eq!(fireball_id, "Metadata/Items/Gem/SkillGemFireball");
+}
+
+#[test]
+fn sha256_block_boundaries_and_stat_clean_fast_path() {
+    assert_eq!(
+        sha256_hex(&[b'a'; 55]),
+        "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+    );
+    assert_eq!(
+        sha256_hex(&[b'a'; 56]),
+        "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+    );
+    assert_eq!(
+        sha256_hex(&[b'a'; 63]),
+        "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+    );
+    assert_eq!(
+        sha256_hex(&[b'a'; 64]),
+        "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+    );
+    assert_eq!(
+        sha256_hex(&[b'a'; 128]),
+        "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e"
+    );
+    assert_eq!(
+        clean_skilltree_stat_text("20% increased Attack Damage"),
+        "20% increased Attack Damage"
+    );
+    assert_eq!(
+        clean_skilltree_stat_text("+10% to [Fire|Fire Damage] and <default>{[Cold|Cold]}"),
+        "+10% to Fire Damage and Cold"
+    );
 }

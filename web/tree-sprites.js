@@ -1,7 +1,7 @@
 import { NODE_COLORS, getNodeVisualSpec, worldToScreen } from './core.js';
 import {
-  collectRequiredAtlasNames,
   computeMainCircleAngle,
+  createAtlasRegistry,
   filterVisibleAscendancyPlates,
   resolveNodeFrameKey,
   resolveNodeIconPath,
@@ -49,9 +49,7 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
       ? '#161d2b'
       : NODE_COLORS.unallocatedFill;
   const stroke = alloc.allocated || alloc.diffState || alloc.previewState ? alloc.color : NODE_COLORS.unallocatedStroke;
-  const lineWidth = alloc.allocated ? Math.max(2, r * 0.24) : Math.max(1.2, r * 0.14);
 
-  ctx.save();
   ctx.beginPath();
   const shape = getNodeVisualSpec(node.kind).shape;
   if (shape === 'diamond' || shape === 'diamond_small' || shape === 'socket') {
@@ -62,22 +60,18 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
     ctx.closePath();
   } else if (shape === 'octagon' || shape === 'prism' || shape === 'crest' || shape === 'asc_crest' || shape === 'hex') {
     const sides = shape === 'asc_crest' || shape === 'hex' ? 6 : 8;
-    for (let i = 0; i < sides; i++) {
+    for (let i = 0; i < sides; i += 1) {
       const a = (i * Math.PI * 2) / sides - Math.PI / sides;
-      const px = sx + Math.cos(a) * r;
-      const py = sy + Math.sin(a) * r;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (i === 0) ctx.moveTo(sx + Math.cos(a) * r, sy + Math.sin(a) * r);
+      else ctx.lineTo(sx + Math.cos(a) * r, sy + Math.sin(a) * r);
     }
     ctx.closePath();
   } else if (shape === 'star') {
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 10; i += 1) {
       const a = (i * Math.PI) / 5 - Math.PI / 2;
       const rad = i % 2 === 0 ? r : r * 0.56;
-      const px = sx + Math.cos(a) * rad;
-      const py = sy + Math.sin(a) * rad;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (i === 0) ctx.moveTo(sx + Math.cos(a) * rad, sy + Math.sin(a) * rad);
+      else ctx.lineTo(sx + Math.cos(a) * rad, sy + Math.sin(a) * rad);
     }
     ctx.closePath();
   } else {
@@ -85,7 +79,7 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
   }
   ctx.fillStyle = fill;
   ctx.fill();
-  ctx.lineWidth = lineWidth;
+  ctx.lineWidth = alloc.allocated ? Math.max(2, r * 0.24) : Math.max(1.2, r * 0.14);
   ctx.strokeStyle = stroke;
   ctx.stroke();
 
@@ -95,7 +89,9 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
     ctx.fillStyle = alloc.allocated ? '#38bdf8' : '#253146';
     ctx.fill();
   } else if (node.kind === 'attribute') {
-    const badgeColor =
+    ctx.beginPath();
+    ctx.arc(sx, sy, Math.max(2, r * 0.44), 0, Math.PI * 2);
+    ctx.fillStyle =
       alloc.attributeChoice === 'str'
         ? NODE_COLORS.attrStr
         : alloc.attributeChoice === 'dex'
@@ -103,9 +99,6 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
           : alloc.attributeChoice === 'int'
             ? NODE_COLORS.attrInt
             : '#64748b';
-    ctx.beginPath();
-    ctx.arc(sx, sy, Math.max(2, r * 0.44), 0, Math.PI * 2);
-    ctx.fillStyle = badgeColor;
     ctx.fill();
   } else if (node.kind === 'variant') {
     ctx.beginPath();
@@ -120,7 +113,6 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
     ctx.fillStyle = stroke;
     ctx.fill();
   }
-  ctx.restore();
 }
 
 export function createTreeSpriteStore({
@@ -129,89 +121,103 @@ export function createTreeSpriteStore({
   baseUrl = '/tree-assets',
   onAssetReady = null,
   fetchFn = globalThis.fetch?.bind(globalThis),
-  ImageCtor = globalThis.Image,
+  ImageCtor,
 } = {}) {
-  const atlases = new Map();
+  const skillSpriteCache = new Map();
+  const circularTileCache = new Map();
+  let spritesVersion = 0;
   let bgPattern = null;
   let bgPatternSource = null;
+  let cachedBgGrad = null;
+  let cachedBgCtx = null;
+  let cachedBgW = 0;
+  let cachedBgH = 0;
 
-  function notifyReady() {
-    if (typeof onAssetReady === 'function') onAssetReady();
-  }
-
-  function loadImageUrl(entry, url) {
-    if (!ImageCtor) return;
-    const img = new ImageCtor();
-    img.decoding = 'async';
-    img.onload = () => {
-      entry.image = img;
-      entry.ready = true;
-      notifyReady();
-    };
-    img.onerror = () => {
-      entry.failed = true;
-    };
-    img.src = url;
-  }
-
-  function ensureAtlas(name) {
-    if (!name || atlases.has(name)) return;
-    const entry = { frames: null, image: null, ready: false, failed: false };
-    atlases.set(name, entry);
-
-    if (offlineAssets?.manifests?.[name] && offlineAssets?.images?.[name]) {
-      entry.frames = offlineAssets.manifests[name].frames || {};
-      loadImageUrl(entry, offlineAssets.images[name]);
-      return;
-    }
-    if (isOffline || !fetchFn) {
-      entry.failed = true;
-      return;
-    }
-
-    fetchFn(`${baseUrl}/${encodeURIComponent(name)}.json`, { headers: { Accept: 'application/json' } })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((manifest) => {
-        if (!manifest?.frames) {
-          entry.failed = true;
-          return;
-        }
-        entry.frames = manifest.frames;
-        loadImageUrl(entry, `${baseUrl}/${encodeURIComponent(name)}.webp`);
-      })
-      .catch(() => {
-        entry.failed = true;
-      });
-  }
-
-  function ensureForGeometry(geometry) {
-    for (const name of collectRequiredAtlasNames(geometry, { isOffline, offlineAssets })) {
-      ensureAtlas(name);
-    }
-  }
+  const { atlases, ensureForGeometry } = createAtlasRegistry({
+    isOffline,
+    offlineAssets,
+    baseUrl,
+    fetchFn,
+    ImageCtor,
+    onReady: (name) => {
+      if (name === 'skills' || name === 'skills-disabled') skillSpriteCache.clear();
+      spritesVersion += 1;
+      if (typeof onAssetReady === 'function') onAssetReady();
+    },
+  });
 
   function getSprite(atlasName, frameKey) {
     if (!atlasName || !frameKey) return null;
     const entry = atlases.get(atlasName);
     if (!entry?.ready || !entry.image || !entry.frames) return null;
+    const cached = entry.spriteCache.get(frameKey);
+    if (cached !== undefined) return cached;
     const rect = entry.frames[frameKey]?.frame;
-    if (!rect) return null;
-    return { image: entry.image, x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+    if (!rect) {
+      entry.spriteCache.set(frameKey, null);
+      return null;
+    }
+    const sprite = { image: entry.image, x: rect.x, y: rect.y, w: rect.w, h: rect.h, cacheKey: `${atlasName}\0${frameKey}` };
+    entry.spriteCache.set(frameKey, sprite);
+    return sprite;
+  }
+
+  function getCircularIconTile(sprite) {
+    const cached = circularTileCache.get(sprite.cacheKey);
+    if (cached !== undefined) return cached;
+    if (typeof document === 'undefined') return null;
+    const size = Math.max(16, Math.round(Math.max(sprite.w, sprite.h)));
+    const tile = document.createElement('canvas');
+    tile.width = size;
+    tile.height = size;
+    const tctx = tile.getContext('2d');
+    if (!tctx) return null;
+    const r = size / 2;
+    tctx.beginPath();
+    tctx.arc(r, r, r, 0, Math.PI * 2);
+    tctx.clip();
+    tctx.fillStyle = '#0c1018';
+    tctx.fillRect(0, 0, size, size);
+    tctx.drawImage(sprite.image, sprite.x, sprite.y, sprite.w, sprite.h, 0, 0, size, size);
+    circularTileCache.set(sprite.cacheKey, tile);
+    return tile;
   }
 
   function getSkillSprite(node, iconPath, isActive) {
+    if (!iconPath) return null;
+    const kind = node?.kind;
+    const group =
+      kind === 'keystone'
+        ? 'k'
+        : kind === 'notable' || kind === 'variant' || kind === 'choice' || kind === 'choice_option'
+          ? 'n'
+          : 's';
+    const cacheKey = `${group}:${isActive ? 1 : 0}:${iconPath}`;
+    const cached = skillSpriteCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+
     const primaryAtlas = isActive ? 'skills' : 'skills-disabled';
+    let found = null;
     for (const key of resolveSkillSpriteLookupKeys(node, iconPath, isActive)) {
       const sprite = getSprite(primaryAtlas, key);
-      if (sprite) return sprite;
-    }
-    if (!isActive) {
-      for (const key of resolveSkillSpriteLookupKeys(node, iconPath, true)) {
-        const sprite = getSprite('skills', key);
-        if (sprite) return sprite;
+      if (sprite) {
+        found = sprite;
+        break;
       }
     }
-    return null;
+    if (!found && !isActive) {
+      for (const key of resolveSkillSpriteLookupKeys(node, iconPath, true)) {
+        const sprite = getSprite('skills', key);
+        if (sprite) {
+          found = sprite;
+          break;
+        }
+      }
+    }
+    if (atlases.get('skills')?.ready && atlases.get('skills-disabled')?.ready) {
+      skillSpriteCache.set(cacheKey, found);
+    }
+    return found;
   }
 
   function getMasterySprite(imagePath, isActive) {
@@ -226,26 +232,21 @@ export function createTreeSpriteStore({
   }
 
   function hasCoreReady() {
-    return Boolean(
-      atlases.get('frame')?.ready &&
-        atlases.get('skills')?.ready &&
-        atlases.get('skills-disabled')?.ready
-    );
+    return Boolean(atlases.get('frame')?.ready && atlases.get('skills')?.ready && atlases.get('skills-disabled')?.ready);
   }
 
-  function drawBackdrop(ctx, cam, geometry, startNode) {
+  function drawBackdrop(ctx, cam, geometry, startNode, precomputedAscPlates = null) {
     const { viewW, viewH, scale } = cam;
-    const bg = ctx.createRadialGradient(
-      viewW * 0.5,
-      viewH * 0.45,
-      40,
-      viewW * 0.5,
-      viewH * 0.5,
-      Math.max(viewW, viewH) * 0.82
-    );
-    bg.addColorStop(0, '#10151f');
-    bg.addColorStop(1, '#06080d');
-    ctx.fillStyle = bg;
+    if (cachedBgCtx !== ctx || cachedBgW !== viewW || cachedBgH !== viewH) {
+      const bg = ctx.createRadialGradient(viewW * 0.5, viewH * 0.45, 40, viewW * 0.5, viewH * 0.5, Math.max(viewW, viewH) * 0.82);
+      bg.addColorStop(0, '#10151f');
+      bg.addColorStop(1, '#06080d');
+      cachedBgGrad = bg;
+      cachedBgCtx = ctx;
+      cachedBgW = viewW;
+      cachedBgH = viewH;
+    }
+    ctx.fillStyle = cachedBgGrad;
     ctx.fillRect(0, 0, viewW, viewH);
 
     const tile = getSprite('background', 'background:Background2');
@@ -257,8 +258,8 @@ export function createTreeSpriteStore({
       if (bgPattern) {
         ctx.save();
         ctx.globalAlpha = 0.72;
-        const ox = ((-cam.x * scale) % tile.w + tile.w) % tile.w;
-        const oy = ((-cam.y * scale) % tile.h + tile.h) % tile.h;
+        const ox = (((-cam.x * scale) % tile.w) + tile.w) % tile.w;
+        const oy = (((-cam.y * scale) % tile.h) + tile.h) % tile.h;
         ctx.translate(ox - tile.w, oy - tile.h);
         ctx.fillStyle = bgPattern;
         ctx.fillRect(0, 0, viewW + tile.w * 2, viewH + tile.h * 2);
@@ -268,14 +269,11 @@ export function createTreeSpriteStore({
 
     const backgrounds = geometry?.backgrounds;
     if (!backgrounds) return;
-
     const center = backgrounds.center;
     if (center) {
       const pos = worldToScreen(center.x, center.y, cam);
       const portrait = getSprite(center.atlas, center.frame_key);
-      if (portrait) {
-        drawCircularClippedSprite(ctx, portrait, pos.x, pos.y, center.width * scale * 0.98);
-      }
+      if (portrait) drawCircularClippedSprite(ctx, portrait, pos.x, pos.y, center.width * scale * 0.98);
       const activeWheel = getSprite('group-background', 'startNode:MainCircleActive');
       if (activeWheel && startNode) {
         ctx.save();
@@ -285,59 +283,56 @@ export function createTreeSpriteStore({
         ctx.restore();
       }
       const mainWheel = getSprite('group-background', 'startNode:MainCircle');
-      if (mainWheel) {
-        drawAtlasRect(ctx, mainWheel, pos.x, pos.y, center.wheel_width * scale, center.wheel_height * scale);
-      }
+      if (mainWheel) drawAtlasRect(ctx, mainWheel, pos.x, pos.y, center.wheel_width * scale, center.wheel_height * scale);
     }
 
-    for (const plate of filterVisibleAscendancyPlates(backgrounds.ascendancies, geometry.ascendancy)) {
-      const pos = worldToScreen(plate.x, plate.y, cam);
+    const plates = precomputedAscPlates || filterVisibleAscendancyPlates(backgrounds.ascendancies, geometry.ascendancy);
+    for (let i = 0; i < plates.length; i += 1) {
+      const plate = plates[i];
+      const px = (plate.x - cam.x) * scale + viewW / 2;
+      const py = (plate.y - cam.y) * scale + viewH / 2;
       const halfW = plate.width * scale;
       const halfH = plate.height * scale;
-      if (pos.x + halfW < -60 || pos.x - halfW > viewW + 60 || pos.y + halfH < -60 || pos.y - halfH > viewH + 60) {
-        continue;
-      }
+      if (px + halfW < -60 || px - halfW > viewW + 60 || py + halfH < -60 || py - halfH > viewH + 60) continue;
       const sprite = getSprite(plate.atlas, plate.frame_key);
       if (!sprite) continue;
       ctx.save();
       ctx.globalAlpha = geometry.ascendancy && plate.ascendancy_id === geometry.ascendancy ? 0.96 : 0.48;
-      drawCircularClippedSprite(ctx, sprite, pos.x, pos.y, halfW * 0.98);
+      drawCircularClippedSprite(ctx, sprite, px, py, halfW * 0.98);
       ctx.restore();
     }
   }
 
-  function drawDecorations(ctx, cam, geometry, allocatedGroupIds, tl, br) {
-    const decorations = geometry?.decorations;
+  function drawDecorations(ctx, cam, geometry, allocatedGroupIds, tl, br, precomputedDecorations = null) {
+    const decorations = precomputedDecorations || geometry?.decorations;
     if (!Array.isArray(decorations) || decorations.length === 0) return;
     const isOracleAsc = geometry.ascendancy === 'Druid1';
     const margin = 420;
     const halfSize = 340 * cam.scale;
+    const halfW = cam.viewW / 2;
+    const halfH = cam.viewH / 2;
 
-    for (const dec of decorations) {
-      if (dec.unlock_ascendancy === 'Druid1' && !isOracleAsc) continue;
-      if (dec.x < tl.x - margin || dec.x > br.x + margin || dec.y < tl.y - margin || dec.y > br.y + margin) {
-        continue;
-      }
+    for (let i = 0; i < decorations.length; i += 1) {
+      const dec = decorations[i];
+      if (!precomputedDecorations && dec.unlock_ascendancy === 'Druid1' && !isOracleAsc) continue;
+      if (dec.x < tl.x - margin || dec.x > br.x + margin || dec.y < tl.y - margin || dec.y > br.y + margin) continue;
       const active = dec.group_id != null && allocatedGroupIds.has(dec.group_id);
       const sprite = getMasterySprite(dec.image, active);
       if (!sprite) continue;
-      const pos = worldToScreen(dec.x, dec.y, cam);
-      ctx.save();
       ctx.globalAlpha = active ? 0.85 : 0.28;
-      drawAtlasRect(ctx, sprite, pos.x, pos.y, halfSize, halfSize);
-      ctx.restore();
+      drawAtlasRect(ctx, sprite, (dec.x - cam.x) * cam.scale + halfW, (dec.y - cam.y) * cam.scale + halfH, halfSize, halfSize);
     }
+    ctx.globalAlpha = 1;
   }
 
   function drawSpriteNode(ctx, node, sx, sy, scale, alloc, options = {}) {
     if (!hasCoreReady()) return false;
-    const { isHovered = false, isSelected = false, isSearchMatch = false, canAllocate = false, activeAscendancy = '' } = options;
-    const dims = resolveNodeSpriteDimensions(node);
+    const { isHovered = false, isSelected = false, isSearchMatch = false, canAllocate = false, activeAscendancy = '', dims: providedDims = null } = options;
+    const dims = providedDims || resolveNodeSpriteDimensions(node);
     const frameR = Math.max(3.8, dims.frameRadius * scale);
     const iconR = dims.iconRadius > 0 ? Math.max(2.6, dims.iconRadius * scale) : 0;
 
     if (node.kind === 'class_start') {
-      ctx.save();
       ctx.beginPath();
       ctx.arc(sx, sy, frameR * 0.82, 0, Math.PI * 2);
       ctx.fillStyle = 'rgba(224, 184, 97, 0.14)';
@@ -345,7 +340,6 @@ export function createTreeSpriteStore({
       ctx.lineWidth = Math.max(1.8, frameR * 0.14);
       ctx.strokeStyle = isHovered || isSelected ? '#fef08a' : NODE_COLORS.set0;
       ctx.stroke();
-      ctx.restore();
       return true;
     }
 
@@ -355,30 +349,23 @@ export function createTreeSpriteStore({
     const iconSprite = iconPath ? getSkillSprite(node, iconPath, alloc.allocated || isHovered) : null;
     if (!frameSprite && !iconSprite) return false;
 
-    ctx.save();
-    if (node.is_oracle && activeAscendancy !== 'Druid1' && !alloc.allocated) {
-      ctx.globalAlpha = 0.42;
-    }
+    const dimmedOracle = node.is_oracle && activeAscendancy !== 'Druid1' && !alloc.allocated;
+    if (dimmedOracle) ctx.globalAlpha = 0.42;
     if (iconSprite && iconR > 0) {
-      drawCircularClippedSprite(ctx, iconSprite, sx, sy, iconR);
+      const tile = getCircularIconTile(iconSprite);
+      if (tile) ctx.drawImage(tile, sx - iconR, sy - iconR, iconR * 2, iconR * 2);
+      else drawCircularClippedSprite(ctx, iconSprite, sx, sy, iconR);
     }
     if (node.kind === 'jewel' && alloc.allocated) {
-      const jewelSprite = getSprite(
-        'jewel',
-        node.ascendancy_id ? 'jewel:JewelSocketActivePrismaticAlt' : 'jewel:JewelSocketActivePrismatic'
-      );
-      if (jewelSprite) {
-        drawAtlasRect(ctx, jewelSprite, sx, sy, frameR * 0.72, frameR * 0.72);
-      }
+      const jewelSprite = getSprite('jewel', node.ascendancy_id ? 'jewel:JewelSocketActivePrismaticAlt' : 'jewel:JewelSocketActivePrismatic');
+      if (jewelSprite) drawAtlasRect(ctx, jewelSprite, sx, sy, frameR * 0.72, frameR * 0.72);
     }
-    if (frameSprite) {
-      drawAtlasRect(ctx, frameSprite, sx, sy, frameR, frameR);
-    }
+    if (frameSprite) drawAtlasRect(ctx, frameSprite, sx, sy, frameR, frameR);
     if (alloc.allocated && (alloc.set === 1 || alloc.set === 2 || alloc.set === 3)) {
       strokeCircleRing(ctx, sx, sy, frameR * 0.94, alloc.color, Math.max(2.2, frameR * 0.16));
     }
+    if (dimmedOracle) ctx.globalAlpha = 1;
     if (isSearchMatch || alloc.isAnointed || alloc.diffState || alloc.previewState || isHovered || isSelected) {
-      ctx.globalAlpha = 1;
       if (alloc.isAnointed) strokeCircleRing(ctx, sx, sy, frameR * 1.18, NODE_COLORS.anointed, Math.max(2, frameR * 0.14));
       if (alloc.diffState || alloc.previewState) {
         strokeCircleRing(ctx, sx, sy, frameR * 1.14, alloc.color, 2.2, Boolean(alloc.previewState));
@@ -387,13 +374,15 @@ export function createTreeSpriteStore({
         strokeCircleRing(ctx, sx, sy, frameR * 1.24, isSelected ? '#f8fafc' : 'rgba(248, 250, 252, 0.72)', 2);
       }
     }
-    ctx.restore();
     return true;
   }
 
   return {
     ensureForGeometry,
     hasCoreReady,
+    getVersion() {
+      return spritesVersion;
+    },
     getSprite,
     getSkillSprite,
     getMasterySprite,

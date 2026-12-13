@@ -11,6 +11,11 @@ use serde_json::Value as JsonValue;
 use crate::config::WorkspacePaths;
 use crate::tree::PassiveGraph;
 
+#[path = "tree_assets_raw.rs"]
+mod raw;
+
+use self::raw::{RawClassEntry, RawGeometryNode, RawSkilltreeExport};
+
 /// Core WebP/JSON sprite atlases required to render the official PoE 2 passive skill tree.
 pub const CORE_TREE_ATLASES: &[&str] = &[
     "background",
@@ -104,13 +109,19 @@ pub(crate) struct TreeVisualCatalog {
 }
 
 impl TreeVisualCatalog {
-    /// Parse connections, node/override icons, cluster medallions, and background plates from
-    /// `vendor/poe2-skilltree-export/data.json`.
+    /// Parse visual metadata from `vendor/poe2-skilltree-export/data.json` on disk.
+    #[allow(dead_code)]
     pub(crate) fn load_from_data_json(path: &Path, graph: &PassiveGraph) -> Result<Self> {
         let bytes = fs::read(path)
             .with_context(|| format!("failed to read passive tree data {}", path.display()))?;
-        let raw: RawSkilltreeExport = serde_json::from_slice(&bytes)
-            .with_context(|| format!("failed to parse passive tree data {}", path.display()))?;
+        Self::from_data_json_bytes(&bytes, graph)
+            .with_context(|| format!("failed to parse passive tree data {}", path.display()))
+    }
+
+    /// Parse connections, node/override icons, cluster medallions, and background plates from
+    /// raw `vendor/poe2-skilltree-export/data.json` bytes.
+    pub(crate) fn from_data_json_bytes(bytes: &[u8], graph: &PassiveGraph) -> Result<Self> {
+        let raw: RawSkilltreeExport = serde_json::from_slice(bytes)?;
 
         let mut connections_by_pair: HashMap<(u32, u32), RawEdgeConnection> = HashMap::new();
         let mut node_icons = HashMap::new();
@@ -257,10 +268,9 @@ pub fn load_offline_tree_assets(
         if !json_path.is_file() || !webp_path.is_file() {
             continue;
         }
-        let manifest: JsonValue =
-            serde_json::from_slice(&fs::read(&json_path).with_context(|| {
-                format!("failed to read atlas manifest {}", json_path.display())
-            })?)
+        let manifest_bytes = fs::read(&json_path)
+            .with_context(|| format!("failed to read atlas manifest {}", json_path.display()))?;
+        let manifest = compact_atlas_manifest(&manifest_bytes)
             .with_context(|| format!("failed to parse atlas manifest {}", json_path.display()))?;
         let webp_bytes = fs::read(&webp_path)
             .with_context(|| format!("failed to read atlas image {}", webp_path.display()))?;
@@ -365,80 +375,28 @@ fn build_class_and_ascendancy_plates(
     (class_atlases, plates)
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct RawSkilltreeExport {
-    classes: Vec<RawClassEntry>,
-    nodes: BTreeMap<String, RawGeometryNode>,
-    skill_overrides: BTreeMap<String, RawSkillOverride>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct RawClassEntry {
-    name: String,
-    ascendancies: Vec<RawAscendancyEntry>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct RawAscendancyEntry {
-    id: String,
-    name: Option<String>,
-    offset_x: Option<f64>,
-    offset_y: Option<f64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct RawSkillOverride {
-    icon: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct RawUnlockConstraint {
-    ascendancy: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct RawGeometryNode {
-    id: Option<JsonValue>,
-    is_mastery: bool,
-    icon: Option<String>,
-    active_effect_image: Option<String>,
-    group: Option<u32>,
-    x: Option<f64>,
-    y: Option<f64>,
-    unlock_constraint: Option<RawUnlockConstraint>,
-    connections: Vec<RawConnectionEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawConnectionEntry {
-    to: RawNodeId,
-    #[serde(default)]
-    orbit: Option<i32>,
-    #[serde(default)]
-    orbit_x: Option<f64>,
-    #[serde(default)]
-    orbit_y: Option<f64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RawNodeId {
-    Str(String),
-    Num(u32),
-}
-
-impl RawNodeId {
-    fn as_u32(&self) -> Option<u32> {
-        match self {
-            Self::Str(s) => s.parse().ok(),
-            Self::Num(n) => Some(*n),
+/// Strip unused sprite-packer fields from an atlas manifest JSON, retaining only
+/// `{ "frames": { "<key>": { "frame": { "x", "y", "w", "h" } } } }`.
+pub fn compact_atlas_manifest(raw_bytes: &[u8]) -> Result<JsonValue> {
+    let raw: JsonValue = serde_json::from_slice(raw_bytes)?;
+    let mut frames = serde_json::Map::new();
+    if let Some(map) = raw.get("frames").and_then(JsonValue::as_object) {
+        for (key, entry) in map {
+            let Some(f) = entry.get("frame").and_then(JsonValue::as_object) else {
+                continue;
+            };
+            let mut rect = serde_json::Map::with_capacity(4);
+            for axis in ["x", "y", "w", "h"] {
+                if let Some(val) = f.get(axis) {
+                    rect.insert(axis.to_string(), val.clone());
+                }
+            }
+            let mut item = serde_json::Map::with_capacity(1);
+            item.insert("frame".to_string(), JsonValue::Object(rect));
+            frames.insert(key.clone(), JsonValue::Object(item));
         }
     }
+    let mut root = serde_json::Map::with_capacity(1);
+    root.insert("frames".to_string(), JsonValue::Object(frames));
+    Ok(JsonValue::Object(root))
 }

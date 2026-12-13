@@ -10,6 +10,47 @@ pub fn does_type_expression_match(
     skill_types: &BTreeSet<String>,
     minion_types: Option<&BTreeSet<String>>,
 ) -> bool {
+    if check_types.len() <= 32 {
+        let mut stack = [false; 32];
+        let mut len = 0usize;
+        for token in check_types {
+            match token.as_str() {
+                "OR" => {
+                    if len >= 2 {
+                        let rhs = stack[len - 1];
+                        let lhs = stack[len - 2];
+                        len -= 1;
+                        stack[len - 1] = lhs || rhs;
+                    } else {
+                        len = 0;
+                    }
+                }
+                "AND" => {
+                    if len >= 2 {
+                        let rhs = stack[len - 1];
+                        let lhs = stack[len - 2];
+                        len -= 1;
+                        stack[len - 1] = lhs && rhs;
+                    } else {
+                        len = 0;
+                    }
+                }
+                "NOT" => {
+                    if len >= 1 {
+                        stack[len - 1] = !stack[len - 1];
+                    }
+                }
+                skill_type => {
+                    let matched = skill_types.contains(skill_type)
+                        || minion_types.is_some_and(|m| m.contains(skill_type));
+                    stack[len] = matched;
+                    len += 1;
+                }
+            }
+        }
+        return stack[..len].iter().any(|&v| v);
+    }
+
     let mut stack: Vec<bool> = Vec::with_capacity(check_types.len());
     for token in check_types {
         match token.as_str() {

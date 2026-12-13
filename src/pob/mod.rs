@@ -1,5 +1,11 @@
+mod delta;
 pub mod protocol;
+mod recovery;
+mod rpc;
 pub mod supervisor;
+#[cfg(test)]
+mod tests;
+mod visitors;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -8,85 +14,37 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use thiserror::Error;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::config::WorkspacePaths;
 
 pub use protocol::{
     AppliedPassive, AppliedStateReport, AttributeChoice, ConfigValue, CoverageReport,
-    DebugFaultKind, DeltaBatchResponse, DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput,
-    GemCoverage, HelloFrame, ItemCoverage, LoadResult, MutateOp, OutputScalar, PartialModLine,
-    PassiveCoverage, SaveXmlResult, SkillDpsEntry, UnequippedItem, UnresolvedGem,
-    UnsupportedGemLine, ValidSlotsResult, WeaponSetMismatch, WorkerBootInfo,
+    DebugFaultKind, DeltaBatchResponse, DeltaNodeAdd, DeltaOverride, DeltaRequestOptions,
+    DeltaResult, DeltaSwapGem, EvalOutput, EvalRequestOptions, GemCoverage, HelloFrame,
+    ItemCoverage, LoadResult, MutateOp, OutputScalar, PartialModLine, PassiveCoverage,
+    SaveXmlResult, SkillDpsEntry, UnequippedItem, UnresolvedGem, UnsupportedGemLine,
+    ValidSlotsResult, WeaponSetMismatch, WorkerBootInfo,
+};
+pub use rpc::WorkerError;
+use rpc::{
+    DeltaParams, EmptyParams, EvalParams, LoadParams, MutateParams, RpcErrorBody, RpcRequestRef,
+    RpcResponseTyped, SaveXmlParams, ValidSlotsParams,
 };
 pub use supervisor::PobSupervisor;
 
-#[derive(Debug, Error)]
-pub enum WorkerError {
-    #[error("failed to spawn luajit worker: {0}")]
-    Spawn(#[source] std::io::Error),
-    #[error("worker did not send hello within {timeout_ms}ms; stderr:\n{stderr}")]
-    BootTimeout { timeout_ms: u64, stderr: String },
-    #[error("worker exited before sending hello; stderr:\n{stderr}")]
-    BootExited { stderr: String },
-    #[error("invalid JSON frame from worker ({line}): {source}")]
-    InvalidFrame {
-        line: String,
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("unexpected startup frame (expected event=hello): {line}")]
-    UnexpectedHello { line: String },
-    #[error("I/O error communicating with worker: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("worker request timed out after {timeout_ms}ms")]
-    RequestTimeout { timeout_ms: u64 },
-    #[error("worker protocol error [{code}]: {message}")]
-    Protocol { code: String, message: String },
-    #[error("failed to decode worker response for '{method}': {source}")]
-    InvalidResponse {
-        method: String,
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("no build is currently loaded in worker")]
-    NoBuildLoaded,
-    #[error("APPLIED_STATE_MISMATCH (state_id={state_id}): {}", report.mismatch_summary())]
-    AppliedStateMismatch {
-        state_id: u64,
-        report: Box<AppliedStateReport>,
-    },
-    #[error("worker poisoned (recovered={recovered}): {reason}")]
-    Poisoned { reason: String, recovered: bool },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RpcRequest {
-    id: u64,
-    method: String,
-    params: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RpcResponse {
-    id: Option<u64>,
-    ok: bool,
-    result: Option<serde_json::Value>,
-    error: Option<RpcErrorBody>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RpcErrorBody {
-    code: String,
-    message: String,
-}
+const MAX_RECYCLED_CAPACITY: usize = 2 * 1024 * 1024;
+const DEFAULT_WRITE_CAPACITY: usize = 16 * 1024;
+const DEFAULT_READ_CAPACITY: usize = 32 * 1024;
+const SHUTDOWN_BACKOFF_MS: [u64; 5] = [1, 2, 5, 10, 20];
 
 pub struct PobWorker {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
+    recycle_tx: mpsc::Sender<String>,
+    write_buf: Vec<u8>,
     stderr_buf: Arc<Mutex<String>>,
     next_id: u64,
     boot_info: WorkerBootInfo,
@@ -103,7 +61,10 @@ impl PobWorker {
         let mut child = Command::new(&luajit)
             .arg(&worker_script)
             .current_dir(&pob_src)
-            .env("LUA_PATH", "../runtime/lua/?.lua;../runtime/lua/?/init.lua;;")
+            .env(
+                "LUA_PATH",
+                "../runtime/lua/?.lua;../runtime/lua/?/init.lua;;",
+            )
             .env("LUA_CPATH", lua_cpath)
             .env_remove("REGENERATE_MOD_CACHE")
             .env_remove("CI")
@@ -133,12 +94,29 @@ impl PobWorker {
             }
         });
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<std::io::Result<String>>();
+        let (recycle_tx, recycle_rx) = mpsc::channel::<String>();
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                if tx.send(line).is_err() {
-                    break;
+            let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+            loop {
+                let mut buf = recycle_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| String::with_capacity(DEFAULT_READ_CAPACITY));
+                buf.clear();
+                match reader.read_line(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        while buf.ends_with('\n') || buf.ends_with('\r') {
+                            buf.pop();
+                        }
+                        if tx.send(Ok(buf)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
                 }
             }
         });
@@ -182,6 +160,7 @@ impl PobWorker {
             let _ = child.wait();
             return Err(WorkerError::UnexpectedHello { line: hello_line });
         }
+        let _ = recycle_tx.send(hello_line);
 
         let boot_ms = start.elapsed().as_millis() as u64;
         let rss_mb = read_process_rss_mb(child.id());
@@ -190,6 +169,8 @@ impl PobWorker {
             child,
             stdin,
             stdout_rx: rx,
+            recycle_tx,
+            write_buf: Vec::with_capacity(DEFAULT_WRITE_CAPACITY),
             stderr_buf,
             next_id: 1,
             boot_info: WorkerBootInfo {
@@ -209,24 +190,26 @@ impl PobWorker {
     }
 
     pub fn stderr_snapshot(&self) -> String {
-        self.stderr_buf.lock().map(|s| s.clone()).unwrap_or_default()
+        self.stderr_buf
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
     }
 
-    pub fn call(
+    pub fn call_typed<P: Serialize, R: DeserializeOwned>(
         &mut self,
         method: &str,
-        params: serde_json::Value,
+        params: &P,
         timeout: Duration,
-    ) -> Result<serde_json::Value, WorkerError> {
+    ) -> Result<R, WorkerError> {
         let id = self.next_id;
         self.next_id += 1;
 
-        let req = RpcRequest {
-            id,
-            method: method.to_string(),
-            params,
-        };
-        let encoded = serde_json::to_string(&req).expect("request serialization cannot fail");
+        self.write_buf.clear();
+        let req = RpcRequestRef { id, method, params };
+        serde_json::to_writer(&mut self.write_buf, &req)
+            .expect("request serialization cannot fail");
+        self.write_buf.push(b'\n');
 
         let stdin = self.stdin.as_mut().ok_or_else(|| {
             WorkerError::Io(std::io::Error::new(
@@ -234,9 +217,11 @@ impl PobWorker {
                 "worker stdin already closed",
             ))
         })?;
-        stdin.write_all(encoded.as_bytes())?;
-        stdin.write_all(b"\n")?;
+        stdin.write_all(&self.write_buf)?;
         stdin.flush()?;
+        if self.write_buf.capacity() > MAX_RECYCLED_CAPACITY {
+            self.write_buf = Vec::with_capacity(DEFAULT_WRITE_CAPACITY);
+        }
 
         let line = match self.stdout_rx.recv_timeout(timeout) {
             Ok(Ok(line)) => line,
@@ -254,11 +239,27 @@ impl PobWorker {
             }
         };
 
-        let resp: RpcResponse =
-            serde_json::from_str(&line).map_err(|source| WorkerError::InvalidFrame {
-                line: line.clone(),
-                source,
-            })?;
+        let resp: RpcResponseTyped<R> = match serde_json::from_str(&line) {
+            Ok(parsed) => {
+                if line.capacity() <= MAX_RECYCLED_CAPACITY {
+                    let _ = self.recycle_tx.send(line);
+                }
+                parsed
+            }
+            Err(source) => {
+                if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_ok() {
+                    if line.capacity() <= MAX_RECYCLED_CAPACITY {
+                        let _ = self.recycle_tx.send(line);
+                    }
+                    return Err(WorkerError::InvalidResponse {
+                        method: method.to_string(),
+                        source,
+                    });
+                }
+                return Err(WorkerError::InvalidFrame { line, source });
+            }
+        };
+
         if resp.id != Some(id) {
             return Err(WorkerError::Protocol {
                 code: "ID_MISMATCH".to_string(),
@@ -276,15 +277,26 @@ impl PobWorker {
             });
         }
 
-        Ok(resp.result.unwrap_or(serde_json::Value::Null))
+        match resp.result {
+            Some(val) => Ok(val),
+            None => serde_json::from_str("null").map_err(|source| WorkerError::InvalidResponse {
+                method: method.to_string(),
+                source,
+            }),
+        }
+    }
+
+    pub fn call(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, WorkerError> {
+        self.call_typed(method, &params, timeout)
     }
 
     pub fn load(&mut self, xml: &str, timeout: Duration) -> Result<LoadResult, WorkerError> {
-        let raw = self.call("load", json!({ "xml": xml }), timeout)?;
-        serde_json::from_value(raw).map_err(|source| WorkerError::InvalidResponse {
-            method: "load".to_string(),
-            source,
-        })
+        self.call_typed("load", &LoadParams { xml }, timeout)
     }
 
     pub fn eval(
@@ -294,19 +306,34 @@ impl PobWorker {
         main_socket_group: Option<usize>,
         timeout: Duration,
     ) -> Result<EvalOutput, WorkerError> {
-        let mut params = serde_json::Map::new();
-        params.insert("state_id".to_string(), json!(state_id));
-        if let Some(ws) = weapon_set {
-            params.insert("weapon_set".to_string(), json!(ws));
-        }
-        if let Some(msg) = main_socket_group {
-            params.insert("main_socket_group".to_string(), json!(msg));
-        }
-        let raw = self.call("eval", serde_json::Value::Object(params), timeout)?;
-        serde_json::from_value(raw).map_err(|source| WorkerError::InvalidResponse {
-            method: "eval".to_string(),
-            source,
-        })
+        self.eval_with_options(
+            state_id,
+            weapon_set,
+            main_socket_group,
+            &EvalRequestOptions::default(),
+            timeout,
+        )
+    }
+
+    pub fn eval_with_options(
+        &mut self,
+        state_id: u64,
+        weapon_set: Option<u8>,
+        main_socket_group: Option<usize>,
+        opts: &EvalRequestOptions<'_>,
+        timeout: Duration,
+    ) -> Result<EvalOutput, WorkerError> {
+        let params = EvalParams {
+            state_id,
+            weapon_set,
+            main_socket_group,
+            include_coverage: opts.include_coverage,
+            include_warnings: opts.include_warnings,
+            output_keys: opts.output_keys,
+            include_skill_dps: opts.include_skill_dps,
+            include_minion_outputs: opts.include_minion_outputs,
+        };
+        self.call_typed("eval", &params, timeout)
     }
 
     pub fn delta(
@@ -315,18 +342,30 @@ impl PobWorker {
         overrides: &[DeltaOverride],
         timeout: Duration,
     ) -> Result<DeltaBatchResponse, WorkerError> {
-        let raw = self.call(
-            "delta",
-            json!({
-                "state_id": state_id,
-                "overrides": overrides,
-            }),
+        self.delta_with_options(
+            state_id,
+            overrides,
+            &DeltaRequestOptions::default(),
             timeout,
-        )?;
-        serde_json::from_value(raw).map_err(|source| WorkerError::InvalidResponse {
-            method: "delta".to_string(),
-            source,
-        })
+        )
+    }
+
+    pub fn delta_with_options(
+        &mut self,
+        state_id: u64,
+        overrides: &[DeltaOverride],
+        opts: &DeltaRequestOptions<'_>,
+        timeout: Duration,
+    ) -> Result<DeltaBatchResponse, WorkerError> {
+        let params = DeltaParams {
+            state_id,
+            overrides,
+            output_keys: opts.output_keys,
+            include_skill_dps: opts.include_skill_dps,
+            include_minion_outputs: opts.include_minion_outputs,
+            include_requirement_warnings: opts.include_requirement_warnings,
+        };
+        self.call_typed("delta", &params, timeout)
     }
 
     pub fn mutate(
@@ -335,26 +374,15 @@ impl PobWorker {
         op: &MutateOp,
         timeout: Duration,
     ) -> Result<LoadResult, WorkerError> {
-        let raw = self.call(
-            "mutate",
-            json!({
-                "state_id": state_id,
-                "op": op,
-            }),
-            timeout,
-        )?;
-        serde_json::from_value(raw).map_err(|source| WorkerError::InvalidResponse {
-            method: "mutate".to_string(),
-            source,
-        })
+        self.call_typed("mutate", &MutateParams { state_id, op }, timeout)
     }
 
-    pub fn save_xml(&mut self, state_id: u64, timeout: Duration) -> Result<SaveXmlResult, WorkerError> {
-        let raw = self.call("save_xml", json!({ "state_id": state_id }), timeout)?;
-        serde_json::from_value(raw).map_err(|source| WorkerError::InvalidResponse {
-            method: "save_xml".to_string(),
-            source,
-        })
+    pub fn save_xml(
+        &mut self,
+        state_id: u64,
+        timeout: Duration,
+    ) -> Result<SaveXmlResult, WorkerError> {
+        self.call_typed("save_xml", &SaveXmlParams { state_id }, timeout)
     }
 
     pub fn valid_slots(
@@ -363,24 +391,19 @@ impl PobWorker {
         item_raw: &str,
         timeout: Duration,
     ) -> Result<ValidSlotsResult, WorkerError> {
-        let raw = self.call(
+        self.call_typed(
             "valid_slots",
-            json!({
-                "state_id": state_id,
-                "item_raw": item_raw,
-            }),
+            &ValidSlotsParams { state_id, item_raw },
             timeout,
-        )?;
-        serde_json::from_value(raw).map_err(|source| WorkerError::InvalidResponse {
-            method: "valid_slots".to_string(),
-            source,
-        })
+        )
     }
 
     pub fn shutdown(mut self) -> Result<(), WorkerError> {
-        let _ = self.call("shutdown", json!({}), Duration::from_secs(3));
+        let _: Result<serde_json::Value, _> =
+            self.call_typed("shutdown", &EmptyParams {}, Duration::from_secs(3));
         self.stdin.take();
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut backoff_idx = 0usize;
         loop {
             if let Some(_status) = self.child.try_wait()? {
                 return Ok(());
@@ -390,7 +413,9 @@ impl PobWorker {
                 let _ = self.child.wait();
                 return Ok(());
             }
-            thread::sleep(Duration::from_millis(20));
+            let sleep_ms = SHUTDOWN_BACKOFF_MS[backoff_idx.min(SHUTDOWN_BACKOFF_MS.len() - 1)];
+            backoff_idx += 1;
+            thread::sleep(Duration::from_millis(sleep_ms));
         }
     }
 }

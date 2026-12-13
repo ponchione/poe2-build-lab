@@ -103,3 +103,39 @@ pub struct PassiveCounts {
     pub dropped_root: usize,
     pub dropped_null_id: usize,
 }
+
+#[derive(Debug, Default)]
+pub(super) struct IngestTally {
+    pub(super) entities_by_kind: BTreeMap<String, usize>,
+    pub(super) coverage_by_kind: BTreeMap<String, CoverageStatusCounts>,
+    pub(super) passive_edges: usize,
+    pub(super) fts_rows: usize,
+}
+
+impl IngestTally {
+    pub(super) fn record_entity(&mut self, kind: &str) {
+        if let Some(count) = self.entities_by_kind.get_mut(kind) {
+            *count += 1;
+        } else {
+            self.entities_by_kind.insert(kind.to_string(), 1);
+        }
+    }
+
+    pub(super) fn record_fts(&mut self) {
+        self.fts_rows += 1;
+    }
+
+    pub(super) fn record_coverage(&mut self, kind: &str, status: &str) {
+        let entry = if let Some(existing) = self.coverage_by_kind.get_mut(kind) {
+            existing
+        } else {
+            self.coverage_by_kind.entry(kind.to_string()).or_default()
+        };
+        match status {
+            "full" => entry.full += 1,
+            "partial" => entry.partial += 1,
+            "none" => entry.none += 1,
+            _ => {}
+        }
+    }
+}

@@ -84,26 +84,25 @@ pub(super) fn line_negates_inflict_or_buildup(lower: &str) -> bool {
     )
 }
 
-pub(super) fn line_negates_buildup(lower: &str) -> bool {
-    line_negates_inflict_or_buildup(lower)
-        || contains_any(
-            lower,
-            &[
-                "cannot reach 100%",
-                "causes you to accumulate",
-                "cause heavy stun buildup",
-                "less stun buildup",
-                "less freeze buildup",
-                "less pin buildup",
-                "less electrocut",
-                "instead apply to",
-                "instead of",
-            ],
-        )
+pub(super) fn line_negates_buildup_extra(lower: &str) -> bool {
+    contains_any(
+        lower,
+        &[
+            "cannot reach 100%",
+            "causes you to accumulate",
+            "cause heavy stun buildup",
+            "less stun buildup",
+            "less freeze buildup",
+            "less pin buildup",
+            "less electrocut",
+            "instead apply to",
+            "instead of",
+        ],
+    )
 }
 
-pub(super) fn support_blocks_mechanic(
-    all_lines: &[String],
+pub(super) fn support_blocks_mechanic_lower(
+    all_lines_lower: &[String],
     mechanic_id: &str,
     match_terms: &[String],
 ) -> bool {
@@ -121,8 +120,7 @@ pub(super) fn support_blocks_mechanic(
         "be unable to ",
     ];
 
-    for line in all_lines {
-        let lower = line.to_ascii_lowercase();
+    for lower in all_lines_lower {
         for sentence in lower.split(['.', ';', '\n']) {
             let s = sentence.trim();
             if s.is_empty()

@@ -1,0 +1,273 @@
+import {
+  cleanStatText,
+  computeLivePlannedDiff,
+  computeOrbitArcGeometry,
+  computeTreeBounds,
+  getMilestoneViewState,
+  getNodeVisualSpec,
+  resolveNodeAllocation,
+} from './core.js';
+import {
+  filterVisibleAscendancyPlates,
+  resolveNodeSpriteDimensions,
+} from './tree-sprite-spec.js';
+
+const SPATIAL_KEY_BIAS = 32768;
+
+function spatialCellKey(cx, cy) {
+  return ((cx + SPATIAL_KEY_BIAS) << 16) | ((cy + SPATIAL_KEY_BIAS) & 0xffff);
+}
+
+export function createNodeSpatialIndex(nodes, cellSize = 256) {
+  const cells = new Map();
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let maxSpriteR = 0;
+  let maxVectorR = 0;
+
+  for (const node of nodes || []) {
+    const x = node.x;
+    const y = node.y;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+
+    const spriteHitR = resolveNodeSpriteDimensions(node).frameRadius * 1.08;
+    const vectorHitR = getNodeVisualSpec(node.kind).radius * 1.45;
+    if (spriteHitR > maxSpriteR) maxSpriteR = spriteHitR;
+    if (vectorHitR > maxVectorR) maxVectorR = vectorHitR;
+
+    const key = spatialCellKey(Math.floor(x / cellSize), Math.floor(y / cellSize));
+    let bucket = cells.get(key);
+    if (!bucket) {
+      bucket = [];
+      cells.set(key, bucket);
+    }
+    bucket.push({ node, x, y, spriteHitR, vectorHitR });
+  }
+
+  return { cellSize, cells, minX, maxX, minY, maxY, maxSpriteR, maxVectorR };
+}
+
+export function querySpatialHitNode(spatialIndex, wx, wy, scale = 0.08, spritesReady = false) {
+  if (!spatialIndex || spatialIndex.cells.size === 0) return null;
+  if (!Number.isFinite(wx) || !Number.isFinite(wy)) return null;
+
+  const minHitPx = 10 / Math.max(0.01, scale);
+  const maxR = Math.max(spritesReady ? spatialIndex.maxSpriteR : spatialIndex.maxVectorR, minHitPx);
+  if (
+    wx < spatialIndex.minX - maxR ||
+    wx > spatialIndex.maxX + maxR ||
+    wy < spatialIndex.minY - maxR ||
+    wy > spatialIndex.maxY + maxR
+  ) {
+    return null;
+  }
+
+  const cs = spatialIndex.cellSize;
+  const minCx = Math.floor((wx - maxR) / cs);
+  const maxCx = Math.floor((wx + maxR) / cs);
+  const minCy = Math.floor((wy - maxR) / cs);
+  const maxCy = Math.floor((wy + maxR) / cs);
+
+  let best = null;
+  let bestDistSq = Infinity;
+
+  for (let cx = minCx; cx <= maxCx; cx += 1) {
+    for (let cy = minCy; cy <= maxCy; cy += 1) {
+      const bucket = spatialIndex.cells.get(spatialCellKey(cx, cy));
+      if (!bucket) continue;
+      for (let i = 0; i < bucket.length; i += 1) {
+        const entry = bucket[i];
+        const baseR = spritesReady ? entry.spriteHitR : entry.vectorHitR;
+        const hitR = baseR > minHitPx ? baseR : minHitPx;
+        const dx = wx - entry.x;
+        const dy = wy - entry.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq <= hitR * hitR && dSq < bestDistSq) {
+          bestDistSq = dSq;
+          best = entry.node;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+export function prepareTreeGeometry(geometry) {
+  if (!geometry) return null;
+  const nodes = geometry.nodes || [];
+  const edges = geometry.edges || [];
+  const nodeById = new Map();
+  const metaById = new Map();
+  const preparedNodes = new Array(nodes.length);
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i];
+    nodeById.set(node.id, node);
+    const meta = {
+      node,
+      id: node.id,
+      x: node.x,
+      y: node.y,
+      kind: node.kind,
+      isMajor:
+        node.kind === 'notable' ||
+        node.kind === 'variant' ||
+        node.kind === 'choice' ||
+        node.kind === 'choice_option',
+      dims: resolveNodeSpriteDimensions(node),
+      spec: getNodeVisualSpec(node.kind),
+      cleanName: node.name ? cleanStatText(node.name) : '',
+      labelWidth: null,
+      searchName: (node.name || '').toLowerCase(),
+      searchId: String(node.id),
+      searchStringId: (node.string_id || '').toLowerCase(),
+      searchStats: (node.stats || []).join(' ').toLowerCase(),
+      searchRecipe: (node.anoint_recipe || []).join(' ').toLowerCase(),
+    };
+    preparedNodes[i] = meta;
+    metaById.set(node.id, meta);
+  }
+
+  const preparedEdges = [];
+  for (let i = 0; i < edges.length; i += 1) {
+    const edge = edges[i];
+    const fromNode = nodeById.get(edge.from);
+    const toNode = nodeById.get(edge.to);
+    if (!fromNode || !toNode) continue;
+    const isCrossAsc = Boolean(fromNode.ascendancy_id) !== Boolean(toNode.ascendancy_id);
+    const arc = computeOrbitArcGeometry(fromNode, toNode, edge);
+    const arcGeom =
+      arc.type === 'arc'
+        ? {
+            type: 'arc',
+            cx: arc.cx,
+            cy: arc.cy,
+            radius: arc.radius,
+            startAngle: arc.startAngle,
+            endAngle: arc.endAngle,
+            anticlockwise: arc.anticlockwise,
+            startX: arc.cx + Math.cos(arc.startAngle) * arc.radius,
+            startY: arc.cy + Math.sin(arc.startAngle) * arc.radius,
+          }
+        : { type: 'line' };
+    preparedEdges.push({
+      fromId: fromNode.id,
+      toId: toNode.id,
+      x1: fromNode.x,
+      y1: fromNode.y,
+      x2: toNode.x,
+      y2: toNode.y,
+      minX: fromNode.x < toNode.x ? fromNode.x : toNode.x,
+      maxX: fromNode.x > toNode.x ? fromNode.x : toNode.x,
+      minY: fromNode.y < toNode.y ? fromNode.y : toNode.y,
+      maxY: fromNode.y > toNode.y ? fromNode.y : toNode.y,
+      isCrossAsc,
+      arc: arcGeom,
+    });
+  }
+
+  const isOracleAsc = geometry.ascendancy === 'Druid1';
+  const visibleDecorations = (geometry.decorations || []).filter(
+    (dec) => !(dec.unlock_ascendancy === 'Druid1' && !isOracleAsc)
+  );
+  const visibleAscPlates = filterVisibleAscendancyPlates(
+    geometry.backgrounds?.ascendancies,
+    geometry.ascendancy || ''
+  );
+
+  return {
+    geometry,
+    nodeById,
+    metaById,
+    preparedNodes,
+    preparedEdges,
+    visibleAscPlates,
+    visibleDecorations,
+    spatialIndex: createNodeSpatialIndex(nodes, 256),
+    startNode: nodeById.get(geometry.class_start_node_id) || null,
+    bounds: geometry.bounds || computeTreeBounds(nodes),
+  };
+}
+
+export function filterPreparedTreeNodes(preparedNodes, query, limit = 20) {
+  const q = (query || '').trim().toLowerCase();
+  if (!q || !Array.isArray(preparedNodes) || preparedNodes.length === 0) {
+    return { matchedIds: new Set(), matchedMeta: [], results: [] };
+  }
+  const scored = [];
+  for (let i = 0; i < preparedNodes.length; i += 1) {
+    const m = preparedNodes[i];
+    let score = 0;
+    if (m.searchId === q) score = 100;
+    else if (m.searchName === q) score = 95;
+    else if (m.searchName.startsWith(q)) score = 80;
+    else if (m.searchName.includes(q)) score = 60;
+    else if (m.searchStats.includes(q)) score = 40;
+    else if (m.searchRecipe.includes(q) || m.searchStringId.includes(q)) score = 25;
+
+    if (score > 0) {
+      if (m.kind === 'keystone') score += 8;
+      else if (m.kind === 'notable') score += 5;
+      scored.push({ meta: m, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.meta.id - b.meta.id);
+  const matchedIds = new Set();
+  const matchedMeta = new Array(scored.length);
+  for (let i = 0; i < scored.length; i += 1) {
+    matchedIds.add(scored[i].meta.id);
+    matchedMeta[i] = scored[i].meta;
+  }
+  const results = [];
+  const cap = Math.min(limit, scored.length);
+  for (let i = 0; i < cap; i += 1) results.push(scored[i].meta.node);
+  return { matchedIds, matchedMeta, results };
+}
+
+export function buildDerivedAllocState(
+  prepared,
+  overview,
+  { scrubbedMilestone = null, showDiff = false, pendingAdd = null, pendingRemove = null } = {}
+) {
+  const viewState = getMilestoneViewState(overview, scrubbedMilestone);
+  const diffSets = computeLivePlannedDiff(overview?.live_tree_diff);
+  const allocById = new Map();
+  const allocatedGroupIds = new Set();
+  const canAllocateIds = new Set();
+
+  if (!prepared) {
+    return { viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds };
+  }
+
+  const allocOpts = {
+    classStartId: prepared.geometry.class_start_node_id,
+    ascStartId: prepared.geometry.ascendancy_start_node_id,
+    diffSets,
+    showDiff,
+    pendingAdd,
+    pendingRemove,
+  };
+
+  for (let i = 0; i < prepared.preparedNodes.length; i += 1) {
+    const node = prepared.preparedNodes[i].node;
+    const alloc = resolveNodeAllocation(node.id, viewState, allocOpts);
+    allocById.set(node.id, alloc);
+    if (alloc.allocated && node.group_id != null) allocatedGroupIds.add(node.group_id);
+  }
+
+  for (let i = 0; i < prepared.preparedEdges.length; i += 1) {
+    const pe = prepared.preparedEdges[i];
+    const aFrom = allocById.get(pe.fromId);
+    const aTo = allocById.get(pe.toId);
+    if (aFrom?.allocated && !aTo?.allocated) canAllocateIds.add(pe.toId);
+    else if (aTo?.allocated && !aFrom?.allocated) canAllocateIds.add(pe.fromId);
+  }
+
+  return { viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds };
+}

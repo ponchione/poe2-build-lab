@@ -4,15 +4,19 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
-use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::response::IntoResponse;
 use axum::routing::{get, patch, post};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tower_http::services::ServeDir;
 
+#[path = "http_cache.rs"]
+pub(crate) mod http_cache;
+
+use self::http_cache::{
+    TreeAssetsState, gzip_response_middleware, serve_tree_asset, serve_web_static,
+};
 use super::api::{
     AppState, get_characters, get_health, get_overview, get_search, get_synergy, get_tree_geometry,
     patch_character, post_active_character, post_character, post_death_log, post_eval_preview,
@@ -60,15 +64,21 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/synergy", get(get_synergy))
         .fallback(api_not_found);
 
-    let tree_assets_dir = state.paths.skilltree_dir().join("assets");
-    let tree_assets_service = ServeDir::new(tree_assets_dir);
-    let static_service = ServeDir::new(web_dir);
+    let tree_assets_state = Arc::new(TreeAssetsState::new(
+        state.paths.skilltree_dir().join("assets"),
+    ));
+    let tree_assets_router = Router::new()
+        .fallback(get(serve_tree_asset))
+        .with_state(tree_assets_state);
+    let static_router = Router::new()
+        .fallback(get(serve_web_static))
+        .with_state(Arc::new(web_dir));
 
     Router::new()
         .nest("/api", api_router)
-        .nest_service("/tree-assets", tree_assets_service)
-        .fallback_service(static_service)
-        .layer(middleware::from_fn(normalize_static_mime_types))
+        .nest("/tree-assets", tree_assets_router)
+        .fallback_service(static_router)
+        .layer(middleware::from_fn(gzip_response_middleware))
         .with_state(state)
 }
 
@@ -80,47 +90,6 @@ async fn api_not_found() -> impl IntoResponse {
             "code": "NOT_FOUND"
         })),
     )
-}
-
-async fn normalize_static_mime_types(req: Request, next: Next) -> Response {
-    let path = req.uri().path().to_string();
-    let mut res = next.run(req).await;
-
-    if path.starts_with("/api/") || path == "/api" {
-        return res;
-    }
-    if !res.status().is_success() && res.status() != StatusCode::NOT_MODIFIED {
-        return res;
-    }
-
-    let desired_ct = if path == "/" || path.ends_with(".html") {
-        Some("text/html; charset=utf-8")
-    } else if path.ends_with(".css") {
-        Some("text/css; charset=utf-8")
-    } else if path.ends_with(".js") || path.ends_with(".mjs") {
-        Some("application/javascript; charset=utf-8")
-    } else if path.ends_with(".json") {
-        Some("application/json; charset=utf-8")
-    } else if path.ends_with(".webp") {
-        Some("image/webp")
-    } else {
-        None
-    };
-
-    if res.status().is_success()
-        && let Some(ct) = desired_ct
-    {
-        res.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
-    }
-    let cache_control = if path.starts_with("/tree-assets/") {
-        HeaderValue::from_static("public, max-age=86400")
-    } else {
-        HeaderValue::from_static("no-cache")
-    };
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, cache_control);
-    res
 }
 
 /// Bind strictly to `127.0.0.1:<port>` (passing `port = 0` lets the OS pick an ephemeral port)
@@ -185,5 +154,170 @@ pub async fn wait_for_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::http_cache::{
+        TreeAssetsState, gzip_response_middleware, serve_tree_asset, serve_web_static,
+    };
+    use super::*;
+    use flate2::read::GzDecoder;
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn raw_get(
+        addr: SocketAddr,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&buf[..sep]).unwrap();
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        (status, headers, buf[sep + 4..].to_vec())
+    }
+
+    #[tokio::test]
+    async fn tree_assets_and_static_serve_etag_304_and_gzip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let assets_dir = dir.path().join("assets");
+        let web_dir = dir.path().join("web");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::create_dir_all(&web_dir).unwrap();
+
+        let big_json = format!(
+            "{{\"frames\":{{\"k\":{{\"x\":0}},\"pad\":\"{}\"}}}}",
+            "a".repeat(1024)
+        );
+        std::fs::write(assets_dir.join("frame.json"), &big_json).unwrap();
+        std::fs::write(assets_dir.join("skills.webp"), b"RIFF0000WEBP").unwrap();
+        let big_js = format!("export const data = '{}';\n", "x".repeat(1024));
+        std::fs::write(web_dir.join("app.js"), &big_js).unwrap();
+        std::fs::write(web_dir.join("tiny.js"), "export const x = 1;").unwrap();
+
+        let router = Router::new()
+            .nest(
+                "/tree-assets",
+                Router::new()
+                    .fallback(get(serve_tree_asset))
+                    .with_state(Arc::new(TreeAssetsState::new(assets_dir))),
+            )
+            .fallback_service(
+                Router::new()
+                    .fallback(get(serve_web_static))
+                    .with_state(Arc::new(web_dir)),
+            )
+            .layer(middleware::from_fn(gzip_response_middleware));
+
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (st, hdrs, body) = raw_get(
+            addr,
+            "/tree-assets/frame.json",
+            &[("Accept-Encoding", "gzip, deflate")],
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            hdrs.get("content-encoding").map(String::as_str),
+            Some("gzip")
+        );
+        assert_eq!(
+            hdrs.get("cache-control").map(String::as_str),
+            Some("public, max-age=86400")
+        );
+        let etag = hdrs["etag"].clone();
+        let mut decoded = String::new();
+        GzDecoder::new(&body[..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, big_json);
+
+        let (st304, _, body304) =
+            raw_get(addr, "/tree-assets/frame.json", &[("If-None-Match", &etag)]).await;
+        assert_eq!(st304, 304);
+        assert!(body304.is_empty());
+
+        let (st_webp, hdrs_webp, body_webp) = raw_get(
+            addr,
+            "/tree-assets/skills.webp",
+            &[("Accept-Encoding", "gzip")],
+        )
+        .await;
+        assert_eq!(st_webp, 200);
+        assert!(!hdrs_webp.contains_key("content-encoding"));
+        assert_eq!(
+            hdrs_webp.get("content-type").map(String::as_str),
+            Some("image/webp")
+        );
+        assert_eq!(body_webp, b"RIFF0000WEBP");
+
+        let (st_js, hdrs_js, body_js) =
+            raw_get(addr, "/app.js", &[("Accept-Encoding", "gzip")]).await;
+        assert_eq!(st_js, 200);
+        assert_eq!(
+            hdrs_js.get("cache-control").map(String::as_str),
+            Some("no-cache")
+        );
+        assert_eq!(
+            hdrs_js.get("content-encoding").map(String::as_str),
+            Some("gzip")
+        );
+        let mut js_decoded = String::new();
+        GzDecoder::new(&body_js[..])
+            .read_to_string(&mut js_decoded)
+            .unwrap();
+        assert_eq!(js_decoded, big_js);
+        let js_etag = hdrs_js["etag"].clone();
+
+        let (st_js_304, hdrs_js_304, _) =
+            raw_get(addr, "/app.js", &[("If-None-Match", &js_etag)]).await;
+        assert_eq!(st_js_304, 304);
+        assert_eq!(
+            hdrs_js_304.get("cache-control").map(String::as_str),
+            Some("no-cache")
+        );
+
+        let (st_tiny, hdrs_tiny, _) =
+            raw_get(addr, "/tiny.js", &[("Accept-Encoding", "gzip")]).await;
+        assert_eq!(st_tiny, 200);
+        assert!(!hdrs_tiny.contains_key("content-encoding"));
+
+        let (st_trav, _, _) = raw_get(addr, "/tree-assets/..%2Fweb/app.js", &[]).await;
+        assert_eq!(st_trav, 404);
+
+        server.abort();
     }
 }

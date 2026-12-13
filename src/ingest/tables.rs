@@ -7,8 +7,13 @@ use super::lua_dump::{
     LuaBaseEntry, LuaConfigOptionEntry, LuaGemEntry, LuaInventorySlotEntry, LuaModEntry,
     LuaQuestRewardEntry, LuaSkillEntry, LuaUniqueEntry,
 };
+use super::types::IngestTally;
 
-pub(super) fn insert_gems(conn: &Connection, gems: &[LuaGemEntry]) -> Result<()> {
+pub(super) fn insert_gems(
+    conn: &Connection,
+    gems: &[LuaGemEntry],
+    tally: &mut IngestTally,
+) -> Result<()> {
     let mut ent_stmt = conn.prepare(
         "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, '', ?4)",
     )?;
@@ -23,9 +28,11 @@ pub(super) fn insert_gems(conn: &Connection, gems: &[LuaGemEntry]) -> Result<()>
         let kind = if g.is_support { "support" } else { "gem" };
         let payload = serde_json::to_string(g)?;
         ent_stmt.execute(params![kind, &g.id, &g.name, &payload])?;
+        tally.record_entity(kind);
 
         for cov in &g.coverage_lines {
             cov_stmt.execute(params![kind, &g.id, &cov.line, &cov.status])?;
+            tally.record_coverage(kind, &cov.status);
         }
 
         let mut tag_parts: Vec<&str> = Vec::new();
@@ -64,12 +71,17 @@ pub(super) fn insert_gems(conn: &Connection, gems: &[LuaGemEntry]) -> Result<()>
         let body_str = body_parts.join("\n");
 
         fts_stmt.execute(params![kind, &g.id, &g.name, &tags_str, &body_str])?;
+        tally.record_fts();
     }
 
     Ok(())
 }
 
-pub(super) fn insert_skills(conn: &Connection, skills: &[LuaSkillEntry]) -> Result<()> {
+pub(super) fn insert_skills(
+    conn: &Connection,
+    skills: &[LuaSkillEntry],
+    tally: &mut IngestTally,
+) -> Result<()> {
     let mut ent_stmt = conn.prepare(
         "INSERT INTO entities (kind, id, name, scope, json) VALUES ('skill', ?1, ?2, '', ?3)",
     )?;
@@ -83,9 +95,11 @@ pub(super) fn insert_skills(conn: &Connection, skills: &[LuaSkillEntry]) -> Resu
     for s in skills {
         let payload = serde_json::to_string(s)?;
         ent_stmt.execute(params![&s.id, &s.name, &payload])?;
+        tally.record_entity("skill");
 
         for cov in &s.coverage_lines {
             cov_stmt.execute(params![&s.id, &cov.line, &cov.status])?;
+            tally.record_coverage("skill", &cov.status);
         }
 
         let mut tag_parts: Vec<&str> = Vec::new();
@@ -118,12 +132,17 @@ pub(super) fn insert_skills(conn: &Connection, skills: &[LuaSkillEntry]) -> Resu
         let body_str = body_parts.join("\n");
 
         fts_stmt.execute(params![&s.id, &s.name, &tags_str, &body_str])?;
+        tally.record_fts();
     }
 
     Ok(())
 }
 
-pub(super) fn insert_uniques(conn: &Connection, uniques: &[LuaUniqueEntry]) -> Result<()> {
+pub(super) fn insert_uniques(
+    conn: &Connection,
+    uniques: &[LuaUniqueEntry],
+    tally: &mut IngestTally,
+) -> Result<()> {
     let mut ent_stmt = conn.prepare(
         "INSERT INTO entities (kind, id, name, scope, json) VALUES ('unique', ?1, ?2, '', ?3)",
     )?;
@@ -137,9 +156,11 @@ pub(super) fn insert_uniques(conn: &Connection, uniques: &[LuaUniqueEntry]) -> R
     for u in uniques {
         let payload = serde_json::to_string(u)?;
         ent_stmt.execute(params![&u.id, &u.name, &payload])?;
+        tally.record_entity("unique");
 
         for cov in &u.coverage_lines {
             cov_stmt.execute(params![&u.id, &cov.line, &cov.status])?;
+            tally.record_coverage("unique", &cov.status);
         }
 
         let mut tag_parts: Vec<&str> = vec![u.category.as_str()];
@@ -176,12 +197,17 @@ pub(super) fn insert_uniques(conn: &Connection, uniques: &[LuaUniqueEntry]) -> R
         let body_str = body_parts.join("\n");
 
         fts_stmt.execute(params![&u.id, &u.full_name, &tags_str, &body_str])?;
+        tally.record_fts();
     }
 
     Ok(())
 }
 
-pub(super) fn insert_bases(conn: &Connection, bases: &[LuaBaseEntry]) -> Result<()> {
+pub(super) fn insert_bases(
+    conn: &Connection,
+    bases: &[LuaBaseEntry],
+    tally: &mut IngestTally,
+) -> Result<()> {
     let mut ent_stmt = conn.prepare(
         "INSERT INTO entities (kind, id, name, scope, json) VALUES ('base', ?1, ?2, '', ?3)",
     )?;
@@ -195,9 +221,11 @@ pub(super) fn insert_bases(conn: &Connection, bases: &[LuaBaseEntry]) -> Result<
     for b in bases {
         let payload = serde_json::to_string(b)?;
         ent_stmt.execute(params![&b.id, &b.name, &payload])?;
+        tally.record_entity("base");
 
         for cov in &b.coverage_lines {
             cov_stmt.execute(params![&b.id, &cov.line, &cov.status])?;
+            tally.record_coverage("base", &cov.status);
         }
 
         let mut tag_parts: Vec<&str> = vec![b.item_type.as_str()];
@@ -211,6 +239,7 @@ pub(super) fn insert_bases(conn: &Connection, bases: &[LuaBaseEntry]) -> Result<
         let body_str = b.implicit_lines.join("\n");
 
         fts_stmt.execute(params![&b.id, &b.name, &tags_str, &body_str])?;
+        tally.record_fts();
     }
 
     Ok(())
@@ -219,6 +248,7 @@ pub(super) fn insert_bases(conn: &Connection, bases: &[LuaBaseEntry]) -> Result<
 pub(super) fn insert_mods(
     conn: &Connection,
     mods: &[LuaModEntry],
+    tally: &mut IngestTally,
 ) -> Result<BTreeMap<String, usize>> {
     let mut ent_stmt = conn.prepare(
         "INSERT INTO entities (kind, id, name, scope, json) VALUES ('mod', ?1, ?2, ?3, ?4)",
@@ -235,9 +265,11 @@ pub(super) fn insert_mods(
         *by_category.entry(m.category.clone()).or_insert(0) += 1;
         let payload = serde_json::to_string(m)?;
         ent_stmt.execute(params![&m.id, &m.name, &m.category, &payload])?;
+        tally.record_entity("mod");
 
         for cov in &m.coverage_lines {
             cov_stmt.execute(params![&m.id, &m.category, &cov.line, &cov.status])?;
+            tally.record_coverage("mod", &cov.status);
         }
 
         let mut tag_parts: Vec<&str> = vec![m.category.as_str()];
@@ -254,6 +286,7 @@ pub(super) fn insert_mods(
         let body_str = m.lines.join("\n");
 
         fts_stmt.execute(params![&m.id, &m.category, &m.name, &tags_str, &body_str])?;
+        tally.record_fts();
     }
 
     Ok(by_category)
@@ -262,6 +295,7 @@ pub(super) fn insert_mods(
 pub(super) fn insert_quest_rewards(
     conn: &Connection,
     rewards: &[LuaQuestRewardEntry],
+    tally: &mut IngestTally,
 ) -> Result<()> {
     let mut ent_stmt = conn.prepare(
         "INSERT INTO entities (kind, id, name, scope, json) VALUES ('quest_reward', ?1, ?2, ?3, ?4)",
@@ -281,9 +315,11 @@ pub(super) fn insert_quest_rewards(
         let name = format!("{}: {} ({})", q.description, q.area, q.info);
         let payload = serde_json::to_string(q)?;
         ent_stmt.execute(params![&q.id, &name, &scope, &payload])?;
+        tally.record_entity("quest_reward");
 
         for cov in &q.coverage_lines {
             cov_stmt.execute(params![&q.id, &scope, &cov.line, &cov.status])?;
+            tally.record_coverage("quest_reward", &cov.status);
         }
 
         let tags_str = format!("{} {} quest", q.description, q.area);
@@ -297,6 +333,7 @@ pub(super) fn insert_quest_rewards(
         let body_str = body_parts.join("\n");
 
         fts_stmt.execute(params![&q.id, &scope, &name, &tags_str, &body_str])?;
+        tally.record_fts();
     }
 
     Ok(())
@@ -305,6 +342,7 @@ pub(super) fn insert_quest_rewards(
 pub(super) fn insert_config_options(
     conn: &Connection,
     options: &[LuaConfigOptionEntry],
+    tally: &mut IngestTally,
 ) -> Result<()> {
     let mut ent_stmt = conn.prepare(
         "INSERT INTO entities (kind, id, name, scope, json) VALUES ('config_option', ?1, ?2, ?3, ?4)",
@@ -326,6 +364,7 @@ pub(super) fn insert_config_options(
             opt.clean_label.as_str()
         };
         ent_stmt.execute(params![&opt.var, display_name, &scope, &payload])?;
+        tally.record_entity("config_option");
 
         let tags_str = format!(
             "{} {} {}",
@@ -335,6 +374,7 @@ pub(super) fn insert_config_options(
         );
         let body_str = opt.tooltip.as_deref().unwrap_or("");
         fts_stmt.execute(params![&opt.var, &scope, display_name, &tags_str, body_str])?;
+        tally.record_fts();
     }
 
     Ok(())
@@ -343,6 +383,7 @@ pub(super) fn insert_config_options(
 pub(super) fn insert_inventory_slots(
     conn: &Connection,
     slots: &[LuaInventorySlotEntry],
+    tally: &mut IngestTally,
 ) -> Result<()> {
     let mut ent_stmt = conn.prepare(
         "INSERT INTO entities (kind, id, name, scope, json) VALUES ('inventory_slot', ?1, ?2, '', ?3)",
@@ -354,9 +395,11 @@ pub(super) fn insert_inventory_slots(
     for s in slots {
         let payload = serde_json::to_string(s)?;
         ent_stmt.execute(params![&s.slot_name, &s.slot_name, &payload])?;
+        tally.record_entity("inventory_slot");
         let tags_str = format!("slot {}", s.id);
         let body_str = format!("inventory_id={} slot_x={}", s.id, s.slot_x);
         fts_stmt.execute(params![&s.slot_name, &s.slot_name, &tags_str, &body_str])?;
+        tally.record_fts();
     }
 
     Ok(())

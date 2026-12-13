@@ -41,11 +41,19 @@ import {
   collectRequiredAtlasNames,
   computeMainCircleAngle,
   filterVisibleAscendancyPlates,
+  hitTestSpriteNode,
   resolveNodeFrameKey,
   resolveNodeIconPath,
   resolveNodeSpriteDimensions,
   resolveSkillSpriteLookupKeys,
+  splitRequiredAtlasNames,
 } from './tree-sprite-spec.js';
+import {
+  createNodeSpatialIndex,
+  filterPreparedTreeNodes,
+  prepareTreeGeometry,
+  querySpatialHitNode,
+} from './tree-spatial.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { isEditableTarget } from './app.js';
 import { formatAscendancyName, formatCharacterOptionLabel } from './panels/header.js';
@@ -65,7 +73,9 @@ test('Syntax check: every .js and .mjs file under web/ passes node --check', () 
     path.join(__dirname, 'core.js'),
     path.join(__dirname, 'api.js'),
     path.join(__dirname, 'tree-sprite-spec.js'),
+    path.join(__dirname, 'tree-spatial.js'),
     path.join(__dirname, 'tree-sprites.js'),
+    path.join(__dirname, 'tree-scene.js'),
     path.join(__dirname, 'tree-canvas.js'),
     path.join(__dirname, 'app.js'),
     path.join(__dirname, 'ui.test.mjs'),
@@ -365,10 +375,12 @@ test('Bootstrap detection & 3-mode API client conformance to §6.13', async () =
 });
 
 test('All UI ES6 modules import cleanly without DOM globals and contain zero external CDN links', async () => {
-  const [appMod, spriteSpecMod, spritesMod, treeMod, headerMod, statsMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
+  const [appMod, spriteSpecMod, spatialMod, spritesMod, sceneMod, treeMod, headerMod, statsMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
     import('./app.js'),
     import('./tree-sprite-spec.js'),
+    import('./tree-spatial.js'),
     import('./tree-sprites.js'),
+    import('./tree-scene.js'),
     import('./tree-canvas.js'),
     import('./panels/header.js'),
     import('./panels/stats.js'),
@@ -379,7 +391,9 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
 
   assert.equal(typeof appMod.bootstrapApp, 'function');
   assert.equal(typeof spriteSpecMod.resolveNodeFrameKey, 'function');
+  assert.equal(typeof spatialMod.createNodeSpatialIndex, 'function');
   assert.equal(typeof spritesMod.createTreeSpriteStore, 'function');
+  assert.equal(typeof sceneMod.createTreeSceneRenderer, 'function');
   assert.equal(typeof treeMod.mountSkillTreeCanvas, 'function');
   assert.equal(typeof headerMod.mountHeaderPanel, 'function');
   assert.equal(typeof statsMod.mountStatsPanel, 'function');
@@ -610,4 +624,80 @@ test('Panel formatting helpers: human ascendancy names, skill roles, weapon sets
   assert.equal(isEditableTarget({ tagName: 'DIV', isContentEditable: false }), false);
   assert.equal(isEditableTarget({ tagName: 'BODY' }), false);
   assert.equal(isEditableTarget(null), false);
+});
+
+test('Spatial hash grid hit-test parity, precomputed search index, atlas priority, and deduplicated offline bootstrap', async () => {
+  const nodes = mockFixture.geometry.nodes;
+  const spatial = createNodeSpatialIndex(nodes, 256);
+
+  for (const scale of [0.03, 0.08, 0.22]) {
+    for (const spritesReady of [false, true]) {
+      for (const node of nodes.slice(0, 60)) {
+        for (const [dx, dy] of [[0, 0], [8, -6], [-12, 11]]) {
+          const wx = node.x + dx;
+          const wy = node.y + dy;
+          const expected = spritesReady
+            ? hitTestSpriteNode(nodes, wx, wy, scale, true)
+            : hitTestNode(nodes, wx, wy, scale);
+          const actual = querySpatialHitNode(spatial, wx, wy, scale, spritesReady);
+          assert.equal(actual?.id ?? null, expected?.id ?? null);
+        }
+      }
+      assert.equal(querySpatialHitNode(spatial, 999999, 999999, scale, spritesReady), null);
+    }
+  }
+
+  const prepared = prepareTreeGeometry(mockFixture.geometry);
+  for (const q of ['Eldritch', 'Recoup', '54447', 'Liquid', 'nonexistent_xyz']) {
+    const linear = filterTreeNodes(nodes, q, 20);
+    const fast = filterPreparedTreeNodes(prepared.preparedNodes, q, 20);
+    assert.deepEqual(
+      fast.results.map((n) => n.id),
+      linear.results.map((n) => n.id)
+    );
+    assert.deepEqual(Array.from(fast.matchedIds).sort((a, b) => a - b), Array.from(linear.matchedIds).sort((a, b) => a - b));
+  }
+
+  const split = splitRequiredAtlasNames(
+    {
+      backgrounds: {
+        center: { atlas: 'background-witch' },
+        ascendancies: [
+          { atlas: 'background-witch' },
+          { atlas: 'background-shadow' },
+          { atlas: 'background-druid' },
+        ],
+      },
+    },
+    { isOffline: false }
+  );
+  assert.ok(split.priority.includes('background-witch'));
+  assert.equal(split.priority.includes('background-shadow'), false);
+  assert.deepEqual(split.deferred, ['background-shadow', 'background-druid']);
+
+  let fetchCalls = 0;
+  const dedupBootstrap = {
+    offline: true,
+    pob2_rev: 'abc1234',
+    skilltree_rev: 'def5678',
+    active_slug: 'witch-bloodmage-sanguine',
+    characters: mockFixture.characters.characters,
+    geometries: { 'Witch:Witch2': mockFixture.geometry },
+    overviews: { 'witch-bloodmage-sanguine': mockFixture.overview },
+  };
+  const dedupApi = createApiClient({
+    mode: 'offline',
+    bootstrap: dedupBootstrap,
+    fetchFn: async () => {
+      fetchCalls += 1;
+      throw new Error('unexpected fetch');
+    },
+  });
+  const health = await dedupApi.getHealth();
+  assert.equal(health.skilltree_rev, 'def5678');
+  const geom = await dedupApi.getTreeGeometry('Witch', 'Witch2');
+  assert.equal(geom, mockFixture.geometry);
+  const ov = await dedupApi.getOverview('witch-bloodmage-sanguine');
+  assert.equal(ov.eval.headline.full_dps, mockFixture.overview.eval.headline.full_dps);
+  assert.equal(fetchCalls, 0);
 });

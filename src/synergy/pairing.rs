@@ -1,30 +1,35 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 
 use crate::db::{CoverageOverallStatus, does_type_expression_match};
 
 use super::conflicts::entities_conflict;
+use super::extract::materialize_domain_terms;
 use super::ranking::{
-    EntityDedupKey, compare_pairs, compare_side_candidates, entity_dedup_key,
+    EntityDedupKey, compare_scored_pairs, compare_side_candidates, select_diverse_scored,
     select_side_candidates,
 };
-use super::text_match::support_blocks_mechanic;
 use super::types::{
-    CandidateRecord, EntityKey, PassiveOverrideMap, SynergyEntity, SynergyPair, SynergyRole,
+    CandidateRecord, PassiveOverrideMap, ScoredPair, SynergyEntity, SynergyPair, SynergyRole,
 };
 
-struct RankedPairCandidate {
-    pair: SynergyPair,
-    en_dedup: EntityDedupKey,
-    py_dedup: EntityDedupKey,
+pub(super) struct PairedMechanicResult {
+    pub(super) enabler_count: usize,
+    pub(super) payoff_count: usize,
+    pub(super) pairs_found: usize,
+    pub(super) enablers: Vec<SynergyEntity>,
+    pub(super) payoffs: Vec<SynergyEntity>,
+    pub(super) pairs: Vec<SynergyPair>,
 }
 
 pub(super) fn pair_mechanic_candidates(
     candidates: &[CandidateRecord],
     passive_overrides: &PassiveOverrideMap,
     mechanic_id: &str,
-    match_terms: &[String],
     include_unverified: bool,
-) -> (Vec<SynergyEntity>, Vec<SynergyEntity>, Vec<SynergyPair>) {
+    pair_limit: usize,
+    max_per_entity: usize,
+    side_return_limit: usize,
+) -> PairedMechanicResult {
     let mut enabler_indices: Vec<usize> = Vec::new();
     let mut payoff_indices: Vec<usize> = Vec::new();
     for (idx, c) in candidates.iter().enumerate() {
@@ -64,8 +69,8 @@ pub(super) fn pair_mechanic_candidates(
         },
     );
 
-    let mut raw_pairs: Vec<RankedPairCandidate> = Vec::new();
-    let mut seen_unordered: HashMap<(EntityKey, EntityKey), usize> = HashMap::new();
+    let mut raw_pairs: Vec<ScoredPair> = Vec::new();
+    let mut seen_unordered: HashMap<(usize, usize), usize> = HashMap::new();
 
     for &ei in &paired_enablers {
         let en = &candidates[ei];
@@ -92,99 +97,92 @@ pub(super) fn pair_mechanic_candidates(
                 continue;
             }
 
-            let Some(pair) = build_synergy_pair(mechanic_id, match_terms, en, py) else {
+            let Some(scored) = score_synergy_pair(ei, pi, en, py) else {
                 continue;
             };
 
-            let ek = (
-                en.entity.kind.clone(),
-                en.entity.id.clone(),
-                en.entity.scope.clone(),
-            );
-            let pk = (
-                py.entity.kind.clone(),
-                py.entity.id.clone(),
-                py.entity.scope.clone(),
-            );
-            let unordered = if ek <= pk { (ek, pk) } else { (pk, ek) };
-            let en_dedup = entity_dedup_key(en);
-            let py_dedup = entity_dedup_key(py);
-
+            let unordered = if ei < pi { (ei, pi) } else { (pi, ei) };
             if let Some(&existing_idx) = seen_unordered.get(&unordered) {
-                if compare_pairs(&pair, &raw_pairs[existing_idx].pair).is_lt() {
-                    raw_pairs[existing_idx] = RankedPairCandidate {
-                        pair,
-                        en_dedup,
-                        py_dedup,
-                    };
+                if compare_scored_pairs(candidates, &scored, &raw_pairs[existing_idx]).is_lt() {
+                    raw_pairs[existing_idx] = scored;
                 }
             } else {
                 let idx = raw_pairs.len();
                 seen_unordered.insert(unordered, idx);
-                raw_pairs.push(RankedPairCandidate {
-                    pair,
-                    en_dedup,
-                    py_dedup,
-                });
+                raw_pairs.push(scored);
             }
         }
     }
 
-    raw_pairs.sort_by(|a, b| compare_pairs(&a.pair, &b.pair));
+    raw_pairs.sort_by(|a, b| compare_scored_pairs(candidates, a, b));
 
-    let mut seen_named_pairs: BTreeSet<(EntityDedupKey, EntityDedupKey)> = BTreeSet::new();
-    let mut pairs = Vec::with_capacity(raw_pairs.len());
+    let mut seen_named_pairs: HashSet<(&EntityDedupKey, &EntityDedupKey)> =
+        HashSet::with_capacity(raw_pairs.len());
+    let mut deduped: Vec<ScoredPair> = Vec::with_capacity(raw_pairs.len());
     for entry in raw_pairs {
-        if seen_named_pairs.insert((entry.en_dedup, entry.py_dedup)) {
-            pairs.push(entry.pair);
+        if seen_named_pairs.insert((
+            &candidates[entry.en_idx].dedup_key,
+            &candidates[entry.py_idx].dedup_key,
+        )) {
+            deduped.push(entry);
         }
     }
 
+    let pairs_found = deduped.len();
+    let selected = select_diverse_scored(&deduped, pair_limit, max_per_entity);
+    let pairs = selected
+        .into_iter()
+        .map(|s| materialize_synergy_pair(mechanic_id, candidates, s))
+        .collect();
+
     let enablers: Vec<SynergyEntity> = enabler_indices
         .iter()
+        .take(side_return_limit)
         .map(|&i| candidates[i].entity.clone())
         .collect();
     let payoffs: Vec<SynergyEntity> = payoff_indices
         .iter()
+        .take(side_return_limit)
         .map(|&i| candidates[i].entity.clone())
         .collect();
 
-    (enablers, payoffs, pairs)
+    PairedMechanicResult {
+        enabler_count: enabler_indices.len(),
+        payoff_count: payoff_indices.len(),
+        pairs_found,
+        enablers,
+        payoffs,
+        pairs,
+    }
 }
 
-fn build_synergy_pair(
-    mechanic_id: &str,
-    match_terms: &[String],
+fn score_synergy_pair(
+    en_idx: usize,
+    py_idx: usize,
     en: &CandidateRecord,
     py: &CandidateRecord,
-) -> Option<SynergyPair> {
+) -> Option<ScoredPair> {
     let mut direct_support_compatible = check_gem_support_compatibility(en, py);
     let mut blocked_direct_support = false;
     if direct_support_compatible == Some(true) {
         let sup = if en.entity.kind == "support" { en } else { py };
-        if support_blocks_mechanic(&sup.all_lines, mechanic_id, match_terms) {
+        if sup.blocks_mechanic {
             direct_support_compatible = Some(false);
             blocked_direct_support = true;
         }
     }
 
-    let shared_tags: Vec<String> = en
+    let shared_tags_count = en
         .significant_tags
         .intersection(&py.significant_tags)
-        .cloned()
-        .collect();
-    let shared_terms: Vec<String> = en
-        .domain_terms
-        .intersection(&py.domain_terms)
-        .cloned()
-        .collect();
+        .count();
+    let shared_terms_mask = en.domain_terms_mask & py.domain_terms_mask;
+    let shared_terms_count = shared_terms_mask.count_ones() as usize;
 
     let mut score = en.enabler_score + py.payoff_score;
-
     score += cross_category_bonus(&en.entity.category, &py.entity.category);
-
-    score += (shared_tags.len().min(5) as f64) * 1.4;
-    score += (shared_terms.len().min(6) as f64) * 0.85;
+    score += (shared_tags_count.min(5) as f64) * 1.4;
+    score += (shared_terms_count.min(6) as f64) * 0.85;
 
     match direct_support_compatible {
         Some(true) => score += 3.0,
@@ -219,46 +217,55 @@ fn build_synergy_pair(
         score *= 0.55;
     }
 
-    let rounded_score = (score * 100.0).round() / 100.0;
+    Some(ScoredPair {
+        en_idx,
+        py_idx,
+        score: (score * 100.0).round() / 100.0,
+        verified,
+        direct_support_compatible,
+        blocked_direct_support,
+        shared_terms_mask,
+    })
+}
 
-    let mut rationale_parts: Vec<String> = Vec::new();
+fn materialize_synergy_pair(
+    mechanic_id: &str,
+    candidates: &[CandidateRecord],
+    s: ScoredPair,
+) -> SynergyPair {
+    let en = &candidates[s.en_idx];
+    let py = &candidates[s.py_idx];
+    let shared_tags: Vec<String> = en
+        .significant_tags
+        .intersection(&py.significant_tags)
+        .cloned()
+        .collect();
+    let shared_terms = materialize_domain_terms(s.shared_terms_mask);
+
+    let mut rationale_parts: Vec<String> = Vec::with_capacity(4);
     rationale_parts.push(format!(
         "{} [{}] enables {} -> {} [{}] pays it off",
         en.entity.name, en.entity.category, mechanic_id, py.entity.name, py.entity.category
     ));
-    if let Some(true) = direct_support_compatible {
+    if let Some(true) = s.direct_support_compatible {
         rationale_parts.push("direct support-gem compatible".to_string());
-    } else if blocked_direct_support {
+    } else if s.blocked_direct_support {
         rationale_parts.push(
             "cross-skill combo (support blocks mechanic on directly supported skill)".to_string(),
         );
-    } else if let Some(false) = direct_support_compatible {
+    } else if let Some(false) = s.direct_support_compatible {
         rationale_parts.push("cross-skill combo (support links to a separate skill)".to_string());
     }
     if !shared_tags.is_empty() {
-        rationale_parts.push(format!(
-            "shared tags: {}",
-            shared_tags
-                .iter()
-                .take(4)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        let preview: Vec<&str> = shared_tags.iter().take(4).map(String::as_str).collect();
+        rationale_parts.push(format!("shared tags: {}", preview.join(", ")));
     }
     if !shared_terms.is_empty() {
-        rationale_parts.push(format!(
-            "shared mechanics: {}",
-            shared_terms
-                .iter()
-                .take(4)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        let preview: Vec<&str> = shared_terms.iter().take(4).map(String::as_str).collect();
+        rationale_parts.push(format!("shared mechanics: {}", preview.join(", ")));
     }
 
-    let coverage_warning = if verified {
+    let coverage_warning = if s.verified {
         None
     } else {
         let mut sides = Vec::new();
@@ -288,19 +295,19 @@ fn build_synergy_pair(
         ))
     };
 
-    Some(SynergyPair {
+    SynergyPair {
         rank: 0,
         mechanic: mechanic_id.to_string(),
-        score: rounded_score,
-        verified,
+        score: s.score,
+        verified: s.verified,
         enabler: en.entity.clone(),
         payoff: py.entity.clone(),
         shared_tags,
         shared_terms,
-        direct_support_compatible,
+        direct_support_compatible: s.direct_support_compatible,
         rationale: rationale_parts.join("; "),
         coverage_warning,
-    })
+    }
 }
 
 fn check_gem_support_compatibility(en: &CandidateRecord, py: &CandidateRecord) -> Option<bool> {

@@ -1,36 +1,49 @@
 use std::collections::BTreeSet;
 
-use serde_json::Value as JsonValue;
-
 use crate::ingest::{
     clean_skilltree_stat_text, extract_overlay_unique_lines_from_raw, strip_leading_pob_tags,
 };
 
-pub(super) fn classify_entity_category(kind: &str, json_val: &JsonValue) -> &'static str {
+use super::conflicts::{UniqueEquipSlot, derive_unique_slot};
+pub(super) use super::lean_json::DOMAIN_TERMS;
+use super::lean_json::LeanEntityJson;
+use super::ranking::{EntityDedupKey, build_entity_dedup_key};
+
+pub(super) struct CachedEntityExtract {
+    pub(super) category: &'static str,
+    pub(super) name_lower: String,
+    pub(super) all_lines: Vec<String>,
+    pub(super) all_lines_lower: Vec<String>,
+    pub(super) tags: Vec<String>,
+    pub(super) tags_lower: Vec<String>,
+    pub(super) ascendancy_id: Option<String>,
+    pub(super) ascendancy_name: Option<String>,
+    pub(super) class_name: Option<String>,
+    pub(super) unique_slot: Option<UniqueEquipSlot>,
+    pub(super) skill_types: BTreeSet<String>,
+    pub(super) require_skill_types: Vec<String>,
+    pub(super) exclude_skill_types: Vec<String>,
+    pub(super) significant_tags: BTreeSet<String>,
+    pub(super) domain_terms_mask: u64,
+    pub(super) dedup_key: EntityDedupKey,
+}
+
+pub(super) fn classify_entity_category(kind: &str, raw: &LeanEntityJson) -> &'static str {
     match kind {
         "gem" => "gem",
         "support" => "support",
         "unique" => "unique",
         "passive" => {
-            let Some(obj) = json_val.as_object() else {
-                return "passive";
-            };
-            let is_keystone = json_bool(obj, "isKeystone");
-            let is_notable = json_bool(obj, "isNotable");
-            let is_mc_opt = json_bool(obj, "isMultipleChoiceOption");
-            let is_asc = obj
-                .get("ascendancyId")
-                .and_then(JsonValue::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if is_keystone {
+            let is_asc = raw.ascendancy_id.is_some();
+            if raw.is_keystone {
                 "keystone"
-            } else if is_asc && is_notable {
+            } else if is_asc && raw.is_notable {
                 "ascendancy_notable"
-            } else if is_asc && is_mc_opt {
+            } else if is_asc && raw.is_multiple_choice_option {
                 "ascendancy_option"
             } else if is_asc {
                 "ascendancy_passive"
-            } else if is_notable {
+            } else if raw.is_notable {
                 "notable"
             } else {
                 "passive"
@@ -54,130 +67,117 @@ pub(super) fn category_rank(cat: &str) -> u8 {
     }
 }
 
-fn push_unique_line(out: &mut Vec<String>, line: String) {
-    let trimmed = line.trim().to_string();
-    if !trimmed.is_empty() && !out.iter().any(|existing| existing == &trimmed) {
-        out.push(trimmed);
+fn push_unique_line(out: &mut Vec<String>, line: &str) {
+    let trimmed = line.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_string());
     }
 }
 
 fn push_split_lines(out: &mut Vec<String>, text: &str, strip_pob: bool) {
     for sub in text.lines() {
-        let cleaned = if strip_pob {
-            strip_leading_pob_tags(sub.trim())
+        if strip_pob {
+            let cleaned = strip_leading_pob_tags(sub.trim());
+            push_unique_line(out, &cleaned);
         } else {
-            sub.trim().to_string()
-        };
-        push_unique_line(out, cleaned);
+            push_unique_line(out, sub);
+        }
     }
 }
 
-pub(super) fn extract_entity_text_lines(
-    kind: &str,
-    name: &str,
-    json_val: &JsonValue,
-) -> Vec<String> {
-    let Some(obj) = json_val.as_object() else {
-        return Vec::new();
-    };
+fn extract_entity_text_lines(kind: &str, name: &str, raw: &LeanEntityJson) -> Vec<String> {
     let mut out = Vec::new();
-
     match kind {
         "gem" | "support" => {
-            if let Some(desc) = json_str(obj, "description") {
+            if let Some(desc) = raw.description.as_deref() {
                 push_split_lines(&mut out, desc, false);
             }
-            for desc in json_str_vec(obj, "additional_descriptions") {
-                push_split_lines(&mut out, &desc, false);
+            for desc in &raw.additional_descriptions {
+                push_split_lines(&mut out, desc, false);
             }
-            if let Some(stat_sets) = obj.get("stat_sets").and_then(JsonValue::as_array) {
-                for ss in stat_sets {
-                    if let Some(lines) = ss.get("described_lines").and_then(JsonValue::as_array) {
-                        for l in lines.iter().filter_map(JsonValue::as_str) {
-                            push_split_lines(&mut out, l, false);
-                        }
-                    }
+            for ss in &raw.stat_sets {
+                for l in &ss.described_lines {
+                    push_split_lines(&mut out, l, false);
                 }
             }
-            if out.is_empty() || obj.contains_key("_overlay") {
-                if let Some(body) = json_str(obj, "body") {
+            if out.is_empty() || raw.has_overlay {
+                if let Some(body) = raw.body.as_deref() {
                     push_split_lines(&mut out, body, true);
                 }
-                for l in json_str_vec(obj, "lines") {
-                    push_split_lines(&mut out, &l, true);
+                for l in &raw.lines {
+                    push_split_lines(&mut out, l, true);
                 }
             }
         }
         "unique" => {
-            for key in [
-                "buff_lines",
-                "enchant_lines",
-                "rune_lines",
-                "implicit_lines",
-                "explicit_lines",
+            for list in [
+                &raw.buff_lines,
+                &raw.enchant_lines,
+                &raw.rune_lines,
+                &raw.implicit_lines,
+                &raw.explicit_lines,
             ] {
-                for l in json_str_vec(obj, key) {
-                    push_split_lines(&mut out, &l, false);
+                for l in list {
+                    push_split_lines(&mut out, l, false);
                 }
             }
             if out.is_empty()
-                && let Some(raw) = json_str(obj, "raw")
+                && let Some(raw_text) = raw.raw.as_deref()
             {
                 let eff_name = if name.is_empty() {
-                    json_str(obj, "name").unwrap_or("")
+                    raw.name.as_deref().unwrap_or("")
                 } else {
                     name
                 };
-                let base_name = json_str(obj, "base_name");
-                let (imp, exp) = extract_overlay_unique_lines_from_raw(raw, eff_name, base_name);
+                let (imp, exp) = extract_overlay_unique_lines_from_raw(
+                    raw_text,
+                    eff_name,
+                    raw.base_name.as_deref(),
+                );
                 for l in imp.into_iter().chain(exp) {
                     push_split_lines(&mut out, &l, false);
                 }
             }
-            if out.is_empty() || obj.contains_key("_overlay") {
-                if let Some(body) = json_str(obj, "body") {
+            if out.is_empty() || raw.has_overlay {
+                if let Some(body) = raw.body.as_deref() {
                     push_split_lines(&mut out, body, true);
                 }
-                for l in json_str_vec(obj, "lines") {
-                    push_split_lines(&mut out, &l, true);
+                for l in &raw.lines {
+                    push_split_lines(&mut out, l, true);
                 }
-                for key in ["implicit", "stat"] {
-                    if let Some(s) = json_str(obj, key) {
-                        push_split_lines(&mut out, s, true);
-                    }
+                for s in [raw.implicit.as_deref(), raw.stat.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    push_split_lines(&mut out, s, true);
                 }
             }
         }
         "passive" => {
-            let clean = json_str_vec(obj, "clean_stats");
-            if !clean.is_empty() {
-                for l in clean {
-                    push_split_lines(&mut out, &l, false);
+            if !raw.clean_stats.is_empty() {
+                for l in &raw.clean_stats {
+                    push_split_lines(&mut out, l, false);
                 }
             } else {
-                for s in json_str_vec(obj, "stats") {
-                    let cleaned = clean_skilltree_stat_text(&s);
+                for s in &raw.stats {
+                    let cleaned = clean_skilltree_stat_text(s);
                     push_split_lines(&mut out, &cleaned, false);
                 }
             }
-            if out.is_empty()
-                && let Some(veffs) = obj.get("variantEffects").and_then(JsonValue::as_array)
-            {
-                for eff in veffs {
-                    if let Some(sarr) = eff.get("stats").and_then(JsonValue::as_array) {
-                        for st in sarr.iter().filter_map(JsonValue::as_str) {
-                            let cleaned = clean_skilltree_stat_text(st);
-                            push_split_lines(&mut out, &cleaned, false);
-                        }
+            if out.is_empty() {
+                for eff in &raw.variant_effects {
+                    for st in &eff.stats {
+                        let cleaned = clean_skilltree_stat_text(st);
+                        push_split_lines(&mut out, &cleaned, false);
                     }
                 }
             }
-            if out.is_empty() || obj.contains_key("_overlay") {
-                if let Some(body) = json_str(obj, "body") {
+            if out.is_empty() || raw.has_overlay {
+                if let Some(body) = raw.body.as_deref() {
                     push_split_lines(&mut out, body, true);
                 }
-                for l in json_str_vec(obj, "lines") {
-                    push_split_lines(&mut out, &l, true);
+                for l in &raw.lines {
+                    push_split_lines(&mut out, l, true);
                 }
             }
         }
@@ -186,40 +186,47 @@ pub(super) fn extract_entity_text_lines(
     out
 }
 
-pub(super) fn extract_entity_tags(kind: &str, scope: &str, json_val: &JsonValue) -> Vec<String> {
-    let Some(obj) = json_val.as_object() else {
-        return Vec::new();
-    };
+fn extract_entity_tags(
+    kind: &str,
+    scope: &str,
+    category: &'static str,
+    raw: &LeanEntityJson,
+) -> Vec<String> {
     let mut tags = Vec::new();
     let mut push_unique = |val: &str| {
         if !val.is_empty() && !tags.iter().any(|t| t == val) {
             tags.push(val.to_string());
         }
     };
-
     match kind {
         "gem" | "support" => {
-            for t in json_str_vec(obj, "tags") {
-                push_unique(&t);
+            for t in &raw.tags {
+                push_unique(t);
             }
         }
         "unique" => {
-            for key in ["category", "item_type", "base_name", "league"] {
-                if let Some(v) = json_str(obj, key) {
-                    push_unique(v);
-                }
+            for v in [
+                raw.category.as_deref(),
+                raw.item_type.as_deref(),
+                raw.base_name.as_deref(),
+                raw.league.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                push_unique(v);
             }
-            for t in json_str_vec(obj, "tags") {
-                push_unique(&t);
+            for t in &raw.tags {
+                push_unique(t);
             }
         }
         "passive" => {
-            push_unique(classify_entity_category(kind, json_val));
-            if let Some(aid) = json_str(obj, "ascendancyId") {
+            push_unique(category);
+            if let Some(aid) = raw.ascendancy_id.as_deref() {
                 push_unique("ascendancy");
                 push_unique(aid);
             }
-            if let Some(aname) = json_str(obj, "ascendancy_name") {
+            if let Some(aname) = raw.ascendancy_name.as_deref() {
                 push_unique(aname);
             }
             if !scope.is_empty() {
@@ -228,17 +235,17 @@ pub(super) fn extract_entity_tags(kind: &str, scope: &str, json_val: &JsonValue)
         }
         _ => {}
     }
-    if obj.contains_key("_overlay") {
-        for t in json_str_vec(obj, "tags") {
-            push_unique(&t);
+    if raw.has_overlay {
+        for t in &raw.tags {
+            push_unique(t);
         }
         push_unique("overlay");
     }
     tags
 }
 
-pub(super) fn collect_significant_tags(
-    tags: &[String],
+fn collect_significant_tags_lower(
+    tags_lower: &[String],
     skill_types: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     const BOILERPLATE: &[&str] = &[
@@ -262,150 +269,144 @@ pub(super) fn collect_significant_tags(
         "ascendancy_passive",
     ];
     let mut out = BTreeSet::new();
-    for t in tags {
-        let low = t.to_ascii_lowercase();
+    for low in tags_lower {
         if !BOILERPLATE.contains(&low.as_str()) {
-            out.insert(low);
+            out.insert(low.clone());
         }
     }
+    const SIGNIFICANT_TYPES: &[&str] = &[
+        "attack",
+        "spell",
+        "melee",
+        "projectile",
+        "area",
+        "fire",
+        "cold",
+        "lightning",
+        "chaos",
+        "physical",
+        "minion",
+        "totem",
+        "curse",
+        "trap",
+        "grenade",
+        "warcry",
+        "shapeshift",
+        "strike",
+        "slam",
+        "bow",
+        "crossbow",
+        "spear",
+        "sword",
+        "quarterstaff",
+        "shield",
+    ];
     for st in skill_types {
         let low = st.to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "attack"
-                | "spell"
-                | "melee"
-                | "projectile"
-                | "area"
-                | "fire"
-                | "cold"
-                | "lightning"
-                | "chaos"
-                | "physical"
-                | "minion"
-                | "totem"
-                | "curse"
-                | "trap"
-                | "grenade"
-                | "warcry"
-                | "shapeshift"
-                | "strike"
-                | "slam"
-                | "bow"
-                | "crossbow"
-                | "spear"
-                | "sword"
-                | "quarterstaff"
-                | "shield"
-        ) {
+        if SIGNIFICANT_TYPES.contains(&low.as_str()) {
             out.insert(low);
         }
     }
     out
 }
 
-pub(super) fn collect_domain_terms(
-    name: &str,
-    lines: &[String],
-    tags: &[String],
-) -> BTreeSet<String> {
-    const DOMAIN_TERMS: &[(&str, &[&str])] = &[
-        ("physical", &["physical"]),
-        ("fire", &["fire", "ignite", "flammability", "burning"]),
-        ("cold", &["cold", "freeze", "frozen", "chill", "shatter"]),
-        ("lightning", &["lightning", "shock", "electrocute"]),
-        ("chaos", &["chaos", "poison", "wither"]),
-        ("bleeding", &["bleed", "blood loss", "incision"]),
-        ("poison", &["poison"]),
-        ("ignite", &["ignite", "ignited", "flammability"]),
-        ("freeze", &["freeze", "frozen", "shatter"]),
-        ("shock", &["shock"]),
-        ("electrocute", &["electrocut"]),
-        (
-            "armour_break",
-            &[
-                "broken armour",
-                "break armour",
-                "breaks armour",
-                "armour break",
-            ],
-        ),
-        ("pin", &["pinning", "pinned", "pin buildup"]),
-        ("stun", &["stun"]),
-        ("critical", &["critical"]),
-        ("frenzy_charge", &["frenzy charge"]),
-        ("power_charge", &["power charge"]),
-        ("endurance_charge", &["endurance charge"]),
-        ("rage", &["rage"]),
-        ("thorns", &["thorns", "retaliat"]),
-        ("curse", &["curse"]),
-        ("wither", &["wither"]),
-        ("exposure", &["exposure"]),
-        ("remnant", &["remnant", "infusion"]),
-        ("corpse", &["corpse"]),
-        ("minion", &["minion", "companion"]),
-        ("totem", &["totem"]),
-        ("presence", &["presence"]),
-        ("block", &["block", "parr"]),
-        ("charm", &["charm"]),
-        ("flask", &["flask"]),
-        ("stealth", &["stealth", "ambush"]),
-        ("impale", &["impal"]),
-        ("blind", &["blind"]),
-        ("attack", &["attack"]),
-        ("spell", &["spell"]),
-        ("melee", &["melee", "strike", "slam"]),
-        (
-            "projectile",
-            &["projectile", "bow", "crossbow", "spear", "bolt", "arrow"],
-        ),
-        ("energy_shield", &["energy shield"]),
-        ("life", &["maximum life", "life flask", "life leech"]),
-        ("mana", &["maximum mana", "mana flask"]),
-    ];
-
-    let mut blob = name.to_ascii_lowercase();
+pub(super) fn collect_domain_terms_mask(
+    name_lower: &str,
+    lines_lower: &[String],
+    tags_lower: &[String],
+) -> u64 {
+    let cap = name_lower.len()
+        + 1
+        + tags_lower.iter().map(|t| t.len() + 1).sum::<usize>()
+        + lines_lower.iter().map(|l| l.len() + 1).sum::<usize>();
+    let mut blob = String::with_capacity(cap);
+    blob.push_str(name_lower);
     blob.push(' ');
-    for t in tags {
-        blob.push_str(&t.to_ascii_lowercase());
+    for t in tags_lower {
+        blob.push_str(t);
         blob.push(' ');
     }
-    for l in lines {
-        blob.push_str(&l.to_ascii_lowercase());
+    for l in lines_lower {
+        blob.push_str(l);
         blob.push(' ');
     }
 
-    let mut out = BTreeSet::new();
-    for &(canonical, needles) in DOMAIN_TERMS {
+    let mut mask = 0u64;
+    for (idx, &(_, needles)) in DOMAIN_TERMS.iter().enumerate() {
         if needles.iter().any(|n| blob.contains(n)) {
-            out.insert(canonical.to_string());
+            mask |= 1u64 << idx;
         }
+    }
+    mask
+}
+
+pub(super) fn materialize_domain_terms(mut mask: u64) -> Vec<String> {
+    let mut out = Vec::with_capacity(mask.count_ones() as usize);
+    while mask != 0 {
+        let bit = mask.trailing_zeros() as usize;
+        out.push(DOMAIN_TERMS[bit].0.to_string());
+        mask &= mask - 1;
     }
     out
 }
 
-pub(super) fn json_bool(obj: &serde_json::Map<String, JsonValue>, key: &str) -> bool {
-    obj.get(key).and_then(JsonValue::as_bool).unwrap_or(false)
-}
+pub(super) fn extract_cached_entity(
+    kind: &str,
+    name: &str,
+    scope: &str,
+    raw: LeanEntityJson,
+) -> CachedEntityExtract {
+    let category = classify_entity_category(kind, &raw);
+    let all_lines = extract_entity_text_lines(kind, name, &raw);
+    let all_lines_lower: Vec<String> = all_lines.iter().map(|l| l.to_ascii_lowercase()).collect();
+    let tags = extract_entity_tags(kind, scope, category, &raw);
+    let tags_lower: Vec<String> = tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let name_lower = name.to_ascii_lowercase();
+    let unique_slot = if kind == "unique" {
+        derive_unique_slot(
+            raw.item_type.as_deref(),
+            raw.category.as_deref(),
+            raw.base_name.as_deref(),
+        )
+    } else {
+        None
+    };
+    let dedup_key = build_entity_dedup_key(
+        kind,
+        name,
+        if kind == "support" {
+            raw.gem_family.as_deref()
+        } else {
+            None
+        },
+    );
+    let class_name = raw.ascendancy_class.or(raw.scope_class).or_else(|| {
+        if kind == "passive" && !scope.is_empty() && raw.ascendancy_id.is_none() {
+            Some(scope.to_string())
+        } else {
+            None
+        }
+    });
+    let skill_types: BTreeSet<String> = raw.skill_types.into_iter().collect();
+    let significant_tags = collect_significant_tags_lower(&tags_lower, &skill_types);
+    let domain_terms_mask = collect_domain_terms_mask(&name_lower, &all_lines_lower, &tags_lower);
 
-pub(super) fn json_str<'a>(
-    obj: &'a serde_json::Map<String, JsonValue>,
-    key: &str,
-) -> Option<&'a str> {
-    obj.get(key)
-        .and_then(JsonValue::as_str)
-        .filter(|s| !s.is_empty())
-}
-
-pub(super) fn json_str_vec(obj: &serde_json::Map<String, JsonValue>, key: &str) -> Vec<String> {
-    obj.get(key)
-        .and_then(JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(JsonValue::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    CachedEntityExtract {
+        category,
+        name_lower,
+        all_lines,
+        all_lines_lower,
+        tags,
+        tags_lower,
+        ascendancy_id: raw.ascendancy_id,
+        ascendancy_name: raw.ascendancy_name,
+        class_name,
+        unique_slot,
+        skill_types,
+        require_skill_types: raw.require_skill_types,
+        exclude_skill_types: raw.exclude_skill_types,
+        significant_tags,
+        domain_terms_mask,
+        dedup_key,
+    }
 }

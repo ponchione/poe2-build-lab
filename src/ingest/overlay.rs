@@ -10,7 +10,7 @@ use serde_json::Value as JsonValue;
 use crate::db::VALID_ENTITY_KINDS;
 
 use super::overlay_enrich::{derive_overlay_body, enrich_overlay_payload};
-use super::types::OverlaySummary;
+use super::types::{IngestTally, OverlaySummary};
 use super::util::sha256_hex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,9 +208,8 @@ pub(super) fn apply_overlay(
     overlay: &OverlayFile,
     overlay_path: &str,
     overlay_sha256: &str,
+    tally: &mut IngestTally,
 ) -> Result<OverlaySummary> {
-    overlay.validate()?;
-
     let upstream_matches: Vec<bool> = {
         let mut exists_stmt = conn.prepare(
             "SELECT EXISTS(\
@@ -267,6 +266,7 @@ pub(super) fn apply_overlay(
             &ent.scope,
             &payload_str
         ])?;
+        tally.record_entity(&ent.kind);
 
         for cov in &ent.coverage {
             cov_stmt.execute(params![
@@ -276,6 +276,7 @@ pub(super) fn apply_overlay(
                 &cov.line,
                 &cov.status
             ])?;
+            tally.record_coverage(&ent.kind, &cov.status);
         }
 
         let mut tags: Vec<String> = Vec::new();
@@ -319,6 +320,7 @@ pub(super) fn apply_overlay(
         fts_stmt.execute(params![
             &ent.kind, &ent.id, &ent.scope, &ent.name, &tags_str, &body_str
         ])?;
+        tally.record_fts();
         applied += 1;
     }
 

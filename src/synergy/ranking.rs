@@ -1,14 +1,43 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use crate::db::CoverageOverallStatus;
 
 use super::extract::category_rank;
 use super::types::{
-    CandidateRecord, EntityKey, ExcludedEntityRef, FilteredUnverifiedSummary, SynergyPair,
+    CandidateRecord, ExcludedEntityRef, FilteredUnverifiedSummary, ScoredPair, SynergyPair,
 };
 
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub(super) struct EntityDedupKey(String, String, String);
+
+pub(super) fn build_entity_dedup_key(
+    kind: &str,
+    name: &str,
+    gem_family: Option<&str>,
+) -> EntityDedupKey {
+    if kind == "support"
+        && let Some(fam) = gem_family
+        && !fam.is_empty()
+    {
+        return EntityDedupKey(
+            kind.to_string(),
+            fam.to_ascii_lowercase(),
+            strip_roman_tier(name).to_ascii_lowercase(),
+        );
+    }
+    EntityDedupKey(kind.to_string(), String::new(), name.to_ascii_lowercase())
+}
+
+fn strip_roman_tier(name: &str) -> &str {
+    let trimmed = name.trim();
+    for suffix in [" I", " II", " III", " IV", " V"] {
+        if let Some(stem) = trimmed.strip_suffix(suffix) {
+            return stem;
+        }
+    }
+    trimmed
+}
 
 pub(super) fn compare_side_candidates(
     a: &CandidateRecord,
@@ -41,8 +70,9 @@ pub(super) fn select_side_candidates(
     max_verified: usize,
     max_unverified: usize,
 ) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut seen_dedup: BTreeSet<EntityDedupKey> = BTreeSet::new();
+    let mut out = Vec::with_capacity((max_verified + max_unverified).min(sorted_indices.len()));
+    let mut seen_dedup: HashSet<&EntityDedupKey> =
+        HashSet::with_capacity((max_verified + max_unverified).min(sorted_indices.len()));
     let mut verified_taken = 0usize;
     let mut unverified_taken = 0usize;
 
@@ -55,7 +85,7 @@ pub(super) fn select_side_candidates(
         if !is_full && unverified_taken >= max_unverified {
             continue;
         }
-        if !seen_dedup.insert(entity_dedup_key(c)) {
+        if !seen_dedup.insert(&c.dedup_key) {
             continue;
         }
         out.push(idx);
@@ -68,32 +98,24 @@ pub(super) fn select_side_candidates(
     out
 }
 
-pub(super) fn entity_dedup_key(c: &CandidateRecord) -> EntityDedupKey {
-    if c.entity.kind == "support"
-        && let Some(ref fam) = c.gem_family
-        && !fam.is_empty()
-    {
-        return EntityDedupKey(
-            c.entity.kind.clone(),
-            fam.to_ascii_lowercase(),
-            strip_roman_tier(&c.entity.name).to_ascii_lowercase(),
-        );
-    }
-    EntityDedupKey(
-        c.entity.kind.clone(),
-        String::new(),
-        c.entity.name.to_ascii_lowercase(),
-    )
-}
-
-fn strip_roman_tier(name: &str) -> &str {
-    let trimmed = name.trim();
-    for suffix in [" I", " II", " III", " IV", " V"] {
-        if let Some(stem) = trimmed.strip_suffix(suffix) {
-            return stem;
-        }
-    }
-    trimmed
+pub(super) fn compare_scored_pairs(
+    candidates: &[CandidateRecord],
+    a: &ScoredPair,
+    b: &ScoredPair,
+) -> std::cmp::Ordering {
+    let en_a = &candidates[a.en_idx].entity;
+    let en_b = &candidates[b.en_idx].entity;
+    let py_a = &candidates[a.py_idx].entity;
+    let py_b = &candidates[b.py_idx].entity;
+    b.verified
+        .cmp(&a.verified)
+        .then_with(|| b.score.total_cmp(&a.score))
+        .then_with(|| en_a.kind.cmp(&en_b.kind))
+        .then_with(|| en_a.id.cmp(&en_b.id))
+        .then_with(|| en_a.scope.cmp(&en_b.scope))
+        .then_with(|| py_a.kind.cmp(&py_b.kind))
+        .then_with(|| py_a.id.cmp(&py_b.id))
+        .then_with(|| py_a.scope.cmp(&py_b.scope))
 }
 
 pub(super) fn compare_pairs(a: &SynergyPair, b: &SynergyPair) -> std::cmp::Ordering {
@@ -109,41 +131,23 @@ pub(super) fn compare_pairs(a: &SynergyPair, b: &SynergyPair) -> std::cmp::Order
         .then_with(|| a.payoff.scope.cmp(&b.payoff.scope))
 }
 
-/// Selects up to `limit` diverse pairs within one bucket (preserving input priority order).
-fn fill_diverse_bucket(
-    bucket: Vec<SynergyPair>,
+fn fill_diverse_scored_bucket(
+    bucket: &[ScoredPair],
     limit: usize,
     max_per_entity: usize,
-    max_per_mechanic: Option<usize>,
-    selected: &mut Vec<SynergyPair>,
-    entity_counts: &mut HashMap<EntityKey, usize>,
-    mech_counts: &mut HashMap<String, usize>,
+    selected: &mut Vec<ScoredPair>,
+    entity_counts: &mut HashMap<usize, usize>,
 ) {
-    let mut deferred = Vec::new();
-    for pair in bucket {
+    let mut deferred: Vec<ScoredPair> = Vec::new();
+    for &pair in bucket {
         if selected.len() >= limit {
             return;
         }
-        let ek = (
-            pair.enabler.kind.clone(),
-            pair.enabler.id.clone(),
-            pair.enabler.scope.clone(),
-        );
-        let pk = (
-            pair.payoff.kind.clone(),
-            pair.payoff.id.clone(),
-            pair.payoff.scope.clone(),
-        );
-        let ec = entity_counts.get(&ek).copied().unwrap_or(0);
-        let pc = entity_counts.get(&pk).copied().unwrap_or(0);
-        let mc_ok = max_per_mechanic
-            .is_none_or(|cap| mech_counts.get(&pair.mechanic).copied().unwrap_or(0) < cap);
-        if mc_ok && ec < max_per_entity && pc < max_per_entity {
-            if max_per_mechanic.is_some() {
-                *mech_counts.entry(pair.mechanic.clone()).or_insert(0) += 1;
-            }
-            *entity_counts.entry(ek).or_insert(0) += 1;
-            *entity_counts.entry(pk).or_insert(0) += 1;
+        let ec = entity_counts.get(&pair.en_idx).copied().unwrap_or(0);
+        let pc = entity_counts.get(&pair.py_idx).copied().unwrap_or(0);
+        if ec < max_per_entity && pc < max_per_entity {
+            *entity_counts.entry(pair.en_idx).or_insert(0) += 1;
+            *entity_counts.entry(pair.py_idx).or_insert(0) += 1;
             selected.push(pair);
         } else {
             deferred.push(pair);
@@ -157,40 +161,83 @@ fn fill_diverse_bucket(
     }
 }
 
-/// Selects up to `limit` pairs while preserving verified-first ordering and preventing any single
-/// entity from dominating the top results.
-pub(super) fn select_diverse_pairs(
-    sorted_pairs: Vec<SynergyPair>,
+/// Selects up to `limit` scored pairs while preserving verified-first ordering and preventing any
+/// single entity from dominating the top results.
+pub(super) fn select_diverse_scored(
+    sorted_pairs: &[ScoredPair],
     limit: usize,
     max_per_entity: usize,
-) -> Vec<SynergyPair> {
+) -> Vec<ScoredPair> {
     if limit == 0 || sorted_pairs.is_empty() {
         return Vec::new();
     }
-    let (verified_pairs, unverified_pairs): (Vec<_>, Vec<_>) =
-        sorted_pairs.into_iter().partition(|p| p.verified);
-    let mut selected = Vec::with_capacity(limit);
-    let mut entity_counts: HashMap<EntityKey, usize> = HashMap::new();
-    let mut mech_counts: HashMap<String, usize> = HashMap::new();
-    fill_diverse_bucket(
-        verified_pairs,
+    let split = sorted_pairs.partition_point(|p| p.verified);
+    let mut selected = Vec::with_capacity(limit.min(sorted_pairs.len()));
+    let mut entity_counts: HashMap<usize, usize> = HashMap::new();
+    fill_diverse_scored_bucket(
+        &sorted_pairs[..split],
         limit,
         max_per_entity,
-        None,
         &mut selected,
         &mut entity_counts,
-        &mut mech_counts,
     );
-    fill_diverse_bucket(
-        unverified_pairs,
+    fill_diverse_scored_bucket(
+        &sorted_pairs[split..],
         limit,
         max_per_entity,
-        None,
         &mut selected,
         &mut entity_counts,
-        &mut mech_counts,
     );
     selected
+}
+
+fn fill_diverse_cross_bucket<'a>(
+    pairs: &'a [SynergyPair],
+    range: Range<usize>,
+    limit: usize,
+    max_per_mechanic: usize,
+    selected: &mut Vec<usize>,
+    entity_counts: &mut HashMap<(&'a str, &'a str, &'a str), usize>,
+    mech_counts: &mut HashMap<&'a str, usize>,
+) {
+    const MAX_PER_ENTITY: usize = 2;
+    let mut deferred = Vec::new();
+    for idx in range {
+        if selected.len() >= limit {
+            return;
+        }
+        let pair = &pairs[idx];
+        let ek = (
+            pair.enabler.kind.as_str(),
+            pair.enabler.id.as_str(),
+            pair.enabler.scope.as_str(),
+        );
+        let pk = (
+            pair.payoff.kind.as_str(),
+            pair.payoff.id.as_str(),
+            pair.payoff.scope.as_str(),
+        );
+        let ec = entity_counts.get(&ek).copied().unwrap_or(0);
+        let pc = entity_counts.get(&pk).copied().unwrap_or(0);
+        let mc = mech_counts
+            .get(pair.mechanic.as_str())
+            .copied()
+            .unwrap_or(0);
+        if mc < max_per_mechanic && ec < MAX_PER_ENTITY && pc < MAX_PER_ENTITY {
+            *mech_counts.entry(pair.mechanic.as_str()).or_insert(0) += 1;
+            *entity_counts.entry(ek).or_insert(0) += 1;
+            *entity_counts.entry(pk).or_insert(0) += 1;
+            selected.push(idx);
+        } else {
+            deferred.push(idx);
+        }
+    }
+    for idx in deferred {
+        if selected.len() >= limit {
+            break;
+        }
+        selected.push(idx);
+    }
 }
 
 /// Selects up to `limit` pairs across multiple mechanics so the default overview stays diverse
@@ -202,31 +249,37 @@ pub(super) fn select_cross_mechanic_pairs(
     if limit == 0 || sorted_pairs.is_empty() {
         return Vec::new();
     }
-    let (verified_pairs, unverified_pairs): (Vec<_>, Vec<_>) =
-        sorted_pairs.into_iter().partition(|p| p.verified);
-    let mut selected = Vec::with_capacity(limit);
-    let mut mech_counts: HashMap<String, usize> = HashMap::new();
-    let mut entity_counts: HashMap<EntityKey, usize> = HashMap::new();
+    let split = sorted_pairs.partition_point(|p| p.verified);
     let max_per_mechanic = (limit / 6).clamp(2, 4);
-    fill_diverse_bucket(
-        verified_pairs,
-        limit,
-        2,
-        Some(max_per_mechanic),
-        &mut selected,
-        &mut entity_counts,
-        &mut mech_counts,
-    );
-    fill_diverse_bucket(
-        unverified_pairs,
-        limit,
-        2,
-        Some(max_per_mechanic),
-        &mut selected,
-        &mut entity_counts,
-        &mut mech_counts,
-    );
-    selected
+    let selected_indices = {
+        let mut selected = Vec::with_capacity(limit.min(sorted_pairs.len()));
+        let mut mech_counts: HashMap<&str, usize> = HashMap::new();
+        let mut entity_counts: HashMap<(&str, &str, &str), usize> = HashMap::new();
+        fill_diverse_cross_bucket(
+            &sorted_pairs,
+            0..split,
+            limit,
+            max_per_mechanic,
+            &mut selected,
+            &mut entity_counts,
+            &mut mech_counts,
+        );
+        fill_diverse_cross_bucket(
+            &sorted_pairs,
+            split..sorted_pairs.len(),
+            limit,
+            max_per_mechanic,
+            &mut selected,
+            &mut entity_counts,
+            &mut mech_counts,
+        );
+        selected
+    };
+    let mut slots: Vec<Option<SynergyPair>> = sorted_pairs.into_iter().map(Some).collect();
+    selected_indices
+        .into_iter()
+        .filter_map(|idx| slots[idx].take())
+        .collect()
 }
 
 pub(super) fn summarize_excluded(

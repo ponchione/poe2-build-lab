@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::WorkspacePaths;
 
 use super::BuildSpecError;
+use super::visitors::{nested_u32_map_serde, u32_map_opt_serde, u32_map_serde};
 
 /// Canonical PoB2 / GGG PoE 2 v1.0 class metadata, sourced from
 /// `vendor/PathOfBuilding-PoE2/src/TreeData/1_0/tree.lua`.
@@ -92,7 +93,6 @@ pub const CLASSES_1_0: &[ClassInfo] = &[
 
 /// All 27 named PoE 2 v1.0 ascendancies from `TreeData/1_0/tree.lua`.
 pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
-    // Witch (integerId = 1)
     AscendancyInfo {
         class_name: "Witch",
         internal_id: "Witch1",
@@ -121,7 +121,6 @@ pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
         ascend_class_id: 4,
         start_node_id: 23710,
     },
-    // Ranger (integerId = 2)
     AscendancyInfo {
         class_name: "Ranger",
         internal_id: "Ranger1",
@@ -136,7 +135,6 @@ pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
         ascend_class_id: 2,
         start_node_id: 1583,
     },
-    // Duelist (integerId = 3)
     AscendancyInfo {
         class_name: "Duelist",
         internal_id: "Duelist1",
@@ -151,7 +149,6 @@ pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
         ascend_class_id: 2,
         start_node_id: 39383,
     },
-    // Shadow (integerId = 4)
     AscendancyInfo {
         class_name: "Shadow",
         internal_id: "Shadow1",
@@ -166,7 +163,6 @@ pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
         ascend_class_id: 2,
         start_node_id: 45406,
     },
-    // Warrior (integerId = 6)
     AscendancyInfo {
         class_name: "Warrior",
         internal_id: "Warrior1",
@@ -188,7 +184,6 @@ pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
         ascend_class_id: 3,
         start_node_id: 5852,
     },
-    // Sorceress (integerId = 7)
     AscendancyInfo {
         class_name: "Sorceress",
         internal_id: "Sorceress1",
@@ -210,7 +205,6 @@ pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
         ascend_class_id: 3,
         start_node_id: 8305,
     },
-    // Huntress (integerId = 8)
     AscendancyInfo {
         class_name: "Huntress",
         internal_id: "Huntress1",
@@ -232,7 +226,6 @@ pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
         ascend_class_id: 3,
         start_node_id: 36365,
     },
-    // Mercenary (integerId = 9)
     AscendancyInfo {
         class_name: "Mercenary",
         internal_id: "Mercenary1",
@@ -254,7 +247,6 @@ pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
         ascend_class_id: 3,
         start_node_id: 55536,
     },
-    // Monk (integerId = 10)
     AscendancyInfo {
         class_name: "Monk",
         internal_id: "Monk1",
@@ -276,7 +268,6 @@ pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
         ascend_class_id: 3,
         start_node_id: 74,
     },
-    // Druid (integerId = 11)
     AscendancyInfo {
         class_name: "Druid",
         internal_id: "Druid1",
@@ -452,6 +443,58 @@ impl MilestoneContext {
             }
         }
         Ok(default_milestone())
+    }
+
+    pub(crate) fn resolve_effective_for_workspace(
+        explicit_milestone: Option<&str>,
+        spec_milestone: Option<&str>,
+        is_xml_or_code: bool,
+        paths: Option<&WorkspacePaths>,
+    ) -> Result<(String, Self), BuildSpecError> {
+        let ws_file = if let Some(ws) = paths {
+            let profile_path = ws.root.join("profiles").join("milestones.toml");
+            if profile_path.is_file() {
+                Some(WorkspaceMilestonesToml::load(&profile_path)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let default_ms = ws_file
+            .as_ref()
+            .map(|f| f.default_milestone.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(default_milestone);
+
+        let effective = if is_xml_or_code {
+            explicit_milestone.unwrap_or(&default_ms).to_string()
+        } else {
+            explicit_milestone
+                .map(str::to_string)
+                .or_else(|| {
+                    spec_milestone
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or(default_ms)
+        };
+
+        let ctx = match ws_file {
+            Some(file) => file
+                .milestones
+                .get(&effective)
+                .ok_or_else(|| BuildSpecError::UnknownMilestone {
+                    milestone: effective.clone(),
+                })?
+                .to_context(&effective),
+            None => Self::for_milestone(&effective)?,
+        };
+
+        Ok((effective, ctx))
     }
 
     /// Iterator over all act-gated choice quest config keys from `Data/QuestRewards.lua`
@@ -911,7 +954,7 @@ pub struct UptimeClaim {
 }
 
 /// Typed PoB2 `<Config><ConfigSet><Input>` value.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum ConfigValue {
     Bool(bool),
@@ -1029,10 +1072,19 @@ impl BuildSpec {
         milestone: Option<&str>,
     ) -> Result<Self, BuildSpecError> {
         let mut spec = Self::from_file(base_path)?;
+        spec.apply_milestone_override_from_dir(base_path, milestone)?;
+        Ok(spec)
+    }
+
+    pub(crate) fn apply_milestone_override_from_dir(
+        &mut self,
+        base_path: &Path,
+        milestone: Option<&str>,
+    ) -> Result<(), BuildSpecError> {
         if let Some(m) = milestone {
             if let Some(parent) = base_path.parent() {
                 let stem = base_path.file_stem().and_then(|s| s.to_str());
-                let mut candidates = Vec::new();
+                let mut candidates = Vec::with_capacity(4);
                 if let Some(s) = stem.filter(|s| !s.is_empty()) {
                     candidates.push(parent.join(format!("{s}.{m}.toml")));
                     candidates.push(parent.join(format!("{s}.{m}.json")));
@@ -1043,12 +1095,12 @@ impl BuildSpec {
                 }
                 if let Some(override_path) = candidates.into_iter().find(|p| p.is_file()) {
                     let ov = BuildSpecOverride::from_file(&override_path)?;
-                    spec.apply_override(ov);
+                    self.apply_override(ov);
                 }
             }
-            spec.meta.milestone = m.to_string();
+            self.meta.milestone = m.to_string();
         }
-        Ok(spec)
+        Ok(())
     }
 
     /// Apply a partial milestone override onto this spec in place.
@@ -1229,157 +1281,4 @@ fn default_weapon_set() -> u8 {
 
 fn default_all_weapon_sets() -> Vec<u8> {
     vec![1, 2, 3]
-}
-
-/// Serde adapter for `BTreeMap<u32, V>` using decimal string keys so both TOML
-/// (`{ 26725 = "jewel-1" }`) and JSON (`{ "26725": "jewel-1" }`) deserialize cleanly.
-mod u32_map_serde {
-    use std::collections::BTreeMap;
-    use std::fmt;
-
-    use serde::de::{Deserializer, MapAccess, Visitor};
-    use serde::ser::{SerializeMap, Serializer};
-    use serde::{Deserialize, Serialize};
-
-    pub fn serialize<S, V>(map: &BTreeMap<u32, V>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        V: Serialize,
-    {
-        let mut ser_map = serializer.serialize_map(Some(map.len()))?;
-        for (k, v) in map {
-            ser_map.serialize_entry(&k.to_string(), v)?;
-        }
-        ser_map.end()
-    }
-
-    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<BTreeMap<u32, V>, D::Error>
-    where
-        D: Deserializer<'de>,
-        V: Deserialize<'de>,
-    {
-        struct U32MapVisitor<V>(std::marker::PhantomData<V>);
-
-        impl<'de, V: Deserialize<'de>> Visitor<'de> for U32MapVisitor<V> {
-            type Value = BTreeMap<u32, V>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a map with unsigned integer keys")
-            }
-
-            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut map = BTreeMap::new();
-                while let Some((k, v)) = access.next_entry::<String, V>()? {
-                    let parsed = k.parse::<u32>().map_err(|_| {
-                        serde::de::Error::custom(format!("expected u32 map key, got `{k}`"))
-                    })?;
-                    map.insert(parsed, v);
-                }
-                Ok(map)
-            }
-        }
-
-        deserializer.deserialize_map(U32MapVisitor(std::marker::PhantomData))
-    }
-}
-
-/// Optional wrapper around `u32_map_serde` for `Option<BTreeMap<u32, V>>` in override structs.
-mod u32_map_opt_serde {
-    use std::collections::BTreeMap;
-
-    use serde::de::Deserializer;
-    use serde::ser::Serializer;
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Deserialize)]
-    #[serde(transparent)]
-    #[serde(bound(deserialize = "V: Deserialize<'de>"))]
-    struct Wrapper<V>(#[serde(with = "super::u32_map_serde")] BTreeMap<u32, V>);
-
-    pub fn serialize<S, V>(
-        opt: &Option<BTreeMap<u32, V>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        V: Serialize,
-    {
-        match opt {
-            Some(map) => super::u32_map_serde::serialize(map, serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D, V>(
-        deserializer: D,
-    ) -> Result<Option<BTreeMap<u32, V>>, D::Error>
-    where
-        D: Deserializer<'de>,
-        V: Deserialize<'de>,
-    {
-        let opt = Option::<Wrapper<V>>::deserialize(deserializer)?;
-        Ok(opt.map(|w| w.0))
-    }
-}
-
-/// Serde adapter for `BTreeMap<String, BTreeMap<u32, u32>>` using decimal string inner keys
-/// so both TOML and JSON round-trip `MinionSkillIndexLookup` tables cleanly.
-mod nested_u32_map_serde {
-    use std::collections::BTreeMap;
-    use std::fmt;
-
-    use serde::de::{Deserializer, MapAccess, Visitor};
-    use serde::ser::{SerializeMap, Serializer};
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(transparent)]
-    struct InnerMap(#[serde(with = "super::u32_map_serde")] BTreeMap<u32, u32>);
-
-    pub fn serialize<S>(
-        map: &BTreeMap<String, BTreeMap<u32, u32>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut ser_map = serializer.serialize_map(Some(map.len()))?;
-        for (k, inner) in map {
-            ser_map.serialize_entry(k, &InnerMap(inner.clone()))?;
-        }
-        ser_map.end()
-    }
-
-    pub fn deserialize<'de, D>(
-        deserializer: D,
-    ) -> Result<BTreeMap<String, BTreeMap<u32, u32>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct OuterVisitor;
-
-        impl<'de> Visitor<'de> for OuterVisitor {
-            type Value = BTreeMap<String, BTreeMap<u32, u32>>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a map of grantedEffect names to u32->u32 maps")
-            }
-
-            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut out = BTreeMap::new();
-                while let Some((k, v)) = access.next_entry::<String, InnerMap>()? {
-                    out.insert(k, v.0);
-                }
-                Ok(out)
-            }
-        }
-
-        deserializer.deserialize_map(OuterVisitor)
-    }
 }

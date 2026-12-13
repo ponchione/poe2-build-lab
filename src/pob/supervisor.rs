@@ -1,12 +1,17 @@
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::config::WorkspacePaths;
 
 use super::protocol::{
-    DebugFaultKind, DeltaOverride, DeltaResult, EvalOutput, LoadResult, MutateOp, ValidSlotsResult,
-    WorkerBootInfo,
+    DebugFaultKind, DeltaOverride, DeltaRequestOptions, DeltaResult, EvalOutput,
+    EvalRequestOptions, LoadResult, MutateOp, ValidSlotsResult, WorkerBootInfo,
+};
+use super::recovery::{
+    hash_xml, is_poisoning_error, record_committed_mutation, reload_and_replay,
+    spawn_and_replay_replacement,
 };
 use super::{PobWorker, WorkerError};
 
@@ -25,33 +30,82 @@ pub struct PobSupervisor {
     boot_timeout: Duration,
     request_timeout: Duration,
     worker: Option<PobWorker>,
+    pending_boot: Option<JoinHandle<Result<PobWorker, WorkerError>>>,
     current_state_id: Option<u64>,
     last_base_xml: Option<String>,
+    cached_load: Option<(u64, LoadResult)>,
     committed_mutations: Vec<MutateOp>,
     restart_count: u64,
 }
 
 impl PobSupervisor {
+    fn from_parts(
+        paths: WorkspacePaths,
+        boot_timeout: Duration,
+        request_timeout: Duration,
+        worker: Option<PobWorker>,
+        pending_boot: Option<JoinHandle<Result<PobWorker, WorkerError>>>,
+    ) -> Self {
+        Self {
+            paths,
+            boot_timeout,
+            request_timeout,
+            worker,
+            pending_boot,
+            current_state_id: None,
+            last_base_xml: None,
+            cached_load: None,
+            committed_mutations: Vec::new(),
+            restart_count: 0,
+        }
+    }
+
     pub fn new(
         paths: WorkspacePaths,
         boot_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self, WorkerError> {
         let worker = PobWorker::spawn(&paths, boot_timeout)?;
-        Ok(Self {
+        Ok(Self::from_parts(
             paths,
             boot_timeout,
             request_timeout,
-            worker: Some(worker),
-            current_state_id: None,
-            last_base_xml: None,
-            committed_mutations: Vec::new(),
-            restart_count: 0,
-        })
+            Some(worker),
+            None,
+        ))
     }
 
     pub fn with_defaults(paths: WorkspacePaths) -> Result<Self, WorkerError> {
         Self::new(paths, DEFAULT_BOOT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+    }
+
+    /// Spawns the LuaJIT PoB2 worker on a background thread so callers (such as `poe2lab ui`)
+    /// can bind sockets immediately and transparently await readiness on the first RPC.
+    pub fn spawn_background(
+        paths: WorkspacePaths,
+        boot_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Self {
+        let spawn_paths = paths.clone();
+        let handle = thread::spawn(move || PobWorker::spawn(&spawn_paths, boot_timeout));
+        Self::from_parts(paths, boot_timeout, request_timeout, None, Some(handle))
+    }
+
+    pub fn spawn_background_with_defaults(paths: WorkspacePaths) -> Self {
+        Self::spawn_background(paths, DEFAULT_BOOT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.worker.is_some()
+            || self
+                .pending_boot
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished)
+    }
+
+    pub fn ensure_ready(&mut self) -> Result<&WorkerBootInfo, WorkerError> {
+        self.ensure_worker()?;
+        Ok(self.worker.as_ref().expect("worker ensured").boot_info())
     }
 
     pub fn set_request_timeout(&mut self, timeout: Duration) {
@@ -82,6 +136,24 @@ impl PobSupervisor {
         &self.committed_mutations
     }
 
+    /// Returns the cached verified [`LoadResult`] if `xml` is already loaded cleanly with zero
+    /// pending mutations; otherwise reloads via [`Self::load_xml`].
+    pub fn ensure_loaded_xml(&mut self, xml: &str) -> Result<LoadResult, WorkerError> {
+        if self.committed_mutations.is_empty()
+            && self.worker.is_some()
+            && self.current_state_id.is_some()
+        {
+            let xml_hash = hash_xml(xml);
+            if let Some((cached_hash, cached_result)) = &self.cached_load
+                && *cached_hash == xml_hash
+                && self.last_base_xml.as_deref() == Some(xml)
+            {
+                return Ok(cached_result.clone());
+            }
+        }
+        self.load_xml(xml)
+    }
+
     /// Loads a build XML and fails with [`WorkerError::AppliedStateMismatch`] if PoB2 silently
     /// dropped passives, left generic attributes unassigned, failed to resolve gems, or failed
     /// to equip items (§6.2).
@@ -95,7 +167,12 @@ impl PobSupervisor {
         self.load_xml_inner(xml, false)
     }
 
-    fn load_xml_inner(&mut self, xml: &str, enforce_match: bool) -> Result<LoadResult, WorkerError> {
+    fn load_xml_inner(
+        &mut self,
+        xml: &str,
+        enforce_match: bool,
+    ) -> Result<LoadResult, WorkerError> {
+        self.cached_load = None;
         self.ensure_worker()?;
         let timeout = self.request_timeout;
         let load_res = self
@@ -107,14 +184,13 @@ impl PobSupervisor {
         match load_res {
             Ok(result) => {
                 if enforce_match && result.applied_state.has_mismatches() {
-                    // Do not leave the rejected build active as current state; restore previous
-                    // base XML + committed mutations if we had one so subsequent requests remain clean.
-                    if let Some(prev_xml) = self.last_base_xml.clone() {
-                        let committed = self.committed_mutations.clone();
+                    if let (Some(worker), Some(prev_xml)) =
+                        (self.worker.as_mut(), self.last_base_xml.as_deref())
+                    {
                         match reload_and_replay(
-                            self.worker.as_mut().expect("worker present"),
-                            &prev_xml,
-                            &committed,
+                            worker,
+                            prev_xml,
+                            &self.committed_mutations,
                             timeout,
                         ) {
                             Ok(restored_state_id) => {
@@ -138,6 +214,9 @@ impl PobSupervisor {
                 self.current_state_id = Some(result.state_id);
                 self.last_base_xml = Some(xml.to_string());
                 self.committed_mutations.clear();
+                if enforce_match {
+                    self.cached_load = Some((hash_xml(xml), result.clone()));
+                }
                 Ok(result)
             }
             Err(err) => Err(self.poison_and_recover(format!("load failed: {err}"))),
@@ -151,21 +230,20 @@ impl PobSupervisor {
         weapon_set: Option<u8>,
         main_socket_group: Option<usize>,
     ) -> Result<EvalOutput, WorkerError> {
-        let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
-        self.ensure_worker()?;
-        let timeout = self.request_timeout;
-        let res = self.worker.as_mut().expect("worker ensured").eval(
-            state_id,
+        self.eval_with_options(
             weapon_set,
             main_socket_group,
-            timeout,
-        );
-        self.handle_non_mutating_result("eval", res)
+            &EvalRequestOptions::default(),
+        )
     }
 
-    /// Evaluates an ordered batch of Tier A calculator overrides against the currently loaded
-    /// state, returning one [`DeltaResult`] per override in request order.
-    pub fn delta(&mut self, overrides: &[DeltaOverride]) -> Result<Vec<DeltaResult>, WorkerError> {
+    /// Evaluates the currently loaded state with explicit payload projection options.
+    pub fn eval_with_options(
+        &mut self,
+        weapon_set: Option<u8>,
+        main_socket_group: Option<usize>,
+        opts: &EvalRequestOptions<'_>,
+    ) -> Result<EvalOutput, WorkerError> {
         let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
         self.ensure_worker()?;
         let timeout = self.request_timeout;
@@ -173,7 +251,30 @@ impl PobSupervisor {
             .worker
             .as_mut()
             .expect("worker ensured")
-            .delta(state_id, overrides, timeout);
+            .eval_with_options(state_id, weapon_set, main_socket_group, opts, timeout);
+        self.handle_non_mutating_result("eval", res)
+    }
+
+    /// Evaluates an ordered batch of Tier A calculator overrides against the currently loaded
+    /// state, returning one [`DeltaResult`] per override in request order.
+    pub fn delta(&mut self, overrides: &[DeltaOverride]) -> Result<Vec<DeltaResult>, WorkerError> {
+        self.delta_with_options(overrides, &DeltaRequestOptions::default())
+    }
+
+    /// Evaluates an ordered batch of Tier A calculator overrides with payload projection options.
+    pub fn delta_with_options(
+        &mut self,
+        overrides: &[DeltaOverride],
+        opts: &DeltaRequestOptions<'_>,
+    ) -> Result<Vec<DeltaResult>, WorkerError> {
+        let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
+        self.ensure_worker()?;
+        let timeout = self.request_timeout;
+        let res = self
+            .worker
+            .as_mut()
+            .expect("worker ensured")
+            .delta_with_options(state_id, overrides, opts, timeout);
         self.handle_non_mutating_result("delta", res)
             .map(|batch| batch.results)
     }
@@ -185,6 +286,7 @@ impl PobSupervisor {
     /// fresh one, and reloads the last base XML.
     pub fn mutate(&mut self, op: MutateOp) -> Result<LoadResult, WorkerError> {
         let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
+        self.cached_load = None;
         self.ensure_worker()?;
         let timeout = self.request_timeout;
         let res = self
@@ -249,29 +351,44 @@ impl PobSupervisor {
     ) -> Result<serde_json::Value, WorkerError> {
         self.ensure_worker()?;
         let timeout = self.request_timeout;
-        let params = serde_json::to_value(fault).expect("DebugFaultKind serialization cannot fail");
-        let res = self
-            .worker
-            .as_mut()
-            .expect("worker ensured")
-            .call("_debug_fault", params, timeout);
+        let res = self.worker.as_mut().expect("worker ensured").call_typed(
+            "_debug_fault",
+            &fault,
+            timeout,
+        );
         self.handle_non_mutating_result("_debug_fault", res)
     }
 
     pub fn shutdown(mut self) -> Result<(), WorkerError> {
+        if let Some(handle) = self.pending_boot.take()
+            && let Ok(Ok(worker)) = handle.join()
+        {
+            worker.shutdown()?;
+        }
         if let Some(worker) = self.worker.take() {
             worker.shutdown()?;
         }
         self.current_state_id = None;
+        self.cached_load = None;
         self.committed_mutations.clear();
         Ok(())
     }
 
     fn ensure_worker(&mut self) -> Result<(), WorkerError> {
-        if self.worker.is_none() {
-            let worker = PobWorker::spawn(&self.paths, self.boot_timeout)?;
-            self.worker = Some(worker);
+        if self.worker.is_some() {
+            return Ok(());
         }
+        if let Some(handle) = self.pending_boot.take() {
+            let worker = handle.join().map_err(|_| {
+                WorkerError::Io(std::io::Error::other(
+                    "background worker boot thread panicked",
+                ))
+            })??;
+            self.worker = Some(worker);
+            return Ok(());
+        }
+        let worker = PobWorker::spawn(&self.paths, self.boot_timeout)?;
+        self.worker = Some(worker);
         Ok(())
     }
 
@@ -291,123 +408,21 @@ impl PobSupervisor {
 
     fn poison_and_recover(&mut self, reason: String) -> WorkerError {
         warn!(reason = %reason, "poisoning PoB2 worker and restarting");
-
-        // Dropping PobWorker closes stdin, kills the process if alive, and waits on it.
         self.worker.take();
+        self.pending_boot.take();
         self.current_state_id = None;
-
-        match PobWorker::spawn(&self.paths, self.boot_timeout) {
-            Ok(mut new_worker) => {
-                self.restart_count += 1;
-                debug!(
-                    restart_count = self.restart_count,
-                    pid = new_worker.pid(),
-                    "spawned replacement PoB2 worker"
-                );
-                if let Some(base_xml) = self.last_base_xml.clone() {
-                    let reload_timeout = self.request_timeout.max(self.boot_timeout);
-                    let committed = self.committed_mutations.clone();
-                    match reload_and_replay(&mut new_worker, &base_xml, &committed, reload_timeout) {
-                        Ok(restored_state_id) => {
-                            self.current_state_id = Some(restored_state_id);
-                            self.worker = Some(new_worker);
-                            WorkerError::Poisoned {
-                                reason,
-                                recovered: true,
-                            }
-                        }
-                        Err(reload_err) => {
-                            self.worker = Some(new_worker);
-                            WorkerError::Poisoned {
-                                reason: format!(
-                                    "{reason}; worker restarted but committed state reload failed: {reload_err}"
-                                ),
-                                recovered: false,
-                            }
-                        }
-                    }
-                } else {
-                    self.worker = Some(new_worker);
-                    WorkerError::Poisoned {
-                        reason,
-                        recovered: true,
-                    }
-                }
-            }
-            Err(spawn_err) => WorkerError::Poisoned {
-                reason: format!("{reason}; worker restart failed: {spawn_err}"),
-                recovered: false,
-            },
-        }
-    }
-}
-
-fn record_committed_mutation(log: &mut Vec<MutateOp>, op: MutateOp) {
-    // Compact immediately-adjacent pure overwrites of the exact same target so hot loops
-    // (such as ranking 200+ supports in one slot) replay in O(1) while preserving exact order.
-    let replaces_last = match (log.last(), &op) {
-        (
-            Some(MutateOp::MoveNodeWeaponSet { node_id: prev_id, .. }),
-            MutateOp::MoveNodeWeaponSet { node_id, .. },
-        ) => prev_id == node_id,
-        (
-            Some(MutateOp::SetAttributeChoice { node_id: prev_id, .. }),
-            MutateOp::SetAttributeChoice { node_id, .. },
-        ) => prev_id == node_id,
-        (
-            Some(MutateOp::SwapGem {
-                group_index: prev_g,
-                gem_index: prev_i,
-                gem_id: Some(_),
-                ..
-            }),
-            MutateOp::SwapGem {
-                group_index,
-                gem_index,
-                gem_id: Some(_),
-                ..
-            },
-        ) => prev_g == group_index && prev_i == gem_index,
-        _ => false,
-    };
-    if replaces_last
-        && let Some(last) = log.last_mut()
-    {
-        *last = op;
-        return;
-    }
-    log.push(op);
-}
-
-fn reload_and_replay(
-    worker: &mut PobWorker,
-    base_xml: &str,
-    committed: &[MutateOp],
-    timeout: Duration,
-) -> Result<u64, WorkerError> {
-    let loaded = worker.load(base_xml, timeout)?;
-    let mut state_id = loaded.state_id;
-    for op in committed {
-        let res = worker.mutate(state_id, op, timeout)?;
-        if res.applied_state.has_mismatches() {
-            return Err(WorkerError::AppliedStateMismatch {
-                state_id: res.state_id,
-                report: Box::new(res.applied_state),
-            });
-        }
-        state_id = res.state_id;
-    }
-    Ok(state_id)
-}
-
-fn is_poisoning_error(err: &WorkerError) -> bool {
-    match err {
-        WorkerError::RequestTimeout { .. }
-        | WorkerError::Io(_)
-        | WorkerError::InvalidFrame { .. } => true,
-        WorkerError::Protocol { code, .. } => {
-            matches!(code.as_str(), "LUA_ERROR" | "POB_PROMPT_ERROR" | "ID_MISMATCH")
-        }
-        _ => false,
+        self.cached_load = None;
+        let (worker, state_id, err) = spawn_and_replay_replacement(
+            &self.paths,
+            self.boot_timeout,
+            self.request_timeout,
+            self.last_base_xml.as_deref(),
+            &self.committed_mutations,
+            &mut self.restart_count,
+            reason,
+        );
+        self.worker = worker;
+        self.current_state_id = state_id;
+        err
     }
 }

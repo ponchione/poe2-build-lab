@@ -12,7 +12,10 @@ use super::BuildSpecError;
 /// XML -> zlib deflate -> base64url (`+` -> `-`, `/` -> `_`, with `=` padding),
 /// matching `vendor/PathOfBuilding-PoE2/src/Classes/ImportTab.lua:136`.
 pub fn encode_share_code(xml: &str) -> Result<String, BuildSpecError> {
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    let mut encoder = ZlibEncoder::new(
+        Vec::with_capacity(xml.len() / 3 + 64),
+        Compression::default(),
+    );
     encoder
         .write_all(xml.as_bytes())
         .map_err(|e| BuildSpecError::ShareCodeEncode(format!("zlib deflate failed: {e}")))?;
@@ -26,15 +29,25 @@ pub fn encode_share_code(xml: &str) -> Result<String, BuildSpecError> {
 /// Accepts URL-safe (`-`/`_`) or standard (`+`/`/`) base64, padded or unpadded,
 /// with optional surrounding/embedded whitespace.
 pub fn decode_share_code(code: &str) -> Result<String, BuildSpecError> {
-    let normalized: String = code
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .map(|c| match c {
-            '+' => '-',
-            '/' => '_',
-            other => other,
-        })
-        .collect();
+    let mut owned = String::new();
+    let normalized: &str = if code
+        .bytes()
+        .all(|b| !b.is_ascii_whitespace() && b != b'+' && b != b'/')
+    {
+        code
+    } else {
+        owned.reserve(code.len());
+        for ch in code.chars() {
+            if !ch.is_ascii_whitespace() {
+                owned.push(match ch {
+                    '+' => '-',
+                    '/' => '_',
+                    other => other,
+                });
+            }
+        }
+        owned.as_str()
+    };
 
     if normalized.is_empty() {
         return Err(BuildSpecError::ShareCodeDecode(
@@ -56,11 +69,12 @@ pub fn decode_share_code(code: &str) -> Result<String, BuildSpecError> {
         .map_err(|e| BuildSpecError::ShareCodeDecode(format!("base64 decode failed: {e}")))?;
 
     let mut decoder = ZlibDecoder::new(compressed.as_slice());
-    let mut xml_bytes = Vec::new();
+    let mut xml_bytes = Vec::with_capacity(compressed.len().saturating_mul(4).max(256));
     decoder
         .read_to_end(&mut xml_bytes)
         .map_err(|e| BuildSpecError::ShareCodeDecode(format!("zlib inflate failed: {e}")))?;
 
-    String::from_utf8(xml_bytes)
-        .map_err(|e| BuildSpecError::ShareCodeDecode(format!("decoded XML is not valid UTF-8: {e}")))
+    String::from_utf8(xml_bytes).map_err(|e| {
+        BuildSpecError::ShareCodeDecode(format!("decoded XML is not valid UTF-8: {e}"))
+    })
 }

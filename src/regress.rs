@@ -9,7 +9,9 @@ use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
 
 use crate::config::WorkspacePaths;
-use crate::eval::{InputFormat, UpstreamPins, resolve_build_input_in_workspace};
+use crate::eval::{
+    InputFormat, UpstreamPins, resolve_build_input_in_workspace, try_resolve_raw_xml_fast,
+};
 use crate::pob::{EvalOutput, HelloFrame, OutputScalar, PobSupervisor, SkillDpsEntry};
 
 /// Relative tolerance for 6 significant figures (§7 Milestone 1 Parity).
@@ -341,37 +343,52 @@ pub fn values_match_6_sig_figs(actual: f64, expected: f64) -> bool {
 /// Extract embedded `<PlayerStat stat="..." value="..."/>` elements from `<Build>` inside a
 /// desktop or `SaveDB` PoB2 XML document.
 pub fn parse_embedded_player_stats(xml: &str) -> Result<BTreeMap<String, String>> {
-    parse_embedded_build_stats(xml, "PlayerStat")
+    parse_embedded_build_stats_inner(xml, true, false).map(|(player, _)| player)
 }
 
 /// Extract embedded `<MinionStat stat="..." value="..."/>` elements from `<Build>` inside a
 /// desktop or `SaveDB` PoB2 XML document (`Modules/Build.lua:1244-1253`).
 pub fn parse_embedded_minion_stats(xml: &str) -> Result<BTreeMap<String, String>> {
-    parse_embedded_build_stats(xml, "MinionStat")
+    parse_embedded_build_stats_inner(xml, false, true).map(|(_, minion)| minion)
 }
 
-fn parse_embedded_build_stats(xml: &str, stat_tag: &str) -> Result<BTreeMap<String, String>> {
+/// Extract both `<PlayerStat>` and `<MinionStat>` from `<Build>` in a single XML pass,
+/// stopping immediately once `</Build>` closes.
+pub fn parse_embedded_build_stats_both(
+    xml: &str,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+    parse_embedded_build_stats_inner(xml, true, true)
+}
+
+fn parse_embedded_build_stats_inner(
+    xml: &str,
+    want_player: bool,
+    want_minion: bool,
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
-    let mut stats = BTreeMap::new();
+    let mut player_stats = BTreeMap::new();
+    let mut minion_stats = BTreeMap::new();
     let mut in_build = false;
     let mut depth_in_build: usize = 0;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(256);
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
                 let name = e.name();
                 let tag = std::str::from_utf8(name.as_ref())
-                    .with_context(|| format!("invalid UTF-8 XML tag while reading {stat_tag}"))?;
+                    .context("invalid UTF-8 XML tag while reading embedded Build stats")?;
                 if tag == "Build" && !in_build {
                     in_build = true;
                     depth_in_build = 1;
                 } else if in_build {
                     depth_in_build += 1;
-                    if tag == stat_tag {
-                        extract_player_stat_attrs(e, &reader, &mut stats)?;
+                    if want_player && tag == "PlayerStat" {
+                        extract_player_stat_attrs(e, &reader, &mut player_stats)?;
+                    } else if want_minion && tag == "MinionStat" {
+                        extract_player_stat_attrs(e, &reader, &mut minion_stats)?;
                     }
                 }
             }
@@ -379,9 +396,11 @@ fn parse_embedded_build_stats(xml: &str, stat_tag: &str) -> Result<BTreeMap<Stri
                 if in_build {
                     let name = e.name();
                     let tag = std::str::from_utf8(name.as_ref())
-                        .with_context(|| format!("invalid UTF-8 XML tag while reading {stat_tag}"))?;
-                    if tag == stat_tag {
-                        extract_player_stat_attrs(e, &reader, &mut stats)?;
+                        .context("invalid UTF-8 XML tag while reading embedded Build stats")?;
+                    if want_player && tag == "PlayerStat" {
+                        extract_player_stat_attrs(e, &reader, &mut player_stats)?;
+                    } else if want_minion && tag == "MinionStat" {
+                        extract_player_stat_attrs(e, &reader, &mut minion_stats)?;
                     }
                 }
             }
@@ -389,20 +408,20 @@ fn parse_embedded_build_stats(xml: &str, stat_tag: &str) -> Result<BTreeMap<Stri
                 if in_build {
                     depth_in_build = depth_in_build.saturating_sub(1);
                     if depth_in_build == 0 {
-                        in_build = false;
+                        break;
                     }
                 }
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(err) => {
-                bail!("XML parse error while reading {stat_tag}: {err}");
+                bail!("XML parse error while reading embedded Build stats: {err}");
             }
         }
         buf.clear();
     }
 
-    Ok(stats)
+    Ok((player_stats, minion_stats))
 }
 
 fn extract_player_stat_attrs(
@@ -412,16 +431,25 @@ fn extract_player_stat_attrs(
 ) -> Result<()> {
     let mut stat_name: Option<String> = None;
     let mut stat_val: Option<String> = None;
+    let decoder = reader.decoder();
     for attr in e.attributes() {
         let attr = attr.context("failed to read PlayerStat XML attribute")?;
         let key = std::str::from_utf8(attr.key.as_ref()).context("invalid UTF-8 attr key")?;
-        let val = attr
-            .decode_and_unescape_value(reader.decoder())
-            .context("invalid PlayerStat attr value")?
-            .into_owned();
         match key {
-            "stat" => stat_name = Some(val),
-            "value" => stat_val = Some(val),
+            "stat" => {
+                stat_name = Some(
+                    attr.decode_and_unescape_value(decoder)
+                        .context("invalid PlayerStat attr value")?
+                        .into_owned(),
+                );
+            }
+            "value" => {
+                stat_val = Some(
+                    attr.decode_and_unescape_value(decoder)
+                        .context("invalid PlayerStat attr value")?
+                        .into_owned(),
+                );
+            }
             _ => {}
         }
     }
@@ -478,35 +506,37 @@ fn verify_stat_map_parity(
         if let Some(actual_scalar) = outputs.and_then(|m| m.get(stat)) {
             checked += 1;
             match actual_scalar {
-                OutputScalar::Number(actual_num) => match parse_lua_number(raw_expected) {
-                    Some(expected_num) => {
-                        if !values_match_6_sig_figs(*actual_num, expected_num) {
-                            let scale = actual_num.abs().max(expected_num.abs());
-                            let rel = if scale > 0.0 {
-                                Some((actual_num - expected_num).abs() / scale)
-                            } else {
-                                Some(0.0)
-                            };
-                            mismatches.push(PlayerStatMismatch {
-                                stat: stat.clone(),
-                                embedded_value: raw_expected.clone(),
-                                worker_value: Some(actual_num.to_string()),
-                                rel_delta: rel,
-                                reason: "numeric value differs beyond 6 significant figures"
-                                    .to_string(),
-                            });
+                OutputScalar::Number(actual_num) => {
+                    match parse_lua_number(raw_expected) {
+                        Some(expected_num) => {
+                            if !values_match_6_sig_figs(*actual_num, expected_num) {
+                                let scale = actual_num.abs().max(expected_num.abs());
+                                let rel = if scale > 0.0 {
+                                    Some((actual_num - expected_num).abs() / scale)
+                                } else {
+                                    Some(0.0)
+                                };
+                                mismatches.push(PlayerStatMismatch {
+                                    stat: stat.clone(),
+                                    embedded_value: raw_expected.clone(),
+                                    worker_value: Some(actual_num.to_string()),
+                                    rel_delta: rel,
+                                    reason: "numeric value differs beyond 6 significant figures"
+                                        .to_string(),
+                                });
+                            }
                         }
-                    }
-                    None => {
-                        mismatches.push(PlayerStatMismatch {
+                        None => {
+                            mismatches.push(PlayerStatMismatch {
                             stat: stat.clone(),
                             embedded_value: raw_expected.clone(),
                             worker_value: Some(actual_num.to_string()),
                             rel_delta: None,
                             reason: "embedded stat value is not numeric while worker output is numeric".to_string(),
                         });
+                        }
                     }
-                },
+                }
                 OutputScalar::Bool(actual_bool) => {
                     let expected_bool = raw_expected.eq_ignore_ascii_case("true");
                     if !raw_expected.eq_ignore_ascii_case("true")
@@ -603,7 +633,6 @@ fn parse_lua_number(raw: &str) -> Option<f64> {
 pub fn diff_snapshots(expected: &FixtureSnapshot, actual: &FixtureSnapshot) -> Vec<OutputDiff> {
     let mut diffs = Vec::new();
 
-    // 0. Evaluation context selectors (weapon_set, main_socket_group)
     if expected.weapon_set != actual.weapon_set {
         diffs.push(OutputDiff {
             key: "$weapon_set".to_string(),
@@ -623,7 +652,6 @@ pub fn diff_snapshots(expected: &FixtureSnapshot, actual: &FixtureSnapshot) -> V
         });
     }
 
-    // 1. Finite scalar outputs
     for (key, exp_val) in &expected.outputs {
         match actual.outputs.get(key) {
             None => {
@@ -665,7 +693,6 @@ pub fn diff_snapshots(expected: &FixtureSnapshot, actual: &FixtureSnapshot) -> V
         }
     }
 
-    // 2. Non-finite outputs
     for (key, exp_nf) in &expected.non_finite_outputs {
         match actual.non_finite_outputs.get(key) {
             Some(act_nf) if act_nf == exp_nf => {}
@@ -710,13 +737,11 @@ pub fn diff_snapshots(expected: &FixtureSnapshot, actual: &FixtureSnapshot) -> V
         }
     }
 
-    // 3. Per-skill FullDPS breakdown (`skill_dps`), checked whenever recorded in baseline.
     if let Some(exp_skills) = expected.skill_dps.as_deref() {
         let act_skills = actual.skill_dps.as_deref().unwrap_or(&[]);
         diff_skill_dps(exp_skills, act_skills, &mut diffs);
     }
 
-    // 4. Minion output scalars (`minion_outputs`).
     diff_minion_outputs(
         expected.minion_outputs.as_ref(),
         actual.minion_outputs.as_ref(),
@@ -908,7 +933,11 @@ fn diff_minion_outputs(
     }
 }
 
-fn compare_scalars(key: &str, expected: &OutputScalar, actual: &OutputScalar) -> Option<OutputDiff> {
+fn compare_scalars(
+    key: &str,
+    expected: &OutputScalar,
+    actual: &OutputScalar,
+) -> Option<OutputDiff> {
     match (expected, actual) {
         (OutputScalar::Number(e), OutputScalar::Number(a)) => {
             if values_match_6_sig_figs(*a, *e) {
@@ -1065,11 +1094,11 @@ fn evaluate_regression_fixture(
     let baseline_path = snapshots_dir.join(format!("{fixture_name}.json"));
     let baseline_path_str = baseline_path.display().to_string();
 
-    let resolved = match resolve_build_input_in_workspace(
-        &fixture_path.display().to_string(),
-        None,
-        Some(paths),
-    ) {
+    let fixture_str = fixture_path.display().to_string();
+    let resolved = match try_resolve_raw_xml_fast(&fixture_str).and_then(|opt| match opt {
+        Some(r) => Ok(r),
+        None => resolve_build_input_in_workspace(&fixture_str, None, Some(paths)),
+    }) {
         Ok(r) => r,
         Err(err) => {
             return FixtureRegressResult {
@@ -1132,14 +1161,14 @@ fn evaluate_regression_fixture(
         }
     };
     let eval_ms = eval_start.elapsed().as_millis() as u64;
+    let output_key_count = eval.outputs.len();
 
-    // If this fixture is XML containing embedded <PlayerStat> / <MinionStat>, verify 6-sig-fig parity!
-    let player_stat_parity = if resolved.format == InputFormat::Pob2Xml {
-        match parse_embedded_player_stats(&resolved.xml) {
-            Ok(embedded) if !embedded.is_empty() => {
-                Some(verify_player_stat_parity(&embedded, &eval))
-            }
-            Ok(_) => None,
+    let (player_stat_parity, minion_stat_parity) = if resolved.format == InputFormat::Pob2Xml {
+        match parse_embedded_build_stats_both(&resolved.xml) {
+            Ok((player_emb, minion_emb)) => (
+                (!player_emb.is_empty()).then(|| verify_player_stat_parity(&player_emb, &eval)),
+                (!minion_emb.is_empty()).then(|| verify_minion_stat_parity(&minion_emb, &eval)),
+            ),
             Err(err) => {
                 return FixtureRegressResult {
                     fixture: fixture_name,
@@ -1150,59 +1179,31 @@ fn evaluate_regression_fixture(
                     baseline_pob2_rev: None,
                     load_ms,
                     eval_ms,
-                    output_key_count: eval.outputs.len(),
+                    output_key_count,
                     diffs: Vec::new(),
                     player_stat_parity: None,
                     minion_stat_parity: None,
-                    error: Some(format!("failed to parse embedded PlayerStat: {err}")),
+                    error: Some(format!("failed to parse embedded Build stats: {err}")),
                 };
             }
         }
     } else {
-        None
-    };
-
-    let minion_stat_parity = if resolved.format == InputFormat::Pob2Xml {
-        match parse_embedded_minion_stats(&resolved.xml) {
-            Ok(embedded) if !embedded.is_empty() => {
-                Some(verify_minion_stat_parity(&embedded, &eval))
-            }
-            Ok(_) => None,
-            Err(err) => {
-                return FixtureRegressResult {
-                    fixture: fixture_name,
-                    input_format: Some(resolved.format),
-                    ok: false,
-                    baseline_path: baseline_path_str,
-                    baseline_status: BaselineStatus::Error,
-                    baseline_pob2_rev: None,
-                    load_ms,
-                    eval_ms,
-                    output_key_count: eval.outputs.len(),
-                    diffs: Vec::new(),
-                    player_stat_parity,
-                    minion_stat_parity: None,
-                    error: Some(format!("failed to parse embedded MinionStat: {err}")),
-                };
-            }
-        }
-    } else {
-        None
+        (None, None)
     };
 
     let current_snapshot = FixtureSnapshot {
         fixture: fixture_name.clone(),
         input_format: resolved.format,
-        milestone: resolved.milestone.clone(),
+        milestone: resolved.milestone,
         upstream: upstream.clone(),
         pob2_version: worker.pob2_version.clone(),
         tree_version: worker.tree_version.clone(),
         weapon_set: eval.weapon_set,
         main_socket_group: eval.main_socket_group,
-        outputs: eval.outputs.clone(),
-        non_finite_outputs: eval.non_finite_outputs.clone(),
-        skill_dps: Some(eval.skill_dps.clone()),
-        minion_outputs: eval.minion_outputs.clone(),
+        outputs: eval.outputs,
+        non_finite_outputs: eval.non_finite_outputs,
+        skill_dps: Some(eval.skill_dps),
+        minion_outputs: eval.minion_outputs,
         coverage_summary: CoverageSummary {
             total_passives: eval.coverage.total_passives,
             passive_issues: eval.coverage.passives.len(),
@@ -1211,7 +1212,7 @@ fn evaluate_regression_fixture(
             total_gems: eval.coverage.total_gems,
             gem_issues: eval.coverage.gems.len(),
         },
-        warnings: eval.warnings.clone(),
+        warnings: eval.warnings,
     };
 
     let player_parity_ok = player_stat_parity.as_ref().is_none_or(|p| p.ok);
@@ -1229,7 +1230,7 @@ fn evaluate_regression_fixture(
                 baseline_pob2_rev: None,
                 load_ms,
                 eval_ms,
-                output_key_count: eval.outputs.len(),
+                output_key_count,
                 diffs: Vec::new(),
                 player_stat_parity,
                 minion_stat_parity,
@@ -1245,7 +1246,7 @@ fn evaluate_regression_fixture(
             baseline_pob2_rev: Some(upstream.pob2_rev.clone()),
             load_ms,
             eval_ms,
-            output_key_count: eval.outputs.len(),
+            output_key_count,
             diffs: Vec::new(),
             player_stat_parity,
             minion_stat_parity,
@@ -1269,7 +1270,7 @@ fn evaluate_regression_fixture(
             baseline_pob2_rev: None,
             load_ms,
             eval_ms,
-            output_key_count: eval.outputs.len(),
+            output_key_count,
             diffs: Vec::new(),
             player_stat_parity,
             minion_stat_parity,
@@ -1292,7 +1293,7 @@ fn evaluate_regression_fixture(
                 baseline_pob2_rev: None,
                 load_ms,
                 eval_ms,
-                output_key_count: eval.outputs.len(),
+                output_key_count,
                 diffs: Vec::new(),
                 player_stat_parity,
                 minion_stat_parity,
@@ -1308,7 +1309,15 @@ fn evaluate_regression_fixture(
         BaselineStatus::Drifted
     };
     let ok = diffs.is_empty() && parity_ok;
-
+    let error = if ok {
+        None
+    } else if !player_parity_ok {
+        Some("embedded PlayerStat parity mismatch".to_string())
+    } else if !minion_parity_ok {
+        Some("embedded MinionStat parity mismatch".to_string())
+    } else {
+        Some("outputs drifted from recorded baseline snapshot".to_string())
+    };
     FixtureRegressResult {
         fixture: fixture_name,
         input_format: Some(resolved.format),
@@ -1318,19 +1327,11 @@ fn evaluate_regression_fixture(
         baseline_pob2_rev: Some(expected_snapshot.upstream.pob2_rev),
         load_ms,
         eval_ms,
-        output_key_count: eval.outputs.len(),
+        output_key_count,
         diffs,
         player_stat_parity,
         minion_stat_parity,
-        error: if ok {
-            None
-        } else if !player_parity_ok {
-            Some("embedded PlayerStat parity mismatch".to_string())
-        } else if !minion_parity_ok {
-            Some("embedded MinionStat parity mismatch".to_string())
-        } else {
-            Some("outputs drifted from recorded baseline snapshot".to_string())
-        },
+        error,
     }
 }
 
@@ -1341,8 +1342,7 @@ fn write_snapshot(path: &Path, snapshot: &FixtureSnapshot) -> Result<()> {
     }
     let json = serde_json::to_string_pretty(snapshot)?;
     fs::write(path, format!("{json}\n"))
-        .with_context(|| format!("failed to write snapshot {}", path.display()))?;
-    Ok(())
+        .with_context(|| format!("failed to write snapshot {}", path.display()))
 }
 
 fn read_snapshot(path: &Path) -> Result<FixtureSnapshot> {

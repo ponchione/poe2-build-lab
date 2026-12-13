@@ -1,6 +1,12 @@
 pub mod schema;
 pub mod share_code;
+#[cfg(test)]
+mod tests;
+mod visitors;
 pub mod xml;
+mod xml_attrs;
+mod xml_fmt;
+mod xml_skills;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +26,9 @@ pub use schema::{
     lookup_ascendancy_by_name, lookup_class, lookup_class_by_id,
 };
 pub use share_code::{decode_share_code, encode_share_code};
-pub use xml::{XmlRenderOptions, buildspec_to_xml, buildspec_to_xml_with_options, xml_to_buildspec};
+pub use xml::{
+    XmlRenderOptions, buildspec_to_xml, buildspec_to_xml_with_options, xml_to_buildspec,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,30 +95,15 @@ pub fn load_buildspec_input(
     let effective_paths = paths.or(discovered_paths.as_ref());
 
     let (source, format, mut spec, raw_xml) = load_raw_buildspec(trimmed, milestone)?;
-
-    let default_milestone = MilestoneContext::default_milestone_for_workspace(effective_paths)
-        .context("failed to resolve default milestone from profiles/milestones.toml")?;
     let is_xml_or_code = matches!(format, InputFormat::Pob2Xml | InputFormat::ShareCode);
-
-    let effective_milestone = if is_xml_or_code {
-        milestone.unwrap_or(&default_milestone).to_string()
-    } else {
-        milestone
-            .map(str::to_string)
-            .or_else(|| {
-                let m = spec.meta.milestone.trim();
-                if m.is_empty() {
-                    None
-                } else {
-                    Some(m.to_string())
-                }
-            })
-            .unwrap_or(default_milestone)
-    };
-
-    let milestone_context =
-        MilestoneContext::resolve_for_workspace(&effective_milestone, effective_paths)
-            .with_context(|| format!("invalid milestone `{effective_milestone}`"))?;
+    let (effective_milestone, milestone_context) =
+        MilestoneContext::resolve_effective_for_workspace(
+            milestone,
+            Some(spec.meta.milestone.as_str()),
+            is_xml_or_code,
+            effective_paths,
+        )
+        .context("failed to resolve milestone from profiles/milestones.toml")?;
 
     if is_xml_or_code {
         spec.meta.milestone = effective_milestone.clone();
@@ -169,8 +162,12 @@ fn load_raw_buildspec(
                     return Ok((source, InputFormat::Pob2Xml, spec, Some(raw)));
                 }
                 if raw_trimmed.starts_with('{') {
-                    let spec = BuildSpec::load_with_milestone(path, milestone)
+                    let mut spec = BuildSpec::from_json_str(&raw)
                         .with_context(|| format!("failed to parse JSON BuildSpec from {source}"))?;
+                    spec.apply_milestone_override_from_dir(path, milestone)
+                        .with_context(|| {
+                            format!("failed to apply milestone override for {source}")
+                        })?;
                     return Ok((source, InputFormat::BuildSpecJson, spec, None));
                 }
                 if let Ok(decoded_xml) = decode_share_code(raw_trimmed)
@@ -181,7 +178,11 @@ fn load_raw_buildspec(
                     })?;
                     return Ok((source, InputFormat::ShareCode, spec, Some(decoded_xml)));
                 }
-                if let Ok(spec) = BuildSpec::load_with_milestone(path, milestone) {
+                if let Ok(mut spec) = BuildSpec::from_toml_str(&raw) {
+                    spec.apply_milestone_override_from_dir(path, milestone)
+                        .with_context(|| {
+                            format!("failed to apply milestone override for {source}")
+                        })?;
                     return Ok((source, InputFormat::BuildSpecToml, spec, None));
                 }
                 bail!(
@@ -214,9 +215,7 @@ fn load_raw_buildspec(
         ));
     }
 
-    bail!(
-        "input `{trimmed}` is not an existing file and could not be decoded as a PoB2 share code"
-    )
+    bail!("input `{trimmed}` is not an existing file and could not be decoded as a PoB2 share code")
 }
 
 #[derive(Debug, Error)]
@@ -275,7 +274,9 @@ pub enum BuildSpecError {
     #[error("duplicate item key `{key}` in BuildSpec.items")]
     DuplicateItemKey { key: String },
 
-    #[error("duplicate item slot `{slot}` in BuildSpec.items (keys `{first_key}` and `{second_key}`)")]
+    #[error(
+        "duplicate item slot `{slot}` in BuildSpec.items (keys `{first_key}` and `{second_key}`)"
+    )]
     DuplicateItemSlot {
         slot: String,
         first_key: String,
@@ -285,7 +286,9 @@ pub enum BuildSpecError {
     #[error("jewel socket node {node_id} references unknown item key `{item_key}`")]
     UnknownJewelItemKey { node_id: u32, item_key: String },
 
-    #[error("gem entry has neither `id` nor `skill_id` (gems must be identified by PoB2 `gemId` or `skillId`, never by name alone)")]
+    #[error(
+        "gem entry has neither `id` nor `skill_id` (gems must be identified by PoB2 `gemId` or `skillId`, never by name alone)"
+    )]
     EmptyGemId,
 
     #[error("non-finite floating-point value `{value}` for config key `{name}`")]

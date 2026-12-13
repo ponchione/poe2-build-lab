@@ -10,7 +10,7 @@ use super::skilltree::{BasePassiveIndex, build_passive_tags, extract_clean_stats
 use super::skilltree_schema::{
     LuaTreeAscendancy, LuaTreeClass, LuaTreeDump, SkilltreeAscendancy, SkilltreeExport,
 };
-use super::types::PassiveCounts;
+use super::types::{IngestTally, PassiveCounts};
 
 pub(super) fn insert_overrides_and_ascendancies(
     conn: &Connection,
@@ -18,6 +18,7 @@ pub(super) fn insert_overrides_and_ascendancies(
     lua_tree: &LuaTreeDump,
     index: &BasePassiveIndex<'_>,
     counts: &mut PassiveCounts,
+    tally: &mut IngestTally,
 ) -> Result<(usize, usize)> {
     let mut pob_class_by_name: HashMap<&str, &LuaTreeClass> = HashMap::new();
     let mut pob_asc_by_internal: HashMap<&str, (&LuaTreeClass, &LuaTreeAscendancy)> =
@@ -99,6 +100,7 @@ pub(super) fn insert_overrides_and_ascendancies(
                         &line.line,
                         &line.status
                     ])?;
+                    tally.record_coverage("passive", &line.status);
                     match line.status.as_str() {
                         "full" => summary.full += 1,
                         "partial" => summary.partial += 1,
@@ -118,10 +120,11 @@ pub(super) fn insert_overrides_and_ascendancies(
                 );
             }
 
-            let payload = serde_json::to_string(&JsonValue::Object(merged_obj.clone()))?;
+            let payload = serde_json::to_string(&merged_obj)?;
             ent_stmt.execute(params![
                 "passive", target_str, &ov_name, &cls.name, &payload
             ])?;
+            tally.record_entity("passive");
 
             let tags_str = build_passive_tags(
                 &merged_obj,
@@ -133,6 +136,7 @@ pub(super) fn insert_overrides_and_ascendancies(
             fts_stmt.execute(params![
                 "passive", target_str, &cls.name, &ov_name, &tags_str, &body_str
             ])?;
+            tally.record_fts();
             counts.class_overrides += 1;
         }
 
@@ -197,6 +201,7 @@ pub(super) fn insert_overrides_and_ascendancies(
                             &line.line,
                             &line.status
                         ])?;
+                        tally.record_coverage("passive", &line.status);
                         match line.status.as_str() {
                             "full" => summary.full += 1,
                             "partial" => summary.partial += 1,
@@ -219,8 +224,9 @@ pub(super) fn insert_overrides_and_ascendancies(
                     );
                 }
 
-                let payload = serde_json::to_string(&JsonValue::Object(merged_obj.clone()))?;
+                let payload = serde_json::to_string(&merged_obj)?;
                 ent_stmt.execute(params!["passive", target_str, &ov_name, &asc.id, &payload])?;
+                tally.record_entity("passive");
 
                 let tags_str = build_passive_tags(
                     &merged_obj,
@@ -232,6 +238,7 @@ pub(super) fn insert_overrides_and_ascendancies(
                 fts_stmt.execute(params![
                     "passive", target_str, &asc.id, &ov_name, &tags_str, &body_str
                 ])?;
+                tally.record_fts();
                 counts.ascendancy_overrides += 1;
             }
 
@@ -316,6 +323,7 @@ pub(super) fn insert_overrides_and_ascendancies(
                 &cls.name,
                 &payload
             ])?;
+            tally.record_entity("ascendancy");
 
             let tags_str = format!("ascendancy {} {}", cls.name, asc.id);
             let body_str = format!("{} ascendancy for {}", asc_name, cls.name);
@@ -327,6 +335,7 @@ pub(super) fn insert_overrides_and_ascendancies(
                 &tags_str,
                 &body_str
             ])?;
+            tally.record_fts();
         }
     }
 

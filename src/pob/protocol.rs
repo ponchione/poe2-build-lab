@@ -17,7 +17,12 @@ pub struct WorkerBootInfo {
     pub rss_mb: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub use super::delta::{
+    DeltaBatchResponse, DeltaNodeAdd, DeltaOverride, DeltaRequestOptions, DeltaResult,
+    DeltaSwapGem, EvalRequestOptions,
+};
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum OutputScalar {
     Bool(bool),
@@ -48,7 +53,7 @@ impl OutputScalar {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ConfigValue {
     Bool(bool),
@@ -226,7 +231,10 @@ impl AppliedStateReport {
             parts.push(format!("dropped_passives={:?}", self.dropped_passives));
         }
         if !self.weapon_set_mismatches.is_empty() {
-            parts.push(format!("weapon_set_mismatches={:?}", self.weapon_set_mismatches));
+            parts.push(format!(
+                "weapon_set_mismatches={:?}",
+                self.weapon_set_mismatches
+            ));
         }
         if !self.illegal_weapon_set_nodes.is_empty() {
             parts.push(format!(
@@ -324,83 +332,6 @@ impl EvalOutput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeltaNodeAdd {
-    pub node_id: u32,
-    #[serde(default)]
-    pub alloc_mode: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attribute: Option<String>,
-}
-
-impl DeltaNodeAdd {
-    pub fn new(node_id: u32, alloc_mode: u8) -> Self {
-        Self {
-            node_id,
-            alloc_mode,
-            attribute: None,
-        }
-    }
-
-    pub fn global(node_id: u32) -> Self {
-        Self {
-            node_id,
-            alloc_mode: 0,
-            attribute: None,
-        }
-    }
-
-    pub fn with_attribute(node_id: u32, alloc_mode: u8, attribute: impl Into<String>) -> Self {
-        Self {
-            node_id,
-            alloc_mode,
-            attribute: Some(attribute.into()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct DeltaOverride {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub add_nodes: Option<Vec<DeltaNodeAdd>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remove_nodes: Option<Vec<u32>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rep_slot_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rep_item_raw: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub toggle_flask: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub toggle_charm: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub weapon_set: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub main_socket_group: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub use_full_dps: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skip_ehp: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conditions: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub extra_mods: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DeltaResult {
-    #[serde(default)]
-    pub outputs: BTreeMap<String, OutputScalar>,
-    #[serde(default)]
-    pub non_finite_outputs: BTreeMap<String, String>,
-    #[serde(default)]
-    pub skill_dps: Vec<SkillDpsEntry>,
-    pub minion_outputs: Option<BTreeMap<String, OutputScalar>>,
-    pub rep_item_coverage: Option<ItemCoverage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extra_mods_coverage: Option<ItemCoverage>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidSlotsResult {
     pub state_id: u64,
     pub item_name: String,
@@ -415,27 +346,6 @@ pub struct ValidSlotsResult {
     pub valid_slots: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_coverage: Option<ItemCoverage>,
-}
-
-impl DeltaResult {
-    pub fn get_f64(&self, key: &str) -> Option<f64> {
-        lookup_output_f64(&self.outputs, &self.non_finite_outputs, key)
-    }
-
-    pub fn get_bool(&self, key: &str) -> Option<bool> {
-        self.outputs.get(key).and_then(OutputScalar::as_bool)
-    }
-
-    pub fn get_str(&self, key: &str) -> Option<&str> {
-        self.outputs.get(key).and_then(OutputScalar::as_str)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DeltaBatchResponse {
-    pub state_id: u64,
-    #[serde(default)]
-    pub results: Vec<DeltaResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,7 +419,7 @@ pub enum DebugFaultKind {
     },
 }
 
-fn lookup_output_f64(
+pub(crate) fn lookup_output_f64(
     outputs: &BTreeMap<String, OutputScalar>,
     non_finite: &BTreeMap<String, String>,
     key: &str,

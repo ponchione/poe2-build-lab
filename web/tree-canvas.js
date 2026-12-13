@@ -7,14 +7,15 @@
 
 import {
   MILESTONE_LABELS, NODE_COLORS, buildEffectiveTreePayload, buildEvalPreviewRequest, cleanStatText,
-  computeLivePlannedDiff, computeOrbitArcGeometry, computeTreeBounds, escapeHtml, filterTreeNodes,
-  fitBoundsCamera, formatAnointRecipe, formatSignedDelta, formatUnlockConstraints, formatVerdictBadge,
-  getMilestoneViewState, getNodeVisualSpec, hitTestNode, resolveNodeAllocation, screenToWorld,
-  worldToScreen, zoomCameraAtPoint,
+  computeTreeBounds, escapeHtml, fitBoundsCamera, formatAnointRecipe, formatSignedDelta,
+  formatUnlockConstraints, formatVerdictBadge, getNodeVisualSpec, screenToWorld, zoomCameraAtPoint,
 } from './core.js';
 
-import { hitTestSpriteNode, resolveNodeSpriteDimensions } from './tree-sprite-spec.js';
-import { createTreeSpriteStore, drawVectorFallbackNode } from './tree-sprites.js';
+import {
+  buildDerivedAllocState, filterPreparedTreeNodes, prepareTreeGeometry, querySpatialHitNode,
+} from './tree-spatial.js';
+import { createTreeSpriteStore } from './tree-sprites.js';
+import { createTreeSceneRenderer } from './tree-scene.js';
 
 export function mountSkillTreeCanvas(container, {
   isOffline = false,
@@ -109,7 +110,7 @@ export function mountSkillTreeCanvas(container, {
 
   const stage = container.querySelector('.tree-stage');
   const canvas = container.querySelector('.tree-canvas');
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
 
   const btnCenterStart = container.querySelector('[data-action="center-start"]');
   const btnFitAlloc = container.querySelector('[data-action="fit-allocated"]');
@@ -142,10 +143,13 @@ export function mountSkillTreeCanvas(container, {
   const state = {
     geometry: null,
     overview: null,
+    prepared: null,
+    derivedAlloc: null,
+    allocVersion: 0,
     nodeById: new Map(),
-    edgeList: [],
     bounds: computeTreeBounds([]),
     cam: { x: 0, y: 0, scale: 0.08, viewW: 800, viewH: 600 },
+    canvasRect: null,
     animTarget: null,
     showDiff: false,
     previewMode: false,
@@ -154,24 +158,66 @@ export function mountSkillTreeCanvas(container, {
     previewEval: null,
     previewLoading: false,
     previewError: null,
+    previewSeq: 0,
+    previewAbort: null,
     scrubbedMilestone: null,
+    lastStagedKey: '',
     searchQuery: '',
     searchMatchedIds: new Set(),
+    searchMatchedMeta: [],
     searchResults: [],
+    searchDebounceId: null,
     hoveredNodeId: null,
     selectedNodeId: null,
+    tooltipNodeId: null,
+    tooltipAllocVersion: -1,
+    tooltipPreviewMode: false,
+    ttW: 310,
+    ttH: 160,
     isDragging: false,
     dragMoved: false,
     dragStartX: 0,
     dragStartY: 0,
     camStartX: 0,
     camStartY: 0,
-    lastMouseX: 0,
-    lastMouseY: 0,
+    pendingMouse: null,
+    mouseRafId: null,
     rafId: null,
     resizeRafId: null,
     pulsePhase: 0,
   };
+
+  tooltipEl.style.left = '0px';
+  tooltipEl.style.top = '0px';
+
+  function markAllocDirty() {
+    state.derivedAlloc = null;
+    state.allocVersion += 1;
+  }
+
+  function getDerivedAlloc() {
+    if (!state.derivedAlloc) {
+      state.derivedAlloc = buildDerivedAllocState(state.prepared, state.overview, {
+        scrubbedMilestone: state.scrubbedMilestone,
+        showDiff: state.showDiff,
+        pendingAdd: state.pendingAdd,
+        pendingRemove: state.pendingRemove,
+      });
+    }
+    return state.derivedAlloc;
+  }
+
+  function refreshCanvasRect() {
+    const r = canvas.getBoundingClientRect();
+    state.canvasRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+  }
+
+  const spriteStore = createTreeSpriteStore({
+    isOffline,
+    offlineAssets: treeAssets,
+    onAssetReady: () => scheduleDraw(),
+  });
+  const sceneRenderer = createTreeSceneRenderer(spriteStore);
 
   function resizeCanvas() {
     const rect = stage.getBoundingClientRect();
@@ -180,6 +226,7 @@ export function mountSkillTreeCanvas(container, {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const backingW = Math.floor(w * dpr);
     const backingH = Math.floor(h * dpr);
+    state.canvasRect = { left: rect.left, top: rect.top, width: w, height: h };
     if (state.cam.viewW === w && state.cam.viewH === h && canvas.width === backingW && canvas.height === backingH) {
       return;
     }
@@ -188,6 +235,7 @@ export function mountSkillTreeCanvas(container, {
     canvas.style.width = `${w}px`;
     canvas.style.height = `${h}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    sceneRenderer.resize(backingW, backingH, dpr);
     state.cam.viewW = w;
     state.cam.viewH = h;
     draw();
@@ -200,12 +248,6 @@ export function mountSkillTreeCanvas(container, {
       resizeCanvas();
     });
   }
-
-  const spriteStore = createTreeSpriteStore({
-    isOffline,
-    offlineAssets: treeAssets,
-    onAssetReady: () => scheduleDraw(),
-  });
 
   const resizeObs = new ResizeObserver(scheduleResize);
   resizeObs.observe(stage);
@@ -234,7 +276,7 @@ export function mountSkillTreeCanvas(container, {
         }
       }
 
-      if (state.searchMatchedIds.size > 0 || state.pendingAdd.size > 0 || state.pendingRemove.size > 0) {
+      if (state.searchMatchedIds.size > 0) {
         state.pulsePhase = (ts * 0.004) % (Math.PI * 2);
         keepLooping = true;
       }
@@ -256,276 +298,45 @@ export function mountSkillTreeCanvas(container, {
   }
 
   function getActiveViewState() {
-    return getMilestoneViewState(state.overview, state.scrubbedMilestone);
-  }
-
-  function getDiffSets() {
-    return computeLivePlannedDiff(state.overview?.live_tree_diff);
+    return getDerivedAlloc().viewState;
   }
 
   function draw() {
-    const { viewW, viewH, scale } = state.cam;
-    ctx.clearRect(0, 0, viewW, viewH);
-
-    const startNode = state.geometry ? state.nodeById.get(state.geometry.class_start_node_id) : null;
-    spriteStore.drawBackdrop(ctx, state.cam, state.geometry, startNode);
-
-    if (!state.geometry || !state.geometry.nodes?.length) {
-      ctx.fillStyle = '#7c8aa5';
-      ctx.font = '500 14px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('No passive tree geometry loaded', viewW / 2, viewH / 2);
-      return;
-    }
-
-    const viewState = getActiveViewState();
-    const diffSets = getDiffSets();
-    const classStartId = state.geometry.class_start_node_id;
-    const ascStartId = state.geometry.ascendancy_start_node_id;
-    const spritesReady = spriteStore.hasCoreReady();
-
-    const tl = screenToWorld(-140, -140, state.cam);
-    const br = screenToWorld(viewW + 140, viewH + 140, state.cam);
-
-    const allocCache = new Map();
-    const allocatedGroupIds = new Set();
-    for (const node of state.geometry.nodes) {
-      const alloc = resolveNodeAllocation(node.id, viewState, {
-        classStartId,
-        ascStartId,
-        diffSets,
-        showDiff: state.showDiff,
-        pendingAdd: state.pendingAdd,
-        pendingRemove: state.pendingRemove,
-      });
-      allocCache.set(node.id, alloc);
-      if (alloc.allocated && node.group_id != null) {
-        allocatedGroupIds.add(node.group_id);
-      }
-    }
-
-    if (spritesReady) {
-      spriteStore.drawDecorations(ctx, state.cam, state.geometry, allocatedGroupIds, tl, br);
-    }
-
-    const canAllocateIds = new Set();
-    const activeEdges = [];
-    const unallocEdgeColor = spritesReady ? 'rgba(130, 122, 108, 0.48)' : NODE_COLORS.unallocatedEdge;
-    const unallocEdgeWidth = spritesReady ? Math.max(1.5, 18 * scale) : Math.max(1.1, 14 * scale);
-    ctx.lineCap = 'round';
-    for (const edge of state.edgeList) {
-      const fromNode = state.nodeById.get(edge.from);
-      const toNode = state.nodeById.get(edge.to);
-      if (!fromNode || !toNode) continue;
-
-      const aFrom = allocCache.get(fromNode.id);
-      const aTo = allocCache.get(toNode.id);
-      if (aFrom?.allocated && !aTo?.allocated) canAllocateIds.add(toNode.id);
-      else if (aTo?.allocated && !aFrom?.allocated) canAllocateIds.add(fromNode.id);
-
-      const minX = Math.min(fromNode.x, toNode.x);
-      const maxX = Math.max(fromNode.x, toNode.x);
-      const minY = Math.min(fromNode.y, toNode.y);
-      const maxY = Math.max(fromNode.y, toNode.y);
-      if (maxX < tl.x - 400 || minX > br.x + 400 || maxY < tl.y - 400 || minY > br.y + 400) {
-        continue;
-      }
-
-      if (Boolean(fromNode.ascendancy_id) !== Boolean(toNode.ascendancy_id)) {
-        continue;
-      }
-
-      const bothAlloc = aFrom?.allocated && aTo?.allocated;
-      const anyDiff = aFrom?.diffState || aTo?.diffState;
-
-      if (bothAlloc || (state.showDiff && anyDiff)) {
-        activeEdges.push({ edge, fromNode, toNode, aFrom, aTo });
-        continue;
-      }
-
-      drawEdgePath(fromNode, toNode, edge, unallocEdgeColor, unallocEdgeWidth);
-    }
-
-    for (const item of activeEdges) {
-      const { edge, fromNode, toNode, aFrom, aTo } = item;
-      let stroke = NODE_COLORS.set0;
-      if (aFrom.diffState === 'removed_live' || aTo.diffState === 'removed_live') {
-        stroke = NODE_COLORS.diffRespec;
-      } else if (aFrom.diffState === 'added_planned' || aTo.diffState === 'added_planned') {
-        stroke = NODE_COLORS.diffAdd;
-      } else if (aFrom.previewState === 'preview_add' || aTo.previewState === 'preview_add') {
-        stroke = NODE_COLORS.previewAdd;
-      } else if (aFrom.isAscendancy || aTo.isAscendancy) {
-        stroke = NODE_COLORS.ascendancy;
-      } else {
-        const ws = Math.max(aFrom.set || 0, aTo.set || 0);
-        stroke =
-          ws === 1
-            ? NODE_COLORS.ws1
-            : ws === 2
-              ? NODE_COLORS.ws2
-              : ws === 3
-                ? NODE_COLORS.ws3
-                : NODE_COLORS.set0;
-      }
-      drawEdgePath(fromNode, toNode, edge, stroke, Math.max(2.4, 28 * scale));
-    }
-
-    const labelQueue = [];
-    for (const node of state.geometry.nodes) {
-      if (node.x < tl.x || node.x > br.x || node.y < tl.y || node.y > br.y) continue;
-      const pos = worldToScreen(node.x, node.y, state.cam);
-      const spec = getNodeVisualSpec(node.kind);
-      const r = Math.max(3.2, spec.radius * scale);
-      const alloc = allocCache.get(node.id);
-      const isHovered = state.hoveredNodeId === node.id;
-      const isSelected = state.selectedNodeId === node.id;
-      const isSearchMatch = state.searchMatchedIds.has(node.id);
-
-      const spriteFrameR = Math.max(3.8, resolveNodeSpriteDimensions(node).frameRadius * scale);
-      const pulseBaseR = spritesReady ? spriteFrameR * 1.3 : r * 1.85;
-
-      if (isSearchMatch) {
-        const pulse = 1 + 0.28 * Math.sin(state.pulsePhase);
-        ctx.beginPath();
-        ctx.arc(pos.x, pos.y, pulseBaseR * pulse, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(253, 224, 71, 0.85)';
-        ctx.lineWidth = 2.4;
-        ctx.stroke();
-      }
-
-      const drewSprite =
-        spritesReady &&
-        spriteStore.drawSpriteNode(ctx, node, pos.x, pos.y, scale, alloc, {
-          isHovered,
-          isSelected,
-          isSearchMatch,
-          canAllocate: canAllocateIds.has(node.id),
-          activeAscendancy: state.geometry.ascendancy || '',
-        });
-
-      if (!drewSprite) {
-        drawVectorFallbackNode(ctx, node, pos.x, pos.y, r, alloc, { isHovered, isSelected });
-      }
-
-      const candidate = resolveLabelCandidate(node, alloc, spec, pos, drewSprite ? spriteFrameR + 6 : r + 11, {
-        isHovered,
-        isSelected,
-        isSearchMatch,
-      }, scale, drewSprite);
-      if (candidate) labelQueue.push(candidate);
-    }
-
-    if (labelQueue.length > 0) drawPassiveLabels(labelQueue);
-  }
-
-  function resolveLabelCandidate(node, alloc, spec, pos, labelOffset, { isHovered, isSelected, isSearchMatch }, scale, drewSprite) {
-    if (!node.name) return null;
-    if (node.kind === 'attribute' && !isHovered && !isSearchMatch) return null;
-    if (drewSprite && node.kind === 'class_start' && !isHovered && !isSearchMatch) return null;
-
-    const isMajor = node.kind === 'notable' || node.kind === 'variant' || node.kind === 'choice' || node.kind === 'choice_option';
-    let threshold = spec.showLabelZoom;
-    if (alloc.allocated) {
-      if (node.kind === 'keystone') threshold = 0.03;
-      else if (isMajor || node.kind === 'asc_start') threshold = 0.05;
-    } else if (isMajor) threshold = Math.max(spec.showLabelZoom, 0.2);
-    else if (node.kind === 'jewel') threshold = Math.max(spec.showLabelZoom, 0.22);
-    else if (node.kind === 'keystone') threshold = 0.055;
-    else if (node.kind === 'small') threshold = 0.28;
-
-    if (!isHovered && !isSearchMatch && !isSelected && scale < threshold) return null;
-
-    let priority = 10;
-    if (isHovered) priority = 100;
-    else if (isSearchMatch) priority = 90;
-    else if (isSelected) priority = 85;
-    else if (alloc.allocated && node.kind === 'keystone') priority = 80;
-    else if (alloc.allocated && (isMajor || node.kind === 'asc_start')) priority = 70;
-    else if (node.kind === 'keystone') priority = 60;
-    else if (alloc.allocated) priority = 50;
-    else if (node.kind === 'notable') priority = 30;
-
-    return {
-      name: cleanStatText(node.name),
-      x: pos.x,
-      y: pos.y + labelOffset,
-      priority,
-      force: isHovered,
-      isHovered,
-      isSearchMatch,
-      highlighted: alloc.allocated || isHovered || isSearchMatch || node.kind === 'keystone',
-    };
-  }
-
-  function drawPassiveLabels(labelQueue) {
-    labelQueue.sort((a, b) => b.priority - a.priority);
-    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    const placed = [];
-    const visible = [];
-    const boxH = 17;
-    for (const lbl of labelQueue) {
-      const boxW = ctx.measureText(lbl.name).width + 12;
-      const x1 = lbl.x - boxW / 2;
-      const y1 = lbl.y;
-      const x2 = x1 + boxW;
-      const y2 = y1 + boxH;
-      if (!lbl.force && placed.some((b) => x1 - 3 < b.x2 && x2 + 3 > b.x1 && y1 - 2 < b.y2 && y2 + 2 > b.y1)) continue;
-      placed.push({ x1, y1, x2, y2 });
-      visible.push({ ...lbl, x1, y1, boxW, boxH });
-    }
-    for (let i = visible.length - 1; i >= 0; i -= 1) {
-      const lbl = visible[i];
-      ctx.beginPath();
-      if (ctx.roundRect) ctx.roundRect(lbl.x1, lbl.y1, lbl.boxW, lbl.boxH, 4);
-      else ctx.rect(lbl.x1, lbl.y1, lbl.boxW, lbl.boxH);
-      ctx.fillStyle = lbl.highlighted ? 'rgba(7, 10, 16, 0.88)' : 'rgba(7, 10, 16, 0.78)';
-      ctx.fill();
-      ctx.strokeStyle = lbl.isSearchMatch
-        ? 'rgba(253, 224, 71, 0.75)'
-        : lbl.isHovered ? 'rgba(224, 184, 97, 0.9)' : lbl.highlighted ? 'rgba(224, 184, 97, 0.34)' : 'rgba(148, 163, 184, 0.22)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.fillStyle = lbl.isSearchMatch ? '#fef08a' : lbl.isHovered ? '#fff6db' : lbl.highlighted ? '#f3e7c9' : '#a7b4cc';
-      ctx.fillText(lbl.name, lbl.x, lbl.y1 + lbl.boxH / 2 + 0.5);
-    }
-  }
-
-  function drawEdgePath(fromNode, toNode, edge, strokeStyle, lineWidth) {
-    const arc = computeOrbitArcGeometry(fromNode, toNode, edge);
-    ctx.beginPath();
-    if (arc.type === 'arc') {
-      const center = worldToScreen(arc.cx, arc.cy, state.cam);
-      const rScreen = arc.radius * state.cam.scale;
-      ctx.arc(center.x, center.y, rScreen, arc.startAngle, arc.endAngle, arc.anticlockwise);
-    } else {
-      const p1 = worldToScreen(fromNode.x, fromNode.y, state.cam);
-      const p2 = worldToScreen(toNode.x, toNode.y, state.cam);
-      ctx.moveTo(p1.x, p1.y);
-      ctx.lineTo(p2.x, p2.y);
-    }
-    ctx.strokeStyle = strokeStyle;
-    ctx.lineWidth = lineWidth;
-    ctx.stroke();
-  }
-
-  function renderTooltip(node, sx, sy) {
-    if (!node) {
-      tooltipEl.classList.add('hidden');
-      return;
-    }
-    const viewState = getActiveViewState();
-    const diffSets = getDiffSets();
-    const alloc = resolveNodeAllocation(node.id, viewState, {
-      classStartId: state.geometry?.class_start_node_id,
-      ascStartId: state.geometry?.ascendancy_start_node_id,
-      diffSets,
+    sceneRenderer.render(ctx, canvas, state.prepared, getDerivedAlloc(), state.cam, {
+      allocVersion: state.allocVersion,
       showDiff: state.showDiff,
-      pendingAdd: state.pendingAdd,
-      pendingRemove: state.pendingRemove,
+      searchMatchedMeta: state.searchMatchedMeta,
+      searchMatchedIds: state.searchMatchedIds,
+      hoveredNodeId: state.hoveredNodeId,
+      selectedNodeId: state.selectedNodeId,
+      pulsePhase: state.pulsePhase,
     });
+  }
+
+  function setTooltipContent(node) {
+    if (!node) {
+      if (state.tooltipNodeId !== null) {
+        state.tooltipNodeId = null;
+        tooltipEl.classList.add('hidden');
+      }
+      return;
+    }
+    if (
+      state.tooltipNodeId === node.id &&
+      state.tooltipAllocVersion === state.allocVersion &&
+      state.tooltipPreviewMode === state.previewMode
+    ) {
+      return;
+    }
+    const alloc = getDerivedAlloc().allocById.get(node.id) || {
+      allocated: false,
+      isAnointed: false,
+      isAscendancy: false,
+      set: null,
+      attributeChoice: null,
+      diffState: null,
+      previewState: null,
+    };
 
     const cov = formatVerdictBadge(node.coverage || 'full');
     const spec = getNodeVisualSpec(node.kind);
@@ -592,19 +403,29 @@ export function mountSkillTreeCanvas(container, {
       ${metaFooter}
     `;
     tooltipEl.classList.remove('hidden');
+    state.ttW = tooltipEl.offsetWidth || 310;
+    state.ttH = tooltipEl.offsetHeight || 160;
+    state.tooltipNodeId = node.id;
+    state.tooltipAllocVersion = state.allocVersion;
+    state.tooltipPreviewMode = state.previewMode;
+  }
 
-    const stageRect = stage.getBoundingClientRect();
-    const ttRect = tooltipEl.getBoundingClientRect();
+  function positionTooltip(sx, sy) {
+    if (state.tooltipNodeId === null) return;
     let left = sx + 16;
     let top = sy + 16;
-    if (left + ttRect.width > stageRect.width - 12) {
-      left = Math.max(12, sx - ttRect.width - 16);
+    if (left + state.ttW > state.cam.viewW - 12) {
+      left = Math.max(12, sx - state.ttW - 16);
     }
-    if (top + ttRect.height > stageRect.height - 12) {
-      top = Math.max(12, sy - ttRect.height - 16);
+    if (top + state.ttH > state.cam.viewH - 12) {
+      top = Math.max(12, sy - state.ttH - 16);
     }
-    tooltipEl.style.left = `${left}px`;
-    tooltipEl.style.top = `${top}px`;
+    tooltipEl.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+  }
+
+  function renderTooltip(node, sx, sy) {
+    setTooltipContent(node);
+    if (node) positionTooltip(sx, sy);
   }
 
   function renderPreviewHud() {
@@ -675,13 +496,21 @@ export function mountSkillTreeCanvas(container, {
 
   async function triggerPreviewEval() {
     if (isOffline || !onPreviewEvaluate) return;
+    if (state.previewAbort) {
+      state.previewAbort.abort();
+      state.previewAbort = null;
+    }
+    const seq = ++state.previewSeq;
     if (state.pendingAdd.size === 0 && state.pendingRemove.size === 0) {
       state.previewEval = null;
       state.previewError = null;
+      state.previewLoading = false;
       renderPreviewHud();
       scheduleDraw();
       return;
     }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    state.previewAbort = controller;
     state.previewLoading = true;
     state.previewError = null;
     renderPreviewHud();
@@ -691,13 +520,19 @@ export function mountSkillTreeCanvas(container, {
         state.pendingRemove,
         state.scrubbedMilestone || state.overview?.milestone
       );
-      state.previewEval = await onPreviewEvaluate(req);
+      const res = await onPreviewEvaluate(req, controller ? { signal: controller.signal } : {});
+      if (seq !== state.previewSeq) return;
+      state.previewEval = res;
     } catch (err) {
+      if (seq !== state.previewSeq || err?.name === 'AbortError') return;
       state.previewError = err.message || 'Preview evaluation failed';
     } finally {
-      state.previewLoading = false;
-      renderPreviewHud();
-      scheduleDraw();
+      if (seq === state.previewSeq) {
+        if (state.previewAbort === controller) state.previewAbort = null;
+        state.previewLoading = false;
+        renderPreviewHud();
+        scheduleDraw();
+      }
     }
   }
 
@@ -717,6 +552,7 @@ export function mountSkillTreeCanvas(container, {
       state.pendingAdd.clear();
       state.pendingRemove.clear();
       state.previewEval = null;
+      markAllocDirty();
       renderPreviewHud();
       scheduleDraw();
     } catch (err) {
@@ -735,10 +571,18 @@ export function mountSkillTreeCanvas(container, {
   }
 
   function clearPreview() {
+    if (state.previewAbort) {
+      state.previewAbort.abort();
+      state.previewAbort = null;
+    }
+    state.previewSeq += 1;
+    const hadEdits = state.pendingAdd.size > 0 || state.pendingRemove.size > 0;
     state.pendingAdd.clear();
     state.pendingRemove.clear();
     state.previewEval = null;
     state.previewError = null;
+    state.previewLoading = false;
+    if (hadEdits) markAllocDirty();
     renderPreviewHud();
     scheduleDraw();
   }
@@ -767,17 +611,13 @@ export function mountSkillTreeCanvas(container, {
     if (id === state.geometry?.class_start_node_id || id === state.geometry?.ascendancy_start_node_id) {
       return;
     }
-    const viewState = getActiveViewState();
-    const alloc = resolveNodeAllocation(id, viewState, {
-      classStartId: state.geometry?.class_start_node_id,
-      ascStartId: state.geometry?.ascendancy_start_node_id,
-    });
+    const alloc = getDerivedAlloc().allocById.get(id);
 
     if (state.pendingAdd.has(id)) {
       state.pendingAdd.delete(id);
     } else if (state.pendingRemove.has(id)) {
       state.pendingRemove.delete(id);
-    } else if (alloc.baseAllocated) {
+    } else if (alloc?.baseAllocated) {
       state.pendingRemove.add(id);
     } else {
       let ws = Number(selectPreviewWs.value || 0);
@@ -790,13 +630,15 @@ export function mountSkillTreeCanvas(container, {
       }
       state.pendingAdd.set(id, entry);
     }
+    markAllocDirty();
     triggerPreviewEval();
     scheduleDraw();
   }
 
   function selectMilestone(milestone) {
-    if (!milestone) return;
+    if (!milestone || milestone === state.scrubbedMilestone) return;
     state.scrubbedMilestone = milestone;
+    markAllocDirty();
     renderMilestoneScrubber();
     scheduleDraw();
   }
@@ -830,14 +672,25 @@ export function mountSkillTreeCanvas(container, {
     const idx = foundIdx < 0 ? staged.length - 1 : foundIdx;
     scrubberRange.value = String(idx);
 
-    scrubberTicks.innerHTML = staged
-      .map((m, i) => `<button type="button" class="tick-btn ${i === idx ? 'active' : ''}" data-tick-idx="${i}">${escapeHtml(MILESTONE_LABELS[m.milestone] || m.milestone)}</button>`)
-      .join('');
-
-    scrubberTicks.querySelectorAll('.tick-btn').forEach((btn) => {
-      btn.addEventListener('click', () => selectMilestone(staged[Number(btn.dataset.tickIdx)]?.milestone));
-    });
+    const stagedKey = staged.map((m) => m.milestone).join('|');
+    if (stagedKey !== state.lastStagedKey) {
+      scrubberTicks.innerHTML = staged
+        .map((m, i) => `<button type="button" class="tick-btn ${i === idx ? 'active' : ''}" data-tick-idx="${i}">${escapeHtml(MILESTONE_LABELS[m.milestone] || m.milestone)}</button>`)
+        .join('');
+      state.lastStagedKey = stagedKey;
+    } else {
+      for (let i = 0; i < scrubberTicks.children.length; i += 1) {
+        scrubberTicks.children[i].classList.toggle('active', i === idx);
+      }
+    }
   }
+
+  scrubberTicks.addEventListener('click', (e) => {
+    const btn = e.target.closest?.('[data-tick-idx]');
+    if (!btn) return;
+    const staged = state.overview?.staged_milestones || [];
+    selectMilestone(staged[Number(btn.dataset.tickIdx)]?.milestone);
+  });
 
   scrubberRange.addEventListener('input', () => {
     const staged = state.overview?.staged_milestones || [];
@@ -850,8 +703,13 @@ export function mountSkillTreeCanvas(container, {
 
   function updateSearch() {
     state.searchQuery = searchInput.value;
-    const { matchedIds, results } = filterTreeNodes(state.geometry?.nodes || [], state.searchQuery, 20);
+    const { matchedIds, matchedMeta, results } = filterPreparedTreeNodes(
+      state.prepared?.preparedNodes || [],
+      state.searchQuery,
+      20
+    );
     state.searchMatchedIds = matchedIds;
+    state.searchMatchedMeta = matchedMeta;
     state.searchResults = results;
 
     if (!state.searchQuery.trim()) {
@@ -865,23 +723,37 @@ export function mountSkillTreeCanvas(container, {
         searchResultsEl.innerHTML = results
           .map((n) => `<button type="button" class="search-result-item" data-jump-id="${n.id}"><span class="sr-name">${escapeHtml(n.name || `#${n.id}`)}</span><span class="sr-meta">${escapeHtml(n.kind)} · #${n.id}</span></button>`)
           .join('');
-        searchResultsEl.querySelectorAll('[data-jump-id]').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            const target = state.nodeById.get(Number(btn.dataset.jumpId));
-            if (!target) return;
-            state.selectedNodeId = target.id;
-            animateCameraTo({ x: target.x, y: target.y, scale: Math.max(state.cam.scale, 0.16) });
-            renderTooltip(target, state.cam.viewW / 2, state.cam.viewH / 2);
-            searchResultsEl.classList.add('hidden');
-          });
-        });
       }
       searchResultsEl.classList.remove('hidden');
     }
     scheduleDraw();
   }
 
-  searchInput.addEventListener('input', updateSearch);
+  searchResultsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest?.('[data-jump-id]');
+    if (!btn) return;
+    const target = state.nodeById.get(Number(btn.dataset.jumpId));
+    if (!target) return;
+    state.selectedNodeId = target.id;
+    animateCameraTo({ x: target.x, y: target.y, scale: Math.max(state.cam.scale, 0.16) });
+    renderTooltip(target, state.cam.viewW / 2, state.cam.viewH / 2);
+    searchResultsEl.classList.add('hidden');
+  });
+
+  searchInput.addEventListener('input', () => {
+    if (state.searchDebounceId !== null) {
+      clearTimeout(state.searchDebounceId);
+      state.searchDebounceId = null;
+    }
+    if (!searchInput.value.trim()) {
+      updateSearch();
+      return;
+    }
+    state.searchDebounceId = setTimeout(() => {
+      state.searchDebounceId = null;
+      updateSearch();
+    }, 80);
+  });
   searchInput.addEventListener('focus', () => {
     if (state.searchQuery.trim()) searchResultsEl.classList.remove('hidden');
   });
@@ -899,11 +771,13 @@ export function mountSkillTreeCanvas(container, {
     }
   });
 
+  window.addEventListener('scroll', refreshCanvasRect, { passive: true, capture: true });
+
   canvas.addEventListener(
     'wheel',
     (e) => {
       e.preventDefault();
-      const rect = canvas.getBoundingClientRect();
+      const rect = state.canvasRect || canvas.getBoundingClientRect();
       state.animTarget = null;
       state.cam = zoomCameraAtPoint(state.cam, e.clientX - rect.left, e.clientY - rect.top, e.deltaY < 0 ? 1.16 : 1 / 1.16);
       scheduleDraw();
@@ -913,6 +787,7 @@ export function mountSkillTreeCanvas(container, {
 
   canvas.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
+    refreshCanvasRect();
     state.isDragging = true;
     state.dragMoved = false;
     state.animTarget = null;
@@ -924,11 +799,9 @@ export function mountSkillTreeCanvas(container, {
   });
 
   function hitTestAtScreen(sx, sy) {
-    if (!state.geometry) return null;
+    if (!state.prepared) return null;
     const world = screenToWorld(sx, sy, state.cam);
-    return spriteStore.hasCoreReady()
-      ? hitTestSpriteNode(state.geometry.nodes, world.x, world.y, state.cam.scale, true)
-      : hitTestNode(state.geometry.nodes, world.x, world.y, state.cam.scale);
+    return querySpatialHitNode(state.prepared.spatialIndex, world.x, world.y, state.cam.scale, spriteStore.hasCoreReady());
   }
 
   function collectAllocatedNodes(geometry, viewState, includeAscendancy) {
@@ -943,20 +816,18 @@ export function mountSkillTreeCanvas(container, {
     );
   }
 
-  window.addEventListener('mousemove', (e) => {
-    const rect = canvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-    state.lastMouseX = sx;
-    state.lastMouseY = sy;
+  function processMousePosition(clientX, clientY) {
+    const rect = state.canvasRect || canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
 
     if (state.isDragging) {
-      const dx = e.clientX - state.dragStartX;
-      const dy = e.clientY - state.dragStartY;
-      if (Math.hypot(dx, dy) > 4) state.dragMoved = true;
+      const dx = clientX - state.dragStartX;
+      const dy = clientY - state.dragStartY;
+      if (dx * dx + dy * dy > 16) state.dragMoved = true;
       state.cam.x = state.camStartX - dx / state.cam.scale;
       state.cam.y = state.camStartY - dy / state.cam.scale;
-      tooltipEl.classList.add('hidden');
+      setTooltipContent(null);
       scheduleDraw();
       return;
     }
@@ -964,7 +835,7 @@ export function mountSkillTreeCanvas(container, {
     if (sx < 0 || sy < 0 || sx > rect.width || sy > rect.height) {
       if (state.hoveredNodeId !== null) {
         state.hoveredNodeId = null;
-        renderTooltip(null);
+        setTooltipContent(null);
         scheduleDraw();
       }
       return;
@@ -974,18 +845,39 @@ export function mountSkillTreeCanvas(container, {
     const nextHoverId = hit ? hit.id : null;
     if (nextHoverId !== state.hoveredNodeId) {
       state.hoveredNodeId = nextHoverId;
+      canvas.style.cursor = hit ? 'pointer' : 'grab';
       scheduleDraw();
     }
-    canvas.style.cursor = hit ? 'pointer' : 'grab';
     renderTooltip(hit, sx, sy);
+  }
+
+  window.addEventListener('mousemove', (e) => {
+    state.pendingMouse = { clientX: e.clientX, clientY: e.clientY };
+    if (state.mouseRafId === null) {
+      state.mouseRafId = requestAnimationFrame(() => {
+        state.mouseRafId = null;
+        const pending = state.pendingMouse;
+        state.pendingMouse = null;
+        if (pending) processMousePosition(pending.clientX, pending.clientY);
+      });
+    }
   });
 
   window.addEventListener('mouseup', (e) => {
     if (!state.isDragging) return;
+    if (state.mouseRafId !== null) {
+      cancelAnimationFrame(state.mouseRafId);
+      state.mouseRafId = null;
+      if (state.pendingMouse) {
+        const pending = state.pendingMouse;
+        state.pendingMouse = null;
+        processMousePosition(pending.clientX, pending.clientY);
+      }
+    }
     state.isDragging = false;
     stage.classList.remove('dragging');
     if (!state.dragMoved) {
-      const rect = canvas.getBoundingClientRect();
+      const rect = state.canvasRect || canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
       if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
@@ -1032,24 +924,25 @@ export function mountSkillTreeCanvas(container, {
     state.showDiff = !state.showDiff;
     btnToggleDiff.setAttribute('aria-pressed', String(state.showDiff));
     btnToggleDiff.classList.toggle('btn-active', state.showDiff);
+    markAllocDirty();
     scheduleDraw();
   });
   btnTogglePreview.addEventListener('click', () => togglePreviewMode());
 
   return {
     setData({ geometry, overview, preserveCamera = false } = {}) {
-      state.geometry = geometry || null;
+      const nextGeom = geometry || null;
+      const geomChanged = nextGeom !== state.geometry;
+      state.geometry = nextGeom;
       state.overview = overview || null;
-      state.nodeById.clear();
-      if (geometry?.nodes) {
-        for (const n of geometry.nodes) state.nodeById.set(n.id, n);
+      if (geomChanged) {
+        state.prepared = prepareTreeGeometry(nextGeom);
+        state.nodeById = state.prepared ? state.prepared.nodeById : new Map();
+        state.bounds = state.prepared ? state.prepared.bounds : computeTreeBounds([]);
+        sceneRenderer.invalidate();
+        if (nextGeom) spriteStore.ensureForGeometry(nextGeom);
       }
-      state.edgeList = geometry?.edges || [];
-      state.bounds = geometry?.bounds || computeTreeBounds(geometry?.nodes || []);
       state.scrubbedMilestone = null;
-      if (geometry) {
-        spriteStore.ensureForGeometry(geometry);
-      }
 
       const hasDiff = Boolean(overview?.live_tree_diff);
       btnToggleDiff.disabled = !hasDiff;
@@ -1062,12 +955,15 @@ export function mountSkillTreeCanvas(container, {
         btnToggleDiff.classList.remove('btn-active');
       }
 
-      if (!preserveCamera && geometry?.nodes?.length) {
-        const allocNodes = collectAllocatedNodes(geometry, getActiveViewState(), false);
+      markAllocDirty();
+
+      if (!preserveCamera && nextGeom?.nodes?.length) {
+        const allocNodes = collectAllocatedNodes(nextGeom, getActiveViewState(), false);
         const initBounds = allocNodes.length > 2 ? computeTreeBounds(allocNodes) : state.bounds;
         state.cam = fitBoundsCamera(initBounds, state.cam.viewW, state.cam.viewH, 80);
       }
 
+      if (state.searchQuery.trim() && geomChanged) updateSearch();
       renderMilestoneScrubber();
       renderPreviewHud();
       scheduleDraw();
@@ -1081,8 +977,15 @@ export function mountSkillTreeCanvas(container, {
       }
     },
 
+    fitAllocated,
+    clearPreview,
+
     destroy() {
       resizeObs.disconnect();
+      window.removeEventListener('scroll', refreshCanvasRect, { capture: true });
+      if (state.previewAbort) state.previewAbort.abort();
+      if (state.searchDebounceId !== null) clearTimeout(state.searchDebounceId);
+      if (state.mouseRafId !== null) cancelAnimationFrame(state.mouseRafId);
       if (state.rafId !== null) cancelAnimationFrame(state.rafId);
       if (state.resizeRafId !== null) cancelAnimationFrame(state.resizeRafId);
     },

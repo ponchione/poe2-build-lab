@@ -59,9 +59,14 @@ export async function bootstrapApp() {
   };
 
   const geometryCache = new Map();
+  const overviewCache = new Map();
   const inflightGeometry = new Map();
   const inflightOverview = new Map();
   let activeLoadSeq = 0;
+
+  function invalidateOverviewCache(slug) {
+    for (const k of overviewCache.keys()) if (!slug || k.startsWith(`${slug}|`)) overviewCache.delete(k);
+  }
 
   function showLoadingOverlay(message = 'Loading passive skill tree and PoB2 evaluation...') {
     if (!emptyMount) return;
@@ -100,7 +105,6 @@ export async function bootstrapApp() {
       toggleDockBtn.textContent = isCollapsed ? '⟨' : '⟩';
       toggleDockBtn.title = isCollapsed ? 'Expand Inspector Dock (])' : 'Collapse Inspector Dock (])';
     }
-    window.dispatchEvent(new Event('resize'));
   }
 
   function toggleInspectorDock() {
@@ -125,10 +129,11 @@ export async function bootstrapApp() {
 
   function fetchOverviewOnce(slug, spec, milestone, guardrailProfile, { force = false } = {}) {
     const key = `${slug}|${spec}|${milestone}|${guardrailProfile}`;
+    if (!force && overviewCache.has(key)) return Promise.resolve(overviewCache.get(key));
     if (!force && inflightOverview.has(key)) return inflightOverview.get(key);
-    const promise = api.getOverview(slug, { spec, milestone }).finally(() => {
-      if (inflightOverview.get(key) === promise) inflightOverview.delete(key);
-    });
+    const promise = api.getOverview(slug, { spec, milestone })
+      .then((ov) => (ov && overviewCache.set(key, ov), ov))
+      .finally(() => { if (inflightOverview.get(key) === promise) inflightOverview.delete(key); });
     inflightOverview.set(key, promise);
     return promise;
   }
@@ -143,9 +148,9 @@ export async function bootstrapApp() {
       showToast(`Switched to ${slug}`, 'good');
     },
     onCreateCharacter: async (payload) => {
-      const created = await api.createCharacter(payload);
+      const created = await api.createCharacter({ ...payload, activate: true });
       const nextSlug = created?.slug || payload.slug;
-      await api.setActiveCharacter(nextSlug);
+      invalidateOverviewCache(nextSlug);
       appState.charactersResp = await api.listCharacters();
       appState.activeSlug = nextSlug;
       appState.specSource = 'planned';
@@ -162,6 +167,7 @@ export async function bootstrapApp() {
       appState.milestone = milestone;
       if (appState.activeSlug && !api.isOffline) {
         await api.patchCharacter(appState.activeSlug, { current_milestone: milestone });
+        invalidateOverviewCache(appState.activeSlug);
       }
       await loadOverviewOnly({ preserveCamera: true });
     },
@@ -170,6 +176,7 @@ export async function bootstrapApp() {
       appState.guardrailProfile = profile;
       if (appState.activeSlug && !api.isOffline) {
         await api.patchCharacter(appState.activeSlug, { guardrail_profile: profile });
+        invalidateOverviewCache(appState.activeSlug);
       }
       await loadOverviewOnly({ preserveCamera: true, force: true });
       showToast(`Guardrail profile: ${profile}`, 'info');
@@ -191,6 +198,12 @@ export async function bootstrapApp() {
     onEvalItem: async (body) => {
       if (!appState.activeSlug) return null;
       const res = await api.evalItem(appState.activeSlug, body);
+      if (res?.record && appState.overview) {
+        appState.overview.loot_evals = [res.record, ...(appState.overview.loot_evals || [])];
+        copilotPanel.update(appState.overview);
+        return res;
+      }
+      invalidateOverviewCache(appState.activeSlug);
       await loadOverviewOnly({ preserveCamera: true, updateSkillsPanel: false, force: true });
       return res;
     },
@@ -200,19 +213,30 @@ export async function bootstrapApp() {
     isOffline: api.isOffline,
     onLogDeath: async (body) => {
       if (!appState.activeSlug) return null;
-      await api.logDeath(appState.activeSlug, body);
-      await loadOverviewOnly({ preserveCamera: true, force: true });
+      const res = await api.logDeath(appState.activeSlug, body);
+      if (res?.entry && appState.overview) {
+        if (Array.isArray(appState.overview.deaths)) appState.overview.deaths = [res.entry, ...appState.overview.deaths];
+        else if (Array.isArray(appState.overview.deaths?.entries)) appState.overview.deaths.entries = [res.entry, ...appState.overview.deaths.entries];
+        else appState.overview.deaths = [res.entry];
+        copilotPanel.update(appState.overview);
+      } else {
+        invalidateOverviewCache(appState.activeSlug);
+        await loadOverviewOnly({ preserveCamera: true, force: true });
+      }
       showToast('Logged death recap & checked Pass 4 floors', 'warn');
+      return res;
     },
   });
 
   const treeCanvas = mountSkillTreeCanvas(treeMount, {
     isOffline: api.isOffline,
     treeAssets: bootstrap?.tree_assets || null,
-    onPreviewEvaluate: async (body) => (appState.activeSlug ? api.evalPreview(appState.activeSlug, body) : null),
+    onPreviewEvaluate: async (body, opts) => (appState.activeSlug ? api.evalPreview(appState.activeSlug, body, opts) : null),
     onTreeSave: async (body) => {
       if (!appState.activeSlug) return;
+      invalidateOverviewCache(appState.activeSlug);
       appState.overview = await api.saveTree(appState.activeSlug, body);
+      if (appState.overview) overviewCache.set(`${appState.activeSlug}|${appState.specSource}|${appState.overview.milestone || appState.milestone}|${appState.guardrailProfile}`, appState.overview);
       syncAllPanels({ preserveCamera: true });
       showToast('Saved updated passive tree to spec.toml', 'good');
     },
@@ -370,9 +394,17 @@ export async function bootstrapApp() {
       appState.specSource = 'planned';
     }
 
+    let overviewSettled = false;
     const [overview, geometry] = await Promise.all([
-      fetchOverviewOnce(appState.activeSlug, appState.specSource, appState.milestone, appState.guardrailProfile),
-      fetchGeometryOnce(activeChar.class, activeChar.ascendancy || ''),
+      fetchOverviewOnce(appState.activeSlug, appState.specSource, appState.milestone, appState.guardrailProfile)
+        .then((ov) => ((overviewSettled = true), ov)),
+      fetchGeometryOnce(activeChar.class, activeChar.ascendancy || '').then((geom) => {
+        if (seq === activeLoadSeq && !overviewSettled && geom) {
+          appState.geometry = geom;
+          treeCanvas.setData({ geometry: geom, overview: null, preserveCamera: false });
+        }
+        return geom;
+      }),
     ]);
 
     if (seq !== activeLoadSeq) return;

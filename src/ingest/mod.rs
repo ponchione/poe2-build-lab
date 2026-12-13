@@ -32,6 +32,7 @@ use tables::{
     insert_bases, insert_config_options, insert_gems, insert_inventory_slots, insert_mods,
     insert_quest_rewards, insert_skills, insert_uniques,
 };
+use types::IngestTally;
 use util::utc_now_iso8601;
 
 pub use overlay::{OverlayCoverageLine, OverlayEntity, OverlayFile};
@@ -85,20 +86,36 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
     fs::create_dir_all(db_dir)
         .with_context(|| format!("failed to create directory {}", db_dir.display()))?;
 
-    let (overlay_file, overlay_sha256) = OverlayFile::load_and_validate(&overlay_path)?;
-
-    let lua_start = Instant::now();
-    let dump = run_lua_gamedata_dump(paths, db_dir)?;
-    let lua_dump_ms = lua_start.elapsed().as_millis() as u64;
-
-    let tree_start = Instant::now();
     let data_json_path = skilltree_data_path(paths);
-    let data_json_bytes = fs::read(&data_json_path)
-        .with_context(|| format!("failed to read {}", data_json_path.display()))?;
-    let data_json_sha256 = sha256_hex(&data_json_bytes);
-    let skilltree: SkilltreeExport = serde_json::from_slice(&data_json_bytes)
-        .with_context(|| format!("failed to parse {}", data_json_path.display()))?;
-    let skilltree_parse_ms = tree_start.elapsed().as_millis() as u64;
+    let (overlay_res, tree_res, lua_res) = std::thread::scope(|s| {
+        let prep_handle = s.spawn(|| {
+            let overlay_res = OverlayFile::load_and_validate(&overlay_path);
+            let tree_start = Instant::now();
+            let tree_res: Result<(String, SkilltreeExport, u64)> = (|| {
+                let data_json_bytes = fs::read(&data_json_path)
+                    .with_context(|| format!("failed to read {}", data_json_path.display()))?;
+                let data_json_sha256 = sha256_hex(&data_json_bytes);
+                let skilltree: SkilltreeExport = serde_json::from_slice(&data_json_bytes)
+                    .with_context(|| format!("failed to parse {}", data_json_path.display()))?;
+                let skilltree_parse_ms = tree_start.elapsed().as_millis() as u64;
+                Ok((data_json_sha256, skilltree, skilltree_parse_ms))
+            })();
+            (overlay_res, tree_res)
+        });
+
+        let lua_start = Instant::now();
+        let lua_res = run_lua_gamedata_dump(paths, db_dir)
+            .map(|dump| (dump, lua_start.elapsed().as_millis() as u64));
+
+        let (overlay_res, tree_res) = prep_handle
+            .join()
+            .unwrap_or_else(|_| panic!("ingest skilltree/overlay prep thread panicked"));
+        (overlay_res, tree_res, lua_res)
+    });
+
+    let (overlay_file, overlay_sha256) = overlay_res?;
+    let (dump, lua_dump_ms) = lua_res?;
+    let (data_json_sha256, skilltree, skilltree_parse_ms) = tree_res?;
 
     let sqlite_start = Instant::now();
     let unique_suffix = format!(
@@ -114,6 +131,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
 
     let ingested_at = utc_now_iso8601();
     let mut db = IndexDb::create_fresh_for_ingest(&tmp_db_path)?;
+    let mut tally = IngestTally::default();
 
     let (passive_counts, playable_classes, ascendancy_count, mods_by_category, overlay_summary) = {
         let tx = db.connection_mut().transaction()?;
@@ -144,19 +162,25 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
             }
         }
 
-        insert_gems(&tx, &dump.gems)?;
-        insert_skills(&tx, &dump.skills)?;
-        insert_uniques(&tx, &dump.uniques)?;
-        insert_bases(&tx, &dump.bases)?;
-        let mods_by_category = insert_mods(&tx, &dump.mods)?;
-        insert_quest_rewards(&tx, &dump.quest_rewards)?;
-        insert_config_options(&tx, &dump.config_options)?;
-        insert_inventory_slots(&tx, &dump.inventory_slots)?;
+        insert_gems(&tx, &dump.gems, &mut tally)?;
+        insert_skills(&tx, &dump.skills, &mut tally)?;
+        insert_uniques(&tx, &dump.uniques, &mut tally)?;
+        insert_bases(&tx, &dump.bases, &mut tally)?;
+        let mods_by_category = insert_mods(&tx, &dump.mods, &mut tally)?;
+        insert_quest_rewards(&tx, &dump.quest_rewards, &mut tally)?;
+        insert_config_options(&tx, &dump.config_options, &mut tally)?;
+        insert_inventory_slots(&tx, &dump.inventory_slots, &mut tally)?;
 
         let (passive_counts, playable_classes, ascendancy_count) =
-            insert_skilltree(&tx, &skilltree, &dump.tree)?;
+            insert_skilltree(&tx, skilltree, &dump.tree, &mut tally)?;
 
-        let overlay_summary = apply_overlay(&tx, &overlay_file, &rel_overlay, &overlay_sha256)?;
+        let overlay_summary = apply_overlay(
+            &tx,
+            &overlay_file,
+            &rel_overlay,
+            &overlay_sha256,
+            &mut tally,
+        )?;
 
         tx.commit()?;
         (
@@ -168,10 +192,10 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
         )
     };
 
-    let entities_by_kind = db.count_entities_by_kind()?;
+    let entities_by_kind = tally.entities_by_kind;
     let entities_total: usize = entities_by_kind.values().sum();
-    let passive_edges = db.count_passive_edges()?;
-    let coverage_by_kind = db.count_coverage_by_kind()?;
+    let passive_edges = tally.passive_edges;
+    let coverage_by_kind = tally.coverage_by_kind;
     let mut coverage_by_status = CoverageStatusCounts::default();
     for counts in coverage_by_kind.values() {
         coverage_by_status.full += counts.full;
@@ -179,7 +203,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
         coverage_by_status.none += counts.none;
     }
     let coverage_total = coverage_by_status.total();
-    let fts_rows = db.count_fts_rows()?;
+    let fts_rows = tally.fts_rows;
 
     db.finalize_for_rename()?;
     fs::rename(&tmp_db_path, &db_path).with_context(|| {
