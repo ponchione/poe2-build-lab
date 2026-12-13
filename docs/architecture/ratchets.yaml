@@ -30,7 +30,6 @@ file_lines:
   src/optimizer/supports.rs: 1168
   src/pob/protocol.rs: 526
   src/regress.rs: 1353
-  src/synergy/mod.rs: 2737
   src/synergy/radar.rs: 1163
   src/tree/graph.rs: 1356
   src/tree/legality.rs: 2162
