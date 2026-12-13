@@ -173,7 +173,7 @@ primitives:
     reversibility: two_way_door
     paths:
       - "src/optimizer/**"
-      - "src/tree/weapon_set.rs"
+      - "src/tree/weapon_set/**"
     entrypoint: "src/optimizer/mod.rs"
     depends_on: ["workspace-config", "buildspec-codec", "pob-bridge", "gamedata-index", "passive-tree", "eval-regress", "guardrails"]
     invariants:

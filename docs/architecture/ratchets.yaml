@@ -34,7 +34,6 @@ file_lines:
   src/tree/graph.rs: 1356
   src/tree/legality.rs: 2162
   src/tree/steiner.rs: 1127
-  src/tree/weapon_set.rs: 2643
   src/ui/api.rs: 1791
   src/ui/geometry.rs: 491
   web/api.js: 566

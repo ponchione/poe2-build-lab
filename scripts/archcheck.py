@@ -303,6 +303,8 @@ def check_rust_layers(ratchets: dict) -> list[str]:
         prod = re.split(r"(?m)^#\[cfg\(test\)\]", text, maxsplit=1)[0]
         if rel in RUST_FILE_LAYER_OVERRIDE:
             sl = RUST_FILE_LAYER_OVERRIDE[rel]
+        elif rel.startswith("src/tree/weapon_set/"):
+            sl = 3
         else:
             mod = Path(rel).parts[1].removesuffix(".rs")
             if mod not in RUST_MOD_LAYER:
