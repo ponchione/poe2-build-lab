@@ -455,7 +455,7 @@ M6.2 ── M8 (Multi-character profiles, snapshots/diff & clipboard watch) ─�
   - `node --test web/ui.test.mjs` passes 100% with zero external npm dependencies.
   - All HTML/CSS/JS files are clean, accessible, responsive, and conform strictly to §6.13 API field names.
 
-### [ ] M9.2 — Local Loopback UI Server, Tree Geometry API, Offline HTML Export & E2E (`poe2lab ui`)
+### [x] M9.2 — Local Loopback UI Server, Tree Geometry API, Offline HTML Export & E2E (`poe2lab ui`)
 - **Spec refs:** §6.12, §6.13, §7 (Milestone 9)
 - **Depends on:** `M8`, `M9.1` *(sees BOTH merged `src/character/` and merged `web/`)*
 - **Parallel with:** — *(final integration wave)*
