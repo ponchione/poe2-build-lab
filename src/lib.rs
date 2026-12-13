@@ -15,3 +15,4 @@ pub mod pob;
 pub mod regress;
 pub mod synergy;
 pub mod tree;
+pub mod ui;

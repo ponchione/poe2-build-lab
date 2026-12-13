@@ -11,6 +11,7 @@ mod regress;
 mod snapshot;
 mod synergy;
 mod tree;
+mod ui;
 mod watch;
 
 use std::path::PathBuf;
@@ -86,6 +87,8 @@ pub enum Commands {
     Watch(watch::WatchArgs),
     /// Run a thin local stdio MCP JSON-RPC 2.0 server wrapping poe2lab services with one persistent PoB2 worker (§6.11)
     Mcp(mcp::McpArgs),
+    /// Start the local loopback interactive build workbench server & tree explorer (§6.13)
+    Ui(ui::UiArgs),
 }
 
 pub fn execute(cli: Cli) -> Result<ExitCode> {
@@ -124,6 +127,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Snapshot(args) => snapshot::run(&paths, args, cli.json),
         Commands::Watch(args) => watch::run(&paths, args, cli.json),
         Commands::Mcp(args) => mcp::run(&paths, args),
+        Commands::Ui(args) => ui::run(&paths, args, cli.json),
     }
 }
 

@@ -611,7 +611,7 @@ export function buildEvalPreviewRequest(pendingAdd, pendingRemove, milestone = n
  * Applies pending what-if edits to `tree_state` to build the §6.13 `POST /api/characters/:slug/tree/save` payload.
  */
 export function buildEffectiveTreePayload(treeState, pendingAdd, pendingRemove, milestone = null) {
-  const set0 = new Set((treeState?.set0 || []).map(Number));
+  const set0 = new Set([...(treeState?.set0 || []), ...(treeState?.ascendancy || [])].map(Number));
   const ws1 = new Set((treeState?.weapon_set_1 || []).map(Number));
   const ws2 = new Set((treeState?.weapon_set_2 || []).map(Number));
   const ws3 = new Set((treeState?.weapon_set_3 || []).map(Number));

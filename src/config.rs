@@ -102,6 +102,10 @@ impl WorkspacePaths {
         self.root.join("builds")
     }
 
+    pub fn web_dir(&self) -> PathBuf {
+        self.root.join("web")
+    }
+
     pub fn load_vendor_lock(&self) -> Result<VendorLock> {
         let path = self.vendor_lock();
         let text = fs::read_to_string(&path)

@@ -1,0 +1,944 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use poe2lab::buildspec::load_buildspec_input;
+use poe2lab::character::character_dir;
+use poe2lab::config::WorkspacePaths;
+use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
+use poe2lab::guardrails::primary_skill_group_for_ws;
+use poe2lab::ui::{AppState, export_standalone_html, spawn_ui_server};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn create_temp_workspace() -> (TempDir, WorkspacePaths) {
+    let dir = TempDir::new().expect("create tempdir");
+    let root = repo_root();
+
+    for entry in [
+        "vendor",
+        ".runtime",
+        "lua",
+        "overlays",
+        "profiles",
+        "data",
+        "web",
+        "tests",
+        "vendor.lock",
+    ] {
+        let src = root.join(entry);
+        let dst = dir.path().join(entry);
+        symlink(&src, &dst).unwrap_or_else(|e| panic!("symlink {} -> {}: {e}", dst.display(), src.display()));
+    }
+    fs::create_dir_all(dir.path().join("builds")).expect("create empty builds dir");
+
+    let paths = WorkspacePaths::discover(Some(dir.path())).expect("discover temp workspace");
+    (dir, paths)
+}
+
+#[derive(Debug)]
+struct HttpResponse {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON body (status={}): {e}\nbody={}",
+                self.status,
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    json_body: Option<&Value>,
+) -> HttpResponse {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .unwrap_or_else(|e| panic!("connect {addr}: {e}"));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .expect("set write timeout");
+
+    let body_bytes = json_body
+        .map(|v| serde_json::to_vec(v).expect("serialize request body"))
+        .unwrap_or_default();
+
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json, */*\r\n"
+    );
+    if json_body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).expect("write request head");
+    if !body_bytes.is_empty() {
+        stream.write_all(&body_bytes).expect("write request body");
+    }
+    stream.flush().expect("flush HTTP request");
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read HTTP response");
+
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response: {:?}", String::from_utf8_lossy(&raw)));
+    let head_str = std::str::from_utf8(&raw[..sep]).expect("UTF-8 headers");
+    let raw_body = &raw[sep + 4..];
+
+    let mut lines = head_str.lines();
+    let status_line = lines.next().expect("HTTP status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("HTTP status code")
+        .parse()
+        .expect("numeric HTTP status code");
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let body = if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        decode_chunked_body(raw_body)
+    } else {
+        raw_body.to_vec()
+    };
+
+    HttpResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn decode_chunked_body(mut input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
+        let size_str = std::str::from_utf8(&input[..pos])
+            .expect("chunk size UTF-8")
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        let size = usize::from_str_radix(size_str, 16).expect("hex chunk size");
+        input = &input[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
+    out
+}
+
+fn extract_inline_scripts(html: &str) -> Vec<String> {
+    let mut scripts = Vec::new();
+    let mut rest = html;
+    while let Some(start_rel) = rest.find("<script>") {
+        let after_open = &rest[start_rel + "<script>".len()..];
+        let Some(end_rel) = after_open.find("</script>") else {
+            panic!("unclosed <script> block in offline HTML");
+        };
+        scripts.push(after_open[..end_rel].to_string());
+        rest = &after_open[end_rel + "</script>".len()..];
+    }
+    scripts
+}
+
+#[test]
+fn full_ui_server_e2e_workflow() {
+    let (tempdir, paths) = create_temp_workspace();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let state = Arc::new(
+        AppState::initialize(paths.clone(), Duration::from_secs(30), Duration::from_secs(30))
+            .expect("initialize UI AppState"),
+    );
+
+    let handle = rt
+        .block_on(spawn_ui_server(Arc::clone(&state), 0))
+        .expect("spawn loopback UI server on 127.0.0.1:0");
+    let addr = handle.addr;
+    assert!(addr.ip().is_loopback(), "server must bind to 127.0.0.1");
+    assert_ne!(addr.port(), 0, "ephemeral port must be assigned");
+
+    // 1. Static web/ serving + clean MIME types + /api/* 404 JSON
+    let index_resp = http_request(addr, "GET", "/", None);
+    assert_eq!(index_resp.status, 200);
+    assert!(
+        index_resp
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.starts_with("text/html"))
+    );
+    assert!(index_resp.text().contains(r#"<script type="module" src="app.js"></script>"#));
+
+    let css_resp = http_request(addr, "GET", "/styles.css", None);
+    assert_eq!(css_resp.status, 200);
+    assert!(
+        css_resp
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.starts_with("text/css"))
+    );
+
+    for js_path in ["/app.js", "/core.js", "/panels/stats.js"] {
+        let js_resp = http_request(addr, "GET", js_path, None);
+        assert_eq!(js_resp.status, 200, "path={js_path}");
+        assert!(
+            js_resp
+                .headers
+                .get("content-type")
+                .is_some_and(|v| v.starts_with("application/javascript")),
+            "js_path={js_path} headers={:?}",
+            js_resp.headers
+        );
+    }
+
+    let api_404 = http_request(addr, "GET", "/api/does-not-exist", None);
+    assert_eq!(api_404.status, 404);
+    assert_eq!(api_404.json()["code"], "NOT_FOUND");
+
+    // 2. /api/health & empty /api/characters
+    let health = http_request(addr, "GET", "/api/health", None);
+    assert_eq!(health.status, 200);
+    let health_json = health.json();
+    assert_eq!(health_json["ok"], true);
+    assert!(!health_json["pob2_rev"].as_str().unwrap().is_empty());
+    assert!(!health_json["skilltree_rev"].as_str().unwrap().is_empty());
+    assert!(health_json["active_character"].is_null());
+
+    let empty_chars = http_request(addr, "GET", "/api/characters", None);
+    assert_eq!(empty_chars.status, 200);
+    let empty_chars_json = empty_chars.json();
+    assert!(empty_chars_json["active_slug"].is_null());
+    assert_eq!(empty_chars_json["characters"].as_array().unwrap().len(), 0);
+
+    // Invalid slug -> 400
+    let bad_slug = http_request(
+        addr,
+        "POST",
+        "/api/characters",
+        Some(&json!({ "slug": "../bad", "class": "Witch" })),
+    );
+    assert_eq!(bad_slug.status, 400);
+
+    // 3. Create starter Witch character & test duplicate 409 & switching active
+    let witch_create = http_request(
+        addr,
+        "POST",
+        "/api/characters",
+        Some(&json!({
+            "slug": "witch-starter",
+            "display_name": "Blood Starter",
+            "class": "Witch",
+            "ascendancy": "Blood Mage",
+            "activate": true
+        })),
+    );
+    assert_eq!(witch_create.status, 201, "body={}", witch_create.text());
+
+    let witch_dup = http_request(
+        addr,
+        "POST",
+        "/api/characters",
+        Some(&json!({
+            "slug": "witch-starter",
+            "class": "Witch"
+        })),
+    );
+    assert_eq!(witch_dup.status, 409);
+
+    // Import full endgame fixture as shadow-endgame
+    let fixture_spec = paths
+        .root
+        .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    let shadow_create = http_request(
+        addr,
+        "POST",
+        "/api/characters",
+        Some(&json!({
+            "slug": "shadow-endgame",
+            "display_name": "Shadow Endgame",
+            "from": fixture_spec.display().to_string(),
+            "notes": "safe note with </script><script>alert(1)</script> marker",
+            "activate": true
+        })),
+    );
+    assert_eq!(shadow_create.status, 201, "body={}", shadow_create.text());
+
+    let chars_list = http_request(addr, "GET", "/api/characters", None);
+    assert_eq!(chars_list.status, 200);
+    let chars_json = chars_list.json();
+    assert_eq!(chars_json["active_slug"], "shadow-endgame");
+    assert_eq!(chars_json["characters"].as_array().unwrap().len(), 2);
+
+    // Switch active back and forth
+    let switch_witch = http_request(
+        addr,
+        "POST",
+        "/api/characters/active",
+        Some(&json!({ "slug": "witch-starter" })),
+    );
+    assert_eq!(switch_witch.status, 200);
+    assert_eq!(
+        http_request(addr, "GET", "/api/health", None).json()["active_character"],
+        "witch-starter"
+    );
+
+    let switch_shadow = http_request(
+        addr,
+        "POST",
+        "/api/characters/active",
+        Some(&json!({ "slug": "shadow-endgame" })),
+    );
+    assert_eq!(switch_shadow.status, 200);
+
+    // Patch character metadata
+    let patched = http_request(
+        addr,
+        "PATCH",
+        "/api/characters/shadow-endgame",
+        Some(&json!({
+            "current_level": 91,
+            "tags": ["endgame", "ui-e2e"],
+            "notes": "updated note </script> safe"
+        })),
+    );
+    assert_eq!(patched.status, 200, "body={}", patched.text());
+    let patched_json = patched.json();
+    assert_eq!(patched_json["current_level"], 91);
+    assert_eq!(patched_json["notes"], "updated note </script> safe");
+
+    // 4. /api/tree/geometry for Witch/Blood Mage and Shadow/Infiltrator
+    let geom_witch_resp = http_request(
+        addr,
+        "GET",
+        "/api/tree/geometry?class=Witch&ascendancy=Blood%20Mage",
+        None,
+    );
+    assert_eq!(geom_witch_resp.status, 200);
+    let geom_witch = geom_witch_resp.json();
+    let witch_nodes = geom_witch["nodes"].as_array().unwrap();
+    let witch_edges = geom_witch["edges"].as_array().unwrap();
+    assert_eq!(witch_nodes.len(), 5422);
+    assert_eq!(witch_edges.len(), 5695);
+    assert!(geom_witch["ascendancy_start_node_id"].is_u64());
+    assert!(
+        geom_witch["bounds"]["min_x"].as_f64().unwrap()
+            < geom_witch["bounds"]["max_x"].as_f64().unwrap()
+    );
+    assert!(
+        geom_witch["bounds"]["min_y"].as_f64().unwrap()
+            < geom_witch["bounds"]["max_y"].as_f64().unwrap()
+    );
+    assert!(
+        witch_edges
+            .iter()
+            .any(|e| e["orbit"].as_i64().unwrap() > 0 && e["orbit_x"].is_f64() && e["orbit_y"].is_f64()),
+        "expected curved orbital edges with orbit_x/orbit_y"
+    );
+    assert!(
+        witch_edges
+            .iter()
+            .any(|e| e["orbit"].as_i64().unwrap() == 0 && e["orbit_x"].is_null() && e["orbit_y"].is_null()),
+        "expected straight edges with null orbit_x/orbit_y"
+    );
+    assert!(
+        witch_nodes.iter().any(|n| n["coverage"] == "full"),
+        "expected full coverage nodes from data/poe2.db"
+    );
+    assert!(
+        witch_nodes.iter().all(|n| matches!(
+            n["coverage"].as_str(),
+            Some("full" | "partial" | "none")
+        )),
+        "every node coverage must be full|partial|none"
+    );
+    assert!(
+        witch_nodes
+            .iter()
+            .any(|n| n["kind"] == "notable" && !n["anoint_recipe"].as_array().unwrap().is_empty()),
+        "expected anointed notable with oil recipe from data/poe2.db"
+    );
+
+    let geom_shadow_resp = http_request(
+        addr,
+        "GET",
+        "/api/tree/geometry?class=Shadow&ascendancy=Infiltrator",
+        None,
+    );
+    assert_eq!(geom_shadow_resp.status, 200);
+    let geom_shadow = geom_shadow_resp.json();
+    let shadow_nodes = geom_shadow["nodes"].as_array().unwrap();
+    assert_eq!(shadow_nodes.len(), 5422);
+    assert_eq!(geom_shadow["edges"].as_array().unwrap().len(), 5695);
+    assert_ne!(
+        geom_shadow["class_start_node_id"],
+        geom_witch["class_start_node_id"]
+    );
+
+    // Verify class overridePairs produced real stat/name differences between Witch and Shadow
+    let witch_by_id: HashMap<u64, &Value> = witch_nodes
+        .iter()
+        .map(|n| (n["id"].as_u64().unwrap(), n))
+        .collect();
+    let overridden_diffs = shadow_nodes
+        .iter()
+        .filter(|sn| {
+            let id = sn["id"].as_u64().unwrap();
+            let wn = witch_by_id[&id];
+            sn["name"] != wn["name"] || sn["stats"] != wn["stats"]
+        })
+        .count();
+    assert!(
+        overridden_diffs > 0,
+        "expected class/ascendancy overridePairs to change node stats/names between Witch and Shadow"
+    );
+
+    // 5. /api/characters/:slug/overview (matching real PoB2 evaluation, audit, milestones)
+    let overview_resp = http_request(addr, "GET", "/api/characters/shadow-endgame/overview", None);
+    assert_eq!(overview_resp.status, 200, "body={}", overview_resp.text());
+    let overview = overview_resp.json();
+    assert_eq!(overview["spec_source"], "planned");
+    let full_dps = overview["eval"]["headline"]["full_dps"].as_f64().unwrap();
+    let life = overview["eval"]["headline"]["life"].as_f64().unwrap();
+    let total_ehp = overview["eval"]["headline"]["total_ehp"].as_f64().unwrap();
+    assert!(full_dps > 100.0, "expected real non-zero full_dps={full_dps}");
+    assert!(life > 100.0, "expected real non-zero life={life}");
+    assert!(total_ehp > 100.0, "expected real non-zero total_ehp={total_ehp}");
+    assert!(overview["audit"]["pass1_coverage"].is_object());
+    assert!(overview["audit"]["pass6_playability"].is_object());
+    assert_eq!(overview["staged_milestones"].as_array().unwrap().len(), 5);
+    assert!(overview["live_tree_diff"].is_null());
+
+    // Build lookup maps from Shadow geometry and current tree_state for real graph-connected node tests
+    let shadow_node_map: HashMap<u32, &Value> = shadow_nodes
+        .iter()
+        .map(|n| (n["id"].as_u64().unwrap() as u32, n))
+        .collect();
+    let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+    for e in geom_shadow["edges"].as_array().unwrap() {
+        let a = e["from"].as_u64().unwrap() as u32;
+        let b = e["to"].as_u64().unwrap() as u32;
+        adj.entry(a).or_default().push(b);
+        adj.entry(b).or_default().push(a);
+    }
+
+    let set0_orig: Vec<u32> = overview["tree_state"]["set0"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let asc_orig: Vec<u32> = overview["tree_state"]["ascendancy"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let ws1_orig: Vec<u32> = overview["tree_state"]["weapon_set_1"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let ws2_orig: Vec<u32> = overview["tree_state"]["weapon_set_2"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+
+    let mut allocated_all: HashSet<u32> = HashSet::new();
+    allocated_all.extend(set0_orig.iter().copied());
+    allocated_all.extend(asc_orig.iter().copied());
+    allocated_all.extend(ws1_orig.iter().copied());
+    allocated_all.extend(ws2_orig.iter().copied());
+    allocated_all.insert(geom_shadow["class_start_node_id"].as_u64().unwrap() as u32);
+
+    // Pick a legal unallocated neighbor attached to `set0` whose kind is attribute/small/notable
+    let candidate_node = set0_orig
+        .iter()
+        .flat_map(|nid| adj.get(nid).into_iter().flatten().copied())
+        .find(|cand| {
+            !allocated_all.contains(cand)
+                && shadow_node_map.get(cand).is_some_and(|n| {
+                    n["ascendancy_id"].is_null()
+                        && matches!(
+                            n["kind"].as_str(),
+                            Some("attribute" | "small" | "notable")
+                        )
+                        && n["unlock_constraints"].as_array().unwrap().is_empty()
+                })
+        })
+        .expect("connected unallocated passive candidate adjacent to set0");
+    let candidate_kind = shadow_node_map[&candidate_node]["kind"].as_str().unwrap();
+    let candidate_attr = if candidate_kind == "attribute" {
+        Some("int")
+    } else {
+        None
+    };
+
+    // 5b. Run the frontend's own §6.13 payload shape validator + buildEffectiveTreePayload against live responses
+    let live_health = http_request(addr, "GET", "/api/health", None).json();
+    let live_bundle_path = tempdir.path().join("live_shape_check.json");
+    fs::write(
+        &live_bundle_path,
+        serde_json::to_vec(&json!({
+            "health": live_health,
+            "characters": chars_json,
+            "geometry": geom_shadow,
+            "overview": overview,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let core_js_url = format!("file://{}", paths.root.join("web/core.js").display());
+    let shape_script = format!(
+        "import fs from 'node:fs'; \
+         import {{ validateSection613PayloadShape, buildEffectiveTreePayload }} from {core_js_url:?}; \
+         const data = JSON.parse(fs.readFileSync({:?}, 'utf8')); \
+         const errors = validateSection613PayloadShape(data); \
+         if (errors.length > 0) {{ console.error(errors); process.exit(1); }} \
+         const payload = buildEffectiveTreePayload(data.overview.tree_state, new Map(), new Set()); \
+         for (const a of (data.overview.tree_state.ascendancy || [])) {{ \
+           if (!payload.set0.includes(a)) {{ console.error('dropped ascendancy', a); process.exit(2); }} \
+         }}",
+        live_bundle_path.display().to_string()
+    );
+    let shape_check = Command::new("node")
+        .args(["--input-type=module", "-e", &shape_script])
+        .output()
+        .expect("run node shape check");
+    assert!(
+        shape_check.status.success(),
+        "web/core.js contract check failed on live Rust responses: {}",
+        String::from_utf8_lossy(&shape_check.stderr)
+    );
+
+    // 6. /api/characters/:slug/eval-preview (legal move matching Tier A delta + illegal move)
+    let mut add_entry = json!({ "id": candidate_node, "weapon_set": 0 });
+    if let Some(attr) = candidate_attr {
+        add_entry["attribute"] = json!(attr);
+    }
+    let legal_preview = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/eval-preview",
+        Some(&json!({
+            "add_nodes": [add_entry],
+            "remove_nodes": []
+        })),
+    );
+    assert_eq!(legal_preview.status, 200, "body={}", legal_preview.text());
+    let lp_json = legal_preview.json();
+    assert_eq!(lp_json["legal"], true);
+    assert_eq!(lp_json["violations"].as_array().unwrap().len(), 0);
+    assert_eq!(lp_json["points_delta"], 1);
+
+    // Cross-check preview against a fresh evaluation of the spec + added node using PoB2
+    let orig_spec_path = character_dir(&paths, "shadow-endgame")
+        .unwrap()
+        .join("spec.toml");
+    let mut spec_copy =
+        load_buildspec_input(&orig_spec_path.display().to_string(), None, Some(&paths))
+            .expect("load spec")
+            .spec;
+    spec_copy.tree.nodes.push(candidate_node);
+    if candidate_attr == Some("int") {
+        spec_copy.tree.attributes.int.push(candidate_node);
+    }
+    let tmp_spec_path = tempdir.path().join("preview_check.toml");
+    fs::write(&tmp_spec_path, toml::to_string_pretty(&spec_copy).unwrap()).unwrap();
+    let primary_ws = spec_copy.character.weapon_set.clamp(1, 3);
+    let primary_group = primary_skill_group_for_ws(&spec_copy, primary_ws);
+    let direct_eval = {
+        let mut sup = state.supervisor.lock().expect("sup lock");
+        evaluate_with_supervisor(
+            &paths,
+            &mut sup,
+            &tmp_spec_path.display().to_string(),
+            &EvalOptions {
+                milestone: Some(spec_copy.meta.milestone.clone()),
+                weapon_set: Some(primary_ws),
+                main_socket_group: Some(primary_group),
+            },
+        )
+        .expect("direct evaluate")
+    };
+    let expected_dps_delta =
+        direct_eval.outputs.get("FullDPS").and_then(|v| v.as_f64()).unwrap_or(0.0) - full_dps;
+    let preview_dps_delta = lp_json["deltas"]["full_dps"].as_f64().unwrap();
+    assert!(
+        (preview_dps_delta - expected_dps_delta).abs() <= 1.0,
+        "preview full_dps delta ({preview_dps_delta}) should closely match full PoB2 eval delta ({expected_dps_delta})"
+    );
+
+    // Illegal preview: jewel socket in weapon_set 1
+    let jewel_node_id = shadow_nodes
+        .iter()
+        .find(|n| {
+            let id = n["id"].as_u64().unwrap() as u32;
+            n["kind"] == "jewel" && !allocated_all.contains(&id)
+        })
+        .expect("unused jewel socket")["id"]
+        .as_u64()
+        .unwrap();
+    let illegal_preview = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/eval-preview",
+        Some(&json!({
+            "add_nodes": [{ "id": jewel_node_id, "weapon_set": 1 }],
+            "remove_nodes": []
+        })),
+    );
+    assert_eq!(illegal_preview.status, 200);
+    let ip_json = illegal_preview.json();
+    assert_eq!(ip_json["legal"], false);
+    assert!(!ip_json["violations"].as_array().unwrap().is_empty());
+
+    // 7. /api/characters/:slug/tree/save: HTTP 422 on illegal disconnected tree, HTTP 200 on legal tree
+    let disconnected_node = shadow_nodes
+        .iter()
+        .find(|n| {
+            let id = n["id"].as_u64().unwrap() as u32;
+            !allocated_all.contains(&id)
+                && n["ascendancy_id"].is_null()
+                && matches!(n["kind"].as_str(), Some("small" | "notable"))
+                && adj
+                    .get(&id)
+                    .is_some_and(|nbrs| nbrs.iter().all(|nb| !allocated_all.contains(nb)))
+        })
+        .expect("disconnected node")["id"]
+        .as_u64()
+        .unwrap() as u32;
+
+    let mut illegal_set0: Vec<u32> = set0_orig.clone();
+    illegal_set0.extend(asc_orig.iter().copied());
+    illegal_set0.push(disconnected_node);
+    let illegal_save = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/tree/save",
+        Some(&json!({
+            "set0": illegal_set0,
+            "weapon_set_1": ws1_orig,
+            "weapon_set_2": ws2_orig,
+            "weapon_set_3": [],
+            "attributes": overview["tree_state"]["attributes"],
+            "variants": overview["tree_state"]["variants"]
+        })),
+    );
+    assert_eq!(illegal_save.status, 422, "body={}", illegal_save.text());
+    let illegal_save_json = illegal_save.json();
+    assert_eq!(illegal_save_json["code"], "TREE_ILLEGAL");
+    assert!(
+        illegal_save_json["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["code"] == "DISCONNECTED_NODE"),
+        "expected DISCONNECTED_NODE violation, got {:?}",
+        illegal_save_json["violations"]
+    );
+
+    // Legal tree save: add candidate_node cleanly and verify spec.toml updates
+    let mut legal_set0: Vec<u32> = set0_orig.clone();
+    legal_set0.extend(asc_orig.iter().copied());
+    legal_set0.push(candidate_node);
+    let mut attrs_save = overview["tree_state"]["attributes"].clone();
+    if candidate_attr == Some("int") {
+        attrs_save["int"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(candidate_node));
+    }
+    let legal_save = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/tree/save",
+        Some(&json!({
+            "set0": legal_set0,
+            "weapon_set_1": ws1_orig,
+            "weapon_set_2": ws2_orig,
+            "weapon_set_3": [],
+            "attributes": attrs_save,
+            "variants": overview["tree_state"]["variants"]
+        })),
+    );
+    assert_eq!(legal_save.status, 200, "body={}", legal_save.text());
+    let saved_overview = legal_save.json();
+    let saved_set0: HashSet<u32> = saved_overview["tree_state"]["set0"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    assert!(saved_set0.contains(&candidate_node));
+
+    // Also test live_tree_diff by saving a baseline live.toml without candidate_node
+    let live_path = character_dir(&paths, "shadow-endgame")
+        .unwrap()
+        .join("live.toml");
+    let mut live_spec = load_buildspec_input(
+        &character_dir(&paths, "shadow-endgame")
+            .unwrap()
+            .join("spec.toml")
+            .display()
+            .to_string(),
+        None,
+        Some(&paths),
+    )
+    .unwrap()
+    .spec;
+    live_spec.tree.nodes.retain(|&n| n != candidate_node);
+    fs::write(&live_path, toml::to_string_pretty(&live_spec).unwrap()).unwrap();
+    let overview_with_diff =
+        http_request(addr, "GET", "/api/characters/shadow-endgame/overview", None).json();
+    assert!(overview_with_diff["live_tree_diff"]["only_in_planned"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(candidate_node)));
+
+    // 8. /api/characters/:slug/item-eval & loot_evals.jsonl persistence
+    let helmet_raw = fs::read_to_string(paths.root.join("tests/fixtures/items/rare_helmet_upgrade.txt"))
+        .expect("read rare_helmet_upgrade.txt");
+    let item_eval = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/item-eval",
+        Some(&json!({
+            "raw_text": helmet_raw,
+            "slot": "Helmet"
+        })),
+    );
+    assert_eq!(item_eval.status, 200, "body={}", item_eval.text());
+    let ie_json = item_eval.json();
+    assert!(ie_json["verdict"].is_string());
+    assert!(
+        !ie_json["report"]["weapon_sets"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected non-empty weapon_sets in ItemEvalReport"
+    );
+    assert!(
+        character_dir(&paths, "shadow-endgame")
+            .unwrap()
+            .join("loot_evals.jsonl")
+            .is_file()
+    );
+
+    // 9. /api/characters/:slug/supports
+    let supports_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/supports",
+        Some(&json!({ "group_index": 1, "top": 5 })),
+    );
+    assert_eq!(supports_resp.status, 200, "body={}", supports_resp.text());
+    let supp_json = supports_resp.json();
+    assert!(
+        !supp_json["rankings"].as_array().unwrap().is_empty(),
+        "expected non-empty support gem rankings"
+    );
+
+    // 10. /api/characters/:slug/sensitivity
+    let sens_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/sensitivity",
+        Some(&json!({})),
+    );
+    assert_eq!(sens_resp.status, 200, "body={}", sens_resp.text());
+    let sens_json = sens_resp.json();
+    assert_eq!(sens_json["probes"].as_array().unwrap().len(), 20);
+
+    // 11. /api/characters/:slug/deaths
+    let death_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/deaths",
+        Some(&json!({
+            "damage_type": "physical",
+            "kind": "hit",
+            "source": "Abyssal Crusher",
+            "area_mods": ["+25% Monster Damage"],
+            "notes": "e2e death check"
+        })),
+    );
+    assert_eq!(death_resp.status, 200, "body={}", death_resp.text());
+    let death_json = death_resp.json();
+    assert!(!death_json["entry"]["implicated_floors"].as_array().unwrap().is_empty());
+
+    let ov_after_copilot =
+        http_request(addr, "GET", "/api/characters/shadow-endgame/overview", None).json();
+    assert_eq!(ov_after_copilot["deaths"].as_array().unwrap().len(), 1);
+    assert_eq!(ov_after_copilot["loot_evals"].as_array().unwrap().len(), 1);
+
+    // 12. /api/search & /api/synergy
+    let search_resp = http_request(addr, "GET", "/api/search?q=Bonestorm&kind=gem&limit=10", None);
+    assert_eq!(search_resp.status, 200, "body={}", search_resp.text());
+    let search_json = search_resp.json();
+    assert!(!search_json["hits"].as_array().unwrap().is_empty());
+
+    let synergy_resp = http_request(
+        addr,
+        "GET",
+        "/api/synergy?mechanic=bleed&include_unverified=false&limit=10",
+        None,
+    );
+    assert_eq!(synergy_resp.status, 200, "body={}", synergy_resp.text());
+    assert!(synergy_resp.json()["pairs"].is_array());
+
+    // 13. /api/characters/:slug/export
+    let export_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/export",
+        Some(&json!({ "install": false })),
+    );
+    assert_eq!(export_resp.status, 200, "body={}", export_resp.text());
+    let exp_json = export_resp.json();
+    assert!(!exp_json["share_code"].as_str().unwrap().is_empty());
+    let files = exp_json["files"].as_array().unwrap();
+    assert!(!files.is_empty());
+    for f in files {
+        assert!(Path::new(f.as_str().unwrap()).is_file());
+    }
+
+    // 14. Offline HTML export (via AppState) + XSS </script> escaping + node --check
+    let html_out = tempdir.path().join("snapshot.html");
+    let export_report = export_standalone_html(&state, &html_out, Some("shadow-endgame"))
+        .expect("export standalone HTML");
+    assert_eq!(export_report.characters_embedded, 2);
+    assert_eq!(export_report.active_slug.as_deref(), Some("shadow-endgame"));
+
+    let html_content = fs::read_to_string(&html_out).expect("read exported HTML");
+    assert!(html_content.contains("<style>"));
+    assert!(!html_content.contains(r#"<link rel="stylesheet" href="styles.css" />"#));
+    assert!(!html_content.contains(r#"<script type="module" src="app.js"></script>"#));
+    assert!(html_content.contains("window.__POE2LAB_BOOTSTRAP__ = "));
+    // Our injected character note contained </script><script>alert(1)</script> — ensure it stays escaped
+    assert!(!html_content.contains("updated note </script>"));
+    assert!(html_content.contains(r"updated note \u003c/script\u003e safe"));
+
+    let scripts = extract_inline_scripts(&html_content);
+    assert_eq!(scripts.len(), 2, "expected bootstrap + bundled JS <script> blocks");
+
+    let bundle_check_path = tempdir.path().join("bundle_check.js");
+    fs::write(&bundle_check_path, &scripts[1]).expect("write bundle_check.js");
+    let node_check = Command::new("node")
+        .arg("--check")
+        .arg(&bundle_check_path)
+        .output()
+        .expect("run node --check on bundled HTML JS");
+    assert!(
+        node_check.status.success(),
+        "node --check failed on inlined JS: {}",
+        String::from_utf8_lossy(&node_check.stderr)
+    );
+
+    // Shutdown cleanly
+    rt.block_on(handle.shutdown()).expect("shutdown UI server");
+    if let Ok(owned) = Arc::try_unwrap(state)
+        && let Ok(sup_mutex) = Arc::try_unwrap(owned.supervisor)
+        && let Ok(sup) = sup_mutex.into_inner()
+    {
+        sup.shutdown().expect("shutdown PoB2 supervisor");
+    }
+}
+
+#[test]
+fn cli_ui_export_html_produces_valid_offline_bundle() {
+    let (tempdir, paths) = create_temp_workspace();
+    let fixture_spec = paths
+        .root
+        .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+    let created = poe2lab::character::create_character(
+        &paths,
+        poe2lab::character::CreateCharacterOptions {
+            slug: "cli-shadow".to_string(),
+            display_name: Some("CLI Shadow".to_string()),
+            class: None,
+            ascendancy: None,
+            league: None,
+            current_level: None,
+            current_milestone: None,
+            guardrail_profile: None,
+            from: Some(fixture_spec.display().to_string()),
+            tags: vec![],
+            notes: None,
+            activate: true,
+        },
+    )
+    .expect("create cli-shadow");
+    assert_eq!(created.slug, "cli-shadow");
+
+    let html_path = tempdir.path().join("cli_snapshot.html");
+    let output = Command::new(env!("CARGO_BIN_EXE_poe2lab"))
+        .current_dir(tempdir.path())
+        .args([
+            "--json",
+            "ui",
+            "--char",
+            "cli-shadow",
+            "--export-html",
+            html_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run poe2lab ui --export-html");
+
+    assert!(
+        output.status.success(),
+        "CLI failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value =
+        serde_json::from_slice(&output.stdout).expect("JSON report from poe2lab ui --export-html");
+    assert_eq!(report["active_slug"], "cli-shadow");
+    assert_eq!(report["characters_embedded"], 1);
+    assert!(html_path.is_file());
+    let html = fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("window.__POE2LAB_BOOTSTRAP__ = "));
+    assert!(html.contains("cli-shadow"));
+}
