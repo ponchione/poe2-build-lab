@@ -58,7 +58,7 @@ export function mountCopilotPanel(container, {
         <div class="table-wrap">
           <table class="data-table">
             <thead>
-              <tr><th>Verdict</th><th>Item</th><th>Slot</th><th>DPS Δ</th><th>Phys Max Δ</th><th>EHP Δ</th></tr>
+              <tr><th scope="col">Verdict</th><th scope="col">Item</th><th scope="col">Slot</th><th scope="col">DPS Δ</th><th scope="col">Phys Max Δ</th><th scope="col">EHP Δ</th></tr>
             </thead>
             <tbody>
               ${lootEvals
@@ -129,15 +129,15 @@ export function mountCopilotPanel(container, {
       <div class="panel-stack">
         <div class="card">
           <div class="card-header-row">
-            <div class="card-title">Loot Evaluation History (${lootEvals.length})</div>
+            <h2 class="card-title">Loot Evaluation History (${lootEvals.length})</h2>
             <span class="muted small-code">Clipboard &amp; Item Tester</span>
           </div>
           ${lootHtml}
         </div>
 
         <div class="card">
-          <div class="card-title">Log Death Recap</div>
-          ${formError ? `<div class="alert alert-bad">${escapeHtml(formError)}</div>` : ''}
+          <h2 class="card-title">Log Death Recap</h2>
+          ${formError ? `<div class="alert alert-bad" role="alert">${escapeHtml(formError)}</div>` : ''}
           <form class="death-form" data-death-form>
             <div class="form-grid">
               <label class="field">
@@ -176,7 +176,7 @@ export function mountCopilotPanel(container, {
 
         <div class="card">
           <div class="card-header-row">
-            <div class="card-title">Death Recap Log (${deaths.length})</div>
+            <h2 class="card-title">Death Recap Log (${deaths.length})</h2>
           </div>
           <div class="deaths-list">${deathsHtml}</div>
         </div>

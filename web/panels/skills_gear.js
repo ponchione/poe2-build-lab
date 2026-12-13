@@ -151,13 +151,13 @@ export function mountSkillsGearPanel(container, {
     return `
       <div class="subcard">
         <div class="card-header-row">
-          <div class="subhead">Support Rankings · Group #${supportReport.group_index} (${escapeHtml(supportReport.group_label || 'Active')})</div>
+          <h3 class="subhead">Support Rankings · Group #${supportReport.group_index} (${escapeHtml(supportReport.group_label || 'Active')})</h3>
           <span class="muted mono">${supportReport.evaluated_count}/${supportReport.compatible_count} compatible</span>
         </div>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
-              <tr><th>#</th><th>Support</th><th>Full DPS Δ</th><th>Spirit</th><th>Mana/s</th><th>Flags</th></tr>
+              <tr><th scope="col">#</th><th scope="col">Support</th><th scope="col">Full DPS Δ</th><th scope="col">Spirit</th><th scope="col">Mana/s</th><th scope="col">Flags</th></tr>
             </thead>
             <tbody>
               ${rows
@@ -196,13 +196,13 @@ export function mountSkillsGearPanel(container, {
     return `
       <div class="subcard">
         <div class="card-header-row">
-          <div class="subhead">Affix Sensitivity Weights (WS ${sensitivityReport.weapon_set})</div>
+          <h3 class="subhead">Affix Sensitivity Weights (WS ${sensitivityReport.weapon_set})</h3>
           <span class="muted mono">Base DPS ${formatCompactNumber(sensitivityReport.baseline_full_dps)} · EHP ${formatCompactNumber(sensitivityReport.baseline_total_ehp)}</span>
         </div>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
-              <tr><th>#</th><th>Probe Affix</th><th>Axis</th><th>DPS Δ%</th><th>EHP Δ%</th><th>Phys Max Δ%</th></tr>
+              <tr><th scope="col">#</th><th scope="col">Probe Affix</th><th scope="col">Axis</th><th scope="col">DPS Δ%</th><th scope="col">EHP Δ%</th><th scope="col">Phys Max Δ%</th></tr>
             </thead>
             <tbody>
               ${probes
@@ -299,11 +299,11 @@ export function mountSkillsGearPanel(container, {
 
     container.innerHTML = `
       <div class="panel-stack">
-        ${actionError ? `<div class="alert alert-bad">${escapeHtml(actionError)}</div>` : ''}
+        ${actionError ? `<div class="alert alert-bad" role="alert">${escapeHtml(actionError)}</div>` : ''}
 
         <div class="card">
           <div class="card-header-row">
-            <div class="card-title">Skill Groups &amp; Optimization</div>
+            <h2 class="card-title">Skill Groups &amp; Optimization</h2>
             <div class="inline-join">
               <select class="select select-sm" data-support-group-select aria-label="Socket group for support ranking">
                 ${skills.map((g, i) => `<option value="${i + 1}" ${i + 1 === selectedGroupIndex ? 'selected' : ''}>Group #${i + 1}: ${escapeHtml(g.label || shortGemName(g.gems?.[0] || {}))}</option>`).join('')}
@@ -349,7 +349,7 @@ export function mountSkillsGearPanel(container, {
         </details>
 
         <div class="card">
-          <div class="card-title">Equipped Gear (${items.length})</div>
+          <h2 class="card-title">Equipped Gear (${items.length})</h2>
           ${gearHtml}
         </div>
       </div>

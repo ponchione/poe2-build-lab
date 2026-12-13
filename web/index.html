@@ -8,33 +8,34 @@
   </head>
   <body>
     <div id="app" class="app-shell">
+      <a href="#inspector-panel" class="skip-link visually-hidden">Skip to build inspector</a>
       <div id="header-mount"></div>
 
       <main class="workspace-grid">
         <section class="tree-pane" aria-label="Passive Skill Tree Canvas">
           <div id="tree-mount" class="tree-mount"></div>
           <div id="empty-state-mount" class="empty-overlay hidden"></div>
-          <button type="button" class="btn btn-xs dock-toggle-btn" data-toggle-dock title="Toggle inspector dock (])" aria-expanded="true">⟩</button>
+          <button type="button" class="btn btn-xs dock-toggle-btn" data-toggle-dock aria-label="Collapse inspector dock" aria-controls="inspector-panel" aria-expanded="true" title="Collapse Inspector Dock (])"><span aria-hidden="true">⟩</span></button>
         </section>
 
-        <aside class="inspector-dock" aria-label="Build Inspector Workbench">
-          <nav class="inspector-tabs" role="tablist" aria-label="Workbench Panels">
-            <button type="button" class="tab-btn active" data-workbench-tab="stats" role="tab" aria-selected="true">Stats &amp; Audit</button>
-            <button type="button" class="tab-btn" data-workbench-tab="skills" role="tab" aria-selected="false">Skills &amp; Gear</button>
-            <button type="button" class="tab-btn" data-workbench-tab="copilot" role="tab" aria-selected="false">Co-Pilot</button>
-            <button type="button" class="tab-btn" data-workbench-tab="explorer" role="tab" aria-selected="false">Explorer</button>
-          </nav>
+        <aside id="inspector-panel" class="inspector-dock" aria-label="Build Inspector Workbench">
+          <div class="inspector-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="Workbench Panels">
+            <button type="button" id="tab-stats" class="tab-btn" data-workbench-tab="stats" role="tab" aria-selected="true" focusgroupstart>Stats &amp; Audit</button>
+            <button type="button" id="tab-skills" class="tab-btn" data-workbench-tab="skills" role="tab" aria-selected="false" tabindex="-1">Skills &amp; Gear</button>
+            <button type="button" id="tab-copilot" class="tab-btn" data-workbench-tab="copilot" role="tab" aria-selected="false" tabindex="-1">Co-Pilot</button>
+            <button type="button" id="tab-explorer" class="tab-btn" data-workbench-tab="explorer" role="tab" aria-selected="false" tabindex="-1">Explorer</button>
+          </div>
 
           <div class="inspector-body">
-            <div id="panel-stats" class="tab-panel" data-tab-panel="stats" role="tabpanel"></div>
-            <div id="panel-skills" class="tab-panel hidden" data-tab-panel="skills" role="tabpanel"></div>
-            <div id="panel-copilot" class="tab-panel hidden" data-tab-panel="copilot" role="tabpanel"></div>
-            <div id="panel-explorer" class="tab-panel hidden" data-tab-panel="explorer" role="tabpanel"></div>
+            <div id="panel-stats" class="tab-panel" data-tab-panel="stats" role="tabpanel" aria-labelledby="tab-stats"></div>
+            <div id="panel-skills" class="tab-panel" data-tab-panel="skills" role="tabpanel" aria-labelledby="tab-skills" hidden="until-found"></div>
+            <div id="panel-copilot" class="tab-panel" data-tab-panel="copilot" role="tabpanel" aria-labelledby="tab-copilot" hidden="until-found"></div>
+            <div id="panel-explorer" class="tab-panel" data-tab-panel="explorer" role="tabpanel" aria-labelledby="tab-explorer" hidden="until-found"></div>
           </div>
         </aside>
       </main>
 
-      <div id="toast-mount" class="toast-stack" aria-live="polite"></div>
+      <div id="toast-mount" class="toast-stack" role="region" aria-label="Notifications" aria-live="polite"></div>
     </div>
 
     <script type="module" src="app.js"></script>

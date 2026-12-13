@@ -3,13 +3,7 @@
  * Planned/Live spec toggle, milestone & guardrail selectors, and PoB2 / .build export triggers.
  */
 
-import {
-  CLASSES_1_0,
-  GUARDRAIL_PROFILES,
-  MILESTONES_ORDER,
-  MILESTONE_LABELS,
-  escapeHtml,
-} from '../core.js';
+import { CLASSES_1_0, GUARDRAIL_PROFILES, MILESTONES_ORDER, MILESTONE_LABELS, escapeHtml } from '../core.js';
 
 export function formatAscendancyName(ascendancy, className = '') {
   const raw = String(ascendancy || '').trim();
@@ -35,15 +29,78 @@ export function formatCharacterOptionLabel(char) {
   return classPart ? `${name} (Lv${level} · ${classPart})` : `${name} (Lv${level})`;
 }
 
-export function mountHeaderPanel(container, {
-  mode = 'live',
-  onSwitchCharacter,
-  onCreateCharacter,
-  onChangeSpecSource,
-  onChangeMilestone,
-  onChangeGuardrail,
-  onExportBuild,
-} = {}) {
+export function isPointerOutsideRect(rect, clientX, clientY) {
+  if (!rect) return false;
+  return clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom;
+}
+
+let cachedDisplayTransition;
+function canTransitionDisplay() {
+  if (cachedDisplayTransition !== undefined) return cachedDisplayTransition;
+  if (typeof document === 'undefined' || !window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body) {
+    return false;
+  }
+  const probe = document.createElement('div');
+  probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+  document.body.appendChild(probe);
+  getComputedStyle(probe).display;
+  probe.style.display = 'none';
+  cachedDisplayTransition = getComputedStyle(probe).display === 'block';
+  probe.remove();
+  return cachedDisplayTransition;
+}
+
+function supportsTopLayerExit() {
+  return Boolean(typeof window !== 'undefined' && window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay());
+}
+
+function openModalDialog(dialog) {
+  if (!dialog || dialog.open) return;
+  dialog.removeAttribute('data-closing');
+  if (typeof dialog.showModal === 'function') dialog.showModal();
+  else dialog.setAttribute('open', '');
+}
+
+async function closeModalDialog(dialog) {
+  if (!dialog || !dialog.open) return;
+  if (!supportsTopLayerExit()) {
+    dialog.setAttribute('data-closing', '');
+    const anims = typeof dialog.getAnimations === 'function' ? dialog.getAnimations({ subtree: true }) : [];
+    if (anims.length > 0) {
+      await Promise.race([Promise.allSettled(anims.map((a) => a.finished)), new Promise((r) => setTimeout(r, 400))]);
+    }
+    if (!dialog.hasAttribute('data-closing')) return;
+    dialog.removeAttribute('data-closing');
+  }
+  if (typeof dialog.close === 'function') dialog.close();
+  else dialog.removeAttribute('open');
+}
+
+function attachModalBehavior(dialog) {
+  if (!dialog) return;
+  dialog.addEventListener('close', () => {
+    dialog.removeAttribute('data-closing');
+    dialog.returnValue = '';
+  });
+  dialog.addEventListener('cancel', (e) => {
+    if (!supportsTopLayerExit()) {
+      e.preventDefault();
+      closeModalDialog(dialog);
+    }
+  });
+  if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+    let pressedOutside = false;
+    dialog.addEventListener('pointerdown', (e) => {
+      pressedOutside = isPointerOutsideRect(dialog.getBoundingClientRect(), e.clientX, e.clientY);
+    });
+    dialog.addEventListener('pointerup', (e) => {
+      if (pressedOutside && isPointerOutsideRect(dialog.getBoundingClientRect(), e.clientX, e.clientY)) closeModalDialog(dialog);
+      pressedOutside = false;
+    });
+  }
+}
+
+export function mountHeaderPanel(container, { mode = 'live', onSwitchCharacter, onCreateCharacter, onChangeSpecSource, onChangeMilestone, onChangeGuardrail, onExportBuild } = {}) {
   const isOffline = mode === 'offline';
   let isSyncing = false;
 
@@ -52,7 +109,7 @@ export function mountHeaderPanel(container, {
       <div class="brand-cluster">
         <div class="brand-mark" aria-hidden="true">⚔</div>
         <div class="brand-text">
-          <div class="brand-title">poe2lab <span class="brand-sub">1.0</span></div>
+          <h1 class="brand-title">poe2lab <span class="brand-sub">1.0</span></h1>
         </div>
         <div class="header-status" data-header-status title="Connecting to poe2lab workbench...">
           <span class="status-dot" aria-hidden="true"></span>
@@ -99,67 +156,63 @@ export function mountHeaderPanel(container, {
       </div>
     </header>
 
-    <div class="modal-backdrop hidden" data-new-char-modal role="dialog" aria-modal="true" aria-labelledby="new-char-title">
-      <div class="modal-card">
-        <div class="modal-header">
-          <h2 id="new-char-title">Create Character Profile</h2>
-          <button type="button" class="btn-icon" data-action="close-new-char" aria-label="Close">✕</button>
-        </div>
-        <form data-new-char-form class="modal-form">
-          <div class="form-grid">
-            <label class="field">
-              <span>Slug (folder id)</span>
-              <input type="text" name="slug" class="input" required pattern="[a-z0-9_-]+" placeholder="e.g. blood-mage-alt" />
-            </label>
-            <label class="field">
-              <span>Display Name</span>
-              <input type="text" name="display_name" class="input" placeholder="e.g. Sanguine Weaver" />
-            </label>
-            <label class="field">
-              <span>Class</span>
-              <select name="class" class="select" data-new-class>
-                ${CLASSES_1_0.map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`).join('')}
-              </select>
-            </label>
-            <label class="field">
-              <span>Ascendancy</span>
-              <select name="ascendancy" class="select" data-new-asc></select>
-            </label>
-            <label class="field">
-              <span>Level</span>
-              <input type="number" name="current_level" class="input" min="1" max="100" value="1" />
-            </label>
-            <label class="field">
-              <span>Milestone</span>
-              <select name="current_milestone" class="select">
-                ${MILESTONES_ORDER.map((m) => `<option value="${m}">${escapeHtml(MILESTONE_LABELS[m])}</option>`).join('')}
-              </select>
-            </label>
-            <label class="field">
-              <span>Guardrail Profile</span>
-              <select name="guardrail_profile" class="select">
-                ${GUARDRAIL_PROFILES.map((p) => `<option value="${p}">${escapeHtml(p)}</option>`).join('')}
-              </select>
-            </label>
-          </div>
-          <div class="form-error hidden" data-new-char-err></div>
-          <div class="modal-footer">
-            <button type="button" class="btn" data-action="close-new-char">Cancel</button>
-            <button type="submit" class="btn btn-primary">Create Profile</button>
-          </div>
-        </form>
+    <dialog class="modal-dialog" closedby="any" data-new-char-modal aria-labelledby="new-char-title">
+      <div class="modal-header">
+        <h2 id="new-char-title">Create Character Profile</h2>
+        <button type="button" class="btn-icon" data-action="close-new-char" aria-label="Close">✕</button>
       </div>
-    </div>
+      <form data-new-char-form class="modal-form">
+        <div class="form-grid">
+          <label class="field">
+            <span>Slug (folder id)</span>
+            <input type="text" name="slug" class="input" required autofocus pattern="[a-z0-9_-]+" placeholder="e.g. blood-mage-alt" />
+          </label>
+          <label class="field">
+            <span>Display Name</span>
+            <input type="text" name="display_name" class="input" placeholder="e.g. Sanguine Weaver" />
+          </label>
+          <label class="field">
+            <span>Class</span>
+            <select name="class" class="select" data-new-class>
+              ${CLASSES_1_0.map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`).join('')}
+            </select>
+          </label>
+          <label class="field">
+            <span>Ascendancy</span>
+            <select name="ascendancy" class="select" data-new-asc></select>
+          </label>
+          <label class="field">
+            <span>Level</span>
+            <input type="number" name="current_level" class="input" min="1" max="100" value="1" />
+          </label>
+          <label class="field">
+            <span>Milestone</span>
+            <select name="current_milestone" class="select">
+              ${MILESTONES_ORDER.map((m) => `<option value="${m}">${escapeHtml(MILESTONE_LABELS[m])}</option>`).join('')}
+            </select>
+          </label>
+          <label class="field">
+            <span>Guardrail Profile</span>
+            <select name="guardrail_profile" class="select">
+              ${GUARDRAIL_PROFILES.map((p) => `<option value="${p}">${escapeHtml(p)}</option>`).join('')}
+            </select>
+          </label>
+        </div>
+        <div class="form-error hidden" data-new-char-err role="alert"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-action="close-new-char">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create Profile</button>
+        </div>
+      </form>
+    </dialog>
 
-    <div class="modal-backdrop hidden" data-export-modal role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
-      <div class="modal-card">
-        <div class="modal-header">
-          <h2 id="export-modal-title">Export Report</h2>
-          <button type="button" class="btn-icon" data-action="close-export-modal" aria-label="Close">✕</button>
-        </div>
-        <div class="export-modal-body" data-export-body></div>
+    <dialog class="modal-dialog" closedby="any" data-export-modal aria-labelledby="export-modal-title">
+      <div class="modal-header">
+        <h2 id="export-modal-title">Export Report</h2>
+        <button type="button" class="btn-icon" data-action="close-export-modal" aria-label="Close" autofocus>✕</button>
       </div>
-    </div>
+      <div class="export-modal-body" data-export-body></div>
+    </dialog>
   `;
 
   const modeBadge = container.querySelector('[data-mode-badge]');
@@ -186,18 +239,10 @@ export function mountHeaderPanel(container, {
     modeBadge.textContent = 'OFFLINE';
     modeBadge.className = 'mode-badge mode-offline';
     modeBadge.title = 'Read-only Offline Snapshot bundle';
-    btnNewChar.disabled = true;
-    btnCopyPob.disabled = true;
-    btnInstallBuild.disabled = true;
-    guardrailSelect.disabled = true;
-    milestoneSelect.disabled = true;
-    specBtns.forEach((b) => {
-      b.disabled = true;
-      b.title = 'Disabled in Offline Snapshot mode';
-    });
-    btnNewChar.title = 'Disabled in Offline Snapshot mode';
-    btnCopyPob.title = 'Disabled in Offline Snapshot mode';
-    btnInstallBuild.title = 'Disabled in Offline Snapshot mode';
+    for (const el of [btnNewChar, btnCopyPob, btnInstallBuild, guardrailSelect, milestoneSelect, ...specBtns]) {
+      el.disabled = true;
+      el.title = 'Disabled in Offline Snapshot mode';
+    }
   } else if (mode === 'demo') {
     modeBadge.textContent = 'DEMO';
     modeBadge.className = 'mode-badge mode-demo';
@@ -220,16 +265,19 @@ export function mountHeaderPanel(container, {
   newClassSelect.addEventListener('change', populateAscendancyOptions);
   populateAscendancyOptions();
 
+  attachModalBehavior(modal);
+  attachModalBehavior(exportModal);
+
   btnNewChar.addEventListener('click', () => {
     if (isOffline) return;
     newCharErr.classList.add('hidden');
-    modal.classList.remove('hidden');
+    openModalDialog(modal);
   });
   container.querySelectorAll('[data-action="close-new-char"]').forEach((btn) => {
-    btn.addEventListener('click', () => modal.classList.add('hidden'));
+    btn.addEventListener('click', () => closeModalDialog(modal));
   });
   container.querySelector('[data-action="close-export-modal"]').addEventListener('click', () => {
-    exportModal.classList.add('hidden');
+    closeModalDialog(exportModal);
   });
 
   newCharForm.addEventListener('submit', async (e) => {
@@ -248,7 +296,7 @@ export function mountHeaderPanel(container, {
     try {
       newCharErr.classList.add('hidden');
       await onCreateCharacter(payload);
-      modal.classList.add('hidden');
+      await closeModalDialog(modal);
       newCharForm.reset();
       populateAscendancyOptions();
     } catch (err) {
@@ -258,29 +306,18 @@ export function mountHeaderPanel(container, {
   });
 
   charSelect.addEventListener('change', () => {
-    if (!isSyncing && !isOffline && onSwitchCharacter && charSelect.value) {
-      onSwitchCharacter(charSelect.value);
-    }
+    if (!isSyncing && !isOffline && onSwitchCharacter && charSelect.value) onSwitchCharacter(charSelect.value);
   });
-
   specBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
-      if (isSyncing || isOffline || btn.disabled) return;
-      const spec = btn.dataset.specBtn;
-      if (onChangeSpecSource) onChangeSpecSource(spec);
+      if (!isSyncing && !isOffline && !btn.disabled && onChangeSpecSource) onChangeSpecSource(btn.dataset.specBtn);
     });
   });
-
   milestoneSelect.addEventListener('change', () => {
-    if (!isSyncing && !isOffline && onChangeMilestone) {
-      onChangeMilestone(milestoneSelect.value);
-    }
+    if (!isSyncing && !isOffline && onChangeMilestone) onChangeMilestone(milestoneSelect.value);
   });
-
   guardrailSelect.addEventListener('change', () => {
-    if (!isSyncing && !isOffline && onChangeGuardrail) {
-      onChangeGuardrail(guardrailSelect.value);
-    }
+    if (!isSyncing && !isOffline && onChangeGuardrail) onChangeGuardrail(guardrailSelect.value);
   });
 
   async function handleExport(install) {
@@ -310,12 +347,12 @@ export function mountHeaderPanel(container, {
         </div>
         ${filesHtml ? `<div class="export-block"><div class="field-label">Staged .build Files</div><ul class="compact-list">${filesHtml}</ul></div>` : ''}
         ${installedHtml ? `<div class="export-block"><div class="field-label">Installed to BuildPlanner</div><ul class="compact-list">${installedHtml}</ul></div>` : ''}
-        ${warningsHtml ? `<div class="export-block warn-box"><div class="field-label">Export Warnings</div><ul class="compact-list">${warningsHtml}</ul></div>` : ''}
+        ${warningsHtml ? `<div class="export-block alert alert-warn"><div class="field-label">Export Warnings</div><ul class="compact-list">${warningsHtml}</ul></div>` : ''}
       `;
-      exportModal.classList.remove('hidden');
+      openModalDialog(exportModal);
     } catch (err) {
-      exportBody.innerHTML = `<div class="error-box">${escapeHtml(err.message || 'Export failed')}</div>`;
-      exportModal.classList.remove('hidden');
+      exportBody.innerHTML = `<div class="alert alert-bad" role="alert">${escapeHtml(err.message || 'Export failed')}</div>`;
+      openModalDialog(exportModal);
     }
   }
 
@@ -388,7 +425,7 @@ export function mountHeaderPanel(container, {
     openNewCharacterModal() {
       if (isOffline) return;
       newCharErr.classList.add('hidden');
-      modal.classList.remove('hidden');
+      openModalDialog(modal);
     },
   };
 }

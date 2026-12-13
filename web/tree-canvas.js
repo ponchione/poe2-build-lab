@@ -9,8 +9,8 @@ import {
   MILESTONE_LABELS, NODE_COLORS, buildEffectiveTreePayload, buildEvalPreviewRequest, cleanStatText,
   computeLivePlannedDiff, computeOrbitArcGeometry, computeTreeBounds, escapeHtml, filterTreeNodes,
   fitBoundsCamera, formatAnointRecipe, formatSignedDelta, formatUnlockConstraints, formatVerdictBadge,
-  getMilestoneViewState, getNodeVisualSpec, hitTestNode, resolveNodeAllocation, screenToWorld,
-  worldToScreen, zoomCameraAtPoint,
+  getMilestoneViewState, getNodeVisualSpec, hitTestNode, resolveNodeAllocation, resolveRovingIndex,
+  screenToWorld, worldToScreen, zoomCameraAtPoint,
 } from './core.js';
 
 import { hitTestSpriteNode, resolveNodeSpriteDimensions } from './tree-sprite-spec.js';
@@ -25,10 +25,10 @@ export function mountSkillTreeCanvas(container, {
 } = {}) {
   container.innerHTML = `
     <div class="tree-stage">
-      <canvas class="tree-canvas" aria-label="Interactive PoE 2 Passive Skill Tree"></canvas>
+      <canvas id="tree-canvas-el" class="tree-canvas" aria-label="Interactive PoE 2 Passive Skill Tree"></canvas>
 
       <div class="tree-hud-top">
-        <div class="tree-toolbar" role="toolbar" aria-label="Skill tree controls">
+        <div class="tree-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Skill tree controls" aria-controls="tree-canvas-el">
           <button type="button" class="btn btn-sm" data-action="center-start" title="Center on Class Start (0)">Start</button>
           <button type="button" class="btn btn-sm" data-action="fit-allocated" title="Fit Allocated Nodes (F)">Fit</button>
           <button type="button" class="btn btn-sm" data-action="zoom-asc" title="Zoom to Ascendancy Tree">Asc</button>
@@ -37,13 +37,13 @@ export function mountSkillTreeCanvas(container, {
           <button type="button" class="btn btn-sm" data-action="reset-view" title="Reset View — fit entire loaded tree">Reset</button>
         </div>
 
-        <div class="tree-search">
+        <search class="tree-search" aria-label="Filter passive skill tree">
           <div class="search-input-wrap">
             <input type="search" class="input input-sm" data-tree-search placeholder="Search passives or stats..." aria-label="Search skill tree nodes" />
             <span class="search-count" data-search-count></span>
           </div>
           <div class="search-results hidden" data-search-results role="listbox"></div>
-        </div>
+        </search>
       </div>
 
       <div class="tree-preview-controls hidden" data-preview-controls>
@@ -72,21 +72,21 @@ export function mountSkillTreeCanvas(container, {
         <details class="tree-legend" data-tree-legend>
           <summary class="legend-summary">
             <span class="legend-dots" aria-hidden="true">
-              <i class="dot" style="background:${NODE_COLORS.set0}"></i>
-              <i class="dot" style="background:${NODE_COLORS.ws1}"></i>
-              <i class="dot" style="background:${NODE_COLORS.ws2}"></i>
-              <i class="dot" style="background:${NODE_COLORS.ws3}"></i>
+              <i class="dot dot-set0"></i>
+              <i class="dot dot-ws1"></i>
+              <i class="dot dot-ws2"></i>
+              <i class="dot dot-ws3"></i>
             </span>
             <span>Legend</span>
           </summary>
           <div class="legend-items">
-            <span><i class="dot" style="background:${NODE_COLORS.set0}"></i>Set 0</span>
-            <span><i class="dot" style="background:${NODE_COLORS.ws1}"></i>WS 1</span>
-            <span><i class="dot" style="background:${NODE_COLORS.ws2}"></i>WS 2</span>
-            <span><i class="dot" style="background:${NODE_COLORS.ws3}"></i>WS 3</span>
-            <span><i class="dot" style="background:${NODE_COLORS.anointed}"></i>Anointed</span>
-            <span><i class="dot" style="background:${NODE_COLORS.diffAdd}"></i>Next</span>
-            <span><i class="dot" style="background:${NODE_COLORS.diffRespec}"></i>Respec</span>
+            <span><i class="dot dot-set0"></i>Set 0</span>
+            <span><i class="dot dot-ws1"></i>WS 1</span>
+            <span><i class="dot dot-ws2"></i>WS 2</span>
+            <span><i class="dot dot-ws3"></i>WS 3</span>
+            <span><i class="dot dot-anointed"></i>Anointed</span>
+            <span><i class="dot dot-diff-add"></i>Next</span>
+            <span><i class="dot dot-diff-respec"></i>Respec</span>
           </div>
         </details>
 
@@ -134,9 +134,27 @@ export function mountSkillTreeCanvas(container, {
   const scrubberTicks = container.querySelector('[data-scrubber-ticks]');
   const tooltipEl = container.querySelector('[data-node-tooltip]');
 
+  const toolbarEl = container.querySelector('.tree-toolbar');
   if (isOffline) {
-    btnTogglePreview.disabled = true;
+    btnTogglePreview.setAttribute('aria-disabled', 'true');
     btnTogglePreview.title = 'What-If Preview is disabled in Offline Snapshot mode';
+  }
+  if (toolbarEl && !('focusGroup' in HTMLElement.prototype)) {
+    const toolbarItems = Array.from(toolbarEl.querySelectorAll('button'));
+    toolbarItems.forEach((b, i) => { b.tabIndex = i === 0 ? 0 : -1; });
+    toolbarEl.addEventListener('focusin', (e) => {
+      if (!toolbarItems.includes(e.target)) return;
+      toolbarItems.forEach((b) => { b.tabIndex = b === e.target ? 0 : -1; });
+    });
+    toolbarEl.addEventListener('keydown', (e) => {
+      const idx = toolbarItems.indexOf(document.activeElement);
+      if (idx < 0) return;
+      const rtl = getComputedStyle(toolbarEl).direction === 'rtl';
+      const next = resolveRovingIndex(idx, toolbarItems.length, e.key, { rtl, wrap: true });
+      if (next < 0) return;
+      e.preventDefault();
+      toolbarItems[next].focus();
+    });
   }
 
   const state = {
@@ -211,6 +229,10 @@ export function mountSkillTreeCanvas(container, {
   resizeObs.observe(stage);
   resizeCanvas();
 
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  }
+
   function scheduleDraw(needsAnimation = false) {
     if (state.rafId !== null) return;
     state.rafId = requestAnimationFrame((ts) => {
@@ -234,7 +256,7 @@ export function mountSkillTreeCanvas(container, {
         }
       }
 
-      if (state.searchMatchedIds.size > 0 || state.pendingAdd.size > 0 || state.pendingRemove.size > 0) {
+      if (!prefersReducedMotion() && (state.searchMatchedIds.size > 0 || state.pendingAdd.size > 0 || state.pendingRemove.size > 0)) {
         state.pulsePhase = (ts * 0.004) % (Math.PI * 2);
         keepLooping = true;
       }
@@ -247,11 +269,13 @@ export function mountSkillTreeCanvas(container, {
   }
 
   function animateCameraTo(targetCam) {
-    state.animTarget = {
-      x: targetCam.x,
-      y: targetCam.y,
-      scale: targetCam.scale,
-    };
+    if (prefersReducedMotion()) {
+      state.animTarget = null;
+      Object.assign(state.cam, { x: targetCam.x, y: targetCam.y, scale: targetCam.scale });
+      scheduleDraw();
+      return;
+    }
+    state.animTarget = { x: targetCam.x, y: targetCam.y, scale: targetCam.scale };
     scheduleDraw();
   }
 
@@ -271,7 +295,7 @@ export function mountSkillTreeCanvas(container, {
     spriteStore.drawBackdrop(ctx, state.cam, state.geometry, startNode);
 
     if (!state.geometry || !state.geometry.nodes?.length) {
-      ctx.fillStyle = '#7c8aa5';
+      ctx.fillStyle = '#8a99b3';
       ctx.font = '500 14px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText('No passive tree geometry loaded', viewW / 2, viewH / 2);
@@ -346,28 +370,15 @@ export function mountSkillTreeCanvas(container, {
       drawEdgePath(fromNode, toNode, edge, unallocEdgeColor, unallocEdgeWidth);
     }
 
+    const statusColor = (ws) => (ws === 1 ? NODE_COLORS.ws1 : ws === 2 ? NODE_COLORS.ws2 : ws === 3 ? NODE_COLORS.ws3 : NODE_COLORS.set0);
     for (const item of activeEdges) {
       const { edge, fromNode, toNode, aFrom, aTo } = item;
       let stroke = NODE_COLORS.set0;
-      if (aFrom.diffState === 'removed_live' || aTo.diffState === 'removed_live') {
-        stroke = NODE_COLORS.diffRespec;
-      } else if (aFrom.diffState === 'added_planned' || aTo.diffState === 'added_planned') {
-        stroke = NODE_COLORS.diffAdd;
-      } else if (aFrom.previewState === 'preview_add' || aTo.previewState === 'preview_add') {
-        stroke = NODE_COLORS.previewAdd;
-      } else if (aFrom.isAscendancy || aTo.isAscendancy) {
-        stroke = NODE_COLORS.ascendancy;
-      } else {
-        const ws = Math.max(aFrom.set || 0, aTo.set || 0);
-        stroke =
-          ws === 1
-            ? NODE_COLORS.ws1
-            : ws === 2
-              ? NODE_COLORS.ws2
-              : ws === 3
-                ? NODE_COLORS.ws3
-                : NODE_COLORS.set0;
-      }
+      if (aFrom.diffState === 'removed_live' || aTo.diffState === 'removed_live') stroke = NODE_COLORS.diffRespec;
+      else if (aFrom.diffState === 'added_planned' || aTo.diffState === 'added_planned') stroke = NODE_COLORS.diffAdd;
+      else if (aFrom.previewState === 'preview_add' || aTo.previewState === 'preview_add') stroke = NODE_COLORS.previewAdd;
+      else if (aFrom.isAscendancy || aTo.isAscendancy) stroke = NODE_COLORS.ascendancy;
+      else stroke = statusColor(Math.max(aFrom.set || 0, aTo.set || 0));
       drawEdgePath(fromNode, toNode, edge, stroke, Math.max(2.4, 28 * scale));
     }
 
@@ -481,14 +492,14 @@ export function mountSkillTreeCanvas(container, {
       ctx.beginPath();
       if (ctx.roundRect) ctx.roundRect(lbl.x1, lbl.y1, lbl.boxW, lbl.boxH, 4);
       else ctx.rect(lbl.x1, lbl.y1, lbl.boxW, lbl.boxH);
-      ctx.fillStyle = lbl.highlighted ? 'rgba(7, 10, 16, 0.88)' : 'rgba(7, 10, 16, 0.78)';
+      ctx.fillStyle = lbl.highlighted ? 'rgba(7, 10, 15, 0.9)' : 'rgba(7, 10, 15, 0.8)';
       ctx.fill();
       ctx.strokeStyle = lbl.isSearchMatch
-        ? 'rgba(253, 224, 71, 0.75)'
-        : lbl.isHovered ? 'rgba(224, 184, 97, 0.9)' : lbl.highlighted ? 'rgba(224, 184, 97, 0.34)' : 'rgba(148, 163, 184, 0.22)';
+        ? 'rgba(253, 224, 71, 0.78)'
+        : lbl.isHovered ? 'rgba(226, 188, 103, 0.92)' : lbl.highlighted ? 'rgba(226, 188, 103, 0.38)' : 'rgba(138, 153, 179, 0.28)';
       ctx.lineWidth = 1;
       ctx.stroke();
-      ctx.fillStyle = lbl.isSearchMatch ? '#fef08a' : lbl.isHovered ? '#fff6db' : lbl.highlighted ? '#f3e7c9' : '#a7b4cc';
+      ctx.fillStyle = lbl.isSearchMatch ? '#fef08a' : lbl.isHovered ? '#fff6db' : lbl.highlighted ? '#f3e7c9' : '#b6c2d6';
       ctx.fillText(lbl.name, lbl.x, lbl.y1 + lbl.boxH / 2 + 0.5);
     }
   }
@@ -629,13 +640,7 @@ export function mountSkillTreeCanvas(container, {
     const ev = state.previewEval;
     const d = ev?.deltas || {};
     const legalTone = ev ? (ev.legal ? 'good' : 'bad') : 'neutral';
-    const legalText = state.previewLoading
-      ? 'EVALUATING...'
-      : ev
-        ? ev.legal
-          ? 'LEGAL'
-          : 'ILLEGAL'
-        : 'PENDING';
+    const legalText = state.previewLoading ? 'EVALUATING...' : ev ? (ev.legal ? 'LEGAL' : 'ILLEGAL') : 'PENDING';
 
     const violationsHtml =
       ev?.violations?.length
@@ -749,11 +754,8 @@ export function mountSkillTreeCanvas(container, {
     btnTogglePreview.setAttribute('aria-pressed', String(state.previewMode));
     btnTogglePreview.classList.toggle('btn-active', state.previewMode);
     previewControls.classList.toggle('hidden', !state.previewMode);
-    if (!state.previewMode) {
-      clearPreview();
-    } else {
-      renderPreviewHud();
-    }
+    if (!state.previewMode) clearPreview();
+    else renderPreviewHud();
     scheduleDraw();
   }
 
@@ -988,9 +990,7 @@ export function mountSkillTreeCanvas(container, {
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
-      if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
-        handleNodeClick(hitTestAtScreen(sx, sy));
-      }
+      if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) handleNodeClick(hitTestAtScreen(sx, sy));
     }
   });
 
@@ -1029,12 +1029,16 @@ export function mountSkillTreeCanvas(container, {
   btnZoomAsc.addEventListener('click', zoomAscendancy);
   btnReset.addEventListener('click', resetView);
   btnToggleDiff.addEventListener('click', () => {
+    if (btnToggleDiff.getAttribute('aria-disabled') === 'true') return;
     state.showDiff = !state.showDiff;
     btnToggleDiff.setAttribute('aria-pressed', String(state.showDiff));
     btnToggleDiff.classList.toggle('btn-active', state.showDiff);
     scheduleDraw();
   });
-  btnTogglePreview.addEventListener('click', () => togglePreviewMode());
+  btnTogglePreview.addEventListener('click', () => {
+    if (btnTogglePreview.getAttribute('aria-disabled') === 'true') return;
+    togglePreviewMode();
+  });
 
   return {
     setData({ geometry, overview, preserveCamera = false } = {}) {
@@ -1052,7 +1056,8 @@ export function mountSkillTreeCanvas(container, {
       }
 
       const hasDiff = Boolean(overview?.live_tree_diff);
-      btnToggleDiff.disabled = !hasDiff;
+      if (hasDiff) btnToggleDiff.removeAttribute('aria-disabled');
+      else btnToggleDiff.setAttribute('aria-disabled', 'true');
       btnToggleDiff.title = hasDiff
         ? 'Live vs Planned Diff — highlight nodes added in Planned or to respec from Live'
         : 'Live vs Planned Diff disabled: capture a live character snapshot first to compare trees';
