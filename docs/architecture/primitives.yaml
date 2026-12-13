@@ -226,6 +226,7 @@ primitives:
       - "src/ui/**"
       - "web/**"
       - "scripts/install-desktop-shortcut.sh"
+      - "scripts/play-companion.sh"
     entrypoint: "src/ui/server.rs"
     depends_on: ["workspace-config", "buildspec-codec", "pob-bridge", "gamedata-index", "passive-tree", "eval-regress", "guardrails", "synergy-radar", "optimizer", "exporter", "character-copilot"]
     invariants:

@@ -49,21 +49,23 @@ pub fn build_open_browser_commands(url: &str, wsl: bool) -> Result<Vec<OpenBrows
     if wsl {
         Ok(vec![
             OpenBrowserCommand {
-                program: "powershell.exe".to_string(),
-                args: vec![
-                    "-NoProfile".to_string(),
-                    "-NonInteractive".to_string(),
-                    "-Command".to_string(),
-                    format!("Start-Process '{clean}'"),
-                ],
-            },
-            OpenBrowserCommand {
                 program: "cmd.exe".to_string(),
                 args: vec![
                     "/C".to_string(),
                     "start".to_string(),
                     String::new(),
                     clean.to_string(),
+                ],
+            },
+            OpenBrowserCommand {
+                program: "powershell.exe".to_string(),
+                args: vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-InputFormat".to_string(),
+                    "None".to_string(),
+                    "-Command".to_string(),
+                    format!("Start-Process '{clean}'"),
                 ],
             },
             OpenBrowserCommand {
@@ -79,20 +81,29 @@ pub fn build_open_browser_commands(url: &str, wsl: bool) -> Result<Vec<OpenBrows
     }
 }
 
-/// Best-effort non-blocking launch of `url` in the system browser (WSL2 or Linux).
+/// Best-effort launch of `url` in the system browser (WSL2 or Linux), waiting for the
+/// OS launcher handoff so short-lived callers do not kill the browser launch before it fires.
 pub fn open_in_browser(url: &str) -> Result<String> {
-    let cmds = build_open_browser_commands(url, is_wsl_environment())?;
+    let wsl = is_wsl_environment();
+    let cmds = build_open_browser_commands(url, wsl)?;
     let mut errors = Vec::new();
     for cmd_spec in cmds {
-        match Command::new(&cmd_spec.program)
-            .args(&cmd_spec.args)
+        let mut cmd = Command::new(&cmd_spec.program);
+        cmd.args(&cmd_spec.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(_child) => return Ok(cmd_spec.program),
-            Err(err) => errors.push(format!("{}: {err}", cmd_spec.program)),
+            .stderr(Stdio::null());
+        if wsl && (cmd_spec.program == "cmd.exe" || cmd_spec.program == "powershell.exe") {
+            match cmd.status() {
+                Ok(status) if status.success() => return Ok(cmd_spec.program),
+                Ok(status) => errors.push(format!("{}: exited with {status}", cmd_spec.program)),
+                Err(err) => errors.push(format!("{}: {err}", cmd_spec.program)),
+            }
+        } else {
+            match cmd.spawn() {
+                Ok(_child) => return Ok(cmd_spec.program),
+                Err(err) => errors.push(format!("{}: {err}", cmd_spec.program)),
+            }
         }
     }
     bail!(
@@ -126,8 +137,8 @@ mod tests {
     #[test]
     fn commands_differ_cleanly_between_wsl_and_linux() {
         let wsl_cmds = build_open_browser_commands("http://127.0.0.1:3737", true).unwrap();
-        assert_eq!(wsl_cmds[0].program, "powershell.exe");
-        assert_eq!(wsl_cmds[1].program, "cmd.exe");
+        assert_eq!(wsl_cmds[0].program, "cmd.exe");
+        assert_eq!(wsl_cmds[1].program, "powershell.exe");
 
         let linux_cmds = build_open_browser_commands("http://127.0.0.1:3737", false).unwrap();
         assert_eq!(linux_cmds.len(), 1);
