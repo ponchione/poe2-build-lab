@@ -1,0 +1,223 @@
+/**
+ * Live Gameplay Co-Pilot Panel: `poe2lab watch` loot drop history + 1.0 Death Recap log & form.
+ */
+
+import {
+  escapeHtml,
+  formatSignedDelta,
+  formatVerdictBadge,
+} from '../core.js';
+
+const DAMAGE_TYPES = [
+  'physical',
+  'fire',
+  'cold',
+  'lightning',
+  'chaos',
+  'elemental',
+  'bleed',
+  'poison',
+  'ignite',
+  'freeze',
+  'stun',
+  'mixed',
+  'unknown',
+];
+
+function formatShortTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toISOString().replace('T', ' ').slice(0, 16);
+}
+
+export function mountCopilotPanel(container, {
+  isOffline = false,
+  onLogDeath,
+} = {}) {
+  let currentOverview = null;
+  let submitting = false;
+  let formError = null;
+
+  function render() {
+    if (!currentOverview) {
+      container.innerHTML = `<div class="panel-empty">Select a character to view loot evaluations and death recaps.</div>`;
+      return;
+    }
+
+    const lootEvals = Array.isArray(currentOverview.loot_evals) ? currentOverview.loot_evals : [];
+    const deathsRaw = currentOverview.deaths;
+    const deaths = Array.isArray(deathsRaw)
+      ? deathsRaw
+      : Array.isArray(deathsRaw?.entries)
+        ? deathsRaw.entries
+        : [];
+
+    const lootHtml = lootEvals.length
+      ? `
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Verdict</th><th>Item</th><th>Slot</th><th>DPS Δ</th><th>Phys Max Δ</th><th>EHP Δ</th></tr>
+            </thead>
+            <tbody>
+              ${lootEvals
+                .map((ev) => {
+                  const badge = formatVerdictBadge(ev.verdict);
+                  const unparsedCount = (ev.unparsed_lines || []).length;
+                  return `
+                    <tr>
+                      <td><span class="badge badge-${badge.tone}">${badge.text}</span></td>
+                      <td>
+                        <strong>${escapeHtml(ev.item_name || ev.base_type || 'Item')}</strong>
+                        ${ev.base_type && ev.item_name !== ev.base_type ? `<div class="muted small-code">${escapeHtml(ev.base_type)}</div>` : ''}
+                        ${unparsedCount > 0 ? `<div class="tone-warn small-code">${unparsedCount} unparsed line(s)</div>` : ''}
+                      </td>
+                      <td>${escapeHtml(ev.slot || '—')}</td>
+                      <td class="mono ${(ev.dps_delta_pct || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${ev.dps_delta_pct != null ? `${ev.dps_delta_pct >= 0 ? '+' : ''}${Number(ev.dps_delta_pct).toFixed(1)}%` : '—'}</td>
+                      <td class="mono">${ev.phys_max_hit_delta_pct != null ? formatSignedDelta(ev.phys_max_hit_delta_pct, null, '%') : '—'}</td>
+                      <td class="mono">${ev.ehp_delta_pct != null ? formatSignedDelta(ev.ehp_delta_pct, null, '%') : '—'}</td>
+                    </tr>
+                  `;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      `
+      : `<div class="panel-muted">No evaluated drops logged yet. Run <code>poe2lab watch</code> or evaluate an item in Skills &amp; Gear.</div>`;
+
+    const deathsHtml = deaths.length
+      ? deaths
+          .map(
+            (d) => `
+          <div class="death-card">
+            <div class="death-head">
+              <div>
+                <span class="badge badge-bad">${escapeHtml(String(d.damage_type || 'unknown').toUpperCase())}</span>
+                <span class="badge badge-neutral">${escapeHtml(String(d.kind || 'hit').toUpperCase())}</span>
+                <strong>${escapeHtml(d.source || 'Unknown Source')}</strong>
+              </div>
+              <span class="muted mono">${escapeHtml(formatShortTime(d.timestamp_utc))}</span>
+            </div>
+            ${(d.area_mods || []).length ? `<div class="death-mods">Area mods: ${d.area_mods.map((m) => `<span class="tag-chip">${escapeHtml(m)}</span>`).join(' ')}</div>` : ''}
+            ${d.notes ? `<div class="death-notes">${escapeHtml(d.notes)}</div>` : ''}
+            ${(d.implicated_floors || []).length ? `
+              <div class="death-floors">
+                ${d.implicated_floors
+                  .map(
+                    (fl) => `
+                  <div class="floor-chip ${fl.floor_passed === false ? 'fail' : 'ok'}">
+                    <strong>${escapeHtml(fl.layer || fl.floor_key)}</strong>
+                    <span class="mono">${fl.current_value != null ? Math.round(fl.current_value).toLocaleString('en-US') : escapeHtml(fl.current_summary || '—')} (${escapeHtml(fl.floor_requirement || '')})</span>
+                  </div>
+                `
+                  )
+                  .join('')}
+              </div>
+            ` : ''}
+            ${d.recommendation ? `<div class="death-rec"><strong>Co-Pilot:</strong> ${escapeHtml(d.recommendation)}</div>` : ''}
+          </div>
+        `
+          )
+          .join('')
+      : `<div class="panel-muted">No deaths logged yet. Stay safe out there, Exile.</div>`;
+
+    const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
+
+    container.innerHTML = `
+      <div class="panel-stack">
+        <div class="card">
+          <div class="card-header-row">
+            <div class="card-title">Watch &amp; Item-Eval History (${lootEvals.length})</div>
+            <span class="muted small-code">builds/${escapeHtml(currentOverview.character?.slug || '')}/loot_evals.jsonl</span>
+          </div>
+          ${lootHtml}
+        </div>
+
+        <div class="card">
+          <div class="card-title">Log 1.0 Death Recap</div>
+          ${formError ? `<div class="alert alert-bad">${escapeHtml(formError)}</div>` : ''}
+          <form class="death-form" data-death-form>
+            <div class="form-grid">
+              <label class="field">
+                <span>Damage Type</span>
+                <select name="damage_type" class="select select-sm" ${isOffline ? 'disabled' : ''}>
+                  ${DAMAGE_TYPES.map((t) => `<option value="${t}">${escapeHtml(t[0].toUpperCase() + t.slice(1))}</option>`).join('')}
+                </select>
+              </label>
+              <label class="field">
+                <span>Kind</span>
+                <select name="kind" class="select select-sm" ${isOffline ? 'disabled' : ''}>
+                  <option value="hit">Hit</option>
+                  <option value="dot">Damage Over Time (DoT)</option>
+                </select>
+              </label>
+              <label class="field field-wide">
+                <span>Fatal Source / Boss Move</span>
+                <input type="text" name="source" class="input input-sm" required placeholder="e.g. Zarokh slam / Ground degen" ${isOffline ? 'disabled' : ''} />
+              </label>
+              <label class="field field-wide">
+                <span>Area Mods (comma-separated)</span>
+                <input type="text" name="area_mods" class="input input-sm" placeholder="e.g. -12% max res, monsters deal extra chaos" ${isOffline ? 'disabled' : ''} />
+              </label>
+              <label class="field field-wide">
+                <span>Notes</span>
+                <input type="text" name="notes" class="input input-sm" placeholder="Optional positioning / flask / charm notes" ${isOffline ? 'disabled' : ''} />
+              </label>
+            </div>
+            <div class="form-row-end">
+              <button type="submit" class="btn btn-sm btn-primary" ${disabledAttr} ${submitting ? 'disabled' : ''}>
+                ${submitting ? 'Logging...' : 'Log Death & Analyze Floors'}
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header-row">
+            <div class="card-title">Death Recap Log (${deaths.length})</div>
+          </div>
+          <div class="deaths-list">${deathsHtml}</div>
+        </div>
+      </div>
+    `;
+
+    const form = container.querySelector('[data-death-form]');
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (isOffline || !onLogDeath) return;
+      const fd = new FormData(form);
+      const areaModsStr = String(fd.get('area_mods') || '').trim();
+      const area_mods = areaModsStr
+        ? areaModsStr.split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+      const payload = {
+        damage_type: String(fd.get('damage_type') || 'physical'),
+        kind: String(fd.get('kind') || 'hit'),
+        source: String(fd.get('source') || '').trim(),
+        area_mods: area_mods.length ? area_mods : undefined,
+        notes: String(fd.get('notes') || '').trim() || undefined,
+      };
+      submitting = true;
+      formError = null;
+      render();
+      try {
+        await onLogDeath(payload);
+      } catch (err) {
+        formError = err.message || 'Failed to log death';
+      } finally {
+        submitting = false;
+        render();
+      }
+    });
+  }
+
+  return {
+    update(overview) {
+      currentOverview = overview;
+      formError = null;
+      render();
+    },
+  };
+}
