@@ -1,7 +1,9 @@
+mod context;
 pub mod protocol;
 pub mod server;
 pub mod tools;
 
+pub use context::{McpSessionCache, ToolExecutionContext};
 pub use protocol::{
     CallToolParams, CallToolResult, DEFAULT_PROTOCOL_VERSION, ERR_INTERNAL_ERROR,
     ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE_ERROR,

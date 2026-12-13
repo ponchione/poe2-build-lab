@@ -9,14 +9,14 @@ use crate::pob::EvalOutput;
 use crate::tree::PassiveGraph;
 
 use super::ailment_match::{
-    clean_stat_for_match, line_has_ailment_threshold, line_mitigates_ailment,
-    verify_enabled_gem_with_ailment,
+    clean_stat_for_match, collect_item_stat_lines, line_has_ailment_threshold,
+    line_mitigates_ailment, load_item_db_lines, verify_enabled_gem_with_ailment,
 };
 use super::output_keys::OutputKeyRegistry;
 use super::profiles::SurvivabilityFloors;
 use super::types::{
     AuditFinding, FindingSeverity, detect_staged_channel_dps_from_eval, is_chaos_inoculation,
-    parse_charm_slot_index, parse_raw_item_header, strip_canonical_entity_prefix,
+    parse_charm_slot_index, strip_canonical_entity_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -868,70 +868,6 @@ fn find_equipped_or_socketed_item<'a>(
     })
 }
 
-fn collect_item_stat_lines(raw: &str) -> Vec<String> {
-    raw.lines()
-        .map(str::trim)
-        .filter(|l| {
-            !l.is_empty()
-                && *l != "--------"
-                && !l.starts_with("Rarity:")
-                && !l.starts_with("Item Class:")
-                && !l.starts_with("Quality:")
-                && !l.starts_with("LevelReq:")
-                && !l.starts_with("Implicits:")
-                && !l.starts_with("Sockets:")
-                && !l.starts_with("Item Level:")
-                && !l.starts_with("Unique ID:")
-        })
-        .map(ToString::to_string)
-        .collect()
-}
-
-fn load_item_db_lines(raw: &str, db: &IndexDb) -> Result<Vec<String>> {
-    let (_r, title, base_name) = parse_raw_item_header(raw);
-    let mut lines = Vec::new();
-    if let Some(bn) = base_name.as_deref()
-        && let Some(row) = db
-            .connection()
-            .query_row(
-                "SELECT json FROM entities WHERE kind = 'base' AND LOWER(name) = LOWER(?1) LIMIT 1",
-                [bn],
-                |r| r.get::<_, String>(0),
-            )
-            .ok()
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&row)
-    {
-        for field in ["implicit_lines", "explicit_lines", "lines"] {
-            if let Some(arr) = val.get(field).and_then(serde_json::Value::as_array) {
-                for entry in arr {
-                    if let Some(s) = entry.as_str() {
-                        lines.push(s.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if let Some(utitle) = title.as_deref()
-        && let Some(row) = db.connection().query_row(
-            "SELECT json FROM entities WHERE kind = 'unique' AND LOWER(name) = LOWER(?1) LIMIT 1",
-            [utitle],
-            |r| r.get::<_, String>(0),
-        ).ok()
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&row)
-    {
-        for field in ["implicit_lines", "explicit_lines", "buff_lines", "lines"] {
-            if let Some(arr) = val.get(field).and_then(serde_json::Value::as_array) {
-                for entry in arr {
-                    if let Some(s) = entry.as_str() {
-                        lines.push(s.to_string());
-                    }
-                }
-            }
-        }
-    }
-    Ok(lines)
-}
-
 fn verify_allocated_passive_with_predicate<F>(
     spec: &BuildSpec,
     passive_ref: &str,
@@ -947,32 +883,46 @@ where
         return Ok(false);
     }
 
-    let mut alloc: BTreeSet<u32> = BTreeSet::new();
-    alloc.extend(spec.tree.nodes.iter().copied());
-    alloc.extend(spec.tree.weapon_set_1.iter().copied());
-    alloc.extend(spec.tree.weapon_set_2.iter().copied());
-    alloc.extend(spec.tree.weapon_set_3.iter().copied());
-
-    let cls = Some(spec.character.class.as_str());
-    let asc = if spec.character.ascendancy.is_empty() {
-        None
-    } else {
-        Some(spec.character.ascendancy.as_str())
-    };
-    let scope = asc.or(cls);
+    let alloc: BTreeSet<u32> = spec
+        .tree
+        .nodes
+        .iter()
+        .chain(spec.tree.weapon_set_1.iter())
+        .chain(spec.tree.weapon_set_2.iter())
+        .chain(spec.tree.weapon_set_3.iter())
+        .copied()
+        .collect();
+    let cls = (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
+    let asc = (!spec.character.ascendancy.trim().is_empty()).then(|| {
+        graph
+            .ascendancy(&spec.character.ascendancy)
+            .or_else(|| graph.ascendancy_by_name(&spec.character.ascendancy))
+            .map(|a| a.id.as_str())
+            .unwrap_or(spec.character.ascendancy.as_str())
+    });
+    let parsed_id = norm_ref.parse::<u32>().ok();
 
     for &nid in &alloc {
-        let id_matches = norm_ref.parse::<u32>().is_ok_and(|parsed| parsed == nid);
-        let node = graph.resolve_node(nid, cls, asc);
-        let name_matches = node
-            .as_ref()
-            .is_some_and(|n| n.name.eq_ignore_ascii_case(norm_ref));
-        if id_matches || name_matches {
-            let stats: Vec<String> = match db.inspect_node(&nid.to_string(), scope) {
-                Ok(insp) => insp.stats,
-                Err(_) => node.map(|n| n.stats.clone()).unwrap_or_default(),
-            };
-            if stats.iter().any(|line| predicate(line)) {
+        let id_matches = parsed_id == Some(nid);
+        if let Some(node) = graph.resolve_node_ref(nid, cls, asc) {
+            if (id_matches || node.name.eq_ignore_ascii_case(norm_ref))
+                && node.clean_stats.iter().any(|line| predicate(line))
+            {
+                return Ok(true);
+            }
+        } else if id_matches && let Some(row) = db.get_entity("passive", &nid.to_string(), "")? {
+            let stats = row
+                .json
+                .get("clean_stats")
+                .or_else(|| row.json.get("stats"));
+            if stats
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|a| {
+                    a.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .any(&predicate)
+                })
+            {
                 return Ok(true);
             }
         }

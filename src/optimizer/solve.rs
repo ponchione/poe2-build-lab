@@ -10,9 +10,10 @@ use crate::guardrails::{
     GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile, load_buildspec_input,
 };
 use crate::pob::PobSupervisor;
+use crate::tree::weapon_set::optimize_weapon_set_split_with_db;
 use crate::tree::{
-    EngineTreeGrants, PassiveGraph, SteinerOptions, WeaponSetSplitReport,
-    optimize_weapon_set_split, solve_steiner_backbone, validate_tree,
+    PassiveGraph, SteinerOptions, WeaponSetSplitReport, solve_steiner_backbone,
+    validate_tree_inferred,
 };
 
 use super::ascendancy::resolve_ascendancy_stage;
@@ -23,7 +24,9 @@ use super::helpers::{
     merge_extra_required, open_index_db, resolve_milestone_name, resolve_profile_name,
     run_preflight_pass1_check, validate_exploration_noise, write_buildspec_file,
 };
-use super::types::{AscendancyStageOptions, PipelineTimingsMs, SolveTreeOptions, SolveTreeReport};
+use super::types::{
+    AscendancyMode, AscendancyStageOptions, PipelineTimingsMs, SolveTreeOptions, SolveTreeReport,
+};
 
 /// Runs the tree-solver pipeline (Ascendancy -> Steiner backbone -> Greedy fill -> Attributes
 /// -> optional Weapon-Set Split) using an existing [`PobSupervisor`].
@@ -74,7 +77,7 @@ pub fn solve_tree_with_supervisor(
     merge_extra_required(&mut working_spec, &opts.extra_required);
 
     let t_pre = Instant::now();
-    let preflight_spec = build_preflight_spec_for_pass1(
+    let (preflight_spec, preflight_backbone) = build_preflight_spec_for_pass1(
         graph,
         &working_spec,
         &milestone_ctx,
@@ -88,12 +91,8 @@ pub fn solve_tree_with_supervisor(
     timings.preflight_ms = t_pre.elapsed().as_millis() as u64;
 
     if !opts.backbone_only && preflight_pass1.engine_unverified && !opts.allow_unverified {
-        let grants = EngineTreeGrants::infer_from_tree_with_strict(
-            graph,
-            &preflight_spec,
-            opts.strict_ws_pool,
-        );
-        let legality = validate_tree(graph, &preflight_spec, &milestone_ctx, &grants);
+        let (_, legality) =
+            validate_tree_inferred(graph, &preflight_spec, &milestone_ctx, opts.strict_ws_pool);
         timings.total_ms = total_started.elapsed().as_millis() as u64;
         return Ok(SolveTreeReport {
             solved: false,
@@ -139,15 +138,21 @@ pub fn solve_tree_with_supervisor(
     timings.ascendancy_ms = asc_report.duration_ms;
 
     let t_steiner = Instant::now();
-    let steiner_opts = SteinerOptions {
-        blocked_nodes: opts.blocked_nodes.clone(),
-        preserve_existing_ascendancy: true,
-        strict_ws_pool: opts.strict_ws_pool,
-        enforce_budget: true,
-        ..Default::default()
+    let backbone = if opts.ascendancy_mode == AscendancyMode::FromSpec
+        && let Some(reused) = preflight_backbone
+    {
+        reused
+    } else {
+        let steiner_opts = SteinerOptions {
+            blocked_nodes: opts.blocked_nodes.clone(),
+            preserve_existing_ascendancy: true,
+            strict_ws_pool: opts.strict_ws_pool,
+            enforce_budget: true,
+            ..Default::default()
+        };
+        solve_steiner_backbone(graph, &working_spec, &milestone_ctx, &steiner_opts)
+            .context("Stage 2 KMB Steiner backbone failed")?
     };
-    let backbone = solve_steiner_backbone(graph, &working_spec, &milestone_ctx, &steiner_opts)
-        .context("Stage 2 KMB Steiner backbone failed")?;
     let mut current_spec = backbone.apply_to_spec(&working_spec, graph);
     timings.steiner_backbone_ms = t_steiner.elapsed().as_millis() as u64;
 
@@ -211,10 +216,11 @@ pub fn solve_tree_with_supervisor(
             ws_opts.profile = Some(effective_profile_name.to_string());
             ws_opts.milestone = Some(effective_milestone.to_string());
             ws_opts.strict_ws_pool = opts.strict_ws_pool;
-            let split = optimize_weapon_set_split(
+            let split = optimize_weapon_set_split_with_db(
                 paths,
                 sup,
                 graph,
+                Some(db),
                 keys,
                 milestones,
                 guardrails,
@@ -263,9 +269,8 @@ pub fn solve_tree_with_supervisor(
         opts.strict_ws_pool,
     );
 
-    let final_grants =
-        EngineTreeGrants::infer_from_tree_with_strict(graph, &current_spec, opts.strict_ws_pool);
-    let tree_legality = validate_tree(graph, &current_spec, &milestone_ctx, &final_grants);
+    let (_, tree_legality) =
+        validate_tree_inferred(graph, &current_spec, &milestone_ctx, opts.strict_ws_pool);
     if !tree_legality.legal {
         let codes: Vec<&str> = tree_legality
             .violations
@@ -279,7 +284,7 @@ pub fn solve_tree_with_supervisor(
     }
     let final_xml = buildspec_to_xml(&current_spec, &milestone_ctx)
         .context("failed to render final solved tree XML")?;
-    sup.load_xml(&final_xml)
+    sup.ensure_loaded_xml(&final_xml)
         .context("final Tier C verification failed for solved tree")?;
 
     let written_spec_path = if let Some(ref out_path) = opts.out_spec_path {
@@ -325,15 +330,43 @@ pub fn run_solve_tree(
     request_timeout: Duration,
 ) -> Result<SolveTreeReport> {
     validate_exploration_noise(opts.exploration_noise)?;
-    let (source, input_format, spec) = load_buildspec_input(input, opts.milestone.as_deref())?;
-    let graph = PassiveGraph::load_from_workspace(paths)?;
-    let db = open_index_db(paths)?;
-    let keys = OutputKeyRegistry::load_from_workspace(paths)?;
-    let milestones = MilestonesFile::load_from_workspace(paths)?;
-    let guardrails = GuardrailsFile::load_from_workspace(paths)?;
-    let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
-
-    let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
+    let (
+        mut sup,
+        source,
+        input_format,
+        spec,
+        graph,
+        db,
+        keys,
+        milestones,
+        guardrails,
+        starter_profiles,
+    ) = std::thread::scope(|s| -> Result<_> {
+        let sup_handle =
+            s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
+        let (source, input_format, spec) = load_buildspec_input(input, opts.milestone.as_deref())?;
+        let graph = PassiveGraph::load_from_workspace(paths)?;
+        let db = open_index_db(paths)?;
+        let keys = OutputKeyRegistry::load_from_workspace(paths)?;
+        let milestones = MilestonesFile::load_from_workspace(paths)?;
+        let guardrails = GuardrailsFile::load_from_workspace(paths)?;
+        let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
+        let sup = sup_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("PoB2 worker boot thread panicked"))??;
+        Ok((
+            sup,
+            source,
+            input_format,
+            spec,
+            graph,
+            db,
+            keys,
+            milestones,
+            guardrails,
+            starter_profiles,
+        ))
+    })?;
     let res = solve_tree_with_supervisor(
         paths,
         &mut sup,

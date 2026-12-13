@@ -11,7 +11,10 @@ use crate::db::{
     CoverageOverallStatus, CoverageRow, IndexDb, matches_support_type_rules, summarize_coverage,
 };
 use crate::guardrails::{MilestonesFile, OutputKeyRegistry};
-use crate::pob::{EvalOutput, MutateOp, OutputScalar, PobSupervisor};
+use crate::pob::{DeltaRequestOptions, EvalRequestOptions, PobSupervisor};
+
+use super::output_proj::SUPPORT_OUTPUT_KEYS;
+use super::supports_eval::{SupportMetrics, evaluate_support_candidates_batched};
 
 pub use crate::db::does_type_expression_match;
 
@@ -508,8 +511,8 @@ pub fn compatible_supports_for_group(
     })
 }
 
-/// Tests every PoB2-accepted support gem for a single socket group via Tier B `mutate`
-/// (`MutateOp::SwapGem`) and reports exact DPS, Spirit, Mana, and attribute deltas plus
+/// Tests every PoB2-accepted support gem for a single socket group via batched Tier A `delta`
+/// (`DeltaOverride.swap_gem`) and reports exact DPS, Spirit, Mana, and attribute deltas plus
 /// conditional-padding and coverage flags (§6.10).
 #[allow(clippy::too_many_arguments)]
 pub fn rank_supports(
@@ -607,162 +610,42 @@ pub fn rank_supports(
 
     let base_xml = buildspec_to_xml(&eval_spec, &milestone_ctx)
         .context("failed to render BuildSpec XML for support ranker")?;
-    sup.load_xml(&base_xml)
+    sup.ensure_loaded_xml(&base_xml)
         .context("failed to load BuildSpec into PoB2 worker for support ranker")?;
 
+    let base_eval_opts = EvalRequestOptions {
+        include_coverage: Some(false),
+        include_warnings: Some(false),
+        output_keys: Some(SUPPORT_OUTPUT_KEYS),
+        include_skill_dps: Some(false),
+        include_minion_outputs: Some(true),
+    };
     let base_eval = sup
-        .eval(Some(weapon_set), Some(opts.group_index))
+        .eval_with_options(Some(weapon_set), Some(opts.group_index), &base_eval_opts)
         .context("failed to evaluate baseline build for support ranker")?;
     let base_snap = SupportMetrics::from_eval(keys, &base_eval)?;
+    let needs_full_dps = eval_spec.skills.iter().any(|g| g.enabled && g.full_dps);
+    let include_minion = base_eval.minion_outputs.is_some();
 
     let target_gem_index = opts.replace_gem_index.unwrap_or(group.gems.len() + 1);
-    let mut slot_populated = opts.replace_gem_index.is_some();
-
-    let mut rankings: Vec<SupportEvaluation> = Vec::with_capacity(candidates.len());
-    let mut skipped_errors: Vec<String> = Vec::new();
-
-    for cand in &candidates {
-        let level = opts.level.unwrap_or_else(|| cand.natural_max_level.max(1));
-        let op = MutateOp::SwapGem {
-            group_index: opts.group_index,
-            gem_index: target_gem_index,
-            gem_id: Some(cand.gem_id.clone()),
-            level: Some(level),
-            quality: Some(opts.quality),
-            enabled: Some(true),
-            variant_id: cand.variant_id.clone(),
-        };
-
-        let mut_res = match sup.mutate(op) {
-            Ok(res) => {
-                slot_populated = true;
-                res
-            }
-            Err(err) => {
-                skipped_errors.push(format!("{} ({}): {err}", cand.name, cand.gem_id));
-                slot_populated = opts.replace_gem_index.is_some();
-                continue;
-            }
-        };
-
-        let cand_eval = match sup.eval(Some(weapon_set), Some(opts.group_index)) {
-            Ok(ev) => ev,
-            Err(err) => {
-                skipped_errors.push(format!(
-                    "{} ({}): eval failed: {err}",
-                    cand.name, cand.gem_id
-                ));
-                slot_populated = opts.replace_gem_index.is_some();
-                let _ = sup.load_xml(&base_xml);
-                continue;
-            }
-        };
-
-        let cand_snap = SupportMetrics::from_eval(keys, &cand_eval)?;
-
-        let mut unsupported_lines = cand.index_unsupported_lines.clone();
-        for gcov in &mut_res.applied_state.coverage.gems {
-            if gcov.group_index == opts.group_index && gcov.gem_index == target_gem_index {
-                for uline in &gcov.unsupported_lines {
-                    if !unsupported_lines.contains(&uline.line) {
-                        unsupported_lines.push(uline.line.clone());
-                    }
-                }
-            }
-        }
-        let coverage_status = if !unsupported_lines.is_empty()
-            && matches!(
-                cand.coverage_status,
-                CoverageOverallStatus::Full | CoverageOverallStatus::NoLines
-            ) {
-            CoverageOverallStatus::Partial
-        } else {
-            cand.coverage_status
-        };
-
-        let full_dps = MetricDelta::compute(base_snap.full_dps, cand_snap.full_dps);
-        let combined_dps = MetricDelta::compute(base_snap.combined_dps, cand_snap.combined_dps);
-        let total_dps = MetricDelta::compute(base_snap.total_dps, cand_snap.total_dps);
-        let total_dot_dps = MetricDelta::compute(base_snap.total_dot_dps, cand_snap.total_dot_dps);
-
-        let spirit = MetricDelta::compute(base_snap.spirit, cand_snap.spirit);
-        let spirit_unreserved =
-            MetricDelta::compute(base_snap.spirit_unreserved, cand_snap.spirit_unreserved);
-        let spirit_cost_delta = -(spirit_unreserved.delta);
-
-        let mana_cost = MetricDelta::compute(base_snap.mana_cost, cand_snap.mana_cost);
-        let mana_per_second_cost = MetricDelta::compute(
-            base_snap.mana_per_second_cost,
-            cand_snap.mana_per_second_cost,
-        );
-        let mana_unreserved =
-            MetricDelta::compute(base_snap.mana_unreserved, cand_snap.mana_unreserved);
-
-        let req_str = MetricDelta::compute(base_snap.req_str, cand_snap.req_str);
-        let req_dex = MetricDelta::compute(base_snap.req_dex, cand_snap.req_dex);
-        let req_int = MetricDelta::compute(base_snap.req_int, cand_snap.req_int);
-
-        let attributes_met_after = cand_snap.str_val + 1e-6 >= cand_snap.req_str
-            && cand_snap.dex_val + 1e-6 >= cand_snap.req_dex
-            && cand_snap.int_val + 1e-6 >= cand_snap.req_int;
-        let spirit_non_negative_after = cand_snap.spirit_unreserved >= -1e-6;
-        let mana_non_negative_after = cand_snap.mana_unreserved >= -1e-6;
-
-        let score = compute_support_score(
-            opts.metric,
-            &full_dps,
-            &combined_dps,
-            &total_dps,
-            &total_dot_dps,
-        );
-
-        rankings.push(SupportEvaluation {
-            rank: 0,
-            gem_id: cand.gem_id.clone(),
-            variant_id: cand.variant_id.clone(),
-            name: cand.name.clone(),
-            gem_families: cand.gem_families.clone(),
-            tier: cand.tier,
-            full_dps,
-            combined_dps,
-            total_dps,
-            total_dot_dps,
-            spirit,
-            spirit_unreserved,
-            spirit_cost_delta,
-            mana_cost,
-            mana_per_second_cost,
-            mana_unreserved,
-            req_str,
-            req_dex,
-            req_int,
-            str_val: cand_snap.str_val,
-            dex_val: cand_snap.dex_val,
-            int_val: cand_snap.int_val,
-            attributes_met_after,
-            spirit_non_negative_after,
-            mana_non_negative_after,
-            conditional_padding: cand.conditional_padding,
-            conditional_lines: cand.conditional_lines.clone(),
-            coverage_status,
-            unsupported_lines,
-            score,
-        });
-    }
-
-    if opts.replace_gem_index.is_some() {
-        let _ = sup.load_xml(&base_xml);
-    } else if slot_populated {
-        let _ = sup.mutate(MutateOp::SwapGem {
-            group_index: opts.group_index,
-            gem_index: target_gem_index,
-            gem_id: None,
-            level: None,
-            quality: None,
-            enabled: None,
-            variant_id: None,
-        });
-    }
+    let delta_opts = DeltaRequestOptions {
+        output_keys: Some(SUPPORT_OUTPUT_KEYS),
+        include_skill_dps: Some(false),
+        include_minion_outputs: Some(include_minion),
+        include_requirement_warnings: Some(false),
+    };
+    let (mut rankings, skipped_errors) = evaluate_support_candidates_batched(
+        sup,
+        keys,
+        &base_xml,
+        &candidates,
+        base_snap,
+        weapon_set,
+        target_gem_index,
+        needs_full_dps,
+        opts,
+        &delta_opts,
+    )?;
 
     let evaluated_count = rankings.len();
 
@@ -823,102 +706,6 @@ fn resolve_skill_entity_json(db: &IndexDb, skill_id: &str) -> Result<Option<Json
             .with_context(|| format!("invalid JSON payload for gem matching '{skill_id}'"))
     })
     .transpose()
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SupportMetrics {
-    full_dps: f64,
-    combined_dps: f64,
-    total_dps: f64,
-    total_dot_dps: f64,
-    spirit: f64,
-    spirit_unreserved: f64,
-    mana_cost: f64,
-    mana_per_second_cost: f64,
-    mana_unreserved: f64,
-    str_val: f64,
-    dex_val: f64,
-    int_val: f64,
-    req_str: f64,
-    req_dex: f64,
-    req_int: f64,
-}
-
-impl SupportMetrics {
-    fn from_eval(keys: &OutputKeyRegistry, eval: &EvalOutput) -> Result<Self> {
-        let player_combined = keys.optional_f64(eval, "CombinedDPS")?.unwrap_or(0.0);
-        let player_total = keys.optional_f64(eval, "TotalDPS")?.unwrap_or(0.0);
-        let player_dot = keys.optional_f64(eval, "TotalDotDPS")?.unwrap_or(0.0);
-
-        let (combined_dps, total_dps, total_dot_dps) = if player_combined.abs() <= 1e-9
-            && player_total.abs() <= 1e-9
-            && player_dot.abs() <= 1e-9
-            && let Some(minion) = eval.minion_outputs.as_ref()
-        {
-            let m_total = minion_optional_f64(keys, minion, "TotalDPS")?.unwrap_or(0.0);
-            let m_dot = minion_optional_f64(keys, minion, "TotalDotDPS")?.unwrap_or(0.0);
-            let m_combined =
-                minion_optional_f64(keys, minion, "CombinedDPS")?.unwrap_or(m_total + m_dot);
-            (m_combined, m_total, m_dot)
-        } else {
-            (player_combined, player_total, player_dot)
-        };
-
-        Ok(Self {
-            full_dps: keys.optional_f64(eval, "FullDPS")?.unwrap_or(0.0),
-            combined_dps,
-            total_dps,
-            total_dot_dps,
-            spirit: keys.require_f64(eval, "Spirit")?,
-            spirit_unreserved: keys.require_f64(eval, "SpiritUnreserved")?,
-            mana_cost: keys.optional_f64(eval, "ManaCost")?.unwrap_or(0.0),
-            mana_per_second_cost: keys.optional_f64(eval, "ManaPerSecondCost")?.unwrap_or(0.0),
-            mana_unreserved: keys.require_f64(eval, "ManaUnreserved")?,
-            str_val: keys.require_f64(eval, "Str")?,
-            dex_val: keys.require_f64(eval, "Dex")?,
-            int_val: keys.require_f64(eval, "Int")?,
-            req_str: keys.require_f64_with_fallback(eval, "ReqStr", "ReqStrString")?,
-            req_dex: keys.require_f64_with_fallback(eval, "ReqDex", "ReqDexString")?,
-            req_int: keys.require_f64_with_fallback(eval, "ReqInt", "ReqIntString")?,
-        })
-    }
-}
-
-fn minion_optional_f64(
-    keys: &OutputKeyRegistry,
-    minion: &BTreeMap<String, OutputScalar>,
-    key: &str,
-) -> Result<Option<f64>> {
-    let meta = keys
-        .meta(key)
-        .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
-    if meta.value_type != "number" {
-        bail!(
-            "output key '{key}' is not numeric (type={})",
-            meta.value_type
-        );
-    }
-    Ok(minion.get(key).and_then(OutputScalar::as_f64))
-}
-
-fn compute_support_score(
-    metric: SupportRankMetric,
-    full_dps: &MetricDelta,
-    combined_dps: &MetricDelta,
-    total_dps: &MetricDelta,
-    total_dot_dps: &MetricDelta,
-) -> f64 {
-    let raw = match metric {
-        SupportRankMetric::CombinedDps => combined_dps.delta,
-        SupportRankMetric::FullDps => full_dps.delta,
-        SupportRankMetric::TotalDps => total_dps.delta,
-        SupportRankMetric::TotalDotDps => total_dot_dps.delta,
-    };
-    if raw.is_finite() {
-        raw
-    } else {
-        f64::NEG_INFINITY
-    }
 }
 
 fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
@@ -1163,4 +950,96 @@ pub fn is_conditional_support_text(line: &str) -> bool {
         "if the target",
     ];
     PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::WorkspacePaths;
+    use crate::db::default_db_path;
+    use crate::pob::MutateOp;
+
+    #[test]
+    fn rank_supports_batched_delta_matches_swap_gem_mutate_parity() {
+        let paths = WorkspacePaths::discover(None).expect("discover workspace");
+        let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open readonly db");
+        let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output keys");
+        let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+        let spec = BuildSpec::from_file(
+            &paths
+                .root
+                .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml"),
+        )
+        .expect("load endgame fixture");
+
+        let mut sup = PobSupervisor::new(paths, Duration::from_secs(60), Duration::from_secs(30))
+            .expect("boot PoB2 worker");
+
+        let opts = SupportRankOptions {
+            top_n: 5,
+            exclude_unverified_coverage: true,
+            ..Default::default()
+        };
+        let report =
+            rank_supports(&mut sup, &db, &keys, &milestones, &spec, &opts).expect("rank_supports");
+        assert!(!report.rankings.is_empty());
+
+        let m_ctx = milestones
+            .get(&report.milestone)
+            .expect("milestone")
+            .to_milestone_context();
+        let base_xml = buildspec_to_xml(&spec, &m_ctx).expect("render base xml");
+        let group_idx = report.group_index;
+        let ws = report.weapon_set;
+        let eval_slot = spec.skills[group_idx - 1].gems.len() + 1;
+
+        for rec in report.rankings.iter().take(3) {
+            sup.load_xml(&base_xml).expect("reload base xml");
+            sup.mutate(MutateOp::SwapGem {
+                group_index: group_idx,
+                gem_index: eval_slot,
+                gem_id: Some(rec.gem_id.clone()),
+                variant_id: rec.variant_id.clone(),
+                level: Some(opts.level.unwrap_or(1)),
+                quality: Some(opts.quality),
+                enabled: Some(true),
+            })
+            .expect("mutate SwapGem");
+            let eval_out = sup.eval(Some(ws), Some(group_idx)).expect("eval mutated");
+            let m_full = keys
+                .optional_f64(&eval_out, "FullDPS")
+                .unwrap()
+                .unwrap_or(0.0);
+            let m_comb = keys
+                .optional_f64(&eval_out, "CombinedDPS")
+                .unwrap()
+                .unwrap_or(0.0);
+            let m_spirit_unres = keys.require_f64(&eval_out, "SpiritUnreserved").unwrap();
+            let m_mana_ps = keys
+                .optional_f64(&eval_out, "ManaPerSecondCost")
+                .unwrap()
+                .unwrap_or(0.0);
+            let m_req_str = keys
+                .require_f64_with_fallback(&eval_out, "ReqStr", "ReqStrString")
+                .unwrap();
+            let m_req_dex = keys
+                .require_f64_with_fallback(&eval_out, "ReqDex", "ReqDexString")
+                .unwrap();
+            let m_req_int = keys
+                .require_f64_with_fallback(&eval_out, "ReqInt", "ReqIntString")
+                .unwrap();
+
+            assert!((rec.full_dps.candidate - m_full).abs() <= 1e-3);
+            assert!((rec.combined_dps.candidate - m_comb).abs() <= 1e-3);
+            assert!((rec.spirit_unreserved.candidate - m_spirit_unres).abs() <= 1e-6);
+            assert!((rec.mana_per_second_cost.candidate - m_mana_ps).abs() <= 1e-6);
+            assert!((rec.req_str.candidate - m_req_str).abs() <= 1e-6);
+            assert!((rec.req_dex.candidate - m_req_dex).abs() <= 1e-6);
+            assert!((rec.req_int.candidate - m_req_int).abs() <= 1e-6);
+        }
+
+        let _ = sup.shutdown();
+    }
 }

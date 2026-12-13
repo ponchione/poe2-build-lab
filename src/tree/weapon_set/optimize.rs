@@ -11,7 +11,7 @@ use crate::guardrails::{
     primary_skill_group_for_ws,
 };
 use crate::pob::PobSupervisor;
-use crate::tree::{EngineTreeGrants, PassiveGraph, validate_tree};
+use crate::tree::{EngineTreeGrants, PassiveGraph, validate_tree_inferred};
 
 use super::budget::{
     available_ws_points_for_set, projected_total_points_after_plan, ws_used_for_set,
@@ -44,6 +44,34 @@ pub fn optimize_weapon_set_split(
     base_spec: &BuildSpec,
     opts: &WeaponSetSplitOptions,
 ) -> Result<WeaponSetSplitReport> {
+    let owned_db = IndexDb::open_readonly(&default_db_path(paths)).ok();
+    optimize_weapon_set_split_with_db(
+        paths,
+        sup,
+        graph,
+        owned_db.as_ref(),
+        keys,
+        milestones,
+        guardrails,
+        base_spec,
+        opts,
+    )
+}
+
+/// Same as [`optimize_weapon_set_split`], reusing an already-opened [`IndexDb`] handle instead of
+/// reopening `data/poe2.db`.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_weapon_set_split_with_db(
+    paths: &WorkspacePaths,
+    sup: &mut PobSupervisor,
+    graph: &PassiveGraph,
+    db_opt: Option<&IndexDb>,
+    keys: &OutputKeyRegistry,
+    milestones: &MilestonesFile,
+    guardrails: &GuardrailsFile,
+    base_spec: &BuildSpec,
+    opts: &WeaponSetSplitOptions,
+) -> Result<WeaponSetSplitReport> {
     let effective_milestone = opts
         .milestone
         .as_deref()
@@ -65,11 +93,9 @@ pub fn optimize_weapon_set_split(
         .unwrap_or(&guardrails.default_profile);
     let profile = guardrails.get(effective_profile_name)?;
     let floors = profile.survivability_for_milestone(effective_milestone)?;
-    let db_opt = IndexDb::open_readonly(&default_db_path(paths)).ok();
 
-    let initial_grants =
-        EngineTreeGrants::infer_from_tree_with_strict(graph, base_spec, opts.strict_ws_pool);
-    let initial_legality = validate_tree(graph, base_spec, &milestone_ctx, &initial_grants);
+    let (initial_grants, initial_legality) =
+        validate_tree_inferred(graph, base_spec, &milestone_ctx, opts.strict_ws_pool);
     if !initial_legality.legal {
         let codes: Vec<&str> = initial_legality
             .violations
@@ -107,7 +133,7 @@ pub fn optimize_weapon_set_split(
         keys,
         profile,
         floors,
-        db_opt.as_ref(),
+        db_opt,
         base_spec,
         &milestone_ctx,
         &active_sets,
@@ -149,20 +175,12 @@ pub fn optimize_weapon_set_split(
         });
     }
 
-    let has_claimed_mana_sustain = spec_has_claimed_resource_sustain(
-        base_spec,
-        profile,
-        SustainResource::Mana,
-        db_opt.as_ref(),
-    )
-    .unwrap_or(false);
-    let has_claimed_life_sustain = spec_has_claimed_resource_sustain(
-        base_spec,
-        profile,
-        SustainResource::Life,
-        db_opt.as_ref(),
-    )
-    .unwrap_or(false);
+    let has_claimed_mana_sustain =
+        spec_has_claimed_resource_sustain(base_spec, profile, SustainResource::Mana, db_opt)
+            .unwrap_or(false);
+    let has_claimed_life_sustain =
+        spec_has_claimed_resource_sustain(base_spec, profile, SustainResource::Life, db_opt)
+            .unwrap_or(false);
 
     let starting_total_points = initial_legality.budget.total_points_used;
     let env = SplitEnv {
@@ -170,7 +188,7 @@ pub fn optimize_weapon_set_split(
         keys,
         profile,
         floors,
-        db: db_opt.as_ref(),
+        db: db_opt,
         milestone_ctx: &milestone_ctx,
         active_sets: &active_sets,
         combat_sets: &combat_sets,

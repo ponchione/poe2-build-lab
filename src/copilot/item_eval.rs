@@ -2,13 +2,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{BuildSpec, InputFormat, buildspec_to_xml, load_buildspec_input};
+use crate::buildspec::{BuildSpec, InputFormat};
 use crate::config::WorkspacePaths;
 use crate::eval::UpstreamPins;
 use crate::guardrails::{
@@ -18,6 +17,9 @@ use crate::pob::{
     DeltaOverride, DeltaResult, EvalOutput, HelloFrame, ItemCoverage, PartialModLine,
     PobSupervisor, ValidSlotsResult,
 };
+
+use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession};
+use super::watch::read_windows_clipboard_raw;
 
 /// Origin of the raw item text passed to `poe2lab item-eval`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,32 +264,9 @@ pub fn read_item_from_stdin() -> Result<(String, ItemInputSource)> {
 
 /// Read raw item text from the Windows clipboard via WSL2 interop (`powershell.exe -NoProfile Get-Clipboard`).
 pub fn read_item_from_clipboard() -> Result<(String, ItemInputSource)> {
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
-        ])
-        .output()
-        .context(
-            "failed to run powershell.exe to read Windows clipboard (pass --item <file> or pipe via stdin if outside WSL2)",
-        )?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!(
-            "powershell.exe Get-Clipboard exited with {}: {}",
-            output.status,
-            if stderr.is_empty() {
-                "unknown error"
-            } else {
-                stderr.as_str()
-            }
-        );
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    let raw = read_windows_clipboard_raw().context(
+        "failed to read Windows clipboard (pass --item <file> or pipe via stdin if outside WSL2)",
+    )?;
     let normalized = normalize_raw_item_text(&raw).context(
         "Windows clipboard did not contain non-empty item text (copy an item in PoE 2 with Ctrl+C first)",
     )?;
@@ -295,51 +274,18 @@ pub fn read_item_from_clipboard() -> Result<(String, ItemInputSource)> {
 }
 
 /// Evaluate a candidate item's raw text against `build_input` across every active weapon set
-/// using an already-running [`PobSupervisor`] (Tier A `repSlotName`/`repItem` delta).
-///
-/// Raw item text is passed straight to PoB2's own item parser (`new("Item"):Item(raw)`), and slot
-/// compatibility is queried directly from PoB2 via `PobSupervisor::valid_slots`.
-pub fn evaluate_item_with_supervisor(
+/// using an already-running [`PobSupervisor`] and a reusable [`ItemEvalSession`] cache.
+pub fn evaluate_item_with_session(
     paths: &WorkspacePaths,
     sup: &mut PobSupervisor,
+    session: &mut ItemEvalSession,
     build_input: &str,
     raw_item: &str,
     item_source: ItemInputSource,
     opts: &ItemEvalOptions,
 ) -> Result<ItemEvalReport> {
     let raw_item = normalize_raw_item_text(raw_item)?;
-    let lock = paths.load_vendor_lock()?;
-    let upstream = UpstreamPins::from_lock(&lock);
-    let keys = OutputKeyRegistry::load_from_workspace(paths)?;
-
-    // Reuse F2's canonical build-input loader (honors workspace `profiles/milestones.toml`, M10,
-    // and strips milestone-owned config keys on XML/share-code overrides, H6).
-    let loaded_build = load_buildspec_input(build_input, opts.milestone.as_deref(), Some(paths))?;
-    let is_xml_or_code = matches!(
-        loaded_build.format,
-        InputFormat::Pob2Xml | InputFormat::ShareCode
-    );
-    let (resolved_milestone, xml) = if is_xml_or_code && opts.milestone.is_none() {
-        let raw_xml = loaded_build
-            .raw_xml
-            .clone()
-            .expect("XML/share-code load always populates raw_xml");
-        (None, raw_xml)
-    } else {
-        let rendered = buildspec_to_xml(&loaded_build.spec, &loaded_build.milestone_context)
-            .with_context(|| {
-                format!(
-                    "failed to render milestone `{}` PoB2 XML for {}",
-                    loaded_build.milestone, loaded_build.source
-                )
-            })?;
-        (Some(loaded_build.milestone.clone()), rendered)
-    };
-    let spec = &loaded_build.spec;
-
-    // Load build into PoB2 worker (enforces APPLIED_STATE_MISMATCH).
-    sup.load_xml(&xml)
-        .context("failed to load build into PoB2 worker for item-eval")?;
+    let state_id = session.prepare_build(paths, sup, build_input, opts.milestone.as_deref())?;
 
     let worker = sup
         .boot_info()
@@ -351,37 +297,27 @@ pub fn evaluate_item_with_supervisor(
             pob2_version: String::new(),
         });
 
-    let mut active_weapon_sets = active_weapon_sets_for_spec(spec);
-
-    // Query PoB2 directly (`build.itemsTab:IsItemValidForSlot`) for valid target slots (H22).
     let valid_info = sup
         .valid_slots(&raw_item)
         .context("PoB2 failed to parse candidate item or resolve valid slots")?;
 
+    let mut active_weapon_sets = active_weapon_sets_for_spec(&session.cached_build().spec);
     let (plan, mut report_warnings) = build_slot_plan(
         &raw_item,
         opts.slot.as_deref(),
         &valid_info,
-        spec,
+        &session.cached_build().spec,
         &mut active_weapon_sets,
     )?;
 
-    // 1. Evaluate baseline outputs for every active weapon set.
-    let mut baselines: Vec<(u8, usize, EvalOutput)> = Vec::with_capacity(active_weapon_sets.len());
-    for &ws in &active_weapon_sets {
-        let group = primary_skill_group_for_ws(spec, ws);
-        let base_eval = sup
-            .eval(Some(ws), Some(group))
-            .with_context(|| format!("failed to evaluate baseline on weapon set {ws}"))?;
-        baselines.push((ws, group, base_eval));
+    let referenced_ws = plan.referenced_weapon_sets(&active_weapon_sets);
+    let mut baseline_keys: Vec<(u8, usize)> = Vec::with_capacity(referenced_ws.len());
+    for &ws in &referenced_ws {
+        let group = primary_skill_group_for_ws(&session.cached_build().spec, ws);
+        session.ensure_baseline(sup, ws, group)?;
+        baseline_keys.push((ws, group));
     }
 
-    // Cache PoB2 `item_type` of currently equipped `Weapon 2*` items when needed to detect
-    // upstream CalcSetup.lua off-hand quirks (Sceptre unequip / Wand+Quiver remnants).
-    let mut offhand_type_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
-
-    // 2. Build one ordered Tier A `delta` batch covering primary + alternate slot targets across
-    //    every eligible active weapon set (plus active-state baselines for inactive Charms/Flasks).
     struct BatchEntry {
         is_primary: bool,
         alt_index: usize,
@@ -398,15 +334,16 @@ pub fn evaluate_item_with_supervisor(
     let mut active_baseline_map: BTreeMap<(usize, String), usize> = BTreeMap::new();
 
     let mut enqueue_target = |sup: &mut PobSupervisor,
+                              session: &mut ItemEvalSession,
                               is_primary: bool,
                               alt_index: usize,
                               target: &SlotTarget| {
-        for (ws_index, slot_name) in target.entries_for_baselines(&baselines) {
-            let (ws, group, _) = baselines[ws_index];
+        for (ws_index, slot_name) in target.entries_for_baselines(&baseline_keys) {
+            let (ws, group) = baseline_keys[ws_index];
             let is_charm = is_charm_slot(&slot_name);
             let is_flask = is_flask_slot(&slot_name);
-            let occupied = is_slot_occupied(spec, &slot_name);
-            let active = is_slot_active(spec, &slot_name);
+            let occupied = is_slot_occupied(&session.cached_build().spec, &slot_name);
+            let active = is_slot_active(&session.cached_build().spec, &slot_name);
 
             let mut evaluated_active = false;
             let mut active_baseline_override_idx = None;
@@ -421,8 +358,6 @@ pub fn evaluate_item_with_supervisor(
                     toggle_flask = Some(slot_name.clone());
                 }
 
-                // When replacing an inactive equipped Charm/Flask, compare candidate (active)
-                // against the equipped item (also toggled active) for a true active-state delta.
                 if occupied {
                     let key = (ws_index, slot_name.clone());
                     let base_idx = *active_baseline_map.entry(key).or_insert_with(|| {
@@ -442,14 +377,8 @@ pub fn evaluate_item_with_supervisor(
                 }
             }
 
-            let entry_warnings = detect_weapon_slot_warnings(
-                sup,
-                spec,
-                &valid_info,
-                &slot_name,
-                ws,
-                &mut offhand_type_cache,
-            );
+            let entry_warnings =
+                detect_weapon_slot_warnings(sup, session, state_id, &valid_info, &slot_name, ws);
             for w in &entry_warnings {
                 push_unique_warning(&mut report_warnings, w);
             }
@@ -480,14 +409,17 @@ pub fn evaluate_item_with_supervisor(
         }
     };
 
-    enqueue_target(sup, true, 0, &plan.primary);
+    enqueue_target(sup, session, true, 0, &plan.primary);
     for (alt_index, alt_target) in plan.alternates.iter().enumerate() {
-        enqueue_target(sup, false, alt_index, alt_target);
+        enqueue_target(sup, session, false, alt_index, alt_target);
     }
 
-    let delta_results = sup
-        .delta(&overrides)
-        .context("PoB2 Tier A item-eval delta failed")?;
+    let delta_results = if overrides.is_empty() {
+        Vec::new()
+    } else {
+        sup.delta_with_options(&overrides, &ITEM_EVAL_DELTA_OPTS)
+            .context("PoB2 Tier A item-eval delta failed")?
+    };
 
     if delta_results.len() != overrides.len() {
         bail!(
@@ -497,7 +429,6 @@ pub fn evaluate_item_with_supervisor(
         );
     }
 
-    // 3. Collect unparsed/partial item lines reported by PoB2 (`modLine.extra`).
     let rep_item_coverage = delta_results
         .iter()
         .find_map(|r| r.rep_item_coverage.clone())
@@ -527,21 +458,26 @@ pub fn evaluate_item_with_supervisor(
         })
         .unwrap_or_else(|| display_name_from_header(&raw_item));
 
-    // 4. Assemble per-weapon-set metric diffs for primary & alternate slot targets.
-    let mut primary_ws_deltas: Vec<WeaponSetItemDelta> = Vec::with_capacity(baselines.len());
+    let cached = session.cached_build();
+    let keys = session.keys();
+    let mut primary_ws_deltas: Vec<WeaponSetItemDelta> = Vec::with_capacity(baseline_keys.len());
     let mut alt_ws_buckets: Vec<Vec<WeaponSetItemDelta>> =
-        vec![Vec::with_capacity(baselines.len()); plan.alternates.len()];
+        vec![Vec::with_capacity(baseline_keys.len()); plan.alternates.len()];
 
     for entry in batch_entries {
-        let (ws, group, ref base_eval) = baselines[entry.ws_index];
-        let replaced_item = equipped_item_label_for_slot(spec, &entry.slot_name);
+        let (ws, group) = baseline_keys[entry.ws_index];
+        let base_eval = cached
+            .baselines
+            .get(&(ws, group))
+            .expect("baseline ensured for weapon set");
+        let replaced_item = equipped_item_label_for_slot(&cached.spec, &entry.slot_name);
         let base_view = match entry.active_baseline_override_idx {
             Some(idx) => MetricBaseline::Delta(&delta_results[idx]),
             None => MetricBaseline::Eval(base_eval),
         };
         let delta_res = &delta_results[entry.candidate_override_idx];
         let ws_delta = build_weapon_set_delta(
-            &keys,
+            keys,
             ws,
             group,
             entry.slot_name,
@@ -581,10 +517,10 @@ pub fn evaluate_item_with_supervisor(
         .collect();
 
     Ok(ItemEvalReport {
-        build_input: loaded_build.source,
-        build_format: loaded_build.format,
-        milestone: resolved_milestone,
-        upstream,
+        build_input: cached.source.clone(),
+        build_format: cached.format,
+        milestone: cached.resolved_milestone.clone(),
+        upstream: session.upstream().clone(),
         worker,
         item_source,
         item_name,
@@ -602,6 +538,31 @@ pub fn evaluate_item_with_supervisor(
     })
 }
 
+/// Evaluate a candidate item's raw text against `build_input` across every active weapon set
+/// using an already-running [`PobSupervisor`] (Tier A `repSlotName`/`repItem` delta).
+///
+/// Raw item text is passed straight to PoB2's own item parser (`new("Item"):Item(raw)`), and slot
+/// compatibility is queried directly from PoB2 via `PobSupervisor::valid_slots`.
+pub fn evaluate_item_with_supervisor(
+    paths: &WorkspacePaths,
+    sup: &mut PobSupervisor,
+    build_input: &str,
+    raw_item: &str,
+    item_source: ItemInputSource,
+    opts: &ItemEvalOptions,
+) -> Result<ItemEvalReport> {
+    let mut session = ItemEvalSession::new();
+    evaluate_item_with_session(
+        paths,
+        sup,
+        &mut session,
+        build_input,
+        raw_item,
+        item_source,
+        opts,
+    )
+}
+
 /// Top-level convenience entry point for `poe2lab item-eval`: spawns a [`PobSupervisor`],
 /// runs [`evaluate_item_with_supervisor`], and shuts the worker down cleanly.
 pub fn evaluate_item(
@@ -614,7 +575,8 @@ pub fn evaluate_item(
     request_timeout: Duration,
 ) -> Result<ItemEvalReport> {
     let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
-    let res = evaluate_item_with_supervisor(paths, &mut sup, build_input, raw_item, item_source, opts);
+    let res =
+        evaluate_item_with_supervisor(paths, &mut sup, build_input, raw_item, item_source, opts);
     let _ = sup.shutdown();
     res
 }
@@ -821,7 +783,10 @@ fn optional_delta_f64(
         .meta(key)
         .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
     if meta.value_type != "number" {
-        bail!("output key '{key}' is not numeric (type={})", meta.value_type);
+        bail!(
+            "output key '{key}' is not numeric (type={})",
+            meta.value_type
+        );
     }
     Ok(delta.get_f64(key))
 }
@@ -831,7 +796,10 @@ fn require_delta_f64(keys: &OutputKeyRegistry, delta: &DeltaResult, key: &str) -
         .meta(key)
         .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
     if meta.value_type != "number" {
-        bail!("output key '{key}' is not numeric (type={})", meta.value_type);
+        bail!(
+            "output key '{key}' is not numeric (type={})",
+            meta.value_type
+        );
     }
     delta
         .get_f64(key)
@@ -853,9 +821,9 @@ fn require_delta_f64_with_fallback(
     if let Some(v) = delta.get_f64(primary) {
         return Ok(v);
     }
-    delta
-        .get_f64(fallback)
-        .ok_or_else(|| anyhow::anyhow!("delta output missing verified key '{primary}' and fallback '{fallback}'"))
+    delta.get_f64(fallback).ok_or_else(|| {
+        anyhow::anyhow!("delta output missing verified key '{primary}' and fallback '{fallback}'")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -872,7 +840,7 @@ enum SlotTarget {
 }
 
 impl SlotTarget {
-    fn entries_for_baselines(&self, baselines: &[(u8, usize, EvalOutput)]) -> Vec<(usize, String)> {
+    fn entries_for_baselines(&self, baselines: &[(u8, usize)]) -> Vec<(usize, String)> {
         match self {
             Self::Fixed(slot) => (0..baselines.len()).map(|i| (i, slot.clone())).collect(),
             Self::WeaponHand { per_ws } => per_ws
@@ -880,7 +848,7 @@ impl SlotTarget {
                 .filter_map(|(ws, slot)| {
                     baselines
                         .iter()
-                        .position(|(b_ws, _, _)| b_ws == ws)
+                        .position(|(b_ws, _)| b_ws == ws)
                         .map(|ws_index| (ws_index, slot.clone()))
                 })
                 .collect(),
@@ -903,6 +871,26 @@ struct SlotPlan {
     primary: SlotTarget,
     alternates: Vec<SlotTarget>,
     resolution: SlotResolutionKind,
+}
+
+impl SlotPlan {
+    fn referenced_weapon_sets(&self, active_weapon_sets: &[u8]) -> Vec<u8> {
+        let mut needed = Vec::with_capacity(active_weapon_sets.len());
+        for target in std::iter::once(&self.primary).chain(self.alternates.iter()) {
+            match target {
+                SlotTarget::Fixed(_) => return active_weapon_sets.to_vec(),
+                SlotTarget::WeaponHand { per_ws } => {
+                    for &(ws, _) in per_ws {
+                        if active_weapon_sets.contains(&ws) && !needed.contains(&ws) {
+                            needed.push(ws);
+                        }
+                    }
+                }
+            }
+        }
+        needed.sort_unstable();
+        needed
+    }
 }
 
 fn weapon_set_slot_name(hand: u8, ws: u8) -> String {
@@ -1119,9 +1107,7 @@ fn build_slot_plan(
         let skipped_ws: Vec<u8> = active_weapon_sets
             .iter()
             .copied()
-            .filter(|ws| {
-                !hand1.iter().any(|(w, _)| w == ws) && !hand2.iter().any(|(w, _)| w == ws)
-            })
+            .filter(|ws| !hand1.iter().any(|(w, _)| w == ws) && !hand2.iter().any(|(w, _)| w == ws))
             .collect();
         if !skipped_ws.is_empty() {
             warnings.push(format!(
@@ -1271,11 +1257,11 @@ fn build_slot_plan(
 ///    off-hand Wand) remnants equipped in `Weapon 2*`.
 fn detect_weapon_slot_warnings(
     sup: &mut PobSupervisor,
-    spec: &BuildSpec,
+    session: &mut ItemEvalSession,
+    state_id: u64,
     valid_info: &ValidSlotsResult,
     slot_name: &str,
     ws: u8,
-    offhand_type_cache: &mut BTreeMap<String, Option<String>>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let Some((hand, slot_ws)) = parse_weapon_slot(slot_name) else {
@@ -1284,28 +1270,26 @@ fn detect_weapon_slot_warnings(
     if hand != 1 || slot_ws != ws {
         return warnings;
     }
+    if valid_info.item_type != "Sceptre" && valid_info.is_two_handed {
+        return warnings;
+    }
 
     let w2_slot = weapon_set_slot_name(2, ws);
-    let Some(w2_item) = spec
+    let Some(w2_raw) = session
+        .cached_build()
+        .spec
         .items
         .iter()
         .find(|it| it.slot.as_deref() == Some(w2_slot.as_str()))
+        .map(|it| it.raw.clone())
     else {
         return warnings;
     };
 
-    let w2_type = offhand_type_cache
-        .entry(w2_slot.clone())
-        .or_insert_with(|| {
-            sup.valid_slots(&w2_item.raw)
-                .ok()
-                .map(|info| info.item_type)
-        })
-        .clone();
-    let Some(w2_type) = w2_type else {
+    let Some(w2_type) = session.lookup_or_query_offhand_type(sup, state_id, &w2_raw) else {
         return warnings;
     };
-    let w2_label = display_name_from_header(&w2_item.raw);
+    let w2_label = display_name_from_header(&w2_raw);
 
     if valid_info.item_type == "Sceptre" {
         if matches!(w2_type.as_str(), "Focus" | "Shield" | "Sceptre") {
@@ -1316,8 +1300,6 @@ fn detect_weapon_slot_warnings(
         return warnings;
     }
 
-    // Non-Sceptre 1H weapons have `weaponTypeInfo[type].oneHand == true`, so CalcSetup.lua:1267
-    // skips off-hand cleanup and leaves incompatible Weapon 2 items equipped during Tier A delta.
     if !valid_info.is_two_handed {
         if w2_type == "Quiver" && valid_info.item_type != "Bow" {
             warnings.push(format!(

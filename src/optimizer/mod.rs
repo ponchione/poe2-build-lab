@@ -4,12 +4,18 @@ pub mod greedy;
 pub mod sensitivity;
 pub mod supports;
 
+mod anoint_eval;
 mod ascendancy;
+mod attrs_delta;
 mod finalize;
+mod greedy_fast;
+mod greedy_frontier;
 mod helpers;
+mod output_proj;
 mod pipeline;
 mod services;
 mod solve;
+mod supports_eval;
 mod types;
 
 pub use anoint::{

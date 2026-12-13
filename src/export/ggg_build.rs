@@ -362,52 +362,29 @@ pub struct SerializedGggBuild {
     pub warnings: Vec<ExportWarning>,
 }
 
-/// Serialize a [`BuildSpec`] directly into a strict GGG `.build` v1 document (§2.6, §6.7).
-pub fn serialize_ggg_build(
+fn trim_non_empty(opt: Option<&str>) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Build and validate a strict GGG `.build` v1 [`Build`] document without formatting JSON.
+pub fn build_ggg_build(
     spec: &BuildSpec,
     graph: &PassiveGraph,
     index: &ExportIndex,
     opts: &SerializeBuildOptions,
-) -> Result<SerializedGggBuild> {
+) -> Result<(Build, Vec<ExportWarning>)> {
     let mut warnings = Vec::new();
     let milestone_label = opts.milestone_label.clone();
 
-    let name = opts
-        .name
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let s = spec.meta.slug.trim();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.to_string())
-            }
-        })
+    let name = trim_non_empty(opts.name.as_deref())
+        .or_else(|| trim_non_empty(Some(spec.meta.slug.as_str())))
         .unwrap_or_else(|| "Unnamed Build".to_string());
+    let author = trim_non_empty(spec.meta.author.as_deref());
+    let description = trim_non_empty(spec.meta.description.as_deref());
+    let link = trim_non_empty(opts.link.as_deref());
 
-    let author = spec
-        .meta
-        .author
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let description = spec
-        .meta
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let link = opts
-        .link
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    // 1. Validate ascendancy ID against `poe2.db`.
     let ascendancy = if spec.character.ascendancy.trim().is_empty() {
         None
     } else {
@@ -429,11 +406,9 @@ pub fn serialize_ggg_build(
         }
     };
 
-    // Index items by key for jewel socket resolution.
     let items_by_key: HashMap<&str, &ItemSpec> =
         spec.items.iter().map(|it| (it.key.as_str(), it)).collect();
 
-    // 2. Passives (base `data.json` `id` strings, WS 0..=2, attribute/variant/jewel notes, WS3 warnings).
     let passives = build_passives(
         spec,
         graph,
@@ -443,11 +418,7 @@ pub fn serialize_ggg_build(
         opts,
         &mut warnings,
     );
-
-    // 3. Skills & supports (`gameId`, Meta gem warnings, unknown ID warnings).
     let skills = build_skills(spec, index, opts, &mut warnings);
-
-    // 4. Inventory slots (`Data/InventorySlots.lua`, charm > 3 warnings, PoE 2 short markup).
     let inventory_slots = build_inventory_slots(spec, index, opts, &mut warnings);
 
     let build = Build {
@@ -462,6 +433,17 @@ pub fn serialize_ggg_build(
     };
 
     validate_ggg_build(&build)?;
+    Ok((build, warnings))
+}
+
+/// Serialize a [`BuildSpec`] directly into a strict GGG `.build` v1 document (§2.6, §6.7).
+pub fn serialize_ggg_build(
+    spec: &BuildSpec,
+    graph: &PassiveGraph,
+    index: &ExportIndex,
+    opts: &SerializeBuildOptions,
+) -> Result<SerializedGggBuild> {
+    let (build, warnings) = build_ggg_build(spec, graph, index, opts)?;
     let json =
         serde_json::to_string_pretty(&build).context("failed to serialize GGG .build JSON")?;
 
@@ -974,7 +956,7 @@ fn build_inventory_slots(
             .get(&slot_name.to_ascii_lowercase())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let additional_text = format_item_additional_text(item, slot_runes);
+        let additional_text = format_parsed_item_additional_text(item, &parsed, slot_runes);
 
         out.push(BuildInventorySlot {
             inventory_id: mapping.inventory_id.clone(),
@@ -1451,9 +1433,16 @@ fn rarity_rgb_tag(rarity: &str) -> &'static str {
 /// `<rgb(R, G, B)>{...}`) with all stray braces stripped (§2.6, §6.7).
 pub fn format_item_additional_text(item: &ItemSpec, slot_runes: &[String]) -> String {
     let parsed = parse_item_text(&item.raw);
+    format_parsed_item_additional_text(item, &parsed, slot_runes)
+}
+
+fn format_parsed_item_additional_text(
+    item: &ItemSpec,
+    parsed: &ParsedItemText,
+    slot_runes: &[String],
+) -> String {
     let mut parts: Vec<String> = Vec::new();
 
-    // 1. Coloured bold header matching `BuildExportPoE2.lua:194-199`.
     let color_tag = rarity_rgb_tag(&parsed.rarity);
     let header_name = match (&parsed.title, &parsed.base_name) {
         (Some(t), Some(b)) => format!("{}\n{}", strip_braces(t), strip_braces(b)),
@@ -1463,7 +1452,6 @@ pub fn format_item_additional_text(item: &ItemSpec, slot_runes: &[String]) -> St
     };
     parts.push(format!("{color_tag}{{<b>{{{header_name}}}}}"));
 
-    // 2. Author note if provided (preserving valid PoE 2 markup tags while stripping stray braces).
     if let Some(note) = item
         .note
         .as_deref()
@@ -1476,7 +1464,6 @@ pub fn format_item_additional_text(item: &ItemSpec, slot_runes: &[String]) -> St
         }
     }
 
-    // 3. Socketed runes for this slot (italicised light-blue, matching enchanted/rune mods).
     for rune in slot_runes {
         let cleaned = strip_braces(rune.trim());
         if !cleaned.is_empty() {
@@ -1484,12 +1471,10 @@ pub fn format_item_additional_text(item: &ItemSpec, slot_runes: &[String]) -> St
         }
     }
 
-    // 4. Implicit / enchant / crafted mods (italicised).
     for imp in &parsed.implicits {
         parts.push(format!("<rgb(184, 218, 241)>{{<i>{{{imp}}}}}"));
     }
 
-    // 5. Explicit mods (standard PoE mod blue `#8888FF`).
     for exp in &parsed.explicits {
         parts.push(format!("<rgb(136, 136, 255)>{{{exp}}}"));
     }

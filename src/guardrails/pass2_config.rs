@@ -499,8 +499,8 @@ pub(crate) fn verify_claim_source(
         "gem" | "support" => {
             let mut valid_ids: BTreeSet<String> = BTreeSet::new();
             valid_ids.insert(target.to_string());
-            let mut stmt = db.connection().prepare(
-                "SELECT id FROM entities WHERE kind IN ('gem', 'support') AND LOWER(name) = LOWER(?1)",
+            let mut stmt = db.connection().prepare_cached(
+                "SELECT id FROM entities WHERE kind IN ('gem', 'support') AND name = ?1 COLLATE NOCASE",
             )?;
             let rows = stmt.query_map([target], |r| r.get::<_, String>(0))?;
             for row in rows {
@@ -546,13 +546,9 @@ pub(crate) fn verify_claim_source(
                 return Ok(alloc.contains(&nid));
             }
             let cls_name = Some(spec.character.class.as_str());
-            let asc_opt = if spec.character.ascendancy.is_empty() {
-                None
-            } else {
-                Some(spec.character.ascendancy.as_str())
-            };
+            let asc_opt = resolve_asc_id(graph, &spec.character.ascendancy);
             for &nid in &alloc {
-                if let Some(node) = graph.resolve_node(nid, cls_name, asc_opt)
+                if let Some(node) = graph.resolve_node_ref(nid, cls_name, asc_opt)
                     && (node.name.eq_ignore_ascii_case(target)
                         || node.string_id.eq_ignore_ascii_case(target))
                 {
@@ -638,35 +634,36 @@ fn collect_conditional_review(
     passive_ids.extend(spec.tree.weapon_set_2.iter().copied());
     passive_ids.extend(spec.tree.weapon_set_3.iter().copied());
 
-    let cls_scope = if spec.character.ascendancy.is_empty() {
-        Some(spec.character.class.as_str())
-    } else {
-        Some(spec.character.ascendancy.as_str())
-    };
+    let cls_opt =
+        (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
+    let asc_opt = resolve_asc_id(graph, &spec.character.ascendancy);
     for nid in passive_ids {
         let nid_str = nid.to_string();
-        let (name, stats) = match db.inspect_node(&nid_str, cls_scope) {
-            Ok(insp) => (insp.name, insp.stats),
-            Err(_) => {
-                if let Some(node) = graph.resolve_node(
-                    nid,
-                    Some(spec.character.class.as_str()),
-                    if spec.character.ascendancy.is_empty() {
-                        None
-                    } else {
-                        Some(spec.character.ascendancy.as_str())
-                    },
-                ) {
-                    (node.name.clone(), node.stats.clone())
-                } else {
-                    continue;
-                }
-            }
-        };
-        let cond_lines: Vec<String> = stats
-            .into_iter()
-            .filter(|line| is_conditional_stat_line(line))
-            .collect();
+        let (name, cond_lines): (String, Vec<String>) =
+            if let Some(node) = graph.resolve_node_ref(nid, cls_opt, asc_opt) {
+                let lines = node
+                    .clean_stats
+                    .iter()
+                    .filter(|l| is_conditional_stat_line(l))
+                    .cloned()
+                    .collect();
+                (node.name.clone(), lines)
+            } else if let Some(row) = db.get_entity("passive", &nid_str, "")? {
+                let lines = row
+                    .json
+                    .get("clean_stats")
+                    .or_else(|| row.json.get("stats"))
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|l| is_conditional_stat_line(l))
+                    .map(ToString::to_string)
+                    .collect();
+                (row.name, lines)
+            } else {
+                continue;
+            };
         if !cond_lines.is_empty() {
             out.push(ConditionalEntityReview {
                 kind: "passive".to_string(),
@@ -757,6 +754,20 @@ fn collect_conditional_review(
     Ok(out)
 }
 
+fn resolve_asc_id<'a>(graph: &'a PassiveGraph, asc: &'a str) -> Option<&'a str> {
+    let trimmed = asc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(
+        graph
+            .ascendancy(trimmed)
+            .or_else(|| graph.ascendancy_by_name(trimmed))
+            .map(|a| a.id.as_str())
+            .unwrap_or(trimmed),
+    )
+}
+
 fn is_conditional_stat_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
@@ -785,46 +796,28 @@ fn is_conditional_stat_line(line: &str) -> bool {
 }
 
 fn pob_value_matches_i64(val: &PobConfigValue, expected: i64) -> bool {
-    match val {
-        PobConfigValue::Number(n) => (*n - expected as f64).abs() < 1e-6,
-        _ => false,
-    }
+    matches!(val, PobConfigValue::Number(n) if (*n - expected as f64).abs() < 1e-6)
 }
 
 fn spec_value_matches_i64(val: &SpecConfigValue, expected: i64) -> bool {
-    match val {
-        SpecConfigValue::Int(i) => *i == expected,
-        SpecConfigValue::Float(f) => (*f - expected as f64).abs() < 1e-6,
-        _ => false,
-    }
+    matches!(val, SpecConfigValue::Int(i) if *i == expected)
+        || matches!(val, SpecConfigValue::Float(f) if (*f - expected as f64).abs() < 1e-6)
 }
 
 fn pob_value_matches_str(val: &PobConfigValue, expected: &str) -> bool {
-    match val {
-        PobConfigValue::String(s) => s == expected,
-        _ => false,
-    }
+    matches!(val, PobConfigValue::String(s) if s == expected)
 }
 
 fn spec_value_matches_str(val: &SpecConfigValue, expected: &str) -> bool {
-    match val {
-        SpecConfigValue::String(s) => s == expected,
-        _ => false,
-    }
+    matches!(val, SpecConfigValue::String(s) if s == expected)
 }
 
 fn pob_value_matches_bool(val: &PobConfigValue, expected: bool) -> bool {
-    match val {
-        PobConfigValue::Bool(b) => *b == expected,
-        _ => false,
-    }
+    matches!(val, PobConfigValue::Bool(b) if *b == expected)
 }
 
 fn spec_value_matches_bool(val: &SpecConfigValue, expected: bool) -> bool {
-    match val {
-        SpecConfigValue::Bool(b) => *b == expected,
-        _ => false,
-    }
+    matches!(val, SpecConfigValue::Bool(b) if *b == expected)
 }
 
 fn is_falsy_spec_val(val: &SpecConfigValue) -> bool {

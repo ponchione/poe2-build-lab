@@ -6,17 +6,23 @@ use anyhow::{Context, Result};
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::config::WorkspacePaths;
 use crate::db::IndexDb;
-use crate::eval::InputFormat;
+use crate::eval::{InputFormat, UpstreamPins};
 use crate::guardrails::{
-    AuditOptions, AuditReport, FindingSeverity, GuardrailProfile, GuardrailsFile, MilestoneProfile,
-    MilestonesFile, OutputKeyRegistry, StarterGearProfileFile, SurvivabilityFloors,
-    audit_spec_with_supervisor, generate_starter_build, primary_skill_group_for_ws,
+    AuditContext, AuditOptions, AuditReport, FindingSeverity, GuardrailProfile, GuardrailsFile,
+    MilestoneProfile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
+    SurvivabilityFloors, audit_spec_with_eval_and_context, generate_starter_build,
+    primary_skill_group_for_ws,
 };
 use crate::pob::PobSupervisor;
 use crate::tree::{PassiveGraph, SteinerBackbone};
 
 use super::attrs::{AttributeSolverConfig, AttributeSolverResult, solve_attributes_joint};
-use super::greedy::{self, ObjectiveMetrics, boss_scoring_spec, measure_clear_primary_none_dps};
+use super::greedy::{
+    self, ObjectiveMetrics, boss_scoring_spec, eval_combined_or_minion_dps,
+    find_clear_primary_group, measure_clear_primary_none_dps_opt,
+};
+use super::greedy_fast::spec_matches_boss_scoring;
+use super::output_proj::objective_eval_opts;
 use super::types::ObjectiveComparison;
 
 const OBJ_EPS: f64 = 1e-9;
@@ -37,6 +43,7 @@ pub(super) struct FinalAuditParams<'a> {
     pub effective_milestone: &'a str,
     pub source: &'a str,
     pub input_format: InputFormat,
+    pub upstream: &'a UpstreamPins,
     pub strict_ws_pool: bool,
     pub attr_cfg: &'a AttributeSolverConfig,
     pub attr_res: &'a AttributeSolverResult,
@@ -69,7 +76,12 @@ pub(super) fn run_final_audit_stage(
         strict_ws_pool: params.strict_ws_pool,
         skip_starter_gear: false,
     };
-    let mut final_audit = audit_spec_with_supervisor(
+    let audit_ctx = AuditContext {
+        upstream: Some(params.upstream),
+        export_index: None,
+        skip_milestone_db_verify: true,
+    };
+    let mut audit_out = audit_spec_with_eval_and_context(
         params.paths,
         sup,
         params.graph,
@@ -82,32 +94,39 @@ pub(super) fn run_final_audit_stage(
         params.input_format,
         &current_spec,
         &audit_opts,
+        audit_ctx,
     )
     .context("Stage 7 final Tier C audit failed")?;
 
     let mut starter_attribute_reconciled = false;
-    if !final_audit.passed
+    if !audit_out.report.passed
         && params.attr_res.generic_nodes_count > 0
-        && starter_failed_on_attributes_only(&final_audit)
+        && starter_failed_on_attributes_only(&audit_out.report)
     {
-        let starter_gen = generate_starter_build(
-            &current_spec,
-            params.milestone_profile,
-            params.guardrail_profile,
-            params.starter_profiles,
-            params.db,
-        )?;
+        let starter_spec_owned = match audit_out.starter_spec.clone() {
+            Some(s) => s,
+            None => {
+                generate_starter_build(
+                    &current_spec,
+                    params.milestone_profile,
+                    params.guardrail_profile,
+                    params.starter_profiles,
+                    params.db,
+                )?
+                .starter_spec
+            }
+        };
         if let Ok(joint) = solve_attributes_joint(
             params.graph,
             &current_spec,
-            &starter_gen.starter_spec,
+            &starter_spec_owned,
             params.milestone_profile,
             params.guardrail_profile,
             params.keys,
             sup,
             params.attr_cfg,
         ) && joint.accepted
-            && let Ok(re_audit) = audit_spec_with_supervisor(
+            && let Ok(re_audit_out) = audit_spec_with_eval_and_context(
                 params.paths,
                 sup,
                 params.graph,
@@ -120,18 +139,20 @@ pub(super) fn run_final_audit_stage(
                 params.input_format,
                 &joint.spec,
                 &audit_opts,
+                audit_ctx,
             )
         {
-            let target_ok_before = audit_target_passes_ok(&final_audit);
-            let target_ok_after = audit_target_passes_ok(&re_audit);
-            let prev_errors = count_audit_errors(&final_audit);
-            let new_errors = count_audit_errors(&re_audit);
-            if re_audit.tree_legality.legal
+            let target_ok_before = audit_target_passes_ok(&audit_out.report);
+            let target_ok_after = audit_target_passes_ok(&re_audit_out.report);
+            let prev_errors = count_audit_errors(&audit_out.report);
+            let new_errors = count_audit_errors(&re_audit_out.report);
+            if re_audit_out.report.tree_legality.legal
                 && (!target_ok_before || target_ok_after)
-                && ((re_audit.passed && !final_audit.passed) || new_errors < prev_errors)
+                && ((re_audit_out.report.passed && !audit_out.report.passed)
+                    || new_errors < prev_errors)
             {
                 current_spec = joint.spec;
-                final_audit = re_audit;
+                audit_out = re_audit_out;
                 starter_attribute_reconciled = true;
                 notes.push(
                     "jointly reconciled generic attribute assignments so both starter gear (Pass 3) and target gear satisfy requirements"
@@ -141,15 +162,54 @@ pub(super) fn run_final_audit_stage(
         }
     }
 
-    let final_metrics = evaluate_spec_tier_c_objective(
-        sup,
-        &current_spec,
-        params.milestone_ctx,
-        params.guardrail_profile,
-        params.floors,
-        params.keys,
-    )
-    .context("failed to measure final Tier C objective metrics")?;
+    let final_audit = audit_out.report;
+    let primary_ws = current_spec.character.weapon_set.clamp(1, 3);
+    let primary_group = primary_skill_group_for_ws(&current_spec, primary_ws);
+    let can_reuse_primary = audit_out
+        .headline_spec
+        .as_ref()
+        .is_some_and(|h| h == &current_spec)
+        && spec_matches_boss_scoring(&current_spec)
+        && audit_out
+            .primary_eval
+            .as_ref()
+            .is_some_and(|ev| ev.weapon_set == primary_ws && ev.main_socket_group == primary_group)
+        && (current_spec.objective.clear_dps_floor <= 0.0
+            || (params
+                .milestone_ctx
+                .enemy_is_boss
+                .eq_ignore_ascii_case("None")
+                && find_clear_primary_group(&current_spec) == Some((primary_group, primary_ws))));
+
+    let final_metrics = if can_reuse_primary && let Some(ref primary_eval) = audit_out.primary_eval
+    {
+        let clear_none_dps = if current_spec.objective.clear_dps_floor > 0.0 {
+            Some(eval_combined_or_minion_dps(params.keys, primary_eval)?)
+        } else {
+            None
+        };
+        let has_claimed_mana =
+            greedy::spec_has_claimed_mana_sustain(&current_spec, params.guardrail_profile);
+        greedy::evaluate_eval_objective(
+            &current_spec,
+            params.guardrail_profile,
+            params.floors,
+            params.keys,
+            primary_eval,
+            clear_none_dps,
+            has_claimed_mana,
+        )?
+    } else {
+        evaluate_spec_tier_c_objective(
+            sup,
+            &current_spec,
+            params.milestone_ctx,
+            params.guardrail_profile,
+            params.floors,
+            params.keys,
+        )
+        .context("failed to measure final Tier C objective metrics")?
+    };
     let duration_ms = t_audit.elapsed().as_millis() as u64;
 
     let final_points = final_audit.tree_legality.budget.total_points_used;
@@ -314,18 +374,29 @@ fn evaluate_spec_tier_c_objective(
     let boss_spec = boss_scoring_spec(spec);
     let xml = buildspec_to_xml(&boss_spec, milestone_ctx)
         .context("failed to render boss-scoring XML for Tier C objective evaluation")?;
-    sup.load_xml(&xml)
+    sup.ensure_loaded_xml(&xml)
         .context("failed to load boss-scoring XML for Tier C objective evaluation")?;
 
     let primary_ws = boss_spec.character.weapon_set.clamp(1, 3);
     let primary_group = primary_skill_group_for_ws(&boss_spec, primary_ws);
     let eval_out = sup
-        .eval(Some(primary_ws), Some(primary_group))
+        .eval_with_options(
+            Some(primary_ws),
+            Some(primary_group),
+            &objective_eval_opts(false, true),
+        )
         .context("failed to evaluate boss-scoring view in PoB2")?;
 
     let clear_none_dps = if spec.objective.clear_dps_floor > 0.0 {
-        measure_clear_primary_none_dps(sup, &boss_spec, milestone_ctx, keys)?
-            .map(|(none_dps, _)| none_dps)
+        measure_clear_primary_none_dps_opt(
+            sup,
+            &boss_spec,
+            milestone_ctx,
+            keys,
+            false,
+            Some(&eval_out),
+        )?
+        .map(|(none_dps, _)| none_dps)
     } else {
         None
     };

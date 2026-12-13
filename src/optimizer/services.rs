@@ -51,12 +51,20 @@ pub fn run_supports_service(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<SupportsServiceReport> {
-    let (source, input_format, spec) = load_buildspec_input(input, opts.milestone.as_deref())?;
-    let db = open_index_db(paths)?;
-    let keys = OutputKeyRegistry::load_from_workspace(paths)?;
-    let milestones = MilestonesFile::load_from_workspace(paths)?;
-
-    let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
+    let (mut sup, source, input_format, spec, db, keys, milestones) =
+        std::thread::scope(|s| -> Result<_> {
+            let sup_handle =
+                s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
+            let (source, input_format, spec) =
+                load_buildspec_input(input, opts.milestone.as_deref())?;
+            let db = open_index_db(paths)?;
+            let keys = OutputKeyRegistry::load_from_workspace(paths)?;
+            let milestones = MilestonesFile::load_from_workspace(paths)?;
+            let sup = sup_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("PoB2 worker boot thread panicked"))??;
+            Ok((sup, source, input_format, spec, db, keys, milestones))
+        })?;
     let res = supports_with_supervisor(
         paths,
         &mut sup,
@@ -108,11 +116,19 @@ pub fn run_sensitivity_service(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<SensitivityServiceReport> {
-    let (source, input_format, spec) = load_buildspec_input(input, opts.milestone.as_deref())?;
-    let keys = OutputKeyRegistry::load_from_workspace(paths)?;
-    let milestones = MilestonesFile::load_from_workspace(paths)?;
-
-    let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
+    let (mut sup, source, input_format, spec, keys, milestones) =
+        std::thread::scope(|s| -> Result<_> {
+            let sup_handle =
+                s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
+            let (source, input_format, spec) =
+                load_buildspec_input(input, opts.milestone.as_deref())?;
+            let keys = OutputKeyRegistry::load_from_workspace(paths)?;
+            let milestones = MilestonesFile::load_from_workspace(paths)?;
+            let sup = sup_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("PoB2 worker boot thread panicked"))??;
+            Ok((sup, source, input_format, spec, keys, milestones))
+        })?;
     let res = sensitivity_with_supervisor(
         paths,
         &mut sup,

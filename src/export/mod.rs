@@ -1,6 +1,8 @@
 pub mod ggg_build;
 pub mod install;
 pub mod staging;
+#[cfg(test)]
+mod tests;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,14 +15,14 @@ use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::eval::{InputFormat, UpstreamPins};
 use crate::guardrails::{GuardrailsFile, MilestonesFile, StarterGearProfileFile};
-use crate::tree::{EngineTreeGrants, PassiveGraph, TreeValidationReport, TreeViolation, validate_tree};
+use crate::tree::{PassiveGraph, TreeValidationReport, TreeViolation, validate_tree_inferred};
 
 pub use ggg_build::{
     Build, BuildInventorySlot, BuildPassive, BuildPassiveEntry, BuildSkill, BuildSkillEntry,
     BuildSupport, BuildSupportEntry, ExportIndex, ExportWarning, ExportWarningCode, GemDbRecord,
     InventorySlotMapping, PassiveDbRecord, SerializeBuildOptions, SerializedGggBuild,
-    format_item_additional_text, sanitize_note_preserving_markup, serialize_ggg_build,
-    strip_braces, validate_ggg_build, validate_ggg_build_json,
+    build_ggg_build, format_item_additional_text, sanitize_note_preserving_markup,
+    serialize_ggg_build, strip_braces, validate_ggg_build, validate_ggg_build_json,
 };
 pub use install::{
     BUILD_PLANNER_DIR_ENV, InstallError, InstallPathSource, InstallReport, InstalledFileRecord,
@@ -35,7 +37,7 @@ pub use staging::{
 };
 
 /// Options controlling `poe2lab export` (§6.7).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ExportOptions {
     /// Override output directory (defaults to `<workspace>/builds/<slug>/export/`).
     pub out_dir: Option<PathBuf>,
@@ -53,21 +55,6 @@ pub struct ExportOptions {
     pub link: Option<String>,
     /// Enforce §6.4 Rule 3 `strict_ws_pool` when deriving and validating milestone prefix trees.
     pub strict_ws_pool: bool,
-}
-
-impl Default for ExportOptions {
-    fn default() -> Self {
-        Self {
-            out_dir: None,
-            milestones: None,
-            staging_mode: StagingMode::PerMilestone,
-            install: false,
-            create: false,
-            install_dir: None,
-            link: None,
-            strict_ws_pool: false,
-        }
-    }
 }
 
 /// Summary of one exported `.build` file written to disk.
@@ -106,6 +93,17 @@ pub struct ExportReport {
     pub install: Option<InstallReport>,
 }
 
+/// Pre-loaded workspace resources passed into [`run_export_with_resources`] so long-lived hosts
+/// (such as MCP or UI) avoid re-reading `data/poe2.db`, `data.json`, and profile files on every export.
+pub struct ExportResources<'a> {
+    pub db: &'a IndexDb,
+    pub index: &'a ExportIndex,
+    pub graph: &'a PassiveGraph,
+    pub milestones: &'a MilestonesFile,
+    pub guardrails: &'a GuardrailsFile,
+    pub starter_profile: &'a StarterGearProfileFile,
+}
+
 /// Run the full M4.1 export pipeline with strict §6.4 tree legality enforcement (`allow_illegal = false`).
 pub fn run_export(
     paths: &WorkspacePaths,
@@ -115,25 +113,14 @@ pub fn run_export(
     run_export_with_legality(paths, input, opts, false)
 }
 
-/// Run the full M4.1 export pipeline:
-/// 1. Load `BuildSpec` (`.toml`, `.json`, `.xml`, or share code).
-/// 2. Validate target tree and derive/validate all staged milestone trees (`H23`: reject illegal
-///    target or staged trees unless `allow_illegal == true`, and never allow `--install` when any
-///    tree is illegal).
-/// 3. Render target PoB2 XML and encode the desktop-compatible PoB2 share code.
-/// 4. Stage connected milestone prefix `.build` files strictly conforming to §2.6.
-/// 5. Write share code + `.build` files into `builds/<slug>/export/` (or `--out <dir>`).
-/// 6. Optionally copy `.build` files into Windows `BuildPlanner` via `--install` (refusing to
-///    create a missing directory unless `--create` is passed).
+/// Run the full M4.1 export pipeline loading workspace resources automatically (overlapping
+/// `PassiveGraph` parsing with SQLite `ExportIndex` and profile loading).
 pub fn run_export_with_legality(
     paths: &WorkspacePaths,
     spec_input: &str,
     opts: &ExportOptions,
     allow_illegal: bool,
 ) -> Result<ExportReport> {
-    let lock = paths.load_vendor_lock()?;
-    let upstream = UpstreamPins::from_lock(&lock);
-
     let db_path = default_db_path(paths);
     if !db_path.is_file() {
         anyhow::bail!(
@@ -141,12 +128,50 @@ pub fn run_export_with_legality(
             db_path.display()
         );
     }
-    let db = IndexDb::open_readonly(&db_path)?;
-    let export_index = ExportIndex::load(&db)?;
-    let graph = PassiveGraph::load_from_workspace(paths)?;
-    let milestones_file = MilestonesFile::load_from_workspace(paths)?;
-    let guardrails_file = GuardrailsFile::load_from_workspace(paths)?;
-    let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
+
+    let (graph_res, rest_res) = std::thread::scope(|s| {
+        let graph_handle = s.spawn(|| PassiveGraph::load_from_workspace(paths));
+        let rest_res = (|| -> Result<_> {
+            let db = IndexDb::open_readonly(&db_path)?;
+            let idx = ExportIndex::load(&db)?;
+            Ok((
+                db,
+                idx,
+                MilestonesFile::load_from_workspace(paths)?,
+                GuardrailsFile::load_from_workspace(paths)?,
+                StarterGearProfileFile::load_from_workspace(paths)?,
+            ))
+        })();
+        let graph_res = graph_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("PassiveGraph loader thread panicked"))
+            .and_then(|r| r);
+        (graph_res, rest_res)
+    });
+
+    let graph = graph_res?;
+    let (db, index, milestones, guardrails, starter_profile) = rest_res?;
+    let resources = ExportResources {
+        db: &db,
+        index: &index,
+        graph: &graph,
+        milestones: &milestones,
+        guardrails: &guardrails,
+        starter_profile: &starter_profile,
+    };
+    run_export_with_resources(paths, spec_input, opts, allow_illegal, &resources)
+}
+
+/// Run the full M4.1 export pipeline reusing pre-loaded [`ExportResources`].
+pub fn run_export_with_resources(
+    paths: &WorkspacePaths,
+    spec_input: &str,
+    opts: &ExportOptions,
+    allow_illegal: bool,
+    resources: &ExportResources<'_>,
+) -> Result<ExportReport> {
+    let lock = paths.load_vendor_lock()?;
+    let upstream = UpstreamPins::from_lock(&lock);
 
     let loaded = load_buildspec_input(spec_input, None, Some(paths))?;
     let source = loaded.source;
@@ -164,54 +189,68 @@ pub fn run_export_with_legality(
     let safe_slug = sanitize_filename_component(&slug);
 
     let target_milestone = if spec.meta.milestone.trim().is_empty() {
-        milestones_file.default_milestone.clone()
+        resources.milestones.default_milestone.clone()
     } else {
         spec.meta.milestone.trim().to_string()
     };
-    let target_milestone_profile = milestones_file.get(&target_milestone)?;
+    let target_milestone_profile = resources.milestones.get(&target_milestone)?;
 
     let profile_name = if spec.meta.profile.trim().is_empty() {
-        guardrails_file.default_profile.as_str()
+        resources.guardrails.default_profile.as_str()
     } else {
         spec.meta.profile.trim()
     };
-    let guardrail_profile = guardrails_file
-        .get(profile_name)
-        .or_else(|_| guardrails_file.get(&guardrails_file.default_profile))?;
+    let guardrail_profile = resources.guardrails.get(profile_name).or_else(|_| {
+        resources
+            .guardrails
+            .get(&resources.guardrails.default_profile)
+    })?;
 
-    // 1. Validate target tree legality before rendering/writing/installing (`H23`).
     let target_ctx = target_milestone_profile.to_milestone_context();
-    let target_grants =
-        EngineTreeGrants::infer_from_tree_with_strict(&graph, &spec, opts.strict_ws_pool);
-    let target_tree_validation = validate_tree(&graph, &spec, &target_ctx, &target_grants);
+    let (_, target_tree_validation) =
+        validate_tree_inferred(resources.graph, &spec, &target_ctx, opts.strict_ws_pool);
 
-    // 2. Resolve and derive staged milestone variants.
     let milestone_names = resolve_milestones_to_stage(
-        &milestones_file,
+        resources.milestones,
         &target_milestone,
         opts.milestones.as_deref(),
     )?;
 
     let mut staged_specs = Vec::with_capacity(milestone_names.len());
     for (idx, ms_name) in milestone_names.iter().enumerate() {
-        let ms_profile = milestones_file.get(ms_name)?;
-        let stage = derive_milestone_variant(
-            &spec,
-            base_spec_path.as_deref(),
-            ms_profile,
-            guardrail_profile,
-            &starter_profiles,
-            &graph,
-            &export_index,
-            &db,
-            opts.strict_ws_pool,
-            idx,
-        )?;
+        let ms_profile = resources.milestones.get(ms_name)?;
+        let reuse_target = ms_profile.name == target_milestone
+            && !base_spec_path
+                .as_deref()
+                .is_some_and(|p| has_sibling_milestone_override(p, &ms_profile.name));
+        let stage = if reuse_target {
+            let mut cloned = spec.clone();
+            cloned.meta.milestone = ms_profile.name.clone();
+            StagedMilestoneSpec {
+                index: idx,
+                milestone: ms_profile.name.clone(),
+                level: cloned.character.level,
+                source: MilestoneVariantSource::TargetSpec,
+                spec: cloned,
+                tree_validation: target_tree_validation.clone(),
+            }
+        } else {
+            derive_milestone_variant(
+                &spec,
+                base_spec_path.as_deref(),
+                ms_profile,
+                guardrail_profile,
+                resources.starter_profile,
+                resources.graph,
+                resources.index,
+                resources.db,
+                opts.strict_ws_pool,
+                idx,
+            )?
+        };
         staged_specs.push(stage);
     }
 
-    // Reject illegal target or staged trees before creating directories, writing files, or
-    // installing to Windows BuildPlanner (`H23`).
     enforce_export_tree_legality(
         &target_milestone,
         &target_tree_validation,
@@ -220,7 +259,6 @@ pub fn run_export_with_legality(
         opts.install,
     )?;
 
-    // 3. Render PoB2 share code for the target build & build `.build` artifacts.
     let xml = buildspec_to_xml(&spec, &target_ctx)
         .with_context(|| format!("failed to render PoB2 XML for '{source}'"))?;
     let share_code = encode_share_code(&xml)
@@ -229,13 +267,12 @@ pub fn run_export_with_legality(
     let artifacts = build_staged_artifacts(
         &slug,
         &staged_specs,
-        &graph,
-        &export_index,
+        resources.graph,
+        resources.index,
         opts.staging_mode,
         opts.link.as_deref(),
     )?;
 
-    // 4. Write share code + `.build` files into output directory.
     let out_dir = opts
         .out_dir
         .clone()
@@ -252,8 +289,7 @@ pub fn run_export_with_legality(
     let mut all_warnings: Vec<ExportWarning> = Vec::new();
 
     for artifact in artifacts {
-        // Strict self-check: every emitted `.build` JSON must pass §2.6 strict schema validation.
-        validate_ggg_build_json(&artifact.serialized.json).with_context(|| {
+        validate_ggg_build(&artifact.serialized.build).with_context(|| {
             format!(
                 "internal error: emitted .build `{}` failed §2.6 schema validation",
                 artifact.filename
@@ -264,24 +300,10 @@ pub fn run_export_with_legality(
         fs::write(&file_path, format!("{}\n", artifact.serialized.json))
             .with_context(|| format!("failed to write {}", file_path.display()))?;
 
-        let passives_count = artifact
-            .serialized
-            .build
-            .passives
-            .as_ref()
-            .map_or(0, Vec::len);
-        let skills_count = artifact
-            .serialized
-            .build
-            .skills
-            .as_ref()
-            .map_or(0, Vec::len);
-        let inventory_slots_count = artifact
-            .serialized
-            .build
-            .inventory_slots
-            .as_ref()
-            .map_or(0, Vec::len);
+        let b = &artifact.serialized.build;
+        let passives_count = b.passives.as_ref().map_or(0, Vec::len);
+        let skills_count = b.skills.as_ref().map_or(0, Vec::len);
+        let inventory_slots_count = b.inventory_slots.as_ref().map_or(0, Vec::len);
         let warnings_count = artifact.serialized.warnings.len();
 
         all_warnings.extend(artifact.serialized.warnings);
@@ -302,11 +324,13 @@ pub fn run_export_with_legality(
         });
     }
 
-    // 4. Optional `--install` to Windows BuildPlanner via `/mnt/c`.
     let install_report = if opts.install {
         let resolved = resolve_build_planner_dir(paths, opts.install_dir.as_deref())?;
-        let report = install_build_files(&resolved, &written_build_paths, opts.create)?;
-        Some(report)
+        Some(install_build_files(
+            &resolved,
+            &written_build_paths,
+            opts.create,
+        )?)
     } else {
         None
     };
@@ -325,6 +349,18 @@ pub fn run_export_with_legality(
         warnings: all_warnings,
         install: install_report,
     })
+}
+
+fn has_sibling_milestone_override(base_path: &Path, milestone: &str) -> bool {
+    let Some(parent) = base_path.parent() else {
+        return false;
+    };
+    let stem = base_path.file_stem().and_then(|s| s.to_str());
+    let has_for = |prefix: &str| {
+        parent.join(format!("{prefix}.{milestone}.toml")).is_file()
+            || parent.join(format!("{prefix}.{milestone}.json")).is_file()
+    };
+    stem.filter(|s| !s.is_empty()).is_some_and(has_for) || (stem != Some("spec") && has_for("spec"))
 }
 
 fn enforce_export_tree_legality(

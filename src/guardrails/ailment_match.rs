@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::buildspec::BuildSpec;
 use crate::db::IndexDb;
 
-use super::types::strip_canonical_entity_prefix;
+use super::types::{parse_raw_item_header, strip_canonical_entity_prefix};
 
 pub(crate) fn verify_enabled_gem_with_ailment(
     spec: &BuildSpec,
@@ -20,8 +20,8 @@ pub(crate) fn verify_enabled_gem_with_ailment(
 
     let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
     candidate_ids.insert(norm_ref.to_string());
-    if let Ok(mut stmt) = db.connection().prepare(
-        "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND LOWER(name) = LOWER(?1)",
+    if let Ok(mut stmt) = db.connection().prepare_cached(
+        "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND name = ?1 COLLATE NOCASE",
     ) {
         let rows = stmt.query_map([norm_ref], |r| r.get::<_, String>(0))?;
         for row in rows {
@@ -255,4 +255,59 @@ fn ailment_keywords(ail: &str) -> &'static [&'static str] {
         "curse" => &["curse", "cursed", "cleansing"],
         _ => &["ailment"],
     }
+}
+
+pub(crate) fn collect_item_stat_lines(raw: &str) -> Vec<String> {
+    const SKIP: &[&str] = &[
+        "Rarity:",
+        "Item Class:",
+        "Quality:",
+        "LevelReq:",
+        "Implicits:",
+        "Sockets:",
+        "Item Level:",
+        "Unique ID:",
+    ];
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "--------" && !SKIP.iter().any(|p| l.starts_with(p)))
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub(crate) fn load_item_db_lines(raw: &str, db: &IndexDb) -> Result<Vec<String>> {
+    let (_r, title, base_name) = parse_raw_item_header(raw);
+    let mut lines = Vec::new();
+    let lookups: [(&str, Option<&str>, &[&str]); 2] = [
+        (
+            "base",
+            base_name.as_deref(),
+            &["implicit_lines", "explicit_lines", "lines"],
+        ),
+        (
+            "unique",
+            title.as_deref(),
+            &["implicit_lines", "explicit_lines", "buff_lines", "lines"],
+        ),
+    ];
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT json FROM entities WHERE kind = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1",
+    )?;
+    for (kind, name_opt, fields) in lookups {
+        if let Some(name) = name_opt
+            && let Ok(row) = stmt.query_row([kind, name], |r| r.get::<_, String>(0))
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&row)
+        {
+            for &field in fields {
+                if let Some(arr) = val.get(field).and_then(serde_json::Value::as_array) {
+                    lines.extend(
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_string),
+                    );
+                }
+            }
+        }
+    }
+    Ok(lines)
 }

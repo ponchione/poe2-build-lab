@@ -1,33 +1,32 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value as JsonValue, json};
 
 use crate::buildspec::{BuildSpec, InputFormat, load_buildspec_input};
 use crate::character::{
-    CharacterListReport, CharacterUseReport, SnapshotDiffOptions, character_dir,
-    diff_snapshots_with_supervisor, get_active_character, list_characters, resolve_spec_target,
-    set_active_character, show_character, validate_slug as validate_character_slug,
-    ResolvedSpecTarget,
+    CharacterListReport, CharacterUseReport, ResolvedSpecTarget, SnapshotDiffOptions,
+    character_dir, diff_snapshots_with_supervisor, get_active_character, list_characters,
+    resolve_spec_target, set_active_character, show_character,
+    validate_slug as validate_character_slug,
 };
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, ItemEvalOptions,
-    ItemInputSource, evaluate_item_with_supervisor, normalize_raw_item_text,
-    read_item_from_clipboard, read_item_from_file, record_death_with_supervisor, validate_slug,
+    ItemInputSource, evaluate_item_with_session, normalize_raw_item_text, read_item_from_clipboard,
+    read_item_from_file,
 };
-use crate::db::{IndexDb, QueryOptions, default_db_path};
+use crate::db::QueryOptions;
 use crate::doctor::run_doctor;
 use crate::eval::{EvalOptions, evaluate_with_supervisor};
-use crate::export::{CANONICAL_MILESTONES, ExportOptions, StagingMode, run_export};
+use crate::export::{CANONICAL_MILESTONES, ExportOptions, StagingMode, run_export_with_resources};
 use crate::guardrails::{
-    AuditOptions, AuditReport, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
-    StarterGearProfileFile, audit_spec_with_supervisor,
+    AuditContext, AuditOptions, AuditReport, audit_spec_with_eval_and_context,
 };
 use crate::optimizer::{
     AnointMetric, AnointOptions, AscendancyMode, OptimizeOptions, SensitivityOptions,
@@ -35,11 +34,11 @@ use crate::optimizer::{
     optimize_spec_with_supervisor, sensitivity_with_supervisor, solve_tree_with_supervisor,
     supports_with_supervisor,
 };
-use crate::pob::PobSupervisor;
 use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, RadarReport, run_radar};
 use crate::synergy::{SynergyOptions, query_synergies};
-use crate::tree::{CheckTreeCliReport, PassiveGraph, WeaponSetSplitOptions, check_tree};
+use crate::tree::{CheckTreeCliReport, WeaponSetSplitOptions, check_tree};
 
+use super::context::ToolExecutionContext;
 use super::protocol::{CallToolResult, ToolDefinition};
 
 /// Canonical ordered list of all 19 MCP tools exposed by `poe2lab mcp` (M6.2 + F12 + M8).
@@ -72,97 +71,6 @@ pub enum ToolDispatchError {
     UnknownTool(String),
     InvalidArguments(String),
     ExecutionFailed(anyhow::Error),
-}
-
-/// Session resources passed into tool execution, sharing one persistent [`PobSupervisor`] and
-/// cached read-only [`PassiveGraph`] across calls in an MCP session.
-pub struct ToolExecutionContext<'a> {
-    pub paths: &'a WorkspacePaths,
-    pub boot_timeout: Duration,
-    pub default_request_timeout: Duration,
-    pub supervisor: &'a mut Option<PobSupervisor>,
-    pub graph: &'a mut Option<PassiveGraph>,
-}
-
-impl<'a> ToolExecutionContext<'a> {
-    fn ensure_graph(&mut self) -> Result<&PassiveGraph> {
-        if self.graph.is_none() {
-            let loaded = PassiveGraph::load_from_workspace(self.paths)?;
-            *self.graph = Some(loaded);
-        }
-        Ok(self.graph.as_ref().expect("graph ensured"))
-    }
-
-    fn ensure_supervisor(&mut self) -> Result<&mut PobSupervisor> {
-        if self.supervisor.is_none() {
-            let sup = PobSupervisor::new(
-                self.paths.clone(),
-                self.boot_timeout,
-                self.default_request_timeout,
-            )
-            .context("failed to boot persistent PoB2 worker supervisor")?;
-            *self.supervisor = Some(sup);
-        }
-        Ok(self.supervisor.as_mut().expect("supervisor ensured"))
-    }
-
-    fn ensure_supervisor_and_graph(&mut self) -> Result<(&mut PobSupervisor, &PassiveGraph)> {
-        if self.graph.is_none() {
-            let loaded = PassiveGraph::load_from_workspace(self.paths)?;
-            *self.graph = Some(loaded);
-        }
-        if self.supervisor.is_none() {
-            let sup = PobSupervisor::new(
-                self.paths.clone(),
-                self.boot_timeout,
-                self.default_request_timeout,
-            )
-            .context("failed to boot persistent PoB2 worker supervisor")?;
-            *self.supervisor = Some(sup);
-        }
-        Ok((
-            self.supervisor.as_mut().expect("supervisor ensured"),
-            self.graph.as_ref().expect("graph ensured"),
-        ))
-    }
-
-    fn with_supervisor<T, F>(&mut self, request_timeout_secs: Option<u64>, f: F) -> Result<T>
-    where
-        F: FnOnce(&WorkspacePaths, &mut PobSupervisor) -> Result<T>,
-    {
-        let paths = self.paths;
-        let default_timeout = self.default_request_timeout;
-        let sup = self.ensure_supervisor()?;
-        if let Some(secs) = request_timeout_secs {
-            sup.set_request_timeout(Duration::from_secs(secs));
-        }
-        let res = f(paths, sup);
-        if request_timeout_secs.is_some() {
-            sup.set_request_timeout(default_timeout);
-        }
-        res
-    }
-
-    fn with_supervisor_and_graph<T, F>(
-        &mut self,
-        request_timeout_secs: Option<u64>,
-        f: F,
-    ) -> Result<T>
-    where
-        F: FnOnce(&WorkspacePaths, &mut PobSupervisor, &PassiveGraph) -> Result<T>,
-    {
-        let paths = self.paths;
-        let default_timeout = self.default_request_timeout;
-        let (sup, graph) = self.ensure_supervisor_and_graph()?;
-        if let Some(secs) = request_timeout_secs {
-            sup.set_request_timeout(Duration::from_secs(secs));
-        }
-        let res = f(paths, sup, graph);
-        if request_timeout_secs.is_some() {
-            sup.set_request_timeout(default_timeout);
-        }
-        res
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -629,7 +537,16 @@ struct SnapshotDiffToolArgs {
 // Tool catalog (`tools/list`)
 // ---------------------------------------------------------------------------
 
+pub(crate) fn cached_tool_definitions() -> &'static [ToolDefinition] {
+    static TOOL_DEFS: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    TOOL_DEFS.get_or_init(build_tool_definitions).as_slice()
+}
+
 pub fn list_tool_definitions() -> Vec<ToolDefinition> {
+    cached_tool_definitions().to_vec()
+}
+
+fn build_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "doctor".to_string(),
@@ -1620,7 +1537,9 @@ pub fn dispatch_tool(
                     "'limit' must be >= 1".to_string(),
                 ));
             }
-            let db = open_index_db(ctx.paths, args.db).map_err(ToolDispatchError::ExecutionFailed)?;
+            let db = ctx
+                .ensure_db(args.db.as_deref())
+                .map_err(ToolDispatchError::ExecutionFailed)?;
             let response = db
                 .query(
                     &args.text,
@@ -1640,7 +1559,9 @@ pub fn dispatch_tool(
                     "'id_or_name' must not be empty".to_string(),
                 ));
             }
-            let db = open_index_db(ctx.paths, args.db).map_err(ToolDispatchError::ExecutionFailed)?;
+            let db = ctx
+                .ensure_db(args.db.as_deref())
+                .map_err(ToolDispatchError::ExecutionFailed)?;
             let inspection = db
                 .inspect_node(&args.id_or_name, args.class.as_deref())
                 .map_err(ToolDispatchError::ExecutionFailed)?;
@@ -1662,8 +1583,11 @@ pub fn dispatch_tool(
                 weapon_set: args.weapon_set,
                 main_socket_group: args.main_socket_group,
             };
+            ctx.ensure_supervisor()
+                .map_err(ToolDispatchError::ExecutionFailed)?;
             let report = ctx
-                .with_supervisor(args.request_timeout_secs, |paths, sup| {
+                .run_with_timeout(args.request_timeout_secs, |paths, cache| {
+                    let sup = cache.supervisor.as_mut().expect("supervisor ensured");
                     evaluate_with_supervisor(paths, sup, &target.input, &opts)
                 })
                 .map_err(ToolDispatchError::ExecutionFailed)?;
@@ -1677,8 +1601,8 @@ pub fn dispatch_tool(
                 args.char_slug.as_deref(),
                 "spec",
             )?;
-            let report =
-                execute_check_tree(ctx, target, args).map_err(ToolDispatchError::ExecutionFailed)?;
+            let report = execute_check_tree(ctx, target, args)
+                .map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
         "audit" => {
@@ -1726,8 +1650,12 @@ pub fn dispatch_tool(
                 link: args.link,
                 strict_ws_pool: args.strict_ws_pool,
             };
-            let report = run_export(ctx.paths, &target.input, &opts)
+            ctx.ensure_export_resources()
                 .map_err(ToolDispatchError::ExecutionFailed)?;
+            let resources = ctx.cache.export_resources();
+            let report =
+                run_export_with_resources(ctx.paths, &target.input, &opts, false, &resources)
+                    .map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
         }
         "item_eval" => {
@@ -1839,9 +1767,11 @@ pub fn dispatch_tool(
                     "'limit' must be >= 1".to_string(),
                 ));
             }
-            let db = open_index_db(ctx.paths, args.db).map_err(ToolDispatchError::ExecutionFailed)?;
+            let db = ctx
+                .ensure_db(args.db.as_deref())
+                .map_err(ToolDispatchError::ExecutionFailed)?;
             let report = query_synergies(
-                &db,
+                db,
                 &SynergyOptions {
                     mechanic: args.mechanic,
                     include_unverified: args.include_unverified,
@@ -1859,8 +1789,8 @@ pub fn dispatch_tool(
         }
         "character_list" => {
             let args: CharacterListToolArgs = parse_tool_args(name, args_value)?;
-            let active_slug = get_active_character(ctx.paths)
-                .map_err(ToolDispatchError::ExecutionFailed)?;
+            let active_slug =
+                get_active_character(ctx.paths).map_err(ToolDispatchError::ExecutionFailed)?;
             let characters = list_characters(ctx.paths, args.include_archived)
                 .map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&CharacterListReport {
@@ -1905,8 +1835,12 @@ pub fn dispatch_tool(
                 to: args.to,
                 milestone: args.milestone,
             };
+            ctx.ensure_supervisor_and_graph()
+                .map_err(ToolDispatchError::ExecutionFailed)?;
             let report = ctx
-                .with_supervisor_and_graph(args.request_timeout_secs, |paths, sup, graph| {
+                .run_with_timeout(args.request_timeout_secs, |paths, cache| {
+                    let sup = cache.supervisor.as_mut().expect("supervisor ensured");
+                    let graph = cache.graph.as_ref().expect("graph ensured");
                     diff_snapshots_with_supervisor(paths, sup, graph, &opts)
                 })
                 .map_err(ToolDispatchError::ExecutionFailed)?;
@@ -1968,17 +1902,12 @@ fn execute_audit(
 ) -> Result<AuditReport> {
     let effective_milestone = args.milestone.or(target.default_milestone);
     let effective_profile = args.profile.or(target.default_profile);
-    let mut loaded =
-        load_buildspec_input(&target.input, effective_milestone.as_deref(), Some(ctx.paths))?;
-    let db = open_index_db(ctx.paths, None)?;
-    let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
-    let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
-    let guardrails = GuardrailsFile::load_from_workspace(ctx.paths)?;
-    let starter_profiles = StarterGearProfileFile::load_from_workspace(ctx.paths)?;
+    let mut loaded = load_buildspec_input(
+        &target.input,
+        effective_milestone.as_deref(),
+        Some(ctx.paths),
+    )?;
 
-    // Preserve the spec's original milestone when `args.milestone` was specified without a sibling
-    // `<stem>.<m>.toml`/`.json` override so `audit_spec_with_supervisor` knows whether to
-    // auto-derive an earlier-milestone prefix variant (matching `run_audit`, H15).
     if let Some(req_milestone) = effective_milestone.as_deref() {
         match loaded.format {
             InputFormat::BuildSpecToml | InputFormat::BuildSpecJson => {
@@ -1989,6 +1918,7 @@ fn execute_audit(
                 }
             }
             InputFormat::Pob2Xml | InputFormat::ShareCode => {
+                let milestones = ctx.ensure_milestones()?;
                 if let (Some(req_pos), Some(end_pos)) = (
                     canonical_milestone_index(req_milestone),
                     canonical_milestone_index("endgame"),
@@ -2009,21 +1939,39 @@ fn execute_audit(
         skip_starter_gear: false,
     };
 
-    ctx.with_supervisor_and_graph(args.request_timeout_secs, |paths, sup, graph| {
-        audit_spec_with_supervisor(
+    ctx.ensure_audit_resources()?;
+    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
+        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
+        let graph = cache.graph.as_ref().expect("graph ensured");
+        let db = &cache.default_db.as_ref().expect("default db ensured").db;
+        let keys = cache.keys.as_ref().expect("keys ensured");
+        let milestones = cache.milestones.as_ref().expect("milestones ensured");
+        let guardrails = cache.guardrails.as_ref().expect("guardrails ensured");
+        let starter_profiles = cache
+            .starter_profiles
+            .as_ref()
+            .expect("starter profiles ensured");
+        let audit_ctx = AuditContext {
+            upstream: cache.upstream.as_ref(),
+            export_index: cache.export_index.as_ref(),
+            skip_milestone_db_verify: false,
+        };
+        audit_spec_with_eval_and_context(
             paths,
             sup,
             graph,
-            &db,
-            &keys,
-            &milestones,
-            &guardrails,
-            &starter_profiles,
+            db,
+            keys,
+            milestones,
+            guardrails,
+            starter_profiles,
             loaded.source,
             loaded.format,
             &loaded.spec,
             &opts,
+            audit_ctx,
         )
+        .map(|out| out.report)
     })
 }
 
@@ -2064,71 +2012,21 @@ fn execute_item_eval(
         milestone: args.milestone.or(target.default_milestone),
     };
 
-    ctx.with_supervisor(args.request_timeout_secs, |paths, sup| {
-        evaluate_item_with_supervisor(paths, sup, &target.input, &raw_item, item_source, &opts)
+    ctx.ensure_item_eval_session()
+        .map_err(ToolDispatchError::ExecutionFailed)?;
+    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
+        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
+        evaluate_item_with_session(
+            paths,
+            sup,
+            &mut cache.item_session,
+            &target.input,
+            &raw_item,
+            item_source,
+            &opts,
+        )
     })
     .map_err(ToolDispatchError::ExecutionFailed)
-}
-
-fn death_log_needs_live_worker(paths: &WorkspacePaths, opts: &DeathLogOptions) -> Result<bool> {
-    if opts.no_eval {
-        return Ok(false);
-    }
-    let loaded = load_buildspec_input(&opts.build_input, opts.milestone.as_deref(), Some(paths))?;
-    let raw_slug = opts
-        .slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            let s = loaded.spec.meta.slug.trim();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.to_string())
-            }
-        })
-        .or_else(|| {
-            let path = Path::new(opts.build_input.trim());
-            if path.is_file() {
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| "unnamed-build".to_string());
-    let slug = validate_slug(&raw_slug)?;
-
-    if let Some(audit_path) = opts.audit_file.as_deref() {
-        let text = fs::read_to_string(audit_path)
-            .with_context(|| format!("failed to read audit file {}", audit_path.display()))?;
-        let report: AuditReport = serde_json::from_str(&text)
-            .with_context(|| format!("failed to parse AuditReport JSON from {}", audit_path.display()))?;
-        if report.milestone.eq_ignore_ascii_case(&loaded.milestone) {
-            return Ok(report.pass4_survivability.is_none());
-        }
-        return Ok(true);
-    }
-
-    let build_dir = paths.root.join("builds").join(&slug);
-    for candidate in ["latest_audit.json", "audit.json"] {
-        let p = build_dir.join(candidate);
-        if p.is_file() {
-            let text = fs::read_to_string(&p)
-                .with_context(|| format!("failed to read cached audit {}", p.display()))?;
-            if let Ok(report) = serde_json::from_str::<AuditReport>(&text)
-                && report.milestone.eq_ignore_ascii_case(&loaded.milestone)
-            {
-                return Ok(report.pass4_survivability.is_none());
-            }
-        }
-    }
-
-    Ok(true)
 }
 
 fn execute_death_log(
@@ -2154,19 +2052,10 @@ fn execute_death_log(
         no_eval: args.no_eval,
     };
 
-    if death_log_needs_live_worker(ctx.paths, &opts)? {
-        ctx.with_supervisor(request_timeout_secs, |paths, sup| {
-            record_death_with_supervisor(paths, Some(sup), &opts)
-        })
-    } else {
-        record_death_with_supervisor(ctx.paths, None, &opts)
-    }
+    ctx.execute_death_log_cached(request_timeout_secs, &opts)
 }
 
-fn execute_radar(
-    ctx: &mut ToolExecutionContext<'_>,
-    args: RadarToolArgs,
-) -> Result<RadarReport> {
+fn execute_radar(ctx: &mut ToolExecutionContext<'_>, args: RadarToolArgs) -> Result<RadarReport> {
     run_radar(
         ctx.paths,
         &RadarOptions {
@@ -2191,13 +2080,11 @@ fn execute_solve_tree(
 ) -> Result<crate::optimizer::SolveTreeReport> {
     let effective_milestone = args.milestone.or(target.default_milestone);
     let effective_profile = args.profile.or(target.default_profile);
-    let loaded =
-        load_buildspec_input(&target.input, effective_milestone.as_deref(), Some(ctx.paths))?;
-    let db = open_index_db(ctx.paths, None)?;
-    let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
-    let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
-    let guardrails = GuardrailsFile::load_from_workspace(ctx.paths)?;
-    let starter_profiles = StarterGearProfileFile::load_from_workspace(ctx.paths)?;
+    let loaded = load_buildspec_input(
+        &target.input,
+        effective_milestone.as_deref(),
+        Some(ctx.paths),
+    )?;
 
     let opts = SolveTreeOptions {
         profile: effective_profile,
@@ -2227,16 +2114,27 @@ fn execute_solve_tree(
         out_spec_path: args.out,
     };
 
-    ctx.with_supervisor_and_graph(args.request_timeout_secs, |paths, sup, graph| {
+    ctx.ensure_audit_resources()?;
+    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
+        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
+        let graph = cache.graph.as_ref().expect("graph ensured");
+        let db = &cache.default_db.as_ref().expect("default db ensured").db;
+        let keys = cache.keys.as_ref().expect("keys ensured");
+        let milestones = cache.milestones.as_ref().expect("milestones ensured");
+        let guardrails = cache.guardrails.as_ref().expect("guardrails ensured");
+        let starter_profiles = cache
+            .starter_profiles
+            .as_ref()
+            .expect("starter profiles ensured");
         solve_tree_with_supervisor(
             paths,
             sup,
             graph,
-            &db,
-            &keys,
-            &milestones,
-            &guardrails,
-            &starter_profiles,
+            db,
+            keys,
+            milestones,
+            guardrails,
+            starter_profiles,
             loaded.source,
             loaded.format,
             &loaded.spec,
@@ -2252,13 +2150,11 @@ fn execute_optimize(
 ) -> Result<crate::optimizer::OptimizeReport> {
     let effective_milestone = args.milestone.or(target.default_milestone);
     let effective_profile = args.profile.or(target.default_profile);
-    let loaded =
-        load_buildspec_input(&target.input, effective_milestone.as_deref(), Some(ctx.paths))?;
-    let db = open_index_db(ctx.paths, None)?;
-    let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
-    let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
-    let guardrails = GuardrailsFile::load_from_workspace(ctx.paths)?;
-    let starter_profiles = StarterGearProfileFile::load_from_workspace(ctx.paths)?;
+    let loaded = load_buildspec_input(
+        &target.input,
+        effective_milestone.as_deref(),
+        Some(ctx.paths),
+    )?;
 
     let ws_opts = WeaponSetSplitOptions {
         max_rounds: args.ws_max_rounds,
@@ -2302,16 +2198,27 @@ fn execute_optimize(
         out_spec_path: args.out,
     };
 
-    ctx.with_supervisor_and_graph(args.request_timeout_secs, |paths, sup, graph| {
+    ctx.ensure_audit_resources()?;
+    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
+        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
+        let graph = cache.graph.as_ref().expect("graph ensured");
+        let db = &cache.default_db.as_ref().expect("default db ensured").db;
+        let keys = cache.keys.as_ref().expect("keys ensured");
+        let milestones = cache.milestones.as_ref().expect("milestones ensured");
+        let guardrails = cache.guardrails.as_ref().expect("guardrails ensured");
+        let starter_profiles = cache
+            .starter_profiles
+            .as_ref()
+            .expect("starter profiles ensured");
         optimize_spec_with_supervisor(
             paths,
             sup,
             graph,
-            &db,
-            &keys,
-            &milestones,
-            &guardrails,
-            &starter_profiles,
+            db,
+            keys,
+            milestones,
+            guardrails,
+            starter_profiles,
             loaded.source,
             loaded.format,
             &loaded.spec,
@@ -2326,11 +2233,11 @@ fn execute_supports(
     args: SupportsToolArgs,
 ) -> Result<crate::optimizer::SupportsServiceReport> {
     let effective_milestone = args.milestone.or(target.default_milestone);
-    let loaded =
-        load_buildspec_input(&target.input, effective_milestone.as_deref(), Some(ctx.paths))?;
-    let db = open_index_db(ctx.paths, None)?;
-    let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
-    let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
+    let loaded = load_buildspec_input(
+        &target.input,
+        effective_milestone.as_deref(),
+        Some(ctx.paths),
+    )?;
 
     let opts = SupportRankOptions {
         milestone: effective_milestone,
@@ -2351,13 +2258,21 @@ fn execute_supports(
         quality: args.quality,
     };
 
-    ctx.with_supervisor(args.request_timeout_secs, |paths, sup| {
+    ctx.ensure_supervisor()?;
+    ctx.ensure_default_db()?;
+    ctx.ensure_keys()?;
+    let _ = ctx.ensure_milestones()?;
+    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
+        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
+        let db = &cache.default_db.as_ref().expect("default db ensured").db;
+        let keys = cache.keys.as_ref().expect("keys ensured");
+        let milestones = cache.milestones.as_ref().expect("milestones ensured");
         supports_with_supervisor(
             paths,
             sup,
-            &db,
-            &keys,
-            &milestones,
+            db,
+            keys,
+            milestones,
             loaded.source,
             loaded.format,
             &loaded.spec,
@@ -2372,10 +2287,11 @@ fn execute_sensitivity(
     args: SensitivityToolArgs,
 ) -> Result<crate::optimizer::SensitivityServiceReport> {
     let effective_milestone = args.milestone.or(target.default_milestone);
-    let loaded =
-        load_buildspec_input(&target.input, effective_milestone.as_deref(), Some(ctx.paths))?;
-    let keys = OutputKeyRegistry::load_from_workspace(ctx.paths)?;
-    let milestones = MilestonesFile::load_from_workspace(ctx.paths)?;
+    let loaded = load_buildspec_input(
+        &target.input,
+        effective_milestone.as_deref(),
+        Some(ctx.paths),
+    )?;
 
     let opts = SensitivityOptions {
         milestone: effective_milestone,
@@ -2386,12 +2302,18 @@ fn execute_sensitivity(
         probes: None,
     };
 
-    ctx.with_supervisor(args.request_timeout_secs, |paths, sup| {
+    ctx.ensure_supervisor()?;
+    ctx.ensure_keys()?;
+    let _ = ctx.ensure_milestones()?;
+    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
+        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
+        let keys = cache.keys.as_ref().expect("keys ensured");
+        let milestones = cache.milestones.as_ref().expect("milestones ensured");
         sensitivity_with_supervisor(
             paths,
             sup,
-            &keys,
-            &milestones,
+            keys,
+            milestones,
             loaded.source,
             loaded.format,
             &loaded.spec,
@@ -2424,21 +2346,6 @@ fn resolve_mcp_build_target(
         return Err(ToolDispatchError::InvalidArguments(err.to_string()));
     }
     resolve_spec_target(paths, explicit, char_slug).map_err(ToolDispatchError::ExecutionFailed)
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn open_index_db(paths: &WorkspacePaths, db_override: Option<PathBuf>) -> Result<IndexDb> {
-    let db_path = db_override.unwrap_or_else(|| default_db_path(paths));
-    if !db_path.exists() {
-        bail!(
-            "mechanics index {} does not exist; run 'poe2lab ingest' first",
-            db_path.display()
-        );
-    }
-    IndexDb::open_readonly(&db_path)
 }
 
 fn parse_tool_args<T: for<'de> Deserialize<'de>>(
@@ -2531,4 +2438,39 @@ fn validate_exploration_noise(noise: f64) -> std::result::Result<(), ToolDispatc
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::mcp::{McpServer, McpServerConfig};
+
+    #[test]
+    fn tool_definitions_are_cached_in_once_lock_and_direct_io_matches_handle_line() {
+        let first = cached_tool_definitions();
+        let second = cached_tool_definitions();
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert_eq!(first.len(), TOOL_NAMES.len());
+        let names: Vec<&str> = first.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, TOOL_NAMES);
+        assert_eq!(list_tool_definitions().len(), TOOL_NAMES.len());
+
+        let paths = WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
+            .expect("workspace paths");
+        let req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#;
+        let mut server =
+            McpServer::new(paths, McpServerConfig::default()).expect("create McpServer");
+        let via_handle = server.handle_line(req).expect("handle_line response");
+        let via_handle_val = serde_json::to_value(&via_handle).expect("serialize handle_line");
+
+        let mut out_bytes = Vec::new();
+        server
+            .run_io(Cursor::new(format!("{req}\n")), &mut out_bytes)
+            .expect("run_io");
+        let via_io_val: JsonValue =
+            serde_json::from_slice(&out_bytes).expect("parse run_io output");
+        assert_eq!(via_io_val, via_handle_val);
+    }
 }

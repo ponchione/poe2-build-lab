@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, ItemSpec, buildspec_to_xml};
 use crate::db::IndexDb;
-use crate::pob::{EvalOutput, PobSupervisor};
+use crate::pob::{EvalOutput, EvalRequestOptions, PobSupervisor};
 use crate::tree::PassiveGraph;
 
 use super::output_keys::OutputKeyRegistry;
@@ -17,6 +17,7 @@ use super::pass5_resources::{
 use super::profiles::{
     GuardrailProfile, MilestoneProfile, StarterGearMilestoneTemplate, StarterGearProfileFile,
 };
+use super::starter_catalog::{DbBaseEntry, StarterGearCatalog};
 use super::types::{
     AuditFinding, EvalMetricsSummary, FindingSeverity, parse_charm_slot_index,
     parse_raw_item_header,
@@ -56,41 +57,6 @@ pub struct Pass3StarterGearReport {
     pub resources: Option<Pass5ResourcesReport>,
     #[serde(default)]
     pub findings: Vec<AuditFinding>,
-}
-
-#[derive(Debug, Clone)]
-struct DbBaseEntry {
-    name: String,
-    item_type: String,
-    sub_type: Option<String>,
-    req_level: u32,
-    hidden: bool,
-    tags: BTreeSet<String>,
-    implicit_lines: Vec<String>,
-    unparsed_implicit_count: usize,
-}
-
-#[derive(Debug, Clone)]
-struct DbModEntry {
-    id: String,
-    mod_type: String,
-    level: u32,
-    weight_key: Vec<String>,
-    weight_val: Vec<i64>,
-    lines: Vec<String>,
-}
-
-impl DbModEntry {
-    /// Mirrors PoB2 `ItemClass:GetModSpawnWeight` (`Classes/Item.lua:1990`): first matching tag
-    /// in `weight_key` that appears in `base_tags` determines the spawn weight.
-    fn spawn_weight(&self, base_tags: &BTreeSet<String>) -> i64 {
-        for (key, &val) in self.weight_key.iter().zip(self.weight_val.iter()) {
-            if base_tags.contains(key) {
-                return val;
-            }
-        }
-        0
-    }
 }
 
 /// Deterministic starter-gear generation result (exposed for tests and M5).
@@ -153,8 +119,7 @@ pub fn generate_starter_build(
         }
     }
 
-    let bases = load_bases_from_db(db)?;
-    let mods_by_group = load_full_coverage_item_mods_from_db(db)?;
+    let catalog = StarterGearCatalog::load_or_cached(db)?;
 
     let socketed_jewel_keys: BTreeSet<&str> = headline_spec
         .tree
@@ -228,7 +193,8 @@ pub fn generate_starter_build(
 
         if slot.trim().to_ascii_lowercase().starts_with("flask ") {
             let (rarity, _title, base) = parse_raw_item_header(&item.raw);
-            let base_name = resolve_special_base_entry(base.as_deref(), "Flask", &bases)
+            let base_name = catalog
+                .resolve_special_base_entry(base.as_deref(), "Flask")
                 .map(|b| b.name.clone())
                 .or(base)
                 .unwrap_or_else(|| "Ultimate Life Flask".to_string());
@@ -263,7 +229,7 @@ pub fn generate_starter_build(
             }
             kept_charms += 1;
             let (rarity, _title, base) = parse_raw_item_header(&item.raw);
-            let resolved_base = resolve_special_base_entry(base.as_deref(), "Charm", &bases);
+            let resolved_base = catalog.resolve_special_base_entry(base.as_deref(), "Charm");
             let base_name = resolved_base
                 .map(|b| b.name.clone())
                 .or(base)
@@ -315,15 +281,15 @@ pub fn generate_starter_build(
         let slot_idx = equip_slot_counter;
         equip_slot_counter += 1;
 
-        let chosen_base = select_starter_base(item, slot, template.item_level, &bases)?;
+        let chosen_base = select_starter_base(item, slot, template.item_level, &catalog)?;
         let (raw_text, mod_ids, mod_lines) = craft_deterministic_rare(
             slot,
             slot_idx,
-            &chosen_base,
+            chosen_base,
             headline_spec,
             template,
             starter_profiles,
-            &mods_by_group,
+            &catalog,
         );
 
         let new_item = ItemSpec {
@@ -429,6 +395,30 @@ pub fn run_pass3_starter_gear(
     db: &IndexDb,
     sup: &mut PobSupervisor,
 ) -> Result<Pass3StarterGearReport> {
+    let (report, _starter_spec) = run_pass3_starter_gear_with_spec(
+        headline_spec,
+        milestone,
+        profile,
+        starter_profiles,
+        keys,
+        graph,
+        db,
+        sup,
+    )?;
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pass3_starter_gear_with_spec(
+    headline_spec: &BuildSpec,
+    milestone: &MilestoneProfile,
+    profile: &GuardrailProfile,
+    starter_profiles: &StarterGearProfileFile,
+    keys: &OutputKeyRegistry,
+    graph: &PassiveGraph,
+    db: &IndexDb,
+    sup: &mut PobSupervisor,
+) -> Result<(Pass3StarterGearReport, BuildSpec)> {
     let template = starter_profiles.for_milestone(&milestone.name)?;
     let generated =
         generate_starter_build(headline_spec, milestone, profile, starter_profiles, db)?;
@@ -438,7 +428,7 @@ pub fn run_pass3_starter_gear(
     let starter_xml = buildspec_to_xml(&generated.starter_spec, &ctx)
         .context("failed to render deterministic starter-gear XML")?;
 
-    let load_res = match sup.load_xml(&starter_xml) {
+    let load_res = match sup.ensure_loaded_xml(&starter_xml) {
         Ok(r) => r,
         Err(err) => {
             findings.push(AuditFinding::error(
@@ -446,21 +436,24 @@ pub fn run_pass3_starter_gear(
                 "STARTER_GEAR_LOAD_FAILED",
                 format!("starter-gear build failed to load cleanly in PoB2: {err}"),
             ));
-            return Ok(Pass3StarterGearReport {
-                passed: false,
-                milestone: milestone.name.clone(),
-                item_level: template.item_level,
-                affix_count: template.affix_count,
-                tier_offset_from_top: template.tier_offset_from_top,
-                roll_fraction: template.roll_fraction,
-                build_enablers_declared: generated.build_enablers_declared,
-                kept_build_enabler: generated.kept_build_enabler,
-                generated_items: generated.generated_items,
-                metrics: None,
-                survivability: None,
-                resources: None,
-                findings,
-            });
+            return Ok((
+                Pass3StarterGearReport {
+                    passed: false,
+                    milestone: milestone.name.clone(),
+                    item_level: template.item_level,
+                    affix_count: template.affix_count,
+                    tier_offset_from_top: template.tier_offset_from_top,
+                    roll_fraction: template.roll_fraction,
+                    build_enablers_declared: generated.build_enablers_declared,
+                    kept_build_enabler: generated.kept_build_enabler,
+                    generated_items: generated.generated_items,
+                    metrics: None,
+                    survivability: None,
+                    resources: None,
+                    findings,
+                },
+                generated.starter_spec,
+            ));
         }
     };
 
@@ -529,10 +522,14 @@ pub fn run_pass3_starter_gear(
 
     let used_ws = active_weapon_sets_for_spec(&generated.starter_spec);
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
+    let eval_opts = EvalRequestOptions {
+        include_coverage: Some(false),
+        ..Default::default()
+    };
     for &ws in &used_ws {
         let main_group = primary_skill_group_for_ws(&generated.starter_spec, ws);
         let eval_out = sup
-            .eval(Some(ws), Some(main_group))
+            .eval_with_options(Some(ws), Some(main_group), &eval_opts)
             .with_context(|| format!("starter-gear PoB2 eval failed on weapon set {ws}"))?;
         ws_evals.insert(ws, eval_out);
     }
@@ -598,21 +595,24 @@ pub fn run_pass3_starter_gear(
         .iter()
         .all(|f| f.severity != FindingSeverity::Error);
 
-    Ok(Pass3StarterGearReport {
-        passed,
-        milestone: milestone.name.clone(),
-        item_level: template.item_level,
-        affix_count: template.affix_count,
-        tier_offset_from_top: template.tier_offset_from_top,
-        roll_fraction: template.roll_fraction,
-        build_enablers_declared: generated.build_enablers_declared,
-        kept_build_enabler: generated.kept_build_enabler,
-        generated_items: generated.generated_items,
-        metrics: Some(metrics),
-        survivability: Some(starter_surv),
-        resources: Some(starter_res),
-        findings,
-    })
+    Ok((
+        Pass3StarterGearReport {
+            passed,
+            milestone: milestone.name.clone(),
+            item_level: template.item_level,
+            affix_count: template.affix_count,
+            tier_offset_from_top: template.tier_offset_from_top,
+            roll_fraction: template.roll_fraction,
+            build_enablers_declared: generated.build_enablers_declared,
+            kept_build_enabler: generated.kept_build_enabler,
+            generated_items: generated.generated_items,
+            metrics: Some(metrics),
+            survivability: Some(starter_surv),
+            resources: Some(starter_res),
+            findings,
+        },
+        generated.starter_spec,
+    ))
 }
 
 fn verify_build_enabler_unique(
@@ -639,8 +639,8 @@ fn verify_build_enabler_unique(
         )));
     };
 
-    let mut stmt = db.connection().prepare(
-        "SELECT id, name, scope FROM entities WHERE kind = 'unique' AND LOWER(name) = LOWER(?1) LIMIT 1",
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT id, name, scope FROM entities WHERE kind = 'unique' AND name = ?1 COLLATE NOCASE LIMIT 1",
     )?;
     let mut rows = stmt.query_map([&unique_name], |r| {
         Ok((
@@ -680,165 +680,6 @@ fn verify_build_enabler_unique(
     Ok(Ok(uname))
 }
 
-fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
-    let mut stmt = db
-        .connection()
-        .prepare("SELECT name, json FROM entities WHERE kind = 'base' ORDER BY name")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (name, json_str) = row?;
-        let val: serde_json::Value = serde_json::from_str(&json_str)?;
-        let item_type = val
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let sub_type = val
-            .get("sub_type")
-            .and_then(serde_json::Value::as_str)
-            .map(ToString::to_string);
-        let req_level = val
-            .get("req")
-            .and_then(|r| r.get("level"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as u32;
-        let hidden = val
-            .get("hidden")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let tags: BTreeSet<String> = val
-            .get("tags")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let implicit_lines: Vec<String> = val
-            .get("implicit_lines")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let unparsed_implicit_count = val
-            .get("coverage_lines")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter(|c| c.get("status").and_then(serde_json::Value::as_str) != Some("full"))
-                    .count()
-            })
-            .unwrap_or(0);
-        out.push(DbBaseEntry {
-            name,
-            item_type,
-            sub_type,
-            req_level,
-            hidden,
-            tags,
-            implicit_lines,
-            unparsed_implicit_count,
-        });
-    }
-    Ok(out)
-}
-
-fn load_full_coverage_item_mods_from_db(db: &IndexDb) -> Result<BTreeMap<String, Vec<DbModEntry>>> {
-    let mut stmt = db.connection().prepare(
-        "SELECT id, json FROM entities WHERE kind = 'mod' AND scope = 'Item' ORDER BY id",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut out: BTreeMap<String, Vec<DbModEntry>> = BTreeMap::new();
-    for row in rows {
-        let (id, json_str) = row?;
-        let val: serde_json::Value = serde_json::from_str(&json_str)?;
-        let Some(group) = val.get("group").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let cov = val
-            .get("coverage_lines")
-            .and_then(serde_json::Value::as_array);
-        let all_full = cov.is_some_and(|arr| {
-            !arr.is_empty()
-                && arr
-                    .iter()
-                    .all(|c| c.get("status").and_then(serde_json::Value::as_str) == Some("full"))
-        });
-        if !all_full {
-            continue;
-        }
-        let weight_key: Vec<String> = val
-            .get("weight_key")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let weight_val: Vec<i64> = val
-            .get("weight_val")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| arr.iter().filter_map(serde_json::Value::as_i64).collect())
-            .unwrap_or_default();
-        if !weight_val.iter().any(|&v| v > 0) {
-            continue;
-        }
-        let lines: Vec<String> = val
-            .get("lines")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if lines.is_empty() {
-            continue;
-        }
-        let mod_type = val
-            .get("mod_type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("Prefix")
-            .to_string();
-        let level = val
-            .get("level")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1) as u32;
-
-        out.entry(group.to_string()).or_default().push(DbModEntry {
-            id,
-            mod_type,
-            level,
-            weight_key,
-            weight_val,
-            lines,
-        });
-    }
-    Ok(out)
-}
-
-fn is_selectable_base(b: &DbBaseEntry) -> bool {
-    !b.hidden
-        && !b.tags.contains("not_for_sale")
-        && !b.tags.contains("demigods")
-        && !b.tags.contains("runeforged")
-        && !b.implicit_lines.iter().any(|l| l.contains("{variant:"))
-}
-
-fn is_clean_base(b: &DbBaseEntry) -> bool {
-    is_selectable_base(b) && b.unparsed_implicit_count == 0
-}
-
 fn item_matches_claim_target(item: &ItemSpec, target: &str) -> bool {
     let (_rarity, title, base) = parse_raw_item_header(&item.raw);
     item.key.eq_ignore_ascii_case(target)
@@ -871,142 +712,51 @@ fn coverage_name_matches_title(ic_name: &str, title: &str) -> bool {
     false
 }
 
-fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let mut start = 0;
-    while let Some(rel) = haystack[start..].find(needle) {
-        let idx = start + rel;
-        let end = idx + needle.len();
-        let left_ok = haystack[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric());
-        let right_ok = haystack[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_ascii_alphanumeric());
-        if left_ok && right_ok {
-            return true;
-        }
-        start = idx + needle.len().max(1);
-    }
-    false
-}
-
-fn resolve_special_base_entry<'a>(
-    raw_base: Option<&str>,
-    item_type: &str,
-    bases: &'a [DbBaseEntry],
-) -> Option<&'a DbBaseEntry> {
-    let bn = raw_base?.trim();
-    if bn.is_empty() {
-        return None;
-    }
-    let candidates = || {
-        bases
-            .iter()
-            .filter(|b| !b.hidden && !b.tags.contains("not_for_sale") && b.item_type == item_type)
-    };
-    if let Some(exact) = candidates().find(|b| b.name.eq_ignore_ascii_case(bn)) {
-        return Some(exact);
-    }
-    let lower = bn.to_ascii_lowercase();
-    candidates()
-        .filter(|b| contains_word_bounded(&lower, &b.name.to_ascii_lowercase()))
-        .max_by(|a, b| {
-            a.name
-                .len()
-                .cmp(&b.name.len())
-                .then_with(|| b.name.cmp(&a.name))
-        })
-}
-
-fn select_starter_base(
+fn select_starter_base<'a>(
     orig_item: &ItemSpec,
     slot: &str,
     item_level: u32,
-    bases: &[DbBaseEntry],
-) -> Result<DbBaseEntry> {
+    catalog: &'a StarterGearCatalog,
+) -> Result<&'a DbBaseEntry> {
     let (_rarity, _title, orig_base_name) = parse_raw_item_header(&orig_item.raw);
-    let orig_base = orig_base_name.as_deref().and_then(|bn| {
-        bases
-            .iter()
-            .find(|b| {
-                !b.hidden && !b.tags.contains("not_for_sale") && b.name.eq_ignore_ascii_case(bn)
-            })
-            .or_else(|| bases.iter().find(|b| b.name.eq_ignore_ascii_case(bn)))
-    });
+    let orig_base = orig_base_name
+        .as_deref()
+        .and_then(|bn| catalog.find_base_by_name(bn));
 
     let target_type = orig_base
         .map(|b| b.item_type.as_str())
         .unwrap_or_else(|| default_base_type_for_slot(slot));
     let target_sub = orig_base.and_then(|b| b.sub_type.as_deref());
 
-    let has_clean_same_sub = bases.iter().any(|b| {
-        is_clean_base(b)
-            && b.item_type == target_type
-            && b.sub_type.as_deref() == target_sub
-            && b.req_level <= item_level
-    });
+    let has_clean_same_sub = catalog
+        .bases_of_type(target_type)
+        .any(|b| b.is_clean && b.sub_type.as_deref() == target_sub && b.req_level <= item_level);
 
     if let Some(ob) = orig_base
-        && is_selectable_base(ob)
+        && ob.is_selectable
         && ob.req_level <= item_level
         && (ob.unparsed_implicit_count == 0 || !has_clean_same_sub)
     {
-        return Ok(ob.clone());
+        return Ok(ob);
     }
 
-    if let Some(b) = bases
-        .iter()
-        .filter(|b| is_clean_base(b))
-        .filter(|b| b.item_type == target_type && b.sub_type.as_deref() == target_sub)
-        .filter(|b| b.req_level <= item_level)
+    if let Some(b) = catalog
+        .bases_of_type(target_type)
+        .filter(|b| b.is_clean && b.sub_type.as_deref() == target_sub && b.req_level <= item_level)
         .max_by(|a, b| {
             a.req_level
                 .cmp(&b.req_level)
                 .then_with(|| b.name.cmp(&a.name))
         })
     {
-        return Ok(b.clone());
+        return Ok(b);
     }
 
-    if let Some(b) = bases
-        .iter()
-        .filter(|b| is_selectable_base(b))
-        .filter(|b| b.item_type == target_type && b.sub_type.as_deref() == target_sub)
-        .filter(|b| b.req_level <= item_level)
-        .max_by(|a, b| {
-            a.req_level
-                .cmp(&b.req_level)
-                .then_with(|| b.unparsed_implicit_count.cmp(&a.unparsed_implicit_count))
-                .then_with(|| b.name.cmp(&a.name))
+    if let Some(b) = catalog
+        .bases_of_type(target_type)
+        .filter(|b| {
+            b.is_selectable && b.sub_type.as_deref() == target_sub && b.req_level <= item_level
         })
-    {
-        return Ok(b.clone());
-    }
-
-    if let Some(b) = bases
-        .iter()
-        .filter(|b| is_clean_base(b))
-        .filter(|b| b.item_type == target_type)
-        .filter(|b| b.req_level <= item_level)
-        .max_by(|a, b| {
-            a.req_level
-                .cmp(&b.req_level)
-                .then_with(|| b.name.cmp(&a.name))
-        })
-    {
-        return Ok(b.clone());
-    }
-
-    if let Some(b) = bases
-        .iter()
-        .filter(|b| is_selectable_base(b))
-        .filter(|b| b.item_type == target_type)
-        .filter(|b| b.req_level <= item_level)
         .max_by(|a, b| {
             a.req_level
                 .cmp(&b.req_level)
@@ -1014,32 +764,54 @@ fn select_starter_base(
                 .then_with(|| b.name.cmp(&a.name))
         })
     {
-        return Ok(b.clone());
+        return Ok(b);
     }
 
-    if let Some(b) = bases
-        .iter()
-        .filter(|b| is_selectable_base(b) && b.item_type == target_type)
+    if let Some(b) = catalog
+        .bases_of_type(target_type)
+        .filter(|b| b.is_clean && b.req_level <= item_level)
+        .max_by(|a, b| {
+            a.req_level
+                .cmp(&b.req_level)
+                .then_with(|| b.name.cmp(&a.name))
+        })
+    {
+        return Ok(b);
+    }
+
+    if let Some(b) = catalog
+        .bases_of_type(target_type)
+        .filter(|b| b.is_selectable && b.req_level <= item_level)
+        .max_by(|a, b| {
+            a.req_level
+                .cmp(&b.req_level)
+                .then_with(|| b.unparsed_implicit_count.cmp(&a.unparsed_implicit_count))
+                .then_with(|| b.name.cmp(&a.name))
+        })
+    {
+        return Ok(b);
+    }
+
+    if let Some(b) = catalog
+        .bases_of_type(target_type)
+        .filter(|b| b.is_selectable)
         .min_by(|a, b| {
             a.req_level
                 .cmp(&b.req_level)
                 .then_with(|| a.name.cmp(&b.name))
         })
         .or_else(|| {
-            bases
-                .iter()
-                .filter(|b| b.item_type == target_type)
-                .min_by(|a, b| {
-                    a.req_level
-                        .cmp(&b.req_level)
-                        .then_with(|| a.name.cmp(&b.name))
-                })
+            catalog.bases_of_type(target_type).min_by(|a, b| {
+                a.req_level
+                    .cmp(&b.req_level)
+                    .then_with(|| a.name.cmp(&b.name))
+            })
         })
     {
-        return Ok(b.clone());
+        return Ok(b);
     }
     if let Some(ob) = orig_base {
-        return Ok(ob.clone());
+        return Ok(ob);
     }
 
     anyhow::bail!("could not find any PoE 2 base item in data/poe2.db for slot '{slot}'")
@@ -1067,7 +839,7 @@ fn craft_deterministic_rare(
     spec: &BuildSpec,
     template: &StarterGearMilestoneTemplate,
     starter_profiles: &StarterGearProfileFile,
-    mods_by_group: &BTreeMap<String, Vec<DbModEntry>>,
+    catalog: &StarterGearCatalog,
 ) -> (String, Vec<String>, Vec<String>) {
     let mut candidate_groups: Vec<String> = Vec::new();
     let mut seen_groups: BTreeSet<String> = BTreeSet::new();
@@ -1121,17 +893,17 @@ fn craft_deterministic_rare(
         if picked_groups.contains(group) {
             continue;
         }
-        let Some(group_mods) = mods_by_group.get(group) else {
+        let Some(group_mods) = catalog.mods_for_group(group) else {
             continue;
         };
 
         let allow_prefix = prefix_count < max_prefixes;
         let allow_suffix = suffix_count < max_suffixes;
-        let mut eligible: Vec<&DbModEntry> = group_mods
+        let eligible: Vec<_> = group_mods
             .iter()
             .filter(|m| m.level <= template.item_level && m.spawn_weight(&base.tags) > 0)
             .filter(|m| {
-                if m.mod_type.eq_ignore_ascii_case("Prefix") {
+                if m.is_prefix {
                     allow_prefix
                 } else {
                     allow_suffix
@@ -1142,22 +914,13 @@ fn craft_deterministic_rare(
             continue;
         }
 
-        eligible.sort_by(|a, b| {
-            a.level
-                .cmp(&b.level)
-                .then_with(|| {
-                    max_line_roll_upper(&a.lines).total_cmp(&max_line_roll_upper(&b.lines))
-                })
-                .then_with(|| a.id.cmp(&b.id))
-        });
-
         let tier_idx = eligible
             .len()
             .saturating_sub(1 + template.tier_offset_from_top);
         let chosen = eligible[tier_idx];
 
         picked_groups.insert(group.clone());
-        if chosen.mod_type.eq_ignore_ascii_case("Prefix") {
+        if chosen.is_prefix {
             prefix_count += 1;
         } else {
             suffix_count += 1;
@@ -1367,23 +1130,44 @@ fn trim_trailing_decimal_zeros(s: &str) -> String {
     trimmed.to_string()
 }
 
-fn max_line_roll_upper(lines: &[String]) -> f64 {
-    let mut best = 0.0_f64;
-    for line in lines {
-        let mut rest = line.as_str();
-        while let Some(open) = rest.find('(') {
-            let after = &rest[open + 1..];
-            let Some(close) = after.find(')') else {
-                break;
-            };
-            let inner = &after[..close];
-            if let Some(dash) = inner.find('-')
-                && let Ok(upper) = inner[dash + 1..].trim().parse::<f64>()
-            {
-                best = best.max(upper);
-            }
-            rest = &after[close + 1..];
-        }
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::config::WorkspacePaths;
+    use crate::db::{IndexDb, default_db_path};
+    use crate::guardrails::{GuardrailsFile, MilestonesFile, StarterGearProfileFile};
+
+    #[test]
+    fn starter_gear_catalog_cached_matches_fresh_and_is_deterministic() {
+        let paths = WorkspacePaths::discover(None).expect("discover workspace");
+        let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open readonly db");
+
+        let c1 = StarterGearCatalog::load_or_cached(&db).expect("load cached catalog 1");
+        let c2 = StarterGearCatalog::load_or_cached(&db).expect("load cached catalog 2");
+        assert!(Arc::ptr_eq(&c1, &c2));
+
+        let fresh = StarterGearCatalog::load(&db).expect("load fresh catalog");
+        assert_eq!(c1.bases.len(), fresh.bases.len());
+        assert_eq!(c1.mods_by_group.len(), fresh.mods_by_group.len());
+
+        let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+        let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails");
+        let starters =
+            StarterGearProfileFile::load_from_workspace(&paths).expect("load starter profiles");
+        let spec = BuildSpec::from_file(
+            &paths
+                .root
+                .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml"),
+        )
+        .expect("load endgame fixture");
+        let endgame = milestones.get("endgame").expect("endgame milestone");
+        let balanced = guardrails.get("balanced").expect("balanced profile");
+
+        let gen1 = generate_starter_build(&spec, endgame, balanced, &starters, &db).expect("gen 1");
+        let gen2 = generate_starter_build(&spec, endgame, balanced, &starters, &db).expect("gen 2");
+        assert_eq!(gen1.starter_spec, gen2.starter_spec);
+        assert_eq!(gen1.generated_items, gen2.generated_items);
     }
-    best
 }

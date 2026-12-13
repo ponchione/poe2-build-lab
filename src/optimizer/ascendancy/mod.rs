@@ -3,13 +3,13 @@ mod enumerate;
 mod phase_b;
 mod scoring;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
 use crate::buildspec::BuildSpec;
-use crate::db::{CoverageOverallStatus, IndexDb, summarize_coverage};
+use crate::db::IndexDb;
 use crate::guardrails::{GuardrailProfile, MilestoneProfile, OutputKeyRegistry};
 use crate::pob::PobSupervisor;
 use crate::tree::{AscendancyTreeInfo, PassiveGraph, SteinerOptions, solve_steiner_backbone};
@@ -285,36 +285,92 @@ fn collect_eligible_ascendancy_nodes(
     let mut skipped_unverified = 0usize;
     allowed.insert(asc.start_node_id);
 
-    for (&nid, node) in graph.nodes() {
-        if nid == asc.start_node_id || !graph.node_belongs_to_ascendancy(node, asc) {
+    let mut asc_node_ids: Vec<u32> = graph.ascendancy_nodes(&asc.id).to_vec();
+    if asc.base_ascendancy_id != asc.id {
+        asc_node_ids.extend_from_slice(graph.ascendancy_nodes(&asc.base_ascendancy_id));
+        asc_node_ids.sort_unstable();
+        asc_node_ids.dedup();
+    }
+
+    let mut check_ids: Vec<u32> = Vec::new();
+    for nid in asc_node_ids {
+        if nid == asc.start_node_id || blocked.contains(&nid) {
             continue;
         }
-        if node.is_unallocatable() || node.is_blighted || blocked.contains(&nid) {
+        let Some(node) = graph.node(nid) else {
+            continue;
+        };
+        if node.is_unallocatable() || node.is_blighted {
             continue;
         }
-        if required.contains(&nid) {
+        if required.contains(&nid) || include_unverified {
             allowed.insert(nid);
-            continue;
+        } else {
+            check_ids.push(nid);
         }
-        if !include_unverified {
-            let id_str = nid.to_string();
-            let mut cov = db.entity_coverage("passive", &id_str, &asc.id)?;
-            if cov.is_empty() {
-                cov = db.entity_coverage("passive", &id_str, "")?;
+    }
+
+    if check_ids.is_empty() {
+        return Ok((allowed, skipped_unverified));
+    }
+
+    let cov_by_id = load_ascendancy_coverage_batch(db, &asc.id, &check_ids)?;
+    for nid in check_ids {
+        let is_ok = match cov_by_id.get(&nid) {
+            None => true,
+            Some((scoped, unscoped)) => {
+                let statuses = if !scoped.is_empty() { scoped } else { unscoped };
+                !statuses.iter().any(|s| s == "partial" || s == "none")
             }
-            let (status, _) = summarize_coverage(&cov);
-            if !matches!(
-                status,
-                CoverageOverallStatus::Full | CoverageOverallStatus::NoLines
-            ) {
-                skipped_unverified += 1;
-                continue;
-            }
+        };
+        if is_ok {
+            allowed.insert(nid);
+        } else {
+            skipped_unverified += 1;
         }
-        allowed.insert(nid);
     }
 
     Ok((allowed, skipped_unverified))
+}
+
+type AscCoveragePair = (Vec<String>, Vec<String>);
+
+fn load_ascendancy_coverage_batch(
+    db: &IndexDb,
+    asc_id: &str,
+    node_ids: &[u32],
+) -> Result<HashMap<u32, AscCoveragePair>> {
+    let placeholders = vec!["?"; node_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT id, scope, status FROM coverage \
+         WHERE kind = 'passive' AND (scope = ?1 OR scope = '') AND id IN ({placeholders})"
+    );
+    let mut params_vec: Vec<String> = Vec::with_capacity(node_ids.len() + 1);
+    params_vec.push(asc_id.to_string());
+    for &nid in node_ids {
+        params_vec.push(nid.to_string());
+    }
+    let mut stmt = db.connection().prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out: HashMap<u32, (Vec<String>, Vec<String>)> = HashMap::new();
+    for row in rows {
+        let (id_str, scope, status) = row?;
+        if let Ok(nid) = id_str.parse::<u32>() {
+            let entry = out.entry(nid).or_default();
+            if scope == asc_id {
+                entry.0.push(status);
+            } else {
+                entry.1.push(status);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn apply_ascendancy_candidate_to_spec(

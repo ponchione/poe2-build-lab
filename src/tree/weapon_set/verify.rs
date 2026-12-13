@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::buildspec::BuildSpec;
 use crate::guardrails::Pass5ResourcesReport;
 use crate::pob::PobSupervisor;
-use crate::tree::{EngineTreeGrants, PassiveGraph, TreeValidationReport, validate_tree};
+use crate::tree::{PassiveGraph, TreeValidationReport, validate_tree_inferred};
 
 use super::budget::{add_bundle_to_ws, move_nodes_set0_to_ws};
 use super::eval::{
@@ -151,6 +151,7 @@ pub(super) fn verify_and_accept_round_candidate(
     candidates: Vec<CandidateMovePlan>,
 ) -> RoundVerifyOutcome {
     let mut tried_tier_c_expand_rejects: Vec<(u8, u32)> = Vec::new();
+    let mut worker_dirty = false;
 
     for cand in candidates.into_iter().take(6) {
         let expand_key = match &cand {
@@ -161,16 +162,11 @@ pub(super) fn verify_and_accept_round_candidate(
         };
         let applied = apply_candidate_to_spec(&state.spec, env.graph, &state.snapshots, &cand);
 
-        let trial_grants = EngineTreeGrants::infer_from_tree_with_strict(
-            env.graph,
-            &applied.trial_spec,
-            env.opts.strict_ws_pool,
-        );
-        let trial_legality = validate_tree(
+        let (_, trial_legality) = validate_tree_inferred(
             env.graph,
             &applied.trial_spec,
             env.milestone_ctx,
-            &trial_grants,
+            env.opts.strict_ws_pool,
         );
         if !trial_legality.legal
             || (!can_refill_later
@@ -182,6 +178,7 @@ pub(super) fn verify_and_accept_round_candidate(
             continue;
         }
 
+        worker_dirty = true;
         let tier_c_res = evaluate_tier_c_weapon_sets(
             sup,
             env.graph,
@@ -199,7 +196,6 @@ pub(super) fn verify_and_accept_round_candidate(
             pass4_passed: new_pass4_passed,
         }) = tier_c_res
         else {
-            let _ = reload_spec_into_supervisor(sup, &state.spec, env.milestone_ctx);
             if let Some(ek) = expand_key {
                 tried_tier_c_expand_rejects.push(ek);
             }
@@ -218,7 +214,6 @@ pub(super) fn verify_and_accept_round_candidate(
             state.pass4_passed.get(ws) == Some(&true) && new_pass4_passed.get(ws) == Some(&false)
         });
         if !swap_check.safe || (state.pass5.passed && !new_pass5.passed) || pass4_regressed {
-            let _ = reload_spec_into_supervisor(sup, &state.spec, env.milestone_ctx);
             if let Some(ek) = expand_key {
                 tried_tier_c_expand_rejects.push(ek);
             }
@@ -234,7 +229,6 @@ pub(super) fn verify_and_accept_round_candidate(
                 && no_combat_set_regressed(&state.snapshots, &new_snaps, env.combat_sets, 0.5)
         };
         if !gain_ok {
-            let _ = reload_spec_into_supervisor(sup, &state.spec, env.milestone_ctx);
             if let Some(ek) = expand_key {
                 tried_tier_c_expand_rejects.push(ek);
             }
@@ -311,6 +305,10 @@ pub(super) fn verify_and_accept_round_candidate(
             };
         }
         return RoundVerifyOutcome::Accepted;
+    }
+
+    if worker_dirty {
+        let _ = reload_spec_into_supervisor(sup, &state.spec, env.milestone_ctx);
     }
 
     RoundVerifyOutcome::Rejected {

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, BuildSpecOverride};
 use crate::db::{ExportIndex, IndexDb};
-use crate::tree::{EngineTreeGrants, PassiveGraph, TreeValidationReport, validate_tree};
+use crate::tree::{PassiveGraph, TreeValidationReport, validate_tree_inferred};
 
 use super::milestone_prefix::{DerivePrefixOptions, build_derived_prefix_spec_with_options};
 use super::{GuardrailProfile, MilestoneProfile, StarterGearProfileFile};
@@ -65,6 +65,88 @@ pub fn derive_milestone_variant(
     strict_ws_pool: bool,
     stage_index: usize,
 ) -> Result<StagedMilestoneSpec> {
+    derive_milestone_variant_opt_index(
+        target_spec,
+        base_spec_path,
+        milestone_profile,
+        guardrail_profile,
+        starter_profiles,
+        graph,
+        Some(index),
+        db,
+        strict_ws_pool,
+        stage_index,
+    )
+}
+
+/// Derive or load a single milestone variant without requiring a pre-loaded [`ExportIndex`].
+#[allow(clippy::too_many_arguments)]
+pub fn derive_milestone_variant_opt_index(
+    target_spec: &BuildSpec,
+    base_spec_path: Option<&Path>,
+    milestone_profile: &MilestoneProfile,
+    guardrail_profile: &GuardrailProfile,
+    starter_profiles: &StarterGearProfileFile,
+    graph: &PassiveGraph,
+    index: Option<&ExportIndex>,
+    db: &IndexDb,
+    strict_ws_pool: bool,
+    stage_index: usize,
+) -> Result<StagedMilestoneSpec> {
+    derive_milestone_variant_inner(
+        target_spec,
+        base_spec_path,
+        milestone_profile,
+        Some(guardrail_profile),
+        Some(starter_profiles),
+        graph,
+        index,
+        Some(db),
+        strict_ws_pool,
+        stage_index,
+        false,
+    )
+}
+
+/// Derive or load only the milestone passive tree and level (skipping skill/starter-gear
+/// derivation and database lookups) for lightweight staged tree views.
+pub fn derive_milestone_tree_only(
+    target_spec: &BuildSpec,
+    base_spec_path: Option<&Path>,
+    milestone_profile: &MilestoneProfile,
+    graph: &PassiveGraph,
+    strict_ws_pool: bool,
+    stage_index: usize,
+) -> Result<StagedMilestoneSpec> {
+    derive_milestone_variant_inner(
+        target_spec,
+        base_spec_path,
+        milestone_profile,
+        None,
+        None,
+        graph,
+        None,
+        None,
+        strict_ws_pool,
+        stage_index,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_milestone_variant_inner(
+    target_spec: &BuildSpec,
+    base_spec_path: Option<&Path>,
+    milestone_profile: &MilestoneProfile,
+    guardrail_profile: Option<&GuardrailProfile>,
+    starter_profiles: Option<&StarterGearProfileFile>,
+    graph: &PassiveGraph,
+    index: Option<&ExportIndex>,
+    db: Option<&IndexDb>,
+    strict_ws_pool: bool,
+    stage_index: usize,
+    tree_only: bool,
+) -> Result<StagedMilestoneSpec> {
     let target_milestone = if target_spec.meta.milestone.trim().is_empty() {
         "endgame"
     } else {
@@ -114,14 +196,21 @@ pub fn derive_milestone_variant(
             };
         }
 
-        if milestone_profile.name != target_milestone
-            && (!override_has_tree || !override_has_skills || !override_has_items)
-        {
-            let derived_opts = DerivePrefixOptions {
-                level_override: Some(spec.character.level),
-                derive_tree: !override_has_tree,
-                derive_skills: !override_has_skills,
-                derive_items: !override_has_items,
+        let need_derive = if tree_only {
+            !override_has_tree
+        } else {
+            !override_has_tree || !override_has_skills || !override_has_items
+        };
+        if milestone_profile.name != target_milestone && need_derive {
+            let derived_opts = if tree_only {
+                DerivePrefixOptions::tree_only(Some(spec.character.level))
+            } else {
+                DerivePrefixOptions {
+                    level_override: Some(spec.character.level),
+                    derive_tree: !override_has_tree,
+                    derive_skills: !override_has_skills,
+                    derive_items: !override_has_items,
+                }
             };
             let mut derived = build_derived_prefix_spec_with_options(
                 &spec,
@@ -142,9 +231,8 @@ pub fn derive_milestone_variant(
             spec = derived;
         }
 
-        let grants = EngineTreeGrants::infer_from_tree_with_strict(graph, &spec, strict_ws_pool);
         let ctx = milestone_profile.to_milestone_context();
-        let tree_validation = validate_tree(graph, &spec, &ctx, &grants);
+        let (_, tree_validation) = validate_tree_inferred(graph, &spec, &ctx, strict_ws_pool);
         return Ok(StagedMilestoneSpec {
             index: stage_index,
             milestone: milestone_profile.name.clone(),
@@ -158,9 +246,8 @@ pub fn derive_milestone_variant(
     if milestone_profile.name == target_milestone {
         let mut spec = target_spec.clone();
         spec.meta.milestone = milestone_profile.name.clone();
-        let grants = EngineTreeGrants::infer_from_tree_with_strict(graph, &spec, strict_ws_pool);
         let ctx = milestone_profile.to_milestone_context();
-        let tree_validation = validate_tree(graph, &spec, &ctx, &grants);
+        let (_, tree_validation) = validate_tree_inferred(graph, &spec, &ctx, strict_ws_pool);
         return Ok(StagedMilestoneSpec {
             index: stage_index,
             milestone: milestone_profile.name.clone(),
@@ -171,6 +258,11 @@ pub fn derive_milestone_variant(
         });
     }
 
+    let derived_opts = if tree_only {
+        DerivePrefixOptions::tree_only(None)
+    } else {
+        DerivePrefixOptions::all()
+    };
     let derived = build_derived_prefix_spec_with_options(
         target_spec,
         milestone_profile,
@@ -180,12 +272,11 @@ pub fn derive_milestone_variant(
         index,
         db,
         strict_ws_pool,
-        DerivePrefixOptions::all(),
+        derived_opts,
     )?;
 
-    let grants = EngineTreeGrants::infer_from_tree_with_strict(graph, &derived, strict_ws_pool);
     let ctx = milestone_profile.to_milestone_context();
-    let tree_validation = validate_tree(graph, &derived, &ctx, &grants);
+    let (_, tree_validation) = validate_tree_inferred(graph, &derived, &ctx, strict_ws_pool);
 
     Ok(StagedMilestoneSpec {
         index: stage_index,
@@ -221,4 +312,59 @@ pub(crate) fn find_sibling_override(base_path: &Path, milestone: &str) -> Option
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::WorkspacePaths;
+    use crate::db::{IndexDb, default_db_path};
+    use crate::guardrails::{GuardrailsFile, MilestonesFile, StarterGearProfileFile};
+
+    #[test]
+    fn derive_milestone_tree_only_matches_variant_tree_without_db_or_starter_gear() {
+        let paths = WorkspacePaths::discover(None).expect("discover workspace");
+        let graph = PassiveGraph::load_from_workspace(&paths).expect("load passive graph");
+        let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+        let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails");
+        let starters =
+            StarterGearProfileFile::load_from_workspace(&paths).expect("load starter profiles");
+        let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open readonly db");
+
+        let spec_path = paths
+            .root
+            .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
+        let spec = BuildSpec::from_file(&spec_path).expect("load endgame fixture");
+        let act3 = milestones.get("act3").expect("act3 milestone");
+        let balanced = guardrails.get("balanced").expect("balanced profile");
+
+        let tree_only = derive_milestone_tree_only(&spec, Some(&spec_path), act3, &graph, false, 1)
+            .expect("derive tree-only act3");
+        let full = derive_milestone_variant_opt_index(
+            &spec,
+            Some(&spec_path),
+            act3,
+            balanced,
+            &starters,
+            &graph,
+            None,
+            &db,
+            false,
+            1,
+        )
+        .expect("derive full act3 without export index");
+
+        assert!(tree_only.tree_validation.legal);
+        assert_eq!(tree_only.level, full.level);
+        assert_eq!(tree_only.spec.tree.nodes, full.spec.tree.nodes);
+        assert_eq!(
+            tree_only.spec.tree.weapon_set_1,
+            full.spec.tree.weapon_set_1
+        );
+        assert_eq!(
+            tree_only.spec.tree.weapon_set_2,
+            full.spec.tree.weapon_set_2
+        );
+        assert_eq!(tree_only.spec.items.len(), spec.items.len());
+    }
 }

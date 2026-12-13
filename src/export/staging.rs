@@ -13,7 +13,7 @@ pub use crate::guardrails::{
 use super::ggg_build::{
     Build, BuildInventorySlot, BuildPassive, BuildPassiveEntry, BuildSkill, BuildSkillEntry,
     BuildSupport, BuildSupportEntry, ExportIndex, ExportWarning, SerializeBuildOptions,
-    SerializedGggBuild, serialize_ggg_build, validate_ggg_build,
+    SerializedGggBuild, build_ggg_build, serialize_ggg_build, validate_ggg_build,
 };
 
 /// Controls how staged `.build` files are emitted (§6.7, §8 Q1).
@@ -222,7 +222,6 @@ fn build_unified_level_interval_artifact(
     index: &ExportIndex,
     link: Option<&str>,
 ) -> Result<StagedBuildArtifact> {
-    // M16: Sort stages canonically before computing level intervals or picking the final stage.
     let mut ordered_stages: Vec<&StagedMilestoneSpec> = staged_specs.iter().collect();
     ordered_stages.sort_by_key(|st| (canonical_milestone_rank(&st.milestone), st.level, st.index));
 
@@ -243,24 +242,22 @@ fn build_unified_level_interval_artifact(
         prev_end = end;
     }
 
-    // Serialize each milestone independently first so we reuse all index/warning/markup logic.
-    let mut per_stage: Vec<(usize, SerializedGggBuild)> = Vec::with_capacity(ordered_stages.len());
+    let mut per_stage: Vec<(usize, Build, Vec<ExportWarning>)> =
+        Vec::with_capacity(ordered_stages.len());
     for (i, st) in ordered_stages.iter().enumerate() {
         let mut opts =
             SerializeBuildOptions::for_milestone(slug.to_string(), Some(st.milestone.clone()));
         opts.link = link.map(ToOwned::to_owned);
-        let ser = serialize_ggg_build(&st.spec, graph, index, &opts)?;
-        per_stage.push((i, ser));
+        let (built, warnings) = build_ggg_build(&st.spec, graph, index, &opts)?;
+        per_stage.push((i, built, warnings));
     }
 
     let final_stage = *ordered_stages.last().expect("non-empty ordered_stages");
-    let (_, final_ser) = per_stage.last().expect("non-empty per_stage");
+    let (_, final_build, final_warnings) = per_stage.last().expect("non-empty per_stage");
 
-    // Union passives across all stages, preserving respecced earlier-only passives with their
-    // active contiguous `[start, end]` level intervals.
     let mut passive_timelines: BTreeMap<(String, u8), Vec<StageAppearance>> = BTreeMap::new();
-    for (idx, ser) in &per_stage {
-        if let Some(passives) = &ser.build.passives {
+    for (idx, stage_build, _) in &per_stage {
+        if let Some(passives) = &stage_build.passives {
             for p in passives {
                 let entry = passive_timelines
                     .entry((p.id().to_string(), p.weapon_set()))
@@ -284,15 +281,12 @@ fn build_unified_level_interval_artifact(
         }
     }
 
-    // Union skills and support gems across all stages, preserving earlier-milestone leveling
-    // skills (e.g. `Arc` in `spec.act1.toml`) alongside endgame skills.
     let unified_skills = build_unified_skills(&per_stage, &intervals);
 
-    // Inventory slots carry each milestone's exact `[start, end]` interval.
     let mut unified_slots: Vec<BuildInventorySlot> = Vec::new();
-    for (idx, ser) in &per_stage {
+    for (idx, stage_build, _) in &per_stage {
         let interval = intervals[*idx];
-        if let Some(slots) = &ser.build.inventory_slots {
+        if let Some(slots) = &stage_build.inventory_slots {
             for slot in slots {
                 let mut cloned = slot.clone();
                 cloned.level_interval = Some(interval);
@@ -301,15 +295,14 @@ fn build_unified_level_interval_artifact(
         }
     }
 
-    // Collect warnings from the final stage plus any distinct warnings from earlier stages.
-    let all_warnings = collect_deduplicated_stage_warnings(&per_stage, final_ser);
+    let all_warnings = collect_deduplicated_stage_warnings(&per_stage, final_warnings);
 
     let build = Build {
-        name: final_ser.build.name.clone(),
-        author: final_ser.build.author.clone(),
-        link: final_ser.build.link.clone(),
-        description: final_ser.build.description.clone(),
-        ascendancy: final_ser.build.ascendancy.clone(),
+        name: final_build.name.clone(),
+        author: final_build.author.clone(),
+        link: final_build.link.clone(),
+        description: final_build.description.clone(),
+        ascendancy: final_build.ascendancy.clone(),
         passives: Some(unified_passives),
         skills: Some(unified_skills),
         inventory_slots: Some(unified_slots),
@@ -350,13 +343,13 @@ struct UnifiedSkillTimeline {
 }
 
 fn build_unified_skills(
-    per_stage: &[(usize, SerializedGggBuild)],
+    per_stage: &[(usize, Build, Vec<ExportWarning>)],
     intervals: &[[u8; 2]],
 ) -> Vec<BuildSkillEntry> {
     let mut timelines: BTreeMap<(String, usize), UnifiedSkillTimeline> = BTreeMap::new();
 
-    for (stage_idx, ser) in per_stage {
-        let Some(skills) = &ser.build.skills else {
+    for (stage_idx, stage_build, _) in per_stage {
+        let Some(skills) = &stage_build.skills else {
             continue;
         };
         let mut skill_occ: HashMap<String, usize> = HashMap::new();
@@ -468,8 +461,8 @@ fn contiguous_stage_runs(appearances: &[StageAppearance]) -> Vec<StageRun> {
 }
 
 fn collect_deduplicated_stage_warnings(
-    per_stage: &[(usize, SerializedGggBuild)],
-    final_ser: &SerializedGggBuild,
+    per_stage: &[(usize, Build, Vec<ExportWarning>)],
+    final_warnings: &[ExportWarning],
 ) -> Vec<ExportWarning> {
     let mut all_warnings: Vec<ExportWarning> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -487,11 +480,11 @@ fn collect_deduplicated_stage_warnings(
         }
     };
 
-    for w in &final_ser.warnings {
+    for w in final_warnings {
         push_unique(w);
     }
-    for (_, ser) in &per_stage[..per_stage.len().saturating_sub(1)] {
-        for w in &ser.warnings {
+    for (_, _, warnings) in &per_stage[..per_stage.len().saturating_sub(1)] {
+        for w in warnings {
             push_unique(w);
         }
     }

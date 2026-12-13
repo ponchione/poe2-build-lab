@@ -3,7 +3,62 @@ use anyhow::{Result, bail};
 use crate::guardrails::types::is_chaos_inoculation;
 use crate::guardrails::{OutputKeyRegistry, SurvivabilityFloors};
 use crate::optimizer::greedy::{delta_combined_or_minion_dps, eval_combined_or_minion_dps};
-use crate::pob::{DeltaResult, EvalOutput};
+use crate::pob::{DeltaRequestOptions, DeltaResult, EvalOutput};
+
+pub(super) const WS_SNAPSHOT_OUTPUT_KEYS: &[&str] = &[
+    "CombinedDPS",
+    "TotalDPS",
+    "TotalDotDPS",
+    "AverageDamage",
+    "TotalEHP",
+    "PhysicalMaximumHitTaken",
+    "FireMaximumHitTaken",
+    "ColdMaximumHitTaken",
+    "LightningMaximumHitTaken",
+    "ChaosMaximumHitTaken",
+    "FireResist",
+    "ColdResist",
+    "LightningResist",
+    "ChaosResist",
+    "FireResistOverCap",
+    "ColdResistOverCap",
+    "LightningResistOverCap",
+    "MissingFireResist",
+    "MissingColdResist",
+    "MissingLightningResist",
+    "MissingChaosResist",
+    "Life",
+    "EnergyShield",
+    "LifeRegenRecovery",
+    "EnergyShieldRegenRecovery",
+    "LifeLeechRateTotal",
+    "EnergyShieldLeechRateTotal",
+    "LifeFlaskRecovery",
+    "SpiritUnreserved",
+    "ManaUnreserved",
+    "Str",
+    "Dex",
+    "Int",
+    "ReqStr",
+    "ReqStrString",
+    "ReqDex",
+    "ReqDexString",
+    "ReqInt",
+    "ReqIntString",
+    "ManaPerSecondCost",
+    "ManaRegenRecovery",
+    "ManaLeechRateTotal",
+    "LifePerSecondCost",
+];
+
+pub(super) fn ws_delta_options() -> DeltaRequestOptions<'static> {
+    DeltaRequestOptions {
+        output_keys: Some(WS_SNAPSHOT_OUTPUT_KEYS),
+        include_skill_dps: Some(false),
+        include_minion_outputs: Some(true),
+        include_requirement_warnings: Some(false),
+    }
+}
 
 /// Compact verified metric snapshot for one weapon set (from either `EvalOutput` or `DeltaResult`).
 #[derive(Debug, Clone)]

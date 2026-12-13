@@ -11,8 +11,10 @@ use crate::config::WorkspacePaths;
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, FloorRelevance,
     ItemEvalOptions, ItemEvalReport, MetricDelta, WeaponSetItemDelta, evaluate_item,
-    read_item_from_clipboard, read_item_from_file, read_item_from_stdin, record_death,
+    evaluate_item_with_supervisor, read_item_from_clipboard, read_item_from_file,
+    read_item_from_stdin, record_death,
 };
+use crate::pob::PobSupervisor;
 
 #[derive(Debug, Args)]
 pub struct ItemEvalArgs {
@@ -121,28 +123,59 @@ pub fn run_item_eval(
     json_output: bool,
 ) -> Result<ExitCode> {
     let target = resolve_spec_target(paths, args.build.as_deref(), args.char_slug.as_deref())?;
-    let (raw_item, item_source) = if args.clipboard {
-        read_item_from_clipboard()?
-    } else if let Some(path) = args.item.as_deref() {
-        read_item_from_file(path)?
-    } else {
-        read_item_from_stdin()?
-    };
-
+    let boot_timeout = Duration::from_secs(args.boot_timeout_secs);
+    let request_timeout = Duration::from_secs(args.request_timeout_secs);
     let opts = ItemEvalOptions {
         slot: args.slot,
         milestone: args.milestone.or(target.default_milestone),
     };
 
-    let report = evaluate_item(
-        paths,
-        &target.input,
-        &raw_item,
-        item_source,
-        &opts,
-        Duration::from_secs(args.boot_timeout_secs),
-        Duration::from_secs(args.request_timeout_secs),
-    )?;
+    let report = if args.clipboard {
+        let (sup_res, clip_res) = std::thread::scope(|s| {
+            let sup_handle =
+                s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
+            let clip_res = read_item_from_clipboard();
+            let sup_res = sup_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("PoB2 supervisor boot thread panicked"))
+                .and_then(|r| r.map_err(anyhow::Error::from));
+            (sup_res, clip_res)
+        });
+        match (sup_res, clip_res) {
+            (Ok(mut sup), Ok((raw_item, item_source))) => {
+                let res = evaluate_item_with_supervisor(
+                    paths,
+                    &mut sup,
+                    &target.input,
+                    &raw_item,
+                    item_source,
+                    &opts,
+                );
+                let _ = sup.shutdown();
+                res?
+            }
+            (Ok(sup), Err(err)) => {
+                let _ = sup.shutdown();
+                return Err(err);
+            }
+            (Err(err), _) => return Err(err),
+        }
+    } else {
+        let (raw_item, item_source) = if let Some(path) = args.item.as_deref() {
+            read_item_from_file(path)?
+        } else {
+            read_item_from_stdin()?
+        };
+        evaluate_item(
+            paths,
+            &target.input,
+            &raw_item,
+            item_source,
+            &opts,
+            boot_timeout,
+            request_timeout,
+        )?
+    };
 
     if json_output {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -194,10 +227,7 @@ pub fn run_death_log(
 }
 
 fn print_item_eval_pretty(r: &ItemEvalReport) {
-    println!(
-        "poe2lab item-eval: {} -> {}",
-        r.item_name, r.resolved_slot
-    );
+    println!("poe2lab item-eval: {} -> {}", r.item_name, r.resolved_slot);
     println!(
         "  build:      {} ({}, milestone={})",
         r.build_input,
@@ -235,14 +265,15 @@ fn print_item_eval_pretty(r: &ItemEvalReport) {
     }
 
     if r.has_unparsed_lines {
-        println!(
-            "  UNPARSED / PARTIAL ITEM LINES (ignored or partially modelled by PoB2):"
-        );
+        println!("  UNPARSED / PARTIAL ITEM LINES (ignored or partially modelled by PoB2):");
         for line in &r.unparsed_lines {
             println!("    - [unparsed] {line}");
         }
         for p in &r.partial_lines {
-            println!("    - [partial]  {} (unparsed fragment: {})", p.line, p.extra);
+            println!(
+                "    - [partial]  {} (unparsed fragment: {})",
+                p.line, p.extra
+            );
         }
     } else {
         println!("  coverage:   all item lines fully parsed by PoB2");
@@ -250,10 +281,7 @@ fn print_item_eval_pretty(r: &ItemEvalReport) {
 }
 
 fn print_ws_delta_pretty(ws: &WeaponSetItemDelta) {
-    let replacing = ws
-        .replaced_item
-        .as_deref()
-        .unwrap_or("(empty)");
+    let replacing = ws.replaced_item.as_deref().unwrap_or("(empty)");
     let active_tag = if ws.evaluated_active {
         " | active-state"
     } else {
@@ -331,10 +359,7 @@ fn fmt_delta_signed(m: &MetricDelta, decimals: usize) -> String {
     if m.candidate.is_infinite() {
         return "inf".to_string();
     }
-    format!(
-        "{:.decimals$} ({:+.decimals$})",
-        m.candidate, m.delta
-    )
+    format!("{:.decimals$} ({:+.decimals$})", m.candidate, m.delta)
 }
 
 fn fmt_delta_pct(m: &MetricDelta, decimals: usize) -> String {
@@ -389,10 +414,7 @@ fn print_death_log_pretty(r: &DeathLogReport) {
             Some(false) => "FAIL",
             None => "UNMEASURED",
         };
-        let current = f
-            .current_summary
-            .as_deref()
-            .unwrap_or("no audit snapshot");
+        let current = f.current_summary.as_deref().unwrap_or("no audit snapshot");
         println!(
             "    - [{rel} | {status}] {} ({}) — floor: {} | current: {}",
             f.layer, f.floor_key, f.floor_requirement, current

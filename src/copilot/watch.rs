@@ -19,9 +19,9 @@ use clipboard::{ClipboardPollEvent, ClipboardPoller, starts_with_ascii_ci};
 pub use clipboard::{is_poe2_item_clipboard, read_windows_clipboard_raw};
 
 use super::{
-    AttributeDeltas, ItemEvalOptions, ItemEvalReport, ItemInputSource, MetricDelta, SpiritDeltas,
-    WeaponSetItemDelta, evaluate_item_with_supervisor, format_unix_secs_utc,
-    normalize_raw_item_text,
+    AttributeDeltas, ItemEvalOptions, ItemEvalReport, ItemEvalSession, ItemInputSource,
+    MetricDelta, SpiritDeltas, WeaponSetItemDelta, evaluate_item_with_session,
+    format_unix_secs_utc, normalize_raw_item_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +280,7 @@ pub fn run_watch_once(
 
     let normalized = normalize_raw_item_text(&raw_text)?;
     let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
+    let mut session = ItemEvalSession::new();
     let mut eval_count = count_jsonl_records(&log_path);
     let ctx = EvalLogCtx {
         paths,
@@ -287,7 +288,14 @@ pub fn run_watch_once(
         log_path: &log_path,
         opts,
     };
-    let res = evaluate_and_log_item(&ctx, &mut sup, &mut eval_count, &normalized, item_source);
+    let res = evaluate_and_log_item(
+        &ctx,
+        &mut sup,
+        &mut session,
+        &mut eval_count,
+        &normalized,
+        item_source,
+    );
     let _ = sup.shutdown();
     res.map(Some)
 }
@@ -328,6 +336,7 @@ pub fn run_watch_dir(
     files.sort();
 
     let mut sup: Option<PobSupervisor> = None;
+    let mut session = ItemEvalSession::new();
     let mut eval_count = count_jsonl_records(&log_path);
     let ctx = EvalLogCtx {
         paths,
@@ -377,7 +386,14 @@ pub fn run_watch_dir(
         let source = ItemInputSource::File {
             path: path.display().to_string(),
         };
-        match evaluate_and_log_item(&ctx, active_sup, &mut eval_count, &normalized, source) {
+        match evaluate_and_log_item(
+            &ctx,
+            active_sup,
+            &mut session,
+            &mut eval_count,
+            &normalized,
+            source,
+        ) {
             Ok(rec) => records.push(rec),
             Err(err) => errors.push(format!("{}: {err:#}", path.display())),
         }
@@ -424,6 +440,7 @@ where
     };
 
     let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
+    let mut session = ItemEvalSession::new();
     let mut eval_count = count_jsonl_records(&log_path);
     let ctx = EvalLogCtx {
         paths,
@@ -454,6 +471,7 @@ where
                     match evaluate_and_log_item(
                         &ctx,
                         &mut sup,
+                        &mut session,
                         &mut eval_count,
                         &normalized,
                         ItemInputSource::Clipboard,
@@ -499,6 +517,7 @@ struct EvalLogCtx<'a> {
 fn evaluate_and_log_item(
     ctx: &EvalLogCtx<'_>,
     sup: &mut PobSupervisor,
+    session: &mut ItemEvalSession,
     eval_count: &mut usize,
     normalized_raw_item: &str,
     item_source: ItemInputSource,
@@ -512,9 +531,10 @@ fn evaluate_and_log_item(
             .or_else(|| ctx.target.default_milestone.clone()),
     };
 
-    let report = evaluate_item_with_supervisor(
+    let report = evaluate_item_with_session(
         ctx.paths,
         sup,
+        session,
         &ctx.target.input,
         normalized_raw_item,
         item_source,

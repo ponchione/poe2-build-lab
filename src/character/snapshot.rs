@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -13,16 +13,23 @@ use crate::buildspec::{
 };
 use crate::config::WorkspacePaths;
 use crate::copilot::{
-    DpsDeltas, MaxHitDeltas, MetricDelta, ResistDeltas, SpiritDeltas, format_unix_secs_utc,
-    read_windows_clipboard_raw,
+    DpsDeltas, MaxHitDeltas, MetricDelta, ResistDeltas, SpiritDeltas, read_windows_clipboard_raw,
 };
-use crate::eval::{EvalOptions, EvalReport, UpstreamPins, evaluate_with_supervisor};
-use crate::pob::PobSupervisor;
+use crate::eval::{EvalOptions, UpstreamPins, evaluate_loaded_with_supervisor};
+use crate::pob::{EvalRequestOptions, PobSupervisor};
 use crate::tree::PassiveGraph;
 
 use super::store::{
-    character_dir, current_utc_iso8601, load_character, resolve_ascendancy_for_class,
-    resolve_character_slug, save_character, validate_slug,
+    character_dir, count_jsonl_records, current_utc_iso8601, load_character,
+    resolve_ascendancy_for_class, resolve_character_slug, save_character, validate_slug,
+};
+
+const SNAPSHOT_VALIDATE_EVAL_OPTS: EvalRequestOptions<'static> = EvalRequestOptions {
+    include_coverage: Some(false),
+    include_warnings: Some(false),
+    output_keys: Some(&["Life"]),
+    include_skill_dps: Some(false),
+    include_minion_outputs: Some(false),
 };
 
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
@@ -199,6 +206,35 @@ pub struct SnapshotDiffReport {
     pub to_warnings: Vec<String>,
 }
 
+fn boot_supervisor_with<T, F>(
+    paths: &WorkspacePaths,
+    boot_timeout: Duration,
+    request_timeout: Duration,
+    work: F,
+) -> Result<(PobSupervisor, T)>
+where
+    F: FnOnce() -> Result<T>,
+{
+    let (sup_res, work_res) = std::thread::scope(|s| {
+        let sup_handle =
+            s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
+        let work_res = work();
+        let sup_res = sup_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("PoB2 supervisor boot thread panicked"))
+            .and_then(|r| r.map_err(anyhow::Error::from));
+        (sup_res, work_res)
+    });
+    match (sup_res, work_res) {
+        (Ok(sup), Ok(val)) => Ok((sup, val)),
+        (Ok(sup), Err(err)) => {
+            let _ = sup.shutdown();
+            Err(err)
+        }
+        (Err(err), _) => Err(err),
+    }
+}
+
 /// Save an immutable character snapshot under `builds/<slug>/snapshots/<ts>_<id>.toml`, append to
 /// `snapshots/index.jsonl`, refresh `builds/<slug>/live.toml`, and update `current_level` if higher.
 pub fn save_snapshot(
@@ -207,8 +243,30 @@ pub fn save_snapshot(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<SaveSnapshotReport> {
-    let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
-    let res = save_snapshot_with_supervisor(paths, &mut sup, opts);
+    let (mut sup, owned_opts) = if opts.clipboard && opts.raw_text.is_none() {
+        let (sup, clip) = boot_supervisor_with(
+            paths,
+            boot_timeout,
+            request_timeout,
+            read_windows_clipboard_raw,
+        )?;
+        let trimmed = clip.trim();
+        if trimmed.is_empty() {
+            let _ = sup.shutdown();
+            bail!("Windows clipboard was empty");
+        }
+        let mut resolved = opts.clone();
+        resolved.raw_text = Some(trimmed.to_string());
+        resolved.clipboard = false;
+        (sup, Some(resolved))
+    } else {
+        (
+            PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?,
+            None,
+        )
+    };
+    let effective_opts = owned_opts.as_ref().unwrap_or(opts);
+    let res = save_snapshot_with_supervisor(paths, &mut sup, effective_opts);
     let _ = sup.shutdown();
     res
 }
@@ -222,9 +280,8 @@ pub fn save_snapshot_with_supervisor(
     let (slug, _, mut profile) = resolve_character_slug(paths, opts.char_slug.as_deref())?;
     let raw_input = resolve_snapshot_input_text(opts)?;
     let loaded = load_snapshot_buildspec(&raw_input, paths)?;
-
-    let loaded_cls = lookup_class(loaded.spec.character.class.trim()).ok_or_else(|| {
-        anyhow::anyhow!(
+    let loaded_cls = lookup_class(loaded.spec.character.class.trim()).with_context(|| {
+        format!(
             "snapshot has unknown PoE 2 v1.0 class '{}'",
             loaded.spec.character.class
         )
@@ -236,7 +293,6 @@ pub fn save_snapshot_with_supervisor(
             profile.class
         );
     }
-
     let mut spec = loaded.spec.clone();
     spec.meta.slug = slug.clone();
     if spec.meta.milestone.trim().is_empty() {
@@ -245,34 +301,24 @@ pub fn save_snapshot_with_supervisor(
     if spec.meta.profile.trim().is_empty() {
         spec.meta.profile = profile.guardrail_profile.clone();
     }
-
-    // Validate the parsed spec against the real PoB2 calculation engine before writing.
     let xml = buildspec_to_xml(&spec, &loaded.milestone_context).with_context(|| {
         format!(
             "failed to render PoB2 XML for snapshot of character '{slug}' (milestone '{}')",
             loaded.milestone
         )
     })?;
-    sup.load_xml(&xml)
+    sup.ensure_loaded_xml(&xml)
         .context("PoB2 worker rejected snapshot build during load")?;
-    sup.eval(None, None)
+    sup.eval_with_options(None, None, &SNAPSHOT_VALIDATE_EVAL_OPTS)
         .context("PoB2 worker failed to evaluate snapshot build")?;
-
     let char_dir = character_dir(paths, &slug)?;
     let snapshots_dir = char_dir.join("snapshots");
     fs::create_dir_all(&snapshots_dir)
         .with_context(|| format!("failed to create {}", snapshots_dir.display()))?;
-
-    let unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let timestamp_utc = format_unix_secs_utc(unix_secs);
+    let timestamp_utc = current_utc_iso8601();
     let ts_compact = timestamp_utc.replace(['-', ':'], "");
-
     let index_path = snapshots_dir.join("index.jsonl");
-    let existing = read_snapshot_entries(&index_path)?;
-    let mut seq = existing.len() + 1;
+    let mut seq = count_jsonl_records(&index_path) + 1;
     let (snap_id, filename, snap_path) = loop {
         let id = format!("snap-{seq:04}");
         let fname = format!("{ts_compact}_{id}.toml");
@@ -282,7 +328,6 @@ pub fn save_snapshot_with_supervisor(
         }
         seq += 1;
     };
-
     let spec_toml = spec
         .to_toml_string()
         .context("failed to serialize snapshot BuildSpec to TOML")?;
@@ -291,11 +336,15 @@ pub fn save_snapshot_with_supervisor(
         .write(true)
         .create_new(true)
         .open(&snap_path)
-        .with_context(|| format!("failed to create immutable snapshot {}", snap_path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to create immutable snapshot {}",
+                snap_path.display()
+            )
+        })?;
     snap_file
         .write_all(spec_toml.as_bytes())
         .with_context(|| format!("failed to write snapshot {}", snap_path.display()))?;
-
     let live_path = char_dir.join("live.toml");
     fs::write(&live_path, &spec_toml)
         .with_context(|| format!("failed to write {}", live_path.display()))?;
@@ -307,15 +356,13 @@ pub fn save_snapshot_with_supervisor(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let asc = if spec.character.ascendancy.trim().is_empty() {
-        None
-    } else {
+    let asc = (!spec.character.ascendancy.trim().is_empty()).then(|| {
         resolve_ascendancy_for_class(loaded_cls, Some(&spec.character.ascendancy))
             .ok()
             .flatten()
             .map(|a| a.internal_id.to_string())
-            .or_else(|| Some(spec.character.ascendancy.clone()))
-    };
+            .unwrap_or_else(|| spec.character.ascendancy.clone())
+    });
 
     let entry = SnapshotEntry {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -399,8 +446,9 @@ pub fn diff_snapshots(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<SnapshotDiffReport> {
-    let graph = PassiveGraph::load_from_workspace(paths)?;
-    let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
+    let (mut sup, graph) = boot_supervisor_with(paths, boot_timeout, request_timeout, || {
+        PassiveGraph::load_from_workspace(paths)
+    })?;
     let res = diff_snapshots_with_supervisor(paths, &mut sup, &graph, opts);
     let _ = sup.shutdown();
     res
@@ -417,9 +465,12 @@ pub fn diff_snapshots_with_supervisor(
     let to_ref = opts.to.as_deref().unwrap_or("planned").trim();
 
     let needs_character = opts.char_slug.is_some()
-        || is_character_relative_ref(from_ref)
-        || is_character_relative_ref(to_ref)
-        || (!looks_like_direct_input(from_ref) || !looks_like_direct_input(to_ref));
+        || from_ref.eq_ignore_ascii_case("live")
+        || from_ref.eq_ignore_ascii_case("planned")
+        || to_ref.eq_ignore_ascii_case("live")
+        || to_ref.eq_ignore_ascii_case("planned")
+        || !(Path::new(from_ref).is_file() || from_ref.starts_with('<') || from_ref.len() > 48)
+        || !(Path::new(to_ref).is_file() || to_ref.starts_with('<') || to_ref.len() > 48);
 
     let char_slug = if needs_character {
         Some(resolve_character_slug(paths, opts.char_slug.as_deref())?.0)
@@ -427,10 +478,23 @@ pub fn diff_snapshots_with_supervisor(
         None
     };
 
-    let (from_label, from_input) =
-        resolve_diff_endpoint(paths, char_slug.as_deref(), from_ref, "from")?;
-    let (to_label, to_input) = resolve_diff_endpoint(paths, char_slug.as_deref(), to_ref, "to")?;
+    let mut cached_entries: Option<Vec<SnapshotEntry>> = None;
+    let (from_label, from_input) = resolve_diff_endpoint(
+        paths,
+        char_slug.as_deref(),
+        from_ref,
+        "from",
+        &mut cached_entries,
+    )?;
+    let (to_label, to_input) = resolve_diff_endpoint(
+        paths,
+        char_slug.as_deref(),
+        to_ref,
+        "to",
+        &mut cached_entries,
+    )?;
 
+    let upstream = UpstreamPins::from_lock(&paths.load_vendor_lock()?);
     let from_loaded = load_buildspec_input(&from_input, opts.milestone.as_deref(), Some(paths))
         .with_context(|| format!("failed to load diff source '{from_label}' ({from_input})"))?;
     let to_loaded = load_buildspec_input(&to_input, opts.milestone.as_deref(), Some(paths))
@@ -442,59 +506,58 @@ pub fn diff_snapshots_with_supervisor(
         main_socket_group: None,
     };
 
-    let from_eval = evaluate_with_supervisor(paths, sup, &from_input, &eval_opts)
+    let from_eval = evaluate_loaded_with_supervisor(sup, &from_loaded, &upstream, &eval_opts)
         .with_context(|| format!("failed to evaluate diff source '{from_label}'"))?;
-    let to_eval = evaluate_with_supervisor(paths, sup, &to_input, &eval_opts)
+    let to_eval = evaluate_loaded_with_supervisor(sup, &to_loaded, &upstream, &eval_opts)
         .with_context(|| format!("failed to evaluate diff target '{to_label}'"))?;
 
-    let dps = DpsDeltas {
-        full_dps: eval_delta_default(&from_eval, &to_eval, "FullDPS"),
-        combined_dps: eval_delta_default(&from_eval, &to_eval, "CombinedDPS"),
-        total_dps: eval_delta_default(&from_eval, &to_eval, "TotalDPS"),
-        total_dot_dps: eval_delta_default(&from_eval, &to_eval, "TotalDotDPS"),
+    let (dps, max_hits, resists, spirit) = {
+        let d = |k: &str| {
+            MetricDelta::compute(
+                from_eval.get_f64(k).unwrap_or(0.0),
+                to_eval.get_f64(k).unwrap_or(0.0),
+            )
+        };
+        let spirit_unreserved = d("SpiritUnreserved");
+        let spirit_deficit_after = spirit_unreserved.candidate < -1e-6;
+        (
+            DpsDeltas {
+                full_dps: d("FullDPS"),
+                combined_dps: d("CombinedDPS"),
+                total_dps: d("TotalDPS"),
+                total_dot_dps: d("TotalDotDPS"),
+            },
+            MaxHitDeltas {
+                total_ehp: d("TotalEHP"),
+                life: d("Life"),
+                energy_shield: d("EnergyShield"),
+                armour: d("Armour"),
+                evasion: d("Evasion"),
+                physical: d("PhysicalMaximumHitTaken"),
+                fire: d("FireMaximumHitTaken"),
+                cold: d("ColdMaximumHitTaken"),
+                lightning: d("LightningMaximumHitTaken"),
+                chaos: d("ChaosMaximumHitTaken"),
+            },
+            ResistDeltas {
+                fire: d("FireResist"),
+                cold: d("ColdResist"),
+                lightning: d("LightningResist"),
+                chaos: d("ChaosResist"),
+                fire_overcap: d("FireResistOverCap"),
+                cold_overcap: d("ColdResistOverCap"),
+                lightning_overcap: d("LightningResistOverCap"),
+                chaos_overcap: d("ChaosResistOverCap"),
+            },
+            SpiritDeltas {
+                spirit: d("Spirit"),
+                spirit_unreserved,
+                mana: d("Mana"),
+                mana_unreserved: d("ManaUnreserved"),
+                spirit_deficit_after,
+            },
+        )
     };
-
-    let max_hits = MaxHitDeltas {
-        total_ehp: eval_delta_default(&from_eval, &to_eval, "TotalEHP"),
-        life: eval_delta_default(&from_eval, &to_eval, "Life"),
-        energy_shield: eval_delta_default(&from_eval, &to_eval, "EnergyShield"),
-        armour: eval_delta_default(&from_eval, &to_eval, "Armour"),
-        evasion: eval_delta_default(&from_eval, &to_eval, "Evasion"),
-        physical: eval_delta_default(&from_eval, &to_eval, "PhysicalMaximumHitTaken"),
-        fire: eval_delta_default(&from_eval, &to_eval, "FireMaximumHitTaken"),
-        cold: eval_delta_default(&from_eval, &to_eval, "ColdMaximumHitTaken"),
-        lightning: eval_delta_default(&from_eval, &to_eval, "LightningMaximumHitTaken"),
-        chaos: eval_delta_default(&from_eval, &to_eval, "ChaosMaximumHitTaken"),
-    };
-
-    let resists = ResistDeltas {
-        fire: eval_delta_default(&from_eval, &to_eval, "FireResist"),
-        cold: eval_delta_default(&from_eval, &to_eval, "ColdResist"),
-        lightning: eval_delta_default(&from_eval, &to_eval, "LightningResist"),
-        chaos: eval_delta_default(&from_eval, &to_eval, "ChaosResist"),
-        fire_overcap: eval_delta_default(&from_eval, &to_eval, "FireResistOverCap"),
-        cold_overcap: eval_delta_default(&from_eval, &to_eval, "ColdResistOverCap"),
-        lightning_overcap: eval_delta_default(&from_eval, &to_eval, "LightningResistOverCap"),
-        chaos_overcap: eval_delta_default(&from_eval, &to_eval, "ChaosResistOverCap"),
-    };
-
-    let spirit_total = eval_delta_default(&from_eval, &to_eval, "Spirit");
-    let spirit_unreserved = eval_delta_default(&from_eval, &to_eval, "SpiritUnreserved");
-    let mana = eval_delta_default(&from_eval, &to_eval, "Mana");
-    let mana_unreserved = eval_delta_default(&from_eval, &to_eval, "ManaUnreserved");
-    let spirit_deficit_after = spirit_unreserved.candidate < -1e-6;
-    let spirit = SpiritDeltas {
-        spirit: spirit_total,
-        spirit_unreserved,
-        mana,
-        mana_unreserved,
-        spirit_deficit_after,
-    };
-
-    let passives = diff_passive_trees(graph, &from_loaded.spec, &to_loaded.spec);
-    let gems = diff_skill_groups(&from_loaded.spec.skills, &to_loaded.spec.skills);
-    let item_slots = diff_item_slots(&from_loaded.spec, &to_loaded.spec);
-
     Ok(SnapshotDiffReport {
         slug: char_slug,
         from_label,
@@ -514,9 +577,9 @@ pub fn diff_snapshots_with_supervisor(
         max_hits,
         resists,
         spirit,
-        passives,
-        gems,
-        item_slots,
+        passives: diff_passive_trees(graph, &from_loaded.spec, &to_loaded.spec),
+        gems: diff_skill_groups(&from_loaded.spec.skills, &to_loaded.spec.skills),
+        item_slots: diff_item_slots(&from_loaded.spec, &to_loaded.spec),
         from_warnings: from_eval.warnings,
         to_warnings: to_eval.warnings,
     })
@@ -536,8 +599,8 @@ pub fn diff_passive_trees(
     let to_attr = build_attr_choice_map(to);
 
     let to_class = to.character.class.as_str();
-    let to_asc = (!to.character.ascendancy.trim().is_empty())
-        .then_some(to.character.ascendancy.as_str());
+    let to_asc =
+        (!to.character.ascendancy.trim().is_empty()).then_some(to.character.ascendancy.as_str());
     let from_class = from.character.class.as_str();
     let from_asc = (!from.character.ascendancy.trim().is_empty())
         .then_some(from.character.ascendancy.as_str());
@@ -551,7 +614,10 @@ pub fn diff_passive_trees(
         if let Some(&from_mode) = from_map.get(&nid) {
             let from_choice = from_attr.get(&nid).cloned();
             if from_mode != to_mode || from_choice != to_choice {
-                let name = resolve_passive_name(graph, nid, to_class, to_asc);
+                let name = graph
+                    .resolve_node(nid, Some(to_class), to_asc)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| format!("Node {nid}"));
                 moved.push(DiffMovedPassiveNode {
                     id: nid,
                     name,
@@ -563,12 +629,7 @@ pub fn diff_passive_trees(
             }
         } else {
             added.push(build_diff_passive_node(
-                graph,
-                nid,
-                to_mode,
-                to_class,
-                to_asc,
-                to_choice,
+                graph, nid, to_mode, to_class, to_asc, to_choice,
             ));
         }
     }
@@ -595,46 +656,41 @@ pub fn diff_passive_trees(
     }
 }
 
-fn resolve_snapshot_input_text(opts: &SaveSnapshotOptions) -> Result<String> {
-    if let Some(raw) = opts.raw_text.as_deref() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            bail!("snapshot input is empty");
-        }
-        return Ok(trimmed.to_string());
-    }
-    if opts.clipboard {
-        let clip = read_windows_clipboard_raw()?;
-        let trimmed = clip.trim();
-        if trimmed.is_empty() {
-            bail!("Windows clipboard was empty");
-        }
-        return Ok(trimmed.to_string());
-    }
-    if let Some(from) = opts.from.as_deref() {
-        if from.trim() == "-" {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .context("failed to read snapshot input from stdin")?;
-            let trimmed = buf.trim();
-            if trimmed.is_empty() {
-                bail!("snapshot input from stdin was empty");
-            }
-            return Ok(trimmed.to_string());
-        }
-        return Ok(from.trim().to_string());
-    }
-
+fn read_stdin_trimmed(empty_msg: &str) -> Result<String> {
     let mut buf = String::new();
     io::stdin()
         .read_to_string(&mut buf)
         .context("failed to read snapshot input from stdin")?;
     let trimmed = buf.trim();
     if trimmed.is_empty() {
-        bail!("provide --from <spec|xml|code>, --clipboard, or pipe build input on stdin");
+        bail!("{empty_msg}");
     }
     Ok(trimmed.to_string())
+}
+
+fn resolve_snapshot_input_text(opts: &SaveSnapshotOptions) -> Result<String> {
+    if let Some(raw) = opts.raw_text.as_deref() {
+        let t = raw.trim();
+        if t.is_empty() {
+            bail!("snapshot input is empty");
+        }
+        return Ok(t.to_string());
+    }
+    if opts.clipboard {
+        let clip = read_windows_clipboard_raw()?;
+        let t = clip.trim();
+        if t.is_empty() {
+            bail!("Windows clipboard was empty");
+        }
+        return Ok(t.to_string());
+    }
+    match opts.from.as_deref().map(str::trim) {
+        Some("-") => read_stdin_trimmed("snapshot input from stdin was empty"),
+        Some(from) => Ok(from.to_string()),
+        None => read_stdin_trimmed(
+            "provide --from <spec|xml|code>, --clipboard, or pipe build input on stdin",
+        ),
+    }
 }
 
 fn load_snapshot_buildspec(
@@ -645,9 +701,9 @@ fn load_snapshot_buildspec(
         return Ok(loaded);
     }
 
-    // Fallback for inline TOML / JSON text (e.g. from stdin or clipboard).
     let trimmed = input.trim();
-    let spec = if trimmed.starts_with('{') {
+    let is_json = trimmed.starts_with('{');
+    let spec = if is_json {
         BuildSpec::from_json_str(trimmed).context("failed to parse inline JSON BuildSpec")?
     } else {
         BuildSpec::from_toml_str(trimmed).map_err(|_| {
@@ -657,16 +713,16 @@ fn load_snapshot_buildspec(
         })?
     };
 
-    let milestone = if spec.meta.milestone.trim().is_empty() {
-        crate::buildspec::MilestoneContext::default_milestone_for_workspace(Some(paths))?
-    } else {
-        spec.meta.milestone.trim().to_string()
-    };
-    let milestone_context =
-        crate::buildspec::MilestoneContext::resolve_for_workspace(&milestone, Some(paths))?;
+    let (milestone, milestone_context) =
+        crate::buildspec::MilestoneContext::resolve_effective_for_workspace(
+            None,
+            Some(spec.meta.milestone.as_str()),
+            false,
+            Some(paths),
+        )?;
     Ok(crate::buildspec::LoadedBuildSpec {
         source: "<inline_spec>".to_string(),
-        format: if trimmed.starts_with('{') {
+        format: if is_json {
             InputFormat::BuildSpecJson
         } else {
             InputFormat::BuildSpecToml
@@ -684,53 +740,38 @@ fn read_snapshot_entries(index_path: &Path) -> Result<Vec<SnapshotEntry>> {
     }
     let raw = fs::read_to_string(index_path)
         .with_context(|| format!("failed to read {}", index_path.display()))?;
-    let mut entries = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let entry: SnapshotEntry = serde_json::from_str(trimmed).with_context(|| {
-            format!(
-                "failed to parse snapshot index line {} in {}",
-                idx + 1,
-                index_path.display()
-            )
-        })?;
-        entries.push(entry);
-    }
-    Ok(entries)
+    raw.lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty()).then(|| {
+                serde_json::from_str(trimmed).with_context(|| {
+                    format!(
+                        "failed to parse snapshot index line {} in {}",
+                        idx + 1,
+                        index_path.display()
+                    )
+                })
+            })
+        })
+        .collect()
 }
 
 fn count_allocated_non_start_passives(spec: &BuildSpec, class_start: u32) -> usize {
-    let asc_start = if spec.character.ascendancy.trim().is_empty() {
-        None
-    } else {
-        lookup_ascendancy(spec.character.ascendancy.trim()).map(|a| a.start_node_id)
-    };
-    let mut unique = BTreeSet::new();
-    for &nid in spec
-        .tree
+    let asc = spec.character.ascendancy.trim();
+    let asc_start = (!asc.is_empty())
+        .then(|| lookup_ascendancy(asc).map(|a| a.start_node_id))
+        .flatten();
+    spec.tree
         .nodes
         .iter()
         .chain(&spec.tree.weapon_set_1)
         .chain(&spec.tree.weapon_set_2)
         .chain(&spec.tree.weapon_set_3)
-    {
-        if nid != class_start && Some(nid) != asc_start {
-            unique.insert(nid);
-        }
-    }
-    unique.len()
-}
-
-fn is_character_relative_ref(s: &str) -> bool {
-    s.eq_ignore_ascii_case("live") || s.eq_ignore_ascii_case("planned")
-}
-
-fn looks_like_direct_input(s: &str) -> bool {
-    let path = Path::new(s);
-    path.is_file() || s.starts_with('<') || s.len() > 48
+        .copied()
+        .filter(|&nid| nid != class_start && Some(nid) != asc_start)
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 fn resolve_diff_endpoint(
@@ -738,40 +779,42 @@ fn resolve_diff_endpoint(
     char_slug: Option<&str>,
     raw_ref: &str,
     role: &str,
+    cached_entries: &mut Option<Vec<SnapshotEntry>>,
 ) -> Result<(String, String)> {
-    if raw_ref.eq_ignore_ascii_case("planned") {
+    if raw_ref.eq_ignore_ascii_case("planned") || raw_ref.eq_ignore_ascii_case("live") {
+        let is_planned = raw_ref.eq_ignore_ascii_case("planned");
+        let label = if is_planned { "planned" } else { "live" };
         let slug = char_slug.ok_or_else(|| {
-            anyhow::anyhow!("'--{role} planned' requires a character (--char or active character)")
+            anyhow::anyhow!("'--{role} {label}' requires a character (--char or active character)")
         })?;
-        let path = character_dir(paths, slug)?.join("spec.toml");
+        let filename = if is_planned { "spec.toml" } else { "live.toml" };
+        let path = character_dir(paths, slug)?.join(filename);
         if !path.is_file() {
-            bail!(
-                "planned spec not found for character '{slug}' at {}",
-                path.display()
-            );
-        }
-        return Ok(("planned".to_string(), path.display().to_string()));
-    }
-
-    if raw_ref.eq_ignore_ascii_case("live") {
-        let slug = char_slug.ok_or_else(|| {
-            anyhow::anyhow!("'--{role} live' requires a character (--char or active character)")
-        })?;
-        let path = character_dir(paths, slug)?.join("live.toml");
-        if !path.is_file() {
+            if is_planned {
+                bail!(
+                    "planned spec not found for character '{slug}' at {}",
+                    path.display()
+                );
+            }
             bail!(
                 "live snapshot not found for character '{slug}' at {}; run 'poe2lab snapshot save --char {slug}' first",
                 path.display()
             );
         }
-        return Ok(("live".to_string(), path.display().to_string()));
+        return Ok((label.to_string(), path.display().to_string()));
     }
 
     if let Some(slug) = char_slug {
         let dir = character_dir(paths, slug)?;
-        let index_path = dir.join("snapshots").join("index.jsonl");
-        let snapshots = read_snapshot_entries(&index_path)?;
-        if let Some(entry) = snapshots.into_iter().find(|e| {
+        let snapshots = match cached_entries {
+            Some(list) => list.as_slice(),
+            None => {
+                let index_path = dir.join("snapshots").join("index.jsonl");
+                *cached_entries = Some(read_snapshot_entries(&index_path)?);
+                cached_entries.as_deref().unwrap_or(&[])
+            }
+        };
+        if let Some(entry) = snapshots.iter().find(|e| {
             e.id == raw_ref
                 || e.filename == raw_ref
                 || e.filename.strip_suffix(".toml") == Some(raw_ref)
@@ -784,33 +827,28 @@ fn resolve_diff_endpoint(
                     snap_path.display()
                 );
             }
-            return Ok((entry.id, snap_path.display().to_string()));
+            return Ok((entry.id.clone(), snap_path.display().to_string()));
         }
     }
 
     Ok((raw_ref.to_string(), raw_ref.to_string()))
 }
 
-fn eval_delta_default(from: &EvalReport, to: &EvalReport, key: &str) -> MetricDelta {
-    let a = from.get_f64(key).unwrap_or(0.0);
-    let b = to.get_f64(key).unwrap_or(0.0);
-    MetricDelta::compute(a, b)
-}
-
 fn collect_non_start_allocations(graph: &PassiveGraph, spec: &BuildSpec) -> BTreeMap<u32, u8> {
+    let cls = &spec.character.class;
     let class_start = graph
-        .class(&spec.character.class)
+        .class(cls)
         .map(|c| c.start_node_id)
-        .or_else(|| lookup_class(&spec.character.class).map(|c| c.start_node_id));
-    let asc_start = if spec.character.ascendancy.trim().is_empty() {
-        None
-    } else {
-        graph
-            .ascendancy(&spec.character.ascendancy)
-            .map(|a| a.start_node_id)
-            .or_else(|| lookup_ascendancy(&spec.character.ascendancy).map(|a| a.start_node_id))
-    };
-
+        .or_else(|| lookup_class(cls).map(|c| c.start_node_id));
+    let asc = spec.character.ascendancy.trim();
+    let asc_start = (!asc.is_empty())
+        .then(|| {
+            graph
+                .ascendancy(asc)
+                .map(|a| a.start_node_id)
+                .or_else(|| lookup_ascendancy(asc).map(|a| a.start_node_id))
+        })
+        .flatten();
     let mut out = BTreeMap::new();
     for (mode, list) in [
         (0u8, &spec.tree.nodes),
@@ -819,13 +857,12 @@ fn collect_non_start_allocations(graph: &PassiveGraph, spec: &BuildSpec) -> BTre
         (3u8, &spec.tree.weapon_set_3),
     ] {
         for &nid in list {
-            if Some(nid) == class_start || Some(nid) == asc_start {
-                continue;
+            if Some(nid) != class_start
+                && Some(nid) != asc_start
+                && !graph.node(nid).is_some_and(|n| n.is_start_node())
+            {
+                out.insert(nid, mode);
             }
-            if graph.node(nid).is_some_and(|n| n.is_start_node()) {
-                continue;
-            }
-            out.insert(nid, mode);
         }
     }
     out
@@ -833,14 +870,14 @@ fn collect_non_start_allocations(graph: &PassiveGraph, spec: &BuildSpec) -> BTre
 
 fn build_attr_choice_map(spec: &BuildSpec) -> BTreeMap<u32, String> {
     let mut map = BTreeMap::new();
-    for &nid in &spec.tree.attributes.str {
-        map.insert(nid, "Str".to_string());
-    }
-    for &nid in &spec.tree.attributes.dex {
-        map.insert(nid, "Dex".to_string());
-    }
-    for &nid in &spec.tree.attributes.int {
-        map.insert(nid, "Int".to_string());
+    for (label, list) in [
+        ("Str", &spec.tree.attributes.str),
+        ("Dex", &spec.tree.attributes.dex),
+        ("Int", &spec.tree.attributes.int),
+    ] {
+        for &nid in list {
+            map.insert(nid, label.to_string());
+        }
     }
     map
 }
@@ -858,76 +895,48 @@ fn build_diff_passive_node(
         .as_ref()
         .map(|n| n.name.clone())
         .unwrap_or_else(|| format!("Node {node_id}"));
-    let ascendancy_id = resolved.and_then(|n| n.ascendancy_id.clone());
     DiffPassiveNode {
         id: node_id,
         name,
         alloc_mode,
-        ascendancy_id,
+        ascendancy_id: resolved.and_then(|n| n.ascendancy_id.clone()),
         attribute_choice,
     }
-}
-
-fn resolve_passive_name(
-    graph: &PassiveGraph,
-    node_id: u32,
-    class_name: &str,
-    asc_id: Option<&str>,
-) -> String {
-    graph
-        .resolve_node(node_id, Some(class_name), asc_id)
-        .map(|n| n.name.clone())
-        .unwrap_or_else(|| format!("Node {node_id}"))
 }
 
 fn diff_skill_groups(from_groups: &[SkillGroup], to_groups: &[SkillGroup]) -> GemDiffSummary {
     let from_entries = flatten_gems(from_groups);
     let to_entries = flatten_gems(to_groups);
-
     let mut matched_from = vec![false; from_entries.len()];
     let mut matched_to = vec![false; to_entries.len()];
     let mut changed = Vec::new();
 
-    // First pass: exact gem_id + group_label matches.
-    for (ti, to_gem) in to_entries.iter().enumerate() {
-        if let Some((fi, from_gem)) = from_entries.iter().enumerate().find(|(fi, fg)| {
-            !matched_from[*fi]
-                && fg.canonical_id == to_gem.canonical_id
-                && fg.entry.group_label == to_gem.entry.group_label
-        }) {
-            matched_from[fi] = true;
-            matched_to[ti] = true;
-            record_gem_change(&from_gem.entry, &to_gem.entry, &mut changed);
-        }
-    }
-
-    // Second pass: match remaining gems by canonical_id across reordered/relabeled groups.
-    for (ti, to_gem) in to_entries.iter().enumerate() {
-        if matched_to[ti] {
-            continue;
-        }
-        if let Some((fi, from_gem)) = from_entries
-            .iter()
-            .enumerate()
-            .find(|(fi, fg)| !matched_from[*fi] && fg.canonical_id == to_gem.canonical_id)
-        {
-            matched_from[fi] = true;
-            matched_to[ti] = true;
-            record_gem_change(&from_gem.entry, &to_gem.entry, &mut changed);
+    for require_label in [true, false] {
+        for (ti, to_gem) in to_entries.iter().enumerate() {
+            if matched_to[ti] {
+                continue;
+            }
+            if let Some((fi, from_gem)) = from_entries.iter().enumerate().find(|(fi, fg)| {
+                !matched_from[*fi]
+                    && fg.gem_id == to_gem.gem_id
+                    && (!require_label || fg.group_label == to_gem.group_label)
+            }) {
+                matched_from[fi] = true;
+                matched_to[ti] = true;
+                record_gem_change(from_gem, to_gem, &mut changed);
+            }
         }
     }
 
     let added = to_entries
         .into_iter()
         .enumerate()
-        .filter(|(ti, _)| !matched_to[*ti])
-        .map(|(_, g)| g.entry)
+        .filter_map(|(ti, g)| (!matched_to[ti]).then_some(g))
         .collect();
     let removed = from_entries
         .into_iter()
         .enumerate()
-        .filter(|(fi, _)| !matched_from[*fi])
-        .map(|(_, g)| g.entry)
+        .filter_map(|(fi, g)| (!matched_from[fi]).then_some(g))
         .collect();
 
     GemDiffSummary {
@@ -937,12 +946,7 @@ fn diff_skill_groups(from_groups: &[SkillGroup], to_groups: &[SkillGroup]) -> Ge
     }
 }
 
-struct FlattenedGem {
-    canonical_id: String,
-    entry: DiffGemEntry,
-}
-
-fn flatten_gems(groups: &[SkillGroup]) -> Vec<FlattenedGem> {
+fn flatten_gems(groups: &[SkillGroup]) -> Vec<DiffGemEntry> {
     let mut out = Vec::new();
     for (g_idx, grp) in groups.iter().enumerate() {
         let group_label = grp
@@ -952,25 +956,26 @@ fn flatten_gems(groups: &[SkillGroup]) -> Vec<FlattenedGem> {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         for gem in &grp.gems {
-            let canonical_id = if !gem.id.trim().is_empty() {
+            let gem_id = if !gem.id.trim().is_empty() {
                 gem.id.trim().to_string()
-            } else if let Some(sid) = gem.skill_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            } else if let Some(sid) = gem
+                .skill_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 sid.to_string()
             } else {
                 gem.name_spec.clone().unwrap_or_default()
             };
-            out.push(FlattenedGem {
-                canonical_id: canonical_id.clone(),
-                entry: DiffGemEntry {
-                    group_index: g_idx + 1,
-                    group_label: group_label.clone(),
-                    gem_id: canonical_id,
-                    skill_id: gem.skill_id.clone(),
-                    level: gem.level,
-                    quality: gem.quality,
-                    enabled: gem.enabled && grp.enabled,
-                },
+            out.push(DiffGemEntry {
+                group_index: g_idx + 1,
+                group_label: group_label.clone(),
+                gem_id,
+                skill_id: gem.skill_id.clone(),
+                level: gem.level,
+                quality: gem.quality,
+                enabled: gem.enabled && grp.enabled,
             });
         }
     }
@@ -995,39 +1000,30 @@ fn record_gem_change(from: &DiffGemEntry, to: &DiffGemEntry, out: &mut Vec<DiffG
 fn diff_item_slots(from: &BuildSpec, to: &BuildSpec) -> Vec<ItemSlotDiff> {
     let from_slots = collect_slot_items(from);
     let to_slots = collect_slot_items(to);
-
-    let all_slots: BTreeSet<String> = from_slots
+    let all_slots: BTreeSet<&str> = from_slots
         .keys()
         .chain(to_slots.keys())
-        .cloned()
+        .map(String::as_str)
         .collect();
-
     let mut diffs = Vec::new();
     for slot in all_slots {
-        match (from_slots.get(&slot), to_slots.get(&slot)) {
-            (None, Some((to_label, _))) => diffs.push(ItemSlotDiff {
-                slot,
-                kind: SlotDiffKind::Added,
-                from_item: None,
-                to_item: Some(to_label.clone()),
-            }),
-            (Some((from_label, _)), None) => diffs.push(ItemSlotDiff {
-                slot,
-                kind: SlotDiffKind::Removed,
-                from_item: Some(from_label.clone()),
-                to_item: None,
-            }),
-            (Some((from_label, from_norm)), Some((to_label, to_norm))) => {
-                if from_norm != to_norm {
-                    diffs.push(ItemSlotDiff {
-                        slot,
-                        kind: SlotDiffKind::Changed,
-                        from_item: Some(from_label.clone()),
-                        to_item: Some(to_label.clone()),
-                    });
-                }
-            }
-            (None, None) => {}
+        let entry = match (from_slots.get(slot), to_slots.get(slot)) {
+            (None, Some((to_l, _))) => Some((SlotDiffKind::Added, None, Some(to_l.clone()))),
+            (Some((from_l, _)), None) => Some((SlotDiffKind::Removed, Some(from_l.clone()), None)),
+            (Some((from_l, fn_)), Some((to_l, tn))) if fn_ != tn => Some((
+                SlotDiffKind::Changed,
+                Some(from_l.clone()),
+                Some(to_l.clone()),
+            )),
+            _ => None,
+        };
+        if let Some((kind, from_item, to_item)) = entry {
+            diffs.push(ItemSlotDiff {
+                slot: slot.to_string(),
+                kind,
+                from_item,
+                to_item,
+            });
         }
     }
     diffs
@@ -1036,41 +1032,46 @@ fn diff_item_slots(from: &BuildSpec, to: &BuildSpec) -> Vec<ItemSlotDiff> {
 fn collect_slot_items(spec: &BuildSpec) -> BTreeMap<String, (String, String)> {
     let mut slots = BTreeMap::new();
     let mut by_key = BTreeMap::new();
+    let mut record = |slot: String, raw: &str, key: &str| {
+        slots.insert(
+            slot,
+            (
+                item_display_label(raw, key),
+                normalize_item_raw_for_diff(raw),
+            ),
+        );
+    };
     for item in &spec.items {
         by_key.insert(item.key.as_str(), item);
-        if let Some(slot) = item.slot.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let label = item_display_label(&item.raw, &item.key);
-            let norm = normalize_item_raw_for_diff(&item.raw);
-            slots.insert(slot.to_string(), (label, norm));
+        if let Some(slot) = item
+            .slot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            record(slot.to_string(), &item.raw, &item.key);
         }
     }
     for (&node_id, item_key) in &spec.tree.jewels {
         if let Some(item) = by_key.get(item_key.as_str()) {
-            let slot = format!("Jewel {node_id}");
-            let label = item_display_label(&item.raw, &item.key);
-            let norm = normalize_item_raw_for_diff(&item.raw);
-            slots.insert(slot, (label, norm));
+            record(format!("Jewel {node_id}"), &item.raw, &item.key);
         }
     }
     slots
 }
 
 fn item_display_label(raw: &str, fallback_key: &str) -> String {
-    let mut lines = Vec::new();
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty()
-            || t.starts_with("Rarity:")
-            || t.starts_with("Item Class:")
-            || t.starts_with("--------")
-        {
-            continue;
-        }
-        lines.push(t);
-        if lines.len() == 2 {
-            break;
-        }
-    }
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|t| {
+            !t.is_empty()
+                && !t.starts_with("Rarity:")
+                && !t.starts_with("Item Class:")
+                && !t.starts_with("--------")
+        })
+        .take(2)
+        .collect();
     if lines.is_empty() {
         fallback_key.to_string()
     } else {
@@ -1079,8 +1080,7 @@ fn item_display_label(raw: &str, fallback_key: &str) -> String {
 }
 
 fn normalize_item_raw_for_diff(raw: &str) -> String {
-    raw.replace("\r\n", "\n")
-        .lines()
+    raw.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()

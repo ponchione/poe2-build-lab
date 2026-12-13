@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, RwLock};
@@ -245,14 +244,13 @@ impl TreeGeometryCache {
         for (&nid, base_node) in graph.nodes() {
             let class_ov = cls.override_pairs.get(&nid).copied();
             let asc_ov = asc_info.and_then(|a| a.override_pairs.get(&nid).copied());
-            let resolved_cow = if class_ov.is_some() || asc_ov.is_some() {
+            let node = if class_ov.is_some() || asc_ov.is_some() {
                 graph
-                    .resolve_node(nid, Some(&cls.name), asc_opt)
-                    .unwrap_or(Cow::Borrowed(base_node))
+                    .resolve_node_ref(nid, Some(&cls.name), asc_opt)
+                    .unwrap_or(base_node)
             } else {
-                Cow::Borrowed(base_node)
+                base_node
             };
-            let node = resolved_cow.as_ref();
             let (x, y) = (node.x.unwrap_or(0.0), node.y.unwrap_or(0.0));
             if x.is_finite() && y.is_finite() {
                 min_x = min_x.min(x);

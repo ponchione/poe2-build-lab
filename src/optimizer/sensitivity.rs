@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{BuildSpec, buildspec_to_xml};
 use crate::copilot::MetricDelta;
 use crate::guardrails::{MilestonesFile, OutputKeyRegistry, primary_skill_group_for_ws};
-use crate::pob::{DeltaOverride, DeltaResult, PartialModLine, PobSupervisor};
+use crate::pob::{DeltaOverride, DeltaRequestOptions, DeltaResult, PartialModLine, PobSupervisor};
+
+use super::output_proj::SENSITIVITY_OUTPUT_KEYS;
 
 /// Broad category for a sensitivity probe modifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,15 +340,11 @@ pub fn run_sensitivity_report(
     let has_full_dps_groups = spec.skills.iter().any(|g| g.enabled && g.full_dps);
     let use_full_dps = opts.use_full_dps && has_full_dps_groups;
 
-    // Load build via Tier C.
     let xml = buildspec_to_xml(spec, &milestone_ctx)
         .context("failed to render BuildSpec XML for sensitivity report")?;
-    sup.load_xml(&xml)
+    sup.ensure_loaded_xml(&xml)
         .context("failed to load BuildSpec into PoB2 worker for sensitivity report")?;
 
-    // Build ONE ordered Tier A `delta` batch using distortion-free global `extra_mods` probes:
-    // index 0 = unmodified build baseline,
-    // index 1..=N = unmodified build + each probe's single mod line via `extra_mods`.
     let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(probes.len() + 1);
     overrides.push(DeltaOverride {
         weapon_set: Some(weapon_set),
@@ -367,8 +365,14 @@ pub fn run_sensitivity_report(
         });
     }
 
+    let delta_opts = DeltaRequestOptions {
+        output_keys: Some(SENSITIVITY_OUTPUT_KEYS),
+        include_skill_dps: Some(false),
+        include_minion_outputs: Some(false),
+        include_requirement_warnings: Some(false),
+    };
     let results = sup
-        .delta(&overrides)
+        .delta_with_options(&overrides, &delta_opts)
         .context("PoB2 Tier A delta batch failed during sensitivity report")?;
     if results.len() != overrides.len() {
         bail!(
@@ -405,8 +409,7 @@ pub fn run_sensitivity_report(
 
         let total_ehp = MetricDelta::compute(base_snap.total_ehp, cand_snap.total_ehp);
         let life = MetricDelta::compute(base_snap.life, cand_snap.life);
-        let energy_shield =
-            MetricDelta::compute(base_snap.energy_shield, cand_snap.energy_shield);
+        let energy_shield = MetricDelta::compute(base_snap.energy_shield, cand_snap.energy_shield);
         let armour = MetricDelta::compute(base_snap.armour, cand_snap.armour);
         let evasion = MetricDelta::compute(base_snap.evasion, cand_snap.evasion);
 
@@ -476,11 +479,8 @@ pub fn run_sensitivity_report(
 
     let all_probes_parsed_cleanly = evaluated.iter().all(|p| p.probe_parsed_cleanly);
 
-    // Build top offence & defence ranked weight summaries deterministically.
-    let mut offence_candidates: Vec<&ProbeSensitivityResult> = evaluated
-        .iter()
-        .filter(|p| p.dps_gain_pct > 1e-6)
-        .collect();
+    let mut offence_candidates: Vec<&ProbeSensitivityResult> =
+        evaluated.iter().filter(|p| p.dps_gain_pct > 1e-6).collect();
     offence_candidates.sort_by(|a, b| {
         b.dps_gain_pct
             .total_cmp(&a.dps_gain_pct)
@@ -522,7 +522,6 @@ pub fn run_sensitivity_report(
         })
         .collect();
 
-    // Sort main probes list according to `opts.sort_by`, with deterministic tie-breaking on `probe_id`.
     evaluated.sort_by(|a, b| {
         let primary = match opts.sort_by {
             SensitivitySortBy::Combined => b.composite_weight.total_cmp(&a.composite_weight),
@@ -558,10 +557,6 @@ pub fn run_sensitivity_report(
         top_defence_weights,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Raw item probe helper (retained for backwards API compatibility)
-// ---------------------------------------------------------------------------
 
 /// Appends a single probe explicit modifier line to `base_raw` without disturbing existing item
 /// headers, implicits, or mods.
@@ -631,7 +626,10 @@ fn delta_optional_f64(
         .meta(key)
         .ok_or_else(|| anyhow::anyhow!("output key '{key}' is not recorded in output_keys.json"))?;
     if meta.value_type != "number" {
-        bail!("output key '{key}' is not numeric (type={})", meta.value_type);
+        bail!(
+            "output key '{key}' is not numeric (type={})",
+            meta.value_type
+        );
     }
     Ok(delta.get_f64(key))
 }

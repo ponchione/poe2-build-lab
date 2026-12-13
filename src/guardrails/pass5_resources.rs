@@ -690,21 +690,19 @@ fn lookup_entity_by_id_or_name(
         }
     }
     for &kind in kinds {
-        let row = db
-            .connection()
-            .query_row(
-                "SELECT kind, id, name, scope, json FROM entities WHERE kind = ?1 AND LOWER(name) = LOWER(?2) AND scope = '' LIMIT 1",
-                rusqlite::params![kind, id_or_name],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                },
-            )
+        let mut stmt = db.connection().prepare_cached(
+            "SELECT kind, id, name, scope, json FROM entities WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND scope = '' LIMIT 1",
+        )?;
+        let row = stmt
+            .query_row(rusqlite::params![kind, id_or_name], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
             .optional()?;
         if let Some((k, id, name, scope, json_str)) = row {
             let json: serde_json::Value = serde_json::from_str(&json_str)?;

@@ -13,7 +13,7 @@ use crate::guardrails::{
 use crate::pob::PobSupervisor;
 use crate::tree::{
     EngineTreeGrants, PassiveGraph, PassiveNode, SteinerBackbone, SteinerOptions,
-    solve_steiner_backbone, validate_tree,
+    solve_steiner_backbone, validate_tree_inferred,
 };
 
 use super::greedy::GreedyFillResult;
@@ -55,7 +55,7 @@ pub(super) fn build_preflight_spec_for_pass1(
     ascendancy_mode: AscendancyMode,
     blocked_nodes: &BTreeSet<u32>,
     strict_ws_pool: bool,
-) -> Result<BuildSpec> {
+) -> Result<(BuildSpec, Option<SteinerBackbone>)> {
     let mut pre = working_spec.clone();
     if ascendancy_mode == AscendancyMode::Enumerate
         && !pre.character.ascendancy.trim().is_empty()
@@ -80,16 +80,12 @@ pub(super) fn build_preflight_spec_for_pass1(
         .copied()
         .collect();
     let has_all_required = pre.tree.required.iter().all(|id| alloc_set.contains(id));
-    let mut result_spec = if has_all_required
-        && validate_tree(
-            graph,
-            &pre,
-            milestone_ctx,
-            &EngineTreeGrants::infer_from_tree_with_strict(graph, &pre, strict_ws_pool),
-        )
-        .legal
+    let (mut result_spec, solved_backbone) = if has_all_required
+        && validate_tree_inferred(graph, &pre, milestone_ctx, strict_ws_pool)
+            .1
+            .legal
     {
-        pre
+        (pre, None)
     } else {
         let steiner_opts = SteinerOptions {
             blocked_nodes: blocked_nodes.clone(),
@@ -99,7 +95,9 @@ pub(super) fn build_preflight_spec_for_pass1(
             ..Default::default()
         };
         let backbone = solve_steiner_backbone(graph, &pre, milestone_ctx, &steiner_opts)?;
-        backbone.apply_to_spec(&pre, graph)
+        let applied = backbone.apply_to_spec(&pre, graph);
+        let reusable = (ascendancy_mode == AscendancyMode::FromSpec).then_some(backbone);
+        (applied, reusable)
     };
 
     let result_grants =
@@ -113,7 +111,7 @@ pub(super) fn build_preflight_spec_for_pass1(
         });
         result_spec.tree.weapon_set_3.clear();
     }
-    Ok(result_spec)
+    Ok((result_spec, solved_backbone))
 }
 
 pub(super) fn run_preflight_pass1_check(
@@ -161,7 +159,7 @@ pub(super) fn run_preflight_pass1_check(
     let preflight_xml = buildspec_to_xml(preflight_spec, milestone_ctx)
         .context("failed to render Stage 0 preflight BuildSpec XML")?;
     let preflight_load = sup
-        .load_xml(&preflight_xml)
+        .ensure_loaded_xml(&preflight_xml)
         .context("Stage 0 preflight failed Tier C load (APPLIED_STATE_MISMATCH)")?;
     run_pass1_coverage(
         preflight_spec,

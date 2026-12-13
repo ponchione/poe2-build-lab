@@ -8,7 +8,9 @@ use anyhow::Result;
 use clap::Args;
 use serde_json::json;
 
-use crate::character::{get_active_character, set_active_character};
+use crate::character::{
+    get_active_character, list_characters, load_character, set_active_character,
+};
 use crate::config::WorkspacePaths;
 use crate::ui::{
     AppState, export_standalone_html, open_in_browser, spawn_ui_server, wait_for_shutdown_signal,
@@ -64,7 +66,12 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
         return Ok(ExitCode::SUCCESS);
     }
 
-    if let Some(slug) = args.char_slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(slug) = args
+        .char_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         set_active_character(paths, slug)?;
     }
 
@@ -102,6 +109,29 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
             println!("Press Ctrl+C to stop.");
         }
         let _ = io::stdout().flush();
+
+        let prewarm_paths = paths.clone();
+        let prewarm_active = active_character.clone();
+        let prewarm_graph = Arc::clone(&state.graph);
+        let prewarm_geom = Arc::clone(&state.geometry_cache);
+        tokio::task::spawn_blocking(move || {
+            let target = prewarm_active
+                .and_then(|slug| load_character(&prewarm_paths, &slug).ok())
+                .map(|prof| (prof.class, prof.ascendancy))
+                .or_else(|| {
+                    list_characters(&prewarm_paths, false)
+                        .ok()
+                        .and_then(|chars| chars.into_iter().next())
+                        .map(|summary| (summary.class, summary.ascendancy))
+                });
+            if let Some((class_name, asc_opt)) = target {
+                let _ = prewarm_geom.get_or_build_encoded(
+                    &prewarm_graph,
+                    &class_name,
+                    asc_opt.as_deref(),
+                );
+            }
+        });
 
         if args.open {
             match open_in_browser(&url) {

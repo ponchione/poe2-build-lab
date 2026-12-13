@@ -3,13 +3,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use anyhow::Result;
 
 use crate::buildspec::BuildSpec;
-use crate::pob::{AttributeChoice, DeltaOverride, PobSupervisor};
+use crate::pob::{AttributeChoice, DeltaOverride, DeltaResult, PobSupervisor};
 use crate::tree::{EngineTreeGrants, PassiveGraph};
 
 use super::branches::collect_main_roots;
 use super::budget::ws_bundle_add_nodes_and_attrs;
 use super::eval::{check_pass5_snapshots, combat_dps_gain_pct, no_combat_set_regressed};
-use super::snapshot::WsSnapshot;
+use super::snapshot::{WsSnapshot, ws_delta_options};
 use super::types::{CandidateMovePlan, SplitEnv, WsExpansionBundle};
 
 /// Enumerates unallocated shortest-path leaf bundles attached to `(Set 0 \ excluded_set0) ∪ WS[target_ws]`
@@ -137,7 +137,8 @@ pub(super) fn enumerate_all_ws_expansion_bundles(
         if d == 0 {
             continue;
         }
-        let Some(resolved) = graph.resolve_node(target_id, Some(&class_info.name), asc_opt) else {
+        let Some(resolved) = graph.resolve_node_ref(target_id, Some(&class_info.name), asc_opt)
+        else {
             continue;
         };
         if !resolved.is_notable && (d > 1 || resolved.is_generic_attribute) {
@@ -227,6 +228,77 @@ pub(super) struct ExpansionScanRequest<'a> {
     pub(super) record_all_rejects_as_deprioritized: bool,
 }
 
+pub(super) fn build_expansion_window_overrides(
+    env: &SplitEnv<'_>,
+    req: &ExpansionScanRequest<'_>,
+    window: &[WsExpansionBundle],
+) -> (Vec<DeltaOverride>, Vec<BTreeMap<u32, AttributeChoice>>) {
+    let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(window.len());
+    let mut chosen_attr_list: Vec<BTreeMap<u32, AttributeChoice>> =
+        Vec::with_capacity(window.len());
+    for b in window {
+        let (add_nodes, chosen_attrs) =
+            ws_bundle_add_nodes_and_attrs(env.graph, req.spec, req.target_ws, b, req.base_ws_snap);
+        chosen_attr_list.push(chosen_attrs);
+        overrides.push(DeltaOverride {
+            remove_nodes: req.remove_nodes.map(ToOwned::to_owned),
+            add_nodes: Some(add_nodes),
+            weapon_set: Some(req.target_ws),
+            main_socket_group: Some(req.ws_group),
+            use_full_dps: Some(false),
+            skip_ehp: Some(false),
+            ..Default::default()
+        });
+    }
+    (overrides, chosen_attr_list)
+}
+
+pub(super) fn evaluate_expansion_window_results<F>(
+    env: &SplitEnv<'_>,
+    req: &ExpansionScanRequest<'_>,
+    window: &[WsExpansionBundle],
+    chosen_attr_list: Vec<BTreeMap<u32, AttributeChoice>>,
+    results: &[DeltaResult],
+    deprioritized_targets: &mut BTreeSet<u32>,
+    mut make_plan: F,
+) -> Result<Vec<CandidateMovePlan>>
+where
+    F: FnMut(WsExpansionBundle, BTreeMap<u32, AttributeChoice>, f64) -> CandidateMovePlan,
+{
+    let mut window_valid: Vec<CandidateMovePlan> = Vec::new();
+    for ((bundle, chosen_attributes), res) in window
+        .iter()
+        .cloned()
+        .zip(chosen_attr_list)
+        .zip(results.iter())
+    {
+        let cand_snap = WsSnapshot::from_delta(env.keys, res)?;
+        let no_ws_dps_gain = cand_snap.combined_dps <= req.base_ws_snap.combined_dps + 1e-9;
+        let mut next_snaps = req.base_snapshots_for_check.clone();
+        next_snaps.insert(req.target_ws, cand_snap);
+        let swap_check = check_pass5_snapshots(
+            &next_snaps,
+            req.current_snapshots,
+            env.has_claimed_mana_sustain,
+            env.has_claimed_life_sustain,
+            env.profile,
+            env.floors,
+        );
+        let gain_pct = combat_dps_gain_pct(req.current_snapshots, &next_snaps, env.combat_sets);
+        if swap_check.safe
+            && gain_pct >= env.opts.min_dps_gain_pct
+            && no_combat_set_regressed(req.current_snapshots, &next_snaps, env.combat_sets, 0.5)
+        {
+            deprioritized_targets.remove(&bundle.target_node_id);
+            let per_point = gain_pct / (bundle.node_ids.len().max(1) as f64);
+            window_valid.push(make_plan(bundle, chosen_attributes, per_point));
+        } else if req.record_all_rejects_as_deprioritized || no_ws_dps_gain {
+            deprioritized_targets.insert(bundle.target_node_id);
+        }
+    }
+    Ok(window_valid)
+}
+
 pub(super) fn scan_expansion_windows_for_ws<F>(
     sup: &mut PobSupervisor,
     env: &SplitEnv<'_>,
@@ -256,64 +328,42 @@ where
         return Ok(Vec::new());
     }
     order_expansion_bundles_for_ws(&mut bundles, Some(deprioritized_targets));
+    scan_preordered_expansion_windows(
+        sup,
+        env,
+        &req,
+        &bundles,
+        window_size,
+        deprioritized_targets,
+        &mut make_plan,
+    )
+}
 
+pub(super) fn scan_preordered_expansion_windows<F>(
+    sup: &mut PobSupervisor,
+    env: &SplitEnv<'_>,
+    req: &ExpansionScanRequest<'_>,
+    bundles: &[WsExpansionBundle],
+    window_size: usize,
+    deprioritized_targets: &mut BTreeSet<u32>,
+    make_plan: &mut F,
+) -> Result<Vec<CandidateMovePlan>>
+where
+    F: FnMut(WsExpansionBundle, BTreeMap<u32, AttributeChoice>, f64) -> CandidateMovePlan,
+{
+    let delta_opts = ws_delta_options();
     for window in bundles.chunks(window_size) {
-        let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(window.len());
-        let mut chosen_attr_list: Vec<BTreeMap<u32, AttributeChoice>> =
-            Vec::with_capacity(window.len());
-        for b in window {
-            let (add_nodes, chosen_attrs) = ws_bundle_add_nodes_and_attrs(
-                env.graph,
-                req.spec,
-                req.target_ws,
-                b,
-                req.base_ws_snap,
-            );
-            chosen_attr_list.push(chosen_attrs);
-            overrides.push(DeltaOverride {
-                remove_nodes: req.remove_nodes.map(ToOwned::to_owned),
-                add_nodes: Some(add_nodes),
-                weapon_set: Some(req.target_ws),
-                main_socket_group: Some(req.ws_group),
-                use_full_dps: Some(false),
-                skip_ehp: Some(false),
-                ..Default::default()
-            });
-        }
-
-        let results = sup.delta(&overrides)?;
-        let mut window_valid: Vec<CandidateMovePlan> = Vec::new();
-        for ((bundle, chosen_attributes), res) in window
-            .iter()
-            .cloned()
-            .zip(chosen_attr_list)
-            .zip(results.iter())
-        {
-            let cand_snap = WsSnapshot::from_delta(env.keys, res)?;
-            let no_ws_dps_gain = cand_snap.combined_dps <= req.base_ws_snap.combined_dps + 1e-9;
-            let mut next_snaps = req.base_snapshots_for_check.clone();
-            next_snaps.insert(req.target_ws, cand_snap);
-            let swap_check = check_pass5_snapshots(
-                &next_snaps,
-                req.current_snapshots,
-                env.has_claimed_mana_sustain,
-                env.has_claimed_life_sustain,
-                env.profile,
-                env.floors,
-            );
-            let gain_pct = combat_dps_gain_pct(req.current_snapshots, &next_snaps, env.combat_sets);
-            if swap_check.safe
-                && gain_pct >= env.opts.min_dps_gain_pct
-                && no_combat_set_regressed(req.current_snapshots, &next_snaps, env.combat_sets, 0.5)
-            {
-                deprioritized_targets.remove(&bundle.target_node_id);
-                let per_point = gain_pct / (bundle.node_ids.len().max(1) as f64);
-                window_valid.push(make_plan(bundle, chosen_attributes, per_point));
-            } else if req.record_all_rejects_as_deprioritized || no_ws_dps_gain {
-                deprioritized_targets.insert(bundle.target_node_id);
-            }
-        }
-
+        let (overrides, chosen_attr_list) = build_expansion_window_overrides(env, req, window);
+        let results = sup.delta_with_options(&overrides, &delta_opts)?;
+        let window_valid = evaluate_expansion_window_results(
+            env,
+            req,
+            window,
+            chosen_attr_list,
+            &results,
+            deprioritized_targets,
+            &mut *make_plan,
+        )?;
         if !window_valid.is_empty() {
             return Ok(window_valid);
         }

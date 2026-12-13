@@ -3,15 +3,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result};
 
 use crate::buildspec::BuildSpec;
-use crate::pob::{DeltaOverride, PobSupervisor};
+use crate::pob::{AttributeChoice, DeltaOverride, PobSupervisor};
 use crate::tree::{EngineTreeGrants, PointBudgetSummary};
 
-use super::branches::enumerate_set0_leaf_branches;
+use super::branches::Set0CutBranchCache;
 use super::budget::{available_ws_points_after_move, available_ws_points_for_set, ws_used_for_set};
 use super::eval::{check_pass5_snapshots, combat_dps_gain_pct, no_combat_set_regressed};
-use super::expansion::{ExpansionScanRequest, scan_expansion_windows_for_ws};
-use super::snapshot::WsSnapshot;
-use super::types::{CandidateMovePlan, CleanBranch, LeafBranchCandidate, SplitEnv};
+use super::expansion::{
+    ExpansionScanRequest, build_expansion_window_overrides, enumerate_all_ws_expansion_bundles,
+    evaluate_expansion_window_results, order_expansion_bundles_for_ws,
+    scan_expansion_windows_for_ws, scan_preordered_expansion_windows,
+};
+use super::snapshot::{WsSnapshot, ws_delta_options};
+use super::types::{
+    CandidateMovePlan, CleanBranch, LeafBranchCandidate, SplitEnv, WsExpansionBundle,
+};
 
 pub(super) struct BranchRemovalEval {
     pub(super) pure_moves: Vec<CandidateMovePlan>,
@@ -36,15 +42,43 @@ pub(super) fn collect_direct_expansion_candidates(
         return Ok(candidates);
     }
 
+    let window_size = env.opts.max_expansion_candidates_per_set;
     let empty_excl = BTreeSet::new();
+
+    struct PendingWsExpansion<'a> {
+        ws: u8,
+        req: ExpansionScanRequest<'a>,
+        bundles: Vec<WsExpansionBundle>,
+        first_window_len: usize,
+        first_chosen_attrs: Vec<BTreeMap<u32, AttributeChoice>>,
+    }
+
+    let mut pending: Vec<PendingWsExpansion<'_>> = Vec::new();
+    let mut combined_overrides: Vec<DeltaOverride> = Vec::new();
+
     for &ws in env.combat_sets {
         let avail = available_ws_points_for_set(budget, ws);
         if avail == 0 {
             continue;
         }
         let max_len = avail.min(env.opts.max_branch_size);
+        let mut bundles = enumerate_all_ws_expansion_bundles(
+            env.graph,
+            current_spec,
+            grants,
+            ws,
+            &empty_excl,
+            max_len,
+        );
+        if let Some(blocked) = tier_c_blocked_expand_targets.get(&ws) {
+            bundles.retain(|b| !blocked.contains(&b.target_node_id));
+        }
+        if bundles.is_empty() {
+            continue;
+        }
         let deprioritized = deprioritized_expand_targets.entry(ws).or_default();
-        let blocked = tier_c_blocked_expand_targets.get(&ws);
+        order_expansion_bundles_for_ws(&mut bundles, Some(deprioritized));
+
         let req = ExpansionScanRequest {
             spec: current_spec,
             grants,
@@ -56,23 +90,67 @@ pub(super) fn collect_direct_expansion_candidates(
             base_snapshots_for_check: current_snapshots.clone(),
             current_snapshots,
             max_len,
-            blocked_targets: blocked,
+            blocked_targets: tier_c_blocked_expand_targets.get(&ws),
             record_all_rejects_as_deprioritized: true,
         };
-        let window_cands = scan_expansion_windows_for_ws(
-            sup,
-            env,
+        let first_len = bundles.len().min(window_size);
+        let (overrides, chosen_attrs) =
+            build_expansion_window_overrides(env, &req, &bundles[..first_len]);
+        combined_overrides.extend(overrides);
+        pending.push(PendingWsExpansion {
+            ws,
             req,
+            bundles,
+            first_window_len: first_len,
+            first_chosen_attrs: chosen_attrs,
+        });
+    }
+
+    if combined_overrides.is_empty() {
+        return Ok(candidates);
+    }
+
+    let delta_opts = ws_delta_options();
+    let combined_results = sup
+        .delta_with_options(&combined_overrides, &delta_opts)
+        .context("direct WS expansion Tier A delta batch failed")?;
+
+    let mut offset = 0usize;
+    for entry in pending {
+        let ws = entry.ws;
+        let slice = &combined_results[offset..offset + entry.first_window_len];
+        offset += entry.first_window_len;
+        let deprioritized = deprioritized_expand_targets.entry(ws).or_default();
+        let mut make_plan = |bundle, chosen_attributes, priority_score| CandidateMovePlan::Expand {
+            target_ws: ws,
+            bundle,
+            chosen_attributes,
+            priority_score,
+        };
+        let first_valid = evaluate_expansion_window_results(
+            env,
+            &entry.req,
+            &entry.bundles[..entry.first_window_len],
+            entry.first_chosen_attrs,
+            slice,
             deprioritized,
-            |bundle, chosen_attributes, priority_score| CandidateMovePlan::Expand {
-                target_ws: ws,
-                bundle,
-                chosen_attributes,
-                priority_score,
-            },
-        )
-        .with_context(|| format!("WS{ws} expansion Tier A delta batch failed"))?;
-        candidates.extend(window_cands);
+            &mut make_plan,
+        )?;
+        if !first_valid.is_empty() {
+            candidates.extend(first_valid);
+        } else if entry.bundles.len() > entry.first_window_len {
+            let more = scan_preordered_expansion_windows(
+                sup,
+                env,
+                &entry.req,
+                &entry.bundles[entry.first_window_len..],
+                window_size,
+                deprioritized,
+                &mut make_plan,
+            )
+            .with_context(|| format!("WS{ws} expansion Tier A delta batch failed"))?;
+            candidates.extend(more);
+        }
     }
     Ok(candidates)
 }
@@ -90,6 +168,8 @@ pub(super) fn evaluate_set0_branch_removals(
     let mut unique_branches: Vec<Vec<u32>> = Vec::new();
     let mut unique_branch_idx: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
 
+    let mut max_needed_len = 0usize;
+    let mut caps_by_target: Vec<(u8, usize)> = Vec::new();
     for &target_ws in env.combat_sets {
         let ws_used = ws_used_for_set(budget, target_ws);
         let remaining_ws_cap = budget.weapon_set_cap.saturating_sub(ws_used) as usize;
@@ -97,43 +177,64 @@ pub(super) fn evaluate_set0_branch_removals(
             continue;
         }
         let max_len = remaining_ws_cap.min(env.opts.max_branch_size);
-        let branches = enumerate_set0_leaf_branches(
+        max_needed_len = max_needed_len.max(max_len);
+        caps_by_target.push((target_ws, max_len));
+    }
+
+    let mut needed_pairs: BTreeSet<(usize, u8)> = BTreeSet::new();
+    if max_needed_len > 0
+        && let Some(cache) = Set0CutBranchCache::build(
             env.graph,
             current_spec,
             grants,
-            target_ws,
-            max_len,
+            max_needed_len,
             env.opts.protect_required_in_set0,
-        );
-        for b in &branches {
-            if !unique_branch_idx.contains_key(&b.node_ids) {
-                let idx = unique_branches.len();
-                unique_branch_idx.insert(b.node_ids.clone(), idx);
-                unique_branches.push(b.node_ids.clone());
+        )
+    {
+        for (target_ws, max_len) in caps_by_target {
+            let branches = cache.enumerate_for_ws(
+                grants,
+                target_ws,
+                max_len,
+                env.opts.protect_required_in_set0,
+            );
+            for b in &branches {
+                let b_idx = if let Some(&idx) = unique_branch_idx.get(&b.node_ids) {
+                    idx
+                } else {
+                    let idx = unique_branches.len();
+                    unique_branch_idx.insert(b.node_ids.clone(), idx);
+                    unique_branches.push(b.node_ids.clone());
+                    idx
+                };
+                for &ws in env.active_sets {
+                    if ws != target_ws {
+                        needed_pairs.insert((b_idx, ws));
+                    }
+                }
             }
+            branches_by_target.insert(target_ws, branches);
         }
-        branches_by_target.insert(target_ws, branches);
     }
 
     let mut remove_snaps: BTreeMap<(usize, u8), WsSnapshot> = BTreeMap::new();
-    if !unique_branches.is_empty() {
-        let mut batch_meta: Vec<(usize, u8)> = Vec::new();
-        let mut overrides: Vec<DeltaOverride> = Vec::new();
-        for (b_idx, branch_nodes) in unique_branches.iter().enumerate() {
-            for &ws in env.active_sets {
-                batch_meta.push((b_idx, ws));
-                overrides.push(DeltaOverride {
-                    remove_nodes: Some(branch_nodes.clone()),
-                    weapon_set: Some(ws),
-                    main_socket_group: Some(ws_groups[&ws]),
-                    use_full_dps: Some(false),
-                    skip_ehp: Some(false),
-                    ..Default::default()
-                });
-            }
+    if !needed_pairs.is_empty() {
+        let mut batch_meta: Vec<(usize, u8)> = Vec::with_capacity(needed_pairs.len());
+        let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(needed_pairs.len());
+        for (b_idx, ws) in needed_pairs {
+            batch_meta.push((b_idx, ws));
+            overrides.push(DeltaOverride {
+                remove_nodes: Some(unique_branches[b_idx].clone()),
+                weapon_set: Some(ws),
+                main_socket_group: Some(ws_groups[&ws]),
+                use_full_dps: Some(false),
+                skip_ehp: Some(false),
+                ..Default::default()
+            });
         }
+        let delta_opts = ws_delta_options();
         let results = sup
-            .delta(&overrides)
+            .delta_with_options(&overrides, &delta_opts)
             .context("Set 0 branch removal Tier A delta batch failed")?;
         for ((b_idx, ws), res) in batch_meta.into_iter().zip(results.iter()) {
             let snap = WsSnapshot::from_delta(env.keys, res)?;

@@ -159,20 +159,24 @@ pub fn run_pass1_coverage(
         findings.push(AuditFinding::error(1, "ENGINE_LIMIT_CHARMS_OVER_3", msg));
     }
 
-    let timeless_unique_names = load_timeless_unique_names(db)?;
     for item in &spec.items {
         let is_equipped_or_socketed = item.slot.as_deref().is_some_and(|s| !s.is_empty())
             || spec.tree.jewels.values().any(|k| k == &item.key);
         if !is_equipped_or_socketed {
             continue;
         }
-        let (_rarity, title, base) = parse_raw_item_header(&item.raw);
+        let (rarity, title, base) = parse_raw_item_header(&item.raw);
         let is_timeless_base = base
             .as_deref()
             .is_some_and(|b| b.eq_ignore_ascii_case("Timeless Jewel"));
-        let is_timeless_unique = title
-            .as_deref()
-            .is_some_and(|t| timeless_unique_names.contains(&t.to_ascii_lowercase()));
+        let is_timeless_unique = if !is_timeless_base
+            && (rarity == "UNIQUE" || rarity == "RELIC" || rarity.is_empty())
+            && let Some(t) = title.as_deref()
+        {
+            is_timeless_unique_in_db(db, t)?
+        } else {
+            false
+        };
         if is_timeless_base || is_timeless_unique {
             engine_unverified = true;
             let label = title.or(base).unwrap_or_else(|| item.key.clone());
@@ -310,8 +314,13 @@ fn check_core_passive(
 ) -> CoreMechanicCheck {
     let cls_opt =
         (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
-    let asc_opt = (!spec.character.ascendancy.trim().is_empty())
-        .then_some(spec.character.ascendancy.as_str());
+    let asc_opt = (!spec.character.ascendancy.trim().is_empty()).then(|| {
+        graph
+            .ascendancy(&spec.character.ascendancy)
+            .or_else(|| graph.ascendancy_by_name(&spec.character.ascendancy))
+            .map(|a| a.id.as_str())
+            .unwrap_or(spec.character.ascendancy.as_str())
+    });
 
     let mut matched_ids: BTreeSet<u32> = BTreeSet::new();
     let mut anoint_present = false;
@@ -319,18 +328,19 @@ fn check_core_passive(
         matched_ids.insert(nid);
     } else {
         for &nid in allocated_passives {
-            let resolved_match = graph
-                .resolve_node(nid, cls_opt, asc_opt)
-                .is_some_and(|node| {
-                    node.name.eq_ignore_ascii_case(target)
-                        || node.string_id.eq_ignore_ascii_case(target)
-                        || spec
-                            .tree
-                            .variants
-                            .get(&nid)
-                            .and_then(|&eff_id| node.variant_effect(eff_id))
-                            .is_some_and(|eff| eff.name.eq_ignore_ascii_case(target))
-                });
+            let resolved_match =
+                graph
+                    .resolve_node_ref(nid, cls_opt, asc_opt)
+                    .is_some_and(|node| {
+                        node.name.eq_ignore_ascii_case(target)
+                            || node.string_id.eq_ignore_ascii_case(target)
+                            || spec
+                                .tree
+                                .variants
+                                .get(&nid)
+                                .and_then(|&eff_id| node.variant_effect(eff_id))
+                                .is_some_and(|eff| eff.name.eq_ignore_ascii_case(target))
+                    });
             let runtime_match = coverage
                 .passives
                 .iter()
@@ -405,8 +415,8 @@ fn check_core_gem(
 ) -> Result<CoreMechanicCheck> {
     let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
     candidate_ids.insert(target.to_string());
-    if let Ok(mut stmt) = db.connection().prepare(
-        "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND LOWER(name) = LOWER(?1)",
+    if let Ok(mut stmt) = db.connection().prepare_cached(
+        "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND name = ?1 COLLATE NOCASE",
     ) {
         let rows = stmt.query_map([target], |r| r.get::<_, String>(0))?;
         for row in rows {
@@ -574,23 +584,10 @@ fn check_core_item(
     }
 }
 
-fn load_timeless_unique_names(db: &IndexDb) -> Result<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
-    let mut stmt = db.connection().prepare(
-        "SELECT name, json FROM entities WHERE kind = 'unique' AND LOWER(json) LIKE '%timeless%'",
+fn is_timeless_unique_in_db(db: &IndexDb, title: &str) -> Result<bool> {
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT 1 FROM entities WHERE kind = 'unique' AND name = ?1 COLLATE NOCASE \
+         AND json_extract(json, '$.base_name') = 'Timeless Jewel' COLLATE NOCASE LIMIT 1",
     )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    for row in rows {
-        let (name, json_str) = row?;
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
-            let base = val
-                .get("base_name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            if base.eq_ignore_ascii_case("Timeless Jewel") {
-                names.insert(name.to_ascii_lowercase());
-            }
-        }
-    }
-    Ok(names)
+    Ok(stmt.query([title])?.next()?.is_some())
 }

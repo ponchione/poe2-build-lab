@@ -10,10 +10,8 @@ use crate::guardrails::{
     GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile, load_buildspec_input,
 };
 use crate::pob::PobSupervisor;
-use crate::tree::{
-    EngineTreeGrants, PassiveGraph, SteinerOptions, optimize_weapon_set_split,
-    solve_steiner_backbone, validate_tree,
-};
+use crate::tree::weapon_set::optimize_weapon_set_split_with_db;
+use crate::tree::{PassiveGraph, SteinerOptions, solve_steiner_backbone, validate_tree_inferred};
 
 use super::anoint::{apply_anoint_line_to_item_raw, propose_anoints};
 use super::ascendancy::resolve_ascendancy_stage;
@@ -25,7 +23,9 @@ use super::helpers::{
     merge_extra_required, open_index_db, resolve_milestone_name, resolve_profile_name,
     run_preflight_pass1_check, validate_exploration_noise, write_buildspec_file,
 };
-use super::types::{AscendancyStageOptions, OptimizeOptions, OptimizeReport, PipelineTimingsMs};
+use super::types::{
+    AscendancyMode, AscendancyStageOptions, OptimizeOptions, OptimizeReport, PipelineTimingsMs,
+};
 
 /// Runs the complete Milestone 5 pipeline using an existing [`PobSupervisor`]:
 /// Ascendancy -> Steiner backbone -> Greedy fill -> Attribute assignment -> Weapon-set split
@@ -79,7 +79,7 @@ pub fn optimize_spec_with_supervisor(
     let mut notes: Vec<String> = Vec::new();
 
     let t_pre = Instant::now();
-    let preflight_spec = build_preflight_spec_for_pass1(
+    let (preflight_spec, preflight_backbone) = build_preflight_spec_for_pass1(
         graph,
         &working_spec,
         &milestone_ctx,
@@ -93,12 +93,8 @@ pub fn optimize_spec_with_supervisor(
     timings.preflight_ms = t_pre.elapsed().as_millis() as u64;
 
     if preflight_pass1.engine_unverified && !opts.allow_unverified {
-        let grants = EngineTreeGrants::infer_from_tree_with_strict(
-            graph,
-            &preflight_spec,
-            opts.strict_ws_pool,
-        );
-        let legality = validate_tree(graph, &preflight_spec, &milestone_ctx, &grants);
+        let (_, legality) =
+            validate_tree_inferred(graph, &preflight_spec, &milestone_ctx, opts.strict_ws_pool);
         timings.total_ms = total_started.elapsed().as_millis() as u64;
         return Ok(OptimizeReport {
             passed: false,
@@ -157,15 +153,21 @@ pub fn optimize_spec_with_supervisor(
     timings.ascendancy_ms = asc_report.duration_ms;
 
     let t_steiner = Instant::now();
-    let steiner_opts = SteinerOptions {
-        blocked_nodes: opts.blocked_nodes.clone(),
-        preserve_existing_ascendancy: true,
-        strict_ws_pool: opts.strict_ws_pool,
-        enforce_budget: true,
-        ..Default::default()
+    let backbone = if opts.ascendancy_mode == AscendancyMode::FromSpec
+        && let Some(reused) = preflight_backbone
+    {
+        reused
+    } else {
+        let steiner_opts = SteinerOptions {
+            blocked_nodes: opts.blocked_nodes.clone(),
+            preserve_existing_ascendancy: true,
+            strict_ws_pool: opts.strict_ws_pool,
+            enforce_budget: true,
+            ..Default::default()
+        };
+        solve_steiner_backbone(graph, &working_spec, &milestone_ctx, &steiner_opts)
+            .context("Stage 2 KMB Steiner backbone failed")?
     };
-    let backbone = solve_steiner_backbone(graph, &working_spec, &milestone_ctx, &steiner_opts)
-        .context("Stage 2 KMB Steiner backbone failed")?;
     let backbone_spec = backbone.apply_to_spec(&working_spec, graph);
     timings.steiner_backbone_ms = t_steiner.elapsed().as_millis() as u64;
     if !backbone.omitted_jewel_sockets.is_empty() {
@@ -230,10 +232,11 @@ pub fn optimize_spec_with_supervisor(
         ws_opts.profile = Some(effective_profile_name.to_string());
         ws_opts.milestone = Some(effective_milestone.to_string());
         ws_opts.strict_ws_pool = opts.strict_ws_pool;
-        let split = optimize_weapon_set_split(
+        let split = optimize_weapon_set_split_with_db(
             paths,
             sup,
             graph,
+            Some(db),
             keys,
             milestones,
             guardrails,
@@ -283,6 +286,7 @@ pub fn optimize_spec_with_supervisor(
         let t_anoint = Instant::now();
         let mut a_opts = opts.anoint_options.clone();
         a_opts.milestone = Some(effective_milestone.to_string());
+        a_opts.restore_base_after_tier_c = false;
         let report = propose_anoints(sup, db, keys, milestones, &current_spec, &a_opts)
             .context("Stage 6 anoint proposal failed")?;
         if opts.apply_top_anoint
@@ -323,6 +327,7 @@ pub fn optimize_spec_with_supervisor(
             effective_milestone,
             source: &source,
             input_format,
+            upstream: &upstream,
             strict_ws_pool: opts.strict_ws_pool,
             attr_cfg: &attr_cfg,
             attr_res: &attr_res,
@@ -388,15 +393,43 @@ pub fn run_optimize(
     request_timeout: Duration,
 ) -> Result<OptimizeReport> {
     validate_exploration_noise(opts.exploration_noise)?;
-    let (source, input_format, spec) = load_buildspec_input(input, opts.milestone.as_deref())?;
-    let graph = PassiveGraph::load_from_workspace(paths)?;
-    let db = open_index_db(paths)?;
-    let keys = OutputKeyRegistry::load_from_workspace(paths)?;
-    let milestones = MilestonesFile::load_from_workspace(paths)?;
-    let guardrails = GuardrailsFile::load_from_workspace(paths)?;
-    let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
-
-    let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
+    let (
+        mut sup,
+        source,
+        input_format,
+        spec,
+        graph,
+        db,
+        keys,
+        milestones,
+        guardrails,
+        starter_profiles,
+    ) = std::thread::scope(|s| -> Result<_> {
+        let sup_handle =
+            s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
+        let (source, input_format, spec) = load_buildspec_input(input, opts.milestone.as_deref())?;
+        let graph = PassiveGraph::load_from_workspace(paths)?;
+        let db = open_index_db(paths)?;
+        let keys = OutputKeyRegistry::load_from_workspace(paths)?;
+        let milestones = MilestonesFile::load_from_workspace(paths)?;
+        let guardrails = GuardrailsFile::load_from_workspace(paths)?;
+        let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
+        let sup = sup_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("PoB2 worker boot thread panicked"))??;
+        Ok((
+            sup,
+            source,
+            input_format,
+            spec,
+            graph,
+            db,
+            keys,
+            milestones,
+            guardrails,
+            starter_profiles,
+        ))
+    })?;
     let res = optimize_spec_with_supervisor(
         paths,
         &mut sup,

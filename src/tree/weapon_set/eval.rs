@@ -9,7 +9,7 @@ use crate::guardrails::{
     SurvivabilityFloors, primary_skill_group_for_ws, run_pass4_survivability,
     run_pass5_resources_with_db,
 };
-use crate::pob::{EvalOutput, PobSupervisor};
+use crate::pob::{EvalOutput, EvalRequestOptions, PobSupervisor};
 use crate::tree::PassiveGraph;
 
 use super::snapshot::WsSnapshot;
@@ -27,7 +27,7 @@ pub(super) fn reload_spec_into_supervisor(
     milestone_ctx: &MilestoneContext,
 ) -> Result<()> {
     let xml = buildspec_to_xml(spec, milestone_ctx)?;
-    sup.load_xml(&xml)?;
+    sup.ensure_loaded_xml(&xml)?;
     Ok(())
 }
 
@@ -46,7 +46,7 @@ pub(super) fn evaluate_tier_c_weapon_sets(
     let xml = buildspec_to_xml(spec, milestone_ctx)
         .context("failed to render BuildSpec XML for weapon-set evaluation")?;
     let load_ack = sup
-        .load_xml(&xml)
+        .ensure_loaded_xml(&xml)
         .context("PoB2 Tier C load failed during weapon-set split")?;
 
     for warn in &load_ack.applied_state.warnings {
@@ -58,13 +58,17 @@ pub(super) fn evaluate_tier_c_weapon_sets(
         }
     }
 
+    let eval_opts = EvalRequestOptions {
+        include_coverage: Some(false),
+        ..Default::default()
+    };
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
     let mut snapshots: BTreeMap<u8, WsSnapshot> = BTreeMap::new();
     let mut pass4_passed: BTreeMap<u8, bool> = BTreeMap::new();
     for &ws in active_sets {
         let group_idx = primary_skill_group_for_ws(spec, ws);
         let eval_out = sup
-            .eval(Some(ws), Some(group_idx))
+            .eval_with_options(Some(ws), Some(group_idx), &eval_opts)
             .with_context(|| format!("PoB2 eval failed on weapon set {ws}"))?;
         let snap = WsSnapshot::from_eval(keys, &eval_out)?;
         if let Some(index_db) = db {

@@ -4,12 +4,8 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 pub const JSONRPC_VERSION: &str = "2.0";
 
 /// Supported Model Context Protocol revisions (oldest to newest).
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
-    "2024-11-05",
-    "2025-03-26",
-    "2025-06-18",
-    "2025-11-25",
-];
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 /// Default/preferred MCP protocol version returned when client requests an unrecognized version.
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -148,6 +144,21 @@ pub struct JsonRpcError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<JsonValue>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct JsonRpcResponseRef<'a, T: Serialize> {
+    pub jsonrpc: &'static str,
+    pub id: &'a JsonValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'a JsonRpcError>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ListToolsResultRef<'a> {
+    pub tools: &'a [ToolDefinition],
 }
 
 /// MCP `initialize` request parameters.

@@ -28,6 +28,15 @@ impl DerivePrefixOptions {
             derive_items: true,
         }
     }
+
+    pub(crate) fn tree_only(level_override: Option<u8>) -> Self {
+        Self {
+            level_override,
+            derive_tree: true,
+            derive_skills: false,
+            derive_items: false,
+        }
+    }
 }
 
 /// Derive a legal, connected prefix [`BuildSpec`] for an earlier milestone.
@@ -35,11 +44,11 @@ impl DerivePrefixOptions {
 pub(crate) fn build_derived_prefix_spec_with_options(
     target_spec: &BuildSpec,
     milestone: &MilestoneProfile,
-    guardrail_profile: &GuardrailProfile,
-    starter_profiles: &StarterGearProfileFile,
+    guardrail_profile: Option<&GuardrailProfile>,
+    starter_profiles: Option<&StarterGearProfileFile>,
     graph: &PassiveGraph,
-    index: &ExportIndex,
-    db: &IndexDb,
+    index: Option<&ExportIndex>,
+    db: Option<&IndexDb>,
     strict_ws_pool: bool,
     opts: DerivePrefixOptions,
 ) -> Result<BuildSpec> {
@@ -236,7 +245,13 @@ pub(crate) fn build_derived_prefix_spec_with_options(
             let mut kept_supports = 0usize;
             let mut filtered_gems = Vec::with_capacity(group.gems.len());
             for mut gem in group.gems.drain(..) {
-                let is_support = index.resolve_gem(&gem.id).is_some_and(|rec| rec.is_support);
+                let is_support = if let Some(idx) = index {
+                    idx.resolve_gem(&gem.id).is_some_and(|rec| rec.is_support)
+                } else if let Some(db_ref) = db {
+                    is_gem_support_in_db_exact(&gem.id, db_ref)?
+                } else {
+                    false
+                };
                 if is_support && gem.enabled {
                     if kept_supports >= max_supports {
                         continue;
@@ -276,13 +291,12 @@ pub(crate) fn build_derived_prefix_spec_with_options(
         });
 
         if !derived.items.is_empty() {
-            let generated = generate_starter_build(
-                &derived,
-                milestone,
-                guardrail_profile,
-                starter_profiles,
-                db,
-            )?;
+            let gp = guardrail_profile
+                .ok_or_else(|| anyhow::anyhow!("guardrail_profile required for derive_items"))?;
+            let sp = starter_profiles
+                .ok_or_else(|| anyhow::anyhow!("starter_profiles required for derive_items"))?;
+            let db_ref = db.ok_or_else(|| anyhow::anyhow!("db required for derive_items"))?;
+            let generated = generate_starter_build(&derived, milestone, gp, sp, db_ref)?;
             derived.items = generated.starter_spec.items;
             derived.runes = generated.starter_spec.runes;
             derived.uptime_claims = generated.starter_spec.uptime_claims;
@@ -301,4 +315,35 @@ pub(crate) fn build_derived_prefix_spec_with_options(
     }
 
     Ok(derived)
+}
+
+fn is_gem_support_in_db_exact(gem_id: &str, db: &IndexDb) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT kind, json_extract(json, '$.is_support') \
+         FROM entities WHERE kind IN ('gem', 'support') AND id = ?1 LIMIT 1",
+    )?;
+    if let Some((kind, is_sup)) = stmt
+        .query_row([gem_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?))
+        })
+        .optional()?
+    {
+        return Ok(kind == "support" || is_sup.unwrap_or(false));
+    }
+    let mut pob_stmt = db.connection().prepare_cached(
+        "SELECT kind, json_extract(json, '$.is_support') \
+         FROM entities WHERE kind IN ('gem', 'support') \
+           AND json_extract(json, '$.pob_id') = ?1 LIMIT 1",
+    )?;
+    if let Some((kind, is_sup)) = pob_stmt
+        .query_row([gem_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?))
+        })
+        .optional()?
+    {
+        return Ok(kind == "support" || is_sup.unwrap_or(false));
+    }
+    Ok(false)
 }

@@ -7,18 +7,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use tracing::warn;
 
-use crate::buildspec::{BuildSpec, buildspec_to_xml, load_buildspec_input};
 use crate::config::WorkspacePaths;
-use crate::db::{IndexDb, default_db_path};
-use crate::guardrails::{
-    AuditReport, GuardrailsFile, MaxHitCheck, MilestonesFile, OutputKeyRegistry,
-    Pass4SurvivabilityReport, ResistCheck, SurvivabilityFloors, primary_skill_group_for_ws,
-    run_pass4_survivability,
-};
+use crate::guardrails::{MaxHitCheck, Pass4SurvivabilityReport, ResistCheck, SurvivabilityFloors};
 use crate::pob::PobSupervisor;
 use crate::tree::PassiveGraph;
+
+use super::death_eval::evaluate_live_pass4;
+pub use super::death_eval::{
+    DeathLogResources, PreparedDeathLog, prepare_death_log, prepare_death_log_with_resources,
+    summarize_death_history_from_path,
+};
 
 pub const DEATH_LOG_SCHEMA_VERSION: u32 = 1;
 
@@ -277,90 +276,39 @@ pub fn validate_slug(slug: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Resolve the path-safe build slug consistently across [`record_death`] and
-/// [`record_death_with_supervisor`] (`docs/AUDIT.md` H23, L4).
-///
-/// Only uses `Path::file_stem()` when `opts.build_input` actually points to an existing file on
-/// disk so raw PoB2 share codes or inline XML never trigger `ENAMETOOLONG` or path-separator errors.
-fn resolve_death_slug(opts: &DeathLogOptions, spec: &BuildSpec) -> Result<String> {
-    let raw_slug = opts
-        .slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            let s = spec.meta.slug.trim();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.to_string())
-            }
-        })
-        .or_else(|| {
-            let path = Path::new(opts.build_input.trim());
-            if path.is_file() {
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| "unnamed-build".to_string());
-    validate_slug(&raw_slug)
-}
-
-/// Record a death event, cross-referencing cached audit Pass 4 data or an active [`PobSupervisor`],
-/// appending the JSONL record to `builds/<slug>/deaths.jsonl`, and returning the structured report.
-pub fn record_death_with_supervisor(
+/// Complete a prepared death log by running live Pass 4 when needed, appending the JSONL record,
+/// and summarizing death history with minimal field projection.
+pub fn finish_death_log(
     paths: &WorkspacePaths,
     sup: Option<&mut PobSupervisor>,
     opts: &DeathLogOptions,
+    prepared: PreparedDeathLog,
+    resources: &DeathLogResources<'_>,
 ) -> Result<DeathLogReport> {
-    if opts.source.trim().is_empty() {
-        bail!("--source must not be empty");
-    }
+    let PreparedDeathLog {
+        build_source,
+        spec,
+        slug,
+        effective_milestone,
+        milestone_context,
+        effective_profile,
+        floors,
+        cached_pass4,
+        needs_live_worker,
+    } = prepared;
 
-    let loaded = load_buildspec_input(&opts.build_input, opts.milestone.as_deref(), Some(paths))?;
-    let build_source = loaded.source;
-    let spec = loaded.spec;
-    let slug = resolve_death_slug(opts, &spec)?;
-
-    let guardrails = GuardrailsFile::load_from_workspace(paths)?;
-    let milestones = MilestonesFile::load_from_workspace(paths)?;
-    let effective_milestone = loaded.milestone;
-
-    let cached_audit = load_matching_audit_snapshot(
-        paths,
-        &slug,
-        opts.audit_file.as_deref(),
-        &effective_milestone,
-    )?;
-
-    let effective_profile = opts
-        .profile
-        .as_deref()
-        .or_else(|| {
-            let p = spec.meta.profile.trim();
-            if p.is_empty() { None } else { Some(p) }
-        })
-        .or_else(|| cached_audit.as_ref().map(|(r, _)| r.profile.as_str()))
-        .unwrap_or(&guardrails.default_profile)
-        .to_string();
-
-    let guardrail_profile = guardrails.get(&effective_profile)?;
-    let floors = guardrail_profile.survivability_for_milestone(&effective_milestone)?;
-    let milestone_profile = milestones.get(&effective_milestone)?;
-
-    let (pass4_opt, audit_source) = if let Some((audit_report, src_label)) = cached_audit
-        && let Some(p4) = audit_report.pass4_survivability
-    {
+    let (pass4_opt, audit_source) = if let Some((p4, src_label)) = cached_pass4 {
         (Some(p4), src_label)
-    } else if !opts.no_eval {
+    } else if needs_live_worker {
         if let Some(supervisor) = sup {
-            let p4 = evaluate_live_pass4(paths, supervisor, &spec, milestone_profile, floors)?;
+            let p4 = evaluate_live_pass4(
+                paths,
+                supervisor,
+                &spec,
+                &milestone_context,
+                &floors,
+                resources,
+            )?;
             (Some(p4), "live_pass4".to_string())
         } else {
             (None, "profile_floors_only".to_string())
@@ -376,7 +324,7 @@ pub fn record_death_with_supervisor(
         &area_mods,
         &effective_profile,
         &effective_milestone,
-        floors,
+        &floors,
         pass4_opt.as_ref(),
     );
 
@@ -409,14 +357,34 @@ pub fn record_death_with_supervisor(
     };
 
     append_death_entry(&log_path, &entry)?;
-    let all_entries = read_death_entries(&log_path)?;
-    let history = summarize_death_history(&all_entries);
+    let history = summarize_death_history_from_path(&log_path)?;
 
     Ok(DeathLogReport {
         log_path: log_path.display().to_string(),
         entry,
         history,
     })
+}
+
+/// Record a death event using optional pre-loaded workspace resources.
+pub fn record_death_with_resources(
+    paths: &WorkspacePaths,
+    sup: Option<&mut PobSupervisor>,
+    opts: &DeathLogOptions,
+    resources: &DeathLogResources<'_>,
+) -> Result<DeathLogReport> {
+    let prepared = prepare_death_log_with_resources(paths, opts, resources)?;
+    finish_death_log(paths, sup, opts, prepared, resources)
+}
+
+/// Record a death event, cross-referencing cached audit Pass 4 data or an active [`PobSupervisor`],
+/// appending the JSONL record to `builds/<slug>/deaths.jsonl`, and returning the structured report.
+pub fn record_death_with_supervisor(
+    paths: &WorkspacePaths,
+    sup: Option<&mut PobSupervisor>,
+    opts: &DeathLogOptions,
+) -> Result<DeathLogReport> {
+    record_death_with_resources(paths, sup, opts, &DeathLogResources::default())
 }
 
 /// Top-level convenience entry point for `poe2lab death-log`.
@@ -429,108 +397,37 @@ pub fn record_death(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<DeathLogReport> {
-    let needs_live_worker = if opts.no_eval {
-        false
-    } else {
-        let loaded =
-            load_buildspec_input(&opts.build_input, opts.milestone.as_deref(), Some(paths))?;
-        let slug = resolve_death_slug(opts, &loaded.spec)?;
-        match load_matching_audit_snapshot(
-            paths,
-            &slug,
-            opts.audit_file.as_deref(),
-            &loaded.milestone,
-        )? {
-            Some((report, _)) => report.pass4_survivability.is_none(),
-            None => true,
-        }
-    };
-
-    if needs_live_worker {
-        let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
-        let res = record_death_with_supervisor(paths, Some(&mut sup), opts);
-        let _ = sup.shutdown();
-        res
-    } else {
-        record_death_with_supervisor(paths, None, opts)
-    }
-}
-
-fn evaluate_live_pass4(
-    paths: &WorkspacePaths,
-    sup: &mut PobSupervisor,
-    spec: &crate::buildspec::BuildSpec,
-    milestone_profile: &crate::guardrails::MilestoneProfile,
-    floors: &SurvivabilityFloors,
-) -> Result<Pass4SurvivabilityReport> {
-    let graph = PassiveGraph::load_from_workspace(paths)?;
-    let db = IndexDb::open_readonly(&default_db_path(paths)).with_context(|| {
-        "failed to open data/poe2.db for live Pass 4 cross-reference (run `poe2lab ingest` or pass --no-eval)"
-    })?;
-    let keys = OutputKeyRegistry::load_from_workspace(paths)?;
-    let milestone_ctx = milestone_profile.to_milestone_context();
-    let xml = buildspec_to_xml(spec, &milestone_ctx)
-        .context("failed to render BuildSpec XML for Pass 4 death-log cross-reference")?;
-    sup.load_xml(&xml)
-        .context("PoB2 worker load failed during death-log Pass 4 cross-reference")?;
-    let primary_ws = spec.character.weapon_set.clamp(1, 3);
-    let primary_group = primary_skill_group_for_ws(spec, primary_ws);
-    let eval_out = sup
-        .eval(Some(primary_ws), Some(primary_group))
-        .with_context(|| format!("PoB2 eval failed on weapon set {primary_ws}"))?;
-    run_pass4_survivability(spec, floors, &keys, &eval_out, &graph, &db)
-}
-
-fn load_matching_audit_snapshot(
-    paths: &WorkspacePaths,
-    slug: &str,
-    explicit_audit_file: Option<&Path>,
-    effective_milestone: &str,
-) -> Result<Option<(AuditReport, String)>> {
-    if let Some(audit_path) = explicit_audit_file {
-        let text = fs::read_to_string(audit_path)
-            .with_context(|| format!("failed to read audit file {}", audit_path.display()))?;
-        let report: AuditReport = serde_json::from_str(&text).with_context(|| {
-            format!(
-                "failed to parse AuditReport JSON from {}",
-                audit_path.display()
-            )
-        })?;
-        if !report.milestone.eq_ignore_ascii_case(effective_milestone) {
-            warn!(
-                audit_file = %audit_path.display(),
-                audit_milestone = %report.milestone,
-                effective_milestone = %effective_milestone,
-                "ignoring --audit-file snapshot because its milestone does not match effective_milestone"
-            );
-            return Ok(None);
-        }
-        return Ok(Some((report, "audit_file".to_string())));
-    }
-
-    if let Ok(clean_slug) = validate_slug(slug) {
-        let build_dir = paths.root.join("builds").join(clean_slug);
-        for candidate in ["latest_audit.json", "audit.json"] {
-            let p = build_dir.join(candidate);
-            if p.is_file() {
-                let text = fs::read_to_string(&p)
-                    .with_context(|| format!("failed to read cached audit {}", p.display()))?;
-                if let Ok(report) = serde_json::from_str::<AuditReport>(&text) {
-                    if report.milestone.eq_ignore_ascii_case(effective_milestone) {
-                        return Ok(Some((report, "cached_audit".to_string())));
-                    }
-                    warn!(
-                        cached_audit = %p.display(),
-                        cached_milestone = %report.milestone,
-                        effective_milestone = %effective_milestone,
-                        "skipping stale cached audit snapshot due to milestone mismatch"
-                    );
-                }
+    let prepared = prepare_death_log(paths, opts)?;
+    if prepared.needs_live_worker() {
+        let (sup_res, graph_res) = std::thread::scope(|s| {
+            let sup_handle =
+                s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
+            let graph_res = PassiveGraph::load_from_workspace(paths);
+            let sup_res = sup_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("PoB2 supervisor boot thread panicked"))
+                .and_then(|r| r.map_err(anyhow::Error::from));
+            (sup_res, graph_res)
+        });
+        match (sup_res, graph_res) {
+            (Ok(mut sup), Ok(graph)) => {
+                let resources = DeathLogResources {
+                    graph: Some(&graph),
+                    ..Default::default()
+                };
+                let res = finish_death_log(paths, Some(&mut sup), opts, prepared, &resources);
+                let _ = sup.shutdown();
+                return res;
             }
+            (Ok(sup), Err(err)) => {
+                let _ = sup.shutdown();
+                return Err(err);
+            }
+            (Err(err), _) => return Err(err),
         }
     }
 
-    Ok(None)
+    finish_death_log(paths, None, opts, prepared, &DeathLogResources::default())
 }
 
 /// Append a single JSONL record to `log_path`, creating parent directories if needed.

@@ -4,11 +4,11 @@ use anyhow::{Context, Result};
 
 use crate::buildspec::BuildSpec;
 use crate::pob::{DeltaOverride, PobSupervisor};
-use crate::tree::{EngineTreeGrants, PointBudgetSummary, validate_tree};
+use crate::tree::{PointBudgetSummary, validate_tree_inferred};
 
 use super::budget::{available_ws_points_for_set, move_nodes_set0_to_ws, ws_used_for_set};
 use super::eval::{check_pass5_snapshots, combat_dps_gain_pct, no_combat_set_regressed};
-use super::snapshot::WsSnapshot;
+use super::snapshot::{WsSnapshot, ws_delta_options};
 use super::types::{CandidateMovePlan, CleanBranch, SplitEnv};
 
 #[allow(clippy::too_many_arguments)]
@@ -58,16 +58,35 @@ pub(super) fn collect_dual_split_candidates(
             if b.branch.node_ids.iter().any(|nid| set_a.contains(nid)) {
                 continue;
             }
+            let a_len = a.branch.node_ids.len() as u32;
+            let b_len = b.branch.node_ids.len() as u32;
+            let new_ws_a = ws_used_for_set(budget, a.target_ws).saturating_add(a_len);
+            let new_ws_b = ws_used_for_set(budget, b.target_ws).saturating_add(b_len);
+            if new_ws_a > budget.weapon_set_cap || new_ws_b > budget.weapon_set_cap {
+                continue;
+            }
+            let cheap_expandable = env.combat_sets.iter().any(|&ws| {
+                let used = if ws == a.target_ws {
+                    new_ws_a
+                } else if ws == b.target_ws {
+                    new_ws_b
+                } else {
+                    ws_used_for_set(budget, ws)
+                };
+                used < budget.weapon_set_cap
+            });
+            if !cheap_expandable {
+                continue;
+            }
             let mut trial_spec = current_spec.clone();
             move_nodes_set0_to_ws(&mut trial_spec, &a.branch.node_ids, a.target_ws);
             move_nodes_set0_to_ws(&mut trial_spec, &b.branch.node_ids, b.target_ws);
-            let trial_grants = EngineTreeGrants::infer_from_tree_with_strict(
+            let (_, trial_legality) = validate_tree_inferred(
                 env.graph,
                 &trial_spec,
+                env.milestone_ctx,
                 env.opts.strict_ws_pool,
             );
-            let trial_legality =
-                validate_tree(env.graph, &trial_spec, env.milestone_ctx, &trial_grants);
             if !trial_legality.legal {
                 continue;
             }
@@ -149,8 +168,9 @@ pub(super) fn collect_dual_split_candidates(
                 });
             }
         }
+        let delta_opts = ws_delta_options();
         let joint_results = sup
-            .delta(&joint_overrides)
+            .delta_with_options(&joint_overrides, &delta_opts)
             .context("multi-set DualSplit Tier A delta batch failed")?;
         let mut extra_snaps_by_pair: BTreeMap<(usize, u8), WsSnapshot> = BTreeMap::new();
         for ((p_idx, extra_ws), res) in joint_meta.into_iter().zip(joint_results.iter()) {
