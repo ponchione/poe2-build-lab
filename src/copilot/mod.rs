@@ -1,3 +1,6 @@
+pub mod client_log;
+pub mod clipboard;
+pub mod clipboard_filter;
 mod death_eval;
 pub mod death_log;
 pub mod item_eval;
@@ -6,6 +9,23 @@ pub mod item_session;
 mod session_tests;
 pub mod watch;
 
+pub use client_log::{
+    CLIENT_TXT_ENV, ClientLogEvent, ClientLogRecentState, ClientLogTailer, DEFAULT_STEAM_VDF_PATH,
+    RECENT_STATE_TAIL_BYTES, discover_client_txt, discover_client_txt_with,
+    infer_milestone_from_area, parse_client_log_line, parse_steam_library_folders_vdf,
+    read_recent_state,
+};
+pub use clipboard::{
+    ClipboardFrame, ClipboardPollEvent, ClipboardPoller, CompanionClipboardConfig,
+    CompanionClipboardEvent, build_watcher_script, decode_clipboard_frame,
+    read_windows_clipboard_raw, run_companion_clipboard_loop,
+};
+pub use clipboard_filter::{
+    ALLOWED_CLIPBOARD_PROCESSES, ClipboardPayload, MAX_ITEM_CLIPBOARD_BYTES, MAX_SHARE_CODE_BYTES,
+    MIN_SHARE_CODE_BYTES, ShareCodePreview, VALID_POE2_RARITIES, classify_clipboard_payload,
+    is_allowed_clipboard_process, is_pob2_process, is_poe2_item_clipboard,
+    parse_share_code_preview_xml,
+};
 pub use death_log::{
     DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathHistorySummary, DeathLogEntry,
     DeathLogOptions, DeathLogReport, DeathLogResources, FloorRelevance, ImplicatedFloor,
@@ -26,6 +46,6 @@ pub use item_session::{ITEM_EVAL_OUTPUT_KEYS, ItemEvalSession};
 pub use watch::{
     LootEvalRecord, LootEvalVerdict, WatchDirReport, WatchOptions, append_loot_eval,
     append_loot_eval_to_path, build_loot_eval_record, classify_item_eval_verdict,
-    default_loot_evals_path, is_poe2_item_clipboard, load_loot_evals, read_loot_evals_from_path,
-    read_windows_clipboard_raw, run_watch_dir, run_watch_loop, run_watch_once,
+    default_loot_evals_path, load_loot_evals, read_loot_evals_from_path, run_watch_dir,
+    run_watch_loop, run_watch_once,
 };

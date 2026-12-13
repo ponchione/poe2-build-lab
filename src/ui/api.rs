@@ -318,6 +318,7 @@ pub async fn patch_character(
 
         let opts = UpdateCharacterOptions {
             display_name: body.display_name,
+            in_game_name: None,
             ascendancy: body.ascendancy.map(|raw| {
                 let t = raw.trim().to_string();
                 if t.is_empty() { None } else { Some(t) }

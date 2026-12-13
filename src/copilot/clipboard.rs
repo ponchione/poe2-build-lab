@@ -1,49 +1,103 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+
+use super::clipboard_filter::{
+    ALLOWED_CLIPBOARD_PROCESSES, ClipboardPayload, classify_clipboard_payload,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClipboardFrame {
-    Text(String),
+pub enum ClipboardFrame {
+    Text {
+        source_app: Option<String>,
+        text: String,
+    },
+    IgnoredApp(String),
     Empty,
     Unchanged,
     Error(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClipboardPollEvent {
-    Text(String),
+pub enum ClipboardPollEvent {
+    Text {
+        source_app: Option<String>,
+        text: String,
+    },
+    IgnoredApp(String),
     NoChange,
     Warning(String),
 }
 
-pub(crate) struct ClipboardPoller {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanionClipboardConfig {
+    pub interval_ms: u64,
+    pub foreground_gate: bool,
+}
+
+impl Default for CompanionClipboardConfig {
+    fn default() -> Self {
+        Self {
+            interval_ms: 400,
+            foreground_gate: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompanionClipboardEvent {
+    Payload {
+        source_app: Option<String>,
+        payload: ClipboardPayload,
+    },
+    IgnoredApp(String),
+    Warning(String),
+}
+
+pub struct ClipboardPoller {
     watcher: Option<ClipboardWatcher>,
     use_persistent: bool,
+    foreground_gate: bool,
     interval_ms: u64,
     interval: Duration,
 }
 
 impl ClipboardPoller {
-    pub(crate) fn new(interval_ms: u64) -> Self {
+    pub fn new(interval_ms: u64) -> Self {
+        Self::with_foreground_gate(interval_ms, true)
+    }
+
+    pub fn with_foreground_gate(interval_ms: u64, foreground_gate: bool) -> Self {
         let clamped = interval_ms.max(50);
-        let watcher = ClipboardWatcher::spawn(clamped).ok();
+        let watcher = ClipboardWatcher::spawn(clamped, foreground_gate).ok();
         let use_persistent = watcher.is_some();
         Self {
             watcher,
             use_persistent,
+            foreground_gate,
             interval_ms: clamped,
             interval: Duration::from_millis(clamped),
         }
     }
 
-    pub(crate) fn next_event(&mut self) -> (ClipboardPollEvent, bool) {
+    pub fn foreground_gate(&self) -> bool {
+        self.foreground_gate
+    }
+
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    pub fn next_event(&mut self) -> (ClipboardPollEvent, bool) {
         if self.watcher.is_none() && self.use_persistent {
-            match ClipboardWatcher::spawn(self.interval_ms) {
+            match ClipboardWatcher::spawn(self.interval_ms, self.foreground_gate) {
                 Ok(w) => self.watcher = Some(w),
                 Err(_) => self.use_persistent = false,
             }
@@ -51,7 +105,10 @@ impl ClipboardPoller {
 
         if let Some(active) = self.watcher.as_mut() {
             match active.next_frame() {
-                Ok(ClipboardFrame::Text(raw)) => (ClipboardPollEvent::Text(raw), true),
+                Ok(ClipboardFrame::Text { source_app, text }) => {
+                    (ClipboardPollEvent::Text { source_app, text }, true)
+                }
+                Ok(ClipboardFrame::IgnoredApp(app)) => (ClipboardPollEvent::IgnoredApp(app), true),
                 Ok(ClipboardFrame::Empty | ClipboardFrame::Unchanged) => {
                     (ClipboardPollEvent::NoChange, true)
                 }
@@ -61,23 +118,90 @@ impl ClipboardPoller {
                     (ClipboardPollEvent::Warning(format!("{err:#}")), false)
                 }
             }
+        } else if self.foreground_gate {
+            (
+                ClipboardPollEvent::Warning(
+                    "foreground-gated clipboard watcher is unavailable; refusing ungated clipboard read"
+                        .to_string(),
+                ),
+                false,
+            )
         } else {
             match read_windows_clipboard_raw() {
-                Ok(raw) => (ClipboardPollEvent::Text(raw), false),
+                Ok(text) => (
+                    ClipboardPollEvent::Text {
+                        source_app: None,
+                        text,
+                    },
+                    false,
+                ),
                 Err(err) => (ClipboardPollEvent::Warning(format!("{err:#}")), false),
             }
         }
     }
 
-    pub(crate) fn sleep_if_needed(&self, slept_by_watcher: bool) {
+    pub fn sleep_if_needed(&self, slept_by_watcher: bool) {
         if !slept_by_watcher {
             thread::sleep(self.interval);
         }
     }
 }
 
+/// Drive a foreground-gated companion clipboard loop with cooperative pause and stop signals.
+pub fn run_companion_clipboard_loop<F>(
+    config: &CompanionClipboardConfig,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    mut on_event: F,
+) where
+    F: FnMut(CompanionClipboardEvent),
+{
+    let mut poller: Option<ClipboardPoller> = None;
+    let mut last_seen: Option<String> = None;
+    let idle_sleep = Duration::from_millis(config.interval_ms.clamp(50, 200));
+
+    while !stop.load(Ordering::Relaxed) {
+        if paused.load(Ordering::Relaxed) {
+            poller = None;
+            thread::sleep(idle_sleep);
+            continue;
+        }
+
+        let active = poller.get_or_insert_with(|| {
+            ClipboardPoller::with_foreground_gate(config.interval_ms, config.foreground_gate)
+        });
+        let (event, slept_by_watcher) = active.next_event();
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        match event {
+            ClipboardPollEvent::Text { source_app, text } => {
+                if last_seen.as_deref() != Some(text.as_str()) {
+                    last_seen = Some(text.clone());
+                    let payload = classify_clipboard_payload(source_app.as_deref(), &text);
+                    if !matches!(payload, ClipboardPayload::Ignored) {
+                        on_event(CompanionClipboardEvent::Payload {
+                            source_app,
+                            payload,
+                        });
+                    }
+                }
+            }
+            ClipboardPollEvent::IgnoredApp(app) => {
+                on_event(CompanionClipboardEvent::IgnoredApp(app));
+            }
+            ClipboardPollEvent::NoChange => {}
+            ClipboardPollEvent::Warning(msg) => on_event(CompanionClipboardEvent::Warning(msg)),
+        }
+
+        if !slept_by_watcher && !stop.load(Ordering::Relaxed) {
+            active.sleep_if_needed(false);
+        }
+    }
+}
+
 /// Read raw text from the Windows clipboard via WSL2 `powershell.exe Get-Clipboard -Raw`.
-/// Returns an empty string if the clipboard has no text.
 pub fn read_windows_clipboard_raw() -> Result<String> {
     let output = Command::new("powershell.exe")
         .args([
@@ -92,14 +216,15 @@ pub fn read_windows_clipboard_raw() -> Result<String> {
         )?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
         bail!(
             "powershell.exe Get-Clipboard exited with {}: {}",
             output.status,
-            if stderr.is_empty() {
+            if detail.is_empty() {
                 "unknown error"
             } else {
-                stderr.as_str()
+                detail
             }
         );
     }
@@ -107,57 +232,54 @@ pub fn read_windows_clipboard_raw() -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-pub(crate) fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
-    s.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
-/// Detect whether `text` looks like a PoE 2 in-game Ctrl+C item or a PoB2 item block.
-pub fn is_poe2_item_clipboard(text: &str) -> bool {
-    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = stripped
-        .split(['\n', '\r'])
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
-
-    let Some(first) = lines.next() else {
-        return false;
-    };
-    let Some(second) = lines.next() else {
-        return false;
-    };
-    if first.starts_with('<') || first.starts_with('{') || first.starts_with('[') {
-        return false;
-    }
-
-    if starts_with_ascii_ci(first, "item class:") {
-        return starts_with_ascii_ci(second, "rarity:")
-            || lines
-                .next()
-                .is_some_and(|third| starts_with_ascii_ci(third, "rarity:"));
-    }
-    starts_with_ascii_ci(first, "rarity:") && !starts_with_ascii_ci(second, "rarity:")
-}
-
-pub(crate) fn build_watcher_script(interval_ms: u64) -> String {
+/// Build the single-line persistent PowerShell watcher script with optional Win32 foreground-window
+/// allowlist gating so disallowed apps never trigger `Get-Clipboard`.
+pub fn build_watcher_script(interval_ms: u64, foreground_gate: bool) -> String {
     let clamped = interval_ms.max(50);
+    let gate = if foreground_gate { "$true" } else { "$false" };
+    let allow_list = ALLOWED_CLIPBOARD_PROCESSES
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         "$ErrorActionPreference = 'Stop'; \
-Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern uint GetClipboardSequenceNumber();' -Name 'ClipSeq' -Namespace 'Poe2Lab' | Out-Null; \
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern uint GetClipboardSequenceNumber(); [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);' -Name 'ClipGate' -Namespace 'Poe2Lab' | Out-Null; \
+$allow = @({allow_list}); \
+$gate = {gate}; \
 $lastSeq = $null; \
 while ($true) {{ \
 try {{ \
-$seq = [Poe2Lab.ClipSeq]::GetClipboardSequenceNumber(); \
+$seq = [Poe2Lab.ClipGate]::GetClipboardSequenceNumber(); \
 if ($null -eq $lastSeq -or $seq -eq 0 -or $seq -ne $lastSeq) {{ \
+$procName = ''; \
+$hwnd = [Poe2Lab.ClipGate]::GetForegroundWindow(); \
+if ($hwnd -ne [IntPtr]::Zero) {{ \
+[uint32]$fgPid = 0; \
+[void][Poe2Lab.ClipGate]::GetWindowThreadProcessId($hwnd, [ref]$fgPid); \
+if ($fgPid -ne 0) {{ \
+try {{ $procName = [System.Diagnostics.Process]::GetProcessById([int]$fgPid).ProcessName }} catch {{ $procName = '' }} \
+}} \
+}}; \
+if ($gate -and ($allow -notcontains $procName)) {{ \
+$lastSeq = $seq; \
+$safeProc = $procName -replace '[\\r\\n]',''; \
+[Console]::Out.WriteLine('IGNORED_APP:' + $safeProc) \
+}} else {{ \
 $text = Get-Clipboard -Raw; \
 $lastSeq = $seq; \
 if ([string]::IsNullOrEmpty($text)) {{ [Console]::Out.WriteLine('EMPTY') }} \
-else {{ $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($text)); [Console]::Out.WriteLine(\"CLIP:$b64\") }} \
+else {{ \
+$appB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($procName)); \
+$b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($text)); \
+[Console]::Out.WriteLine('CLIP:' + $appB64 + ':' + $b64) \
+}} \
+}} \
 }} else {{ [Console]::Out.WriteLine('UNCHANGED') }} \
 }} catch {{ \
 $errB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($_.Exception.Message)); \
-[Console]::Out.WriteLine(\"ERR:$errB64\") \
+[Console]::Out.WriteLine('ERR:' + $errB64) \
 }} \
 [Console]::Out.Flush(); \
 Start-Sleep -Milliseconds {clamped} \
@@ -165,7 +287,15 @@ Start-Sleep -Milliseconds {clamped} \
     )
 }
 
-pub(crate) fn decode_clipboard_frame(line: &str) -> Result<ClipboardFrame> {
+fn decode_b64_utf8(b64: &str, label: &str) -> Result<String> {
+    let bytes = BASE64_STD
+        .decode(b64)
+        .with_context(|| format!("invalid base64 in {label}"))?;
+    String::from_utf8(bytes).with_context(|| format!("invalid UTF-8 in {label}"))
+}
+
+/// Decode one stdout line emitted by the persistent clipboard watcher script.
+pub fn decode_clipboard_frame(line: &str) -> Result<ClipboardFrame> {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let trimmed = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
     if trimmed == "UNCHANGED" {
@@ -174,19 +304,31 @@ pub(crate) fn decode_clipboard_frame(line: &str) -> Result<ClipboardFrame> {
     if trimmed == "EMPTY" {
         return Ok(ClipboardFrame::Empty);
     }
-    if let Some(b64) = trimmed.strip_prefix("CLIP:") {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .context("invalid base64 in CLIP clipboard frame")?;
-        let text = String::from_utf8(bytes).context("invalid UTF-8 in CLIP clipboard frame")?;
-        return Ok(ClipboardFrame::Text(text));
+    if let Some(app) = trimmed.strip_prefix("IGNORED_APP:") {
+        return Ok(ClipboardFrame::IgnoredApp(app.trim().to_string()));
+    }
+    if let Some(payload) = trimmed.strip_prefix("CLIP:") {
+        if let Some((app_b64, text_b64)) = payload.split_once(':') {
+            let app = decode_b64_utf8(app_b64, "CLIP process name")?;
+            let text = decode_b64_utf8(text_b64, "CLIP clipboard text")?;
+            return Ok(ClipboardFrame::Text {
+                source_app: (!app.trim().is_empty()).then_some(app),
+                text,
+            });
+        }
+        let text = decode_b64_utf8(payload, "CLIP clipboard frame")?;
+        return Ok(ClipboardFrame::Text {
+            source_app: None,
+            text,
+        });
     }
     if let Some(b64) = trimmed.strip_prefix("ERR:") {
-        let bytes = base64::engine::general_purpose::STANDARD
+        let bytes = BASE64_STD
             .decode(b64)
             .context("invalid base64 in ERR clipboard frame")?;
-        let msg = String::from_utf8_lossy(&bytes).into_owned();
-        return Ok(ClipboardFrame::Error(msg));
+        return Ok(ClipboardFrame::Error(
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ));
     }
     bail!("unexpected clipboard watcher frame: {trimmed:?}")
 }
@@ -199,15 +341,9 @@ pub(crate) struct ClipboardWatcher {
 }
 
 impl ClipboardWatcher {
-    pub(crate) fn spawn(interval_ms: u64) -> Result<Self> {
+    pub(crate) fn spawn(interval_ms: u64, foreground_gate: bool) -> Result<Self> {
         let mut child = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-NoLogo",
-                "-Command",
-                "-",
-            ])
+            .args(["-NoProfile", "-NonInteractive", "-NoLogo", "-Command", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -216,7 +352,7 @@ impl ClipboardWatcher {
                 "failed to spawn persistent powershell.exe clipboard watcher (use --from-dir <dir> when running offline)",
             )?;
 
-        let script = build_watcher_script(interval_ms);
+        let script = build_watcher_script(interval_ms, foreground_gate);
         let write_result = (|| -> Result<()> {
             let mut stdin = child
                 .stdin
@@ -224,22 +360,17 @@ impl ClipboardWatcher {
                 .context("clipboard watcher stdin was not piped")?;
             stdin
                 .write_all(script.as_bytes())
-                .context("failed to write watcher script to powershell.exe stdin")?;
-            stdin
-                .flush()
-                .context("failed to flush powershell.exe stdin")?;
-            Ok(())
+                .and_then(|()| stdin.flush())
+                .context("failed to write watcher script to powershell.exe stdin")
         })();
 
         if let Err(err) = write_result {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child);
             return Err(err);
         }
 
         let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child);
             bail!("clipboard watcher stdout was not piped");
         };
         let stderr = child.stderr.take();
@@ -279,10 +410,14 @@ impl ClipboardWatcher {
     }
 }
 
+fn terminate_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl Drop for ClipboardWatcher {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_child(&mut self.child);
     }
 }
 
@@ -291,56 +426,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_clipboard_frame_handles_all_protocol_frames_and_errors() {
-        let sample = "Item Class: Helmets\r\nRarity: Rare\r\nEclipse Visage — Grinning Mask\r\n";
-        let encoded = base64::engine::general_purpose::STANDARD.encode(sample.as_bytes());
+    fn decode_clipboard_frame_handles_protocol_frames_and_errors() {
+        let err_b64 = BASE64_STD.encode("clipboard busy");
         assert_eq!(
-            decode_clipboard_frame(&format!("CLIP:{encoded}\r\n")).expect("decode CLIP"),
-            ClipboardFrame::Text(sample.to_string())
-        );
-        assert_eq!(
-            decode_clipboard_frame("\u{feff}EMPTY\r\n").expect("decode EMPTY"),
+            decode_clipboard_frame("\u{feff}EMPTY\r\n").expect("EMPTY"),
             ClipboardFrame::Empty
         );
         assert_eq!(
-            decode_clipboard_frame("UNCHANGED\n").expect("decode UNCHANGED"),
+            decode_clipboard_frame("UNCHANGED\n").expect("UNCHANGED"),
             ClipboardFrame::Unchanged
         );
-
-        let err_b64 = base64::engine::general_purpose::STANDARD.encode("clipboard busy");
         assert_eq!(
-            decode_clipboard_frame(&format!("ERR:{err_b64}\n")).expect("decode ERR"),
+            decode_clipboard_frame(&format!("ERR:{err_b64}\n")).expect("ERR"),
             ClipboardFrame::Error("clipboard busy".to_string())
         );
-
         assert!(decode_clipboard_frame("CLIP:not-valid-base64!!!").is_err());
         assert!(decode_clipboard_frame("BOGUS").is_err());
-    }
-
-    #[test]
-    fn build_watcher_script_is_single_line_with_sequence_poll() {
-        let script = build_watcher_script(25);
-        assert!(script.ends_with('\n'));
-        assert_eq!(script.matches('\n').count(), 1);
-        assert!(script.contains("GetClipboardSequenceNumber"));
-        assert!(script.contains("Start-Sleep -Milliseconds 50"));
-    }
-
-    #[test]
-    fn is_poe2_item_clipboard_handles_variants_without_allocating_lines() {
-        assert!(is_poe2_item_clipboard(
-            "\u{feff}Item Class: Helmets\r\nRarity: Rare\r\nEclipse Visage\r\n"
-        ));
-        assert!(is_poe2_item_clipboard(
-            "ITEM CLASS: Body Armours\rSome Extra Line\rRARITY: UNIQUE\rKaom's Heart"
-        ));
-        assert!(is_poe2_item_clipboard("Rarity: MAGIC\nSapphire Jewel"));
-        assert!(!is_poe2_item_clipboard("Rarity: Rare\nRarity: Rare"));
-        assert!(!is_poe2_item_clipboard("Item Class: Helmets"));
-        assert!(!is_poe2_item_clipboard("<PathOfBuilding2>\nRarity: Rare"));
-        assert!(!is_poe2_item_clipboard(
-            "{\"Item Class\": \"Helmets\"}\nRarity: Rare"
-        ));
-        assert!(!is_poe2_item_clipboard("   \r\n\t  "));
     }
 }

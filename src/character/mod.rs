@@ -1,6 +1,8 @@
+pub mod matching;
 pub mod snapshot;
 pub mod store;
 
+pub use matching::match_character_for_game_event;
 pub use snapshot::{
     DiffGemChange, DiffGemEntry, DiffMovedPassiveNode, DiffPassiveNode, GemDiffSummary,
     ItemSlotDiff, PassiveTreeDiff, SNAPSHOT_SCHEMA_VERSION, SaveSnapshotOptions,

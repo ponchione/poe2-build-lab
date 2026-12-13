@@ -243,6 +243,7 @@ pub fn run(paths: &WorkspacePaths, args: CharArgs, json_output: bool) -> Result<
             };
             let opts = UpdateCharacterOptions {
                 display_name: upd_args.display_name,
+                in_game_name: None,
                 ascendancy,
                 league: upd_args.league,
                 current_level: upd_args.level,

@@ -12,11 +12,10 @@ use crate::character::{ResolvedSpecTarget, character_dir, resolve_spec_target, v
 use crate::config::WorkspacePaths;
 use crate::pob::PobSupervisor;
 
-#[path = "clipboard.rs"]
-mod clipboard;
-
-use clipboard::{ClipboardPollEvent, ClipboardPoller, starts_with_ascii_ci};
-pub use clipboard::{is_poe2_item_clipboard, read_windows_clipboard_raw};
+pub use super::clipboard::read_windows_clipboard_raw;
+use super::clipboard::{ClipboardPollEvent, ClipboardPoller};
+pub use super::clipboard_filter::is_poe2_item_clipboard;
+use super::clipboard_filter::{ClipboardPayload, classify_clipboard_payload, starts_with_ascii_ci};
 
 use super::{
     AttributeDeltas, ItemEvalOptions, ItemEvalReport, ItemEvalSession, ItemInputSource,
@@ -463,34 +462,38 @@ where
 
         let (event, slept_by_watcher) = poller.next_event();
         match event {
-            ClipboardPollEvent::Text(raw) if is_poe2_item_clipboard(&raw) => {
-                if let Ok(normalized) = normalize_raw_item_text(&raw)
-                    && last_seen.as_deref() != Some(normalized.as_str())
-                {
-                    last_seen = Some(normalized.clone());
-                    match evaluate_and_log_item(
-                        &ctx,
-                        &mut sup,
-                        &mut session,
-                        &mut eval_count,
-                        &normalized,
-                        ItemInputSource::Clipboard,
-                    ) {
-                        Ok(rec) => {
-                            on_record(&rec);
-                            records.push(rec);
+            ClipboardPollEvent::Text { source_app, text } => {
+                match classify_clipboard_payload(source_app.as_deref(), &text) {
+                    ClipboardPayload::Poe2Item(item_text) => {
+                        if let Ok(normalized) = normalize_raw_item_text(&item_text)
+                            && last_seen.as_deref() != Some(normalized.as_str())
+                        {
+                            last_seen = Some(normalized.clone());
+                            match evaluate_and_log_item(
+                                &ctx,
+                                &mut sup,
+                                &mut session,
+                                &mut eval_count,
+                                &normalized,
+                                ItemInputSource::Clipboard,
+                            ) {
+                                Ok(rec) => {
+                                    on_record(&rec);
+                                    records.push(rec);
+                                }
+                                Err(err) => eprintln!("watch item-eval warning: {err:#}"),
+                            }
                         }
-                        Err(err) => eprintln!("watch item-eval warning: {err:#}"),
+                    }
+                    ClipboardPayload::Pob2ShareCode { .. } | ClipboardPayload::Ignored => {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            last_seen = Some(trimmed.to_string());
+                        }
                     }
                 }
             }
-            ClipboardPollEvent::Text(raw) => {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    last_seen = Some(trimmed.to_string());
-                }
-            }
-            ClipboardPollEvent::NoChange => {}
+            ClipboardPollEvent::IgnoredApp(_) | ClipboardPollEvent::NoChange => {}
             ClipboardPollEvent::Warning(msg) => eprintln!("watch clipboard read warning: {msg}"),
         }
 

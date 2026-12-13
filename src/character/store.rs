@@ -31,6 +31,8 @@ pub struct CharacterProfile {
     pub schema_version: u32,
     pub slug: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_game_name: Option<String>,
     pub class: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ascendancy: Option<String>,
@@ -58,6 +60,8 @@ pub struct CharacterProfile {
 pub struct CharacterSummary {
     pub slug: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_game_name: Option<String>,
     pub class: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ascendancy: Option<String>,
@@ -127,6 +131,8 @@ pub struct CreateCharacterOptions {
 #[derive(Debug, Clone, Default)]
 pub struct UpdateCharacterOptions {
     pub display_name: Option<String>,
+    /// `Some(None)` clears `in_game_name`; `Some(Some(s))` sets it; `None` leaves unchanged.
+    pub in_game_name: Option<Option<String>>,
     /// `Some(None)` clears ascendancy; `Some(Some(s))` sets it; `None` leaves unchanged.
     pub ascendancy: Option<Option<String>>,
     pub league: Option<String>,
@@ -522,6 +528,7 @@ pub fn create_character(
         schema_version: CHARACTER_SCHEMA_VERSION,
         slug: slug.clone(),
         display_name,
+        in_game_name: None,
         class: class_info.name.to_string(),
         ascendancy: asc_info.map(|a| a.internal_id.to_string()),
         league,
@@ -585,13 +592,9 @@ pub fn load_character(paths: &WorkspacePaths, slug: &str) -> Result<CharacterPro
             profile.slug
         );
     }
-    if profile
-        .ascendancy
-        .as_deref()
-        .is_some_and(|a| a.trim().is_empty())
-    {
-        profile.ascendancy = None;
-    }
+    profile.ascendancy = non_empty_trimmed(profile.ascendancy.as_deref()).map(ToOwned::to_owned);
+    profile.in_game_name =
+        non_empty_trimmed(profile.in_game_name.as_deref()).map(ToOwned::to_owned);
     Ok(profile)
 }
 
@@ -630,6 +633,9 @@ pub(crate) fn update_character_loaded(
         let trimmed = non_empty_trimmed(Some(&name))
             .ok_or_else(|| anyhow::anyhow!("display_name must not be empty"))?;
         profile.display_name = trimmed.to_string();
+    }
+    if let Some(ign_opt) = opts.in_game_name {
+        profile.in_game_name = non_empty_trimmed(ign_opt.as_deref()).map(ToOwned::to_owned);
     }
     if let Some(asc_opt) = opts.ascendancy {
         profile.ascendancy = resolve_ascendancy_for_class(class_info, asc_opt.as_deref())?
@@ -833,6 +839,7 @@ pub fn summarize_profile(
     CharacterSummary {
         slug: profile.slug,
         display_name: profile.display_name,
+        in_game_name: profile.in_game_name,
         class: profile.class,
         ascendancy: profile.ascendancy,
         league: profile.league,
@@ -856,6 +863,7 @@ pub fn summarize_profile(
 
 #[path = "jsonl.rs"]
 mod jsonl;
+pub use super::matching::match_character_for_game_event;
 pub use jsonl::count_jsonl_records;
 
 pub fn resolve_playable_class(class_raw: &str) -> Result<&'static ClassInfo> {
