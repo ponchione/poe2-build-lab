@@ -696,6 +696,145 @@ fn weapon_set_split_respects_legality_pass5_swap_safety_and_is_deterministic() {
 }
 
 #[test]
+fn weapon_set_split_pages_past_starved_window_and_rolls_back_unrefilled_dual_split() {
+    let paths = workspace_paths();
+    let graph = PassiveGraph::load_from_workspace(&paths).expect("load graph");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output keys");
+    let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
+    let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails");
+
+    let mut shadow = fixture_spec("shadow_infiltrator_endgame.toml");
+    shadow
+        .items
+        .iter_mut()
+        .find(|it| it.key == "wand-ws2")
+        .expect("wand-ws2")
+        .raw
+        .push_str("+24 to Intelligence\n");
+
+    let endgame_ctx = milestones
+        .get("endgame")
+        .expect("endgame")
+        .to_milestone_context();
+    let base_grants = EngineTreeGrants::infer_from_tree_with_strict(&graph, &shadow, false);
+    let base_leg = validate_tree(&graph, &shadow, &endgame_ctx, &base_grants);
+    let tight_level = (base_leg
+        .budget
+        .total_points_used
+        .saturating_sub(base_leg.budget.quest_ws_points + base_leg.budget.extra_points)
+        + 1) as u8;
+    let mut tight = shadow.clone();
+    tight.character.level = tight_level;
+    let tight_leg = validate_tree(
+        &graph,
+        &tight,
+        &endgame_ctx,
+        &EngineTreeGrants::infer_from_tree_with_strict(&graph, &tight, false),
+    );
+    let start_total = tight_leg.budget.total_points_used;
+    assert_eq!(start_total, tight_leg.budget.total_points_cap);
+
+    let mut sup = PobSupervisor::with_defaults(paths.clone()).expect("spawn worker");
+
+    // 1. With expansion disabled, DualBranchSplit must never shed unrefillable points.
+    let no_expand_rep = optimize_weapon_set_split(
+        &paths,
+        &mut sup,
+        &graph,
+        &keys,
+        &milestones,
+        &guardrails,
+        &tight,
+        &WeaponSetSplitOptions {
+            allow_ws_expansion: false,
+            max_rounds: 4,
+            max_branch_size: 4,
+            max_paired_branches: 4,
+            ..Default::default()
+        },
+    )
+    .expect("no-expansion weapon-set split");
+    assert!(no_expand_rep.tree_legality.legal);
+    assert!(
+        no_expand_rep.tree_legality.budget.total_points_used >= start_total,
+        "allow_ws_expansion=false must never drop total_points_used below {start_total}, got {}",
+        no_expand_rep.tree_legality.budget.total_points_used
+    );
+
+    // 2. Force DualBranchSplit in round 1 while making every Expand impossible (+500% DPS floor):
+    //    Stage 5 must roll back unrefilled point-shedding rather than leaving unspent points.
+    let unrefillable_rep = optimize_weapon_set_split(
+        &paths,
+        &mut sup,
+        &graph,
+        &keys,
+        &milestones,
+        &guardrails,
+        &tight,
+        &WeaponSetSplitOptions {
+            allow_ws_expansion: true,
+            max_rounds: 6,
+            max_branch_size: 4,
+            max_expansion_candidates_per_set: 16,
+            max_paired_branches: 4,
+            min_dps_gain_pct: 500.0,
+            ..Default::default()
+        },
+    )
+    .expect("unrefillable dual-split rollback check");
+    assert!(unrefillable_rep.tree_legality.legal);
+    assert_eq!(
+        unrefillable_rep.tree_legality.budget.total_points_used, start_total,
+        "unrefilled DualBranchSplit must roll back to starting {start_total} total points"
+    );
+    assert!(!unrefillable_rep.applied);
+    assert!(unrefillable_rep.moves.is_empty());
+    assert!(
+        unrefillable_rep
+            .notes
+            .iter()
+            .any(|n| n.contains("rolled back")),
+        "expected rollback diagnostic note, got {:?}",
+        unrefillable_rep.notes
+    );
+
+    // 3. Even with a tiny 4-candidate window size, deterministic paging discovers improving
+    //    expansions without starving or dropping below starting total_points_used.
+    let paged_rep = optimize_weapon_set_split(
+        &paths,
+        &mut sup,
+        &graph,
+        &keys,
+        &milestones,
+        &guardrails,
+        &tight,
+        &WeaponSetSplitOptions {
+            allow_ws_expansion: true,
+            max_rounds: 4,
+            max_branch_size: 4,
+            max_expansion_candidates_per_set: 4,
+            max_paired_branches: 4,
+            ..Default::default()
+        },
+    )
+    .expect("tiny-window paged weapon-set split");
+    assert!(paged_rep.tree_legality.legal);
+    assert!(paged_rep.applied && paged_rep.total_dps_gain_pct > 0.0);
+    assert!(
+        paged_rep.tree_legality.budget.total_points_used >= start_total,
+        "paged weapon-set split must retain at least {start_total} points, got {}",
+        paged_rep.tree_legality.budget.total_points_used
+    );
+    assert!(
+        paged_rep.moves.iter().any(|m| !m.added_nodes.is_empty()),
+        "expected paged split to allocate WS expansion nodes: {:?}",
+        paged_rep.moves
+    );
+
+    sup.shutdown().expect("shutdown worker");
+}
+
+#[test]
 fn anoint_proposer_ranks_unallocated_notables_with_valid_recipes_and_tier_c_parity() {
     let paths = workspace_paths();
     let db = IndexDb::open_readonly(&default_db_path(&paths)).expect("open poe2.db");

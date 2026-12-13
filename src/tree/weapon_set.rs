@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
+use crate::guardrails::pass5_resources::{SustainResource, spec_has_claimed_resource_sustain};
+use crate::guardrails::types::is_chaos_inoculation;
 use crate::guardrails::{
     GuardrailProfile, GuardrailsFile, MilestonesFile, OutputKeyRegistry, Pass4SurvivabilityReport,
     Pass5ResourcesReport, SurvivabilityFloors, active_weapon_sets_for_spec,
@@ -13,7 +15,7 @@ use crate::guardrails::{
 };
 use crate::optimizer::greedy::{
     assign_deficit_attributes, default_attribute_for_class, delta_combined_or_minion_dps,
-    eval_combined_or_minion_dps, set_generic_attribute_choice, spec_has_claimed_mana_sustain,
+    eval_combined_or_minion_dps, set_generic_attribute_choice,
 };
 use crate::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput, PobSupervisor};
 use crate::tree::{EngineTreeGrants, PassiveGraph, TreeValidationReport, validate_tree};
@@ -297,10 +299,21 @@ impl WsSnapshot {
         self.life_regen_recovery + self.life_leech_rate
     }
 
+    fn is_ci(&self) -> bool {
+        is_chaos_inoculation(
+            self.life,
+            self.chaos_max_hit,
+            self.chaos_res,
+            self.missing_chaos,
+        )
+    }
+
     fn life_sustain_covered(&self, has_claimed_life_sustain: bool) -> bool {
-        self.life_per_second_cost <= 1e-6
-            || self.life_recovery() + 1e-6 >= self.life_per_second_cost
-            || has_claimed_life_sustain
+        let ci_life_cost_fatal = self.is_ci() && self.life_per_second_cost > 1e-6;
+        !ci_life_cost_fatal
+            && (self.life_per_second_cost <= 1e-6
+                || self.life_recovery() + 1e-6 >= self.life_per_second_cost
+                || has_claimed_life_sustain)
     }
 
     fn life_cost_deficit(&self) -> f64 {
@@ -310,9 +323,7 @@ impl WsSnapshot {
     /// Pass 4 resist, max-hit, and recovery floor deficits matching `pass4_survivability.rs`
     /// so Stage 5 cannot drop resist caps or defensive floors on any active weapon set (C12).
     fn pass4_deficits(&self, floors: &SurvivabilityFloors) -> (f64, f64, f64) {
-        let ci = self.life <= 1.0
-            && (self.chaos_max_hit.is_infinite()
-                || (self.chaos_res >= 100.0 && self.missing_chaos.abs() < 1e-6));
+        let ci = self.is_ci();
 
         let mut resist_deficit = 0.0;
         for (res, missing, overcap) in [
@@ -688,7 +699,30 @@ pub fn enumerate_ws_expansion_bundles(
     max_bundle_size: usize,
     max_candidates: usize,
 ) -> Vec<WsExpansionBundle> {
-    if max_bundle_size == 0 || max_candidates == 0 || !(1..=3).contains(&target_ws) {
+    if max_candidates == 0 {
+        return Vec::new();
+    }
+    let mut bundles = enumerate_all_ws_expansion_bundles(
+        graph,
+        spec,
+        grants,
+        target_ws,
+        excluded_set0,
+        max_bundle_size,
+    );
+    bundles.truncate(max_candidates);
+    bundles
+}
+
+fn enumerate_all_ws_expansion_bundles(
+    graph: &PassiveGraph,
+    spec: &BuildSpec,
+    grants: &EngineTreeGrants,
+    target_ws: u8,
+    excluded_set0: &BTreeSet<u32>,
+    max_bundle_size: usize,
+) -> Vec<WsExpansionBundle> {
+    if max_bundle_size == 0 || !(1..=3).contains(&target_ws) {
         return Vec::new();
     }
     if target_ws == 3 && !grants.additional_weapon_set {
@@ -825,15 +859,25 @@ pub fn enumerate_ws_expansion_bundles(
         });
     }
 
-    // Deterministic priority: notables first, shorter paths first, lower node ID first.
+    order_expansion_bundles_for_ws(&mut bundles, None);
+    bundles
+}
+
+fn order_expansion_bundles_for_ws(
+    bundles: &mut [WsExpansionBundle],
+    deprioritized_targets: Option<&BTreeSet<u32>>,
+) {
+    // Deterministic priority: fresh candidates before previously zero/rejected targets,
+    // then notables first, shorter paths first, lower node ID first.
     bundles.sort_by(|a, b| {
-        b.is_notable
-            .cmp(&a.is_notable)
+        let a_dep = deprioritized_targets.is_some_and(|s| s.contains(&a.target_node_id));
+        let b_dep = deprioritized_targets.is_some_and(|s| s.contains(&b.target_node_id));
+        a_dep
+            .cmp(&b_dep)
+            .then_with(|| b.is_notable.cmp(&a.is_notable))
             .then_with(|| a.node_ids.len().cmp(&b.node_ids.len()))
             .then_with(|| a.target_node_id.cmp(&b.target_node_id))
     });
-    bundles.truncate(max_candidates);
-    bundles
 }
 
 fn is_ws_allocatable_candidate(
@@ -976,13 +1020,45 @@ pub fn optimize_weapon_set_split(
         });
     }
 
-    let has_claimed_mana_sustain = spec_has_claimed_mana_sustain(base_spec, profile);
-    let has_claimed_life_sustain = spec_has_claimed_life_sustain(base_spec, profile);
+    let has_claimed_mana_sustain = spec_has_claimed_resource_sustain(
+        base_spec,
+        profile,
+        SustainResource::Mana,
+        db_opt.as_ref(),
+    )
+    .unwrap_or(false);
+    let has_claimed_life_sustain = spec_has_claimed_resource_sustain(
+        base_spec,
+        profile,
+        SustainResource::Life,
+        db_opt.as_ref(),
+    )
+    .unwrap_or(false);
 
+    struct SplitCheckpoint {
+        spec: BuildSpec,
+        legality: TreeValidationReport,
+        snapshots: BTreeMap<u8, WsSnapshot>,
+        pass5: Pass5ResourcesReport,
+        accepted_moves_len: usize,
+    }
+
+    let starting_total_points = initial_legality.budget.total_points_used;
     let mut current_spec = base_spec.clone();
     let mut current_legality = initial_legality;
     let mut current_pass5 = baseline_pass5.clone();
     let mut accepted_moves: Vec<WeaponSetSplitMove> = Vec::new();
+    let mut checkpoint = SplitCheckpoint {
+        spec: current_spec.clone(),
+        legality: current_legality.clone(),
+        snapshots: current_snapshots.clone(),
+        pass5: current_pass5.clone(),
+        accepted_moves_len: 0,
+    };
+    let mut deprioritized_expand_targets: BTreeMap<u8, BTreeSet<u32>> = BTreeMap::new();
+    let mut tier_c_blocked_expand_targets: BTreeMap<u8, BTreeSet<u32>> = BTreeMap::new();
+    let mut tier_c_retried_this_round = false;
+    let mut consecutive_dual_splits_without_expand = 0usize;
 
     // Scale round budget beyond default 6 rounds when spare WS/cap points remain (H14),
     // while strictly honoring explicit small test round limits (`max_rounds < 6`).
@@ -1010,6 +1086,9 @@ pub fn optimize_weapon_set_split(
         let grants =
             EngineTreeGrants::infer_from_tree_with_strict(graph, &current_spec, opts.strict_ws_pool);
         let budget = &current_legality.budget;
+        let can_refill_later = opts.allow_ws_expansion
+            && opts.max_expansion_candidates_per_set > 0
+            && round < effective_max_rounds;
         let ws_groups: BTreeMap<u8, usize> = active_sets
             .iter()
             .map(|&ws| (ws, primary_skill_group_for_ws(&current_spec, ws)))
@@ -1019,8 +1098,10 @@ pub fn optimize_weapon_set_split(
 
         // -------------------------------------------------------------------
         // 1. Free / spare WS expansion (uses asymmetric WS headroom or remaining budget)
+        //    Pages deterministically in windows of `max_expansion_candidates_per_set`
+        //    so zero-DPS / Pass-5-rejected notables never starve valid expansions.
         // -------------------------------------------------------------------
-        if opts.allow_ws_expansion {
+        if opts.allow_ws_expansion && opts.max_expansion_candidates_per_set > 0 {
             let empty_excl = BTreeSet::new();
             for &ws in &combat_sets {
                 let avail = available_ws_points_for_set(budget, ws);
@@ -1028,73 +1109,41 @@ pub fn optimize_weapon_set_split(
                     continue;
                 }
                 let max_len = avail.min(opts.max_branch_size);
-                let bundles = enumerate_ws_expansion_bundles(
+                let deprioritized = deprioritized_expand_targets.entry(ws).or_default();
+                let blocked = tier_c_blocked_expand_targets.get(&ws);
+                let window_cands = scan_expansion_windows_for_ws(
+                    sup,
                     graph,
+                    keys,
                     &current_spec,
                     &grants,
                     ws,
+                    ws_groups[&ws],
                     &empty_excl,
+                    None,
+                    &current_snapshots[&ws],
+                    current_snapshots.clone(),
+                    &current_snapshots,
+                    &combat_sets,
                     max_len,
                     opts.max_expansion_candidates_per_set,
-                );
-                if bundles.is_empty() {
-                    continue;
-                }
-                let base_ws_snap = &current_snapshots[&ws];
-                let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(bundles.len());
-                let mut chosen_attr_list: Vec<BTreeMap<u32, AttributeChoice>> =
-                    Vec::with_capacity(bundles.len());
-                for b in &bundles {
-                    let (add_nodes, chosen_attrs) =
-                        ws_bundle_add_nodes_and_attrs(graph, &current_spec, ws, b, base_ws_snap);
-                    chosen_attr_list.push(chosen_attrs);
-                    overrides.push(DeltaOverride {
-                        add_nodes: Some(add_nodes),
-                        weapon_set: Some(ws),
-                        main_socket_group: Some(ws_groups[&ws]),
-                        use_full_dps: Some(false),
-                        skip_ehp: Some(false),
-                        ..Default::default()
-                    });
-                }
-
-                let results = sup
-                    .delta(&overrides)
-                    .with_context(|| format!("WS{ws} expansion Tier A delta batch failed"))?;
-
-                for ((bundle, chosen_attributes), res) in bundles
-                    .into_iter()
-                    .zip(chosen_attr_list)
-                    .zip(results.iter())
-                {
-                    let cand_snap = WsSnapshot::from_delta(keys, res)?;
-                    let mut next_snaps = current_snapshots.clone();
-                    next_snaps.insert(ws, cand_snap);
-                    let swap_check = check_pass5_snapshots(
-                        &next_snaps,
-                        &current_snapshots,
-                        has_claimed_mana_sustain,
-                        has_claimed_life_sustain,
-                        profile,
-                        floors,
-                    );
-                    if !swap_check.safe {
-                        continue;
-                    }
-                    let gain_pct =
-                        combat_dps_gain_pct(&current_snapshots, &next_snaps, &combat_sets);
-                    if gain_pct >= opts.min_dps_gain_pct
-                        && no_combat_set_regressed(&current_snapshots, &next_snaps, &combat_sets, 0.5)
-                    {
-                        let per_point = gain_pct / (bundle.node_ids.len().max(1) as f64);
-                        candidates.push(CandidateMovePlan::Expand {
-                            target_ws: ws,
-                            bundle,
-                            chosen_attributes,
-                            priority_score: per_point,
-                        });
-                    }
-                }
+                    opts.min_dps_gain_pct,
+                    has_claimed_mana_sustain,
+                    has_claimed_life_sustain,
+                    profile,
+                    floors,
+                    deprioritized,
+                    blocked,
+                    true,
+                    |bundle, chosen_attributes, priority_score| CandidateMovePlan::Expand {
+                        target_ws: ws,
+                        bundle,
+                        chosen_attributes,
+                        priority_score,
+                    },
+                )
+                .with_context(|| format!("WS{ws} expansion Tier A delta batch failed"))?;
+                candidates.extend(window_cands);
             }
         }
 
@@ -1233,7 +1282,10 @@ pub fn optimize_weapon_set_split(
         //    Move Set 0 branch B -> WS_i AND allocate specialized branch A -> WS_j
         //    using the freed weapon-set points at ZERO net total-point increase!
         // -------------------------------------------------------------------
-        if opts.allow_ws_expansion && !clean_branches.is_empty() {
+        if opts.allow_ws_expansion
+            && opts.max_expansion_candidates_per_set > 0
+            && !clean_branches.is_empty()
+        {
             let top_clean = &clean_branches[..clean_branches.len().min(opts.max_paired_branches)];
 
             for cb in top_clean {
@@ -1250,106 +1302,75 @@ pub fn optimize_weapon_set_split(
                         continue;
                     }
                     let max_len = avail_other.min(opts.max_branch_size);
-                    let bundles = enumerate_ws_expansion_bundles(
+                    let mut base_snaps_for_check = current_snapshots.clone();
+                    for &ws in &active_sets {
+                        if ws != cb.target_ws && ws != other_ws {
+                            base_snaps_for_check.insert(ws, remove_snaps[&(cb.b_idx, ws)].clone());
+                        }
+                    }
+                    let post_rem_snap = &remove_snaps[&(cb.b_idx, other_ws)];
+                    let deprioritized = deprioritized_expand_targets.entry(other_ws).or_default();
+                    let window_cands = scan_expansion_windows_for_ws(
+                        sup,
                         graph,
+                        keys,
                         &current_spec,
                         &grants,
                         other_ws,
+                        ws_groups[&other_ws],
                         &excluded_set0,
+                        Some(&cb.branch.node_ids),
+                        post_rem_snap,
+                        base_snaps_for_check,
+                        &current_snapshots,
+                        &combat_sets,
                         max_len,
                         opts.max_expansion_candidates_per_set,
-                    );
-                    if bundles.is_empty() {
-                        continue;
-                    }
-
-                    // Exact joint Tier A delta on `other_ws`: remove `cb.branch` AND add `bundle`.
-                    let post_rem_snap = &remove_snaps[&(cb.b_idx, other_ws)];
-                    let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(bundles.len());
-                    let mut chosen_attr_list: Vec<BTreeMap<u32, AttributeChoice>> =
-                        Vec::with_capacity(bundles.len());
-                    for bundle in &bundles {
-                        let (add_nodes, chosen_attrs) = ws_bundle_add_nodes_and_attrs(
-                            graph,
-                            &current_spec,
-                            other_ws,
+                        opts.min_dps_gain_pct,
+                        has_claimed_mana_sustain,
+                        has_claimed_life_sustain,
+                        profile,
+                        floors,
+                        deprioritized,
+                        None,
+                        false,
+                        |bundle, chosen_attributes, priority_score| CandidateMovePlan::PairedSplit {
+                            moved_to_ws: cb.target_ws,
+                            branch: cb.branch.clone(),
+                            added_to_ws: other_ws,
                             bundle,
-                            post_rem_snap,
-                        );
-                        chosen_attr_list.push(chosen_attrs);
-                        overrides.push(DeltaOverride {
-                            remove_nodes: Some(cb.branch.node_ids.clone()),
-                            add_nodes: Some(add_nodes),
-                            weapon_set: Some(other_ws),
-                            main_socket_group: Some(ws_groups[&other_ws]),
-                            use_full_dps: Some(false),
-                            skip_ehp: Some(false),
-                            ..Default::default()
-                        });
-                    }
-
-                    let results = sup.delta(&overrides).with_context(|| {
+                            chosen_attributes,
+                            priority_score,
+                        },
+                    )
+                    .with_context(|| {
                         format!(
                             "paired split (Set0->WS{}, expand WS{}) Tier A delta batch failed",
                             cb.target_ws, other_ws
                         )
                     })?;
-
-                    for ((bundle, chosen_attributes), res) in bundles
-                        .into_iter()
-                        .zip(chosen_attr_list)
-                        .zip(results.iter())
-                    {
-                        let other_snap = WsSnapshot::from_delta(keys, res)?;
-                        let mut next_snaps = current_snapshots.clone();
-                        for &ws in &active_sets {
-                            if ws == other_ws {
-                                next_snaps.insert(ws, other_snap.clone());
-                            } else if ws != cb.target_ws {
-                                next_snaps.insert(ws, remove_snaps[&(cb.b_idx, ws)].clone());
-                            }
-                        }
-                        let swap_check = check_pass5_snapshots(
-                            &next_snaps,
-                            &current_snapshots,
-                            has_claimed_mana_sustain,
-                            has_claimed_life_sustain,
-                            profile,
-                            floors,
-                        );
-                        if !swap_check.safe {
-                            continue;
-                        }
-                        let gain_pct =
-                            combat_dps_gain_pct(&current_snapshots, &next_snaps, &combat_sets);
-                        if gain_pct >= opts.min_dps_gain_pct
-                            && no_combat_set_regressed(
-                                &current_snapshots,
-                                &next_snaps,
-                                &combat_sets,
-                                0.5,
-                            )
-                        {
-                            let cost = bundle.node_ids.len().max(1) as f64;
-                            candidates.push(CandidateMovePlan::PairedSplit {
-                                moved_to_ws: cb.target_ws,
-                                branch: cb.branch.clone(),
-                                added_to_ws: other_ws,
-                                bundle,
-                                chosen_attributes,
-                                priority_score: gain_pct / cost,
-                            });
-                        }
-                    }
+                    candidates.extend(window_cands);
                 }
             }
         }
 
         // -------------------------------------------------------------------
         // 4. Dual Set 0 Split: disjoint zero-loss branches B_a -> WS_a and B_b -> WS_b
-        //    (generalized to >= 2 active weapon sets including 3-WS Duelist, M14)
+        //    (generalized to >= 2 active weapon sets including 3-WS Duelist, M14).
+        //    Only proposed when subsequent rounds can expand into freed WS budget.
         // -------------------------------------------------------------------
-        if candidates.is_empty() && clean_branches.len() >= 2 && active_sets.len() >= 2 {
+        let all_combat_already_at_max_branch_headroom = current_legality.budget.total_points_used
+            < starting_total_points
+            && combat_sets
+                .iter()
+                .all(|&ws| available_ws_points_for_set(budget, ws) >= opts.max_branch_size);
+        if candidates.is_empty()
+            && can_refill_later
+            && consecutive_dual_splits_without_expand < 2
+            && !all_combat_already_at_max_branch_headroom
+            && clean_branches.len() >= 2
+            && active_sets.len() >= 2
+        {
             let dual_pool = &clean_branches[..clean_branches.len().min(opts.max_paired_branches)];
             struct LegalDualPair<'a> {
                 a: &'a CleanBranch,
@@ -1377,7 +1398,16 @@ pub fn optimize_weapon_set_split(
                         &trial_spec,
                         opts.strict_ws_pool,
                     );
-                    if !validate_tree(graph, &trial_spec, &milestone_ctx, &trial_grants).legal {
+                    let trial_legality =
+                        validate_tree(graph, &trial_spec, &milestone_ctx, &trial_grants);
+                    if !trial_legality.legal {
+                        continue;
+                    }
+                    let has_expandable_combat_set = combat_sets.iter().any(|&ws| {
+                        ws_used_for_set(&trial_legality.budget, ws)
+                            < trial_legality.budget.weapon_set_cap
+                    });
+                    if !has_expandable_combat_set {
                         continue;
                     }
                     let extra_sets: Vec<u8> = active_sets
@@ -1429,7 +1459,6 @@ pub fn optimize_weapon_set_split(
                             branch_b: pair.b.branch.clone(),
                             priority_score: gain_pct + 0.01 * freed,
                         });
-                        break;
                     }
                 }
             } else if !eligible_pairs.is_empty() {
@@ -1512,6 +1541,12 @@ pub fn optimize_weapon_set_split(
             }
         }
 
+        if !can_refill_later {
+            candidates.retain(|cand| {
+                projected_total_points_after_plan(graph, budget, cand) >= starting_total_points
+            });
+        }
+
         if candidates.is_empty() {
             break;
         }
@@ -1525,7 +1560,14 @@ pub fn optimize_weapon_set_split(
 
         // Try candidates in ranked order until one passes strict validate_tree + Tier C verification.
         let mut accepted_in_round = false;
+        let mut tried_tier_c_expand_rejects: Vec<(u8, u32)> = Vec::new();
         for cand in candidates.into_iter().take(6) {
+            let expand_key = match &cand {
+                CandidateMovePlan::Expand {
+                    target_ws, bundle, ..
+                } => Some((*target_ws, bundle.target_node_id)),
+                _ => None,
+            };
             let mut trial_spec = current_spec.clone();
             let (moved_to_ws, moved_nodes, sec_ws, sec_nodes, added_to_ws, added_nodes) =
                 match &cand {
@@ -1617,7 +1659,13 @@ pub fn optimize_weapon_set_split(
                 opts.strict_ws_pool,
             );
             let trial_legality = validate_tree(graph, &trial_spec, &milestone_ctx, &trial_grants);
-            if !trial_legality.legal {
+            if !trial_legality.legal
+                || (!can_refill_later
+                    && trial_legality.budget.total_points_used < starting_total_points)
+            {
+                if let Some(ek) = expand_key {
+                    tried_tier_c_expand_rejects.push(ek);
+                }
                 continue;
             }
 
@@ -1641,6 +1689,9 @@ pub fn optimize_weapon_set_split(
             else {
                 // Reload current incumbent so worker stays synchronized.
                 let _ = reload_spec_into_supervisor(sup, &current_spec, &milestone_ctx);
+                if let Some(ek) = expand_key {
+                    tried_tier_c_expand_rejects.push(ek);
+                }
                 continue;
             };
 
@@ -1658,6 +1709,9 @@ pub fn optimize_weapon_set_split(
             });
             if !swap_check.safe || (current_pass5.passed && !new_pass5.passed) || pass4_regressed {
                 let _ = reload_spec_into_supervisor(sup, &current_spec, &milestone_ctx);
+                if let Some(ek) = expand_key {
+                    tried_tier_c_expand_rejects.push(ek);
+                }
                 continue;
             }
 
@@ -1672,6 +1726,9 @@ pub fn optimize_weapon_set_split(
             };
             if !gain_ok {
                 let _ = reload_spec_into_supervisor(sup, &current_spec, &milestone_ctx);
+                if let Some(ek) = expand_key {
+                    tried_tier_c_expand_rejects.push(ek);
+                }
                 continue;
             }
 
@@ -1715,13 +1772,76 @@ pub fn optimize_weapon_set_split(
             current_pass5 = new_pass5;
             current_pass4_passed = new_pass4_passed;
             accepted_in_round = true;
+
+            match kind {
+                WeaponSetMoveKind::ExpandWeaponSet | WeaponSetMoveKind::SplitAndExpand => {
+                    consecutive_dual_splits_without_expand = 0;
+                }
+                WeaponSetMoveKind::DualBranchSplit => {
+                    consecutive_dual_splits_without_expand += 1;
+                }
+                WeaponSetMoveKind::MoveBranchToWeaponSet => {}
+            }
+
+            let total_ok_vs_start =
+                current_legality.budget.total_points_used >= starting_total_points;
+            let dps_vs_ckpt =
+                combat_dps_gain_pct(&checkpoint.snapshots, &current_snapshots, &combat_sets);
+            let no_shed_vs_ckpt = current_legality.budget.total_points_used
+                >= checkpoint.legality.budget.total_points_used;
+            if total_ok_vs_start && ((no_shed_vs_ckpt && dps_vs_ckpt >= -1e-6) || dps_vs_ckpt > 0.0)
+            {
+                checkpoint = SplitCheckpoint {
+                    spec: current_spec.clone(),
+                    legality: current_legality.clone(),
+                    snapshots: current_snapshots.clone(),
+                    pass5: current_pass5.clone(),
+                    accepted_moves_len: accepted_moves.len(),
+                };
+            }
             break;
         }
 
         if !accepted_in_round {
+            if !tried_tier_c_expand_rejects.is_empty() && !tier_c_retried_this_round {
+                for (ws, target_id) in tried_tier_c_expand_rejects {
+                    tier_c_blocked_expand_targets
+                        .entry(ws)
+                        .or_default()
+                        .insert(target_id);
+                    deprioritized_expand_targets
+                        .entry(ws)
+                        .or_default()
+                        .insert(target_id);
+                }
+                tier_c_retried_this_round = true;
+                continue;
+            }
             break;
         }
+        tier_c_blocked_expand_targets.clear();
+        tier_c_retried_this_round = false;
         round += 1;
+    }
+
+    // Never return a tree with fewer total_points_used than it started with (or with a trailing
+    // unrefilled DualBranchSplit that lost points and net DPS vs the last valid checkpoint).
+    let shed_below_start = current_legality.budget.total_points_used < starting_total_points;
+    let trailing_unrefilled_dual = accepted_moves.len() > checkpoint.accepted_moves_len
+        && current_legality.budget.total_points_used
+            < checkpoint.legality.budget.total_points_used
+        && combat_dps_gain_pct(&checkpoint.snapshots, &current_snapshots, &combat_sets) <= 0.0;
+    if shed_below_start || trailing_unrefilled_dual {
+        current_spec = checkpoint.spec;
+        current_legality = checkpoint.legality;
+        current_snapshots = checkpoint.snapshots;
+        current_pass5 = checkpoint.pass5;
+        accepted_moves.truncate(checkpoint.accepted_moves_len);
+        notes.push(
+            "rolled back unrefilled point-shedding weapon-set split moves to preserve passive point budget"
+                .to_string(),
+        );
+        let _ = reload_spec_into_supervisor(sup, &current_spec, &milestone_ctx);
     }
 
     let final_ws_dps: BTreeMap<u8, f64> = current_snapshots
@@ -2040,28 +2160,182 @@ fn add_bundle_to_ws(
     spec.tree.attributes.int.sort_unstable();
 }
 
-fn spec_has_claimed_life_sustain(spec: &BuildSpec, profile: &GuardrailProfile) -> bool {
-    spec.uptime_claims.iter().any(|c| {
-        if c.uptime < profile.config.headline_min_uptime {
-            return false;
+#[allow(clippy::too_many_arguments)]
+fn scan_expansion_windows_for_ws<F>(
+    sup: &mut PobSupervisor,
+    graph: &PassiveGraph,
+    keys: &OutputKeyRegistry,
+    spec: &BuildSpec,
+    grants: &EngineTreeGrants,
+    target_ws: u8,
+    ws_group: usize,
+    excluded_set0: &BTreeSet<u32>,
+    remove_nodes: Option<&[u32]>,
+    base_ws_snap: &WsSnapshot,
+    base_snapshots_for_check: BTreeMap<u8, WsSnapshot>,
+    current_snapshots: &BTreeMap<u8, WsSnapshot>,
+    combat_sets: &[u8],
+    max_len: usize,
+    window_size: usize,
+    min_dps_gain_pct: f64,
+    has_claimed_mana_sustain: bool,
+    has_claimed_life_sustain: bool,
+    profile: &GuardrailProfile,
+    floors: &SurvivabilityFloors,
+    deprioritized_targets: &mut BTreeSet<u32>,
+    blocked_targets: Option<&BTreeSet<u32>>,
+    record_all_rejects_as_deprioritized: bool,
+    mut make_plan: F,
+) -> Result<Vec<CandidateMovePlan>>
+where
+    F: FnMut(WsExpansionBundle, BTreeMap<u32, AttributeChoice>, f64) -> CandidateMovePlan,
+{
+    if max_len == 0 || window_size == 0 {
+        return Ok(Vec::new());
+    }
+    let mut bundles = enumerate_all_ws_expansion_bundles(
+        graph,
+        spec,
+        grants,
+        target_ws,
+        excluded_set0,
+        max_len,
+    );
+    if let Some(blocked) = blocked_targets {
+        bundles.retain(|b| !blocked.contains(&b.target_node_id));
+    }
+    if bundles.is_empty() {
+        return Ok(Vec::new());
+    }
+    order_expansion_bundles_for_ws(&mut bundles, Some(deprioritized_targets));
+
+    for window in bundles.chunks(window_size) {
+        let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(window.len());
+        let mut chosen_attr_list: Vec<BTreeMap<u32, AttributeChoice>> =
+            Vec::with_capacity(window.len());
+        for b in window {
+            let (add_nodes, chosen_attrs) =
+                ws_bundle_add_nodes_and_attrs(graph, spec, target_ws, b, base_ws_snap);
+            chosen_attr_list.push(chosen_attrs);
+            overrides.push(DeltaOverride {
+                remove_nodes: remove_nodes.map(ToOwned::to_owned),
+                add_nodes: Some(add_nodes),
+                weapon_set: Some(target_ws),
+                main_socket_group: Some(ws_group),
+                use_full_dps: Some(false),
+                skip_ehp: Some(false),
+                ..Default::default()
+            });
         }
-        let v = c.var.trim().to_ascii_lowercase();
-        if v.starts_with("multiplier") {
-            return false;
+
+        let results = sup.delta(&overrides)?;
+        let mut window_valid: Vec<CandidateMovePlan> = Vec::new();
+        for ((bundle, chosen_attributes), res) in window
+            .iter()
+            .cloned()
+            .zip(chosen_attr_list)
+            .zip(results.iter())
+        {
+            let cand_snap = WsSnapshot::from_delta(keys, res)?;
+            let no_ws_dps_gain = cand_snap.combined_dps <= base_ws_snap.combined_dps + 1e-9;
+            let mut next_snaps = base_snapshots_for_check.clone();
+            next_snaps.insert(target_ws, cand_snap);
+            let swap_check = check_pass5_snapshots(
+                &next_snaps,
+                current_snapshots,
+                has_claimed_mana_sustain,
+                has_claimed_life_sustain,
+                profile,
+                floors,
+            );
+            let gain_pct = combat_dps_gain_pct(current_snapshots, &next_snaps, combat_sets);
+            if swap_check.safe
+                && gain_pct >= min_dps_gain_pct
+                && no_combat_set_regressed(current_snapshots, &next_snaps, combat_sets, 0.5)
+            {
+                deprioritized_targets.remove(&bundle.target_node_id);
+                let per_point = gain_pct / (bundle.node_ids.len().max(1) as f64);
+                window_valid.push(make_plan(bundle, chosen_attributes, per_point));
+            } else if record_all_rejects_as_deprioritized || no_ws_dps_gain {
+                deprioritized_targets.insert(bundle.target_node_id);
+            }
         }
-        if spec.items.iter().any(|it| {
-            it.key.eq_ignore_ascii_case(&c.source.id)
-                && it.raw.to_ascii_lowercase().contains("life flask")
-        }) {
-            return true;
+
+        if !window_valid.is_empty() {
+            return Ok(window_valid);
         }
-        v.contains("liferecov")
-            || v.contains("liferegen")
-            || v.contains("lifeleech")
-            || v.contains("lifeflask")
-            || v.contains("lifeonkill")
-            || v.contains("lifeonhit")
-    })
+    }
+
+    Ok(Vec::new())
+}
+
+fn non_free_node_count(graph: &PassiveGraph, node_ids: &[u32]) -> u32 {
+    node_ids
+        .iter()
+        .filter(|&&nid| {
+            graph
+                .node(nid)
+                .is_some_and(|n| !n.is_free && !n.is_start_node())
+        })
+        .count() as u32
+}
+
+fn projected_total_points_after_plan(
+    graph: &PassiveGraph,
+    budget: &crate::tree::PointBudgetSummary,
+    plan: &CandidateMovePlan,
+) -> u32 {
+    let mut main = budget.main_set0_used;
+    let mut w1 = budget.weapon_set_1_used;
+    let mut w2 = budget.weapon_set_2_used;
+    let mut w3 = budget.weapon_set_3_used;
+    let mut add_to_ws = |ws: u8, n: u32| match ws {
+        1 => w1 += n,
+        2 => w2 += n,
+        3 => w3 += n,
+        _ => {}
+    };
+    match plan {
+        CandidateMovePlan::Expand {
+            target_ws, bundle, ..
+        } => {
+            add_to_ws(*target_ws, non_free_node_count(graph, &bundle.node_ids));
+        }
+        CandidateMovePlan::PureMove {
+            target_ws, branch, ..
+        } => {
+            let moved = non_free_node_count(graph, &branch.node_ids);
+            main = main.saturating_sub(moved);
+            add_to_ws(*target_ws, moved);
+        }
+        CandidateMovePlan::PairedSplit {
+            moved_to_ws,
+            branch,
+            added_to_ws,
+            bundle,
+            ..
+        } => {
+            let moved = non_free_node_count(graph, &branch.node_ids);
+            let added = non_free_node_count(graph, &bundle.node_ids);
+            main = main.saturating_sub(moved);
+            add_to_ws(*moved_to_ws, moved);
+            add_to_ws(*added_to_ws, added);
+        }
+        CandidateMovePlan::DualSplit {
+            ws_a,
+            branch_a,
+            ws_b,
+            branch_b,
+            ..
+        } => {
+            let moved_a = non_free_node_count(graph, &branch_a.node_ids);
+            let moved_b = non_free_node_count(graph, &branch_b.node_ids);
+            main = main.saturating_sub(moved_a + moved_b);
+            add_to_ws(*ws_a, moved_a);
+            add_to_ws(*ws_b, moved_b);
+        }
+    }
+    main + w1.max(w2).max(w3)
 }
 
 fn check_pass5_snapshots(
@@ -2274,5 +2548,158 @@ fn round_metric(v: f64) -> f64 {
         (v * 1000.0).round() / 1000.0
     } else {
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::tree::PointBudgetSummary;
+
+    #[test]
+    fn expansion_bundle_ordering_deprioritizes_rejected_targets_without_dropping_them() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let paths = WorkspacePaths::discover(Some(&root)).expect("discover workspace paths");
+        let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+        let spec = BuildSpec::from_file(
+            &root.join("tests/fixtures/regress/shadow_infiltrator_endgame.toml"),
+        )
+        .expect("load shadow fixture");
+        let grants = EngineTreeGrants::infer_from_tree(&graph, &spec);
+        let empty_excl = BTreeSet::new();
+
+        assert!(
+            enumerate_ws_expansion_bundles(&graph, &spec, &grants, 1, &empty_excl, 4, 0)
+                .is_empty()
+        );
+
+        let all_bundles =
+            enumerate_all_ws_expansion_bundles(&graph, &spec, &grants, 1, &empty_excl, 4);
+        assert!(
+            all_bundles.len() > 16,
+            "expected >16 reachable expansion bundles for Shadow fixture, got {}",
+            all_bundles.len()
+        );
+
+        let window0 =
+            enumerate_ws_expansion_bundles(&graph, &spec, &grants, 1, &empty_excl, 4, 8);
+        assert_eq!(window0.len(), 8);
+        assert_eq!(window0, all_bundles[..8]);
+
+        let deprioritized: BTreeSet<u32> = window0.iter().map(|b| b.target_node_id).collect();
+        let mut reordered = all_bundles.clone();
+        order_expansion_bundles_for_ws(&mut reordered, Some(&deprioritized));
+
+        assert_eq!(reordered.len(), all_bundles.len());
+        assert_eq!(reordered[..8], all_bundles[8..16]);
+        let tail_start = reordered.len() - 8;
+        assert_eq!(reordered[tail_start..], all_bundles[..8]);
+    }
+
+    #[test]
+    fn projected_total_points_after_plan_tracks_shedding_and_refill_exactly() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let paths = WorkspacePaths::discover(Some(&root)).expect("discover workspace paths");
+        let graph = PassiveGraph::load_from_workspace(&paths).expect("load PassiveGraph");
+        let spec = BuildSpec::from_file(
+            &root.join("tests/fixtures/regress/shadow_infiltrator_endgame.toml"),
+        )
+        .expect("load shadow fixture");
+        let grants = EngineTreeGrants::infer_from_tree(&graph, &spec);
+        let ws1_branches = enumerate_set0_leaf_branches(&graph, &spec, &grants, 1, 3, true);
+        let ws2_branches = enumerate_set0_leaf_branches(&graph, &spec, &grants, 2, 3, true);
+        let branch_a = ws1_branches.first().expect("ws1 branch").clone();
+        let branch_b = ws2_branches
+            .iter()
+            .find(|b| b.node_ids.iter().all(|id| !branch_a.node_ids.contains(id)))
+            .expect("disjoint ws2 branch")
+            .clone();
+        let bundle = enumerate_ws_expansion_bundles(
+            &graph,
+            &spec,
+            &grants,
+            1,
+            &BTreeSet::new(),
+            4,
+            1,
+        )
+        .into_iter()
+        .next()
+        .expect("expansion bundle");
+
+        let a_len = non_free_node_count(&graph, &branch_a.node_ids);
+        let b_len = non_free_node_count(&graph, &branch_b.node_ids);
+        let exp_len = non_free_node_count(&graph, &bundle.node_ids);
+
+        let balanced_budget = PointBudgetSummary {
+            main_set0_used: 112,
+            weapon_set_1_used: 3,
+            weapon_set_2_used: 3,
+            max_weapon_set_used: 3,
+            total_points_used: 115,
+            total_points_cap: 115,
+            ..Default::default()
+        };
+
+        let dual_proj = projected_total_points_after_plan(
+            &graph,
+            &balanced_budget,
+            &CandidateMovePlan::DualSplit {
+                ws_a: 1,
+                branch_a: branch_a.clone(),
+                ws_b: 2,
+                branch_b: branch_b.clone(),
+                priority_score: 0.0,
+            },
+        );
+        assert_eq!(dual_proj, 115 - a_len.min(b_len));
+
+        let expand_proj = projected_total_points_after_plan(
+            &graph,
+            &balanced_budget,
+            &CandidateMovePlan::Expand {
+                target_ws: 1,
+                bundle: bundle.clone(),
+                chosen_attributes: BTreeMap::new(),
+                priority_score: 1.0,
+            },
+        );
+        assert_eq!(expand_proj, 115 + exp_len);
+
+        let asymmetric_budget = PointBudgetSummary {
+            main_set0_used: 112,
+            weapon_set_1_used: 3,
+            weapon_set_2_used: 0,
+            max_weapon_set_used: 3,
+            total_points_used: 115,
+            total_points_cap: 115,
+            ..Default::default()
+        };
+        let pure_move_proj = projected_total_points_after_plan(
+            &graph,
+            &asymmetric_budget,
+            &CandidateMovePlan::PureMove {
+                target_ws: 2,
+                branch: branch_b.clone(),
+                priority_score: 1.0,
+            },
+        );
+        assert_eq!(pure_move_proj, (112 - b_len) + 3u32.max(b_len));
+
+        let paired_proj = projected_total_points_after_plan(
+            &graph,
+            &balanced_budget,
+            &CandidateMovePlan::PairedSplit {
+                moved_to_ws: 2,
+                branch: branch_b,
+                added_to_ws: 1,
+                bundle,
+                chosen_attributes: BTreeMap::new(),
+                priority_score: 1.0,
+            },
+        );
+        assert_eq!(paired_proj, (112 - b_len) + (3 + exp_len).max(3 + b_len));
     }
 }
