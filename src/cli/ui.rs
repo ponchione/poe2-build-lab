@@ -1,0 +1,141 @@
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::Args;
+use serde_json::json;
+
+use crate::character::{get_active_character, set_active_character};
+use crate::config::WorkspacePaths;
+use crate::ui::{
+    AppState, export_standalone_html, open_in_browser, spawn_ui_server, wait_for_shutdown_signal,
+};
+
+#[derive(Debug, Args)]
+pub struct UiArgs {
+    /// Loopback TCP port on 127.0.0.1 (pass 0 for an ephemeral OS port)
+    #[arg(long, default_value_t = 3737)]
+    pub port: u16,
+
+    /// Character profile slug to focus in the UI (or embed first in --export-html)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
+
+    /// Open http://127.0.0.1:<port> in the default browser (WSL2 or Linux)
+    #[arg(long)]
+    pub open: bool,
+
+    /// Export a single self-contained offline HTML snapshot (file:// compatible) and exit
+    #[arg(long = "export-html")]
+    pub export_html: Option<PathBuf>,
+
+    /// Timeout in seconds waiting for worker boot
+    #[arg(long, default_value_t = 30)]
+    pub boot_timeout_secs: u64,
+
+    /// Timeout in seconds per worker RPC request
+    #[arg(long, default_value_t = 30)]
+    pub request_timeout_secs: u64,
+}
+
+pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<ExitCode> {
+    let boot_timeout = Duration::from_secs(args.boot_timeout_secs.max(1));
+    let request_timeout = Duration::from_secs(args.request_timeout_secs.max(1));
+
+    if let Some(export_path) = args.export_html {
+        let state = AppState::initialize(paths.clone(), boot_timeout, request_timeout)?;
+        let report = export_standalone_html(&state, &export_path, args.char_slug.as_deref())?;
+        shutdown_state(state);
+
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!(
+                "Exported offline UI snapshot: {} ({} bytes, {} character(s), active={})",
+                report.output_path,
+                report.bytes,
+                report.characters_embedded,
+                report.active_slug.as_deref().unwrap_or("none")
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Some(slug) = args.char_slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        set_active_character(paths, slug)?;
+    }
+
+    let state = Arc::new(AppState::initialize(
+        paths.clone(),
+        boot_timeout,
+        request_timeout,
+    )?);
+    let active_character = get_active_character(paths)?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let server_result: Result<()> = runtime.block_on(async {
+        let handle = spawn_ui_server(Arc::clone(&state), args.port).await?;
+        let url = handle.base_url();
+        let bound_port = handle.addr.port();
+
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "status": "listening",
+                    "url": url,
+                    "port": bound_port,
+                    "active_character": active_character,
+                }))?
+            );
+        } else {
+            println!("poe2lab ui listening on {url}");
+            if let Some(active) = active_character.as_deref() {
+                println!("active character: {active}");
+            }
+            println!("Press Ctrl+C to stop.");
+        }
+        let _ = io::stdout().flush();
+
+        if args.open {
+            match open_in_browser(&url) {
+                Ok(launcher) => {
+                    if !json_output {
+                        println!("opened browser via {launcher}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("warning: could not launch browser automatically: {err}");
+                }
+            }
+        }
+
+        wait_for_shutdown_signal().await;
+        handle.shutdown().await?;
+        Ok(())
+    });
+
+    shutdown_arc_state(state);
+    server_result?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn shutdown_arc_state(state: Arc<AppState>) {
+    if let Ok(owned) = Arc::try_unwrap(state) {
+        shutdown_state(owned);
+    }
+}
+
+fn shutdown_state(state: AppState) {
+    if let Ok(sup_mutex) = Arc::try_unwrap(state.supervisor)
+        && let Ok(sup) = sup_mutex.into_inner()
+    {
+        let _ = sup.shutdown();
+    }
+}

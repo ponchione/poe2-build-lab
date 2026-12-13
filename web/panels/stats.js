@@ -113,9 +113,9 @@ export function mountStatsPanel(container) {
             p1.passed,
             `${p1.total_passives} passives · ${p1.total_items} items · ${p1.total_gems} gems`,
             `
-              ${p1.passive_issues?.length ? `<div class="subhead">Passive Coverage Issues (${p1.passive_issues.length})</div><ul class="compact-list">${p1.passive_issues.map((x) => `<li>${escapeHtml(x.name || `#${x.node_id}`)}: ${escapeHtml((x.unparsed || x.partial || []).join(', '))}</li>`).join('')}</ul>` : '<div class="panel-muted">All allocated passives parsed cleanly.</div>'}
-              ${p1.item_issues?.length ? `<div class="subhead">Item Coverage Issues (${p1.item_issues.length})</div><ul class="compact-list">${p1.item_issues.map((x) => `<li>${escapeHtml(x.slot || x.name)}: ${escapeHtml((x.unparsed || []).join(', '))}</li>`).join('')}</ul>` : ''}
-              ${p1.gem_issues?.length ? `<div class="subhead">Gem Coverage Issues (${p1.gem_issues.length})</div><ul class="compact-list">${p1.gem_issues.map((x) => `<li>${escapeHtml(x.name)}: ${escapeHtml((x.unsupported_lines || []).join(', '))}</li>`).join('')}</ul>` : ''}
+              ${p1.passive_issues?.length ? `<div class="subhead">Passive Coverage Issues (${p1.passive_issues.length})</div><ul class="compact-list">${p1.passive_issues.map((x) => `<li>${escapeHtml(x.name || `#${x.node_id}`)}: ${escapeHtml([...(x.unparsed_lines || x.unparsed || []), ...(x.partial_lines || x.partial || [])].join(', '))}</li>`).join('')}</ul>` : '<div class="panel-muted">All allocated passives parsed cleanly.</div>'}
+              ${p1.item_issues?.length ? `<div class="subhead">Item Coverage Issues (${p1.item_issues.length})</div><ul class="compact-list">${p1.item_issues.map((x) => `<li>${escapeHtml(x.slot || x.name)}: ${escapeHtml([...(x.unparsed_lines || x.unparsed || []), ...(x.partial_lines || x.partial || [])].join(', '))}</li>`).join('')}</ul>` : ''}
+              ${p1.gem_issues?.length ? `<div class="subhead">Gem Coverage Issues (${p1.gem_issues.length})</div><ul class="compact-list">${p1.gem_issues.map((x) => `<li>${escapeHtml(x.name)}: ${escapeHtml((x.unsupported_lines || []).map((u) => (typeof u === 'string' ? u : (u?.line || u?.stat || ''))).filter(Boolean).join(', '))}</li>`).join('')}</ul>` : ''}
             `,
             p1.engine_unverified ? `<span class="badge badge-bad">UNVERIFIED</span>` : ''
           )
