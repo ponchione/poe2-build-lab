@@ -14,9 +14,9 @@ use tokio::sync::oneshot;
 use tower_http::services::ServeDir;
 
 use super::api::{
-    AppState, get_characters, get_health, get_overview, get_search, get_synergy,
-    get_tree_geometry, patch_character, post_active_character, post_character, post_death_log,
-    post_eval_preview, post_export, post_item_eval, post_sensitivity, post_supports, post_tree_save,
+    AppState, get_characters, get_health, get_overview, get_search, get_synergy, get_tree_geometry,
+    patch_character, post_active_character, post_character, post_death_log, post_eval_preview,
+    post_export, post_item_eval, post_sensitivity, post_supports, post_tree_save,
 };
 
 /// Handle to a running loopback `poe2lab ui` HTTP server (`127.0.0.1:<port>`).
@@ -35,9 +35,7 @@ impl UiServerHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        self.task
-            .await
-            .context("UI server task panicked")??;
+        self.task.await.context("UI server task panicked")??;
         Ok(())
     }
 }
@@ -62,10 +60,13 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/synergy", get(get_synergy))
         .fallback(api_not_found);
 
+    let tree_assets_dir = state.paths.skilltree_dir().join("assets");
+    let tree_assets_service = ServeDir::new(tree_assets_dir);
     let static_service = ServeDir::new(web_dir);
 
     Router::new()
         .nest("/api", api_router)
+        .nest_service("/tree-assets", tree_assets_service)
         .fallback_service(static_service)
         .layer(middleware::from_fn(normalize_static_mime_types))
         .with_state(state)
@@ -100,6 +101,8 @@ async fn normalize_static_mime_types(req: Request, next: Next) -> Response {
         Some("application/javascript; charset=utf-8")
     } else if path.ends_with(".json") {
         Some("application/json; charset=utf-8")
+    } else if path.ends_with(".webp") {
+        Some("image/webp")
     } else {
         None
     };
@@ -107,6 +110,12 @@ async fn normalize_static_mime_types(req: Request, next: Next) -> Response {
     if let Some(ct) = desired_ct {
         res.headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    }
+    if path.starts_with("/tree-assets/") {
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
     }
     res
 }

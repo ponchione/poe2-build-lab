@@ -38,7 +38,8 @@ fn create_temp_workspace() -> (TempDir, WorkspacePaths) {
     ] {
         let src = root.join(entry);
         let dst = dir.path().join(entry);
-        symlink(&src, &dst).unwrap_or_else(|e| panic!("symlink {} -> {}: {e}", dst.display(), src.display()));
+        symlink(&src, &dst)
+            .unwrap_or_else(|e| panic!("symlink {} -> {}: {e}", dst.display(), src.display()));
     }
     fs::create_dir_all(dir.path().join("builds")).expect("create empty builds dir");
 
@@ -97,7 +98,9 @@ fn http_request(
     }
     req.push_str("\r\n");
 
-    stream.write_all(req.as_bytes()).expect("write request head");
+    stream
+        .write_all(req.as_bytes())
+        .expect("write request head");
     if !body_bytes.is_empty() {
         stream.write_all(&body_bytes).expect("write request body");
     }
@@ -109,7 +112,12 @@ fn http_request(
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .unwrap_or_else(|| panic!("malformed HTTP response: {:?}", String::from_utf8_lossy(&raw)));
+        .unwrap_or_else(|| {
+            panic!(
+                "malformed HTTP response: {:?}",
+                String::from_utf8_lossy(&raw)
+            )
+        });
     let head_str = std::str::from_utf8(&raw[..sep]).expect("UTF-8 headers");
     let raw_body = &raw[sep + 4..];
 
@@ -188,8 +196,12 @@ fn full_ui_server_e2e_workflow() {
         .expect("tokio runtime");
 
     let state = Arc::new(
-        AppState::initialize(paths.clone(), Duration::from_secs(30), Duration::from_secs(30))
-            .expect("initialize UI AppState"),
+        AppState::initialize(
+            paths.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .expect("initialize UI AppState"),
     );
 
     let handle = rt
@@ -208,7 +220,11 @@ fn full_ui_server_e2e_workflow() {
             .get("content-type")
             .is_some_and(|v| v.starts_with("text/html"))
     );
-    assert!(index_resp.text().contains(r#"<script type="module" src="app.js"></script>"#));
+    assert!(
+        index_resp
+            .text()
+            .contains(r#"<script type="module" src="app.js"></script>"#)
+    );
 
     let css_resp = http_request(addr, "GET", "/styles.css", None);
     assert_eq!(css_resp.status, 200);
@@ -231,6 +247,26 @@ fn full_ui_server_e2e_workflow() {
             js_resp.headers
         );
     }
+
+    let frame_json_resp = http_request(addr, "GET", "/tree-assets/frame.json", None);
+    assert_eq!(frame_json_resp.status, 200);
+    assert!(
+        frame_json_resp
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.starts_with("application/json"))
+    );
+    assert!(frame_json_resp.json()["frames"]["frame:KeystoneFrameAllocated"].is_object());
+
+    let skills_webp_resp = http_request(addr, "GET", "/tree-assets/skills.webp", None);
+    assert_eq!(skills_webp_resp.status, 200);
+    assert!(
+        skills_webp_resp
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v == "image/webp")
+    );
+    assert!(skills_webp_resp.body.starts_with(b"RIFF"));
 
     let api_404 = http_request(addr, "GET", "/api/does-not-exist", None);
     assert_eq!(api_404.status, 404);
@@ -370,15 +406,15 @@ fn full_ui_server_e2e_workflow() {
             < geom_witch["bounds"]["max_y"].as_f64().unwrap()
     );
     assert!(
-        witch_edges
-            .iter()
-            .any(|e| e["orbit"].as_i64().unwrap() > 0 && e["orbit_x"].is_f64() && e["orbit_y"].is_f64()),
+        witch_edges.iter().any(|e| e["orbit"].as_i64().unwrap() > 0
+            && e["orbit_x"].is_f64()
+            && e["orbit_y"].is_f64()),
         "expected curved orbital edges with orbit_x/orbit_y"
     );
     assert!(
-        witch_edges
-            .iter()
-            .any(|e| e["orbit"].as_i64().unwrap() == 0 && e["orbit_x"].is_null() && e["orbit_y"].is_null()),
+        witch_edges.iter().any(|e| e["orbit"].as_i64().unwrap() == 0
+            && e["orbit_x"].is_null()
+            && e["orbit_y"].is_null()),
         "expected straight edges with null orbit_x/orbit_y"
     );
     assert!(
@@ -386,10 +422,9 @@ fn full_ui_server_e2e_workflow() {
         "expected full coverage nodes from data/poe2.db"
     );
     assert!(
-        witch_nodes.iter().all(|n| matches!(
-            n["coverage"].as_str(),
-            Some("full" | "partial" | "none")
-        )),
+        witch_nodes
+            .iter()
+            .all(|n| matches!(n["coverage"].as_str(), Some("full" | "partial" | "none"))),
         "every node coverage must be full|partial|none"
     );
     assert!(
@@ -398,6 +433,26 @@ fn full_ui_server_e2e_workflow() {
             .any(|n| n["kind"] == "notable" && !n["anoint_recipe"].as_array().unwrap().is_empty()),
         "expected anointed notable with oil recipe from data/poe2.db"
     );
+    assert!(
+        witch_nodes.iter().filter(|n| n["icon"].is_string()).count() >= 4900,
+        "expected resolved node icons on Witch geometry"
+    );
+    assert_eq!(
+        geom_witch["backgrounds"]["center"]["atlas"],
+        "background-witch"
+    );
+    assert_eq!(
+        geom_witch["backgrounds"]["center"]["frame_key"],
+        "classWitch:Class2"
+    );
+    assert!(
+        geom_witch["backgrounds"]["ascendancies"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 20
+    );
+    assert_eq!(geom_witch["decorations"].as_array().unwrap().len(), 435);
 
     let geom_shadow_resp = http_request(
         addr,
@@ -441,9 +496,15 @@ fn full_ui_server_e2e_workflow() {
     let full_dps = overview["eval"]["headline"]["full_dps"].as_f64().unwrap();
     let life = overview["eval"]["headline"]["life"].as_f64().unwrap();
     let total_ehp = overview["eval"]["headline"]["total_ehp"].as_f64().unwrap();
-    assert!(full_dps > 100.0, "expected real non-zero full_dps={full_dps}");
+    assert!(
+        full_dps > 100.0,
+        "expected real non-zero full_dps={full_dps}"
+    );
     assert!(life > 100.0, "expected real non-zero life={life}");
-    assert!(total_ehp > 100.0, "expected real non-zero total_ehp={total_ehp}");
+    assert!(
+        total_ehp > 100.0,
+        "expected real non-zero total_ehp={total_ehp}"
+    );
     assert!(overview["audit"]["pass1_coverage"].is_object());
     assert!(overview["audit"]["pass6_playability"].is_object());
     assert_eq!(overview["staged_milestones"].as_array().unwrap().len(), 5);
@@ -502,10 +563,7 @@ fn full_ui_server_e2e_workflow() {
             !allocated_all.contains(cand)
                 && shadow_node_map.get(cand).is_some_and(|n| {
                     n["ascendancy_id"].is_null()
-                        && matches!(
-                            n["kind"].as_str(),
-                            Some("attribute" | "small" | "notable")
-                        )
+                        && matches!(n["kind"].as_str(), Some("attribute" | "small" | "notable"))
                         && n["unlock_constraints"].as_array().unwrap().is_empty()
                 })
         })
@@ -604,8 +662,12 @@ fn full_ui_server_e2e_workflow() {
         )
         .expect("direct evaluate")
     };
-    let expected_dps_delta =
-        direct_eval.outputs.get("FullDPS").and_then(|v| v.as_f64()).unwrap_or(0.0) - full_dps;
+    let expected_dps_delta = direct_eval
+        .outputs
+        .get("FullDPS")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0)
+        - full_dps;
     let preview_dps_delta = lp_json["deltas"]["full_dps"].as_f64().unwrap();
     assert!(
         (preview_dps_delta - expected_dps_delta).abs() <= 1.0,
@@ -734,14 +796,20 @@ fn full_ui_server_e2e_workflow() {
     fs::write(&live_path, toml::to_string_pretty(&live_spec).unwrap()).unwrap();
     let overview_with_diff =
         http_request(addr, "GET", "/api/characters/shadow-endgame/overview", None).json();
-    assert!(overview_with_diff["live_tree_diff"]["only_in_planned"]
-        .as_array()
-        .unwrap()
-        .contains(&json!(candidate_node)));
+    assert!(
+        overview_with_diff["live_tree_diff"]["only_in_planned"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(candidate_node))
+    );
 
     // 8. /api/characters/:slug/item-eval & loot_evals.jsonl persistence
-    let helmet_raw = fs::read_to_string(paths.root.join("tests/fixtures/items/rare_helmet_upgrade.txt"))
-        .expect("read rare_helmet_upgrade.txt");
+    let helmet_raw = fs::read_to_string(
+        paths
+            .root
+            .join("tests/fixtures/items/rare_helmet_upgrade.txt"),
+    )
+    .expect("read rare_helmet_upgrade.txt");
     let item_eval = http_request(
         addr,
         "POST",
@@ -808,7 +876,12 @@ fn full_ui_server_e2e_workflow() {
     );
     assert_eq!(death_resp.status, 200, "body={}", death_resp.text());
     let death_json = death_resp.json();
-    assert!(!death_json["entry"]["implicated_floors"].as_array().unwrap().is_empty());
+    assert!(
+        !death_json["entry"]["implicated_floors"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let ov_after_copilot =
         http_request(addr, "GET", "/api/characters/shadow-endgame/overview", None).json();
@@ -816,7 +889,12 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(ov_after_copilot["loot_evals"].as_array().unwrap().len(), 1);
 
     // 12. /api/search & /api/synergy
-    let search_resp = http_request(addr, "GET", "/api/search?q=Bonestorm&kind=gem&limit=10", None);
+    let search_resp = http_request(
+        addr,
+        "GET",
+        "/api/search?q=Bonestorm&kind=gem&limit=10",
+        None,
+    );
     assert_eq!(search_resp.status, 200, "body={}", search_resp.text());
     let search_json = search_resp.json();
     assert!(!search_json["hits"].as_array().unwrap().is_empty());
@@ -863,7 +941,33 @@ fn full_ui_server_e2e_workflow() {
     assert!(html_content.contains(r"updated note \u003c/script\u003e safe"));
 
     let scripts = extract_inline_scripts(&html_content);
-    assert_eq!(scripts.len(), 2, "expected bootstrap + bundled JS <script> blocks");
+    assert_eq!(
+        scripts.len(),
+        2,
+        "expected bootstrap + bundled JS <script> blocks"
+    );
+    let bootstrap_json_str = scripts[0]
+        .strip_prefix("window.__POE2LAB_BOOTSTRAP__ = ")
+        .and_then(|s| s.strip_suffix(';'))
+        .expect("extract offline bootstrap JSON");
+    let bootstrap_val: Value =
+        serde_json::from_str(bootstrap_json_str).expect("parse offline bootstrap JSON");
+    assert!(
+        bootstrap_val["tree_assets"]["images"]["skills"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/webp;base64,"))
+    );
+    assert!(
+        bootstrap_val["tree_assets"]["images"]["background-shadow"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/webp;base64,"))
+    );
+    assert!(
+        bootstrap_val["tree_assets"]["images"]["background-witch"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/webp;base64,"))
+    );
+    assert!(bootstrap_val["tree_assets"]["manifests"]["frame"]["frames"].is_object());
 
     let bundle_check_path = tempdir.path().join("bundle_check.js");
     fs::write(&bundle_check_path, &scripts[1]).expect("write bundle_check.js");

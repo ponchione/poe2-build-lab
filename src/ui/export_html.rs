@@ -11,10 +11,13 @@ use crate::config::WorkspacePaths;
 
 use super::api::{AppState, OverviewResponse, compute_overview_sync};
 use super::geometry::TreeGeometryResponse;
+use super::tree_assets::{OfflineTreeAssets, load_offline_tree_assets};
 
 const MODULE_ORDER: &[&str] = &[
     "core.js",
     "api.js",
+    "tree-sprite-spec.js",
+    "tree-sprites.js",
     "tree-canvas.js",
     "panels/header.js",
     "panels/stats.js",
@@ -35,6 +38,8 @@ pub struct OfflineBootstrapPayload {
     pub overview: Option<OverviewResponse>,
     pub geometries: BTreeMap<String, TreeGeometryResponse>,
     pub overviews: BTreeMap<String, OverviewResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_assets: Option<OfflineTreeAssets>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -260,6 +265,9 @@ pub fn export_standalone_html(
             geometries.get(&key).cloned()
         });
 
+    let class_names: Vec<&str> = characters.iter().map(|c| c.class.as_str()).collect();
+    let tree_assets = load_offline_tree_assets(&state.paths, &class_names)?;
+
     let bootstrap = OfflineBootstrapPayload {
         offline: true,
         pob2_rev: state.upstream.pob2_rev.clone(),
@@ -270,6 +278,7 @@ pub fn export_standalone_html(
         overview: primary_overview,
         geometries,
         overviews,
+        tree_assets,
     };
 
     let html = render_standalone_html(&state.paths, &bootstrap)?;

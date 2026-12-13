@@ -1,14 +1,15 @@
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::config::WorkspacePaths;
 use crate::db::{CoverageStatusCounts, IndexDb, skilltree_data_path};
 use crate::tree::{PassiveGraph, PassiveNode};
+
+use super::tree_assets::{TreeBackgrounds, TreeDecoration, TreeVisualCatalog};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TreeBounds {
@@ -23,6 +24,8 @@ pub struct GeometryVariantEffect {
     pub effect_id: u32,
     pub name: String,
     pub stats: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,6 +42,14 @@ pub struct GeometryNode {
     pub anoint_recipe: Vec<String>,
     pub coverage: String,
     pub variant_effects: Vec<GeometryVariantEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_blighted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_oracle: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,13 +71,10 @@ pub struct TreeGeometryResponse {
     pub bounds: TreeBounds,
     pub nodes: Vec<GeometryNode>,
     pub edges: Vec<GeometryEdge>,
-}
-
-#[derive(Debug, Clone)]
-struct RawEdgeConnection {
-    orbit: i32,
-    orbit_x: Option<f64>,
-    orbit_y: Option<f64>,
+    #[serde(default)]
+    pub backgrounds: TreeBackgrounds,
+    #[serde(default)]
+    pub decorations: Vec<TreeDecoration>,
 }
 
 /// Cached extractor turning `vendor/poe2-skilltree-export/data.json` + [`PassiveGraph`] +
@@ -74,6 +82,7 @@ struct RawEdgeConnection {
 pub struct TreeGeometryCache {
     tree_version: String,
     edges: Vec<GeometryEdge>,
+    visuals: TreeVisualCatalog,
     coverage_by_node_scope: HashMap<(u32, String), String>,
     recipes_by_node: HashMap<u32, Vec<String>>,
     cache: RwLock<HashMap<(String, String), Arc<TreeGeometryResponse>>>,
@@ -84,49 +93,12 @@ impl TreeGeometryCache {
     /// `data/poe2.db`, precomputing the 5,695 cleaned undirected edges from `graph`.
     pub fn load(paths: &WorkspacePaths, graph: &PassiveGraph, db: &IndexDb) -> Result<Self> {
         let data_path = skilltree_data_path(paths);
-        let bytes = fs::read(&data_path)
-            .with_context(|| format!("failed to read passive tree data {}", data_path.display()))?;
-        let raw: RawGeometryExport = serde_json::from_slice(&bytes)
-            .with_context(|| format!("failed to parse passive tree data {}", data_path.display()))?;
-
-        let mut conn_by_pair: HashMap<(u32, u32), RawEdgeConnection> = HashMap::new();
-        for (key, node) in &raw.nodes {
-            if key == "root" || node.id.is_none() || node.is_mastery {
-                continue;
-            }
-            let Ok(from_id) = key.parse::<u32>() else {
-                continue;
-            };
-            if graph.node(from_id).is_none() {
-                continue;
-            }
-            for conn in &node.connections {
-                let Some(to_id) = conn.to.as_u32() else {
-                    continue;
-                };
-                if to_id == from_id || graph.node(to_id).is_none_or(|n| n.is_mastery) {
-                    continue;
-                }
-                let pair = (from_id.min(to_id), from_id.max(to_id));
-                let parsed = RawEdgeConnection {
-                    orbit: conn.orbit.unwrap_or(0),
-                    orbit_x: conn.orbit_x,
-                    orbit_y: conn.orbit_y,
-                };
-                // Prefer entries carrying explicit orbit center coordinates if duplicates ever exist.
-                match conn_by_pair.get(&pair) {
-                    Some(existing) if existing.orbit_x.is_some() && parsed.orbit_x.is_none() => {}
-                    _ => {
-                        conn_by_pair.insert(pair, parsed);
-                    }
-                }
-            }
-        }
+        let visuals = TreeVisualCatalog::load_from_data_json(&data_path, graph)?;
 
         let mut edges = Vec::with_capacity(graph.edge_count());
         for &(from, to) in graph.edges() {
             let pair = (from.min(to), from.max(to));
-            if let Some(conn) = conn_by_pair.get(&pair) {
+            if let Some(conn) = visuals.connections_by_pair.get(&pair) {
                 edges.push(GeometryEdge {
                     from,
                     to,
@@ -158,6 +130,7 @@ impl TreeGeometryCache {
         Ok(Self {
             tree_version,
             edges,
+            visuals,
             coverage_by_node_scope,
             recipes_by_node,
             cache: RwLock::new(HashMap::new()),
@@ -173,9 +146,9 @@ impl TreeGeometryCache {
         class_name: &str,
         ascendancy: Option<&str>,
     ) -> Result<Arc<TreeGeometryResponse>> {
-        let cls = graph
-            .class(class_name.trim())
-            .ok_or_else(|| anyhow::anyhow!("unknown or unplayable class '{}'", class_name.trim()))?;
+        let cls = graph.class(class_name.trim()).ok_or_else(|| {
+            anyhow::anyhow!("unknown or unplayable class '{}'", class_name.trim())
+        })?;
 
         let asc_info = match ascendancy.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw_asc) => {
@@ -246,8 +219,16 @@ impl TreeGeometryCache {
                     effect_id: eff.effect_id,
                     name: eff.name.clone(),
                     stats: eff.stats.clone(),
+                    icon: self.visuals.override_icons.get(&eff.effect_id).cloned(),
                 })
                 .collect();
+            let icon = self.visuals.resolve_node_icon(
+                nid,
+                cls.override_pairs.get(&nid).copied(),
+                asc_info.and_then(|a| a.override_pairs.get(&nid).copied()),
+            );
+            let group_id = self.visuals.node_groups.get(&nid).copied();
+            let is_oracle = node.unlock_constraint_ascendancy.as_deref() == Some("Druid1");
 
             nodes.push(GeometryNode {
                 id: nid,
@@ -262,25 +243,31 @@ impl TreeGeometryCache {
                 anoint_recipe,
                 coverage,
                 variant_effects,
+                icon,
+                group_id,
+                is_blighted: node.is_blighted,
+                is_oracle,
             });
         }
 
-        let bounds = if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
-            TreeBounds {
-                min_x,
-                min_y,
-                max_x,
-                max_y,
-            }
-        } else {
-            TreeBounds {
-                min_x: -1000.0,
-                min_y: -1000.0,
-                max_x: 1000.0,
-                max_y: 1000.0,
-            }
-        };
+        let bounds =
+            if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+                TreeBounds {
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                }
+            } else {
+                TreeBounds {
+                    min_x: -1000.0,
+                    min_y: -1000.0,
+                    max_x: 1000.0,
+                    max_y: 1000.0,
+                }
+            };
 
+        let backgrounds = self.visuals.build_backgrounds(&cls.name, asc_opt);
         let built = Arc::new(TreeGeometryResponse {
             tree_version: self.tree_version.clone(),
             class: cls.name.clone(),
@@ -290,6 +277,8 @@ impl TreeGeometryCache {
             bounds,
             nodes,
             edges: self.edges.clone(),
+            backgrounds,
+            decorations: self.visuals.decorations.clone(),
         });
 
         if let Ok(mut guard) = self.cache.write() {
@@ -417,9 +406,9 @@ fn load_passive_coverage_map(db: &IndexDb) -> Result<HashMap<(u32, String), Stri
 }
 
 fn load_passive_recipes_map(db: &IndexDb) -> Result<HashMap<u32, Vec<String>>> {
-    let mut stmt = db.connection().prepare(
-        "SELECT id, json FROM entities WHERE kind = 'passive' AND scope = ''",
-    )?;
+    let mut stmt = db
+        .connection()
+        .prepare("SELECT id, json FROM entities WHERE kind = 'passive' AND scope = ''")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut out = HashMap::new();
     for row in rows {
@@ -442,50 +431,4 @@ fn load_passive_recipes_map(db: &IndexDb) -> Result<HashMap<u32, Vec<String>>> {
         }
     }
     Ok(out)
-}
-
-// ---------------------------------------------------------------------------
-// Minimal `data.json` deserialization for `connections`
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct RawGeometryExport {
-    nodes: BTreeMap<String, RawGeometryNode>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawGeometryNode {
-    #[serde(default)]
-    id: Option<JsonValue>,
-    #[serde(default, rename = "isMastery")]
-    is_mastery: bool,
-    #[serde(default)]
-    connections: Vec<RawConnectionEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawConnectionEntry {
-    to: RawNodeId,
-    #[serde(default)]
-    orbit: Option<i32>,
-    #[serde(default, rename = "orbitX")]
-    orbit_x: Option<f64>,
-    #[serde(default, rename = "orbitY")]
-    orbit_y: Option<f64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RawNodeId {
-    Str(String),
-    Num(u32),
-}
-
-impl RawNodeId {
-    fn as_u32(&self) -> Option<u32> {
-        match self {
-            Self::Str(s) => s.parse().ok(),
-            Self::Num(n) => Some(*n),
-        }
-    }
 }

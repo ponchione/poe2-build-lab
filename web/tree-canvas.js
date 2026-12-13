@@ -31,8 +31,12 @@ import {
   zoomCameraAtPoint,
 } from './core.js';
 
+import { hitTestSpriteNode, resolveNodeSpriteDimensions } from './tree-sprite-spec.js';
+import { createTreeSpriteStore, drawVectorFallbackNode } from './tree-sprites.js';
+
 export function mountSkillTreeCanvas(container, {
   isOffline = false,
+  treeAssets = null,
   onPreviewEvaluate = null,
   onTreeSave = null,
   onSelectMilestoneOverview = null,
@@ -192,6 +196,12 @@ export function mountSkillTreeCanvas(container, {
   const resizeObs = new ResizeObserver(resizeCanvas);
   resizeObs.observe(stage);
 
+  const spriteStore = createTreeSpriteStore({
+    isOffline,
+    offlineAssets: treeAssets,
+    onAssetReady: () => scheduleDraw(),
+  });
+
   function scheduleDraw(needsAnimation = false) {
     if (state.rafId !== null) return;
     state.rafId = requestAnimationFrame((ts) => {
@@ -244,101 +254,12 @@ export function mountSkillTreeCanvas(container, {
     return computeLivePlannedDiff(state.overview?.live_tree_diff);
   }
 
-  function drawNodeShape(node, sx, sy, r, fill, stroke, lineWidth, allocInfo) {
-    ctx.save();
-    ctx.beginPath();
-    const shape = getNodeVisualSpec(node.kind).shape;
-    if (shape === 'diamond' || shape === 'diamond_small' || shape === 'socket') {
-      ctx.moveTo(sx, sy - r);
-      ctx.lineTo(sx + r, sy);
-      ctx.lineTo(sx, sy + r);
-      ctx.lineTo(sx - r, sy);
-      ctx.closePath();
-    } else if (shape === 'octagon' || shape === 'prism' || shape === 'crest' || shape === 'asc_crest') {
-      const sides = shape === 'crest' ? 8 : shape === 'asc_crest' ? 6 : 8;
-      for (let i = 0; i < sides; i++) {
-        const a = (i * Math.PI * 2) / sides - Math.PI / sides;
-        const px = sx + Math.cos(a) * r;
-        const py = sy + Math.sin(a) * r;
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-    } else if (shape === 'hex') {
-      for (let i = 0; i < 6; i++) {
-        const a = (i * Math.PI * 2) / 6 - Math.PI / 6;
-        const px = sx + Math.cos(a) * r;
-        const py = sy + Math.sin(a) * r;
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-    } else if (shape === 'star') {
-      for (let i = 0; i < 10; i++) {
-        const a = (i * Math.PI) / 5 - Math.PI / 2;
-        const rad = i % 2 === 0 ? r : r * 0.56;
-        const px = sx + Math.cos(a) * rad;
-        const py = sy + Math.sin(a) * rad;
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-    } else {
-      ctx.arc(sx, sy, r, 0, Math.PI * 2);
-    }
-
-    ctx.fillStyle = fill;
-    ctx.fill();
-    ctx.lineWidth = lineWidth;
-    ctx.strokeStyle = stroke;
-    ctx.stroke();
-
-    // Inner details by node kind
-    if (node.kind === 'jewel') {
-      ctx.beginPath();
-      ctx.arc(sx, sy, r * 0.42, 0, Math.PI * 2);
-      ctx.fillStyle = allocInfo.allocated ? '#38bdf8' : '#253146';
-      ctx.fill();
-    } else if (node.kind === 'attribute') {
-      const badgeColor =
-        allocInfo.attributeChoice === 'str'
-          ? NODE_COLORS.attrStr
-          : allocInfo.attributeChoice === 'dex'
-            ? NODE_COLORS.attrDex
-            : allocInfo.attributeChoice === 'int'
-              ? NODE_COLORS.attrInt
-              : '#64748b';
-      ctx.beginPath();
-      ctx.arc(sx, sy, Math.max(2, r * 0.44), 0, Math.PI * 2);
-      ctx.fillStyle = badgeColor;
-      ctx.fill();
-    } else if (node.kind === 'variant') {
-      ctx.beginPath();
-      ctx.moveTo(sx - r * 0.4, sy);
-      ctx.lineTo(sx + r * 0.4, sy);
-      ctx.strokeStyle = '#c084fc';
-      ctx.lineWidth = Math.max(1, r * 0.16);
-      ctx.stroke();
-    } else if (node.kind === 'keystone' && allocInfo.allocated) {
-      ctx.beginPath();
-      ctx.arc(sx, sy, r * 0.35, 0, Math.PI * 2);
-      ctx.fillStyle = stroke;
-      ctx.fill();
-    }
-
-    ctx.restore();
-  }
-
   function draw() {
     const { viewW, viewH, scale } = state.cam;
     ctx.clearRect(0, 0, viewW, viewH);
 
-    // Dark obsidian radial backdrop
-    const bg = ctx.createRadialGradient(viewW * 0.5, viewH * 0.45, 40, viewW * 0.5, viewH * 0.5, Math.max(viewW, viewH) * 0.8);
-    bg.addColorStop(0, '#121824');
-    bg.addColorStop(1, '#080b10');
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, viewW, viewH);
+    const startNode = state.geometry ? state.nodeById.get(state.geometry.class_start_node_id) : null;
+    spriteStore.drawBackdrop(ctx, state.cam, state.geometry, startNode);
 
     if (!state.geometry || !state.geometry.nodes?.length) {
       ctx.fillStyle = '#7c8aa5';
@@ -352,33 +273,46 @@ export function mountSkillTreeCanvas(container, {
     const diffSets = getDiffSets();
     const classStartId = state.geometry.class_start_node_id;
     const ascStartId = state.geometry.ascendancy_start_node_id;
+    const spritesReady = spriteStore.hasCoreReady();
 
-    // Viewport world culling bounds with generous margin for curved arcs
     const tl = screenToWorld(-140, -140, state.cam);
     const br = screenToWorld(viewW + 140, viewH + 140, state.cam);
 
     const allocCache = new Map();
+    const allocatedGroupIds = new Set();
     for (const node of state.geometry.nodes) {
-      allocCache.set(
-        node.id,
-        resolveNodeAllocation(node.id, viewState, {
-          classStartId,
-          ascStartId,
-          diffSets,
-          showDiff: state.showDiff,
-          pendingAdd: state.pendingAdd,
-          pendingRemove: state.pendingRemove,
-        })
-      );
+      const alloc = resolveNodeAllocation(node.id, viewState, {
+        classStartId,
+        ascStartId,
+        diffSets,
+        showDiff: state.showDiff,
+        pendingAdd: state.pendingAdd,
+        pendingRemove: state.pendingRemove,
+      });
+      allocCache.set(node.id, alloc);
+      if (alloc.allocated && node.group_id != null) {
+        allocatedGroupIds.add(node.group_id);
+      }
     }
 
-    // 1. Edges pass (unallocated first, then highlighted/allocated on top)
+    if (spritesReady) {
+      spriteStore.drawDecorations(ctx, state.cam, state.geometry, allocatedGroupIds, tl, br);
+    }
+
+    const canAllocateIds = new Set();
     const activeEdges = [];
+    const unallocEdgeColor = spritesReady ? 'rgba(130, 122, 108, 0.48)' : NODE_COLORS.unallocatedEdge;
+    const unallocEdgeWidth = spritesReady ? Math.max(1.5, 18 * scale) : Math.max(1.1, 14 * scale);
     ctx.lineCap = 'round';
     for (const edge of state.edgeList) {
       const fromNode = state.nodeById.get(edge.from);
       const toNode = state.nodeById.get(edge.to);
       if (!fromNode || !toNode) continue;
+
+      const aFrom = allocCache.get(fromNode.id);
+      const aTo = allocCache.get(toNode.id);
+      if (aFrom?.allocated && !aTo?.allocated) canAllocateIds.add(toNode.id);
+      else if (aTo?.allocated && !aFrom?.allocated) canAllocateIds.add(fromNode.id);
 
       const minX = Math.min(fromNode.x, toNode.x);
       const maxX = Math.max(fromNode.x, toNode.x);
@@ -388,8 +322,10 @@ export function mountSkillTreeCanvas(container, {
         continue;
       }
 
-      const aFrom = allocCache.get(fromNode.id);
-      const aTo = allocCache.get(toNode.id);
+      if (Boolean(fromNode.ascendancy_id) !== Boolean(toNode.ascendancy_id)) {
+        continue;
+      }
+
       const bothAlloc = aFrom?.allocated && aTo?.allocated;
       const anyDiff = aFrom?.diffState || aTo?.diffState;
 
@@ -398,7 +334,7 @@ export function mountSkillTreeCanvas(container, {
         continue;
       }
 
-      drawEdgePath(fromNode, toNode, edge, NODE_COLORS.unallocatedEdge, Math.max(1.1, 14 * scale));
+      drawEdgePath(fromNode, toNode, edge, unallocEdgeColor, unallocEdgeWidth);
     }
 
     for (const item of activeEdges) {
@@ -423,10 +359,9 @@ export function mountSkillTreeCanvas(container, {
                 ? NODE_COLORS.ws3
                 : NODE_COLORS.set0;
       }
-      drawEdgePath(fromNode, toNode, edge, stroke, Math.max(2.2, 26 * scale));
+      drawEdgePath(fromNode, toNode, edge, stroke, Math.max(2.4, 28 * scale));
     }
 
-    // 2. Nodes pass
     const labelQueue = [];
     for (const node of state.geometry.nodes) {
       if (node.x < tl.x || node.x > br.x || node.y < tl.y || node.y > br.y) continue;
@@ -438,60 +373,53 @@ export function mountSkillTreeCanvas(container, {
       const isSelected = state.selectedNodeId === node.id;
       const isSearchMatch = state.searchMatchedIds.has(node.id);
 
-      // Search highlight pulse ring
+      const spriteFrameR = Math.max(3.8, resolveNodeSpriteDimensions(node).frameRadius * scale);
+      const pulseBaseR = spritesReady ? spriteFrameR * 1.3 : r * 1.85;
+
       if (isSearchMatch) {
         const pulse = 1 + 0.28 * Math.sin(state.pulsePhase);
         ctx.beginPath();
-        ctx.arc(pos.x, pos.y, r * 1.85 * pulse, 0, Math.PI * 2);
+        ctx.arc(pos.x, pos.y, pulseBaseR * pulse, 0, Math.PI * 2);
         ctx.strokeStyle = 'rgba(253, 224, 71, 0.85)';
         ctx.lineWidth = 2.4;
         ctx.stroke();
       }
 
-      // Anointed amber halo
-      if (alloc.isAnointed) {
-        ctx.beginPath();
-        ctx.arc(pos.x, pos.y, r * 1.5, 0, Math.PI * 2);
-        ctx.strokeStyle = NODE_COLORS.anointed;
-        ctx.lineWidth = Math.max(2, r * 0.25);
-        ctx.stroke();
+      const drewSprite =
+        spritesReady &&
+        spriteStore.drawSpriteNode(ctx, node, pos.x, pos.y, scale, alloc, {
+          isHovered,
+          isSelected,
+          isSearchMatch,
+          canAllocate: canAllocateIds.has(node.id),
+          activeAscendancy: state.geometry.ascendancy || '',
+        });
+
+      if (!drewSprite) {
+        drawVectorFallbackNode(ctx, node, pos.x, pos.y, r, alloc, { isHovered, isSelected });
       }
 
-      // Diff / preview ring
-      if (alloc.diffState || alloc.previewState) {
-        ctx.beginPath();
-        ctx.arc(pos.x, pos.y, r * 1.45, 0, Math.PI * 2);
-        ctx.strokeStyle = alloc.color;
-        ctx.lineWidth = 2;
-        ctx.setLineDash(alloc.previewState ? [4, 3] : []);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
-
-      if (isHovered || isSelected) {
-        ctx.beginPath();
-        ctx.arc(pos.x, pos.y, r * 1.65, 0, Math.PI * 2);
-        ctx.strokeStyle = isSelected ? '#f8fafc' : 'rgba(248, 250, 252, 0.65)';
-        ctx.lineWidth = 1.8;
-        ctx.stroke();
-      }
-
-      const fill = alloc.allocated
-        ? '#1d2433'
-        : node.kind === 'keystone' || node.kind === 'notable'
-          ? '#161d2b'
-          : NODE_COLORS.unallocatedFill;
-      const stroke = alloc.allocated || alloc.diffState || alloc.previewState ? alloc.color : NODE_COLORS.unallocatedStroke;
-      const lw = alloc.allocated ? Math.max(2, r * 0.24) : Math.max(1.2, r * 0.14);
-
-      drawNodeShape(node, pos.x, pos.y, r, fill, stroke, lw, alloc);
-
-      if ((scale >= spec.showLabelZoom || isHovered || isSearchMatch) && node.name && node.kind !== 'attribute') {
-        labelQueue.push({ name: node.name, x: pos.x, y: pos.y + r + 11, highlighted: alloc.allocated || isHovered || isSearchMatch });
+      const labelOffset = drewSprite ? spriteFrameR + 6 : r + 11;
+      const labelZoomThreshold =
+        drewSprite && !alloc.allocated && (node.kind === 'notable' || node.kind === 'jewel')
+          ? Math.max(spec.showLabelZoom, 0.15)
+          : spec.showLabelZoom;
+      const hideStartText = drewSprite && node.kind === 'class_start' && !isHovered && !isSearchMatch;
+      if (
+        !hideStartText &&
+        (scale >= labelZoomThreshold || isHovered || isSearchMatch) &&
+        node.name &&
+        node.kind !== 'attribute'
+      ) {
+        labelQueue.push({
+          name: cleanStatText(node.name),
+          x: pos.x,
+          y: pos.y + labelOffset,
+          highlighted: alloc.allocated || isHovered || isSearchMatch,
+        });
       }
     }
 
-    // 3. Crisp readable node labels
     if (labelQueue.length > 0) {
       ctx.font = '600 11px system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'center';
@@ -980,7 +908,11 @@ export function mountSkillTreeCanvas(container, {
     }
 
     const world = screenToWorld(sx, sy, state.cam);
-    const hit = state.geometry ? hitTestNode(state.geometry.nodes, world.x, world.y, state.cam.scale) : null;
+    const hit = state.geometry
+      ? spriteStore.hasCoreReady()
+        ? hitTestSpriteNode(state.geometry.nodes, world.x, world.y, state.cam.scale, true)
+        : hitTestNode(state.geometry.nodes, world.x, world.y, state.cam.scale)
+      : null;
     const nextHoverId = hit ? hit.id : null;
     if (nextHoverId !== state.hoveredNodeId) {
       state.hoveredNodeId = nextHoverId;
@@ -1000,7 +932,9 @@ export function mountSkillTreeCanvas(container, {
       const sy = e.clientY - rect.top;
       if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height && state.geometry) {
         const world = screenToWorld(sx, sy, state.cam);
-        const hit = hitTestNode(state.geometry.nodes, world.x, world.y, state.cam.scale);
+        const hit = spriteStore.hasCoreReady()
+          ? hitTestSpriteNode(state.geometry.nodes, world.x, world.y, state.cam.scale, true)
+          : hitTestNode(state.geometry.nodes, world.x, world.y, state.cam.scale);
         handleNodeClick(hit);
       }
     }
@@ -1036,8 +970,11 @@ export function mountSkillTreeCanvas(container, {
 
   function zoomAscendancy() {
     if (!state.geometry) return;
-    const ascNodes = state.geometry.nodes.filter(
-      (n) => n.ascendancy_id || n.id === state.geometry.ascendancy_start_node_id
+    const activeAsc = state.geometry.ascendancy || '';
+    const ascNodes = state.geometry.nodes.filter((n) =>
+      activeAsc
+        ? n.ascendancy_id === activeAsc || n.id === state.geometry.ascendancy_start_node_id
+        : Boolean(n.ascendancy_id || n.id === state.geometry.ascendancy_start_node_id)
     );
     if (ascNodes.length === 0) return;
     const bounds = computeTreeBounds(ascNodes);
@@ -1071,6 +1008,9 @@ export function mountSkillTreeCanvas(container, {
       state.edgeList = geometry?.edges || [];
       state.bounds = geometry?.bounds || computeTreeBounds(geometry?.nodes || []);
       state.scrubbedMilestone = null;
+      if (geometry) {
+        spriteStore.ensureForGeometry(geometry);
+      }
 
       const hasDiff = Boolean(overview?.live_tree_diff);
       btnToggleDiff.disabled = !hasDiff;

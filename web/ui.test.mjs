@@ -36,6 +36,17 @@ import {
 } from './core.js';
 
 import { ApiError, createApiClient, detectBootstrapMode } from './api.js';
+import {
+  ATTRIBUTE_ICON_PATHS,
+  collectRequiredAtlasNames,
+  computeMainCircleAngle,
+  filterVisibleAscendancyPlates,
+  resolveNodeFrameKey,
+  resolveNodeIconPath,
+  resolveNodeSpriteDimensions,
+  resolveSkillSpriteLookupKeys,
+} from './tree-sprite-spec.js';
+import { createTreeSpriteStore } from './tree-sprites.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -45,6 +56,8 @@ test('Syntax check: every .js and .mjs file under web/ passes node --check', () 
   const files = [
     path.join(__dirname, 'core.js'),
     path.join(__dirname, 'api.js'),
+    path.join(__dirname, 'tree-sprite-spec.js'),
+    path.join(__dirname, 'tree-sprites.js'),
     path.join(__dirname, 'tree-canvas.js'),
     path.join(__dirname, 'app.js'),
     path.join(__dirname, 'ui.test.mjs'),
@@ -344,8 +357,10 @@ test('Bootstrap detection & 3-mode API client conformance to §6.13', async () =
 });
 
 test('All UI ES6 modules import cleanly without DOM globals and contain zero external CDN links', async () => {
-  const [appMod, treeMod, headerMod, statsMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
+  const [appMod, spriteSpecMod, spritesMod, treeMod, headerMod, statsMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
     import('./app.js'),
+    import('./tree-sprite-spec.js'),
+    import('./tree-sprites.js'),
     import('./tree-canvas.js'),
     import('./panels/header.js'),
     import('./panels/stats.js'),
@@ -355,6 +370,8 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   ]);
 
   assert.equal(typeof appMod.bootstrapApp, 'function');
+  assert.equal(typeof spriteSpecMod.resolveNodeFrameKey, 'function');
+  assert.equal(typeof spritesMod.createTreeSpriteStore, 'function');
   assert.equal(typeof treeMod.mountSkillTreeCanvas, 'function');
   assert.equal(typeof headerMod.mountHeaderPanel, 'function');
   assert.equal(typeof statsMod.mountStatsPanel, 'function');
@@ -369,4 +386,109 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   for (const content of staticAssets) {
     assert.equal(/https?:\/\//i.test(content), false, 'Found unexpected external URL in web static asset');
   }
+});
+
+test('Official tree sprite spec & offline base64 atlas store resolve frames, icons, plates, and zero-fetch offline bundles', () => {
+  assert.equal(resolveNodeFrameKey({ kind: 'keystone' }, 'alloc'), 'frame:KeystoneFrameAllocated');
+  assert.equal(resolveNodeFrameKey({ kind: 'notable' }, 'path'), 'frame:NotableFrameCanAllocate');
+  assert.equal(resolveNodeFrameKey({ kind: 'small' }, 'unalloc'), 'frame:PSSkillFrame');
+  assert.equal(resolveNodeFrameKey({ kind: 'small' }, 'alloc'), 'frame:PSSkillFrameActive');
+  assert.equal(resolveNodeFrameKey({ kind: 'jewel' }, 'alloc'), 'frame:JewelFrameAllocated');
+  assert.equal(
+    resolveNodeFrameKey({ kind: 'jewel', ascendancy_id: 'Witch3' }, 'alloc'),
+    'frame:JewelSocketAltActive'
+  );
+  assert.equal(
+    resolveNodeFrameKey({ kind: 'notable', ascendancy_id: 'Witch2' }, 'alloc'),
+    'frame:AscendancyFrameNotableAllocated'
+  );
+  assert.equal(
+    resolveNodeFrameKey({ kind: 'notable', is_oracle: true }, 'unalloc'),
+    'frame:OracleFrameNotableUnallocated'
+  );
+  assert.equal(
+    resolveNodeFrameKey({ kind: 'notable', is_blighted: true }, 'alloc'),
+    'frame:BlightedNotableFrameAllocated'
+  );
+
+  assert.equal(
+    resolveNodeIconPath({ kind: 'attribute', icon: 'default.png' }, { attributeChoice: 'int' }),
+    ATTRIBUTE_ICON_PATHS.int
+  );
+  assert.equal(
+    resolveNodeIconPath(
+      { kind: 'variant', icon: 'base.png', variant_effects: [{ effect_id: 99, icon: 'variant99.png' }] },
+      { variantEffectId: 99 }
+    ),
+    'variant99.png'
+  );
+  assert.deepEqual(resolveSkillSpriteLookupKeys({ kind: 'keystone' }, 'k.png', true), [
+    'keystoneActive:k.png',
+    'notableActive:k.png',
+    'normalActive:k.png',
+  ]);
+  assert.equal(resolveNodeSpriteDimensions({ kind: 'keystone' }).frameRadius, 120);
+  assert.ok(Math.abs(computeMainCircleAngle({ x: 0, y: -1490.58 })) < 1e-6);
+
+  const plates = [
+    { ascendancy_id: 'Witch3', replaced_by: 'Witch3b', atlas: 'background-witch' },
+    { ascendancy_id: 'Witch3b', replaces: 'Witch3', atlas: 'background-witch' },
+    { ascendancy_id: 'Witch2', atlas: 'background-witch' },
+  ];
+  assert.deepEqual(
+    filterVisibleAscendancyPlates(plates, 'Witch2').map((p) => p.ascendancy_id),
+    ['Witch3', 'Witch2']
+  );
+  assert.deepEqual(
+    filterVisibleAscendancyPlates(plates, 'Witch3b').map((p) => p.ascendancy_id),
+    ['Witch3b', 'Witch2']
+  );
+
+  class FakeImage {
+    set src(val) {
+      this._src = val;
+      if (this.onload) this.onload();
+    }
+    get src() {
+      return this._src;
+    }
+  }
+
+  let fetchCalls = 0;
+  const offlineAssets = {
+    manifests: {
+      frame: { frames: { 'frame:NotableFrameAllocated': { frame: { x: 1, y: 2, w: 76, h: 76 } } } },
+      skills: { frames: { 'notableActive:Art/test.png': { frame: { x: 10, y: 20, w: 49, h: 49 } } } },
+      'skills-disabled': { frames: { 'notableInactive:Art/test.png': { frame: { x: 10, y: 20, w: 49, h: 49 } } } },
+      'background-witch': { frames: { 'classWitch:Class2': { frame: { x: 0, y: 0, w: 1500, h: 1500 } } } },
+    },
+    images: {
+      frame: 'data:image/webp;base64,UklGRg==',
+      skills: 'data:image/webp;base64,UklGRg==',
+      'skills-disabled': 'data:image/webp;base64,UklGRg==',
+      'background-witch': 'data:image/webp;base64,UklGRg==',
+    },
+  };
+  const store = createTreeSpriteStore({
+    isOffline: true,
+    offlineAssets,
+    fetchFn: async () => {
+      fetchCalls += 1;
+      throw new Error('unexpected fetch in offline sprite store');
+    },
+    ImageCtor: FakeImage,
+  });
+  store.ensureForGeometry({
+    backgrounds: { center: { atlas: 'background-witch' }, ascendancies: plates },
+  });
+  assert.equal(fetchCalls, 0);
+  assert.equal(store.hasCoreReady(), true);
+  assert.equal(store.getSprite('frame', 'frame:NotableFrameAllocated')?.w, 76);
+  assert.equal(store.getSkillSprite({ kind: 'notable' }, 'Art/test.png', true)?.w, 49);
+  assert.ok(
+    collectRequiredAtlasNames(
+      { backgrounds: { center: { atlas: 'background-witch' }, ascendancies: plates } },
+      { isOffline: false }
+    ).includes('background-witch')
+  );
 });

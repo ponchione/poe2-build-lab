@@ -143,6 +143,7 @@ export async function bootstrapApp() {
 
   const treeCanvas = mountSkillTreeCanvas(treeMount, {
     isOffline: api.isOffline,
+    treeAssets: bootstrap?.tree_assets || null,
     onPreviewEvaluate: async (body) => {
       if (!appState.activeSlug) return null;
       return api.evalPreview(appState.activeSlug, body);
