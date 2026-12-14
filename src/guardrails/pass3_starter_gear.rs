@@ -817,16 +817,14 @@ fn verify_build_enabler_unique(
     };
 
     let cov = db.entity_coverage("unique", &uid, &uscope)?;
-    let has_variant_sel = item.variant.is_some()
-        || !item.variant_alts.is_empty()
-        || item
-            .raw
-            .lines()
-            .any(|l| l.trim().starts_with("Selected Variant:"));
+    let sel = crate::tree::item_effects::parse_item_variant_selection(item);
+    let has_variant_sel = sel.has_variant_selection();
     let bad_lines: Vec<String> = cov
         .into_iter()
         .filter(|c| c.status != "full")
-        .filter(|c| !(has_variant_sel && c.line.contains("{variant:")))
+        .filter(|c| {
+            !(has_variant_sel && c.line.contains("{variant:") && !sel.is_line_active(&c.line))
+        })
         .map(|c| format!("[{}] {}", c.status, c.line))
         .collect();
     if !bad_lines.is_empty() {

@@ -2556,3 +2556,387 @@ fn audit_ci_ignores_incidental_life_recovery_and_eternal_youth_counts_life_recha
         p4_ey.recovery
     );
 }
+
+fn minimal_ci_eval() -> EvalOutput {
+    let mut outputs = BTreeMap::new();
+    for (k, v) in [
+        ("FullDPS", 50000.0),
+        ("CombinedDPS", 50000.0),
+        ("TotalDPS", 50000.0),
+        ("TotalDotDPS", 0.0),
+        ("TotalEHP", 15000.0),
+        ("Armour", 500.0),
+        ("Evasion", 1000.0),
+        ("Life", 1.0),
+        ("EnergyShield", 752.0),
+        ("SpiritUnreserved", 50.0),
+        ("ManaUnreserved", 500.0),
+        ("PhysicalMaximumHitTaken", 12000.0),
+        ("FireMaximumHitTaken", 20000.0),
+        ("ColdMaximumHitTaken", 20000.0),
+        ("LightningMaximumHitTaken", 20000.0),
+        ("ChaosMaximumHitTaken", f64::INFINITY),
+        ("PhysicalEnemyDamage", 2000.0),
+        ("FireEnemyDamage", 2000.0),
+        ("ColdEnemyDamage", 2000.0),
+        ("LightningEnemyDamage", 2000.0),
+        ("ChaosEnemyDamage", 2000.0),
+        ("FireResist", 75.0),
+        ("ColdResist", 75.0),
+        ("LightningResist", 75.0),
+        ("ChaosResist", 0.0),
+        ("FireResistOverCap", 10.0),
+        ("ColdResistOverCap", 10.0),
+        ("LightningResistOverCap", 10.0),
+        ("ChaosResistOverCap", 0.0),
+        ("MissingFireResist", 0.0),
+        ("MissingColdResist", 0.0),
+        ("MissingLightningResist", 0.0),
+        ("MissingChaosResist", 0.0),
+        ("LifeRegenRecovery", 50.0),
+        ("EnergyShieldRegenRecovery", 0.0),
+        ("EnergyShieldRecharge", 300.0),
+        ("LifeLeechRateTotal", 0.0),
+        ("EnergyShieldLeechRateTotal", 0.0),
+        ("LifeFlaskRecovery", 0.0),
+        ("StunAvoidChance", 100.0),
+        ("StunThreshold", 500.0),
+        ("AilmentThreshold", 500.0),
+        ("FreezeAvoidChance", 100.0),
+        ("BleedAvoidChance", 0.0),
+        ("PoisonAvoidChance", 0.0),
+    ] {
+        outputs.insert(k.to_string(), poe2lab::pob::OutputScalar::Number(v));
+    }
+    EvalOutput {
+        state_id: 1,
+        weapon_set: 1,
+        main_socket_group: 1,
+        outputs,
+        non_finite_outputs: BTreeMap::new(),
+        minion_outputs: None,
+        minion_non_finite_outputs: None,
+        skill_dps: Vec::new(),
+        warnings: Vec::new(),
+        coverage: Default::default(),
+    }
+}
+
+#[test]
+fn pass4_charm_limit_enforces_no_belt_single_slot_belt_additives_and_oasis() {
+    let db = open_db();
+    let graph = shared_graph();
+    let keys = shared_keys();
+    let mut floors = shared_guardrails()
+        .get("balanced")
+        .unwrap()
+        .survivability_for_milestone("endgame")
+        .unwrap()
+        .clone();
+    floors.required_ailments = vec!["freeze".to_string()];
+
+    let mut base_eval = minimal_ci_eval();
+    base_eval.outputs.insert(
+        "FreezeAvoidChance".to_string(),
+        poe2lab::pob::OutputScalar::Number(0.0),
+    );
+    base_eval.outputs.insert(
+        "EnergyShield".to_string(),
+        poe2lab::pob::OutputScalar::Number(6000.0),
+    );
+    base_eval.outputs.insert(
+        "EnergyShieldRegenRecovery".to_string(),
+        poe2lab::pob::OutputScalar::Number(1200.0),
+    );
+
+    let mut no_belt = clean_act6_warrior_baseline();
+    no_belt
+        .items
+        .retain(|it| it.slot.as_deref() != Some("Belt"));
+    no_belt.answers = vec![AilmentAnswer {
+        ailment: "freeze".to_string(),
+        kind: "charm".to_string(),
+        item: Some("charm-freeze".to_string()),
+        id: None,
+        notes: None,
+    }];
+    let p4_no_belt =
+        run_pass4_survivability(&no_belt, &floors, keys, &base_eval, graph, &db).unwrap();
+    assert!(!p4_no_belt.ailment_answers[0].answered);
+
+    let mut one_slot = no_belt.clone();
+    one_slot.items.push(ItemSpec {
+        key: "belt".to_string(),
+        slot: Some("Belt".to_string()),
+        raw: "Rarity: RARE\nThin Sash\nStalking Belt\nCharm Slots: 1\n".to_string(),
+        active: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+        mod_ranges: Default::default(),
+    });
+    one_slot
+        .items
+        .iter_mut()
+        .find(|it| it.key == "charm-freeze")
+        .unwrap()
+        .slot = Some("Charm 2".to_string());
+    let p4_one_slot_c2 =
+        run_pass4_survivability(&one_slot, &floors, keys, &base_eval, graph, &db).unwrap();
+    assert!(!p4_one_slot_c2.ailment_answers[0].answered);
+
+    let mut with_helm = one_slot.clone();
+    with_helm.items.push(ItemSpec {
+        key: "elevore".to_string(),
+        slot: Some("Helmet".to_string()),
+        raw: "Rarity: UNIQUE\nElevore\nHunter Hood\nVariant: Pre 0.1.1\nVariant: Pre 0.5.0\nVariant: Current\nSelected Variant: 2\n{variant:2}+1 Charm Slot\n".to_string(),
+        active: false,
+        note: None,
+        variant: Some(2),
+        variant_alts: Vec::new(),
+        build_enabler: false,
+        mod_ranges: Default::default(),
+    });
+    let p4_with_helm =
+        run_pass4_survivability(&with_helm, &floors, keys, &base_eval, graph, &db).unwrap();
+    assert!(p4_with_helm.ailment_answers[0].answered);
+
+    let mut oasis_spec = with_helm.clone();
+    oasis_spec.tree.nodes.push(25100);
+    let mut eval_with_limit = base_eval.clone();
+    eval_with_limit.outputs.insert(
+        "CharmLimit".to_string(),
+        poe2lab::pob::OutputScalar::Number(2.0),
+    );
+    let p4_oasis =
+        run_pass4_survivability(&oasis_spec, &floors, keys, &eval_with_limit, graph, &db).unwrap();
+    assert!(!p4_oasis.ailment_answers[0].answered);
+
+    let mut eval_limit_one = base_eval;
+    eval_limit_one.outputs.insert(
+        "CharmLimit".to_string(),
+        poe2lab::pob::OutputScalar::Number(1.0),
+    );
+    let p4_engine_one =
+        run_pass4_survivability(&with_helm, &floors, keys, &eval_limit_one, graph, &db).unwrap();
+    assert!(!p4_engine_one.ailment_answers[0].answered);
+}
+
+#[test]
+fn pass4_ci_ignores_positive_life_regen_and_leech_while_retaining_degen() {
+    let db = open_db();
+    let graph = shared_graph();
+    let keys = shared_keys();
+    let floors = shared_guardrails()
+        .get("balanced")
+        .unwrap()
+        .survivability_for_milestone("endgame")
+        .unwrap();
+    let mut spec = clean_act6_warrior_baseline();
+    spec.answers.clear();
+
+    let eval_regen = minimal_ci_eval();
+    let p4_regen = run_pass4_survivability(&spec, floors, keys, &eval_regen, graph, &db).unwrap();
+    assert_eq!(p4_regen.recovery.total_recovery_per_sec, 0.0);
+    assert!(
+        p4_regen
+            .findings
+            .iter()
+            .any(|f| f.code == "MISSING_RECOVERY_PLAN")
+    );
+    assert!(
+        p4_regen
+            .findings
+            .iter()
+            .any(|f| f.code == "BELOW_RECOVERY_FLOOR")
+    );
+
+    let mut eval_leech = eval_regen.clone();
+    eval_leech.outputs.insert(
+        "LifeRegenRecovery".to_string(),
+        poe2lab::pob::OutputScalar::Number(0.0),
+    );
+    eval_leech.outputs.insert(
+        "LifeLeechRateTotal".to_string(),
+        poe2lab::pob::OutputScalar::Number(250.0),
+    );
+    let p4_leech = run_pass4_survivability(&spec, floors, keys, &eval_leech, graph, &db).unwrap();
+    assert_eq!(p4_leech.recovery.total_recovery_per_sec, 0.0);
+    assert!(
+        p4_leech
+            .findings
+            .iter()
+            .any(|f| f.code == "MISSING_RECOVERY_PLAN")
+    );
+
+    let mut eval_degen = eval_regen;
+    eval_degen.outputs.insert(
+        "LifeRegenRecovery".to_string(),
+        poe2lab::pob::OutputScalar::Number(-50.0),
+    );
+    eval_degen.outputs.insert(
+        "EnergyShieldRegenRecovery".to_string(),
+        poe2lab::pob::OutputScalar::Number(200.0),
+    );
+    let p4_degen = run_pass4_survivability(&spec, floors, keys, &eval_degen, graph, &db).unwrap();
+    assert!(
+        p4_degen
+            .findings
+            .iter()
+            .any(|f| f.code == "NEGATIVE_NET_REGEN")
+    );
+}
+
+#[test]
+fn audit_report_ci_chaos_max_hit_round_trips_json_without_null() {
+    let paths = workspace_paths();
+    let db = open_db();
+    let graph = shared_graph();
+    let keys = shared_keys();
+    let eval = minimal_ci_eval();
+    let metrics = poe2lab::guardrails::EvalMetricsSummary::extract(keys, &eval).unwrap();
+    let floors = shared_guardrails()
+        .get("balanced")
+        .unwrap()
+        .survivability_for_milestone("endgame")
+        .unwrap();
+    let spec = clean_act6_warrior_baseline();
+    let p4 = run_pass4_survivability(&spec, floors, keys, &eval, graph, &db).unwrap();
+    let report = poe2lab::guardrails::AuditReport {
+        passed: false,
+        engine_unverified: false,
+        input: "<ci>".to_string(),
+        input_format: InputFormat::BuildSpecToml,
+        profile: "balanced".to_string(),
+        milestone: "endgame".to_string(),
+        upstream: poe2lab::config::UpstreamPins::from_lock(&paths.load_vendor_lock().unwrap()),
+        worker: None,
+        tree_legality: poe2lab::tree::TreeValidationReport {
+            legal: true,
+            class: "Warrior".to_string(),
+            ascendancy: String::new(),
+            milestone: "endgame".to_string(),
+            budget: Default::default(),
+            violations: Vec::new(),
+        },
+        headline_metrics: Some(metrics),
+        burst_metrics: None,
+        pass1_coverage: None,
+        pass2_config: None,
+        pass3_starter_gear: None,
+        pass4_survivability: Some(p4),
+        pass5_resources: None,
+        pass6_playability: None,
+        findings: Vec::new(),
+    };
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(json.contains("\"chaos_max_hit\":\"inf\""));
+    assert!(!json.contains("\"chaos_max_hit\":null"));
+    let parsed: poe2lab::guardrails::AuditReport = serde_json::from_str(&json).unwrap();
+    assert!(parsed.headline_metrics.unwrap().chaos_max_hit.is_infinite());
+}
+
+#[test]
+fn granted_skill_groups_enforce_milestone_support_and_level_caps() {
+    let mut spec = clean_act6_warrior_baseline();
+    spec.items.push(ItemSpec {
+        key: "granted-wand".to_string(),
+        slot: Some("Weapon 1 Swap".to_string()),
+        raw: "Rarity: RARE\nChaos Wand\nWithered Wand\nImplicits: 1\nGrants Skill: Level 18 Chaos Bolt\n".to_string(),
+        active: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+        mod_ranges: Default::default(),
+    });
+    let wand_id = spec.items.len();
+    spec.skills.push(SkillGroup {
+        role: "utility".to_string(),
+        enabled: true,
+        sets: vec![2],
+        full_dps: false,
+        label: None,
+        slot: Some("Weapon 1 Swap".to_string()),
+        source: Some(format!("Item:{wand_id}:Chaos Wand, Withered Wand")),
+        group_count: None,
+        main_active_skill: 1,
+        gems: vec![
+            GemSpec {
+                id: String::new(),
+                skill_id: Some("WeaponGrantedChaosboltPlayer".to_string()),
+                level: 18,
+                enabled: true,
+                ..Default::default()
+            },
+            common::make_gem("Metadata/Items/Gem/SkillGemFireball", 18),
+            common::make_gem("Metadata/Items/Gems/SupportGemArcaneTempo", 1),
+            common::make_gem("Metadata/Items/Gems/SupportGemControlledDestruction", 1),
+            common::make_gem("Metadata/Items/Gems/SupportGemConcentratedEffect", 1),
+            common::make_gem("Metadata/Items/Gems/SupportGemMagnifiedEffect", 1),
+        ],
+    });
+    let report = run_audit_in_test(
+        &spec,
+        &AuditOptions {
+            skip_starter_gear: true,
+            ..Default::default()
+        },
+    );
+    assert!(report.has_finding_code("SUPPORT_COUNT_EXCEEDS_MILESTONE"));
+    assert!(report.has_finding_code("GEM_LEVEL_EXCEEDS_MILESTONE"));
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.code == "GEM_LEVEL_EXCEEDS_MILESTONE" && f.message.contains("gem ''"))
+    );
+}
+
+#[test]
+fn pass4_mom_recognizes_shared_mind_over_matter_and_cloak_of_defiance() {
+    let db = open_db();
+    let graph = shared_graph();
+    let keys = shared_keys();
+    let floors = shared_guardrails()
+        .get("balanced")
+        .unwrap()
+        .survivability_for_milestone("endgame")
+        .unwrap();
+    let mut spec = clean_act6_warrior_baseline();
+    spec.answers.clear();
+
+    let mut eval = minimal_ci_eval();
+    eval.outputs.insert(
+        "Life".to_string(),
+        poe2lab::pob::OutputScalar::Number(2000.0),
+    );
+    eval.outputs.insert(
+        "EnergyShield".to_string(),
+        poe2lab::pob::OutputScalar::Number(0.0),
+    );
+    eval.outputs.insert(
+        "ChaosMaximumHitTaken".to_string(),
+        poe2lab::pob::OutputScalar::Number(12000.0),
+    );
+    eval.outputs.insert(
+        "LifeRegenRecovery".to_string(),
+        poe2lab::pob::OutputScalar::Number(100.0),
+    );
+    eval.outputs.insert(
+        "Mana".to_string(),
+        poe2lab::pob::OutputScalar::Number(1000.0),
+    );
+    eval.outputs.insert(
+        "ManaRegenRecovery".to_string(),
+        poe2lab::pob::OutputScalar::Number(400.0),
+    );
+    eval.outputs.insert(
+        "sharedMindOverMatter".to_string(),
+        poe2lab::pob::OutputScalar::Number(50.0),
+    );
+    let p4 = run_pass4_survivability(&spec, floors, keys, &eval, graph, &db).unwrap();
+    assert_eq!(p4.recovery.primary_pool, 3000.0);
+    assert_eq!(p4.recovery.total_recovery_per_sec, 500.0);
+}

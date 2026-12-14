@@ -53,10 +53,16 @@ fn is_italic_pob_mod_tag(tag_lower: &str) -> bool {
     matches!(tag_lower, "enchant" | "rune" | "implicit" | "crafted")
 }
 
-fn clean_pob_mod_line(raw_line: &str) -> (bool, String) {
+enum CleanedModLine {
+    SkipHeader,
+    DisabledMod,
+    Active { is_italic: bool, text: String },
+}
+
+fn clean_pob_mod_line(raw_line: &str) -> CleanedModLine {
     let mut s = raw_line.trim();
     if s.starts_with('{') && s.ends_with('}') && s.contains(" Modifier ") {
-        return (false, String::new());
+        return CleanedModLine::SkipHeader;
     }
     let mut is_italic_kind = false;
 
@@ -67,7 +73,7 @@ fn clean_pob_mod_line(raw_line: &str) -> (bool, String) {
         let tag = &s[1..close_idx];
         let tag_lower = tag.to_ascii_lowercase();
         if tag_lower == "disabled" {
-            return (false, String::new());
+            return CleanedModLine::DisabledMod;
         }
         if !is_known_pob_mod_tag(&tag_lower) {
             break;
@@ -106,7 +112,15 @@ fn clean_pob_mod_line(raw_line: &str) -> (bool, String) {
     }
 
     let without_escapes = strip_pob_color_escapes(s);
-    (is_italic_kind, strip_braces(without_escapes.trim()))
+    let cleaned = strip_braces(without_escapes.trim());
+    if cleaned.is_empty() {
+        CleanedModLine::SkipHeader
+    } else {
+        CleanedModLine::Active {
+            is_italic: is_italic_kind,
+            text: cleaned,
+        }
+    }
 }
 
 fn strip_pob_color_escapes(s: &str) -> String {
@@ -331,17 +345,22 @@ pub(crate) fn parse_item_text(raw: &str) -> ParsedItemText {
             continue;
         }
 
-        let (is_italic_tag, cleaned) = clean_pob_mod_line(line);
-        if cleaned.is_empty() {
-            continue;
-        }
-        if remaining_implicits > 0 {
-            remaining_implicits -= 1;
-            implicits.push(cleaned);
-        } else if is_italic_tag {
-            implicits.push(cleaned);
-        } else {
-            explicits.push(cleaned);
+        match clean_pob_mod_line(line) {
+            CleanedModLine::SkipHeader => continue,
+            CleanedModLine::DisabledMod => {
+                remaining_implicits = remaining_implicits.saturating_sub(1);
+                continue;
+            }
+            CleanedModLine::Active { is_italic, text } => {
+                if remaining_implicits > 0 {
+                    remaining_implicits -= 1;
+                    implicits.push(text);
+                } else if is_italic {
+                    implicits.push(text);
+                } else {
+                    explicits.push(text);
+                }
+            }
         }
     }
 

@@ -1242,7 +1242,8 @@ fn implicate_recovery(
         {
             codes.push("NEGATIVE_NET_REGEN".to_string());
         }
-        if floors.require_recovery_plan && rec.total_recovery_per_sec <= 1e-6 {
+        let no_flask = p4.chaos_inoculation || rec.life_flask_recovery <= 1e-6;
+        if floors.require_recovery_plan && rec.total_recovery_per_sec <= 1e-6 && no_flask {
             codes.push("MISSING_RECOVERY_PLAN".to_string());
         }
         if floors.min_recovery_pct_of_pool > 0.0
@@ -1250,7 +1251,6 @@ fn implicate_recovery(
         {
             codes.push("BELOW_RECOVERY_FLOOR".to_string());
         }
-        let passed = codes.is_empty();
         let summary = format!(
             "{:.1}%/s ({:.1}/s of {:.0} pool: regen={:.1}, leech={:.1}, es_recharge={:.1}, life_recharge={:.1}, flask={:.1})",
             rec.recovery_pct_of_pool,
@@ -1265,7 +1265,7 @@ fn implicate_recovery(
         (
             Some(rec.recovery_pct_of_pool),
             Some(summary),
-            Some(passed),
+            Some(codes.is_empty()),
             codes,
         )
     });

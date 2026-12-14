@@ -1,8 +1,9 @@
 use anyhow::Result;
 
-use crate::buildspec::{AilmentAnswer, BuildSpec, ItemSpec};
+use crate::buildspec::{AilmentAnswer, BuildSpec, ConfigValue, ItemSpec};
 use crate::db::IndexDb;
 use crate::tree::PassiveGraph;
+use crate::tree::item_effects::{item_charm_slot_effect, parse_charm_slot_mod_line};
 
 use super::ailment_match::{
     clean_stat_for_match, collect_item_stat_lines, line_has_ailment_threshold,
@@ -18,6 +19,7 @@ pub(crate) struct EngineAilmentStats {
     pub chaos_inoculation: bool,
     pub life: f64,
     pub energy_shield: f64,
+    pub charm_limit: Option<usize>,
     pub stun_avoid: f64,
     pub stun_threshold: f64,
     pub ailment_threshold: f64,
@@ -39,60 +41,13 @@ pub(crate) fn verify_ailment_answer(
 ) -> Result<AilmentAnswerCheck> {
     let ail = ailment.trim().to_ascii_lowercase();
 
-    match ail.as_str() {
-        "freeze" if stats.freeze_avoid >= 100.0 => {
-            return Ok(engine_immune(
-                ailment,
-                format!("FreezeAvoidChance = {:.0}%", stats.freeze_avoid),
-            ));
-        }
-        "bleed" | "bleeding" if stats.bleed_avoid >= 100.0 || stats.chaos_inoculation => {
-            let reason = if stats.chaos_inoculation {
-                "Chaos Inoculation grants Bleeding immunity in PoE 2 1.0".to_string()
-            } else {
-                format!("BleedAvoidChance = {:.0}%", stats.bleed_avoid)
-            };
-            return Ok(engine_immune(ailment, reason));
-        }
-        "poison" if stats.poison_avoid >= 100.0 || stats.chaos_inoculation => {
-            let reason = if stats.chaos_inoculation {
-                "Chaos Inoculation grants Chaos/Poison immunity".to_string()
-            } else {
-                format!("PoisonAvoidChance = {:.0}%", stats.poison_avoid)
-            };
-            return Ok(engine_immune(ailment, reason));
-        }
-        "stun" if stats.stun_avoid >= 100.0 => {
-            return Ok(engine_immune(
-                ailment,
-                format!("StunAvoidChance = {:.0}%", stats.stun_avoid),
-            ));
-        }
-        "shock" if stats.shock_avoid >= 100.0 => {
-            return Ok(engine_immune(
-                ailment,
-                format!("ShockAvoidChance = {:.0}%", stats.shock_avoid),
-            ));
-        }
-        "ignite" | "burn" if stats.ignite_avoid >= 100.0 => {
-            return Ok(engine_immune(
-                ailment,
-                format!("IgniteAvoidChance = {:.0}%", stats.ignite_avoid),
-            ));
-        }
-        "chill" if stats.chill_avoid >= 100.0 => {
-            return Ok(engine_immune(
-                ailment,
-                format!("ChillAvoidChance = {:.0}%", stats.chill_avoid),
-            ));
-        }
-        "curse" if stats.curse_avoid >= 100.0 => {
-            return Ok(engine_immune(
-                ailment,
-                format!("CurseAvoidChance = {:.0}%", stats.curse_avoid),
-            ));
-        }
-        _ => {}
+    if let Some(detail) = engine_immunity_detail(&ail, stats) {
+        return Ok(AilmentAnswerCheck {
+            ailment: ailment.to_string(),
+            answered: true,
+            source: "engine_immunity".to_string(),
+            detail,
+        });
     }
 
     let matching: Vec<&AilmentAnswer> = spec
@@ -135,39 +90,80 @@ pub(crate) fn verify_ailment_answer(
     })
 }
 
-fn engine_immune(ailment: &str, detail: String) -> AilmentAnswerCheck {
-    AilmentAnswerCheck {
-        ailment: ailment.to_string(),
-        answered: true,
-        source: "engine_immunity".to_string(),
-        detail,
+fn engine_immunity_detail(ail: &str, stats: &EngineAilmentStats) -> Option<String> {
+    if stats.chaos_inoculation && matches!(ail, "bleed" | "bleeding") {
+        return Some("Chaos Inoculation grants Bleeding immunity in PoE 2 1.0".to_string());
     }
+    if stats.chaos_inoculation && ail == "poison" {
+        return Some("Chaos Inoculation grants Chaos/Poison immunity".to_string());
+    }
+    let (stat_name, val) = match ail {
+        "freeze" => ("FreezeAvoidChance", stats.freeze_avoid),
+        "bleed" | "bleeding" => ("BleedAvoidChance", stats.bleed_avoid),
+        "poison" => ("PoisonAvoidChance", stats.poison_avoid),
+        "stun" => ("StunAvoidChance", stats.stun_avoid),
+        "shock" => ("ShockAvoidChance", stats.shock_avoid),
+        "ignite" | "burn" => ("IgniteAvoidChance", stats.ignite_avoid),
+        "chill" => ("ChillAvoidChance", stats.chill_avoid),
+        "curse" => ("CurseAvoidChance", stats.curse_avoid),
+        _ => return None,
+    };
+    (val >= 100.0).then(|| format!("{stat_name} = {val:.0}%"))
 }
 
-fn effective_charm_slot_limit(spec: &BuildSpec) -> usize {
+fn effective_charm_slot_limit(
+    spec: &BuildSpec,
+    stats: &EngineAilmentStats,
+    graph: &PassiveGraph,
+) -> usize {
     if spec.tree.nodes.contains(&25100) {
         return 0;
     }
-    let Some(belt) = spec.items.iter().find(|it| {
-        it.slot
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("Belt"))
-    }) else {
-        return 3;
-    };
-    let mut parsed_slots: Option<usize> = None;
-    for line in belt.raw.lines().map(str::trim) {
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("has ")
-            && let Some(num_str) = rest
-                .strip_suffix(" charm slots")
-                .or_else(|| rest.strip_suffix(" charm slot"))
-            && let Ok(n) = num_str.trim().parse::<usize>()
-        {
-            parsed_slots = Some(parsed_slots.map_or(n, |cur| cur.max(n)));
+    if let Some(limit) = stats.charm_limit {
+        return limit.min(3);
+    }
+    let mut total = 0usize;
+    for item in &spec.items {
+        if is_item_equipped_or_socketed(spec, item) {
+            let Some(n) = item_charm_slot_effect(item) else {
+                return 0;
+            };
+            total = total.saturating_add(n);
         }
     }
-    parsed_slots.unwrap_or(3).min(3)
+    let cls = (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
+    let asc = resolve_ascendancy_id(graph, &spec.character.ascendancy);
+    for nid in collect_allocated_passives(spec, Some(graph)) {
+        if let Some(node) = graph.resolve_node_ref(nid, cls, asc) {
+            let eff = spec
+                .tree
+                .variants
+                .get(&nid)
+                .and_then(|&id| node.variant_effect(id));
+            for line in node
+                .clean_stats
+                .iter()
+                .chain(eff.iter().flat_map(|e| &e.clean_stats))
+            {
+                let lower = line.trim().to_ascii_lowercase();
+                if lower == "cannot use charms" {
+                    return 0;
+                }
+                total = total.saturating_add(parse_charm_slot_mod_line(&lower).unwrap_or(0));
+            }
+        }
+    }
+    if let Some(ConfigValue::String(choice)) =
+        spec.config.get("questAct 2Valley of the TitansMedallion")
+    {
+        total = total.saturating_add(
+            choice
+                .lines()
+                .filter_map(|l| parse_charm_slot_mod_line(&l.trim().to_ascii_lowercase()))
+                .sum(),
+        );
+    }
+    total.min(3)
 }
 
 fn verify_single_declared_answer(
@@ -182,10 +178,15 @@ fn verify_single_declared_answer(
 
     match kind.as_str() {
         "charm" => {
-            let max_slots = effective_charm_slot_limit(spec);
+            let max_slots = effective_charm_slot_limit(spec, stats, graph);
             if max_slots == 0 {
+                let why = if spec.tree.nodes.contains(&25100) {
+                    "Oasis (25100) disables Charms"
+                } else {
+                    "active CharmLimit is 0"
+                };
                 return Ok(Err(format!(
-                    "charm answer for '{ail}' is unusable because Oasis (25100) disables Charms"
+                    "charm answer for '{ail}' is unusable because {why}"
                 )));
             }
             let Some(item_ref) = ans.item.as_deref().or(ans.id.as_deref()) else {

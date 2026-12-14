@@ -64,6 +64,7 @@ pub(super) const WS_SNAPSHOT_OUTPUT_KEYS: &[&str] = &[
     "ESPerSecondCost",
     "WardPerSecondCost",
     "EternalLifeWarning",
+    "sharedMindOverMatter",
 ];
 
 pub(super) fn ws_delta_options() -> DeltaRequestOptions<'static> {
@@ -127,6 +128,7 @@ pub(super) struct WsSnapshot {
     pub(super) es_per_second_cost: f64,
     pub(super) ward_per_second_cost: f64,
     pub(super) eternal_life_warning: bool,
+    pub(super) shared_mom: Option<f64>,
 }
 
 impl WsSnapshot {
@@ -218,6 +220,7 @@ impl WsSnapshot {
             es_per_second_cost: opt("ESPerSecondCost")?.unwrap_or(0.0),
             ward_per_second_cost: opt("WardPerSecondCost")?.unwrap_or(0.0),
             eternal_life_warning,
+            shared_mom: opt("sharedMindOverMatter")?,
         })
     }
 
@@ -228,7 +231,7 @@ impl WsSnapshot {
     }
 
     pub(super) fn mana_recovery(&self) -> f64 {
-        self.mana_regen_recovery + self.mana_leech_rate + self.mana_on_hit
+        self.mana_regen_recovery + self.mana_leech_rate + self.mana_on_hit.max(0.0)
     }
 
     pub(super) fn mana_sustain_covered(&self, has_claimed_mana_sustain: bool) -> bool {
@@ -242,7 +245,7 @@ impl WsSnapshot {
     }
 
     pub(super) fn life_recovery(&self) -> f64 {
-        self.life_regen_recovery + self.life_leech_rate + self.life_on_hit
+        self.life_regen_recovery + self.life_leech_rate + self.life_on_hit.max(0.0)
     }
 
     pub(super) fn is_ci(&self) -> bool {
@@ -268,14 +271,11 @@ impl WsSnapshot {
 
     pub(super) fn es_and_ward_cost_covered(&self) -> bool {
         let es_ok = self.es_per_second_cost <= 1e-6
-            || self.es_regen_recovery
-                + self.es_leech_rate
-                + self.es_on_hit
-                + self.es_recharge
-                + 1e-6
-                >= self.es_per_second_cost;
+            || (self.energy_shield > 1e-6
+                && self.es_regen_recovery + self.es_leech_rate + self.es_on_hit.max(0.0) + 1e-6
+                    >= self.es_per_second_cost);
         let ward_ok = self.ward_per_second_cost <= 1e-6
-            || self.ward_regen + 1e-6 >= self.ward_per_second_cost;
+            || (self.ward > 1e-6 && self.ward_regen + 1e-6 >= self.ward_per_second_cost);
         es_ok && ward_ok
     }
 
@@ -331,8 +331,13 @@ impl WsSnapshot {
             max_hit_deficit += (floors.chaos_max_hit - self.chaos_max_hit) / floors.chaos_max_hit;
         }
 
-        let mom_mana = if has_mom { self.mana.max(0.0) } else { 0.0 };
-        let mom_rec = if has_mom {
+        let effective_mom = self.shared_mom.map_or(has_mom, |v| v > 0.0);
+        let mom_mana = if effective_mom {
+            self.mana.max(0.0)
+        } else {
+            0.0
+        };
+        let mom_rec = if effective_mom {
             self.mana_recovery().max(0.0)
         } else {
             0.0
@@ -382,5 +387,61 @@ impl WsSnapshot {
                 / floors.min_recovery_pct_of_pool;
         }
         (resist_deficit, max_hit_deficit, recovery_deficit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::WorkspacePaths;
+    use crate::guardrails::GuardrailsFile;
+
+    #[test]
+    fn snapshot_shared_mom_and_es_ward_cost_parity() {
+        let paths = WorkspacePaths::discover(None).expect("workspace");
+        let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("guardrails");
+        let floors = guardrails
+            .get("balanced")
+            .unwrap()
+            .survivability_for_milestone("endgame")
+            .unwrap();
+        let mut snap = WsSnapshot::from_readers(
+            1000.0,
+            false,
+            |k| match k {
+                "Life" => Ok(2000.0),
+                "EnergyShield" => Ok(0.0),
+                "LifeRegenRecovery" => Ok(100.0),
+                "EnergyShieldRegenRecovery" => Ok(0.0),
+                "ManaRegenRecovery" => Ok(500.0),
+                "PhysicalMaximumHitTaken" => Ok(8000.0),
+                "ChaosMaximumHitTaken" => Ok(9000.0),
+                "FireResist" | "ColdResist" | "LightningResist" | "ChaosResist" => Ok(75.0),
+                "MissingFireResist"
+                | "MissingColdResist"
+                | "MissingLightningResist"
+                | "MissingChaosResist"
+                | "FireResistOverCap"
+                | "ColdResistOverCap"
+                | "LightningResistOverCap" => Ok(0.0),
+                _ => Ok(25000.0),
+            },
+            |k| Ok((k == "Mana").then_some(1000.0)),
+            |_, _| Ok(50.0),
+        )
+        .unwrap();
+        let (_, _, rec_no_mom) = snap.pass4_deficits(floors, false);
+        snap.shared_mom = Some(50.0);
+        let (_, _, rec_shared_mom) = snap.pass4_deficits(floors, false);
+        assert!(rec_no_mom > 0.0 && rec_shared_mom == 0.0);
+
+        snap.energy_shield = 500.0;
+        snap.es_recharge = 500.0;
+        snap.es_per_second_cost = 50.0;
+        assert!(!snap.es_and_ward_cost_covered());
+        snap.es_regen_recovery = 60.0;
+        assert!(snap.es_and_ward_cost_covered());
+        snap.energy_shield = 0.0;
+        assert!(!snap.es_and_ward_cost_covered());
     }
 }

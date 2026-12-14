@@ -337,7 +337,7 @@ pub fn evaluate_item_with_session(
     let mut overrides: Vec<DeltaOverride> = Vec::new();
     let mut active_baseline_map: BTreeMap<(usize, String), usize> = BTreeMap::new();
     let mut empty_non_radius_jewel_override: BTreeMap<usize, usize> = BTreeMap::new();
-    let charm_limit = valid_info.charm_limit.max(1) as usize;
+    let charm_limit = valid_info.charm_limit as usize;
     let active_charm_count = if valid_info.active_charm_count > 0 {
         valid_info.active_charm_count as usize
     } else {
@@ -369,10 +369,15 @@ pub fn evaluate_item_with_session(
 
             if (is_charm || is_flask) && !active {
                 if is_charm && active_charm_count >= charm_limit {
-                    let msg = format!(
-                        "Belt charm limit ({charm_limit}) already reached ({active_charm_count} active); activating '{slot_name}' would exceed the build's charm limit — compare against an active charm slot instead."
-                    );
-                    entry_warnings.push(msg);
+                    entry_warnings.push(if charm_limit == 0 {
+                        format!(
+                            "Build charm limit is 0 (no belt charm slots or Charms disabled); activating '{slot_name}' would exceed the build's charm limit."
+                        )
+                    } else {
+                        format!(
+                            "Belt charm limit ({charm_limit}) already reached ({active_charm_count} active); activating '{slot_name}' would exceed the build's charm limit — compare against an active charm slot instead."
+                        )
+                    });
                 } else {
                     evaluated_active = true;
                     if is_charm {
@@ -487,11 +492,7 @@ pub fn evaluate_item_with_session(
         .map(ToOwned::to_owned)
         .or_else(|| {
             let trimmed = valid_info.item_name.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
         })
         .unwrap_or_else(|| display_name_from_header(&raw_item));
 
@@ -1342,15 +1343,14 @@ fn display_name_from_header(raw: &str) -> String {
 }
 
 fn equipped_item_label_for_slot(spec: &BuildSpec, slot_name: &str) -> Option<String> {
-    if let Some(node_id) = parse_jewel_socket_node_id(slot_name) {
+    let item = if let Some(node_id) = parse_jewel_socket_node_id(slot_name) {
         let key = spec.tree.jewels.get(&node_id)?;
-        let item = spec.items.iter().find(|it| &it.key == key)?;
-        return Some(display_name_from_header(&item.raw));
-    }
-    let item = spec
-        .items
-        .iter()
-        .find(|it| it.slot.as_deref() == Some(slot_name))?;
+        spec.items.iter().find(|it| &it.key == key)?
+    } else {
+        spec.items
+            .iter()
+            .find(|it| it.slot.as_deref() == Some(slot_name))?
+    };
     Some(display_name_from_header(&item.raw))
 }
 

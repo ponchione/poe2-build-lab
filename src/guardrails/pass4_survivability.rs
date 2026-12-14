@@ -10,7 +10,8 @@ use super::output_keys::OutputKeyRegistry;
 use super::pass4_ailments::{EngineAilmentStats, verify_ailment_answer};
 use super::profiles::SurvivabilityFloors;
 use super::types::{
-    AuditFinding, FindingSeverity, detect_staged_channel_dps_from_eval, is_chaos_inoculation,
+    AuditFinding, FindingSeverity, detect_staged_channel_dps_from_eval, has_mind_over_matter_spec,
+    is_chaos_inoculation,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,8 +119,18 @@ pub(crate) fn compute_continuous_recovery_with_extras(
         inp.life + inp.energy_shield
     };
     let primary_pool = base_pool + inp.extra_pool.max(0.0);
-    let net_regen = inp.life_regen_recovery + inp.es_regen_recovery;
-    let leech_total = inp.life_leech_rate + inp.es_leech_rate;
+    let eff_life_regen = if inp.chaos_inoculation {
+        inp.life_regen_recovery.min(0.0)
+    } else {
+        inp.life_regen_recovery
+    };
+    let eff_life_leech = if inp.chaos_inoculation {
+        0.0
+    } else {
+        inp.life_leech_rate
+    };
+    let net_regen = eff_life_regen + inp.es_regen_recovery;
+    let leech_total = eff_life_leech + inp.es_leech_rate;
     let es_recharge_val = if inp.energy_shield > 0.0 {
         inp.es_recharge
     } else {
@@ -138,8 +149,8 @@ pub(crate) fn compute_continuous_recovery_with_extras(
         && inp.energy_shield > 0.0
         && inp.es_regen_recovery < -1e-6;
 
-    let has_continuous_regen =
-        inp.life_regen_recovery > 0.0 || (inp.energy_shield > 0.0 && inp.es_regen_recovery > 0.0);
+    let has_continuous_regen = (!inp.chaos_inoculation && inp.life_regen_recovery > 0.0)
+        || (inp.energy_shield > 0.0 && inp.es_regen_recovery > 0.0);
     let has_life_flask = !inp.chaos_inoculation && inp.life_flask_recovery > 0.0;
     let has_recovery_plan = !floors.require_recovery_plan
         || has_continuous_regen
@@ -179,128 +190,92 @@ pub fn run_pass4_survivability(
     db: &IndexDb,
 ) -> Result<Pass4SurvivabilityReport> {
     let mut findings: Vec<AuditFinding> = Vec::new();
+    let req = |k| keys.require_f64(eval, k);
+    let opt = |k| -> Result<f64> { Ok(keys.optional_f64(eval, k)?.unwrap_or(0.0)) };
 
-    let phys_max_hit = keys.require_f64(eval, "PhysicalMaximumHitTaken")?;
-    let fire_max_hit = keys.require_f64(eval, "FireMaximumHitTaken")?;
-    let cold_max_hit = keys.require_f64(eval, "ColdMaximumHitTaken")?;
-    let light_max_hit = keys.require_f64(eval, "LightningMaximumHitTaken")?;
-    let chaos_max_hit = keys.require_f64(eval, "ChaosMaximumHitTaken")?;
+    let phys_max_hit = req("PhysicalMaximumHitTaken")?;
+    let fire_max_hit = req("FireMaximumHitTaken")?;
+    let cold_max_hit = req("ColdMaximumHitTaken")?;
+    let light_max_hit = req("LightningMaximumHitTaken")?;
+    let chaos_max_hit = req("ChaosMaximumHitTaken")?;
 
-    let phys_enemy_dmg = keys.require_f64(eval, "PhysicalEnemyDamage")?;
-    let fire_enemy_dmg = keys.require_f64(eval, "FireEnemyDamage")?;
-    let cold_enemy_dmg = keys.require_f64(eval, "ColdEnemyDamage")?;
-    let light_enemy_dmg = keys.require_f64(eval, "LightningEnemyDamage")?;
-    let chaos_enemy_dmg = keys.require_f64(eval, "ChaosEnemyDamage")?;
+    let phys_enemy_dmg = req("PhysicalEnemyDamage")?;
+    let fire_enemy_dmg = req("FireEnemyDamage")?;
+    let cold_enemy_dmg = req("ColdEnemyDamage")?;
+    let light_enemy_dmg = req("LightningEnemyDamage")?;
+    let chaos_enemy_dmg = req("ChaosEnemyDamage")?;
 
-    let fire_res = keys.require_f64(eval, "FireResist")?;
-    let cold_res = keys.require_f64(eval, "ColdResist")?;
-    let light_res = keys.require_f64(eval, "LightningResist")?;
-    let chaos_res = keys.require_f64(eval, "ChaosResist")?;
+    let fire_res = req("FireResist")?;
+    let cold_res = req("ColdResist")?;
+    let light_res = req("LightningResist")?;
+    let chaos_res = req("ChaosResist")?;
 
-    let fire_overcap = keys.require_f64(eval, "FireResistOverCap")?;
-    let cold_overcap = keys.require_f64(eval, "ColdResistOverCap")?;
-    let light_overcap = keys.require_f64(eval, "LightningResistOverCap")?;
-    let chaos_overcap = keys.require_f64(eval, "ChaosResistOverCap")?;
+    let fire_overcap = req("FireResistOverCap")?;
+    let cold_overcap = req("ColdResistOverCap")?;
+    let light_overcap = req("LightningResistOverCap")?;
+    let chaos_overcap = req("ChaosResistOverCap")?;
 
-    let missing_fire = keys.require_f64(eval, "MissingFireResist")?;
-    let missing_cold = keys.require_f64(eval, "MissingColdResist")?;
-    let missing_light = keys.require_f64(eval, "MissingLightningResist")?;
-    let missing_chaos = keys.require_f64(eval, "MissingChaosResist")?;
+    let missing_fire = req("MissingFireResist")?;
+    let missing_cold = req("MissingColdResist")?;
+    let missing_light = req("MissingLightningResist")?;
+    let missing_chaos = req("MissingChaosResist")?;
 
-    let total_ehp = keys.require_f64(eval, "TotalEHP")?;
-    let life = keys.require_f64(eval, "Life")?;
-    let energy_shield = keys.require_f64(eval, "EnergyShield")?;
-    let armour = keys.require_f64(eval, "Armour")?;
-    let evasion = keys.require_f64(eval, "Evasion")?;
+    let total_ehp = req("TotalEHP")?;
+    let life = req("Life")?;
+    let energy_shield = req("EnergyShield")?;
+    let armour = req("Armour")?;
+    let evasion = req("Evasion")?;
 
-    let life_regen_recovery = keys.require_f64(eval, "LifeRegenRecovery")?;
-    let es_regen_recovery = keys.require_f64(eval, "EnergyShieldRegenRecovery")?;
-    let es_recharge = keys
-        .optional_f64(eval, "EnergyShieldRecharge")?
-        .unwrap_or(0.0);
-    let life_recharge = keys.optional_f64(eval, "LifeRecharge")?.unwrap_or(0.0);
-    let life_leech_rate = keys
-        .optional_f64(eval, "LifeLeechRateTotal")?
-        .unwrap_or(0.0);
-    let es_leech_rate = keys
-        .optional_f64(eval, "EnergyShieldLeechRateTotal")?
-        .unwrap_or(0.0);
-    let life_flask_recovery = keys.optional_f64(eval, "LifeFlaskRecovery")?.unwrap_or(0.0);
-    let life_recoup_avg = keys
-        .optional_f64(eval, "LifeRecoupRecoveryAvg")?
-        .unwrap_or(0.0);
-    let es_recoup_avg = keys
-        .optional_f64(eval, "EnergyShieldRecoupRecoveryAvg")?
-        .unwrap_or(0.0);
-    let life_on_hit = keys.optional_f64(eval, "LifeOnHitRate")?.unwrap_or(0.0);
-    let es_on_hit = keys
-        .optional_f64(eval, "EnergyShieldOnHitRate")?
-        .unwrap_or(0.0);
-    let ward = keys.optional_f64(eval, "Ward")?.unwrap_or(0.0);
-    let ward_regen = keys.optional_f64(eval, "WardRegenRecovery")?.unwrap_or(0.0);
-    let has_mom = spec.tree.nodes.contains(&45918);
-    let mom_mana = if has_mom {
-        keys.optional_f64(eval, "Mana")?.unwrap_or(0.0)
-    } else {
-        0.0
-    };
+    let life_regen_recovery = req("LifeRegenRecovery")?;
+    let es_regen_recovery = req("EnergyShieldRegenRecovery")?;
+    let es_recharge = opt("EnergyShieldRecharge")?;
+    let life_recharge = opt("LifeRecharge")?;
+    let life_leech_rate = opt("LifeLeechRateTotal")?;
+    let es_leech_rate = opt("EnergyShieldLeechRateTotal")?;
+    let life_flask_recovery = opt("LifeFlaskRecovery")?;
+    let life_recoup_avg = opt("LifeRecoupRecoveryAvg")?;
+    let es_recoup_avg = opt("EnergyShieldRecoupRecoveryAvg")?;
+    let life_on_hit = opt("LifeOnHitRate")?;
+    let es_on_hit = opt("EnergyShieldOnHitRate")?;
+    let ward = opt("Ward")?;
+    let ward_regen = opt("WardRegenRecovery")?;
+    let has_mom = keys
+        .optional_f64(eval, "sharedMindOverMatter")?
+        .map_or_else(|| has_mind_over_matter_spec(spec), |v| v > 0.0);
+    let mom_mana = if has_mom { opt("Mana")? } else { 0.0 };
     let mom_recovery = if has_mom {
-        let mr = keys.optional_f64(eval, "ManaRegenRecovery")?.unwrap_or(0.0);
-        let ml = keys
-            .optional_f64(eval, "ManaLeechRateTotal")?
-            .unwrap_or(0.0);
-        let moh = keys.optional_f64(eval, "ManaOnHitRate")?.unwrap_or(0.0);
-        (mr + ml + moh).max(0.0)
+        (opt("ManaRegenRecovery")? + opt("ManaLeechRateTotal")? + opt("ManaOnHitRate")?).max(0.0)
     } else {
         0.0
     };
 
-    let stun_avoid = keys.require_f64(eval, "StunAvoidChance")?;
-    let stun_threshold = keys.require_f64(eval, "StunThreshold")?;
-    let ailment_threshold = keys.require_f64(eval, "AilmentThreshold")?;
-    let freeze_avoid = keys.require_f64(eval, "FreezeAvoidChance")?;
-    let bleed_avoid = keys.require_f64(eval, "BleedAvoidChance")?;
-    let poison_avoid = keys.require_f64(eval, "PoisonAvoidChance")?;
-    let shock_avoid = keys.optional_f64(eval, "ShockAvoidChance")?.unwrap_or(0.0);
-    let ignite_avoid = keys.optional_f64(eval, "IgniteAvoidChance")?.unwrap_or(0.0);
-    let chill_avoid = keys.optional_f64(eval, "ChillAvoidChance")?.unwrap_or(0.0);
-    let curse_avoid = keys.optional_f64(eval, "CurseAvoidChance")?.unwrap_or(0.0);
+    let charm_limit = keys
+        .optional_f64(eval, "CharmLimit")?
+        .map(|v| v.clamp(0.0, 3.0).floor() as usize);
+    let stun_avoid = req("StunAvoidChance")?;
+    let stun_threshold = req("StunThreshold")?;
+    let ailment_threshold = req("AilmentThreshold")?;
+    let freeze_avoid = req("FreezeAvoidChance")?;
+    let bleed_avoid = req("BleedAvoidChance")?;
+    let poison_avoid = req("PoisonAvoidChance")?;
+    let shock_avoid = opt("ShockAvoidChance")?;
+    let ignite_avoid = opt("IgniteAvoidChance")?;
+    let chill_avoid = opt("ChillAvoidChance")?;
+    let curse_avoid = opt("CurseAvoidChance")?;
 
     let chaos_inoculation = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
 
     let resists = vec![
-        ResistCheck {
-            damage_type: "Fire".to_string(),
-            resist: fire_res,
-            cap: fire_res + missing_fire,
-            missing_resist: missing_fire,
-            overcap: fire_overcap,
-            capped: missing_fire <= 1e-6,
-        },
-        ResistCheck {
-            damage_type: "Cold".to_string(),
-            resist: cold_res,
-            cap: cold_res + missing_cold,
-            missing_resist: missing_cold,
-            overcap: cold_overcap,
-            capped: missing_cold <= 1e-6,
-        },
-        ResistCheck {
-            damage_type: "Lightning".to_string(),
-            resist: light_res,
-            cap: light_res + missing_light,
-            missing_resist: missing_light,
-            overcap: light_overcap,
-            capped: missing_light <= 1e-6,
-        },
-        ResistCheck {
-            damage_type: "Chaos".to_string(),
-            resist: chaos_res,
-            cap: chaos_res + missing_chaos,
-            missing_resist: missing_chaos,
-            overcap: chaos_overcap,
-            capped: chaos_inoculation || missing_chaos <= 1e-6,
-        },
+        build_resist_check("Fire", fire_res, missing_fire, fire_overcap, false),
+        build_resist_check("Cold", cold_res, missing_cold, cold_overcap, false),
+        build_resist_check("Lightning", light_res, missing_light, light_overcap, false),
+        build_resist_check(
+            "Chaos",
+            chaos_res,
+            missing_chaos,
+            chaos_overcap,
+            chaos_inoculation,
+        ),
     ];
 
     for rc in &resists[..3] {
@@ -503,6 +478,7 @@ pub fn run_pass4_survivability(
         chaos_inoculation,
         life,
         energy_shield,
+        charm_limit,
         stun_avoid,
         stun_threshold,
         ailment_threshold,
@@ -553,6 +529,23 @@ pub fn run_pass4_survivability(
         ailment_answers,
         findings,
     })
+}
+
+fn build_resist_check(
+    damage_type: &str,
+    resist: f64,
+    missing_resist: f64,
+    overcap: f64,
+    force_capped: bool,
+) -> ResistCheck {
+    ResistCheck {
+        damage_type: damage_type.to_string(),
+        resist,
+        cap: resist + missing_resist,
+        missing_resist,
+        overcap,
+        capped: force_capped || missing_resist <= 1e-6,
+    }
 }
 
 fn build_max_hit_check(

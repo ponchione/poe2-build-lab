@@ -2246,3 +2246,602 @@ fn regression_l3_shared_wsl_build_planner_helpers() {
         Some("MyDocuments")
     );
 }
+
+#[test]
+fn regression_spirit_and_charm_limit_tier_a_equals_tier_c_across_full_dps() {
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+
+    let build_xml = |extra_node: Option<&str>| {
+        let nodes = match extra_node {
+            Some(n) => format!("44683,10364,55342,42857,52980,44343,{n}"),
+            None => "44683,10364,55342,42857,52980,44343".to_string(),
+        };
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="90" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
+  <Tree activeSpec="1">
+    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="{nodes}">
+      <Sockets/>
+      <Overrides>
+        <AttributeOverride strNodes="55342" dexNodes="44343" intNodes=""/>
+      </Overrides>
+    </Spec>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1" title="Default">
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" level="20" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemSpark" level="20" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" set1="false" set2="true" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemSpark" level="20" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1" weaponSet="1">
+    <Item id="1">
+Rarity: NORMAL
+Rattling Sceptre
+    </Item>
+    <Item id="2">
+Rarity: UNIQUE
+Threaded Light
+Woven Focus
+(50-70)% increased Energy Shield
+(30-40)% increased Mana Regeneration Rate
+20% increased Light Radius
+12% increased Spell Damage per 10 Spirit
+    </Item>
+    <Item id="3">
+Rarity: RARE
+Test Solar
+Solar Amulet
+Implicits: 1
++15 to Spirit
++50 to Spirit
+    </Item>
+    <Item id="4" variant="2">
+Rarity: UNIQUE
+Elevore
+Hunter Hood
+Variant: Pre 0.1.1
+Variant: Pre 0.5.0
+Variant: Current
+(50-80)% increased Evasion Rating
+{{variant:1}}+(10-20) to Dexterity
+{{variant:2,3}}+(20-30) to Dexterity
+{{variant:2}}+1 Charm Slot
+{{variant:3}}+(1-2) Charm Slot
+{{variant:1,2}}Charms gain 0.5 charges per Second
+{{variant:3}}Charms gain 1 charge per Second
+    </Item>
+    <Item id="5">
+Rarity: NORMAL
+Rawhide Belt
+Implicits: 2
+Has 1 Charm Slot
+30% increased Life Recovery from Flasks
+    </Item>
+    <Item id="6">
+Rarity: NORMAL
+Ruby Charm
+    </Item>
+    <Item id="7">
+Rarity: NORMAL
+Sapphire Charm
+    </Item>
+    <Item id="8">
+Rarity: NORMAL
+Topaz Charm
+    </Item>
+    <ItemSet id="1" title="Default" weaponSet="1">
+      <Slot name="Weapon 1" itemId="1"/>
+      <Slot name="Weapon 2" itemId="2"/>
+      <Slot name="Amulet" itemId="3"/>
+      <Slot name="Helmet" itemId="4"/>
+      <Slot name="Belt" itemId="5"/>
+      <Slot name="Charm 1" itemId="6" active="true"/>
+      <Slot name="Charm 2" itemId="7" active="true"/>
+      <Slot name="Charm 3" itemId="8" active="true"/>
+    </ItemSet>
+  </Items>
+  <Config activeConfigSet="1">
+    <ConfigSet id="1" title="Default"/>
+  </Config>
+</PathOfBuilding2>
+"#
+        )
+    };
+
+    let base_xml = build_xml(None);
+    sup.load_xml(&base_xml).expect("load spirit/charm fixture");
+    let main_eval = sup.eval(Some(1), None).expect("eval MAIN WS1");
+    let ws2_eval = sup.eval(Some(2), None).expect("eval overridden WS2");
+    assert_close(
+        "main_charm_limit",
+        main_eval.get_f64("CharmLimit").unwrap(),
+        2.0,
+    );
+    assert_close(
+        "ws2_charm_limit",
+        ws2_eval.get_f64("CharmLimit").unwrap(),
+        2.0,
+    );
+
+    let delta_res = sup
+        .delta(&[DeltaOverride {
+            add_nodes: Some(vec![DeltaNodeAdd::global(18970)]),
+            ..Default::default()
+        }])
+        .expect("tier A delta +18970");
+    let tier_a = &delta_res[0];
+
+    let tier_c_xml = build_xml(Some("18970"));
+    sup.load_xml(&tier_c_xml).expect("load tier C fixture");
+    let tier_c = sup.eval(Some(1), None).expect("eval tier C");
+
+    assert_close(
+        "spirit_expected_265",
+        tier_a.get_f64("Spirit").unwrap(),
+        265.0,
+    );
+    assert!(
+        tier_a.get_f64("LightningResist").unwrap() < tier_a.get_f64("ColdResist").unwrap() - 10.0,
+        "Charm 3 must remain inactive at CharmLimit=2"
+    );
+    for key in [
+        "Spirit",
+        "FireResist",
+        "ColdResist",
+        "LightningResist",
+        "TotalDPS",
+        "FullDPS",
+    ] {
+        assert_close(
+            &format!("spirit_charm_tier_a_eq_c::{key}"),
+            tier_a.get_f64(key).unwrap(),
+            tier_c.get_f64(key).unwrap(),
+        );
+    }
+    assert_eq!(tier_a.skill_dps.len(), tier_c.skill_dps.len());
+    for skill_name in ["Fireball", "Ice Nova", "Spark"] {
+        let a_entry = tier_a
+            .skill_dps
+            .iter()
+            .find(|s| s.name == skill_name)
+            .expect("tier A skill_dps entry");
+        let c_entry = tier_c
+            .skill_dps
+            .iter()
+            .find(|s| s.name == skill_name)
+            .expect("tier C skill_dps entry");
+        assert_close(
+            &format!("spirit_charm_skill_dps::{skill_name}"),
+            a_entry.dps,
+            c_entry.dps,
+        );
+    }
+}
+
+#[test]
+fn regression_hollow_palm_no_leak_and_necromantic_talisman_delta_parity() {
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+
+    let unarmed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="80" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
+  <Tree activeSpec="1">
+    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342,42857,52980,44343">
+      <Sockets/>
+      <Overrides>
+        <AttributeOverride strNodes="55342" dexNodes="44343" intNodes=""/>
+      </Overrides>
+    </Spec>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1" title="Default">
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemIceStrike" level="20" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1" weaponSet="1">
+    <ItemSet id="1" title="Default" weaponSet="1"/>
+  </Items>
+  <Config activeConfigSet="1">
+    <ConfigSet id="1" title="Default"/>
+  </Config>
+</PathOfBuilding2>
+"#;
+    sup.load_xml(unarmed_xml).expect("load unarmed fixture");
+    let hp_sequence = sup
+        .delta(&[
+            DeltaOverride {
+                add_nodes: Some(vec![DeltaNodeAdd::global(18970)]),
+                ..Default::default()
+            },
+            DeltaOverride {
+                add_nodes: Some(vec![DeltaNodeAdd::global(64601)]),
+                ..Default::default()
+            },
+            DeltaOverride {
+                add_nodes: Some(vec![DeltaNodeAdd::global(18970)]),
+                ..Default::default()
+            },
+        ])
+        .expect("hollow palm consecutive delta batch");
+    assert!(
+        hp_sequence[0].get_f64("TotalDPS").is_none(),
+        "unarmed Ice Strike without Hollow Palm must have no TotalDPS: {:?}",
+        hp_sequence[0].get_f64("TotalDPS")
+    );
+    let hp_dps = hp_sequence[1].get_f64("TotalDPS").unwrap();
+    assert!(
+        hp_dps > 100.0,
+        "expected Hollow Palm Ice Strike DPS > 100, got {hp_dps}"
+    );
+    assert!(
+        hp_sequence[2].get_f64("TotalDPS").is_none(),
+        "weaponData2 from Hollow Palm leaked into subsequent delta: {:?}",
+        hp_sequence[2].get_f64("TotalDPS")
+    );
+    assert_close(
+        "hollow_palm_no_leak_life",
+        hp_sequence[2].get_f64("Life").unwrap(),
+        hp_sequence[0].get_f64("Life").unwrap(),
+    );
+
+    let witch_xml = |with_talisman: bool, with_archon_node: bool| {
+        let mut nodes = "54447,4739,22419,18407,47555,39886,56935,57710,8616,46819,14543,49512,15885,11679,61042,44344".to_string();
+        if with_talisman {
+            nodes.push_str(",39935");
+        }
+        if with_archon_node {
+            nodes.push_str(",28092");
+        }
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="80" targetVersion="0_1" className="Witch" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
+  <Tree activeSpec="1">
+    <Spec treeVersion="1_0" classInternalId="1" ascendancyInternalId="" nodes="{nodes}">
+      <Sockets/>
+      <Overrides>
+        <AttributeOverride strNodes="" dexNodes="" intNodes="22419,18407,47555,39886,56935,57710,8616,46819,14543,49512,15885,11679,61042,44344"/>
+      </Overrides>
+    </Spec>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1" title="Default">
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemSkeletalSniper" level="20" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1" weaponSet="1">
+    <Item id="1">
+Rarity: RARE
+Necro Talisman Test
+Jade Amulet
+Implicits: 1
++15 to Dexterity
++100 to maximum Life
++30% to Fire Resistance
+    </Item>
+    <ItemSet id="1" title="Default" weaponSet="1">
+      <Slot name="Amulet" itemId="1"/>
+    </ItemSet>
+  </Items>
+  <Config activeConfigSet="1">
+    <ConfigSet id="1" title="Default"/>
+  </Config>
+</PathOfBuilding2>
+"#
+        )
+    };
+
+    sup.load_xml(&witch_xml(false, false))
+        .expect("load witch without talisman");
+    let base_eval = sup.eval(None, None).expect("eval witch without talisman");
+    let add_talisman_delta = sup
+        .delta(&[DeltaOverride {
+            add_nodes: Some(vec![DeltaNodeAdd::global(39935)]),
+            ..Default::default()
+        }])
+        .expect("delta add 39935");
+
+    sup.load_xml(&witch_xml(true, false))
+        .expect("load witch with talisman");
+    let talisman_eval = sup.eval(None, None).expect("eval witch with talisman");
+    assert_close(
+        "talisman_add_player_life",
+        add_talisman_delta[0].get_f64("Life").unwrap(),
+        talisman_eval.get_f64("Life").unwrap(),
+    );
+    assert_close(
+        "talisman_add_player_fire_res",
+        add_talisman_delta[0].get_f64("FireResist").unwrap(),
+        talisman_eval.get_f64("FireResist").unwrap(),
+    );
+    assert!(
+        add_talisman_delta[0].get_f64("Life").unwrap() < base_eval.get_f64("Life").unwrap() - 50.0,
+        "Necromantic Talisman must remove amulet Life from player"
+    );
+    let delta_minion_life = add_talisman_delta[0]
+        .minion_outputs
+        .as_ref()
+        .and_then(|m| m.get("Life"))
+        .and_then(|v| v.as_f64())
+        .unwrap();
+    let tier_c_minion_life = talisman_eval
+        .minion_outputs
+        .as_ref()
+        .and_then(|m| m.get("Life"))
+        .and_then(|v| v.as_f64())
+        .unwrap();
+    let base_minion_life = base_eval
+        .minion_outputs
+        .as_ref()
+        .and_then(|m| m.get("Life"))
+        .and_then(|v| v.as_f64())
+        .unwrap();
+    assert_close(
+        "talisman_add_minion_life",
+        delta_minion_life,
+        tier_c_minion_life,
+    );
+    assert!(delta_minion_life > base_minion_life);
+
+    let while_talisman_deltas = sup
+        .delta(&[
+            DeltaOverride {
+                add_nodes: Some(vec![DeltaNodeAdd::global(28092)]),
+                ..Default::default()
+            },
+            DeltaOverride {
+                remove_nodes: Some(vec![39935]),
+                ..Default::default()
+            },
+        ])
+        .expect("deltas while talisman active");
+
+    sup.load_xml(&witch_xml(true, true))
+        .expect("load witch with talisman + 28092");
+    let tier_c_archon = sup.eval(None, None).expect("eval tier C talisman + 28092");
+    assert_close(
+        "talisman_active_item_accel_disabled_life",
+        while_talisman_deltas[0].get_f64("Life").unwrap(),
+        tier_c_archon.get_f64("Life").unwrap(),
+    );
+    assert_close(
+        "talisman_remove_restores_player_life",
+        while_talisman_deltas[1].get_f64("Life").unwrap(),
+        base_eval.get_f64("Life").unwrap(),
+    );
+    assert_close(
+        "talisman_remove_restores_player_fire_res",
+        while_talisman_deltas[1].get_f64("FireResist").unwrap(),
+        base_eval.get_f64("FireResist").unwrap(),
+    );
+}
+
+#[test]
+fn regression_full_dps_skill_dps_schema_matches_upstream_calcs() {
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+
+    let build_xml = |fireball_count: u32| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="85" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
+  <Tree activeSpec="1">
+    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342,42857,52980,44343">
+      <Sockets/>
+      <Overrides>
+        <AttributeOverride strNodes="55342" dexNodes="44343" intNodes=""/>
+      </Overrides>
+    </Spec>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1" title="Default">
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemContagion" level="20" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true" groupCount="{fireball_count}">
+        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemEssenceDrain" level="20" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" set1="false" set2="true" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" level="20" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1" weaponSet="1">
+    <ItemSet id="1" title="Default" weaponSet="1"/>
+  </Items>
+  <Config activeConfigSet="1">
+    <ConfigSet id="1" title="Default"/>
+  </Config>
+</PathOfBuilding2>
+"#
+        )
+    };
+
+    sup.load_xml(&build_xml(1)).expect("load count=1 build");
+    let single_fb = sup
+        .eval(Some(1), Some(2))
+        .expect("eval single fireball")
+        .get_f64("TotalDPS")
+        .unwrap();
+
+    sup.load_xml(&build_xml(2)).expect("load count=2 build");
+    let main_eval = sup.eval(Some(1), None).expect("eval MAIN WS1");
+    let ws2_eval = sup.eval(Some(2), None).expect("eval overridden WS2");
+    let delta_res = sup
+        .delta(&[DeltaOverride {
+            add_nodes: Some(vec![DeltaNodeAdd::global(18970)]),
+            ..Default::default()
+        }])
+        .expect("delta +18970");
+
+    for (label, skills, full_dps, full_dot) in [
+        (
+            "main",
+            &main_eval.skill_dps,
+            main_eval.get_f64("FullDPS").unwrap(),
+            main_eval.get_f64("FullDotDPS").unwrap(),
+        ),
+        (
+            "ws2_override",
+            &ws2_eval.skill_dps,
+            ws2_eval.get_f64("FullDPS").unwrap(),
+            ws2_eval.get_f64("FullDotDPS").unwrap(),
+        ),
+        (
+            "delta",
+            &delta_res[0].skill_dps,
+            delta_res[0].get_f64("FullDPS").unwrap(),
+            delta_res[0].get_f64("FullDotDPS").unwrap(),
+        ),
+    ] {
+        let fb: Vec<_> = skills.iter().filter(|s| s.name == "Fireball").collect();
+        assert_eq!(
+            fb.len(),
+            1,
+            "{label}: expected 1 Fireball entry: {skills:?}"
+        );
+        assert_close(&format!("{label}::fireball_count"), fb[0].count, 2.0);
+        assert_close(
+            &format!("{label}::fireball_per_instance_dps"),
+            fb[0].dps,
+            single_fb,
+        );
+
+        let contagion_entries: Vec<_> = skills.iter().filter(|s| s.name == "Contagion").collect();
+        assert!(
+            contagion_entries.is_empty(),
+            "{label}: Contagion TotalDot must not emit per-skill SkillDPS row: {skills:?}"
+        );
+        let ed_entries: Vec<_> = skills
+            .iter()
+            .filter(|s| s.name == "Essence Drain")
+            .collect();
+        assert_eq!(
+            ed_entries.len(),
+            1,
+            "{label}: Essence Drain must not emit duplicate TotalDot SkillDPS row: {skills:?}"
+        );
+        let full_dot_entry = skills
+            .iter()
+            .find(|s| s.name == "Full DoT DPS")
+            .expect("Full DoT DPS entry");
+        let dot_sum: f64 = skills
+            .iter()
+            .filter(|s| {
+                s.name.starts_with("Best ")
+                    || s.name == "Full Decay DPS"
+                    || s.name == "Full DoT DPS"
+            })
+            .map(|s| s.dps)
+            .sum();
+        assert!(full_dot > 0.0);
+        assert!(full_dot_entry.dps > 0.0);
+        assert_close(&format!("{label}::full_dot_sum"), dot_sum, full_dot);
+        assert!(full_dps > fb[0].dps * 2.0 + full_dot);
+    }
+}
+
+#[test]
+fn regression_notable_replace_delta_does_not_undercount_on_second_full_dps_skill() {
+    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="85" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
+  <Tree activeSpec="1">
+    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,42857,7576,33866,49220">
+      <Sockets/>
+      <Overrides>
+        <AttributeOverride strNodes="" dexNodes="" intNodes=""/>
+      </Overrides>
+    </Spec>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1" title="Default">
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" level="20" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1" weaponSet="1">
+    <ItemSet id="1" title="Default" weaponSet="1"/>
+  </Items>
+  <Config activeConfigSet="1">
+    <ConfigSet id="1" title="Default">
+      <CustomModifierBlock enabled="true" title="Notable Scale">50% increased Spell Damage per Allocated Notable Passive Skill</CustomModifierBlock>
+    </ConfigSet>
+  </Config>
+</PathOfBuilding2>
+"#;
+
+    sup.load_xml(xml).expect("load notable replace fixture");
+    let base_eval = sup.eval(None, None).expect("base eval");
+    let base_ice_nova = base_eval
+        .skill_dps
+        .iter()
+        .find(|s| s.name == "Ice Nova")
+        .expect("base Ice Nova SkillDPS")
+        .dps;
+
+    let delta_res = sup
+        .delta(&[
+            DeltaOverride {
+                remove_nodes: Some(vec![49220]),
+                add_nodes: Some(vec![DeltaNodeAdd::global(49220)]),
+                ..Default::default()
+            },
+            DeltaOverride {
+                remove_nodes: Some(vec![49220]),
+                ..Default::default()
+            },
+        ])
+        .expect("replace and remove notable 49220 delta");
+
+    let delta_ice_nova = delta_res[0]
+        .skill_dps
+        .iter()
+        .find(|s| s.name == "Ice Nova")
+        .expect("delta Ice Nova SkillDPS")
+        .dps;
+    let removed_ice_nova = delta_res[1]
+        .skill_dps
+        .iter()
+        .find(|s| s.name == "Ice Nova")
+        .expect("removed Ice Nova SkillDPS")
+        .dps;
+    assert!(
+        removed_ice_nova < base_ice_nova,
+        "removing notable 49220 must reduce Ice Nova DPS: removed={removed_ice_nova} base={base_ice_nova}"
+    );
+    assert_close(
+        "notable_replace_second_skill_ice_nova_dps",
+        delta_ice_nova,
+        base_ice_nova,
+    );
+    assert_close(
+        "notable_replace_full_dps",
+        delta_res[0].get_f64("FullDPS").unwrap(),
+        base_eval.get_f64("FullDPS").unwrap(),
+    );
+}

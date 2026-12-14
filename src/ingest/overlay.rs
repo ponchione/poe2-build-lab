@@ -7,12 +7,10 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::db::{
-    ENTITY_FLAG_ASCENDANCY, ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_JEWEL_SOCKET, ENTITY_FLAG_KEYSTONE,
-    ENTITY_FLAG_NOTABLE, VALID_ENTITY_KINDS,
-};
+use crate::db::VALID_ENTITY_KINDS;
 
 use super::overlay_enrich::{derive_overlay_body, enrich_overlay_payload};
+use super::skilltree_schema::compute_entity_mat_cols_from_json;
 use super::types::{IngestTally, OverlaySummary};
 use super::util::sha256_hex;
 
@@ -280,70 +278,18 @@ pub(super) fn apply_overlay(
             }
         }
 
-        let rank_tier = match ent.kind.as_str() {
-            "gem" | "support" | "unique" | "ascendancy" => 0i64,
-            "passive" => 2i64,
-            _ => 1i64,
-        };
-        let full_name = payload_json
-            .get("full_name")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        let pob_id = payload_json
-            .get("pob_id")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        let mut ent_flags = 0i64;
-        if ent.kind == "passive"
-            && let Some(obj) = payload_json.as_object()
-        {
-            if obj
-                .get("isKeystone")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false)
-            {
-                ent_flags |= ENTITY_FLAG_KEYSTONE;
-            }
-            if obj
-                .get("isNotable")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false)
-            {
-                ent_flags |= ENTITY_FLAG_NOTABLE;
-            }
-            if obj
-                .get("isJewelSocket")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false)
-            {
-                ent_flags |= ENTITY_FLAG_JEWEL_SOCKET;
-            }
-            if obj
-                .get("ascendancyId")
-                .and_then(JsonValue::as_str)
-                .is_some()
-            {
-                ent_flags |= ENTITY_FLAG_ASCENDANCY;
-            }
-            if obj
-                .get("recipe")
-                .and_then(JsonValue::as_array)
-                .is_some_and(|a| !a.is_empty())
-            {
-                ent_flags |= ENTITY_FLAG_HAS_RECIPE;
-            }
-        }
+        let mat = compute_entity_mat_cols_from_json(&ent.kind, &ent.id, payload_json.as_object());
         ent_stmt.execute(params![
             &ent.kind,
             &ent.id,
             &ent.name,
             &ent.scope,
             &payload_str,
-            rank_tier,
-            ent_flags,
-            pob_id,
-            full_name,
-            "",
+            mat.rank_tier,
+            mat.flags,
+            mat.pob_id,
+            mat.full_name,
+            mat.ascendancy_id,
             cf,
             cp,
             cn

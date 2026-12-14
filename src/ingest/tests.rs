@@ -1,10 +1,14 @@
 use rusqlite::params;
 use tempfile::tempdir;
 
-use crate::db::IndexDb;
+use crate::db::{
+    ENTITY_FLAG_ASCENDANCY, ENTITY_FLAG_ASCENDANCY_START, ENTITY_FLAG_HAS_RECIPE,
+    ENTITY_FLAG_HIDDEN, ENTITY_FLAG_KEYSTONE, ENTITY_FLAG_LINEAGE, ENTITY_FLAG_MASTERY,
+    ENTITY_FLAG_META_GEM, ENTITY_FLAG_PROSPEROS_COIN_BASE, ENTITY_FLAG_STATLESS_MASTERY, IndexDb,
+};
 
 use super::overlay::{apply_overlay, is_iso_date};
-use super::{OverlayFile, clean_skilltree_stat_text, sha256_hex};
+use super::{OverlayEntity, OverlayFile, clean_skilltree_stat_text, sha256_hex};
 
 #[test]
 fn sha256_matches_nist_vectors() {
@@ -284,5 +288,159 @@ fn sha256_block_boundaries_and_stat_clean_fast_path() {
     assert_eq!(
         clean_skilltree_stat_text("+10% to [Fire|Fire Damage] and <default>{[Cold|Cold]}"),
         "+10% to Fire Damage and Cold"
+    );
+}
+
+#[test]
+fn overlay_materialized_columns_match_upstream_rules() {
+    let dir = tempdir().expect("tempdir");
+    let db = IndexDb::create_fresh_for_ingest(&dir.path().join("overlay_mat.db")).expect("db");
+    let ent = |kind: &str, id: &str, name: &str, toml_payload: &str| OverlayEntity {
+        kind: kind.into(),
+        id: id.into(),
+        name: name.into(),
+        scope: String::new(),
+        source_url: "https://poe2db.tw/us/Test".into(),
+        verified_on: "2026-12-12".into(),
+        tags: vec![],
+        body: None,
+        payload: toml::from_str(toml_payload).expect("payload"),
+        coverage: vec![],
+    };
+    let overlay = OverlayFile {
+        schema_version: 1,
+        target_patch: "1.0".into(),
+        entities: vec![
+            ent(
+                "passive",
+                "90001",
+                "Overlay Keystone",
+                r#"id = "OverlayKeystoneStrId"
+isKeystone = true
+ascendancyId = "Witch1"
+recipe = ["Sepia", "Sepia", "Sepia"]"#,
+            ),
+            ent(
+                "passive",
+                "90002",
+                "Overlay Mastery",
+                r#"id = "OverlayMasteryStrId"
+isMastery = true"#,
+            ),
+            ent(
+                "passive",
+                "90003",
+                "Overlay Ascendancy Start",
+                r#"id = "OverlayAscStart"
+ascendancyId = "Witch1"
+isAscendancyStart = true"#,
+            ),
+            ent(
+                "gem",
+                "Metadata/Items/Gems/OverlayMeta",
+                "Overlay Meta Gem",
+                r#"pob_id = "OverlayMeta"
+gem_type = "Meta"
+is_lineage = true
+hidden = true"#,
+            ),
+            ent(
+                "skill",
+                "OverlaySkill",
+                "Overlay Skill",
+                "is_lineage = true\nhidden = true",
+            ),
+            ent(
+                "base",
+                "Overlay Coin Base",
+                "Overlay Coin Base",
+                "type = \"Prospero's Coin\"\nhidden = true",
+            ),
+            ent(
+                "ascendancy",
+                "Witch9",
+                "Overlay Ascendancy",
+                "class = \"Witch\"",
+            ),
+        ],
+    };
+    overlay.validate().expect("valid");
+
+    let mut tally = super::types::IngestTally::default();
+    apply_overlay(
+        db.connection(),
+        &overlay,
+        "test.toml",
+        "deadbeef",
+        &mut tally,
+    )
+    .expect("apply overlay");
+
+    let mat = |kind: &str, id: &str| -> (i64, i64, String, String) {
+        db.connection()
+            .query_row(
+                "SELECT rank_tier, flags, pob_id, ascendancy_id FROM entities WHERE kind = ?1 AND id = ?2",
+                params![kind, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("query mat cols")
+    };
+    assert_eq!(
+        mat("passive", "90001"),
+        (
+            0,
+            ENTITY_FLAG_KEYSTONE | ENTITY_FLAG_ASCENDANCY | ENTITY_FLAG_HAS_RECIPE,
+            "OverlayKeystoneStrId".into(),
+            "Witch1".into()
+        )
+    );
+    assert_eq!(
+        mat("passive", "90002"),
+        (
+            2,
+            ENTITY_FLAG_MASTERY | ENTITY_FLAG_STATLESS_MASTERY,
+            "OverlayMasteryStrId".into(),
+            String::new()
+        )
+    );
+    assert_eq!(
+        mat("passive", "90003"),
+        (
+            2,
+            ENTITY_FLAG_ASCENDANCY | ENTITY_FLAG_ASCENDANCY_START,
+            "OverlayAscStart".into(),
+            "Witch1".into()
+        )
+    );
+    assert_eq!(
+        mat("gem", "Metadata/Items/Gems/OverlayMeta"),
+        (
+            0,
+            ENTITY_FLAG_META_GEM | ENTITY_FLAG_LINEAGE | ENTITY_FLAG_HIDDEN,
+            "OverlayMeta".into(),
+            String::new()
+        )
+    );
+    assert_eq!(
+        mat("skill", "OverlaySkill"),
+        (
+            1,
+            ENTITY_FLAG_LINEAGE | ENTITY_FLAG_HIDDEN,
+            String::new(),
+            String::new()
+        )
+    );
+    assert_eq!(
+        mat("base", "Overlay Coin Base"),
+        (
+            1,
+            ENTITY_FLAG_PROSPEROS_COIN_BASE | ENTITY_FLAG_HIDDEN,
+            String::new(),
+            String::new()
+        )
+    );
+    assert_eq!(
+        mat("ascendancy", "Witch9"),
+        (0, 0, String::new(), "Witch9".into())
     );
 }

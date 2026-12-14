@@ -276,7 +276,7 @@ where
             req.current_snapshots,
             env.has_claimed_mana_sustain,
             env.has_claimed_life_sustain,
-            req.spec.tree.nodes.contains(&45918),
+            crate::guardrails::types::has_mind_over_matter_spec(req.spec),
             env.profile,
             env.floors,
         );

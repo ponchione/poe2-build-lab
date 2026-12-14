@@ -14,7 +14,7 @@ use crate::pob::{DeltaResult, EvalOutput, OutputScalar};
 use super::greedy::spec_has_claimed_life_sustain;
 use super::output_proj::validate_objective_keys;
 
-use crate::guardrails::types::is_chaos_inoculation;
+use crate::guardrails::types::{has_mind_over_matter_spec, is_chaos_inoculation};
 
 pub(crate) const SCORE_EPS: f64 = 1e-9;
 
@@ -35,6 +35,7 @@ pub struct ObjectiveMetrics {
     pub total_ehp: f64,
     pub phys_max_hit: f64,
     pub min_elem_max_hit: f64,
+    #[serde(with = "crate::guardrails::json_f64")]
     pub chaos_max_hit: f64,
     pub life: f64,
     pub energy_shield: f64,
@@ -97,29 +98,19 @@ pub(crate) fn evaluate_outputs_objective_fast(
     out: ObjectiveOutputs<'_>,
     flags: ObjectiveFlags,
 ) -> Result<ObjectiveMetrics> {
-    let ObjectiveOutputs {
-        outputs,
-        non_finite,
-        minion_outputs,
-    } = out;
-    let ObjectiveFlags {
-        clear_primary_dps_none,
-        has_claimed_mana_sustain,
-        has_claimed_life_sustain,
-        keys_validated,
-    } = flags;
-    if !keys_validated {
+    if !flags.keys_validated {
         validate_objective_keys(keys)?;
     }
     let req = |k: &str| -> Result<f64> {
-        lookup_output_f64(outputs, non_finite, k).ok_or_else(|| {
+        lookup_output_f64(out.outputs, out.non_finite, k).ok_or_else(|| {
             anyhow::anyhow!("required verified PoB2 output key '{k}' is missing from engine output")
         })
     };
-    let opt = |k: &str| -> f64 { lookup_output_f64(outputs, non_finite, k).unwrap_or(0.0) };
+    let opt_raw = |k: &str| lookup_output_f64(out.outputs, out.non_finite, k);
+    let opt = |k: &str| -> f64 { opt_raw(k).unwrap_or(0.0) };
     let req_fb = |p: &str, f: &str| -> Result<f64> {
-        lookup_output_f64(outputs, non_finite, p)
-            .or_else(|| lookup_output_f64(outputs, non_finite, f))
+        lookup_output_f64(out.outputs, out.non_finite, p)
+            .or_else(|| lookup_output_f64(out.outputs, out.non_finite, f))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "required verified PoB2 output key '{p}' (and fallback '{f}') missing"
@@ -131,7 +122,7 @@ pub(crate) fn evaluate_outputs_objective_fast(
     let player_combined_dps = opt("CombinedDPS");
     let combined_dps = if player_combined_dps > 1e-9 {
         player_combined_dps
-    } else if let Some(m) = minion_outputs {
+    } else if let Some(m) = out.minion_outputs {
         ["CombinedDPS", "TotalDPS", "TotalDotDPS", "AverageDamage"]
             .into_iter()
             .find_map(|k| {
@@ -172,25 +163,23 @@ pub(crate) fn evaluate_outputs_objective_fast(
 
     let total_ehp = req("TotalEHP")?;
     let life = req("Life")?;
+    let life_unreserved = opt_raw("LifeUnreserved").unwrap_or(life);
     let energy_shield = req("EnergyShield")?;
 
     let life_regen = opt("LifeRegenRecovery");
     let es_regen = opt("EnergyShieldRegenRecovery");
-    let es_recharge = opt("EnergyShieldRecharge");
     let life_leech = opt("LifeLeechRateTotal");
     let es_leech = opt("EnergyShieldLeechRateTotal");
-    let life_recoup_avg = opt("LifeRecoupRecoveryAvg");
-    let es_recoup_avg = opt("EnergyShieldRecoupRecoveryAvg");
     let life_on_hit = opt("LifeOnHitRate");
     let es_on_hit = opt("EnergyShieldOnHitRate");
     let mana_on_hit = opt("ManaOnHitRate");
-    let life_flask_recovery = opt("LifeFlaskRecovery");
     let ward = opt("Ward");
     let ward_regen = opt("WardRegenRecovery");
 
     let spirit_unreserved = req("SpiritUnreserved")?;
     let mana = opt("Mana");
     let mana_unreserved = opt("ManaUnreserved");
+    let unreserved_nightguard = opt_raw("UnreservedNightguard");
 
     let str_val = req("Str")?;
     let dex_val = req("Dex")?;
@@ -206,17 +195,20 @@ pub(crate) fn evaluate_outputs_objective_fast(
     let es_per_second_cost = opt("ESPerSecondCost");
     let ward_per_second_cost = opt("WardPerSecondCost");
     let eternal_life_warning = matches!(
-        outputs.get("EternalLifeWarning"),
+        out.outputs.get("EternalLifeWarning"),
         Some(OutputScalar::Bool(true))
     );
 
     let ci = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
-    let has_mom = spec.tree.nodes.contains(&45918);
-    let mom_mana = if has_mom { mana.max(0.0) } else { 0.0 };
-    let mom_recovery = if has_mom {
-        (mana_regen + mana_leech + mana_on_hit).max(0.0)
+    let has_mom = opt_raw("sharedMindOverMatter")
+        .map_or_else(|| has_mind_over_matter_spec(spec), |v| v > 0.0);
+    let (mom_mana, mom_recovery) = if has_mom {
+        (
+            mana.max(0.0),
+            (mana_regen + mana_leech + mana_on_hit).max(0.0),
+        )
     } else {
-        0.0
+        (0.0, 0.0)
     };
 
     let mut resist_deficit = 0.0;
@@ -264,16 +256,18 @@ pub(crate) fn evaluate_outputs_objective_fast(
     }
 
     let extra_pool = ward.max(0.0) + mom_mana;
-    let extra_recovery = if ci {
+    let non_ci_rec = if ci {
         0.0
     } else {
-        life_recoup_avg.max(0.0) + life_on_hit.max(0.0)
-    } + if energy_shield > 0.0 {
-        es_recoup_avg.max(0.0) + es_on_hit.max(0.0)
+        opt("LifeRecoupRecoveryAvg").max(0.0) + life_on_hit.max(0.0)
+    };
+    let es_extra = if energy_shield > 0.0 {
+        opt("EnergyShieldRecoupRecoveryAvg").max(0.0) + es_on_hit.max(0.0)
     } else {
         0.0
-    } + if ward > 0.0 { ward_regen.max(0.0) } else { 0.0 }
-        + mom_recovery;
+    };
+    let ward_extra = if ward > 0.0 { ward_regen.max(0.0) } else { 0.0 };
+    let extra_recovery = non_ci_rec + es_extra + ward_extra + mom_recovery;
     let rec = compute_continuous_recovery_with_extras(
         floors,
         &RecoveryInputs {
@@ -282,10 +276,10 @@ pub(crate) fn evaluate_outputs_objective_fast(
             energy_shield,
             life_regen_recovery: life_regen,
             es_regen_recovery: es_regen,
-            es_recharge,
+            es_recharge: opt("EnergyShieldRecharge"),
             life_leech_rate: life_leech,
             es_leech_rate: es_leech,
-            life_flask_recovery,
+            life_flask_recovery: opt("LifeFlaskRecovery"),
             extra_pool,
             extra_recovery,
         },
@@ -322,11 +316,19 @@ pub(crate) fn evaluate_outputs_objective_fast(
             resource_deficit += attr_def / 100.0;
         }
     }
-    if res_cfg.require_mana_sustain && !has_claimed_mana_sustain && mana_cost > 1e-6 {
-        let mana_recovery = mana_regen + mana_leech + mana_on_hit;
+    if res_cfg.require_mana_sustain && !flags.has_claimed_mana_sustain && mana_cost > 1e-6 {
+        let mana_recovery = mana_regen + mana_leech + mana_on_hit.max(0.0);
         if mana_recovery + 1e-6 < mana_cost {
             resource_deficit += (mana_cost - mana_recovery) / mana_cost;
         }
+    }
+    if !ci && life > 1.0 + 1e-6 && life_unreserved <= 1e-6 {
+        resource_deficit += 1.0 + (-life_unreserved).max(0.0) / life.max(100.0);
+    }
+    if let Some(ng) = unreserved_nightguard
+        && ng < -1e-6
+    {
+        resource_deficit += (-ng) / 100.0;
     }
     if eternal_life_warning {
         resource_deficit += 10.0;
@@ -334,29 +336,34 @@ pub(crate) fn evaluate_outputs_objective_fast(
     if ci && life_per_second_cost > 1e-6 {
         resource_deficit += 10.0 + life_per_second_cost;
     } else if res_cfg.require_mana_sustain
-        && !has_claimed_life_sustain
+        && !flags.has_claimed_life_sustain
         && life_per_second_cost > 1e-6
     {
-        let life_recovery = life_regen + life_leech + life_on_hit;
+        let life_recovery = life_regen + life_leech + life_on_hit.max(0.0);
         if life_recovery + 1e-6 < life_per_second_cost {
             resource_deficit += (life_per_second_cost - life_recovery) / life_per_second_cost;
         }
     }
-    if res_cfg.require_mana_sustain && es_per_second_cost > 1e-6 {
-        let es_rec = es_regen + es_leech + es_on_hit + es_recharge;
-        if es_rec + 1e-6 < es_per_second_cost {
-            resource_deficit += (es_per_second_cost - es_rec) / es_per_second_cost;
+    if res_cfg.require_mana_sustain {
+        let es_rec = es_regen + es_leech + es_on_hit.max(0.0);
+        for (pool, rec, cost) in [
+            (energy_shield, es_rec, es_per_second_cost),
+            (ward, ward_regen, ward_per_second_cost),
+        ] {
+            if cost > 1e-6 {
+                resource_deficit += if pool <= 1e-6 {
+                    1.0 + ((cost - rec).max(0.0) / cost)
+                } else if rec + 1e-6 < cost {
+                    (cost - rec) / cost
+                } else {
+                    0.0
+                };
+            }
         }
-    }
-    if res_cfg.require_mana_sustain
-        && ward_per_second_cost > 1e-6
-        && ward_regen + 1e-6 < ward_per_second_cost
-    {
-        resource_deficit += (ward_per_second_cost - ward_regen) / ward_per_second_cost;
     }
 
     let clear_dps_floor = spec.objective.clear_dps_floor.max(0.0);
-    let clear_primary_dps = clear_primary_dps_none.unwrap_or(combined_dps);
+    let clear_primary_dps = flags.clear_primary_dps_none.unwrap_or(combined_dps);
     let clear_dps_deficit = if clear_dps_floor > 0.0 && clear_primary_dps + 1e-6 < clear_dps_floor {
         (clear_dps_floor - clear_primary_dps) / clear_dps_floor
     } else {

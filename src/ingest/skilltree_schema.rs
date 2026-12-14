@@ -4,12 +4,12 @@ use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::db::{
-    ENTITY_FLAG_ASCENDANCY, ENTITY_FLAG_BLANK_PLACEHOLDER, ENTITY_FLAG_HAS_RECIPE,
-    ENTITY_FLAG_JEWEL_SOCKET, ENTITY_FLAG_KEYSTONE, ENTITY_FLAG_MASTERY, ENTITY_FLAG_NOTABLE,
-    ENTITY_FLAG_STATLESS_MASTERY,
+    ENTITY_FLAG_ASCENDANCY, ENTITY_FLAG_ASCENDANCY_START, ENTITY_FLAG_BLANK_PLACEHOLDER,
+    ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_JEWEL_SOCKET, ENTITY_FLAG_KEYSTONE, ENTITY_FLAG_MASTERY,
+    ENTITY_FLAG_NOTABLE, ENTITY_FLAG_STATLESS_MASTERY,
 };
 
-use super::lua_dump::LuaCoverageLine;
+use super::lua_dump::{LuaCoverageLine, compute_table_mat_cols_from_json};
 use super::types::PassiveCounts;
 use super::util::clean_skilltree_stat_text;
 
@@ -228,11 +228,89 @@ pub(super) fn compute_passive_mat_cols(
     {
         flags |= ENTITY_FLAG_ASCENDANCY;
     }
+    if is_json_true(obj, "isAscendancyStart") {
+        flags |= ENTITY_FLAG_ASCENDANCY_START;
+    }
     if is_json_true(obj, "is_blank_placeholder") {
         flags |= ENTITY_FLAG_BLANK_PLACEHOLDER;
     }
     let rank_tier = if is_keystone || is_notable { 0 } else { 2 };
     (rank_tier, flags)
+}
+
+pub(super) struct MaterializedEntityCols<'a> {
+    pub(super) rank_tier: i64,
+    pub(super) flags: i64,
+    pub(super) pob_id: &'a str,
+    pub(super) full_name: &'a str,
+    pub(super) ascendancy_id: &'a str,
+}
+
+impl Default for MaterializedEntityCols<'_> {
+    fn default() -> Self {
+        Self {
+            rank_tier: 1,
+            flags: 0,
+            pob_id: "",
+            full_name: "",
+            ascendancy_id: "",
+        }
+    }
+}
+
+pub(super) fn compute_entity_mat_cols_from_json<'a>(
+    kind: &str,
+    id: &'a str,
+    obj: Option<&'a JsonMap<String, JsonValue>>,
+) -> MaterializedEntityCols<'a> {
+    match kind {
+        "passive" => {
+            if let Some(map) = obj {
+                let mut clean_stats = extract_clean_stats(map);
+                if clean_stats.is_empty()
+                    && let Some(arr) = map.get("clean_stats").and_then(JsonValue::as_array)
+                {
+                    clean_stats = arr
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string)
+                        .collect();
+                }
+                let (rank_tier, flags) = compute_passive_mat_cols(map, &clean_stats);
+                let pob_id = map
+                    .get("id")
+                    .or_else(|| map.get("pob_id"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let ascendancy_id = map
+                    .get("ascendancyId")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                MaterializedEntityCols {
+                    rank_tier,
+                    flags,
+                    pob_id,
+                    full_name: "",
+                    ascendancy_id,
+                }
+            } else {
+                MaterializedEntityCols {
+                    rank_tier: 2,
+                    ..Default::default()
+                }
+            }
+        }
+        "ascendancy" => MaterializedEntityCols {
+            rank_tier: 0,
+            ascendancy_id: obj
+                .and_then(|m| m.get("id").and_then(JsonValue::as_str))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id),
+            ..Default::default()
+        },
+        _ => compute_table_mat_cols_from_json(kind, obj),
+    }
 }
 
 pub(super) fn extract_clean_stats(obj: &JsonMap<String, JsonValue>) -> Vec<String> {

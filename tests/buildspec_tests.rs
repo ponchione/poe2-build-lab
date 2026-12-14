@@ -1553,3 +1553,72 @@ fn audit_data_fidelity_round_trips_variant_alts_mod_ranges_and_json_inf() {
             && decoded.max_hit_to_enemy_damage_ratio.is_sign_positive()
     );
 }
+
+#[test]
+fn duplicated_item_granted_skill_source_remaps_by_slot_name_across_round_trip() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="80" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
+  <Tree activeSpec="1">
+    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342">
+      <Sockets/>
+      <Overrides>
+        <AttributeOverride strNodes="55342" dexNodes="" intNodes=""/>
+      </Overrides>
+    </Spec>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1" title="Default">
+      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true" slot="Weapon 1" source="Item:5:Withered Wand">
+        <Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemControlledDestruction" level="1" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" set1="false" set2="true" set3="false" includeInFullDPS="true" slot="Weapon 1 Swap" source="Item:5:Withered Wand">
+        <Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemScattershot" level="1" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1" weaponSet="1">
+    <Item id="5">
+Rarity: NORMAL
+Withered Wand
+    </Item>
+    <ItemSet id="1" title="Default" weaponSet="1">
+      <Slot name="Weapon 1" itemId="5"/>
+      <Slot name="Weapon 1 Swap" itemId="5"/>
+    </ItemSet>
+  </Items>
+  <Config activeConfigSet="1">
+    <ConfigSet id="1" title="Default"/>
+  </Config>
+</PathOfBuilding2>
+"#;
+    let parsed = xml_to_buildspec(xml).expect("parse duplicated-item xml");
+    assert_eq!(parsed.items.len(), 2);
+    assert_eq!(parsed.items[0].slot.as_deref(), Some("Weapon 1"));
+    assert_eq!(parsed.items[1].slot.as_deref(), Some("Weapon 1 Swap"));
+    assert_eq!(parsed.skills.len(), 2);
+    assert_eq!(parsed.skills[0].slot.as_deref(), Some("Weapon 1"));
+    assert_eq!(
+        parsed.skills[0].source.as_deref(),
+        Some("Item:1:Withered Wand")
+    );
+    assert_eq!(parsed.skills[1].slot.as_deref(), Some("Weapon 1 Swap"));
+    assert_eq!(
+        parsed.skills[1].source.as_deref(),
+        Some("Item:2:Withered Wand")
+    );
+
+    let rerendered = buildspec_to_xml(&parsed, &MilestoneContext::endgame()).expect("rerender xml");
+    let reparsed = xml_to_buildspec(&rerendered).expect("reparse xml");
+    assert_eq!(reparsed.skills.len(), 2);
+    assert_eq!(
+        reparsed.skills[0].source.as_deref(),
+        Some("Item:1:Withered Wand")
+    );
+    assert_eq!(
+        reparsed.skills[1].source.as_deref(),
+        Some("Item:2:Withered Wand")
+    );
+}

@@ -181,9 +181,14 @@ function M.preserve_accelerated_item_mods(env)
 	for _, mod_name in ipairs({ "Spirit", "CharmLimit" }) do
 		local list = mod_db.mods and mod_db.mods[mod_name]
 		if list then
+			local existing = {}
+			local item_list = item_db.mods and item_db.mods[mod_name]
+			if item_list then
+				for i = 1, #item_list do existing[item_list[i]] = true end
+			end
 			for i = 1, #list do
 				local m = list[i]
-				if m and type(m.source) == "string" and m.source:sub(1, 5) == "Item:" then
+				if m and not existing[m] and type(m.source) == "string" and m.source:sub(1, 5) == "Item:" then
 					item_db:AddMod(m)
 				end
 			end
@@ -206,6 +211,7 @@ function M.apply_main_extra_outputs(env, output)
 	output.ExtraPoints = mod_db:Sum("BASE", nil, "ExtraPoints")
 	output.WeaponSetPassivePoints = mod_db:Sum("BASE", nil, "WeaponSetPassivePoints")
 	output.PassivePointsToWeaponSetPoints = mod_db:Sum("BASE", nil, "PassivePointsToWeaponSetPoints")
+	output.CharmLimit = M.effective_charm_limit(mod_db)
 	local spec_cfg = { source = "Tree" }
 	output["Spec:LifeInc"] = mod_db:Sum("INC", nil, "Life")
 	output["Spec:ManaInc"] = mod_db:Sum("INC", spec_cfg, "Mana")
@@ -228,21 +234,19 @@ function M.build_headless_main_env(build, calcs, fulldps_mod, populate_cost_warn
 		populate_cost_warnings(env)
 	end
 	M.apply_main_extra_outputs(env, output)
-	env.skillsUsed = {}
-	env.conditionsUsed = {}
-	env.enemyConditionsUsed = {}
-	env.minionConditionsUsed = {}
-	env.multipliersUsed = {}
-	env.enemyMultipliersUsed = {}
-	env.perStatsUsed = {}
-	env.enemyPerStatsUsed = {}
-	env.tagTypesUsed = {}
-	env.modsUsed = {}
+	for _, k in ipairs({
+		"skillsUsed", "conditionsUsed", "enemyConditionsUsed", "minionConditionsUsed",
+		"multipliersUsed", "enemyMultipliersUsed", "perStatsUsed", "enemyPerStatsUsed",
+		"tagTypesUsed", "modsUsed",
+	}) do
+		env[k] = {}
+	end
 	return env
 end
 
 function M.node_affects_items_or_skills(node)
 	if not node then return true end
+	if node.id == 39935 or node.dn == "Necromantic Talisman" then return true end
 	if node.type == "Socket" or node.isJewelSocket or node.containJewelSocket or node.isBlighted then
 		return true
 	end
@@ -302,21 +306,23 @@ function M.new_state_cache(state_id)
 	}
 end
 
+local function env_disables_item_accel(env)
+	return (env.radiusJewelList and #env.radiusJewelList > 0)
+		or (env.modDB and (env.modDB:HasMod("LIST", nil, "ExtraJewelFunc") or env.modDB:HasMod("LIST", nil, "GrantedAscendancyNode")))
+		or env.talismanModList ~= nil
+end
+
 function M.ensure_state_dbs(cache, build, calcs)
 	if cache.base_player_db then return cache end
 	local env, c_player, c_enemy, c_minion = calcs.initEnv(build, "CALCULATOR", {})
 	M.preserve_accelerated_item_mods(env)
-	local has_radius = env.radiusJewelList and #env.radiusJewelList > 0
-	local has_extra_funcs = env.modDB and env.modDB:HasMod("LIST", nil, "ExtraJewelFunc")
-	local has_granted_asc = env.modDB and env.modDB:HasMod("LIST", nil, "GrantedAscendancyNode")
+	local unsafe = env_disables_item_accel(env)
 	local ws_envs = {}
 	if env.weaponSetEnvs then
 		for ws, wenv in pairs(env.weaponSetEnvs) do
 			M.preserve_accelerated_item_mods(wenv)
 			ws_envs[ws] = wenv
-			if wenv.radiusJewelList and #wenv.radiusJewelList > 0 then has_radius = true end
-			if wenv.modDB and wenv.modDB:HasMod("LIST", nil, "ExtraJewelFunc") then has_extra_funcs = true end
-			if wenv.modDB and wenv.modDB:HasMod("LIST", nil, "GrantedAscendancyNode") then has_granted_asc = true end
+			if env_disables_item_accel(wenv) then unsafe = true end
 		end
 	end
 	cache.base_player_db = c_player
@@ -324,11 +330,20 @@ function M.ensure_state_dbs(cache, build, calcs)
 	cache.base_minion_db = c_minion
 	cache.fast_env = env
 	cache.fast_ws_envs = ws_envs
-	cache.item_accel_safe = (not has_radius) and (not has_extra_funcs) and (not has_granted_asc)
+	cache.item_accel_safe = not unsafe
 	if GlobalCache and GlobalCache.cachedData and GlobalCache.cachedData.CALCULATOR then
 		wipeTable(GlobalCache.cachedData.CALCULATOR)
 	end
 	return cache
+end
+
+local function reset_reusable_env(env, override)
+	if not env then return end
+	if env.player then env.player.weaponData2 = nil end
+	env.requirementsTableGems = {}
+	env.itemWarnings = {}
+	env.explodeSources = {}
+	env.override = override
 end
 
 function M.init_delta_env(calcs, build, override, entry, state_cache)
@@ -338,30 +353,24 @@ function M.init_delta_env(calcs, build, override, entry, state_cache)
 	M.ensure_state_dbs(state_cache, build, calcs)
 	local c_player, c_enemy, c_minion = state_cache.base_player_db, state_cache.base_enemy_db, state_cache.base_minion_db
 	local use_item_accel = M.can_use_item_accelerated_delta(override, entry, state_cache)
+	local function make_spec_env(reusable_env, ov)
+		if reusable_env then
+			reset_reusable_env(reusable_env, ov)
+			return { cachedPlayerDB = c_player, cachedEnemyDB = c_enemy, cachedMinionDB = c_minion, env = reusable_env, accelerate = ITEM_FAST_ACCELERATE }
+		end
+		return { cachedPlayerDB = c_player, cachedEnemyDB = c_enemy, cachedMinionDB = c_minion }
+	end
 	local orig_init_env = calcs.initEnv
 	calcs.initEnv = function(b, m, ov, se)
 		if se == nil and ov and ov.skipWeaponSetContexts then
 			local ws_env = use_item_accel and state_cache.fast_ws_envs and state_cache.fast_ws_envs[ov.weaponSet] or nil
-			if ws_env then
-				local res_env, rp, re, rm = orig_init_env(b, m, ov, {
-					cachedPlayerDB = c_player, cachedEnemyDB = c_enemy, cachedMinionDB = c_minion,
-					env = ws_env, accelerate = ITEM_FAST_ACCELERATE,
-				})
-				state_cache.fast_ws_envs[ov.weaponSet] = res_env
-				return res_env, rp, re, rm
-			end
-			return orig_init_env(b, m, ov, {
-				cachedPlayerDB = c_player, cachedEnemyDB = c_enemy, cachedMinionDB = c_minion,
-			})
+			local res_env, rp, re, rm = orig_init_env(b, m, ov, make_spec_env(ws_env, ov))
+			if ws_env then state_cache.fast_ws_envs[ov.weaponSet] = res_env end
+			return res_env, rp, re, rm
 		end
 		return orig_init_env(b, m, ov, se)
 	end
-	local spec_env = use_item_accel
-		and {
-			cachedPlayerDB = c_player, cachedEnemyDB = c_enemy, cachedMinionDB = c_minion,
-			env = state_cache.fast_env, accelerate = ITEM_FAST_ACCELERATE,
-		}
-		or { cachedPlayerDB = c_player, cachedEnemyDB = c_enemy, cachedMinionDB = c_minion }
+	local spec_env = make_spec_env(use_item_accel and state_cache.fast_env or nil, override)
 	local ok, env = pcall(orig_init_env, build, "CALCULATOR", override, spec_env)
 	calcs.initEnv = orig_init_env
 	if not ok then error(env, 0) end

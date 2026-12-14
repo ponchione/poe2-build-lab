@@ -1803,3 +1803,189 @@ fn audit_sensitivity_probes_cover_poe2_1_0_axes_and_lineage_caps_support_level()
         .expect("count lineage supports");
     assert!(lineage_count > 0, "expected lineage supports in poe2.db");
 }
+
+#[test]
+fn objective_metrics_ci_chaos_max_hit_round_trips_json() {
+    let paths = common::workspace_paths();
+    let guardrails = poe2lab::guardrails::GuardrailsFile::load_from_workspace(&paths).unwrap();
+    let balanced = guardrails.get("balanced").unwrap();
+    let floors = balanced.survivability_for_milestone("endgame").unwrap();
+    let keys = common::shared_keys();
+    let spec = BuildSpec::from_file(&common::fixture_path(
+        "regress/shadow_infiltrator_endgame.toml",
+    ))
+    .unwrap();
+    let mut outputs = std::collections::BTreeMap::new();
+    for (k, v) in [
+        ("FullDPS", 25000.0),
+        ("CombinedDPS", 25000.0),
+        ("PhysicalMaximumHitTaken", 15000.0),
+        ("FireMaximumHitTaken", 25000.0),
+        ("ColdMaximumHitTaken", 25000.0),
+        ("LightningMaximumHitTaken", 25000.0),
+        ("ChaosMaximumHitTaken", f64::INFINITY),
+        ("FireResist", 75.0),
+        ("ColdResist", 75.0),
+        ("LightningResist", 75.0),
+        ("ChaosResist", 0.0),
+        ("FireResistOverCap", 10.0),
+        ("ColdResistOverCap", 10.0),
+        ("LightningResistOverCap", 10.0),
+        ("MissingFireResist", 0.0),
+        ("MissingColdResist", 0.0),
+        ("MissingLightningResist", 0.0),
+        ("MissingChaosResist", 0.0),
+        ("TotalEHP", 25000.0),
+        ("Life", 1.0),
+        ("EnergyShield", 6000.0),
+        ("EnergyShieldRegenRecovery", 1000.0),
+        ("SpiritUnreserved", 20.0),
+        ("Mana", 500.0),
+        ("ManaUnreserved", 500.0),
+        ("Str", 200.0),
+        ("Dex", 200.0),
+        ("Int", 200.0),
+        ("ReqStr", 10.0),
+        ("ReqDex", 10.0),
+        ("ReqInt", 10.0),
+    ] {
+        outputs.insert(k.to_string(), OutputScalar::Number(v));
+    }
+    let nf = std::collections::BTreeMap::new();
+    let obj = evaluate_outputs_objective(
+        &spec,
+        balanced,
+        floors,
+        keys,
+        ObjectiveOutputs {
+            outputs: &outputs,
+            non_finite: &nf,
+            minion_outputs: None,
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    let json = serde_json::to_string(&obj).unwrap();
+    assert!(json.contains("\"chaos_max_hit\":\"inf\""));
+    assert!(!json.contains("\"chaos_max_hit\":null"));
+    let parsed: ObjectiveMetrics = serde_json::from_str(&json).unwrap();
+    assert!(parsed.chaos_max_hit.is_infinite());
+}
+
+#[test]
+fn objective_resource_penalties_match_pass5_parity() {
+    let paths = common::workspace_paths();
+    let guardrails = poe2lab::guardrails::GuardrailsFile::load_from_workspace(&paths).unwrap();
+    let balanced = guardrails.get("balanced").unwrap();
+    let floors = balanced.survivability_for_milestone("endgame").unwrap();
+    let keys = common::shared_keys();
+    let spec = BuildSpec::from_file(&common::fixture_path(
+        "regress/shadow_infiltrator_endgame.toml",
+    ))
+    .unwrap();
+    let mut base = std::collections::BTreeMap::new();
+    for (k, v) in [
+        ("FullDPS", 25000.0),
+        ("CombinedDPS", 25000.0),
+        ("PhysicalMaximumHitTaken", 15000.0),
+        ("FireMaximumHitTaken", 25000.0),
+        ("ColdMaximumHitTaken", 25000.0),
+        ("LightningMaximumHitTaken", 25000.0),
+        ("ChaosMaximumHitTaken", 15000.0),
+        ("FireResist", 75.0),
+        ("ColdResist", 75.0),
+        ("LightningResist", 75.0),
+        ("ChaosResist", 75.0),
+        ("FireResistOverCap", 10.0),
+        ("ColdResistOverCap", 10.0),
+        ("LightningResistOverCap", 10.0),
+        ("MissingFireResist", 0.0),
+        ("MissingColdResist", 0.0),
+        ("MissingLightningResist", 0.0),
+        ("MissingChaosResist", 0.0),
+        ("TotalEHP", 25000.0),
+        ("Life", 3000.0),
+        ("LifeUnreserved", 3000.0),
+        ("EnergyShield", 500.0),
+        ("LifeRegenRecovery", 600.0),
+        ("EnergyShieldRegenRecovery", 0.0),
+        ("EnergyShieldRecharge", 500.0),
+        ("SpiritUnreserved", 20.0),
+        ("Mana", 500.0),
+        ("ManaUnreserved", 500.0),
+        ("Str", 200.0),
+        ("Dex", 200.0),
+        ("Int", 200.0),
+        ("ReqStr", 10.0),
+        ("ReqDex", 10.0),
+        ("ReqInt", 10.0),
+    ] {
+        base.insert(k.to_string(), OutputScalar::Number(v));
+    }
+    let nf = std::collections::BTreeMap::new();
+    let eval_map = |m: &std::collections::BTreeMap<String, OutputScalar>| {
+        evaluate_outputs_objective(
+            &spec,
+            balanced,
+            floors,
+            keys,
+            ObjectiveOutputs {
+                outputs: m,
+                non_finite: &nf,
+                minion_outputs: None,
+            },
+            None,
+            false,
+        )
+        .unwrap()
+    };
+
+    let mut es_delayed = base.clone();
+    es_delayed.insert("ESPerSecondCost".to_string(), OutputScalar::Number(50.0));
+    let m_es_delayed = eval_map(&es_delayed);
+    assert!(m_es_delayed.resource_deficit > 0.0 && !m_es_delayed.feasible);
+
+    let mut es_zero = base.clone();
+    es_zero.insert("EnergyShield".to_string(), OutputScalar::Number(0.0));
+    es_zero.insert(
+        "EnergyShieldRegenRecovery".to_string(),
+        OutputScalar::Number(100.0),
+    );
+    es_zero.insert("ESPerSecondCost".to_string(), OutputScalar::Number(50.0));
+    let m_es_zero = eval_map(&es_zero);
+    assert!(m_es_zero.resource_deficit >= 1.0 && !m_es_zero.feasible);
+
+    let mut ward_zero = base.clone();
+    ward_zero.insert("Ward".to_string(), OutputScalar::Number(0.0));
+    ward_zero.insert("WardRegenRecovery".to_string(), OutputScalar::Number(100.0));
+    ward_zero.insert("WardPerSecondCost".to_string(), OutputScalar::Number(50.0));
+    let m_ward_zero = eval_map(&ward_zero);
+    assert!(m_ward_zero.resource_deficit >= 1.0 && !m_ward_zero.feasible);
+
+    let mut neg_life = base.clone();
+    neg_life.insert("LifeUnreserved".to_string(), OutputScalar::Number(0.0));
+    let m_neg_life = eval_map(&neg_life);
+    assert!(m_neg_life.resource_deficit >= 1.0 && !m_neg_life.feasible);
+
+    let mut neg_ng = base.clone();
+    neg_ng.insert(
+        "UnreservedNightguard".to_string(),
+        OutputScalar::Number(-20.0),
+    );
+    let m_neg_ng = eval_map(&neg_ng);
+    assert!(m_neg_ng.resource_deficit > 0.0 && !m_neg_ng.feasible);
+
+    let mut mom = base;
+    mom.insert("EnergyShield".to_string(), OutputScalar::Number(0.0));
+    mom.insert("LifeRegenRecovery".to_string(), OutputScalar::Number(100.0));
+    mom.insert("Mana".to_string(), OutputScalar::Number(1000.0));
+    mom.insert("ManaRegenRecovery".to_string(), OutputScalar::Number(500.0));
+    let m_no_mom = eval_map(&mom);
+    mom.insert(
+        "sharedMindOverMatter".to_string(),
+        OutputScalar::Number(50.0),
+    );
+    let m_with_mom = eval_map(&mom);
+    assert!(m_no_mom.recovery_deficit > 0.0 && m_with_mom.recovery_deficit == 0.0);
+}

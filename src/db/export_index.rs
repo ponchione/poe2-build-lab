@@ -61,12 +61,7 @@ impl ExportIndex {
             return Some(exact.as_str());
         }
         if let Some(renamed) = self.renamed_bases_lower.get(key) {
-            return Some(
-                self.bases_lower
-                    .get(renamed)
-                    .map(String::as_str)
-                    .unwrap_or(renamed.as_str()),
-            );
+            return self.bases_lower.get(renamed).map(String::as_str);
         }
         None
     }
@@ -79,14 +74,18 @@ impl ExportIndex {
         }
         let lower = trimmed.to_ascii_lowercase();
         let stripped = lower.strip_prefix("superior ").unwrap_or(&lower);
-        if let Some(exact) = self.lookup_base_exact(stripped) {
-            return Some(exact);
-        }
         let search_set = if self.magic_bases_lower.is_empty() {
             &self.bases_lower
         } else {
             &self.magic_bases_lower
         };
+        if let Some(exact) = search_set.get(stripped).map(String::as_str).or_else(|| {
+            self.renamed_bases_lower
+                .get(stripped)
+                .and_then(|r| search_set.get(r).map(String::as_str))
+        }) {
+            return Some(exact);
+        }
         let mut spans: Vec<(usize, usize)> = Vec::with_capacity(12);
         let mut cur_start: Option<usize> = None;
         for (idx, ch) in stripped.char_indices() {
@@ -101,31 +100,31 @@ impl ExportIndex {
         if let Some(start) = cur_start {
             spans.push((start, stripped.len()));
         }
-        let mut best: Option<&str> = None;
+        let mut best: Option<(usize, &str)> = None;
         for i in 0..spans.len() {
             let start = spans[i].0;
             for j in (i..spans.len()).rev() {
                 let end = spans[j].1;
                 let cand = &stripped[start..end];
-                if best.is_some_and(|b| cand.len() < b.len()) {
+                if best.is_some_and(|(best_len, _)| cand.len() < best_len) {
                     break;
                 }
                 let matched = search_set.get(cand).map(String::as_str).or_else(|| {
                     self.renamed_bases_lower
                         .get(cand)
-                        .and_then(|r| search_set.get(r).map(String::as_str).or(Some(r.as_str())))
+                        .and_then(|r| search_set.get(r).map(String::as_str))
                 });
                 if let Some(found) = matched {
-                    if best.is_none_or(|b| {
-                        found.len() > b.len() || (found.len() == b.len() && found < b)
+                    if best.is_none_or(|(best_len, best_found)| {
+                        cand.len() > best_len || (cand.len() == best_len && found < best_found)
                     }) {
-                        best = Some(found);
+                        best = Some((cand.len(), found));
                     }
                     break;
                 }
             }
         }
-        best
+        best.map(|(_, found)| found)
     }
 
     /// Resolve an item's base name taking rarity, `"Superior "` prefix, and pre-1.0 renames into account.
@@ -225,6 +224,61 @@ mod tests {
         assert_eq!(
             idx.resolve_base("MAGIC", "Superior Flaming Ruby Ring (Tier 2)"),
             Some("ruby ring")
+        );
+    }
+
+    #[test]
+    fn resolve_magic_base_filters_renamed_bases_and_compares_candidate_length() {
+        let bases_lower: HashSet<String> = [
+            "plumed cap",
+            "long iron helm",
+            "prospero's coin",
+            "very long target name",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let magic_bases_lower: HashSet<String> =
+            ["plumed cap", "long iron helm", "very long target name"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        let renamed_bases_lower: HashMap<String, String> = [
+            ("armoured cap", "plumed cap"),
+            ("old coin", "prospero's coin"),
+            ("short", "very long target name"),
+            ("tiny", "nonexistent base"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let idx = ExportIndex {
+            passives: HashMap::new(),
+            ascendancies: HashMap::new(),
+            gems_by_id: HashMap::new(),
+            pob_id_to_game_id: HashMap::new(),
+            inventory_slots: HashMap::new(),
+            inventory_slots_lower: HashMap::new(),
+            bases_lower,
+            magic_bases_lower,
+            renamed_bases_lower,
+            uniques_lower: HashSet::new(),
+        };
+        assert_eq!(
+            idx.resolve_magic_base("Flaming Armoured Cap of Thorns"),
+            Some("plumed cap")
+        );
+        assert_eq!(idx.resolve_magic_base("Flaming Old Coin of Luck"), None);
+        assert_eq!(idx.resolve_magic_base("Old Coin"), None);
+        assert_eq!(idx.resolve_magic_base("Flaming Tiny of Luck"), None);
+        assert_eq!(
+            idx.resolve_magic_base("Short Long Iron Helm of Might"),
+            Some("long iron helm")
+        );
+        assert_eq!(idx.resolve_base("NORMAL", "Tiny"), None);
+        assert_eq!(
+            idx.resolve_base("NORMAL", "Armoured Cap"),
+            Some("plumed cap")
         );
     }
 }

@@ -1396,11 +1396,11 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
             && let Some((id_str, suffix)) = rest.split_once(':')
             && let Ok(old_id) = id_str.parse::<u32>()
         {
-            let target_idx = slot_item_index
-                .get(&(old_id, suffix.to_string()))
-                .or_else(|| id_to_index.get(&old_id))
-                .copied();
-            if let Some(idx) = target_idx {
+            let by_slot = group
+                .slot
+                .as_deref()
+                .and_then(|s| slot_item_index.get(&(old_id, s.to_string())));
+            if let Some(&idx) = by_slot.or_else(|| id_to_index.get(&old_id)) {
                 let new_id = (idx + 1) as u32;
                 if new_id != old_id {
                     group.source = Some(format!("Item:{new_id}:{suffix}"));

@@ -10,14 +10,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{create_temp_workspace, fixture_path, poe2lab_bin};
-use poe2lab::buildspec::{buildspec_to_xml, encode_share_code, load_buildspec_input};
-use poe2lab::character::{character_dir, load_character};
+use poe2lab::buildspec::{
+    BuildSpec, ClaimSource, ConfigValue, InputFormat, UptimeClaim, buildspec_to_xml,
+    encode_share_code, load_buildspec_input,
+};
+use poe2lab::character::{CreateCharacterOptions, character_dir, create_character, load_character};
 use poe2lab::copilot::{
     ClientLogEvent, ClipboardPayload, CompanionClipboardEvent, ShareCodePreview,
 };
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
-use poe2lab::guardrails::{MilestonesFile, primary_skill_group_for_ws};
+use poe2lab::guardrails::{
+    AuditContext, AuditOptions, AuditResources, MilestonesFile, audit_spec_with_eval_and_context,
+    primary_skill_group_for_ws,
+};
 use poe2lab::logging::LogStore;
+use poe2lab::ui::api::compute_overview_sync;
 use poe2lab::ui::{
     AppState, export_standalone_html, handle_client_log_event, handle_clipboard_event,
     probe_existing_ui_server, spawn_ui_server,
@@ -1746,4 +1753,280 @@ fn audit_ui_geometry_base_ascendancy_id_variant_coverage_and_live_save_rejection
         "variant options must carry PoB2 coverage metadata: {:?}",
         variant_node.variant_effects
     );
+}
+
+#[test]
+fn audit_ui_overview_propagates_passive_coverage_and_guards_headline_spec_reuse() {
+    let (_tempdir, paths) = create_temp_workspace();
+    let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let mut spec = BuildSpec::from_file(&fixture_spec).expect("load shadow spec");
+    let amulet = spec
+        .items
+        .iter_mut()
+        .find(|it| it.slot.as_deref() == Some("Amulet"))
+        .expect("shadow amulet");
+    amulet.raw = "Rarity: RARE\nDusk Pendant\nSolar Amulet\nLevelReq: 30\nImplicits: 2\n{enchant}Allocates Zarokh's Gift\n+15 to Spirit\n+85 to maximum Life\n+25 to Spirit\n+18 to all Attributes\n+30% to Fire Resistance\n+28% to Cold Resistance\n".to_string();
+
+    let seeded_path = paths.root.join("seeded_shadow.toml");
+    fs::write(&seeded_path, spec.to_toml_string().expect("serialize")).expect("write seeded spec");
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: "shadow-cov".to_string(),
+            display_name: Some("Shadow Coverage".to_string()),
+            class: None,
+            ascendancy: None,
+            league: None,
+            current_level: None,
+            current_milestone: None,
+            guardrail_profile: None,
+            from: Some(seeded_path.display().to_string()),
+            tags: Vec::new(),
+            notes: None,
+            activate: true,
+        },
+    )
+    .expect("create shadow-cov character");
+
+    let state = AppState::initialize(
+        paths.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )
+    .expect("initialize AppState");
+
+    let ov_clean = compute_overview_sync(&state, "shadow-cov", "planned", Some("endgame"))
+        .expect("compute clean overview");
+    assert!(
+        ov_clean.tree_state.anointed.contains(&11184),
+        "reused primary_eval must propagate PoB2-granted passive coverage (Zarokh's Gift 11184), got {:?}",
+        ov_clean.tree_state.anointed
+    );
+
+    spec.config
+        .insert("conditionEnemyShocked".to_string(), ConfigValue::Bool(true));
+    spec.uptime_claims.push(UptimeClaim {
+        var: "conditionEnemyShocked".to_string(),
+        value: ConfigValue::Bool(true),
+        source: ClaimSource {
+            kind: "gem".to_string(),
+            id: "Metadata/Items/Gem/SkillGemFireball".to_string(),
+        },
+        uptime: 0.25,
+    });
+    let char_spec_path = character_dir(&paths, "shadow-cov")
+        .unwrap()
+        .join("spec.toml");
+    fs::write(
+        &char_spec_path,
+        spec.to_toml_string().expect("serialize burst spec"),
+    )
+    .expect("write burst spec.toml");
+
+    let ov_burst = compute_overview_sync(&state, "shadow-cov", "planned", Some("endgame"))
+        .expect("compute burst overview");
+    assert_eq!(
+        ov_burst.spec.config.get("conditionEnemyShocked"),
+        Some(&ConfigValue::Bool(true))
+    );
+    let audit = ov_burst.audit.as_ref().expect("overview audit report");
+    let headline = audit.headline_metrics.as_ref().expect("headline_metrics");
+    let burst = audit.burst_metrics.as_ref().expect("burst_metrics");
+    assert!(
+        burst.full_dps > headline.full_dps,
+        "burst_metrics.full_dps ({}) must exceed stripped headline_metrics.full_dps ({})",
+        burst.full_dps,
+        headline.full_dps
+    );
+    assert!(
+        (ov_burst.eval.headline.full_dps - burst.full_dps).abs() <= 1e-2,
+        "overview.eval.headline.full_dps ({}) must reflect unstripped OverviewResponse.spec ({}) instead of reusing burst-stripped primary_eval ({})",
+        ov_burst.eval.headline.full_dps,
+        burst.full_dps,
+        headline.full_dps
+    );
+    assert!(
+        ov_burst.tree_state.anointed.contains(&11184),
+        "overview tree_state.anointed must retain Zarokh's Gift 11184"
+    );
+
+    let res = state.resources();
+    let db = common::open_db();
+    let audit_out = {
+        let mut sup = state.supervisor.lock().expect("supervisor lock");
+        audit_spec_with_eval_and_context(
+            &mut sup,
+            AuditResources {
+                paths: &paths,
+                graph: &res.graph,
+                db: &db,
+                keys: &res.keys,
+                milestones: &res.milestones,
+                guardrails: &res.guardrails,
+                starter_profiles: &res.starter_profiles,
+            },
+            char_spec_path.display().to_string(),
+            InputFormat::BuildSpecToml,
+            &spec,
+            &AuditOptions {
+                profile: Some("balanced".to_string()),
+                milestone: Some("endgame".to_string()),
+                ..AuditOptions::default()
+            },
+            AuditContext {
+                upstream: Some(&res.upstream),
+                export_index: Some(&res.export_index),
+                skip_milestone_db_verify: true,
+            },
+        )
+        .expect("direct audit_spec_with_eval_and_context")
+    };
+    assert_ne!(audit_out.headline_spec.as_ref(), Some(&spec));
+    let primary_eval = audit_out.primary_eval.expect("primary_eval");
+    assert!(
+        primary_eval
+            .coverage
+            .passives
+            .iter()
+            .any(|p| p.node_id == 11184),
+        "primary_eval.coverage.passives must propagate active load coverage even after Pass 2 reload: {:?}",
+        primary_eval.coverage.passives
+    );
+
+    if let Ok(sup_mutex) = Arc::try_unwrap(state.supervisor)
+        && let Ok(sup) = sup_mutex.into_inner()
+    {
+        sup.shutdown().expect("shutdown supervisor");
+    }
+}
+
+#[test]
+fn audit_save_tree_sync_prunes_attributes_other_on_deallocate_and_reassign() {
+    let (_tempdir, paths) = create_temp_workspace();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let mut spec = BuildSpec::from_file(&fixture_spec).expect("load shadow spec");
+    spec.tree.attributes.str.retain(|&id| id != 4203);
+    spec.tree.attributes.dex.retain(|&id| id != 16705);
+    spec.tree
+        .attributes
+        .other
+        .insert(4203, "Damage".to_string());
+    spec.tree
+        .attributes
+        .other
+        .insert(16705, "Defences".to_string());
+
+    let seeded_path = paths.root.join("seeded_other.toml");
+    fs::write(&seeded_path, spec.to_toml_string().expect("serialize")).expect("write seeded spec");
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: "shadow-other".to_string(),
+            display_name: Some("Shadow Other Attrs".to_string()),
+            class: None,
+            ascendancy: None,
+            league: None,
+            current_level: None,
+            current_milestone: None,
+            guardrail_profile: None,
+            from: Some(seeded_path.display().to_string()),
+            tags: Vec::new(),
+            notes: None,
+            activate: true,
+        },
+    )
+    .expect("create shadow-other character");
+
+    let state = Arc::new(
+        AppState::initialize(
+            paths.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .expect("initialize AppState"),
+    );
+    let handle = rt
+        .block_on(spawn_ui_server(Arc::clone(&state), 0))
+        .expect("spawn loopback UI server");
+    let addr = handle.addr;
+
+    let res = state.resources();
+    let mut set0 = Vec::new();
+    let mut ascendancy = Vec::new();
+    for &nid in &spec.tree.nodes {
+        if res.graph.node(nid).is_some_and(|n| n.is_start_node()) {
+            continue;
+        }
+        if res
+            .graph
+            .node(nid)
+            .is_some_and(|n| n.ascendancy_id.is_some())
+        {
+            ascendancy.push(nid);
+        } else {
+            set0.push(nid);
+        }
+    }
+    let mut new_str = spec.tree.attributes.str.clone();
+    new_str.push(4203);
+    let new_ws2: Vec<u32> = spec
+        .tree
+        .weapon_set_2
+        .iter()
+        .copied()
+        .filter(|&id| id != 16705)
+        .collect();
+    let variants: BTreeMap<String, u32> = spec
+        .tree
+        .variants
+        .iter()
+        .map(|(&k, &v)| (k.to_string(), v))
+        .collect();
+
+    let save_body = json!({
+        "set0": set0,
+        "ascendancy": ascendancy,
+        "weapon_set_1": spec.tree.weapon_set_1,
+        "weapon_set_2": new_ws2,
+        "weapon_set_3": spec.tree.weapon_set_3,
+        "attributes": {
+            "str": new_str,
+            "dex": spec.tree.attributes.dex,
+            "int": spec.tree.attributes.int
+        },
+        "variants": variants,
+        "milestone": "endgame"
+    });
+    let save_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-other/tree/save",
+        Some(&save_body),
+    );
+    assert_eq!(save_resp.status, 200, "body={}", save_resp.text());
+
+    let saved_path = character_dir(&paths, "shadow-other")
+        .unwrap()
+        .join("spec.toml");
+    let saved = BuildSpec::from_file(&saved_path).expect("reload saved spec");
+    assert!(
+        saved.tree.attributes.other.is_empty(),
+        "deallocated (16705) and reassigned (4203) attributes.other entries must be pruned, got {:?}",
+        saved.tree.attributes.other
+    );
+    assert!(saved.tree.attributes.str.contains(&4203));
+    assert!(!saved.tree.weapon_set_2.contains(&16705));
+
+    rt.block_on(handle.shutdown()).expect("shutdown UI server");
+    if let Ok(owned) = Arc::try_unwrap(state)
+        && let Ok(sup_mutex) = Arc::try_unwrap(owned.supervisor)
+        && let Ok(sup) = sup_mutex.into_inner()
+    {
+        sup.shutdown().expect("shutdown PoB2 supervisor");
+    }
 }

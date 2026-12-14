@@ -7,8 +7,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use poe2lab::db::{
-    CoverageOverallStatus, IndexDb, SCHEMA_INDEXES_SQL, SCHEMA_TABLES_SQL, SCHEMA_VERSION,
-    default_db_path, summarize_coverage,
+    CoverageOverallStatus, ENTITY_FLAG_ASCENDANCY_START, IndexDb, SCHEMA_INDEXES_SQL,
+    SCHEMA_TABLES_SQL, SCHEMA_VERSION, default_db_path, summarize_coverage,
 };
 use poe2lab::ingest::{IngestOptions, run_ingest};
 use poe2lab::synergy::radar::{
@@ -1493,4 +1493,98 @@ fn audit_poe2_1_0_mechanics_and_exact_armour_break_matching() {
             );
         }
     }
+}
+
+#[test]
+fn synergy_excludes_ascendancy_start_and_handles_cov_backfill_without_flags() {
+    let real_db = open_db();
+    for start_id in ["74", "1583", "5162", "5852", "7120"] {
+        let flags: i64 = real_db
+            .connection()
+            .query_row(
+                "SELECT flags FROM entities WHERE kind = 'passive' AND scope = '' AND id = ?1",
+                [start_id],
+                |r| r.get(0),
+            )
+            .expect("query ascendancy start flags");
+        assert_ne!(
+            flags & ENTITY_FLAG_ASCENDANCY_START,
+            0,
+            "ascendancy start node {start_id} must carry ENTITY_FLAG_ASCENDANCY_START"
+        );
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("cov_without_flags.db");
+    {
+        let db = IndexDb::create_fresh_for_ingest(&db_path).expect("create temp db");
+        let c = db.connection();
+        c.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
+            [SCHEMA_VERSION],
+        )
+        .expect("meta");
+        c.execute_batch(
+            "INSERT INTO entities (kind, id, name, scope, json, cov_full) VALUES \
+             ('gem', 'g1', 'Ignite Bolt', '', '{\"id\":\"g1\",\"name\":\"Ignite Bolt\",\"tags\":[\"fire\"],\"skill_types\":[\"Spell\",\"Fire\"],\"stat_sets\":[{\"described_lines\":[\"100% chance to Ignite enemies\"]}]}', 1),\
+             ('passive', '100', 'Scorching Notable', '', '{\"isNotable\":true,\"clean_stats\":[\"Enemies Ignited by you take 25% increased Fire Damage\"]}', 0),\
+             ('passive', '74', 'Fake Asc Start', '', '{\"isAscendancyStart\":true,\"ascendancyId\":\"Monk3\",\"clean_stats\":[\"Enemies Ignited by you take 50% increased Fire Damage\"]}', 0);\
+             INSERT INTO coverage (kind, id, scope, line, status) VALUES \
+             ('gem', 'g1', '', '100% chance to Ignite enemies', 'full'),\
+             ('passive', '100', '', 'Enemies Ignited by you take 25% increased Fire Damage', 'full'),\
+             ('passive', '74', '', 'Enemies Ignited by you take 50% increased Fire Damage', 'full');\
+             INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES \
+             ('gem', 'g1', '', 'Ignite Bolt', 'fire', '100% chance to Ignite enemies'),\
+             ('passive', '100', '', 'Scorching Notable', 'notable', 'Enemies Ignited by you take 25% increased Fire Damage'),\
+             ('passive', '74', '', 'Fake Asc Start', 'ascendancy', 'Enemies Ignited by you take 50% increased Fire Damage');",
+        )
+        .expect("seed");
+        c.execute_batch(SCHEMA_INDEXES_SQL).expect("indexes");
+    }
+
+    let ro = IndexDb::open_readonly(&db_path).expect("open ro");
+    let rep = query_synergies(
+        &ro,
+        &SynergyOptions {
+            mechanic: Some("ignite".to_string()),
+            include_unverified: false,
+            limit: 10,
+        },
+    )
+    .expect("query ignite without flags");
+    assert!(
+        rep.pairs
+            .iter()
+            .any(|p| p.enabler.name == "Ignite Bolt" && p.payoff.name == "Scorching Notable"),
+        "passives must not be dropped when cov_* is non-zero and flags are zero: {:?}",
+        rep.pairs
+    );
+    assert!(
+        !rep.payoffs.iter().any(|p| p.name == "Fake Asc Start"),
+        "isAscendancyStart node must be excluded"
+    );
+    drop(ro);
+
+    let rw = IndexDb::open_readwrite(&db_path).expect("open rw");
+    rw.finalize_for_rename().expect("finalize");
+    let ro2 = IndexDb::open_readonly(&db_path).expect("open ro2");
+    let rep2 = query_synergies(
+        &ro2,
+        &SynergyOptions {
+            mechanic: Some("ignite".to_string()),
+            include_unverified: false,
+            limit: 10,
+        },
+    )
+    .expect("query ignite after finalize");
+    assert!(
+        rep2.pairs
+            .iter()
+            .any(|p| p.enabler.name == "Ignite Bolt" && p.payoff.name == "Scorching Notable"),
+        "passives must resolve via materialized path after finalize_for_rename"
+    );
+    assert!(
+        !rep2.payoffs.iter().any(|p| p.name == "Fake Asc Start"),
+        "isAscendancyStart node must remain excluded in materialized path"
+    );
 }

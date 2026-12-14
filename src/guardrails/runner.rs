@@ -35,24 +35,36 @@ pub(crate) fn enforce_milestone_gem_and_support_caps(
         milestone.max_gem_level
     };
     for (idx, group) in spec.skills.iter().enumerate() {
-        if !group.enabled || group.source.is_some() {
+        if !group.enabled {
             continue;
         }
         let group_idx = idx + 1;
         let label = group
             .label
             .clone()
-            .or_else(|| group.gems.first().map(|g| g.id.clone()))
+            .or_else(|| {
+                group.gems.first().and_then(|g| {
+                    if !g.id.trim().is_empty() {
+                        Some(g.id.clone())
+                    } else {
+                        g.skill_id.clone()
+                    }
+                })
+            })
             .unwrap_or_else(|| format!("Group {group_idx}"));
 
         let mut support_count = 0usize;
-        for gem in &group.gems {
+        for (gem_idx, gem) in group.gems.iter().enumerate() {
             if !gem.enabled {
                 continue;
             }
             let is_support = cache
                 .is_support_gem_id(&gem.id)
                 .unwrap_or_else(|| gem.id.to_ascii_lowercase().contains("supportgem"));
+            if group.source.is_some() && (gem.id.trim().is_empty() || (gem_idx == 0 && !is_support))
+            {
+                continue;
+            }
             if is_support {
                 support_count += 1;
             }

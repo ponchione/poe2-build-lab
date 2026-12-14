@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params_from_iter};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 
 use crate::ingest::fold_diacritics_lower;
@@ -236,105 +236,6 @@ impl ExportIndex {
             magic_bases_lower,
             renamed_bases_lower,
             uniques_lower,
-        })
-    }
-
-    /// Targeted single-spec lookup loader avoiding full-table scans on CLI one-shot `export`.
-    pub fn load_targeted(
-        db: &IndexDb,
-        passive_ids: &[u32],
-        gem_ids: &[&str],
-        need_bases_and_uniques: bool,
-    ) -> Result<Self> {
-        if need_bases_and_uniques {
-            return Self::load(db);
-        }
-        let conn = db.connection();
-        let CommonExportTables {
-            ascendancies,
-            inventory_slots,
-            inventory_slots_lower,
-            renamed_bases_lower,
-        } = load_common_tables(db)?;
-
-        let mut passives = HashMap::with_capacity(passive_ids.len());
-        for chunk in passive_ids.chunks(256) {
-            let ph = (1..=chunk.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT id, name, pob_id FROM entities WHERE kind = 'passive' AND scope = '' AND id IN ({ph})"
-            );
-            let bind: Vec<rusqlite::types::Value> = chunk
-                .iter()
-                .map(|id| rusqlite::types::Value::Text(id.to_string()))
-                .collect();
-            let mut stmt = conn.prepare(&sql)?;
-            for row in stmt.query_map(params_from_iter(bind), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                let (id_str, name, string_id) = row?;
-                if let Ok(skill_id) = id_str.parse::<u32>()
-                    && !string_id.is_empty()
-                {
-                    passives.insert(skill_id, PassiveDbRecord { string_id, name });
-                }
-            }
-        }
-
-        let mut gems_by_id = HashMap::with_capacity(gem_ids.len());
-        let mut pob_id_to_game_id = HashMap::with_capacity(gem_ids.len());
-        for chunk in gem_ids.chunks(256) {
-            let ph = (1..=chunk.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT kind, id, name, pob_id, flags FROM entities WHERE kind IN ('gem', 'support') AND (id IN ({ph}) OR pob_id IN ({ph}))"
-            );
-            let bind: Vec<rusqlite::types::Value> = chunk
-                .iter()
-                .map(|s| rusqlite::types::Value::Text((*s).to_string()))
-                .collect();
-            let mut stmt = conn.prepare(&sql)?;
-            for row in stmt.query_map(params_from_iter(bind), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            })? {
-                let (kind, id, name, pob_id, flags) = row?;
-                push_gem_row(
-                    &mut gems_by_id,
-                    &mut pob_id_to_game_id,
-                    kind,
-                    id,
-                    name,
-                    pob_id,
-                    flags,
-                );
-            }
-        }
-
-        Ok(Self {
-            passives,
-            ascendancies,
-            gems_by_id,
-            pob_id_to_game_id,
-            inventory_slots,
-            inventory_slots_lower,
-            bases_lower: HashSet::new(),
-            magic_bases_lower: HashSet::new(),
-            renamed_bases_lower,
-            uniques_lower: HashSet::new(),
         })
     }
 }

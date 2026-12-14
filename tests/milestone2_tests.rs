@@ -2145,7 +2145,7 @@ fn m2_fts5_fire_query_ranks_real_entities_ahead_of_mastery_placeholders() {
 }
 
 #[test]
-fn audit_ingest_prosperos_coin_clean_names_renamed_bases_and_targeted_index() {
+fn audit_ingest_prosperos_coin_clean_names_renamed_bases_and_export_index() {
     let db = open_shared_db();
     let raw_bracket_count: i64 = db
         .connection()
@@ -2172,20 +2172,21 @@ fn audit_ingest_prosperos_coin_clean_names_renamed_bases_and_targeted_index() {
         !full.renamed_bases_lower.is_empty(),
         "renamed_bases_json must populate renamed_bases_lower"
     );
-    let targeted = poe2lab::db::ExportIndex::load_targeted(
-        &db,
-        &[50042, 56349],
-        &["Metadata/Items/Gem/SkillGemFireball"],
-        false,
-    )
-    .expect("load targeted ExportIndex");
     assert_eq!(
-        targeted.passives.get(&50042).map(|p| p.string_id.as_str()),
-        full.passives.get(&50042).map(|p| p.string_id.as_str())
+        full.resolve_base("NORMAL", "Armoured Cap"),
+        Some("plumed cap")
     );
     assert_eq!(
-        targeted
-            .resolve_gem("Metadata/Items/Gem/SkillGemFireball")
+        full.resolve_magic_base("Flaming Armoured Cap of Thorns"),
+        Some("plumed cap")
+    );
+    assert!(
+        full.passives
+            .get(&50042)
+            .is_some_and(|p| !p.string_id.is_empty())
+    );
+    assert_eq!(
+        full.resolve_gem("Metadata/Items/Gem/SkillGemFireball")
             .map(|g| g.name.as_str()),
         Some("Fireball")
     );

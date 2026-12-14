@@ -38,7 +38,8 @@ impl UniqueEquipSlot {
     fn is_two_handed(self) -> bool {
         matches!(
             self,
-            Self::Bow
+            Self::Trap
+                | Self::Bow
                 | Self::Crossbow
                 | Self::Staff
                 | Self::Talisman
@@ -240,4 +241,32 @@ fn unique_slots_conflict(a: UniqueEquipSlot, b: UniqueEquipSlot) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trap_slot_is_two_handed_and_conflicts_with_offhands_and_weapons() {
+        let trap = derive_unique_slot(Some("Trap"), None, None).expect("trap slot");
+        assert_eq!(trap, UniqueEquipSlot::Trap);
+        assert!(trap.is_two_handed());
+        assert!(trap.is_weapon());
+        for conflicting in [
+            UniqueEquipSlot::Shield,
+            UniqueEquipSlot::Focus,
+            UniqueEquipSlot::Quiver,
+            UniqueEquipSlot::Wand,
+            UniqueEquipSlot::OneHandMace,
+            UniqueEquipSlot::Trap,
+        ] {
+            assert!(
+                unique_slots_conflict(trap, conflicting)
+                    && unique_slots_conflict(conflicting, trap),
+                "Trap must conflict with {conflicting:?}"
+            );
+        }
+        assert!(!unique_slots_conflict(trap, UniqueEquipSlot::Amulet));
+    }
 }

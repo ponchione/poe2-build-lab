@@ -2365,3 +2365,44 @@ fn audit_export_strips_disabled_mods_and_preserves_prefix_suffix_lines() {
     assert!(!text.contains("{suffix}"), "raw suffix tag leaked: {text}");
     assert_valid_poe2_markup_braces(&text);
 }
+
+#[test]
+fn parse_item_text_decrements_remaining_implicits_for_disabled_implicit_lines() {
+    let make_ring = |raw: &str| poe2lab::buildspec::ItemSpec {
+        key: "disabled-implicit-ring".to_string(),
+        slot: Some("Ring 1".to_string()),
+        active: true,
+        build_enabler: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        mod_ranges: Default::default(),
+        raw: raw.to_string(),
+    };
+
+    let two_imp = make_ring(
+        "Rarity: RARE\nVortex Loop\nRuby Ring\nImplicits: 2\n{ Implicit Modifier \"Resistance\" }\n{disabled}+20% to Fire Resistance\n+25% to Cold Resistance\n+60 to maximum Life\n",
+    );
+    let text_two = format_item_additional_text(&two_imp, &[]);
+    assert!(!text_two.contains("+20% to Fire Resistance"), "{text_two}");
+    assert!(
+        text_two.contains("<rgb(184, 218, 241)>{<i>{+25% to Cold Resistance}}"),
+        "second implicit must remain implicit after disabled first implicit + header: {text_two}"
+    );
+    assert!(
+        text_two.contains("<rgb(136, 136, 255)>{+60 to maximum Life}"),
+        "first explicit mod must not shift into implicits: {text_two}"
+    );
+    assert_valid_poe2_markup_braces(&text_two);
+
+    let one_imp = make_ring(
+        "Rarity: RARE\nVortex Loop\nRuby Ring\nImplicits: 1\n{disabled}+20% to Fire Resistance\n+60 to maximum Life\n",
+    );
+    let text_one = format_item_additional_text(&one_imp, &[]);
+    assert!(!text_one.contains("+20% to Fire Resistance"), "{text_one}");
+    assert!(
+        text_one.contains("<rgb(136, 136, 255)>{+60 to maximum Life}"),
+        "explicit mod after sole disabled implicit must remain explicit: {text_one}"
+    );
+    assert_valid_poe2_markup_braces(&text_one);
+}

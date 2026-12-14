@@ -52,7 +52,7 @@ local function init_env_with_node_count_deltas(calcs, build, mode, override, spe
 
 	if override.addNodes then
 		for node in pairs(override.addNodes) do
-			if type(node) == "table" and not spec.allocNodes[node.id] then
+			if type(node) == "table" and (not spec.allocNodes[node.id] or (override.removeNodes and (override.removeNodes[node.id] or override.removeNodes[spec.allocNodes[node.id]]))) then
 				if node.type == "Notable" then
 					next_notable = next_notable + 1
 					if node.applyToArmour then next_smith = next_smith + 1 end
@@ -122,17 +122,13 @@ local function merge_full_dps_pass(full_dps, sources, pass)
 		local total_dps = out.TotalDPS or 0
 		if total_dps > 0 then
 			t_insert(full_dps.skills, {
-				name = actor.name, dps = total_dps * count, count = count,
+				name = actor.name, dps = total_dps, count = count,
 				trigger = actor.trigger, skillPart = actor.skillPart,
 			})
 			full_dps.combinedDPS = full_dps.combinedDPS + total_dps * count
 		end
 		local total_dot = out.TotalDot or 0
-		if total_dot > 0 then
-			t_insert(full_dps.skills, {
-				name = actor.name, dps = total_dot * dot_scale, count = dot_scale,
-				trigger = actor.trigger, skillPart = actor.skillPart,
-			})
+		if total_dot > 0 and dot_scale then
 			full_dps.dotDPS = full_dps.dotDPS + total_dot * dot_scale
 		end
 		for _, spec in ipairs(MERGE_STATS_SPEC) do

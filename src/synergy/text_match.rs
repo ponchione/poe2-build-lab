@@ -258,7 +258,7 @@ fn contains_phrase_at_word_start(haystack: &str, phrase: &str) -> bool {
         if left_ok {
             return true;
         }
-        start = idx + 1;
+        start = idx + haystack[idx..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -285,4 +285,21 @@ pub(super) fn extract_custom_match_terms(raw: &str) -> Vec<String> {
         terms.push(cleaned.trim().to_string());
     }
     terms
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contains_phrase_at_word_start_handles_multibyte_utf8_midword_matches() {
+        assert!(!contains_phrase_at_word_start("aéb cd", "éb cd"));
+        assert!(!contains_phrase_at_word_start("fooéb cd", "éb cd"));
+        assert!(contains_phrase_at_word_start("aéb cd, éb cd", "éb cd"));
+        assert!(contains_phrase_at_word_start("café au lait", "au lait"));
+        assert!(line_matches_any_term(
+            "aéb cd, éb cd",
+            &["éb cd".to_string()]
+        ));
+    }
 }

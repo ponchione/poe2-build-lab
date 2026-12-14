@@ -362,6 +362,7 @@ pub fn audit_spec_with_eval_and_context(
         ..Default::default()
     };
 
+    let mut active_load = full_load;
     let (headline_spec, burst_metrics) =
         if let Some(headline_override) = pass2_analysis.headline_spec_override.take() {
             let primary_ws = working_spec.character.weapon_set.clamp(1, 3);
@@ -375,7 +376,8 @@ pub fn audit_spec_with_eval_and_context(
 
             let headline_xml = buildspec_to_xml(&headline_override, &milestone_ctx)
                 .context("failed to render headline-only BuildSpec XML")?;
-            sup.ensure_loaded_xml(&headline_xml)
+            active_load = sup
+                .ensure_loaded_xml(&headline_xml)
                 .context("failed to load headline-only BuildSpec into PoB2")?;
             (headline_override, Some(burst_summary))
         } else {
@@ -395,10 +397,8 @@ pub fn audit_spec_with_eval_and_context(
     }
 
     let primary_ws = resolve_primary_ws(&headline_spec, &ws_evals);
-    let primary_eval = ws_evals
-        .get(&primary_ws)
-        .expect("primary weapon set evaluated")
-        .clone();
+    let mut primary_eval = ws_evals[&primary_ws].clone();
+    primary_eval.coverage.passives = active_load.applied_state.coverage.passives;
 
     let headline_metrics = EvalMetricsSummary::extract(keys, &primary_eval)
         .map_err(|e| anyhow::anyhow!("headline output key check failed: {e}"))?;

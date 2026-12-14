@@ -71,6 +71,7 @@ pub struct EvalMetricsSummary {
     pub fire_max_hit: f64,
     pub cold_max_hit: f64,
     pub lightning_max_hit: f64,
+    #[serde(with = "super::json_f64")]
     pub chaos_max_hit: f64,
     pub spirit_unreserved: f64,
     pub mana_unreserved: f64,
@@ -407,6 +408,33 @@ pub(crate) fn resolve_gem_or_skill_candidate_ids(
         ids.insert(row?);
     }
     Ok(ids)
+}
+
+pub(crate) fn has_mind_over_matter_spec(spec: &BuildSpec) -> bool {
+    let nodes = [
+        &spec.tree.nodes,
+        &spec.tree.weapon_set_1,
+        &spec.tree.weapon_set_2,
+        &spec.tree.weapon_set_3,
+    ];
+    if nodes.into_iter().any(|v| v.contains(&45918)) {
+        return true;
+    }
+    spec.items.iter().any(|it| {
+        let mut found = false;
+        if is_item_equipped_or_socketed(spec, it) {
+            crate::tree::item_effects::for_each_active_item_mod(it, |lower| {
+                if lower == "mind over matter"
+                    || lower.ends_with("damage is taken from mana before life")
+                    || lower.ends_with("damage taken from mana before life")
+                {
+                    found = true;
+                }
+                !found
+            });
+        }
+        found
+    })
 }
 
 pub(crate) fn resolve_primary_ws<T>(spec: &BuildSpec, ws_evals: &BTreeMap<u8, T>) -> u8 {

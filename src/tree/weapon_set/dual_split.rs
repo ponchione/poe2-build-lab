@@ -166,7 +166,7 @@ pub(super) fn collect_dual_split_candidates(
             current_snapshots,
             env.has_claimed_mana_sustain,
             env.has_claimed_life_sustain,
-            current_spec.tree.nodes.contains(&45918),
+            crate::guardrails::types::has_mind_over_matter_spec(current_spec),
             env.profile,
             env.floors,
         );

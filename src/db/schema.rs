@@ -1,5 +1,5 @@
 /// Current SQLite mechanics-index schema version stored in `meta.schema_version`.
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 
 pub const ENTITY_FLAG_KEYSTONE: i64 = 1 << 0;
 pub const ENTITY_FLAG_NOTABLE: i64 = 1 << 1;
@@ -13,6 +13,7 @@ pub const ENTITY_FLAG_META_GEM: i64 = 1 << 8;
 pub const ENTITY_FLAG_LINEAGE: i64 = 1 << 9;
 pub const ENTITY_FLAG_HIDDEN: i64 = 1 << 10;
 pub const ENTITY_FLAG_PROSPEROS_COIN_BASE: i64 = 1 << 11;
+pub const ENTITY_FLAG_ASCENDANCY_START: i64 = 1 << 12;
 
 /// All recognized `entities.kind` values in `data/poe2.db`.
 pub const VALID_ENTITY_KINDS: &[&str] = &[
@@ -91,3 +92,90 @@ CREATE INDEX IF NOT EXISTS idx_passive_edges_to ON passive_edges(to_id);
 CREATE INDEX IF NOT EXISTS idx_coverage_entity ON coverage(kind, id, scope, status);
 CREATE INDEX IF NOT EXISTS idx_coverage_kind_status ON coverage(kind, status);
 "#;
+
+pub(super) fn backfill_materialized_columns(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    let needs_cov_backfill: bool = conn.query_row(
+        "SELECT EXISTS(\
+            SELECT 1 FROM entities e \
+            WHERE e.cov_full = 0 AND e.cov_partial = 0 AND e.cov_none = 0 \
+              AND EXISTS(SELECT 1 FROM coverage c WHERE c.kind = e.kind AND c.id = e.id AND c.scope = e.scope)\
+        )",
+        [],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    if needs_cov_backfill {
+        conn.execute_batch(
+            "UPDATE entities SET \
+                cov_full = (SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'full'), \
+                cov_partial = (SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'partial'), \
+                cov_none = (SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'none') \
+             WHERE cov_full = 0 AND cov_partial = 0 AND cov_none = 0 \
+               AND EXISTS(SELECT 1 FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope);",
+        )?;
+    }
+    let needs_flags_backfill: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM entities) AND NOT EXISTS(SELECT 1 FROM entities WHERE flags != 0)",
+        [],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    if needs_flags_backfill {
+        conn.execute_batch(&format!(
+            "UPDATE entities SET \
+                rank_tier = CASE \
+                    WHEN kind IN ('gem', 'support', 'unique', 'ascendancy') THEN 0 \
+                    WHEN kind = 'passive' AND (json_extract(json, '$.isKeystone') = 1 OR json_extract(json, '$.isNotable') = 1) THEN 0 \
+                    WHEN kind = 'passive' THEN 2 \
+                    ELSE 1 \
+                END, \
+                flags = CASE \
+                    WHEN kind = 'passive' THEN \
+                        (CASE WHEN json_extract(json, '$.isKeystone') = 1 THEN {ENTITY_FLAG_KEYSTONE} ELSE 0 END) \
+                        | (CASE WHEN json_extract(json, '$.isNotable') = 1 THEN {ENTITY_FLAG_NOTABLE} ELSE 0 END) \
+                        | (CASE WHEN json_extract(json, '$.isMastery') = 1 THEN {ENTITY_FLAG_MASTERY} ELSE 0 END) \
+                        | (CASE WHEN json_extract(json, '$.isMastery') = 1 \
+                            AND COALESCE(CASE WHEN json_type(json, '$.clean_stats') = 'array' THEN json_array_length(json, '$.clean_stats') ELSE 0 END, 0) = 0 \
+                            AND COALESCE(CASE WHEN json_type(json, '$.stats') = 'array' THEN json_array_length(json, '$.stats') ELSE 0 END, 0) = 0 \
+                            AND COALESCE(CASE WHEN json_type(json, '$.variantEffects') = 'array' THEN json_array_length(json, '$.variantEffects') ELSE 0 END, 0) = 0 \
+                            THEN {ENTITY_FLAG_STATLESS_MASTERY} ELSE 0 END) \
+                        | (CASE WHEN json_type(json, '$.recipe') = 'array' AND json_array_length(json, '$.recipe') > 0 THEN {ENTITY_FLAG_HAS_RECIPE} ELSE 0 END) \
+                        | (CASE WHEN json_extract(json, '$.isJewelSocket') = 1 THEN {ENTITY_FLAG_JEWEL_SOCKET} ELSE 0 END) \
+                        | (CASE WHEN COALESCE(json_extract(json, '$.ascendancyId'), '') != '' THEN {ENTITY_FLAG_ASCENDANCY} ELSE 0 END) \
+                        | (CASE WHEN json_extract(json, '$.isAscendancyStart') = 1 THEN {ENTITY_FLAG_ASCENDANCY_START} ELSE 0 END) \
+                        | (CASE WHEN json_extract(json, '$.is_blank_placeholder') = 1 THEN {ENTITY_FLAG_BLANK_PLACEHOLDER} ELSE 0 END) \
+                    WHEN kind IN ('gem', 'support') THEN \
+                        (CASE WHEN json_extract(json, '$.is_lineage') = 1 THEN {ENTITY_FLAG_LINEAGE} ELSE 0 END) \
+                        | (CASE WHEN json_extract(json, '$.hidden') = 1 THEN {ENTITY_FLAG_HIDDEN} ELSE 0 END) \
+                        | (CASE WHEN lower(COALESCE(json_extract(json, '$.gem_type'), '')) = 'meta' \
+                            OR (json_type(json, '$.tags') = 'array' AND EXISTS(SELECT 1 FROM json_each(json, '$.tags') WHERE lower(value) = 'meta')) \
+                            OR (json_type(json, '$.skill_types') = 'array' AND EXISTS(SELECT 1 FROM json_each(json, '$.skill_types') WHERE lower(value) = 'meta')) \
+                            OR instr(',' || lower(replace(COALESCE(json_extract(json, '$.tag_string'), ''), ' ', '')) || ',', ',meta,') > 0 \
+                            THEN {ENTITY_FLAG_META_GEM} ELSE 0 END) \
+                    WHEN kind = 'skill' THEN \
+                        (CASE WHEN json_extract(json, '$.is_lineage') = 1 THEN {ENTITY_FLAG_LINEAGE} ELSE 0 END) \
+                        | (CASE WHEN json_extract(json, '$.hidden') = 1 THEN {ENTITY_FLAG_HIDDEN} ELSE 0 END) \
+                    WHEN kind = 'base' THEN \
+                        (CASE WHEN json_extract(json, '$.hidden') = 1 THEN {ENTITY_FLAG_HIDDEN} ELSE 0 END) \
+                        | (CASE WHEN lower(COALESCE(json_extract(json, '$.type'), json_extract(json, '$.item_type'), '')) = 'prospero''s coin' THEN {ENTITY_FLAG_PROSPEROS_COIN_BASE} ELSE 0 END) \
+                    ELSE 0 \
+                END, \
+                pob_id = CASE \
+                    WHEN pob_id != '' THEN pob_id \
+                    WHEN kind = 'passive' THEN COALESCE(json_extract(json, '$.id'), '') \
+                    WHEN kind IN ('gem', 'support') THEN COALESCE(json_extract(json, '$.pob_id'), '') \
+                    ELSE '' \
+                END, \
+                full_name = CASE \
+                    WHEN full_name != '' THEN full_name \
+                    WHEN kind = 'unique' THEN COALESCE(json_extract(json, '$.full_name'), '') \
+                    ELSE '' \
+                END, \
+                ascendancy_id = CASE \
+                    WHEN ascendancy_id != '' THEN ascendancy_id \
+                    WHEN kind = 'passive' THEN COALESCE(json_extract(json, '$.ascendancyId'), '') \
+                    WHEN kind = 'ascendancy' THEN id \
+                    ELSE '' \
+                END;",
+        ))?;
+    }
+    Ok(())
+}

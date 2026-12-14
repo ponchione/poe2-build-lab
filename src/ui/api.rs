@@ -812,6 +812,7 @@ fn eval_preview_sync(
         candidate_spec.tree.attributes.str.retain(|&id| id != nid);
         candidate_spec.tree.attributes.dex.retain(|&id| id != nid);
         candidate_spec.tree.attributes.int.retain(|&id| id != nid);
+        candidate_spec.tree.attributes.other.remove(&nid);
         candidate_spec.tree.variants.remove(&nid);
     }
 
@@ -1042,7 +1043,7 @@ fn save_tree_sync(
     }
     candidate_spec.tree.variants = parsed_variants;
 
-    let all_allocated: BTreeSet<u32> = candidate_spec
+    let alloc: BTreeSet<u32> = candidate_spec
         .tree
         .nodes
         .iter()
@@ -1051,18 +1052,17 @@ fn save_tree_sync(
         .chain(candidate_spec.tree.weapon_set_3.iter())
         .copied()
         .collect();
-    candidate_spec
-        .tree
-        .jewels
-        .retain(|nid, _| all_allocated.contains(nid));
-    candidate_spec
-        .tree
-        .variants
-        .retain(|nid, _| all_allocated.contains(nid));
-    candidate_spec
-        .tree
-        .allocation_order
-        .retain(|nid| all_allocated.contains(nid));
+    let tree = &mut candidate_spec.tree;
+    tree.jewels.retain(|nid, _| alloc.contains(nid));
+    tree.variants.retain(|nid, _| alloc.contains(nid));
+    tree.allocation_order.retain(|nid| alloc.contains(nid));
+    let attrs = &mut tree.attributes;
+    attrs.other.retain(|nid, _| {
+        alloc.contains(nid)
+            && !attrs.str.contains(nid)
+            && !attrs.dex.contains(nid)
+            && !attrs.int.contains(nid)
+    });
 
     let (_, validation) =
         validate_tree_inferred(&res.graph, &candidate_spec, &milestone_ctx, false);

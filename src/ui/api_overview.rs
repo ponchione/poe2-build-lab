@@ -138,9 +138,11 @@ pub fn compute_overview_sync(
         let primary_group = primary_skill_group_for_ws(&loaded.spec, primary_ws);
         let (audit_opt, reused_eval) = match audit_with_eval {
             Some(out) => {
-                let reused = out.primary_eval.filter(|ev| {
-                    ev.weapon_set == primary_ws && ev.main_socket_group == primary_group
-                });
+                let can_reuse = out.headline_spec.as_ref() == Some(&loaded.spec)
+                    && out.primary_eval.as_ref().is_some_and(|ev| {
+                        ev.weapon_set == primary_ws && ev.main_socket_group == primary_group
+                    });
+                let reused = if can_reuse { out.primary_eval } else { None };
                 (Some(out.report), reused)
             }
             None => (None, None),

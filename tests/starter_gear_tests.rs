@@ -1222,3 +1222,90 @@ Nearby enemies explode into celebratory confetti dealing 999% damage
         report.findings
     );
 }
+
+#[test]
+fn verify_build_enabler_unique_checks_selected_variant_coverage_only() {
+    let paths = workspace_paths();
+    let dir = tempdir().unwrap();
+    let temp_db_path = dir.path().join("poe2_variant_enabler.db");
+    fs::copy(default_db_path(&paths), &temp_db_path).unwrap();
+    let rw_db = IndexDb::open_readwrite(&temp_db_path).unwrap();
+
+    let (uid, uname, uscope): (String, String, String) = rw_db
+        .connection()
+        .query_row(
+            "SELECT id, name, scope FROM entities WHERE kind = 'unique' LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    rw_db
+        .connection()
+        .execute(
+            "DELETE FROM coverage WHERE kind = 'unique' AND id = ?1 AND scope = ?2",
+            rusqlite::params![uid, uscope],
+        )
+        .unwrap();
+    rw_db
+        .connection()
+        .execute(
+            "INSERT INTO coverage (kind, id, scope, line, status) VALUES ('unique', ?1, ?2, '{variant:1}Unparsed Variant One Line', 'none')",
+            rusqlite::params![uid, uscope],
+        )
+        .unwrap();
+    rw_db
+        .connection()
+        .execute(
+            "INSERT INTO coverage (kind, id, scope, line, status) VALUES ('unique', ?1, ?2, '{variant:2}+20 to maximum Life', 'full')",
+            rusqlite::params![uid, uscope],
+        )
+        .unwrap();
+
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter = shared_starter_profiles();
+    let endgame = milestones.get("endgame").unwrap();
+    let balanced = guardrails.get("balanced").unwrap();
+
+    let mut spec = load_shadow_fixture();
+    let target = spec
+        .items
+        .iter_mut()
+        .find(|it| it.slot.as_deref() == Some("Ring 1"))
+        .unwrap();
+    target.build_enabler = true;
+    target.variant = Some(1);
+    target.raw = format!(
+        "Rarity: UNIQUE\n{uname}\nEmerald Ring\nVariant: One\nVariant: Two\nSelected Variant: 1\n"
+    );
+
+    let gen_v1 = generate_starter_build(&spec, endgame, balanced, starter, &rw_db).unwrap();
+    assert!(
+        gen_v1
+            .findings
+            .iter()
+            .any(|f| f.code == "UNPARSED_BUILD_ENABLER_UNIQUE"),
+        "selected variant 1 unparsed line must fail: {:?}",
+        gen_v1.findings
+    );
+
+    let target = spec
+        .items
+        .iter_mut()
+        .find(|it| it.slot.as_deref() == Some("Ring 1"))
+        .unwrap();
+    target.variant = Some(2);
+    target.raw = format!(
+        "Rarity: UNIQUE\n{uname}\nEmerald Ring\nVariant: One\nVariant: Two\nSelected Variant: 2\n"
+    );
+
+    let gen_v2 = generate_starter_build(&spec, endgame, balanced, starter, &rw_db).unwrap();
+    assert!(
+        !gen_v2
+            .findings
+            .iter()
+            .any(|f| f.code == "UNPARSED_BUILD_ENABLER_UNIQUE"),
+        "inactive variant 1 unparsed line must be ignored when variant 2 is selected: {:?}",
+        gen_v2.findings
+    );
+}

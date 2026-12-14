@@ -2137,3 +2137,145 @@ fn audit_relic_rarity_and_shock_electrocute_death_types() {
         "Electrocute death must implicate ailment:electrocute as Primary, got {electro_implicated:?}"
     );
 }
+
+#[test]
+fn item_eval_zero_charm_limit_warns_and_does_not_activate_charm() {
+    let paths = workspace_paths();
+    let spec_path = fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let mut spec = BuildSpec::from_file(&spec_path).expect("load shadow spec");
+    spec.items.retain(|it| it.slot.as_deref() != Some("Belt"));
+
+    let dir = tempdir().expect("tempdir");
+    let tmp_spec = dir.path().join("shadow_no_belt.toml");
+    fs::write(
+        &tmp_spec,
+        spec.to_toml_string().expect("serialize no-belt spec"),
+    )
+    .expect("write no-belt spec");
+
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rep = evaluate_item_with_supervisor(
+        &paths,
+        &mut sup,
+        &tmp_spec.display().to_string(),
+        "Item Class: Charms\nRarity: NORMAL\nRuby Charm\nLevelReq: 5\nImplicits: 1\nUsed when you take Fire damage from a Hit\n",
+        ItemInputSource::Inline,
+        &ItemEvalOptions::default(),
+    )
+    .expect("eval Ruby Charm on build with CharmLimit == 0");
+
+    assert!(
+        !rep.weapon_sets[0].evaluated_active,
+        "CharmLimit == 0 must not toggle on a charm slot"
+    );
+    assert!(
+        approx_eq(rep.weapon_sets[0].resists.fire_overcap.delta, 0.0, 1e-6),
+        "inactive charm at CharmLimit == 0 must yield 0.0 fire overcap delta, got {}",
+        rep.weapon_sets[0].resists.fire_overcap.delta
+    );
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("charm limit is 0")),
+        "expected CharmLimit == 0 warning, got {:?}",
+        rep.warnings
+    );
+    assert!(
+        !rep.warnings
+            .iter()
+            .any(|w| w.contains("compare against an active charm slot")),
+        "CharmLimit == 0 warning must not advise comparing against an active charm slot: {:?}",
+        rep.warnings
+    );
+}
+
+#[test]
+fn death_log_implicate_recovery_accepts_life_flask_for_non_ci_and_rejects_for_ci() {
+    let guardrails = common::shared_guardrails();
+    let act2_floors = guardrails
+        .get("balanced")
+        .expect("balanced")
+        .survivability_for_milestone("act2")
+        .expect("act2 floors");
+
+    let mut p4_flask = synthetic_pass4(true, true, true);
+    p4_flask.chaos_inoculation = false;
+    p4_flask.recovery.life_regen_recovery = 0.0;
+    p4_flask.recovery.es_regen_recovery = 0.0;
+    p4_flask.recovery.net_regen = 0.0;
+    p4_flask.recovery.life_leech_rate = 0.0;
+    p4_flask.recovery.es_leech_rate = 0.0;
+    p4_flask.recovery.total_recovery_per_sec = 0.0;
+    p4_flask.recovery.recovery_pct_of_pool = 0.0;
+    p4_flask.recovery.life_flask_recovery = 400.0;
+
+    let (imp_flask, _, _) = map_death_to_pass4_floors(
+        DeathDamageType::Bleed,
+        DeathDamageKind::Dot,
+        &[],
+        "balanced",
+        "act2",
+        act2_floors,
+        Some(&p4_flask),
+    );
+    let rec_flask = imp_flask
+        .iter()
+        .find(|f| f.floor_key == "recovery")
+        .expect("recovery floor implicated for Bleed DoT");
+    assert_eq!(rec_flask.floor_passed, Some(true));
+    assert!(
+        !rec_flask
+            .finding_codes
+            .iter()
+            .any(|c| c == "MISSING_RECOVERY_PLAN"),
+        "non-CI build with life_flask_recovery > 0 must not emit MISSING_RECOVERY_PLAN: {:?}",
+        rec_flask.finding_codes
+    );
+
+    let mut p4_ci = p4_flask.clone();
+    p4_ci.chaos_inoculation = true;
+    let (imp_ci, _, _) = map_death_to_pass4_floors(
+        DeathDamageType::Bleed,
+        DeathDamageKind::Dot,
+        &[],
+        "balanced",
+        "act2",
+        act2_floors,
+        Some(&p4_ci),
+    );
+    let rec_ci = imp_ci
+        .iter()
+        .find(|f| f.floor_key == "recovery")
+        .expect("recovery floor implicated for CI Bleed DoT");
+    assert_eq!(rec_ci.floor_passed, Some(false));
+    assert!(
+        rec_ci
+            .finding_codes
+            .iter()
+            .any(|c| c == "MISSING_RECOVERY_PLAN"),
+        "CI build with zero continuous recovery and only life_flask_recovery must emit MISSING_RECOVERY_PLAN"
+    );
+
+    let mut p4_no_flask = p4_flask;
+    p4_no_flask.recovery.life_flask_recovery = 0.0;
+    let (imp_none, _, _) = map_death_to_pass4_floors(
+        DeathDamageType::Bleed,
+        DeathDamageKind::Dot,
+        &[],
+        "balanced",
+        "act2",
+        act2_floors,
+        Some(&p4_no_flask),
+    );
+    let rec_none = imp_none
+        .iter()
+        .find(|f| f.floor_key == "recovery")
+        .expect("recovery floor implicated when no flask");
+    assert_eq!(rec_none.floor_passed, Some(false));
+    assert!(
+        rec_none
+            .finding_codes
+            .iter()
+            .any(|c| c == "MISSING_RECOVERY_PLAN")
+    );
+}

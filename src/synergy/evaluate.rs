@@ -4,8 +4,9 @@ use anyhow::{Context, Result};
 use rusqlite::{params, params_from_iter};
 
 use crate::db::{
-    CoverageOverallStatus, CoverageStatusCounts, ENTITY_FLAG_ASCENDANCY, ENTITY_FLAG_JEWEL_SOCKET,
-    ENTITY_FLAG_KEYSTONE, ENTITY_FLAG_NOTABLE, IndexDb,
+    CoverageOverallStatus, CoverageStatusCounts, ENTITY_FLAG_ASCENDANCY,
+    ENTITY_FLAG_ASCENDANCY_START, ENTITY_FLAG_JEWEL_SOCKET, ENTITY_FLAG_KEYSTONE,
+    ENTITY_FLAG_NOTABLE, IndexDb,
 };
 
 use super::classifier::{RoleClassifierInput, classify_candidate_role};
@@ -37,7 +38,9 @@ pub(super) struct MechanicEvalParams<'a> {
 pub(super) fn db_has_materialized_columns(db: &IndexDb) -> bool {
     db.connection()
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM entities WHERE flags != 0 OR cov_full > 0 OR cov_partial > 0 OR cov_none > 0)",
+            "SELECT EXISTS(SELECT 1 FROM entities WHERE flags != 0) \
+             AND (NOT EXISTS(SELECT 1 FROM coverage) \
+                  OR EXISTS(SELECT 1 FROM entities WHERE cov_full > 0 OR cov_partial > 0 OR cov_none > 0))",
             [],
             |r| r.get::<_, i64>(0),
         )
@@ -186,6 +189,7 @@ fn query_mechanic_rows(
 ) -> Result<Vec<MechanicEntityRow>> {
     if has_materialized {
         const KEYSTONE_OR_NOTABLE: i64 = ENTITY_FLAG_KEYSTONE | ENTITY_FLAG_NOTABLE;
+        const EXCLUDED_ASC_FLAGS: i64 = ENTITY_FLAG_JEWEL_SOCKET | ENTITY_FLAG_ASCENDANCY_START;
         let mut stmt = db.connection().prepare_cached(
             "SELECT e.kind, e.id, e.name, e.scope, e.json, e.cov_full, e.cov_partial, e.cov_none \
              FROM search_fts AS f \
@@ -200,7 +204,7 @@ fn query_mechanic_rows(
                     fts_expr,
                     KEYSTONE_OR_NOTABLE,
                     ENTITY_FLAG_ASCENDANCY,
-                    ENTITY_FLAG_JEWEL_SOCKET
+                    EXCLUDED_ASC_FLAGS
                 ],
                 |r| {
                     Ok((
