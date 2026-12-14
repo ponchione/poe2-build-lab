@@ -1621,11 +1621,11 @@ end
 
 local function run_delta_calc(calcs, override, entry, use_full_dps, skip_ehp, run_full_dps, want_req_warnings, state_cache)
 	wipe_calculator_cache()
-	local env, cached_player_db, cached_enemy_db, cached_minion_db =
-		worker_fast.init_delta_env(calcs, build, override, entry, state_cache)
+	local env, cached_player_db, cached_enemy_db, cached_minion_db = worker_fast.init_delta_env(calcs, build, override, entry, state_cache)
 	env.triggerSourceCache = {}
 	calcs.perform(env, skip_ehp)
 	local main_out = env.player.output
+	worker_fast.apply_main_extra_outputs(env, main_out)
 	local req_warnings = want_req_warnings and collect_requirement_warnings(main_out) or nil
 	if use_full_dps and run_full_dps then
 		local full_dps = worker_fulldps.calc_full_dps_fast(

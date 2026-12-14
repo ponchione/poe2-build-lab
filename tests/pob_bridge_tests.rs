@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,7 +10,7 @@ use poe2lab::config::{
 };
 use poe2lab::pob::{
     AttributeChoice, ConfigValue, DebugFaultKind, DeltaNodeAdd, DeltaOverride, MutateOp,
-    PobSupervisor, WorkerError,
+    OutputScalar, PobSupervisor, WorkerError,
 };
 
 /// Shadow build XML with:
@@ -2251,10 +2252,29 @@ fn regression_l3_shared_wsl_build_planner_helpers() {
 fn regression_spirit_and_charm_limit_tier_a_equals_tier_c_across_full_dps() {
     let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
-    let build_xml = |extra_node: Option<&str>| {
+    let build_xml = |extra_node: Option<&str>, belt_charm_slots: Option<u8>| {
+        let base_nodes = "44683,10364,55342,42857,52980,44343,55276,13411,34136,29479,24825,16460,6772,60505,28050,63888,35901,27500,42658,63566,43044,7526";
         let nodes = match extra_node {
-            Some(n) => format!("44683,10364,55342,42857,52980,44343,{n}"),
-            None => "44683,10364,55342,42857,52980,44343".to_string(),
+            Some(n) => format!("{base_nodes},{n}"),
+            None => base_nodes.to_string(),
+        };
+        let (belt_item, belt_slot) = match belt_charm_slots {
+            Some(slots) => {
+                let plural = if slots == 1 { "Slot" } else { "Slots" };
+                (
+                    format!(
+                        r#"    <Item id="5">
+Rarity: NORMAL
+Rawhide Belt
+Implicits: 2
+Has {slots} Charm {plural}
+30% increased Life Recovery from Flasks
+    </Item>"#
+                    ),
+                    r#"      <Slot name="Belt" itemId="5"/>"#,
+                )
+            }
+            None => (String::new(), ""),
         };
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -2264,7 +2284,7 @@ fn regression_spirit_and_charm_limit_tier_a_equals_tier_c_across_full_dps() {
     <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="{nodes}">
       <Sockets/>
       <Overrides>
-        <AttributeOverride strNodes="55342" dexNodes="44343" intNodes=""/>
+        <AttributeOverride strNodes="55342,55276,13411,34136,29479,24825,16460,6772,60505,28050,63888,35901,27500,42658,63566,43044,7526" dexNodes="44343" intNodes=""/>
       </Overrides>
     </Spec>
   </Tree>
@@ -2272,6 +2292,7 @@ fn regression_spirit_and_charm_limit_tier_a_equals_tier_c_across_full_dps() {
     <SkillSet id="1" title="Default">
       <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
         <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemElementalFocus" level="1" quality="0" enabled="true"/>
       </Skill>
       <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
         <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" level="20" quality="0" enabled="true"/>
@@ -2321,13 +2342,7 @@ Variant: Current
 {{variant:1,2}}Charms gain 0.5 charges per Second
 {{variant:3}}Charms gain 1 charge per Second
     </Item>
-    <Item id="5">
-Rarity: NORMAL
-Rawhide Belt
-Implicits: 2
-Has 1 Charm Slot
-30% increased Life Recovery from Flasks
-    </Item>
+{belt_item}
     <Item id="6">
 Rarity: NORMAL
 Ruby Charm
@@ -2345,7 +2360,7 @@ Topaz Charm
       <Slot name="Weapon 2" itemId="2"/>
       <Slot name="Amulet" itemId="3"/>
       <Slot name="Helmet" itemId="4"/>
-      <Slot name="Belt" itemId="5"/>
+{belt_slot}
       <Slot name="Charm 1" itemId="6" active="true"/>
       <Slot name="Charm 2" itemId="7" active="true"/>
       <Slot name="Charm 3" itemId="8" active="true"/>
@@ -2359,7 +2374,29 @@ Topaz Charm
         )
     };
 
-    let base_xml = build_xml(None);
+    let req_string_num = |outputs: &BTreeMap<String, OutputScalar>, key: &str| -> f64 {
+        match outputs.get(key) {
+            Some(OutputScalar::Number(v)) => *v,
+            Some(OutputScalar::String(s)) => s
+                .strip_prefix("^xDD0022")
+                .unwrap_or(s.as_str())
+                .parse::<f64>()
+                .unwrap_or_else(|e| panic!("unexpected {key} string {s:?}: {e}")),
+            other => panic!("unexpected {key} scalar {other:?}"),
+        }
+    };
+    let req_warnings_from_eval = |warnings: &[String]| -> Vec<String> {
+        warnings
+            .iter()
+            .filter(|w| {
+                let lower = w.to_ascii_lowercase();
+                lower.contains("do not meet") || lower.contains("requirement")
+            })
+            .cloned()
+            .collect()
+    };
+
+    let base_xml = build_xml(None, Some(1));
     sup.load_xml(&base_xml).expect("load spirit/charm fixture");
     let main_eval = sup.eval(Some(1), None).expect("eval MAIN WS1");
     let ws2_eval = sup.eval(Some(2), None).expect("eval overridden WS2");
@@ -2374,17 +2411,71 @@ Topaz Charm
         2.0,
     );
 
+    let two_charm_belt = "Rarity: NORMAL\nRawhide Belt\nImplicits: 2\nHas 2 Charm Slots\n30% increased Life Recovery from Flasks";
     let delta_res = sup
-        .delta(&[DeltaOverride {
-            add_nodes: Some(vec![DeltaNodeAdd::global(18970)]),
-            ..Default::default()
-        }])
-        .expect("tier A delta +18970");
+        .delta(&[
+            DeltaOverride {
+                add_nodes: Some(vec![DeltaNodeAdd::global(18970)]),
+                include_requirement_warnings: Some(true),
+                ..Default::default()
+            },
+            DeltaOverride {
+                add_nodes: Some(vec![DeltaNodeAdd::global(18970)]),
+                include_requirement_warnings: Some(true),
+                ..Default::default()
+            },
+            DeltaOverride {
+                add_nodes: Some(vec![DeltaNodeAdd::global(25100)]),
+                include_requirement_warnings: Some(true),
+                ..Default::default()
+            },
+            DeltaOverride {
+                rep_slot_name: Some("Belt".to_string()),
+                include_requirement_warnings: Some(true),
+                ..Default::default()
+            },
+            DeltaOverride {
+                rep_slot_name: Some("Belt".to_string()),
+                rep_item_raw: Some(two_charm_belt.to_string()),
+                include_requirement_warnings: Some(true),
+                ..Default::default()
+            },
+            DeltaOverride {
+                add_nodes: Some(vec![DeltaNodeAdd::global(18970)]),
+                include_requirement_warnings: Some(true),
+                ..Default::default()
+            },
+        ])
+        .expect("tier A consecutive delta batch");
     let tier_a = &delta_res[0];
 
-    let tier_c_xml = build_xml(Some("18970"));
-    sup.load_xml(&tier_c_xml).expect("load tier C fixture");
-    let tier_c = sup.eval(Some(1), None).expect("eval tier C");
+    let tier_c_xml = build_xml(Some("18970"), Some(1));
+    sup.load_xml(&tier_c_xml)
+        .expect("load tier C +18970 fixture");
+    let tier_c = sup.eval(Some(1), None).expect("eval tier C +18970");
+    let expected_req_warnings = req_warnings_from_eval(&tier_c.warnings);
+    assert!(
+        expected_req_warnings
+            .iter()
+            .any(|w| w.contains("Intelligence requirement") && w.contains("Fireball")),
+        "expected unmet Fireball Intelligence warning in Tier C eval: {:?}",
+        tier_c.warnings
+    );
+
+    let tier_c_oasis_xml = build_xml(Some("25100"), Some(1));
+    sup.load_xml(&tier_c_oasis_xml)
+        .expect("load tier C Oasis fixture");
+    let tier_c_oasis = sup.eval(Some(1), None).expect("eval tier C Oasis");
+
+    let tier_c_no_belt_xml = build_xml(None, None);
+    sup.load_xml(&tier_c_no_belt_xml)
+        .expect("load tier C no-belt fixture");
+    let tier_c_no_belt = sup.eval(Some(1), None).expect("eval tier C no-belt");
+
+    let tier_c_two_charm_xml = build_xml(None, Some(2));
+    sup.load_xml(&tier_c_two_charm_xml)
+        .expect("load tier C 2-charm-belt fixture");
+    let tier_c_two_charm = sup.eval(Some(1), None).expect("eval tier C 2-charm-belt");
 
     assert_close(
         "spirit_expected_265",
@@ -2395,20 +2486,79 @@ Topaz Charm
         tier_a.get_f64("LightningResist").unwrap() < tier_a.get_f64("ColdResist").unwrap() - 10.0,
         "Charm 3 must remain inactive at CharmLimit=2"
     );
-    for key in [
-        "Spirit",
-        "FireResist",
-        "ColdResist",
-        "LightningResist",
-        "TotalDPS",
-        "FullDPS",
-    ] {
+    for (idx, accel_delta) in [(0, &delta_res[0]), (1, &delta_res[1]), (5, &delta_res[5])] {
+        for key in [
+            "Spirit",
+            "CharmLimit",
+            "ReqInt",
+            "FireResist",
+            "ColdResist",
+            "LightningResist",
+            "TotalDPS",
+            "FullDPS",
+        ] {
+            assert_close(
+                &format!("spirit_charm_tier_a_eq_c[{idx}]::{key}"),
+                accel_delta.get_f64(key).unwrap(),
+                tier_c.get_f64(key).unwrap(),
+            );
+        }
         assert_close(
-            &format!("spirit_charm_tier_a_eq_c::{key}"),
-            tier_a.get_f64(key).unwrap(),
-            tier_c.get_f64(key).unwrap(),
+            &format!("spirit_charm_tier_a_req_int_157[{idx}]"),
+            accel_delta.get_f64("ReqInt").unwrap(),
+            157.0,
+        );
+        assert_eq!(accel_delta.get_f64("ReqStr"), tier_c.get_f64("ReqStr"));
+        assert_eq!(accel_delta.get_f64("ReqDex"), tier_c.get_f64("ReqDex"));
+        for req_str_key in ["ReqStrString", "ReqDexString", "ReqIntString"] {
+            assert_close(
+                &format!("spirit_charm_tier_a_eq_c[{idx}]::{req_str_key}"),
+                req_string_num(&accel_delta.outputs, req_str_key),
+                req_string_num(&tier_c.outputs, req_str_key),
+            );
+        }
+        assert_eq!(
+            accel_delta.outputs.get("ReqIntString"),
+            ws2_eval.outputs.get("ReqIntString"),
+            "delta[{idx}] ReqIntString must match overridden CALCULATOR eval"
+        );
+        assert_eq!(
+            accel_delta.requirement_warnings.as_deref(),
+            Some(expected_req_warnings.as_slice()),
+            "delta[{idx}] requirement_warnings must preserve unmet gem Int warning"
         );
     }
+
+    for (label, delta_entry, expected_eval, expected_charm_limit) in [
+        ("oasis_25100", &delta_res[2], &tier_c_oasis, 0.0),
+        ("unequip_belt", &delta_res[3], &tier_c_no_belt, 1.0),
+        ("two_charm_belt", &delta_res[4], &tier_c_two_charm, 3.0),
+    ] {
+        assert_close(
+            &format!("{label}::CharmLimit_expected"),
+            delta_entry.get_f64("CharmLimit").unwrap(),
+            expected_charm_limit,
+        );
+        for key in [
+            "CharmLimit",
+            "ReqInt",
+            "FireResist",
+            "ColdResist",
+            "LightningResist",
+        ] {
+            assert_close(
+                &format!("{label}::{key}"),
+                delta_entry.get_f64(key).unwrap(),
+                expected_eval.get_f64(key).unwrap(),
+            );
+        }
+        assert_eq!(
+            delta_entry.requirement_warnings.as_deref(),
+            Some(req_warnings_from_eval(&expected_eval.warnings).as_slice()),
+            "{label} requirement_warnings must match Tier C eval"
+        );
+    }
+
     assert_eq!(tier_a.skill_dps.len(), tier_c.skill_dps.len());
     for skill_name in ["Fireball", "Ice Nova", "Spark"] {
         let a_entry = tier_a

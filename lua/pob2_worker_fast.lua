@@ -2,8 +2,9 @@ local M = {}
 
 local ITEM_FAST_ACCELERATE = {
 	requirementsItems = true,
-	requirementsGems = true,
 }
+
+local SPEC_TREE_CFG = { source = "Tree" }
 
 local ITEM_SENSITIVE_MODS = {
 	GiantsBlood = true,
@@ -212,12 +213,11 @@ function M.apply_main_extra_outputs(env, output)
 	output.WeaponSetPassivePoints = mod_db:Sum("BASE", nil, "WeaponSetPassivePoints")
 	output.PassivePointsToWeaponSetPoints = mod_db:Sum("BASE", nil, "PassivePointsToWeaponSetPoints")
 	output.CharmLimit = M.effective_charm_limit(mod_db)
-	local spec_cfg = { source = "Tree" }
 	output["Spec:LifeInc"] = mod_db:Sum("INC", nil, "Life")
-	output["Spec:ManaInc"] = mod_db:Sum("INC", spec_cfg, "Mana")
-	output["Spec:ArmourInc"] = mod_db:Sum("INC", spec_cfg, "Armour", "ArmourAndEvasion")
-	output["Spec:EvasionInc"] = mod_db:Sum("INC", spec_cfg, "Evasion", "ArmourAndEvasion")
-	output["Spec:EnergyShieldInc"] = mod_db:Sum("INC", spec_cfg, "EnergyShield")
+	output["Spec:ManaInc"] = mod_db:Sum("INC", SPEC_TREE_CFG, "Mana")
+	output["Spec:ArmourInc"] = mod_db:Sum("INC", SPEC_TREE_CFG, "Armour", "ArmourAndEvasion")
+	output["Spec:EvasionInc"] = mod_db:Sum("INC", SPEC_TREE_CFG, "Evasion", "ArmourAndEvasion")
+	output["Spec:EnergyShieldInc"] = mod_db:Sum("INC", SPEC_TREE_CFG, "EnergyShield")
 end
 
 function M.build_headless_main_env(build, calcs, fulldps_mod, populate_cost_warnings)
@@ -340,7 +340,6 @@ end
 local function reset_reusable_env(env, override)
 	if not env then return end
 	if env.player then env.player.weaponData2 = nil end
-	env.requirementsTableGems = {}
 	env.itemWarnings = {}
 	env.explodeSources = {}
 	env.override = override
