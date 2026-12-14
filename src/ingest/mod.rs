@@ -37,7 +37,7 @@ pub use types::{
     IngestCounts, IngestOptions, IngestReport, IngestTimings, IngestUpstreamMeta, OverlaySummary,
     PassiveCounts,
 };
-pub use util::{clean_skilltree_stat_text, sha256_hex};
+pub use util::{clean_skilltree_stat_text, fold_diacritics_lower, sha256_hex};
 
 struct TempFileGuard {
     path: PathBuf,
@@ -137,6 +137,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
             .unwrap_or(&overlay_path)
             .display()
             .to_string();
+        let renamed_bases_json = serde_json::to_string(&dump.renamed_bases)?;
         let meta_entries = [
             ("schema_version", SCHEMA_VERSION),
             ("pob2_rev", lock.pob2.rev.as_str()),
@@ -149,6 +150,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
             ("overlay_path", rel_overlay.as_str()),
             ("overlay_sha256", overlay_sha256.as_str()),
             ("data_json_sha256", data_json_sha256.as_str()),
+            ("renamed_bases_json", renamed_bases_json.as_str()),
             ("ingested_at", ingested_at.as_str()),
         ];
         {

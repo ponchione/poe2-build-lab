@@ -57,11 +57,29 @@ pub(super) struct LeanVariantEffect {
 }
 
 #[derive(Deserialize)]
+pub(super) struct LeanGrantedEffect {
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub(super) is_support: bool,
+    #[serde(default, deserialize_with = "de_str_vec")]
+    pub(super) skill_types: Vec<String>,
+    #[serde(default, deserialize_with = "de_str_vec")]
+    pub(super) minion_skill_types: Vec<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub(super) cannot_be_supported: bool,
+}
+
+#[derive(Deserialize)]
 pub(super) struct LeanEntityJson {
     #[serde(default, rename = "isKeystone", deserialize_with = "de_opt_bool")]
     pub(super) is_keystone: bool,
     #[serde(default, rename = "isNotable", deserialize_with = "de_opt_bool")]
     pub(super) is_notable: bool,
+    #[serde(
+        default,
+        rename = "isAscendancyStart",
+        deserialize_with = "de_opt_bool"
+    )]
+    pub(super) is_ascendancy_start: bool,
     #[serde(
         default,
         rename = "isMultipleChoiceOption",
@@ -130,6 +148,14 @@ pub(super) struct LeanEntityJson {
     pub(super) league: Option<String>,
     #[serde(default, deserialize_with = "de_str_vec")]
     pub(super) skill_types: Vec<String>,
+    #[serde(default, deserialize_with = "de_str_vec")]
+    pub(super) minion_skill_types: Vec<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub(super) cannot_be_supported: bool,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub(super) ignore_minion_types: bool,
+    #[serde(default, deserialize_with = "de_vec_or_null")]
+    pub(super) granted_effects: Vec<LeanGrantedEffect>,
     #[serde(default, deserialize_with = "de_str_vec")]
     pub(super) require_skill_types: Vec<String>,
     #[serde(default, deserialize_with = "de_str_vec")]

@@ -8,8 +8,8 @@ use serde_json::json;
 use tracing::{debug, info, warn};
 
 use crate::character::{
-    UpdateCharacterOptions, current_utc_iso8601, get_active_character, list_characters,
-    load_character, match_character_for_game_event, update_character,
+    UpdateCharacterOptions, current_utc_iso8601, get_active_character, list_character_profiles,
+    match_profile_for_game_event, update_character,
 };
 use crate::copilot::{
     ClientLogEvent, ClientLogTailer, ClipboardPayload, CompanionClipboardConfig,
@@ -112,7 +112,12 @@ fn run_client_log_loop(
 
     while !stop.load(Ordering::Relaxed) {
         if !state.companion.client_log_enabled() {
-            tailer = None;
+            if tailer.take().is_some() {
+                state.companion.set_client_log_attached(None, false);
+                state
+                    .companion
+                    .broadcast_json("companion_state", &state.companion.status_snapshot());
+            }
             sleep_interruptible(&stop, poll_interval);
             continue;
         }
@@ -228,7 +233,6 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                     Ok(resp) => {
                         state.companion.clear_clipboard_warning();
                         info!(target: "poe2lab::companion", slug = %slug, item = %resp.record.item_name, verdict = ?resp.verdict, "evaluated clipboard item");
-                        state.invalidate_overview_cache_slug(&slug);
                         state.companion.set_last_error(None);
                         state.companion.broadcast_json(
                             "loot_eval",
@@ -306,21 +310,22 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             state
                 .companion
                 .remember_ign_class(&character_name, &class_name);
-            let Ok(chars) = list_characters(&state.paths, false) else {
+            let Ok((active_slug, chars)) = list_character_profiles(&state.paths, false) else {
                 return;
             };
-            let Some(matched) =
-                match_character_for_game_event(&chars, &character_name, Some(&class_name))
-            else {
+            let Some(profile) = match_profile_for_game_event(
+                active_slug.as_deref(),
+                &chars,
+                &character_name,
+                Some(&class_name),
+            ) else {
                 warn!(target: "poe2lab::companion", ign = %character_name, class = %class_name, level, "Client.txt level-up did not match any character profile");
-                return;
-            };
-            let Ok(profile) = load_character(&state.paths, &matched.slug) else {
                 return;
             };
             if level <= profile.current_level {
                 return;
             }
+            let matched_slug = profile.slug.clone();
             let previous_level = profile.current_level;
             let resources = state.resources();
             let next_milestone = advance_milestone_for_level(
@@ -334,10 +339,10 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
                 current_milestone: next_milestone,
                 ..Default::default()
             };
-            match update_character(&state.paths, &matched.slug, opts) {
+            match update_character(&state.paths, &matched_slug, opts) {
                 Ok(updated) => {
                     info!(target: "poe2lab::companion", slug = %updated.slug, level = updated.current_level, milestone = %updated.current_milestone, "auto-updated character level from Client.txt");
-                    state.invalidate_overview_cache_slug(&matched.slug);
+                    state.invalidate_overview_cache_slug(&matched_slug);
                     state.companion.broadcast_json(
                         "level_up",
                         &json!({
@@ -353,7 +358,7 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
                     );
                 }
                 Err(err) => {
-                    warn!(slug = %matched.slug, error = %err, "failed to update character level from Client.txt");
+                    warn!(slug = %matched_slug, error = %err, "failed to update character level from Client.txt");
                     state.companion.set_last_error(Some(format!("{err:#}")));
                 }
             }

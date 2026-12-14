@@ -9,8 +9,16 @@ pub(super) use super::lean_json::DOMAIN_TERMS;
 use super::lean_json::LeanEntityJson;
 use super::ranking::{EntityDedupKey, build_entity_dedup_key};
 
+#[derive(Clone)]
+pub(super) struct ActiveSkillEffectTypes {
+    pub(super) skill_types: BTreeSet<String>,
+    pub(super) minion_skill_types: BTreeSet<String>,
+    pub(super) cannot_be_supported: bool,
+}
+
 pub(super) struct CachedEntityExtract {
     pub(super) category: &'static str,
+    pub(super) is_ascendancy_start: bool,
     pub(super) name_lower: String,
     pub(super) all_lines: Vec<String>,
     pub(super) all_lines_lower: Vec<String>,
@@ -20,9 +28,10 @@ pub(super) struct CachedEntityExtract {
     pub(super) ascendancy_name: Option<String>,
     pub(super) class_name: Option<String>,
     pub(super) unique_slot: Option<UniqueEquipSlot>,
-    pub(super) skill_types: BTreeSet<String>,
+    pub(super) active_effects: Vec<ActiveSkillEffectTypes>,
     pub(super) require_skill_types: Vec<String>,
     pub(super) exclude_skill_types: Vec<String>,
+    pub(super) ignore_minion_types: bool,
     pub(super) significant_tags: BTreeSet<String>,
     pub(super) domain_terms_mask: u64,
     pub(super) dedup_key: EntityDedupKey,
@@ -373,12 +382,41 @@ pub(super) fn extract_cached_entity(
             None
         }
     });
-    let skill_types: BTreeSet<String> = raw.skill_types.into_iter().collect();
-    let significant_tags = collect_significant_tags_lower(&tags_lower, &skill_types);
+    let mut active_effects: Vec<ActiveSkillEffectTypes> = Vec::new();
+    let mut union_skill_types: BTreeSet<String> = BTreeSet::new();
+    if !raw.granted_effects.is_empty() {
+        for ge in raw.granted_effects {
+            if ge.is_support {
+                continue;
+            }
+            let st: BTreeSet<String> = ge.skill_types.into_iter().collect();
+            union_skill_types.extend(st.iter().cloned());
+            let mst: BTreeSet<String> = ge.minion_skill_types.into_iter().collect();
+            active_effects.push(ActiveSkillEffectTypes {
+                skill_types: st,
+                minion_skill_types: mst,
+                cannot_be_supported: ge.cannot_be_supported,
+            });
+        }
+    }
+    if active_effects.is_empty()
+        && (!raw.skill_types.is_empty() || !raw.minion_skill_types.is_empty())
+    {
+        let st: BTreeSet<String> = raw.skill_types.into_iter().collect();
+        union_skill_types.extend(st.iter().cloned());
+        let mst: BTreeSet<String> = raw.minion_skill_types.into_iter().collect();
+        active_effects.push(ActiveSkillEffectTypes {
+            skill_types: st,
+            minion_skill_types: mst,
+            cannot_be_supported: raw.cannot_be_supported,
+        });
+    }
+    let significant_tags = collect_significant_tags_lower(&tags_lower, &union_skill_types);
     let domain_terms_mask = collect_domain_terms_mask(&name_lower, &all_lines_lower, &tags_lower);
 
     CachedEntityExtract {
         category,
+        is_ascendancy_start: raw.is_ascendancy_start,
         name_lower,
         all_lines,
         all_lines_lower,
@@ -388,9 +426,10 @@ pub(super) fn extract_cached_entity(
         ascendancy_name: raw.ascendancy_name,
         class_name,
         unique_slot,
-        skill_types,
+        active_effects,
         require_skill_types: raw.require_skill_types,
         exclude_skill_types: raw.exclude_skill_types,
+        ignore_minion_types: raw.ignore_minion_types,
         significant_tags,
         domain_terms_mask,
         dedup_key,

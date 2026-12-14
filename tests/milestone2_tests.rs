@@ -2143,3 +2143,50 @@ fn m2_fts5_fire_query_ranks_real_entities_ahead_of_mastery_placeholders() {
         "explicit 'fire mastery' query should still surface mastery passive nodes below real entities"
     );
 }
+
+#[test]
+fn audit_ingest_prosperos_coin_clean_names_renamed_bases_and_targeted_index() {
+    let db = open_shared_db();
+    let raw_bracket_count: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM entities WHERE kind = 'passive' AND name LIKE '%[%|%]%'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count bracket passive names");
+    assert_eq!(raw_bracket_count, 0);
+
+    let prosperos_mods: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM entities WHERE kind = 'mod' AND scope = 'Prospero''s Coin'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count Prospero's Coin mods");
+    assert!(prosperos_mods >= 100, "prosperos_mods={prosperos_mods}");
+
+    let full = poe2lab::db::ExportIndex::load(&db).expect("load full ExportIndex");
+    assert!(
+        !full.renamed_bases_lower.is_empty(),
+        "renamed_bases_json must populate renamed_bases_lower"
+    );
+    let targeted = poe2lab::db::ExportIndex::load_targeted(
+        &db,
+        &[50042, 56349],
+        &["Metadata/Items/Gem/SkillGemFireball"],
+        false,
+    )
+    .expect("load targeted ExportIndex");
+    assert_eq!(
+        targeted.passives.get(&50042).map(|p| p.string_id.as_str()),
+        full.passives.get(&50042).map(|p| p.string_id.as_str())
+    );
+    assert_eq!(
+        targeted
+            .resolve_gem("Metadata/Items/Gem/SkillGemFireball")
+            .map(|g| g.name.as_str()),
+        Some("Fireball")
+    );
+}

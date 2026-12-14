@@ -20,8 +20,8 @@ use poe2lab::copilot::{
     record_death_with_supervisor,
 };
 use poe2lab::guardrails::{
-    AilmentAnswerCheck, AuditOptions, AuditReport, MaxHitCheck, Pass4SurvivabilityReport,
-    RecoverySummary, ResistCheck, audit_spec_with_supervisor,
+    AilmentAnswerCheck, AuditOptions, AuditReport, AuditResources, MaxHitCheck,
+    Pass4SurvivabilityReport, RecoverySummary, ResistCheck, audit_spec_with_supervisor,
 };
 use tempfile::tempdir;
 
@@ -36,14 +36,16 @@ fn shared_shadow_audit() -> &'static AuditReport {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         audit_spec_with_supervisor(
-            &paths,
             &mut sup,
-            common::shared_graph(),
-            &db,
-            common::shared_keys(),
-            common::shared_milestones(),
-            common::shared_guardrails(),
-            common::shared_starter_profiles(),
+            AuditResources {
+                paths: &paths,
+                graph: common::shared_graph(),
+                db: &db,
+                keys: common::shared_keys(),
+                milestones: common::shared_milestones(),
+                guardrails: common::shared_guardrails(),
+                starter_profiles: common::shared_starter_profiles(),
+            },
             spec_path.display().to_string(),
             InputFormat::BuildSpecToml,
             &spec,
@@ -2050,6 +2052,7 @@ fn item_eval_active_charm_in_spec_does_not_double_toggle() {
         note: None,
         variant: None,
         variant_alts: Vec::new(),
+        mod_ranges: Default::default(),
         raw: "Rarity: NORMAL\nRuby Charm\nLevelReq: 5\nImplicits: 1\nUsed when you take Fire damage from a Hit\n".to_string(),
     });
     let dir = tempdir().expect("tempdir");
@@ -2088,4 +2091,49 @@ fn item_eval_active_charm_in_spec_does_not_double_toggle() {
         25.0,
         1e-6
     ));
+}
+
+#[test]
+fn audit_relic_rarity_and_shock_electrocute_death_types() {
+    let relic_text = "Item Class: Amulets\nRarity: Relic\nAstramentis\nStellar Amulet\n--------\n+100 to all Attributes\n";
+    assert!(
+        poe2lab::copilot::is_poe2_item_clipboard(relic_text),
+        "Relic rarity clipboard text must be accepted"
+    );
+
+    let floors = common::shared_guardrails()
+        .get("balanced")
+        .expect("balanced")
+        .survivability_for_milestone("endgame")
+        .expect("endgame floors");
+    let (shock_implicated, _, _) = poe2lab::copilot::map_death_to_pass4_floors(
+        poe2lab::copilot::DeathDamageType::Shock,
+        poe2lab::copilot::DeathDamageKind::Hit,
+        &[],
+        "balanced",
+        "endgame",
+        floors,
+        None,
+    );
+    assert!(
+        shock_implicated
+            .iter()
+            .any(|f| f.floor_key == "ailment:shock" && f.relevance == FloorRelevance::Primary),
+        "Shock death must implicate ailment:shock as Primary, got {shock_implicated:?}"
+    );
+    let (electro_implicated, _, _) = poe2lab::copilot::map_death_to_pass4_floors(
+        poe2lab::copilot::DeathDamageType::Electrocute,
+        poe2lab::copilot::DeathDamageKind::Hit,
+        &[],
+        "balanced",
+        "endgame",
+        floors,
+        None,
+    );
+    assert!(
+        electro_implicated.iter().any(|f| {
+            f.floor_key == "ailment:electrocute" && f.relevance == FloorRelevance::Primary
+        }),
+        "Electrocute death must implicate ailment:electrocute as Primary, got {electro_implicated:?}"
+    );
 }

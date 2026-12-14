@@ -180,6 +180,16 @@ export function createAtlasRegistry({
   const atlases = new Map();
   const pendingPriority = new Set();
   const deferredQueue = new Set();
+  const readyBatch = [];
+  let readyFlushQueued = false;
+
+  function flushReadyNotifications() {
+    readyFlushQueued = false;
+    const names = readyBatch.splice(0, readyBatch.length);
+    if (names.length > 0 && typeof onReady === 'function') {
+      for (const name of names) onReady(name);
+    }
+  }
 
   function flushDeferredIfReady() {
     if (pendingPriority.size > 0 || deferredQueue.size === 0) return;
@@ -190,7 +200,13 @@ export function createAtlasRegistry({
 
   function markSettled(name, isPriority, didBecomeReady) {
     if (isPriority) pendingPriority.delete(name);
-    if (didBecomeReady && typeof onReady === 'function') onReady(name);
+    if (didBecomeReady && typeof onReady === 'function') {
+      readyBatch.push(name);
+      if (!readyFlushQueued) {
+        readyFlushQueued = true;
+        queueMicrotask(flushReadyNotifications);
+      }
+    }
     flushDeferredIfReady();
   }
 

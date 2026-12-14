@@ -35,12 +35,24 @@ pub(super) struct AscScoringContext<'a> {
     pub strict_ws_pool: bool,
 }
 
+const UNFURLED_FINGER_NODE_ID: u32 = 34785;
+const PROSPEROS_BLADE_NODE_ID: u32 = 1053;
+const CRYSTALLINE_PHYLACTERY_NODE_ID: u32 = 17788;
+const SMITHS_MASTERWORK_NODE_ID: u32 = 9988;
+
 fn is_tier_c_asc_node(n: &PassiveNode) -> bool {
     n.is_multiple_choice_variant
         || n.granted_passive_points > 0
         || n.weapon_passive_points_granted > 0
         || n.grants_additional_weapon_set
         || !n.alternate_class_starts.is_empty()
+        || matches!(
+            n.skill_id,
+            UNFURLED_FINGER_NODE_ID
+                | PROSPEROS_BLADE_NODE_ID
+                | CRYSTALLINE_PHYLACTERY_NODE_ID
+                | SMITHS_MASTERWORK_NODE_ID
+        )
 }
 
 pub(super) fn score_ascendancy_candidates<'a>(
@@ -62,6 +74,29 @@ pub(super) fn score_ascendancy_candidates<'a>(
             Some("Weapon 1 Set 3" | "Weapon 2 Set 3")
         )
     });
+    let needs_ring3 = ctx
+        .base_backbone_spec
+        .items
+        .iter()
+        .any(|it| it.slot.as_deref() == Some("Ring 3"));
+    let needs_prospero_coin = ctx.base_backbone_spec.items.iter().any(|it| {
+        matches!(
+            it.slot.as_deref(),
+            Some("Prospero's Coin 1" | "Prospero's Coin 2")
+        )
+    });
+    let needs_phylactery_jewel = ctx
+        .base_backbone_spec
+        .tree
+        .jewels
+        .contains_key(&CRYSTALLINE_PHYLACTERY_NODE_ID);
+    let has_non_normal_body_armour = ctx.base_backbone_spec.items.iter().any(|it| {
+        it.slot.as_deref() == Some("Body Armour")
+            && !it
+                .raw
+                .lines()
+                .any(|l| l.trim().eq_ignore_ascii_case("rarity: normal"))
+    });
 
     type TierCGroupKey = (BTreeMap<u32, u32>, Vec<u32>);
 
@@ -77,6 +112,18 @@ pub(super) fn score_ascendancy_candidates<'a>(
                     .is_some_and(|n| n.grants_additional_weapon_set)
             })
         {
+            continue;
+        }
+        if needs_ring3 && !cand.nodes.contains(&UNFURLED_FINGER_NODE_ID) {
+            continue;
+        }
+        if needs_prospero_coin && !cand.nodes.contains(&PROSPEROS_BLADE_NODE_ID) {
+            continue;
+        }
+        if needs_phylactery_jewel && !cand.nodes.contains(&CRYSTALLINE_PHYLACTERY_NODE_ID) {
+            continue;
+        }
+        if has_non_normal_body_armour && cand.nodes.contains(&SMITHS_MASTERWORK_NODE_ID) {
             continue;
         }
         let mut extra_tier_c_nodes: Vec<u32> = cand
@@ -287,13 +334,17 @@ fn score_batch_on_loaded_base<'a>(
             ctx.guardrail_profile,
             ctx.floors,
             ctx.keys,
-            &res.outputs,
-            &res.non_finite_outputs,
-            res.minion_outputs.as_ref(),
-            clear_est,
-            ctx.has_claimed_mana,
-            has_claimed_life,
-            true,
+            greedy::ObjectiveOutputs {
+                outputs: &res.outputs,
+                non_finite: &res.non_finite_outputs,
+                minion_outputs: res.minion_outputs.as_ref(),
+            },
+            greedy::ObjectiveFlags {
+                clear_primary_dps_none: clear_est,
+                has_claimed_mana_sustain: ctx.has_claimed_mana,
+                has_claimed_life_sustain: has_claimed_life,
+                keys_validated: true,
+            },
         )?;
         update_best_asc_candidate(best_cand, cand, metrics);
     }
@@ -340,13 +391,17 @@ fn score_tier_c_individuals<'a>(
             ctx.guardrail_profile,
             ctx.floors,
             ctx.keys,
-            &eval_out.outputs,
-            &eval_out.non_finite_outputs,
-            eval_out.minion_outputs.as_ref(),
-            clear_none,
-            ctx.has_claimed_mana,
-            has_claimed_life,
-            true,
+            greedy::ObjectiveOutputs {
+                outputs: &eval_out.outputs,
+                non_finite: &eval_out.non_finite_outputs,
+                minion_outputs: eval_out.minion_outputs.as_ref(),
+            },
+            greedy::ObjectiveFlags {
+                clear_primary_dps_none: clear_none,
+                has_claimed_mana_sustain: ctx.has_claimed_mana,
+                has_claimed_life_sustain: has_claimed_life,
+                keys_validated: true,
+            },
         )?;
         update_best_asc_candidate(best_cand, cand, metrics);
     }

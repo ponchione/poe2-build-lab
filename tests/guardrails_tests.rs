@@ -15,9 +15,9 @@ use poe2lab::buildspec::{
 };
 use poe2lab::eval::InputFormat;
 use poe2lab::guardrails::{
-    AuditOptions, GuardrailsFile, MilestonesFile, OutputKeyError, StarterGearProfileFile,
-    audit_spec_with_supervisor, generate_starter_build, roll_mod_line, run_pass4_survivability,
-    run_pass5_resources,
+    AuditOptions, AuditResources, GuardrailsFile, MilestonesFile, OutputKeyError,
+    StarterGearProfileFile, audit_spec_with_supervisor, generate_starter_build, roll_mod_line,
+    run_pass4_survivability, run_pass5_resources,
 };
 use poe2lab::pob::{DeltaNodeAdd, DeltaOverride, EvalOutput};
 use serde_json::Value as JsonValue;
@@ -30,14 +30,16 @@ fn run_audit_in_test(spec: &BuildSpec, opts: &AuditOptions) -> poe2lab::guardrai
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     audit_spec_with_supervisor(
-        &paths,
         &mut sup,
-        shared_graph(),
-        &db,
-        shared_keys(),
-        shared_milestones(),
-        shared_guardrails(),
-        shared_starter_profiles(),
+        AuditResources {
+            paths: &paths,
+            graph: shared_graph(),
+            db: &db,
+            keys: shared_keys(),
+            milestones: shared_milestones(),
+            guardrails: shared_guardrails(),
+            starter_profiles: shared_starter_profiles(),
+        },
         "<test-spec>".to_string(),
         InputFormat::BuildSpecToml,
         spec,
@@ -230,6 +232,7 @@ fn output_key_registry_fails_loudly_on_unverified_or_missing_keys() {
         non_finite_outputs: BTreeMap::new(),
         skill_dps: Vec::new(),
         minion_outputs: None,
+        minion_non_finite_outputs: None,
         warnings: Vec::new(),
         coverage: Default::default(),
     };
@@ -449,6 +452,7 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         non_finite_outputs: deltas[1].non_finite_outputs.clone(),
         skill_dps: Vec::new(),
         minion_outputs: None,
+        minion_non_finite_outputs: None,
         warnings: Vec::new(),
         coverage: Default::default(),
     };
@@ -781,6 +785,7 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
         variant: None,
         variant_alts: Vec::new(),
         build_enabler: false,
+        mod_ranges: Default::default(),
     });
     let r = run_audit_in_test(&bad_swap, &fast_opts);
     assert!(!r.passed);
@@ -2005,6 +2010,7 @@ Withered Wand
             non_finite_outputs: BTreeMap::new(),
             skill_dps: Vec::new(),
             minion_outputs: None,
+            minion_non_finite_outputs: None,
             warnings: Vec::new(),
             coverage: Default::default(),
         };
@@ -2088,14 +2094,16 @@ Withered Wand
             let ev = evaluate_with_supervisor(&paths, &mut sup, &fb_xml, &EvalOptions::default())
                 .expect("eval 10-stage Flameblast");
             let au = audit_spec_with_supervisor(
-                &paths,
                 &mut sup,
-                graph,
-                &db,
-                keys,
-                &milestones,
-                &guardrails,
-                &starter_profiles,
+                poe2lab::guardrails::AuditResources {
+                    paths: &paths,
+                    graph,
+                    db: &db,
+                    keys,
+                    milestones: &milestones,
+                    guardrails: &guardrails,
+                    starter_profiles: &starter_profiles,
+                },
                 "flameblast_test.toml".to_string(),
                 InputFormat::BuildSpecToml,
                 &fb_spec,
@@ -2418,4 +2426,133 @@ fn audit_default_allows_quest_points_on_set0_and_strict_ws_pool_is_opt_in() {
         .output()
         .expect("run poe2lab audit conflicting strict flags");
     assert!(!out_conflict.status.success());
+}
+
+#[test]
+fn audit_ci_ignores_incidental_life_recovery_and_eternal_youth_counts_life_recharge() {
+    let graph = shared_graph();
+    let db = open_db();
+    let keys = shared_keys();
+    let guardrails = shared_guardrails();
+    let floors = guardrails
+        .get("balanced")
+        .expect("balanced")
+        .survivability_for_milestone("endgame")
+        .expect("endgame floors");
+
+    let mut spec = BuildSpec::from_file(&common::fixture_path(
+        "regress/shadow_infiltrator_endgame.toml",
+    ))
+    .expect("load shadow");
+    spec.tree.nodes.push(56349);
+
+    let mut outputs = std::collections::BTreeMap::new();
+    for (k, v) in [
+        ("Life", 1.0),
+        ("EnergyShield", 6000.0),
+        ("Armour", 1000.0),
+        ("Evasion", 2000.0),
+        ("TotalEHP", 25000.0),
+        ("PhysicalMaximumHitTaken", 15000.0),
+        ("FireMaximumHitTaken", 25000.0),
+        ("ColdMaximumHitTaken", 25000.0),
+        ("LightningMaximumHitTaken", 25000.0),
+        ("ChaosMaximumHitTaken", f64::INFINITY),
+        ("PhysicalEnemyDamage", 2000.0),
+        ("FireEnemyDamage", 2000.0),
+        ("ColdEnemyDamage", 2000.0),
+        ("LightningEnemyDamage", 2000.0),
+        ("ChaosEnemyDamage", 2000.0),
+        ("FireResist", 75.0),
+        ("ColdResist", 75.0),
+        ("LightningResist", 75.0),
+        ("ChaosResist", 100.0),
+        ("FireResistOverCap", 20.0),
+        ("ColdResistOverCap", 20.0),
+        ("LightningResistOverCap", 20.0),
+        ("ChaosResistOverCap", 0.0),
+        ("MissingFireResist", 0.0),
+        ("MissingColdResist", 0.0),
+        ("MissingLightningResist", 0.0),
+        ("MissingChaosResist", 0.0),
+        ("LifeRegenRecovery", 0.0),
+        ("LifeOnHitRate", 1200.0),
+        ("LifeRecoupRecoveryAvg", 800.0),
+        ("EnergyShieldRegenRecovery", 0.0),
+        ("EnergyShieldRecharge", 1500.0),
+        ("StunAvoidChance", 0.0),
+        ("StunThreshold", 2000.0),
+        ("AilmentThreshold", 2000.0),
+        ("FreezeAvoidChance", 0.0),
+        ("BleedAvoidChance", 0.0),
+        ("PoisonAvoidChance", 0.0),
+    ] {
+        outputs.insert(k.to_string(), poe2lab::pob::OutputScalar::Number(v));
+    }
+    let eval_ci = EvalOutput {
+        state_id: 1,
+        weapon_set: 1,
+        main_socket_group: 1,
+        outputs,
+        non_finite_outputs: std::collections::BTreeMap::new(),
+        minion_outputs: None,
+        minion_non_finite_outputs: None,
+        skill_dps: Vec::new(),
+        warnings: Vec::new(),
+        coverage: Default::default(),
+    };
+    let p4_ci = run_pass4_survivability(&spec, floors, keys, &eval_ci, graph, &db).expect("p4 ci");
+    assert!(
+        p4_ci.recovery.total_recovery_per_sec < 1.0,
+        "CI must ignore incidental LifeOnHitRate/LifeRecoupRecoveryAvg, got {:?}",
+        p4_ci.recovery
+    );
+
+    let ey_id = graph
+        .nodes()
+        .iter()
+        .find(|(_, n)| n.is_keystone && n.name.eq_ignore_ascii_case("Eternal Youth"))
+        .map(|(&id, _)| id)
+        .expect("Eternal Youth keystone in graph");
+    let mut ey_spec = BuildSpec::from_file(&common::fixture_path(
+        "regress/shadow_infiltrator_endgame.toml",
+    ))
+    .expect("load shadow");
+    ey_spec.tree.nodes.push(ey_id);
+    let mut eval_ey = eval_ci.clone();
+    eval_ey.outputs.insert(
+        "Life".to_string(),
+        poe2lab::pob::OutputScalar::Number(4000.0),
+    );
+    eval_ey.outputs.insert(
+        "EnergyShield".to_string(),
+        poe2lab::pob::OutputScalar::Number(500.0),
+    );
+    eval_ey.outputs.insert(
+        "ChaosMaximumHitTaken".to_string(),
+        poe2lab::pob::OutputScalar::Number(12000.0),
+    );
+    eval_ey.outputs.insert(
+        "LifeOnHitRate".to_string(),
+        poe2lab::pob::OutputScalar::Number(0.0),
+    );
+    eval_ey.outputs.insert(
+        "LifeRecoupRecoveryAvg".to_string(),
+        poe2lab::pob::OutputScalar::Number(0.0),
+    );
+    eval_ey.outputs.insert(
+        "EnergyShieldRecharge".to_string(),
+        poe2lab::pob::OutputScalar::Number(0.0),
+    );
+    eval_ey.outputs.insert(
+        "LifeRecharge".to_string(),
+        poe2lab::pob::OutputScalar::Number(1500.0),
+    );
+    let p4_ey =
+        run_pass4_survivability(&ey_spec, floors, keys, &eval_ey, graph, &db).expect("p4 ey");
+    assert!(
+        p4_ey.recovery.life_recharge >= 1499.0,
+        "Eternal Youth must surface LifeRecharge, got {:?}",
+        p4_ey.recovery
+    );
 }

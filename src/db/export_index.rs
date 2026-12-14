@@ -1,34 +1,6 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
-use serde::Deserialize;
-
-use super::IndexDb;
-
-#[derive(Deserialize)]
-struct LeanGemMeta<'a> {
-    #[serde(default)]
-    is_support: Option<bool>,
-    #[serde(default, borrow)]
-    pob_id: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    gem_type: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    tags: Option<Vec<Option<Cow<'a, str>>>>,
-    #[serde(default, borrow)]
-    skill_types: Option<Vec<Option<Cow<'a, str>>>>,
-    #[serde(default, borrow)]
-    tag_string: Option<Cow<'a, str>>,
-}
-
-#[derive(Deserialize)]
-struct LeanInventorySlot<'a> {
-    #[serde(default, borrow)]
-    id: Option<Cow<'a, str>>,
-    #[serde(default)]
-    slot_x: Option<u64>,
-}
+use crate::ingest::fold_diacritics_lower;
 
 #[derive(Debug, Clone)]
 pub struct PassiveDbRecord {
@@ -60,169 +32,19 @@ pub struct ExportIndex {
     pub inventory_slots: HashMap<String, InventorySlotMapping>,
     pub inventory_slots_lower: HashMap<String, InventorySlotMapping>,
     pub bases_lower: HashSet<String>,
+    pub magic_bases_lower: HashSet<String>,
+    pub renamed_bases_lower: HashMap<String, String>,
     pub uniques_lower: HashSet<String>,
 }
 
 impl ExportIndex {
-    /// Load all entity lookup tables required for staging and `.build` export from `data/poe2.db`.
-    pub fn load(db: &IndexDb) -> Result<Self> {
-        let conn = db.connection();
-
-        let mut passives = HashMap::with_capacity(5600);
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, name, json_extract(json, '$.id') \
-                 FROM entities WHERE kind = 'passive' AND scope = ''",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (id_str, name, string_id_opt) = row?;
-                if let Ok(skill_id) = id_str.parse::<u32>()
-                    && let Some(string_id) = string_id_opt.filter(|s| !s.is_empty())
-                {
-                    passives.insert(skill_id, PassiveDbRecord { string_id, name });
-                }
-            }
-        }
-
-        let mut ascendancies = HashMap::with_capacity(48);
-        {
-            let mut stmt =
-                conn.prepare_cached("SELECT id, name FROM entities WHERE kind = 'ascendancy'")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (id, name) = row?;
-                ascendancies.insert(id, name);
-            }
-        }
-
-        let mut gems_by_id = HashMap::with_capacity(1400);
-        let mut pob_id_to_game_id = HashMap::with_capacity(1400);
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT kind, id, name, json FROM entities WHERE kind IN ('gem', 'support')",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (kind, id, name, json_str) = row?;
-                let meta: LeanGemMeta<'_> = serde_json::from_str(&json_str)
-                    .with_context(|| format!("invalid JSON for {kind}:{id}"))?;
-                let is_support = kind == "support" || meta.is_support.unwrap_or(false);
-                let is_meta = is_meta_gem(&meta);
-                if let Some(pid) = meta.pob_id.as_deref()
-                    && pid != id
-                {
-                    pob_id_to_game_id.insert(pid.to_owned(), id.clone());
-                }
-
-                gems_by_id.insert(
-                    id.clone(),
-                    GemDbRecord {
-                        id,
-                        name,
-                        is_support,
-                        is_meta,
-                    },
-                );
-            }
-        }
-
-        let mut inventory_slots = HashMap::with_capacity(32);
-        let mut inventory_slots_lower = HashMap::with_capacity(32);
-        {
-            let mut stmt =
-                conn.prepare_cached("SELECT id, json FROM entities WHERE kind = 'inventory_slot'")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (slot_name, json_str) = row?;
-                let slot: LeanInventorySlot<'_> = serde_json::from_str(&json_str)
-                    .with_context(|| format!("invalid JSON for inventory_slot:{slot_name}"))?;
-                let inventory_id = slot.id.map(Cow::into_owned).unwrap_or_default();
-                let slot_x = slot.slot_x.unwrap_or(0) as u32;
-                if !inventory_id.is_empty() {
-                    let mapping = InventorySlotMapping {
-                        inventory_id,
-                        slot_x,
-                    };
-                    inventory_slots_lower.insert(slot_name.to_ascii_lowercase(), mapping.clone());
-                    inventory_slots.insert(slot_name, mapping);
-                }
-            }
-        }
-
-        let mut bases_lower = HashSet::with_capacity(4096);
-        {
-            let mut stmt =
-                conn.prepare_cached("SELECT id, name FROM entities WHERE kind = 'base'")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (id, name) = row?;
-                bases_lower.insert(id.to_ascii_lowercase());
-                let name_lower = name.trim().to_ascii_lowercase();
-                if !name_lower.is_empty() {
-                    bases_lower.insert(name_lower);
-                }
-            }
-        }
-
-        let mut uniques_lower = HashSet::with_capacity(4096);
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, name, json_extract(json, '$.full_name') \
-                 FROM entities WHERE kind = 'unique'",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, name, full_name) = row?;
-                uniques_lower.insert(id.to_ascii_lowercase());
-                uniques_lower.insert(name.to_ascii_lowercase());
-                if let Some(full) = full_name {
-                    uniques_lower.insert(full.to_ascii_lowercase());
-                }
-            }
-        }
-
-        Ok(Self {
-            passives,
-            ascendancies,
-            gems_by_id,
-            pob_id_to_game_id,
-            inventory_slots,
-            inventory_slots_lower,
-            bases_lower,
-            uniques_lower,
-        })
-    }
-
     /// Resolve a gem by its canonical GGG `gameId` or fallback PoB2 table `pob_id`.
     pub fn resolve_gem(&self, id: &str) -> Option<&GemDbRecord> {
-        if let Some(rec) = self.gems_by_id.get(id) {
-            return Some(rec);
-        }
-        let canonical = self.pob_id_to_game_id.get(id)?;
-        self.gems_by_id.get(canonical)
+        self.gems_by_id.get(id).or_else(|| {
+            self.pob_id_to_game_id
+                .get(id)
+                .and_then(|c| self.gems_by_id.get(c))
+        })
     }
 
     /// Resolve a PoB2 slot name (e.g. `"Weapon 1"`, `"Charm 2"`) to its GGG `.build` mapping.
@@ -234,8 +56,22 @@ impl ExportIndex {
         })
     }
 
-    /// Resolve a Magic item's full name (e.g. `"Bubbling Ultimate Life Flask of the Brewer"`)
-    /// to its underlying PoE 2 base name via longest word-bounded match.
+    fn lookup_base_exact(&self, key: &str) -> Option<&str> {
+        if let Some(exact) = self.bases_lower.get(key) {
+            return Some(exact.as_str());
+        }
+        if let Some(renamed) = self.renamed_bases_lower.get(key) {
+            return Some(
+                self.bases_lower
+                    .get(renamed)
+                    .map(String::as_str)
+                    .unwrap_or(renamed.as_str()),
+            );
+        }
+        None
+    }
+
+    /// Resolve a Magic item's full name to its underlying PoE 2 base name via longest word-bounded match.
     pub fn resolve_magic_base(&self, magic_name: &str) -> Option<&str> {
         let trimmed = magic_name.trim();
         if trimmed.is_empty() {
@@ -243,9 +79,14 @@ impl ExportIndex {
         }
         let lower = trimmed.to_ascii_lowercase();
         let stripped = lower.strip_prefix("superior ").unwrap_or(&lower);
-        if let Some(exact) = self.bases_lower.get(stripped) {
-            return Some(exact.as_str());
+        if let Some(exact) = self.lookup_base_exact(stripped) {
+            return Some(exact);
         }
+        let search_set = if self.magic_bases_lower.is_empty() {
+            &self.bases_lower
+        } else {
+            &self.magic_bases_lower
+        };
         let mut spans: Vec<(usize, usize)> = Vec::with_capacity(12);
         let mut cur_start: Option<usize> = None;
         for (idx, ch) in stripped.char_indices() {
@@ -269,11 +110,16 @@ impl ExportIndex {
                 if best.is_some_and(|b| cand.len() < b.len()) {
                     break;
                 }
-                if let Some(found) = self.bases_lower.get(cand) {
+                let matched = search_set.get(cand).map(String::as_str).or_else(|| {
+                    self.renamed_bases_lower
+                        .get(cand)
+                        .and_then(|r| search_set.get(r).map(String::as_str).or(Some(r.as_str())))
+                });
+                if let Some(found) = matched {
                     if best.is_none_or(|b| {
-                        found.len() > b.len() || (found.len() == b.len() && found.as_str() < b)
+                        found.len() > b.len() || (found.len() == b.len() && found < b)
                     }) {
-                        best = Some(found.as_str());
+                        best = Some(found);
                     }
                     break;
                 }
@@ -282,31 +128,30 @@ impl ExportIndex {
         best
     }
 
-    /// Resolve an item's base name taking its `rarity` into account (exact match for Rare/Unique,
-    /// `"Superior "` stripping for Normal/Magic, and longest word-bounded match for Magic).
+    /// Resolve an item's base name taking rarity, `"Superior "` prefix, and pre-1.0 renames into account.
     pub fn resolve_base(&self, rarity: &str, base_name: &str) -> Option<&str> {
         let trimmed = base_name.trim();
         if trimmed.is_empty() {
             return None;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if let Some(exact) = self.bases_lower.get(&lower) {
-            return Some(exact.as_str());
+        if let Some(exact) = self.lookup_base_exact(&lower) {
+            return Some(exact);
         }
         if let Some(no_paren) = strip_trailing_paren(&lower)
-            && let Some(exact) = self.bases_lower.get(no_paren)
+            && let Some(exact) = self.lookup_base_exact(no_paren)
         {
-            return Some(exact.as_str());
+            return Some(exact);
         }
         if rarity.eq_ignore_ascii_case("NORMAL") || rarity.eq_ignore_ascii_case("MAGIC") {
             let no_sup = lower.strip_prefix("superior ").unwrap_or(&lower);
-            if let Some(exact) = self.bases_lower.get(no_sup) {
-                return Some(exact.as_str());
+            if let Some(exact) = self.lookup_base_exact(no_sup) {
+                return Some(exact);
             }
             if let Some(no_paren) = strip_trailing_paren(no_sup)
-                && let Some(exact) = self.bases_lower.get(no_paren)
+                && let Some(exact) = self.lookup_base_exact(no_paren)
             {
-                return Some(exact.as_str());
+                return Some(exact);
             }
         }
         if rarity.eq_ignore_ascii_case("MAGIC") {
@@ -316,38 +161,10 @@ impl ExportIndex {
     }
 
     pub fn has_unique(&self, unique_name: &str) -> bool {
-        self.uniques_lower
-            .contains(&unique_name.trim().to_ascii_lowercase())
+        let trimmed = unique_name.trim();
+        self.uniques_lower.contains(&trimmed.to_ascii_lowercase())
+            || self.uniques_lower.contains(&fold_diacritics_lower(trimmed))
     }
-}
-
-fn is_meta_gem(meta: &LeanGemMeta<'_>) -> bool {
-    if meta
-        .gem_type
-        .as_deref()
-        .is_some_and(|gt| gt.eq_ignore_ascii_case("Meta"))
-    {
-        return true;
-    }
-    if meta.tags.as_ref().is_some_and(|arr| {
-        arr.iter()
-            .any(|v| v.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("meta")))
-    }) {
-        return true;
-    }
-    if meta.skill_types.as_ref().is_some_and(|arr| {
-        arr.iter()
-            .any(|v| v.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("Meta")))
-    }) {
-        return true;
-    }
-    if meta.tag_string.as_deref().is_some_and(|ts| {
-        ts.split(',')
-            .any(|part| part.trim().eq_ignore_ascii_case("meta"))
-    }) {
-        return true;
-    }
-    false
 }
 
 fn strip_trailing_paren(s: &str) -> Option<&str> {
@@ -386,10 +203,11 @@ mod tests {
             pob_id_to_game_id: HashMap::new(),
             inventory_slots: HashMap::new(),
             inventory_slots_lower: HashMap::new(),
+            magic_bases_lower: bases_lower.clone(),
             bases_lower,
+            renamed_bases_lower: HashMap::new(),
             uniques_lower: HashSet::new(),
         };
-
         assert_eq!(
             idx.resolve_magic_base("Superior Flaming Ruby Ring of the Fox"),
             Some("ruby ring")

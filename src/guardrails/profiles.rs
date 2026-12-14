@@ -327,16 +327,31 @@ impl StarterGearProfileFile {
         )
     }
 
-    /// Resolve a fixed benchmark rare jewel by base name (`"Ruby"`, `"Emerald"`, `"Sapphire"`)
-    /// or key (`"ruby"`, `"emerald"`, `"sapphire"`), falling back to `"ruby"`.
+    /// Resolve a fixed benchmark rare jewel by base name (`"Ruby"`, `"Emerald"`, `"Sapphire"`,
+    /// or Time-Lost variants) or key (`"ruby"`, `"emerald"`, `"sapphire"`), falling back to `"ruby"`.
     pub fn benchmark_jewel_for_base(&self, base_or_key: &str) -> Option<&BenchmarkJewelTemplate> {
         let lower = base_or_key.trim().to_ascii_lowercase();
         if let Some(j) = self.benchmark_jewels.get(&lower) {
             return Some(j);
         }
-        self.benchmark_jewels
+        if let Some(j) = self
+            .benchmark_jewels
             .values()
             .find(|j| j.base_name.eq_ignore_ascii_case(&lower))
+        {
+            return Some(j);
+        }
+        let color_key = if lower.contains("sapphire") {
+            Some("sapphire")
+        } else if lower.contains("emerald") {
+            Some("emerald")
+        } else if lower.contains("ruby") {
+            Some("ruby")
+        } else {
+            None
+        };
+        color_key
+            .and_then(|k| self.benchmark_jewels.get(k))
             .or_else(|| self.benchmark_jewels.get("ruby"))
             .or_else(|| self.benchmark_jewels.values().next())
     }

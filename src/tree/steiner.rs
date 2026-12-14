@@ -1,4 +1,3 @@
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +8,10 @@ use crate::buildspec::{AttributeOverrides, BuildSpec, MilestoneContext};
 use super::graph::{
     AscendancyTreeInfo, ClassTreeInfo, PassiveGraph, PassiveNode, VariantRequirement,
 };
+use super::item_effects::parse_item_tree_effects;
 use super::legality::{ViolationCode, validate_tree_inferred};
+pub use super::steiner_kmb::solve_kmb_steiner_subgraph;
+use super::steiner_kmb::{CachedKmbBfs, solve_kmb_from_cache, solve_kmb_steiner_dense};
 
 /// Structured errors returned by the Kou–Markowsky–Berman Steiner backbone solver (§6.10 step 2).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -148,18 +150,27 @@ impl SteinerBackbone {
     /// to newly introduced generic attribute nodes, and drops jewels for unallocated sockets).
     pub fn apply_to_spec(&self, base_spec: &BuildSpec, graph: &PassiveGraph) -> BuildSpec {
         let mut spec = base_spec.clone();
+        self.apply_tree_onto(&mut spec.tree, &base_spec.tree, graph);
+        spec
+    }
+
+    fn apply_tree_onto(
+        &self,
+        dst: &mut crate::buildspec::TreeSpec,
+        base_tree: &crate::buildspec::TreeSpec,
+        graph: &PassiveGraph,
+    ) {
         let all_nodes = self.all_set0_nodes();
         let alloc_set: BTreeSet<u32> = all_nodes.iter().copied().collect();
-        spec.tree.nodes = all_nodes;
-        spec.tree.weapon_set_1.clear();
-        spec.tree.weapon_set_2.clear();
-        spec.tree.weapon_set_3.clear();
-
+        dst.nodes = all_nodes;
+        dst.weapon_set_1.clear();
+        dst.weapon_set_2.clear();
+        dst.weapon_set_3.clear();
         let mut buckets: [BTreeSet<u32>; 3] = Default::default();
         for (i, src) in [
-            &base_spec.tree.attributes.str,
-            &base_spec.tree.attributes.dex,
-            &base_spec.tree.attributes.int,
+            &base_tree.attributes.str,
+            &base_tree.attributes.dex,
+            &base_tree.attributes.int,
         ]
         .into_iter()
         .enumerate()
@@ -174,15 +185,24 @@ impl SteinerBackbone {
             }
         }
         let def = default_attr_bucket(graph, &self.class_name) as usize;
-        let mut variants: BTreeMap<u32, u32> = base_spec
-            .tree
+        let mut variants: BTreeMap<u32, u32> = base_tree
             .variants
             .iter()
             .filter_map(|(&k, &v)| alloc_set.contains(&k).then_some((k, v)))
             .collect();
+        let other: BTreeMap<u32, String> = base_tree
+            .attributes
+            .other
+            .iter()
+            .filter(|(nid, _)| alloc_set.contains(nid))
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
         for &nid in &alloc_set {
             let Some(n) = graph.node(nid) else { continue };
-            if n.is_generic_attribute && !buckets.iter().any(|b| b.contains(&nid)) {
+            if n.is_generic_attribute
+                && !other.contains_key(&nid)
+                && !buckets.iter().any(|b| b.contains(&nid))
+            {
                 buckets[def].insert(nid);
             }
             if n.is_multiple_choice_variant
@@ -192,17 +212,27 @@ impl SteinerBackbone {
                 variants.insert(nid, e.effect_id);
             }
         }
-        let [s, d, i] = buckets;
-        spec.tree.attributes = AttributeOverrides {
+        let [mut s, mut d, mut i] = buckets;
+        for &nid in other.keys() {
+            s.remove(&nid);
+            d.remove(&nid);
+            i.remove(&nid);
+        }
+        dst.attributes = AttributeOverrides {
             str: s.into_iter().collect(),
             dex: d.into_iter().collect(),
             int: i.into_iter().collect(),
+            other,
         };
-        spec.tree.variants = variants;
-        spec.tree.jewels.retain(|&sid, _| {
-            alloc_set.contains(&sid) || graph.node(sid).is_some_and(|n| n.is_blighted)
-        });
-        spec
+        dst.variants = variants;
+        dst.jewels = base_tree
+            .jewels
+            .iter()
+            .filter(|&(&sid, _)| {
+                alloc_set.contains(&sid) || graph.node(sid).is_some_and(|n| n.is_blighted)
+            })
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
     }
 }
 
@@ -332,7 +362,10 @@ pub fn solve_steiner_backbone(
 
     let mut run_trial = |trial: &BTreeSet<u32>| -> Result<SteinerBackbone, SteinerError> {
         let (mut m_terms, mut a_terms) = (trial.clone(), base_asc.clone());
-        let (mr, an, pa, ac, mn, pm) = if let Some(cache) = cache_opt.as_mut() {
+        let radius_free = env.radius_allocatable_terminals(&m_terms, &asc_nodes);
+        let (mr, an, pa, ac, mut mn, pm) = if let Some(cache) = cache_opt.as_mut()
+            && radius_free.is_empty()
+        {
             let (mn, pm) = if trial.is_empty() {
                 (Vec::new(), 0)
             } else {
@@ -356,16 +389,29 @@ pub fn solve_steiner_backbone(
         } else {
             env.expand_required(&mut m_terms, &mut a_terms)?;
             let (an, pa, ac, mr) = env.solve_ascendancy_and_roots(&a_terms)?;
-            let (mn, pm) = if m_terms.is_empty() {
+            let rfree = env.radius_allocatable_terminals(&m_terms, &an);
+            let conn_terms: Vec<u32> = m_terms
+                .iter()
+                .copied()
+                .filter(|id| !rfree.contains(id))
+                .collect();
+            let (mn, pm) = if conn_terms.is_empty() {
                 (Vec::new(), 0)
             } else {
                 let (trav, _) = env.build_main_traversable(&mr, &m_terms, &an, None);
-                let tv: Vec<u32> = m_terms.iter().copied().collect();
-                let (a, p) = solve_kmb_steiner_dense(graph, &mr, &tv, &trav)?;
+                let (a, p) = solve_kmb_steiner_dense(graph, &mr, &conn_terms, &trav)?;
                 (a.into_iter().collect(), p)
             };
             (mr, an, pa, ac, mn, pm)
         };
+        let rfree_final = env.radius_allocatable_terminals(&m_terms, &an);
+        for id in rfree_final {
+            if !mn.contains(&id) {
+                mn.push(id);
+            }
+        }
+        mn.sort_unstable();
+        mn.dedup();
         let main_point_cost = mn
             .iter()
             .filter(|&&id| {
@@ -603,6 +649,69 @@ impl<'a> SolveEnv<'a> {
         Ok((asc_nodes, pruned_asc, asc_cost, main_roots))
     }
 
+    fn radius_allocatable_terminals(
+        &self,
+        main_terms: &BTreeSet<u32>,
+        asc_nodes: &[u32],
+    ) -> BTreeSet<u32> {
+        let mut radius_nodes = BTreeSet::new();
+        let mut keystone_radii = Vec::new();
+        for &nid in asc_nodes.iter().chain(main_terms.iter()) {
+            if let Some(node) = self.resolve(nid)
+                && let Some(ri) = node.allocate_from_keystone_radius_index
+                && !keystone_radii.contains(&ri)
+            {
+                keystone_radii.push(ri);
+            }
+        }
+        if !keystone_radii.is_empty() {
+            for &nid in main_terms {
+                if self
+                    .graph
+                    .node(nid)
+                    .is_some_and(|n| n.is_keystone && !n.is_blighted)
+                {
+                    for &ri in &keystone_radii {
+                        for rid in self.graph.nodes_in_keystone_radius(nid, ri) {
+                            if self.graph.node(rid).is_some_and(|n| !n.is_keystone) {
+                                radius_nodes.insert(rid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (&sid, item_key) in &self.spec.tree.jewels {
+            if !main_terms.contains(&sid) {
+                continue;
+            }
+            let Some(item) = self.spec.items.iter().find(|it| it.key == *item_key) else {
+                continue;
+            };
+            let parsed = parse_item_tree_effects(item);
+            let Some(ri) = parsed.radius_index else {
+                continue;
+            };
+            if parsed.intuitive_leap_like {
+                radius_nodes.extend(self.graph.nodes_in_socket_radius(sid, ri));
+            }
+            for ks_name in &parsed.from_nothing_keystones {
+                if let Some(ks) = self.graph.keystone_by_name(ks_name) {
+                    radius_nodes.extend(self.graph.nodes_in_keystone_radius(ks.skill_id, ri));
+                }
+            }
+        }
+        main_terms
+            .iter()
+            .copied()
+            .filter(|id| {
+                radius_nodes.contains(id)
+                    && !self.spec.tree.jewels.contains_key(id)
+                    && self.graph.node(*id).is_some_and(|n| !n.is_keystone)
+            })
+            .collect()
+    }
+
     fn build_asc_traversable(
         &self,
         asc: &AscendancyTreeInfo,
@@ -730,10 +839,26 @@ impl<'a> SolveEnv<'a> {
         &self,
         backbone: SteinerBackbone,
     ) -> Result<SteinerBackbone, SteinerError> {
-        let applied = backbone.apply_to_spec(self.spec, self.graph);
+        let mut light = BuildSpec {
+            meta: Default::default(),
+            character: self.spec.character.clone(),
+            tree: Default::default(),
+            skills: Vec::new(),
+            items: self.spec.items.clone(),
+            runes: Default::default(),
+            starter_gear: Default::default(),
+            objective: Default::default(),
+            answers: Vec::new(),
+            config: Default::default(),
+            custom_modifier_blocks: Vec::new(),
+            spectres: Vec::new(),
+            beast_companions: Vec::new(),
+            uptime_claims: Vec::new(),
+        };
+        backbone.apply_tree_onto(&mut light.tree, &self.spec.tree, self.graph);
         let (_, val) = validate_tree_inferred(
             self.graph,
-            &applied,
+            &light,
             self.milestone,
             self.options.strict_ws_pool,
         );
@@ -763,358 +888,26 @@ impl<'a> SolveEnv<'a> {
                 });
             }
         }
-        if let Some(detail) = Some(
-            val.violations
-                .iter()
-                .filter(|v| {
-                    self.options.enforce_budget
-                        || !matches!(
-                            v.code,
-                            ViolationCode::PassivePointsOverspent
-                                | ViolationCode::StrictWsPoolOverspent
-                                | ViolationCode::AscendancyPointsOverspent
-                        )
-                })
-                .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
-        .filter(|s| !s.is_empty())
-        {
+        let detail = val
+            .violations
+            .iter()
+            .filter(|v| {
+                self.options.enforce_budget
+                    || !matches!(
+                        v.code,
+                        ViolationCode::PassivePointsOverspent
+                            | ViolationCode::StrictWsPoolOverspent
+                            | ViolationCode::AscendancyPointsOverspent
+                    )
+            })
+            .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !detail.is_empty() {
             return Err(SteinerError::LegalityInvariantViolated { detail });
         }
         Ok(backbone)
     }
-}
-
-/// Core Kou–Markowsky–Berman (1981) Steiner tree heuristic over an undirected unweighted graph
-/// with exact iterative redundant-node pruning.
-pub fn solve_kmb_steiner_subgraph(
-    graph: &PassiveGraph,
-    roots: &[u32],
-    terminals: &[u32],
-    traversable: &BTreeSet<u32>,
-) -> Result<(BTreeSet<u32>, usize), SteinerError> {
-    let mut mask = vec![false; graph.dense_len()];
-    traversable
-        .iter()
-        .filter_map(|&id| graph.node_idx(id))
-        .for_each(|i| mask[i as usize] = true);
-    solve_kmb_steiner_dense(graph, roots, terminals, &mask)
-}
-
-fn solve_kmb_steiner_dense(
-    graph: &PassiveGraph,
-    roots: &[u32],
-    terminals: &[u32],
-    traversable: &[bool],
-) -> Result<(BTreeSet<u32>, usize), SteinerError> {
-    let terms: Vec<u32> = terminals
-        .iter()
-        .copied()
-        .filter(|t| !roots.contains(t))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    if terms.is_empty() {
-        return Ok((BTreeSet::new(), 0));
-    }
-    let pos: Vec<usize> = (0..terms.len()).collect();
-    solve_kmb_from_cache(
-        graph,
-        &mut CachedKmbBfs::new(graph, roots, terms, traversable),
-        &pos,
-    )
-}
-
-struct CachedKmbBfs<'a> {
-    traversable: &'a [bool],
-    root_indices: Vec<u16>,
-    all_terms: Vec<u32>,
-    all_term_idx: Vec<u16>,
-    entries: Vec<Option<(Vec<u32>, Vec<u16>)>>,
-    seen_epoch: Vec<u32>,
-    dist: Vec<u32>,
-    target_epoch: Vec<u32>,
-    queue: VecDeque<u16>,
-    visited: Vec<u16>,
-    epoch: u32,
-}
-
-impl<'a> CachedKmbBfs<'a> {
-    fn new(
-        graph: &PassiveGraph,
-        roots: &[u32],
-        all_terms: Vec<u32>,
-        traversable: &'a [bool],
-    ) -> Self {
-        let mut root_indices: Vec<u16> = roots.iter().filter_map(|&r| graph.node_idx(r)).collect();
-        root_indices.sort_unstable();
-        root_indices.dedup();
-        let all_term_idx = all_terms
-            .iter()
-            .map(|&t| graph.node_idx(t).unwrap_or(u16::MAX))
-            .collect();
-        let n = graph.dense_len();
-        Self {
-            traversable,
-            root_indices,
-            entries: (0..all_terms.len()).map(|_| None).collect(),
-            all_terms,
-            all_term_idx,
-            seen_epoch: vec![0; n],
-            dist: vec![0; n],
-            target_epoch: vec![0; n],
-            queue: VecDeque::with_capacity(256),
-            visited: Vec::with_capacity(256),
-            epoch: 0,
-        }
-    }
-
-    fn next_epoch(&mut self) -> u32 {
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.seen_epoch.fill(0);
-            self.target_epoch.fill(0);
-            self.epoch = 1;
-        }
-        self.epoch
-    }
-    fn ensure_slot(&mut self, graph: &PassiveGraph, slot: usize) {
-        if self.entries[slot].is_some() {
-            return;
-        }
-        let mut parent = vec![u16::MAX; graph.dense_len()];
-        let epoch = self.next_epoch();
-        self.queue.clear();
-        let mut remaining = 0usize;
-        for &ti in &self.all_term_idx[slot..] {
-            if ti != u16::MAX
-                && self.traversable[ti as usize]
-                && self.target_epoch[ti as usize] != epoch
-            {
-                self.target_epoch[ti as usize] = epoch;
-                remaining += 1;
-            }
-        }
-        for &s in if slot == 0 {
-            &self.root_indices[..]
-        } else {
-            &[]
-        }
-        .iter()
-        .chain(
-            self.all_term_idx
-                .get(slot.wrapping_sub(1))
-                .filter(|&&i| slot > 0 && i != u16::MAX),
-        ) {
-            let si = s as usize;
-            if self.traversable[si] && self.seen_epoch[si] != epoch {
-                (self.seen_epoch[si], self.dist[si]) = (epoch, 0);
-                remaining -= usize::from(self.target_epoch[si] == epoch && remaining > 0);
-                self.queue.push_back(s);
-            }
-        }
-        while remaining > 0
-            && let Some(u) = self.queue.pop_front()
-        {
-            let du1 = self.dist[u as usize] + 1;
-            for &v in graph.neighbor_indices(u) {
-                let vi = v as usize;
-                if self.traversable[vi] && self.seen_epoch[vi] != epoch {
-                    (self.seen_epoch[vi], self.dist[vi], parent[vi]) = (epoch, du1, u);
-                    if self.target_epoch[vi] == epoch {
-                        remaining -= 1;
-                        if remaining == 0 {
-                            break;
-                        }
-                    }
-                    self.queue.push_back(v);
-                }
-            }
-        }
-        let term_dists = self
-            .all_term_idx
-            .iter()
-            .enumerate()
-            .map(|(p, &ti)| {
-                if p >= slot && ti != u16::MAX && self.seen_epoch[ti as usize] == epoch {
-                    self.dist[ti as usize]
-                } else {
-                    u32::MAX
-                }
-            })
-            .collect();
-        self.entries[slot] = Some((term_dists, parent));
-    }
-
-    fn bfs_within(&mut self, graph: &PassiveGraph, allowed: &[bool], excluded: u16) -> u32 {
-        let epoch = self.next_epoch();
-        self.queue.clear();
-        self.visited.clear();
-        for &r in &self.root_indices {
-            let ri = r as usize;
-            if r != excluded && allowed[ri] && self.seen_epoch[ri] != epoch {
-                (self.seen_epoch[ri], self.dist[ri]) = (epoch, 0);
-                self.visited.push(r);
-                self.queue.push_back(r);
-            }
-        }
-        while let Some(u) = self.queue.pop_front() {
-            let du1 = self.dist[u as usize] + 1;
-            for &v in graph.neighbor_indices(u) {
-                let vi = v as usize;
-                if v != excluded && allowed[vi] && self.seen_epoch[vi] != epoch {
-                    (self.seen_epoch[vi], self.dist[vi]) = (epoch, du1);
-                    self.visited.push(v);
-                    self.queue.push_back(v);
-                }
-            }
-        }
-        epoch
-    }
-}
-
-fn solve_kmb_from_cache(
-    graph: &PassiveGraph,
-    cache: &mut CachedKmbBfs<'_>,
-    positions: &[usize],
-) -> Result<(BTreeSet<u32>, usize), SteinerError> {
-    if positions.is_empty() {
-        return Ok((BTreeSet::new(), 0));
-    }
-    let mut term_indices = Vec::with_capacity(positions.len());
-    for &p in positions {
-        let ti = cache.all_term_idx[p];
-        if let Some(tid) =
-            (ti == u16::MAX || !cache.traversable[ti as usize]).then_some(cache.all_terms[p])
-        {
-            return Err(SteinerError::UnreachableTerminal { node_id: tid });
-        }
-        term_indices.push(ti);
-    }
-    let k = positions.len();
-    cache.ensure_slot(graph, 0);
-    let mut closure_edges = Vec::with_capacity(((k + 1) * k) / 2);
-    for (a, &pos) in positions.iter().enumerate() {
-        let d = cache.entries[0].as_ref().expect("slot 0").0[pos];
-        if d == u32::MAX {
-            return Err(SteinerError::UnreachableTerminal {
-                node_id: cache.all_terms[pos],
-            });
-        }
-        closure_edges.push((d, 0, a + 1));
-    }
-    for a in 0..k.saturating_sub(1) {
-        let slot = positions[a] + 1;
-        cache.ensure_slot(graph, slot);
-        let ea = &cache.entries[slot].as_ref().expect("slot").0;
-        for (b, &pos_b) in positions.iter().enumerate().skip(a + 1) {
-            if ea[pos_b] != u32::MAX {
-                closure_edges.push((ea[pos_b], a + 1, b + 1));
-            }
-        }
-    }
-    closure_edges.sort_unstable();
-
-    let mut uf: Vec<usize> = (0..=k).collect();
-    let mut mst_edges = Vec::with_capacity(k);
-    for (_, i, j) in closure_edges {
-        let (mut ra, mut rb) = (i, j);
-        while uf[ra] != ra {
-            (uf[ra], ra) = (uf[uf[ra]], uf[ra]);
-        }
-        while uf[rb] != rb {
-            (uf[rb], rb) = (uf[uf[rb]], uf[rb]);
-        }
-        if ra != rb {
-            uf[rb] = ra;
-            mst_edges.push((i, j));
-            if mst_edges.len() == k {
-                break;
-            }
-        }
-    }
-    if mst_edges.len() < k {
-        return Err(SteinerError::UnreachableTerminal {
-            node_id: cache.all_terms[positions[0]],
-        });
-    }
-    let n = graph.dense_len();
-    let (mut v_s_mask, mut is_protected, mut known_essential) =
-        (vec![false; n], vec![false; n], vec![false; n]);
-    let mut v_s_members = Vec::with_capacity(k * 8);
-    let mut add_vs = |idx: u16| {
-        if !v_s_mask[idx as usize] {
-            v_s_mask[idx as usize] = true;
-            v_s_members.push(idx);
-        }
-    };
-    for &idx in cache.root_indices.iter().chain(term_indices.iter()) {
-        add_vs(idx);
-        is_protected[idx as usize] = true;
-    }
-    for (i, j) in mst_edges {
-        let parent = &cache.entries[if i == 0 { 0 } else { positions[i - 1] + 1 }]
-            .as_ref()
-            .expect("mst")
-            .1;
-        let mut curr = term_indices[j - 1];
-        while curr != u16::MAX {
-            add_vs(curr);
-            curr = parent[curr as usize];
-        }
-    }
-    let (mut pruned_count, mut non_terminals) = (0usize, Vec::new());
-    loop {
-        let depoch = cache.bfs_within(graph, &v_s_mask, u16::MAX);
-        non_terminals.clear();
-        for &idx in &v_s_members {
-            let i = idx as usize;
-            if !is_protected[i] && !known_essential[i] {
-                let d = if cache.seen_epoch[i] == depoch {
-                    cache.dist[i]
-                } else {
-                    u32::MAX
-                };
-                non_terminals.push((Reverse(d), Reverse(graph.node_by_idx(idx).skill_id), idx));
-            }
-        }
-        non_terminals.sort_unstable();
-        let Some(_) = non_terminals.iter().find(|&&(_, _, cand)| {
-            let repoch = cache.bfs_within(graph, &v_s_mask, cand);
-            if term_indices
-                .iter()
-                .all(|&t| cache.seen_epoch[t as usize] == repoch)
-            {
-                let prev = v_s_members.len();
-                v_s_members
-                    .drain(..)
-                    .for_each(|i| v_s_mask[i as usize] = false);
-                for &idx in &cache.visited {
-                    v_s_mask[idx as usize] = true;
-                    v_s_members.push(idx);
-                }
-                pruned_count += prev.saturating_sub(v_s_members.len());
-                true
-            } else {
-                known_essential[cand as usize] = true;
-                false
-            }
-        }) else {
-            break;
-        };
-    }
-    cache
-        .root_indices
-        .iter()
-        .for_each(|&r| v_s_mask[r as usize] = false);
-    let out = v_s_members
-        .iter()
-        .filter(|&&i| v_s_mask[i as usize])
-        .map(|&i| graph.node_by_idx(i).skill_id)
-        .collect();
-    Ok((out, pruned_count))
 }
 
 /// Deterministic default attribute bucket (0 = Str, 1 = Dex, 2 = Int) based on class base stats.

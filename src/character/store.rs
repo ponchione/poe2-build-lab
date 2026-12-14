@@ -1,18 +1,26 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::buildspec::{
-    ASCENDANCIES_1_0, AscendancyInfo, BuildSpec, CLASSES_1_0, CharacterSpec, ClassInfo, MetaSpec,
-    MilestoneContext, ObjectiveSpec, StarterGearSpec, TreeSpec, load_buildspec_input,
-    lookup_ascendancy, lookup_ascendancy_by_name, lookup_class,
+    BuildSpec, CharacterSpec, MetaSpec, ObjectiveSpec, StarterGearSpec, TreeSpec,
+    load_buildspec_input, lookup_class,
 };
 use crate::config::{WorkspacePaths, utc_now_iso8601};
-use crate::guardrails::{GuardrailsFile, guardrails_profile_path};
 use crate::synergy::radar::DEFAULT_LEAGUE;
+
+use super::validate::{
+    non_empty_trimmed, normalize_tags, playable_class_names_csv, validate_guardrail_profile,
+    validate_level, validate_milestone_name,
+};
+pub use super::validate::{
+    resolve_ascendancy_for_class, resolve_playable_class, validate_active_spec_relpath,
+};
 
 pub const CHARACTER_SCHEMA_VERSION: u32 = 1;
 pub const ACTIVE_CHARACTER_ENV: &str = "POE2LAB_CHAR";
@@ -263,14 +271,24 @@ pub fn get_active_character(paths: &WorkspacePaths) -> Result<Option<String>> {
     Ok(get_active_character_profile(paths)?.map(|(slug, _)| slug))
 }
 
+fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
+    static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp, content).with_context(|| format!("failed to write {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed to replace {}", path.display())
+    })
+}
+
 fn write_active_character_file(paths: &WorkspacePaths, clean_slug: &str) -> Result<()> {
     let builds_dir = paths.builds_dir();
     fs::create_dir_all(&builds_dir)
         .with_context(|| format!("failed to create {}", builds_dir.display()))?;
     let active_path = active_character_file(paths);
-    fs::write(&active_path, format!("{clean_slug}\n"))
-        .with_context(|| format!("failed to write {}", active_path.display()))?;
-    Ok(())
+    write_file_atomic(&active_path, &format!("{clean_slug}\n"))
 }
 
 /// Set the active character in `builds/.active` after verifying the character exists and is not
@@ -605,8 +623,7 @@ pub fn save_character(paths: &WorkspacePaths, profile: &CharacterProfile) -> Res
     let path = dir.join("character.toml");
     let toml_text = toml::to_string_pretty(profile)
         .with_context(|| format!("failed to serialize character '{clean}' to TOML"))?;
-    fs::write(&path, toml_text).with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
+    write_file_atomic(&path, &toml_text)
 }
 
 /// Update fields on an existing character workspace in `builds/<slug>/character.toml`.
@@ -706,23 +723,19 @@ pub fn archive_character(
     Ok(profile)
 }
 
-/// List all character profiles under `builds/*/character.toml` along with the active slug,
-/// reading each `character.toml` at most once.
-pub fn list_characters_report(
+/// Lightweight listing of character profiles without scanning JSONL history logs.
+pub fn list_character_profiles(
     paths: &WorkspacePaths,
     include_archived: bool,
-) -> Result<CharacterListReport> {
+) -> Result<(Option<String>, Vec<CharacterProfile>)> {
     let builds_dir = paths.builds_dir();
     if !builds_dir.is_dir() {
-        return Ok(CharacterListReport {
-            active_slug: None,
-            characters: Vec::new(),
-        });
+        return Ok((None, Vec::new()));
     }
-    let mut active = get_active_character_profile(paths)?;
+    let mut active = get_active_character_profile(paths).unwrap_or(None);
     let active_slug = active.as_ref().map(|(s, _)| s.clone());
 
-    let mut characters = Vec::new();
+    let mut profiles = Vec::new();
     for entry in fs::read_dir(&builds_dir)
         .with_context(|| format!("failed to read {}", builds_dir.display()))?
     {
@@ -736,18 +749,41 @@ pub fn list_characters_report(
         {
             continue;
         }
-        let (profile, is_active) = if active.as_ref().is_some_and(|(s, _)| s == name) {
-            (active.take().expect("active profile").1, true)
+        let profile = if active.as_ref().is_some_and(|(s, _)| s == name) {
+            active.take().expect("active profile").1
         } else {
-            (load_character(paths, name)?, false)
+            match load_character(paths, name) {
+                Ok(p) => p,
+                Err(err) => {
+                    warn!(slug = name, error = %err, "skipping unreadable character.toml");
+                    continue;
+                }
+            }
         };
-        if profile.archived && !include_archived {
-            continue;
+        if !profile.archived || include_archived {
+            profiles.push(profile);
         }
-        characters.push(summarize_profile(&path, profile, is_active));
     }
+    profiles.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok((active_slug, profiles))
+}
 
-    characters.sort_by(|a, b| a.slug.cmp(&b.slug));
+/// List all character profiles under `builds/*/character.toml` along with the active slug,
+/// reading each `character.toml` at most once.
+pub fn list_characters_report(
+    paths: &WorkspacePaths,
+    include_archived: bool,
+) -> Result<CharacterListReport> {
+    let (active_slug, profiles) = list_character_profiles(paths, include_archived)?;
+    let builds_dir = paths.builds_dir();
+    let characters = profiles
+        .into_iter()
+        .map(|profile| {
+            let is_active = active_slug.as_deref() == Some(profile.slug.as_str());
+            let path = builds_dir.join(&profile.slug);
+            summarize_profile(&path, profile, is_active)
+        })
+        .collect();
     Ok(CharacterListReport {
         active_slug,
         characters,
@@ -862,154 +898,18 @@ pub fn summarize_profile(
 
 pub use super::jsonl::count_jsonl_records;
 
-pub fn resolve_playable_class(class_raw: &str) -> Result<&'static ClassInfo> {
-    let trimmed = class_raw.trim();
-    lookup_class(trimmed).ok_or_else(|| {
-        anyhow::anyhow!(
-            "unknown PoE 2 v1.0 class '{}' (playable classes: {})",
-            trimmed,
-            playable_class_names_csv()
-        )
-    })
-}
-
-pub fn resolve_ascendancy_for_class(
-    class_info: &ClassInfo,
-    asc_raw: Option<&str>,
-) -> Result<Option<&'static AscendancyInfo>> {
-    let Some(raw) = non_empty_trimmed(asc_raw).filter(|r| !r.eq_ignore_ascii_case("none")) else {
-        return Ok(None);
-    };
-    let asc = lookup_ascendancy(raw)
-        .or_else(|| {
-            ASCENDANCIES_1_0
-                .iter()
-                .find(|a| a.internal_id.eq_ignore_ascii_case(raw))
-        })
-        .or_else(|| lookup_ascendancy_by_name(raw))
-        .ok_or_else(|| {
-            let valid: Vec<&str> = ASCENDANCIES_1_0
-                .iter()
-                .filter(|a| a.class_name == class_info.name)
-                .map(|a| a.display_name)
-                .collect();
-            anyhow::anyhow!(
-                "unknown PoE 2 v1.0 ascendancy '{raw}' for class '{}' (available: {})",
-                class_info.name,
-                valid.join(", ")
-            )
-        })?;
-    if asc.class_name != class_info.name {
-        bail!(
-            "ascendancy '{}' ({}) belongs to class '{}', not '{}'",
-            asc.display_name,
-            asc.internal_id,
-            asc.class_name,
-            class_info.name
-        );
-    }
-    Ok(Some(asc))
-}
-
-fn playable_class_names_csv() -> String {
-    CLASSES_1_0
-        .iter()
-        .map(|c| c.name)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn validate_level(level: u8) -> Result<()> {
-    if !(1..=100).contains(&level) {
-        bail!("invalid level {level}: must be within 1..=100");
-    }
-    Ok(())
-}
-
-fn validate_milestone_name(paths: &WorkspacePaths, milestone: &str) -> Result<String> {
-    let trimmed = milestone.trim();
-    if trimmed.is_empty() {
-        bail!("milestone must not be empty");
-    }
-    let ctx = MilestoneContext::resolve_for_workspace(trimmed, Some(paths))
-        .with_context(|| format!("invalid milestone '{trimmed}'"))?;
-    Ok(ctx.name)
-}
-
-fn validate_guardrail_profile(paths: &WorkspacePaths, profile: &str) -> Result<String> {
-    let trimmed = profile.trim();
-    if trimmed.is_empty() {
-        bail!("guardrail profile must not be empty");
-    }
-    let profile_path = guardrails_profile_path(paths);
-    if profile_path.is_file() {
-        let file = GuardrailsFile::load_from_workspace(paths)?;
-        file.get(trimmed)?;
-        return Ok(trimmed.to_string());
-    }
-    if matches!(trimmed, "balanced" | "relaxed" | "active") {
-        Ok(trimmed.to_string())
-    } else {
-        bail!("unknown guardrail profile '{trimmed}' (expected balanced, relaxed, or active)");
-    }
-}
-
-pub fn validate_active_spec_relpath(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("active_spec must not be empty");
-    }
-    if trimmed.contains('\\') || trimmed.starts_with('/') {
-        bail!(
-            "invalid active_spec '{trimmed}': must be a relative path within the character folder"
-        );
-    }
-    let mut parts = Vec::new();
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            Component::Normal(seg) if !seg.is_empty() => {
-                parts.push(seg.to_string_lossy().into_owned())
-            }
-            _ => bail!("invalid active_spec '{trimmed}': must not contain '.' or '..' traversal"),
-        }
-    }
-    if parts.is_empty() {
-        bail!("invalid active_spec '{trimmed}'");
-    }
-    Ok(parts.join("/"))
-}
-
-fn normalize_tags(raw: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for tag in raw {
-        let trimmed = tag.trim();
-        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
-}
-
-fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
-    opt.map(str::trim).filter(|s| !s.is_empty())
-}
-
 fn default_league() -> String {
     DEFAULT_LEAGUE.to_string()
 }
-
 fn default_level_one() -> u8 {
     1
 }
-
 fn default_milestone_act1() -> String {
     "act1".to_string()
 }
-
 fn default_guardrail_profile() -> String {
     DEFAULT_GUARDRAIL_PROFILE.to_string()
 }
-
 fn default_active_spec() -> String {
     DEFAULT_ACTIVE_SPEC.to_string()
 }

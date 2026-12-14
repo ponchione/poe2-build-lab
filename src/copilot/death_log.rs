@@ -13,14 +13,15 @@ use crate::pob::PobSupervisor;
 use super::death_eval::evaluate_live_pass4;
 pub use super::death_eval::{
     DeathLogResources, PreparedDeathLog, prepare_death_log, prepare_death_log_with_resources,
-    summarize_death_history_from_path,
 };
+use super::death_summary::analyze_area_mods;
+pub use super::death_summary::summarize_death_history_from_path;
 use super::death_update::next_death_entry_id;
 pub use super::death_update::{
     UpdateDeathEntryPatch, record_auto_death_with_resources, record_death,
     update_death_entry_with_resources, write_death_entries_atomic,
 };
-use super::item_eval::opt_json_f64;
+use crate::guardrails::json_f64::opt_json_f64;
 
 pub const DEATH_LOG_SCHEMA_VERSION: u32 = 1;
 
@@ -38,6 +39,8 @@ pub enum DeathDamageType {
     Poison,
     Ignite,
     Freeze,
+    Shock,
+    Electrocute,
     Stun,
     Mixed,
     Unknown,
@@ -56,6 +59,8 @@ impl DeathDamageType {
             Self::Poison => "poison",
             Self::Ignite => "ignite",
             Self::Freeze => "freeze",
+            Self::Shock => "shock",
+            Self::Electrocute => "electrocute",
             Self::Stun => "stun",
             Self::Mixed => "mixed",
             Self::Unknown => "unknown",
@@ -78,11 +83,13 @@ impl FromStr for DeathDamageType {
             "poison" => Ok(Self::Poison),
             "ignite" | "burn" | "burning" => Ok(Self::Ignite),
             "freeze" | "frozen" => Ok(Self::Freeze),
+            "shock" | "shocked" => Ok(Self::Shock),
+            "electrocute" | "electrocuted" => Ok(Self::Electrocute),
             "stun" | "stunned" => Ok(Self::Stun),
             "mixed" => Ok(Self::Mixed),
             "unknown" => Ok(Self::Unknown),
             other => bail!(
-                "invalid --damage-type '{other}' (expected physical, fire, cold, lightning, chaos, elemental, bleed, poison, ignite, freeze, stun, mixed, or unknown)"
+                "invalid --damage-type '{other}' (expected physical, fire, cold, lightning, chaos, elemental, bleed, poison, ignite, freeze, shock, electrocute, stun, mixed, or unknown)"
             ),
         }
     }
@@ -259,19 +266,7 @@ pub fn default_death_log_path(paths: &WorkspacePaths, slug: &str) -> Result<Path
 
 /// Validate a build slug used as a directory component under `builds/`.
 pub fn validate_slug(slug: &str) -> Result<String> {
-    let trimmed = slug.trim();
-    if trimmed.is_empty() {
-        bail!("build slug must not be empty");
-    }
-    if trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-    {
-        bail!("invalid build slug '{trimmed}': must be a single path-safe directory name");
-    }
-    Ok(trimmed.to_string())
+    crate::character::validate_slug(slug.trim())
 }
 
 /// Complete a prepared death log by running live Pass 4 when needed, appending the JSONL record,
@@ -620,6 +615,35 @@ pub fn map_death_to_pass4_floors(
             ));
         }
         DeathDamageType::Lightning => {
+            push_elemental_implications(
+                "Lightning",
+                kind,
+                mod_flags.resist_pressure,
+                floors,
+                pass4,
+                &mut implicated,
+            );
+            implicated.push(implicate_ailment(
+                "shock",
+                FloorRelevance::Secondary,
+                floors,
+                pass4,
+                "Heavy Lightning hits can Shock (+20% or more damage taken) — check Grounding Charm or Shock avoidance.",
+            ));
+        }
+        DeathDamageType::Shock | DeathDamageType::Electrocute => {
+            let ail = if damage_type == DeathDamageType::Shock {
+                "shock"
+            } else {
+                "electrocute"
+            };
+            implicated.push(implicate_ailment(
+                ail,
+                FloorRelevance::Primary,
+                floors,
+                pass4,
+                "Lightning ailment deaths directly implicate a Shock/Electrocute mitigation answer (Grounding Charm, ShockAvoidChance, or Ailment Threshold).",
+            ));
             push_elemental_implications(
                 "Lightning",
                 kind,
@@ -1010,54 +1034,54 @@ fn implicate_max_hit_floor(
 }
 
 fn implicate_phys_max_hit(
-    relevance: FloorRelevance,
+    rel: FloorRelevance,
     floors: &SurvivabilityFloors,
-    pass4: Option<&Pass4SurvivabilityReport>,
-    rationale: &str,
+    p4: Option<&Pass4SurvivabilityReport>,
+    rat: &str,
 ) -> ImplicatedFloor {
     implicate_max_hit_floor(
         "phys_max_hit",
         "Physical",
         floors.phys_max_hit,
         "BELOW_PHYS_MAX_HIT_FLOOR",
-        relevance,
-        pass4,
-        rationale,
+        rel,
+        p4,
+        rat,
     )
 }
 
 fn implicate_elem_max_hit(
     elem: &str,
-    relevance: FloorRelevance,
+    rel: FloorRelevance,
     floors: &SurvivabilityFloors,
-    pass4: Option<&Pass4SurvivabilityReport>,
-    rationale: &str,
+    p4: Option<&Pass4SurvivabilityReport>,
+    rat: &str,
 ) -> ImplicatedFloor {
     implicate_max_hit_floor(
         "elem_max_hit",
         elem,
         floors.elem_max_hit,
         "BELOW_ELEM_MAX_HIT_FLOOR",
-        relevance,
-        pass4,
-        rationale,
+        rel,
+        p4,
+        rat,
     )
 }
 
 fn implicate_chaos_max_hit(
-    relevance: FloorRelevance,
+    rel: FloorRelevance,
     floors: &SurvivabilityFloors,
-    pass4: Option<&Pass4SurvivabilityReport>,
-    rationale: &str,
+    p4: Option<&Pass4SurvivabilityReport>,
+    rat: &str,
 ) -> ImplicatedFloor {
     implicate_max_hit_floor(
         "chaos_max_hit",
         "Chaos",
         floors.chaos_max_hit,
         "BELOW_CHAOS_MAX_HIT_FLOOR",
-        relevance,
-        pass4,
-        rationale,
+        rel,
+        p4,
+        rat,
     )
 }
 
@@ -1211,15 +1235,14 @@ fn implicate_recovery(
     let eval = pass4.map(|p4| {
         let rec = &p4.recovery;
         let mut codes = Vec::new();
-        if floors.require_net_positive_regen && rec.net_regen < -1e-6 {
+        if floors.require_net_positive_regen
+            && (rec.net_regen < -1e-6
+                || (!p4.chaos_inoculation && rec.life_regen_recovery < -1e-6)
+                || (rec.energy_shield > 0.0 && rec.es_regen_recovery < -1e-6))
+        {
             codes.push("NEGATIVE_NET_REGEN".to_string());
         }
-        if floors.require_recovery_plan
-            && rec.net_regen <= 0.0
-            && (rec.life_leech_rate + rec.es_leech_rate) <= 0.0
-            && rec.es_recharge <= 0.0
-            && rec.life_flask_recovery <= 0.0
-        {
+        if floors.require_recovery_plan && rec.total_recovery_per_sec <= 1e-6 {
             codes.push("MISSING_RECOVERY_PLAN".to_string());
         }
         if floors.min_recovery_pct_of_pool > 0.0
@@ -1229,13 +1252,14 @@ fn implicate_recovery(
         }
         let passed = codes.is_empty();
         let summary = format!(
-            "{:.1}%/s ({:.1}/s of {:.0} pool: regen={:.1}, leech={:.1}, es_recharge={:.1}, flask={:.1})",
+            "{:.1}%/s ({:.1}/s of {:.0} pool: regen={:.1}, leech={:.1}, es_recharge={:.1}, life_recharge={:.1}, flask={:.1})",
             rec.recovery_pct_of_pool,
             rec.total_recovery_per_sec,
             rec.primary_pool,
             rec.net_regen,
             rec.life_leech_rate + rec.es_leech_rate,
             rec.es_recharge,
+            rec.life_recharge,
             rec.life_flask_recovery
         );
         (
@@ -1324,60 +1348,6 @@ fn implicate_ailment(
         eval,
         rationale,
     )
-}
-
-struct AreaModAnalysis {
-    resist_pressure: bool,
-    recovery_pressure: bool,
-    factors: Vec<String>,
-}
-
-fn analyze_area_mods(area_mods: &[String]) -> AreaModAnalysis {
-    let mut resist_pressure = false;
-    let mut recovery_pressure = false;
-    let mut factors = Vec::new();
-
-    for m in area_mods {
-        let l = m.to_ascii_lowercase();
-        if l.contains("minus max")
-            || l.contains("-max")
-            || l.contains("maximum resistance")
-            || l.contains("exposure")
-            || l.contains("elemental weakness")
-            || l.contains("vulnerability")
-            || l.contains("penetrat")
-            || l.contains("curse")
-        {
-            resist_pressure = true;
-            factors.push(format!("resist/curse pressure: '{m}'"));
-        }
-        if l.contains("less recovery")
-            || l.contains("reduced recovery")
-            || l.contains("cannot regenerate")
-            || l.contains("no regen")
-            || l.contains("cannot leech")
-        {
-            recovery_pressure = true;
-            factors.push(format!("recovery penalty: '{m}'"));
-        }
-        if l.contains("critical") || l.contains("crit") {
-            factors.push(format!("crit spike multiplier: '{m}'"));
-        }
-        if l.contains("extra fire")
-            || l.contains("extra cold")
-            || l.contains("extra lightning")
-            || l.contains("extra chaos")
-            || l.contains("extra damage")
-        {
-            factors.push(format!("added enemy damage scaling: '{m}'"));
-        }
-    }
-
-    AreaModAnalysis {
-        resist_pressure,
-        recovery_pressure,
-        factors,
-    }
 }
 
 fn build_recommendation(

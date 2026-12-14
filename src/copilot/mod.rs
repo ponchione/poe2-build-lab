@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod clipboard_filter;
 mod death_eval;
 pub mod death_log;
+mod death_summary;
 mod death_update;
 pub mod item_eval;
 pub mod item_session;

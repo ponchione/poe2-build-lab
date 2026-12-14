@@ -6,9 +6,9 @@
  */
 
 import {
-  buildEffectiveTreePayload, buildEvalPreviewRequest, cleanStatText, computeTreeBounds, escapeHtml,
-  fitBoundsCamera, formatAnointRecipe, formatSignedDelta, formatUnlockConstraints,
-  formatVerdictBadge, getNodeVisualSpec, resolveRovingIndex, screenToWorld, zoomCameraAtPoint,
+  buildEffectiveTreePayload, buildEvalPreviewRequest,
+  computeTreeBounds, escapeHtml, fitBoundsCamera,
+  resolveRovingIndex, screenToWorld, zoomCameraAtPoint,
 } from './core.js';
 import { MILESTONE_LABELS, MILESTONE_SHORT_LABELS } from './milestones.js';
 
@@ -17,6 +17,7 @@ import {
 } from './tree-spatial.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { createTreeSceneRenderer } from './tree-scene.js';
+import { buildNodeTooltipHtml, buildPreviewHudHtml } from './tree-hud.js';
 
 export function mountSkillTreeCanvas(container, {
   isOffline = false,
@@ -66,6 +67,10 @@ export function mountSkillTreeCanvas(container, {
             <option value="dex">Dex</option>
             <option value="str">Str</option>
           </select>
+        </label>
+        <label class="inline-field hidden" data-preview-variant-wrap>
+          <span>Variant</span>
+          <select data-preview-variant aria-label="Variant effect choice"></select>
         </label>
         <span class="hint-text">Click nodes to stage add/remove</span>
       </div>
@@ -124,6 +129,8 @@ export function mountSkillTreeCanvas(container, {
   const previewControls = container.querySelector('[data-preview-controls]');
   const selectPreviewWs = container.querySelector('[data-preview-ws]');
   const selectPreviewAttr = container.querySelector('[data-preview-attr]');
+  const previewVariantWrap = container.querySelector('[data-preview-variant-wrap]');
+  const selectPreviewVariant = container.querySelector('[data-preview-variant]');
   const previewHud = container.querySelector('[data-preview-hud]');
 
   const searchInput = container.querySelector('[data-tree-search]');
@@ -202,11 +209,43 @@ export function mountSkillTreeCanvas(container, {
     mouseRafId: null,
     rafId: null,
     resizeRafId: null,
+    wheelSettleId: null,
+    isWheelZooming: false,
+    canvasSkipped: false,
+    activeVariantNodeId: null,
     pulsePhase: 0,
+    lastPulseTs: 0,
   };
 
   tooltipEl.style.left = '0px';
   tooltipEl.style.top = '0px';
+
+  let reducedMotion = false;
+  const reducedMotionMq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
+  if (reducedMotionMq) {
+    reducedMotion = Boolean(reducedMotionMq.matches);
+    const onRmChange = (ev) => {
+      reducedMotion = Boolean(ev.matches);
+      if (reducedMotion) state.pulsePhase = 0;
+      scheduleDraw();
+    };
+    reducedMotionMq.addEventListener?.('change', onRmChange);
+  }
+
+  function isCanvasPaused() {
+    return state.canvasSkipped || Boolean(typeof document !== 'undefined' && document.hidden);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && (state.animTarget || state.searchMatchedIds.size > 0)) scheduleDraw();
+    });
+  }
+  stage.addEventListener('contentvisibilityautostatechange', (ev) => {
+    state.canvasSkipped = Boolean(ev.skipped);
+    if (!state.canvasSkipped) scheduleDraw();
+  });
 
   function markAllocDirty() {
     state.derivedAlloc = null;
@@ -272,14 +311,16 @@ export function mountSkillTreeCanvas(container, {
   resizeCanvas();
 
   function prefersReducedMotion() {
-    return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+    return reducedMotion;
   }
 
   function scheduleDraw(needsAnimation = false) {
-    if (state.rafId !== null) return;
+    if (state.rafId !== null || isCanvasPaused()) return;
     state.rafId = requestAnimationFrame((ts) => {
       state.rafId = null;
+      if (isCanvasPaused()) return;
       let keepLooping = false;
+      let shouldDrawNow = true;
 
       if (state.animTarget) {
         const dx = state.animTarget.x - state.cam.x;
@@ -296,17 +337,19 @@ export function mountSkillTreeCanvas(container, {
           state.cam.scale += ds * 0.24;
           keepLooping = true;
         }
+      } else if (!reducedMotion && state.searchMatchedIds.size > 0) {
+        if (ts - state.lastPulseTs < 50 && !needsAnimation) {
+          shouldDrawNow = false;
+          keepLooping = true;
+        } else {
+          state.lastPulseTs = ts;
+          state.pulsePhase = (ts * 0.004) % (Math.PI * 2);
+          keepLooping = true;
+        }
       }
 
-      if (!prefersReducedMotion() && state.searchMatchedIds.size > 0) {
-        state.pulsePhase = (ts * 0.004) % (Math.PI * 2);
-        keepLooping = true;
-      }
-
-      draw();
-      if (keepLooping || needsAnimation) {
-        scheduleDraw();
-      }
+      if (shouldDrawNow) draw();
+      if (keepLooping || needsAnimation) scheduleDraw();
     });
   }
 
@@ -334,6 +377,7 @@ export function mountSkillTreeCanvas(container, {
       hoveredNodeId: state.hoveredNodeId,
       selectedNodeId: state.selectedNodeId,
       pulsePhase: state.pulsePhase,
+      isInteracting: Boolean(state.isDragging || state.isWheelZooming || state.animTarget),
     });
   }
 
@@ -353,79 +397,14 @@ export function mountSkillTreeCanvas(container, {
       return;
     }
     const alloc = getDerivedAlloc().allocById.get(node.id) || {
-      allocated: false,
-      isAnointed: false,
-      isAscendancy: false,
-      set: null,
-      attributeChoice: null,
-      diffState: null,
-      previewState: null,
+      allocated: false, isAnointed: false, isAscendancy: false, set: null,
+      attributeChoice: null, variantEffectId: null, socketedJewelKey: null, diffState: null, previewState: null,
     };
-
-    const cov = formatVerdictBadge(node.coverage || 'full');
-    const spec = getNodeVisualSpec(node.kind);
-    const statsHtml = (node.stats || []).length
-      ? `<ul class="tt-stats">${node.stats.map((s) => `<li>${escapeHtml(cleanStatText(s))}</li>`).join('')}</ul>`
-      : '<div class="tt-muted">No passive stat modifiers</div>';
-
-    const constraints = formatUnlockConstraints(node.unlock_constraints, state.nodeById);
-    const constraintsHtml = constraints.length
-      ? `<div class="tt-section tt-warn"><strong>Unlock Gate:</strong> ${constraints.map(escapeHtml).join(' · ')}</div>`
-      : '';
-
-    const anoints = formatAnointRecipe(node.anoint_recipe);
-    const anointHtml = anoints.length
-      ? `<div class="tt-section tt-amber"><strong>Anoint Recipe:</strong> ${anoints.map(escapeHtml).join(' + ')}</div>`
-      : '';
-
-    const variants = Array.isArray(node.variant_effects) ? node.variant_effects : [];
-    const variantHtml = variants.length
-      ? `<div class="tt-section"><strong>Variant Effects:</strong> ${variants.map((v) => escapeHtml(v.name || `#${v.effect_id}`)).join(', ')}</div>`
-      : '';
-
-    let statusBadge = '';
-    if (alloc.isAnointed) statusBadge += `<span class="badge badge-warn">Anointed</span>`;
-    if (alloc.isAscendancy) statusBadge += `<span class="badge badge-gold">Ascendancy</span>`;
-    else if (alloc.set === 0) statusBadge += `<span class="badge badge-gold">Set 0</span>`;
-    else if (alloc.set === 1) statusBadge += `<span class="badge badge-crimson">WS 1</span>`;
-    else if (alloc.set === 2) statusBadge += `<span class="badge badge-cyan">WS 2</span>`;
-    else if (alloc.set === 3) statusBadge += `<span class="badge badge-violet">WS 3</span>`;
-    if (alloc.attributeChoice) {
-      statusBadge += `<span class="badge badge-neutral">${escapeHtml(alloc.attributeChoice.toUpperCase())}</span>`;
-    }
-    if (alloc.diffState === 'added_planned') {
-      statusBadge += `<span class="badge badge-good">Next (Planned)</span>`;
-    } else if (alloc.diffState === 'removed_live') {
-      statusBadge += `<span class="badge badge-bad">To Respec (Live)</span>`;
-    }
-    if (alloc.previewState === 'preview_add') {
-      statusBadge += `<span class="badge badge-good">+Preview</span>`;
-    } else if (alloc.previewState === 'preview_remove') {
-      statusBadge += `<span class="badge badge-bad">-Preview</span>`;
-    }
-
-    const previewHint = state.previewMode
-      ? `<div class="tt-hint">${alloc.allocated ? 'Click to stage removal' : 'Click to stage allocation'}</div>`
-      : '';
-
-    const metaFooter = `<div class="tt-meta-footer mono">#${node.id}${node.string_id ? ` · ${escapeHtml(node.string_id)}` : ''}</div>`;
-
-    tooltipEl.innerHTML = `
-      <div class="tt-header">
-        <div class="tt-heading">
-          <div class="tt-title">${escapeHtml(node.name || `Node #${node.id}`)}</div>
-          <div class="tt-sub">${escapeHtml(spec.label)}</div>
-        </div>
-        <span class="badge badge-${cov.tone} tt-cov-badge" title="PoB2 model coverage">PoB2: ${cov.text}</span>
-      </div>
-      ${statusBadge ? `<div class="tt-badges">${statusBadge}</div>` : ''}
-      ${statsHtml}
-      ${constraintsHtml}
-      ${anointHtml}
-      ${variantHtml}
-      ${previewHint}
-      ${metaFooter}
-    `;
+    tooltipEl.innerHTML = buildNodeTooltipHtml(node, alloc, {
+      nodeById: state.nodeById,
+      overview: state.overview,
+      previewMode: state.previewMode,
+    });
     tooltipEl.classList.remove('hidden');
     state.ttW = tooltipEl.offsetWidth || 310;
     state.ttH = tooltipEl.offsetHeight || 160;
@@ -471,41 +450,14 @@ export function mountSkillTreeCanvas(container, {
       return;
     }
 
-    const ev = state.previewEval;
-    const d = ev?.deltas || {};
-    const legalTone = ev ? (ev.legal ? 'good' : 'bad') : 'neutral';
-    const legalText = state.previewLoading ? 'EVALUATING...' : ev ? (ev.legal ? 'LEGAL' : 'ILLEGAL') : 'PENDING';
-
-    const violationsHtml =
-      ev?.violations?.length
-        ? `<ul class="preview-violations">${ev.violations.map((v) => `<li><code>${escapeHtml(v.code)}</code>: ${escapeHtml(v.message)}</li>`).join('')}</ul>`
-        : state.previewError
-          ? `<div class="preview-err">${escapeHtml(state.previewError)}</div>`
-          : '';
-
-    previewHud.innerHTML = `
-      <div class="preview-hud-header">
-        <div class="preview-hud-title">
-          <span class="badge badge-${legalTone}">${legalText}</span>
-          <span>+${state.pendingAdd.size} / -${state.pendingRemove.size} nodes</span>
-          <span class="mono">(${ev?.points_delta >= 0 ? '+' : ''}${ev?.points_delta ?? state.pendingAdd.size - state.pendingRemove.size} pts)</span>
-        </div>
-        <div class="preview-hud-actions">
-          <button type="button" class="btn btn-xs btn-primary" data-action="apply-preview" ${state.previewLoading || (ev && !ev.legal) ? 'disabled' : ''}>Apply &amp; Save</button>
-          <button type="button" class="btn btn-xs" data-action="clear-preview">Clear Preview</button>
-        </div>
-      </div>
-      ${ev ? `
-        <div class="preview-deltas mono">
-          <div class="delta-chip"><span>DPS</span><strong class="${(d.full_dps || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${formatSignedDelta(d.full_dps, d.full_dps_pct)}</strong></div>
-          <div class="delta-chip"><span>EHP</span><strong class="${(d.total_ehp || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${formatSignedDelta(d.total_ehp, d.total_ehp_pct)}</strong></div>
-          <div class="delta-chip"><span>Phys Max</span><strong>${formatSignedDelta(d.phys_max_hit)}</strong></div>
-          <div class="delta-chip"><span>Life / ES</span><strong>${formatSignedDelta(d.life)} / ${formatSignedDelta(d.energy_shield)}</strong></div>
-          <div class="delta-chip"><span>Spirit / Mana</span><strong>${formatSignedDelta(d.spirit_unreserved)} / ${formatSignedDelta(d.mana_unreserved)}</strong></div>
-        </div>
-      ` : ''}
-      ${violationsHtml}
-    `;
+    previewHud.innerHTML = buildPreviewHudHtml({
+      pendingAddCount: state.pendingAdd.size,
+      pendingRemoveCount: state.pendingRemove.size,
+      previewEval: state.previewEval,
+      previewLoading: state.previewLoading,
+      previewError: state.previewError,
+      isLiveView: state.overview?.spec_source === 'live',
+    });
     previewHud.classList.remove('hidden');
 
     previewHud.querySelector('[data-action="clear-preview"]')?.addEventListener('click', clearPreview);
@@ -564,7 +516,8 @@ export function mountSkillTreeCanvas(container, {
         state.overview.tree_state,
         state.pendingAdd,
         state.pendingRemove,
-        state.scrubbedMilestone || state.overview?.milestone
+        state.scrubbedMilestone || state.overview?.milestone,
+        state.overview?.spec_source || 'planned'
       );
       await onTreeSave(payload);
       state.pendingAdd.clear();
@@ -597,6 +550,8 @@ export function mountSkillTreeCanvas(container, {
     const hadEdits = state.pendingAdd.size > 0 || state.pendingRemove.size > 0;
     state.pendingAdd.clear();
     state.pendingRemove.clear();
+    state.activeVariantNodeId = null;
+    previewVariantWrap?.classList.add('hidden');
     state.previewEval = null;
     state.previewError = null;
     state.previewLoading = false;
@@ -630,18 +585,26 @@ export function mountSkillTreeCanvas(container, {
 
     if (state.pendingAdd.has(id)) {
       state.pendingAdd.delete(id);
+      if (state.activeVariantNodeId === id) {
+        state.activeVariantNodeId = null;
+        previewVariantWrap?.classList.add('hidden');
+      }
     } else if (state.pendingRemove.has(id)) {
       state.pendingRemove.delete(id);
     } else if (alloc?.baseAllocated) {
       state.pendingRemove.add(id);
     } else {
       let ws = Number(selectPreviewWs.value || 0);
-      if (node.kind === 'keystone' || node.kind === 'jewel' || node.ascendancy_id) {
-        ws = 0;
-      }
+      if (node.kind === 'keystone' || node.kind === 'jewel' || node.ascendancy_id) ws = 0;
       const entry = { id, weapon_set: ws };
-      if (node.kind === 'attribute') {
-        entry.attribute = selectPreviewAttr.value || 'int';
+      if (node.kind === 'attribute') entry.attribute = selectPreviewAttr.value || 'int';
+      if (node.kind === 'variant' && Array.isArray(node.variant_effects) && node.variant_effects.length > 0) {
+        state.activeVariantNodeId = id;
+        selectPreviewVariant.innerHTML = node.variant_effects
+          .map((ve) => `<option value="${ve.effect_id}">${escapeHtml(ve.name || `#${ve.effect_id}`)}</option>`)
+          .join('');
+        previewVariantWrap?.classList.remove('hidden');
+        entry.variant_effect_id = Number(selectPreviewVariant.value || node.variant_effects[0].effect_id);
       }
       state.pendingAdd.set(id, entry);
     }
@@ -784,14 +747,29 @@ export function mountSkillTreeCanvas(container, {
     }
   });
 
-  window.addEventListener('scroll', refreshCanvasRect, { passive: true, capture: true });
+  selectPreviewVariant?.addEventListener('change', () => {
+    const vid = state.activeVariantNodeId;
+    if (vid == null || !state.pendingAdd.has(vid)) return;
+    const entry = state.pendingAdd.get(vid);
+    entry.variant_effect_id = Number(selectPreviewVariant.value);
+    markAllocDirty();
+    triggerPreviewEval();
+    scheduleDraw();
+  });
 
   canvas.addEventListener(
     'wheel',
     (e) => {
       e.preventDefault();
-      const rect = state.canvasRect || canvas.getBoundingClientRect();
+      refreshCanvasRect();
+      const rect = state.canvasRect;
       state.animTarget = null;
+      state.isWheelZooming = true;
+      clearTimeout(state.wheelSettleId);
+      state.wheelSettleId = setTimeout(() => {
+        state.isWheelZooming = false;
+        scheduleDraw();
+      }, 120);
       state.cam = zoomCameraAtPoint(state.cam, e.clientX - rect.left, e.clientY - rect.top, e.deltaY < 0 ? 1.16 : 1 / 1.16);
       scheduleDraw();
     },
@@ -865,6 +843,14 @@ export function mountSkillTreeCanvas(container, {
   }
 
   window.addEventListener('mousemove', (e) => {
+    if (!state.isDragging && e.target !== canvas) {
+      if (state.hoveredNodeId !== null) {
+        state.hoveredNodeId = null;
+        setTooltipContent(null);
+        scheduleDraw();
+      }
+      return;
+    }
     state.pendingMouse = { clientX: e.clientX, clientY: e.clientY };
     if (state.mouseRafId === null) {
       state.mouseRafId = requestAnimationFrame(() => {
@@ -889,6 +875,7 @@ export function mountSkillTreeCanvas(container, {
     }
     state.isDragging = false;
     stage.classList.remove('dragging');
+    scheduleDraw();
     if (!state.dragMoved) {
       const rect = state.canvasRect || canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
@@ -913,9 +900,10 @@ export function mountSkillTreeCanvas(container, {
   function zoomAscendancy() {
     if (!state.geometry) return;
     const activeAsc = state.geometry.ascendancy || '';
+    const baseAsc = state.geometry.base_ascendancy_id || '';
     const ascNodes = state.geometry.nodes.filter((n) =>
       activeAsc
-        ? n.ascendancy_id === activeAsc || n.id === state.geometry.ascendancy_start_node_id
+        ? n.ascendancy_id === activeAsc || (baseAsc && n.ascendancy_id === baseAsc) || n.id === state.geometry.ascendancy_start_node_id
         : Boolean(n.ascendancy_id || n.id === state.geometry.ascendancy_start_node_id)
     );
     if (ascNodes.length === 0) return;

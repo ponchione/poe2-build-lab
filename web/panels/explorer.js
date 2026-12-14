@@ -7,19 +7,9 @@ import { cleanStatText, escapeHtml, formatVerdictBadge, resolveRovingIndex } fro
 const ENTITY_KINDS = ['', 'gem', 'support', 'unique', 'passive', 'ascendancy', 'mod', 'base'];
 
 const SAVED_MECHANIC_CHIPS = [
-  'bleed',
-  'poison',
-  'ignite',
-  'freeze',
-  'shock',
-  'critical',
-  'armour-break',
-  'wither',
-  'exposure',
-  'remnant',
-  'minion',
-  'charm',
-  'weapon-set',
+  'bleed', 'poison', 'ignite', 'freeze', 'shock', 'electrocute', 'pin', 'critical',
+  'armour-break', 'wither', 'exposure', 'remnant', 'minion', 'charm', 'weapon-set',
+  'deflection', 'ward', 'glory', 'combo', 'shapeshift', 'mark', 'recoup', 'command',
 ];
 
 export function mountExplorerPanel(container, {

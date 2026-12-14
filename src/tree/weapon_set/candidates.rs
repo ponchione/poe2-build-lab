@@ -7,12 +7,15 @@ use crate::pob::{AttributeChoice, DeltaOverride, PobSupervisor};
 use crate::tree::{EngineTreeGrants, PointBudgetSummary};
 
 use super::branches::Set0CutBranchCache;
-use super::budget::{available_ws_points_after_move, available_ws_points_for_set, ws_used_for_set};
+use super::budget::{
+    available_ws_points_after_move, available_ws_points_for_set, non_free_node_count,
+    ws_used_for_set,
+};
 use super::eval::{check_pass5_snapshots, combat_dps_gain_pct, no_combat_set_regressed};
 use super::expansion::{
     ExpansionScanRequest, build_expansion_window_overrides, enumerate_all_ws_expansion_bundles,
     evaluate_expansion_window_results, order_expansion_bundles_for_ws,
-    scan_expansion_windows_for_ws, scan_preordered_expansion_windows,
+    scan_preordered_expansion_windows,
 };
 use super::snapshot::{WsSnapshot, ws_delta_options};
 use super::types::{
@@ -23,6 +26,80 @@ pub(super) struct BranchRemovalEval {
     pub(super) pure_moves: Vec<CandidateMovePlan>,
     pub(super) clean_branches: Vec<CleanBranch>,
     pub(super) remove_snaps: BTreeMap<(usize, u8), WsSnapshot>,
+}
+
+struct PendingExpansionWindow<'a, M> {
+    target_ws: u8,
+    meta: M,
+    req: ExpansionScanRequest<'a>,
+    bundles: Vec<WsExpansionBundle>,
+    first_window_len: usize,
+    first_chosen_attrs: Vec<BTreeMap<u32, AttributeChoice>>,
+}
+
+fn run_batched_expansion_windows<M>(
+    sup: &mut PobSupervisor,
+    env: &SplitEnv<'_>,
+    combined_overrides: Vec<DeltaOverride>,
+    pending: Vec<PendingExpansionWindow<'_, M>>,
+    deprioritized_expand_targets: &mut BTreeMap<u8, BTreeSet<u32>>,
+    batch_label: &str,
+    mut make_for_meta: impl FnMut(
+        &M,
+        WsExpansionBundle,
+        BTreeMap<u32, AttributeChoice>,
+        f64,
+    ) -> CandidateMovePlan,
+) -> Result<Vec<CandidateMovePlan>> {
+    let mut candidates = Vec::new();
+    if combined_overrides.is_empty() {
+        return Ok(candidates);
+    }
+    let window_size = env.opts.max_expansion_candidates_per_set;
+    let delta_opts = ws_delta_options();
+    let combined_results = sup
+        .delta_with_options(&combined_overrides, &delta_opts)
+        .with_context(|| format!("{batch_label} Tier A delta batch failed"))?;
+
+    let mut offset = 0usize;
+    for entry in pending {
+        let slice = &combined_results[offset..offset + entry.first_window_len];
+        offset += entry.first_window_len;
+        let deprioritized = deprioritized_expand_targets
+            .entry(entry.target_ws)
+            .or_default();
+        let meta = &entry.meta;
+        let mut make_plan = |bundle, chosen_attributes, priority_score| {
+            make_for_meta(meta, bundle, chosen_attributes, priority_score)
+        };
+        let first_valid = evaluate_expansion_window_results(
+            env,
+            &entry.req,
+            &entry.bundles[..entry.first_window_len],
+            entry.first_chosen_attrs,
+            slice,
+            deprioritized,
+            &mut make_plan,
+        )?;
+        if !first_valid.is_empty() {
+            candidates.extend(first_valid);
+        } else if entry.bundles.len() > entry.first_window_len {
+            let more = scan_preordered_expansion_windows(
+                sup,
+                env,
+                &entry.req,
+                &entry.bundles[entry.first_window_len..],
+                window_size,
+                deprioritized,
+                &mut make_plan,
+            )
+            .with_context(|| {
+                format!("{batch_label} WS{} fallback batch failed", entry.target_ws)
+            })?;
+            candidates.extend(more);
+        }
+    }
+    Ok(candidates)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,23 +114,12 @@ pub(super) fn collect_direct_expansion_candidates(
     deprioritized_expand_targets: &mut BTreeMap<u8, BTreeSet<u32>>,
     tier_c_blocked_expand_targets: &BTreeMap<u8, BTreeSet<u32>>,
 ) -> Result<Vec<CandidateMovePlan>> {
-    let mut candidates = Vec::new();
     if !env.opts.allow_ws_expansion || env.opts.max_expansion_candidates_per_set == 0 {
-        return Ok(candidates);
+        return Ok(Vec::new());
     }
-
     let window_size = env.opts.max_expansion_candidates_per_set;
     let empty_excl = BTreeSet::new();
-
-    struct PendingWsExpansion<'a> {
-        ws: u8,
-        req: ExpansionScanRequest<'a>,
-        bundles: Vec<WsExpansionBundle>,
-        first_window_len: usize,
-        first_chosen_attrs: Vec<BTreeMap<u32, AttributeChoice>>,
-    }
-
-    let mut pending: Vec<PendingWsExpansion<'_>> = Vec::new();
+    let mut pending: Vec<PendingExpansionWindow<'_, u8>> = Vec::new();
     let mut combined_overrides: Vec<DeltaOverride> = Vec::new();
 
     for &ws in env.combat_sets {
@@ -81,23 +147,21 @@ pub(super) fn collect_direct_expansion_candidates(
 
         let req = ExpansionScanRequest {
             spec: current_spec,
-            grants,
             target_ws: ws,
             ws_group: ws_groups[&ws],
-            excluded_set0: &empty_excl,
             remove_nodes: None,
             base_ws_snap: &current_snapshots[&ws],
             base_snapshots_for_check: current_snapshots.clone(),
             current_snapshots,
-            max_len,
             record_all_rejects_as_deprioritized: true,
         };
         let first_len = bundles.len().min(window_size);
         let (overrides, chosen_attrs) =
             build_expansion_window_overrides(env, &req, &bundles[..first_len]);
         combined_overrides.extend(overrides);
-        pending.push(PendingWsExpansion {
-            ws,
+        pending.push(PendingExpansionWindow {
+            target_ws: ws,
+            meta: ws,
             req,
             bundles,
             first_window_len: first_len,
@@ -105,53 +169,20 @@ pub(super) fn collect_direct_expansion_candidates(
         });
     }
 
-    if combined_overrides.is_empty() {
-        return Ok(candidates);
-    }
-
-    let delta_opts = ws_delta_options();
-    let combined_results = sup
-        .delta_with_options(&combined_overrides, &delta_opts)
-        .context("direct WS expansion Tier A delta batch failed")?;
-
-    let mut offset = 0usize;
-    for entry in pending {
-        let ws = entry.ws;
-        let slice = &combined_results[offset..offset + entry.first_window_len];
-        offset += entry.first_window_len;
-        let deprioritized = deprioritized_expand_targets.entry(ws).or_default();
-        let mut make_plan = |bundle, chosen_attributes, priority_score| CandidateMovePlan::Expand {
+    run_batched_expansion_windows(
+        sup,
+        env,
+        combined_overrides,
+        pending,
+        deprioritized_expand_targets,
+        "direct WS expansion",
+        |&ws, bundle, chosen_attributes, priority_score| CandidateMovePlan::Expand {
             target_ws: ws,
             bundle,
             chosen_attributes,
             priority_score,
-        };
-        let first_valid = evaluate_expansion_window_results(
-            env,
-            &entry.req,
-            &entry.bundles[..entry.first_window_len],
-            entry.first_chosen_attrs,
-            slice,
-            deprioritized,
-            &mut make_plan,
-        )?;
-        if !first_valid.is_empty() {
-            candidates.extend(first_valid);
-        } else if entry.bundles.len() > entry.first_window_len {
-            let more = scan_preordered_expansion_windows(
-                sup,
-                env,
-                &entry.req,
-                &entry.bundles[entry.first_window_len..],
-                window_size,
-                deprioritized,
-                &mut make_plan,
-            )
-            .with_context(|| format!("WS{ws} expansion Tier A delta batch failed"))?;
-            candidates.extend(more);
-        }
-    }
-    Ok(candidates)
+        },
+    )
 }
 
 pub(super) fn evaluate_set0_branch_removals(
@@ -258,6 +289,7 @@ pub(super) fn evaluate_set0_branch_removals(
                 current_snapshots,
                 env.has_claimed_mana_sustain,
                 env.has_claimed_life_sustain,
+                current_spec.tree.nodes.contains(&45918),
                 env.profile,
                 env.floors,
             );
@@ -315,19 +347,25 @@ pub(super) fn collect_paired_split_candidates(
     remove_snaps: &BTreeMap<(usize, u8), WsSnapshot>,
     deprioritized_expand_targets: &mut BTreeMap<u8, BTreeSet<u32>>,
 ) -> Result<Vec<CandidateMovePlan>> {
-    let mut candidates = Vec::new();
     if !env.opts.allow_ws_expansion
         || env.opts.max_expansion_candidates_per_set == 0
         || clean_branches.is_empty()
     {
-        return Ok(candidates);
+        return Ok(Vec::new());
     }
 
+    let window_size = env.opts.max_expansion_candidates_per_set;
     let top_clean = &clean_branches[..clean_branches.len().min(env.opts.max_paired_branches)];
-    for cb in top_clean {
-        let moved_len = cb.branch.node_ids.len() as u32;
-        let excluded_set0: BTreeSet<u32> = cb.branch.node_ids.iter().copied().collect();
+    let excluded_sets: Vec<BTreeSet<u32>> = top_clean
+        .iter()
+        .map(|cb| cb.branch.node_ids.iter().copied().collect())
+        .collect();
 
+    let mut pending: Vec<PendingExpansionWindow<'_, (&CleanBranch, u8)>> = Vec::new();
+    let mut combined_overrides: Vec<DeltaOverride> = Vec::new();
+
+    for (cb, excluded_set0) in top_clean.iter().zip(excluded_sets.iter()) {
+        let moved_len = non_free_node_count(env.graph, &cb.branch.node_ids);
         for &other_ws in env.combat_sets {
             if other_ws == cb.target_ws {
                 continue;
@@ -338,49 +376,67 @@ pub(super) fn collect_paired_split_candidates(
                 continue;
             }
             let max_len = avail_other.min(env.opts.max_branch_size);
+            let mut bundles = enumerate_all_ws_expansion_bundles(
+                env.graph,
+                current_spec,
+                grants,
+                other_ws,
+                excluded_set0,
+                max_len,
+            );
+            if bundles.is_empty() {
+                continue;
+            }
+            let deprioritized = deprioritized_expand_targets.entry(other_ws).or_default();
+            order_expansion_bundles_for_ws(&mut bundles, Some(deprioritized));
+
             let mut base_snaps_for_check = current_snapshots.clone();
             for &ws in env.active_sets {
                 if ws != cb.target_ws && ws != other_ws {
                     base_snaps_for_check.insert(ws, remove_snaps[&(cb.b_idx, ws)].clone());
                 }
             }
-            let post_rem_snap = &remove_snaps[&(cb.b_idx, other_ws)];
-            let deprioritized = deprioritized_expand_targets.entry(other_ws).or_default();
             let req = ExpansionScanRequest {
                 spec: current_spec,
-                grants,
                 target_ws: other_ws,
                 ws_group: ws_groups[&other_ws],
-                excluded_set0: &excluded_set0,
                 remove_nodes: Some(&cb.branch.node_ids),
-                base_ws_snap: post_rem_snap,
+                base_ws_snap: &remove_snaps[&(cb.b_idx, other_ws)],
                 base_snapshots_for_check: base_snaps_for_check,
                 current_snapshots,
-                max_len,
                 record_all_rejects_as_deprioritized: false,
             };
-            let window_cands = scan_expansion_windows_for_ws(
-                sup,
-                env,
+            let first_len = bundles.len().min(window_size);
+            let (overrides, chosen_attrs) =
+                build_expansion_window_overrides(env, &req, &bundles[..first_len]);
+            combined_overrides.extend(overrides);
+            pending.push(PendingExpansionWindow {
+                target_ws: other_ws,
+                meta: (cb, other_ws),
                 req,
-                deprioritized,
-                |bundle, chosen_attributes, priority_score| CandidateMovePlan::PairedSplit {
-                    moved_to_ws: cb.target_ws,
-                    branch: cb.branch.clone(),
-                    added_to_ws: other_ws,
-                    bundle,
-                    chosen_attributes,
-                    priority_score,
-                },
-            )
-            .with_context(|| {
-                format!(
-                    "paired split (Set0->WS{}, expand WS{}) Tier A delta batch failed",
-                    cb.target_ws, other_ws
-                )
-            })?;
-            candidates.extend(window_cands);
+                bundles,
+                first_window_len: first_len,
+                first_chosen_attrs: chosen_attrs,
+            });
         }
     }
-    Ok(candidates)
+
+    run_batched_expansion_windows(
+        sup,
+        env,
+        combined_overrides,
+        pending,
+        deprioritized_expand_targets,
+        "paired split",
+        |&(cb, other_ws), bundle, chosen_attributes, priority_score| {
+            CandidateMovePlan::PairedSplit {
+                moved_to_ws: cb.target_ws,
+                branch: cb.branch.clone(),
+                added_to_ws: other_ws,
+                bundle,
+                chosen_attributes,
+                priority_score,
+            }
+        },
+    )
 }

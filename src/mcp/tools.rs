@@ -10,10 +10,9 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::buildspec::load_buildspec_input;
 use crate::character::{
-    CharacterListReport, CharacterUseReport, ResolvedSpecTarget, SnapshotDiffOptions,
-    character_dir, diff_snapshots_with_supervisor, get_active_character, list_characters,
-    resolve_spec_target, set_active_character, show_character,
-    validate_slug as validate_character_slug,
+    CharacterUseReport, ResolvedSpecTarget, SnapshotDiffOptions, character_dir,
+    diff_snapshots_with_supervisor, list_characters_report, resolve_spec_target,
+    set_active_character, show_character, validate_slug as validate_character_slug,
 };
 use crate::config::WorkspacePaths;
 use crate::copilot::{
@@ -23,10 +22,10 @@ use crate::copilot::{
 };
 use crate::db::QueryOptions;
 use crate::doctor::run_doctor;
-use crate::eval::{EvalOptions, evaluate_with_supervisor};
+use crate::eval::{EvalOptions, evaluate_loaded_with_supervisor};
 use crate::export::{ExportOptions, StagingMode, run_export_with_resources};
 use crate::guardrails::{
-    AuditContext, AuditOptions, AuditReport, apply_requested_milestone_if_needed,
+    AuditContext, AuditOptions, AuditReport, AuditResources, apply_requested_milestone_if_needed,
     audit_spec_with_eval_and_context,
 };
 use crate::optimizer::{
@@ -77,43 +76,33 @@ pub enum ToolDispatchError {
 fn default_true() -> bool {
     true
 }
-
 fn default_radar_league() -> String {
     DEFAULT_LEAGUE.to_string()
 }
-
 fn default_radar_timeout_secs() -> u64 {
     10
 }
-
 fn default_doctor_boot_timeout_secs() -> u64 {
     20
 }
-
 fn default_limit_20() -> usize {
     20
 }
-
 fn default_max_bundle_cost() -> u32 {
     10
 }
-
 fn default_ws_max_rounds() -> usize {
     6
 }
-
 fn default_ws_max_branch_size() -> usize {
     6
 }
-
 fn default_anoint_top() -> usize {
     10
 }
-
 fn default_group_1() -> usize {
     1
 }
-
 fn default_supports_top() -> usize {
     25
 }
@@ -986,6 +975,8 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                         "poison",
                         "ignite",
                         "freeze",
+                        "shock",
+                        "electrocute",
                         "stun",
                         "mixed",
                         "unknown",
@@ -1333,12 +1324,18 @@ pub fn dispatch_tool(
                 weapon_set: args.weapon_set,
                 main_socket_group: args.main_socket_group,
             };
+            ctx.ensure_upstream()
+                .map_err(ToolDispatchError::ExecutionFailed)?;
             ctx.ensure_supervisor()
                 .map_err(ToolDispatchError::ExecutionFailed)?;
+            let loaded =
+                load_buildspec_input(&target.input, opts.milestone.as_deref(), Some(ctx.paths))
+                    .map_err(ToolDispatchError::ExecutionFailed)?;
             let report = ctx
-                .run_with_timeout(args.request_timeout_secs, |paths, cache| {
+                .run_with_timeout(args.request_timeout_secs, |_paths, cache| {
                     let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-                    evaluate_with_supervisor(paths, sup, &target.input, &opts)
+                    let upstream = &cache.upstream.as_ref().expect("upstream ensured").value;
+                    evaluate_loaded_with_supervisor(sup, &loaded, upstream, &opts)
                 })
                 .map_err(ToolDispatchError::ExecutionFailed)?;
             serialize_tool_report(&report)
@@ -1539,14 +1536,9 @@ pub fn dispatch_tool(
         }
         "character_list" => {
             let args: CharacterListToolArgs = parse_tool_args(name, args_value)?;
-            let active_slug =
-                get_active_character(ctx.paths).map_err(ToolDispatchError::ExecutionFailed)?;
-            let characters = list_characters(ctx.paths, args.include_archived)
+            let report = list_characters_report(ctx.paths, args.include_archived)
                 .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&CharacterListReport {
-                active_slug,
-                characters,
-            })
+            serialize_tool_report(&report)
         }
         "character_show" => {
             let args: CharacterShowToolArgs = parse_tool_args(name, args_value)?;
@@ -1590,7 +1582,7 @@ pub fn dispatch_tool(
             let report = ctx
                 .run_with_timeout(args.request_timeout_secs, |paths, cache| {
                     let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-                    let graph = cache.graph.as_ref().expect("graph ensured");
+                    let graph = cache.graph.as_deref().expect("graph ensured");
                     diff_snapshots_with_supervisor(paths, sup, graph, &opts)
                 })
                 .map_err(ToolDispatchError::ExecutionFailed)?;
@@ -1655,14 +1647,16 @@ fn execute_audit(
             skip_milestone_db_verify: false,
         };
         audit_spec_with_eval_and_context(
-            paths,
             r.sup,
-            r.graph,
-            r.db,
-            r.keys,
-            r.milestones,
-            r.guardrails,
-            r.starter_profiles,
+            AuditResources {
+                paths,
+                graph: r.graph,
+                db: r.db,
+                keys: r.keys,
+                milestones: r.milestones,
+                guardrails: r.guardrails,
+                starter_profiles: r.starter_profiles,
+            },
             loaded.source,
             loaded.format,
             &loaded.spec,
@@ -1945,8 +1939,8 @@ fn execute_supports(
     ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
         let sup = cache.supervisor.as_mut().expect("supervisor ensured");
         let db = &cache.default_db.as_ref().expect("default db ensured").db;
-        let keys = cache.keys.as_ref().expect("keys ensured");
-        let milestones = cache.milestones.as_ref().expect("milestones ensured");
+        let keys = &cache.keys.as_ref().expect("keys ensured").value;
+        let milestones = &cache.milestones.as_ref().expect("milestones ensured").value;
         supports_with_supervisor(
             paths,
             sup,
@@ -1987,8 +1981,8 @@ fn execute_sensitivity(
     let _ = ctx.ensure_milestones()?;
     ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
         let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-        let keys = cache.keys.as_ref().expect("keys ensured");
-        let milestones = cache.milestones.as_ref().expect("milestones ensured");
+        let keys = &cache.keys.as_ref().expect("keys ensured").value;
+        let milestones = &cache.milestones.as_ref().expect("milestones ensured").value;
         sensitivity_with_supervisor(
             paths,
             sup,

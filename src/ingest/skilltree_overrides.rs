@@ -6,11 +6,13 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::db::CoverageStatusCounts;
 
-use super::skilltree::{BasePassiveIndex, build_passive_tags, extract_clean_stats};
+use super::skilltree::BasePassiveIndex;
 use super::skilltree_schema::{
     LuaTreeAscendancy, LuaTreeClass, LuaTreeDump, SkilltreeAscendancy, SkilltreeExport,
+    build_passive_tags, compute_passive_mat_cols, extract_clean_stats,
 };
 use super::types::{IngestTally, PassiveCounts};
+use super::util::clean_skilltree_stat_text;
 
 struct OverrideWriter<'a, 'b, 'c> {
     ent: Statement<'a>,
@@ -87,9 +89,24 @@ impl<'a, 'b, 'c> OverrideWriter<'a, 'b, 'c> {
             ov_summary = Some(summary);
         }
 
+        let (rank_tier, flags) = compute_passive_mat_cols(&merged_obj, &clean_stats);
+        let ggg_id = merged_obj
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let asc_id_col = merged_obj
+            .get("ascendancyId")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let (cf, cp, cn) = ov_summary
+            .as_ref()
+            .map(|s| (s.full as i64, s.partial as i64, s.none as i64))
+            .unwrap_or((0, 0, 0));
         let payload = serde_json::to_string(&merged_obj)?;
-        self.ent
-            .execute(params!["passive", target_str, &ov_name, scope, &payload])?;
+        self.ent.execute(params![
+            "passive", target_str, &ov_name, scope, &payload, rank_tier, flags, ggg_id, "",
+            asc_id_col, cf, cp, cn
+        ])?;
         self.tally.record_entity("passive");
 
         let tags_asc = asc
@@ -147,7 +164,9 @@ pub(super) fn insert_overrides_and_ascendancies(
 
     let mut writer = OverrideWriter {
         ent: conn.prepare(
-            "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO entities \
+             (kind, id, name, scope, json, rank_tier, flags, pob_id, full_name, ascendancy_id, cov_full, cov_partial, cov_none) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?,
         cov: conn.prepare(
             "INSERT INTO coverage (kind, id, scope, line, status) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -301,7 +320,15 @@ pub(super) fn insert_overrides_and_ascendancies(
                 &asc.id,
                 asc_name,
                 &cls.name,
-                &payload
+                &payload,
+                0i64,
+                0i64,
+                "",
+                "",
+                &asc.id,
+                0i64,
+                0i64,
+                0i64
             ])?;
             writer.tally.record_entity("ascendancy");
 
@@ -346,6 +373,7 @@ fn merge_passive_override(
     if let Some((aid, aname)) = asc {
         merged.insert("ascendancyId".to_string(), json!(aid));
         merged.insert("ascendancy_name".to_string(), json!(aname));
+        merged.insert("ascendancy_class".to_string(), json!(class_name));
     }
 
     for (k, v) in ov_obj {
@@ -360,11 +388,11 @@ fn merge_passive_override(
 
     let clean_stats = extract_clean_stats(&merged);
     merged.insert("clean_stats".to_string(), json!(clean_stats));
-    let name = merged
-        .get("name")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
+    let raw_name = merged.get("name").and_then(JsonValue::as_str).unwrap_or("");
+    let name = clean_skilltree_stat_text(raw_name);
+    if name != raw_name {
+        merged.insert("name".to_string(), json!(&name));
+    }
 
     (merged, name, clean_stats)
 }

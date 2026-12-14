@@ -25,11 +25,11 @@ use poe2lab::copilot::{
 use poe2lab::db::{CoverageOverallStatus, summarize_coverage};
 use poe2lab::guardrails::types::{FindingSeverity, detect_staged_channel_dps_from_eval};
 use poe2lab::guardrails::{
-    AuditOptions, active_weapon_sets_for_spec, audit_spec_with_supervisor,
+    AuditOptions, AuditResources, active_weapon_sets_for_spec, audit_spec_with_supervisor,
     primary_skill_group_for_ws, run_pass4_survivability, run_pass5_resources_with_db,
     run_pass6_playability,
 };
-use poe2lab::optimizer::greedy::evaluate_outputs_objective;
+use poe2lab::optimizer::greedy::{ObjectiveOutputs, evaluate_outputs_objective};
 use poe2lab::optimizer::{
     AnointMetric, AnointOptions, GreedyFillConfig, SupportRankMetric, SupportRankOptions,
     apply_anoint_line_to_item_raw, compatible_supports_for_group, greedy_fill, propose_anoints,
@@ -376,6 +376,7 @@ fn build_item_granted_skill_spec(graph: &PassiveGraph) -> BuildSpec {
                 str: vec![55342],
                 dex: vec![44343],
                 int: Vec::new(),
+                other: Default::default(),
             },
             required: vec![42857],
             ..Default::default()
@@ -562,14 +563,16 @@ fn audit_with_shared_supervisor(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     audit_spec_with_supervisor(
-        &paths,
         &mut sup,
-        shared_graph(),
-        &db,
-        shared_keys(),
-        shared_milestones(),
-        shared_guardrails(),
-        shared_starter_profiles(),
+        AuditResources {
+            paths: &paths,
+            graph: shared_graph(),
+            db: &db,
+            keys: shared_keys(),
+            milestones: shared_milestones(),
+            guardrails: shared_guardrails(),
+            starter_profiles: shared_starter_profiles(),
+        },
         spec.meta.slug.clone(),
         InputFormat::BuildSpecToml,
         spec,
@@ -798,9 +801,11 @@ fn scenario_matrix_tier_a_equals_tier_c_across_all_eight_archetypes() {
         balanced,
         endgame_floors,
         keys,
-        &ci_life_cost_eval.outputs,
-        &ci_life_cost_eval.non_finite_outputs,
-        None,
+        ObjectiveOutputs {
+            outputs: &ci_life_cost_eval.outputs,
+            non_finite: &ci_life_cost_eval.non_finite_outputs,
+            minion_outputs: None,
+        },
         None,
         false,
     )
@@ -1695,6 +1700,7 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
         variant: None,
         variant_alts: Vec::new(),
         build_enabler: true,
+        mod_ranges: Default::default(),
     });
     pass3_enablers
         .items
@@ -1709,6 +1715,7 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
         variant: None,
         variant_alts: Vec::new(),
         build_enabler: true,
+        mod_ranges: Default::default(),
     });
     pass3_enablers
         .items

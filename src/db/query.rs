@@ -2,238 +2,18 @@ use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params, params_from_iter};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::db::query_extract::{build_entity_metadata, extract_entity_stats, extract_entity_tags};
-use crate::db::{CoverageRow, CoverageStatusCounts, EntityRow, IndexDb, VALID_ENTITY_KINDS};
-use crate::ingest::clean_skilltree_stat_text;
+use crate::db::{CoverageRow, EntityRow, IndexDb, VALID_ENTITY_KINDS};
+use crate::ingest::{clean_skilltree_stat_text, fold_diacritics_lower};
 
-/// Aggregate PoB2 model-coverage classification for an entity or variant.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum CoverageOverallStatus {
-    /// Every recorded stat line parsed fully (`full > 0 && partial == 0 && none == 0`).
-    Full,
-    /// Mix of parsed/partial/unparsed lines, or at least one partially parsed line.
-    Partial,
-    /// Zero lines parsed (`none > 0 && full == 0 && partial == 0`).
-    None,
-    /// Entity has no recorded stat lines in the `coverage` table.
-    NoLines,
-}
-
-impl CoverageOverallStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Partial => "partial",
-            Self::None => "none",
-            Self::NoLines => "no_lines",
-        }
-    }
-}
-
-/// Single line of PoB2 parse coverage recorded in `data/poe2.db`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CoverageLine {
-    pub line: String,
-    pub status: String,
-}
-
-impl From<CoverageRow> for CoverageLine {
-    fn from(row: CoverageRow) -> Self {
-        Self {
-            line: row.line,
-            status: row.status,
-        }
-    }
-}
-
-/// Computes overall coverage status and per-status counts from coverage rows.
-pub fn summarize_coverage(rows: &[CoverageRow]) -> (CoverageOverallStatus, CoverageStatusCounts) {
-    let mut counts = CoverageStatusCounts::default();
-    for row in rows {
-        match row.status.as_str() {
-            "full" => counts.full += 1,
-            "partial" => counts.partial += 1,
-            "none" => counts.none += 1,
-            _ => {}
-        }
-    }
-    let status = if counts.total() == 0 {
-        CoverageOverallStatus::NoLines
-    } else if counts.partial == 0 && counts.none == 0 {
-        CoverageOverallStatus::Full
-    } else if counts.full == 0 && counts.partial == 0 {
-        CoverageOverallStatus::None
-    } else {
-        CoverageOverallStatus::Partial
-    };
-    (status, counts)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryOptions {
-    pub kind: Option<String>,
-    pub scope: Option<String>,
-    pub limit: usize,
-}
-
-impl Default for QueryOptions {
-    fn default() -> Self {
-        Self {
-            kind: None,
-            scope: None,
-            limit: 20,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryResponse {
-    pub query: String,
-    pub fts_expr: String,
-    pub kind: Option<String>,
-    pub scope: Option<String>,
-    pub limit: usize,
-    pub total_returned: usize,
-    pub hits: Vec<QueryHit>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryHit {
-    pub kind: String,
-    pub id: String,
-    pub name: String,
-    pub scope: String,
-    pub score: f64,
-    pub tags: Vec<String>,
-    pub stats: Vec<String>,
-    pub coverage_status: CoverageOverallStatus,
-    pub coverage_counts: CoverageStatusCounts,
-    pub coverage_lines: Vec<CoverageLine>,
-    pub metadata: JsonValue,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResolvedClassScope {
-    pub requested: String,
-    pub class_name: String,
-    pub ascendancy_id: Option<String>,
-    pub ascendancy_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NodeFlags {
-    pub is_notable: bool,
-    pub is_keystone: bool,
-    pub is_jewel_socket: bool,
-    pub is_mastery: bool,
-    pub is_generic_attribute: bool,
-    pub is_blighted: bool,
-    pub is_free: bool,
-    pub is_multiple_choice: bool,
-    pub is_multiple_choice_option: bool,
-    pub is_multiple_choice_variant: bool,
-    pub is_class_start: bool,
-    pub is_ascendancy_start: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NodeCoverageFlags {
-    pub unknown: bool,
-    pub extra: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct OverrideBaseInfo {
-    pub base_name: String,
-    pub base_stats: Vec<String>,
-    pub override_skill: Option<u32>,
-    pub scope_kind: Option<String>,
-    pub scope_class: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NodeOverrideSummary {
-    pub scope: String,
-    pub scope_kind: Option<String>,
-    pub name: String,
-    pub stats: Vec<String>,
-    pub override_skill: Option<u32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NodeNeighbor {
-    pub node_id: u32,
-    pub name: String,
-    pub passive_kind: String,
-    pub scope: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UnlockRequirementNode {
-    pub id: u32,
-    pub name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UnlockConstraintInfo {
-    pub ascendancy: Option<String>,
-    pub required_nodes: Vec<UnlockRequirementNode>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NodeVariantInfo {
-    pub effect_id: u32,
-    pub granted_skill_name: Option<String>,
-    pub stats: Vec<String>,
-    pub coverage_status: CoverageOverallStatus,
-    pub coverage_counts: CoverageStatusCounts,
-    pub coverage_lines: Vec<CoverageLine>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NodeMatchRef {
-    pub node_id: u32,
-    pub name: String,
-    pub scope: String,
-    pub passive_kind: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NodeInspection {
-    pub node_id: u32,
-    pub ggg_id: String,
-    pub name: String,
-    pub passive_kind: String,
-    pub requested_class: Option<String>,
-    pub resolved_class: Option<ResolvedClassScope>,
-    pub resolved_scope: String,
-    pub override_applied: bool,
-    pub base_node: Option<OverrideBaseInfo>,
-    pub available_overrides: Vec<NodeOverrideSummary>,
-    pub ascendancy_id: Option<String>,
-    pub ascendancy_name: Option<String>,
-    pub ascendancy_class: Option<String>,
-    pub flags: NodeFlags,
-    pub stats: Vec<String>,
-    pub raw_stats: Vec<String>,
-    pub granted_passive_points: Option<i64>,
-    pub passive_points_granted: Option<i64>,
-    pub weapon_passive_points_granted: Option<i64>,
-    pub multiple_choice_parent: Option<u32>,
-    pub neighbors: Vec<NodeNeighbor>,
-    pub unlock_constraint: Option<UnlockConstraintInfo>,
-    pub anoint_recipe: Vec<String>,
-    pub variants: Vec<NodeVariantInfo>,
-    pub coverage_status: CoverageOverallStatus,
-    pub coverage_flags: NodeCoverageFlags,
-    pub coverage_counts: CoverageStatusCounts,
-    pub coverage_lines: Vec<CoverageLine>,
-    pub other_matches: Vec<NodeMatchRef>,
-}
+pub use crate::db::query_types::{
+    CoverageLine, CoverageOverallStatus, NodeCoverageFlags, NodeFlags, NodeInspection,
+    NodeMatchRef, NodeNeighbor, NodeOverrideSummary, NodeVariantInfo, OverrideBaseInfo, QueryHit,
+    QueryOptions, QueryResponse, ResolvedClassScope, UnlockConstraintInfo, UnlockRequirementNode,
+    summarize_coverage,
+};
 
 /// Validates and normalizes an optional `--kind` filter against [`VALID_ENTITY_KINDS`].
 pub fn normalize_entity_kind(kind: &str) -> Result<String> {
@@ -352,22 +132,9 @@ pub fn build_fts5_match_expr(raw: &str) -> Result<String> {
     Ok(out.join(" "))
 }
 
-const STATLESS_MASTERY_PASSIVE_SQL: &str = "\
-    (e.kind = 'passive' \
-     AND json_extract(e.json, '$.isMastery') = 1 \
-     AND CASE WHEN json_type(e.json, '$.stats') = 'array' THEN json_array_length(e.json, '$.stats') ELSE 0 END = 0 \
-     AND CASE WHEN json_type(e.json, '$.clean_stats') = 'array' THEN json_array_length(e.json, '$.clean_stats') ELSE 0 END = 0 \
-     AND CASE WHEN json_type(e.json, '$.variantEffects') = 'array' THEN json_array_length(e.json, '$.variantEffects') ELSE 0 END = 0)";
+const STATLESS_MASTERY_PASSIVE_SQL: &str = "(e.kind = 'passive' AND (e.flags & 8) != 0)";
 
-const ENTITY_RANK_TIER_SQL: &str = "\
-    CASE \
-      WHEN e.kind IN ('gem', 'support', 'unique', 'ascendancy') THEN 0 \
-      WHEN e.kind = 'passive' \
-           AND (json_extract(e.json, '$.isKeystone') = 1 \
-                OR json_extract(e.json, '$.isNotable') = 1) THEN 0 \
-      WHEN e.kind != 'passive' THEN 1 \
-      ELSE 2 \
-    END";
+const ENTITY_RANK_BOOST_SQL: &str = "CASE e.rank_tier WHEN 0 THEN 6.0 WHEN 1 THEN 2.0 ELSE 0.0 END";
 
 fn query_mentions_mastery(text: &str) -> bool {
     text.to_ascii_lowercase().contains("mastery")
@@ -405,8 +172,9 @@ impl IndexDb {
         let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
 
         {
-            let mut sql =
-                String::from("SELECT kind, id, name, scope, json FROM entities WHERE id = ?1");
+            let mut sql = String::from(
+                "SELECT kind, id, name, scope, json FROM entities WHERE id = ?1 COLLATE NOCASE",
+            );
             let mut bind: Vec<rusqlite::types::Value> =
                 vec![rusqlite::types::Value::Text(query_trimmed.to_string())];
             if let Some(ref k) = kind {
@@ -492,8 +260,8 @@ impl IndexDb {
             }
             sql.push_str(&format!(
                 "CASE WHEN e.name = ?{exact_name_idx} COLLATE NOCASE THEN 0 ELSE 1 END ASC, \
-                 {ENTITY_RANK_TIER_SQL} ASC, \
-                 score DESC, \
+                 (score + {ENTITY_RANK_BOOST_SQL}) DESC, \
+                 e.rank_tier ASC, \
                  CASE WHEN e.scope = '' THEN 0 ELSE 1 END ASC, \
                  e.kind ASC, \
                  e.id ASC, \
@@ -959,7 +727,7 @@ impl IndexDb {
             "SELECT kind, id, name, scope, json FROM entities \
              WHERE kind = 'passive' AND name = ?1 COLLATE NOCASE",
         )?;
-        let raw_matches: Vec<EntityRow> = stmt
+        let mut raw_matches: Vec<EntityRow> = stmt
             .query_map(params![name_query], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -981,6 +749,35 @@ impl IndexDb {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+
+        if raw_matches.is_empty() {
+            let folded = fold_diacritics_lower(name_query);
+            let mut scan = self.connection().prepare_cached(
+                "SELECT kind, id, name, scope, json FROM entities WHERE kind = 'passive'",
+            )?;
+            let rows = scan.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (kind, id, name, scope, json_str) = row?;
+                if fold_diacritics_lower(&name) == folded {
+                    let json: JsonValue = serde_json::from_str(&json_str)?;
+                    raw_matches.push(EntityRow {
+                        kind,
+                        id,
+                        name,
+                        scope,
+                        json,
+                    });
+                }
+            }
+        }
 
         if let Some(cs) = class_scope {
             let base_asc_id = cs
@@ -1212,11 +1009,8 @@ impl IndexDb {
             return Ok(None);
         };
         let ascendancy = json_str(uc, "ascendancy").map(ToString::to_string);
-        let mut required_nodes = Vec::new();
+        let mut req_ids: Vec<u32> = Vec::new();
         if let Some(arr) = uc.get("nodes").and_then(JsonValue::as_array) {
-            let mut stmt = self.connection().prepare_cached(
-                "SELECT name FROM entities WHERE kind = 'passive' AND id = ?1 AND scope = ''",
-            )?;
             for val in arr {
                 let req_id = match val {
                     JsonValue::Number(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()),
@@ -1224,13 +1018,60 @@ impl IndexDb {
                     _ => None,
                 };
                 if let Some(rid) = req_id {
-                    let name: Option<String> = stmt
-                        .query_row(params![rid.to_string()], |r| r.get(0))
-                        .optional()?;
-                    required_nodes.push(UnlockRequirementNode { id: rid, name });
+                    req_ids.push(rid);
                 }
             }
         }
+        let mut names_by_id: HashMap<u32, String> = HashMap::with_capacity(req_ids.len());
+        if !req_ids.is_empty() {
+            let fetched = self.fetch_passive_rows_batch(&req_ids, &[""])?;
+            for ((nid, _), row) in fetched {
+                names_by_id.insert(nid, row.name);
+            }
+            let missing: Vec<u32> = req_ids
+                .iter()
+                .copied()
+                .filter(|id| !names_by_id.contains_key(id))
+                .collect();
+            if !missing.is_empty() {
+                let mut vstmt = self.connection().prepare_cached(
+                    "SELECT name, json FROM entities \
+                     WHERE kind = 'passive' AND scope = '' AND json LIKE '%\"variantEffects\"%'",
+                )?;
+                let vrows = vstmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                for row in vrows {
+                    let (parent_name, json_str) = row?;
+                    if let Ok(val) = serde_json::from_str::<JsonValue>(&json_str)
+                        && let Some(veffs) = val.get("variantEffects").and_then(JsonValue::as_array)
+                    {
+                        for eff in veffs {
+                            if let Some(eid) = eff
+                                .get("effect")
+                                .and_then(JsonValue::as_u64)
+                                .and_then(|x| u32::try_from(x).ok())
+                                && missing.contains(&eid)
+                            {
+                                let vname = eff
+                                    .get("variant_name")
+                                    .and_then(JsonValue::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| parent_name.clone());
+                                names_by_id.insert(eid, vname);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let required_nodes = req_ids
+            .into_iter()
+            .map(|id| UnlockRequirementNode {
+                name: names_by_id.get(&id).cloned(),
+                id,
+            })
+            .collect();
         Ok(Some(UnlockConstraintInfo {
             ascendancy,
             required_nodes,
@@ -1540,17 +1381,14 @@ mod tests {
             build_fts5_match_expr("poison OR bleed*").unwrap(),
             r#""poison" OR "bleed"*"#
         );
-        // Leading/trailing/duplicate operators are stripped safely.
         assert_eq!(
             build_fts5_match_expr("OR poison OR OR bleed AND").unwrap(),
             r#""poison" OR "bleed""#
         );
-        // Lowercase "or" is treated as a literal term, not an operator.
         assert_eq!(
             build_fts5_match_expr("Rare or Unique").unwrap(),
             r#""Rare" "or" "Unique""#
         );
-        // Pure punctuation or empty fails cleanly.
         assert!(build_fts5_match_expr("   ").is_err());
         assert!(build_fts5_match_expr("+ - : /").is_err());
     }

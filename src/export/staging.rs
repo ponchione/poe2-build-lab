@@ -185,16 +185,19 @@ fn build_unified_level_interval_artifact(
 
     let mut intervals: Vec<[u8; 2]> = Vec::with_capacity(ordered_stages.len());
     let mut prev_end = 0u8;
+    let total_stages = ordered_stages.len();
     for (i, st) in ordered_stages.iter().enumerate() {
+        let remaining_after = (total_stages - 1 - i) as u8;
         let start = if i == 0 {
             1
         } else {
             prev_end.saturating_add(1).min(100)
         };
-        let end = if i + 1 == ordered_stages.len() {
+        let end = if i + 1 == total_stages {
             100
         } else {
-            st.level.max(start).min(100)
+            let cap = 100u8.saturating_sub(remaining_after).max(start);
+            st.level.max(start).min(cap)
         };
         intervals.push([start, end]);
         prev_end = end;
@@ -229,7 +232,7 @@ fn build_unified_level_interval_artifact(
 
     let mut unified_passives: Vec<BuildPassiveEntry> = Vec::new();
     for ((id, ws), appearances) in passive_timelines {
-        for (lo, hi, additional_text) in contiguous_stage_runs(&appearances) {
+        for (lo, hi, additional_text) in contiguous_stage_runs(&appearances, true) {
             unified_passives.push(BuildPassiveEntry::Object(BuildPassive {
                 id: id.clone(),
                 level_interval: Some([intervals[lo][0], intervals[hi][1]]),
@@ -244,12 +247,10 @@ fn build_unified_level_interval_artifact(
     let mut unified_slots: Vec<BuildInventorySlot> = Vec::new();
     for (idx, stage_build, _) in &per_stage {
         let interval = intervals[*idx];
-        if let Some(slots) = &stage_build.inventory_slots {
-            for slot in slots {
-                let mut cloned = slot.clone();
-                cloned.level_interval = Some(interval);
-                unified_slots.push(cloned);
-            }
+        for slot in stage_build.inventory_slots.as_deref().unwrap_or(&[]) {
+            let mut cloned = slot.clone();
+            cloned.level_interval = Some(interval);
+            unified_slots.push(cloned);
         }
     }
 
@@ -314,13 +315,12 @@ fn build_unified_skills(
         for (group_pos, entry) in skills.iter().enumerate() {
             let sid = entry.id().to_string();
             let occ = {
-                let count = skill_occ.entry(sid.clone()).or_insert(0);
-                let cur = *count;
-                *count += 1;
+                let c = skill_occ.entry(sid.clone()).or_insert(0);
+                let cur = *c;
+                *c += 1;
                 cur
             };
             let skill_text = entry.as_object().and_then(|s| s.additional_text.clone());
-
             let tl = timelines
                 .entry((sid, occ))
                 .or_insert_with(|| UnifiedSkillTimeline {
@@ -331,15 +331,14 @@ fn build_unified_skills(
             if tl.appearances.last().is_none_or(|(s, _)| *s != *stage_idx) {
                 tl.appearances.push((*stage_idx, skill_text));
             }
-
             if let Some(sups) = entry.as_object().and_then(|s| s.support_skills.as_deref()) {
                 let mut sup_occ_map: HashMap<String, usize> = HashMap::new();
                 for (sup_pos, sup) in sups.iter().enumerate() {
                     let sup_id = sup.id().to_string();
                     let sup_occ = {
-                        let count = sup_occ_map.entry(sup_id.clone()).or_insert(0);
-                        let cur = *count;
-                        *count += 1;
+                        let c = sup_occ_map.entry(sup_id.clone()).or_insert(0);
+                        let cur = *c;
+                        *c += 1;
                         cur
                     };
                     let stl = tl.supports.entry((sup_id, sup_occ)).or_insert_with(|| {
@@ -367,7 +366,7 @@ fn build_unified_skills(
             tl.supports.into_iter().collect();
         ordered_sups.sort_by_key(|(_, stl)| stl.first_seen);
 
-        for (lo, hi, additional_text) in contiguous_stage_runs(&tl.appearances) {
+        for (lo, hi, additional_text) in contiguous_stage_runs(&tl.appearances, false) {
             let mut support_entries = Vec::new();
             for ((sup_id, _), stl) in &ordered_sups {
                 let in_span: Vec<StageAppearance> = stl
@@ -376,7 +375,7 @@ fn build_unified_skills(
                     .filter(|(s, _)| *s >= lo && *s <= hi)
                     .cloned()
                     .collect();
-                for (slo, shi, sup_text) in contiguous_stage_runs(&in_span) {
+                for (slo, shi, sup_text) in contiguous_stage_runs(&in_span, false) {
                     support_entries.push(BuildSupportEntry::Object(BuildSupport {
                         id: sup_id.clone(),
                         level_interval: Some([intervals[slo][0], intervals[shi][1]]),
@@ -389,11 +388,7 @@ fn build_unified_skills(
                 id: sid.clone(),
                 level_interval: Some([intervals[lo][0], intervals[hi][1]]),
                 additional_text,
-                support_skills: if support_entries.is_empty() {
-                    None
-                } else {
-                    Some(support_entries)
-                },
+                support_skills: (!support_entries.is_empty()).then_some(support_entries),
             }));
         }
     }
@@ -401,11 +396,15 @@ fn build_unified_skills(
     out
 }
 
-fn contiguous_stage_runs(appearances: &[StageAppearance]) -> Vec<StageRun> {
+fn contiguous_stage_runs(
+    appearances: &[StageAppearance],
+    split_on_text_change: bool,
+) -> Vec<StageRun> {
     let mut runs: Vec<(usize, usize, Option<String>)> = Vec::new();
     for (stage_idx, text) in appearances {
         if let Some((_lo, hi, cur_text)) = runs.last_mut()
             && *stage_idx == *hi + 1
+            && (!split_on_text_change || cur_text == text)
         {
             *hi = *stage_idx;
             if text.is_some() {

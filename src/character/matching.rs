@@ -1,6 +1,6 @@
 use crate::buildspec::{ASCENDANCIES_1_0, lookup_ascendancy, lookup_ascendancy_by_name};
 
-use super::store::CharacterSummary;
+use super::store::{CharacterProfile, CharacterSummary};
 
 /// Match a live `Client.txt` game event to a non-archived character profile.
 ///
@@ -31,6 +31,38 @@ pub fn match_character_for_game_event<'a>(
     chars.iter().find(|c| {
         !c.archived
             && c.active
+            && c.in_game_name
+                .as_deref()
+                .is_none_or(|bound| bound.trim().is_empty())
+            && class_matches_character(&c.class, c.ascendancy.as_deref(), event_class)
+    })
+}
+
+/// Match a live `Client.txt` game event against lightweight [`CharacterProfile`] records
+/// without scanning per-character JSONL logs.
+pub fn match_profile_for_game_event<'a>(
+    active_slug: Option<&str>,
+    profiles: &'a [CharacterProfile],
+    character_name: &str,
+    class_name: Option<&str>,
+) -> Option<&'a CharacterProfile> {
+    let ign = character_name.trim();
+    if ign.is_empty() {
+        return None;
+    }
+    if let Some(matched) = profiles.iter().find(|c| {
+        !c.archived
+            && c.in_game_name
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|bound| !bound.is_empty() && bound.eq_ignore_ascii_case(ign))
+    }) {
+        return Some(matched);
+    }
+    let event_class = class_name.map(str::trim).filter(|s| !s.is_empty())?;
+    profiles.iter().find(|c| {
+        !c.archived
+            && active_slug == Some(c.slug.as_str())
             && c.in_game_name
                 .as_deref()
                 .is_none_or(|bound| bound.trim().is_empty())

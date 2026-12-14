@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
@@ -6,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{BuildSpec, ItemSpec, MilestoneContext};
 
 use super::graph::{AscendancyTreeInfo, PassiveGraph, PassiveNode, VariantRequirement};
+use super::item_effects::{ParsedItemTreeEffects, parse_item_tree_effects};
 
 /// Machine-readable violation codes emitted by [`validate_tree`] for all 8 §6.4 legality rules
 /// plus structural/identity pre-checks.
@@ -335,12 +335,13 @@ fn infer_from_tree_internal<'a>(
         &ctx,
         parsed_cache,
         &mut queue,
-        &reachable_asc,
-        &entwined_radii,
+        &RadiusFixpointOpts {
+            reachable_asc: &reachable_asc,
+            entwined_radii: &entwined_radii,
+            has_self_dep: has_set0_self_dep,
+        },
         &mut main_roots_idx,
         Some(&mut grants.alternate_class_start_nodes),
-        has_set0_self_dep,
-        true,
         |idx, cur| {
             alloc_mode[idx as usize] == 0
                 && is_main_non_start(graph, idx)
@@ -417,7 +418,6 @@ fn infer_from_tree_internal<'a>(
     let can_reuse_for_validate = !has_conflict
         && !has_global_in_ws
         && !has_set0_constraints
-        && (spec.tree.jewels.is_empty() || radius_allocatable.members.is_empty())
         && grants.alternate_class_start_nodes.len() == roots_before_post_grants;
 
     (
@@ -826,7 +826,7 @@ fn validate_tree_with_context<'a>(
     for (&nid, &mode) in &valid_alloc {
         let idx = graph.node_idx(nid).expect("validated node");
         valid_alloc_mode[idx as usize] = mode;
-        let node = graph.node_by_idx(idx);
+        let node = ctx.resolve(nid).unwrap_or_else(|| graph.node_by_idx(idx));
         if mode > 0 && node.is_global_only() {
             let kind = if node.is_keystone {
                 "keystone"
@@ -930,12 +930,13 @@ fn validate_tree_with_context<'a>(
             &ctx,
             parsed_cache,
             &mut queue,
-            &asc_strict,
-            &entwined_radii,
+            &RadiusFixpointOpts {
+                reachable_asc: &asc_strict,
+                entwined_radii: &entwined_radii,
+                has_self_dep: false,
+            },
             &mut main_roots_idx,
             None,
-            false,
-            false,
             |idx, _| valid_alloc_mode[idx as usize] == 0 && is_main_non_start(graph, idx),
         );
         owned_state.insert(InferredMainState {
@@ -1232,10 +1233,12 @@ fn validate_tree_with_context<'a>(
 
     let mut attr_choices: BTreeMap<u32, &'static str> = BTreeMap::new();
     let mut conflicting_attrs: BTreeMap<u32, Vec<&'static str>> = BTreeMap::new();
+    let other_attr_ids: Vec<u32> = spec.tree.attributes.other.keys().copied().collect();
     for (attr_name, list) in [
-        ("Strength", &spec.tree.attributes.str),
-        ("Dexterity", &spec.tree.attributes.dex),
-        ("Intelligence", &spec.tree.attributes.int),
+        ("Strength", spec.tree.attributes.str.as_slice()),
+        ("Dexterity", spec.tree.attributes.dex.as_slice()),
+        ("Intelligence", spec.tree.attributes.int.as_slice()),
+        ("Other", other_attr_ids.as_slice()),
     ] {
         let mut seen_here = BTreeSet::new();
         for &nid in list {
@@ -1388,17 +1391,20 @@ fn validate_tree_with_context<'a>(
     } else {
         BTreeSet::new()
     };
+    let mut jewel_limits: HashMap<String, u32> = HashMap::new();
     for (&sid, item_key) in &spec.tree.jewels {
         let item_opt = items_by_key.get(item_key.as_str()).copied();
         if item_opt.is_none() {
-            let m = format!(
-                "jewel socket {sid} references unknown item key '{item_key}' not found in spec.items"
+            push(
+                0,
+                VC::InvalidJewelSocket,
+                vec![sid],
+                format!(
+                    "jewel socket {sid} references unknown item key '{item_key}' not found in spec.items"
+                ),
             );
-            push(0, VC::InvalidJewelSocket, vec![sid], m);
         }
-        let is_uniq = |c: &mut ParsedItemCache<'a>| {
-            item_opt.is_some_and(|it| get_or_parse_item(c, it).is_unique_or_relic)
-        };
+        let parsed = item_opt.map(|it| get_or_parse_item(parsed_cache, it).clone());
         let nm = || rname(sid);
         let jerr: Option<(u8, String)> = match graph.node(sid) {
             None => Some((
@@ -1412,6 +1418,13 @@ fn validate_tree_with_context<'a>(
                     nm()
                 ),
             )),
+            Some(_) if parsed.as_ref().is_some_and(|p| !p.is_jewel_base) => Some((
+                0,
+                format!(
+                    "item '{item_key}' is not a jewel and cannot be socketed in jewel socket {sid} ('{}')",
+                    nm()
+                ),
+            )),
             Some(n) if n.is_blighted => {
                 if !granted_blighted.contains(&sid) {
                     Some((
@@ -1421,7 +1434,9 @@ fn validate_tree_with_context<'a>(
                             nm()
                         ),
                     ))
-                } else if n.is_sinister_socket() && is_uniq(parsed_cache) {
+                } else if n.is_sinister_socket()
+                    && parsed.as_ref().is_some_and(|p| p.is_unique_or_relic)
+                {
                     Some((
                         8,
                         format!(
@@ -1440,17 +1455,45 @@ fn validate_tree_with_context<'a>(
                     nm()
                 ),
             )),
-            Some(n) if n.is_contain_jewel_socket() && is_uniq(parsed_cache) => Some((
-                0,
-                format!(
-                    "unique/relic jewel '{item_key}' cannot be socketed in ascendancy jewel socket {sid} ('{}')",
-                    nm()
-                ),
-            )),
+            Some(n)
+                if n.is_contain_jewel_socket()
+                    && parsed
+                        .as_ref()
+                        .is_some_and(|p| p.is_unique_or_relic || p.is_non_basic_jewel) =>
+            {
+                Some((
+                    0,
+                    format!(
+                        "only basic non-unique jewels can be socketed in ascendancy jewel socket {sid} ('{}'), got '{item_key}'",
+                        nm()
+                    ),
+                ))
+            }
             Some(_) => None,
         };
         if let Some((rule, m)) = jerr {
             push(rule, VC::InvalidJewelSocket, vec![sid], m);
+        } else if let Some(p) = parsed.as_ref()
+            && let Some(limit) = p.limit
+        {
+            let key = if p.is_historic {
+                "historic".to_string()
+            } else {
+                p.title.trim().to_ascii_lowercase()
+            };
+            let count = jewel_limits.entry(key).or_insert(0);
+            *count += 1;
+            if *count > limit {
+                push(
+                    0,
+                    VC::InvalidJewelSocket,
+                    vec![sid],
+                    format!(
+                        "jewel '{item_key}' in socket {sid} ('{}') exceeds its 'Limited to: {limit}' cap",
+                        nm()
+                    ),
+                );
+            }
         }
     }
     drop(push);
@@ -1496,17 +1539,19 @@ fn build_main_roots(
     roots
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_set0_radius_fixpoint<'a>(
+struct RadiusFixpointOpts<'a> {
+    reachable_asc: &'a DenseSet,
+    entwined_radii: &'a [usize],
+    has_self_dep: bool,
+}
+
+fn run_set0_radius_fixpoint<'a, 'b>(
     ctx: &TreeCtx<'a>,
     parsed_cache: &mut ParsedItemCache<'a>,
     queue: &mut VecDeque<u16>,
-    reachable_asc: &DenseSet,
-    entwined_radii: &[usize],
+    opts: &RadiusFixpointOpts<'b>,
     main_roots_idx: &mut Vec<u16>,
     mut alt_start_grants: Option<&mut BTreeSet<u32>>,
-    has_self_dep: bool,
-    jewel_uses_active: bool,
     set0_ok: impl Fn(u16, &DenseSet) -> bool,
 ) -> (DenseSet, DenseSet, DenseSet) {
     let graph = ctx.graph;
@@ -1530,7 +1575,7 @@ fn run_set0_radius_fixpoint<'a>(
     for _ in 0..8 {
         let (prev_roots, prev_rad) = (main_roots_idx.len(), radius.members.len());
         next.copy_from(&active);
-        for _ in 0..if has_self_dep { 8 } else { 1 } {
+        for _ in 0..if opts.has_self_dep { 8 } else { 1 } {
             combined.bfs_into(graph, main_roots_idx, queue, |idx| set0_ok(idx, &next));
             bfs.copy_from(&combined);
             for &idx in &radius.members {
@@ -1538,17 +1583,16 @@ fn run_set0_radius_fixpoint<'a>(
                     combined.insert(idx);
                 }
             }
-            let done = !has_self_dep || combined.members.len() == next.members.len();
+            let done = !opts.has_self_dep || combined.members.len() == next.members.len();
             std::mem::swap(&mut next, &mut combined);
             if done {
                 break;
             }
         }
         std::mem::swap(&mut active, &mut next);
-        let jewel_set0 = if jewel_uses_active { &active } else { &bfs };
         if !ctx.spec.tree.jewels.is_empty() {
             for (socket_id, item_key) in
-                collect_active_socketed_jewels_dense(ctx, parsed_cache, jewel_set0, reachable_asc)
+                collect_active_socketed_jewels_dense(ctx, parsed_cache, &active, opts.reachable_asc)
             {
                 let Some(parsed) = parsed_cache.get(item_key) else {
                     continue;
@@ -1586,7 +1630,7 @@ fn run_set0_radius_fixpoint<'a>(
                 }
             }
         }
-        let mut keystone_radii = entwined_radii.to_vec();
+        let mut keystone_radii = opts.entwined_radii.to_vec();
         for &idx in &active.members {
             if let Some(node) = ctx.resolve(graph.node_by_idx(idx).skill_id) {
                 push_entwined_radius(&mut keystone_radii, node);
@@ -1625,34 +1669,40 @@ fn get_or_parse_item<'a, 'b>(
 }
 
 struct DenseSet {
-    bits: Vec<bool>,
+    bits: Vec<u64>,
     members: Vec<u16>,
 }
 
 impl DenseSet {
     fn new(n: usize) -> Self {
         Self {
-            bits: vec![false; n],
+            bits: vec![0u64; n.div_ceil(64)],
             members: Vec::new(),
         }
     }
     #[inline]
     fn contains(&self, idx: u16) -> bool {
-        self.bits.get(idx as usize).copied().unwrap_or(false)
+        let i = idx as usize;
+        self.bits
+            .get(i >> 6)
+            .is_some_and(|w| (w & (1u64 << (i & 63))) != 0)
     }
     #[inline]
     fn insert(&mut self, idx: u16) -> bool {
-        let slot = &mut self.bits[idx as usize];
-        if *slot {
+        let i = idx as usize;
+        let mask = 1u64 << (i & 63);
+        let word = &mut self.bits[i >> 6];
+        if (*word & mask) != 0 {
             return false;
         }
-        *slot = true;
+        *word |= mask;
         self.members.push(idx);
         true
     }
     fn clear(&mut self) {
         for &idx in &self.members {
-            self.bits[idx as usize] = false;
+            let i = idx as usize;
+            self.bits[i >> 6] &= !(1u64 << (i & 63));
         }
         self.members.clear();
     }
@@ -1678,9 +1728,8 @@ impl DenseSet {
         }
         while let Some(curr) = q.pop_front() {
             for &nbr in g.neighbor_indices(curr) {
-                if !self.bits[nbr as usize] && ok(nbr) {
-                    self.bits[nbr as usize] = true;
-                    self.members.push(nbr);
+                if !self.contains(nbr) && ok(nbr) {
+                    self.insert(nbr);
                     q.push_back(nbr);
                 }
             }
@@ -1694,20 +1743,6 @@ fn weapon_set_label(mode: u8) -> String {
     } else {
         format!("Weapon Set {mode}")
     }
-}
-
-#[derive(Debug, Clone, Default)]
-struct ParsedItemTreeEffects {
-    title: String,
-    is_unique_or_relic: bool,
-    limit: Option<u32>,
-    is_historic: bool,
-    radius_index: Option<usize>,
-    intuitive_leap_like: bool,
-    from_nothing_keystones: Vec<String>,
-    alternate_class_starts: Vec<String>,
-    voices_sinister_sockets: usize,
-    allocated_passive_names: Vec<String>,
 }
 
 fn compute_reachable_asc_strict_dense(
@@ -1817,30 +1852,8 @@ fn collect_active_socketed_jewels_dense<'a>(
 ) -> Vec<(u32, &'a str)> {
     let mut out = Vec::new();
     let mut jewel_limits: HashMap<String, u32> = HashMap::new();
-    for (&socket_id, item_key) in &ctx.spec.tree.jewels {
-        let Some(sidx) = ctx.graph.node_idx(socket_id) else {
-            continue;
-        };
-        let snode = ctx.graph.node_by_idx(sidx);
-        let contain = snode.is_contain_jewel_socket();
-        if !snode.is_jewel_socket
-            || snode.is_blighted
-            || !(if contain {
-                reachable_asc
-            } else {
-                reachable_set0
-            })
-            .contains(sidx)
-        {
-            continue;
-        }
-        let Some(item) = ctx.items_by_key.get(item_key.as_str()).copied() else {
-            continue;
-        };
-        let parsed = get_or_parse_item(parsed_cache, item);
-        if contain && parsed.is_unique_or_relic {
-            continue;
-        }
+    let mut blighted_candidates: Vec<(u32, &'a ItemSpec, bool)> = Vec::new();
+    let mut accept_limit = |parsed: &ParsedItemTreeEffects| -> bool {
         if let Some(limit) = parsed.limit {
             let key = if parsed.is_historic {
                 "historic".to_string()
@@ -1849,20 +1862,68 @@ fn collect_active_socketed_jewels_dense<'a>(
             };
             let count = jewel_limits.entry(key).or_insert(0);
             if *count >= limit {
-                continue;
+                return false;
             }
             *count += 1;
         }
-        out.push((socket_id, item.key.as_str()));
+        true
+    };
+    for (&socket_id, item_key) in &ctx.spec.tree.jewels {
+        let Some(sidx) = ctx.graph.node_idx(socket_id) else {
+            continue;
+        };
+        let snode = ctx.graph.node_by_idx(sidx);
+        let Some(item) = snode
+            .is_jewel_socket
+            .then(|| ctx.items_by_key.get(item_key.as_str()).copied())
+            .flatten()
+        else {
+            continue;
+        };
+        if snode.is_blighted {
+            blighted_candidates.push((socket_id, item, snode.is_sinister_socket()));
+            continue;
+        }
+        let contain = snode.is_contain_jewel_socket();
+        if !(if contain {
+            reachable_asc
+        } else {
+            reachable_set0
+        })
+        .contains(sidx)
+        {
+            continue;
+        }
+        let parsed = get_or_parse_item(parsed_cache, item);
+        if parsed.is_jewel_base
+            && !(contain && (parsed.is_unique_or_relic || parsed.is_non_basic_jewel))
+            && accept_limit(parsed)
+        {
+            out.push((socket_id, item.key.as_str()));
+        }
+    }
+    if !blighted_candidates.is_empty() {
+        let granted = collect_granted_blighted_from_sources(ctx, parsed_cache, &out);
+        for (socket_id, item, is_sinister) in blighted_candidates {
+            if !granted.contains(&socket_id) {
+                continue;
+            }
+            let parsed = get_or_parse_item(parsed_cache, item);
+            if parsed.is_jewel_base
+                && !(is_sinister && parsed.is_unique_or_relic)
+                && accept_limit(parsed)
+            {
+                out.push((socket_id, item.key.as_str()));
+            }
+        }
     }
     out
 }
 
-fn collect_granted_blighted_sockets_dense<'a>(
+fn collect_granted_blighted_from_sources<'a>(
     ctx: &TreeCtx<'a>,
     parsed_cache: &mut ParsedItemCache<'a>,
-    reachable_set0: &DenseSet,
-    reachable_asc: &DenseSet,
+    active_non_blighted: &[(u32, &'a str)],
 ) -> BTreeSet<u32> {
     let mut granted = BTreeSet::new();
     let mut apply = |parsed: &ParsedItemTreeEffects| {
@@ -1883,9 +1944,7 @@ fn collect_granted_blighted_sockets_dense<'a>(
             apply(get_or_parse_item(parsed_cache, item));
         }
     }
-    for (_, key) in
-        collect_active_socketed_jewels_dense(ctx, parsed_cache, reachable_set0, reachable_asc)
-    {
+    for (_, key) in active_non_blighted {
         if let Some(parsed) = parsed_cache.get(key) {
             apply(parsed);
         }
@@ -1893,211 +1952,15 @@ fn collect_granted_blighted_sockets_dense<'a>(
     granted
 }
 
-fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects {
-    let mut out = ParsedItemTreeEffects::default();
-    let (mut seen_rarity, mut variable_radius) = (false, false);
-    let (mut variant_count, mut version_count) = (0u32, 0u32);
-    let (mut explicit_variant, mut explicit_version) = (None, None);
-    let mut header_radius_index = None;
-    for line in item.raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Some(val) = strip_ascii_prefix(line, "Rarity:") {
-            seen_rarity = true;
-            let r = val.trim();
-            out.is_unique_or_relic |=
-                r.eq_ignore_ascii_case("UNIQUE") || r.eq_ignore_ascii_case("RELIC");
-        } else if seen_rarity && out.title.is_empty() {
-            out.title = line.to_string();
-        } else if strip_ascii_prefix(line, "Variant:").is_some() {
-            variant_count += 1;
-        } else if strip_ascii_prefix(line, "Version:").is_some() {
-            version_count += 1;
-        } else if let Some(val) = strip_ascii_prefix(line, "Selected Variant:") {
-            explicit_variant = val.trim().parse().ok().or(explicit_variant);
-        } else if let Some(val) = strip_ascii_prefix(line, "Selected Version:") {
-            explicit_version = val.trim().parse().ok().or(explicit_version);
-        } else if let Some(val) = strip_ascii_prefix(line, "Limited to:") {
-            let t = val.trim();
-            out.limit = t
-                .split_whitespace()
-                .next()
-                .and_then(|w| w.parse().ok())
-                .or(out.limit);
-            out.is_historic |= t.to_ascii_lowercase().contains("historic");
-        } else if let Some(val) = strip_ascii_prefix(line, "Radius:") {
-            let label = val.trim();
-            if label.eq_ignore_ascii_case("Variable") {
-                variable_radius = true;
-            } else {
-                header_radius_index = PassiveGraph::jewel_radius_index_for_label(label);
-            }
-        }
-    }
-    let clamp = |v: Option<u32>, n| (n > 0).then(|| v.unwrap_or(n).clamp(1, n)).or(v);
-    let selected_variant = clamp(explicit_variant.or(item.variant), variant_count);
-    let selected_version = clamp(explicit_version, version_count);
-    let mut mod_radius_index = None;
-    for line in item.raw.lines().map(str::trim) {
-        if line.is_empty()
-            || line == "--------"
-            || is_item_header_line(line)
-            || !item_line_variant_active(
-                line,
-                selected_variant,
-                &item.variant_alts,
-                selected_version,
-            )
-        {
-            continue;
-        }
-        let lower = strip_item_mod_decorators(line).trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            continue;
-        }
-        if let Some(cls) = lower
-            .strip_prefix("can allocate passive skills from the ")
-            .or_else(|| lower.strip_prefix("can allocate passives from the "))
-            .and_then(|s| s.strip_suffix("'s starting point"))
-            .filter(|s| !s.is_empty())
-        {
-            out.alternate_class_starts.push(cls.to_string());
-        } else if lower
-            == "passives in radius can be allocated without being connected to your tree"
-        {
-            out.intuitive_leap_like = true;
-        } else if let Some(ri) = parse_ring_radius_line(&lower) {
-            mod_radius_index = Some(ri);
-        } else if let Some(ks) = lower
-            .strip_prefix("passives in radius of ")
-            .and_then(|r| r.strip_suffix(" can be allocated without being connected to your tree"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.from_nothing_keystones.push(ks.to_string());
-        } else if let Some(rest) = lower.strip_prefix("allocates ").map(str::trim) {
-            if let Some(count) = rest
-                .strip_suffix(" sinister jewel sockets")
-                .or_else(|| rest.strip_suffix(" sinister jewel socket"))
-                .and_then(|s| s.trim().parse::<usize>().ok())
-            {
-                out.voices_sinister_sockets = out.voices_sinister_sockets.max(count);
-            } else if !rest.is_empty() {
-                out.allocated_passive_names.push(rest.to_string());
-            }
-        }
-    }
-    out.radius_index = if variable_radius {
-        mod_radius_index
-    } else {
-        header_radius_index.or(mod_radius_index)
-    };
-    out
-}
-
-fn parse_ring_radius_line(lower: &str) -> Option<usize> {
-    let (only, rest) = match lower.strip_prefix("only ") {
-        Some(r) => (true, r),
-        None => (false, lower),
-    };
-    let ring = rest
-        .strip_prefix("affects passives in ")?
-        .strip_suffix(" ring")?;
-    match (only, ring) {
-        (true, "very small") => Some(5),
-        (_, "small") => Some(6),
-        (true, "medium-small") => Some(7),
-        (_, "medium") => Some(8),
-        (true, "medium-large") => Some(9),
-        (_, "large") => Some(10),
-        (_, "very large") => Some(11),
-        (_, "massive") => Some(12),
-        _ => None,
-    }
-}
-
-fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    s.get(..prefix.len())
-        .filter(|h| h.eq_ignore_ascii_case(prefix))
-        .map(|_| &s[prefix.len()..])
-}
-
-fn strip_ascii_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    let start = s.len().checked_sub(suffix.len())?;
-    s.get(start..)
-        .filter(|t| t.eq_ignore_ascii_case(suffix))
-        .map(|_| &s[..start])
-}
-
-fn is_item_header_line(line: &str) -> bool {
-    if let Some((key, _)) = line.split_once(':') {
-        return "Rarity|Variant|Version|Selected Variant|Selected Version|Selected Base Variant|Selected Variant Group|Base Variant|Limited to|Radius|Unique ID|Base Type Id|Item Level|Quality|Sockets|Implicits|League|Source"
-            .split('|')
-            .any(|k| key.eq_ignore_ascii_case(k));
-    }
-    strip_ascii_prefix(line, "Requires").is_some()
-        || "Corrupted|Twice Corrupted|Mirrored|Sanctified"
-            .split('|')
-            .any(|s| line.eq_ignore_ascii_case(s))
-}
-
-fn csv_u32_active(spec: &str, pred: impl Fn(u32) -> bool) -> bool {
-    let mut ids = spec
-        .split(',')
-        .filter_map(|t| t.trim().parse::<u32>().ok())
-        .peekable();
-    ids.peek().is_none() || ids.any(pred)
-}
-
-fn item_line_variant_active(
-    mut rest: &str,
-    selected_variant: Option<u32>,
-    variant_alts: &[u32],
-    selected_version: Option<u32>,
-) -> bool {
-    while let Some(open) = rest.find('{') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find('}') else { break };
-        let tag = &after[..close];
-        if let Some(s) = strip_ascii_prefix(tag, "variant:")
-            && !csv_u32_active(s, |id| {
-                selected_variant == Some(id) || variant_alts.contains(&id)
-            })
-        {
-            return false;
-        } else if let Some(s) = strip_ascii_prefix(tag, "version:")
-            && !csv_u32_active(s, |id| selected_version == Some(id))
-        {
-            return false;
-        }
-        rest = &after[close + 1..];
-    }
-    true
-}
-
-fn strip_item_mod_decorators(line: &str) -> Cow<'_, str> {
-    if !line.contains('{') {
-        return Cow::Borrowed(strip_decorator_suffixes(line.trim()));
-    }
-    let (mut out, mut depth) = (String::with_capacity(line.len()), 0usize);
-    for ch in line.chars() {
-        match ch {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(ch),
-            _ => {}
-        }
-    }
-    Cow::Owned(strip_decorator_suffixes(out.trim()).to_string())
-}
-
-fn strip_decorator_suffixes(mut s: &str) -> &str {
-    const SUFFIXES: &str =
-        " (enchant)| (implicit)| (crafted)| (fractured)| (desecrated)| (mutated)| (rune)";
-    while s.ends_with(')')
-        && let Some(p) = SUFFIXES.split('|').find_map(|f| strip_ascii_suffix(s, f))
-    {
-        s = p.trim_end();
-    }
-    s
+fn collect_granted_blighted_sockets_dense<'a>(
+    ctx: &TreeCtx<'a>,
+    parsed_cache: &mut ParsedItemCache<'a>,
+    reachable_set0: &DenseSet,
+    reachable_asc: &DenseSet,
+) -> BTreeSet<u32> {
+    let active =
+        collect_active_socketed_jewels_dense(ctx, parsed_cache, reachable_set0, reachable_asc);
+    collect_granted_blighted_from_sources(ctx, parsed_cache, &active)
 }
 
 #[cfg(test)]

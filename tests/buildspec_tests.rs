@@ -1514,3 +1514,42 @@ ascendancy_points = 8
         Some(&ConfigValue::String("Boss".to_string()))
     );
 }
+
+#[test]
+fn audit_data_fidelity_round_trips_variant_alts_mod_ranges_and_json_inf() {
+    let mut spec = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
+    spec.items[0].variant = Some(2);
+    spec.items[0].variant_alts = vec![1, 3];
+    spec.items[0].mod_ranges.insert(0, "0.75".to_string());
+    spec.items[0].mod_ranges.insert(2, "0.25".to_string());
+    let xml = buildspec_to_xml(&spec, &MilestoneContext::endgame()).expect("render XML");
+    let reparsed = xml_to_buildspec(&xml).expect("reparse XML");
+    assert_eq!(reparsed.items[0].variant, Some(2));
+    assert_eq!(reparsed.items[0].variant_alts, vec![1, 3]);
+    assert_eq!(
+        reparsed.items[0].mod_ranges.get(&0).map(String::as_str),
+        Some("0.75")
+    );
+    assert_eq!(
+        reparsed.items[0].mod_ranges.get(&2).map(String::as_str),
+        Some("0.25")
+    );
+
+    let check = poe2lab::guardrails::MaxHitCheck {
+        damage_type: "chaos".to_string(),
+        max_hit: f64::INFINITY,
+        floor: 1000.0,
+        enemy_damage: 500.0,
+        max_hit_to_enemy_damage_ratio: f64::INFINITY,
+        passed: true,
+    };
+    let encoded = serde_json::to_string(&check).expect("serialize +inf MaxHitCheck");
+    assert!(encoded.contains("\"inf\""), "encoded={encoded}");
+    let decoded: poe2lab::guardrails::MaxHitCheck =
+        serde_json::from_str(&encoded).expect("deserialize +inf MaxHitCheck");
+    assert!(decoded.max_hit.is_infinite() && decoded.max_hit.is_sign_positive());
+    assert!(
+        decoded.max_hit_to_enemy_damage_ratio.is_infinite()
+            && decoded.max_hit_to_enemy_damage_ratio.is_sign_positive()
+    );
+}

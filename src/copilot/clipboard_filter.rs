@@ -18,7 +18,7 @@ pub const ALLOWED_CLIPBOARD_PROCESSES: &[&str] = &[
     "PathOfBuilding",
 ];
 
-pub const VALID_POE2_RARITIES: &[&str] = &["normal", "magic", "rare", "unique", "currency", "gem"];
+pub const VALID_POE2_RARITIES: &[&str] = &["normal", "magic", "rare", "unique", "relic"];
 
 /// Lightweight build metadata extracted from a decoded PoB2 share code without invoking PoB2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +40,55 @@ pub enum ClipboardPayload {
         preview: ShareCodePreview,
     },
     Ignored,
+}
+
+pub(crate) fn extract_item_header_lines(raw: &str) -> (Option<String>, Vec<String>) {
+    let mut rarity: Option<String> = None;
+    let mut names = Vec::new();
+    for line in raw
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        if starts_with_ascii_ci(line, "item class:") {
+            continue;
+        }
+        if starts_with_ascii_ci(line, "rarity:") {
+            let val = line["rarity:".len()..].trim();
+            if !val.is_empty() {
+                rarity = Some(val.to_ascii_lowercase());
+            }
+            continue;
+        }
+        if line.starts_with("--------")
+            || starts_with_ascii_ci(line, "implicits:")
+            || starts_with_ascii_ci(line, "quality:")
+            || starts_with_ascii_ci(line, "levelreq:")
+            || starts_with_ascii_ci(line, "requires:")
+            || starts_with_ascii_ci(line, "requirements:")
+            || starts_with_ascii_ci(line, "item level:")
+            || starts_with_ascii_ci(line, "unique id:")
+            || starts_with_ascii_ci(line, "base type id:")
+            || starts_with_ascii_ci(line, "variant:")
+            || starts_with_ascii_ci(line, "selected variant:")
+            || starts_with_ascii_ci(line, "sockets:")
+            || starts_with_ascii_ci(line, "radius:")
+            || starts_with_ascii_ci(line, "limited to:")
+            || starts_with_ascii_ci(line, "crafted:")
+        {
+            break;
+        }
+        names.push(line.to_string());
+        let max_lines = if matches!(rarity.as_deref(), Some("normal" | "magic")) {
+            1
+        } else {
+            2
+        };
+        if names.len() >= max_lines {
+            break;
+        }
+    }
+    (rarity, names)
 }
 
 pub fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {

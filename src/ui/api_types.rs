@@ -196,6 +196,8 @@ pub struct OverviewTreeState {
     pub anointed: Vec<u32>,
     pub attributes: TreeStateAttributeChoices,
     pub variants: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub jewels: BTreeMap<String, String>,
     pub allocation_order: Vec<u32>,
 }
 
@@ -214,6 +216,10 @@ pub struct StagedMilestoneView {
     pub weapon_set_2: Vec<u32>,
     pub weapon_set_3: Vec<u32>,
     pub ascendancy: Vec<u32>,
+    #[serde(default)]
+    pub attributes: TreeStateAttributeChoices,
+    #[serde(default)]
+    pub variants: BTreeMap<String, u32>,
     pub point_count: usize,
 }
 
@@ -275,6 +281,8 @@ pub struct PreviewAddNode {
     pub weapon_set: u8,
     #[serde(default)]
     pub attribute: Option<String>,
+    #[serde(default)]
+    pub variant_effect_id: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -340,6 +348,8 @@ pub struct TreeSaveRequest {
     pub variants: BTreeMap<String, u32>,
     #[serde(default)]
     pub milestone: Option<String>,
+    #[serde(default)]
+    pub spec_source: Option<String>,
     #[serde(default)]
     pub auto_install: bool,
 }
@@ -422,24 +432,4 @@ pub struct PatchDeathLogRequest {
 
 fn default_hit_kind() -> String {
     "hit".to_string()
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SearchQuery {
-    #[serde(default)]
-    pub q: String,
-    #[serde(default)]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SynergyQuery {
-    #[serde(default)]
-    pub mechanic: Option<String>,
-    #[serde(default)]
-    pub include_unverified: Option<bool>,
-    #[serde(default)]
-    pub limit: Option<usize>,
 }

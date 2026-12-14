@@ -106,18 +106,21 @@ pub fn spawn_startup_upstream_check(state: Arc<AppState>) {
 
     tokio::task::spawn_blocking(move || {
         let (remote_pob2, remote_skilltree) = match state.paths.load_vendor_lock() {
-            Ok(lock) => (
-                git_ls_remote_head(
-                    &lock.pob2.repo,
-                    lock.pob2.branch.as_deref().unwrap_or("dev"),
-                    LS_REMOTE_TIMEOUT,
-                ),
-                git_ls_remote_head(
+            Ok(lock) => std::thread::scope(|s| {
+                let pob2_h = s.spawn(|| {
+                    git_ls_remote_head(
+                        &lock.pob2.repo,
+                        lock.pob2.branch.as_deref().unwrap_or("dev"),
+                        LS_REMOTE_TIMEOUT,
+                    )
+                });
+                let tree_rev = git_ls_remote_head(
                     &lock.skilltree.repo,
                     lock.skilltree.branch.as_deref().unwrap_or("main"),
                     LS_REMOTE_TIMEOUT,
-                ),
-            ),
+                );
+                (pob2_h.join().ok().flatten(), tree_rev)
+            }),
             Err(err) => {
                 debug!(error = %err, "startup upstream check skipped: could not read vendor.lock");
                 (None, None)

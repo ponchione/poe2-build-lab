@@ -9,14 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{
     AttributeOverrides, BuildSpec, ItemSpec, MilestoneContext, buildspec_to_xml,
 };
-use crate::guardrails::pass4_survivability::compute_continuous_recovery;
 use crate::guardrails::pass5_resources::{SustainResource, spec_has_claimed_resource_sustain};
-use crate::guardrails::types::is_chaos_inoculation;
 use crate::guardrails::{
     BenchmarkJewelTemplate, GuardrailProfile, MilestoneProfile, OutputKeyRegistry,
     StarterGearProfileFile, SurvivabilityFloors, primary_skill_group_for_ws,
 };
-use crate::pob::protocol::lookup_output_f64;
 use crate::pob::{
     AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput, OutputScalar,
     PobSupervisor,
@@ -33,41 +30,16 @@ use super::greedy_frontier::{
     FrontierBfs, build_frontier_context, collect_bundles_from_bfs,
     enumerate_adjacent_small_bundles, find_nearest_unallocated_jewel_socket,
 };
+pub(crate) use super::objective::{ObjectiveFlags, SCORE_EPS, evaluate_outputs_objective_fast};
+pub use super::objective::{
+    ObjectiveMetrics, ObjectiveOutputs, evaluate_delta_objective, evaluate_eval_objective,
+    evaluate_outputs_objective,
+};
 use super::output_proj::{
     clear_dps_delta_opts, clear_dps_eval_opts, objective_delta_opts, objective_eval_opts,
     validate_objective_keys,
 };
 
-const SCORE_EPS: f64 = 1e-9;
-
-/// Dimensionless guardrail barrier + boss/clear DPS + defensive summary extracted from PoB2
-/// strictly via [`OutputKeyRegistry`] (§6.10 objective).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ObjectiveMetrics {
-    pub feasible: bool,
-    pub barrier_violation: f64,
-    pub resist_deficit: f64,
-    pub max_hit_deficit: f64,
-    pub recovery_deficit: f64,
-    pub resource_deficit: f64,
-    pub clear_dps_deficit: f64,
-    pub boss_full_dps: f64,
-    pub clear_primary_dps: f64,
-    pub clear_dps_floor: f64,
-    pub total_ehp: f64,
-    pub phys_max_hit: f64,
-    pub min_elem_max_hit: f64,
-    pub chaos_max_hit: f64,
-    pub life: f64,
-    pub energy_shield: f64,
-    pub spirit_unreserved: f64,
-    pub mana_unreserved: f64,
-    pub str_deficit: f64,
-    pub dex_deficit: f64,
-    pub int_deficit: f64,
-}
-
-/// Extract verified minion DPS fallback when player `CombinedDPS` is zero (H18).
 pub(crate) fn extract_minion_dps(
     keys: &OutputKeyRegistry,
     minion_outputs: &BTreeMap<String, OutputScalar>,
@@ -119,341 +91,12 @@ pub(crate) fn delta_combined_or_minion_dps(
     player_or_minion_dps(keys, player, delta.minion_outputs.as_ref())
 }
 
-/// Evaluates the §6.10 feasibility barrier and objective metrics from raw PoB2 output maps
-/// (`EvalOutput` or `DeltaResult`), using strictly verified keys from `keys`.
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_outputs_objective(
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    outputs: &BTreeMap<String, OutputScalar>,
-    non_finite: &BTreeMap<String, String>,
-    minion_outputs: Option<&BTreeMap<String, OutputScalar>>,
-    clear_primary_dps_none: Option<f64>,
-    has_claimed_mana_sustain: bool,
-) -> Result<ObjectiveMetrics> {
-    let has_claimed_life_sustain = spec_has_claimed_life_sustain(spec, profile);
-    evaluate_outputs_objective_fast(
-        spec,
-        profile,
-        floors,
-        keys,
-        outputs,
-        non_finite,
-        minion_outputs,
-        clear_primary_dps_none,
-        has_claimed_mana_sustain,
-        has_claimed_life_sustain,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_outputs_objective_fast(
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    outputs: &BTreeMap<String, OutputScalar>,
-    non_finite: &BTreeMap<String, String>,
-    minion_outputs: Option<&BTreeMap<String, OutputScalar>>,
-    clear_primary_dps_none: Option<f64>,
-    has_claimed_mana_sustain: bool,
-    has_claimed_life_sustain: bool,
-    keys_validated: bool,
-) -> Result<ObjectiveMetrics> {
-    if !keys_validated {
-        validate_objective_keys(keys)?;
-    }
-    let req = |k: &str| -> Result<f64> {
-        lookup_output_f64(outputs, non_finite, k).ok_or_else(|| {
-            anyhow::anyhow!("required verified PoB2 output key '{k}' is missing from engine output")
-        })
-    };
-    let opt = |k: &str| -> f64 { lookup_output_f64(outputs, non_finite, k).unwrap_or(0.0) };
-    let req_fb = |p: &str, f: &str| -> Result<f64> {
-        lookup_output_f64(outputs, non_finite, p)
-            .or_else(|| lookup_output_f64(outputs, non_finite, f))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "required verified PoB2 output key '{p}' (and fallback '{f}') missing"
-                )
-            })
-    };
-
-    let full_dps = opt("FullDPS");
-    let player_combined_dps = opt("CombinedDPS");
-    let combined_dps = if player_combined_dps > 1e-9 {
-        player_combined_dps
-    } else if let Some(m) = minion_outputs {
-        ["CombinedDPS", "TotalDPS", "TotalDotDPS", "AverageDamage"]
-            .into_iter()
-            .find_map(|k| {
-                m.get(k)
-                    .and_then(OutputScalar::as_f64)
-                    .filter(|v| v.is_finite() && *v > 1e-9)
-            })
-            .unwrap_or(0.0)
-    } else {
-        player_combined_dps
-    };
-    let boss_full_dps = if full_dps > 1e-9 {
-        full_dps
-    } else {
-        combined_dps
-    };
-
-    let phys_max_hit = req("PhysicalMaximumHitTaken")?;
-    let fire_max_hit = req("FireMaximumHitTaken")?;
-    let cold_max_hit = req("ColdMaximumHitTaken")?;
-    let light_max_hit = req("LightningMaximumHitTaken")?;
-    let chaos_max_hit = req("ChaosMaximumHitTaken")?;
-    let min_elem_max_hit = fire_max_hit.min(cold_max_hit).min(light_max_hit);
-
-    let fire_res = req("FireResist")?;
-    let cold_res = req("ColdResist")?;
-    let light_res = req("LightningResist")?;
-    let chaos_res = req("ChaosResist")?;
-
-    let fire_overcap = req("FireResistOverCap")?;
-    let cold_overcap = req("ColdResistOverCap")?;
-    let light_overcap = req("LightningResistOverCap")?;
-
-    let missing_fire = req("MissingFireResist")?;
-    let missing_cold = req("MissingColdResist")?;
-    let missing_light = req("MissingLightningResist")?;
-    let missing_chaos = req("MissingChaosResist")?;
-
-    let total_ehp = req("TotalEHP")?;
-    let life = req("Life")?;
-    let energy_shield = req("EnergyShield")?;
-
-    let life_regen = opt("LifeRegenRecovery");
-    let es_regen = opt("EnergyShieldRegenRecovery");
-    let es_recharge = opt("EnergyShieldRecharge");
-    let life_leech = opt("LifeLeechRateTotal");
-    let es_leech = opt("EnergyShieldLeechRateTotal");
-    let life_flask_recovery = opt("LifeFlaskRecovery");
-
-    let spirit_unreserved = req("SpiritUnreserved")?;
-    let mana = opt("Mana");
-    let mana_unreserved = opt("ManaUnreserved");
-
-    let str_val = req("Str")?;
-    let dex_val = req("Dex")?;
-    let int_val = req("Int")?;
-    let req_str = req_fb("ReqStr", "ReqStrString")?;
-    let req_dex = req_fb("ReqDex", "ReqDexString")?;
-    let req_int = req_fb("ReqInt", "ReqIntString")?;
-
-    let mana_cost = opt("ManaPerSecondCost");
-    let mana_regen = opt("ManaRegenRecovery");
-    let mana_leech = opt("ManaLeechRateTotal");
-    let life_per_second_cost = opt("LifePerSecondCost");
-
-    let ci = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
-
-    let mut resist_deficit = 0.0;
-    for (res, missing, overcap) in [
-        (fire_res, missing_fire, fire_overcap),
-        (cold_res, missing_cold, cold_overcap),
-        (light_res, missing_light, light_overcap),
-    ] {
-        if floors.elem_capped {
-            if missing > 1e-6 {
-                resist_deficit += missing / 75.0;
-            }
-        } else if res + 1e-6 < floors.elem_resist_min {
-            resist_deficit += (floors.elem_resist_min - res) / 75.0;
-        }
-        if floors.elem_overcap_min > 0.0 && overcap + 1e-6 < floors.elem_overcap_min {
-            resist_deficit += (floors.elem_overcap_min - overcap) / 75.0;
-        }
-    }
-    if !ci {
-        if floors.chaos_capped_or_ci {
-            if missing_chaos > 1e-6 {
-                resist_deficit += missing_chaos / 75.0;
-            }
-        } else if chaos_res + 1e-6 < floors.chaos_resist_min {
-            resist_deficit += (floors.chaos_resist_min - chaos_res) / 75.0;
-        }
-    }
-
-    let mut max_hit_deficit = 0.0;
-    if floors.phys_max_hit > 0.0 && phys_max_hit + 1e-6 < floors.phys_max_hit {
-        max_hit_deficit += (floors.phys_max_hit - phys_max_hit) / floors.phys_max_hit;
-    }
-    for elem_mh in [fire_max_hit, cold_max_hit, light_max_hit] {
-        if floors.elem_max_hit > 0.0 && elem_mh + 1e-6 < floors.elem_max_hit {
-            max_hit_deficit += (floors.elem_max_hit - elem_mh) / floors.elem_max_hit;
-        }
-    }
-    if !ci
-        && !chaos_max_hit.is_infinite()
-        && floors.chaos_max_hit > 0.0
-        && chaos_max_hit + 1e-6 < floors.chaos_max_hit
-    {
-        max_hit_deficit += (floors.chaos_max_hit - chaos_max_hit) / floors.chaos_max_hit;
-    }
-
-    let rec = compute_continuous_recovery(
-        floors,
-        ci,
-        life,
-        energy_shield,
-        life_regen,
-        es_regen,
-        es_recharge,
-        life_leech,
-        es_leech,
-        life_flask_recovery,
-    );
-    let mut recovery_deficit = 0.0;
-    if rec.has_life_degen {
-        recovery_deficit += (-life_regen) / rec.primary_pool.max(100.0);
-    }
-    if rec.has_es_degen {
-        recovery_deficit += (-es_regen) / rec.primary_pool.max(100.0);
-    }
-    if rec.missing_recovery_floor {
-        recovery_deficit += (floors.min_recovery_pct_of_pool - rec.recovery_pct_of_pool)
-            / floors.min_recovery_pct_of_pool;
-    }
-    if !rec.has_recovery_plan {
-        recovery_deficit += if rec.missing_recovery_floor { 0.5 } else { 1.0 };
-    }
-
-    let res_cfg = &profile.resources;
-    let mut resource_deficit = 0.0;
-    if res_cfg.require_spirit_non_negative && spirit_unreserved < -1e-6 {
-        resource_deficit += (-spirit_unreserved) / 100.0;
-    }
-    if res_cfg.require_mana_non_negative && mana_unreserved < -1e-6 {
-        resource_deficit += (-mana_unreserved) / mana.max(100.0);
-    }
-    let str_deficit = (req_str - str_val).max(0.0);
-    let dex_deficit = (req_dex - dex_val).max(0.0);
-    let int_deficit = (req_int - int_val).max(0.0);
-    if res_cfg.require_attributes_met {
-        let attr_def = str_deficit + dex_deficit + int_deficit;
-        if attr_def > 1e-6 {
-            resource_deficit += attr_def / 100.0;
-        }
-    }
-    if res_cfg.require_mana_sustain && !has_claimed_mana_sustain && mana_cost > 1e-6 {
-        let mana_recovery = mana_regen + mana_leech;
-        if mana_recovery + 1e-6 < mana_cost {
-            resource_deficit += (mana_cost - mana_recovery) / mana_cost;
-        }
-    }
-    if ci && life_per_second_cost > 1e-6 {
-        resource_deficit += 10.0 + life_per_second_cost;
-    } else if res_cfg.require_mana_sustain
-        && !has_claimed_life_sustain
-        && life_per_second_cost > 1e-6
-    {
-        let life_recovery = life_regen + life_leech;
-        if life_recovery + 1e-6 < life_per_second_cost {
-            resource_deficit += (life_per_second_cost - life_recovery) / life_per_second_cost;
-        }
-    }
-
-    let clear_dps_floor = spec.objective.clear_dps_floor.max(0.0);
-    let clear_primary_dps = clear_primary_dps_none.unwrap_or(combined_dps);
-    let clear_dps_deficit = if clear_dps_floor > 0.0 && clear_primary_dps + 1e-6 < clear_dps_floor {
-        (clear_dps_floor - clear_primary_dps) / clear_dps_floor
-    } else {
-        0.0
-    };
-
-    let barrier_violation =
-        resist_deficit + max_hit_deficit + recovery_deficit + resource_deficit + clear_dps_deficit;
-
-    Ok(ObjectiveMetrics {
-        feasible: barrier_violation <= SCORE_EPS,
-        barrier_violation,
-        resist_deficit,
-        max_hit_deficit,
-        recovery_deficit,
-        resource_deficit,
-        clear_dps_deficit,
-        boss_full_dps,
-        clear_primary_dps,
-        clear_dps_floor,
-        total_ehp,
-        phys_max_hit,
-        min_elem_max_hit,
-        chaos_max_hit,
-        life,
-        energy_shield,
-        spirit_unreserved,
-        mana_unreserved,
-        str_deficit,
-        dex_deficit,
-        int_deficit,
-    })
-}
-
-pub fn evaluate_eval_objective(
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    eval: &EvalOutput,
-    clear_primary_dps_none: Option<f64>,
-    has_claimed_mana_sustain: bool,
-) -> Result<ObjectiveMetrics> {
-    evaluate_outputs_objective(
-        spec,
-        profile,
-        floors,
-        keys,
-        &eval.outputs,
-        &eval.non_finite_outputs,
-        eval.minion_outputs.as_ref(),
-        clear_primary_dps_none,
-        has_claimed_mana_sustain,
-    )
-}
-
-pub fn evaluate_delta_objective(
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    delta: &DeltaResult,
-    clear_primary_dps_none: Option<f64>,
-    has_claimed_mana_sustain: bool,
-) -> Result<ObjectiveMetrics> {
-    evaluate_outputs_objective(
-        spec,
-        profile,
-        floors,
-        keys,
-        &delta.outputs,
-        &delta.non_finite_outputs,
-        delta.minion_outputs.as_ref(),
-        clear_primary_dps_none,
-        has_claimed_mana_sustain,
-    )
-}
-
-/// Builds a transient scoring clone of `spec` whose `includeInFullDPS` (`full_dps`) flags include
-/// strictly the enabled `role == "boss"` groups (falling back to existing `full_dps` groups or the
-/// primary enabled combat group when the build declares no `role == "boss"` group).
-///
-/// Because PoB2 `calcs.calcFullDPS` sums each `includeInFullDPS` group on its own bound weapon set
-/// without affecting defenses or resources, loading this view lets every Tier A `delta` read the
-/// exact boss `FullDPS` directly from PoB2 (§6.10).
 pub fn boss_scoring_spec(spec: &BuildSpec) -> BuildSpec {
     let mut scoring = spec.clone();
     let has_boss_role = scoring
         .skills
         .iter()
         .any(|g| g.enabled && g.role.eq_ignore_ascii_case("boss"));
-
     if has_boss_role {
         for g in &mut scoring.skills {
             g.full_dps = g.enabled && g.role.eq_ignore_ascii_case("boss");
@@ -463,14 +106,11 @@ pub fn boss_scoring_spec(spec: &BuildSpec) -> BuildSpec {
     {
         first_enabled.full_dps = true;
     }
-
     let primary_ws = scoring.character.weapon_set.clamp(1, 3);
     scoring.character.main_socket_group = primary_skill_group_for_ws(&scoring, primary_ws) as u32;
     scoring
 }
 
-/// Finds the 1-based socket group index and active weapon set for the build's `clear_primary`
-/// skill group, if present and enabled.
 pub fn find_clear_primary_group(spec: &BuildSpec) -> Option<(usize, u8)> {
     spec.skills
         .iter()
@@ -487,12 +127,10 @@ pub fn find_clear_primary_group(spec: &BuildSpec) -> Option<(usize, u8)> {
         })
 }
 
-/// Checks whether `spec` declares a headline-uptime mana sustain source (mirroring Pass 5, H17).
 pub(crate) fn spec_has_claimed_mana_sustain(spec: &BuildSpec, profile: &GuardrailProfile) -> bool {
     spec_has_claimed_resource_sustain(spec, profile, SustainResource::Mana, None).unwrap_or(false)
 }
 
-/// Checks whether `spec` declares a headline-uptime life sustain source (mirroring Pass 5).
 pub(crate) fn spec_has_claimed_life_sustain(spec: &BuildSpec, profile: &GuardrailProfile) -> bool {
     spec_has_claimed_resource_sustain(spec, profile, SustainResource::Life, None).unwrap_or(false)
 }
@@ -659,10 +297,20 @@ pub(crate) fn normalize_generic_attributes(graph: &PassiveGraph, spec: &mut Buil
         }
     }
 
+    let mut other = BTreeMap::new();
+    for (nid, dn) in &spec.tree.attributes.other {
+        if alloc.contains(nid) {
+            other.insert(*nid, dn.clone());
+            str_set.remove(nid);
+            dex_set.remove(nid);
+            int_set.remove(nid);
+        }
+    }
     spec.tree.attributes = AttributeOverrides {
         str: str_set.into_iter().collect(),
         dex: dex_set.into_iter().collect(),
         int: int_set.into_iter().collect(),
+        other,
     };
 }
 
@@ -1078,11 +726,10 @@ fn score_candidate_bundles_internal(
     }
 
     let main_len = overrides.len();
-    let clear_len = clear_overrides.len();
     overrides.extend(clear_overrides);
     let total_evals = overrides.len();
 
-    let delta_opts = objective_delta_opts(req.include_minion || clear_len > 0, false);
+    let delta_opts = objective_delta_opts(req.include_minion, false);
     let all_results = sup
         .delta_with_options(&overrides, &delta_opts)
         .context("Tier A delta batch failed during greedy candidate scoring")?;
@@ -1122,13 +769,17 @@ fn score_candidate_bundles_internal(
             req.profile,
             req.floors,
             req.keys,
-            &main_res.outputs,
-            &main_res.non_finite_outputs,
-            main_res.minion_outputs.as_ref(),
-            clear_dps_none,
-            req.has_claimed_mana,
-            req.has_claimed_life,
-            true,
+            ObjectiveOutputs {
+                outputs: &main_res.outputs,
+                non_finite: &main_res.non_finite_outputs,
+                minion_outputs: main_res.minion_outputs.as_ref(),
+            },
+            ObjectiveFlags {
+                clear_primary_dps_none: clear_dps_none,
+                has_claimed_mana_sustain: req.has_claimed_mana,
+                has_claimed_life_sustain: req.has_claimed_life,
+                keys_validated: true,
+            },
         )?;
 
         let cost = bundle.point_cost.max(1) as f64;
@@ -1236,15 +887,18 @@ pub fn greedy_fill(
     let has_claimed_life = spec_has_claimed_life_sustain(&current_spec, guardrail_profile);
     let mut has_radius_jewels = spec_has_potential_radius_jewel(&current_spec);
 
-    let (mut base_metrics, mut base_raw, mut include_minion) = load_and_eval_boss_view(
-        sup,
-        &current_spec,
-        &milestone_ctx,
-        guardrail_profile,
+    let boss_view_ctx = BossViewContext {
+        milestone_ctx: &milestone_ctx,
+        profile: guardrail_profile,
         floors,
         keys,
         has_claimed_mana,
         has_claimed_life,
+    };
+    let (mut base_metrics, mut base_raw, mut include_minion) = load_and_eval_boss_view(
+        sup,
+        &current_spec,
+        &boss_view_ctx,
         &mut tier_c_verifications,
     )?;
     let initial_metrics = base_metrics.clone();
@@ -1253,15 +907,11 @@ pub fn greedy_fill(
         graph,
         &current_spec,
         &engine_grants,
-        guardrail_profile,
-        floors,
+        &boss_view_ctx,
         starter_profiles,
-        keys,
         sup,
         &base_metrics,
         include_minion,
-        has_claimed_mana,
-        has_claimed_life,
         config,
     )?;
     tier_a_evaluations += probe_evals;
@@ -1397,16 +1047,18 @@ pub fn greedy_fill(
         {
             let clear_res = eval_single_bundle_clear_none(
                 sup,
-                graph,
-                &current_spec,
-                &milestone_ctx,
-                keys,
+                &ClearCheckCtx {
+                    graph,
+                    spec: &current_spec,
+                    milestone_ctx: &milestone_ctx,
+                    keys,
+                    pending_adds: &pending_adds,
+                    bench_jewel: Some(&bench_jewel),
+                    clear_group,
+                    clear_ws,
+                },
                 &w.bundle,
                 &w.chosen_attributes,
-                &pending_adds,
-                Some(&bench_jewel),
-                clear_group,
-                clear_ws,
             )?;
             tier_a_evaluations += 1;
             if let Some(true_clear) = clear_res {
@@ -1512,7 +1164,7 @@ pub fn greedy_fill(
                     )
                     .is_some_and(node_requires_tier_c_flush)
             })
-            && pending_adds.len() + winner.bundle.nodes.len() <= 24;
+            && pending_adds.len() + winner.bundle.nodes.len() <= 8;
 
         if can_defer_reload {
             for &nid in &winner.bundle.nodes {
@@ -1535,12 +1187,7 @@ pub fn greedy_fill(
             let (new_metrics, new_raw, new_minion) = load_and_eval_boss_view(
                 sup,
                 &current_spec,
-                &milestone_ctx,
-                guardrail_profile,
-                floors,
-                keys,
-                has_claimed_mana,
-                has_claimed_life,
+                &boss_view_ctx,
                 &mut tier_c_verifications,
             )?;
             base_metrics = new_metrics;
@@ -1568,7 +1215,7 @@ pub fn greedy_fill(
     let final_xml = buildspec_to_xml(&current_spec, &milestone_ctx)
         .context("failed to render final greedy_fill BuildSpec to XML")?;
     let final_load = sup
-        .load_xml(&final_xml)
+        .ensure_loaded_xml(&final_xml)
         .context("final Tier C verification load failed (APPLIED_STATE_MISMATCH)")?;
     tier_c_verifications += 1;
 
@@ -1582,29 +1229,18 @@ pub fn greedy_fill(
     }
 
     let final_metrics = if spec_matches_boss_scoring(&current_spec) {
-        eval_loaded_boss_view(
-            sup,
-            &current_spec,
-            &milestone_ctx,
-            guardrail_profile,
-            floors,
-            keys,
-            has_claimed_mana,
-            has_claimed_life,
-        )?
-        .0
+        if pending_adds.is_empty() {
+            base_metrics.clone()
+        } else {
+            eval_loaded_boss_view(sup, &current_spec, &boss_view_ctx)?.0
+        }
     } else if pending_adds.is_empty() {
         base_metrics.clone()
     } else {
         load_and_eval_boss_view(
             sup,
             &current_spec,
-            &milestone_ctx,
-            guardrail_profile,
-            floors,
-            keys,
-            has_claimed_mana,
-            has_claimed_life,
+            &boss_view_ctx,
             &mut tier_c_verifications,
         )?
         .0
@@ -1721,33 +1357,36 @@ fn score_candidates_in_chunks(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_single_bundle_clear_none(
-    sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    spec: &BuildSpec,
-    milestone_ctx: &MilestoneContext,
-    keys: &OutputKeyRegistry,
-    bundle: &PathBundle,
-    chosen_attributes: &BTreeMap<u32, AttributeChoice>,
-    pending_adds: &[DeltaNodeAdd],
-    bench_jewel: Option<&BenchmarkJewelTemplate>,
+struct ClearCheckCtx<'a> {
+    graph: &'a PassiveGraph,
+    spec: &'a BuildSpec,
+    milestone_ctx: &'a MilestoneContext,
+    keys: &'a OutputKeyRegistry,
+    pending_adds: &'a [DeltaNodeAdd],
+    bench_jewel: Option<&'a BenchmarkJewelTemplate>,
     clear_group: usize,
     clear_ws: u8,
+}
+
+fn eval_single_bundle_clear_none(
+    sup: &mut PobSupervisor,
+    ctx: &ClearCheckCtx<'_>,
+    bundle: &PathBundle,
+    chosen_attributes: &BTreeMap<u32, AttributeChoice>,
 ) -> Result<Option<f64>> {
-    let fallback = default_attribute_for_class(graph, &spec.character.class);
+    let fallback = default_attribute_for_class(ctx.graph, &ctx.spec.character.class);
     let mut add_nodes: Vec<DeltaNodeAdd> =
-        Vec::with_capacity(pending_adds.len() + bundle.nodes.len());
-    add_nodes.extend_from_slice(pending_adds);
+        Vec::with_capacity(ctx.pending_adds.len() + bundle.nodes.len());
+    add_nodes.extend_from_slice(ctx.pending_adds);
     for &nid in &bundle.nodes {
-        if graph.node(nid).is_some_and(|n| n.is_generic_attribute) {
+        if ctx.graph.node(nid).is_some_and(|n| n.is_generic_attribute) {
             let attr = chosen_attributes.get(&nid).copied().unwrap_or(fallback);
             add_nodes.push(DeltaNodeAdd::with_attribute(nid, 0, attr.as_str()));
         } else {
             add_nodes.push(DeltaNodeAdd::global(nid));
         }
     }
-    let (rep_slot_name, rep_item_raw) = match (bundle.benchmark_socket_id, bench_jewel) {
+    let (rep_slot_name, rep_item_raw) = match (bundle.benchmark_socket_id, ctx.bench_jewel) {
         (Some(socket_id), Some(jewel)) => (
             Some(format!("Jewel {socket_id}")),
             Some(jewel.raw.trim().to_string()),
@@ -1755,15 +1394,15 @@ fn eval_single_bundle_clear_none(
         _ => (None, None),
     };
 
-    let need_none = !milestone_ctx.enemy_is_boss.eq_ignore_ascii_case("None");
+    let need_none = !ctx.milestone_ctx.enemy_is_boss.eq_ignore_ascii_case("None");
     let results = sup
         .delta_with_options(
             &[DeltaOverride {
                 add_nodes: Some(add_nodes),
                 rep_slot_name,
                 rep_item_raw,
-                weapon_set: Some(clear_ws),
-                main_socket_group: Some(clear_group),
+                weapon_set: Some(ctx.clear_ws),
+                main_socket_group: Some(ctx.clear_group),
                 use_full_dps: Some(false),
                 skip_ehp: Some(true),
                 enemy_is_boss: if need_none {
@@ -1779,7 +1418,7 @@ fn eval_single_bundle_clear_none(
     let Some(first) = results.first() else {
         return Ok(None);
     };
-    Ok(Some(delta_combined_or_minion_dps(keys, first)?))
+    Ok(Some(delta_combined_or_minion_dps(ctx.keys, first)?))
 }
 
 pub(crate) fn set_generic_attribute_choice(
@@ -1797,47 +1436,34 @@ pub(crate) fn set_generic_attribute_choice(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct BossViewContext<'a> {
+    milestone_ctx: &'a MilestoneContext,
+    profile: &'a GuardrailProfile,
+    floors: &'a SurvivabilityFloors,
+    keys: &'a OutputKeyRegistry,
+    has_claimed_mana: bool,
+    has_claimed_life: bool,
+}
+
 fn load_and_eval_boss_view(
     sup: &mut PobSupervisor,
     spec: &BuildSpec,
-    milestone_ctx: &MilestoneContext,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    has_claimed_mana: bool,
-    has_claimed_life: bool,
+    ctx: &BossViewContext<'_>,
     tier_c_counter: &mut usize,
 ) -> Result<(ObjectiveMetrics, BaseRawScalarSnapshot, bool)> {
     let boss_spec = boss_scoring_spec(spec);
-    let xml = buildspec_to_xml(&boss_spec, milestone_ctx)
+    let xml = buildspec_to_xml(&boss_spec, ctx.milestone_ctx)
         .context("failed to render boss-scoring BuildSpec XML")?;
     sup.ensure_loaded_xml(&xml)
         .context("failed to load boss-scoring BuildSpec XML into PoB2")?;
     *tier_c_counter += 1;
-
-    eval_loaded_boss_view(
-        sup,
-        &boss_spec,
-        milestone_ctx,
-        profile,
-        floors,
-        keys,
-        has_claimed_mana,
-        has_claimed_life,
-    )
+    eval_loaded_boss_view(sup, &boss_spec, ctx)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eval_loaded_boss_view(
     sup: &mut PobSupervisor,
     boss_spec: &BuildSpec,
-    milestone_ctx: &MilestoneContext,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    has_claimed_mana: bool,
-    has_claimed_life: bool,
+    ctx: &BossViewContext<'_>,
 ) -> Result<(ObjectiveMetrics, BaseRawScalarSnapshot, bool)> {
     let primary_ws = boss_spec.character.weapon_set.clamp(1, 3);
     let primary_group = primary_skill_group_for_ws(boss_spec, primary_ws);
@@ -1853,8 +1479,8 @@ fn eval_loaded_boss_view(
         measure_clear_primary_none_dps_opt(
             sup,
             boss_spec,
-            milestone_ctx,
-            keys,
+            ctx.milestone_ctx,
+            ctx.keys,
             false,
             Some(&eval_out),
         )?
@@ -1867,16 +1493,20 @@ fn eval_loaded_boss_view(
     let base_raw = BaseRawScalarSnapshot::from_maps(&eval_out.outputs);
     let metrics = evaluate_outputs_objective_fast(
         boss_spec,
-        profile,
-        floors,
-        keys,
-        &eval_out.outputs,
-        &eval_out.non_finite_outputs,
-        eval_out.minion_outputs.as_ref(),
-        clear_none_dps,
-        has_claimed_mana,
-        has_claimed_life,
-        true,
+        ctx.profile,
+        ctx.floors,
+        ctx.keys,
+        ObjectiveOutputs {
+            outputs: &eval_out.outputs,
+            non_finite: &eval_out.non_finite_outputs,
+            minion_outputs: eval_out.minion_outputs.as_ref(),
+        },
+        ObjectiveFlags {
+            clear_primary_dps_none: clear_none_dps,
+            has_claimed_mana_sustain: ctx.has_claimed_mana,
+            has_claimed_life_sustain: ctx.has_claimed_life,
+            keys_validated: true,
+        },
     )?;
 
     Ok((metrics, base_raw, include_minion))
@@ -1887,15 +1517,11 @@ fn select_fixed_benchmark_jewel(
     graph: &PassiveGraph,
     spec: &BuildSpec,
     engine_grants: &EngineTreeGrants,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
+    ctx: &BossViewContext<'_>,
     starter_profiles: &StarterGearProfileFile,
-    keys: &OutputKeyRegistry,
     sup: &mut PobSupervisor,
     base_metrics: &ObjectiveMetrics,
     include_minion: bool,
-    has_claimed_mana: bool,
-    has_claimed_life: bool,
     config: &GreedyFillConfig,
 ) -> Result<(BenchmarkJewelTemplate, usize)> {
     if let Some(ref explicit) = config.benchmark_jewel {
@@ -1947,20 +1573,21 @@ fn select_fixed_benchmark_jewel(
         for (idx, delta_res) in results.iter().enumerate() {
             let m = evaluate_outputs_objective_fast(
                 spec,
-                profile,
-                floors,
-                keys,
-                &delta_res.outputs,
-                &delta_res.non_finite_outputs,
-                delta_res.minion_outputs.as_ref(),
-                if spec.objective.clear_dps_floor > 0.0 {
-                    Some(base_metrics.clear_primary_dps)
-                } else {
-                    None
+                ctx.profile,
+                ctx.floors,
+                ctx.keys,
+                ObjectiveOutputs {
+                    outputs: &delta_res.outputs,
+                    non_finite: &delta_res.non_finite_outputs,
+                    minion_outputs: delta_res.minion_outputs.as_ref(),
                 },
-                has_claimed_mana,
-                has_claimed_life,
-                true,
+                ObjectiveFlags {
+                    clear_primary_dps_none: (spec.objective.clear_dps_floor > 0.0)
+                        .then_some(base_metrics.clear_primary_dps),
+                    has_claimed_mana_sustain: ctx.has_claimed_mana,
+                    has_claimed_life_sustain: ctx.has_claimed_life,
+                    keys_validated: true,
+                },
             )?;
             let br = base_metrics.barrier_violation - m.barrier_violation;
             let dps = finite_delta(m.boss_full_dps, base_metrics.boss_full_dps);
@@ -2037,6 +1664,7 @@ fn slot_benchmark_jewel(
         variant: None,
         variant_alts: Vec::new(),
         build_enabler: false,
+        mod_ranges: BTreeMap::new(),
     });
     spec.tree.jewels.insert(socket_id, item_key);
 }

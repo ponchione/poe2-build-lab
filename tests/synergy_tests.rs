@@ -1448,3 +1448,49 @@ fn radar_live_http_500_degrades_and_queries_all_unique_categories() {
         *paths_seen
     );
 }
+
+#[test]
+fn audit_poe2_1_0_mechanics_and_exact_armour_break_matching() {
+    let db = open_db();
+    for mech in ["deflection", "electrocute", "ward"] {
+        let rep = query_synergies(
+            &db,
+            &SynergyOptions {
+                mechanic: Some(mech.to_string()),
+                include_unverified: true,
+                limit: 10,
+            },
+        )
+        .unwrap_or_else(|e| panic!("query {mech}: {e}"));
+        assert_eq!(
+            rep.resolved_saved_query.as_deref(),
+            Some(mech),
+            "expected saved mechanic '{mech}'"
+        );
+        assert!(
+            !rep.enablers.is_empty() || !rep.payoffs.is_empty(),
+            "expected PoE 2 1.0 entities for '{mech}'"
+        );
+    }
+
+    let ab = query_synergies(
+        &db,
+        &SynergyOptions {
+            mechanic: Some("armour-break".to_string()),
+            include_unverified: false,
+            limit: 30,
+        },
+    )
+    .expect("armour-break");
+    for pair in &ab.pairs {
+        for side in [&pair.enabler, &pair.payoff] {
+            let joined = side.matched_lines.join(" ").to_ascii_lowercase();
+            assert!(
+                joined.contains("break") || joined.contains("broken"),
+                "armour-break matched non-break line on {}: {:?}",
+                side.name,
+                side.matched_lines
+            );
+        }
+    }
+}

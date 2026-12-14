@@ -44,7 +44,13 @@ function require(name)
 	return orig_require(name)
 end
 
+local worker_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local worker_fast = dofile(worker_dir .. "pob2_worker_fast.lua")
+local worker_fulldps = dofile(worker_dir .. "pob2_worker_fulldps.lua")
+local worker_slots = dofile(worker_dir .. "pob2_worker_slots.lua")
+
 dofile("Launch.lua")
+worker_fast.install_boot_hooks()
 __mainObject__.continuousIntegrationMode = os.getenv("CI")
 runCallback("OnInit")
 
@@ -142,6 +148,8 @@ if common and common.classes and not common.classes["CompareTab"] then
 	function compare_tab_stub:CompareTab() return self end
 end
 
+local populate_env_cost_warnings
+
 local calcs_tab_patched = false
 local function ensure_calcs_tab_patched()
 	if calcs_tab_patched then return end
@@ -151,10 +159,10 @@ local function ensure_calcs_tab_patched()
 	calcs_tab_class.BuildOutput = function(self, validateWeaponSets)
 		self.powerBuildFlag = true
 		for _, node in pairs(self.build.spec.nodes) do node.finalModList = node.modList end
-		self.mainEnv = self.calcs.buildOutput(self.build, "MAIN")
+		self.mainEnv = worker_fast.build_headless_main_env(self.build, self.calcs, worker_fulldps, populate_env_cost_warnings)
 		if self.build.skillsTab:ReconcileSocketGroupWeaponSets(self.mainEnv, validateWeaponSets) then
 			wipeGlobalCache()
-			self.mainEnv = self.calcs.buildOutput(self.build, "MAIN")
+			self.mainEnv = worker_fast.build_headless_main_env(self.build, self.calcs, worker_fulldps, populate_env_cost_warnings)
 			self.build.skillsTab:CacheSocketGroupWeaponSetValidity(self.mainEnv)
 		end
 		self.mainOutput = self.mainEnv.player.output
@@ -327,6 +335,7 @@ local function check_pob_errors()
 end
 
 local current_state_id = 0
+local delta_state_cache = nil
 
 local function require_loaded_state(params)
 	if current_state_id == 0 or not build or not build.spec or not build.calcsTab then
@@ -407,7 +416,7 @@ local function collect_passive_coverage(alloc_node_ids)
 							j = j + 1
 						end
 						local full_line = t_concat(line_parts, " ")
-						if not me.list or #me.list == 0 then
+						if not me.list or (me.extra and #me.list == 0) then
 							unparsed[#unparsed + 1] = full_line
 						elseif me.extra then
 							partial[#partial + 1] = { line = full_line, extra = tostring(me.extra) }
@@ -484,6 +493,12 @@ local function inspect_single_gem_coverage(group_index, gem_index, gem_instance,
 					local ok_stats, stats = pcall(calcLib.buildSkillInstanceStats, display_instance, effect, stat_set, include_alt_quality)
 					if ok_stats and type(stats) == "table" then
 						local ok_desc, descriptions, line_map = pcall(describe_stats, stats, stat_set.statDescriptionScope)
+						if not ok_desc and type(stat_set.statDescriptionScope) == "string" then
+							local lower_scope = stat_set.statDescriptionScope:lower()
+							if lower_scope ~= stat_set.statDescriptionScope then
+								ok_desc, descriptions, line_map = pcall(describe_stats, stats, lower_scope)
+							end
+						end
 						if ok_desc and type(descriptions) == "table" then
 							line_map = line_map or {}
 							local local_map = stat_set.statMap
@@ -990,7 +1005,7 @@ local function collect_applied_state(requested, coverage_kind, coverage_op)
 	local ascend_internal_id = (cur_asc and cur_asc.internalId) or ""
 	local items_tab = build.itemsTab
 	local main_mod_db = build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.modDB
-	local weapon_set_count = items_tab:GetWeaponSetCount(main_mod_db)
+	local weapon_set_count = worker_fast.effective_weapon_set_count(main_mod_db)
 
 	local identity_mismatches = json_array()
 	if requested then
@@ -1332,6 +1347,8 @@ local function collect_applied_state(requested, coverage_kind, coverage_op)
 				add_unequipped(slot_name, iid, parent_err)
 			elseif slot_name == "Ring 3" and not (main_mod_db and main_mod_db:Flag(nil, "AdditionalRingSlot")) then
 				add_unequipped(slot_name, iid, "Ring 3 requires AdditionalRingSlot")
+			elseif slot_name:match("^Prospero's Coin") and not (main_mod_db and main_mod_db:Flag(nil, "EnableProsperosCoins")) then
+				add_unequipped(slot_name, iid, slot_name .. " requires EnableProsperosCoins")
 			elseif slot.weaponSet and slot.weaponSet > weapon_set_count then
 				add_unequipped(slot_name, iid, s_format("slot requires weapon set %d, but build only has %d weapon sets", slot.weaponSet, weapon_set_count))
 			end
@@ -1354,6 +1371,8 @@ local function collect_applied_state(requested, coverage_kind, coverage_op)
 				end
 			end
 		end
+		local can_socket_char_runes = not not (main_mod_db and main_mod_db:Flag(nil, "SocketRunesOnCharacter"))
+		local inactive_char_runes = {}
 		for _, entry in ipairs(requested.rune_slots or {}) do
 			local slot_name, rune_name = entry.slot_name, entry.rune_name
 			local rune_slot = items_tab.runeSlots and items_tab.runeSlots[slot_name]
@@ -1364,6 +1383,8 @@ local function collect_applied_state(requested, coverage_kind, coverage_op)
 				local applied_name = (sel and sel.name) or "None"
 				if applied_name ~= rune_name then
 					rune_mismatches[#rune_mismatches + 1] = s_format("rune slot '%s' mismatch: requested '%s', applied '%s'", tostring(slot_name), tostring(rune_name), tostring(applied_name))
+				elseif rune_name ~= "None" and rune_name ~= "" and not can_socket_char_runes then
+					inactive_char_runes[#inactive_char_runes + 1] = slot_name
 				end
 			end
 		end
@@ -1389,6 +1410,9 @@ local function collect_applied_state(requested, coverage_kind, coverage_op)
 
 	local non_default_config, custom_mods = collect_non_default_config()
 	local warnings = collect_warnings()
+	if inactive_char_runes and #inactive_char_runes > 0 then
+		warnings[#warnings + 1] = "Character rune slot(s) inactive without SocketRunesOnCharacter: " .. t_concat(inactive_char_runes, ", ")
+	end
 	local coverage
 	if coverage_kind then
 		coverage = collect_coverage_incremental(coverage_kind, coverage_op, alloc_node_ids)
@@ -1468,6 +1492,10 @@ local function encode_scalar_map_pair(tbl, filter_keys)
 		for i = 1, #filter_keys do
 			local k = filter_keys[i]
 			local v = tbl[k]
+			if v == nil then
+				local prefix, sub = k:match("^(MainHand|OffHand)%.(.+)$")
+				if prefix and type(tbl[prefix]) == "table" then v = tbl[prefix][sub] end
+			end
 			if v ~= nil then
 				out_idx, nf_idx = encode_scalar_entry(k, v, out_buf, out_idx, nf_buf, nf_idx)
 			end
@@ -1502,10 +1530,14 @@ local function serialize_skill_dps(tbl)
 	if type(tbl) ~= "table" then return out end
 	for _, entry in ipairs(tbl) do
 		if type(entry) == "table" then
-			local dps = entry.dps
-			if type(dps) ~= "number" or dps ~= dps or dps >= m_huge or dps <= -m_huge then dps = 0 end
+			local dps, nf_dps = entry.dps, nil
+			if type(dps) ~= "number" then dps = 0
+			elseif dps ~= dps then dps, nf_dps = 0, "nan"
+			elseif dps >= m_huge then dps, nf_dps = 0, "inf"
+			elseif dps <= -m_huge then dps, nf_dps = 0, "-inf" end
 			out[#out + 1] = {
-				name = tostring(entry.name or ""), dps = dps, count = tonumber(entry.count) or 1,
+				name = tostring(entry.name or ""), dps = dps, non_finite_dps = nf_dps,
+				count = tonumber(entry.count) or 1,
 				trigger = entry.trigger and tostring(entry.trigger) or nil,
 				skill_part = entry.skillPart and tostring(entry.skillPart) or nil,
 				source = entry.source and tostring(entry.source) or nil,
@@ -1518,11 +1550,11 @@ end
 local function serialize_output_table(output_tbl, filter_keys, include_skill_dps, include_minion_outputs)
 	local scalars, non_finite = encode_scalar_map_pair(output_tbl, filter_keys)
 	local skill_dps = (include_skill_dps == false) and json_array() or serialize_skill_dps(output_tbl and output_tbl.SkillDPS)
-	local minion_outputs = nil
+	local minion_outputs, minion_non_finite = nil, nil
 	if include_minion_outputs ~= false and output_tbl and type(output_tbl.Minion) == "table" then
-		minion_outputs = encode_scalar_map_pair(output_tbl.Minion, filter_keys)
+		minion_outputs, minion_non_finite = encode_scalar_map_pair(output_tbl.Minion, filter_keys)
 	end
-	return scalars, non_finite, skill_dps, minion_outputs
+	return scalars, non_finite, skill_dps, minion_outputs, minion_non_finite
 end
 
 local function is_ws_condition_tag(tag)
@@ -1578,8 +1610,6 @@ local function restore_node_ws_conditions(node, snap)
 	end
 end
 
-local FULL_DPS_ACCELERATE = { nodeAlloc = true, requirementsItems = true, requirementsGems = true, skills = true, everything = true }
-
 local function has_full_dps_groups()
 	local groups = build and build.skillsTab and build.skillsTab.socketGroupList
 	if not groups then return false end
@@ -1589,18 +1619,19 @@ local function has_full_dps_groups()
 	return false
 end
 
-local function run_delta_calc(calcs, override, use_full_dps, skip_ehp, run_full_dps, want_req_warnings)
+local function run_delta_calc(calcs, override, entry, use_full_dps, skip_ehp, run_full_dps, want_req_warnings, state_cache)
 	wipe_calculator_cache()
-	local env, cached_player_db, cached_enemy_db, cached_minion_db = calcs.initEnv(build, "CALCULATOR", override)
+	local env, cached_player_db, cached_enemy_db, cached_minion_db =
+		worker_fast.init_delta_env(calcs, build, override, entry, state_cache)
 	env.triggerSourceCache = {}
 	calcs.perform(env, skip_ehp)
 	local main_out = env.player.output
 	local req_warnings = want_req_warnings and collect_requirement_warnings(main_out) or nil
 	if use_full_dps and run_full_dps then
-		local full_dps = calcs.calcFullDPS(build, "CALCULATOR", override, {
-			cachedPlayerDB = cached_player_db, cachedEnemyDB = cached_enemy_db, cachedMinionDB = cached_minion_db,
-			env = env, accelerate = FULL_DPS_ACCELERATE, triggerSourceCache = env.triggerSourceCache,
-		})
+		local full_dps = worker_fulldps.calc_full_dps_fast(
+			build, calcs, override, env, cached_player_db, cached_enemy_db, cached_minion_db,
+			worker_fast.preserve_accelerated_item_mods, false
+		)
 		if #full_dps.skills > 0 or (build.calcsTab.mainOutput and build.calcsTab.mainOutput.FullDPS ~= nil) then
 			main_out.SkillDPS, main_out.FullDPS, main_out.FullDotDPS = full_dps.skills, full_dps.combinedDPS, full_dps.TotalDotDPS
 		end
@@ -1716,6 +1747,7 @@ handlers.load = function(params)
 	end
 
 	current_state_id = current_state_id + 1
+	delta_state_cache = worker_fast.new_state_cache(current_state_id)
 	local applied_state = collect_applied_state(requested)
 	if collectgarbage("count") > 300 * 1024 then
 		collectgarbage("collect")
@@ -1745,88 +1777,41 @@ local function restore_group_weapon_sets(snap)
 	end
 end
 
-local COST_POOL_PAIRS = {
-	{ "LifeUnreserved", "LifeCost" }, { "ManaUnreserved", "ManaCost" }, { "Rage", "RageCost" },
-	{ "Ward", "WardCost" }, { "EnergyShield", "ESCost" },
-}
-local PCT_COST_POOL_PAIRS = {
-	{ "LifeUnreservedPercent", "LifePercentCost" }, { "ManaUnreservedPercent", "ManaPercentCost" },
-}
-
-local function populate_env_cost_warnings(env)
-	local calcs, mode, output = build.calcsTab.calcs, env.mode, env.player.output
-	local cache = GlobalCache and GlobalCache.cachedData and GlobalCache.cachedData[mode]
-	if not cache then return end
-	for _, skill in ipairs(env.player.activeSkillList or {}) do
-		local uuid = cacheSkillUUID(skill, env)
-		local group = skill.socketGroup
-		local deferred = group and group.source == "Default Attack" and #group.gemList == 1
-			and not group.includeInFullDPS and group.usingSkillSet ~= env.weaponSet
-		if not deferred and not cache[uuid] then calcs.buildActiveSkill(env, mode, skill, uuid) end
-		local cached = cache[uuid]
-		if cached and (not skill.triggeredBy or skill.triggeredBy.grantedEffect.id ~= "SupportBlasphemyPlayer") then
-			output.EnergyShieldProtectsMana = env.modDB:Flag(nil, "EnergyShieldProtectsMana")
-			local cached_out = cached.Env.player.output
-			local skill_name = skill.activeEffect.grantedEffect.name
-			for _, pair in ipairs(COST_POOL_PAIRS) do
-				local pool, cost_resource = pair[1], pair[2]
-				local cached_cost = cached_out[cost_resource]
-				if cached_cost then
-					local total_pool = (output.EnergyShieldProtectsMana and cost_resource == "ManaCost" and output.EnergyShield or 0) + (output[pool] or 0)
-					if total_pool < cached_cost then
-						local raw_pool = pool:gsub("Unreserved$", "")
-						local res = cached.Env.player.mainSkill and cached.Env.player.mainSkill.skillData[raw_pool .. "ReservedPercent"]
-						if not res or (total_pool + math.ceil((output[raw_pool] or 0) * res / 100)) < cached_cost then
-							if env.player.mainSkill and env.player.mainSkill.activeEffect.grantedEffect.name == skill_name then
-								output[cost_resource .. "Warning"] = true
-							end
-							local wl = output[cost_resource .. "WarningList"]
-							if not wl then wl = {}; output[cost_resource .. "WarningList"] = wl end
-							wl[#wl + 1] = skill_name
-						end
-					end
-					output.EternalLifeWarning = output.EternalLifeWarning
-						or (env.modDB:Flag(nil, "EternalLife") and cost_resource == "LifeCost" and cached_cost > 0 and (output.EnergyShieldRecoveryCap or 0) > 0)
-				end
-			end
-			for _, pair in ipairs(PCT_COST_POOL_PAIRS) do
-				local cached_cost = cached_out[pair[2]]
-				if cached_cost and (output[pair[1]] or 0) < cached_cost then
-					local wl = output[pair[2] .. "PercentCostWarningList"]
-					if not wl then wl = {}; output[pair[2] .. "PercentCostWarningList"] = wl end
-					wl[#wl + 1] = skill_name
-				end
-			end
-		end
-	end
+populate_env_cost_warnings = function(env)
+	worker_slots.populate_env_cost_warnings(build, build.calcsTab.calcs, env)
 end
 
 local function run_overridden_eval(calcs, override, include_warnings)
 	wipe_calculator_cache()
-	local env, c_player, c_enemy, c_minion = calcs.initEnv(build, "CALCULATOR", override)
-	env.triggerSourceCache = {}
-	calcs.perform(env, false)
-	local main_out, main_skill, main_minion = env.player.output, env.player.mainSkill, env.minion
-	local main_minion_out = main_minion and main_minion.output
-	local main_ws, main_sg, main_iw = env.weaponSet, env.mainSocketGroup, env.itemWarnings
-	if has_full_dps_groups() then
-		local full_dps = calcs.calcFullDPS(build, "CALCULATOR", override, {
-			cachedPlayerDB = c_player, cachedEnemyDB = c_enemy, cachedMinionDB = c_minion,
-			env = env, accelerate = FULL_DPS_ACCELERATE, triggerSourceCache = env.triggerSourceCache,
-		})
-		if #full_dps.skills > 0 then
+	local main_env = build.calcsTab and build.calcsTab.mainEnv
+	local iw_snap = worker_fast.snapshot_item_warnings(main_env)
+	local ok_run, res_or_err = xpcall(function()
+		local env, c_player, c_enemy, c_minion = calcs.initEnv(build, "CALCULATOR", override)
+		env.triggerSourceCache = {}
+		calcs.perform(env, false)
+		local main_out = env.player.output
+		if has_full_dps_groups() then
+			local full_dps = worker_fulldps.calc_full_dps_fast(
+				build, calcs, override, env, c_player, c_enemy, c_minion,
+				worker_fast.preserve_accelerated_item_mods, true
+			)
 			main_out.SkillDPS, main_out.FullDPS, main_out.FullDotDPS = full_dps.skills, full_dps.combinedDPS, full_dps.TotalDotDPS
+		else
+			main_out.SkillDPS, main_out.FullDPS, main_out.FullDotDPS = {}, 0, 0
 		end
-	end
-	local derived_warnings = json_array()
-	if include_warnings then
-		env.player.output, env.player.mainSkill, env.minion = main_out, main_skill, main_minion
-		if main_minion then main_minion.output = main_minion_out end
-		env.weaponSet, env.mainSocketGroup, env.itemWarnings = main_ws, main_sg, main_iw
-		populate_env_cost_warnings(env)
-		derived_warnings = collect_warnings_for_env(env)
-	end
-	return { output = main_out, weapon_set = main_ws, main_socket_group = main_sg, warnings = derived_warnings }
+		worker_fast.apply_main_extra_outputs(env, main_out)
+		worker_fast.restore_item_warnings(iw_snap, env)
+		iw_snap = nil
+		local derived_warnings = json_array()
+		if include_warnings then
+			populate_env_cost_warnings(env)
+			derived_warnings = collect_warnings_for_env(env)
+		end
+		return { output = main_out, weapon_set = env.weaponSet, main_socket_group = env.mainSocketGroup, warnings = derived_warnings }
+	end, debug.traceback)
+	if iw_snap then worker_fast.restore_item_warnings(iw_snap, nil) end
+	if not ok_run then error(res_or_err, 0) end
+	return res_or_err
 end
 
 handlers.eval = function(params)
@@ -1876,12 +1861,12 @@ handlers.eval = function(params)
 		warnings = eval_res.warnings
 	end
 
-	local outputs, non_finite, skill_dps, minion_outputs =
+	local outputs, non_finite, skill_dps, minion_outputs, minion_non_finite =
 		serialize_output_table(output_tbl, filter_keys, params.include_skill_dps ~= false, params.include_minion_outputs ~= false)
 	local resp = {
 		state_id = current_state_id, weapon_set = resolved_ws, main_socket_group = resolved_group,
 		outputs = outputs, non_finite_outputs = non_finite, skill_dps = skill_dps,
-		minion_outputs = minion_outputs, warnings = warnings,
+		minion_outputs = minion_outputs, minion_non_finite_outputs = minion_non_finite, warnings = warnings,
 	}
 	if include_coverage then resp.coverage = get_cached_coverage_raw() end
 	return resp
@@ -1893,30 +1878,11 @@ handlers.valid_slots = function(params)
 	if type(params.item_raw) ~= "string" or params.item_raw == "" then
 		rpc_error("INVALID_ITEM", "valid_slots requires non-empty string field 'item_raw'")
 	end
-	local item = new("Item"):Item(params.item_raw)
+	local item = worker_fast.get_or_parse_item(delta_state_cache, params.item_raw)
 	if not item or not item.base then
 		rpc_error("INVALID_ITEM", "failed to parse item_raw")
 	end
-
-	local items_tab = build.itemsTab
-	items_tab:UpdateSockets()
-	local main_mod_db = build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.modDB
-	local weapon_set_count = items_tab:GetWeaponSetCount(main_mod_db)
-	local has_ring3 = not not (main_mod_db and main_mod_db:Flag(nil, "AdditionalRingSlot"))
-
-	local valid_slots = json_array()
-	for _, slot in ipairs(items_tab.orderedSlots or {}) do
-		local slot_name = slot.slotName
-		local eligible = not slot.inactive
-		if eligible and slot.weaponSet and slot.weaponSet > weapon_set_count then eligible = false end
-		if eligible and slot_name == "Ring 3" and not has_ring3 then eligible = false end
-		if eligible and slot.nodeId and not (build.spec and build.spec.allocNodes and build.spec.allocNodes[slot.nodeId]) then eligible = false end
-		if eligible and slot.parentSlot and parent_slot_socket_error(slot, items_tab, main_mod_db) ~= nil then eligible = false end
-		if eligible and items_tab:IsItemValidForSlot(item, slot_name) then
-			valid_slots[#valid_slots + 1] = slot_name
-		end
-	end
-
+	local info = worker_slots.collect_valid_slots_info(build, item, parent_slot_socket_error, worker_fast, json_array, json_object)
 	return {
 		state_id = current_state_id,
 		item_name = tostring(item.name or item.title or ""),
@@ -1925,7 +1891,12 @@ handlers.valid_slots = function(params)
 		sub_type = item.base and item.base.subType and tostring(item.base.subType) or nil,
 		rarity = tostring(item.rarity or ""),
 		is_two_handed = not not (item.base and item.base.tags and item.base.tags.twohand),
-		valid_slots = valid_slots,
+		has_radius = info.has_radius,
+		charm_limit = info.charm_limit,
+		active_charm_count = info.active_charm_count,
+		flag_state = info.flag_state,
+		equipped_weapon2 = info.equipped_weapon2,
+		valid_slots = info.valid_slots,
 		item_coverage = inspect_item_coverage(item, ""),
 	}
 end
@@ -1974,20 +1945,33 @@ handlers.delta = function(params)
 			end
 		end
 
-		if entry.add_nodes then
+        if entry.add_nodes then
 			if type(entry.add_nodes) ~= "table" then rpc_error("INVALID_OVERRIDE", s_format("override #%d: add_nodes must be an array", idx)) end
 			local add_id_set = nil
 			override.addNodes, pending_add_nodes = {}, {}
 			for _, add_spec in ipairs(entry.add_nodes) do
 				if type(add_spec) ~= "table" then rpc_error("INVALID_OVERRIDE", s_format("override #%d: invalid add_nodes element", idx)) end
-				local nid, alloc_mode, attr_choice = add_spec.node_id, add_spec.alloc_mode or 0, add_spec.attribute
+				local nid, alloc_mode, attr_choice, var_eff_id = add_spec.node_id, add_spec.alloc_mode or 0, add_spec.attribute, add_spec.variant_effect_id
 				if alloc_mode ~= 0 and alloc_mode ~= 1 and alloc_mode ~= 2 and alloc_mode ~= 3 then
 					rpc_error("INVALID_OVERRIDE", s_format("override #%d: invalid alloc_mode %s", idx, tostring(alloc_mode)))
 				end
 				local node = build.spec.nodes[nid]
 				if not node then rpc_error("INVALID_OVERRIDE", s_format("override #%d: unknown add node_id %s", idx, tostring(nid))) end
 				local target_node = node
-				if attr_choice ~= nil then
+				if var_eff_id ~= nil then
+					local tree_node = build.spec.tree.nodes[nid]
+					if not tree_node or not tree_node.isMultipleChoiceVariant or not tree_node.options then
+						rpc_error("INVALID_OVERRIDE", s_format("override #%d: node %d is not a variant node", idx, nid))
+					end
+					local found_opt = nil
+					for _, opt in ipairs(tree_node.options) do
+						if opt and opt.variantEffectId == var_eff_id then found_opt = opt; break end
+					end
+					if not found_opt then
+						rpc_error("INVALID_OVERRIDE", s_format("override #%d: variant_effect_id %s invalid for node %d", idx, tostring(var_eff_id), nid))
+					end
+					target_node = found_opt
+				elseif attr_choice ~= nil then
 					if type(attr_choice) ~= "string" or attr_choice == "" then
 						rpc_error("INVALID_OVERRIDE", s_format("override #%d: attribute must be a non-empty string", idx))
 					end
@@ -2027,11 +2011,12 @@ handlers.delta = function(params)
 				if type(entry.rep_item_raw) ~= "string" or entry.rep_item_raw == "" then
 					rpc_error("INVALID_ITEM", s_format("override #%d: rep_item_raw must be a non-empty string", idx))
 				end
-				local new_item = new("Item"):Item(entry.rep_item_raw)
+				local new_item = worker_fast.get_or_parse_item(delta_state_cache, entry.rep_item_raw)
 				if not new_item or not new_item.base then
 					rpc_error("INVALID_ITEM", s_format("override #%d: failed to parse rep_item_raw", idx))
 				end
-				if not items_tab:IsItemValidForSlot(new_item, slot_name) then
+				local ws_flags = slot.weaponSet and worker_fast.weapon_flag_state_for_ws(build, slot.weaponSet, main_env) or nil
+				if not items_tab:IsItemValidForSlot(new_item, slot_name, nil, ws_flags) then
 					rpc_error("INVALID_ITEM", s_format("override #%d: item '%s' (%s) is not valid for slot '%s'",
 						idx, tostring(new_item.name or new_item.baseName or ""), tostring(new_item.type or ""), slot_name))
 				end
@@ -2094,7 +2079,7 @@ handlers.delta = function(params)
 			end
 			pending_swap_gem = {
 				group = group, group_index = sg.group_index, gem_index = sg.gem_index,
-				gem_inst = gem_inst, include_coverage = not not entry.include_swap_gem_coverage,
+				gem_inst = gem_inst, requested_level = sg.level, include_coverage = not not entry.include_swap_gem_coverage,
 			}
 		end
 		if entry.extra_mods ~= nil then
@@ -2166,20 +2151,23 @@ handlers.delta = function(params)
 			build.configTab.modList = probe_list
 		end
 
-		local saved_swap_gem = nil
+		local saved_swap_gem, swap_gem_clamp_err = nil, nil
+		local iw_snap = worker_fast.snapshot_item_warnings(main_env)
 		if pending_swap_gem then
 			local grp, prev_gems = pending_swap_gem.group, {}
 			for i = 1, #grp.gemList do prev_gems[i] = grp.gemList[i] end
-			local prev_sock_warn = main_env and main_env.itemWarnings and main_env.itemWarnings.socketLimitWarning
 			saved_swap_gem = {
 				group = grp, prev_gems = prev_gems, prev_label = grp.displayLabel,
 				prev_using_set = grp.usingSkillSet, prev_set1 = grp.set1, prev_set2 = grp.set2, prev_set3 = grp.set3,
-				had_sock_warn = prev_sock_warn ~= nil, prev_sock_warn_len = prev_sock_warn and #prev_sock_warn or 0,
 			}
 			if pending_swap_gem.gem_inst == nil then table.remove(grp.gemList, pending_swap_gem.gem_index)
 			else grp.gemList[pending_swap_gem.gem_index] = pending_swap_gem.gem_inst end
 			build.skillsTab:ProcessSocketGroup(grp)
-			if pending_swap_gem.include_coverage and pending_swap_gem.gem_inst then
+			if pending_swap_gem.requested_level ~= nil and pending_swap_gem.gem_inst
+				and not pending_swap_gem.gem_inst.fromItem and not pending_swap_gem.gem_inst.fromTree
+				and pending_swap_gem.gem_inst.level ~= pending_swap_gem.requested_level then
+				swap_gem_clamp_err = s_format("override #%d: swap_gem #%d.%d ('%s') level clamped: requested %d, applied %s", idx, pending_swap_gem.group_index, pending_swap_gem.gem_index, tostring(pending_swap_gem.gem_inst.nameSpec or pending_swap_gem.gem_inst.gemId or ""), pending_swap_gem.requested_level, tostring(pending_swap_gem.gem_inst.level))
+			elseif pending_swap_gem.include_coverage and pending_swap_gem.gem_inst then
 				local _, cov = inspect_single_gem_coverage(
 					pending_swap_gem.group_index, pending_swap_gem.gem_index, pending_swap_gem.gem_inst,
 					describe_stats, skill_stat_map, include_alt_quality
@@ -2188,8 +2176,15 @@ handlers.delta = function(params)
 			end
 		end
 
-		local ok_calc, calc_out, req_warnings = xpcall(run_delta_calc, debug.traceback, calcs, override, use_full_dps, skip_ehp, base_has_full_dps, want_req_warnings)
+		local ok_calc, calc_out, req_warnings = false, nil, nil
+		if not swap_gem_clamp_err then
+			ok_calc, calc_out, req_warnings = xpcall(
+				run_delta_calc, debug.traceback, calcs, override, entry,
+				use_full_dps, skip_ehp, base_has_full_dps, want_req_warnings, delta_state_cache
+			)
+		end
 
+		worker_fast.restore_item_warnings(iw_snap, nil)
 		if saved_swap_gem then
 			local grp = saved_swap_gem.group
 			for i = #grp.gemList, 1, -1 do grp.gemList[i] = nil end
@@ -2197,13 +2192,6 @@ handlers.delta = function(params)
 			grp.displayLabel, grp.usingSkillSet = saved_swap_gem.prev_label, saved_swap_gem.prev_using_set
 			grp.set1, grp.set2, grp.set3 = saved_swap_gem.prev_set1, saved_swap_gem.prev_set2, saved_swap_gem.prev_set3
 			build.skillsTab:ProcessSocketGroup(grp)
-			if main_env and main_env.itemWarnings then
-				if not saved_swap_gem.had_sock_warn then main_env.itemWarnings.socketLimitWarning = nil
-				elseif main_env.itemWarnings.socketLimitWarning then
-					local sw = main_env.itemWarnings.socketLimitWarning
-					for i = #sw, saved_swap_gem.prev_sock_warn_len + 1, -1 do sw[i] = nil end
-				end
-			end
 		end
 		if prev_config_mod_list ~= nil and build.configTab then build.configTab.modList = prev_config_mod_list end
 		if saved_boss_state then
@@ -2229,12 +2217,15 @@ handlers.delta = function(params)
 			end
 		end
 
+		if swap_gem_clamp_err then rpc_error("APPLIED_STATE_MISMATCH", swap_gem_clamp_err) end
 		if not ok_calc then error(calc_out, 0) end
 		check_pob_errors()
 
-		local outputs, non_finite, skill_dps, minion_outputs = serialize_output_table(calc_out, filter_keys, include_skill_dps, include_minion_outputs)
+		local outputs, non_finite, skill_dps, minion_outputs, minion_non_finite =
+			serialize_output_table(calc_out, filter_keys, include_skill_dps, include_minion_outputs)
 		local entry_res = {
-			outputs = outputs, non_finite_outputs = non_finite, skill_dps = skill_dps, minion_outputs = minion_outputs,
+			outputs = outputs, non_finite_outputs = non_finite, skill_dps = skill_dps,
+			minion_outputs = minion_outputs, minion_non_finite_outputs = minion_non_finite,
 			rep_item_coverage = rep_item_coverage, extra_mods_coverage = extra_mods_coverage, swap_gem_coverage = swap_gem_coverage,
 		}
 		if req_warnings ~= nil then entry_res.requirement_warnings = req_warnings end
@@ -2305,7 +2296,7 @@ handlers.mutate = function(params)
 			rpc_error("INVALID_MUTATION", s_format("global node %d (%s) cannot be moved to weapon set %d", node_id, tostring(node.dn or node.type), ws))
 		end
 		local main_mod_db = build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.modDB
-		local weapon_set_count = build.itemsTab:GetWeaponSetCount(main_mod_db)
+		local weapon_set_count = worker_fast.effective_weapon_set_count(main_mod_db)
 		if ws > weapon_set_count then
 			rpc_error("INVALID_MUTATION", s_format("weapon set %d exceeds available weapon sets (%d)", ws, weapon_set_count))
 		end
@@ -2422,6 +2413,7 @@ handlers.mutate = function(params)
 	end
 
 	current_state_id = current_state_id + 1
+	delta_state_cache = worker_fast.new_state_cache(current_state_id)
 	return {
 		state_id = current_state_id,
 		applied_state = collect_applied_state(expected, kind, op),
@@ -2430,11 +2422,19 @@ end
 
 handlers.save_xml = function(params)
 	require_loaded_state(params)
+	local temp_calcs_output = false
 	if build.calcsTab and not build.calcsTab.calcsOutput then
-		build.calcsTab.calcsEnv = build.calcsTab.calcs.buildOutput(build, "CALCS")
-		build.calcsTab.calcsOutput = build.calcsTab.calcsEnv.player.output
+		if params.include_calcs_buffs then
+			build.calcsTab.calcsEnv = build.calcsTab.calcs.buildOutput(build, "CALCS")
+			build.calcsTab.calcsOutput = build.calcsTab.calcsEnv.player.output
+		else
+			build.calcsTab.calcsOutput = build.calcsTab.mainOutput or {}
+			temp_calcs_output = true
+		end
 	end
-	local xml = build:SaveDB("poe2lab")
+	local ok_save, xml = pcall(build.SaveDB, build, "poe2lab")
+	if temp_calcs_output and build.calcsTab then build.calcsTab.calcsOutput = nil end
+	if not ok_save then error(xml, 0) end
 	check_pob_errors()
 	if type(xml) ~= "string" or xml == "" then
 		rpc_error("SAVE_ERROR", "build:SaveDB returned empty output")

@@ -1151,12 +1151,13 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
       },
     ],
   };
-  const summary = summarizeUpstreamQualification(qualReport);
+  const summary = summarizeUpstreamQualification(qualReport, 'sorc-varashta');
   assert.equal(summary.doctorOk, true);
   assert.equal(summary.coverageChanges[0], 'gem full +6 (200→206)');
   assert.equal(summary.characters[0].slug, 'sorc-varashta');
   assert.equal(summary.characters[0].unparsedAfter, 1);
-  const qualHtml = renderUpstreamQualificationHtml(qualReport);
+  assert.equal(summarizeUpstreamQualification(qualReport, 'alpha-other').characters[0].slug, 'alpha-other');
+  const qualHtml = renderUpstreamQualificationHtml(qualReport, 'sorc-varashta');
   assert.ok(qualHtml.includes('sorc-varashta'));
   assert.ok(qualHtml.includes('gem full +6 (200→206)'));
   assert.ok(qualHtml.includes('Unparsed 3→1'));
@@ -1448,4 +1449,67 @@ test('Client logger batches via fetchLater, falls back with low-priority keepali
   const fbBody = JSON.parse(fallbackCalls[0].init.body);
   assert.equal(fbBody.events[0].kind, 'unhandled_rejection');
   assert.equal(fbBody.events[0].code, 'TREE_ILLEGAL');
+});
+
+test('PoE 2 v1.0 UI fidelity: CI immunity, cleaned variant search, variant edits, and gear tags', () => {
+  const statsHost = { innerHTML: '', querySelectorAll: () => [], addEventListener: () => {} };
+  const stats = mountStatsPanel(statsHost);
+  const ciOverview = structuredClone(testFixture.overview);
+  ciOverview.eval.headline.life = 1;
+  ciOverview.eval.headline.chaos_max_hit = null;
+  ciOverview.audit.pass4_survivability.chaos_inoculation = true;
+  ciOverview.audit.pass4_survivability.max_hits[4].max_hit = 'inf';
+  stats.render(ciOverview);
+  assert.ok(statsHost.innerHTML.includes('IMMUNE (CI)'));
+
+  const copilotHost = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  const copilot = mountCopilotPanel(copilotHost, { isOffline: true });
+  ciOverview.deaths = [{
+    timestamp_utc: '2026-12-13T10:00:00Z',
+    damage_type: 'chaos',
+    kind: 'hit',
+    source: 'Chaos Orb',
+    implicated_floors: [{ floor_key: 'chaos_max_hit', layer: 'Chaos Max Hit', current_value: 'inf', floor_requirement: '>= 8000', floor_passed: true }],
+  }];
+  copilot.update(ciOverview);
+  assert.ok(copilotHost.innerHTML.includes('IMMUNE (CI)'));
+  assert.ok(!copilotHost.innerHTML.includes('NaN'));
+
+  const prep = prepareTreeGeometry({
+    ...testFixture.geometry,
+    nodes: [
+      ...testFixture.geometry.nodes,
+      {
+        id: 70001,
+        string_id: 'v_test',
+        name: '[Armour|Bulwark]',
+        x: 50,
+        y: 50,
+        kind: 'variant',
+        stats: ['10% increased [Deflection|Deflection Rating]'],
+        variant_effects: [{ effect_id: 99, name: 'Iron Guard', stats: ['+40 to [Ward|Ward]'], coverage: 'full' }],
+        coverage: 'full',
+      },
+    ],
+  });
+  assert.ok(filterPreparedTreeNodes(prep.preparedNodes, 'deflection rating').matchedIds.has(70001));
+  assert.ok(filterPreparedTreeNodes(prep.preparedNodes, 'iron guard').matchedIds.has(70001));
+
+  const payload = buildEffectiveTreePayload(
+    { ...testFixture.overview.tree_state, variants: { 60301: 11 } },
+    new Map([[70001, { id: 70001, weapon_set: 0, variant_effect_id: 99 }]]),
+    new Set([60301]),
+    'endgame',
+    'planned'
+  );
+  assert.equal(payload.variants['60301'], undefined);
+  assert.equal(payload.variants['70001'], 99);
+  assert.equal(payload.spec_source, 'planned');
+
+  const mods = extractGearCardModLines(
+    'Rarity: UNIQUE\nAstramentis\nStellar Amulet\nItem Level: 82\nCorrupted\n{enchant}Allocates Open Mind\n{implicit}+10 to all Attributes\n+85 to all Attributes'
+  );
+  assert.ok(mods.includes('[enchant] Allocates Open Mind'));
+  assert.ok(mods.includes('[implicit] +10 to all Attributes'));
+  assert.ok(!mods.some((m) => m.includes('Corrupted') || m.includes('Item Level')));
 });

@@ -1,6 +1,9 @@
 pub mod graph;
+mod graph_types;
+pub(crate) mod item_effects;
 pub mod legality;
 pub mod steiner;
+mod steiner_kmb;
 pub mod weapon_set;
 
 use anyhow::Result;
@@ -285,7 +288,7 @@ pub(crate) mod raw_tree {
 
     pub(crate) const POB_JEWEL_DISTANCE_MULTIPLIER: f64 = 0.84;
 
-    pub(crate) const POB_JEWEL_RADII: [(f64, f64); 12] = [
+    pub(crate) const POB_JEWEL_RADII: [(f64, f64); 16] = [
         (0.0, 1000.0),
         (0.0, 1150.0),
         (0.0, 1300.0),
@@ -298,6 +301,10 @@ pub(crate) mod raw_tree {
         (1400.0, 1700.0),
         (1650.0, 1950.0),
         (1800.0, 2100.0),
+        (0.0, 1400.0),
+        (0.0, 1610.0),
+        (0.0, 1820.0),
+        (0.0, 2100.0),
     ];
 
     pub(crate) const VOICES_SINISTER_SOCKET_ALIASES: [&str; 5] = [

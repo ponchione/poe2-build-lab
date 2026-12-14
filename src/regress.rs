@@ -421,7 +421,7 @@ pub fn verify_minion_stat_parity(
     verify_stat_map_parity(
         embedded,
         eval.minion_outputs.as_ref(),
-        None,
+        eval.minion_non_finite_outputs.as_ref(),
         &[],
         "embedded MinionStat key missing from worker minion_outputs",
     )

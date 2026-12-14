@@ -16,20 +16,36 @@ pub(super) enum UniqueEquipSlot {
     ManaFlask,
     Spear,
     Wand,
+    Trap,
     OneHandMace,
+    OneHandAxe,
+    OneHandSword,
+    Dagger,
+    Claw,
+    Flail,
     Sceptre,
     Bow,
     Crossbow,
     Staff,
     Talisman,
     TwoHandMace,
+    TwoHandAxe,
+    TwoHandSword,
+    Quarterstaff,
 }
 
 impl UniqueEquipSlot {
     fn is_two_handed(self) -> bool {
         matches!(
             self,
-            Self::Bow | Self::Crossbow | Self::Staff | Self::Talisman | Self::TwoHandMace
+            Self::Bow
+                | Self::Crossbow
+                | Self::Staff
+                | Self::Talisman
+                | Self::TwoHandMace
+                | Self::TwoHandAxe
+                | Self::TwoHandSword
+                | Self::Quarterstaff
         )
     }
 
@@ -38,13 +54,35 @@ impl UniqueEquipSlot {
             self,
             Self::Spear
                 | Self::Wand
+                | Self::Trap
                 | Self::OneHandMace
+                | Self::OneHandAxe
+                | Self::OneHandSword
+                | Self::Dagger
+                | Self::Claw
+                | Self::Flail
                 | Self::Sceptre
                 | Self::Bow
                 | Self::Crossbow
                 | Self::Staff
                 | Self::Talisman
                 | Self::TwoHandMace
+                | Self::TwoHandAxe
+                | Self::TwoHandSword
+                | Self::Quarterstaff
+        )
+    }
+
+    fn is_dual_wieldable_same_type(self) -> bool {
+        matches!(
+            self,
+            Self::OneHandMace
+                | Self::OneHandAxe
+                | Self::OneHandSword
+                | Self::Dagger
+                | Self::Claw
+                | Self::Flail
+                | Self::Sceptre
         )
     }
 
@@ -157,25 +195,43 @@ pub(super) fn derive_unique_slot(
         }
         "spear" => Some(UniqueEquipSlot::Spear),
         "wand" => Some(UniqueEquipSlot::Wand),
+        "trap" => Some(UniqueEquipSlot::Trap),
         "one hand mace" => Some(UniqueEquipSlot::OneHandMace),
+        "one hand axe" => Some(UniqueEquipSlot::OneHandAxe),
+        "one hand sword" => Some(UniqueEquipSlot::OneHandSword),
+        "dagger" => Some(UniqueEquipSlot::Dagger),
+        "claw" => Some(UniqueEquipSlot::Claw),
+        "flail" => Some(UniqueEquipSlot::Flail),
         "sceptre" => Some(UniqueEquipSlot::Sceptre),
         "bow" => Some(UniqueEquipSlot::Bow),
         "crossbow" => Some(UniqueEquipSlot::Crossbow),
         "staff" => Some(UniqueEquipSlot::Staff),
         "talisman" => Some(UniqueEquipSlot::Talisman),
         "two hand mace" => Some(UniqueEquipSlot::TwoHandMace),
+        "two hand axe" => Some(UniqueEquipSlot::TwoHandAxe),
+        "two hand sword" => Some(UniqueEquipSlot::TwoHandSword),
+        "quarterstaff" => Some(UniqueEquipSlot::Quarterstaff),
         _ => None,
     }
 }
 
 fn unique_slots_conflict(a: UniqueEquipSlot, b: UniqueEquipSlot) -> bool {
     if a == b {
-        return !matches!(a, UniqueEquipSlot::OneHandMace | UniqueEquipSlot::Sceptre);
+        return !a.is_dual_wieldable_same_type();
     }
     if a.is_off_hand() && b.is_off_hand() {
         return true;
     }
-    if a.is_two_handed() && b.is_two_handed() {
+    if a.is_two_handed() && b.is_weapon() || b.is_two_handed() && a.is_weapon() {
+        return true;
+    }
+    if (a.is_two_handed()
+        && b.is_off_hand()
+        && !(a == UniqueEquipSlot::Bow && b == UniqueEquipSlot::Quiver))
+        || (b.is_two_handed()
+            && a.is_off_hand()
+            && !(b == UniqueEquipSlot::Bow && a == UniqueEquipSlot::Quiver))
+    {
         return true;
     }
     if (a == UniqueEquipSlot::Quiver && b.is_weapon() && b != UniqueEquipSlot::Bow)

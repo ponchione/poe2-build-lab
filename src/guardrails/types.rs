@@ -83,11 +83,36 @@ impl EvalMetricsSummary {
     ) -> std::result::Result<Self, OutputKeyError> {
         let effective_channel_dps =
             detect_staged_channel_dps_from_eval(eval).map(|diag| diag.effective_channel_dps);
+        let mut full_dps = keys.require_f64(eval, "FullDPS")?;
+        let mut combined_dps = keys.require_f64(eval, "CombinedDPS")?;
+        let mut total_dps = keys.optional_f64(eval, "TotalDPS")?.unwrap_or(0.0);
+        let mut total_dot_dps = keys.optional_f64(eval, "TotalDotDPS")?.unwrap_or(0.0);
+        if full_dps <= 1e-9
+            && combined_dps <= 1e-9
+            && total_dps <= 1e-9
+            && let Some(mo) = eval.minion_outputs.as_ref()
+        {
+            let m_comb = mo
+                .get("CombinedDPS")
+                .and_then(|s| s.as_f64())
+                .unwrap_or(0.0);
+            let m_tot = mo.get("TotalDPS").and_then(|s| s.as_f64()).unwrap_or(0.0);
+            let m_dot = mo
+                .get("TotalDotDPS")
+                .and_then(|s| s.as_f64())
+                .unwrap_or(0.0);
+            if m_comb > 0.0 || m_tot > 0.0 {
+                combined_dps = m_comb.max(m_tot);
+                total_dps = m_tot.max(m_comb);
+                full_dps = combined_dps;
+                total_dot_dps = m_dot;
+            }
+        }
         Ok(Self {
-            full_dps: keys.require_f64(eval, "FullDPS")?,
-            combined_dps: keys.require_f64(eval, "CombinedDPS")?,
-            total_dps: keys.optional_f64(eval, "TotalDPS")?.unwrap_or(0.0),
-            total_dot_dps: keys.optional_f64(eval, "TotalDotDPS")?.unwrap_or(0.0),
+            full_dps,
+            combined_dps,
+            total_dps,
+            total_dot_dps,
             effective_channel_dps,
             total_ehp: keys.require_f64(eval, "TotalEHP")?,
             life: keys.require_f64(eval, "Life")?,

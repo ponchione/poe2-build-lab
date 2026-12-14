@@ -8,6 +8,7 @@ use crate::db::IndexDb;
 use crate::pob::{CoverageReport, GemCoverage, ItemCoverage, PassiveCoverage};
 use crate::tree::PassiveGraph;
 
+use super::db_cache::GuardrailDbCache;
 use super::types::{
     AuditFinding, collect_allocated_passives, is_item_equipped_or_socketed, item_matches_header,
     jewel_slots_for_item_key, parse_charm_slot_index, parse_raw_item_header, resolve_ascendancy_id,
@@ -151,6 +152,7 @@ pub fn run_pass1_coverage(
         findings.push(AuditFinding::error(1, "ENGINE_LIMIT_CHARMS_OVER_3", msg));
     }
 
+    let db_cache = GuardrailDbCache::load_or_cached(db)?;
     for item in &spec.items {
         if !is_item_equipped_or_socketed(spec, item) {
             continue;
@@ -159,14 +161,11 @@ pub fn run_pass1_coverage(
         let is_timeless_base = base
             .as_deref()
             .is_some_and(|b| b.eq_ignore_ascii_case("Timeless Jewel"));
-        let is_timeless_unique = if !is_timeless_base
+        let is_timeless_unique = !is_timeless_base
             && (rarity == "UNIQUE" || rarity == "RELIC" || rarity.is_empty())
-            && let Some(t) = title.as_deref()
-        {
-            is_timeless_unique_in_db(db, t)?
-        } else {
-            false
-        };
+            && title
+                .as_deref()
+                .is_some_and(|t| db_cache.is_timeless_unique(t));
         if is_timeless_base || is_timeless_unique {
             engine_unverified = true;
             let label = title.or(base).unwrap_or_else(|| item.key.clone());
@@ -339,7 +338,7 @@ fn check_core_passive(
         if item_allocates_passive_name(spec, target) {
             anoint_present = true;
             for node in graph.nodes().values() {
-                if node.is_blighted && node.name.eq_ignore_ascii_case(target) {
+                if (node.is_blighted || node.is_notable) && node.name.eq_ignore_ascii_case(target) {
                     matched_ids.insert(node.skill_id);
                 }
             }
@@ -538,12 +537,4 @@ fn check_core_item(
         fully_parsed: present_in_build && issues.is_empty(),
         issues,
     }
-}
-
-fn is_timeless_unique_in_db(db: &IndexDb, title: &str) -> Result<bool> {
-    let mut stmt = db.connection().prepare_cached(
-        "SELECT 1 FROM entities WHERE kind = 'unique' AND name = ?1 COLLATE NOCASE \
-         AND json_extract(json, '$.base_name') = 'Timeless Jewel' COLLATE NOCASE LIMIT 1",
-    )?;
-    Ok(stmt.query([title])?.next()?.is_some())
 }

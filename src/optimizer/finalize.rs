@@ -8,8 +8,8 @@ use crate::config::WorkspacePaths;
 use crate::db::IndexDb;
 use crate::eval::{InputFormat, UpstreamPins};
 use crate::guardrails::{
-    AuditContext, AuditOptions, AuditReport, FindingSeverity, GuardrailProfile, GuardrailsFile,
-    MilestoneProfile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
+    AuditContext, AuditOptions, AuditReport, AuditResources, FindingSeverity, GuardrailProfile,
+    GuardrailsFile, MilestoneProfile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
     SurvivabilityFloors, audit_spec_with_eval_and_context, generate_starter_build,
     primary_skill_group_for_ws,
 };
@@ -81,15 +81,18 @@ pub(super) fn run_final_audit_stage(
         export_index: None,
         skip_milestone_db_verify: true,
     };
+    let audit_res = AuditResources {
+        paths: params.paths,
+        graph: params.graph,
+        db: params.db,
+        keys: params.keys,
+        milestones: params.milestones,
+        guardrails: params.guardrails,
+        starter_profiles: params.starter_profiles,
+    };
     let mut audit_out = audit_spec_with_eval_and_context(
-        params.paths,
         sup,
-        params.graph,
-        params.db,
-        params.keys,
-        params.milestones,
-        params.guardrails,
-        params.starter_profiles,
+        audit_res,
         params.source.to_string(),
         params.input_format,
         &current_spec,
@@ -127,14 +130,8 @@ pub(super) fn run_final_audit_stage(
             params.attr_cfg,
         ) && joint.accepted
             && let Ok(re_audit_out) = audit_spec_with_eval_and_context(
-                params.paths,
                 sup,
-                params.graph,
-                params.db,
-                params.keys,
-                params.milestones,
-                params.guardrails,
-                params.starter_profiles,
+                audit_res,
                 params.source.to_string(),
                 params.input_format,
                 &joint.spec,

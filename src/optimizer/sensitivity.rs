@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{BuildSpec, buildspec_to_xml};
 use crate::copilot::MetricDelta;
 use crate::guardrails::{MilestonesFile, OutputKeyRegistry, primary_skill_group_for_ws};
-use crate::pob::{DeltaOverride, DeltaRequestOptions, DeltaResult, PartialModLine, PobSupervisor};
+use crate::pob::{
+    DeltaOverride, DeltaRequestOptions, DeltaResult, OutputScalar, PartialModLine, PobSupervisor,
+};
 
 use super::output_proj::SENSITIVITY_OUTPUT_KEYS;
 
@@ -43,153 +45,7 @@ pub struct SensitivityProbe {
     pub unit_magnitude: f64,
 }
 
-/// Returns the default PoE 2 v1.0 sensitivity probe set covering offensive, defensive, and
-/// resource gear affixes (`+100 Armour`, `+100 Life`, `+1 Skill Level`, `+20% Crit`,
-/// `+15% Ailment Magnitude`, and core PoE 2 1.0 scaling axes).
-pub fn default_sensitivity_probes() -> Vec<SensitivityProbe> {
-    vec![
-        SensitivityProbe {
-            id: "life_100".to_string(),
-            label: "+100 Life".to_string(),
-            category: ProbeCategory::Defence,
-            mod_line: "+100 to maximum Life".to_string(),
-            unit_magnitude: 100.0,
-        },
-        SensitivityProbe {
-            id: "es_50".to_string(),
-            label: "+50 Energy Shield".to_string(),
-            category: ProbeCategory::Defence,
-            mod_line: "+50 to maximum Energy Shield".to_string(),
-            unit_magnitude: 50.0,
-        },
-        SensitivityProbe {
-            id: "armour_100".to_string(),
-            label: "+100 Armour".to_string(),
-            category: ProbeCategory::Defence,
-            mod_line: "+100 to Armour".to_string(),
-            unit_magnitude: 100.0,
-        },
-        SensitivityProbe {
-            id: "evasion_100".to_string(),
-            label: "+100 Evasion".to_string(),
-            category: ProbeCategory::Defence,
-            mod_line: "+100 to Evasion Rating".to_string(),
-            unit_magnitude: 100.0,
-        },
-        SensitivityProbe {
-            id: "all_elem_res_10".to_string(),
-            label: "+10% All Elemental Resistances".to_string(),
-            category: ProbeCategory::Defence,
-            mod_line: "+10% to all Elemental Resistances".to_string(),
-            unit_magnitude: 10.0,
-        },
-        SensitivityProbe {
-            id: "chaos_res_10".to_string(),
-            label: "+10% Chaos Resistance".to_string(),
-            category: ProbeCategory::Defence,
-            mod_line: "+10% to Chaos Resistance".to_string(),
-            unit_magnitude: 10.0,
-        },
-        SensitivityProbe {
-            id: "skill_level_1".to_string(),
-            label: "+1 Skill Level".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "+1 to Level of all Skills".to_string(),
-            unit_magnitude: 1.0,
-        },
-        SensitivityProbe {
-            id: "crit_chance_20".to_string(),
-            label: "+20% Critical Hit Chance".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "20% increased Critical Hit Chance".to_string(),
-            unit_magnitude: 20.0,
-        },
-        SensitivityProbe {
-            id: "crit_damage_20".to_string(),
-            label: "+20% Critical Damage Bonus".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "20% increased Critical Damage Bonus".to_string(),
-            unit_magnitude: 20.0,
-        },
-        SensitivityProbe {
-            id: "ailment_magnitude_15".to_string(),
-            label: "+15% Ailment Magnitude".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "15% increased Magnitude of Ailments you inflict".to_string(),
-            unit_magnitude: 15.0,
-        },
-        SensitivityProbe {
-            id: "spell_damage_20".to_string(),
-            label: "+20% Spell Damage".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "20% increased Spell Damage".to_string(),
-            unit_magnitude: 20.0,
-        },
-        SensitivityProbe {
-            id: "attack_damage_20".to_string(),
-            label: "+20% Attack Damage".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "20% increased Attack Damage".to_string(),
-            unit_magnitude: 20.0,
-        },
-        SensitivityProbe {
-            id: "elemental_damage_20".to_string(),
-            label: "+20% Elemental Damage".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "20% increased Elemental Damage".to_string(),
-            unit_magnitude: 20.0,
-        },
-        SensitivityProbe {
-            id: "physical_damage_20".to_string(),
-            label: "+20% Global Physical Damage".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "20% increased Global Physical Damage".to_string(),
-            unit_magnitude: 20.0,
-        },
-        SensitivityProbe {
-            id: "cast_speed_10".to_string(),
-            label: "+10% Cast Speed".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "10% increased Cast Speed".to_string(),
-            unit_magnitude: 10.0,
-        },
-        SensitivityProbe {
-            id: "attack_speed_10".to_string(),
-            label: "+10% Attack Speed".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "10% increased Attack Speed".to_string(),
-            unit_magnitude: 10.0,
-        },
-        SensitivityProbe {
-            id: "flat_phys_attacks_15".to_string(),
-            label: "+10-20 Flat Physical Damage to Attacks".to_string(),
-            category: ProbeCategory::Offence,
-            mod_line: "Adds 10 to 20 Physical Damage to Attacks".to_string(),
-            unit_magnitude: 15.0,
-        },
-        SensitivityProbe {
-            id: "spirit_30".to_string(),
-            label: "+30 Spirit".to_string(),
-            category: ProbeCategory::Resource,
-            mod_line: "+30 to Spirit".to_string(),
-            unit_magnitude: 30.0,
-        },
-        SensitivityProbe {
-            id: "mana_100".to_string(),
-            label: "+100 Mana".to_string(),
-            category: ProbeCategory::Resource,
-            mod_line: "+100 to maximum Mana".to_string(),
-            unit_magnitude: 100.0,
-        },
-        SensitivityProbe {
-            id: "all_attributes_20".to_string(),
-            label: "+20 All Attributes".to_string(),
-            category: ProbeCategory::Resource,
-            mod_line: "+20 to all Attributes".to_string(),
-            unit_magnitude: 20.0,
-        },
-    ]
-}
+pub use super::sensitivity_probes::default_sensitivity_probes;
 
 /// Options controlling [`run_sensitivity_report`].
 #[derive(Debug, Clone)]
@@ -364,7 +220,7 @@ pub fn run_sensitivity_report(
     let delta_opts = DeltaRequestOptions {
         output_keys: Some(SENSITIVITY_OUTPUT_KEYS),
         include_skill_dps: Some(false),
-        include_minion_outputs: Some(false),
+        include_minion_outputs: Some(true),
         include_requirement_warnings: Some(false),
     };
     let results = sup
@@ -576,11 +432,30 @@ struct SensitivityMetrics {
 
 impl SensitivityMetrics {
     fn from_delta(keys: &OutputKeyRegistry, res: &DeltaResult) -> Result<Self> {
+        let player_combined = keys.optional_delta_f64(res, "CombinedDPS")?.unwrap_or(0.0);
+        let player_total = keys.optional_delta_f64(res, "TotalDPS")?.unwrap_or(0.0);
+        let player_dot = keys.optional_delta_f64(res, "TotalDotDPS")?.unwrap_or(0.0);
+        let (combined_dps, total_dps, total_dot_dps) = if player_combined.abs() <= 1e-9
+            && player_total.abs() <= 1e-9
+            && player_dot.abs() <= 1e-9
+            && let Some(minion) = res.minion_outputs.as_ref()
+        {
+            let mget = |k: &str| -> Result<Option<f64>> {
+                keys.verify_numeric_key(k)?;
+                Ok(minion.get(k).and_then(OutputScalar::as_f64))
+            };
+            let mt = mget("TotalDPS")?.unwrap_or(0.0);
+            let md = mget("TotalDotDPS")?.unwrap_or(0.0);
+            let mc = mget("CombinedDPS")?.unwrap_or(mt + md);
+            (mc, mt, md)
+        } else {
+            (player_combined, player_total, player_dot)
+        };
         Ok(Self {
             full_dps: keys.optional_delta_f64(res, "FullDPS")?.unwrap_or(0.0),
-            combined_dps: keys.optional_delta_f64(res, "CombinedDPS")?.unwrap_or(0.0),
-            total_dps: keys.optional_delta_f64(res, "TotalDPS")?.unwrap_or(0.0),
-            total_dot_dps: keys.optional_delta_f64(res, "TotalDotDPS")?.unwrap_or(0.0),
+            combined_dps,
+            total_dps,
+            total_dot_dps,
             total_ehp: keys.require_delta_f64(res, "TotalEHP")?,
             life: keys.require_delta_f64(res, "Life")?,
             energy_shield: keys.require_delta_f64(res, "EnergyShield")?,

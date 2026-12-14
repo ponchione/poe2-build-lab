@@ -229,9 +229,37 @@ max_charms = 3
   "DamageGainedAsFire",
   "DamageGainedAsCold",
   "DamageGainedAsLightning",
+  "LocalFireDamage",
+  "LocalColdDamage",
+  "LocalLightningDamage",
   "FireDamage",
   "ColdDamage",
   "LightningDamage",
+]
+"chaos damage" = [
+  "GlobalIncreaseChaosSpellSkillGemLevelWeapon",
+  "IncreasedChaosDamage",
+]
+"damage over time" = [
+  "ChaosDamageOverTimeMultiplier",
+  "FireDamageOverTimeMultiplier",
+  "ColdDamageOverTimeMultiplier",
+  "PhysicalDamageOverTimeMultiplier",
+  "BleedDotMultiplier",
+]
+"trap" = [
+  "GlobalIncreaseTrapSkillGemLevelWeapon",
+  "GlobalIncreaseTrapSkillGemLevel",
+  "TrapCooldownRecoveryWeapon",
+  "TrapGlobalLimit",
+]
+"deflection" = ["EvasionAppliesToDeflection"]
+"crossbow" = [
+  "LocalPhysicalDamagePercent",
+  "LocalPhysicalDamage",
+  "LocalIncreasedAttackSpeed",
+  "AdditionalAmmo",
+  "GlobalIncreaseProjectileSkillGemLevelWeapon",
 ]
 "attack speed" = ["LocalIncreasedAttackSpeed", "IncreasedAttackSpeed"]
 "critical" = [
@@ -280,6 +308,12 @@ weapon_sceptre = [
   "PresenceRadius",
   "ManaRegeneration",
 ]
+weapon_trap = [
+  "GlobalIncreaseTrapSkillGemLevelWeapon",
+  "TrapCooldownRecoveryWeapon",
+  "TrapGlobalLimit",
+  "IncreasedCastSpeed",
+]
 offhand_focus = [
   "LocalEnergyShield",
   "LocalEnergyShieldPercent",
@@ -291,18 +325,25 @@ offhand_focus = [
   "LightningResistance",
 ]
 offhand_quiver = [
+  "DamageWithBowSkills",
   "PhysicalDamage",
   "IncreasedAttackSpeed",
-  "IncreasedLife",
   "Dexterity",
   "AttackCriticalStrikeChance",
+  "ProjectileSpeed",
+  "GlobalIncreaseProjectileSkillGemLevel",
 ]
 offhand_shield = [
   "IncreasedLife",
   "LocalPhysicalDamageReductionRatingPercent",
+  "LocalEvasionRatingIncreasePercent",
   "LocalArmourAndEvasion",
+  "LocalArmourAndEnergyShield",
+  "LocalEvasionAndEnergyShield",
   "LocalEnergyShieldPercent",
   "LocalIncreasedBlockPercentage",
+  "ArmourAppliesToElementalDamage",
+  "EvasionAppliesToDeflection",
   "FireResistance",
   "ColdResistance",
   "LightningResistance",

@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use rusqlite::{params, params_from_iter};
 
-use crate::db::{CoverageOverallStatus, CoverageStatusCounts, IndexDb};
+use crate::db::{
+    CoverageOverallStatus, CoverageStatusCounts, ENTITY_FLAG_ASCENDANCY, ENTITY_FLAG_JEWEL_SOCKET,
+    ENTITY_FLAG_KEYSTONE, ENTITY_FLAG_NOTABLE, IndexDb,
+};
 
 use super::classifier::{RoleClassifierInput, classify_candidate_role};
 use super::extract::{CachedEntityExtract, extract_cached_entity};
@@ -29,6 +32,17 @@ pub(super) struct MechanicEvalParams<'a> {
     pub(super) max_per_entity: usize,
     pub(super) side_return_limit: usize,
     pub(super) compute_excluded_summary: bool,
+}
+
+pub(super) fn db_has_materialized_columns(db: &IndexDb) -> bool {
+    db.connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM entities WHERE flags != 0 OR cov_full > 0 OR cov_partial > 0 OR cov_none > 0)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0
 }
 
 pub(super) fn preload_passive_overrides(db: &IndexDb) -> Result<PassiveOverrideMap> {
@@ -102,7 +116,7 @@ pub(super) fn preload_coverage_counts(db: &IndexDb) -> Result<CoverageMap> {
 
 fn load_coverage_counts_for_rows(
     db: &IndexDb,
-    raw_rows: &[(String, String, String, String, String)],
+    raw_rows: &[(String, String, String, String, String, CoverageStatusCounts)],
 ) -> Result<CoverageMap> {
     let mut map: CoverageMap = HashMap::with_capacity(4);
     if raw_rows.is_empty() {
@@ -112,7 +126,7 @@ fn load_coverage_counts_for_rows(
     for chunk in raw_rows.chunks(CHUNK_SIZE) {
         let mut sql = String::from("SELECT kind, id, scope, status, COUNT(*) FROM coverage WHERE ");
         let mut bind_vals: Vec<&str> = Vec::with_capacity(chunk.len() * 3);
-        for (i, (kind, id, _name, scope, _json)) in chunk.iter().enumerate() {
+        for (i, (kind, id, _name, scope, _json, _cov)) in chunk.iter().enumerate() {
             if i > 0 {
                 sql.push_str(" OR ");
             }
@@ -163,55 +177,96 @@ fn non_passive_category(kind: &str) -> &'static str {
     }
 }
 
+type MechanicEntityRow = (String, String, String, String, String, CoverageStatusCounts);
+
+fn query_mechanic_rows(
+    db: &IndexDb,
+    fts_expr: &str,
+    has_materialized: bool,
+) -> Result<Vec<MechanicEntityRow>> {
+    if has_materialized {
+        const KEYSTONE_OR_NOTABLE: i64 = ENTITY_FLAG_KEYSTONE | ENTITY_FLAG_NOTABLE;
+        let mut stmt = db.connection().prepare_cached(
+            "SELECT e.kind, e.id, e.name, e.scope, e.json, e.cov_full, e.cov_partial, e.cov_none \
+             FROM search_fts AS f \
+             JOIN entities AS e ON e.kind = f.kind AND e.id = f.id AND e.scope = f.scope \
+             WHERE search_fts MATCH ?1 AND (e.kind IN ('gem', 'support', 'unique') \
+               OR (e.kind = 'passive' AND ((e.flags & ?2) != 0 OR ((e.flags & ?3) != 0 AND (e.flags & ?4) = 0)))) \
+             ORDER BY e.kind ASC, CASE WHEN e.scope = '' THEN 0 ELSE 1 END ASC, e.id ASC, e.scope ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    fts_expr,
+                    KEYSTONE_OR_NOTABLE,
+                    ENTITY_FLAG_ASCENDANCY,
+                    ENTITY_FLAG_JEWEL_SOCKET
+                ],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        CoverageStatusCounts {
+                            full: r.get::<_, i64>(5)? as usize,
+                            partial: r.get::<_, i64>(6)? as usize,
+                            none: r.get::<_, i64>(7)? as usize,
+                        },
+                    ))
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        return Ok(rows);
+    }
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT e.kind, e.id, e.name, e.scope, e.json \
+         FROM search_fts AS f \
+         JOIN entities AS e ON e.kind = f.kind AND e.id = f.id AND e.scope = f.scope \
+         WHERE search_fts MATCH ?1 AND (e.kind IN ('gem', 'support', 'unique') \
+           OR (e.kind = 'passive' AND (json_extract(e.json, '$.isKeystone') = 1 \
+             OR json_extract(e.json, '$.isNotable') = 1 \
+             OR (json_extract(e.json, '$.ascendancyId') IS NOT NULL \
+               AND COALESCE(json_extract(e.json, '$.isAscendancyStart'), 0) = 0 \
+               AND COALESCE(json_extract(e.json, '$.isJewelSocket'), 0) = 0)))) \
+         ORDER BY e.kind ASC, CASE WHEN e.scope = '' THEN 0 ELSE 1 END ASC, e.id ASC, e.scope ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![fts_expr], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                CoverageStatusCounts::default(),
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 pub(super) fn evaluate_single_mechanic(
     db: &IndexDb,
+    has_materialized: bool,
     coverage_map: Option<&CoverageMap>,
     passive_overrides: &PassiveOverrideMap,
     extract_cache: &mut EntityExtractCache,
     eval_params: &MechanicEvalParams<'_>,
 ) -> Result<MechanicEvaluation> {
-    let mut stmt = db.connection().prepare_cached(
-        "SELECT e.kind, e.id, e.name, e.scope, e.json \
-         FROM search_fts AS f \
-         JOIN entities AS e \
-           ON e.kind = f.kind AND e.id = f.id AND e.scope = f.scope \
-         WHERE search_fts MATCH ?1 \
-           AND ( \
-             e.kind IN ('gem', 'support', 'unique') \
-             OR ( \
-               e.kind = 'passive' \
-               AND ( \
-                 json_extract(e.json, '$.isKeystone') = 1 \
-                 OR json_extract(e.json, '$.isNotable') = 1 \
-                 OR ( \
-                   json_extract(e.json, '$.ascendancyId') IS NOT NULL \
-                   AND COALESCE(json_extract(e.json, '$.isAscendancyStart'), 0) = 0 \
-                   AND COALESCE(json_extract(e.json, '$.isJewelSocket'), 0) = 0 \
-                 ) \
-               ) \
-             ) \
-           ) \
-         ORDER BY e.kind ASC, CASE WHEN e.scope = '' THEN 0 ELSE 1 END ASC, e.id ASC, e.scope ASC",
-    )?;
-
-    let raw_rows: Vec<(String, String, String, String, String)> = stmt
-        .query_map(params![eval_params.fts_expr], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let raw_rows = query_mechanic_rows(db, eval_params.fts_expr, has_materialized)?;
 
     let local_coverage;
-    let cov_map = match coverage_map {
-        Some(preloaded) => preloaded,
-        None => {
-            local_coverage = load_coverage_counts_for_rows(db, &raw_rows)?;
-            &local_coverage
+    let fallback_cov_map = if has_materialized {
+        None
+    } else {
+        match coverage_map {
+            Some(preloaded) => Some(preloaded),
+            None => {
+                local_coverage = load_coverage_counts_for_rows(db, &raw_rows)?;
+                Some(&local_coverage)
+            }
         }
     };
 
@@ -221,8 +276,11 @@ pub(super) fn evaluate_single_mechanic(
     let mut excluded_all: Vec<ExcludedEntityRef> = Vec::new();
     let mut candidates: Vec<CandidateRecord> = Vec::new();
 
-    for (kind, id, name, scope, json_str) in raw_rows {
-        let cov_counts = lookup_coverage(cov_map, &kind, &id, &scope);
+    for (kind, id, name, scope, json_str, mat_cov) in raw_rows {
+        let cov_counts = match fallback_cov_map {
+            Some(m) => lookup_coverage(m, &kind, &id, &scope),
+            None => mat_cov,
+        };
         let cov_status = coverage_status_from_counts(&cov_counts);
 
         if kind != "passive"
@@ -256,6 +314,10 @@ pub(super) fn evaluate_single_mechanic(
                 .entry(id.clone())
                 .or_default()
                 .insert(scope.clone(), extracted);
+        }
+
+        if kind == "passive" && extract_cache[&kind][&id][&scope].is_ascendancy_start {
+            continue;
         }
 
         if kind == "passive" {
@@ -333,9 +395,10 @@ pub(super) fn evaluate_single_mechanic(
             blocks_mechanic: classified.blocks_mechanic,
             dedup_key: ext.dedup_key.clone(),
             unique_slot: ext.unique_slot,
-            skill_types: ext.skill_types.clone(),
+            active_effects: ext.active_effects.clone(),
             require_skill_types: ext.require_skill_types.clone(),
             exclude_skill_types: ext.exclude_skill_types.clone(),
+            ignore_minion_types: ext.ignore_minion_types,
             significant_tags: ext.significant_tags.clone(),
             domain_terms_mask: ext.domain_terms_mask,
         });

@@ -5,9 +5,18 @@ use crate::tree::{PassiveGraph, PassiveNode};
 
 #[derive(Clone, Copy)]
 enum PrefixMode<'a> {
-    Ascendancy { asc_id: &'a str, cap: u32 },
-    MainSet0 { asc_id: Option<&'a str>, cap: u32 },
-    WeaponSet { asc_id: Option<&'a str>, cap: u32 },
+    Ascendancy {
+        asc: (&'a str, &'a str),
+        cap: u32,
+    },
+    MainSet0 {
+        asc: Option<(&'a str, &'a str)>,
+        cap: u32,
+    },
+    WeaponSet {
+        asc: Option<(&'a str, &'a str)>,
+        cap: u32,
+    },
 }
 
 struct PrefixWalker<'a> {
@@ -62,14 +71,14 @@ impl<'a> PrefixWalker<'a> {
             return None;
         }
         let node = self.graph.node(nid)?;
-        let (asc_id, cap, free_mc, enforce_mc) = match self.mode {
-            PrefixMode::Ascendancy { asc_id, cap } => (Some(asc_id), cap, true, true),
-            PrefixMode::MainSet0 { asc_id, cap } => (asc_id, cap, false, true),
-            PrefixMode::WeaponSet { asc_id, cap } => (asc_id, cap, false, false),
+        let (asc_ids, cap, free_mc, enforce_mc) = match self.mode {
+            PrefixMode::Ascendancy { asc, cap } => (Some(asc), cap, true, true),
+            PrefixMode::MainSet0 { asc, cap } => (asc, cap, false, true),
+            PrefixMode::WeaponSet { asc, cap } => (asc, cap, false, false),
         };
         let cost = u32::from(!node.is_free && !(free_mc && node.is_multiple_choice_option));
         if self.used + cost > cap
-            || !constraints_satisfied(node, &self.combined_check, asc_id, self.variants)
+            || !constraints_satisfied(node, &self.combined_check, asc_ids, self.variants)
         {
             return None;
         }
@@ -105,9 +114,20 @@ impl<'a> PrefixWalker<'a> {
         mut extra_ok: impl FnMut(&PassiveNode, &S) -> bool,
         mut on_commit: impl FnMut(u32, &PassiveNode, &mut S),
     ) {
+        let mut frontier: BTreeSet<u32> = BTreeSet::new();
+        for &alloc_id in &self.allocated {
+            for &nbr in self.graph.neighbors(alloc_id) {
+                if candidate_set.contains(&nbr)
+                    && !self.allocated.contains(&nbr)
+                    && self.bfs_dist.contains_key(&nbr)
+                {
+                    frontier.insert(nbr);
+                }
+            }
+        }
         loop {
             let mut best: Option<(usize, usize, u32, u32)> = None;
-            for &nid in candidate_set {
+            for &nid in &frontier {
                 let Some(&dist) = self.bfs_dist.get(&nid) else {
                     continue;
                 };
@@ -122,7 +142,16 @@ impl<'a> PrefixWalker<'a> {
             let Some((_, _, chosen, cost)) = best else {
                 break;
             };
+            frontier.remove(&chosen);
             self.commit(chosen, cost, |id, node| on_commit(id, node, state));
+            for &nbr in self.graph.neighbors(chosen) {
+                if candidate_set.contains(&nbr)
+                    && !self.allocated.contains(&nbr)
+                    && self.bfs_dist.contains_key(&nbr)
+                {
+                    frontier.insert(nbr);
+                }
+            }
         }
     }
 }
@@ -176,7 +205,7 @@ pub(crate) fn select_ascendancy_prefix(
         None,
         &candidate_set,
         PrefixMode::Ascendancy {
-            asc_id,
+            asc: (asc_info.id.as_str(), asc_info.base_ascendancy_id.as_str()),
             cap: asc_cap,
         },
     );
@@ -211,7 +240,7 @@ pub(crate) fn select_main_set0_prefix(
     target_spec: &BuildSpec,
     roots: &[u32],
     allocated_asc: &BTreeSet<u32>,
-    asc_id: Option<&str>,
+    asc: Option<(&str, &str)>,
     set0_cap: u32,
 ) -> (Vec<u32>, BTreeSet<u32>, u32) {
     let (target_order, candidate_set) =
@@ -224,10 +253,7 @@ pub(crate) fn select_main_set0_prefix(
         roots,
         Some(allocated_asc),
         &candidate_set,
-        PrefixMode::MainSet0 {
-            asc_id,
-            cap: set0_cap,
-        },
+        PrefixMode::MainSet0 { asc, cap: set0_cap },
     );
     if !target_spec.tree.allocation_order.is_empty() {
         let mut seen = BTreeSet::new();
@@ -264,7 +290,7 @@ pub(crate) fn select_weapon_set_prefix(
     target_ws_nodes: &[u32],
     allocated_set0: &BTreeSet<u32>,
     allocated_asc: &BTreeSet<u32>,
-    asc_id: Option<&str>,
+    asc: Option<(&str, &str)>,
     max_ws_points: u32,
 ) -> Vec<u32> {
     if max_ws_points == 0 || target_ws_nodes.is_empty() {
@@ -281,7 +307,7 @@ pub(crate) fn select_weapon_set_prefix(
         Some(allocated_asc),
         &candidate_set,
         PrefixMode::WeaponSet {
-            asc_id,
+            asc,
             cap: max_ws_points,
         },
     );
@@ -298,11 +324,11 @@ pub(crate) fn select_weapon_set_prefix(
 fn constraints_satisfied(
     node: &PassiveNode,
     allocated: &BTreeSet<u32>,
-    active_asc_id: Option<&str>,
+    active_asc: Option<(&str, &str)>,
     variants: &BTreeMap<u32, u32>,
 ) -> bool {
     if let Some(ref req_asc) = node.unlock_constraint_ascendancy
-        && active_asc_id != Some(req_asc.as_str())
+        && active_asc.is_none_or(|(id, base)| id != req_asc.as_str() && base != req_asc.as_str())
     {
         return false;
     }

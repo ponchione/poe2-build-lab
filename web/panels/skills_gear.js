@@ -12,24 +12,13 @@ import {
 } from '../core.js';
 
 const GEAR_HEADER_PREFIXES = [
-  'Item Class:',
-  'Rarity:',
-  'Requires:',
-  'LevelReq:',
-  'Item Level:',
-  'Quality:',
-  'Implicits:',
-  'Sockets:',
-  'Unique ID:',
-  'Variant:',
-  'Selected Variant:',
-  'Has Alt Variant:',
-  'Prefix:',
-  'Suffix:',
-  'Crafted:',
-  'League:',
-  'ArmourData:',
+  'Item Class:', 'Rarity:', 'Requires:', 'LevelReq:', 'Item Level:', 'Quality:', 'Implicits:', 'Sockets:',
+  'Unique ID:', 'Variant:', 'Selected Variant:', 'Has Alt Variant:', 'Prefix:', 'Suffix:', 'Crafted:', 'League:',
+  'ArmourData:', 'Radius:', 'Limited to:', 'Note:', 'Energy Shield:', 'Armour:', 'Evasion:', 'Block Chance:',
+  'Physical Damage:', 'Elemental Damage:', 'Chaos Damage:', 'Critical Hit Chance:', 'Attacks per Second:',
+  'Weapon Range:', 'Spirit:', 'Charm Slots:', 'Lasts ', 'Consumes ', 'Currently has ', 'Recovers ', 'Stack Size:',
 ];
+const GEAR_EXACT_HEADERS = new Set(['Corrupted', 'Mirrored', 'Split', 'Unidentified']);
 
 export function formatWeaponSetsLabel(sets) {
   const list = Array.isArray(sets) && sets.length ? sets : [1];
@@ -42,13 +31,32 @@ export function extractGearCardModLines(raw, parsed = parseRawItemHeader(raw), m
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => {
-      if (!l || l === '--------') return false;
+      if (!l || l === '--------' || GEAR_EXACT_HEADERS.has(l)) return false;
       if (l === parsed.title || l === parsed.baseName) return false;
       return !GEAR_HEADER_PREFIXES.some((prefix) => l.startsWith(prefix));
     })
-    .map((l) => l.replace(/^(?:\{[^}]+\}\s*)+/, '').trim())
+    .map((l) => {
+      const tags = [];
+      const cleaned = l.replace(/\{([^}]+)\}\s*/g, (_, tag) => {
+        const lower = tag.trim().toLowerCase();
+        if (lower === 'enchant' || lower === 'implicit' || lower === 'rune' || lower === 'crafted' || lower === 'fractured') {
+          tags.push(lower);
+        }
+        return '';
+      }).trim();
+      if (!cleaned) return '';
+      return tags.length ? `[${tags[0]}] ${cleaned}` : cleaned;
+    })
     .filter(Boolean)
     .slice(0, maxLines);
+}
+
+function isSupportGemSpec(gem, idx, mainActiveIdx) {
+  if (typeof gem.is_support === 'boolean') return gem.is_support;
+  const raw = String(gem.id || gem.skill_id || '');
+  if (/SupportGem|Support$/i.test(raw)) return true;
+  if (/SkillGem/i.test(raw) || (gem.skill_id && !gem.id)) return false;
+  return idx !== mainActiveIdx;
 }
 
 function shortGemName(gem) {
@@ -86,6 +94,7 @@ export function mountSkillsGearPanel(container, {
     const badge = formatVerdictBadge(verdict);
     const sets = report.weapon_sets || [];
     const unparsed = report.unparsed_lines || [];
+    const altSlots = report.alternate_slot_comparisons || [];
 
     return `
       <div class="subcard eval-result-card">
@@ -112,6 +121,7 @@ export function mountSkillsGearPanel(container, {
         `
           )
           .join('')}
+        ${altSlots.length ? `<div class="muted small-code">Alternate slots: ${altSlots.map((a) => `${escapeHtml(a.slot)} (DPS ${formatSignedDelta(a.dps_delta_pct, null, '%')})`).join(' · ')}</div>` : ''}
         ${unparsed.length ? `<div class="alert alert-warn"><strong>Unparsed lines (${unparsed.length}):</strong><ul>${unparsed.map((u) => `<li><code>${escapeHtml(u)}</code></li>`).join('')}</ul></div>` : ''}
       </div>
     `;
@@ -206,20 +216,31 @@ export function mountSkillsGearPanel(container, {
 
     const skills = currentOverview.spec?.skills || [];
     const items = currentOverview.spec?.items || [];
+    const runesBySlot = currentOverview.spec?.runes || {};
+    const jewelsByKey = new Map();
+    for (const [nid, key] of Object.entries(currentOverview.tree_state?.jewels || {})) {
+      if (key) jewelsByKey.set(String(key), Number(nid));
+    }
+    const itemIssuesBySlot = new Set(
+      (currentOverview.audit?.pass1_coverage?.item_issues || []).map((x) => String(x.slot || x.name || ''))
+    );
 
     const skillsHtml = skills.length
       ? skills
           .map((grp, idx) => {
             const gNum = idx + 1;
-            const label = grp.label || shortGemName(grp.gems?.[0] || {}) || `Group ${gNum}`;
+            const mainIdx = Math.max(0, Number(grp.main_active_skill || 1) - 1);
+            const label = grp.label || shortGemName(grp.gems?.[mainIdx] || grp.gems?.[0] || {}) || `Group ${gNum}`;
             const roleLabel = formatSkillRole(grp.role);
             return `
-              <div class="skill-group-card ${gNum === selectedGroupIndex ? 'selected' : ''}">
+              <div class="skill-group-card ${gNum === selectedGroupIndex ? 'selected' : ''} ${grp.enabled === false ? 'disabled' : ''}">
                 <div class="skill-group-head">
                   <div>
                     <strong>#${gNum} ${escapeHtml(label)}</strong>
                     ${roleLabel ? `<span class="badge badge-neutral">${escapeHtml(roleLabel)}</span>` : ''}
                     ${grp.full_dps ? `<span class="badge badge-gold">FullDPS</span>` : ''}
+                    ${grp.stage ? `<span class="badge badge-neutral">${escapeHtml(grp.stage)}</span>` : ''}
+                    ${grp.enabled === false ? `<span class="badge badge-bad">OFF</span>` : ''}
                   </div>
                   <span class="mono muted">${escapeHtml(formatWeaponSetsLabel(grp.sets))}</span>
                 </div>
@@ -227,7 +248,7 @@ export function mountSkillsGearPanel(container, {
                   ${(grp.gems || [])
                     .map(
                       (g, gi) => `
-                    <span class="gem-pill ${gi === 0 ? 'active-gem' : 'support-gem'} ${g.enabled === false ? 'disabled' : ''}">
+                    <span class="gem-pill ${isSupportGemSpec(g, gi, mainIdx) ? 'support-gem' : 'active-gem'} ${g.enabled === false ? 'disabled' : ''}">
                       ${escapeHtml(shortGemName(g))}
                       <small class="mono">L${g.level || 1}${g.quality ? `/Q${g.quality}` : ''}</small>
                     </span>
@@ -248,14 +269,24 @@ export function mountSkillsGearPanel(container, {
               const parsed = parseRawItemHeader(it.raw || '');
               const rarityClass = `rarity-${parsed.rarity.toLowerCase()}`;
               const bodyLines = extractGearCardModLines(it.raw || '', parsed, 6);
+              const jewelNodeId = !it.slot ? jewelsByKey.get(String(it.key || '')) : null;
+              const slotLabel = it.slot || (jewelNodeId != null ? `Jewel #${jewelNodeId}` : it.key);
+              const slotRunes = it.slot && Array.isArray(runesBySlot[it.slot]) ? runesBySlot[it.slot] : [];
+              const hasCovIssue = itemIssuesBySlot.has(String(it.slot || '')) || itemIssuesBySlot.has(parsed.title || parsed.baseName);
               return `
-                <div class="gear-card ${rarityClass}">
+                <div class="gear-card ${rarityClass} ${it.active === false ? 'disabled' : ''}">
                   <div class="gear-card-head">
-                    <span class="gear-slot">${escapeHtml(it.slot || it.key)}</span>
-                    <span class="badge badge-neutral">${escapeHtml(parsed.rarity)}</span>
+                    <span class="gear-slot">${escapeHtml(slotLabel)}</span>
+                    <span class="inline-join">
+                      ${it.build_enabler ? `<span class="badge badge-gold">Enabler</span>` : ''}
+                      ${it.active === false ? `<span class="badge badge-neutral">Inactive</span>` : ''}
+                      ${hasCovIssue ? `<span class="badge badge-warn">Partial PoB2</span>` : ''}
+                      <span class="badge badge-neutral">${escapeHtml(parsed.rarity)}</span>
+                    </span>
                   </div>
                   <div class="gear-name">${escapeHtml(parsed.title || parsed.baseName)}</div>
                   ${parsed.title ? `<div class="gear-base">${escapeHtml(parsed.baseName)}</div>` : ''}
+                  ${slotRunes.length ? `<div class="small-code muted">Runes: ${slotRunes.map(escapeHtml).join(', ')}</div>` : ''}
                   <ul class="gear-mods">
                     ${bodyLines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}
                   </ul>
@@ -265,6 +296,13 @@ export function mountSkillsGearPanel(container, {
             .join('')}
         </div>`
       : `<div class="panel-muted">No equipped items in spec (evaluated against starter-gear templates).</div>`;
+
+    const slotOptions = [
+      'Weapon 1', 'Weapon 2', 'Weapon 1 Swap', 'Weapon 2 Swap', 'Weapon 1 Set 3', 'Weapon 2 Set 3',
+      'Helmet', 'Body Armour', 'Gloves', 'Boots', 'Amulet', 'Ring 1', 'Ring 2', 'Ring 3', 'Belt',
+      'Flask 1', 'Flask 2', 'Charm 1', 'Charm 2', 'Charm 3', "Prospero's Coin 1", "Prospero's Coin 2",
+      ...Object.keys(currentOverview.tree_state?.jewels || {}).map((nid) => `Jewel ${nid}`),
+    ];
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
     const drawerOpen = itemTesterOpen || loadingAction === 'item' || Boolean(itemEvalResult);
@@ -306,9 +344,7 @@ export function mountSkillsGearPanel(container, {
                   <span>Override Slot</span>
                   <select class="select select-sm" name="slot" ${isOffline ? 'disabled' : ''}>
                     <option value="">Auto-detect from Item Class</option>
-                    ${['Weapon 1', 'Weapon 2', 'Weapon 1 Swap', 'Weapon 2 Swap', 'Helmet', 'Body Armour', 'Gloves', 'Boots', 'Amulet', 'Ring 1', 'Ring 2', 'Belt', 'Charm 1', 'Charm 2', 'Charm 3']
-                      .map((s) => `<option value="${s}" ${itemDraftSlot === s ? 'selected' : ''}>${s}</option>`)
-                      .join('')}
+                    ${slotOptions.map((s) => `<option value="${escapeHtml(s)}" ${itemDraftSlot === s ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('')}
                   </select>
                 </label>
                 <button type="submit" class="btn btn-sm btn-gold" ${disabledAttr} ${loadingAction === 'item' ? 'disabled' : ''}>

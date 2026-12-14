@@ -1860,6 +1860,7 @@ fn make_item(key: &str, slot: Option<&str>, raw: &str, variant: Option<u32>) -> 
         variant,
         variant_alts: Vec::new(),
         build_enabler: false,
+        mod_ranges: Default::default(),
     }
 }
 

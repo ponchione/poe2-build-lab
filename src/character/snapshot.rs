@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -8,18 +8,19 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{
-    BuildSpec, InputFormat, SkillGroup, buildspec_to_xml, load_buildspec_input, lookup_ascendancy,
-    lookup_class,
+    BuildSpec, InputFormat, buildspec_to_xml, load_buildspec_input, lookup_ascendancy, lookup_class,
 };
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     DpsDeltas, MaxHitDeltas, MetricDelta, ResistDeltas, SpiritDeltas, read_windows_clipboard_raw,
 };
-use crate::eval::{EvalOptions, UpstreamPins, evaluate_loaded_with_supervisor};
-use crate::pob::{EvalRequestOptions, PobSupervisor};
+use crate::eval::UpstreamPins;
+use crate::pob::{EvalOutput, EvalRequestOptions, PobSupervisor};
 use crate::tree::PassiveGraph;
 
 use super::jsonl::{append_jsonl_record, count_jsonl_records, read_jsonl_records};
+pub use super::snapshot_diff::diff_passive_trees;
+use super::snapshot_diff::{diff_item_slots, diff_skill_groups};
 use super::store::{
     character_dir, current_utc_iso8601, load_character, resolve_ascendancy_for_class,
     resolve_character_slug, save_character, validate_slug,
@@ -29,6 +30,43 @@ const SNAPSHOT_VALIDATE_EVAL_OPTS: EvalRequestOptions<'static> = EvalRequestOpti
     include_coverage: Some(false),
     include_warnings: Some(false),
     output_keys: Some(&["Life"]),
+    include_skill_dps: Some(false),
+    include_minion_outputs: Some(false),
+};
+
+const SNAPSHOT_DIFF_OUTPUT_KEYS: &[&str] = &[
+    "FullDPS",
+    "CombinedDPS",
+    "TotalDPS",
+    "TotalDotDPS",
+    "TotalEHP",
+    "Life",
+    "EnergyShield",
+    "Armour",
+    "Evasion",
+    "PhysicalMaximumHitTaken",
+    "FireMaximumHitTaken",
+    "ColdMaximumHitTaken",
+    "LightningMaximumHitTaken",
+    "ChaosMaximumHitTaken",
+    "FireResist",
+    "ColdResist",
+    "LightningResist",
+    "ChaosResist",
+    "FireResistOverCap",
+    "ColdResistOverCap",
+    "LightningResistOverCap",
+    "ChaosResistOverCap",
+    "Spirit",
+    "SpiritUnreserved",
+    "Mana",
+    "ManaUnreserved",
+];
+
+const SNAPSHOT_DIFF_EVAL_OPTS: EvalRequestOptions<'static> = EvalRequestOptions {
+    include_coverage: Some(false),
+    include_warnings: Some(true),
+    output_keys: Some(SNAPSHOT_DIFF_OUTPUT_KEYS),
     include_skill_dps: Some(false),
     include_minion_outputs: Some(false),
 };
@@ -280,7 +318,9 @@ pub fn save_snapshot_with_supervisor(
 ) -> Result<SaveSnapshotReport> {
     let (slug, _, mut profile) = resolve_character_slug(paths, opts.char_slug.as_deref())?;
     let raw_input = resolve_snapshot_input_text(opts)?;
-    let loaded = load_snapshot_buildspec(&raw_input, paths)?;
+    let default_ms = (!profile.current_milestone.trim().is_empty())
+        .then_some(profile.current_milestone.as_str());
+    let loaded = load_snapshot_buildspec(&raw_input, default_ms, paths)?;
     let loaded_cls = lookup_class(loaded.spec.character.class.trim()).with_context(|| {
         format!(
             "snapshot has unknown PoE 2 v1.0 class '{}'",
@@ -297,7 +337,9 @@ pub fn save_snapshot_with_supervisor(
     let mut spec = loaded.spec.clone();
     spec.meta.slug = slug.clone();
     if spec.meta.milestone.trim().is_empty() {
-        spec.meta.milestone = loaded.milestone.clone();
+        spec.meta.milestone = default_ms
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| loaded.milestone.clone());
     }
     if spec.meta.profile.trim().is_empty() {
         spec.meta.profile = profile.guardrail_profile.clone();
@@ -441,11 +483,41 @@ pub fn diff_snapshots(
     request_timeout: Duration,
 ) -> Result<SnapshotDiffReport> {
     let (mut sup, graph) = boot_supervisor_with(paths, boot_timeout, request_timeout, || {
-        PassiveGraph::load_from_workspace(paths)
+        PassiveGraph::load_cached_from_workspace(paths)
     })?;
     let res = diff_snapshots_with_supervisor(paths, &mut sup, &graph, opts);
     let _ = sup.shutdown();
     res
+}
+
+fn eval_loaded_for_diff(
+    sup: &mut PobSupervisor,
+    loaded: &crate::buildspec::LoadedBuildSpec,
+    milestone_override: Option<&str>,
+) -> Result<(EvalOutput, Option<String>)> {
+    let is_xml = matches!(loaded.format, InputFormat::Pob2Xml | InputFormat::ShareCode);
+    let (milestone, xml) = if is_xml && milestone_override.is_none() {
+        (
+            None,
+            loaded
+                .raw_xml
+                .clone()
+                .expect("XML/share-code load always populates raw_xml"),
+        )
+    } else {
+        (
+            Some(loaded.milestone.clone()),
+            buildspec_to_xml(&loaded.spec, &loaded.milestone_context)?,
+        )
+    };
+    let load_ack = sup.ensure_loaded_xml(&xml)?;
+    let mut out = sup.eval_with_options(None, None, &SNAPSHOT_DIFF_EVAL_OPTS)?;
+    for w in load_ack.applied_state.warnings {
+        if !out.warnings.contains(&w) {
+            out.warnings.push(w);
+        }
+    }
+    Ok((out, milestone))
 }
 
 /// Variant of [`diff_snapshots`] reusing an existing [`PobSupervisor`] and [`PassiveGraph`].
@@ -494,15 +566,10 @@ pub fn diff_snapshots_with_supervisor(
     let to_loaded = load_buildspec_input(&to_input, opts.milestone.as_deref(), Some(paths))
         .with_context(|| format!("failed to load diff target '{to_label}' ({to_input})"))?;
 
-    let eval_opts = EvalOptions {
-        milestone: opts.milestone.clone(),
-        weapon_set: None,
-        main_socket_group: None,
-    };
-
-    let from_eval = evaluate_loaded_with_supervisor(sup, &from_loaded, &upstream, &eval_opts)
-        .with_context(|| format!("failed to evaluate diff source '{from_label}'"))?;
-    let to_eval = evaluate_loaded_with_supervisor(sup, &to_loaded, &upstream, &eval_opts)
+    let (from_eval, from_eval_ms) =
+        eval_loaded_for_diff(sup, &from_loaded, opts.milestone.as_deref())
+            .with_context(|| format!("failed to evaluate diff source '{from_label}'"))?;
+    let (to_eval, to_eval_ms) = eval_loaded_for_diff(sup, &to_loaded, opts.milestone.as_deref())
         .with_context(|| format!("failed to evaluate diff target '{to_label}'"))?;
 
     let (dps, max_hits, resists, spirit) = {
@@ -552,21 +619,31 @@ pub fn diff_snapshots_with_supervisor(
             },
         )
     };
+    let resolve_asc_display = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            "None".to_string()
+        } else {
+            lookup_ascendancy(trimmed)
+                .map(|a| a.display_name.to_string())
+                .unwrap_or_else(|| trimmed.to_string())
+        }
+    };
     Ok(SnapshotDiffReport {
         slug: char_slug,
         from_label,
         to_label,
-        from_input: from_eval.input,
-        to_input: to_eval.input,
-        from_milestone: from_eval.milestone.or(Some(from_loaded.milestone)),
-        to_milestone: to_eval.milestone.or(Some(to_loaded.milestone)),
-        from_level: from_eval.character.level,
-        to_level: to_eval.character.level,
-        from_class: from_eval.character.class_name,
-        to_class: to_eval.character.class_name,
-        from_ascendancy: from_eval.character.ascend_name,
-        to_ascendancy: to_eval.character.ascend_name,
-        upstream: to_eval.upstream,
+        from_input: from_loaded.source,
+        to_input: to_loaded.source,
+        from_milestone: from_eval_ms.or(Some(from_loaded.milestone)),
+        to_milestone: to_eval_ms.or(Some(to_loaded.milestone)),
+        from_level: u32::from(from_loaded.spec.character.level),
+        to_level: u32::from(to_loaded.spec.character.level),
+        from_class: from_loaded.spec.character.class.clone(),
+        to_class: to_loaded.spec.character.class.clone(),
+        from_ascendancy: resolve_asc_display(&from_loaded.spec.character.ascendancy),
+        to_ascendancy: resolve_asc_display(&to_loaded.spec.character.ascendancy),
+        upstream,
         dps,
         max_hits,
         resists,
@@ -577,77 +654,6 @@ pub fn diff_snapshots_with_supervisor(
         from_warnings: from_eval.warnings,
         to_warnings: to_eval.warnings,
     })
-}
-
-/// Diff passive tree allocations between two [`BuildSpec`]s, resolving node names via
-/// [`PassiveGraph`] (honoring class/ascendancy `overridePairs`) and stripping implied start nodes.
-pub fn diff_passive_trees(
-    graph: &PassiveGraph,
-    from: &BuildSpec,
-    to: &BuildSpec,
-) -> PassiveTreeDiff {
-    let from_map = collect_non_start_allocations(graph, from);
-    let to_map = collect_non_start_allocations(graph, to);
-
-    let from_attr = build_attr_choice_map(from);
-    let to_attr = build_attr_choice_map(to);
-
-    let to_class = to.character.class.as_str();
-    let to_asc =
-        (!to.character.ascendancy.trim().is_empty()).then_some(to.character.ascendancy.as_str());
-    let from_class = from.character.class.as_str();
-    let from_asc = (!from.character.ascendancy.trim().is_empty())
-        .then_some(from.character.ascendancy.as_str());
-
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-    let mut moved = Vec::new();
-
-    for (&nid, &to_mode) in &to_map {
-        let to_choice = to_attr.get(&nid).cloned();
-        if let Some(&from_mode) = from_map.get(&nid) {
-            let from_choice = from_attr.get(&nid).cloned();
-            if from_mode != to_mode || from_choice != to_choice {
-                let name = graph
-                    .resolve_node(nid, Some(to_class), to_asc)
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|| format!("Node {nid}"));
-                moved.push(DiffMovedPassiveNode {
-                    id: nid,
-                    name,
-                    from_alloc_mode: from_mode,
-                    to_alloc_mode: to_mode,
-                    from_attribute_choice: from_choice,
-                    to_attribute_choice: to_choice,
-                });
-            }
-        } else {
-            added.push(build_diff_passive_node(
-                graph, nid, to_mode, to_class, to_asc, to_choice,
-            ));
-        }
-    }
-
-    for (&nid, &from_mode) in &from_map {
-        if !to_map.contains_key(&nid) {
-            removed.push(build_diff_passive_node(
-                graph,
-                nid,
-                from_mode,
-                from_class,
-                from_asc,
-                from_attr.get(&nid).cloned(),
-            ));
-        }
-    }
-
-    PassiveTreeDiff {
-        from_count: from_map.len(),
-        to_count: to_map.len(),
-        added,
-        removed,
-        moved,
-    }
 }
 
 fn read_stdin_trimmed(empty_msg: &str) -> Result<String> {
@@ -689,9 +695,10 @@ fn resolve_snapshot_input_text(opts: &SaveSnapshotOptions) -> Result<String> {
 
 fn load_snapshot_buildspec(
     input: &str,
+    default_milestone: Option<&str>,
     paths: &WorkspacePaths,
 ) -> Result<crate::buildspec::LoadedBuildSpec> {
-    if let Ok(loaded) = load_buildspec_input(input, None, Some(paths)) {
+    if let Ok(loaded) = load_buildspec_input(input, default_milestone, Some(paths)) {
         return Ok(loaded);
     }
 
@@ -709,7 +716,7 @@ fn load_snapshot_buildspec(
 
     let (milestone, milestone_context) =
         crate::buildspec::MilestoneContext::resolve_effective_for_workspace(
-            None,
+            default_milestone,
             Some(spec.meta.milestone.as_str()),
             false,
             Some(paths),
@@ -807,257 +814,4 @@ fn resolve_diff_endpoint(
     }
 
     Ok((raw_ref.to_string(), raw_ref.to_string()))
-}
-
-fn collect_non_start_allocations(graph: &PassiveGraph, spec: &BuildSpec) -> BTreeMap<u32, u8> {
-    let cls = &spec.character.class;
-    let class_start = graph
-        .class(cls)
-        .map(|c| c.start_node_id)
-        .or_else(|| lookup_class(cls).map(|c| c.start_node_id));
-    let asc = spec.character.ascendancy.trim();
-    let asc_start = (!asc.is_empty())
-        .then(|| {
-            graph
-                .ascendancy(asc)
-                .map(|a| a.start_node_id)
-                .or_else(|| lookup_ascendancy(asc).map(|a| a.start_node_id))
-        })
-        .flatten();
-    let mut out = BTreeMap::new();
-    for (mode, list) in [
-        (0u8, &spec.tree.nodes),
-        (1u8, &spec.tree.weapon_set_1),
-        (2u8, &spec.tree.weapon_set_2),
-        (3u8, &spec.tree.weapon_set_3),
-    ] {
-        for &nid in list {
-            if Some(nid) != class_start
-                && Some(nid) != asc_start
-                && !graph.node(nid).is_some_and(|n| n.is_start_node())
-            {
-                out.insert(nid, mode);
-            }
-        }
-    }
-    out
-}
-
-fn build_attr_choice_map(spec: &BuildSpec) -> BTreeMap<u32, String> {
-    let mut map = BTreeMap::new();
-    for (label, list) in [
-        ("Str", &spec.tree.attributes.str),
-        ("Dex", &spec.tree.attributes.dex),
-        ("Int", &spec.tree.attributes.int),
-    ] {
-        for &nid in list {
-            map.insert(nid, label.to_string());
-        }
-    }
-    map
-}
-
-fn build_diff_passive_node(
-    graph: &PassiveGraph,
-    node_id: u32,
-    alloc_mode: u8,
-    class_name: &str,
-    asc_id: Option<&str>,
-    attribute_choice: Option<String>,
-) -> DiffPassiveNode {
-    let resolved = graph.resolve_node(node_id, Some(class_name), asc_id);
-    let name = resolved
-        .as_ref()
-        .map(|n| n.name.clone())
-        .unwrap_or_else(|| format!("Node {node_id}"));
-    DiffPassiveNode {
-        id: node_id,
-        name,
-        alloc_mode,
-        ascendancy_id: resolved.and_then(|n| n.ascendancy_id.clone()),
-        attribute_choice,
-    }
-}
-
-fn diff_skill_groups(from_groups: &[SkillGroup], to_groups: &[SkillGroup]) -> GemDiffSummary {
-    let from_entries = flatten_gems(from_groups);
-    let to_entries = flatten_gems(to_groups);
-    let mut matched_from = vec![false; from_entries.len()];
-    let mut matched_to = vec![false; to_entries.len()];
-    let mut changed = Vec::new();
-
-    for require_label in [true, false] {
-        for (ti, to_gem) in to_entries.iter().enumerate() {
-            if matched_to[ti] {
-                continue;
-            }
-            if let Some((fi, from_gem)) = from_entries.iter().enumerate().find(|(fi, fg)| {
-                !matched_from[*fi]
-                    && fg.gem_id == to_gem.gem_id
-                    && (!require_label || fg.group_label == to_gem.group_label)
-            }) {
-                matched_from[fi] = true;
-                matched_to[ti] = true;
-                record_gem_change(from_gem, to_gem, &mut changed);
-            }
-        }
-    }
-
-    let added = to_entries
-        .into_iter()
-        .enumerate()
-        .filter_map(|(ti, g)| (!matched_to[ti]).then_some(g))
-        .collect();
-    let removed = from_entries
-        .into_iter()
-        .enumerate()
-        .filter_map(|(fi, g)| (!matched_from[fi]).then_some(g))
-        .collect();
-
-    GemDiffSummary {
-        added,
-        removed,
-        changed,
-    }
-}
-
-fn flatten_gems(groups: &[SkillGroup]) -> Vec<DiffGemEntry> {
-    let mut out = Vec::new();
-    for (g_idx, grp) in groups.iter().enumerate() {
-        let group_label = grp
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        for gem in &grp.gems {
-            let gem_id = if !gem.id.trim().is_empty() {
-                gem.id.trim().to_string()
-            } else if let Some(sid) = gem
-                .skill_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                sid.to_string()
-            } else {
-                gem.name_spec.clone().unwrap_or_default()
-            };
-            out.push(DiffGemEntry {
-                group_index: g_idx + 1,
-                group_label: group_label.clone(),
-                gem_id,
-                skill_id: gem.skill_id.clone(),
-                level: gem.level,
-                quality: gem.quality,
-                enabled: gem.enabled && grp.enabled,
-            });
-        }
-    }
-    out
-}
-
-fn record_gem_change(from: &DiffGemEntry, to: &DiffGemEntry, out: &mut Vec<DiffGemChange>) {
-    if from.level != to.level || from.quality != to.quality || from.enabled != to.enabled {
-        out.push(DiffGemChange {
-            group_label: to.group_label.clone().or_else(|| from.group_label.clone()),
-            gem_id: to.gem_id.clone(),
-            from_level: from.level,
-            to_level: to.level,
-            from_quality: from.quality,
-            to_quality: to.quality,
-            from_enabled: from.enabled,
-            to_enabled: to.enabled,
-        });
-    }
-}
-
-fn diff_item_slots(from: &BuildSpec, to: &BuildSpec) -> Vec<ItemSlotDiff> {
-    let from_slots = collect_slot_items(from);
-    let to_slots = collect_slot_items(to);
-    let all_slots: BTreeSet<&str> = from_slots
-        .keys()
-        .chain(to_slots.keys())
-        .map(String::as_str)
-        .collect();
-    let mut diffs = Vec::new();
-    for slot in all_slots {
-        let entry = match (from_slots.get(slot), to_slots.get(slot)) {
-            (None, Some((to_l, _))) => Some((SlotDiffKind::Added, None, Some(to_l.clone()))),
-            (Some((from_l, _)), None) => Some((SlotDiffKind::Removed, Some(from_l.clone()), None)),
-            (Some((from_l, fn_)), Some((to_l, tn))) if fn_ != tn => Some((
-                SlotDiffKind::Changed,
-                Some(from_l.clone()),
-                Some(to_l.clone()),
-            )),
-            _ => None,
-        };
-        if let Some((kind, from_item, to_item)) = entry {
-            diffs.push(ItemSlotDiff {
-                slot: slot.to_string(),
-                kind,
-                from_item,
-                to_item,
-            });
-        }
-    }
-    diffs
-}
-
-fn collect_slot_items(spec: &BuildSpec) -> BTreeMap<String, (String, String)> {
-    let mut slots = BTreeMap::new();
-    let mut by_key = BTreeMap::new();
-    let mut record = |slot: String, raw: &str, key: &str| {
-        slots.insert(
-            slot,
-            (
-                item_display_label(raw, key),
-                normalize_item_raw_for_diff(raw),
-            ),
-        );
-    };
-    for item in &spec.items {
-        by_key.insert(item.key.as_str(), item);
-        if let Some(slot) = item
-            .slot
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            record(slot.to_string(), &item.raw, &item.key);
-        }
-    }
-    for (&node_id, item_key) in &spec.tree.jewels {
-        if let Some(item) = by_key.get(item_key.as_str()) {
-            record(format!("Jewel {node_id}"), &item.raw, &item.key);
-        }
-    }
-    slots
-}
-
-fn item_display_label(raw: &str, fallback_key: &str) -> String {
-    let lines: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|t| {
-            !t.is_empty()
-                && !t.starts_with("Rarity:")
-                && !t.starts_with("Item Class:")
-                && !t.starts_with("--------")
-        })
-        .take(2)
-        .collect();
-    if lines.is_empty() {
-        fallback_key.to_string()
-    } else {
-        lines.join(" — ")
-    }
-}
-
-fn normalize_item_raw_for_diff(raw: &str) -> String {
-    raw.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
 }

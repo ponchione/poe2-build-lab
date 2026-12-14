@@ -1,9 +1,12 @@
 use anyhow::Result;
 
+use crate::guardrails::pass4_survivability::{
+    RecoveryInputs, compute_continuous_recovery_with_extras,
+};
 use crate::guardrails::types::is_chaos_inoculation;
 use crate::guardrails::{OutputKeyRegistry, SurvivabilityFloors};
 use crate::optimizer::greedy::{delta_combined_or_minion_dps, eval_combined_or_minion_dps};
-use crate::pob::{DeltaRequestOptions, DeltaResult, EvalOutput};
+use crate::pob::{DeltaRequestOptions, DeltaResult, EvalOutput, OutputScalar};
 
 pub(super) const WS_SNAPSHOT_OUTPUT_KEYS: &[&str] = &[
     "CombinedDPS",
@@ -31,10 +34,19 @@ pub(super) const WS_SNAPSHOT_OUTPUT_KEYS: &[&str] = &[
     "EnergyShield",
     "LifeRegenRecovery",
     "EnergyShieldRegenRecovery",
+    "EnergyShieldRecharge",
     "LifeLeechRateTotal",
     "EnergyShieldLeechRateTotal",
+    "LifeRecoupRecoveryAvg",
+    "EnergyShieldRecoupRecoveryAvg",
+    "LifeOnHitRate",
+    "EnergyShieldOnHitRate",
+    "ManaOnHitRate",
     "LifeFlaskRecovery",
+    "Ward",
+    "WardRegenRecovery",
     "SpiritUnreserved",
+    "Mana",
     "ManaUnreserved",
     "Str",
     "Dex",
@@ -49,6 +61,9 @@ pub(super) const WS_SNAPSHOT_OUTPUT_KEYS: &[&str] = &[
     "ManaRegenRecovery",
     "ManaLeechRateTotal",
     "LifePerSecondCost",
+    "ESPerSecondCost",
+    "WardPerSecondCost",
+    "EternalLifeWarning",
 ];
 
 pub(super) fn ws_delta_options() -> DeltaRequestOptions<'static> {
@@ -85,10 +100,19 @@ pub(super) struct WsSnapshot {
     pub(super) energy_shield: f64,
     pub(super) life_regen_recovery: f64,
     pub(super) es_regen_recovery: f64,
+    pub(super) es_recharge: f64,
     pub(super) life_leech_rate: f64,
     pub(super) es_leech_rate: f64,
+    pub(super) life_recoup_avg: f64,
+    pub(super) es_recoup_avg: f64,
+    pub(super) life_on_hit: f64,
+    pub(super) es_on_hit: f64,
+    pub(super) mana_on_hit: f64,
     pub(super) life_flask_recovery: f64,
+    pub(super) ward: f64,
+    pub(super) ward_regen: f64,
     pub(super) spirit_unreserved: f64,
+    pub(super) mana: f64,
     pub(super) mana_unreserved: f64,
     pub(super) str_val: f64,
     pub(super) dex_val: f64,
@@ -100,12 +124,20 @@ pub(super) struct WsSnapshot {
     pub(super) mana_regen_recovery: f64,
     pub(super) mana_leech_rate: f64,
     pub(super) life_per_second_cost: f64,
+    pub(super) es_per_second_cost: f64,
+    pub(super) ward_per_second_cost: f64,
+    pub(super) eternal_life_warning: bool,
 }
 
 impl WsSnapshot {
     pub(super) fn from_eval(keys: &OutputKeyRegistry, eval: &EvalOutput) -> Result<Self> {
+        let eternal_life_warning = matches!(
+            eval.outputs.get("EternalLifeWarning"),
+            Some(OutputScalar::Bool(true))
+        );
         Self::from_readers(
             eval_combined_or_minion_dps(keys, eval)?,
+            eternal_life_warning,
             |k| keys.require_f64(eval, k).map_err(anyhow::Error::from),
             |k| keys.optional_f64(eval, k).map_err(anyhow::Error::from),
             |p, f| {
@@ -116,8 +148,13 @@ impl WsSnapshot {
     }
 
     pub(super) fn from_delta(keys: &OutputKeyRegistry, delta: &DeltaResult) -> Result<Self> {
+        let eternal_life_warning = matches!(
+            delta.outputs.get("EternalLifeWarning"),
+            Some(OutputScalar::Bool(true))
+        );
         Self::from_readers(
             delta_combined_or_minion_dps(keys, delta)?,
+            eternal_life_warning,
             |k| keys.require_delta_f64(delta, k),
             |k| keys.optional_delta_f64(delta, k),
             |p, f| keys.require_delta_f64_with_fallback(delta, p, f),
@@ -126,6 +163,7 @@ impl WsSnapshot {
 
     fn from_readers(
         combined_dps: f64,
+        eternal_life_warning: bool,
         req: impl Fn(&str) -> Result<f64>,
         opt: impl Fn(&str) -> Result<Option<f64>>,
         req_fb: impl Fn(&str, &str) -> Result<f64>,
@@ -153,10 +191,19 @@ impl WsSnapshot {
             energy_shield: req("EnergyShield")?,
             life_regen_recovery: req("LifeRegenRecovery")?,
             es_regen_recovery: req("EnergyShieldRegenRecovery")?,
+            es_recharge: opt("EnergyShieldRecharge")?.unwrap_or(0.0),
             life_leech_rate: opt("LifeLeechRateTotal")?.unwrap_or(0.0),
             es_leech_rate: opt("EnergyShieldLeechRateTotal")?.unwrap_or(0.0),
+            life_recoup_avg: opt("LifeRecoupRecoveryAvg")?.unwrap_or(0.0),
+            es_recoup_avg: opt("EnergyShieldRecoupRecoveryAvg")?.unwrap_or(0.0),
+            life_on_hit: opt("LifeOnHitRate")?.unwrap_or(0.0),
+            es_on_hit: opt("EnergyShieldOnHitRate")?.unwrap_or(0.0),
+            mana_on_hit: opt("ManaOnHitRate")?.unwrap_or(0.0),
             life_flask_recovery: opt("LifeFlaskRecovery")?.unwrap_or(0.0),
+            ward: opt("Ward")?.unwrap_or(0.0),
+            ward_regen: opt("WardRegenRecovery")?.unwrap_or(0.0),
             spirit_unreserved: req("SpiritUnreserved")?,
+            mana: opt("Mana")?.unwrap_or(0.0),
             mana_unreserved: req("ManaUnreserved")?,
             str_val: req("Str")?,
             dex_val: req("Dex")?,
@@ -168,6 +215,9 @@ impl WsSnapshot {
             mana_regen_recovery: req("ManaRegenRecovery")?,
             mana_leech_rate: opt("ManaLeechRateTotal")?.unwrap_or(0.0),
             life_per_second_cost: opt("LifePerSecondCost")?.unwrap_or(0.0),
+            es_per_second_cost: opt("ESPerSecondCost")?.unwrap_or(0.0),
+            ward_per_second_cost: opt("WardPerSecondCost")?.unwrap_or(0.0),
+            eternal_life_warning,
         })
     }
 
@@ -178,7 +228,7 @@ impl WsSnapshot {
     }
 
     pub(super) fn mana_recovery(&self) -> f64 {
-        self.mana_regen_recovery + self.mana_leech_rate
+        self.mana_regen_recovery + self.mana_leech_rate + self.mana_on_hit
     }
 
     pub(super) fn mana_sustain_covered(&self, has_claimed_mana_sustain: bool) -> bool {
@@ -192,7 +242,7 @@ impl WsSnapshot {
     }
 
     pub(super) fn life_recovery(&self) -> f64 {
-        self.life_regen_recovery + self.life_leech_rate
+        self.life_regen_recovery + self.life_leech_rate + self.life_on_hit
     }
 
     pub(super) fn is_ci(&self) -> bool {
@@ -205,8 +255,8 @@ impl WsSnapshot {
     }
 
     pub(super) fn life_sustain_covered(&self, has_claimed_life_sustain: bool) -> bool {
-        let ci_life_cost_fatal = self.is_ci() && self.life_per_second_cost > 1e-6;
-        !ci_life_cost_fatal
+        let fatal = self.eternal_life_warning || (self.is_ci() && self.life_per_second_cost > 1e-6);
+        !fatal
             && (self.life_per_second_cost <= 1e-6
                 || self.life_recovery() + 1e-6 >= self.life_per_second_cost
                 || has_claimed_life_sustain)
@@ -216,11 +266,27 @@ impl WsSnapshot {
         (self.life_per_second_cost - self.life_recovery()).max(0.0)
     }
 
+    pub(super) fn es_and_ward_cost_covered(&self) -> bool {
+        let es_ok = self.es_per_second_cost <= 1e-6
+            || self.es_regen_recovery
+                + self.es_leech_rate
+                + self.es_on_hit
+                + self.es_recharge
+                + 1e-6
+                >= self.es_per_second_cost;
+        let ward_ok = self.ward_per_second_cost <= 1e-6
+            || self.ward_regen + 1e-6 >= self.ward_per_second_cost;
+        es_ok && ward_ok
+    }
+
     /// Pass 4 resist, max-hit, and recovery floor deficits matching `pass4_survivability.rs`
     /// so Stage 5 cannot drop resist caps or defensive floors on any active weapon set (C12).
-    pub(super) fn pass4_deficits(&self, floors: &SurvivabilityFloors) -> (f64, f64, f64) {
+    pub(super) fn pass4_deficits(
+        &self,
+        floors: &SurvivabilityFloors,
+        has_mom: bool,
+    ) -> (f64, f64, f64) {
         let ci = self.is_ci();
-
         let mut resist_deficit = 0.0;
         for (res, missing, overcap) in [
             (self.fire_res, self.missing_fire, self.fire_overcap),
@@ -265,45 +331,56 @@ impl WsSnapshot {
             max_hit_deficit += (floors.chaos_max_hit - self.chaos_max_hit) / floors.chaos_max_hit;
         }
 
-        let primary_pool = if ci {
-            self.energy_shield
-        } else {
-            self.life + self.energy_shield
-        };
-        let net_regen = self.life_regen_recovery + self.es_regen_recovery;
-        let leech_total = self.life_leech_rate + self.es_leech_rate;
-        let total_recovery = net_regen + leech_total;
-        let recovery_pct = if primary_pool > 0.0 {
-            (total_recovery / primary_pool) * 100.0
+        let mom_mana = if has_mom { self.mana.max(0.0) } else { 0.0 };
+        let mom_rec = if has_mom {
+            self.mana_recovery().max(0.0)
         } else {
             0.0
         };
+        let extra_pool = self.ward.max(0.0) + mom_mana;
+        let extra_recovery = if ci {
+            0.0
+        } else {
+            self.life_recoup_avg.max(0.0) + self.life_on_hit.max(0.0)
+        } + if self.energy_shield > 0.0 {
+            self.es_recoup_avg.max(0.0) + self.es_on_hit.max(0.0)
+        } else {
+            0.0
+        } + if self.ward > 0.0 {
+            self.ward_regen.max(0.0)
+        } else {
+            0.0
+        } + mom_rec;
+        let rec = compute_continuous_recovery_with_extras(
+            floors,
+            &RecoveryInputs {
+                chaos_inoculation: ci,
+                life: self.life,
+                energy_shield: self.energy_shield,
+                life_regen_recovery: self.life_regen_recovery,
+                es_regen_recovery: self.es_regen_recovery,
+                es_recharge: self.es_recharge,
+                life_leech_rate: self.life_leech_rate,
+                es_leech_rate: self.es_leech_rate,
+                life_flask_recovery: self.life_flask_recovery,
+                extra_pool,
+                extra_recovery,
+            },
+        );
         let mut recovery_deficit = 0.0;
-        if floors.require_net_positive_regen {
-            if self.life_regen_recovery < -1e-6 {
-                recovery_deficit += (-self.life_regen_recovery) / primary_pool.max(100.0);
-            }
-            if self.energy_shield > 0.0 && self.es_regen_recovery < -1e-6 {
-                recovery_deficit += (-self.es_regen_recovery) / primary_pool.max(100.0);
-            }
+        if rec.has_life_degen {
+            recovery_deficit += (-self.life_regen_recovery) / rec.primary_pool.max(100.0);
         }
-        let has_continuous_regen = self.life_regen_recovery > 0.0
-            || (self.energy_shield > 0.0 && self.es_regen_recovery > 0.0);
-        let has_life_flask = !ci && self.life_flask_recovery > 0.0;
-        if floors.require_recovery_plan
-            && !has_continuous_regen
-            && leech_total <= 0.0
-            && !has_life_flask
-        {
+        if rec.has_es_degen {
+            recovery_deficit += (-self.es_regen_recovery) / rec.primary_pool.max(100.0);
+        }
+        if !rec.has_recovery_plan {
             recovery_deficit += 1.0;
         }
-        if floors.min_recovery_pct_of_pool > 0.0
-            && recovery_pct + 1e-6 < floors.min_recovery_pct_of_pool
-        {
-            recovery_deficit +=
-                (floors.min_recovery_pct_of_pool - recovery_pct) / floors.min_recovery_pct_of_pool;
+        if rec.missing_recovery_floor {
+            recovery_deficit += (floors.min_recovery_pct_of_pool - rec.recovery_pct_of_pool)
+                / floors.min_recovery_pct_of_pool;
         }
-
         (resist_deficit, max_hit_deficit, recovery_deficit)
     }
 }

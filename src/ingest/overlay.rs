@@ -7,7 +7,10 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::db::VALID_ENTITY_KINDS;
+use crate::db::{
+    ENTITY_FLAG_ASCENDANCY, ENTITY_FLAG_HAS_RECIPE, ENTITY_FLAG_JEWEL_SOCKET, ENTITY_FLAG_KEYSTONE,
+    ENTITY_FLAG_NOTABLE, VALID_ENTITY_KINDS,
+};
 
 use super::overlay_enrich::{derive_overlay_body, enrich_overlay_payload};
 use super::types::{IngestTally, OverlaySummary};
@@ -228,7 +231,9 @@ pub(super) fn apply_overlay(
     };
 
     let mut ent_stmt = conn.prepare(
-        "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO entities \
+         (kind, id, name, scope, json, rank_tier, flags, pob_id, full_name, ascendancy_id, cov_full, cov_partial, cov_none) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
     let mut cov_stmt = conn.prepare(
         "INSERT INTO coverage (kind, id, scope, line, status) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -257,15 +262,7 @@ pub(super) fn apply_overlay(
         enrich_overlay_payload(ent, &mut payload_json);
         let payload_str = serde_json::to_string(&payload_json)?;
 
-        ent_stmt.execute(params![
-            &ent.kind,
-            &ent.id,
-            &ent.name,
-            &ent.scope,
-            &payload_str
-        ])?;
-        tally.record_entity(&ent.kind);
-
+        let (mut cf, mut cp, mut cn) = (0i64, 0i64, 0i64);
         for cov in &ent.coverage {
             cov_stmt.execute(params![
                 &ent.kind,
@@ -275,7 +272,83 @@ pub(super) fn apply_overlay(
                 &cov.status
             ])?;
             tally.record_coverage(&ent.kind, &cov.status);
+            match cov.status.as_str() {
+                "full" => cf += 1,
+                "partial" => cp += 1,
+                "none" => cn += 1,
+                _ => {}
+            }
         }
+
+        let rank_tier = match ent.kind.as_str() {
+            "gem" | "support" | "unique" | "ascendancy" => 0i64,
+            "passive" => 2i64,
+            _ => 1i64,
+        };
+        let full_name = payload_json
+            .get("full_name")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let pob_id = payload_json
+            .get("pob_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let mut ent_flags = 0i64;
+        if ent.kind == "passive"
+            && let Some(obj) = payload_json.as_object()
+        {
+            if obj
+                .get("isKeystone")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+            {
+                ent_flags |= ENTITY_FLAG_KEYSTONE;
+            }
+            if obj
+                .get("isNotable")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+            {
+                ent_flags |= ENTITY_FLAG_NOTABLE;
+            }
+            if obj
+                .get("isJewelSocket")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+            {
+                ent_flags |= ENTITY_FLAG_JEWEL_SOCKET;
+            }
+            if obj
+                .get("ascendancyId")
+                .and_then(JsonValue::as_str)
+                .is_some()
+            {
+                ent_flags |= ENTITY_FLAG_ASCENDANCY;
+            }
+            if obj
+                .get("recipe")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                ent_flags |= ENTITY_FLAG_HAS_RECIPE;
+            }
+        }
+        ent_stmt.execute(params![
+            &ent.kind,
+            &ent.id,
+            &ent.name,
+            &ent.scope,
+            &payload_str,
+            rank_tier,
+            ent_flags,
+            pob_id,
+            full_name,
+            "",
+            cf,
+            cp,
+            cn
+        ])?;
+        tally.record_entity(&ent.kind);
 
         let mut tags: Vec<String> = Vec::new();
         for t in &ent.tags {

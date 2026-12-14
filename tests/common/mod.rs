@@ -143,6 +143,7 @@ pub fn make_item(key: &str, slot: Option<&str>, raw: &str) -> ItemSpec {
         variant: None,
         variant_alts: Vec::new(),
         build_enabler: false,
+        mod_ranges: Default::default(),
     }
 }
 
@@ -212,6 +213,7 @@ pub fn clean_act6_warrior_baseline() -> BuildSpec {
                 str: str_attrs,
                 dex: Vec::new(),
                 int: Vec::new(),
+                other: Default::default(),
             },
             required: vec![7721, 32416],
             ..Default::default()

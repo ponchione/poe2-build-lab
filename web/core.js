@@ -289,7 +289,6 @@ export function computeOrbitArcGeometry(fromNode, toNode, edge) {
   if (r1 < 1e-3 || r2 < 1e-3) return { type: 'line' };
   if (Math.abs(r1 - r2) / maxR > 0.08) return { type: 'line' };
 
-  // Degenerate/collinear check: cross product near zero means points lie on diameter through center
   const cross = Math.abs(rx1 * ry2 - ry1 * rx2);
   if (cross / (r1 * r2) < 1e-4) return { type: 'line' };
 
@@ -431,15 +430,17 @@ export function getMilestoneViewState(overview, scrubbedMilestone = null) {
   const anointed = new Set(treeState.anointed || []);
 
   const attrLookup = new Map();
-  const attrs = treeState.attributes || {};
+  const attrs = (isScrubbed && stageEntry?.attributes) || treeState.attributes || {};
   for (const id of attrs.str || []) attrLookup.set(Number(id), 'str');
   for (const id of attrs.dex || []) attrLookup.set(Number(id), 'dex');
   for (const id of attrs.int || []) attrLookup.set(Number(id), 'int');
 
   const variants = new Map();
-  for (const [k, v] of Object.entries(treeState.variants || {})) {
-    variants.set(Number(k), Number(v));
-  }
+  const rawVariants = (isScrubbed && stageEntry?.variants) || treeState.variants || {};
+  for (const [k, v] of Object.entries(rawVariants)) variants.set(Number(k), Number(v));
+
+  const jewels = new Map();
+  for (const [k, v] of Object.entries(treeState.jewels || {})) if (v) jewels.set(Number(k), String(v));
 
   const pointCount =
     stageEntry && isScrubbed
@@ -447,18 +448,8 @@ export function getMilestoneViewState(overview, scrubbedMilestone = null) {
       : set0.size + Math.max(ws1.size, ws2.size, ws3.size);
 
   return {
-    milestone: targetName,
-    level: stageEntry?.level ?? overview?.character?.current_level ?? 92,
-    pointCount,
-    isScrubbed,
-    set0,
-    ws1,
-    ws2,
-    ws3,
-    ascendancy: asc,
-    anointed,
-    attrLookup,
-    variants,
+    milestone: targetName, level: stageEntry?.level ?? overview?.character?.current_level ?? 92,
+    pointCount, isScrubbed, set0, ws1, ws2, ws3, ascendancy: asc, anointed, attrLookup, variants, jewels,
   };
 }
 
@@ -535,20 +526,17 @@ export function resolveNodeAllocation(nodeId, viewState, {
     color = NODE_COLORS.ws3;
   }
 
+  const variantEffectId =
+    stagedAdd?.variant_effect_id != null
+      ? Number(stagedAdd.variant_effect_id)
+      : !stagedRemove
+        ? (viewState.variants.get(id) ?? null)
+        : null;
+  const socketedJewelKey = allocated && !stagedRemove ? (viewState.jewels?.get(id) ?? null) : null;
   return {
-    id,
-    allocated,
-    baseAllocated: baseSet !== null || isAscAllocated,
-    set: effectiveSet,
-    isStart,
-    isAscStart,
-    isAscendancy: isAscAllocated,
-    isAnointed,
-    attributeChoice,
-    variantEffectId: viewState.variants.get(id) ?? null,
-    diffState,
-    previewState,
-    color,
+    id, allocated, baseAllocated: baseSet !== null || isAscAllocated, set: effectiveSet,
+    isStart, isAscStart, isAscendancy: isAscAllocated, isAnointed, attributeChoice,
+    variantEffectId, socketedJewelKey, diffState, previewState, color,
   };
 }
 
@@ -557,6 +545,7 @@ export function buildEvalPreviewRequest(pendingAdd, pendingRemove, milestone = n
   for (const entry of pendingAdd.values()) {
     const item = { id: Number(entry.id), weapon_set: Number(entry.weapon_set ?? 0) };
     if (entry.attribute) item.attribute = entry.attribute;
+    if (entry.variant_effect_id != null) item.variant_effect_id = Number(entry.variant_effect_id);
     add_nodes.push(item);
   }
   add_nodes.sort((a, b) => a.id - b.id);
@@ -566,67 +555,59 @@ export function buildEvalPreviewRequest(pendingAdd, pendingRemove, milestone = n
   return body;
 }
 
-/**
- * Applies pending what-if edits to `tree_state` to build the §6.13 `POST /api/characters/:slug/tree/save` payload.
- */
-export function buildEffectiveTreePayload(treeState, pendingAdd, pendingRemove, milestone = null) {
+export function buildEffectiveTreePayload(treeState, pendingAdd, pendingRemove, milestone = null, specSource = null) {
   const set0 = new Set([...(treeState?.set0 || []), ...(treeState?.ascendancy || [])].map(Number));
   const ws1 = new Set((treeState?.weapon_set_1 || []).map(Number));
   const ws2 = new Set((treeState?.weapon_set_2 || []).map(Number));
   const ws3 = new Set((treeState?.weapon_set_3 || []).map(Number));
-
   const attrs = {
     str: new Set((treeState?.attributes?.str || []).map(Number)),
     dex: new Set((treeState?.attributes?.dex || []).map(Number)),
     int: new Set((treeState?.attributes?.int || []).map(Number)),
   };
+  const variants = { ...(treeState?.variants || {}) };
 
   for (const id of pendingRemove) {
     const nid = Number(id);
-    set0.delete(nid);
-    ws1.delete(nid);
-    ws2.delete(nid);
-    ws3.delete(nid);
-    attrs.str.delete(nid);
-    attrs.dex.delete(nid);
-    attrs.int.delete(nid);
+    set0.delete(nid); ws1.delete(nid); ws2.delete(nid); ws3.delete(nid);
+    attrs.str.delete(nid); attrs.dex.delete(nid); attrs.int.delete(nid);
+    delete variants[String(nid)];
+    delete variants[nid];
   }
 
   for (const entry of pendingAdd.values()) {
     const nid = Number(entry.id);
-    set0.delete(nid);
-    ws1.delete(nid);
-    ws2.delete(nid);
-    ws3.delete(nid);
+    set0.delete(nid); ws1.delete(nid); ws2.delete(nid); ws3.delete(nid);
     const ws = Number(entry.weapon_set ?? 0);
     if (ws === 1) ws1.add(nid);
     else if (ws === 2) ws2.add(nid);
     else if (ws === 3) ws3.add(nid);
     else set0.add(nid);
-
     if (entry.attribute && attrs[entry.attribute]) {
-      attrs.str.delete(nid);
-      attrs.dex.delete(nid);
-      attrs.int.delete(nid);
+      attrs.str.delete(nid); attrs.dex.delete(nid); attrs.int.delete(nid);
       attrs[entry.attribute].add(nid);
     }
+    if (entry.variant_effect_id != null) variants[String(nid)] = Number(entry.variant_effect_id);
   }
 
   const sortNum = (s) => Array.from(s).sort((a, b) => a - b);
   const payload = {
-    set0: sortNum(set0),
-    weapon_set_1: sortNum(ws1),
-    weapon_set_2: sortNum(ws2),
-    weapon_set_3: sortNum(ws3),
-    attributes: {
-      str: sortNum(attrs.str),
-      dex: sortNum(attrs.dex),
-      int: sortNum(attrs.int),
-    },
-    variants: { ...(treeState?.variants || {}) },
+    set0: sortNum(set0), weapon_set_1: sortNum(ws1), weapon_set_2: sortNum(ws2), weapon_set_3: sortNum(ws3),
+    attributes: { str: sortNum(attrs.str), dex: sortNum(attrs.dex), int: sortNum(attrs.int) },
+    variants,
   };
   if (milestone) payload.milestone = milestone;
+  if (specSource) payload.spec_source = specSource;
   return payload;
+}
+
+export function isInfiniteValue(value) {
+  if (value === Infinity || value === -Infinity) return true;
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    return s === 'inf' || s === '+inf' || s === 'infinity' || s === '-inf' || s === '-infinity';
+  }
+  return false;
 }
 
 /**
@@ -761,7 +742,8 @@ export function parseRawItemHeader(raw) {
       break;
     }
     names.push(line);
-    if (names.length >= 2) break;
+    const maxNames = rarity === 'NORMAL' || rarity === 'MAGIC' ? 1 : 2;
+    if (names.length >= maxNames) break;
   }
   return {
     rarity,

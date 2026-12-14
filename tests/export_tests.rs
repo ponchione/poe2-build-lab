@@ -2343,3 +2343,25 @@ fn f11_l4_meta_gem_sibling_warning_main_active_skill_and_note_markup_preservatio
         "<b>{<i>{Nested} ok} stray <u>unclosed"
     );
 }
+
+#[test]
+fn audit_export_strips_disabled_mods_and_preserves_prefix_suffix_lines() {
+    let item = poe2lab::buildspec::ItemSpec {
+        key: "export-mod-clean-ring".to_string(),
+        slot: Some("Ring 1".to_string()),
+        active: true,
+        build_enabler: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        mod_ranges: Default::default(),
+        raw: "Rarity: RARE\nVortex Loop\nRuby Ring\nImplicits: 1\n{enchant}+20% to Fire Resistance\n{prefix}+60 to maximum Life\n{disabled}+9999 to maximum Life\n{suffix}+30% to Cold Resistance\n".to_string(),
+    };
+    let text = poe2lab::export::format_item_additional_text(&item, &[]);
+    assert!(text.contains("+60 to maximum Life"), "text={text}");
+    assert!(text.contains("+30% to Cold Resistance"), "text={text}");
+    assert!(!text.contains("+9999"), "disabled mod leaked: {text}");
+    assert!(!text.contains("{prefix}"), "raw prefix tag leaked: {text}");
+    assert!(!text.contains("{suffix}"), "raw suffix tag leaked: {text}");
+    assert_valid_poe2_markup_braces(&text);
+}

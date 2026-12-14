@@ -31,9 +31,17 @@ pub(crate) const OBJECTIVE_OUTPUT_KEYS: &[&str] = &[
     "LifeRegenRecovery",
     "EnergyShieldRegenRecovery",
     "EnergyShieldRecharge",
+    "LifeRecharge",
     "LifeLeechRateTotal",
     "EnergyShieldLeechRateTotal",
+    "LifeRecoupRecoveryAvg",
+    "EnergyShieldRecoupRecoveryAvg",
+    "LifeOnHitRate",
+    "EnergyShieldOnHitRate",
+    "ManaOnHitRate",
     "LifeFlaskRecovery",
+    "Ward",
+    "WardRegenRecovery",
     "SpiritUnreserved",
     "Mana",
     "ManaUnreserved",
@@ -50,6 +58,9 @@ pub(crate) const OBJECTIVE_OUTPUT_KEYS: &[&str] = &[
     "ManaRegenRecovery",
     "ManaLeechRateTotal",
     "LifePerSecondCost",
+    "ESPerSecondCost",
+    "WardPerSecondCost",
+    "EternalLifeWarning",
 ];
 
 pub(crate) const CLEAR_DPS_OUTPUT_KEYS: &[&str] =
@@ -65,6 +76,9 @@ pub(crate) const SUPPORT_OUTPUT_KEYS: &[&str] = &[
     "ManaCost",
     "ManaPerSecondCost",
     "ManaUnreserved",
+    "LifeCost",
+    "LifePerSecondCost",
+    "ESPerSecondCost",
     "Str",
     "Dex",
     "Int",
@@ -79,6 +93,8 @@ pub(crate) const SUPPORT_OUTPUT_KEYS: &[&str] = &[
 pub(crate) const ANOINT_FULL_OUTPUT_KEYS: &[&str] = &[
     "FullDPS",
     "CombinedDPS",
+    "TotalDPS",
+    "TotalDotDPS",
     "TotalEHP",
     "Life",
     "EnergyShield",
@@ -89,7 +105,8 @@ pub(crate) const ANOINT_FULL_OUTPUT_KEYS: &[&str] = &[
     "Spirit",
 ];
 
-pub(crate) const ANOINT_DPS_ONLY_OUTPUT_KEYS: &[&str] = &["FullDPS", "CombinedDPS"];
+pub(crate) const ANOINT_DPS_ONLY_OUTPUT_KEYS: &[&str] =
+    &["FullDPS", "CombinedDPS", "TotalDPS", "TotalDotDPS"];
 
 pub(crate) const SENSITIVITY_OUTPUT_KEYS: &[&str] = &[
     "FullDPS",
@@ -101,6 +118,8 @@ pub(crate) const SENSITIVITY_OUTPUT_KEYS: &[&str] = &[
     "EnergyShield",
     "Armour",
     "Evasion",
+    "Ward",
+    "DeflectChance",
     "PhysicalMaximumHitTaken",
     "FireMaximumHitTaken",
     "ColdMaximumHitTaken",
@@ -170,5 +189,11 @@ pub(crate) fn validate_numeric_output_keys(keys: &OutputKeyRegistry, names: &[&s
 }
 
 pub(crate) fn validate_objective_keys(keys: &OutputKeyRegistry) -> Result<()> {
-    validate_numeric_output_keys(keys, OBJECTIVE_OUTPUT_KEYS)
+    for &key in OBJECTIVE_OUTPUT_KEYS {
+        if key == "EternalLifeWarning" {
+            continue;
+        }
+        validate_numeric_output_keys(keys, &[key])?;
+    }
+    Ok(())
 }

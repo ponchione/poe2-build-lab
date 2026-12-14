@@ -184,6 +184,9 @@ pub(crate) fn committed_bundle_invalidates_inert(
 }
 
 pub(crate) fn spec_has_potential_radius_jewel(spec: &BuildSpec) -> bool {
+    if spec.tree.nodes.contains(&32905) {
+        return true;
+    }
     if spec.tree.jewels.is_empty() {
         return false;
     }
@@ -199,6 +202,7 @@ pub(crate) fn spec_has_potential_radius_jewel(spec: &BuildSpec) -> bool {
             || lower.contains("split personality")
             || lower.contains("controlled metamorphosis")
             || lower.contains("from nothing")
+            || lower.contains("voices")
             || lower.contains("diamond")
     })
 }

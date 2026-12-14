@@ -6,7 +6,7 @@ use axum::extract::{Path as AxumPath, State};
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::character::{list_characters, match_character_for_game_event};
+use crate::character::{character_dir, list_character_profiles, match_profile_for_game_event};
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, DeathLogResources,
     UpdateDeathEntryPatch, default_death_log_path, parse_area_mods,
@@ -51,6 +51,12 @@ pub fn auto_log_companion_death(
 ) -> Result<DeathLogReport, ApiError> {
     let (clean_slug, profile, spec_path, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
+    let active_spec_path = character_dir(&state.paths, &clean_slug)?.join(&profile.active_spec);
+    let target_spec_path = if active_spec_path.is_file() {
+        active_spec_path
+    } else {
+        spec_path
+    };
     let source = format_companion_death_source(zone, character_name);
     let mut note_parts = vec!["Auto-logged from Client.txt".to_string()];
     if !character_name.trim().is_empty() {
@@ -64,7 +70,7 @@ pub fn auto_log_companion_death(
     }
 
     let opts = DeathLogOptions {
-        build_input: spec_path.display().to_string(),
+        build_input: target_spec_path.display().to_string(),
         damage_type: DeathDamageType::Unknown,
         kind: DeathDamageKind::Hit,
         source,
@@ -91,20 +97,22 @@ pub fn auto_log_companion_death(
         record_auto_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
     };
-    state.invalidate_overview_cache_slug(&clean_slug);
     Ok(report)
 }
 
 /// Handle a `Client.txt` `PlayerSlain` event: match character, auto-log to `deaths.jsonl`,
 /// record pending death state, and broadcast `player_slain` over SSE.
 pub fn handle_companion_player_slain(state: &AppState, timestamp: String, character_name: String) {
-    let Ok(chars) = list_characters(&state.paths, false) else {
+    let Ok((active_slug, chars)) = list_character_profiles(&state.paths, false) else {
         return;
     };
     let known_class = state.companion.lookup_ign_class(&character_name);
-    let Some(matched) =
-        match_character_for_game_event(&chars, &character_name, known_class.as_deref())
-    else {
+    let Some(matched) = match_profile_for_game_event(
+        active_slug.as_deref(),
+        &chars,
+        &character_name,
+        known_class.as_deref(),
+    ) else {
         warn!(target: "poe2lab::companion", ign = %character_name, "Client.txt PlayerSlain did not match any character profile");
         return;
     };
@@ -183,8 +191,14 @@ fn patch_death_log_sync(
     death_id: &str,
     body: PatchDeathLogRequest,
 ) -> Result<DeathLogReport, ApiError> {
-    let (clean_slug, _profile, spec_path, _) =
+    let (clean_slug, profile, spec_path, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
+    let active_spec_path = character_dir(&state.paths, &clean_slug)?.join(&profile.active_spec);
+    let target_spec_path = if active_spec_path.is_file() {
+        active_spec_path
+    } else {
+        spec_path
+    };
     let damage_type = body
         .damage_type
         .as_deref()
@@ -224,7 +238,7 @@ fn patch_death_log_sync(
             Some(&mut sup),
             &log_path,
             death_id,
-            &spec_path.display().to_string(),
+            &target_spec_path.display().to_string(),
             &patch,
             &resources,
         )
@@ -236,7 +250,6 @@ fn patch_death_log_sync(
             "death entry '{death_id}' not found for '{clean_slug}'"
         )));
     };
-    state.invalidate_overview_cache_slug(&clean_slug);
     let cleared = state.companion.clear_pending_death_if_matches(death_id);
     if cleared {
         state

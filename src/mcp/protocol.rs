@@ -37,7 +37,7 @@ impl JsonRpcMessage {
             ))
         })?;
 
-        let Some(obj) = value.as_object() else {
+        let JsonValue::Object(mut obj) = value else {
             return Err(Box::new(JsonRpcResponse::error(
                 JsonValue::Null,
                 ERR_INVALID_REQUEST,
@@ -46,7 +46,7 @@ impl JsonRpcMessage {
             )));
         };
 
-        let id = obj.get("id").cloned();
+        let id = obj.remove("id");
         if let Some(ref id_val) = id
             && !(id_val.is_string() || id_val.is_number() || id_val.is_null())
         {
@@ -58,13 +58,11 @@ impl JsonRpcMessage {
             )));
         }
 
-        let response_id = id.clone().unwrap_or(JsonValue::Null);
-
         match obj.get("jsonrpc").and_then(JsonValue::as_str) {
             Some(JSONRPC_VERSION) => {}
             _ => {
                 return Err(Box::new(JsonRpcResponse::error(
-                    response_id,
+                    id.unwrap_or(JsonValue::Null),
                     ERR_INVALID_REQUEST,
                     "invalid request: 'jsonrpc' must be \"2.0\"",
                     None,
@@ -72,9 +70,9 @@ impl JsonRpcMessage {
             }
         }
 
-        let Some(method) = obj.get("method").and_then(JsonValue::as_str) else {
+        let Some(JsonValue::String(method)) = obj.remove("method") else {
             return Err(Box::new(JsonRpcResponse::error(
-                response_id,
+                id.unwrap_or(JsonValue::Null),
                 ERR_INVALID_REQUEST,
                 "invalid request: 'method' must be a string",
                 None,
@@ -82,15 +80,10 @@ impl JsonRpcMessage {
         };
 
         let params = obj
-            .get("params")
-            .cloned()
+            .remove("params")
             .unwrap_or_else(|| JsonValue::Object(JsonMap::new()));
 
-        Ok(Self {
-            id,
-            method: method.to_string(),
-            params,
-        })
+        Ok(Self { id, method, params })
     }
 
     pub fn is_notification(&self) -> bool {

@@ -4,7 +4,6 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rusqlite::OptionalExtension;
 
 use crate::buildspec::{BuildSpec, InputFormat};
 use crate::config::{UpstreamPins, WorkspacePaths};
@@ -12,30 +11,16 @@ use crate::db::{IndexDb, default_db_path};
 use crate::pob::{DeltaOverride, DeltaRequestOptions, EvalOutput, HelloFrame, PobSupervisor};
 use crate::tree::{PassiveGraph, TreeValidationReport};
 
+use super::db_cache::GuardrailDbCache;
 use super::milestone_staging::{canonical_milestone_index, has_sibling_milestone_override};
 use super::output_keys::OutputKeyRegistry;
 use super::pass1_coverage::Pass1CoverageReport;
 use super::profiles::{GuardrailsFile, MilestoneProfile, MilestonesFile, StarterGearProfileFile};
 use super::types::{AuditFinding, is_item_equipped_or_socketed};
 use super::{
-    AuditContext, AuditOptions, AuditReport, AuditWithEval, audit_spec_with_eval_and_context,
+    AuditContext, AuditOptions, AuditReport, AuditResources, AuditWithEval,
+    audit_spec_with_eval_and_context,
 };
-
-fn is_gem_support_in_db(gem_id: &str, db: &IndexDb) -> Result<bool> {
-    let mut stmt = db.connection().prepare_cached(
-        "SELECT kind, json_extract(json, '$.is_support') \
-         FROM entities WHERE kind IN ('gem', 'support') AND id = ?1 LIMIT 1",
-    )?;
-    if let Some((kind, is_sup)) = stmt
-        .query_row([gem_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?))
-        })
-        .optional()?
-    {
-        return Ok(kind == "support" || is_sup.unwrap_or(false));
-    }
-    Ok(gem_id.to_ascii_lowercase().contains("supportgem"))
-}
 
 pub(crate) fn enforce_milestone_gem_and_support_caps(
     spec: &BuildSpec,
@@ -43,8 +28,14 @@ pub(crate) fn enforce_milestone_gem_and_support_caps(
     db: &IndexDb,
     findings: &mut Vec<AuditFinding>,
 ) -> Result<()> {
+    let cache = GuardrailDbCache::load_or_cached(db)?;
+    let effective_max_gem_lvl = if milestone.name == "endgame" {
+        milestone.max_gem_level.max(21)
+    } else {
+        milestone.max_gem_level
+    };
     for (idx, group) in spec.skills.iter().enumerate() {
-        if !group.enabled {
+        if !group.enabled || group.source.is_some() {
             continue;
         }
         let group_idx = idx + 1;
@@ -59,16 +50,19 @@ pub(crate) fn enforce_milestone_gem_and_support_caps(
             if !gem.enabled {
                 continue;
             }
-            if is_gem_support_in_db(&gem.id, db)? {
+            let is_support = cache
+                .is_support_gem_id(&gem.id)
+                .unwrap_or_else(|| gem.id.to_ascii_lowercase().contains("supportgem"));
+            if is_support {
                 support_count += 1;
             }
-            if gem.level > milestone.max_gem_level {
+            if gem.level > effective_max_gem_lvl {
                 findings.push(AuditFinding::error(
                     0,
                     "GEM_LEVEL_EXCEEDS_MILESTONE",
                     format!(
                         "skill group {group_idx} ('{label}') gem '{}' is level {}, exceeding milestone '{}' max_gem_level {}",
-                        gem.id, gem.level, milestone.name, milestone.max_gem_level
+                        gem.id, gem.level, milestone.name, effective_max_gem_lvl
                     ),
                 ));
             }
@@ -266,6 +260,28 @@ pub fn apply_requested_milestone_if_needed(
     Ok(())
 }
 
+/// Runs the full §6.6 guardrail audit (tree legality precondition + all 6 passes) on a `BuildSpec`
+/// using an already-running [`PobSupervisor`].
+pub fn audit_spec_with_supervisor(
+    sup: &mut PobSupervisor,
+    res: AuditResources<'_>,
+    source: String,
+    input_format: InputFormat,
+    spec: &BuildSpec,
+    opts: &AuditOptions,
+) -> Result<AuditReport> {
+    audit_spec_with_eval_and_context(
+        sup,
+        res,
+        source,
+        input_format,
+        spec,
+        opts,
+        AuditContext::default(),
+    )
+    .map(|out| out.report)
+}
+
 /// Top-level convenience entry point: spawns a [`PobSupervisor`] concurrently with workspace
 /// profiles / DB / passive graph / verified `output_keys.json`, audits `input`, and shuts down.
 pub fn run_audit(
@@ -301,7 +317,7 @@ pub fn run_audit(
         let ws_res: Result<_> = (|| {
             let mut loaded =
                 crate::buildspec::load_buildspec_input(input, loader_milestone, Some(paths))?;
-            let graph = PassiveGraph::load_from_workspace(paths)?;
+            let graph = PassiveGraph::load_cached_from_workspace(paths)?;
             let db = IndexDb::open_readonly(&default_db_path(paths)).with_context(|| {
                 "failed to open data/poe2.db (run `poe2lab ingest` first to build the mechanics index)"
             })?;
@@ -347,15 +363,18 @@ pub fn run_audit(
         }
     };
 
-    let res = audit_spec_with_eval_and_context(
+    let audit_res = AuditResources {
         paths,
+        graph: &graph,
+        db: &db,
+        keys: &keys,
+        milestones: &milestones,
+        guardrails: &guardrails,
+        starter_profiles: &starter_profiles,
+    };
+    let res = audit_spec_with_eval_and_context(
         &mut sup,
-        &graph,
-        &db,
-        &keys,
-        &milestones,
-        &guardrails,
-        &starter_profiles,
+        audit_res,
         loaded.source,
         loaded.format,
         &loaded.spec,

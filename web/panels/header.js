@@ -83,6 +83,7 @@ export function mountHeaderPanel(container, {
   onChangeGuardrail,
   onExportBuild,
   onChangeLayoutMode,
+  onUpdateInGameName,
 } = {}) {
   const isOffline = mode === 'offline';
   let isSyncing = false;
@@ -131,6 +132,10 @@ export function mountHeaderPanel(container, {
           ${GUARDRAIL_PROFILES.map((p) => `<option value="${p}">${escapeHtml(p[0].toUpperCase() + p.slice(1))}</option>`).join('')}
         </select>
       </label>
+      <form class="inline-join" data-ign-form>
+        <input type="text" class="input input-sm" data-ign-input placeholder="In-Game Name (Client.txt)" aria-label="In-Game Character Name" />
+        <button type="submit" class="btn btn-sm" data-ign-save>Save IGN</button>
+      </form>
       <div class="build-menu-actions">
         <button type="button" class="btn btn-sm" data-action="copy-pob2" title="Generate and copy PoB2 Share Code">Copy PoB2 Code</button>
         <button type="button" class="btn btn-sm btn-gold" data-action="install-build" title="Export & install .build files into Windows BuildPlanner">Install .build</button>
@@ -185,6 +190,9 @@ export function mountHeaderPanel(container, {
   const layoutBtns = container.querySelectorAll('[data-layout-btn]');
   const milestoneSelect = container.querySelector('[data-milestone-select]');
   const guardrailSelect = container.querySelector('[data-guardrail-select]');
+  const ignForm = container.querySelector('[data-ign-form]');
+  const ignInput = container.querySelector('[data-ign-input]');
+  const ignSaveBtn = container.querySelector('[data-ign-save]');
   const btnCopyPob = container.querySelector('[data-action="copy-pob2"]');
   const btnInstallBuild = container.querySelector('[data-action="install-build"]');
   const buildTrigger = container.querySelector('[data-action="build-menu-toggle"]');
@@ -225,9 +233,8 @@ export function mountHeaderPanel(container, {
     modeBadge.textContent = 'OFFLINE';
     modeBadge.className = 'mode-badge mode-offline';
     modeBadge.title = 'Read-only Offline Snapshot bundle';
-    for (const el of [btnNewChar, btnCopyPob, btnInstallBuild, guardrailSelect, milestoneSelect, ...specBtns]) {
-      el.disabled = true;
-      el.title = 'Disabled in Offline Snapshot mode';
+    for (const el of [btnNewChar, btnCopyPob, btnInstallBuild, guardrailSelect, milestoneSelect, ignInput, ignSaveBtn, ...specBtns]) {
+      if (el) { el.disabled = true; el.title = 'Disabled in Offline Snapshot mode'; }
     }
   } else {
     modeBadge.textContent = '';
@@ -287,7 +294,12 @@ export function mountHeaderPanel(container, {
   });
 
   charSelect.addEventListener('change', () => {
-    if (!isSyncing && !isOffline && onSwitchCharacter && charSelect.value) onSwitchCharacter(charSelect.value);
+    if (!isSyncing && onSwitchCharacter && charSelect.value) onSwitchCharacter(charSelect.value);
+  });
+  ignForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (isOffline || !onUpdateInGameName) return;
+    try { await onUpdateInGameName(String(ignInput?.value || '').trim()); hideBuildMenu(); } catch {}
   });
   specBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -370,12 +382,13 @@ export function mountHeaderPanel(container, {
           charSelect.innerHTML = `<option value="">(No characters yet)</option>`;
           charSelect.disabled = true;
         } else {
-          charSelect.disabled = isOffline;
+          charSelect.disabled = isOffline && chars.length <= 1;
           charSelect.innerHTML = chars
             .map((c) => `<option value="${escapeHtml(c.slug)}" ${c.slug === activeSlug ? 'selected' : ''}>${escapeHtml(formatCharacterOptionLabel(c))}</option>`)
             .join('');
           if (activeSlug) charSelect.value = activeSlug;
         }
+        if (ignInput) ignInput.value = activeChar?.in_game_name || '';
         const hasLiveSpec = typeof activeChar?.has_live_spec === 'boolean' ? activeChar.has_live_spec : Boolean(hasLiveSnapshot);
         specBtns.forEach((btn) => {
           const isLiveBtn = btn.dataset.specBtn === 'live';

@@ -70,10 +70,7 @@ fn print_regress_pretty(r: &RegressReport) {
         };
         let parity = match &f.player_stat_parity {
             Some(p) if p.ok => format!(", parity=ok({}/{})", p.checked, p.total_embedded),
-            Some(p) => format!(
-                ", parity=FAIL({} mismatches)",
-                p.mismatches.len()
-            ),
+            Some(p) => format!(", parity=FAIL({} mismatches)", p.mismatches.len()),
             None => String::new(),
         };
         println!(

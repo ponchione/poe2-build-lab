@@ -1,4 +1,5 @@
 pub mod ggg_build;
+mod ggg_item_text;
 pub mod install;
 pub mod staging;
 #[cfg(test)]
@@ -132,7 +133,7 @@ pub fn run_export_with_legality(
     }
 
     let (graph_res, rest_res) = std::thread::scope(|s| {
-        let graph_handle = s.spawn(|| PassiveGraph::load_from_workspace(paths));
+        let graph_handle = s.spawn(|| PassiveGraph::load_cached_from_workspace(paths));
         let rest_res = (|| -> Result<_> {
             let db = IndexDb::open_readonly(&db_path)?;
             let idx = ExportIndex::load(&db)?;

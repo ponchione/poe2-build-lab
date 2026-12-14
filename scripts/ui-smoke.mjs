@@ -78,7 +78,7 @@ function findPlaywrightChromium() {
       ]) {
         const bin = path.join(cacheDir, entry.name, rel);
         if (isExecutable(bin)) {
-          candidates.push({ rev, priority: 2, bin });
+          candidates.push({ rev, priority: 1, bin });
         }
       }
       continue;
@@ -92,7 +92,7 @@ function findPlaywrightChromium() {
       ]) {
         const bin = path.join(cacheDir, entry.name, rel);
         if (isExecutable(bin)) {
-          candidates.push({ rev, priority: 1, bin });
+          candidates.push({ rev, priority: 2, bin });
         }
       }
     }
@@ -323,6 +323,7 @@ async function launchChromiumCdp(chromeBin, profileDir, timeoutMs = 15000) {
     '--no-sandbox',
     '--disable-gpu',
     '--disable-dev-shm-usage',
+    '--no-proxy-server',
     '--disable-background-networking',
     '--disable-component-update',
     '--disable-sync',
@@ -860,7 +861,7 @@ async function inspectCanvasAndPanels(cdp, paintTimeoutMs = 5000) {
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const panel = document.getElementById('panel-skills');
     const text = (panel?.textContent || '').trim();
-    const visible = Boolean(panel && !panel.classList.contains('hidden'));
+    const visible = Boolean(panel && !panel.hidden && !panel.hasAttribute('hidden') && getComputedStyle(panel).display !== 'none');
     const statsBtn = document.querySelector('[data-workbench-tab="stats"]');
     if (statsBtn) statsBtn.click();
     return {

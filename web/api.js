@@ -191,11 +191,11 @@ export function createApiClient({
       });
     },
 
-    async runSensitivity(slug) {
+    async runSensitivity(slug, body = {}) {
       requireWritable('Affix sensitivity probes');
       return requestJson(`/api/characters/${encodeURIComponent(slug)}/sensitivity`, {
         method: 'POST',
-        body: {},
+        body,
       });
     },
 

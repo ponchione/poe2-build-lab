@@ -21,6 +21,7 @@ pub(crate) struct ParsedSpecXml {
     pub str_nodes: Vec<u32>,
     pub dex_nodes: Vec<u32>,
     pub int_nodes: Vec<u32>,
+    pub other_attrs: BTreeMap<u32, String>,
     pub variants: BTreeMap<u32, u32>,
     pub mastery_effects: BTreeMap<u32, u32>,
     pub sockets: Vec<(u32, u32)>,
@@ -32,6 +33,7 @@ pub(crate) struct ParsedItemXml {
     pub raw: String,
     pub variant: Option<u32>,
     pub variant_alts: Vec<u32>,
+    pub mod_ranges: BTreeMap<u32, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -301,11 +303,17 @@ pub(crate) fn parse_item_attrs(
         "variantAlt5" => alts[4] = v.parse().ok(),
         _ => {}
     })?;
+    let last_some = alts.iter().rposition(Option::is_some);
+    let variant_alts = match last_some {
+        Some(end) => alts[..=end].iter().map(|v| v.unwrap_or(0)).collect(),
+        None => Vec::new(),
+    };
     Ok(ParsedItemXml {
         id,
         raw: String::new(),
         variant,
-        variant_alts: alts.into_iter().flatten().collect(),
+        variant_alts,
+        mod_ranges: BTreeMap::new(),
     })
 }
 

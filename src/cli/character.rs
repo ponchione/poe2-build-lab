@@ -113,6 +113,14 @@ pub struct CharUpdateArgs {
     #[arg(long, alias = "name")]
     pub display_name: Option<String>,
 
+    /// Set PoE 2 in-game character name (used for Client.txt companion event matching)
+    #[arg(long, alias = "ign", conflicts_with = "clear_in_game_name")]
+    pub in_game_name: Option<String>,
+
+    /// Clear PoE 2 in-game character name
+    #[arg(long, conflicts_with = "in_game_name")]
+    pub clear_in_game_name: bool,
+
     /// Set ascendancy (display name or internal ID)
     #[arg(long, conflicts_with = "clear_ascendancy")]
     pub ascendancy: Option<String>,
@@ -224,6 +232,11 @@ pub fn run(paths: &WorkspacePaths, args: CharArgs, json_output: bool) -> Result<
             }
         }
         CharSubcommand::Update(upd_args) => {
+            let in_game_name = if upd_args.clear_in_game_name {
+                Some(None)
+            } else {
+                upd_args.in_game_name.map(Some)
+            };
             let ascendancy = if upd_args.clear_ascendancy {
                 Some(None)
             } else {
@@ -243,7 +256,7 @@ pub fn run(paths: &WorkspacePaths, args: CharArgs, json_output: bool) -> Result<
             };
             let opts = UpdateCharacterOptions {
                 display_name: upd_args.display_name,
-                in_game_name: None,
+                in_game_name,
                 ascendancy,
                 league: upd_args.league,
                 current_level: upd_args.level,
@@ -345,8 +358,14 @@ fn print_show_pretty(r: &CharacterShowReport, action: &str) {
         if r.active { " [ACTIVE]" } else { "" }
     );
     println!(
-        "  identity:   Lv {} {} / {} (league={})",
-        c.current_level, c.class, asc, c.league
+        "  identity:   Lv {} {} / {} (league={}{})",
+        c.current_level,
+        c.class,
+        asc,
+        c.league,
+        c.in_game_name
+            .as_deref()
+            .map_or(String::new(), |ign| format!(", ign={ign}"))
     );
     println!(
         "  defaults:   milestone={} profile={} active_spec={}",

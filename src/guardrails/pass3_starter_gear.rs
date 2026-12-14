@@ -15,13 +15,16 @@ use super::pass5_resources::{
     Pass5ResourcesReport, active_weapon_sets_for_spec, primary_skill_group_for_ws,
     run_pass5_resources_with_db,
 };
-use super::profiles::{
-    GuardrailProfile, MilestoneProfile, StarterGearMilestoneTemplate, StarterGearProfileFile,
-};
+use super::profiles::{GuardrailProfile, MilestoneProfile, StarterGearProfileFile};
 use super::starter_catalog::{DbBaseEntry, StarterGearCatalog};
+pub use super::starter_craft::roll_mod_line;
+use super::starter_craft::{
+    craft_deterministic_rare, default_base_type_for_slot, select_starter_base, supports_quality,
+};
 use super::types::{
     AuditFinding, EvalMetricsSummary, FindingSeverity, item_matches_target,
     jewel_slots_for_item_key, parse_charm_slot_index, parse_raw_item_header, resolve_primary_ws,
+    strip_canonical_entity_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,32 +122,63 @@ fn generate_starter_build_with_enabler_slots(
         ));
     }
 
-    let mut valid_enabler_idx: Option<usize> = None;
-    let mut kept_build_enabler: Option<String> = None;
+    let mut valid_enabler_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut kept_build_enablers: Vec<String> = Vec::new();
     for &idx in enabler_indices
         .iter()
         .take(guardrail_profile.starter_gear.max_build_enabler_uniques)
     {
-        let item = &headline_spec.items[idx];
-        match verify_build_enabler_unique(item, db)? {
+        match verify_build_enabler_unique(&headline_spec.items[idx], db)? {
             Ok(unique_name) => {
-                valid_enabler_idx = Some(idx);
-                kept_build_enabler = Some(unique_name);
+                valid_enabler_indices.insert(idx);
+                kept_build_enablers.push(unique_name);
             }
-            Err((code, msg)) => {
-                findings.push(AuditFinding::error(3, code, msg));
-            }
+            Err((code, msg)) => findings.push(AuditFinding::error(3, code, msg)),
         }
     }
+    let kept_build_enabler = kept_build_enablers.first().cloned();
 
     let catalog = StarterGearCatalog::load_or_cached(db)?;
-
     let socketed_jewel_keys: BTreeSet<&str> = headline_spec
         .tree
         .jewels
         .values()
         .map(String::as_str)
         .collect();
+    let has_smiths_masterwork = headline_spec.tree.nodes.contains(&9988);
+    let has_oasis = headline_spec.tree.nodes.contains(&25100);
+    let belt_charm_cap = headline_spec
+        .items
+        .iter()
+        .find(|it| {
+            it.slot
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("Belt"))
+        })
+        .and_then(|belt| parse_raw_item_header(&belt.raw).2)
+        .and_then(|bn| catalog.find_base_by_name(&bn))
+        .and_then(|b| {
+            let fixed_one = b
+                .implicit_lines
+                .iter()
+                .any(|l| l.trim().eq_ignore_ascii_case("Has 1 Charm Slot"));
+            let has_ranged = b
+                .implicit_lines
+                .iter()
+                .any(|l| l.contains("Charm Slot") && l.contains('(') && l.contains('-'));
+            if fixed_one && !has_ranged {
+                Some(1usize)
+            } else {
+                b.charm_limit.filter(|&n| n > 0)
+            }
+        });
+    let effective_max_charms = if has_oasis {
+        0
+    } else if let Some(cap) = belt_charm_cap {
+        template.max_charms.min(cap)
+    } else {
+        template.max_charms
+    };
 
     let mut starter_spec = headline_spec.clone();
     starter_spec.runes.clear();
@@ -156,7 +190,7 @@ fn generate_starter_build_with_enabler_slots(
     let mut kept_verbatim_items: Vec<&ItemSpec> = Vec::new();
 
     for (idx, item) in headline_spec.items.iter().enumerate() {
-        if valid_enabler_idx == Some(idx) {
+        if valid_enabler_indices.contains(&idx) {
             let (_r, title, base) = parse_raw_item_header(&item.raw);
             starter_spec.items.push(item.clone());
             kept_verbatim_items.push(item);
@@ -208,70 +242,105 @@ fn generate_starter_build_with_enabler_slots(
         let Some(slot) = item.slot.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
+        let slot_lower = slot.trim().to_ascii_lowercase();
 
-        if slot.trim().to_ascii_lowercase().starts_with("flask ") {
+        if slot_lower.starts_with("flask ") {
             let (rarity, _title, base) = parse_raw_item_header(&item.raw);
-            let base_name = catalog
+            let want_sub = if slot_lower == "flask 2" {
+                "Mana"
+            } else {
+                "Life"
+            };
+            let resolved = catalog
                 .resolve_special_base_entry(base.as_deref(), "Flask")
+                .filter(|b| b.req_level <= template.item_level)
+                .or_else(|| {
+                    select_special_base_for_ilvl(
+                        &catalog,
+                        "Flask",
+                        Some(want_sub),
+                        template.item_level,
+                    )
+                })
+                .or_else(|| catalog.resolve_special_base_entry(base.as_deref(), "Flask"));
+            let base_name = resolved
                 .map(|b| b.name.clone())
                 .or(base)
-                .unwrap_or_else(|| "Ultimate Life Flask".to_string());
+                .unwrap_or_else(|| format!("Ultimate {want_sub} Flask"));
             let raw = format!("Rarity: NORMAL\n{base_name}\nQuality: {}", template.quality);
             push_normalized_special_item(
                 item,
-                slot,
-                "flask",
-                &rarity,
-                base_name,
-                raw,
-                &mut starter_spec.items,
-                &mut generated_items,
-                &mut kept_verbatim_items,
+                (slot, "flask", &rarity),
+                (base_name, raw),
+                (
+                    &mut starter_spec.items,
+                    &mut generated_items,
+                    &mut kept_verbatim_items,
+                ),
             );
             continue;
         }
 
-        if parse_charm_slot_index(slot).is_some()
-            || slot.trim().to_ascii_lowercase().contains("charm")
-        {
-            if kept_charms >= template.max_charms {
+        if parse_charm_slot_index(slot).is_some() || slot_lower.contains("charm") {
+            if kept_charms >= effective_max_charms {
                 continue;
             }
             kept_charms += 1;
             let (rarity, _title, base) = parse_raw_item_header(&item.raw);
-            let resolved_base = catalog.resolve_special_base_entry(base.as_deref(), "Charm");
+            let resolved_base = catalog
+                .resolve_special_base_entry(base.as_deref(), "Charm")
+                .filter(|b| b.req_level <= template.item_level)
+                .or_else(|| catalog.resolve_special_base_entry(base.as_deref(), "Charm"))
+                .or_else(|| {
+                    select_special_base_for_ilvl(&catalog, "Charm", None, template.item_level)
+                });
             let base_name = resolved_base
                 .map(|b| b.name.clone())
                 .or(base)
                 .unwrap_or_else(|| "Thawing Charm".to_string());
-            let implicits: Vec<String> = resolved_base
-                .map(|b| {
-                    b.implicit_lines
-                        .iter()
-                        .filter(|l| !l.contains("{variant:"))
-                        .map(|l| roll_mod_line(l, template.roll_fraction))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let mut raw = format!(
-                "Rarity: NORMAL\n{base_name}\nImplicits: {}\n",
-                implicits.len()
+            let raw = format_normal_base_with_implicits(
+                &base_name,
+                resolved_base,
+                0,
+                template.roll_fraction,
             );
-            for imp in &implicits {
-                raw.push_str(imp);
-                raw.push('\n');
-            }
             push_normalized_special_item(
                 item,
-                slot,
-                "charm",
-                &rarity,
-                base_name,
-                raw,
-                &mut starter_spec.items,
-                &mut generated_items,
-                &mut kept_verbatim_items,
+                (slot, "charm", &rarity),
+                (base_name, raw),
+                (
+                    &mut starter_spec.items,
+                    &mut generated_items,
+                    &mut kept_verbatim_items,
+                ),
+            );
+            continue;
+        }
+
+        if matches!(
+            slot_lower.as_str(),
+            "arm 1" | "arm 2" | "leg 1" | "leg 2" | "prospero's coin 1" | "prospero's coin 2"
+        ) {
+            let (rarity, _title, base) = parse_raw_item_header(&item.raw);
+            let itype = default_base_type_for_slot(slot);
+            let resolved = catalog
+                .resolve_special_base_entry(base.as_deref(), itype)
+                .or_else(|| catalog.bases_of_type(itype).find(|b| !b.hidden));
+            let base_name = resolved
+                .map(|b| b.name.clone())
+                .or(base)
+                .unwrap_or_else(|| itype.to_string());
+            let raw =
+                format_normal_base_with_implicits(&base_name, resolved, 0, template.roll_fraction);
+            push_normalized_special_item(
+                item,
+                (slot, "special_slot", &rarity),
+                (base_name, raw),
+                (
+                    &mut starter_spec.items,
+                    &mut generated_items,
+                    &mut kept_verbatim_items,
+                ),
             );
             continue;
         }
@@ -280,6 +349,31 @@ fn generate_starter_build_with_enabler_slots(
         equip_slot_counter += 1;
 
         let chosen_base = select_starter_base(item, slot, template.item_level, &catalog)?;
+        if has_smiths_masterwork && slot.eq_ignore_ascii_case("Body Armour") {
+            let qual = if supports_quality(&chosen_base.item_type) {
+                template.quality
+            } else {
+                0
+            };
+            let raw = format_normal_base_with_implicits(
+                &chosen_base.name,
+                Some(chosen_base),
+                qual,
+                template.roll_fraction,
+            );
+            push_normalized_special_item(
+                item,
+                (slot, "starter_normal_body", "NORMAL"),
+                (chosen_base.name.clone(), raw),
+                (
+                    &mut starter_spec.items,
+                    &mut generated_items,
+                    &mut kept_verbatim_items,
+                ),
+            );
+            continue;
+        }
+
         let (raw_text, mod_ids, mod_lines) = craft_deterministic_rare(
             slot,
             slot_idx,
@@ -305,9 +399,9 @@ fn generate_starter_build_with_enabler_slots(
             variant: None,
             variant_alts: Vec::new(),
             build_enabler: false,
+            mod_ranges: BTreeMap::new(),
         };
         starter_spec.items.push(new_item);
-
         generated_items.push(GeneratedStarterItem {
             key: item.key.clone(),
             slot: Some(slot.to_string()),
@@ -319,9 +413,10 @@ fn generate_starter_build_with_enabler_slots(
         });
     }
 
-    let enabler_jewel_slots = valid_enabler_idx
-        .map(|i| jewel_slots_for_item_key(headline_spec, &headline_spec.items[i].key))
-        .unwrap_or_default();
+    let enabler_jewel_slots: Vec<String> = valid_enabler_indices
+        .iter()
+        .flat_map(|&i| jewel_slots_for_item_key(headline_spec, &headline_spec.items[i].key))
+        .collect();
 
     let mut retained_claims = Vec::with_capacity(starter_spec.uptime_claims.len());
     let mut dropped_claim_vars: BTreeSet<String> = BTreeSet::new();
@@ -333,15 +428,16 @@ fn generate_starter_build_with_enabler_slots(
             kind.as_str(),
             "item" | "unique" | "flask" | "charm" | "jewel"
         ) {
-            kept_build_enabler
-                .as_deref()
-                .is_some_and(|u| u.eq_ignore_ascii_case(&claim.source.id))
+            let sid = strip_canonical_entity_prefix(&kind, &claim.source.id);
+            kept_build_enablers
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(sid))
                 || enabler_jewel_slots
                     .iter()
-                    .any(|js| js.eq_ignore_ascii_case(&claim.source.id))
+                    .any(|js| js.eq_ignore_ascii_case(sid))
                 || kept_verbatim_items
                     .iter()
-                    .any(|it| item_matches_target(it, &claim.source.id))
+                    .any(|it| item_matches_target(it, sid))
         } else {
             true
         };
@@ -371,18 +467,62 @@ fn generate_starter_build_with_enabler_slots(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+fn select_special_base_for_ilvl<'a>(
+    catalog: &'a StarterGearCatalog,
+    item_type: &str,
+    sub_type: Option<&str>,
+    item_level: u32,
+) -> Option<&'a DbBaseEntry> {
+    catalog
+        .bases_of_type(item_type)
+        .filter(|b| {
+            !b.hidden
+                && !b.tags.contains("not_for_sale")
+                && b.req_level <= item_level
+                && sub_type.is_none_or(|st| b.sub_type.as_deref() == Some(st))
+        })
+        .max_by_key(|b| (b.req_level, Reverse(b.name.as_str())))
+}
+
+fn format_normal_base_with_implicits(
+    base_name: &str,
+    resolved: Option<&DbBaseEntry>,
+    quality: u32,
+    roll_fraction: f64,
+) -> String {
+    let implicits: Vec<String> = resolved
+        .map(|b| {
+            b.implicit_lines
+                .iter()
+                .filter(|l| !l.contains("{variant:"))
+                .map(|l| roll_mod_line(l, roll_fraction))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut raw = format!("Rarity: NORMAL\n{base_name}\n");
+    if quality > 0 {
+        raw.push_str(&format!("Quality: {quality}\n"));
+    }
+    raw.push_str(&format!("Implicits: {}\n", implicits.len()));
+    for imp in &implicits {
+        raw.push_str(imp);
+        raw.push('\n');
+    }
+    raw
+}
+
 fn push_normalized_special_item<'a>(
     item: &'a ItemSpec,
-    slot: &str,
-    kind: &str,
-    rarity: &str,
-    base_name: String,
-    raw: String,
-    out_items: &mut Vec<ItemSpec>,
-    generated_items: &mut Vec<GeneratedStarterItem>,
-    kept_verbatim_items: &mut Vec<&'a ItemSpec>,
+    meta: (&str, &str, &str),
+    built: (String, String),
+    dst: (
+        &mut Vec<ItemSpec>,
+        &mut Vec<GeneratedStarterItem>,
+        &mut Vec<&'a ItemSpec>,
+    ),
 ) {
+    let (slot, kind, rarity) = meta;
+    let (base_name, raw) = built;
     let mut new_item = item.clone();
     new_item.build_enabler = false;
     new_item.variant = None;
@@ -390,11 +530,11 @@ fn push_normalized_special_item<'a>(
     if rarity != "NORMAL" {
         new_item.active = false;
     } else {
-        kept_verbatim_items.push(item);
+        dst.2.push(item);
     }
     new_item.raw = raw;
-    out_items.push(new_item);
-    generated_items.push(GeneratedStarterItem {
+    dst.0.push(new_item);
+    dst.1.push(GeneratedStarterItem {
         key: item.key.clone(),
         slot: Some(slot.to_string()),
         kind: kind.to_string(),
@@ -488,27 +628,31 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
         }
     };
 
-    let enabler_starter_entry = generated
+    let enabler_entries: Vec<(u32, Option<&str>, Option<String>)> = generated
         .starter_spec
         .items
         .iter()
         .enumerate()
-        .find(|(_, it)| it.build_enabler);
-    let enabler_xml_id: Option<u32> = enabler_starter_entry.map(|(idx, _)| (idx + 1) as u32);
-    let enabler_slot: Option<&str> = enabler_starter_entry.and_then(|(_, it)| it.slot.as_deref());
-    let enabler_title: Option<String> = enabler_starter_entry
-        .and_then(|(_, it)| parse_raw_item_header(&it.raw).1)
-        .or_else(|| generated.kept_build_enabler.clone());
+        .filter(|(_, it)| it.build_enabler)
+        .map(|(idx, it)| {
+            (
+                (idx + 1) as u32,
+                it.slot.as_deref(),
+                parse_raw_item_header(&it.raw).1,
+            )
+        })
+        .collect();
 
     for ic in &load_res.applied_state.coverage.items {
-        let is_enabler = enabler_xml_id.is_some_and(|id| ic.item_id == Some(id))
-            || enabler_slot.is_some_and(|s| ic.slot.eq_ignore_ascii_case(s))
-            || enabler_jewel_slots
-                .iter()
-                .any(|js| ic.slot.eq_ignore_ascii_case(js))
-            || enabler_title
-                .as_deref()
-                .is_some_and(|title| coverage_name_matches_title(&ic.name, title))
+        let is_enabler = enabler_entries.iter().any(|(id, slot, title)| {
+            ic.item_id == Some(*id)
+                || slot.is_some_and(|s| ic.slot.eq_ignore_ascii_case(s))
+                || title
+                    .as_deref()
+                    .is_some_and(|t| coverage_name_matches_title(&ic.name, t))
+        }) || enabler_jewel_slots
+            .iter()
+            .any(|js| ic.slot.eq_ignore_ascii_case(js))
             || generated
                 .kept_build_enabler
                 .as_deref()
@@ -636,11 +780,11 @@ fn verify_build_enabler_unique(
     db: &IndexDb,
 ) -> Result<std::result::Result<String, (&'static str, String)>> {
     let (rarity, title, base) = parse_raw_item_header(&item.raw);
-    if rarity != "UNIQUE" {
+    if rarity != "UNIQUE" && rarity != "RELIC" {
         return Ok(Err((
             "BUILD_ENABLER_NOT_UNIQUE",
             format!(
-                "item '{}' is tagged build_enabler but has rarity '{}' (expected UNIQUE)",
+                "item '{}' is tagged build_enabler but has rarity '{}' (expected UNIQUE or RELIC)",
                 item.key, rarity
             ),
         )));
@@ -658,14 +802,11 @@ fn verify_build_enabler_unique(
     let mut stmt = db.connection().prepare_cached(
         "SELECT id, name, scope FROM entities WHERE kind = 'unique' AND name = ?1 COLLATE NOCASE LIMIT 1",
     )?;
-    let mut rows = stmt.query_map([&unique_name], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-    let Some(row_res) = rows.next() else {
+    let found: Option<(String, String, String)> = stmt
+        .query_map([&unique_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .next()
+        .transpose()?;
+    let Some((uid, uname, uscope)) = found else {
         return Ok(Err((
             "UNKNOWN_BUILD_ENABLER_UNIQUE",
             format!(
@@ -674,12 +815,18 @@ fn verify_build_enabler_unique(
             ),
         )));
     };
-    let (uid, uname, uscope) = row_res?;
 
     let cov = db.entity_coverage("unique", &uid, &uscope)?;
+    let has_variant_sel = item.variant.is_some()
+        || !item.variant_alts.is_empty()
+        || item
+            .raw
+            .lines()
+            .any(|l| l.trim().starts_with("Selected Variant:"));
     let bad_lines: Vec<String> = cov
         .into_iter()
         .filter(|c| c.status != "full")
+        .filter(|c| !(has_variant_sel && c.line.contains("{variant:")))
         .map(|c| format!("[{}] {}", c.status, c.line))
         .collect();
     if !bad_lines.is_empty() {
@@ -692,7 +839,6 @@ fn verify_build_enabler_unique(
             ),
         )));
     }
-
     Ok(Ok(uname))
 }
 
@@ -711,365 +857,6 @@ fn coverage_name_matches_title(ic_name: &str, title: &str) -> bool {
         return true;
     }
     false
-}
-
-fn select_starter_base<'a>(
-    orig_item: &ItemSpec,
-    slot: &str,
-    item_level: u32,
-    catalog: &'a StarterGearCatalog,
-) -> Result<&'a DbBaseEntry> {
-    let (_rarity, _title, orig_base_name) = parse_raw_item_header(&orig_item.raw);
-    let orig_base = orig_base_name
-        .as_deref()
-        .and_then(|bn| catalog.find_base_by_name(bn));
-
-    let target_type = orig_base
-        .map(|b| b.item_type.as_str())
-        .unwrap_or_else(|| default_base_type_for_slot(slot));
-    let target_sub = orig_base.and_then(|b| b.sub_type.as_deref());
-
-    let has_clean_same_sub = catalog
-        .bases_of_type(target_type)
-        .any(|b| b.is_clean && b.sub_type.as_deref() == target_sub && b.req_level <= item_level);
-
-    if let Some(ob) = orig_base
-        && ob.is_selectable
-        && ob.req_level <= item_level
-        && (ob.unparsed_implicit_count == 0 || !has_clean_same_sub)
-    {
-        return Ok(ob);
-    }
-
-    if let Some(best) = catalog.bases_of_type(target_type).max_by_key(|b| {
-        let same_sub = b.sub_type.as_deref() == target_sub;
-        let within_lvl = b.req_level <= item_level;
-        let tier: u8 = match (within_lvl, same_sub, b.is_clean, b.is_selectable) {
-            (true, true, true, _) => 5,
-            (true, true, false, true) => 4,
-            (true, false, true, _) => 3,
-            (true, false, false, true) => 2,
-            (false, _, _, true) => 1,
-            _ => 0,
-        };
-        let lvl_key = if tier >= 2 {
-            i64::from(b.req_level)
-        } else {
-            -i64::from(b.req_level)
-        };
-        let unparsed_key = if tier == 4 || tier == 2 {
-            Reverse(b.unparsed_implicit_count)
-        } else {
-            Reverse(0)
-        };
-        (tier, lvl_key, unparsed_key, Reverse(b.name.as_str()))
-    }) {
-        return Ok(best);
-    }
-    if let Some(ob) = orig_base {
-        return Ok(ob);
-    }
-
-    anyhow::bail!("could not find any PoE 2 base item in data/poe2.db for slot '{slot}'")
-}
-
-fn default_base_type_for_slot(slot: &str) -> &'static str {
-    match slot {
-        "Helmet" => "Helmet",
-        "Body Armour" => "Body Armour",
-        "Gloves" => "Gloves",
-        "Boots" => "Boots",
-        "Amulet" => "Amulet",
-        "Ring 1" | "Ring 2" => "Ring",
-        "Belt" => "Belt",
-        "Weapon 1" | "Weapon 1 Swap" | "Weapon 1 Set 3" => "One Hand Sword",
-        "Weapon 2" | "Weapon 2 Swap" | "Weapon 2 Set 3" => "Shield",
-        _ => "Ring",
-    }
-}
-
-fn craft_deterministic_rare(
-    slot: &str,
-    slot_idx: usize,
-    base: &DbBaseEntry,
-    spec: &BuildSpec,
-    template: &StarterGearMilestoneTemplate,
-    starter_profiles: &StarterGearProfileFile,
-    catalog: &StarterGearCatalog,
-) -> (String, Vec<String>, Vec<String>) {
-    let mut candidate_groups: Vec<String> = Vec::new();
-    let mut seen_groups: BTreeSet<String> = BTreeSet::new();
-
-    if base.item_type == "Boots"
-        && !spec
-            .starter_gear
-            .priorities
-            .iter()
-            .any(|p| p.to_ascii_lowercase().contains("movement"))
-    {
-        seen_groups.insert("MovementVelocity".to_string());
-        candidate_groups.push("MovementVelocity".to_string());
-    }
-
-    for prio in &spec.starter_gear.priorities {
-        let mut expanded = expand_priority_groups(prio, starter_profiles);
-        rotate_groups_for_slot(&mut expanded, slot_idx, &spec.character.class);
-        for g in expanded {
-            if seen_groups.insert(g.clone()) {
-                candidate_groups.push(g);
-            }
-        }
-    }
-
-    let fallback_key = fallback_category_for_base(base);
-    if let Some(fallbacks) = starter_profiles.slot_fallback_groups.get(fallback_key) {
-        let mut fb = fallbacks.clone();
-        rotate_groups_for_slot(&mut fb, slot_idx, &spec.character.class);
-        for g in fb {
-            if seen_groups.insert(g.clone()) {
-                candidate_groups.push(g);
-            }
-        }
-    }
-
-    let max_prefixes = template.max_prefixes.min(3);
-    let max_suffixes = template.max_suffixes.min(3);
-    let mut prefix_count = 0usize;
-    let mut suffix_count = 0usize;
-    let mut picked_groups: BTreeSet<String> = BTreeSet::new();
-    let mut mod_ids: Vec<String> = Vec::new();
-    let mut mod_lines: Vec<String> = Vec::new();
-
-    for group in &candidate_groups {
-        if mod_ids.len() >= template.affix_count {
-            break;
-        }
-        if picked_groups.contains(group) {
-            continue;
-        }
-        let Some(group_mods) = catalog.mods_for_group(group) else {
-            continue;
-        };
-
-        let allow_prefix = prefix_count < max_prefixes;
-        let allow_suffix = suffix_count < max_suffixes;
-        let eligible: Vec<_> = group_mods
-            .iter()
-            .filter(|m| m.level <= template.item_level && m.spawn_weight(&base.tags) > 0)
-            .filter(|m| {
-                if m.is_prefix {
-                    allow_prefix
-                } else {
-                    allow_suffix
-                }
-            })
-            .collect();
-        if eligible.is_empty() {
-            continue;
-        }
-
-        let tier_idx = eligible
-            .len()
-            .saturating_sub(1 + template.tier_offset_from_top);
-        let chosen = eligible[tier_idx];
-
-        picked_groups.insert(group.clone());
-        if chosen.is_prefix {
-            prefix_count += 1;
-        } else {
-            suffix_count += 1;
-        }
-        mod_ids.push(chosen.id.clone());
-        for line in &chosen.lines {
-            mod_lines.push(roll_mod_line(line, template.roll_fraction));
-        }
-    }
-
-    let mut rolled_implicits: Vec<String> = Vec::new();
-    for imp in &base.implicit_lines {
-        if imp.contains("{variant:") {
-            continue;
-        }
-        if base.item_type == "Belt" && is_ranged_charm_slot_implicit(imp) {
-            let slots = template.max_charms.clamp(1, 3);
-            if slots == 1 {
-                rolled_implicits.push("Has 1 Charm Slot".to_string());
-            } else {
-                rolled_implicits.push(format!("Has {slots} Charm Slots"));
-            }
-        } else {
-            rolled_implicits.push(roll_mod_line(imp, template.roll_fraction));
-        }
-    }
-
-    let title = format!("Starter {}", slot.replace(' ', ""));
-    let mut raw = String::new();
-    raw.push_str("Rarity: RARE\n");
-    raw.push_str(&title);
-    raw.push('\n');
-    raw.push_str(&base.name);
-    raw.push('\n');
-    if template.quality > 0 && supports_quality(&base.item_type) {
-        raw.push_str(&format!("Quality: {}\n", template.quality));
-    }
-    raw.push_str(&format!("Item Level: {}\n", template.item_level));
-    raw.push_str(&format!("Implicits: {}\n", rolled_implicits.len()));
-    for imp in &rolled_implicits {
-        raw.push_str(imp);
-        raw.push('\n');
-    }
-    for line in &mod_lines {
-        raw.push_str(line);
-        raw.push('\n');
-    }
-
-    (raw, mod_ids, mod_lines)
-}
-
-fn supports_quality(item_type: &str) -> bool {
-    !matches!(
-        item_type,
-        "Amulet" | "Ring" | "Belt" | "Quiver" | "Jewel" | "Charm"
-    )
-}
-
-fn expand_priority_groups(
-    priority: &str,
-    starter_profiles: &StarterGearProfileFile,
-) -> Vec<String> {
-    let key = priority.trim().to_ascii_lowercase();
-    if let Some(groups) = starter_profiles.priority_mappings.get(&key) {
-        return groups.clone();
-    }
-    let mut matched = Vec::new();
-    for (k, groups) in &starter_profiles.priority_mappings {
-        if key.contains(k.as_str()) || k.contains(key.as_str()) {
-            matched.extend(groups.iter().cloned());
-        }
-    }
-    matched
-}
-
-fn rotate_triple(groups: &mut [String], targets: [&str; 3], shift: usize) {
-    let positions: Vec<usize> = groups
-        .iter()
-        .enumerate()
-        .filter(|(_, g)| targets.contains(&g.as_str()))
-        .map(|(i, _)| i)
-        .collect();
-    if positions.len() == 3 {
-        let shift = shift % 3;
-        let orig = [
-            groups[positions[0]].clone(),
-            groups[positions[1]].clone(),
-            groups[positions[2]].clone(),
-        ];
-        for k in 0..3 {
-            groups[positions[k]] = orig[(k + shift) % 3].clone();
-        }
-    }
-}
-
-fn rotate_groups_for_slot(groups: &mut [String], slot_idx: usize, class_name: &str) {
-    rotate_triple(
-        groups,
-        ["FireResistance", "ColdResistance", "LightningResistance"],
-        slot_idx,
-    );
-    let class_bias = match class_name.to_ascii_lowercase().as_str() {
-        "warrior" | "duelist" | "druid" => 0,
-        "ranger" | "huntress" | "mercenary" => 1,
-        _ => 2,
-    };
-    rotate_triple(
-        groups,
-        ["Strength", "Dexterity", "Intelligence"],
-        slot_idx + class_bias,
-    );
-}
-
-fn is_ranged_charm_slot_implicit(imp: &str) -> bool {
-    imp.contains("Charm Slot") && imp.contains('(') && imp.contains('-')
-}
-
-fn fallback_category_for_base(base: &DbBaseEntry) -> &'static str {
-    match (base.item_type.as_str(), base.sub_type.as_deref()) {
-        ("Staff", Some("Warstaff")) => "weapon_attack",
-        ("Wand" | "Staff", _) => "weapon_spell",
-        ("Sceptre", _) => "weapon_sceptre",
-        ("Focus", _) => "offhand_focus",
-        ("Quiver", _) => "offhand_quiver",
-        ("Shield", _) => "offhand_shield",
-        ("Boots", _) => "boots",
-        ("Helmet" | "Body Armour" | "Gloves", _) => "armour",
-        ("Amulet" | "Ring" | "Belt", _) => "jewellery",
-        _ if base.tags.contains("weapon") => "weapon_attack",
-        _ => "armour",
-    }
-}
-
-/// Deterministically rolls every `(min-max)` range inside a `ModItem.lua` stat line using
-/// `roll_fraction` (`0.0..=1.0`, default `0.5` midpoint).
-pub fn roll_mod_line(line: &str, roll_fraction: f64) -> String {
-    let frac = roll_fraction.clamp(0.0, 1.0);
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'('
-            && let Some(rel_end) = line[i + 1..].find(')')
-        {
-            let inner = &line[i + 1..i + 1 + rel_end];
-            if let Some(rolled) = try_roll_range_expr(inner, frac) {
-                out.push_str(&rolled);
-                i += rel_end + 2;
-                continue;
-            }
-        }
-        let ch = line[i..].chars().next().expect("valid UTF-8 char");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn try_roll_range_expr(inner: &str, frac: f64) -> Option<String> {
-    let dash_pos = inner.find('-')?;
-    if dash_pos == 0 {
-        return None;
-    }
-    let left = inner[..dash_pos].trim();
-    let right = inner[dash_pos + 1..].trim();
-    let min_v: f64 = left.parse().ok()?;
-    let max_v: f64 = right.parse().ok()?;
-    let val = min_v + (max_v - min_v) * frac;
-
-    let decimals = decimal_places(left).max(decimal_places(right));
-    if decimals == 0 {
-        Some(format!("{}", val.floor() as i64))
-    } else {
-        let factor = 10_f64.powi(decimals as i32);
-        let rounded = (val * factor).round() / factor;
-        let formatted = format!("{rounded:.prec$}", prec = decimals);
-        Some(trim_trailing_decimal_zeros(&formatted))
-    }
-}
-
-fn decimal_places(s: &str) -> usize {
-    match s.find('.') {
-        Some(idx) => s.len().saturating_sub(idx + 1),
-        None => 0,
-    }
-}
-
-fn trim_trailing_decimal_zeros(s: &str) -> String {
-    if !s.contains('.') {
-        return s.to_string();
-    }
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    trimmed.to_string()
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ const MODULE_ORDER: &[&str] = &[
     "tree-spatial.js",
     "tree-sprites.js",
     "tree-scene.js",
+    "tree-hud.js",
     "tree-canvas.js",
     "panels/header.js",
     "panels/stats.js",

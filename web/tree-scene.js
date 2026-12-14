@@ -1,4 +1,5 @@
 import { NODE_COLORS, screenToWorld } from './core.js';
+import { querySpatialVisibleNodes } from './tree-spatial.js';
 import { drawVectorFallbackNode } from './tree-sprites.js';
 
 const LOD_SCALE_THRESHOLD = 0.045;
@@ -36,63 +37,56 @@ function resolveActiveEdgeColor(aFrom, aTo) {
   return NODE_COLORS.set0;
 }
 
-export function drawBatchedTreeEdges(ctx, preparedEdges, allocById, cam, tl, br, showDiff, spritesReady) {
-  const camX = cam.x;
-  const camY = cam.y;
-  const scale = cam.scale;
+function strokeEdgeList(ctx, list, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, color, width) {
+  ctx.beginPath();
+  let any = false;
+  for (let i = 0; i < list.length; i += 1) {
+    const pe = list[i];
+    if (pe.maxX < minVisX || pe.minX > maxVisX || pe.maxY < minVisY || pe.minY > maxVisY) continue;
+    appendPreparedEdge(ctx, pe, camX, camY, scale, halfW, halfH);
+    any = true;
+  }
+  if (any) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+  }
+}
+
+export function drawBatchedTreeEdges(ctx, preparedEdges, allocById, cam, tl, br, showDiff, spritesReady, derived = null) {
+  const { x: camX, y: camY, scale } = cam;
   const halfW = cam.viewW / 2;
   const halfH = cam.viewH / 2;
   const minVisX = tl.x - 400;
   const maxVisX = br.x + 400;
   const minVisY = tl.y - 400;
   const maxVisY = br.y + 400;
+  const unallocColor = spritesReady ? 'rgba(130, 122, 108, 0.48)' : NODE_COLORS.unallocatedEdge;
+  const unallocW = spritesReady ? Math.max(1.5, 18 * scale) : Math.max(1.1, 14 * scale);
+  const activeW = Math.max(2.4, 28 * scale);
 
-  const activeBuckets = new Map();
   ctx.lineCap = 'round';
-  ctx.beginPath();
-  let hasUnalloc = false;
-
-  for (let i = 0; i < preparedEdges.length; i += 1) {
-    const pe = preparedEdges[i];
-    if (pe.isCrossAsc) continue;
-    if (pe.maxX < minVisX || pe.minX > maxVisX || pe.maxY < minVisY || pe.minY > maxVisY) continue;
-
-    const aFrom = allocById.get(pe.fromId);
-    const aTo = allocById.get(pe.toId);
-    const bothAlloc = aFrom?.allocated && aTo?.allocated;
-    const anyDiff = aFrom?.diffState || aTo?.diffState;
-
-    if (bothAlloc || (showDiff && anyDiff)) {
-      const color = resolveActiveEdgeColor(aFrom, aTo);
-      let list = activeBuckets.get(color);
-      if (!list) {
-        list = [];
-        activeBuckets.set(color, list);
-      }
-      list.push(pe);
-      continue;
+  let unalloc = derived?.unallocEdges;
+  let activeBuckets = derived?.activeEdgeBuckets;
+  if (!unalloc || !activeBuckets) {
+    unalloc = [];
+    activeBuckets = new Map();
+    for (let i = 0; i < preparedEdges.length; i += 1) {
+      const pe = preparedEdges[i];
+      if (pe.isCrossAsc) continue;
+      const aFrom = allocById.get(pe.fromId);
+      const aTo = allocById.get(pe.toId);
+      if ((aFrom?.allocated && aTo?.allocated) || (showDiff && (aFrom?.diffState || aTo?.diffState))) {
+        const color = resolveActiveEdgeColor(aFrom, aTo);
+        let list = activeBuckets.get(color);
+        if (!list) { list = []; activeBuckets.set(color, list); }
+        list.push(pe);
+      } else unalloc.push(pe);
     }
-
-    appendPreparedEdge(ctx, pe, camX, camY, scale, halfW, halfH);
-    hasUnalloc = true;
   }
-
-  if (hasUnalloc) {
-    ctx.strokeStyle = spritesReady ? 'rgba(130, 122, 108, 0.48)' : NODE_COLORS.unallocatedEdge;
-    ctx.lineWidth = spritesReady ? Math.max(1.5, 18 * scale) : Math.max(1.1, 14 * scale);
-    ctx.stroke();
-  }
-
-  if (activeBuckets.size > 0) {
-    ctx.lineWidth = Math.max(2.4, 28 * scale);
-    for (const [color, list] of activeBuckets) {
-      ctx.beginPath();
-      for (let i = 0; i < list.length; i += 1) {
-        appendPreparedEdge(ctx, list[i], camX, camY, scale, halfW, halfH);
-      }
-      ctx.strokeStyle = color;
-      ctx.stroke();
-    }
+  strokeEdgeList(ctx, unalloc, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, unallocColor, unallocW);
+  for (const [color, list] of activeBuckets) {
+    strokeEdgeList(ctx, list, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, color, activeW);
   }
 }
 
@@ -211,6 +205,8 @@ export function createTreeSceneRenderer(spriteStore) {
     lastSceneKey = '';
   }
 
+  const visibleNodesBuf = [];
+
   function drawStaticLayer(targetCtx, prepared, derived, cam, showDiff, spritesReady, tl, br) {
     const scale = cam.scale;
     const camX = cam.x;
@@ -224,39 +220,30 @@ export function createTreeSceneRenderer(spriteStore) {
     spriteStore.drawBackdrop(targetCtx, cam, geometry, prepared.startNode, prepared.visibleAscPlates);
 
     if (spritesReady && !lowDetail) {
-      spriteStore.drawDecorations(
-        targetCtx,
-        cam,
-        geometry,
-        derived.allocatedGroupIds,
-        tl,
-        br,
-        prepared.visibleDecorations
-      );
+      spriteStore.drawDecorations(targetCtx, cam, geometry, derived.allocatedGroupIds, tl, br, prepared.visibleDecorations);
     }
 
-    drawBatchedTreeEdges(targetCtx, prepared.preparedEdges, derived.allocById, cam, tl, br, showDiff, spritesReady);
+    drawBatchedTreeEdges(targetCtx, prepared.preparedEdges, derived.allocById, cam, tl, br, showDiff, spritesReady, derived);
 
     const staticLabels = [];
     const lodSmallCoords = [];
-    const preparedNodes = prepared.preparedNodes;
     const allocById = derived.allocById;
     const canAllocateIds = derived.canAllocateIds;
+    const viewArea = (br.x - tl.x) * (br.y - tl.y);
+    const totalArea = Math.max(1, (prepared.bounds.max_x - prepared.bounds.min_x) * (prepared.bounds.max_y - prepared.bounds.min_y));
+    const nodesToDraw =
+      prepared.spatialIndex && viewArea < totalArea * 0.45
+        ? querySpatialVisibleNodes(prepared.spatialIndex, tl.x, tl.y, br.x, br.y, prepared.metaById, visibleNodesBuf)
+        : prepared.preparedNodes;
 
-    for (let i = 0; i < preparedNodes.length; i += 1) {
-      const meta = preparedNodes[i];
-      if (meta.x < tl.x || meta.x > br.x || meta.y < tl.y || meta.y > br.y) continue;
+    for (let i = 0; i < nodesToDraw.length; i += 1) {
+      const meta = nodesToDraw[i];
+      if (nodesToDraw === prepared.preparedNodes && (meta.x < tl.x || meta.x > br.x || meta.y < tl.y || meta.y > br.y)) continue;
       const sx = (meta.x - camX) * scale + halfW;
       const sy = (meta.y - camY) * scale + halfH;
       const alloc = allocById.get(meta.id);
 
-      if (
-        lowDetail &&
-        !alloc.allocated &&
-        !alloc.diffState &&
-        !alloc.previewState &&
-        (meta.kind === 'small' || meta.kind === 'attribute')
-      ) {
+      if (lowDetail && !alloc.allocated && !alloc.diffState && !alloc.previewState && (meta.kind === 'small' || meta.kind === 'attribute')) {
         lodSmallCoords.push(sx, sy, Math.max(2.2, meta.dims.frameRadius * scale * 0.65));
         continue;
       }
@@ -270,19 +257,11 @@ export function createTreeSceneRenderer(spriteStore) {
           activeAscendancy,
           dims: meta.dims,
         });
-      if (!drewSprite) {
-        drawVectorFallbackNode(targetCtx, meta.node, sx, sy, r, alloc, {});
-      }
+      if (!drewSprite) drawVectorFallbackNode(targetCtx, meta.node, sx, sy, r, alloc, {});
 
       const cand = resolveSceneLabelCandidate(
-        meta,
-        alloc,
-        sx,
-        sy,
-        drewSprite ? spriteFrameR + 6 : r + 11,
-        { isHovered: false, isSelected: false, isSearchMatch: false },
-        scale,
-        drewSprite
+        meta, alloc, sx, sy, drewSprite ? spriteFrameR + 6 : r + 11,
+        { isHovered: false, isSelected: false, isSearchMatch: false }, scale, drewSprite
       );
       if (cand) staticLabels.push(cand);
     }
@@ -418,7 +397,7 @@ export function createTreeSceneRenderer(spriteStore) {
     const tl = screenToWorld(-140, -140, cam);
     const br = screenToWorld(viewW + 140, viewH + 140, cam);
 
-    if (sceneCanvas && sceneCtx) {
+    if (sceneCanvas && sceneCtx && !overlayState.isInteracting) {
       const sceneKey = `${cam.x.toFixed(2)}|${cam.y.toFixed(2)}|${scale.toFixed(6)}|${canvas.width}|${canvas.height}|${overlayState.allocVersion}|${spriteStore.getVersion()}`;
       if (sceneKey !== lastSceneKey) {
         drawStaticLayer(sceneCtx, prepared, derived, cam, overlayState.showDiff, spritesReady, tl, br);
@@ -429,6 +408,7 @@ export function createTreeSceneRenderer(spriteStore) {
       ctx.drawImage(sceneCanvas, 0, 0);
       ctx.restore();
     } else {
+      lastSceneKey = '';
       drawStaticLayer(ctx, prepared, derived, cam, overlayState.showDiff, spritesReady, tl, br);
     }
 

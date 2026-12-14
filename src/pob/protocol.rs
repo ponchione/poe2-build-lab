@@ -279,6 +279,8 @@ pub struct LoadResult {
 pub struct SkillDpsEntry {
     pub name: String,
     pub dps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_finite_dps: Option<String>,
     pub count: f64,
     pub trigger: Option<String>,
     pub skill_part: Option<String>,
@@ -297,6 +299,8 @@ pub struct EvalOutput {
     #[serde(default)]
     pub skill_dps: Vec<SkillDpsEntry>,
     pub minion_outputs: Option<BTreeMap<String, OutputScalar>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minion_non_finite_outputs: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]
@@ -320,6 +324,16 @@ pub struct ValidSlotsResult {
     pub rarity: String,
     #[serde(default)]
     pub is_two_handed: bool,
+    #[serde(default)]
+    pub has_radius: bool,
+    #[serde(default)]
+    pub charm_limit: u8,
+    #[serde(default)]
+    pub active_charm_count: u8,
+    #[serde(default)]
+    pub flag_state: super::delta::WeaponFlagState,
+    #[serde(default)]
+    pub equipped_weapon2: BTreeMap<String, super::delta::EquippedWeaponSummary>,
     #[serde(default)]
     pub valid_slots: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

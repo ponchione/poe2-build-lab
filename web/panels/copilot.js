@@ -2,15 +2,16 @@ import {
   escapeHtml,
   formatSignedDelta,
   formatVerdictBadge,
+  isInfiniteValue,
 } from '../core.js';
 
-const DAMAGE_TYPES = ['physical', 'fire', 'cold', 'lightning', 'chaos', 'elemental', 'bleed', 'poison', 'ignite', 'freeze', 'stun', 'mixed', 'unknown'];
+const DAMAGE_TYPES = ['physical', 'fire', 'cold', 'lightning', 'chaos', 'elemental', 'bleed', 'poison', 'ignite', 'freeze', 'shock', 'electrocute', 'stun', 'mixed', 'unknown'];
 
 export const QUICK_DEATH_DAMAGE_TAGS = Object.freeze([
   { value: 'physical', label: 'Phys' }, { value: 'fire', label: 'Fire' }, { value: 'cold', label: 'Cold' },
   { value: 'lightning', label: 'Light' }, { value: 'chaos', label: 'Chaos' }, { value: 'bleed', label: 'Bleed' },
   { value: 'poison', label: 'Poison' }, { value: 'ignite', label: 'Ignite' }, { value: 'freeze', label: 'Freeze' },
-  { value: 'stun', label: 'Stun' },
+  { value: 'shock', label: 'Shock' }, { value: 'electrocute', label: 'Elec' }, { value: 'stun', label: 'Stun' },
 ]);
 
 export function getDeathEntryKey(entry) {
@@ -170,7 +171,7 @@ export function mountCopilotPanel(container, {
                 (fl) => `
               <div class="floor-chip ${fl.floor_passed === false ? 'fail' : 'ok'}">
                 <strong>${escapeHtml(fl.layer || fl.floor_key)}</strong>
-                <span class="mono">${fl.current_value != null ? Math.round(fl.current_value).toLocaleString('en-US') : escapeHtml(fl.current_summary || '—')} (${escapeHtml(fl.floor_requirement || '')})</span>
+                <span class="mono">${isInfiniteValue(fl.current_value) ? 'IMMUNE (CI)' : fl.current_value != null && Number.isFinite(Number(fl.current_value)) ? Math.round(Number(fl.current_value)).toLocaleString('en-US') : escapeHtml(fl.current_summary || '—')} (${escapeHtml(fl.floor_requirement || '')})</span>
               </div>
             `
               )

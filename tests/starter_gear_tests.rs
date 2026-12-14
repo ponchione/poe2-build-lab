@@ -137,6 +137,7 @@ Implicits: 1
         variant: None,
         variant_alts: Vec::new(),
         build_enabler: false,
+        mod_ranges: Default::default(),
     });
     // Use Ice Strike (Quarterstaff melee attack) so PoB2 computes real attack DPS.
     spec.tree.weapon_set_1.clear();
@@ -902,6 +903,7 @@ Defend with 200% of Armour during effect
         variant: None,
         variant_alts: Vec::new(),
         build_enabler: false,
+        mod_ranges: Default::default(),
     });
 
     // Unique Flask in Flask 1 (should normalize to NORMAL with active=false).

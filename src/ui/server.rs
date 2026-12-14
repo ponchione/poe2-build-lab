@@ -15,9 +15,7 @@ use tokio::net::TcpListener;
 #[path = "http_cache.rs"]
 pub(crate) mod http_cache;
 
-use self::http_cache::{
-    TreeAssetsState, gzip_response_middleware, serve_tree_asset, serve_web_static,
-};
+use self::http_cache::{gzip_response_middleware, serve_tree_asset, serve_web_static};
 use super::api::{
     AppState, get_characters, get_health, get_overview, get_search, get_synergy, get_tree_geometry,
     patch_character, post_active_character, post_character, post_death_log, post_eval_preview,
@@ -97,12 +95,9 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/synergy", get(get_synergy))
         .fallback(api_not_found);
 
-    let tree_assets_state = Arc::new(TreeAssetsState::new(
-        state.paths.skilltree_dir().join("assets"),
-    ));
     let tree_assets_router = Router::new()
         .fallback(get(serve_tree_asset))
-        .with_state(tree_assets_state);
+        .with_state(Arc::clone(&state.tree_assets));
     let static_router = Router::new()
         .fallback(get(serve_web_static))
         .with_state(Arc::new(web_dir));

@@ -146,7 +146,6 @@ pub struct ItemEvalSession {
     upstream: Option<UpstreamPins>,
     keys: Option<OutputKeyRegistry>,
     cached_build: Option<CachedBuildContext>,
-    offhand_type_cache: BTreeMap<(u64, u64), Option<String>>,
 }
 
 impl ItemEvalSession {
@@ -240,7 +239,6 @@ impl ItemEvalSession {
                 loaded_state: None,
                 baselines: BTreeMap::new(),
             });
-            self.offhand_type_cache.clear();
         }
 
         let cached = self.cached_build.as_mut().expect("cached build ensured");
@@ -254,7 +252,6 @@ impl ItemEvalSession {
         };
         if cached.loaded_state != Some(state_key) {
             cached.baselines.clear();
-            self.offhand_type_cache.clear();
             cached.loaded_state = Some(state_key);
         }
         Ok(load_res.state_id)
@@ -288,21 +285,9 @@ impl ItemEvalSession {
     pub(crate) fn cached_build(&self) -> &CachedBuildContext {
         self.cached_build.as_ref().expect("cached build ensured")
     }
-
-    pub(crate) fn lookup_or_query_offhand_type(
-        &mut self,
-        sup: &mut PobSupervisor,
-        state_id: u64,
-        offhand_raw: &str,
-    ) -> Option<String> {
-        let raw_hash = fnv1a_64(offhand_raw.as_bytes());
-        self.offhand_type_cache
-            .entry((state_id, raw_hash))
-            .or_insert_with(|| sup.valid_slots(offhand_raw).ok().map(|info| info.item_type))
-            .clone()
-    }
 }
 
+#[cfg(test)]
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &byte in bytes {

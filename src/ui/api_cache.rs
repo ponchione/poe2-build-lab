@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use crate::buildspec::BuildSpec;
 use crate::guardrails::AuditReport;
@@ -179,15 +180,48 @@ pub(super) struct CachedPreviewBaseline {
     pub(super) base_spec_sig: Option<FileSig>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct PreviewSpecKey {
+    pub(super) spec_path: PathBuf,
+    pub(super) milestone: String,
+    pub(super) base_spec_sig: Option<FileSig>,
+    pub(super) sibling_override_sig: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedPreviewSpec {
+    pub(super) base_spec: Arc<BuildSpec>,
+    pub(super) base_xml: Arc<String>,
+    pub(super) base_xml_hash: u64,
+    pub(super) base_xml_len: usize,
+    pub(super) base_points_used: u32,
+    pub(super) base_asc_points_used: u32,
+}
+
 /// Thread-safe cache for Tier A eval-preview baselines so hover/click previews send 1 delta.
 pub(super) struct PreviewBaselineCache {
     entries: RwLock<HashMap<PreviewBaselineKey, CachedPreviewBaseline>>,
+    specs: RwLock<HashMap<PreviewSpecKey, CachedPreviewSpec>>,
 }
 
 impl PreviewBaselineCache {
     pub(super) fn new() -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
+            specs: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(super) fn get_spec(&self, key: &PreviewSpecKey) -> Option<CachedPreviewSpec> {
+        self.specs.read().ok().and_then(|g| g.get(key).cloned())
+    }
+
+    pub(super) fn insert_spec(&self, key: PreviewSpecKey, val: CachedPreviewSpec) {
+        if let Ok(mut guard) = self.specs.write() {
+            if guard.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, val);
         }
     }
 
@@ -215,6 +249,9 @@ impl PreviewBaselineCache {
         if let Ok(mut guard) = self.entries.write() {
             guard.clear();
         }
+        if let Ok(mut guard) = self.specs.write() {
+            guard.clear();
+        }
     }
 }
 
@@ -227,7 +264,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::buildspec::{CharacterSpec, MetaSpec};
     use crate::guardrails::has_sibling_milestone_override;
     use crate::pob::OutputScalar;
     use crate::ui::api::HeadlineStats;
@@ -235,29 +271,12 @@ mod tests {
     use crate::ui::server::http_cache::{accepts_gzip, etag_matches, fnv1a_64};
 
     fn dummy_overview_core(full_dps: f64) -> CachedOverviewCore {
+        let spec = BuildSpec::from_toml_str(
+            "[character]\nclass = \"Witch\"\nascendancy = \"Witch2\"\nlevel = 90\n",
+        )
+        .unwrap();
         CachedOverviewCore {
-            spec: BuildSpec {
-                meta: MetaSpec::default(),
-                character: CharacterSpec {
-                    class: "Witch".to_string(),
-                    ascendancy: "Witch2".to_string(),
-                    level: 90,
-                    main_socket_group: 1,
-                    weapon_set: 1,
-                },
-                tree: Default::default(),
-                skills: Vec::new(),
-                items: Vec::new(),
-                runes: BTreeMap::new(),
-                starter_gear: Default::default(),
-                objective: Default::default(),
-                answers: Default::default(),
-                config: BTreeMap::new(),
-                custom_modifier_blocks: Vec::new(),
-                spectres: Vec::new(),
-                beast_companions: Vec::new(),
-                uptime_claims: Vec::new(),
-            },
+            spec,
             tree_state: OverviewTreeState::default(),
             live_tree_diff: None,
             staged_milestones: Vec::new(),
@@ -343,6 +362,7 @@ mod tests {
             non_finite_outputs: nf,
             skill_dps: Vec::new(),
             minion_outputs: None,
+            minion_non_finite_outputs: None,
             rep_item_coverage: None,
             extra_mods_coverage: None,
             swap_gem_coverage: None,

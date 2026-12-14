@@ -214,15 +214,12 @@ fn is_ws_allocatable_candidate(
 
 pub(super) struct ExpansionScanRequest<'a> {
     pub(super) spec: &'a BuildSpec,
-    pub(super) grants: &'a EngineTreeGrants,
     pub(super) target_ws: u8,
     pub(super) ws_group: usize,
-    pub(super) excluded_set0: &'a BTreeSet<u32>,
     pub(super) remove_nodes: Option<&'a [u32]>,
     pub(super) base_ws_snap: &'a WsSnapshot,
     pub(super) base_snapshots_for_check: BTreeMap<u8, WsSnapshot>,
     pub(super) current_snapshots: &'a BTreeMap<u8, WsSnapshot>,
-    pub(super) max_len: usize,
     pub(super) record_all_rejects_as_deprioritized: bool,
 }
 
@@ -279,6 +276,7 @@ where
             req.current_snapshots,
             env.has_claimed_mana_sustain,
             env.has_claimed_life_sustain,
+            req.spec.tree.nodes.contains(&45918),
             env.profile,
             env.floors,
         );
@@ -295,43 +293,6 @@ where
         }
     }
     Ok(window_valid)
-}
-
-pub(super) fn scan_expansion_windows_for_ws<F>(
-    sup: &mut PobSupervisor,
-    env: &SplitEnv<'_>,
-    req: ExpansionScanRequest<'_>,
-    deprioritized_targets: &mut BTreeSet<u32>,
-    mut make_plan: F,
-) -> Result<Vec<CandidateMovePlan>>
-where
-    F: FnMut(WsExpansionBundle, BTreeMap<u32, AttributeChoice>, f64) -> CandidateMovePlan,
-{
-    let window_size = env.opts.max_expansion_candidates_per_set;
-    if req.max_len == 0 || window_size == 0 {
-        return Ok(Vec::new());
-    }
-    let mut bundles = enumerate_all_ws_expansion_bundles(
-        env.graph,
-        req.spec,
-        req.grants,
-        req.target_ws,
-        req.excluded_set0,
-        req.max_len,
-    );
-    if bundles.is_empty() {
-        return Ok(Vec::new());
-    }
-    order_expansion_bundles_for_ws(&mut bundles, Some(deprioritized_targets));
-    scan_preordered_expansion_windows(
-        sup,
-        env,
-        &req,
-        &bundles,
-        window_size,
-        deprioritized_targets,
-        &mut make_plan,
-    )
 }
 
 pub(super) fn scan_preordered_expansion_windows<F>(

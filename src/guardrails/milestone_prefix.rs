@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 
-use crate::buildspec::{BuildSpec, QUEST_REWARD_CHECKBOXES};
+use crate::buildspec::BuildSpec;
 use crate::db::{ExportIndex, IndexDb};
 use crate::tree::{EngineTreeGrants, PassiveGraph};
 
@@ -59,11 +59,9 @@ pub(crate) fn build_derived_prefix_spec_with_options(
         .unwrap_or_else(|| milestone.level.min(target_spec.character.level))
         .max(1);
 
-    derived.config.remove("resistancePenalty");
-    derived.config.remove("enemyIsBoss");
-    for &(_, key) in QUEST_REWARD_CHECKBOXES {
-        derived.config.remove(key);
-    }
+    milestone
+        .to_milestone_context()
+        .strip_milestone_owned_config(&mut derived.config);
 
     let Some(class_info) = graph.class(&derived.character.class) else {
         bail!(
@@ -127,12 +125,13 @@ pub(crate) fn build_derived_prefix_spec_with_options(
             }
         }
 
+        let asc_ids = asc_info.map(|a| (a.id.as_str(), a.base_ascendancy_id.as_str()));
         let (kept_set0, allocated_set0, set0_used) = select_main_set0_prefix(
             graph,
             target_spec,
             &main_roots,
             &allocated_asc,
-            asc_info.map(|a| a.id.as_str()),
+            asc_ids,
             set0_cap,
         );
 
@@ -144,7 +143,7 @@ pub(crate) fn build_derived_prefix_spec_with_options(
             &target_spec.tree.weapon_set_1,
             &allocated_set0,
             &allocated_asc,
-            asc_info.map(|a| a.id.as_str()),
+            asc_ids,
             max_ws_points,
         );
         let kept_ws2 = select_weapon_set_prefix(
@@ -153,7 +152,7 @@ pub(crate) fn build_derived_prefix_spec_with_options(
             &target_spec.tree.weapon_set_2,
             &allocated_set0,
             &allocated_asc,
-            asc_info.map(|a| a.id.as_str()),
+            asc_ids,
             max_ws_points,
         );
         let kept_ws3 = if grants.additional_weapon_set {
@@ -163,7 +162,7 @@ pub(crate) fn build_derived_prefix_spec_with_options(
                 &target_spec.tree.weapon_set_3,
                 &allocated_set0,
                 &allocated_asc,
-                asc_info.map(|a| a.id.as_str()),
+                asc_ids,
                 max_ws_points,
             )
         } else {
@@ -202,12 +201,16 @@ pub(crate) fn build_derived_prefix_spec_with_options(
             .retain(|nid| all_allocated.contains(nid));
         derived
             .tree
-            .variants
+            .attributes
+            .other
             .retain(|nid, _| all_allocated.contains(nid));
         derived
             .tree
-            .jewels
+            .variants
             .retain(|nid, _| all_allocated.contains(nid));
+        derived.tree.jewels.retain(|nid, _| {
+            all_allocated.contains(nid) || graph.node(*nid).is_some_and(|n| n.is_blighted)
+        });
         derived
             .tree
             .required
@@ -235,8 +238,9 @@ pub(crate) fn build_derived_prefix_spec_with_options(
 
         for group in &mut derived.skills {
             if !grants.additional_weapon_set {
+                let had_sets = !group.sets.is_empty();
                 group.sets.retain(|&s| s != 3);
-                if group.sets.is_empty() {
+                if had_sets && group.sets.is_empty() {
                     group.enabled = false;
                     group.sets.push(1);
                 }
@@ -321,29 +325,14 @@ fn is_gem_support_in_db_exact(gem_id: &str, db: &IndexDb) -> Result<bool> {
     use rusqlite::OptionalExtension;
 
     let mut stmt = db.connection().prepare_cached(
-        "SELECT kind, json_extract(json, '$.is_support') \
-         FROM entities WHERE kind IN ('gem', 'support') AND id = ?1 LIMIT 1",
+        "SELECT kind FROM entities \
+         WHERE kind IN ('gem', 'support') AND (id = ?1 OR pob_id = ?1) LIMIT 1",
     )?;
-    if let Some((kind, is_sup)) = stmt
-        .query_row([gem_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?))
-        })
+    if let Some(kind) = stmt
+        .query_row([gem_id], |r| r.get::<_, String>(0))
         .optional()?
     {
-        return Ok(kind == "support" || is_sup.unwrap_or(false));
-    }
-    let mut pob_stmt = db.connection().prepare_cached(
-        "SELECT kind, json_extract(json, '$.is_support') \
-         FROM entities WHERE kind IN ('gem', 'support') \
-           AND json_extract(json, '$.pob_id') = ?1 LIMIT 1",
-    )?;
-    if let Some((kind, is_sup)) = pob_stmt
-        .query_row([gem_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?))
-        })
-        .optional()?
-    {
-        return Ok(kind == "support" || is_sup.unwrap_or(false));
+        return Ok(kind == "support");
     }
     Ok(false)
 }

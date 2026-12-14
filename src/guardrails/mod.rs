@@ -1,4 +1,6 @@
 mod ailment_match;
+mod db_cache;
+pub mod json_f64;
 mod milestone_prefix;
 pub mod milestone_staging;
 mod milestone_tree;
@@ -6,13 +8,16 @@ pub mod output_keys;
 pub mod pass1_coverage;
 pub mod pass2_config;
 pub mod pass3_starter_gear;
+mod pass4_ailments;
 pub mod pass4_survivability;
 pub mod pass5_resources;
+mod pass5_sustain;
 pub mod pass6_playability;
 mod playability_caps;
 pub mod profiles;
 mod runner;
 mod starter_catalog;
+mod starter_craft;
 pub mod types;
 
 use std::collections::BTreeMap;
@@ -57,7 +62,7 @@ pub use profiles::{
     SurvivabilityFloors, guardrails_profile_path, milestones_profile_path,
     starter_gear_profile_path,
 };
-pub use runner::{apply_requested_milestone_if_needed, run_audit};
+pub use runner::{apply_requested_milestone_if_needed, audit_spec_with_supervisor, run_audit};
 pub use types::{AuditFinding, EvalMetricsSummary, FindingSeverity};
 
 use pass3_starter_gear::run_pass3_starter_gear_with_spec;
@@ -83,6 +88,18 @@ pub struct AuditOptions {
     pub strict_ws_pool: bool,
     /// Skip Pass 3 starter-gear re-evaluation (default `false`; always `false` in CLI).
     pub skip_starter_gear: bool,
+}
+
+/// Shared read-only workspace, database, and profile resources required to audit a build.
+#[derive(Clone, Copy)]
+pub struct AuditResources<'a> {
+    pub paths: &'a WorkspacePaths,
+    pub graph: &'a PassiveGraph,
+    pub db: &'a IndexDb,
+    pub keys: &'a OutputKeyRegistry,
+    pub milestones: &'a MilestonesFile,
+    pub guardrails: &'a GuardrailsFile,
+    pub starter_profiles: &'a StarterGearProfileFile,
 }
 
 /// Optional pre-loaded context passed to [`audit_spec_with_eval_and_context`] to avoid redundant
@@ -161,60 +178,27 @@ pub fn load_buildspec_input(
     Ok((loaded.source, loaded.format, loaded.spec))
 }
 
-/// Runs the full §6.6 guardrail audit (tree legality precondition + all 6 passes) on a `BuildSpec`
-/// using an already-running [`PobSupervisor`].
-#[allow(clippy::too_many_arguments)]
-pub fn audit_spec_with_supervisor(
-    paths: &WorkspacePaths,
-    sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    db: &IndexDb,
-    keys: &OutputKeyRegistry,
-    milestones: &MilestonesFile,
-    guardrails: &GuardrailsFile,
-    starter_profiles: &StarterGearProfileFile,
-    source: String,
-    input_format: InputFormat,
-    spec: &BuildSpec,
-    opts: &AuditOptions,
-) -> Result<AuditReport> {
-    audit_spec_with_eval_and_context(
-        paths,
-        sup,
-        graph,
-        db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
-        source,
-        input_format,
-        spec,
-        opts,
-        AuditContext::default(),
-    )
-    .map(|out| out.report)
-}
-
 /// Runs the full §6.6 guardrail audit on a `BuildSpec` using an already-running [`PobSupervisor`],
 /// returning both the [`AuditReport`] and captured primary headline evaluation /
 /// Pass 3 starter spec before worker state changes.
-#[allow(clippy::too_many_arguments)]
 pub fn audit_spec_with_eval_and_context(
-    paths: &WorkspacePaths,
     sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    db: &IndexDb,
-    keys: &OutputKeyRegistry,
-    milestones: &MilestonesFile,
-    guardrails: &GuardrailsFile,
-    starter_profiles: &StarterGearProfileFile,
+    res: AuditResources<'_>,
     source: String,
     input_format: InputFormat,
     spec: &BuildSpec,
     opts: &AuditOptions,
     ctx: AuditContext<'_>,
 ) -> Result<AuditWithEval> {
+    let AuditResources {
+        paths,
+        graph,
+        db,
+        keys,
+        milestones,
+        guardrails,
+        starter_profiles,
+    } = res;
     let upstream = match ctx.upstream {
         Some(u) => u.clone(),
         None => UpstreamPins::from_lock(&paths.load_vendor_lock()?),
@@ -421,6 +405,7 @@ pub fn audit_spec_with_eval_and_context(
 
     if keys.optional_f64(&primary_eval, "TotalDPS")?.is_none()
         && headline_metrics.combined_dps.abs() <= 1e-9
+        && headline_metrics.full_dps.abs() <= 1e-9
     {
         all_findings.push(AuditFinding::error(
             0,
@@ -475,7 +460,15 @@ pub fn audit_spec_with_eval_and_context(
     if let Some(p3) = &pass3 {
         all_findings.extend(p3.findings.clone());
     }
-    all_findings.extend(pass4.findings.clone());
+    let has_staged_channel_warn = all_findings
+        .iter()
+        .any(|f| f.code == "STAGED_CHANNEL_DPS_INFLATED");
+    for f in &pass4.findings {
+        if has_staged_channel_warn && f.code == "STAGED_CHANNEL_DPS_INFLATED" {
+            continue;
+        }
+        all_findings.push(f.clone());
+    }
     all_findings.extend(pass5.findings.clone());
     all_findings.extend(pass6.findings.clone());
 

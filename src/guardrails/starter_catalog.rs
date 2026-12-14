@@ -16,6 +16,7 @@ pub(crate) struct DbBaseEntry {
     pub(crate) item_type: String,
     pub(crate) sub_type: Option<String>,
     pub(crate) req_level: u32,
+    pub(crate) charm_limit: Option<usize>,
     pub(crate) hidden: bool,
     pub(crate) tags: HashSet<String>,
     pub(crate) implicit_lines: Vec<String>,
@@ -76,12 +77,6 @@ struct LeanBaseReq {
 }
 
 #[derive(Deserialize)]
-struct LeanCoverageEntry<'a> {
-    #[serde(default, borrow)]
-    status: Option<Cow<'a, str>>,
-}
-
-#[derive(Deserialize)]
 struct LeanBaseJson<'a> {
     #[serde(rename = "type", default, borrow)]
     item_type: Option<Cow<'a, str>>,
@@ -90,13 +85,13 @@ struct LeanBaseJson<'a> {
     #[serde(default)]
     req: Option<LeanBaseReq>,
     #[serde(default)]
+    charm_limit: Option<usize>,
+    #[serde(default)]
     hidden: Option<bool>,
     #[serde(default, borrow)]
     tags: Option<Vec<Option<Cow<'a, str>>>>,
     #[serde(default, borrow)]
     implicit_lines: Option<Vec<Option<Cow<'a, str>>>>,
-    #[serde(default, borrow)]
-    coverage_lines: Option<Vec<LeanCoverageEntry<'a>>>,
 }
 
 #[derive(Deserialize)]
@@ -113,8 +108,6 @@ struct LeanModJson<'a> {
     weight_val: Option<Vec<Option<i64>>>,
     #[serde(default, borrow)]
     lines: Option<Vec<Option<Cow<'a, str>>>>,
-    #[serde(default, borrow)]
-    coverage_lines: Option<Vec<LeanCoverageEntry<'a>>>,
 }
 
 impl StarterGearCatalog {
@@ -250,17 +243,24 @@ fn readonly_db_cache_key(db: &IndexDb) -> Option<DbCacheKey> {
 }
 
 fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
-    let mut stmt = db
-        .connection()
-        .prepare_cached("SELECT name, json FROM entities WHERE kind = 'base' ORDER BY name")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT name, json, cov_partial + cov_none FROM entities WHERE kind = 'base' ORDER BY name",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
     let mut out = Vec::with_capacity(2048);
     for row in rows {
-        let (name, json_str) = row?;
+        let (name, json_str, unparsed_count) = row?;
         let val: LeanBaseJson<'_> = serde_json::from_str(&json_str)?;
         let item_type = val.item_type.map(Cow::into_owned).unwrap_or_default();
         let sub_type = val.sub_type.map(Cow::into_owned);
         let req_level = val.req.and_then(|r| r.level).unwrap_or(0) as u32;
+        let charm_limit = val.charm_limit;
         let hidden = val.hidden.unwrap_or(false);
         let tags: HashSet<String> = val
             .tags
@@ -270,14 +270,7 @@ fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
             .implicit_lines
             .map(|arr| arr.into_iter().flatten().map(Cow::into_owned).collect())
             .unwrap_or_default();
-        let unparsed_implicit_count = val
-            .coverage_lines
-            .map(|arr| {
-                arr.into_iter()
-                    .filter(|c| c.status.as_deref() != Some("full"))
-                    .count()
-            })
-            .unwrap_or(0);
+        let unparsed_implicit_count = unparsed_count.max(0) as usize;
         let is_selectable = !hidden
             && !tags.contains("not_for_sale")
             && !tags.contains("demigods")
@@ -291,6 +284,7 @@ fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
             item_type,
             sub_type,
             req_level,
+            charm_limit,
             hidden,
             tags,
             implicit_lines,
@@ -304,7 +298,10 @@ fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
 
 fn load_full_coverage_item_mods_from_db(db: &IndexDb) -> Result<HashMap<String, Vec<DbModEntry>>> {
     let mut stmt = db.connection().prepare_cached(
-        "SELECT id, json FROM entities WHERE kind = 'mod' AND scope = 'Item' ORDER BY id",
+        "SELECT id, json FROM entities \
+         WHERE kind = 'mod' AND scope = 'Item' \
+           AND cov_full > 0 AND cov_partial = 0 AND cov_none = 0 \
+         ORDER BY id",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut out: HashMap<String, Vec<DbModEntry>> = HashMap::with_capacity(512);
@@ -314,12 +311,6 @@ fn load_full_coverage_item_mods_from_db(db: &IndexDb) -> Result<HashMap<String, 
         let Some(group) = val.group else {
             continue;
         };
-        let all_full = val.coverage_lines.as_ref().is_some_and(|arr| {
-            !arr.is_empty() && arr.iter().all(|c| c.status.as_deref() == Some("full"))
-        });
-        if !all_full {
-            continue;
-        }
         let weight_val: Vec<i64> = val
             .weight_val
             .map(|arr| arr.into_iter().flatten().collect())

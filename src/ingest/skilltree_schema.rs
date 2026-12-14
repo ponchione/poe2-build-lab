@@ -1,9 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
+use serde_json::{Map as JsonMap, Value as JsonValue};
+
+use crate::db::{
+    ENTITY_FLAG_ASCENDANCY, ENTITY_FLAG_BLANK_PLACEHOLDER, ENTITY_FLAG_HAS_RECIPE,
+    ENTITY_FLAG_JEWEL_SOCKET, ENTITY_FLAG_KEYSTONE, ENTITY_FLAG_MASTERY, ENTITY_FLAG_NOTABLE,
+    ENTITY_FLAG_STATLESS_MASTERY,
+};
 
 use super::lua_dump::LuaCoverageLine;
+use super::types::PassiveCounts;
+use super::util::clean_skilltree_stat_text;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct LuaTreeDump {
@@ -31,6 +39,10 @@ pub(super) struct LuaTreeAscendancy {
 pub(super) struct LuaNodeCoverage {
     pub(super) unknown: bool,
     pub(super) extra: bool,
+    #[serde(default)]
+    pub(super) no_radius: bool,
+    #[serde(default)]
+    pub(super) contain_jewel_socket: bool,
     #[serde(default)]
     pub(super) lines: Vec<LuaCoverageLine>,
     #[serde(default)]
@@ -119,4 +131,177 @@ where
             "expected object or empty array for overridePairs, got {other}"
         ))),
     }
+}
+
+pub(super) fn is_json_true(obj: &JsonMap<String, JsonValue>, key: &str) -> bool {
+    obj.get(key).and_then(JsonValue::as_bool).unwrap_or(false)
+}
+
+pub(super) fn tally_passive_flags(
+    base_obj: &JsonMap<String, JsonValue>,
+    counts: &mut PassiveCounts,
+) {
+    if is_json_true(base_obj, "isJewelSocket") {
+        counts.jewel_sockets += 1;
+    }
+    if is_json_true(base_obj, "isNotable") {
+        counts.notables += 1;
+    }
+    if is_json_true(base_obj, "isKeystone") {
+        counts.keystones += 1;
+    }
+    if is_json_true(base_obj, "isMastery") {
+        counts.masteries += 1;
+    }
+    if is_json_true(base_obj, "isGenericAttribute") {
+        counts.generic_attributes += 1;
+    }
+    if base_obj
+        .get("unlockConstraint")
+        .is_some_and(|v| !v.is_null())
+    {
+        counts.unlock_constraints += 1;
+    }
+    if is_json_true(base_obj, "isBlighted") {
+        counts.blighted += 1;
+    }
+    if base_obj
+        .get("recipe")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        counts.anoint_recipes += 1;
+    }
+    if is_json_true(base_obj, "isFree") {
+        counts.free_nodes += 1;
+    }
+    if is_json_true(base_obj, "isMultipleChoiceVariant") {
+        counts.variant_nodes += 1;
+    }
+    if is_json_true(base_obj, "isMultipleChoice") {
+        counts.multiple_choice_nodes += 1;
+    }
+    if is_json_true(base_obj, "isMultipleChoiceOption") {
+        counts.multiple_choice_options += 1;
+    }
+}
+
+pub(super) fn compute_passive_mat_cols(
+    obj: &JsonMap<String, JsonValue>,
+    clean_stats: &[String],
+) -> (i64, i64) {
+    let is_keystone = is_json_true(obj, "isKeystone");
+    let is_notable = is_json_true(obj, "isNotable");
+    let is_mastery = is_json_true(obj, "isMastery");
+    let has_recipe = obj
+        .get("recipe")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_variants = obj
+        .get("variantEffects")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let is_statless_mastery = is_mastery && clean_stats.is_empty() && !has_variants;
+    let mut flags = 0i64;
+    if is_keystone {
+        flags |= ENTITY_FLAG_KEYSTONE;
+    }
+    if is_notable {
+        flags |= ENTITY_FLAG_NOTABLE;
+    }
+    if is_mastery {
+        flags |= ENTITY_FLAG_MASTERY;
+    }
+    if is_statless_mastery {
+        flags |= ENTITY_FLAG_STATLESS_MASTERY;
+    }
+    if has_recipe {
+        flags |= ENTITY_FLAG_HAS_RECIPE;
+    }
+    if is_json_true(obj, "isJewelSocket") {
+        flags |= ENTITY_FLAG_JEWEL_SOCKET;
+    }
+    if obj
+        .get("ascendancyId")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        flags |= ENTITY_FLAG_ASCENDANCY;
+    }
+    if is_json_true(obj, "is_blank_placeholder") {
+        flags |= ENTITY_FLAG_BLANK_PLACEHOLDER;
+    }
+    let rank_tier = if is_keystone || is_notable { 0 } else { 2 };
+    (rank_tier, flags)
+}
+
+pub(super) fn extract_clean_stats(obj: &JsonMap<String, JsonValue>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = obj.get("stats").and_then(JsonValue::as_array) {
+        for raw in arr.iter().filter_map(JsonValue::as_str) {
+            for piece in raw.split('\n') {
+                let cleaned = clean_skilltree_stat_text(piece.trim());
+                if !cleaned.is_empty() {
+                    out.push(cleaned);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn build_passive_tags(
+    obj: &JsonMap<String, JsonValue>,
+    asc_id: Option<&str>,
+    asc_id_to_meta: &HashMap<&str, (&str, &str)>,
+    scope_tag: Option<&str>,
+) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    if is_json_true(obj, "isKeystone") {
+        tags.push("keystone".to_string());
+    }
+    if is_json_true(obj, "isNotable") {
+        tags.push("notable".to_string());
+    }
+    if is_json_true(obj, "isJewelSocket") {
+        tags.push("jewel_socket".to_string());
+    }
+    if is_json_true(obj, "isMastery") {
+        tags.push("mastery".to_string());
+    }
+    if is_json_true(obj, "isGenericAttribute") {
+        tags.push("attribute".to_string());
+    }
+    if is_json_true(obj, "isBlighted") {
+        tags.push("blighted".to_string());
+    }
+    if is_json_true(obj, "isFree") {
+        tags.push("free".to_string());
+    }
+    if is_json_true(obj, "isMultipleChoiceVariant") {
+        tags.push("variant".to_string());
+    }
+    if obj.get("unlockConstraint").is_some_and(|v| !v.is_null()) {
+        tags.push("unlock_constraint".to_string());
+    }
+    if obj
+        .get("recipe")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        tags.push("anointable".to_string());
+    }
+    if let Some(aid) = asc_id {
+        tags.push("ascendancy".to_string());
+        tags.push(aid.to_string());
+        if let Some((aname, cname)) = asc_id_to_meta.get(aid) {
+            tags.push((*aname).to_string());
+            tags.push((*cname).to_string());
+        }
+    }
+    if let Some(sc) = scope_tag {
+        tags.push("override".to_string());
+        tags.push(sc.to_string());
+    }
+    tags.join(" ")
 }

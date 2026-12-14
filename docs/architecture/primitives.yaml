@@ -76,6 +76,7 @@ primitives:
     reversibility: one_way_door
     paths:
       - "lua/pob2_worker.lua"
+      - "lua/pob2_worker_*.lua"
       - "src/pob/**"
     entrypoint: "src/pob/supervisor.rs"
     depends_on: ["workspace-config"]
@@ -93,6 +94,7 @@ primitives:
     reversibility: two_way_door
     paths:
       - "lua/dump_gamedata.lua"
+      - "lua/dump_gamedata_*.lua"
       - "src/ingest/**"
       - "src/db/**"
       - "overlays/**"
@@ -113,8 +115,11 @@ primitives:
     paths:
       - "src/tree/mod.rs"
       - "src/tree/graph.rs"
+      - "src/tree/graph_types.rs"
+      - "src/tree/item_effects.rs"
       - "src/tree/legality.rs"
       - "src/tree/steiner.rs"
+      - "src/tree/steiner_kmb.rs"
     entrypoint: "src/tree/legality.rs"
     depends_on: ["workspace-config", "buildspec-codec", "gamedata-index"]
     invariants:

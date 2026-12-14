@@ -5,7 +5,7 @@ use quick_xml::events::BytesStart;
 
 use super::BuildSpecError;
 use super::schema::{GemSpec, SkillGroup};
-use super::xml_attrs::for_each_attr;
+use super::xml_attrs::{ParsedItemXml, ParsedSpecXml, for_each_attr};
 
 pub(crate) fn parse_skill_attrs(
     e: &BytesStart<'_>,
@@ -178,4 +178,117 @@ pub(crate) fn apply_minion_skill_map_attrs(
             .insert(sk, st);
     }
     Ok(())
+}
+
+pub(crate) fn apply_attribute_other_attrs(
+    e: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+    spec: &mut ParsedSpecXml,
+) -> Result<(), BuildSpecError> {
+    let mut node_id = None;
+    let mut dn = None;
+    for_each_attr(e, reader, |k, v| match k {
+        "id" => node_id = v.parse::<u32>().ok(),
+        "dn" if !v.is_empty() => dn = Some(v.into_owned()),
+        _ => {}
+    })?;
+    if let (Some(n), Some(name)) = (node_id, dn) {
+        spec.other_attrs.insert(n, name);
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_item_mod_range_attrs(
+    e: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+    item: &mut ParsedItemXml,
+) -> Result<(), BuildSpecError> {
+    let mut mod_id = None;
+    let mut range = None;
+    for_each_attr(e, reader, |k, v| match k {
+        "id" => mod_id = v.parse::<u32>().ok(),
+        "range" if !v.is_empty() => range = Some(v.into_owned()),
+        _ => {}
+    })?;
+    if let (Some(id), Some(r)) = (mod_id, range) {
+        item.mod_ranges.insert(id, r);
+    }
+    Ok(())
+}
+
+pub(crate) fn gem_has_user_overrides(gem: &GemSpec) -> bool {
+    !gem.enabled
+        || !gem.enable_global1
+        || gem.quality != 0
+        || gem.count.is_some()
+        || gem.skill_part.is_some()
+        || gem.skill_part_calcs.is_some()
+        || gem.skill_stage_count.is_some()
+        || gem.skill_stage_count_calcs.is_some()
+        || gem.skill_mine_count.is_some()
+        || gem.skill_mine_count_calcs.is_some()
+        || gem.skill_minion.is_some()
+        || gem.skill_minion_calcs.is_some()
+        || gem.skill_minion_item_set.is_some()
+        || gem.skill_minion_item_set_calcs.is_some()
+        || gem.skill_minion_skill.is_some()
+        || gem.skill_minion_skill_calcs.is_some()
+        || gem.corrupted
+        || gem.corrupt_level != 0
+        || !gem.stat_set.is_empty()
+        || !gem.stat_set_calcs.is_empty()
+        || !gem.minion_skill_stat_set_lookup.is_empty()
+        || !gem.minion_skill_stat_set_lookup_calcs.is_empty()
+        || gem.note.is_some()
+}
+
+pub(crate) fn is_unmodified_generated_skill_group(group: &SkillGroup) -> bool {
+    let Some(ref source) = group.source else {
+        return false;
+    };
+    if source.is_empty() {
+        return false;
+    }
+    let expected_sets: &[u8] = match group.slot.as_deref() {
+        Some("Weapon 1" | "Weapon 2") => &[1],
+        Some("Weapon 1 Swap" | "Weapon 2 Swap") => &[2],
+        Some("Weapon 1 Set 3" | "Weapon 2 Set 3") => &[3],
+        _ => &[1, 2, 3],
+    };
+    group.gems.len() <= 1
+        && group
+            .gems
+            .first()
+            .is_none_or(|g| !gem_has_user_overrides(g))
+        && group.label.is_none()
+        && group.enabled
+        && !group.full_dps
+        && group.group_count.is_none_or(|c| c == 1)
+        && group.main_active_skill == 1
+        && group.sets.as_slice() == expected_sets
+}
+
+pub(crate) fn filter_generated_skills_remapping_main(
+    raw_skills: Vec<SkillGroup>,
+    main_socket_group: u32,
+) -> (Vec<SkillGroup>, u32) {
+    let target_idx = main_socket_group.saturating_sub(1) as usize;
+    let mut kept = Vec::with_capacity(raw_skills.len());
+    let mut remapped_main = 1u32;
+    let mut found_main = false;
+    for (idx, group) in raw_skills.into_iter().enumerate() {
+        let is_main = idx == target_idx;
+        if !is_main && is_unmodified_generated_skill_group(&group) {
+            continue;
+        }
+        kept.push(group);
+        if is_main {
+            remapped_main = kept.len() as u32;
+            found_main = true;
+        }
+    }
+    if !found_main {
+        remapped_main = main_socket_group.min((kept.len().max(1)) as u32).max(1);
+    }
+    (kept, remapped_main)
 }

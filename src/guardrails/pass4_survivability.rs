@@ -1,21 +1,16 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{AilmentAnswer, BuildSpec, ItemSpec};
+use crate::buildspec::BuildSpec;
 use crate::db::IndexDb;
 use crate::pob::EvalOutput;
 use crate::tree::PassiveGraph;
 
-use super::ailment_match::{
-    clean_stat_for_match, collect_item_stat_lines, line_has_ailment_threshold,
-    line_mitigates_ailment, load_item_db_lines, verify_enabled_gem_with_ailment,
-};
 use super::output_keys::OutputKeyRegistry;
+use super::pass4_ailments::{EngineAilmentStats, verify_ailment_answer};
 use super::profiles::SurvivabilityFloors;
 use super::types::{
-    AuditFinding, FindingSeverity, collect_allocated_passives, detect_staged_channel_dps_from_eval,
-    is_chaos_inoculation, is_item_equipped_or_socketed, parse_charm_slot_index,
-    resolve_ascendancy_id, strip_canonical_entity_prefix,
+    AuditFinding, FindingSeverity, detect_staged_channel_dps_from_eval, is_chaos_inoculation,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,8 +26,10 @@ pub struct ResistCheck {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaxHitCheck {
     pub damage_type: String,
+    #[serde(with = "super::json_f64")]
     pub max_hit: f64,
     pub enemy_damage: f64,
+    #[serde(with = "super::json_f64")]
     pub max_hit_to_enemy_damage_ratio: f64,
     pub floor: f64,
     pub passed: bool,
@@ -97,49 +94,57 @@ pub(crate) struct ContinuousRecoveryEval {
     pub missing_recovery_floor: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_continuous_recovery(
+pub(crate) struct RecoveryInputs {
+    pub(crate) chaos_inoculation: bool,
+    pub(crate) life: f64,
+    pub(crate) energy_shield: f64,
+    pub(crate) life_regen_recovery: f64,
+    pub(crate) es_regen_recovery: f64,
+    pub(crate) es_recharge: f64,
+    pub(crate) life_leech_rate: f64,
+    pub(crate) es_leech_rate: f64,
+    pub(crate) life_flask_recovery: f64,
+    pub(crate) extra_pool: f64,
+    pub(crate) extra_recovery: f64,
+}
+
+pub(crate) fn compute_continuous_recovery_with_extras(
     floors: &SurvivabilityFloors,
-    chaos_inoculation: bool,
-    life: f64,
-    energy_shield: f64,
-    life_regen_recovery: f64,
-    es_regen_recovery: f64,
-    es_recharge: f64,
-    life_leech_rate: f64,
-    es_leech_rate: f64,
-    life_flask_recovery: f64,
+    inp: &RecoveryInputs,
 ) -> ContinuousRecoveryEval {
-    let primary_pool = if chaos_inoculation {
-        energy_shield
+    let base_pool = if inp.chaos_inoculation {
+        inp.energy_shield
     } else {
-        life + energy_shield
+        inp.life + inp.energy_shield
     };
-    let net_regen = life_regen_recovery + es_regen_recovery;
-    let leech_total = life_leech_rate + es_leech_rate;
-    let es_recharge_val = if energy_shield > 0.0 {
-        es_recharge
+    let primary_pool = base_pool + inp.extra_pool.max(0.0);
+    let net_regen = inp.life_regen_recovery + inp.es_regen_recovery;
+    let leech_total = inp.life_leech_rate + inp.es_leech_rate;
+    let es_recharge_val = if inp.energy_shield > 0.0 {
+        inp.es_recharge
     } else {
         0.0
     };
-    // M12: delayed ES/Life recharge is strictly excluded from continuous sustained recovery.
-    let total_recovery_per_sec = net_regen + leech_total;
+    let extra_rec = inp.extra_recovery.max(0.0);
+    let total_recovery_per_sec = net_regen + leech_total + extra_rec;
     let recovery_pct_of_pool = if primary_pool > 0.0 {
         (total_recovery_per_sec / primary_pool) * 100.0
     } else {
         0.0
     };
 
-    let has_life_degen = floors.require_net_positive_regen && life_regen_recovery < -1e-6;
-    let has_es_degen =
-        floors.require_net_positive_regen && energy_shield > 0.0 && es_regen_recovery < -1e-6;
+    let has_life_degen = floors.require_net_positive_regen && inp.life_regen_recovery < -1e-6;
+    let has_es_degen = floors.require_net_positive_regen
+        && inp.energy_shield > 0.0
+        && inp.es_regen_recovery < -1e-6;
 
     let has_continuous_regen =
-        life_regen_recovery > 0.0 || (energy_shield > 0.0 && es_regen_recovery > 0.0);
-    let has_life_flask = !chaos_inoculation && life_flask_recovery > 0.0;
+        inp.life_regen_recovery > 0.0 || (inp.energy_shield > 0.0 && inp.es_regen_recovery > 0.0);
+    let has_life_flask = !inp.chaos_inoculation && inp.life_flask_recovery > 0.0;
     let has_recovery_plan = !floors.require_recovery_plan
         || has_continuous_regen
         || leech_total > 0.0
+        || extra_rec > 0.0
         || has_life_flask;
 
     let missing_recovery_floor = floors.min_recovery_pct_of_pool > 0.0
@@ -175,7 +180,6 @@ pub fn run_pass4_survivability(
 ) -> Result<Pass4SurvivabilityReport> {
     let mut findings: Vec<AuditFinding> = Vec::new();
 
-    // 1. Read every required defensive output strictly via OutputKeyRegistry.
     let phys_max_hit = keys.require_f64(eval, "PhysicalMaximumHitTaken")?;
     let fire_max_hit = keys.require_f64(eval, "FireMaximumHitTaken")?;
     let cold_max_hit = keys.require_f64(eval, "ColdMaximumHitTaken")?;
@@ -211,14 +215,10 @@ pub fn run_pass4_survivability(
 
     let life_regen_recovery = keys.require_f64(eval, "LifeRegenRecovery")?;
     let es_regen_recovery = keys.require_f64(eval, "EnergyShieldRegenRecovery")?;
-    // PoB2 `CalcDefence.lua:1762-1818` omits `EnergyShieldRecharge` when keystones like
-    // Eternal Youth (`33404`) set `EnergyShieldRechargeAppliesToLife` + `NoEnergyShieldRecharge`,
-    // populating `LifeRecharge` instead (C7).
     let es_recharge = keys
         .optional_f64(eval, "EnergyShieldRecharge")?
         .unwrap_or(0.0);
     let life_recharge = keys.optional_f64(eval, "LifeRecharge")?.unwrap_or(0.0);
-    // Disabled/non-hit offence paths in `CalcOffence.lua:5255-5286` can omit leech outputs.
     let life_leech_rate = keys
         .optional_f64(eval, "LifeLeechRateTotal")?
         .unwrap_or(0.0);
@@ -226,6 +226,34 @@ pub fn run_pass4_survivability(
         .optional_f64(eval, "EnergyShieldLeechRateTotal")?
         .unwrap_or(0.0);
     let life_flask_recovery = keys.optional_f64(eval, "LifeFlaskRecovery")?.unwrap_or(0.0);
+    let life_recoup_avg = keys
+        .optional_f64(eval, "LifeRecoupRecoveryAvg")?
+        .unwrap_or(0.0);
+    let es_recoup_avg = keys
+        .optional_f64(eval, "EnergyShieldRecoupRecoveryAvg")?
+        .unwrap_or(0.0);
+    let life_on_hit = keys.optional_f64(eval, "LifeOnHitRate")?.unwrap_or(0.0);
+    let es_on_hit = keys
+        .optional_f64(eval, "EnergyShieldOnHitRate")?
+        .unwrap_or(0.0);
+    let ward = keys.optional_f64(eval, "Ward")?.unwrap_or(0.0);
+    let ward_regen = keys.optional_f64(eval, "WardRegenRecovery")?.unwrap_or(0.0);
+    let has_mom = spec.tree.nodes.contains(&45918);
+    let mom_mana = if has_mom {
+        keys.optional_f64(eval, "Mana")?.unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let mom_recovery = if has_mom {
+        let mr = keys.optional_f64(eval, "ManaRegenRecovery")?.unwrap_or(0.0);
+        let ml = keys
+            .optional_f64(eval, "ManaLeechRateTotal")?
+            .unwrap_or(0.0);
+        let moh = keys.optional_f64(eval, "ManaOnHitRate")?.unwrap_or(0.0);
+        (mr + ml + moh).max(0.0)
+    } else {
+        0.0
+    };
 
     let stun_avoid = keys.require_f64(eval, "StunAvoidChance")?;
     let stun_threshold = keys.require_f64(eval, "StunThreshold")?;
@@ -233,10 +261,13 @@ pub fn run_pass4_survivability(
     let freeze_avoid = keys.require_f64(eval, "FreezeAvoidChance")?;
     let bleed_avoid = keys.require_f64(eval, "BleedAvoidChance")?;
     let poison_avoid = keys.require_f64(eval, "PoisonAvoidChance")?;
+    let shock_avoid = keys.optional_f64(eval, "ShockAvoidChance")?.unwrap_or(0.0);
+    let ignite_avoid = keys.optional_f64(eval, "IgniteAvoidChance")?.unwrap_or(0.0);
+    let chill_avoid = keys.optional_f64(eval, "ChillAvoidChance")?.unwrap_or(0.0);
+    let curse_avoid = keys.optional_f64(eval, "CurseAvoidChance")?.unwrap_or(0.0);
 
     let chaos_inoculation = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
 
-    // 2. Resist checks (caps derived from engine: cap = resist + missing_resist).
     let resists = vec![
         ResistCheck {
             damage_type: "Fire".to_string(),
@@ -330,7 +361,6 @@ pub fn run_pass4_survivability(
         ));
     }
 
-    // 3. Per-type Max Hit checks and `MaximumHitTaken / EnemyDamage` context ratios.
     let max_hits = vec![
         build_max_hit_check(
             "Physical",
@@ -376,19 +406,32 @@ pub fn run_pass4_survivability(
         }
     }
 
-    // 4. Recovery checks (M12: check Life & ES net regen separately, and distinguish delayed
-    //    ES/Life recharge from continuous sustained recovery via shared helper).
-    let rec = compute_continuous_recovery(
+    let extra_pool = ward.max(0.0) + mom_mana.max(0.0);
+    let extra_recovery = if chaos_inoculation {
+        0.0
+    } else {
+        life_recoup_avg.max(0.0) + life_on_hit.max(0.0)
+    } + if energy_shield > 0.0 {
+        es_recoup_avg.max(0.0) + es_on_hit.max(0.0)
+    } else {
+        0.0
+    } + if ward > 0.0 { ward_regen.max(0.0) } else { 0.0 }
+        + mom_recovery;
+    let rec = compute_continuous_recovery_with_extras(
         floors,
-        chaos_inoculation,
-        life,
-        energy_shield,
-        life_regen_recovery,
-        es_regen_recovery,
-        es_recharge,
-        life_leech_rate,
-        es_leech_rate,
-        life_flask_recovery,
+        &RecoveryInputs {
+            chaos_inoculation,
+            life,
+            energy_shield,
+            life_regen_recovery,
+            es_regen_recovery,
+            es_recharge,
+            life_leech_rate,
+            es_leech_rate,
+            life_flask_recovery,
+            extra_pool,
+            extra_recovery,
+        },
     );
 
     if rec.has_life_degen {
@@ -456,7 +499,6 @@ pub fn run_pass4_survivability(
         recovery_pct_of_pool: rec.recovery_pct_of_pool,
     };
 
-    // 5. Required ailment answer verification.
     let engine_ailment_ctx = EngineAilmentStats {
         chaos_inoculation,
         life,
@@ -467,6 +509,10 @@ pub fn run_pass4_survivability(
         freeze_avoid,
         bleed_avoid,
         poison_avoid,
+        shock_avoid,
+        ignite_avoid,
+        chill_avoid,
+        curse_avoid,
     };
 
     let mut ailment_answers: Vec<AilmentAnswerCheck> = Vec::new();
@@ -532,368 +578,4 @@ fn build_max_hit_check(
         floor,
         passed: max_hit + 1e-6 >= floor,
     }
-}
-
-struct EngineAilmentStats {
-    chaos_inoculation: bool,
-    life: f64,
-    energy_shield: f64,
-    stun_avoid: f64,
-    stun_threshold: f64,
-    ailment_threshold: f64,
-    freeze_avoid: f64,
-    bleed_avoid: f64,
-    poison_avoid: f64,
-}
-
-fn verify_ailment_answer(
-    ailment: &str,
-    spec: &BuildSpec,
-    stats: &EngineAilmentStats,
-    graph: &PassiveGraph,
-    db: &IndexDb,
-) -> Result<AilmentAnswerCheck> {
-    let ail = ailment.trim().to_ascii_lowercase();
-
-    // 1. Check built-in engine immunity first (no explicit [[answers]] required when immune).
-    match ail.as_str() {
-        "freeze" if stats.freeze_avoid >= 100.0 => {
-            return Ok(AilmentAnswerCheck {
-                ailment: ailment.to_string(),
-                answered: true,
-                source: "engine_immunity".to_string(),
-                detail: format!("FreezeAvoidChance = {:.0}%", stats.freeze_avoid),
-            });
-        }
-        "bleed" if stats.bleed_avoid >= 100.0 || stats.chaos_inoculation => {
-            let reason = if stats.chaos_inoculation {
-                "Chaos Inoculation grants Bleeding immunity in PoE 2 1.0".to_string()
-            } else {
-                format!("BleedAvoidChance = {:.0}%", stats.bleed_avoid)
-            };
-            return Ok(AilmentAnswerCheck {
-                ailment: ailment.to_string(),
-                answered: true,
-                source: "engine_immunity".to_string(),
-                detail: reason,
-            });
-        }
-        "poison" if stats.poison_avoid >= 100.0 || stats.chaos_inoculation => {
-            let reason = if stats.chaos_inoculation {
-                "Chaos Inoculation grants Chaos/Poison immunity".to_string()
-            } else {
-                format!("PoisonAvoidChance = {:.0}%", stats.poison_avoid)
-            };
-            return Ok(AilmentAnswerCheck {
-                ailment: ailment.to_string(),
-                answered: true,
-                source: "engine_immunity".to_string(),
-                detail: reason,
-            });
-        }
-        "stun" if stats.stun_avoid >= 100.0 => {
-            return Ok(AilmentAnswerCheck {
-                ailment: ailment.to_string(),
-                answered: true,
-                source: "engine_immunity".to_string(),
-                detail: format!("StunAvoidChance = {:.0}%", stats.stun_avoid),
-            });
-        }
-        _ => {}
-    }
-
-    // 2. Look up declared [[answers]] entries for this ailment and verify at least one exists in the build.
-    let matching: Vec<&AilmentAnswer> = spec
-        .answers
-        .iter()
-        .filter(|a| a.ailment.trim().eq_ignore_ascii_case(&ail))
-        .collect();
-
-    if matching.is_empty() {
-        return Ok(AilmentAnswerCheck {
-            ailment: ailment.to_string(),
-            answered: false,
-            source: "missing".to_string(),
-            detail: format!(
-                "required ailment '{ailment}' has neither engine immunity nor a declared [[answers]] entry"
-            ),
-        });
-    }
-
-    let mut last_err = String::new();
-    for ans in matching {
-        match verify_single_declared_answer(&ail, ans, spec, stats, graph, db)? {
-            Ok((src, detail)) => {
-                return Ok(AilmentAnswerCheck {
-                    ailment: ailment.to_string(),
-                    answered: true,
-                    source: src,
-                    detail,
-                });
-            }
-            Err(reason) => {
-                last_err = reason;
-            }
-        }
-    }
-
-    Ok(AilmentAnswerCheck {
-        ailment: ailment.to_string(),
-        answered: false,
-        source: "unverified".to_string(),
-        detail: last_err,
-    })
-}
-
-fn verify_single_declared_answer(
-    ail: &str,
-    ans: &AilmentAnswer,
-    spec: &BuildSpec,
-    stats: &EngineAilmentStats,
-    graph: &PassiveGraph,
-    db: &IndexDb,
-) -> Result<std::result::Result<(String, String), String>> {
-    let kind = ans.kind.trim().to_ascii_lowercase();
-
-    match kind.as_str() {
-        "charm" => {
-            let Some(item_ref) = ans.item.as_deref().or(ans.id.as_deref()) else {
-                return Ok(Err(format!(
-                    "charm answer for '{ail}' must specify `item` (item key or slot)"
-                )));
-            };
-            let Some(item) = spec.items.iter().find(|it| {
-                it.slot.as_deref().is_some_and(|s| {
-                    parse_charm_slot_index(s).is_some_and(|idx| idx <= 3)
-                        && (it.key.eq_ignore_ascii_case(item_ref)
-                            || s.eq_ignore_ascii_case(item_ref))
-                })
-            }) else {
-                return Ok(Err(format!(
-                    "charm answer for '{ail}' references '{item_ref}', which is not equipped in Charm 1..3"
-                )));
-            };
-
-            if item_lines_match(item, db, |line| line_mitigates_ailment(line, ail))? {
-                return Ok(Ok((
-                    format!("charm:{}", item.key),
-                    format!(
-                        "verified equipped charm '{}' ({})",
-                        item.key,
-                        item.slot.as_deref().unwrap_or("Charm")
-                    ),
-                )));
-            }
-            Ok(Err(format!(
-                "equipped charm '{}' does not appear to address '{ail}'",
-                item.key
-            )))
-        }
-        "threshold" => {
-            if let Some(item_ref) = ans.item.as_deref() {
-                let Some(item) = find_equipped_or_socketed_item(spec, item_ref) else {
-                    return Ok(Err(format!(
-                        "threshold answer for '{ail}' references missing item '{item_ref}'"
-                    )));
-                };
-                if item_lines_match(item, db, |l| {
-                    line_has_ailment_threshold(&clean_stat_for_match(l), ail)
-                })? {
-                    return Ok(Ok((
-                        format!("threshold:item:{}", item.key),
-                        format!("verified threshold answer on equipped item '{}'", item.key),
-                    )));
-                }
-                return Ok(Err(format!(
-                    "threshold answer item '{}' has no threshold modifier for '{ail}'",
-                    item.key
-                )));
-            }
-            if let Some(id_ref) = ans.id.as_deref() {
-                if verify_allocated_passive_with_predicate(spec, id_ref, graph, db, |line| {
-                    line_has_ailment_threshold(&clean_stat_for_match(line), ail)
-                })? {
-                    return Ok(Ok((
-                        format!("threshold:passive:{id_ref}"),
-                        format!("verified threshold passive '{id_ref}' for '{ail}'"),
-                    )));
-                }
-                return Ok(Err(format!(
-                    "threshold answer for '{ail}' references unallocated or unrelated passive '{id_ref}'"
-                )));
-            }
-            // No explicit item/id: verify engine threshold is invested above uninvested baseline.
-            // On Chaos Inoculation (`Life == 1`, C10), compare against `energy_shield` instead of
-            // `life` so naked Lv92 CI characters (`AilmentThreshold = 1`) cannot pass!
-            let ok = if stats.chaos_inoculation {
-                stats.energy_shield > 0.0
-                    && match ail {
-                        "stun" => {
-                            stats.stun_threshold >= stats.energy_shield * 0.5
-                                || stats.stun_avoid >= 50.0
-                        }
-                        _ => stats.ailment_threshold >= stats.energy_shield * 0.5,
-                    }
-            } else {
-                stats.life > 0.0
-                    && match ail {
-                        "stun" => {
-                            stats.stun_threshold > stats.life * 1.15 || stats.stun_avoid >= 50.0
-                        }
-                        _ => stats.ailment_threshold > stats.life * 0.6,
-                    }
-            };
-            if ok {
-                Ok(Ok((
-                    "threshold:engine".to_string(),
-                    format!(
-                        "engine threshold verified (StunThreshold={:.0}, AilmentThreshold={:.0}, StunAvoid={:.0}%)",
-                        stats.stun_threshold, stats.ailment_threshold, stats.stun_avoid
-                    ),
-                )))
-            } else {
-                Ok(Err(format!(
-                    "threshold answer for '{ail}' is not backed by invested engine threshold (StunThreshold={:.0}, AilmentThreshold={:.0}, Life={:.0}, ES={:.0}, CI={})",
-                    stats.stun_threshold,
-                    stats.ailment_threshold,
-                    stats.life,
-                    stats.energy_shield,
-                    stats.chaos_inoculation
-                )))
-            }
-        }
-        "immunity" | "passive" | "item" | "flask" | "gem" => {
-            if let Some(item_ref) = ans.item.as_deref() {
-                if kind == "gem" || kind == "passive" {
-                    return Ok(Err(format!(
-                        "{kind} answer for '{ail}' should specify `id`, not `item`"
-                    )));
-                }
-                return verify_item_ailment_answer(spec, db, &kind, ail, item_ref);
-            }
-            if let Some(id_ref) = ans.id.as_deref() {
-                if kind == "item" || kind == "flask" {
-                    return verify_item_ailment_answer(spec, db, &kind, ail, id_ref);
-                }
-                if kind != "gem"
-                    && verify_allocated_passive_with_predicate(spec, id_ref, graph, db, |line| {
-                        line_mitigates_ailment(line, ail)
-                    })?
-                {
-                    return Ok(Ok((
-                        format!("{kind}:passive:{id_ref}"),
-                        format!("verified {kind} passive '{id_ref}' for '{ail}'"),
-                    )));
-                }
-                if kind != "passive" && verify_enabled_gem_with_ailment(spec, id_ref, ail, db)? {
-                    return Ok(Ok((
-                        format!("{kind}:gem:{id_ref}"),
-                        format!("verified {kind} gem '{id_ref}' for '{ail}'"),
-                    )));
-                }
-                return Ok(Err(format!(
-                    "{kind} answer for '{ail}' could not verify {kind} '{id_ref}' mitigates '{ail}' in build/poe2.db"
-                )));
-            }
-            Ok(Err(format!(
-                "{kind} answer for '{ail}' must specify `item` or `id` (or achieve 100% engine avoidance)"
-            )))
-        }
-        other => Ok(Err(format!(
-            "unrecognized ailment answer kind '{other}' for '{ail}' (expected charm, immunity, threshold, passive, item, flask, or gem)"
-        ))),
-    }
-}
-
-fn item_lines_match(item: &ItemSpec, db: &IndexDb, pred: impl Fn(&str) -> bool) -> Result<bool> {
-    let mut lines = collect_item_stat_lines(&item.raw);
-    lines.extend(load_item_db_lines(&item.raw, db)?);
-    Ok(lines.iter().any(|line| pred(line)))
-}
-
-fn verify_item_ailment_answer(
-    spec: &BuildSpec,
-    db: &IndexDb,
-    kind: &str,
-    ail: &str,
-    item_ref: &str,
-) -> Result<std::result::Result<(String, String), String>> {
-    let Some(item) = find_equipped_or_socketed_item(spec, item_ref) else {
-        return Ok(Err(format!(
-            "{kind} answer for '{ail}' references unequipped item '{item_ref}'"
-        )));
-    };
-    if item_lines_match(item, db, |line| line_mitigates_ailment(line, ail))? {
-        return Ok(Ok((
-            format!("{kind}:item:{}", item.key),
-            format!("verified {kind} answer on item '{}'", item.key),
-        )));
-    }
-    Ok(Err(format!(
-        "{kind} answer item '{}' does not mitigate '{ail}'",
-        item.key
-    )))
-}
-
-fn find_equipped_or_socketed_item<'a>(spec: &'a BuildSpec, item_ref: &str) -> Option<&'a ItemSpec> {
-    let norm_ref = strip_canonical_entity_prefix("item", item_ref);
-    if norm_ref.is_empty() {
-        return None;
-    }
-    spec.items.iter().find(|it| {
-        is_item_equipped_or_socketed(spec, it)
-            && (it.key.eq_ignore_ascii_case(norm_ref)
-                || it
-                    .slot
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(norm_ref)))
-    })
-}
-
-fn verify_allocated_passive_with_predicate<F>(
-    spec: &BuildSpec,
-    passive_ref: &str,
-    graph: &PassiveGraph,
-    db: &IndexDb,
-    predicate: F,
-) -> Result<bool>
-where
-    F: Fn(&str) -> bool,
-{
-    let norm_ref = strip_canonical_entity_prefix("passive", passive_ref);
-    if norm_ref.is_empty() {
-        return Ok(false);
-    }
-
-    let alloc = collect_allocated_passives(spec, None);
-    let cls = (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
-    let asc = resolve_ascendancy_id(graph, &spec.character.ascendancy);
-    let parsed_id = norm_ref.parse::<u32>().ok();
-
-    for &nid in &alloc {
-        let id_matches = parsed_id == Some(nid);
-        if let Some(node) = graph.resolve_node_ref(nid, cls, asc) {
-            if (id_matches || node.name.eq_ignore_ascii_case(norm_ref))
-                && node.clean_stats.iter().any(|line| predicate(line))
-            {
-                return Ok(true);
-            }
-        } else if id_matches && let Some(row) = db.get_entity("passive", &nid.to_string(), "")? {
-            let stats = row
-                .json
-                .get("clean_stats")
-                .or_else(|| row.json.get("stats"));
-            if stats
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|a| {
-                    a.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .any(&predicate)
-                })
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }

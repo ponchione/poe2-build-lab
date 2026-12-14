@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -98,13 +98,13 @@ impl ClipboardPoller {
         if let Some(active) = self.watcher.as_mut() {
             match active.next_frame() {
                 Ok(ClipboardFrame::Text { source_app, text }) => {
-                    (ClipboardPollEvent::Text { source_app, text }, true)
+                    (ClipboardPollEvent::Text { source_app, text }, false)
                 }
-                Ok(ClipboardFrame::IgnoredApp(app)) => (ClipboardPollEvent::IgnoredApp(app), true),
+                Ok(ClipboardFrame::IgnoredApp(app)) => (ClipboardPollEvent::IgnoredApp(app), false),
                 Ok(ClipboardFrame::Empty | ClipboardFrame::Unchanged) => {
-                    (ClipboardPollEvent::NoChange, true)
+                    (ClipboardPollEvent::NoChange, false)
                 }
-                Ok(ClipboardFrame::Error(msg)) => (ClipboardPollEvent::Warning(msg), true),
+                Ok(ClipboardFrame::Error(msg)) => (ClipboardPollEvent::Warning(msg), false),
                 Err(err) => {
                     self.watcher = None;
                     (ClipboardPollEvent::Warning(format!("{err:#}")), false)
@@ -154,7 +154,6 @@ pub fn run_companion_clipboard_loop<F>(
 
     while !stop.load(Ordering::Relaxed) {
         if paused.load(Ordering::Relaxed) {
-            poller = None;
             thread::sleep(idle_sleep);
             continue;
         }
@@ -224,10 +223,7 @@ pub fn read_windows_clipboard_raw() -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Build the single-line persistent PowerShell watcher script with optional Win32 foreground-window
-/// allowlist gating so disallowed apps never trigger `Get-Clipboard`.
-pub fn build_watcher_script(interval_ms: u64, foreground_gate: bool) -> String {
-    let clamped = interval_ms.max(50);
+fn build_watcher_script_inner(foreground_gate: bool, loop_head: &str, loop_tail: &str) -> String {
     let gate = if foreground_gate { "$true" } else { "$false" };
     let allow_list = ALLOWED_CLIPBOARD_PROCESSES
         .iter()
@@ -241,7 +237,7 @@ Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern uin
 $allow = @({allow_list}); \
 $gate = {gate}; \
 $lastSeq = $null; \
-while ($true) {{ \
+{loop_head} \
 try {{ \
 $seq = [Poe2Lab.ClipGate]::GetClipboardSequenceNumber(); \
 if ($null -eq $lastSeq -or $seq -eq 0 -or $seq -ne $lastSeq) {{ \
@@ -273,9 +269,26 @@ $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($text)); 
 $errB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($_.Exception.Message)); \
 [Console]::Out.WriteLine('ERR:' + $errB64) \
 }} \
-[Console]::Out.Flush(); \
-Start-Sleep -Milliseconds {clamped} \
-}}\n"
+{loop_tail}"
+    )
+}
+
+/// Build the single-line persistent PowerShell watcher script with optional Win32 foreground-window
+/// allowlist gating so disallowed apps never trigger `Get-Clipboard`.
+pub fn build_watcher_script(interval_ms: u64, foreground_gate: bool) -> String {
+    let clamped = interval_ms.max(50);
+    build_watcher_script_inner(
+        foreground_gate,
+        "while ($true) {",
+        &format!("[Console]::Out.Flush(); Start-Sleep -Milliseconds {clamped} }}\n"),
+    )
+}
+
+fn build_interactive_watcher_script(foreground_gate: bool) -> String {
+    build_watcher_script_inner(
+        foreground_gate,
+        "while ($null -ne ($cmd = [Console]::In.ReadLine())) { if ($cmd -eq 'QUIT') { break };",
+        "[Console]::Out.Flush() }",
     )
 }
 
@@ -308,10 +321,9 @@ pub fn decode_clipboard_frame(line: &str) -> Result<ClipboardFrame> {
                 text,
             });
         }
-        let text = decode_b64_utf8(payload, "CLIP clipboard frame")?;
         return Ok(ClipboardFrame::Text {
             source_app: None,
-            text,
+            text: decode_b64_utf8(payload, "CLIP clipboard frame")?,
         });
     }
     if let Some(b64) = trimmed.strip_prefix("ERR:") {
@@ -325,50 +337,40 @@ pub fn decode_clipboard_frame(line: &str) -> Result<ClipboardFrame> {
     bail!("unexpected clipboard watcher frame: {trimmed:?}")
 }
 
+fn encode_powershell_utf16le(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    BASE64_STD.encode(bytes)
+}
+
 pub(crate) struct ClipboardWatcher {
     child: Child,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     stderr: Option<ChildStderr>,
     line_buf: String,
 }
 
 impl ClipboardWatcher {
-    pub(crate) fn spawn(interval_ms: u64, foreground_gate: bool) -> Result<Self> {
+    pub(crate) fn spawn(_interval_ms: u64, foreground_gate: bool) -> Result<Self> {
+        let encoded = encode_powershell_utf16le(&build_interactive_watcher_script(foreground_gate));
         let mut child = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-NoLogo", "-Command", "-"])
+            .args(["-NoProfile", "-NonInteractive", "-NoLogo", "-EncodedCommand", &encoded])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context(
-                "failed to spawn persistent powershell.exe clipboard watcher (use --from-dir <dir> when running offline)",
-            )?;
-
-        let script = build_watcher_script(interval_ms, foreground_gate);
-        let write_result = (|| -> Result<()> {
-            let mut stdin = child
-                .stdin
-                .take()
-                .context("clipboard watcher stdin was not piped")?;
-            stdin
-                .write_all(script.as_bytes())
-                .and_then(|()| stdin.flush())
-                .context("failed to write watcher script to powershell.exe stdin")
-        })();
-
-        if let Err(err) = write_result {
+            .context("failed to spawn persistent powershell.exe clipboard watcher (use --from-dir <dir> when running offline)")?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             terminate_child(&mut child);
-            return Err(err);
-        }
-
-        let Some(stdout) = child.stdout.take() else {
-            terminate_child(&mut child);
-            bail!("clipboard watcher stdout was not piped");
+            bail!("clipboard watcher stdio was not piped");
         };
         let stderr = child.stderr.take();
-
         Ok(Self {
             child,
+            stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             stderr,
             line_buf: String::new(),
@@ -376,6 +378,14 @@ impl ClipboardWatcher {
     }
 
     pub(crate) fn next_frame(&mut self) -> Result<ClipboardFrame> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .context("clipboard watcher stdin closed")?;
+        stdin
+            .write_all(b"POLL\n")
+            .and_then(|()| stdin.flush())
+            .context("failed to send poll request to clipboard watcher")?;
         self.line_buf.clear();
         let bytes = self
             .stdout
@@ -387,16 +397,12 @@ impl ClipboardWatcher {
             if let Some(mut stderr) = self.stderr.take() {
                 let _ = stderr.read_to_string(&mut err_text);
             }
-            let detail = err_text.trim();
-            bail!(
-                "clipboard watcher exited unexpectedly ({}): {}",
-                status.map_or_else(|| "unknown status".to_string(), |s| s.to_string()),
-                if detail.is_empty() {
-                    "EOF on stdout"
-                } else {
-                    detail
-                }
-            );
+            let detail = match err_text.trim() {
+                "" => "EOF on stdout",
+                s => s,
+            };
+            let st = status.map_or_else(|| "unknown status".to_string(), |s| s.to_string());
+            bail!("clipboard watcher exited unexpectedly ({st}): {detail}");
         }
         decode_clipboard_frame(&self.line_buf)
     }
@@ -409,6 +415,10 @@ fn terminate_child(child: &mut Child) {
 
 impl Drop for ClipboardWatcher {
     fn drop(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"QUIT\n");
+            let _ = stdin.flush();
+        }
         terminate_child(&mut self.child);
     }
 }

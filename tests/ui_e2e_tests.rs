@@ -885,7 +885,10 @@ fn full_ui_server_e2e_workflow() {
     );
     assert_eq!(sens_resp.status, 200, "body={}", sens_resp.text());
     let sens_json = sens_resp.json();
-    assert_eq!(sens_json["probes"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        sens_json["probes"].as_array().unwrap().len(),
+        poe2lab::optimizer::default_sensitivity_probes().len()
+    );
 
     // 11. /api/characters/:slug/deaths
     let death_resp = http_request(
@@ -1708,4 +1711,39 @@ fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
     {
         sup.shutdown().expect("shutdown PoB2 supervisor");
     }
+}
+
+#[test]
+fn audit_ui_geometry_base_ascendancy_id_variant_coverage_and_live_save_rejection() {
+    let (_tempdir, paths) = create_temp_workspace();
+    let graph = poe2lab::tree::PassiveGraph::load_from_workspace(&paths).expect("load graph");
+    let db = poe2lab::db::IndexDb::open_readonly(&poe2lab::db::default_db_path(&paths))
+        .expect("open db");
+    let data_bytes = fs::read(paths.skilltree_dir().join("data.json")).expect("read data.json");
+    let cache = poe2lab::ui::TreeGeometryCache::load_from_data_json_bytes(&data_bytes, &graph, &db)
+        .expect("load geometry cache");
+    let witch3b = cache
+        .get_or_build(&graph, "Witch", Some("Witch3b"))
+        .expect("build Witch3b geometry");
+    assert_eq!(
+        witch3b.base_ascendancy_id.as_deref(),
+        Some("Witch3"),
+        "Abyssal Lich (Witch3b) must expose base_ascendancy_id=Witch3 for ascendancy zoom"
+    );
+    let shadow_geom = cache
+        .get_or_build(&graph, "Shadow", Some("Shadow2"))
+        .expect("build Shadow2 geometry");
+    let variant_node = shadow_geom
+        .nodes
+        .iter()
+        .find(|n| !n.variant_effects.is_empty())
+        .expect("expected variant node in Shadow geometry");
+    assert!(
+        variant_node
+            .variant_effects
+            .iter()
+            .any(|v| v.coverage != "no_lines"),
+        "variant options must carry PoB2 coverage metadata: {:?}",
+        variant_node.variant_effects
+    );
 }

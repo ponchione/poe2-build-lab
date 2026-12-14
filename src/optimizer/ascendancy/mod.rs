@@ -16,7 +16,7 @@ use crate::tree::{AscendancyTreeInfo, PassiveGraph, SteinerOptions, solve_steine
 
 use super::greedy;
 use super::types::{AscendancyMode, AscendancyStageOptions, AscendancyStageReport};
-use enumerate::enumerate_ascendancy_candidates_with_locks;
+use enumerate::{AscEnumContext, enumerate_ascendancy_candidates_with_locks};
 use scoring::{AscScoringContext, score_ascendancy_candidates};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -176,16 +176,16 @@ pub fn resolve_ascendancy_stage(
         }
     }
 
-    let candidates = enumerate_ascendancy_candidates_with_locks(
+    let candidates = enumerate_ascendancy_candidates_with_locks(&AscEnumContext {
         graph,
-        asc_info,
-        &req_asc_set,
-        &initial_variants,
-        &req_seed_variants,
-        &allowed_asc_nodes,
+        asc: asc_info,
+        required: &req_asc_set,
+        locked_variants: &initial_variants,
+        seed_variants: &req_seed_variants,
+        allowed: &allowed_asc_nodes,
         asc_cap,
-        opts.max_candidates.max(1),
-    );
+        max_candidates: opts.max_candidates.max(1),
+    });
 
     let candidates_enumerated = candidates.len();
     let mut notes = Vec::new();

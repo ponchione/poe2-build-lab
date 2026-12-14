@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
@@ -12,30 +12,24 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tracing::warn;
 
-use crate::buildspec::{BuildSpec, buildspec_to_xml, load_buildspec_input};
+use crate::buildspec::{buildspec_to_xml, load_buildspec_input};
 use crate::character::{
     CharacterProfile, CreateCharacterOptions, UpdateCharacterOptions, character_dir,
-    create_character, current_utc_iso8601, diff_passive_trees, get_active_character,
-    list_characters, load_character, save_character, set_active_character, store, update_character,
-    validate_slug,
+    create_character, current_utc_iso8601, get_active_character, list_characters_report,
+    load_character, save_character, set_active_character, store, update_character, validate_slug,
 };
 use crate::config::WorkspacePaths;
 use crate::copilot::{
-    DeathDamageKind, DeathDamageType, DeathLogEntry, DeathLogOptions, DeathLogReport,
-    DeathLogResources, ItemEvalOptions, ItemEvalSession, ItemInputSource, LootEvalRecord,
-    append_loot_eval, build_loot_eval_record, default_death_log_path, default_loot_evals_path,
-    evaluate_item_with_session, load_loot_evals, normalize_raw_item_text, parse_area_mods,
-    read_death_entries, record_death_with_resources,
+    DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, DeathLogResources,
+    ItemEvalOptions, ItemEvalSession, ItemInputSource, append_loot_eval, build_loot_eval_record,
+    default_death_log_path, default_loot_evals_path, evaluate_item_with_session,
+    normalize_raw_item_text, parse_area_mods, record_death_with_resources,
 };
 use crate::db::{IndexDb, QueryOptions, QueryResponse, default_db_path, skilltree_data_path};
-use crate::eval::{EvalOptions, UpstreamPins, evaluate_loaded_with_supervisor};
-use crate::export::{
-    ExportIndex, ExportOptions, ExportResources, resolve_milestones_to_stage,
-    run_export_with_resources,
-};
+use crate::eval::UpstreamPins;
+use crate::export::{ExportIndex, ExportOptions, ExportResources, run_export_with_resources};
 use crate::guardrails::{
-    AuditContext, AuditOptions, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
-    StarterGearProfileFile, audit_spec_with_eval_and_context, derive_milestone_tree_only,
+    GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
     has_sibling_milestone_override, primary_skill_group_for_ws,
 };
 use crate::logging::LogStore;
@@ -43,32 +37,51 @@ use crate::optimizer::{
     SensitivityOptions, SensitivityServiceReport, SupportRankOptions, SupportsServiceReport,
     sensitivity_with_supervisor, supports_with_supervisor,
 };
-use crate::pob::{
-    DeltaNodeAdd, DeltaOverride, DeltaRequestOptions, OutputScalar, PassiveCoverage, PobSupervisor,
-    WorkerError,
-};
+use crate::pob::{DeltaNodeAdd, DeltaOverride, DeltaRequestOptions, PobSupervisor, WorkerError};
 use crate::synergy::{SynergyOptions, SynergyReport, query_synergies};
 use crate::tree::{PassiveGraph, validate_tree_inferred};
 
 #[path = "api_cache.rs"]
 mod api_cache;
+#[path = "api_overview.rs"]
+mod api_overview;
 #[path = "api_pool.rs"]
 mod api_pool;
 #[path = "api_types.rs"]
 mod api_types;
 
+pub use self::api_overview::compute_overview_sync;
 pub use self::api_types::*;
 
 use self::api_cache::{
-    CachedOverviewCore, CachedPreviewBaseline, EVAL_PREVIEW_OUTPUT_KEYS, OverviewCache,
-    OverviewCacheKey, PreviewBaselineCache, PreviewBaselineKey, PreviewMetrics,
+    CachedPreviewBaseline, CachedPreviewSpec, EVAL_PREVIEW_OUTPUT_KEYS, OverviewCache,
+    PreviewBaselineCache, PreviewBaselineKey, PreviewMetrics, PreviewSpecKey,
 };
-use self::api_pool::{
-    IndexDbPool, file_sig, load_overview_spec, sibling_overrides_sig, strip_braces_prefix,
-};
+use self::api_pool::{IndexDbPool, file_sig, sibling_overrides_sig};
 use super::companion::{BuildAutoInstallEvent, CompanionState};
 use super::geometry::TreeGeometryCache;
-use super::server::http_cache::{accepts_gzip, etag_matches, fnv1a_64};
+use super::server::http_cache::{TreeAssetsState, accepts_gzip, etag_matches, fnv1a_64};
+use super::tree_assets::{RawSkilltreeExport, TreeVisualCatalog};
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SearchQuery {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SynergyQuery {
+    #[serde(default)]
+    pub mechanic: Option<String>,
+    #[serde(default)]
+    pub include_unverified: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
 
 /// Reloadable game data and static index bundle swapped atomically on upstream apply.
 pub struct LoadedGameResources {
@@ -93,6 +106,10 @@ impl LoadedGameResources {
             );
         }
         let data_path = skilltree_data_path(paths);
+
+        let data_bytes = fs::read(&data_path)
+            .with_context(|| format!("failed to read passive tree data {}", data_path.display()))?;
+        let data_bytes_ref = data_bytes.as_slice();
 
         let (
             (graph, geometry_cache, db_geom),
@@ -120,22 +137,24 @@ impl LoadedGameResources {
                     Ok((upstream, keys, milestones, guardrails, starter_profiles))
                 },
             );
+            let raw_visuals_handle = scope.spawn(|| -> Result<RawSkilltreeExport> {
+                TreeVisualCatalog::parse_raw(data_bytes_ref)
+            });
 
-            let data_bytes = fs::read(&data_path).with_context(|| {
-                format!("failed to read passive tree data {}", data_path.display())
-            })?;
-            let graph = PassiveGraph::from_data_json_bytes(&data_bytes).with_context(|| {
+            let graph = PassiveGraph::from_data_json_bytes(data_bytes_ref).with_context(|| {
                 format!("failed to parse passive tree data {}", data_path.display())
             })?;
+            let raw_visuals = raw_visuals_handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("tree visual parser thread panicked"))??;
             let db_geom = IndexDb::open_readonly(&db_path)?;
-            let geometry_cache =
-                TreeGeometryCache::load_from_data_json_bytes(&data_bytes, &graph, &db_geom)
-                    .with_context(|| {
-                        format!(
-                            "failed to parse passive tree geometry {}",
-                            data_path.display()
-                        )
-                    })?;
+            let geometry_cache = TreeGeometryCache::load_from_raw(&raw_visuals, &graph, &db_geom)
+                .with_context(|| {
+                format!(
+                    "failed to parse passive tree geometry {}",
+                    data_path.display()
+                )
+            })?;
 
             let export_res = export_handle
                 .join()
@@ -170,6 +189,7 @@ pub struct AppState {
     pub request_timeout: Duration,
     pub companion: Arc<CompanionState>,
     pub log_store: Arc<LogStore>,
+    pub(crate) tree_assets: Arc<TreeAssetsState>,
     resources: Arc<RwLock<Arc<LoadedGameResources>>>,
     overview_cache: Arc<OverviewCache>,
     preview_cache: Arc<PreviewBaselineCache>,
@@ -205,6 +225,7 @@ impl AppState {
         let mut item_eval_session = ItemEvalSession::new();
         item_eval_session
             .set_shared_metadata(resources.upstream.clone(), (*resources.keys).clone());
+        let tree_assets = Arc::new(TreeAssetsState::new(paths.skilltree_dir().join("assets")));
         Ok(Self {
             paths,
             supervisor: Arc::new(Mutex::new(supervisor)),
@@ -212,6 +233,7 @@ impl AppState {
             request_timeout,
             companion: Arc::new(CompanionState::new(&resources.upstream)),
             log_store: super::diagnostics::default_ui_log_store(),
+            tree_assets,
             resources: Arc::new(RwLock::new(Arc::new(resources))),
             overview_cache: Arc::new(OverviewCache::new()),
             preview_cache: Arc::new(PreviewBaselineCache::new()),
@@ -245,6 +267,7 @@ impl AppState {
         }
         self.overview_cache.clear();
         self.preview_cache.clear();
+        self.tree_assets.clear();
         if let Ok(mut session) = self.item_eval_session.lock() {
             let mut fresh_session = ItemEvalSession::new();
             fresh_session.set_shared_metadata(new_pins.clone(), new_keys);
@@ -293,11 +316,10 @@ pub async fn get_characters(
 ) -> Result<Json<CharactersListResponse>, ApiError> {
     let state_cloned = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || -> Result<CharactersListResponse, ApiError> {
-        let active_slug = get_active_character(&state_cloned.paths)?;
-        let characters = list_characters(&state_cloned.paths, false)?;
+        let report = list_characters_report(&state_cloned.paths, false)?;
         Ok(CharactersListResponse {
-            active_slug,
-            characters,
+            active_slug: report.active_slug,
+            characters: report.characters,
         })
     })
     .await
@@ -643,10 +665,6 @@ pub async fn get_synergy(
     Ok(Json(resp))
 }
 
-// ---------------------------------------------------------------------------
-// Synchronous Service Implementations (executed inside spawn_blocking)
-// ---------------------------------------------------------------------------
-
 pub(crate) fn resolve_char_profile_and_spec_path(
     paths: &WorkspacePaths,
     slug: &str,
@@ -702,412 +720,6 @@ pub(crate) fn api_error_message(err: &ApiError) -> String {
     }
 }
 
-fn read_recent_copilot_logs(
-    paths: &WorkspacePaths,
-    clean_slug: &str,
-) -> Result<(Vec<DeathLogEntry>, Vec<LootEvalRecord>)> {
-    let mut deaths = read_death_entries(&default_death_log_path(paths, clean_slug)?)?;
-    deaths.reverse();
-    let mut loot_evals = load_loot_evals(paths, clean_slug)?;
-    loot_evals.reverse();
-    Ok((deaths, loot_evals))
-}
-
-pub fn compute_overview_sync(
-    state: &AppState,
-    slug: &str,
-    spec_source: &str,
-    milestone_override: Option<&str>,
-) -> Result<OverviewResponse, ApiError> {
-    let (clean_slug, profile, spec_path, norm_source) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, spec_source)?;
-
-    let effective_milestone = milestone_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
-    let res = state.resources();
-    let ms_profile = res
-        .milestones
-        .get(&effective_milestone)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-
-    let char_dir = character_dir(&state.paths, &clean_slug)?;
-    let cache_key = OverviewCacheKey {
-        slug: clean_slug.clone(),
-        spec_source: norm_source.clone(),
-        effective_milestone: effective_milestone.clone(),
-        guardrail_profile: profile.guardrail_profile.clone(),
-        planned_spec_sig: file_sig(&char_dir.join("spec.toml")),
-        live_spec_sig: file_sig(&char_dir.join("live.toml")),
-        sibling_override_sig: sibling_overrides_sig(&char_dir),
-        character_toml_sig: file_sig(&char_dir.join("character.toml")),
-    };
-
-    if let Some(cached) = state.overview_cache.get(&cache_key) {
-        let (deaths, loot_evals) = read_recent_copilot_logs(&state.paths, &clean_slug)?;
-        return Ok(OverviewResponse {
-            character: profile,
-            spec_source: norm_source,
-            milestone: effective_milestone,
-            spec: cached.spec,
-            tree_state: cached.tree_state,
-            live_tree_diff: cached.live_tree_diff,
-            staged_milestones: cached.staged_milestones,
-            eval: cached.eval,
-            audit: cached.audit,
-            deaths,
-            loot_evals,
-        });
-    }
-
-    let loaded = load_overview_spec(&spec_path, &effective_milestone, ms_profile, &state.paths)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-
-    let (audit_report, eval_outputs, eval_warnings, eval_passive_cov) = {
-        let mut sup = lock_ready_supervisor(state)?;
-
-        let audit_opts = AuditOptions {
-            profile: Some(profile.guardrail_profile.clone()),
-            milestone: Some(effective_milestone.clone()),
-            ..AuditOptions::default()
-        };
-        let audit_ctx = AuditContext {
-            upstream: Some(&res.upstream),
-            export_index: Some(&res.export_index),
-            skip_milestone_db_verify: true,
-        };
-        let audit_with_eval = {
-            let db = res.db_pool.checkout()?;
-            match audit_spec_with_eval_and_context(
-                &state.paths,
-                &mut sup,
-                &res.graph,
-                &db,
-                &res.keys,
-                &res.milestones,
-                &res.guardrails,
-                &res.starter_profiles,
-                loaded.source.clone(),
-                loaded.format,
-                &loaded.spec,
-                &audit_opts,
-                audit_ctx,
-            ) {
-                Ok(out) => Some(out),
-                Err(err) => {
-                    warn!(slug = %clean_slug, error = %err, "audit failed while building UI overview");
-                    None
-                }
-            }
-        };
-
-        let primary_ws = loaded.spec.character.weapon_set.clamp(1, 3);
-        let primary_group = primary_skill_group_for_ws(&loaded.spec, primary_ws);
-        let (audit_opt, reused_eval) = match audit_with_eval {
-            Some(out) => {
-                let can_reuse = out.headline_spec.as_ref() == Some(&loaded.spec)
-                    && out.primary_eval.as_ref().is_some_and(|ev| {
-                        ev.weapon_set == primary_ws && ev.main_socket_group == primary_group
-                    });
-                let reused = if can_reuse { out.primary_eval } else { None };
-                (Some(out.report), reused)
-            }
-            None => (None, None),
-        };
-
-        let (outputs, warnings, passive_cov) = if let Some(ev) = reused_eval {
-            (ev.outputs, ev.warnings, ev.coverage.passives)
-        } else {
-            let eval_opts = EvalOptions {
-                milestone: Some(effective_milestone.clone()),
-                weapon_set: Some(primary_ws),
-                main_socket_group: Some(primary_group),
-            };
-            let eval_report =
-                evaluate_loaded_with_supervisor(&mut sup, &loaded, &res.upstream, &eval_opts)
-                    .with_context(|| {
-                        format!("failed to evaluate '{clean_slug}' for overview ({norm_source})")
-                    })?;
-            (
-                eval_report.outputs,
-                eval_report.warnings,
-                eval_report.coverage.passives,
-            )
-        };
-
-        (audit_opt, outputs, warnings, passive_cov)
-    };
-
-    let spec = loaded.spec;
-    let staged_milestones = build_staged_milestones_sync(&res, &spec, &spec_path, &profile)?;
-    let tree_state = build_overview_tree_state(&res.graph, &spec, &eval_passive_cov);
-    let live_tree_diff = compute_live_tree_diff(
-        &char_dir,
-        &res.graph,
-        &norm_source,
-        &spec_path,
-        &effective_milestone,
-        &spec,
-    )?;
-
-    let headline = build_headline_stats(&eval_outputs);
-    let eval = OverviewEvalBlock {
-        headline,
-        raw_outputs: eval_outputs,
-        warnings: eval_warnings,
-    };
-
-    let core = CachedOverviewCore {
-        spec,
-        tree_state,
-        live_tree_diff,
-        staged_milestones,
-        eval,
-        audit: audit_report,
-    };
-    state.overview_cache.insert(cache_key, core.clone());
-
-    let (deaths, loot_evals) = read_recent_copilot_logs(&state.paths, &clean_slug)?;
-
-    Ok(OverviewResponse {
-        character: profile,
-        spec_source: norm_source,
-        milestone: effective_milestone,
-        spec: core.spec,
-        tree_state: core.tree_state,
-        live_tree_diff: core.live_tree_diff,
-        staged_milestones: core.staged_milestones,
-        eval: core.eval,
-        audit: core.audit,
-        deaths,
-        loot_evals,
-    })
-}
-
-fn build_staged_milestones_sync(
-    res: &LoadedGameResources,
-    spec: &BuildSpec,
-    spec_path: &Path,
-    profile: &CharacterProfile,
-) -> Result<Vec<StagedMilestoneView>> {
-    let target_milestone = if spec.meta.milestone.trim().is_empty() {
-        profile.current_milestone.as_str()
-    } else {
-        spec.meta.milestone.trim()
-    };
-    let milestone_names = resolve_milestones_to_stage(&res.milestones, target_milestone, None)?;
-
-    let mut staged = Vec::with_capacity(milestone_names.len());
-    for (idx, ms_name) in milestone_names.iter().enumerate() {
-        let ms_profile = res.milestones.get(ms_name)?;
-        let derived =
-            derive_milestone_tree_only(spec, Some(spec_path), ms_profile, &res.graph, false, idx)?;
-        let (set0, ascendancy) = split_set0_and_ascendancy(&res.graph, &derived.spec);
-        let ws_max = derived
-            .spec
-            .tree
-            .weapon_set_1
-            .len()
-            .max(derived.spec.tree.weapon_set_2.len())
-            .max(derived.spec.tree.weapon_set_3.len());
-        let point_count = set0.len() + ws_max;
-        staged.push(StagedMilestoneView {
-            milestone: derived.milestone,
-            level: derived.level,
-            set0,
-            weapon_set_1: derived.spec.tree.weapon_set_1,
-            weapon_set_2: derived.spec.tree.weapon_set_2,
-            weapon_set_3: derived.spec.tree.weapon_set_3,
-            ascendancy,
-            point_count,
-        });
-    }
-    Ok(staged)
-}
-
-fn split_set0_and_ascendancy(graph: &PassiveGraph, spec: &BuildSpec) -> (Vec<u32>, Vec<u32>) {
-    let mut set0 = Vec::new();
-    let mut ascendancy = Vec::new();
-    for &nid in &spec.tree.nodes {
-        let Some(node) = graph.node(nid) else {
-            set0.push(nid);
-            continue;
-        };
-        if node.is_start_node() {
-            continue;
-        }
-        if node.ascendancy_id.is_some() {
-            ascendancy.push(nid);
-        } else {
-            set0.push(nid);
-        }
-    }
-    (set0, ascendancy)
-}
-
-fn build_overview_tree_state(
-    graph: &PassiveGraph,
-    spec: &BuildSpec,
-    passive_cov: &[PassiveCoverage],
-) -> OverviewTreeState {
-    let (set0, ascendancy) = split_set0_and_ascendancy(graph, spec);
-
-    let mut explicit_nodes: BTreeSet<u32> = BTreeSet::new();
-    explicit_nodes.extend(spec.tree.nodes.iter().copied());
-    explicit_nodes.extend(spec.tree.weapon_set_1.iter().copied());
-    explicit_nodes.extend(spec.tree.weapon_set_2.iter().copied());
-    explicit_nodes.extend(spec.tree.weapon_set_3.iter().copied());
-    if let Some(cls) = graph.class(&spec.character.class) {
-        explicit_nodes.insert(cls.start_node_id);
-        if !spec.character.ascendancy.is_empty()
-            && let Some(asc) = graph.ascendancy(&spec.character.ascendancy)
-        {
-            explicit_nodes.insert(asc.start_node_id);
-        }
-    }
-
-    let mut anointed_set: BTreeSet<u32> = BTreeSet::new();
-    for cov in passive_cov {
-        if !explicit_nodes.contains(&cov.node_id) {
-            anointed_set.insert(cov.node_id);
-        }
-    }
-    // Cross-check equipped items for `Allocates <Notable>` in case a granted notable had 0 lines.
-    for item in &spec.items {
-        if item.slot.is_none() {
-            continue;
-        }
-        for line in item.raw.lines() {
-            let trimmed = line.trim();
-            let stripped = strip_braces_prefix(trimmed);
-            if let Some(rest) = stripped
-                .get(..10)
-                .filter(|p| p.eq_ignore_ascii_case("allocates "))
-                .map(|_| stripped[10..].trim())
-            {
-                let clean_name = rest
-                    .trim_end_matches("(enchant)")
-                    .trim_end_matches("(implicit)")
-                    .trim_end_matches("(crafted)")
-                    .trim();
-                for (&nid, node) in graph.nodes() {
-                    if node.is_notable
-                        && !node.is_blighted
-                        && node.name.eq_ignore_ascii_case(clean_name)
-                    {
-                        anointed_set.insert(nid);
-                    }
-                }
-            }
-        }
-    }
-
-    let variants: BTreeMap<String, u32> = spec
-        .tree
-        .variants
-        .iter()
-        .map(|(&k, &v)| (k.to_string(), v))
-        .collect();
-    let allocation_order = if spec.tree.allocation_order.is_empty() {
-        set0.clone()
-    } else {
-        spec.tree.allocation_order.clone()
-    };
-
-    OverviewTreeState {
-        set0,
-        weapon_set_1: spec.tree.weapon_set_1.clone(),
-        weapon_set_2: spec.tree.weapon_set_2.clone(),
-        weapon_set_3: spec.tree.weapon_set_3.clone(),
-        ascendancy,
-        anointed: anointed_set.into_iter().collect(),
-        attributes: TreeStateAttributeChoices {
-            str: spec.tree.attributes.str.clone(),
-            dex: spec.tree.attributes.dex.clone(),
-            int: spec.tree.attributes.int.clone(),
-        },
-        variants,
-        allocation_order,
-    }
-}
-
-fn compute_live_tree_diff(
-    char_dir: &Path,
-    graph: &PassiveGraph,
-    loaded_source: &str,
-    loaded_spec_path: &Path,
-    effective_milestone: &str,
-    loaded_spec: &BuildSpec,
-) -> Result<Option<LiveTreeDiffResponse>> {
-    let planned_path = char_dir.join("spec.toml");
-    let live_path = char_dir.join("live.toml");
-    if !planned_path.is_file() || !live_path.is_file() {
-        return Ok(None);
-    }
-    let has_override = has_sibling_milestone_override(loaded_spec_path, effective_milestone);
-    let diff = if loaded_source == "planned" && !has_override {
-        let live = BuildSpec::from_file(&live_path)
-            .with_context(|| format!("failed to parse {}", live_path.display()))?;
-        diff_passive_trees(graph, &live, loaded_spec)
-    } else if loaded_source == "live" && !has_override {
-        let planned = BuildSpec::from_file(&planned_path)
-            .with_context(|| format!("failed to parse {}", planned_path.display()))?;
-        diff_passive_trees(graph, loaded_spec, &planned)
-    } else {
-        let planned = BuildSpec::from_file(&planned_path)
-            .with_context(|| format!("failed to parse {}", planned_path.display()))?;
-        let live = BuildSpec::from_file(&live_path)
-            .with_context(|| format!("failed to parse {}", live_path.display()))?;
-        diff_passive_trees(graph, &live, &planned)
-    };
-    Ok(Some(LiveTreeDiffResponse {
-        only_in_planned: diff.added.into_iter().map(|n| n.id).collect(),
-        only_in_live: diff.removed.into_iter().map(|n| n.id).collect(),
-    }))
-}
-
-fn build_headline_stats(outputs: &BTreeMap<String, OutputScalar>) -> HeadlineStats {
-    let get_f64 = |key: &str| -> Option<f64> { outputs.get(key).and_then(OutputScalar::as_f64) };
-    let finite = |key: &str| -> f64 { get_f64(key).filter(|v| v.is_finite()).unwrap_or(0.0) };
-    let chaos_max_hit = get_f64("ChaosMaximumHitTaken").filter(|v| v.is_finite());
-
-    HeadlineStats {
-        full_dps: finite("FullDPS"),
-        total_dps: finite("TotalDPS"),
-        combined_dps: finite("CombinedDPS"),
-        life: finite("Life"),
-        energy_shield: finite("EnergyShield"),
-        mana: finite("Mana"),
-        total_ehp: finite("TotalEHP"),
-        phys_max_hit: finite("PhysicalMaximumHitTaken"),
-        fire_max_hit: finite("FireMaximumHitTaken"),
-        cold_max_hit: finite("ColdMaximumHitTaken"),
-        lightning_max_hit: finite("LightningMaximumHitTaken"),
-        chaos_max_hit,
-        fire_res: finite("FireResist"),
-        cold_res: finite("ColdResist"),
-        lightning_res: finite("LightningResist"),
-        chaos_res: finite("ChaosResist"),
-        spirit_unreserved: finite("SpiritUnreserved"),
-        mana_unreserved: finite("ManaUnreserved"),
-        mana_regen: get_f64("ManaRegenRecovery")
-            .or_else(|| get_f64("ManaRegen"))
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0),
-        life_regen: get_f64("LifeRegenRecovery")
-            .or_else(|| get_f64("LifeRegen"))
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0),
-        str: finite("Str"),
-        dex: finite("Dex"),
-        int: finite("Int"),
-        crit_chance: finite("CritChance"),
-        crit_multi: finite("CritMultiplier") * 100.0,
-    }
-}
-
 fn normalize_pob2_attr_choice(raw: &str) -> Result<&'static str, ApiError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "str" | "strength" => Ok("Strength"),
@@ -1140,14 +752,40 @@ fn eval_preview_sync(
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     let milestone_ctx = ms_profile.to_milestone_context();
 
-    let loaded = load_buildspec_input(
-        &spec_path.display().to_string(),
-        Some(&effective_milestone),
-        Some(&state.paths),
-    )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let base_spec = loaded.spec;
-    let mut candidate_spec = base_spec.clone();
+    let base_spec_sig = file_sig(&spec_path);
+    let sibling_sig = spec_path.parent().map(sibling_overrides_sig).unwrap_or(0);
+    let spec_key = PreviewSpecKey {
+        spec_path: spec_path.clone(),
+        milestone: effective_milestone.clone(),
+        base_spec_sig: base_spec_sig.clone(),
+        sibling_override_sig: sibling_sig,
+    };
+    let cached_spec = if let Some(hit) = state.preview_cache.get_spec(&spec_key) {
+        hit
+    } else {
+        let loaded = load_buildspec_input(
+            &spec_path.display().to_string(),
+            Some(&effective_milestone),
+            Some(&state.paths),
+        )
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        let (_, base_validation) =
+            validate_tree_inferred(&res.graph, &loaded.spec, &milestone_ctx, false);
+        let base_xml = buildspec_to_xml(&loaded.spec, &milestone_ctx)
+            .context("failed to render base XML for eval-preview")?;
+        let built = CachedPreviewSpec {
+            base_xml_hash: fnv1a_64(base_xml.as_bytes()),
+            base_xml_len: base_xml.len(),
+            base_spec: Arc::new(loaded.spec),
+            base_xml: Arc::new(base_xml),
+            base_points_used: base_validation.budget.total_points_used,
+            base_asc_points_used: base_validation.budget.ascendancy_points_used,
+        };
+        state.preview_cache.insert_spec(spec_key, built.clone());
+        built
+    };
+    let base_spec = &cached_spec.base_spec;
+    let mut candidate_spec = (**base_spec).clone();
 
     let mut remove_set: BTreeSet<u32> = body.remove_nodes.iter().copied().collect();
     for add in &body.add_nodes {
@@ -1157,7 +795,6 @@ fn eval_preview_sync(
                 add.weapon_set, add.id
             )));
         }
-        // Remove prior placement if moving/re-assigning an already-allocated node.
         let was_allocated = candidate_spec.tree.nodes.contains(&add.id)
             || candidate_spec.tree.weapon_set_1.contains(&add.id)
             || candidate_spec.tree.weapon_set_2.contains(&add.id)
@@ -1167,7 +804,6 @@ fn eval_preview_sync(
         }
     }
 
-    // Apply removals to candidate_spec
     for &nid in &remove_set {
         candidate_spec.tree.nodes.retain(|&id| id != nid);
         candidate_spec.tree.weapon_set_1.retain(|&id| id != nid);
@@ -1179,7 +815,6 @@ fn eval_preview_sync(
         candidate_spec.tree.variants.remove(&nid);
     }
 
-    // Apply additions to candidate_spec
     let mut delta_adds: Vec<DeltaNodeAdd> = Vec::with_capacity(body.add_nodes.len());
     let mut edited_non_zero_ws: BTreeSet<u8> = BTreeSet::new();
     for add in &body.add_nodes {
@@ -1210,10 +845,14 @@ fn eval_preview_sync(
                 _ => {}
             }
         }
+        if let Some(effect_id) = add.variant_effect_id {
+            candidate_spec.tree.variants.insert(add.id, effect_id);
+        }
         delta_adds.push(DeltaNodeAdd {
             node_id: add.id,
             alloc_mode: add.weapon_set,
             attribute: attr_opt,
+            variant_effect_id: add.variant_effect_id,
         });
     }
 
@@ -1225,17 +864,18 @@ fn eval_preview_sync(
     } else {
         base_spec.character.weapon_set.clamp(1, 3)
     };
-    let primary_group = primary_skill_group_for_ws(&base_spec, target_ws);
+    let primary_group = primary_skill_group_for_ws(base_spec, target_ws);
+
+    let base_points_used = cached_spec.base_points_used;
+    let base_asc_points_used = cached_spec.base_asc_points_used;
+    let mut points_delta =
+        cand_validation.budget.total_points_used as i64 - base_points_used as i64;
+    if points_delta == 0 {
+        points_delta =
+            cand_validation.budget.ascendancy_points_used as i64 - base_asc_points_used as i64;
+    }
 
     if !cand_validation.legal {
-        let (_, base_validation) =
-            validate_tree_inferred(&res.graph, &base_spec, &milestone_ctx, false);
-        let mut points_delta = cand_validation.budget.total_points_used as i64
-            - base_validation.budget.total_points_used as i64;
-        if points_delta == 0 {
-            points_delta = cand_validation.budget.ascendancy_points_used as i64
-                - base_validation.budget.ascendancy_points_used as i64;
-        }
         return Ok(EvalPreviewResponse {
             legal: false,
             violations: cand_validation.violations,
@@ -1244,34 +884,14 @@ fn eval_preview_sync(
         });
     }
 
-    let base_xml = buildspec_to_xml(&base_spec, &milestone_ctx)
-        .context("failed to render base XML for eval-preview")?;
-    let base_spec_sig = file_sig(&spec_path);
+    let base_xml = cached_spec.base_xml.as_str();
     let baseline_key = PreviewBaselineKey {
-        base_xml_hash: fnv1a_64(base_xml.as_bytes()),
-        base_xml_len: base_xml.len(),
+        base_xml_hash: cached_spec.base_xml_hash,
+        base_xml_len: cached_spec.base_xml_len,
         target_ws,
         primary_group,
     };
     let cached_baseline = state.preview_cache.get(&baseline_key, &base_spec_sig);
-
-    let (base_points_used, base_asc_points_used) = if let Some(ref cached) = cached_baseline {
-        (cached.base_points_used, cached.base_asc_points_used)
-    } else {
-        let (_, base_validation) =
-            validate_tree_inferred(&res.graph, &base_spec, &milestone_ctx, false);
-        (
-            base_validation.budget.total_points_used,
-            base_validation.budget.ascendancy_points_used,
-        )
-    };
-
-    let mut points_delta =
-        cand_validation.budget.total_points_used as i64 - base_points_used as i64;
-    if points_delta == 0 {
-        points_delta =
-            cand_validation.budget.ascendancy_points_used as i64 - base_asc_points_used as i64;
-    }
 
     let remove_list: Vec<u32> = remove_set.into_iter().collect();
     let candidate_override = DeltaOverride {
@@ -1300,7 +920,7 @@ fn eval_preview_sync(
     let (base_metrics, cand_metrics) = if let Some(cached) = cached_baseline {
         let results = {
             let mut sup = lock_ready_supervisor(state)?;
-            sup.ensure_loaded_xml(&base_xml)
+            sup.ensure_loaded_xml(base_xml)
                 .map_err(|e| anyhow::anyhow!("PoB2 worker failed to load base build: {e}"))?;
             sup.delta_with_options(&[candidate_override], &delta_opts)
                 .map_err(|e| anyhow::anyhow!("PoB2 Tier A delta failed: {e}"))?
@@ -1318,7 +938,7 @@ fn eval_preview_sync(
         };
         let results = {
             let mut sup = lock_ready_supervisor(state)?;
-            sup.ensure_loaded_xml(&base_xml)
+            sup.ensure_loaded_xml(base_xml)
                 .map_err(|e| anyhow::anyhow!("PoB2 worker failed to load base build: {e}"))?;
             sup.delta_with_options(&[baseline_override, candidate_override], &delta_opts)
                 .map_err(|e| anyhow::anyhow!("PoB2 Tier A delta failed: {e}"))?
@@ -1359,6 +979,16 @@ fn save_tree_sync(
     body: TreeSaveRequest,
 ) -> Result<OverviewResponse, ApiError> {
     let should_auto_install = body.auto_install || state.companion.auto_install_build();
+    if body
+        .spec_source
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("live"))
+    {
+        return Err(ApiError::BadRequest(
+            "cannot save passive tree edits while viewing live.toml; switch to Planned spec"
+                .to_string(),
+        ));
+    }
     let (clean_slug, mut profile, spec_path, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
     let effective_milestone = body
@@ -1368,6 +998,11 @@ fn save_tree_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or(&profile.current_milestone)
         .to_string();
+    if has_sibling_milestone_override(&spec_path, &effective_milestone) {
+        return Err(ApiError::BadRequest(format!(
+            "cannot overwrite base spec.toml while viewing sibling milestone override for '{effective_milestone}'"
+        )));
+    }
     let res = state.resources();
     let ms_profile = res
         .milestones
@@ -1407,6 +1042,28 @@ fn save_tree_sync(
     }
     candidate_spec.tree.variants = parsed_variants;
 
+    let all_allocated: BTreeSet<u32> = candidate_spec
+        .tree
+        .nodes
+        .iter()
+        .chain(candidate_spec.tree.weapon_set_1.iter())
+        .chain(candidate_spec.tree.weapon_set_2.iter())
+        .chain(candidate_spec.tree.weapon_set_3.iter())
+        .copied()
+        .collect();
+    candidate_spec
+        .tree
+        .jewels
+        .retain(|nid, _| all_allocated.contains(nid));
+    candidate_spec
+        .tree
+        .variants
+        .retain(|nid, _| all_allocated.contains(nid));
+    candidate_spec
+        .tree
+        .allocation_order
+        .retain(|nid| all_allocated.contains(nid));
+
     let (_, validation) =
         validate_tree_inferred(&res.graph, &candidate_spec, &milestone_ctx, false);
     if !validation.legal {
@@ -1445,6 +1102,7 @@ fn save_tree_sync(
     profile.updated_at = current_utc_iso8601();
     save_character(&state.paths, &profile)?;
     state.overview_cache.invalidate_slug(&clean_slug);
+    state.preview_cache.clear();
 
     if should_auto_install {
         let auto_req = ExportRequest {
@@ -1696,6 +1354,12 @@ fn death_log_sync(
 ) -> Result<DeathLogReport, ApiError> {
     let (clean_slug, profile, spec_path, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
+    let active_spec_path = character_dir(&state.paths, &clean_slug)?.join(&profile.active_spec);
+    let target_spec_path = if active_spec_path.is_file() {
+        active_spec_path
+    } else {
+        spec_path
+    };
     let damage_type = DeathDamageType::from_str(&body.damage_type)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     let kind = DeathDamageKind::from_str(&body.kind)
@@ -1706,7 +1370,7 @@ fn death_log_sync(
         ));
     }
     let opts = DeathLogOptions {
-        build_input: spec_path.display().to_string(),
+        build_input: target_spec_path.display().to_string(),
         damage_type,
         kind,
         source: body.source,
@@ -1732,6 +1396,5 @@ fn death_log_sync(
         record_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
     };
-    state.invalidate_overview_cache_slug(&clean_slug);
     Ok(report)
 }

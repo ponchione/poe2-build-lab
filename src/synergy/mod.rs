@@ -18,8 +18,8 @@ use anyhow::Result;
 use crate::db::{IndexDb, build_fts5_match_expr};
 
 use evaluate::{
-    EntityExtractCache, MechanicEvalParams, evaluate_single_mechanic, preload_coverage_counts,
-    preload_passive_overrides,
+    EntityExtractCache, MechanicEvalParams, db_has_materialized_columns, evaluate_single_mechanic,
+    preload_coverage_counts, preload_passive_overrides,
 };
 use queries::{SAVED_MECHANIC_QUERIES, normalize_mechanic_key};
 use ranking::{compare_pairs, select_cross_mechanic_pairs, summarize_excluded};
@@ -38,6 +38,7 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
         .map(|q| q.id.to_string())
         .collect();
 
+    let has_materialized = db_has_materialized_columns(db);
     let passive_overrides = preload_passive_overrides(db)?;
     let mut extract_cache = EntityExtractCache::new();
 
@@ -88,6 +89,7 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
 
         let eval = evaluate_single_mechanic(
             db,
+            has_materialized,
             None,
             &passive_overrides,
             &mut extract_cache,
@@ -131,7 +133,11 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
             available_saved_mechanics,
         })
     } else {
-        let coverage_map = preload_coverage_counts(db)?;
+        let coverage_map = if has_materialized {
+            None
+        } else {
+            Some(preload_coverage_counts(db)?)
+        };
         let per_mech_cap = (opts.limit.max(10) / 3).clamp(3, 8);
         let mut mechanics = Vec::with_capacity(SAVED_MECHANIC_QUERIES.len());
         let mut all_pairs: Vec<SynergyPair> = Vec::new();
@@ -142,7 +148,8 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
             let terms: Vec<String> = saved.match_terms.iter().map(|s| (*s).to_string()).collect();
             let eval = evaluate_single_mechanic(
                 db,
-                Some(&coverage_map),
+                has_materialized,
+                coverage_map.as_ref(),
                 &passive_overrides,
                 &mut extract_cache,
                 &MechanicEvalParams {

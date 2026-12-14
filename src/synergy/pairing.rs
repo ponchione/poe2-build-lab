@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::db::{CoverageOverallStatus, does_type_expression_match};
+use crate::db::{CoverageOverallStatus, matches_support_type_rules};
 
 use super::conflicts::entities_conflict;
 use super::extract::materialize_domain_terms;
@@ -316,22 +316,27 @@ fn check_gem_support_compatibility(en: &CandidateRecord, py: &CandidateRecord) -
         ("support", "gem") => (py, en),
         _ => return None,
     };
-    if gem.skill_types.is_empty() {
+    if gem.active_effects.is_empty() {
         return None;
     }
-    if !sup.exclude_skill_types.is_empty()
-        && does_type_expression_match(&sup.exclude_skill_types, &gem.skill_types, None)
-    {
-        return Some(false);
-    }
-    if sup.require_skill_types.is_empty() {
-        return Some(true);
-    }
-    Some(does_type_expression_match(
-        &sup.require_skill_types,
-        &gem.skill_types,
-        None,
-    ))
+    let compatible = gem.active_effects.iter().any(|eff| {
+        if eff.cannot_be_supported {
+            return false;
+        }
+        let minion_types = if eff.minion_skill_types.is_empty() {
+            None
+        } else {
+            Some(&eff.minion_skill_types)
+        };
+        matches_support_type_rules(
+            &sup.require_skill_types,
+            &sup.exclude_skill_types,
+            sup.ignore_minion_types,
+            &eff.skill_types,
+            minion_types,
+        )
+    });
+    Some(compatible)
 }
 
 fn cross_category_bonus(a: &str, b: &str) -> f64 {

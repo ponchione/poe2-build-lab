@@ -7,14 +7,15 @@ use serde_json::Value as JsonValue;
 
 use crate::buildspec::{BuildSpec, SkillGroup, buildspec_to_xml};
 use crate::copilot::MetricDelta;
-use crate::db::{
-    CoverageOverallStatus, CoverageRow, IndexDb, matches_support_type_rules, summarize_coverage,
-};
+use crate::db::{CoverageOverallStatus, IndexDb, matches_support_type_rules};
 use crate::guardrails::{MilestonesFile, OutputKeyRegistry};
 use crate::pob::{DeltaRequestOptions, EvalRequestOptions, PobSupervisor};
 
+use super::db_cache::load_all_supports_cached;
 use super::output_proj::SUPPORT_OUTPUT_KEYS;
-use super::supports_eval::{SupportMetrics, evaluate_support_candidates_batched};
+use super::supports_eval::{
+    SupportEvalContext, SupportMetrics, evaluate_support_candidates_batched,
+};
 
 pub use crate::db::does_type_expression_match;
 
@@ -106,6 +107,8 @@ pub struct SupportCandidate {
     pub support_gems_only: bool,
     #[serde(default)]
     pub is_trigger: bool,
+    #[serde(default)]
+    pub is_lineage: bool,
     pub conditional_padding: bool,
     pub conditional_lines: Vec<String>,
     pub coverage_status: CoverageOverallStatus,
@@ -146,6 +149,12 @@ pub struct SupportEvaluation {
     pub mana_cost: MetricDelta,
     pub mana_per_second_cost: MetricDelta,
     pub mana_unreserved: MetricDelta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life_cost: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life_per_second_cost: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub es_per_second_cost: Option<MetricDelta>,
     pub req_str: MetricDelta,
     pub req_dex: MetricDelta,
     pub req_int: MetricDelta,
@@ -349,10 +358,12 @@ pub fn compatible_supports_for_group(
     replace_gem_index: Option<usize>,
     skip_same_family: bool,
 ) -> Result<CompatibleSupportsScan> {
-    let all_supports = load_all_supports_from_db(db)?;
+    let all_supports = load_all_supports_cached(db)?;
     let total_supports_in_db = all_supports.len();
-    let supports_by_id: BTreeMap<String, &SupportCandidate> =
-        all_supports.iter().map(|s| (s.gem_id.clone(), s)).collect();
+    let supports_by_id: BTreeMap<&str, &SupportCandidate> = all_supports
+        .iter()
+        .map(|s| (s.gem_id.as_str(), s))
+        .collect();
 
     let mut active_skill_ids: Vec<String> = Vec::new();
     let mut active_effects: Vec<ActiveEffectContext> = Vec::new();
@@ -370,7 +381,7 @@ pub fn compatible_supports_for_group(
         }
 
         if !gem.id.is_empty()
-            && let Some(&sup) = supports_by_id.get(&gem.id)
+            && let Some(&sup) = supports_by_id.get(gem.id.as_str())
         {
             existing_support_ids.insert(gem.id.clone());
             for fam in &sup.gem_families {
@@ -449,7 +460,7 @@ pub fn compatible_supports_for_group(
     let mut skipped_existing_or_family_count = 0usize;
     let mut skipped_incompatible_count = 0usize;
 
-    for sup in all_supports {
+    for sup in all_supports.iter() {
         if sup.pob_id.is_empty() {
             continue;
         }
@@ -466,9 +477,9 @@ pub fn compatible_supports_for_group(
         }
         if active_effects
             .iter()
-            .any(|active| can_support_active_effect(&sup, active))
+            .any(|active| can_support_active_effect(sup, active))
         {
-            compatible.push(sup);
+            compatible.push(sup.clone());
         } else {
             skipped_incompatible_count += 1;
         }
@@ -548,6 +559,25 @@ pub fn rank_supports(
         compatible_supports_for_group(db, group, opts.replace_gem_index, opts.skip_same_family)?;
     let compatible_count = scan.compatible.len();
 
+    let mut global_lineage_ids: BTreeSet<&str> = BTreeSet::new();
+    if opts.skip_same_family {
+        for (g_idx, grp) in spec.skills.iter().enumerate() {
+            if !grp.enabled {
+                continue;
+            }
+            for (gem_i, gem) in grp.gems.iter().enumerate() {
+                if !gem.enabled || gem.id.is_empty() {
+                    continue;
+                }
+                if g_idx + 1 == opts.group_index && opts.replace_gem_index == Some(gem_i + 1) {
+                    continue;
+                }
+                global_lineage_ids.insert(gem.id.as_str());
+            }
+        }
+    }
+    let mut skipped_existing_or_family_count = scan.skipped_existing_or_family_count;
+
     let filter_ids: Option<BTreeSet<String>> = opts
         .candidate_support_ids
         .as_ref()
@@ -557,6 +587,13 @@ pub fn rank_supports(
         .compatible
         .into_iter()
         .filter(|c| {
+            if opts.skip_same_family
+                && c.is_lineage
+                && global_lineage_ids.contains(c.gem_id.as_str())
+            {
+                skipped_existing_or_family_count += 1;
+                return false;
+            }
             if let Some(ref allowed) = filter_ids
                 && !allowed.contains(&c.gem_id)
             {
@@ -607,18 +644,16 @@ pub fn rank_supports(
         include_minion_outputs: Some(include_minion),
         include_requirement_warnings: Some(false),
     };
-    let (mut rankings, skipped_errors) = evaluate_support_candidates_batched(
-        sup,
-        keys,
-        &base_xml,
-        &candidates,
+    let eval_ctx = SupportEvalContext {
         base_snap,
         weapon_set,
         target_gem_index,
         needs_full_dps,
         opts,
-        &delta_opts,
-    )?;
+        delta_opts: &delta_opts,
+    };
+    let (mut rankings, skipped_errors) =
+        evaluate_support_candidates_batched(sup, keys, &candidates, &eval_ctx)?;
 
     let evaluated_count = rankings.len();
 
@@ -648,7 +683,7 @@ pub fn rank_supports(
         total_supports_in_db: scan.total_supports_in_db,
         compatible_count,
         evaluated_count,
-        skipped_existing_or_family_count: scan.skipped_existing_or_family_count,
+        skipped_existing_or_family_count,
         skipped_incompatible_count: scan.skipped_incompatible_count,
         skipped_errors,
         baseline_full_dps: base_snap.full_dps,
@@ -681,125 +716,7 @@ fn resolve_skill_entity_json(db: &IndexDb, skill_id: &str) -> Result<Option<Json
     .transpose()
 }
 
-fn load_all_supports_from_db(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
-    let mut coverage_by_id: BTreeMap<String, Vec<CoverageRow>> = BTreeMap::new();
-    {
-        let mut stmt = db.connection().prepare(
-            "SELECT kind, id, scope, line, status FROM coverage \
-             WHERE kind = 'support' AND scope = '' \
-             ORDER BY rowid",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(CoverageRow {
-                kind: r.get(0)?,
-                id: r.get(1)?,
-                scope: r.get(2)?,
-                line: r.get(3)?,
-                status: r.get(4)?,
-            })
-        })?;
-        for row in rows {
-            let cov = row?;
-            coverage_by_id.entry(cov.id.clone()).or_default().push(cov);
-        }
-    }
-
-    let mut stmt = db.connection().prepare(
-        "SELECT id, name, json FROM entities WHERE kind = 'support' AND scope = '' ORDER BY id ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-
-    let mut out: Vec<SupportCandidate> = Vec::new();
-    for row in rows {
-        let (gem_id, name, json_str) = row?;
-        let val: JsonValue = serde_json::from_str(&json_str)
-            .with_context(|| format!("invalid JSON payload for support '{gem_id}'"))?;
-        let Some(obj) = val.as_object() else {
-            continue;
-        };
-
-        let pob_id = obj
-            .get("pob_id")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_string();
-        let variant_id = obj
-            .get("variant_id")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-
-        let gem_families = extract_gem_families(obj.get("gem_family"));
-        let tier = obj.get("tier").and_then(JsonValue::as_f64);
-        let natural_max_level = obj
-            .get("natural_max_level")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(1) as u32;
-        let require_skill_types = extract_string_array(obj.get("require_skill_types"));
-        let exclude_skill_types = extract_string_array(obj.get("exclude_skill_types"));
-        let add_skill_types = extract_string_array(obj.get("add_skill_types"));
-        let ignore_minion_types = obj
-            .get("ignore_minion_types")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let support_gems_only = obj
-            .get("support_gems_only")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let is_trigger = obj
-            .get("is_trigger")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let description = obj
-            .get("description")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-
-        let cov_rows = coverage_by_id
-            .get(&gem_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let (coverage_status, _counts) = summarize_coverage(cov_rows);
-        let index_unsupported_lines: Vec<String> = cov_rows
-            .iter()
-            .filter(|c| c.status != "full")
-            .map(|c| c.line.clone())
-            .collect();
-
-        let conditional_lines = collect_support_conditional_lines(obj, description);
-        let conditional_padding = !conditional_lines.is_empty();
-
-        out.push(SupportCandidate {
-            gem_id,
-            pob_id,
-            variant_id,
-            name,
-            gem_families,
-            tier,
-            natural_max_level,
-            require_skill_types,
-            exclude_skill_types,
-            add_skill_types,
-            ignore_minion_types,
-            support_gems_only,
-            is_trigger,
-            conditional_padding,
-            conditional_lines,
-            coverage_status,
-            index_unsupported_lines,
-        });
-    }
-
-    Ok(out)
-}
-
-fn extract_gem_families(val: Option<&JsonValue>) -> Vec<String> {
+pub(crate) fn extract_gem_families(val: Option<&JsonValue>) -> Vec<String> {
     match val {
         Some(JsonValue::String(s)) => s
             .split(',')
@@ -818,7 +735,7 @@ fn extract_gem_families(val: Option<&JsonValue>) -> Vec<String> {
     }
 }
 
-fn extract_string_array(val: Option<&JsonValue>) -> Vec<String> {
+pub(crate) fn extract_string_array(val: Option<&JsonValue>) -> Vec<String> {
     val.and_then(JsonValue::as_array)
         .map(|arr| {
             arr.iter()
@@ -829,7 +746,7 @@ fn extract_string_array(val: Option<&JsonValue>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn collect_support_conditional_lines(
+pub(crate) fn collect_support_conditional_lines(
     obj: &serde_json::Map<String, JsonValue>,
     description: &str,
 ) -> Vec<String> {
@@ -904,10 +821,21 @@ pub fn is_conditional_support_text(line: &str) -> bool {
         "after spending",
         "if your hits",
         "consume a",
-        "consumes a",
+        "consumes",
         "if enemy",
         "if target",
         "if the target",
+        "while you have",
+        "combo",
+        "glory",
+        "rage",
+        "infusion",
+        "parried",
+        "armour broken",
+        "fully broken",
+        "pinned",
+        "electrocute",
+        "culling strike",
     ];
     PATTERNS.iter().any(|pat| lower.contains(pat))
 }

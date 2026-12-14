@@ -263,7 +263,7 @@ export function mountCompanionControls({
           : `<span class="badge badge-good">Up to Date</span>`;
     const pobLine = `PoB2 ${formatShortSha(up.current_pob2_rev)}${up.remote_pob2_rev ? ` → ${formatShortSha(up.remote_pob2_rev)}` : ''}`;
     const treeLine = `Tree ${formatShortSha(up.current_skilltree_rev)}${up.remote_skilltree_rev ? ` → ${formatShortSha(up.remote_skilltree_rev)}` : ''}`;
-    const html = `<div class="card-header-row"><span class="companion-row-title">PoB2 Upstream Updates</span>${badgeHtml}</div><div class="companion-upstream-revs mono small-code"><span>${escapeHtml(pobLine)}</span><span>${escapeHtml(treeLine)}</span></div>${up.last_error ? `<div class="alert alert-bad">${escapeHtml(up.last_error)}</div>` : ''}${renderUpstreamQualificationHtml(up.qualification_report)}<div class="companion-upstream-actions"><button type="button" class="btn btn-sm" data-upstream-check ${busy || !isLive ? 'disabled' : ''}>${up.checking ? 'Checking...' : 'Check Impact'}</button><button type="button" class="btn btn-sm ${up.update_available ? 'btn-gold' : 'btn-primary'}" data-upstream-apply ${busy || !isLive ? 'disabled' : ''}>${up.applying ? 'Applying...' : 'Apply & Reload'}</button></div>`;
+    const html = `<div class="card-header-row"><span class="companion-row-title">PoB2 Upstream Updates</span>${badgeHtml}</div><div class="companion-upstream-revs mono small-code"><span>${escapeHtml(pobLine)}</span><span>${escapeHtml(treeLine)}</span></div>${up.last_error ? `<div class="alert alert-bad">${escapeHtml(up.last_error)}</div>` : ''}${renderUpstreamQualificationHtml(up.qualification_report, getActiveSlug?.() || '')}<div class="companion-upstream-actions"><button type="button" class="btn btn-sm" data-upstream-check ${busy || !isLive ? 'disabled' : ''}>${up.checking ? 'Checking...' : 'Check Impact'}</button><button type="button" class="btn btn-sm ${up.update_available ? 'btn-gold' : 'btn-primary'}" data-upstream-apply ${busy || !isLive ? 'disabled' : ''}>${up.applying ? 'Applying...' : 'Apply & Reload'}</button></div>`;
     if (html !== lastUpstreamHtml) { upstreamCard.innerHTML = html; lastUpstreamHtml = html; }
   }
 
@@ -379,8 +379,10 @@ export function wireCompanionWorkbench({
           showToast(`Level Up: ${payload?.character_name || payload?.slug} Lv ${payload?.level}${msNote}`, 'good');
           try {
             appState.charactersResp = await api.listCharacters();
-            if (payload?.slug && payload.slug === appState.activeSlug) await loadOverviewOnly({ preserveCamera: true, force: true });
-            else syncAllPanels({ preserveCamera: true, updateSkillsPanel: false });
+            if (payload?.slug && payload.slug === appState.activeSlug) {
+              if (payload.current_milestone) appState.milestone = payload.current_milestone;
+              await loadOverviewOnly({ preserveCamera: true, force: true });
+            } else syncAllPanels({ preserveCamera: true, updateSkillsPanel: false });
           } catch {}
         } else if (eventName === 'player_slain') {
           copilotPanel.setPendingDeath?.(payload);

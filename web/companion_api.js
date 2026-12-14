@@ -164,7 +164,7 @@ export function formatPendingDeathToast(pendingDeath) {
   return `${verb}${name} — ${actionSuffix}`;
 }
 
-export function summarizeUpstreamQualification(report) {
+export function summarizeUpstreamQualification(report, activeSlug = '') {
   if (!report || typeof report !== 'object') return null;
   const coverageChanges = [];
   const cov = report.coverage_delta || {};
@@ -180,8 +180,8 @@ export function summarizeUpstreamQualification(report) {
   }
   const rawChars = Array.isArray(report.live_characters) ? report.live_characters : [];
   const orderedChars = [...rawChars].sort((a, b) => {
-    if (a?.slug === 'sorc-varashta' && b?.slug !== 'sorc-varashta') return -1;
-    if (b?.slug === 'sorc-varashta' && a?.slug !== 'sorc-varashta') return 1;
+    if (activeSlug && a?.slug === activeSlug && b?.slug !== activeSlug) return -1;
+    if (activeSlug && b?.slug === activeSlug && a?.slug !== activeSlug) return 1;
     return String(a?.slug || '').localeCompare(String(b?.slug || ''));
   });
   const characters = orderedChars.map((item) => {
@@ -225,8 +225,8 @@ export function formatAutoInstallSummary(last) {
   return 'Exports to Windows BuildPlanner on tree save';
 }
 
-export function renderUpstreamQualificationHtml(report) {
-  const sum = summarizeUpstreamQualification(report);
+export function renderUpstreamQualificationHtml(report, activeSlug = '') {
+  const sum = summarizeUpstreamQualification(report, activeSlug);
   if (!sum) return '';
   const gate = (label, ok) => `<span class="badge badge-${ok ? 'good' : 'bad'}">${label}: ${ok ? 'OK' : 'FAIL'}</span>`;
   const covHtml = sum.coverageChanges.length

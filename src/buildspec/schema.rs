@@ -456,6 +456,13 @@ pub struct AttributeOverrides {
     pub dex: Vec<u32>,
     #[serde(default)]
     pub int: Vec<u32>,
+    /// Alternate attribute node choices (e.g. Pathfinder `Traveller's Wisdom` `<other id="..." dn="..."/>`).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "u32_map_serde"
+    )]
+    pub other: BTreeMap<u32, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -640,6 +647,13 @@ pub struct ItemSpec {
     /// Tag for Pass 3 starter-gear gate (`docs/SPEC.md` §6.6).
     #[serde(default, skip_serializing_if = "is_false")]
     pub build_enabler: bool,
+    /// Optional PoB2 `<ModRange id="..." range="..."/>` roll overrides preserved across XML round-trips.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "u32_map_serde"
+    )]
+    pub mod_ranges: BTreeMap<u32, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -874,61 +888,41 @@ impl BuildSpec {
             if let Some(ws2) = tree.weapon_set_2 {
                 self.tree.weapon_set_2 = ws2;
             }
-            if let Some(ws3) = tree.weapon_set_3 {
-                self.tree.weapon_set_3 = ws3;
+            assign_opt(&mut self.tree.weapon_set_3, tree.weapon_set_3);
+            assign_opt(&mut self.tree.attributes, tree.attributes);
+            if let Some(v) = tree.variants {
+                merge_override_map(&mut self.tree.variants, v);
             }
-            if let Some(attributes) = tree.attributes {
-                self.tree.attributes = attributes;
+            if let Some(j) = tree.jewels {
+                merge_override_map(&mut self.tree.jewels, j);
             }
-            if let Some(variants) = tree.variants {
-                merge_override_map(&mut self.tree.variants, variants);
-            }
-            if let Some(jewels) = tree.jewels {
-                merge_override_map(&mut self.tree.jewels, jewels);
-            }
-            if let Some(required) = tree.required {
-                self.tree.required = required;
-            }
-            if let Some(allocation_order) = tree.allocation_order {
-                self.tree.allocation_order = allocation_order;
-            }
-            if let Some(mastery_effects) = tree.mastery_effects {
-                merge_override_map(&mut self.tree.mastery_effects, mastery_effects);
+            assign_opt(&mut self.tree.required, tree.required);
+            assign_opt(&mut self.tree.allocation_order, tree.allocation_order);
+            if let Some(m) = tree.mastery_effects {
+                merge_override_map(&mut self.tree.mastery_effects, m);
             }
         }
-        if let Some(skills) = ov.skills {
-            self.skills = skills;
-        }
-        if let Some(items) = ov.items {
-            self.items = items;
-        }
+        assign_opt(&mut self.skills, ov.skills);
+        assign_opt(&mut self.items, ov.items);
         if let Some(runes) = ov.runes {
             merge_override_map(&mut self.runes, runes);
         }
-        if let Some(starter_gear) = ov.starter_gear {
-            self.starter_gear = starter_gear;
-        }
-        if let Some(objective) = ov.objective {
-            self.objective = objective;
-        }
-        if let Some(answers) = ov.answers {
-            self.answers = answers;
-        }
+        assign_opt(&mut self.starter_gear, ov.starter_gear);
+        assign_opt(&mut self.objective, ov.objective);
+        assign_opt(&mut self.answers, ov.answers);
         if let Some(config) = ov.config {
             merge_override_map(&mut self.config, config);
         }
-        if let Some(custom_modifier_blocks) = ov.custom_modifier_blocks {
-            self.custom_modifier_blocks = custom_modifier_blocks;
-        }
-        if let Some(spectres) = ov.spectres {
-            self.spectres = spectres;
-        }
-        if let Some(beast_companions) = ov.beast_companions {
-            self.beast_companions = beast_companions;
-        }
-        if let Some(uptime_claims) = ov.uptime_claims {
-            self.uptime_claims = uptime_claims;
-        }
+        assign_opt(&mut self.custom_modifier_blocks, ov.custom_modifier_blocks);
+        assign_opt(&mut self.spectres, ov.spectres);
+        assign_opt(&mut self.beast_companions, ov.beast_companions);
+        assign_opt(&mut self.uptime_claims, ov.uptime_claims);
+    }
+}
+
+fn assign_opt<T>(dst: &mut T, src: Option<T>) {
+    if let Some(val) = src {
+        *dst = val;
     }
 }
 
@@ -972,35 +966,27 @@ fn merge_override_map<K: Ord, V>(target: &mut BTreeMap<K, V>, incoming: BTreeMap
 fn default_profile() -> String {
     "balanced".to_string()
 }
-
 fn default_custom_mod_title() -> String {
     "Default".to_string()
 }
-
 fn default_true() -> bool {
     true
 }
-
 fn is_true(value: &bool) -> bool {
     *value
 }
-
 fn is_false(value: &bool) -> bool {
     !*value
 }
-
 fn is_zero_i32(value: &i32) -> bool {
     *value == 0
 }
-
 fn default_one() -> u32 {
     1
 }
-
 fn default_weapon_set() -> u8 {
     1
 }
-
 fn default_all_weapon_sets() -> Vec<u8> {
     vec![1, 2, 3]
 }

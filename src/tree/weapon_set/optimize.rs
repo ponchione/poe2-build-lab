@@ -221,7 +221,7 @@ pub fn optimize_weapon_set_split_with_db(
     let mut tier_c_retried_this_round = false;
 
     let effective_max_rounds = if opts.max_rounds >= 6 {
-        opts.max_rounds.saturating_add(32)
+        opts.max_rounds.saturating_add(16)
     } else {
         opts.max_rounds
     };
@@ -264,49 +264,51 @@ pub fn optimize_weapon_set_split_with_db(
             &tier_c_blocked_expand_targets,
         )?;
 
-        let BranchRemovalEval {
-            pure_moves,
-            clean_branches,
-            remove_snaps,
-        } = evaluate_set0_branch_removals(
-            sup,
-            &env,
-            &state.spec,
-            &grants,
-            &state.legality.budget,
-            &ws_groups,
-            &state.snapshots,
-        )?;
-        candidates.extend(pure_moves);
-
-        let paired_cands = collect_paired_split_candidates(
-            sup,
-            &env,
-            &state.spec,
-            &grants,
-            &state.legality.budget,
-            &ws_groups,
-            &state.snapshots,
-            &clean_branches,
-            &remove_snaps,
-            &mut deprioritized_expand_targets,
-        )?;
-        candidates.extend(paired_cands);
-
         if candidates.is_empty() {
-            let dual_cands = collect_dual_split_candidates(
+            let BranchRemovalEval {
+                pure_moves,
+                clean_branches,
+                remove_snaps,
+            } = evaluate_set0_branch_removals(
                 sup,
                 &env,
                 &state.spec,
+                &grants,
+                &state.legality.budget,
+                &ws_groups,
+                &state.snapshots,
+            )?;
+            candidates.extend(pure_moves);
+
+            let paired_cands = collect_paired_split_candidates(
+                sup,
+                &env,
+                &state.spec,
+                &grants,
                 &state.legality.budget,
                 &ws_groups,
                 &state.snapshots,
                 &clean_branches,
                 &remove_snaps,
-                can_refill_later,
-                state.consecutive_dual_splits_without_expand,
+                &mut deprioritized_expand_targets,
             )?;
-            candidates.extend(dual_cands);
+            candidates.extend(paired_cands);
+
+            if candidates.is_empty() {
+                let dual_cands = collect_dual_split_candidates(
+                    sup,
+                    &env,
+                    &state.spec,
+                    &state.legality.budget,
+                    &ws_groups,
+                    &state.snapshots,
+                    &clean_branches,
+                    &remove_snaps,
+                    can_refill_later,
+                    state.consecutive_dual_splits_without_expand,
+                )?;
+                candidates.extend(dual_cands);
+            }
         }
 
         if !can_refill_later {

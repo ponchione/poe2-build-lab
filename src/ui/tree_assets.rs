@@ -11,9 +11,10 @@ use crate::config::WorkspacePaths;
 use crate::tree::PassiveGraph;
 
 #[path = "tree_assets_raw.rs"]
-mod raw;
+pub(super) mod raw;
 
-use self::raw::{RawClassEntry, RawGeometryNode, RawSkilltreeExport};
+pub(crate) use self::raw::RawSkilltreeExport;
+use self::raw::{RawClassEntry, RawGeometryNode};
 
 /// Core WebP/JSON sprite atlases required to render the official PoE 2 passive skill tree.
 pub const CORE_TREE_ATLASES: &[&str] = &[
@@ -108,11 +109,16 @@ pub(crate) struct TreeVisualCatalog {
 }
 
 impl TreeVisualCatalog {
-    /// Parse connections, node/override icons, cluster medallions, and background plates from
-    /// raw `vendor/poe2-skilltree-export/data.json` bytes.
-    pub(crate) fn from_data_json_bytes(bytes: &[u8], graph: &PassiveGraph) -> Result<Self> {
-        let raw: RawSkilltreeExport = serde_json::from_slice(bytes)?;
+    pub(crate) fn parse_raw(bytes: &[u8]) -> Result<RawSkilltreeExport> {
+        Ok(serde_json::from_slice(bytes)?)
+    }
 
+    pub(crate) fn from_data_json_bytes(bytes: &[u8], graph: &PassiveGraph) -> Result<Self> {
+        let raw = Self::parse_raw(bytes)?;
+        Ok(Self::from_raw(&raw, graph))
+    }
+
+    pub(crate) fn from_raw(raw: &RawSkilltreeExport, graph: &PassiveGraph) -> Self {
         let mut connections_by_pair: HashMap<(u32, u32), RawEdgeConnection> = HashMap::new();
         let mut node_icons = HashMap::new();
         let mut node_groups = HashMap::new();
@@ -172,7 +178,7 @@ impl TreeVisualCatalog {
 
         let (class_atlases, ascendancy_plates) =
             build_class_and_ascendancy_plates(&raw.classes, graph);
-        Ok(Self {
+        Self {
             connections_by_pair,
             node_icons,
             node_groups,
@@ -180,7 +186,7 @@ impl TreeVisualCatalog {
             decorations,
             ascendancy_plates,
             class_atlases,
-        })
+        }
     }
 
     /// Resolve a node's icon path after applying class and ascendancy `overridePairs`.

@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 
 use crate::config::WorkspacePaths;
 
+pub use delta::{EquippedWeaponSummary, WeaponFlagState};
 pub use protocol::{
     AppliedPassive, AppliedStateReport, AttributeChoice, ConfigValue, CoverageReport,
     DebugFaultKind, DeltaBatchResponse, DeltaNodeAdd, DeltaOverride, DeltaRequestOptions,

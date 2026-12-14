@@ -235,12 +235,32 @@ pub(super) fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 
 pub(super) fn line_matches_any_term(lower: &str, terms: &[String]) -> bool {
     terms.iter().any(|t| {
-        if t.len() <= 3 {
-            contains_word_prefix(lower, t)
+        let term = t.as_str();
+        if matches!(term, "pin" | "ward" | "mark") {
+            contains_word_exact(lower, term)
+        } else if term.contains(' ') {
+            contains_phrase_at_word_start(lower, term)
         } else {
-            lower.contains(t.as_str())
+            contains_word_prefix(lower, term)
         }
     })
+}
+
+fn contains_phrase_at_word_start(haystack: &str, phrase: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(phrase) {
+        let idx = start + rel;
+        let left_ok = idx == 0
+            || !haystack[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        if left_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 fn contains_word_prefix(haystack: &str, prefix: &str) -> bool {

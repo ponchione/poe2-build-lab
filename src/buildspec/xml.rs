@@ -24,7 +24,9 @@ use super::xml_fmt::{
     sorted_dedup_owned_u32, sorted_dedup_u32,
 };
 use super::xml_skills::{
-    apply_minion_skill_map_attrs, apply_stat_set_attrs, parse_gem_attrs, parse_skill_attrs,
+    apply_attribute_other_attrs, apply_item_mod_range_attrs, apply_minion_skill_map_attrs,
+    apply_stat_set_attrs, filter_generated_skills_remapping_main, parse_gem_attrs,
+    parse_skill_attrs,
 };
 
 const TARGET_VERSION: &str = "0_1";
@@ -321,9 +323,26 @@ pub fn buildspec_to_xml_with_options(
             attr_el.push_attribute(("strNodes", str_csv.as_str()));
             attr_el.push_attribute(("dexNodes", dex_csv.as_str()));
             attr_el.push_attribute(("intNodes", int_csv.as_str()));
-            writer
-                .write_event(Event::Empty(attr_el))
-                .map_err(xml_write_err)?;
+            if spec.tree.attributes.other.is_empty() {
+                writer
+                    .write_event(Event::Empty(attr_el))
+                    .map_err(xml_write_err)?;
+            } else {
+                writer
+                    .write_event(Event::Start(attr_el))
+                    .map_err(xml_write_err)?;
+                for (&nid, dn) in &spec.tree.attributes.other {
+                    let mut o_el = BytesStart::new("other");
+                    o_el.push_attribute(("id", ib.fmt_u32(nid)));
+                    o_el.push_attribute(("dn", dn.as_str()));
+                    writer
+                        .write_event(Event::Empty(o_el))
+                        .map_err(xml_write_err)?;
+                }
+                writer
+                    .write_event(Event::End(BytesEnd::new("AttributeOverride")))
+                    .map_err(xml_write_err)?;
+            }
         }
         writer
             .write_event(Event::End(BytesEnd::new("Overrides")))
@@ -436,7 +455,9 @@ pub fn buildspec_to_xml_with_options(
                 item_el.push_attribute(("variant", ib.fmt_u32(v)));
             }
             for (alt_idx, &alt_val) in item.variant_alts.iter().take(ALT_ATTRS.len()).enumerate() {
-                item_el.push_attribute((ALT_ATTRS[alt_idx], ib.fmt_u32(alt_val)));
+                if alt_val > 0 {
+                    item_el.push_attribute((ALT_ATTRS[alt_idx], ib.fmt_u32(alt_val)));
+                }
             }
             writer
                 .write_event(Event::Start(item_el))
@@ -446,6 +467,14 @@ pub fn buildspec_to_xml_with_options(
             writer
                 .write_event(Event::Text(BytesText::new(&text_buf)))
                 .map_err(xml_write_err)?;
+            for (&mod_id, range_str) in &item.mod_ranges {
+                let mut mr_el = BytesStart::new("ModRange");
+                mr_el.push_attribute(("id", ib.fmt_u32(mod_id)));
+                mr_el.push_attribute(("range", range_str.as_str()));
+                writer
+                    .write_event(Event::Empty(mr_el))
+                    .map_err(xml_write_err)?;
+            }
             writer
                 .write_event(Event::End(BytesEnd::new("Item")))
                 .map_err(xml_write_err)?;
@@ -754,10 +783,10 @@ fn build_effective_config<'a>(
 
     if apply_uptime_claims {
         for claim in &spec.uptime_claims {
-            map.insert(
-                claim.var.as_str(),
-                EffectiveConfigVal::from_config_value(&claim.value),
-            );
+            let var = claim.var.as_str();
+            if !var.starts_with("Flask ") && !var.starts_with("Charm ") {
+                map.insert(var, EffectiveConfigVal::from_config_value(&claim.value));
+            }
         }
     }
 
@@ -787,6 +816,7 @@ enum Section {
     Spec,
     SpecSockets,
     SpecOverrides,
+    SpecAttributeOverride,
     Skills,
     SkillSet,
     Skill,
@@ -923,6 +953,12 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                             if let Some(spec) = cur_spec.as_mut() {
                                 apply_attribute_override_attrs(e, &reader, spec)?;
                             }
+                            Section::SpecAttributeOverride
+                        }
+                        (Some(Section::SpecAttributeOverride), "other") => {
+                            if let Some(spec) = cur_spec.as_mut() {
+                                apply_attribute_other_attrs(e, &reader, spec)?;
+                            }
                             Section::Ignored
                         }
                         (Some(Section::SpecOverrides), "VariantOverride") => {
@@ -1015,6 +1051,12 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                             cur_item = Some(parse_item_attrs(e, &reader)?);
                             cur_item_text.clear();
                             Section::Item
+                        }
+                        (Some(Section::Item), "ModRange") => {
+                            if let Some(item) = cur_item.as_mut() {
+                                apply_item_mod_range_attrs(e, &reader, item)?;
+                            }
+                            Section::Ignored
                         }
                         (Some(Section::Items), "ItemSet") => {
                             cur_item_set = Some(parse_item_set_attrs(e, &reader)?);
@@ -1272,17 +1314,16 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
     });
     let ws0 = sorted_dedup_owned_u32(active_spec.all_nodes);
 
-    let mut skills: Vec<SkillGroup> =
+    let raw_skills: Vec<SkillGroup> =
         if let Some(pos) = skill_sets.iter().position(|s| s.id == active_skill_set_id) {
             skill_sets.swap_remove(pos).skills
         } else if !skill_sets.is_empty() {
             skill_sets.swap_remove(0).skills
         } else {
             legacy_skills
-        }
-        .into_iter()
-        .filter(|group| !is_unmodified_generated_skill_group(group))
-        .collect();
+        };
+    let (mut skills, remapped_main_socket_group) =
+        filter_generated_skills_remapping_main(raw_skills, build_main_socket_group.max(1));
 
     let active_item_set =
         if let Some(pos) = item_sets.iter().position(|s| s.id == active_item_set_id) {
@@ -1319,23 +1360,11 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
             variant: item.variant,
             variant_alts: item.variant_alts,
             build_enabler: false,
+            mod_ranges: item.mod_ranges,
         });
     }
 
-    for group in &mut skills {
-        if let Some(ref src) = group.source
-            && let Some(rest) = src.strip_prefix("Item:")
-            && let Some((id_str, suffix)) = rest.split_once(':')
-            && let Ok(old_id) = id_str.parse::<u32>()
-            && let Some(&idx) = id_to_index.get(&old_id)
-        {
-            let new_id = (idx + 1) as u32;
-            if new_id != old_id {
-                group.source = Some(format!("Item:{new_id}:{suffix}"));
-            }
-        }
-    }
-
+    let mut slot_item_index: HashMap<(u32, String), usize> = HashMap::new();
     let mut dup_counter = 0usize;
     for slot in active_item_set.slots {
         if slot.item_id == 0 {
@@ -1343,6 +1372,7 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
         }
         if let Some(&idx) = id_to_index.get(&slot.item_id) {
             if items[idx].slot.is_none() {
+                slot_item_index.insert((slot.item_id, slot.name.clone()), idx);
                 items[idx].slot = Some(slot.name);
                 items[idx].active = slot.active;
                 items[idx].note = slot.note;
@@ -1350,10 +1380,31 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                 dup_counter += 1;
                 let mut cloned = items[idx].clone();
                 cloned.key = format!("item-{}-dup-{dup_counter}", slot.item_id);
+                let new_idx = items.len();
+                slot_item_index.insert((slot.item_id, slot.name.clone()), new_idx);
                 cloned.slot = Some(slot.name);
                 cloned.active = slot.active;
                 cloned.note = slot.note;
                 items.push(cloned);
+            }
+        }
+    }
+
+    for group in &mut skills {
+        if let Some(ref src) = group.source
+            && let Some(rest) = src.strip_prefix("Item:")
+            && let Some((id_str, suffix)) = rest.split_once(':')
+            && let Ok(old_id) = id_str.parse::<u32>()
+        {
+            let target_idx = slot_item_index
+                .get(&(old_id, suffix.to_string()))
+                .or_else(|| id_to_index.get(&old_id))
+                .copied();
+            if let Some(idx) = target_idx {
+                let new_id = (idx + 1) as u32;
+                if new_id != old_id {
+                    group.source = Some(format!("Item:{new_id}:{suffix}"));
+                }
             }
         }
     }
@@ -1367,14 +1418,12 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
         }
     }
 
-    let (config, custom_modifier_blocks) = if let Some(pos) = config_sets
-        .iter()
-        .position(|s| s.id == active_config_set_id)
-    {
+    let (config, custom_modifier_blocks) = if !config_sets.is_empty() {
+        let pos = config_sets
+            .iter()
+            .position(|s| s.id == active_config_set_id)
+            .unwrap_or(0);
         let active_cfg = config_sets.swap_remove(pos);
-        (active_cfg.inputs, active_cfg.custom_modifier_blocks)
-    } else if !config_sets.is_empty() {
-        let active_cfg = config_sets.swap_remove(0);
         (active_cfg.inputs, active_cfg.custom_modifier_blocks)
     } else {
         (legacy_inputs, legacy_custom_mod_blocks)
@@ -1386,7 +1435,7 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
             class: class_name,
             ascendancy,
             level: build_level.clamp(1, 100),
-            main_socket_group: build_main_socket_group.max(1),
+            main_socket_group: remapped_main_socket_group.max(1),
             weapon_set,
         },
         tree: TreeSpec {
@@ -1398,6 +1447,7 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                 str: sorted_dedup_owned_u32(active_spec.str_nodes),
                 dex: sorted_dedup_owned_u32(active_spec.dex_nodes),
                 int: sorted_dedup_owned_u32(active_spec.int_nodes),
+                other: active_spec.other_attrs,
             },
             variants: active_spec.variants,
             jewels,
@@ -1421,55 +1471,4 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
 
 fn xml_write_err(err: std::io::Error) -> BuildSpecError {
     BuildSpecError::XmlWrite(err.to_string())
-}
-
-fn gem_has_user_overrides(gem: &GemSpec) -> bool {
-    !gem.enabled
-        || !gem.enable_global1
-        || gem.count.is_some()
-        || gem.skill_part.is_some()
-        || gem.skill_part_calcs.is_some()
-        || gem.skill_stage_count.is_some()
-        || gem.skill_stage_count_calcs.is_some()
-        || gem.skill_mine_count.is_some()
-        || gem.skill_mine_count_calcs.is_some()
-        || gem.skill_minion.is_some()
-        || gem.skill_minion_calcs.is_some()
-        || gem.skill_minion_item_set.is_some()
-        || gem.skill_minion_item_set_calcs.is_some()
-        || gem.skill_minion_skill.is_some()
-        || gem.skill_minion_skill_calcs.is_some()
-        || gem.corrupted
-        || gem.corrupt_level != 0
-        || !gem.stat_set.is_empty()
-        || !gem.stat_set_calcs.is_empty()
-        || !gem.minion_skill_stat_set_lookup.is_empty()
-        || !gem.minion_skill_stat_set_lookup_calcs.is_empty()
-        || gem.note.is_some()
-}
-
-fn is_unmodified_generated_skill_group(group: &SkillGroup) -> bool {
-    let Some(ref source) = group.source else {
-        return false;
-    };
-    if source.is_empty() {
-        return false;
-    }
-    let expected_sets: &[u8] = match group.slot.as_deref() {
-        Some("Weapon 1" | "Weapon 2") => &[1],
-        Some("Weapon 1 Swap" | "Weapon 2 Swap") => &[2],
-        Some("Weapon 1 Set 3" | "Weapon 2 Set 3") => &[3],
-        _ => &[1, 2, 3],
-    };
-    group.gems.len() <= 1
-        && group
-            .gems
-            .first()
-            .is_none_or(|g| !gem_has_user_overrides(g))
-        && group.label.is_none()
-        && group.enabled
-        && !group.full_dps
-        && group.group_count.is_none_or(|c| c == 1)
-        && group.main_active_skill == 1
-        && group.sets.as_slice() == expected_sets
 }

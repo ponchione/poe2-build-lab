@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -60,7 +61,7 @@ pub(super) struct OptimizerWorkspace {
     pub(super) source: String,
     pub(super) input_format: InputFormat,
     pub(super) spec: BuildSpec,
-    pub(super) graph: PassiveGraph,
+    pub(super) graph: Arc<PassiveGraph>,
     pub(super) db: IndexDb,
     pub(super) keys: OutputKeyRegistry,
     pub(super) milestones: MilestonesFile,
@@ -75,7 +76,7 @@ impl OptimizerWorkspace {
         milestone_override: Option<&str>,
     ) -> Result<Self> {
         let (source, input_format, spec) = load_buildspec_input(input, milestone_override)?;
-        let graph = PassiveGraph::load_from_workspace(paths)?;
+        let graph = PassiveGraph::load_cached_from_workspace(paths)?;
         let db = open_index_db(paths)?;
         let keys = OutputKeyRegistry::load_from_workspace(paths)?;
         let milestones = MilestonesFile::load_from_workspace(paths)?;

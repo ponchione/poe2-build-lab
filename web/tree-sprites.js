@@ -124,7 +124,7 @@ export function createTreeSpriteStore({
   ImageCtor,
 } = {}) {
   const skillSpriteCache = new Map();
-  const circularTileCache = new Map();
+  const maskedAtlases = new Map();
   let spritesVersion = 0;
   let bgPattern = null;
   let bgPatternSource = null;
@@ -133,6 +133,36 @@ export function createTreeSpriteStore({
   let cachedBgW = 0;
   let cachedBgH = 0;
 
+  function buildMaskedAtlas(entry) {
+    if (typeof document === 'undefined' || !entry?.image || !entry?.frames) return null;
+    const w = entry.image.width || entry.image.naturalWidth || 0;
+    const h = entry.image.height || entry.image.naturalHeight || 0;
+    if (w <= 0 || h <= 0) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const mctx = canvas.getContext('2d');
+    if (!mctx) return null;
+    mctx.drawImage(entry.image, 0, 0);
+    mctx.beginPath();
+    for (const key of Object.keys(entry.frames)) {
+      const f = entry.frames[key]?.frame;
+      if (!f || f.w <= 0 || f.h <= 0) continue;
+      const cx = f.x + f.w * 0.5;
+      const cy = f.y + f.h * 0.5;
+      const r = Math.min(f.w, f.h) * 0.5;
+      mctx.moveTo(cx + r, cy);
+      mctx.arc(cx, cy, r, 0, Math.PI * 2);
+    }
+    mctx.globalCompositeOperation = 'destination-in';
+    mctx.fill();
+    mctx.globalCompositeOperation = 'destination-over';
+    mctx.fillStyle = '#0b1019';
+    mctx.fill();
+    mctx.globalCompositeOperation = 'source-over';
+    return canvas;
+  }
+
   const { atlases, ensureForGeometry } = createAtlasRegistry({
     isOffline,
     offlineAssets,
@@ -140,7 +170,11 @@ export function createTreeSpriteStore({
     fetchFn,
     ImageCtor,
     onReady: (name) => {
-      if (name === 'skills' || name === 'skills-disabled') skillSpriteCache.clear();
+      if (name === 'skills' || name === 'skills-disabled') {
+        skillSpriteCache.clear();
+        const masked = buildMaskedAtlas(atlases.get(name));
+        if (masked) maskedAtlases.set(name, masked);
+      }
       spritesVersion += 1;
       if (typeof onAssetReady === 'function') onAssetReady();
     },
@@ -157,30 +191,17 @@ export function createTreeSpriteStore({
       entry.spriteCache.set(frameKey, null);
       return null;
     }
-    const sprite = { image: entry.image, x: rect.x, y: rect.y, w: rect.w, h: rect.h, cacheKey: `${atlasName}\0${frameKey}` };
+    const sprite = {
+      image: entry.image,
+      atlasName,
+      x: rect.x,
+      y: rect.y,
+      w: rect.w,
+      h: rect.h,
+      cacheKey: `${atlasName}\0${frameKey}`,
+    };
     entry.spriteCache.set(frameKey, sprite);
     return sprite;
-  }
-
-  function getCircularIconTile(sprite) {
-    const cached = circularTileCache.get(sprite.cacheKey);
-    if (cached !== undefined) return cached;
-    if (typeof document === 'undefined') return null;
-    const size = Math.max(16, Math.round(Math.max(sprite.w, sprite.h)));
-    const tile = document.createElement('canvas');
-    tile.width = size;
-    tile.height = size;
-    const tctx = tile.getContext('2d');
-    if (!tctx) return null;
-    const r = size / 2;
-    tctx.beginPath();
-    tctx.arc(r, r, r, 0, Math.PI * 2);
-    tctx.clip();
-    tctx.fillStyle = '#0b1019';
-    tctx.fillRect(0, 0, size, size);
-    tctx.drawImage(sprite.image, sprite.x, sprite.y, sprite.w, sprite.h, 0, 0, size, size);
-    circularTileCache.set(sprite.cacheKey, tile);
-    return tile;
   }
 
   function getSkillSprite(node, iconPath, isActive) {
@@ -352,11 +373,14 @@ export function createTreeSpriteStore({
     const dimmedOracle = node.is_oracle && activeAscendancy !== 'Druid1' && !alloc.allocated;
     if (dimmedOracle) ctx.globalAlpha = 0.42;
     if (iconSprite && iconR > 0) {
-      const tile = getCircularIconTile(iconSprite);
-      if (tile) ctx.drawImage(tile, sx - iconR, sy - iconR, iconR * 2, iconR * 2);
-      else drawCircularClippedSprite(ctx, iconSprite, sx, sy, iconR);
+      const masked = maskedAtlases.get(iconSprite.atlasName);
+      if (masked) {
+        ctx.drawImage(masked, iconSprite.x, iconSprite.y, iconSprite.w, iconSprite.h, sx - iconR, sy - iconR, iconR * 2, iconR * 2);
+      } else {
+        drawCircularClippedSprite(ctx, iconSprite, sx, sy, iconR);
+      }
     }
-    if (node.kind === 'jewel' && alloc.allocated) {
+    if (node.kind === 'jewel' && alloc.allocated && alloc.socketedJewelKey) {
       const jewelSprite = getSprite('jewel', node.ascendancy_id ? 'jewel:JewelSocketActivePrismaticAlt' : 'jewel:JewelSocketActivePrismatic');
       if (jewelSprite) drawAtlasRect(ctx, jewelSprite, sx, sy, frameR * 0.72, frameR * 0.72);
     }

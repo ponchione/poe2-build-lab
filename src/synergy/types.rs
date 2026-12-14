@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::{CoverageOverallStatus, CoverageStatusCounts};
 
 use super::conflicts::UniqueEquipSlot;
+use super::extract::ActiveSkillEffectTypes;
 use super::ranking::EntityDedupKey;
 
 /// Options controlling `poe2lab synergy` (§6.11).
@@ -183,9 +184,10 @@ pub(super) struct CandidateRecord {
     pub(super) blocks_mechanic: bool,
     pub(super) dedup_key: EntityDedupKey,
     pub(super) unique_slot: Option<UniqueEquipSlot>,
-    pub(super) skill_types: BTreeSet<String>,
+    pub(super) active_effects: Vec<ActiveSkillEffectTypes>,
     pub(super) require_skill_types: Vec<String>,
     pub(super) exclude_skill_types: Vec<String>,
+    pub(super) ignore_minion_types: bool,
     pub(super) significant_tags: BTreeSet<String>,
     pub(super) domain_terms_mask: u64,
 }

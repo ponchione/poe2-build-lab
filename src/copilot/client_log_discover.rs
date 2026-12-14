@@ -11,7 +11,13 @@ const POE2_STEAM_CLIENT_REL: &str = "steamapps/common/Path of Exile 2/logs/Clien
 const FALLBACK_DRIVE_PATHS: &[&str] = &[
     "SteamLibrary/steamapps/common/Path of Exile 2/logs/Client.txt",
     "Program Files (x86)/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
+    "Program Files/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
     "Program Files (x86)/Grinding Gear Games/Path of Exile 2/logs/Client.txt",
+    "Program Files/Grinding Gear Games/Path of Exile 2/logs/Client.txt",
+];
+const FALLBACK_STEAM_VDFS: &[&str] = &[
+    "Program Files/Steam/steamapps/libraryfolders.vdf",
+    "Program Files (x86)/Steam/steamapps/libraryfolders.vdf",
 ];
 
 /// Parse Steam's `libraryfolders.vdf` content and return deduplicated WSL library root paths.
@@ -91,13 +97,30 @@ pub fn discover_client_txt_with(
     {
         return Some(found);
     }
-    ('c'..='z')
-        .map(|drive| mnt_root.join(drive.to_string()))
-        .filter(|drive_root| drive_root.is_dir())
-        .flat_map(|drive_root| {
-            FALLBACK_DRIVE_PATHS
-                .iter()
-                .map(move |rel| drive_root.join(rel))
-        })
-        .find(|candidate| candidate.is_file())
+    for drive in 'c'..='z' {
+        let drive_root = mnt_root.join(drive.to_string());
+        if !drive_root.is_dir() {
+            continue;
+        }
+        for rel_vdf in FALLBACK_STEAM_VDFS {
+            let cand_vdf = drive_root.join(rel_vdf);
+            if cand_vdf != vdf_path
+                && let Ok(vdf_content) = fs::read_to_string(&cand_vdf)
+                && let Some(found) = parse_steam_library_folders_vdf(&vdf_content)
+                    .into_iter()
+                    .map(|lib_root| lib_root.join(POE2_STEAM_CLIENT_REL))
+                    .find(|p| p.is_file())
+            {
+                return Some(found);
+            }
+        }
+        if let Some(found) = FALLBACK_DRIVE_PATHS
+            .iter()
+            .map(|rel| drive_root.join(rel))
+            .find(|candidate| candidate.is_file())
+        {
+            return Some(found);
+        }
+    }
+    None
 }

@@ -1,6 +1,8 @@
 pub mod export_index;
+mod export_index_load;
 pub mod query;
 mod query_extract;
+mod query_types;
 mod schema;
 pub mod skill_types;
 
@@ -20,7 +22,7 @@ pub use query::{
     QueryOptions, QueryResponse, ResolvedClassScope, UnlockConstraintInfo, UnlockRequirementNode,
     build_fts5_match_expr, normalize_entity_kind, summarize_coverage,
 };
-pub use schema::{SCHEMA_INDEXES_SQL, SCHEMA_TABLES_SQL, SCHEMA_VERSION, VALID_ENTITY_KINDS};
+pub use schema::*;
 pub use skill_types::{does_type_expression_match, matches_support_type_rules};
 
 pub fn default_db_path(paths: &WorkspacePaths) -> PathBuf {
@@ -144,7 +146,8 @@ impl IndexDb {
         let conn = Connection::open(path)
             .with_context(|| format!("failed to create temp index db {}", path.display()))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = OFF;\n\
+            "PRAGMA page_size = 8192;\n\
+             PRAGMA journal_mode = OFF;\n\
              PRAGMA synchronous = OFF;\n\
              PRAGMA locking_mode = EXCLUSIVE;\n\
              PRAGMA temp_store = MEMORY;\n\
@@ -167,10 +170,25 @@ impl IndexDb {
     /// secondary indexes exist, FTS5 is optimized, locking/journal modes are reset, and
     /// query statistics are up to date.
     pub fn finalize_for_rename(self) -> Result<()> {
+        let needs_cov_backfill: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coverage) \
+             AND NOT EXISTS(SELECT 1 FROM entities WHERE cov_full > 0 OR cov_partial > 0 OR cov_none > 0)",
+            [],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )?;
+        if needs_cov_backfill {
+            self.conn.execute_batch(
+                "UPDATE entities SET \
+                    cov_full = COALESCE((SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'full'), 0), \
+                    cov_partial = COALESCE((SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'partial'), 0), \
+                    cov_none = COALESCE((SELECT COUNT(*) FROM coverage c WHERE c.kind = entities.kind AND c.id = entities.id AND c.scope = entities.scope AND c.status = 'none'), 0);",
+            )?;
+        }
         self.create_secondary_indexes()?;
         self.conn
             .execute_batch(
                 "INSERT INTO search_fts(search_fts) VALUES('optimize');\n\
+                 ANALYZE;\n\
                  PRAGMA locking_mode = NORMAL;\n\
                  PRAGMA journal_mode = DELETE;\n\
                  PRAGMA optimize;\n",
@@ -332,86 +350,65 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("test.db");
         let db = IndexDb::create_fresh_for_ingest(&db_path).expect("create schema");
-
-        db.connection()
-            .execute(
-                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
-                params!["schema_version", SCHEMA_VERSION],
-            )
-            .expect("insert meta");
-
-        db.connection()
-            .execute(
-                "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    "gem",
-                    "Metadata/Items/Gem/SkillGemFireball",
-                    "Fireball",
-                    "",
-                    r#"{"name":"Fireball"}"#
-                ],
-            )
-            .expect("insert entity");
-
-        db.connection()
-            .execute(
-                "INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    "gem",
-                    "Metadata/Items/Gem/SkillGemFireball",
-                    "",
-                    "Fireball",
-                    "fire spell projectile",
-                    "Unleashes a ball of fire that explodes on impact"
-                ],
-            )
-            .expect("insert fts");
-
+        let conn = db.connection();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            params!["schema_version", SCHEMA_VERSION],
+        )
+        .expect("insert meta");
+        conn.execute(
+            "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                "gem",
+                "Metadata/Items/Gem/SkillGemFireball",
+                "Fireball",
+                "",
+                r#"{"name":"Fireball"}"#
+            ],
+        )
+        .expect("insert entity");
+        conn.execute(
+            "INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                "gem",
+                "Metadata/Items/Gem/SkillGemFireball",
+                "",
+                "Fireball",
+                "fire spell projectile",
+                "Unleashes a ball of fire that explodes on impact"
+            ],
+        )
+        .expect("insert fts");
         assert!(
-            db.connection()
-                .execute(
-                    "INSERT INTO passive_edges (from_id, to_id) VALUES (35653, 35653)",
-                    []
-                )
-                .is_err()
+            conn.execute(
+                "INSERT INTO passive_edges (from_id, to_id) VALUES (35653, 35653)",
+                []
+            )
+            .is_err()
         );
         assert!(
-            db.connection()
-                .execute(
-                    "INSERT INTO passive_edges (from_id, to_id) VALUES (200, 100)",
-                    []
-                )
-                .is_err()
-        );
-
-        db.connection()
-            .execute(
-                "INSERT INTO passive_edges (from_id, to_id) VALUES (100, 200)",
-                [],
+            conn.execute(
+                "INSERT INTO passive_edges (from_id, to_id) VALUES (200, 100)",
+                []
             )
-            .expect("insert valid edge");
-        db.connection()
-            .execute(
-                "INSERT INTO passive_edges (from_id, to_id) VALUES (50, 100)",
-                [],
-            )
-            .expect("insert valid edge 2");
-
-        assert!(
-            db.connection()
-                .execute(
-                    "INSERT INTO coverage (kind, id, scope, line, status) VALUES ('passive', '1', '', 'x', 'invalid')",
-                    []
-                )
-                .is_err()
+            .is_err()
         );
-
+        conn.execute(
+            "INSERT INTO passive_edges (from_id, to_id) VALUES (100, 200)",
+            [],
+        )
+        .expect("edge1");
+        conn.execute(
+            "INSERT INTO passive_edges (from_id, to_id) VALUES (50, 100)",
+            [],
+        )
+        .expect("edge2");
+        assert!(conn.execute("INSERT INTO coverage (kind, id, scope, line, status) VALUES ('passive', '1', '', 'x', 'invalid')", []).is_err());
         db.finalize_for_rename().expect("finalize");
 
         let ro = IndexDb::open_readonly(&db_path).expect("open readonly");
         assert_eq!(ro.passive_neighbors(100).expect("neighbors"), vec![50, 200]);
         assert_eq!(ro.passive_neighbors(200).expect("neighbors"), vec![100]);
-
         let hit: String = ro
             .connection()
             .query_row(
@@ -426,18 +423,16 @@ mod tests {
     #[test]
     fn open_readonly_validates_meta_schema_version() {
         let dir = tempdir().expect("tempdir");
-
         let missing_path = dir.path().join("missing_version.db");
-        let db_missing = IndexDb::create_fresh_for_ingest(&missing_path).expect("create db");
-        db_missing.finalize_for_rename().expect("finalize");
+        IndexDb::create_fresh_for_ingest(&missing_path)
+            .expect("create db")
+            .finalize_for_rename()
+            .expect("finalize");
         let err = IndexDb::open_readonly(&missing_path)
             .err()
-            .expect("missing schema_version must error")
+            .expect("missing")
             .to_string();
-        assert!(
-            err.contains("schema_version"),
-            "expected schema_version error, got: {err}"
-        );
+        assert!(err.contains("schema_version"), "got: {err}");
 
         let wrong_path = dir.path().join("wrong_version.db");
         let db_wrong = IndexDb::create_fresh_for_ingest(&wrong_path).expect("create db");
@@ -447,15 +442,15 @@ mod tests {
                 "INSERT INTO meta (key, value) VALUES ('schema_version', '999')",
                 [],
             )
-            .expect("insert wrong schema_version");
+            .expect("insert wrong");
         db_wrong.finalize_for_rename().expect("finalize");
         let err = IndexDb::open_readonly(&wrong_path)
             .err()
-            .expect("wrong schema_version must error")
+            .expect("wrong")
             .to_string();
         assert!(
             err.contains("999") && err.contains(SCHEMA_VERSION),
-            "expected mismatch details, got: {err}"
+            "got: {err}"
         );
     }
 }

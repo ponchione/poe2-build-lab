@@ -73,7 +73,12 @@ pub struct ClientLogRecentState {
 /// Infer a `profiles/milestones.toml` milestone slug from a PoE 2 `area_id` and `area_level`.
 pub fn infer_milestone_from_area(area_id: &str, area_level: u8) -> Option<&'static str> {
     let lower = area_id.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.starts_with("hideout") {
+    if lower.is_empty()
+        || lower.contains("hideout")
+        || lower.starts_with("worldmap")
+        || lower == "login"
+        || lower == "characterselect"
+    {
         return None;
     }
     if lower.starts_with("g1_") {
@@ -169,7 +174,10 @@ pub fn parse_client_log_line(line: &str) -> Option<ClientLogEvent> {
         });
     }
 
-    let character_name = chat_body.strip_suffix(" has been slain.")?.trim();
+    let character_name = chat_body
+        .strip_suffix(" has been slain.")
+        .or_else(|| chat_body.strip_suffix(" has committed suicide."))?
+        .trim();
     is_valid_character_token(character_name).then(|| ClientLogEvent::PlayerSlain {
         timestamp: timestamp.to_string(),
         character_name: character_name.to_string(),
@@ -301,7 +309,7 @@ pub fn read_recent_state(path: &Path, max_bytes: u64) -> Result<ClientLogRecentS
 pub struct ClientLogTailer {
     path: PathBuf,
     offset: u64,
-    partial_line: String,
+    pending_bytes: Vec<u8>,
     #[cfg(unix)]
     file_id: Option<(u64, u64)>,
 }
@@ -315,7 +323,7 @@ impl ClientLogTailer {
         Ok(Self {
             path,
             offset: meta.len(),
-            partial_line: String::new(),
+            pending_bytes: Vec::new(),
             #[cfg(unix)]
             file_id: Some((meta.dev(), meta.ino())),
         })
@@ -332,12 +340,37 @@ impl ClientLogTailer {
 
     fn reset_cursor(&mut self) {
         self.offset = 0;
-        self.partial_line.clear();
+        self.pending_bytes.clear();
     }
 
     /// Read any newly appended complete log lines since the previous poll, recovering cleanly
     /// if `Client.txt` was truncated or rotated in place.
     pub fn poll_events(&mut self) -> Result<Vec<ClientLogEvent>> {
+        let stat_meta = match fs::metadata(&self.path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.reset_cursor();
+                #[cfg(unix)]
+                {
+                    self.file_id = None;
+                }
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to stat Client.txt at {}", self.path.display())
+                });
+            }
+        };
+
+        #[cfg(unix)]
+        let stat_same_file = self.file_id == Some((stat_meta.dev(), stat_meta.ino()));
+        #[cfg(not(unix))]
+        let stat_same_file = true;
+        if stat_same_file && stat_meta.len() == self.offset {
+            return Ok(Vec::new());
+        }
+
         let mut file = match File::open(&self.path) {
             Ok(f) => f,
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -378,19 +411,23 @@ impl ClientLogTailer {
 
         file.seek(SeekFrom::Start(self.offset))
             .with_context(|| format!("failed to seek {}", self.path.display()))?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
+        let prev_len = self.pending_bytes.len();
+        file.read_to_end(&mut self.pending_bytes)
             .with_context(|| format!("failed to read {}", self.path.display()))?;
-        self.offset += buf.len() as u64;
-        self.partial_line.push_str(&String::from_utf8_lossy(&buf));
+        self.offset += (self.pending_bytes.len() - prev_len) as u64;
 
         let mut events = Vec::new();
-        while let Some(nl_idx) = self.partial_line.find('\n') {
-            let line = self.partial_line[..nl_idx].to_string();
-            self.partial_line.drain(..=nl_idx);
+        let mut start = 0usize;
+        while let Some(rel_nl) = self.pending_bytes[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel_nl;
+            let line = String::from_utf8_lossy(&self.pending_bytes[start..end]);
             if let Some(event) = parse_client_log_line(&line) {
                 events.push(event);
             }
+            start = end + 1;
+        }
+        if start > 0 {
+            self.pending_bytes.drain(..start);
         }
         Ok(events)
     }

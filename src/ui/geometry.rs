@@ -1,16 +1,24 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::db::{CoverageStatusCounts, IndexDb};
+use crate::db::IndexDb;
+use crate::ingest::clean_skilltree_stat_text;
 use crate::tree::{AscendancyTreeInfo, ClassTreeInfo, PassiveGraph, PassiveNode};
 
+#[path = "geometry_meta.rs"]
+mod meta;
+
+use self::meta::{
+    build_unlock_constraints_json, load_passive_coverage_map, load_passive_recipes_map,
+    resolve_class_and_asc,
+};
 use super::server::http_cache::{content_weak_etag, gzip_fast};
-use super::tree_assets::{TreeBackgrounds, TreeDecoration, TreeVisualCatalog};
+use super::tree_assets::{RawSkilltreeExport, TreeBackgrounds, TreeDecoration, TreeVisualCatalog};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TreeBounds {
@@ -27,6 +35,12 @@ pub struct GeometryVariantEffect {
     pub stats: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    #[serde(default = "default_full_coverage")]
+    pub coverage: String,
+}
+
+fn default_full_coverage() -> String {
+    "full".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,11 +51,13 @@ pub struct GeometryNode {
     pub x: f64,
     pub y: f64,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ascendancy_id: Option<String>,
     pub stats: Vec<String>,
     pub unlock_constraints: Vec<JsonValue>,
     pub anoint_recipe: Vec<String>,
     pub coverage: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variant_effects: Vec<GeometryVariantEffect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
@@ -51,6 +67,10 @@ pub struct GeometryNode {
     pub is_blighted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_oracle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiple_choice_parent: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_blank_placeholder: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,7 +78,9 @@ pub struct GeometryEdge {
     pub from: u32,
     pub to: u32,
     pub orbit: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orbit_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orbit_y: Option<f64>,
 }
 
@@ -67,6 +89,8 @@ pub struct TreeGeometryResponse {
     pub tree_version: String,
     pub class: String,
     pub ascendancy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ascendancy_id: Option<String>,
     pub class_start_node_id: u32,
     pub ascendancy_start_node_id: Option<u32>,
     pub bounds: TreeBounds,
@@ -96,15 +120,29 @@ pub struct TreeGeometryCache {
 }
 
 impl TreeGeometryCache {
-    /// Build [`TreeGeometryCache`] from already-loaded `data.json` bytes to avoid reading and
-    /// parsing the 5 MB file multiple times during server startup.
     pub fn load_from_data_json_bytes(
         data_json_bytes: &[u8],
         graph: &PassiveGraph,
         db: &IndexDb,
     ) -> Result<Self> {
         let visuals = TreeVisualCatalog::from_data_json_bytes(data_json_bytes, graph)?;
+        Self::from_visuals(visuals, graph, db)
+    }
 
+    pub(crate) fn load_from_raw(
+        raw: &RawSkilltreeExport,
+        graph: &PassiveGraph,
+        db: &IndexDb,
+    ) -> Result<Self> {
+        let visuals = TreeVisualCatalog::from_raw(raw, graph);
+        Self::from_visuals(visuals, graph, db)
+    }
+
+    fn from_visuals(
+        visuals: TreeVisualCatalog,
+        graph: &PassiveGraph,
+        db: &IndexDb,
+    ) -> Result<Self> {
         let mut edges = Vec::with_capacity(graph.edge_count());
         for &(from, to) in graph.edges() {
             let (orbit, orbit_x, orbit_y) = visuals
@@ -251,21 +289,31 @@ impl TreeGeometryCache {
                 .iter()
                 .map(|eff| GeometryVariantEffect {
                     effect_id: eff.effect_id,
-                    name: eff.name.clone(),
-                    stats: eff.stats.clone(),
+                    name: clean_skilltree_stat_text(&eff.name),
+                    stats: eff.clean_stats.clone(),
                     icon: self.visuals.override_icons.get(&eff.effect_id).cloned(),
+                    coverage: self
+                        .coverage_by_node_scope
+                        .get(&(nid, format!("variant:{}", eff.effect_id)))
+                        .cloned()
+                        .unwrap_or_else(|| "full".to_string()),
                 })
                 .collect();
+            let display_name = if node.is_class_start() && nid == cls.start_node_id {
+                cls.name.clone()
+            } else {
+                clean_skilltree_stat_text(&node.name)
+            };
             nodes.push(GeometryNode {
                 id: nid,
                 string_id: node.string_id.clone(),
-                name: node.name.clone(),
+                name: display_name,
                 x,
                 y,
                 kind: classify_geometry_node_kind(node).to_string(),
                 ascendancy_id: node.ascendancy_id.clone(),
-                stats: node.stats.clone(),
-                unlock_constraints: build_unlock_constraints_json(node),
+                stats: node.clean_stats.clone(),
+                unlock_constraints: build_unlock_constraints_json(node, graph),
                 anoint_recipe: self
                     .recipes_by_node
                     .get(&nid)
@@ -283,6 +331,8 @@ impl TreeGeometryCache {
                 group_id: self.visuals.node_groups.get(&nid).copied(),
                 is_blighted: node.is_blighted,
                 is_oracle: node.unlock_constraint_ascendancy.as_deref() == Some("Druid1"),
+                multiple_choice_parent: node.multiple_choice_parent,
+                is_blank_placeholder: node.is_blank_placeholder,
             });
         }
 
@@ -298,11 +348,19 @@ impl TreeGeometryCache {
             max_x,
             max_y,
         };
+        let base_ascendancy_id = asc_opt.and_then(|aid| {
+            self.visuals
+                .ascendancy_plates
+                .iter()
+                .find(|p| p.ascendancy_id == aid)
+                .and_then(|p| p.replaces.clone())
+        });
 
         TreeGeometryResponse {
             tree_version: self.tree_version.clone(),
             class: cls.name.clone(),
             ascendancy: asc_id_str.to_string(),
+            base_ascendancy_id,
             class_start_node_id: cls.start_node_id,
             ascendancy_start_node_id: asc_info.map(|a| a.start_node_id),
             bounds,
@@ -359,115 +417,4 @@ pub fn classify_geometry_node_kind(node: &PassiveNode) -> &'static str {
         _ if node.is_notable => "notable",
         _ => "small",
     }
-}
-
-fn build_unlock_constraints_json(node: &PassiveNode) -> Vec<JsonValue> {
-    let mut out: Vec<JsonValue> = node
-        .unlock_constraint_nodes
-        .iter()
-        .map(|&nid| JsonValue::from(nid))
-        .collect();
-    if out.is_empty() {
-        if let Some(vr) = node.variant_requirement {
-            out.push(JsonValue::String(format!(
-                "Requires variant #{} on node #{}",
-                vr.effect_id, vr.parent_node_id
-            )));
-        } else if let Some(ref aid) = node.unlock_constraint_ascendancy {
-            out.push(JsonValue::String(format!("Requires ascendancy: {aid}")));
-        }
-    }
-    out
-}
-
-fn load_passive_coverage_map(db: &IndexDb) -> Result<HashMap<(u32, String), String>> {
-    let mut stmt = db
-        .connection()
-        .prepare("SELECT id, scope, status FROM coverage WHERE kind = 'passive'")?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-
-    let mut counts: HashMap<(u32, String), CoverageStatusCounts> = HashMap::new();
-    for row in rows {
-        let (id_str, scope, status) = row?;
-        let Ok(nid) = id_str.parse::<u32>() else {
-            continue;
-        };
-        let entry = counts.entry((nid, scope)).or_default();
-        match status.as_str() {
-            "full" => entry.full += 1,
-            "partial" => entry.partial += 1,
-            "none" => entry.none += 1,
-            _ => {}
-        }
-    }
-
-    Ok(counts
-        .into_iter()
-        .map(|(key, c)| {
-            let overall = if c.total() == 0 || (c.partial == 0 && c.none == 0) {
-                "full"
-            } else if c.full == 0 && c.partial == 0 {
-                "none"
-            } else {
-                "partial"
-            };
-            (key, overall.to_string())
-        })
-        .collect())
-}
-
-fn resolve_class_and_asc<'a>(
-    graph: &'a PassiveGraph,
-    class_name: &str,
-    ascendancy: Option<&str>,
-) -> Result<(&'a ClassTreeInfo, Option<&'a AscendancyTreeInfo>)> {
-    let cls = graph
-        .class(class_name.trim())
-        .ok_or_else(|| anyhow::anyhow!("unknown or unplayable class '{}'", class_name.trim()))?;
-    let asc_info = match ascendancy.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw_asc) => {
-            let info = graph
-                .ascendancy(raw_asc)
-                .or_else(|| graph.ascendancy_by_name(raw_asc))
-                .ok_or_else(|| anyhow::anyhow!("unknown ascendancy '{raw_asc}'"))?;
-            if info.class_name != cls.name {
-                bail!(
-                    "ascendancy '{}' ({}) belongs to class '{}', not '{}'",
-                    info.id,
-                    info.name,
-                    info.class_name,
-                    cls.name
-                );
-            }
-            Some(info)
-        }
-        None => None,
-    };
-    Ok((cls, asc_info))
-}
-
-fn load_passive_recipes_map(db: &IndexDb) -> Result<HashMap<u32, Vec<String>>> {
-    let mut stmt = db.connection().prepare(
-        "SELECT id, json_extract(json, '$.recipe') FROM entities WHERE kind = 'passive' AND scope = '' AND json_extract(json, '$.recipe') IS NOT NULL AND json_extract(json, '$.recipe') != '[]'",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (id_str, recipe_json) = row?;
-        let Ok(nid) = id_str.parse::<u32>() else {
-            continue;
-        };
-        if let Ok(recipe) = serde_json::from_str::<Vec<String>>(&recipe_json)
-            && !recipe.is_empty()
-        {
-            out.insert(nid, recipe);
-        }
-    }
-    Ok(out)
 }

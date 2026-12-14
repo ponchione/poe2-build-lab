@@ -8,6 +8,7 @@ use crate::db::IndexDb;
 use crate::pob::{AppliedStateReport, ConfigValue as PobConfigValue};
 use crate::tree::PassiveGraph;
 
+use super::db_cache::GuardrailDbCache;
 use super::profiles::{GuardrailProfile, MilestoneProfile};
 use super::types::{
     AuditFinding, EvalMetricsSummary, collect_allocated_passives, is_flask_or_charm_slot,
@@ -68,10 +69,11 @@ pub struct Pass2Analysis {
     pub headline_spec_override: Option<BuildSpec>,
 }
 
-#[derive(Debug, Clone)]
-struct QuestOptionSpec {
-    act: u8,
-    valid_options: BTreeSet<String>,
+fn is_conservative_sim_config_key(key: &str) -> bool {
+    matches!(
+        key,
+        "EHPUnluckyWorstOf" | "DisableEHPGainOnBlock" | "enemyDistance" | "deliriousPercentage"
+    )
 }
 
 /// Pass 2 — Honest configuration (§6.6).
@@ -95,7 +97,8 @@ pub fn run_pass2_config(
     let mut findings: Vec<AuditFinding> = Vec::new();
     let min_uptime = profile.config.headline_min_uptime;
 
-    let quest_options = load_quest_options_from_db(db)?;
+    let db_cache = GuardrailDbCache::load_or_cached(db)?;
+    let quest_options = &db_cache.quest_options;
 
     let mut custom_mods: Vec<String> = Vec::new();
     for cm in &applied_state.custom_mods {
@@ -305,7 +308,8 @@ pub fn run_pass2_config(
 
         let is_non_default_in_pob = applied_state.non_default_config.contains_key(key);
         let is_explicit_non_false = spec.config.get(key).is_some_and(|v| !is_falsy_spec_val(v));
-        if !is_non_default_in_pob && !is_explicit_non_false {
+        if (!is_non_default_in_pob && !is_explicit_non_false) || is_conservative_sim_config_key(key)
+        {
             continue;
         }
 
@@ -424,40 +428,6 @@ pub fn run_pass2_config(
     })
 }
 
-fn load_quest_options_from_db(db: &IndexDb) -> Result<BTreeMap<String, QuestOptionSpec>> {
-    let mut out = BTreeMap::new();
-    let mut stmt = db
-        .connection()
-        .prepare("SELECT json FROM entities WHERE kind = 'quest_reward'")?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    for row in rows {
-        let raw = row?;
-        let val: serde_json::Value = serde_json::from_str(&raw)?;
-        let Some(var) = val.get("config_var").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Some(opts) = val.get("options").and_then(serde_json::Value::as_array) else {
-            continue;
-        };
-        if opts.is_empty() {
-            continue;
-        }
-        let act = val
-            .get("act")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as u8;
-        let mut valid_options = BTreeSet::new();
-        valid_options.insert("None".to_string());
-        for opt in opts {
-            if let Some(s) = opt.as_str() {
-                valid_options.insert(s.to_string());
-            }
-        }
-        out.insert(var.to_string(), QuestOptionSpec { act, valid_options });
-    }
-    Ok(out)
-}
-
 pub(crate) fn verify_claim_source(
     spec: &BuildSpec,
     claim: &UptimeClaim,
@@ -471,8 +441,8 @@ pub(crate) fn verify_claim_source(
     }
 
     match kind.as_str() {
-        "gem" | "support" => {
-            let valid_ids = resolve_gem_or_skill_candidate_ids(db, target, false)?;
+        "gem" | "support" | "skill" => {
+            let valid_ids = resolve_gem_or_skill_candidate_ids(db, target, true)?;
             for group in &spec.skills {
                 if !group.enabled {
                     continue;
@@ -487,7 +457,11 @@ pub(crate) fn verify_claim_source(
                         .skill_id
                         .as_deref()
                         .is_some_and(|sid| valid_ids.iter().any(|id| id.eq_ignore_ascii_case(sid)));
-                    if id_matches || skill_id_matches {
+                    let name_matches = gem
+                        .name_spec
+                        .as_deref()
+                        .is_some_and(|ns| ns.eq_ignore_ascii_case(target));
+                    if id_matches || skill_id_matches || name_matches {
                         return Ok(true);
                     }
                 }
@@ -505,14 +479,20 @@ pub(crate) fn verify_claim_source(
             for &nid in &alloc {
                 if let Some(node) = graph.resolve_node_ref(nid, cls_name, asc_opt)
                     && (node.name.eq_ignore_ascii_case(target)
-                        || node.string_id.eq_ignore_ascii_case(target))
+                        || node.string_id.eq_ignore_ascii_case(target)
+                        || spec
+                            .tree
+                            .variants
+                            .get(&nid)
+                            .and_then(|&eff_id| node.variant_effect(eff_id))
+                            .is_some_and(|eff| eff.name.eq_ignore_ascii_case(target)))
                 {
                     return Ok(true);
                 }
             }
             let alloc_phrase = format!("allocates {}", target.to_ascii_lowercase());
             for item in &spec.items {
-                if item.slot.as_deref().is_some_and(|s| !s.is_empty())
+                if is_item_equipped_or_socketed(spec, item)
                     && item.raw.to_ascii_lowercase().contains(&alloc_phrase)
                 {
                     return Ok(true);

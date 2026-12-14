@@ -2,41 +2,46 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::tree::{AscendancyTreeInfo, PassiveGraph};
 
-use super::branches::enumerate_next_ascendancy_branches_impl;
+use super::branches::{AscBranchQuery, enumerate_next_ascendancy_branches_impl};
 use super::phase_b::expand_skeleton_phase_b;
 use super::{AscCandidate, ascendancy_point_cost};
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct AscEnumContext<'a> {
+    pub graph: &'a PassiveGraph,
+    pub asc: &'a AscendancyTreeInfo,
+    pub required: &'a BTreeSet<u32>,
+    pub locked_variants: &'a BTreeMap<u32, u32>,
+    pub seed_variants: &'a BTreeMap<u32, u32>,
+    pub allowed: &'a BTreeSet<u32>,
+    pub asc_cap: u32,
+    pub max_candidates: usize,
+}
+
 pub(super) fn enumerate_ascendancy_candidates_with_locks(
-    graph: &PassiveGraph,
-    asc: &AscendancyTreeInfo,
-    required: &BTreeSet<u32>,
-    locked_variants: &BTreeMap<u32, u32>,
-    seed_variants: &BTreeMap<u32, u32>,
-    allowed: &BTreeSet<u32>,
-    asc_cap: u32,
-    max_candidates: usize,
+    ctx: &AscEnumContext<'_>,
 ) -> Vec<AscCandidate> {
     let mut gating_variants: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for &nid in allowed {
-        if let Some(node) = graph.node(nid)
+    for &nid in ctx.allowed {
+        if let Some(node) = ctx.graph.node(nid)
             && let Some(vr) = node.variant_requirement
         {
             gating_variants.insert((vr.parent_node_id, vr.effect_id));
         }
     }
 
-    let core_cap = max_candidates.saturating_mul(4).max(128);
+    let core_cap = ctx.max_candidates.saturating_mul(4).max(128);
     let mut visited_states: BTreeSet<(Vec<u32>, BTreeMap<u32, u32>)> = BTreeSet::new();
     let mut core_skeletons: Vec<AscCandidate> = Vec::new();
+    let branch_q = AscBranchQuery {
+        graph: ctx.graph,
+        asc: ctx.asc,
+        allowed: ctx.allowed,
+        gating_variants: &gating_variants,
+        locked_variants: ctx.locked_variants,
+    };
 
-    #[allow(clippy::too_many_arguments)]
     fn dfs_core(
-        graph: &PassiveGraph,
-        asc: &AscendancyTreeInfo,
-        allowed: &BTreeSet<u32>,
-        gating_variants: &BTreeSet<(u32, u32)>,
-        locked_variants: &BTreeMap<u32, u32>,
+        q: &AscBranchQuery<'_>,
         asc_cap: u32,
         core_cap: usize,
         alloc: &BTreeSet<u32>,
@@ -53,19 +58,9 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
             return;
         }
 
-        let spent = ascendancy_point_cost(graph, &sorted_nodes);
+        let spent = ascendancy_point_cost(q.graph, &sorted_nodes);
         let remaining = asc_cap.saturating_sub(spent);
-
-        let expansions = enumerate_next_ascendancy_branches_impl(
-            graph,
-            asc,
-            allowed,
-            alloc,
-            variants,
-            remaining,
-            gating_variants,
-            locked_variants,
-        );
+        let expansions = enumerate_next_ascendancy_branches_impl(q, alloc, variants, remaining);
 
         if expansions.is_empty() {
             core_skeletons.push(AscCandidate {
@@ -85,11 +80,7 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
             let mut next_variants = variants.clone();
             next_variants.extend(added_variants);
             dfs_core(
-                graph,
-                asc,
-                allowed,
-                gating_variants,
-                locked_variants,
+                q,
                 asc_cap,
                 core_cap,
                 &next_alloc,
@@ -101,30 +92,48 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
     }
 
     dfs_core(
-        graph,
-        asc,
-        allowed,
-        &gating_variants,
-        locked_variants,
-        asc_cap,
+        &branch_q,
+        ctx.asc_cap,
         core_cap,
-        required,
-        seed_variants,
+        ctx.required,
+        ctx.seed_variants,
         &mut visited_states,
         &mut core_skeletons,
     );
 
-    core_skeletons.sort();
+    core_skeletons.sort_by(|a, b| {
+        let a_notables = a
+            .nodes
+            .iter()
+            .filter(|&&nid| ctx.graph.node(nid).is_some_and(|n| n.is_notable))
+            .count();
+        let b_notables = b
+            .nodes
+            .iter()
+            .filter(|&&nid| ctx.graph.node(nid).is_some_and(|n| n.is_notable))
+            .count();
+        b.points_used
+            .cmp(&a.points_used)
+            .then_with(|| b_notables.cmp(&a_notables))
+            .then_with(|| a.cmp(b))
+    });
     core_skeletons.dedup();
     if core_skeletons.is_empty() {
         return Vec::new();
     }
 
-    let per_skel_cap = max_candidates.clamp(8, 32);
+    let per_skel_cap = ctx.max_candidates.clamp(8, 32);
     let mut queues: Vec<VecDeque<AscCandidate>> = core_skeletons
         .iter()
         .map(|skel| {
-            expand_skeleton_phase_b(graph, asc, allowed, locked_variants, skel, per_skel_cap)
+            expand_skeleton_phase_b(
+                ctx.graph,
+                ctx.asc,
+                ctx.allowed,
+                ctx.locked_variants,
+                skel,
+                per_skel_cap,
+            )
         })
         .collect();
 
@@ -132,7 +141,7 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
     let mut seen: BTreeSet<(Vec<u32>, BTreeMap<u32, u32>)> = BTreeSet::new();
 
     for q in &mut queues {
-        if emitted.len() >= max_candidates {
+        if emitted.len() >= ctx.max_candidates {
             break;
         }
         while let Some(cand) = q.pop_front() {
@@ -144,10 +153,10 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
         }
     }
 
-    while emitted.len() < max_candidates {
+    while emitted.len() < ctx.max_candidates {
         let mut progressed = false;
         for q in &mut queues {
-            if emitted.len() >= max_candidates {
+            if emitted.len() >= ctx.max_candidates {
                 break;
             }
             while let Some(cand) = q.pop_front() {
@@ -166,6 +175,6 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
 
     emitted.sort();
     emitted.dedup();
-    emitted.truncate(max_candidates);
+    emitted.truncate(ctx.max_candidates);
     emitted
 }

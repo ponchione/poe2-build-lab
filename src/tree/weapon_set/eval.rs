@@ -15,6 +15,87 @@ use crate::tree::PassiveGraph;
 use super::snapshot::WsSnapshot;
 use super::types::SwapCheckResult;
 
+const WS_TIER_C_OUTPUT_KEYS: &[&str] = &[
+    "CombinedDPS",
+    "TotalDPS",
+    "TotalDotDPS",
+    "AverageDamage",
+    "FullDPS",
+    "TotalEHP",
+    "Armour",
+    "Evasion",
+    "PhysicalMaximumHitTaken",
+    "FireMaximumHitTaken",
+    "ColdMaximumHitTaken",
+    "LightningMaximumHitTaken",
+    "ChaosMaximumHitTaken",
+    "PhysicalEnemyDamage",
+    "FireEnemyDamage",
+    "ColdEnemyDamage",
+    "LightningEnemyDamage",
+    "ChaosEnemyDamage",
+    "FireResist",
+    "ColdResist",
+    "LightningResist",
+    "ChaosResist",
+    "FireResistOverCap",
+    "ColdResistOverCap",
+    "LightningResistOverCap",
+    "ChaosResistOverCap",
+    "MissingFireResist",
+    "MissingColdResist",
+    "MissingLightningResist",
+    "MissingChaosResist",
+    "Life",
+    "LifeUnreserved",
+    "EnergyShield",
+    "LifeRegenRecovery",
+    "EnergyShieldRegenRecovery",
+    "EnergyShieldRecharge",
+    "LifeRecharge",
+    "LifeLeechRateTotal",
+    "EnergyShieldLeechRateTotal",
+    "LifeRecoupRecoveryAvg",
+    "EnergyShieldRecoupRecoveryAvg",
+    "LifeOnHitRate",
+    "EnergyShieldOnHitRate",
+    "ManaOnHitRate",
+    "LifeFlaskRecovery",
+    "Ward",
+    "WardRegenRecovery",
+    "Spirit",
+    "SpiritUnreserved",
+    "Mana",
+    "ManaUnreserved",
+    "UnreservedNightguard",
+    "Str",
+    "Dex",
+    "Int",
+    "ReqStr",
+    "ReqStrString",
+    "ReqDex",
+    "ReqDexString",
+    "ReqInt",
+    "ReqIntString",
+    "ManaPerSecondCost",
+    "ManaRegenRecovery",
+    "ManaLeechRateTotal",
+    "LifePerSecondCost",
+    "ESPerSecondCost",
+    "WardPerSecondCost",
+    "StunAvoidChance",
+    "StunThreshold",
+    "AilmentThreshold",
+    "FreezeAvoidChance",
+    "BleedAvoidChance",
+    "PoisonAvoidChance",
+    "ShockAvoidChance",
+    "IgniteAvoidChance",
+    "ChillAvoidChance",
+    "CurseAvoidChance",
+    "EternalLifeWarning",
+];
+
 pub(super) struct TierCWeaponSetEval {
     pub(super) snapshots: BTreeMap<u8, WsSnapshot>,
     pub(super) pass5: Pass5ResourcesReport,
@@ -60,7 +141,10 @@ pub(super) fn evaluate_tier_c_weapon_sets(
 
     let eval_opts = EvalRequestOptions {
         include_coverage: Some(false),
-        ..Default::default()
+        include_warnings: Some(true),
+        output_keys: Some(WS_TIER_C_OUTPUT_KEYS),
+        include_skill_dps: Some(false),
+        include_minion_outputs: Some(true),
     };
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
     let mut snapshots: BTreeMap<u8, WsSnapshot> = BTreeMap::new();
@@ -111,6 +195,7 @@ pub(super) fn check_pass5_snapshots(
     baseline: &BTreeMap<u8, WsSnapshot>,
     has_claimed_mana_sustain: bool,
     has_claimed_life_sustain: bool,
+    has_mom: bool,
     profile: &GuardrailProfile,
     floors: &SurvivabilityFloors,
 ) -> SwapCheckResult {
@@ -158,13 +243,20 @@ pub(super) fn check_pass5_snapshots(
             {
                 return SwapCheckResult { safe: false };
             }
+            if baseline
+                .get(&ws)
+                .is_none_or(WsSnapshot::es_and_ward_cost_covered)
+                && !snap.es_and_ward_cost_covered()
+            {
+                return SwapCheckResult { safe: false };
+            }
         }
 
-        let (cand_res_def, cand_mh_def, cand_rec_def) = snap.pass4_deficits(floors);
+        let (cand_res_def, cand_mh_def, cand_rec_def) = snap.pass4_deficits(floors, has_mom);
         let cand_barrier = cand_res_def + cand_mh_def + cand_rec_def;
         let (base_res_def, base_mh_def, base_rec_def) = baseline
             .get(&ws)
-            .map_or((0.0, 0.0, 0.0), |b| b.pass4_deficits(floors));
+            .map_or((0.0, 0.0, 0.0), |b| b.pass4_deficits(floors, has_mom));
         let base_barrier = base_res_def + base_mh_def + base_rec_def;
         if (base_barrier <= 1e-6 && cand_barrier > 1e-6)
             || cand_res_def > base_res_def + 1e-6

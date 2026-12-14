@@ -178,7 +178,8 @@ fn line_targets_ailment(lower: &str, ail: &str) -> bool {
         || lower.contains("ailments on you")
 }
 
-pub(crate) fn line_has_ailment_threshold(lower: &str, ail: &str) -> bool {
+pub(crate) fn line_has_ailment_threshold(text: &str, ail: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
     if !lower.contains("threshold") || lower.contains("enemy") {
         return false;
     }
@@ -192,10 +193,7 @@ pub(crate) fn line_has_ailment_threshold(lower: &str, ail: &str) -> bool {
                 || lower.contains("ailment threshold")
                 || ailment_keywords(ail).iter().any(|kw| lower.contains(kw))
         }
-        _ => {
-            lower.contains("ailment threshold")
-                || ailment_keywords(ail).iter().any(|kw| lower.contains(kw))
-        }
+        _ => ailment_keywords(ail).iter().any(|kw| lower.contains(kw)),
     }
 }
 

@@ -6,7 +6,9 @@ use crate::buildspec::BuildSpec;
 use crate::pob::{DeltaOverride, PobSupervisor};
 use crate::tree::{PointBudgetSummary, validate_tree_inferred};
 
-use super::budget::{available_ws_points_for_set, move_nodes_set0_to_ws, ws_used_for_set};
+use super::budget::{
+    available_ws_points_for_set, move_nodes_set0_to_ws, non_free_node_count, ws_used_for_set,
+};
 use super::eval::{check_pass5_snapshots, combat_dps_gain_pct, no_combat_set_regressed};
 use super::snapshot::{WsSnapshot, ws_delta_options};
 use super::types::{CandidateMovePlan, CleanBranch, SplitEnv};
@@ -58,8 +60,8 @@ pub(super) fn collect_dual_split_candidates(
             if b.branch.node_ids.iter().any(|nid| set_a.contains(nid)) {
                 continue;
             }
-            let a_len = a.branch.node_ids.len() as u32;
-            let b_len = b.branch.node_ids.len() as u32;
+            let a_len = non_free_node_count(env.graph, &a.branch.node_ids);
+            let b_len = non_free_node_count(env.graph, &b.branch.node_ids);
             let new_ws_a = ws_used_for_set(budget, a.target_ws).saturating_add(a_len);
             let new_ws_b = ws_used_for_set(budget, b.target_ws).saturating_add(b_len);
             if new_ws_a > budget.weapon_set_cap || new_ws_b > budget.weapon_set_cap {
@@ -164,6 +166,7 @@ pub(super) fn collect_dual_split_candidates(
             current_snapshots,
             env.has_claimed_mana_sustain,
             env.has_claimed_life_sustain,
+            current_spec.tree.nodes.contains(&45918),
             env.profile,
             env.floors,
         );

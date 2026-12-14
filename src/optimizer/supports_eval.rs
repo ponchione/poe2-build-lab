@@ -6,8 +6,8 @@ use crate::copilot::MetricDelta;
 use crate::db::CoverageOverallStatus;
 use crate::guardrails::OutputKeyRegistry;
 use crate::pob::{
-    DeltaOverride, DeltaRequestOptions, DeltaResult, DeltaSwapGem, EvalOutput, EvalRequestOptions,
-    MutateOp, OutputScalar, PobSupervisor,
+    DeltaOverride, DeltaRequestOptions, DeltaResult, DeltaSwapGem, EvalOutput, OutputScalar,
+    PobSupervisor,
 };
 
 use super::supports::{SupportCandidate, SupportEvaluation, SupportRankMetric, SupportRankOptions};
@@ -23,6 +23,9 @@ pub(crate) struct SupportMetrics {
     pub(crate) mana_cost: f64,
     pub(crate) mana_per_second_cost: f64,
     pub(crate) mana_unreserved: f64,
+    pub(crate) life_cost: f64,
+    pub(crate) life_per_second_cost: f64,
+    pub(crate) es_per_second_cost: f64,
     pub(crate) str_val: f64,
     pub(crate) dex_val: f64,
     pub(crate) int_val: f64,
@@ -87,6 +90,9 @@ impl SupportMetrics {
             mana_cost: opt("ManaCost")?.unwrap_or(0.0),
             mana_per_second_cost: opt("ManaPerSecondCost")?.unwrap_or(0.0),
             mana_unreserved: req("ManaUnreserved")?,
+            life_cost: opt("LifeCost")?.unwrap_or(0.0),
+            life_per_second_cost: opt("LifePerSecondCost")?.unwrap_or(0.0),
+            es_per_second_cost: opt("ESPerSecondCost")?.unwrap_or(0.0),
             str_val: req("Str")?,
             dex_val: req("Dex")?,
             int_val: req("Int")?,
@@ -97,33 +103,40 @@ impl SupportMetrics {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct SupportEvalContext<'a> {
+    pub(crate) base_snap: SupportMetrics,
+    pub(crate) weapon_set: u8,
+    pub(crate) target_gem_index: usize,
+    pub(crate) needs_full_dps: bool,
+    pub(crate) opts: &'a SupportRankOptions,
+    pub(crate) delta_opts: &'a DeltaRequestOptions<'a>,
+}
+
 pub(crate) fn evaluate_support_candidates_batched(
     sup: &mut PobSupervisor,
     keys: &OutputKeyRegistry,
-    base_xml: &str,
     candidates: &[SupportCandidate],
-    base_snap: SupportMetrics,
-    weapon_set: u8,
-    target_gem_index: usize,
-    needs_full_dps: bool,
-    opts: &SupportRankOptions,
-    delta_opts: &DeltaRequestOptions<'_>,
+    ctx: &SupportEvalContext<'_>,
 ) -> Result<(Vec<SupportEvaluation>, Vec<String>)> {
     let build_override = |cand: &SupportCandidate| -> DeltaOverride {
-        let level = opts.level.unwrap_or_else(|| cand.natural_max_level.max(1));
+        let max_level = cand.natural_max_level.max(1);
+        let level = ctx
+            .opts
+            .level
+            .map(|l| if l == 0 { 0 } else { l.min(max_level) })
+            .unwrap_or(max_level);
         DeltaOverride {
-            weapon_set: Some(weapon_set),
-            main_socket_group: Some(opts.group_index),
-            use_full_dps: Some(needs_full_dps),
+            weapon_set: Some(ctx.weapon_set),
+            main_socket_group: Some(ctx.opts.group_index),
+            use_full_dps: Some(ctx.needs_full_dps),
             skip_ehp: Some(true),
             swap_gem: Some(DeltaSwapGem {
-                group_index: opts.group_index,
-                gem_index: target_gem_index,
+                group_index: ctx.opts.group_index,
+                gem_index: ctx.target_gem_index,
                 gem_id: Some(cand.gem_id.clone()),
                 variant_id: cand.variant_id.clone(),
                 level: Some(level),
-                quality: Some(opts.quality),
+                quality: Some(ctx.opts.quality),
                 enabled: Some(true),
             }),
             include_swap_gem_coverage: Some(true),
@@ -131,30 +144,21 @@ pub(crate) fn evaluate_support_candidates_batched(
         }
     };
 
-    let (mutate_cands, delta_cands): (Vec<&SupportCandidate>, Vec<&SupportCandidate>) =
-        candidates.iter().partition(|c| {
-            opts.level
-                .is_some_and(|l| l < 1 || l > c.natural_max_level.max(1))
-        });
-
     let mut rankings: Vec<SupportEvaluation> = Vec::with_capacity(candidates.len());
     let mut skipped_errors: Vec<String> = Vec::new();
-    const SUPPORT_DELTA_CHUNK: usize = 32;
+    const SUPPORT_DELTA_CHUNK: usize = 128;
 
-    for chunk in delta_cands.chunks(SUPPORT_DELTA_CHUNK) {
-        let overrides: Vec<DeltaOverride> = chunk.iter().map(|c| build_override(c)).collect();
+    for chunk in candidates.chunks(SUPPORT_DELTA_CHUNK) {
+        let overrides: Vec<DeltaOverride> = chunk.iter().map(build_override).collect();
         let batch_pairs: Vec<(&SupportCandidate, std::result::Result<DeltaResult, String>)> =
-            match sup.delta_with_options(&overrides, delta_opts) {
-                Ok(results) if results.len() == chunk.len() => chunk
-                    .iter()
-                    .copied()
-                    .zip(results)
-                    .map(|(c, r)| (c, Ok(r)))
-                    .collect(),
+            match sup.delta_with_options(&overrides, ctx.delta_opts) {
+                Ok(results) if results.len() == chunk.len() => {
+                    chunk.iter().zip(results).map(|(c, r)| (c, Ok(r))).collect()
+                }
                 _ => {
                     let mut single_pairs = Vec::with_capacity(chunk.len());
-                    for (&cand, ov) in chunk.iter().zip(overrides) {
-                        match sup.delta_with_options(&[ov], delta_opts) {
+                    for (cand, ov) in chunk.iter().zip(overrides) {
+                        match sup.delta_with_options(&[ov], ctx.delta_opts) {
                             Ok(mut res) if !res.is_empty() => {
                                 single_pairs.push((cand, Ok(res.swap_remove(0))));
                             }
@@ -180,57 +184,11 @@ pub(crate) fn evaluate_support_candidates_batched(
             let cand_snap = SupportMetrics::from_delta(keys, &delta_res)?;
             rankings.push(build_support_evaluation(
                 cand,
-                base_snap,
+                ctx.base_snap,
                 cand_snap,
                 delta_res.swap_gem_coverage.as_ref(),
-                opts.metric,
+                ctx.opts.metric,
             ));
-        }
-    }
-
-    if !mutate_cands.is_empty() {
-        let eval_opts = EvalRequestOptions {
-            include_coverage: Some(false),
-            include_warnings: Some(false),
-            output_keys: delta_opts.output_keys,
-            include_skill_dps: Some(false),
-            include_minion_outputs: delta_opts.include_minion_outputs,
-        };
-        for cand in mutate_cands {
-            let level = opts.level.unwrap_or_else(|| cand.natural_max_level.max(1));
-            let mut_res = sup.mutate(MutateOp::SwapGem {
-                group_index: opts.group_index,
-                gem_index: target_gem_index,
-                gem_id: Some(cand.gem_id.clone()),
-                variant_id: cand.variant_id.clone(),
-                level: Some(level),
-                quality: Some(opts.quality),
-                enabled: Some(true),
-            });
-            match mut_res {
-                Ok(applied) => {
-                    let eval_out = sup.eval_with_options(
-                        Some(weapon_set),
-                        Some(opts.group_index),
-                        &eval_opts,
-                    )?;
-                    let cand_snap = SupportMetrics::from_eval(keys, &eval_out)?;
-                    let gcov = applied.applied_state.coverage.gems.iter().find(|g| {
-                        g.group_index == opts.group_index && g.gem_index == target_gem_index
-                    });
-                    rankings.push(build_support_evaluation(
-                        cand,
-                        base_snap,
-                        cand_snap,
-                        gcov,
-                        opts.metric,
-                    ));
-                }
-                Err(err) => {
-                    skipped_errors.push(format!("{} ({}): {err}", cand.name, cand.gem_id));
-                }
-            }
-            let _ = sup.load_xml(base_xml);
         }
     }
 
@@ -279,6 +237,16 @@ fn build_support_evaluation(
     );
     let mana_unreserved =
         MetricDelta::compute(base_snap.mana_unreserved, cand_snap.mana_unreserved);
+    let optional_cost = |base: f64, cand: f64| {
+        (base.abs() > 1e-9 || cand.abs() > 1e-9).then(|| MetricDelta::compute(base, cand))
+    };
+    let life_cost = optional_cost(base_snap.life_cost, cand_snap.life_cost);
+    let life_per_second_cost = optional_cost(
+        base_snap.life_per_second_cost,
+        cand_snap.life_per_second_cost,
+    );
+    let es_per_second_cost =
+        optional_cost(base_snap.es_per_second_cost, cand_snap.es_per_second_cost);
 
     let req_str = MetricDelta::compute(base_snap.req_str, cand_snap.req_str);
     let req_dex = MetricDelta::compute(base_snap.req_dex, cand_snap.req_dex);
@@ -309,6 +277,9 @@ fn build_support_evaluation(
         mana_cost,
         mana_per_second_cost,
         mana_unreserved,
+        life_cost,
+        life_per_second_cost,
+        es_per_second_cost,
         req_str,
         req_dex,
         req_int,

@@ -7,7 +7,7 @@ use poe2lab::buildspec::{
     buildspec_to_xml,
 };
 use poe2lab::guardrails::{OutputKeyRegistry, primary_skill_group_for_ws, run_pass4_survivability};
-use poe2lab::optimizer::greedy::evaluate_outputs_objective;
+use poe2lab::optimizer::greedy::{ObjectiveOutputs, evaluate_outputs_objective};
 use poe2lab::optimizer::{
     AttributeSolverConfig, CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics,
     boss_scoring_spec, enumerate_candidate_bundles, greedy_fill, measure_clear_primary_none_dps,
@@ -723,6 +723,7 @@ fn test_attribute_solver_eliminates_deficits_and_maximizes_surplus_gain() {
         str: all_shadow_generic.clone(),
         dex: Vec::new(),
         int: Vec::new(),
+        other: Default::default(),
     };
 
     let endgame_profile = milestones.get("endgame").unwrap();
@@ -779,6 +780,7 @@ fn test_attribute_solver_eliminates_deficits_and_maximizes_surplus_gain() {
         str: Vec::new(),
         dex: Vec::new(),
         int: all_duelist_generic.clone(),
+        other: Default::default(),
     };
 
     let early_maps_profile = milestones.get("early-maps").unwrap();
@@ -944,6 +946,7 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
         str: Vec::new(),
         dex: Vec::new(),
         int: bb_generic,
+        other: Default::default(),
     };
 
     let mut sup = common::shared_supervisor()
@@ -1497,9 +1500,11 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
         balanced,
         endgame_floors,
         keys,
-        &delayed_only.outputs,
-        &delayed_only.non_finite_outputs,
-        None,
+        ObjectiveOutputs {
+            outputs: &delayed_only.outputs,
+            non_finite: &delayed_only.non_finite_outputs,
+            minion_outputs: None,
+        },
         None,
         false,
     )
@@ -1538,9 +1543,11 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
         balanced,
         endgame_floors,
         keys,
-        &life_degen.outputs,
-        &life_degen.non_finite_outputs,
-        None,
+        ObjectiveOutputs {
+            outputs: &life_degen.outputs,
+            non_finite: &life_degen.non_finite_outputs,
+            minion_outputs: None,
+        },
         None,
         false,
     )
@@ -1574,9 +1581,11 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
         balanced,
         endgame_floors,
         keys,
-        &cont_ci.outputs,
-        &cont_ci.non_finite_outputs,
-        None,
+        ObjectiveOutputs {
+            outputs: &cont_ci.outputs,
+            non_finite: &cont_ci.non_finite_outputs,
+            minion_outputs: None,
+        },
         None,
         false,
     )
@@ -1610,9 +1619,11 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
         balanced,
         endgame_floors,
         keys,
-        &ci_life_cost.outputs,
-        &ci_life_cost.non_finite_outputs,
-        None,
+        ObjectiveOutputs {
+            outputs: &ci_life_cost.outputs,
+            non_finite: &ci_life_cost.non_finite_outputs,
+            minion_outputs: None,
+        },
         None,
         false,
     )
@@ -1635,9 +1646,11 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
         balanced,
         endgame_floors,
         keys,
-        &non_ci_life_cost.outputs,
-        &non_ci_life_cost.non_finite_outputs,
-        None,
+        ObjectiveOutputs {
+            outputs: &non_ci_life_cost.outputs,
+            non_finite: &non_ci_life_cost.non_finite_outputs,
+            minion_outputs: None,
+        },
         None,
         false,
     )
@@ -1766,4 +1779,27 @@ fn test_m7_bug1_greedy_fill_rejects_life_cost_nodes_on_ci_build() {
         "CI build after greedy_fill must have LifePerSecondCost == 0, got {life_cost}"
     );
     assert_eq!(keys.require_f64(&final_eval, "Life").unwrap(), 1.0);
+}
+
+#[test]
+fn audit_sensitivity_probes_cover_poe2_1_0_axes_and_lineage_caps_support_level() {
+    let probes = poe2lab::optimizer::default_sensitivity_probes();
+    assert_eq!(probes.len(), 23);
+    for id in ["spirit_30", "chaos_res_10", "deflection_10"] {
+        assert!(
+            probes.iter().any(|p| p.id == id),
+            "missing PoE 2 1.0 sensitivity probe '{id}'"
+        );
+    }
+
+    let db = common::open_db();
+    let lineage_count: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM entities WHERE kind = 'support' AND (flags & ?1) != 0",
+            [poe2lab::db::ENTITY_FLAG_LINEAGE],
+            |r| r.get(0),
+        )
+        .expect("count lineage supports");
+    assert!(lineage_count > 0, "expected lineage supports in poe2.db");
 }

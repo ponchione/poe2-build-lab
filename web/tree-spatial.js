@@ -1,4 +1,5 @@
 import {
+  NODE_COLORS,
   cleanStatText,
   computeLivePlannedDiff,
   computeOrbitArcGeometry,
@@ -51,6 +52,29 @@ export function createNodeSpatialIndex(nodes, cellSize = 256) {
   }
 
   return { cellSize, cells, minX, maxX, minY, maxY, maxSpriteR, maxVectorR };
+}
+
+export function querySpatialVisibleNodes(spatialIndex, minX, minY, maxX, maxY, metaById, out = []) {
+  out.length = 0;
+  if (!spatialIndex || spatialIndex.cells.size === 0) return out;
+  const cs = spatialIndex.cellSize;
+  const minCx = Math.floor(Math.max(minX, spatialIndex.minX) / cs);
+  const maxCx = Math.floor(Math.min(maxX, spatialIndex.maxX) / cs);
+  const minCy = Math.floor(Math.max(minY, spatialIndex.minY) / cs);
+  const maxCy = Math.floor(Math.min(maxY, spatialIndex.maxY) / cs);
+  for (let cx = minCx; cx <= maxCx; cx += 1) {
+    for (let cy = minCy; cy <= maxCy; cy += 1) {
+      const bucket = spatialIndex.cells.get(spatialCellKey(cx, cy));
+      if (!bucket) continue;
+      for (let i = 0; i < bucket.length; i += 1) {
+        const entry = bucket[i];
+        if (entry.x < minX || entry.x > maxX || entry.y < minY || entry.y > maxY) continue;
+        const meta = metaById.get(entry.node.id);
+        if (meta) out.push(meta);
+      }
+    }
+  }
+  return out;
 }
 
 export function querySpatialHitNode(spatialIndex, wx, wy, scale = 0.08, spritesReady = false) {
@@ -109,6 +133,13 @@ export function prepareTreeGeometry(geometry) {
   for (let i = 0; i < nodes.length; i += 1) {
     const node = nodes[i];
     nodeById.set(node.id, node);
+    const cleanName = node.name ? cleanStatText(node.name) : '';
+    const variantSearchParts = [];
+    for (const ve of node.variant_effects || []) {
+      if (ve?.name) variantSearchParts.push(cleanStatText(ve.name));
+      for (const s of ve?.stats || []) variantSearchParts.push(cleanStatText(s));
+    }
+    const cleanStatsJoined = (node.stats || []).map(cleanStatText).join(' ');
     const meta = {
       node,
       id: node.id,
@@ -122,12 +153,12 @@ export function prepareTreeGeometry(geometry) {
         node.kind === 'choice_option',
       dims: resolveNodeSpriteDimensions(node),
       spec: getNodeVisualSpec(node.kind),
-      cleanName: node.name ? cleanStatText(node.name) : '',
+      cleanName,
       labelWidth: null,
-      searchName: (node.name || '').toLowerCase(),
+      searchName: cleanName.toLowerCase(),
       searchId: String(node.id),
       searchStringId: (node.string_id || '').toLowerCase(),
-      searchStats: (node.stats || []).join(' ').toLowerCase(),
+      searchStats: `${cleanStatsJoined} ${variantSearchParts.join(' ')}`.toLowerCase(),
       searchRecipe: (node.anoint_recipe || []).join(' ').toLowerCase(),
     };
     preparedNodes[i] = meta;
@@ -230,6 +261,18 @@ export function filterPreparedTreeNodes(preparedNodes, query, limit = 20) {
   return { matchedIds, matchedMeta, results };
 }
 
+function resolveBucketEdgeColor(aFrom, aTo) {
+  if (aFrom.diffState === 'removed_live' || aTo.diffState === 'removed_live') return NODE_COLORS.diffRespec;
+  if (aFrom.diffState === 'added_planned' || aTo.diffState === 'added_planned') return NODE_COLORS.diffAdd;
+  if (aFrom.previewState === 'preview_add' || aTo.previewState === 'preview_add') return NODE_COLORS.previewAdd;
+  if (aFrom.isAscendancy || aTo.isAscendancy) return NODE_COLORS.ascendancy;
+  const ws = Math.max(aFrom.set || 0, aTo.set || 0);
+  if (ws === 1) return NODE_COLORS.ws1;
+  if (ws === 2) return NODE_COLORS.ws2;
+  if (ws === 3) return NODE_COLORS.ws3;
+  return NODE_COLORS.set0;
+}
+
 export function buildDerivedAllocState(
   prepared,
   overview,
@@ -240,9 +283,11 @@ export function buildDerivedAllocState(
   const allocById = new Map();
   const allocatedGroupIds = new Set();
   const canAllocateIds = new Set();
+  const unallocEdges = [];
+  const activeEdgeBuckets = new Map();
 
   if (!prepared) {
-    return { viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds };
+    return { viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds, unallocEdges, activeEdgeBuckets };
   }
 
   const allocOpts = {
@@ -267,7 +312,21 @@ export function buildDerivedAllocState(
     const aTo = allocById.get(pe.toId);
     if (aFrom?.allocated && !aTo?.allocated) canAllocateIds.add(pe.toId);
     else if (aTo?.allocated && !aFrom?.allocated) canAllocateIds.add(pe.fromId);
+    if (pe.isCrossAsc) continue;
+    const bothAlloc = aFrom?.allocated && aTo?.allocated;
+    const anyDiff = aFrom?.diffState || aTo?.diffState;
+    if (bothAlloc || (showDiff && anyDiff)) {
+      const color = resolveBucketEdgeColor(aFrom, aTo);
+      let list = activeEdgeBuckets.get(color);
+      if (!list) {
+        list = [];
+        activeEdgeBuckets.set(color, list);
+      }
+      list.push(pe);
+    } else {
+      unallocEdges.push(pe);
+    }
   }
 
-  return { viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds };
+  return { viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds, unallocEdges, activeEdgeBuckets };
 }

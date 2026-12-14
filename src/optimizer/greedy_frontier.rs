@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::buildspec::BuildSpec;
+use crate::tree::item_effects::collect_radius_allocatable_set0_nodes;
 use crate::tree::{
     AscendancyTreeInfo, EngineTreeGrants, PassiveGraph, PassiveNode, VariantRequirement,
 };
@@ -26,7 +27,6 @@ pub fn enumerate_candidate_bundles(
     let Some(ctx) = build_frontier_context(graph, spec, engine_grants, blocked_nodes) else {
         return Vec::new();
     };
-
     let mut bfs = FrontierBfs::new(&ctx);
     bfs.expand_to(graph, &ctx, effective_limit, allow_keystones);
     collect_bundles_from_bfs(
@@ -58,11 +58,7 @@ pub(crate) fn collect_bundles_from_bfs(
     visited_ids.sort_unstable();
 
     for nid in visited_ids {
-        let Some(node) = graph.resolve_node_ref(
-            nid,
-            Some(&ctx.class_name),
-            ctx.asc_info.map(|a| a.id.as_str()),
-        ) else {
+        let Some(node) = ctx.resolve(graph, nid) else {
             continue;
         };
 
@@ -80,16 +76,20 @@ pub(crate) fn collect_bundles_from_bfs(
         };
 
         let path_nodes = reconstruct_bundle_nodes(bfs, nid);
-        let point_cost = bundle_point_cost(graph, &path_nodes);
+        let point_cost = bundle_point_cost(graph, ctx, &path_nodes);
         if point_cost == 0 || point_cost > remaining_budget {
             continue;
         }
 
-        let benchmark_socket_id = find_empty_jewel_socket_in_bundle(graph, spec, nid, &path_nodes);
+        let benchmark_socket_id =
+            find_empty_jewel_socket_in_bundle(graph, ctx, spec, nid, &path_nodes);
         let generic_attribute_nodes: Vec<u32> = path_nodes
             .iter()
             .copied()
-            .filter(|&id| graph.node(id).is_some_and(|n| n.is_generic_attribute))
+            .filter(|&id| {
+                ctx.resolve(graph, id)
+                    .is_some_and(|n| n.is_generic_attribute)
+            })
             .collect();
 
         bundles.push(PathBundle {
@@ -121,7 +121,12 @@ pub(crate) fn enumerate_adjacent_small_bundles(
         return Vec::new();
     };
 
-    let mut neighbor_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut neighbor_ids: BTreeSet<u32> = ctx
+        .radius_allocatable
+        .iter()
+        .copied()
+        .filter(|&nid| ctx.is_traversable_for_set0(graph, nid, false))
+        .collect();
     for &src in ctx.main_roots.iter().chain(ctx.alloc_main_set0.iter()) {
         for &nbr in graph.neighbors(src) {
             if !ctx.alloc_main_set0.contains(&nbr)
@@ -132,40 +137,34 @@ pub(crate) fn enumerate_adjacent_small_bundles(
             }
         }
     }
-
-    let mut bundles = Vec::new();
-    for nid in neighbor_ids {
-        let Some(node) = graph.resolve_node_ref(
-            nid,
-            Some(&ctx.class_name),
-            ctx.asc_info.map(|a| a.id.as_str()),
-        ) else {
-            continue;
-        };
-        if node.is_notable || node.is_keystone || node.is_jewel_socket {
-            continue;
-        }
-        let nodes = vec![nid];
-        let point_cost = bundle_point_cost(graph, &nodes);
-        if point_cost == 0 || point_cost > remaining_budget {
-            continue;
-        }
-        let generic_attribute_nodes = if node.is_generic_attribute {
-            vec![nid]
-        } else {
-            Vec::new()
-        };
-        bundles.push(PathBundle {
-            target_node_id: nid,
-            target_name: node.name.clone(),
-            target_kind: CandidateTargetKind::SmallPassive,
-            nodes,
-            generic_attribute_nodes,
-            point_cost,
-            benchmark_socket_id: None,
-        });
-    }
-    bundles
+    neighbor_ids
+        .into_iter()
+        .filter_map(|nid| {
+            let node = ctx.resolve(graph, nid)?;
+            if node.is_notable || node.is_keystone || node.is_jewel_socket {
+                return None;
+            }
+            let nodes = vec![nid];
+            let point_cost = bundle_point_cost(graph, &ctx, &nodes);
+            if point_cost == 0 || point_cost > remaining_budget {
+                return None;
+            }
+            let generic_attribute_nodes = node
+                .is_generic_attribute
+                .then_some(nid)
+                .into_iter()
+                .collect();
+            Some(PathBundle {
+                target_node_id: nid,
+                target_name: node.name.clone(),
+                target_kind: CandidateTargetKind::SmallPassive,
+                nodes,
+                generic_attribute_nodes,
+                point_cost,
+                benchmark_socket_id: None,
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn find_nearest_unallocated_jewel_socket(
@@ -175,39 +174,29 @@ pub(crate) fn find_nearest_unallocated_jewel_socket(
     blocked_nodes: &BTreeSet<u32>,
 ) -> Option<u32> {
     let ctx = build_frontier_context(graph, spec, engine_grants, blocked_nodes)?;
-    let mut dist: HashMap<u32, u32> = HashMap::new();
-    let mut queue: VecDeque<u32> = VecDeque::new();
-
-    for &s in ctx.main_roots.iter().chain(ctx.alloc_main_set0.iter()) {
-        if dist.insert(s, 0).is_none() {
-            queue.push_back(s);
-        }
-    }
-
-    let mut found_depth: Option<u32> = None;
-    let mut best_nid: Option<u32> = None;
-    while let Some(u) = queue.pop_front() {
-        let du = dist[&u];
+    let mut bfs = FrontierBfs::new(&ctx);
+    let (mut found_depth, mut best_nid) = (None, None);
+    while let Some(u) = bfs.queue.pop_front() {
+        let du = bfs.dist[&u];
         if du >= 40 || found_depth.is_some_and(|fd| du >= fd) {
             break;
         }
-        if du > 0 && graph.node(u).is_some_and(|n| n.is_keystone) {
+        if du > 0 && ctx.resolve(graph, u).is_some_and(|n| n.is_keystone) {
             continue;
         }
         for &v in graph.neighbors(u) {
-            if dist.contains_key(&v) || !ctx.is_traversable_for_set0(graph, v, false) {
+            if bfs.dist.contains_key(&v) || !ctx.is_traversable_for_set0(graph, v, false) {
                 continue;
             }
             let dv = du + 1;
-            dist.insert(v, dv);
-            if !spec.tree.jewels.contains_key(&v)
-                && graph.node(v).is_some_and(|n| n.is_jewel_socket)
-            {
+            bfs.dist.insert(v, dv);
+            let node = ctx.resolve(graph, v);
+            if !spec.tree.jewels.contains_key(&v) && node.is_some_and(|n| n.is_jewel_socket) {
                 found_depth = Some(dv);
-                best_nid = Some(best_nid.map_or(v, |prev| prev.min(v)));
+                best_nid = Some(best_nid.map_or(v, |prev: u32| prev.min(v)));
             }
-            if found_depth.is_none() && !graph.node(v).is_some_and(|n| n.is_keystone) {
-                queue.push_back(v);
+            if found_depth.is_none() && !node.is_some_and(|n| n.is_keystone) {
+                bfs.queue.push_back(v);
             }
         }
     }
@@ -219,6 +208,7 @@ pub(crate) struct FrontierContext<'a> {
     pub(crate) asc_info: Option<&'a AscendancyTreeInfo>,
     pub(crate) main_roots: BTreeSet<u32>,
     pub(crate) alloc_main_set0: BTreeSet<u32>,
+    radius_allocatable: BTreeSet<u32>,
     ws_non_zero: BTreeSet<u32>,
     all_allocated_and_roots: BTreeSet<u32>,
     variants: &'a BTreeMap<u32, u32>,
@@ -226,13 +216,21 @@ pub(crate) struct FrontierContext<'a> {
 }
 
 impl<'a> FrontierContext<'a> {
+    pub(crate) fn resolve<'g>(&self, graph: &'g PassiveGraph, nid: u32) -> Option<&'g PassiveNode> {
+        graph.resolve_node_ref(
+            nid,
+            Some(&self.class_name),
+            self.asc_info.map(|a| a.id.as_str()),
+        )
+    }
+
     fn is_traversable_for_set0(
         &self,
         graph: &PassiveGraph,
         nid: u32,
         allow_keystones: bool,
     ) -> bool {
-        let Some(node) = graph.node(nid) else {
+        let Some(node) = self.resolve(graph, nid) else {
             return false;
         };
         if node.ascendancy_id.is_some()
@@ -324,11 +322,18 @@ pub(crate) fn build_frontier_context<'a>(
     all_allocated_and_roots.extend(spec.tree.nodes.iter().copied());
     all_allocated_and_roots.extend(ws_non_zero.iter().copied());
 
+    let radius_allocatable = collect_radius_allocatable_set0_nodes(
+        graph,
+        spec,
+        &alloc_main_set0,
+        &all_allocated_and_roots,
+    );
     Some(FrontierContext {
         class_name: class_info.name.clone(),
         asc_info,
         main_roots,
         alloc_main_set0,
+        radius_allocatable,
         ws_non_zero,
         all_allocated_and_roots,
         variants: &spec.tree.variants,
@@ -344,14 +349,11 @@ pub(crate) struct FrontierBfs {
 
 impl FrontierBfs {
     pub(crate) fn new(ctx: &FrontierContext<'_>) -> Self {
-        let mut dist: HashMap<u32, u32> = HashMap::new();
-        let mut queue: VecDeque<u32> = VecDeque::new();
-        let mut seeds: BTreeSet<u32> = BTreeSet::new();
-        seeds.extend(ctx.main_roots.iter().copied());
-        seeds.extend(ctx.alloc_main_set0.iter().copied());
-        for s in seeds {
-            dist.insert(s, 0);
-            queue.push_back(s);
+        let (mut dist, mut queue) = (HashMap::new(), VecDeque::new());
+        for &s in ctx.main_roots.iter().chain(ctx.alloc_main_set0.iter()) {
+            if dist.insert(s, 0).is_none() {
+                queue.push_back(s);
+            }
         }
         Self {
             dist,
@@ -367,13 +369,25 @@ impl FrontierBfs {
         max_depth: u32,
         allow_keystones: bool,
     ) {
+        if max_depth >= 1 {
+            for &nid in &ctx.radius_allocatable {
+                if !self.dist.contains_key(&nid)
+                    && ctx.is_traversable_for_set0(graph, nid, allow_keystones)
+                {
+                    self.dist.insert(nid, 1);
+                    if !ctx.resolve(graph, nid).is_some_and(|n| n.is_keystone) {
+                        self.queue.push_back(nid);
+                    }
+                }
+            }
+        }
         while let Some(&u) = self.queue.front() {
             let du = self.dist[&u];
             if du >= max_depth {
                 break;
             }
             self.queue.pop_front();
-            if du > 0 && graph.node(u).is_some_and(|n| n.is_keystone) {
+            if du > 0 && ctx.resolve(graph, u).is_some_and(|n| n.is_keystone) {
                 continue;
             }
             for &v in graph.neighbors(u) {
@@ -384,7 +398,7 @@ impl FrontierBfs {
                 }
                 self.dist.insert(v, du + 1);
                 self.parent.insert(v, u);
-                if !graph.node(v).is_some_and(|n| n.is_keystone) {
+                if !ctx.resolve(graph, v).is_some_and(|n| n.is_keystone) {
                     self.queue.push_back(v);
                 }
             }
@@ -407,12 +421,11 @@ fn reconstruct_bundle_nodes(bfs: &FrontierBfs, target: u32) -> Vec<u32> {
     nodes
 }
 
-fn bundle_point_cost(graph: &PassiveGraph, nodes: &[u32]) -> u32 {
+fn bundle_point_cost(graph: &PassiveGraph, ctx: &FrontierContext<'_>, nodes: &[u32]) -> u32 {
     nodes
         .iter()
         .filter(|&&nid| {
-            graph
-                .node(nid)
+            ctx.resolve(graph, nid)
                 .is_some_and(|n| !n.is_free && !n.is_start_node())
         })
         .count() as u32
@@ -420,18 +433,15 @@ fn bundle_point_cost(graph: &PassiveGraph, nodes: &[u32]) -> u32 {
 
 fn find_empty_jewel_socket_in_bundle(
     graph: &PassiveGraph,
+    ctx: &FrontierContext<'_>,
     spec: &BuildSpec,
     target_node_id: u32,
     bundle_nodes: &[u32],
 ) -> Option<u32> {
-    if graph
-        .node(target_node_id)
-        .is_some_and(|n| n.is_jewel_socket)
-        && !spec.tree.jewels.contains_key(&target_node_id)
-    {
-        return Some(target_node_id);
-    }
-    bundle_nodes.iter().copied().find(|&nid| {
-        graph.node(nid).is_some_and(|n| n.is_jewel_socket) && !spec.tree.jewels.contains_key(&nid)
-    })
+    std::iter::once(target_node_id)
+        .chain(bundle_nodes.iter().copied())
+        .find(|&nid| {
+            ctx.resolve(graph, nid).is_some_and(|n| n.is_jewel_socket)
+                && !spec.tree.jewels.contains_key(&nid)
+        })
 }

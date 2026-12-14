@@ -9,12 +9,14 @@ use crate::guardrails::{
 };
 use crate::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, PobSupervisor};
 
-use super::attrs::{
-    ATTR_EPS, EvalSnapshot, GenericAttrNode, assemble_deficit_snapshot, build_ws_attr_state,
+use super::attrs::{assemble_deficit_snapshot, build_ws_attr_state};
+use super::attrs_types::{
+    ATTR_EPS, EvalSnapshot, GenericAttrNode, SymmetricSolveState, SymmetricStepMove,
     compare_objective_metrics,
 };
 use super::greedy::{
-    delta_combined_or_minion_dps, evaluate_delta_objective, find_clear_primary_group,
+    ObjectiveFlags, ObjectiveOutputs, delta_combined_or_minion_dps,
+    evaluate_outputs_objective_fast, find_clear_primary_group, spec_has_claimed_life_sustain,
 };
 use super::output_proj::objective_delta_opts;
 
@@ -27,32 +29,34 @@ pub(crate) struct AttrDeltaContext<'a> {
     pub(crate) floors: &'a SurvivabilityFloors,
     pub(crate) keys: &'a OutputKeyRegistry,
     pub(crate) has_claimed_mana: bool,
+    pub(crate) has_claimed_life: bool,
+    pub(crate) clear_ratio: Option<f64>,
+    pub(crate) include_minion: bool,
+}
+
+pub(crate) struct AttrDeltaParams<'a> {
+    pub(crate) boss_spec: &'a BuildSpec,
+    pub(crate) used_ws: &'a [u8],
+    pub(crate) profile: &'a GuardrailProfile,
+    pub(crate) floors: &'a SurvivabilityFloors,
+    pub(crate) keys: &'a OutputKeyRegistry,
+    pub(crate) has_claimed_mana: bool,
     pub(crate) clear_ratio: Option<f64>,
     pub(crate) include_minion: bool,
 }
 
 impl<'a> AttrDeltaContext<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        boss_spec: &'a BuildSpec,
-        used_ws: &'a [u8],
-        profile: &'a GuardrailProfile,
-        floors: &'a SurvivabilityFloors,
-        keys: &'a OutputKeyRegistry,
-        has_claimed_mana: bool,
-        clear_ratio: Option<f64>,
-        include_minion: bool,
-    ) -> Self {
-        let primary_ws = if used_ws.contains(&boss_spec.character.weapon_set) {
-            boss_spec.character.weapon_set
+    pub(crate) fn new(p: AttrDeltaParams<'a>) -> Self {
+        let primary_ws = if p.used_ws.contains(&p.boss_spec.character.weapon_set) {
+            p.boss_spec.character.weapon_set
         } else {
-            used_ws[0]
+            p.used_ws[0]
         };
-        let clear_extra = if boss_spec.objective.clear_dps_floor > 0.0
-            && let Some((clear_group, clear_ws)) = find_clear_primary_group(boss_spec)
+        let clear_extra = if p.boss_spec.objective.clear_dps_floor > 0.0
+            && let Some((clear_group, clear_ws)) = find_clear_primary_group(p.boss_spec)
         {
-            let already_in_ws = used_ws.iter().any(|&ws| {
-                ws == clear_ws && primary_skill_group_for_ws(boss_spec, ws) == clear_group
+            let already_in_ws = p.used_ws.iter().any(|&ws| {
+                ws == clear_ws && primary_skill_group_for_ws(p.boss_spec, ws) == clear_group
             });
             if already_in_ws {
                 None
@@ -62,17 +66,19 @@ impl<'a> AttrDeltaContext<'a> {
         } else {
             None
         };
+        let has_claimed_life = spec_has_claimed_life_sustain(p.boss_spec, p.profile);
         Self {
-            boss_spec,
-            used_ws,
+            boss_spec: p.boss_spec,
+            used_ws: p.used_ws,
             primary_ws,
             clear_extra,
-            profile,
-            floors,
-            keys,
-            has_claimed_mana,
-            clear_ratio,
-            include_minion,
+            profile: p.profile,
+            floors: p.floors,
+            keys: p.keys,
+            has_claimed_mana: p.has_claimed_mana,
+            has_claimed_life,
+            clear_ratio: p.clear_ratio,
+            include_minion: p.include_minion,
         }
     }
 }
@@ -244,135 +250,188 @@ fn decode_trial_snapshot(
     };
 
     let primary_delta = primary_res.expect("primary weapon set evaluated in delta batch");
-    let metrics = evaluate_delta_objective(
+    let metrics = evaluate_outputs_objective_fast(
         ctx.boss_spec,
         ctx.profile,
         ctx.floors,
         ctx.keys,
-        primary_delta,
-        clear_none_est,
-        ctx.has_claimed_mana,
+        ObjectiveOutputs {
+            outputs: &primary_delta.outputs,
+            non_finite: &primary_delta.non_finite_outputs,
+            minion_outputs: primary_delta.minion_outputs.as_ref(),
+        },
+        ObjectiveFlags {
+            clear_primary_dps_none: clear_none_est,
+            has_claimed_mana_sustain: ctx.has_claimed_mana,
+            has_claimed_life_sustain: ctx.has_claimed_life,
+            keys_validated: true,
+        },
     )?;
 
     Ok(EvalSnapshot { deficits, metrics })
 }
 
-#[allow(clippy::too_many_arguments)]
+fn symmetric_avail(
+    solve: &SymmetricSolveState<'_>,
+    ws: u8,
+    from_attr: AttributeChoice,
+) -> Vec<GenericAttrNode> {
+    solve
+        .generic_nodes
+        .iter()
+        .copied()
+        .filter(|n| n.weapon_set == ws && solve.assignments.get(&n.node_id) == Some(&from_attr))
+        .collect()
+}
+
+fn eval_prefix_trials(
+    sup: &mut PobSupervisor,
+    ctx: &AttrDeltaContext<'_>,
+    solve: &SymmetricSolveState<'_>,
+    avail: &[GenericAttrNode],
+    to_attr: AttributeChoice,
+    lens: &[usize],
+) -> Result<Vec<EvalSnapshot>> {
+    let trials: Vec<Vec<(GenericAttrNode, AttributeChoice)>> = lens
+        .iter()
+        .map(|&j| avail[..j].iter().map(|&n| (n, to_attr)).collect())
+        .collect();
+    eval_attr_trials_batched(
+        sup,
+        ctx,
+        solve.generic_nodes,
+        solve.loaded_base,
+        solve.assignments,
+        &trials,
+    )
+}
+
+fn commit_prefix(
+    solve: &mut SymmetricSolveState<'_>,
+    avail: &[GenericAttrNode],
+    count: usize,
+    to_attr: AttributeChoice,
+    snap: EvalSnapshot,
+) {
+    for &n in &avail[..count] {
+        solve.assignments.insert(n.node_id, to_attr);
+        *solve.changes_made += 1;
+    }
+    *solve.state = snap;
+}
+
 pub(crate) fn fast_forward_phase1_symmetric(
     sup: &mut PobSupervisor,
     ctx: &AttrDeltaContext<'_>,
-    generic_nodes: &[GenericAttrNode],
-    loaded_base: &BTreeMap<u32, AttributeChoice>,
-    assignments: &mut BTreeMap<u32, AttributeChoice>,
-    state: &mut EvalSnapshot,
-    changes_made: &mut usize,
-    weapon_set: u8,
-    from_attr: AttributeChoice,
-    to_attr: AttributeChoice,
+    solve: &mut SymmetricSolveState<'_>,
+    mv: SymmetricStepMove,
 ) -> Result<()> {
-    let deficit = state.deficits.affected_deficit(weapon_set, to_attr);
-    let min_surplus = state.deficits.min_affected_surplus(weapon_set, from_attr);
-    if deficit <= ATTR_EPS || min_surplus < 5.0 {
+    let step_loss = mv.step_from_loss.clamp(1.0, 200.0);
+    let step_gain = mv.step_to_gain.clamp(1.0, 200.0);
+    let deficit = solve
+        .state
+        .deficits
+        .affected_deficit(mv.weapon_set, mv.to_attr);
+    let min_surplus = solve
+        .state
+        .deficits
+        .min_affected_surplus(mv.weapon_set, mv.from_attr);
+    if deficit <= ATTR_EPS || min_surplus < step_loss - ATTR_EPS {
         return Ok(());
     }
-    let avail: Vec<GenericAttrNode> = generic_nodes
-        .iter()
-        .copied()
-        .filter(|n| n.weapon_set == weapon_set && assignments.get(&n.node_id) == Some(&from_attr))
-        .collect();
-    let k = ((deficit / 5.0).ceil() as usize)
-        .min((min_surplus / 5.0).floor() as usize)
+    let avail = symmetric_avail(solve, mv.weapon_set, mv.from_attr);
+    let k = ((deficit / step_gain).ceil() as usize)
+        .min((min_surplus / step_loss).floor() as usize)
         .min(avail.len());
     if k == 0 {
         return Ok(());
     }
+    let surp = |s: &EvalSnapshot| s.deficits.min_affected_surplus(mv.weapon_set, mv.from_attr);
+    let def = |s: &EvalSnapshot| s.deficits.affected_deficit(mv.weapon_set, mv.to_attr);
     if k >= 2 {
-        let trials = vec![
-            avail[..k - 1].iter().map(|&n| (n, to_attr)).collect(),
-            avail[..k].iter().map(|&n| (n, to_attr)).collect(),
-        ];
-        let snaps =
-            eval_attr_trials_batched(sup, ctx, generic_nodes, loaded_base, assignments, &trials)?;
-        if snaps[0].deficits.affected_deficit(weapon_set, to_attr) > ATTR_EPS
-            && snaps[0]
-                .deficits
-                .min_affected_surplus(weapon_set, from_attr)
-                >= 5.0
+        let snaps = eval_prefix_trials(sup, ctx, solve, &avail, mv.to_attr, &[k - 1, k])?;
+        if def(&snaps[0]) > ATTR_EPS
+            && surp(&snaps[0]) >= step_loss - ATTR_EPS
             && snaps[1].deficits.total_deficit + ATTR_EPS < snaps[0].deficits.total_deficit
         {
-            for &n in &avail[..k] {
-                assignments.insert(n.node_id, to_attr);
-                *changes_made += 1;
-            }
-            *state = snaps[1].clone();
+            commit_prefix(solve, &avail, k, mv.to_attr, snaps[1].clone());
             return Ok(());
         }
     }
-    let trials: Vec<Vec<(GenericAttrNode, AttributeChoice)>> = (1..=k)
-        .map(|j| avail[..j].iter().map(|&n| (n, to_attr)).collect())
-        .collect();
-    for (idx, snap) in
-        eval_attr_trials_batched(sup, ctx, generic_nodes, loaded_base, assignments, &trials)?
-            .into_iter()
-            .enumerate()
+    let lens: Vec<usize> = (1..=k).collect();
+    for (idx, snap) in eval_prefix_trials(sup, ctx, solve, &avail, mv.to_attr, &lens)?
+        .into_iter()
+        .enumerate()
     {
-        if state.deficits.affected_deficit(weapon_set, to_attr) <= ATTR_EPS
-            || state.deficits.min_affected_surplus(weapon_set, from_attr) < 5.0
-            || snap.deficits.total_deficit + ATTR_EPS >= state.deficits.total_deficit
+        if def(solve.state) <= ATTR_EPS
+            || surp(solve.state) < step_loss - ATTR_EPS
+            || snap.deficits.total_deficit + ATTR_EPS >= solve.state.deficits.total_deficit
         {
             break;
         }
-        assignments.insert(avail[idx].node_id, to_attr);
-        *changes_made += 1;
-        *state = snap;
+        commit_prefix(solve, &avail[idx..], 1, mv.to_attr, snap);
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fast_forward_phase2_symmetric(
     sup: &mut PobSupervisor,
     ctx: &AttrDeltaContext<'_>,
-    generic_nodes: &[GenericAttrNode],
-    loaded_base: &BTreeMap<u32, AttributeChoice>,
-    assignments: &mut BTreeMap<u32, AttributeChoice>,
-    state: &mut EvalSnapshot,
-    changes_made: &mut usize,
-    weapon_set: u8,
-    from_attr: AttributeChoice,
-    to_attr: AttributeChoice,
+    solve: &mut SymmetricSolveState<'_>,
+    mv: SymmetricStepMove,
     locked_deficit: f64,
     locked_warnings: usize,
 ) -> Result<()> {
-    let min_surplus = state.deficits.min_affected_surplus(weapon_set, from_attr);
-    if min_surplus < 5.0 {
+    let step_loss = mv.step_from_loss.clamp(1.0, 200.0);
+    let surp = |s: &EvalSnapshot| s.deficits.min_affected_surplus(mv.weapon_set, mv.from_attr);
+    let min_surplus = surp(solve.state);
+    if min_surplus < step_loss - ATTR_EPS {
         return Ok(());
     }
-    let avail: Vec<GenericAttrNode> = generic_nodes
-        .iter()
-        .copied()
-        .filter(|n| n.weapon_set == weapon_set && assignments.get(&n.node_id) == Some(&from_attr))
-        .collect();
-    let k_max = ((min_surplus / 5.0).floor() as usize).min(avail.len());
+    let avail = symmetric_avail(solve, mv.weapon_set, mv.from_attr);
+    let k_max = ((min_surplus / step_loss).floor() as usize).min(avail.len());
     if k_max == 0 {
         return Ok(());
     }
-    let trials: Vec<Vec<(GenericAttrNode, AttributeChoice)>> = (1..=k_max)
-        .map(|j| avail[..j].iter().map(|&n| (n, to_attr)).collect())
-        .collect();
-    let snaps =
-        eval_attr_trials_batched(sup, ctx, generic_nodes, loaded_base, assignments, &trials)?;
-    for (idx, snap) in snaps.into_iter().enumerate() {
-        if state.deficits.min_affected_surplus(weapon_set, from_attr) < 5.0
-            || snap.deficits.total_deficit > locked_deficit + ATTR_EPS
-            || snap.deficits.req_warning_count > locked_warnings
-            || compare_objective_metrics(&snap.metrics, &state.metrics) != Ordering::Greater
+    let valid_step = |snap: &EvalSnapshot, prev: &EvalSnapshot| -> bool {
+        snap.deficits.total_deficit <= locked_deficit + ATTR_EPS
+            && snap.deficits.req_warning_count <= locked_warnings
+            && compare_objective_metrics(&snap.metrics, &prev.metrics) == Ordering::Greater
+    };
+    if k_max >= 2 {
+        let snaps = eval_prefix_trials(sup, ctx, solve, &avail, mv.to_attr, &[k_max - 1, k_max])?;
+        if valid_step(&snaps[0], solve.state)
+            && valid_step(&snaps[1], &snaps[0])
+            && surp(&snaps[0]) >= step_loss - ATTR_EPS
         {
-            break;
+            commit_prefix(solve, &avail, k_max, mv.to_attr, snaps[1].clone());
+            return Ok(());
         }
-        assignments.insert(avail[idx].node_id, to_attr);
-        *changes_made += 1;
-        *state = snap;
+    }
+    let (mut lo, mut hi, mut best_snap) = (0usize, k_max, None);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let prev_idx = mid - 1;
+        let query = if prev_idx == 0 {
+            &[mid][..]
+        } else {
+            &[prev_idx, mid][..]
+        };
+        let snaps = eval_prefix_trials(sup, ctx, solve, &avail, mv.to_attr, query)?;
+        let (prev_s, mid_s) = if prev_idx == 0 {
+            (solve.state as &EvalSnapshot, &snaps[0])
+        } else {
+            (&snaps[0], &snaps[1])
+        };
+        if valid_step(mid_s, prev_s) && surp(prev_s) >= step_loss - ATTR_EPS {
+            lo = mid;
+            best_snap = Some(mid_s.clone());
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if let Some(snap) = best_snap {
+        commit_prefix(solve, &avail, lo, mv.to_attr, snap);
     }
     Ok(())
 }

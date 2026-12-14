@@ -13,7 +13,7 @@ use crate::pob::PobSupervisor;
 
 use super::clipboard::{ClipboardPollEvent, ClipboardPoller, read_windows_clipboard_raw};
 use super::clipboard_filter::{
-    ClipboardPayload, classify_clipboard_payload, is_poe2_item_clipboard, starts_with_ascii_ci,
+    ClipboardPayload, classify_clipboard_payload, extract_item_header_lines, is_poe2_item_clipboard,
 };
 
 use super::{
@@ -192,7 +192,12 @@ pub fn build_loot_eval_record(
         unparsed_lines.push(format!("{} [partial extra: {}]", p.line, p.extra));
     }
 
-    let base_type = extract_base_type(&raw_text).unwrap_or_else(|| report.item_name.clone());
+    let base_type = report
+        .base_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| extract_base_type(&raw_text))
+        .unwrap_or_else(|| report.item_name.clone());
 
     LootEvalRecord {
         id,
@@ -571,36 +576,7 @@ fn summarize_headline_pcts(report: &ItemEvalReport) -> (f64, f64, f64) {
 }
 
 fn extract_base_type(raw_text: &str) -> Option<String> {
-    let mut header_lines = Vec::new();
-    for line in raw_text.split(['\n', '\r']) {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if starts_with_ascii_ci(t, "item class:") || starts_with_ascii_ci(t, "rarity:") {
-            continue;
-        }
-        if t.starts_with("--------")
-            || starts_with_ascii_ci(t, "implicits:")
-            || starts_with_ascii_ci(t, "quality:")
-            || starts_with_ascii_ci(t, "levelreq:")
-            || starts_with_ascii_ci(t, "requires:")
-            || starts_with_ascii_ci(t, "item level:")
-            || starts_with_ascii_ci(t, "unique id:")
-            || starts_with_ascii_ci(t, "variant:")
-            || starts_with_ascii_ci(t, "selected variant:")
-            || starts_with_ascii_ci(t, "sockets:")
-            || starts_with_ascii_ci(t, "radius:")
-            || starts_with_ascii_ci(t, "limited to:")
-            || starts_with_ascii_ci(t, "crafted:")
-        {
-            break;
-        }
-        header_lines.push(t.to_string());
-        if header_lines.len() >= 2 {
-            break;
-        }
-    }
+    let (_rarity, header_lines) = extract_item_header_lines(raw_text);
     if header_lines.len() >= 2 {
         Some(header_lines[1].clone())
     } else {

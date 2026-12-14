@@ -14,6 +14,7 @@ use flate2::write::GzEncoder;
 
 const MAX_COMPRESS_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MIN_COMPRESS_BYTES: usize = 512;
+const ASYNC_COMPRESS_THRESHOLD: usize = 16 * 1024;
 
 #[derive(Clone)]
 struct CachedTreeAsset {
@@ -33,6 +34,12 @@ impl TreeAssetsState {
         Self {
             dir,
             cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.cache.write() {
+            guard.clear();
         }
     }
 }
@@ -55,6 +62,17 @@ pub(crate) fn gzip_fast(bytes: &[u8]) -> Option<Bytes> {
     encoder.write_all(bytes).ok()?;
     let out = encoder.finish().ok()?;
     Some(Bytes::from(out))
+}
+
+fn compact_if_texturepacker_manifest(bytes: &[u8]) -> Option<Vec<u8>> {
+    let raw: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    raw.get("meta")?;
+    let frames_obj = raw.get("frames")?.as_object()?;
+    if frames_obj.is_empty() || !frames_obj.values().any(|v| v.get("frame").is_some()) {
+        return None;
+    }
+    let compact = crate::ui::tree_assets::compact_atlas_manifest(bytes).ok()?;
+    serde_json::to_vec(&compact).ok()
 }
 
 fn sanitize_rel_path(raw: &str) -> Option<(String, PathBuf)> {
@@ -145,6 +163,13 @@ pub(crate) async fn serve_tree_asset(
                 return StatusCode::NOT_FOUND.into_response();
             };
             let content_type = content_type_for_path(&key);
+            let bytes = if content_type.starts_with("application/json")
+                && let Some(compacted) = compact_if_texturepacker_manifest(&bytes)
+            {
+                compacted
+            } else {
+                bytes
+            };
             let etag = content_weak_etag(&bytes);
             let gzip = if content_type.starts_with("application/json")
                 && bytes.len() >= MIN_COMPRESS_BYTES
@@ -295,7 +320,16 @@ pub(crate) async fn gzip_response_middleware(req: Request, next: Next) -> Respon
     if raw.len() < MIN_COMPRESS_BYTES {
         return Response::from_parts(parts, Body::from(raw));
     }
-    let Some(gz) = gzip_fast(&raw).filter(|g| g.len() < raw.len()) else {
+    let gz_opt = if raw.len() >= ASYNC_COMPRESS_THRESHOLD {
+        let raw_for_task = raw.clone();
+        tokio::task::spawn_blocking(move || gzip_fast(&raw_for_task))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        gzip_fast(&raw)
+    };
+    let Some(gz) = gz_opt.filter(|g| g.len() < raw.len()) else {
         return Response::from_parts(parts, Body::from(raw));
     };
     parts

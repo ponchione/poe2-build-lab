@@ -3,6 +3,8 @@ use anyhow::Result;
 use crate::buildspec::{BuildSpec, SkillGroup};
 use crate::db::IndexDb;
 
+use super::db_cache::GuardrailDbCache;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct GroupDbCapabilities {
     pub(crate) is_persistent: bool,
@@ -13,20 +15,27 @@ pub(crate) struct GroupDbCapabilities {
     pub(crate) no_attack_or_cast_time: bool,
 }
 
+impl GroupDbCapabilities {
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        self.is_persistent |= other.is_persistent;
+        self.is_aura |= other.is_aura;
+        self.is_herald |= other.is_herald;
+        self.is_movement |= other.is_movement;
+        self.is_triggered_or_meta |= other.is_triggered_or_meta;
+        self.no_attack_or_cast_time |= other.no_attack_or_cast_time;
+    }
+}
+
 pub(crate) fn inspect_all_group_capabilities(
     spec: &BuildSpec,
     db: &IndexDb,
 ) -> Result<Vec<Option<GroupDbCapabilities>>> {
-    spec.skills
+    let cache = GuardrailDbCache::load_or_cached(db)?;
+    Ok(spec
+        .skills
         .iter()
-        .map(|g| {
-            if g.enabled {
-                Ok(Some(inspect_group_db_capabilities(g, db)?))
-            } else {
-                Ok(None)
-            }
-        })
-        .collect()
+        .map(|g| g.enabled.then(|| inspect_group_caps_cached(g, &cache)))
+        .collect())
 }
 
 pub(crate) fn non_persistent_maintenance_group_indices_from_caps(
@@ -64,42 +73,37 @@ pub(crate) fn inspect_group_db_capabilities(
     group: &SkillGroup,
     db: &IndexDb,
 ) -> Result<GroupDbCapabilities> {
+    let cache = GuardrailDbCache::load_or_cached(db)?;
+    Ok(inspect_group_caps_cached(group, &cache))
+}
+
+fn inspect_group_caps_cached(group: &SkillGroup, cache: &GuardrailDbCache) -> GroupDbCapabilities {
     let mut caps = GroupDbCapabilities::default();
-
     for gem in group.gems.iter().filter(|g| g.enabled) {
-        if let Some(row) = db.get_entity("gem", &gem.id, "")? {
-            let is_support = row
-                .json
-                .get("is_support")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if is_support {
-                merge_support_capabilities(&row.json, &mut caps);
-            } else {
-                merge_active_capabilities(&row.json, &mut caps);
+        let id_lower = gem.id.trim().to_ascii_lowercase();
+        if let Some(entry) = cache.gem_caps_by_id_lower.get(&id_lower) {
+            caps.merge_from(entry.caps);
+            if let Some(ref ge_id) = entry.granted_effect_id_lower
+                && let Some(skill_entry) = cache.skill_caps_by_id_lower.get(ge_id)
+            {
+                if entry.is_support {
+                    caps.is_triggered_or_meta |= skill_entry.caps.is_triggered_or_meta;
+                    caps.is_aura |= skill_entry.caps.is_aura;
+                } else {
+                    caps.merge_from(skill_entry.caps);
+                }
             }
-        } else if let Some(support_row) = db.get_entity("support", &gem.id, "")? {
-            merge_support_capabilities(&support_row.json, &mut caps);
         }
-
         let skill_id = gem.skill_id.as_deref().unwrap_or("").trim();
         if !skill_id.is_empty()
-            && let Some(skill_row) = db.get_entity("skill", skill_id, "")?
+            && let Some(skill_entry) = cache
+                .skill_caps_by_id_lower
+                .get(&skill_id.to_ascii_lowercase())
         {
-            let is_support = skill_row
-                .json
-                .get("is_support")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if is_support {
-                merge_support_capabilities(&skill_row.json, &mut caps);
-            } else {
-                merge_active_capabilities(&skill_row.json, &mut caps);
-            }
+            caps.merge_from(skill_entry.caps);
         }
     }
-
-    Ok(caps)
+    caps
 }
 
 fn json_str_list_contains(val: &serde_json::Value, field: &str, needle: &str) -> bool {
@@ -112,18 +116,30 @@ fn json_str_list_contains(val: &serde_json::Value, field: &str, needle: &str) ->
         })
 }
 
-fn merge_support_capabilities(json: &serde_json::Value, caps: &mut GroupDbCapabilities) {
-    if json_str_list_contains(json, "add_skill_types", "Triggers") {
+pub(crate) fn merge_support_capabilities(json: &serde_json::Value, caps: &mut GroupDbCapabilities) {
+    if json_str_list_contains(json, "add_skill_types", "TriggersOtherSkill")
+        || json_str_list_contains(json, "add_skill_types", "Triggers")
+    {
         caps.is_triggered_or_meta = true;
+    }
+    if json_str_list_contains(json, "add_skill_types", "IsBlasphemy")
+        || json_str_list_contains(json, "skill_types", "IsBlasphemy")
+    {
+        caps.is_aura = true;
+        caps.is_persistent = true;
     }
 }
 
-fn merge_active_capabilities(json: &serde_json::Value, caps: &mut GroupDbCapabilities) {
+pub(crate) fn merge_active_capabilities(json: &serde_json::Value, caps: &mut GroupDbCapabilities) {
     let is_warcry = json_str_list_contains(json, "tags", "warcry")
         || json_str_list_contains(json, "skill_types", "Warcry");
     let has_travel = json_str_list_contains(json, "tags", "travel")
         || json_str_list_contains(json, "skill_types", "Travel")
         || json_str_list_contains(json, "skill_types", "Movement");
+    let is_manual_attack_or_totem = json_str_list_contains(json, "skill_types", "Totem")
+        || json_str_list_contains(json, "skill_types", "Attack")
+        || json_str_list_contains(json, "skill_types", "Slam")
+        || json_str_list_contains(json, "skill_types", "Strike");
 
     if has_travel {
         caps.is_movement = true;
@@ -154,11 +170,13 @@ fn merge_active_capabilities(json: &serde_json::Value, caps: &mut GroupDbCapabil
         .get("is_trigger")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let has_triggers_type = json_str_list_contains(json, "skill_types", "TriggersOtherSkill")
+        || json_str_list_contains(json, "skill_types", "Triggers");
     let is_meta_or_invocation = json_str_list_contains(json, "tags", "meta")
         || json_str_list_contains(json, "tags", "invocation")
         || json_str_list_contains(json, "skill_types", "Meta")
         || json_str_list_contains(json, "skill_types", "Invocation")
-        || (json_str_list_contains(json, "skill_types", "Triggers") && !is_warcry);
+        || (has_triggers_type && !is_warcry && !is_manual_attack_or_totem);
     let is_inbuilt_trigger = (json_str_list_contains(json, "skill_types", "Triggered")
         || json_str_list_contains(json, "skill_types", "InbuiltTrigger"))
         && !is_warcry

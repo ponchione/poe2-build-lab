@@ -207,6 +207,7 @@ pub(super) fn verify_and_accept_round_candidate(
             &state.snapshots,
             env.has_claimed_mana_sustain,
             env.has_claimed_life_sustain,
+            applied.trial_spec.tree.nodes.contains(&45918),
             env.profile,
             env.floors,
         );

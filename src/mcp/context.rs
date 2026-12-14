@@ -1,8 +1,10 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+
+use super::context_stamp::{CachedIndexDb, DbFileStamp, StampedValue, ensure_stamped};
 
 use crate::config::{UpstreamPins, WorkspacePaths};
 use crate::copilot::{
@@ -13,52 +15,11 @@ use crate::db::{ExportIndex, IndexDb, default_db_path};
 use crate::export::ExportResources;
 use crate::guardrails::{
     GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
+    guardrails_profile_path, milestones_profile_path, output_keys_fixture_path,
+    starter_gear_profile_path,
 };
 use crate::pob::PobSupervisor;
 use crate::tree::PassiveGraph;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DbFileStamp {
-    path: PathBuf,
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl DbFileStamp {
-    fn read(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            bail!(
-                "mechanics index {} does not exist; run 'poe2lab ingest' first",
-                path.display()
-            );
-        }
-        let meta = fs::metadata(path)
-            .with_context(|| format!("failed to stat mechanics index {}", path.display()))?;
-        #[cfg(unix)]
-        let (dev, ino) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
-        Ok(Self {
-            path: path.to_path_buf(),
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            #[cfg(unix)]
-            dev,
-            #[cfg(unix)]
-            ino,
-        })
-    }
-}
-
-pub(crate) struct CachedIndexDb {
-    stamp: DbFileStamp,
-    pub(crate) db: IndexDb,
-}
 
 pub(crate) struct AuditResources<'a> {
     pub(crate) sup: &'a mut PobSupervisor,
@@ -78,15 +39,15 @@ pub(crate) struct AuditResources<'a> {
 #[derive(Default)]
 pub struct McpSessionCache {
     pub(crate) supervisor: Option<PobSupervisor>,
-    pub(crate) graph: Option<PassiveGraph>,
+    pub(crate) graph: Option<Arc<PassiveGraph>>,
     pub(crate) default_db: Option<CachedIndexDb>,
     override_db: Option<CachedIndexDb>,
     pub(crate) export_index: Option<ExportIndex>,
-    pub(crate) keys: Option<OutputKeyRegistry>,
-    pub(crate) milestones: Option<MilestonesFile>,
-    pub(crate) guardrails: Option<GuardrailsFile>,
-    pub(crate) starter_profiles: Option<StarterGearProfileFile>,
-    pub(crate) upstream: Option<UpstreamPins>,
+    pub(crate) keys: Option<StampedValue<OutputKeyRegistry>>,
+    pub(crate) milestones: Option<StampedValue<MilestonesFile>>,
+    pub(crate) guardrails: Option<StampedValue<GuardrailsFile>>,
+    pub(crate) starter_profiles: Option<StampedValue<StarterGearProfileFile>>,
+    pub(crate) upstream: Option<StampedValue<UpstreamPins>>,
     pub(crate) item_session: ItemEvalSession,
     item_session_seeded: bool,
 }
@@ -124,29 +85,31 @@ impl McpSessionCache {
         ExportResources {
             db: self.default_db(),
             index: self.export_index.as_ref().expect("export index ensured"),
-            graph: self.graph.as_ref().expect("graph ensured"),
-            milestones: self.milestones.as_ref().expect("milestones ensured"),
-            guardrails: self.guardrails.as_ref().expect("guardrails ensured"),
-            starter_profile: self
+            graph: self.graph.as_deref().expect("graph ensured"),
+            milestones: &self.milestones.as_ref().expect("milestones ensured").value,
+            guardrails: &self.guardrails.as_ref().expect("guardrails ensured").value,
+            starter_profile: &self
                 .starter_profiles
                 .as_ref()
-                .expect("starter profiles ensured"),
+                .expect("starter profiles ensured")
+                .value,
         }
     }
 
     pub(crate) fn audit_resources(&mut self) -> AuditResources<'_> {
         AuditResources {
             sup: self.supervisor.as_mut().expect("supervisor ensured"),
-            graph: self.graph.as_ref().expect("graph ensured"),
+            graph: self.graph.as_deref().expect("graph ensured"),
             db: &self.default_db.as_ref().expect("default db ensured").db,
-            keys: self.keys.as_ref().expect("keys ensured"),
-            milestones: self.milestones.as_ref().expect("milestones ensured"),
-            guardrails: self.guardrails.as_ref().expect("guardrails ensured"),
-            starter_profiles: self
+            keys: &self.keys.as_ref().expect("keys ensured").value,
+            milestones: &self.milestones.as_ref().expect("milestones ensured").value,
+            guardrails: &self.guardrails.as_ref().expect("guardrails ensured").value,
+            starter_profiles: &self
                 .starter_profiles
                 .as_ref()
-                .expect("starter profiles ensured"),
-            upstream: self.upstream.as_ref(),
+                .expect("starter profiles ensured")
+                .value,
+            upstream: self.upstream.as_ref().map(|u| &u.value),
             export_index: self.export_index.as_ref(),
         }
     }
@@ -162,10 +125,8 @@ pub struct ToolExecutionContext<'a> {
 
 impl<'a> ToolExecutionContext<'a> {
     pub(crate) fn ensure_graph(&mut self) -> Result<&PassiveGraph> {
-        if self.cache.graph.is_none() {
-            self.cache.graph = Some(PassiveGraph::load_from_workspace(self.paths)?);
-        }
-        Ok(self.cache.graph.as_ref().expect("graph ensured"))
+        self.cache.graph = Some(PassiveGraph::load_cached_from_workspace(self.paths)?);
+        Ok(self.cache.graph.as_deref().expect("graph ensured"))
     }
 
     pub(crate) fn ensure_supervisor(&mut self) -> Result<&mut PobSupervisor> {
@@ -183,20 +144,18 @@ impl<'a> ToolExecutionContext<'a> {
 
     pub(crate) fn ensure_supervisor_and_graph(&mut self) -> Result<()> {
         if self.cache.supervisor.is_none() && self.cache.graph.is_none() {
-            let paths = self.paths;
-            let boot_timeout = self.boot_timeout;
-            let default_timeout = self.default_request_timeout;
+            let (paths, boot, req) = (self.paths, self.boot_timeout, self.default_request_timeout);
             let (sup_res, graph_res) = std::thread::scope(|s| {
-                let sup_handle = s.spawn(|| {
-                    PobSupervisor::new(paths.clone(), boot_timeout, default_timeout)
+                let h = s.spawn(|| {
+                    PobSupervisor::new(paths.clone(), boot, req)
                         .context("failed to boot persistent PoB2 worker supervisor")
                 });
-                let graph_res = PassiveGraph::load_from_workspace(paths);
-                let sup_res = sup_handle
+                let g = PassiveGraph::load_cached_from_workspace(paths);
+                let sr = h
                     .join()
                     .map_err(|_| anyhow::anyhow!("PoB2 supervisor boot thread panicked"))
                     .and_then(|r| r);
-                (sup_res, graph_res)
+                (sr, g)
             });
             match (sup_res, graph_res) {
                 (Ok(sup), Ok(graph)) => {
@@ -243,38 +202,50 @@ impl<'a> ToolExecutionContext<'a> {
     }
 
     pub(crate) fn ensure_keys(&mut self) -> Result<()> {
-        if self.cache.keys.is_none() {
-            self.cache.keys = Some(OutputKeyRegistry::load_from_workspace(self.paths)?);
+        let p = output_keys_fixture_path(self.paths);
+        if ensure_stamped(&mut self.cache.keys, &p, || {
+            OutputKeyRegistry::load_from_path(&p)
+        })?
+        .0
+        {
+            self.cache.item_session_seeded = false;
         }
         Ok(())
     }
 
     pub(crate) fn ensure_milestones(&mut self) -> Result<&MilestonesFile> {
-        if self.cache.milestones.is_none() {
-            self.cache.milestones = Some(MilestonesFile::load_from_workspace(self.paths)?);
-        }
-        Ok(self.cache.milestones.as_ref().expect("milestones ensured"))
+        let p = milestones_profile_path(self.paths);
+        Ok(ensure_stamped(&mut self.cache.milestones, &p, || {
+            MilestonesFile::load_from_path(&p)
+        })?
+        .1)
     }
 
     pub(crate) fn ensure_guardrails(&mut self) -> Result<()> {
-        if self.cache.guardrails.is_none() {
-            self.cache.guardrails = Some(GuardrailsFile::load_from_workspace(self.paths)?);
-        }
+        let p = guardrails_profile_path(self.paths);
+        ensure_stamped(&mut self.cache.guardrails, &p, || {
+            GuardrailsFile::load_from_path(&p)
+        })?;
         Ok(())
     }
 
     pub(crate) fn ensure_starter_profiles(&mut self) -> Result<()> {
-        if self.cache.starter_profiles.is_none() {
-            self.cache.starter_profiles =
-                Some(StarterGearProfileFile::load_from_workspace(self.paths)?);
-        }
+        let p = starter_gear_profile_path(self.paths);
+        ensure_stamped(&mut self.cache.starter_profiles, &p, || {
+            StarterGearProfileFile::load_from_path(&p)
+        })?;
         Ok(())
     }
 
-    fn ensure_upstream(&mut self) -> Result<()> {
-        if self.cache.upstream.is_none() {
-            let lock = self.paths.load_vendor_lock()?;
-            self.cache.upstream = Some(UpstreamPins::from_lock(&lock));
+    pub(crate) fn ensure_upstream(&mut self) -> Result<()> {
+        let p = self.paths.vendor_lock();
+        let paths = self.paths;
+        if ensure_stamped(&mut self.cache.upstream, &p, || {
+            Ok(UpstreamPins::from_lock(&paths.load_vendor_lock()?))
+        })?
+        .0
+        {
+            self.cache.item_session_seeded = false;
         }
         Ok(())
     }
@@ -284,8 +255,13 @@ impl<'a> ToolExecutionContext<'a> {
         self.ensure_keys()?;
         if !self.cache.item_session_seeded {
             let cache = &mut *self.cache;
-            let upstream = cache.upstream.as_ref().expect("upstream ensured").clone();
-            let keys = cache.keys.as_ref().expect("keys ensured").clone();
+            let upstream = cache
+                .upstream
+                .as_ref()
+                .expect("upstream ensured")
+                .value
+                .clone();
+            let keys = cache.keys.as_ref().expect("keys ensured").value.clone();
             cache.item_session.set_shared_metadata(upstream, keys);
             cache.item_session_seeded = true;
         }
@@ -315,17 +291,17 @@ impl<'a> ToolExecutionContext<'a> {
         if self.cache.graph.is_none() && !db_matches {
             let paths = self.paths;
             let (graph_res, db_idx_res) = std::thread::scope(|s| {
-                let graph_handle = s.spawn(|| PassiveGraph::load_from_workspace(paths));
-                let db_idx_res = (|| -> Result<(IndexDb, ExportIndex)> {
+                let h = s.spawn(|| PassiveGraph::load_cached_from_workspace(paths));
+                let db_res = (|| -> Result<(IndexDb, ExportIndex)> {
                     let db = IndexDb::open_readonly(&db_path)?;
                     let index = ExportIndex::load(&db)?;
                     Ok((db, index))
                 })();
-                let graph_res = graph_handle
+                let g_res = h
                     .join()
-                    .map_err(|_| anyhow::anyhow!("PassiveGraph loader thread panicked"))
+                    .map_err(|_| anyhow::anyhow!("PassiveGraph thread panicked"))
                     .and_then(|r| r);
-                (graph_res, db_idx_res)
+                (g_res, db_res)
             });
             self.cache.graph = Some(graph_res?);
             let (db, index) = db_idx_res?;
@@ -335,8 +311,7 @@ impl<'a> ToolExecutionContext<'a> {
             self.ensure_graph()?;
             self.ensure_default_db()?;
             if self.cache.export_index.is_none() {
-                let index = ExportIndex::load(self.cache.default_db())?;
-                self.cache.export_index = Some(index);
+                self.cache.export_index = Some(ExportIndex::load(self.cache.default_db())?);
             }
         }
         let _ = self.ensure_milestones()?;
@@ -373,13 +348,14 @@ impl<'a> ToolExecutionContext<'a> {
         opts: &DeathLogOptions,
     ) -> Result<DeathLogReport> {
         self.ensure_guardrails()?;
-        let prepared = {
-            let resources = DeathLogResources {
-                guardrails: self.cache.guardrails.as_ref(),
+        let prepared = prepare_death_log_with_resources(
+            self.paths,
+            opts,
+            &DeathLogResources {
+                guardrails: self.cache.guardrails.as_ref().map(|g| &g.value),
                 ..Default::default()
-            };
-            prepare_death_log_with_resources(self.paths, opts, &resources)?
-        };
+            },
+        )?;
         if !prepared.needs_live_worker() {
             return finish_death_log(
                 self.paths,
@@ -389,18 +365,16 @@ impl<'a> ToolExecutionContext<'a> {
                 &DeathLogResources::default(),
             );
         }
-
         self.ensure_supervisor_and_graph()?;
         self.ensure_default_db()?;
         self.ensure_keys()?;
-
         self.run_with_timeout(request_timeout_secs, |paths, cache| {
             let sup = cache.supervisor.as_mut().expect("supervisor ensured");
             let resources = DeathLogResources {
-                graph: cache.graph.as_ref(),
+                graph: cache.graph.as_deref(),
                 db: cache.default_db.as_ref().map(|c| &c.db),
-                keys: cache.keys.as_ref(),
-                guardrails: cache.guardrails.as_ref(),
+                keys: cache.keys.as_ref().map(|k| &k.value),
+                guardrails: cache.guardrails.as_ref().map(|g| &g.value),
             };
             finish_death_log(paths, Some(sup), opts, prepared, &resources)
         })
@@ -409,6 +383,8 @@ impl<'a> ToolExecutionContext<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

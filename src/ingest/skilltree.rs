@@ -7,7 +7,10 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use crate::db::CoverageStatusCounts;
 
 use super::skilltree_overrides::insert_overrides_and_ascendancies;
-use super::skilltree_schema::{LuaTreeDump, SkilltreeExport};
+use super::skilltree_schema::{
+    LuaTreeDump, SkilltreeExport, build_passive_tags, compute_passive_mat_cols,
+    extract_clean_stats, is_json_true, tally_passive_flags,
+};
 use super::types::{IngestTally, PassiveCounts};
 use super::util::clean_skilltree_stat_text;
 
@@ -150,7 +153,9 @@ fn insert_base_passives(
     tally: &mut IngestTally,
 ) -> Result<()> {
     let mut ent_stmt = conn.prepare(
-        "INSERT INTO entities (kind, id, name, scope, json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO entities \
+         (kind, id, name, scope, json, rank_tier, flags, pob_id, full_name, ascendancy_id, cov_full, cov_partial, cov_none) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
     let mut cov_stmt = conn.prepare(
         "INSERT INTO coverage (kind, id, scope, line, status) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -163,11 +168,12 @@ fn insert_base_passives(
         tally_passive_flags(base_obj, counts);
 
         let id_str = skill_id.to_string();
-        let name = base_obj
+        let raw_name = base_obj
             .get("name")
             .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
+        let name = clean_skilltree_stat_text(raw_name);
+        let name_changed = name != raw_name;
 
         let preserve_base = override_target_ids.contains(&skill_id);
         let mut cloned_buf = if preserve_base {
@@ -176,9 +182,25 @@ fn insert_base_passives(
             None
         };
         let enriched = cloned_buf.as_mut().unwrap_or(base_obj);
+        if name_changed {
+            enriched.insert("name".to_string(), json!(&name));
+        }
 
         let clean_stats = extract_clean_stats(enriched);
         enriched.insert("clean_stats".to_string(), json!(clean_stats));
+
+        let is_blank_placeholder = name.is_empty()
+            && clean_stats.is_empty()
+            && !is_json_true(enriched, "isJewelSocket")
+            && !is_json_true(enriched, "isMastery")
+            && !is_json_true(enriched, "isAscendancyStart")
+            && !enriched
+                .get("classStartIndex")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|a| !a.is_empty());
+        if is_blank_placeholder {
+            enriched.insert("is_blank_placeholder".to_string(), json!(true));
+        }
 
         let asc_id = enriched
             .get("ascendancyId")
@@ -200,7 +222,14 @@ fn insert_base_passives(
         }
 
         let mut variant_body_lines: Vec<String> = Vec::new();
+        let mut cov_counts = CoverageStatusCounts::default();
         if let Some(node_cov) = lua_tree.passive_coverage.get(&id_str) {
+            if node_cov.no_radius {
+                enriched.insert("no_radius".to_string(), json!(true));
+            }
+            if node_cov.contain_jewel_socket {
+                enriched.insert("contain_jewel_socket".to_string(), json!(true));
+            }
             let mut summary = CoverageStatusCounts::default();
             for line in &node_cov.lines {
                 cov_stmt.execute(params!["passive", &id_str, "", &line.line, &line.status])?;
@@ -212,6 +241,7 @@ fn insert_base_passives(
                     _ => {}
                 }
             }
+            cov_counts = summary.clone();
             index.node_cov_by_id.insert(skill_id, summary.clone());
             if let Some(ref aid) = asc_id {
                 let entry = index.asc_cov_counts.entry(aid.clone()).or_default();
@@ -252,20 +282,56 @@ fn insert_base_passives(
             }
         }
 
-        if let Some(veffs) = enriched.get("variantEffects").and_then(JsonValue::as_array) {
+        if let Some(veffs) = enriched
+            .get_mut("variantEffects")
+            .and_then(JsonValue::as_array_mut)
+        {
+            let lua_variants = lua_tree
+                .passive_coverage
+                .get(&id_str)
+                .map(|nc| &nc.variants);
             for eff in veffs {
-                if let Some(stats) = eff.get("stats").and_then(JsonValue::as_array) {
-                    for st in stats {
-                        if let Some(s) = st.as_str() {
-                            variant_body_lines.push(clean_skilltree_stat_text(s));
+                if let Some(eff_obj) = eff.as_object_mut() {
+                    if let Some(eff_id) = eff_obj.get("effect").and_then(JsonValue::as_u64)
+                        && let Some(vcov) = lua_variants.and_then(|v| v.get(&eff_id.to_string()))
+                        && !vcov.name.is_empty()
+                    {
+                        eff_obj.insert("variant_name".to_string(), json!(&vcov.name));
+                    }
+                    if let Some(stats) = eff_obj.get("stats").and_then(JsonValue::as_array) {
+                        for st in stats {
+                            if let Some(s) = st.as_str() {
+                                for piece in s.split('\n') {
+                                    let cleaned = clean_skilltree_stat_text(piece.trim());
+                                    if !cleaned.is_empty() {
+                                        variant_body_lines.push(cleaned);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
+        let (rank_tier, flags) = compute_passive_mat_cols(enriched, &clean_stats);
+        let ggg_id = enriched.get("id").and_then(JsonValue::as_str).unwrap_or("");
         let payload = serde_json::to_string(enriched)?;
-        ent_stmt.execute(params!["passive", &id_str, &name, "", &payload])?;
+        ent_stmt.execute(params![
+            "passive",
+            &id_str,
+            &name,
+            "",
+            &payload,
+            rank_tier,
+            flags,
+            ggg_id,
+            "",
+            asc_id.as_deref().unwrap_or(""),
+            cov_counts.full as i64,
+            cov_counts.partial as i64,
+            cov_counts.none as i64
+        ])?;
         tally.record_entity("passive");
 
         let tags_str = build_passive_tags(enriched, asc_id.as_deref(), &index.asc_id_to_meta, None);
@@ -277,122 +343,4 @@ fn insert_base_passives(
     }
 
     Ok(())
-}
-
-fn tally_passive_flags(base_obj: &JsonMap<String, JsonValue>, counts: &mut PassiveCounts) {
-    if is_json_true(base_obj, "isJewelSocket") {
-        counts.jewel_sockets += 1;
-    }
-    if is_json_true(base_obj, "isNotable") {
-        counts.notables += 1;
-    }
-    if is_json_true(base_obj, "isKeystone") {
-        counts.keystones += 1;
-    }
-    if is_json_true(base_obj, "isMastery") {
-        counts.masteries += 1;
-    }
-    if is_json_true(base_obj, "isGenericAttribute") {
-        counts.generic_attributes += 1;
-    }
-    if base_obj
-        .get("unlockConstraint")
-        .is_some_and(|v| !v.is_null())
-    {
-        counts.unlock_constraints += 1;
-    }
-    if is_json_true(base_obj, "isBlighted") {
-        counts.blighted += 1;
-    }
-    if base_obj
-        .get("recipe")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        counts.anoint_recipes += 1;
-    }
-    if is_json_true(base_obj, "isFree") {
-        counts.free_nodes += 1;
-    }
-    if is_json_true(base_obj, "isMultipleChoiceVariant") {
-        counts.variant_nodes += 1;
-    }
-    if is_json_true(base_obj, "isMultipleChoice") {
-        counts.multiple_choice_nodes += 1;
-    }
-    if is_json_true(base_obj, "isMultipleChoiceOption") {
-        counts.multiple_choice_options += 1;
-    }
-}
-
-pub(super) fn is_json_true(obj: &JsonMap<String, JsonValue>, key: &str) -> bool {
-    obj.get(key).and_then(JsonValue::as_bool).unwrap_or(false)
-}
-
-pub(super) fn extract_clean_stats(obj: &JsonMap<String, JsonValue>) -> Vec<String> {
-    obj.get("stats")
-        .and_then(JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(JsonValue::as_str)
-                .map(clean_skilltree_stat_text)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(super) fn build_passive_tags(
-    obj: &JsonMap<String, JsonValue>,
-    asc_id: Option<&str>,
-    asc_id_to_meta: &HashMap<&str, (&str, &str)>,
-    scope_tag: Option<&str>,
-) -> String {
-    let mut tags: Vec<String> = Vec::new();
-    if is_json_true(obj, "isKeystone") {
-        tags.push("keystone".to_string());
-    }
-    if is_json_true(obj, "isNotable") {
-        tags.push("notable".to_string());
-    }
-    if is_json_true(obj, "isJewelSocket") {
-        tags.push("jewel_socket".to_string());
-    }
-    if is_json_true(obj, "isMastery") {
-        tags.push("mastery".to_string());
-    }
-    if is_json_true(obj, "isGenericAttribute") {
-        tags.push("attribute".to_string());
-    }
-    if is_json_true(obj, "isBlighted") {
-        tags.push("blighted".to_string());
-    }
-    if is_json_true(obj, "isFree") {
-        tags.push("free".to_string());
-    }
-    if is_json_true(obj, "isMultipleChoiceVariant") {
-        tags.push("variant".to_string());
-    }
-    if obj.get("unlockConstraint").is_some_and(|v| !v.is_null()) {
-        tags.push("unlock_constraint".to_string());
-    }
-    if obj
-        .get("recipe")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        tags.push("anointable".to_string());
-    }
-    if let Some(aid) = asc_id {
-        tags.push("ascendancy".to_string());
-        tags.push(aid.to_string());
-        if let Some((aname, cname)) = asc_id_to_meta.get(aid) {
-            tags.push((*aname).to_string());
-            tags.push((*cname).to_string());
-        }
-    }
-    if let Some(sc) = scope_tag {
-        tags.push("override".to_string());
-        tags.push(sc.to_string());
-    }
-    tags.join(" ")
 }

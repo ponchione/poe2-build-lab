@@ -65,6 +65,8 @@ pub struct EvalReport {
     pub non_finite_outputs: BTreeMap<String, String>,
     pub skill_dps: Vec<SkillDpsEntry>,
     pub minion_outputs: Option<BTreeMap<String, OutputScalar>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minion_non_finite_outputs: Option<BTreeMap<String, String>>,
     pub non_default_config: BTreeMap<String, ConfigValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_channel_dps: Option<f64>,
@@ -326,6 +328,7 @@ fn evaluate_xml_with_supervisor(
         non_finite_outputs: eval.non_finite_outputs,
         skill_dps: eval.skill_dps,
         minion_outputs: eval.minion_outputs,
+        minion_non_finite_outputs: eval.minion_non_finite_outputs,
         non_default_config: applied.non_default_config,
         effective_channel_dps,
         warnings,

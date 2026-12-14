@@ -169,72 +169,101 @@ pub fn update_death_entry_with_resources(
         None => existing.notes.clone(),
     };
 
-    let opts = DeathLogOptions {
-        build_input: build_input.to_string(),
-        damage_type,
-        kind,
-        source: source.clone(),
-        area_mods: area_mods.clone(),
-        notes: notes.clone(),
-        profile: Some(existing.profile.clone()),
-        milestone: Some(existing.milestone.clone()),
-        slug: Some(existing.build_slug.clone()),
-        audit_file: None,
-        log_file: Some(log_path.to_path_buf()),
-        no_eval: false,
-    };
-    let prepared = prepare_death_log_with_resources(paths, &opts, resources)?;
-    let (pass4_opt, audit_source) = if let Some((p4, src_label)) = prepared.cached_pass4 {
-        (Some(p4), src_label)
-    } else if prepared.needs_live_worker {
-        if let Some(supervisor) = sup {
-            let p4 = evaluate_live_pass4(
-                paths,
-                supervisor,
-                &prepared.spec,
-                &prepared.milestone_context,
-                &prepared.floors,
-                resources,
-            )?;
-            (Some(p4), "live_pass4".to_string())
-        } else {
-            (None, "profile_floors_only".to_string())
+    let needs_remap = damage_type != existing.damage_type
+        || kind != existing.kind
+        || area_mods != existing.area_mods;
+
+    let updated = if !needs_remap {
+        DeathLogEntry {
+            schema_version: existing.schema_version,
+            id: existing
+                .id
+                .clone()
+                .or_else(|| Some(existing.timestamp_utc.clone())),
+            timestamp_utc: existing.timestamp_utc.clone(),
+            build_slug: existing.build_slug.clone(),
+            build_input: existing.build_input.clone(),
+            profile: existing.profile.clone(),
+            milestone: existing.milestone.clone(),
+            damage_type,
+            kind,
+            source,
+            area_mods,
+            notes,
+            auto_logged: existing.auto_logged,
+            implicated_floors: existing.implicated_floors.clone(),
+            area_mod_factors: existing.area_mod_factors.clone(),
+            audit_source: existing.audit_source.clone(),
+            recommendation: existing.recommendation.clone(),
         }
     } else {
-        (None, "profile_floors_only".to_string())
-    };
+        let opts = DeathLogOptions {
+            build_input: build_input.to_string(),
+            damage_type,
+            kind,
+            source: source.clone(),
+            area_mods: area_mods.clone(),
+            notes: notes.clone(),
+            profile: Some(existing.profile.clone()),
+            milestone: Some(existing.milestone.clone()),
+            slug: Some(existing.build_slug.clone()),
+            audit_file: None,
+            log_file: Some(log_path.to_path_buf()),
+            no_eval: false,
+        };
+        let prepared = prepare_death_log_with_resources(paths, &opts, resources)?;
+        let (pass4_opt, audit_source) = if let Some((p4, src_label)) = prepared.cached_pass4 {
+            (Some(p4), src_label)
+        } else if prepared.needs_live_worker {
+            if let Some(supervisor) = sup {
+                let p4 = evaluate_live_pass4(
+                    paths,
+                    supervisor,
+                    &prepared.spec,
+                    &prepared.milestone_context,
+                    &prepared.floors,
+                    resources,
+                )?;
+                (Some(p4), "live_pass4".to_string())
+            } else {
+                (None, "profile_floors_only".to_string())
+            }
+        } else {
+            (None, "profile_floors_only".to_string())
+        };
 
-    let (implicated_floors, area_mod_factors, recommendation) = map_death_to_pass4_floors(
-        damage_type,
-        kind,
-        &area_mods,
-        &prepared.effective_profile,
-        &prepared.effective_milestone,
-        &prepared.floors,
-        pass4_opt.as_ref(),
-    );
+        let (implicated_floors, area_mod_factors, recommendation) = map_death_to_pass4_floors(
+            damage_type,
+            kind,
+            &area_mods,
+            &prepared.effective_profile,
+            &prepared.effective_milestone,
+            &prepared.floors,
+            pass4_opt.as_ref(),
+        );
 
-    let updated = DeathLogEntry {
-        schema_version: existing.schema_version,
-        id: existing
-            .id
-            .clone()
-            .or_else(|| Some(existing.timestamp_utc.clone())),
-        timestamp_utc: existing.timestamp_utc.clone(),
-        build_slug: existing.build_slug.clone(),
-        build_input: prepared.build_source,
-        profile: prepared.effective_profile,
-        milestone: prepared.effective_milestone,
-        damage_type,
-        kind,
-        source,
-        area_mods,
-        notes,
-        auto_logged: existing.auto_logged,
-        implicated_floors,
-        area_mod_factors,
-        audit_source,
-        recommendation,
+        DeathLogEntry {
+            schema_version: existing.schema_version,
+            id: existing
+                .id
+                .clone()
+                .or_else(|| Some(existing.timestamp_utc.clone())),
+            timestamp_utc: existing.timestamp_utc.clone(),
+            build_slug: existing.build_slug.clone(),
+            build_input: prepared.build_source,
+            profile: prepared.effective_profile,
+            milestone: prepared.effective_milestone,
+            damage_type,
+            kind,
+            source,
+            area_mods,
+            notes,
+            auto_logged: existing.auto_logged,
+            implicated_floors,
+            area_mod_factors,
+            audit_source,
+            recommendation,
+        }
     };
     entries[idx] = updated.clone();
     write_death_entries_atomic(log_path, &entries)?;

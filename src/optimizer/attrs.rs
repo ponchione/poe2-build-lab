@@ -2,7 +2,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{AttributeOverrides, BuildSpec, buildspec_to_xml};
 use crate::guardrails::{
@@ -13,133 +12,24 @@ use crate::pob::{AttributeChoice, EvalOutput, PobSupervisor};
 use crate::tree::{PassiveGraph, TreeValidationReport, validate_tree_inferred};
 
 use super::attrs_delta::{
-    AttrDeltaContext, eval_attr_trials_batched, fast_forward_phase1_symmetric,
+    AttrDeltaContext, AttrDeltaParams, eval_attr_trials_batched, fast_forward_phase1_symmetric,
     fast_forward_phase2_symmetric,
 };
+use super::attrs_types::{
+    ATTR_EPS, EvalSnapshot, GenericAttrNode, SymmetricSolveState, SymmetricStepMove, attr_rank,
+    compare_deficit_phase_candidates, compare_objective_metrics, compare_surplus_phase_candidates,
+};
+pub use super::attrs_types::{
+    AttributeDeficitSnapshot, AttributeSolverConfig, AttributeSolverResult,
+    JointAttributeSolveResult, WeaponSetAttrState,
+};
 use super::greedy::{
-    ObjectiveMetrics, boss_scoring_spec, evaluate_eval_objective, find_clear_primary_group,
-    finite_delta, measure_clear_primary_none_dps_opt, normalize_generic_attributes,
-    spec_has_claimed_mana_sustain,
+    ObjectiveFlags, ObjectiveOutputs, boss_scoring_spec, evaluate_outputs_objective_fast,
+    find_clear_primary_group, measure_clear_primary_none_dps_opt, normalize_generic_attributes,
+    spec_has_claimed_life_sustain, spec_has_claimed_mana_sustain,
 };
 use super::greedy_fast::spec_has_potential_radius_jewel;
-use super::output_proj::objective_eval_opts;
-
-pub(crate) const ATTR_EPS: f64 = 1e-6;
-const METRIC_EPS: f64 = 1e-6;
-
-/// Configuration for Step 4 generic attribute assignment (§6.10 step 4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttributeSolverConfig {
-    /// Enforce §6.4 Rule 3 `strict_ws_pool` during legality checks (default `false`, aligned with F4).
-    pub strict_ws_pool: bool,
-    /// Safety cap on outer coordinate-descent rounds (default `128`).
-    pub max_rounds: usize,
-}
-
-impl Default for AttributeSolverConfig {
-    fn default() -> Self {
-        Self {
-            strict_ws_pool: false,
-            max_rounds: 128,
-        }
-    }
-}
-
-/// Attribute totals, requirements, deficits, and PoB2 requirement warnings for one weapon set.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WeaponSetAttrState {
-    pub weapon_set: u8,
-    pub str_val: f64,
-    pub dex_val: f64,
-    pub int_val: f64,
-    pub req_str: f64,
-    pub req_dex: f64,
-    pub req_int: f64,
-    pub str_deficit: f64,
-    pub dex_deficit: f64,
-    pub int_deficit: f64,
-    #[serde(default)]
-    pub requirement_warnings: Vec<String>,
-}
-
-impl WeaponSetAttrState {
-    pub fn deficit_for(&self, attr: AttributeChoice) -> f64 {
-        match attr {
-            AttributeChoice::Strength => self.str_deficit,
-            AttributeChoice::Dexterity => self.dex_deficit,
-            AttributeChoice::Intelligence => self.int_deficit,
-        }
-    }
-
-    pub fn surplus_for(&self, attr: AttributeChoice) -> f64 {
-        match attr {
-            AttributeChoice::Strength => self.str_val - self.req_str,
-            AttributeChoice::Dexterity => self.dex_val - self.req_dex,
-            AttributeChoice::Intelligence => self.int_val - self.req_int,
-        }
-    }
-}
-
-/// Aggregated attribute requirement snapshot across all active weapon sets.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AttributeDeficitSnapshot {
-    pub per_weapon_set: BTreeMap<u8, WeaponSetAttrState>,
-    pub total_deficit: f64,
-    pub req_warning_count: usize,
-    pub all_requirements_met: bool,
-}
-
-impl AttributeDeficitSnapshot {
-    /// Returns the minimum surplus of `attr` across every active weapon set affected by a node in
-    /// `node_ws` (Set 0 affects all active weapon sets; Set *k* affects only Set *k*).
-    pub(crate) fn min_affected_surplus(&self, node_ws: u8, attr: AttributeChoice) -> f64 {
-        let mut min_s = f64::INFINITY;
-        for (&ws, st) in &self.per_weapon_set {
-            if node_ws == 0 || node_ws == ws {
-                min_s = min_s.min(st.surplus_for(attr));
-            }
-        }
-        if min_s.is_infinite() { 0.0 } else { min_s }
-    }
-
-    /// Returns the total deficit of `attr` across every active weapon set affected by `node_ws`.
-    pub(crate) fn affected_deficit(&self, node_ws: u8, attr: AttributeChoice) -> f64 {
-        self.per_weapon_set
-            .iter()
-            .filter(|&(&ws, _)| node_ws == 0 || node_ws == ws)
-            .map(|(_, st)| st.deficit_for(attr))
-            .sum()
-    }
-}
-
-/// Result of Step 4 generic attribute assignment (§6.10 step 4).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AttributeSolverResult {
-    /// Final 100% legal, Tier-C-verified `BuildSpec` with optimized `tree.attributes`.
-    pub spec: BuildSpec,
-    pub generic_nodes_count: usize,
-    pub initial_deficits: AttributeDeficitSnapshot,
-    pub final_deficits: AttributeDeficitSnapshot,
-    pub initial_metrics: ObjectiveMetrics,
-    pub final_metrics: ObjectiveMetrics,
-    pub changes_made: usize,
-    pub tier_b_mutations: usize,
-    /// Final `(str_count, dex_count, int_count)` across allocated generic attribute nodes.
-    pub final_counts: (usize, usize, usize),
-    pub tree_validation: TreeValidationReport,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GenericAttrNode {
-    pub(crate) node_id: u32,
-    pub(crate) weapon_set: u8,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct EvalSnapshot {
-    pub(crate) deficits: AttributeDeficitSnapshot,
-    pub(crate) metrics: ObjectiveMetrics,
-}
+use super::output_proj::{objective_eval_opts, validate_objective_keys};
 
 /// Assigns Strength / Dexterity / Intelligence on every allocated `isGenericAttribute` passive
 /// node using the PoB2 engine (`MutateOp::SetAttributeChoice`) to:
@@ -157,11 +47,13 @@ pub fn solve_attributes(
     sup: &mut PobSupervisor,
     config: &AttributeSolverConfig,
 ) -> Result<AttributeSolverResult> {
+    validate_objective_keys(keys)?;
     let milestone_ctx = milestone.to_milestone_context();
     let floors = guardrail_profile.survivability_for_milestone(&milestone.name)?;
 
     let mut current_spec = spec.clone();
     normalize_generic_attributes(graph, &mut current_spec);
+    let preserved_other = current_spec.tree.attributes.other.clone();
 
     let (_, initial_validation) =
         validate_tree_inferred(graph, &current_spec, &milestone_ctx, config.strict_ws_pool);
@@ -177,6 +69,7 @@ pub fn solve_attributes(
     let loaded_base = assignments.clone();
     let used_ws = active_weapon_sets_for_spec(&current_spec);
     let has_claimed_mana = spec_has_claimed_mana_sustain(&current_spec, guardrail_profile);
+    let has_claimed_life = spec_has_claimed_life_sustain(&current_spec, guardrail_profile);
     let has_radius_jewels = spec_has_potential_radius_jewel(&current_spec);
 
     let boss_spec = boss_scoring_spec(&current_spec);
@@ -185,16 +78,17 @@ pub fn solve_attributes(
     sup.ensure_loaded_xml(&boss_xml)
         .context("failed to load BuildSpec XML for attribute solver")?;
 
-    let (mut state, clear_ratio, include_minion) = evaluate_initial_attr_state(
-        sup,
-        &boss_spec,
-        &milestone_ctx,
-        &used_ws,
-        guardrail_profile,
+    let eval_ctx = AttrEvalCtx {
+        boss_spec: &boss_spec,
+        used_ws: &used_ws,
+        profile: guardrail_profile,
         floors,
         keys,
         has_claimed_mana,
-    )?;
+        has_claimed_life,
+    };
+    let (mut state, clear_ratio, include_minion) =
+        evaluate_initial_attr_state(sup, &eval_ctx, &milestone_ctx)?;
     let initial_deficits = state.deficits.clone();
     let initial_metrics = state.metrics.clone();
 
@@ -202,42 +96,46 @@ pub fn solve_attributes(
     let mut changes_made = 0usize;
 
     if !generic_nodes.is_empty() {
-        let delta_ctx = AttrDeltaContext::new(
-            &boss_spec,
-            &used_ws,
-            guardrail_profile,
+        let delta_ctx = AttrDeltaContext::new(AttrDeltaParams {
+            boss_spec: &boss_spec,
+            used_ws: &used_ws,
+            profile: guardrail_profile,
             floors,
             keys,
             has_claimed_mana,
             clear_ratio,
             include_minion,
-        );
+        });
 
+        let mut solve = SymmetricSolveState {
+            generic_nodes: &generic_nodes,
+            loaded_base: &loaded_base,
+            assignments: &mut assignments,
+            state: &mut state,
+            changes_made: &mut changes_made,
+        };
         run_deficit_reduction_loop(
             sup,
             &delta_ctx,
-            &generic_nodes,
-            &loaded_base,
-            &mut assignments,
-            &mut state,
-            &mut changes_made,
+            &mut solve,
             has_radius_jewels,
             config.max_rounds,
             None,
         )?;
 
-        let locked_deficit = state.deficits.total_deficit;
-        let locked_warnings = state.deficits.req_warning_count;
+        let locked_deficit = solve.state.deficits.total_deficit;
+        let locked_warnings = solve.state.deficits.req_warning_count;
 
         let mut opt_rounds = 0usize;
         while opt_rounds < config.max_rounds {
             opt_rounds += 1;
-            let reps = representative_nodes(&generic_nodes, &assignments, has_radius_jewels);
+            let reps = representative_nodes(&generic_nodes, solve.assignments, has_radius_jewels);
             let mut probe_meta: Vec<(GenericAttrNode, AttributeChoice, AttributeChoice)> =
                 Vec::new();
             let mut trials: Vec<Vec<(GenericAttrNode, AttributeChoice)>> = Vec::new();
             for &(node, from_attr) in &reps {
-                if state
+                if solve
+                    .state
                     .deficits
                     .min_affected_surplus(node.weapon_set, from_attr)
                     < 0.5
@@ -260,7 +158,7 @@ pub fn solve_attributes(
                 &delta_ctx,
                 &generic_nodes,
                 &loaded_base,
-                &assignments,
+                solve.assignments,
                 &trials,
             )?;
 
@@ -276,7 +174,9 @@ pub fn solve_attributes(
                 {
                     continue;
                 }
-                if compare_objective_metrics(&cand.metrics, &state.metrics) != Ordering::Greater {
+                if compare_objective_metrics(&cand.metrics, &solve.state.metrics)
+                    != Ordering::Greater
+                {
                     continue;
                 }
                 let better = match &best_move {
@@ -301,22 +201,30 @@ pub fn solve_attributes(
                 break;
             };
 
-            assignments.insert(win_node.node_id, to_attr);
-            changes_made += 1;
-            state = win_snap;
+            let step_from_loss = (solve
+                .state
+                .deficits
+                .min_affected_surplus(win_node.weapon_set, from_attr)
+                - win_snap
+                    .deficits
+                    .min_affected_surplus(win_node.weapon_set, from_attr))
+            .max(1.0);
+            solve.assignments.insert(win_node.node_id, to_attr);
+            *solve.changes_made += 1;
+            *solve.state = win_snap;
 
             if !has_radius_jewels {
                 fast_forward_phase2_symmetric(
                     sup,
                     &delta_ctx,
-                    &generic_nodes,
-                    &loaded_base,
-                    &mut assignments,
-                    &mut state,
-                    &mut changes_made,
-                    win_node.weapon_set,
-                    from_attr,
-                    to_attr,
+                    &mut solve,
+                    SymmetricStepMove {
+                        weapon_set: win_node.weapon_set,
+                        from_attr,
+                        to_attr,
+                        step_from_loss,
+                        step_to_gain: step_from_loss,
+                    },
                     locked_deficit,
                     locked_warnings,
                 )?;
@@ -324,7 +232,7 @@ pub fn solve_attributes(
         }
     }
 
-    let (overrides, final_counts) = assignments_to_overrides(&assignments);
+    let (overrides, final_counts) = assignments_to_overrides(&assignments, &preserved_other);
     current_spec.tree.attributes = overrides;
 
     let (_, tree_validation) =
@@ -341,36 +249,40 @@ pub fn solve_attributes(
     sup.ensure_loaded_xml(&final_xml)
         .context("final Tier C verification load failed after attribute solving")?;
 
-    let final_boss_spec = boss_scoring_spec(&current_spec);
-    let final_boss_xml = buildspec_to_xml(&final_boss_spec, &milestone_ctx)
-        .context("failed to render final boss-scoring BuildSpec XML")?;
-    sup.ensure_loaded_xml(&final_boss_xml)
-        .context("failed to reload final boss-scoring view for attribute verification")?;
-
-    let final_clear_none = if current_spec.objective.clear_dps_floor > 0.0 {
-        measure_clear_primary_none_dps_opt(
-            sup,
-            &final_boss_spec,
-            &milestone_ctx,
-            keys,
-            false,
-            None,
-        )?
-        .map(|(none_dps, _)| none_dps)
+    let final_state = if changes_made == 0 && final_xml == boss_xml {
+        state
     } else {
-        None
-    };
+        let final_boss_spec = boss_scoring_spec(&current_spec);
+        let final_boss_xml = buildspec_to_xml(&final_boss_spec, &milestone_ctx)
+            .context("failed to render final boss-scoring BuildSpec XML")?;
+        sup.ensure_loaded_xml(&final_boss_xml)
+            .context("failed to reload final boss-scoring view for attribute verification")?;
 
-    let final_state = evaluate_current_state_with_exact_clear(
-        sup,
-        &final_boss_spec,
-        &used_ws,
-        guardrail_profile,
-        floors,
-        keys,
-        has_claimed_mana,
-        final_clear_none,
-    )?;
+        let final_clear_none = if current_spec.objective.clear_dps_floor > 0.0 {
+            measure_clear_primary_none_dps_opt(
+                sup,
+                &final_boss_spec,
+                &milestone_ctx,
+                keys,
+                false,
+                None,
+            )?
+            .map(|(none_dps, _)| none_dps)
+        } else {
+            None
+        };
+
+        let final_eval_ctx = AttrEvalCtx {
+            boss_spec: &final_boss_spec,
+            used_ws: &used_ws,
+            profile: guardrail_profile,
+            floors,
+            keys,
+            has_claimed_mana,
+            has_claimed_life,
+        };
+        evaluate_current_state_with_exact_clear(sup, &final_eval_ctx, final_clear_none)?
+    };
 
     Ok(AttributeSolverResult {
         spec: current_spec,
@@ -386,18 +298,6 @@ pub fn solve_attributes(
     })
 }
 
-/// Outcome of joint target + starter attribute reconciliation (`solve_attributes_joint`, M14).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct JointAttributeSolveResult {
-    pub accepted: bool,
-    pub spec: BuildSpec,
-    pub changes_made: usize,
-    pub starter_before: AttributeDeficitSnapshot,
-    pub starter_after: AttributeDeficitSnapshot,
-    pub target_before: AttributeDeficitSnapshot,
-    pub target_after: AttributeDeficitSnapshot,
-}
-
 /// Reconciles generic attribute travel nodes to eliminate starter-gear deficits while ensuring
 /// `target_spec` never loses attribute requirements or gains requirement warnings (M14).
 #[allow(clippy::too_many_arguments)]
@@ -411,17 +311,20 @@ pub fn solve_attributes_joint(
     sup: &mut PobSupervisor,
     config: &AttributeSolverConfig,
 ) -> Result<JointAttributeSolveResult> {
+    validate_objective_keys(keys)?;
     let milestone_ctx = milestone.to_milestone_context();
     let floors = guardrail_profile.survivability_for_milestone(&milestone.name)?;
 
     let mut working_target = target_spec.clone();
     normalize_generic_attributes(graph, &mut working_target);
+    let preserved_other = working_target.tree.attributes.other.clone();
     let mut working_starter = starter_spec.clone();
     working_starter.tree.attributes = working_target.tree.attributes.clone();
     normalize_generic_attributes(graph, &mut working_starter);
 
     let used_ws_target = active_weapon_sets_for_spec(&working_target);
     let has_claimed_mana_target = spec_has_claimed_mana_sustain(&working_target, guardrail_profile);
+    let has_claimed_life_target = spec_has_claimed_life_sustain(&working_target, guardrail_profile);
 
     let target_before = {
         let target_boss = boss_scoring_spec(&working_target);
@@ -429,37 +332,38 @@ pub fn solve_attributes_joint(
             .context("failed to render target XML for joint attribute check")?;
         sup.ensure_loaded_xml(&xml)
             .context("failed to load target XML for joint attribute check")?;
-        evaluate_current_state_with_exact_clear(
-            sup,
-            &target_boss,
-            &used_ws_target,
-            guardrail_profile,
+        let ctx = AttrEvalCtx {
+            boss_spec: &target_boss,
+            used_ws: &used_ws_target,
+            profile: guardrail_profile,
             floors,
             keys,
-            has_claimed_mana_target,
-            None,
-        )?
-        .deficits
+            has_claimed_mana: has_claimed_mana_target,
+            has_claimed_life: has_claimed_life_target,
+        };
+        evaluate_current_state_with_exact_clear(sup, &ctx, None)?.deficits
     };
 
     let used_ws_starter = active_weapon_sets_for_spec(&working_starter);
     let has_claimed_mana_starter =
         spec_has_claimed_mana_sustain(&working_starter, guardrail_profile);
+    let has_claimed_life_starter =
+        spec_has_claimed_life_sustain(&working_starter, guardrail_profile);
     let starter_boss = boss_scoring_spec(&working_starter);
     let starter_xml = buildspec_to_xml(&starter_boss, &milestone_ctx)
         .context("failed to render starter XML for joint attribute check")?;
     sup.ensure_loaded_xml(&starter_xml)
         .context("failed to load starter XML for joint attribute check")?;
-    let mut starter_state = evaluate_current_state_with_exact_clear(
-        sup,
-        &starter_boss,
-        &used_ws_starter,
-        guardrail_profile,
+    let starter_eval_ctx = AttrEvalCtx {
+        boss_spec: &starter_boss,
+        used_ws: &used_ws_starter,
+        profile: guardrail_profile,
         floors,
         keys,
-        has_claimed_mana_starter,
-        None,
-    )?;
+        has_claimed_mana: has_claimed_mana_starter,
+        has_claimed_life: has_claimed_life_starter,
+    };
+    let mut starter_state = evaluate_current_state_with_exact_clear(sup, &starter_eval_ctx, None)?;
     let starter_before = starter_state.deficits.clone();
 
     if starter_before.all_requirements_met {
@@ -487,25 +391,28 @@ pub fn solve_attributes_joint(
     let loaded_base = assignments.clone();
     let mut target_surplus_budget = target_before.clone();
     let mut changes_made = 0usize;
-    let starter_delta_ctx = AttrDeltaContext::new(
-        &starter_boss,
-        &used_ws_starter,
-        guardrail_profile,
+    let starter_delta_ctx = AttrDeltaContext::new(AttrDeltaParams {
+        boss_spec: &starter_boss,
+        used_ws: &used_ws_starter,
+        profile: guardrail_profile,
         floors,
         keys,
-        has_claimed_mana_starter,
-        None,
-        true,
-    );
+        has_claimed_mana: has_claimed_mana_starter,
+        clear_ratio: None,
+        include_minion: true,
+    });
 
+    let mut solve = SymmetricSolveState {
+        generic_nodes: &generic_nodes,
+        loaded_base: &loaded_base,
+        assignments: &mut assignments,
+        state: &mut starter_state,
+        changes_made: &mut changes_made,
+    };
     run_deficit_reduction_loop(
         sup,
         &starter_delta_ctx,
-        &generic_nodes,
-        &loaded_base,
-        &mut assignments,
-        &mut starter_state,
-        &mut changes_made,
+        &mut solve,
         has_radius_jewels,
         config.max_rounds,
         Some(&mut target_surplus_budget),
@@ -521,7 +428,7 @@ pub fn solve_attributes_joint(
     }
 
     let mut candidate_target = working_target.clone();
-    candidate_target.tree.attributes = assignments_to_overrides(&assignments).0;
+    candidate_target.tree.attributes = assignments_to_overrides(&assignments, &preserved_other).0;
 
     if !validate_tree_inferred(
         graph,
@@ -544,17 +451,16 @@ pub fn solve_attributes_joint(
         let target_boss = boss_scoring_spec(&candidate_target);
         let xml = buildspec_to_xml(&target_boss, &milestone_ctx)?;
         sup.ensure_loaded_xml(&xml)?;
-        evaluate_current_state_with_exact_clear(
-            sup,
-            &target_boss,
-            &used_ws_target,
-            guardrail_profile,
+        let ctx = AttrEvalCtx {
+            boss_spec: &target_boss,
+            used_ws: &used_ws_target,
+            profile: guardrail_profile,
             floors,
             keys,
-            has_claimed_mana_target,
-            None,
-        )?
-        .deficits
+            has_claimed_mana: has_claimed_mana_target,
+            has_claimed_life: has_claimed_life_target,
+        };
+        evaluate_current_state_with_exact_clear(sup, &ctx, None)?.deficits
     };
 
     let starter_improved = starter_state.deficits.total_deficit + ATTR_EPS
@@ -611,6 +517,7 @@ fn format_tree_violations(report: &TreeValidationReport) -> String {
 
 fn assignments_to_overrides(
     assignments: &BTreeMap<u32, AttributeChoice>,
+    preserved_other: &BTreeMap<u32, String>,
 ) -> (AttributeOverrides, (usize, usize, usize)) {
     let mut str_nodes = Vec::new();
     let mut dex_nodes = Vec::new();
@@ -628,28 +535,24 @@ fn assignments_to_overrides(
             str: str_nodes,
             dex: dex_nodes,
             int: int_nodes,
+            other: preserved_other.clone(),
         },
         counts,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_deficit_reduction_loop(
     sup: &mut PobSupervisor,
     delta_ctx: &AttrDeltaContext<'_>,
-    generic_nodes: &[GenericAttrNode],
-    loaded_base: &BTreeMap<u32, AttributeChoice>,
-    assignments: &mut BTreeMap<u32, AttributeChoice>,
-    state: &mut EvalSnapshot,
-    changes_made: &mut usize,
+    solve: &mut SymmetricSolveState<'_>,
     has_radius_jewels: bool,
     max_rounds: usize,
     mut target_surplus_budget: Option<&mut AttributeDeficitSnapshot>,
 ) -> Result<()> {
     let mut rounds = 0usize;
-    while !state.deficits.all_requirements_met && rounds < max_rounds {
+    while !solve.state.deficits.all_requirements_met && rounds < max_rounds {
         rounds += 1;
-        let reps = representative_nodes(generic_nodes, assignments, has_radius_jewels);
+        let reps = representative_nodes(solve.generic_nodes, solve.assignments, has_radius_jewels);
         let mut probe_meta: Vec<(GenericAttrNode, AttributeChoice, AttributeChoice)> = Vec::new();
         let mut trials: Vec<Vec<(GenericAttrNode, AttributeChoice)>> = Vec::new();
         for &(node, from_attr) in &reps {
@@ -663,8 +566,12 @@ fn run_deficit_reduction_loop(
                 if to_attr == from_attr {
                     continue;
                 }
-                if state.deficits.affected_deficit(node.weapon_set, to_attr) <= ATTR_EPS
-                    && state.deficits.req_warning_count == 0
+                if solve
+                    .state
+                    .deficits
+                    .affected_deficit(node.weapon_set, to_attr)
+                    <= ATTR_EPS
+                    && solve.state.deficits.req_warning_count == 0
                 {
                     continue;
                 }
@@ -678,9 +585,9 @@ fn run_deficit_reduction_loop(
         let snaps = eval_attr_trials_batched(
             sup,
             delta_ctx,
-            generic_nodes,
-            loaded_base,
-            assignments,
+            solve.generic_nodes,
+            solve.loaded_base,
+            solve.assignments,
             &trials,
         )?;
 
@@ -692,10 +599,10 @@ fn run_deficit_reduction_loop(
         )> = None;
         for ((node, from_attr, to_attr), cand) in probe_meta.into_iter().zip(snaps) {
             let reduces_deficit =
-                cand.deficits.total_deficit + ATTR_EPS < state.deficits.total_deficit;
+                cand.deficits.total_deficit + ATTR_EPS < solve.state.deficits.total_deficit;
             let reduces_warnings = cand.deficits.total_deficit
-                <= state.deficits.total_deficit + ATTR_EPS
-                && cand.deficits.req_warning_count < state.deficits.req_warning_count;
+                <= solve.state.deficits.total_deficit + ATTR_EPS
+                && cand.deficits.req_warning_count < solve.state.deficits.req_warning_count;
             if !reduces_deficit && !reduces_warnings {
                 continue;
             }
@@ -721,24 +628,48 @@ fn run_deficit_reduction_loop(
             break;
         };
 
-        assignments.insert(win_node.node_id, to_attr);
-        *changes_made += 1;
-        *state = win_snap;
+        let step_from_loss = (solve
+            .state
+            .deficits
+            .min_affected_surplus(win_node.weapon_set, from_attr)
+            - win_snap
+                .deficits
+                .min_affected_surplus(win_node.weapon_set, from_attr))
+        .max(1.0);
+        let step_to_gain = (solve
+            .state
+            .deficits
+            .affected_deficit(win_node.weapon_set, to_attr)
+            - win_snap
+                .deficits
+                .affected_deficit(win_node.weapon_set, to_attr))
+        .max(1.0);
+
+        solve.assignments.insert(win_node.node_id, to_attr);
+        *solve.changes_made += 1;
+        *solve.state = win_snap;
 
         if let Some(budget) = target_surplus_budget.as_deref_mut() {
-            adjust_surplus_budget(budget, win_node.weapon_set, from_attr, to_attr);
-        } else if !has_radius_jewels && !state.deficits.all_requirements_met {
-            fast_forward_phase1_symmetric(
-                sup,
-                delta_ctx,
-                generic_nodes,
-                loaded_base,
-                assignments,
-                state,
-                changes_made,
+            adjust_surplus_budget(
+                budget,
                 win_node.weapon_set,
                 from_attr,
                 to_attr,
+                step_from_loss,
+                step_to_gain,
+            );
+        } else if !has_radius_jewels && !solve.state.deficits.all_requirements_met {
+            fast_forward_phase1_symmetric(
+                sup,
+                delta_ctx,
+                solve,
+                SymmetricStepMove {
+                    weapon_set: win_node.weapon_set,
+                    from_attr,
+                    to_attr,
+                    step_from_loss,
+                    step_to_gain,
+                },
             )?;
         }
     }
@@ -750,20 +681,22 @@ fn adjust_surplus_budget(
     node_ws: u8,
     from_attr: AttributeChoice,
     to_attr: AttributeChoice,
+    step_loss: f64,
+    step_gain: f64,
 ) {
     for (&ws, st) in &mut budget.per_weapon_set {
         if node_ws != 0 && node_ws != ws {
             continue;
         }
         match from_attr {
-            AttributeChoice::Strength => st.str_val -= 5.0,
-            AttributeChoice::Dexterity => st.dex_val -= 5.0,
-            AttributeChoice::Intelligence => st.int_val -= 5.0,
+            AttributeChoice::Strength => st.str_val -= step_loss,
+            AttributeChoice::Dexterity => st.dex_val -= step_loss,
+            AttributeChoice::Intelligence => st.int_val -= step_loss,
         }
         match to_attr {
-            AttributeChoice::Strength => st.str_val += 5.0,
-            AttributeChoice::Dexterity => st.dex_val += 5.0,
-            AttributeChoice::Intelligence => st.int_val += 5.0,
+            AttributeChoice::Strength => st.str_val += step_gain,
+            AttributeChoice::Dexterity => st.dex_val += step_gain,
+            AttributeChoice::Intelligence => st.int_val += step_gain,
         }
     }
 }
@@ -774,14 +707,6 @@ const ALL_ATTRS: [AttributeChoice; 3] = [
     AttributeChoice::Intelligence,
 ];
 
-fn attr_rank(a: AttributeChoice) -> u8 {
-    match a {
-        AttributeChoice::Strength => 0,
-        AttributeChoice::Dexterity => 1,
-        AttributeChoice::Intelligence => 2,
-    }
-}
-
 fn collect_allocated_generic_nodes(graph: &PassiveGraph, spec: &BuildSpec) -> Vec<GenericAttrNode> {
     let mut nodes: BTreeMap<u32, u8> = BTreeMap::new();
     for (ws, list) in [
@@ -791,7 +716,9 @@ fn collect_allocated_generic_nodes(graph: &PassiveGraph, spec: &BuildSpec) -> Ve
         (3u8, &spec.tree.weapon_set_3),
     ] {
         for &nid in list {
-            if graph.node(nid).is_some_and(|n| n.is_generic_attribute) {
+            if !spec.tree.attributes.other.contains_key(&nid)
+                && graph.node(nid).is_some_and(|n| n.is_generic_attribute)
+            {
                 nodes.entry(nid).or_insert(ws);
             }
         }
@@ -872,36 +799,47 @@ fn eval_weapon_sets(
     Ok(ws_evals)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct AttrEvalCtx<'a> {
+    boss_spec: &'a BuildSpec,
+    used_ws: &'a [u8],
+    profile: &'a GuardrailProfile,
+    floors: &'a SurvivabilityFloors,
+    keys: &'a OutputKeyRegistry,
+    has_claimed_mana: bool,
+    has_claimed_life: bool,
+}
+
 fn evaluate_initial_attr_state(
     sup: &mut PobSupervisor,
-    boss_spec: &BuildSpec,
+    ctx: &AttrEvalCtx<'_>,
     milestone_ctx: &crate::buildspec::MilestoneContext,
-    used_ws: &[u8],
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    has_claimed_mana: bool,
 ) -> Result<(EvalSnapshot, Option<f64>, bool)> {
-    let ws_evals = eval_weapon_sets(sup, boss_spec, used_ws)?;
-
-    let primary_ws = if ws_evals.contains_key(&boss_spec.character.weapon_set) {
-        boss_spec.character.weapon_set
+    let ws_evals = eval_weapon_sets(sup, ctx.boss_spec, ctx.used_ws)?;
+    let primary_ws = if ws_evals.contains_key(&ctx.boss_spec.character.weapon_set) {
+        ctx.boss_spec.character.weapon_set
     } else {
-        used_ws[0]
+        ctx.used_ws[0]
     };
-    let primary_eval = ws_evals
+    let include_minion = ws_evals
         .get(&primary_ws)
-        .expect("primary weapon set evaluated");
-    let include_minion = primary_eval.minion_outputs.is_some();
+        .expect("primary weapon set evaluated")
+        .minion_outputs
+        .is_some();
 
-    let (clear_none_dps, clear_ratio) = if boss_spec.objective.clear_dps_floor > 0.0
-        && let Some((clear_group, clear_ws)) = find_clear_primary_group(boss_spec)
+    let (clear_none_dps, clear_ratio) = if ctx.boss_spec.objective.clear_dps_floor > 0.0
+        && let Some((clear_group, clear_ws)) = find_clear_primary_group(ctx.boss_spec)
     {
         let hint = ws_evals
             .get(&clear_ws)
             .filter(|ev| ev.main_socket_group == clear_group);
-        match measure_clear_primary_none_dps_opt(sup, boss_spec, milestone_ctx, keys, true, hint)? {
+        match measure_clear_primary_none_dps_opt(
+            sup,
+            ctx.boss_spec,
+            milestone_ctx,
+            ctx.keys,
+            true,
+            hint,
+        )? {
             Some((none_dps, boss_dps)) => {
                 let ratio = if boss_dps > 1e-9 {
                     Some(none_dps / boss_dps)
@@ -916,41 +854,17 @@ fn evaluate_initial_attr_state(
         (None, None)
     };
 
-    let snap = build_eval_snapshot(
-        boss_spec,
-        used_ws,
-        &ws_evals,
-        profile,
-        floors,
-        keys,
-        has_claimed_mana,
-        clear_none_dps,
-    )?;
+    let snap = build_eval_snapshot(ctx, &ws_evals, clear_none_dps)?;
     Ok((snap, clear_ratio, include_minion))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_current_state_with_exact_clear(
     sup: &mut PobSupervisor,
-    boss_spec: &BuildSpec,
-    used_ws: &[u8],
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    has_claimed_mana: bool,
+    ctx: &AttrEvalCtx<'_>,
     clear_none_dps: Option<f64>,
 ) -> Result<EvalSnapshot> {
-    let ws_evals = eval_weapon_sets(sup, boss_spec, used_ws)?;
-    build_eval_snapshot(
-        boss_spec,
-        used_ws,
-        &ws_evals,
-        profile,
-        floors,
-        keys,
-        has_claimed_mana,
-        clear_none_dps,
-    )
+    let ws_evals = eval_weapon_sets(sup, ctx.boss_spec, ctx.used_ws)?;
+    build_eval_snapshot(ctx, &ws_evals, clear_none_dps)
 }
 
 pub(crate) fn build_ws_attr_state(
@@ -1004,15 +918,9 @@ pub(crate) fn assemble_deficit_snapshot(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_eval_snapshot(
-    boss_spec: &BuildSpec,
-    used_ws: &[u8],
+    ctx: &AttrEvalCtx<'_>,
     ws_evals: &BTreeMap<u8, EvalOutput>,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    has_claimed_mana: bool,
     clear_none_dps: Option<f64>,
 ) -> Result<EvalSnapshot> {
     let mut per_weapon_set = BTreeMap::new();
@@ -1021,31 +929,39 @@ fn build_eval_snapshot(
             ws,
             build_ws_attr_state(
                 ws,
-                |k| Ok(keys.require_f64(eval, k)?),
-                |p, fb| Ok(keys.require_f64_with_fallback(eval, p, fb)?),
+                |k| Ok(ctx.keys.require_f64(eval, k)?),
+                |p, fb| Ok(ctx.keys.require_f64_with_fallback(eval, p, fb)?),
                 &eval.warnings,
             )?,
         );
     }
     let deficits = assemble_deficit_snapshot(per_weapon_set);
 
-    let primary_ws = if ws_evals.contains_key(&boss_spec.character.weapon_set) {
-        boss_spec.character.weapon_set
+    let primary_ws = if ws_evals.contains_key(&ctx.boss_spec.character.weapon_set) {
+        ctx.boss_spec.character.weapon_set
     } else {
-        used_ws[0]
+        ctx.used_ws[0]
     };
     let primary_eval = ws_evals
         .get(&primary_ws)
         .expect("primary weapon set evaluated");
 
-    let metrics = evaluate_eval_objective(
-        boss_spec,
-        profile,
-        floors,
-        keys,
-        primary_eval,
-        clear_none_dps,
-        has_claimed_mana,
+    let metrics = evaluate_outputs_objective_fast(
+        ctx.boss_spec,
+        ctx.profile,
+        ctx.floors,
+        ctx.keys,
+        ObjectiveOutputs {
+            outputs: &primary_eval.outputs,
+            non_finite: &primary_eval.non_finite_outputs,
+            minion_outputs: primary_eval.minion_outputs.as_ref(),
+        },
+        ObjectiveFlags {
+            clear_primary_dps_none: clear_none_dps,
+            has_claimed_mana_sustain: ctx.has_claimed_mana,
+            has_claimed_life_sustain: ctx.has_claimed_life,
+            keys_validated: true,
+        },
     )?;
 
     Ok(EvalSnapshot { deficits, metrics })
@@ -1058,96 +974,4 @@ fn is_attr_requirement_warning(w: &str) -> bool {
         || l.contains("dexterity requirement")
         || l.contains("intelligence requirement")
         || l.contains("attribute requirement")
-}
-
-fn compare_deficit_phase_candidates(
-    a: &EvalSnapshot,
-    a_attr: AttributeChoice,
-    a_node: u32,
-    b: &EvalSnapshot,
-    b_attr: AttributeChoice,
-    b_node: u32,
-) -> Ordering {
-    if (a.deficits.total_deficit - b.deficits.total_deficit).abs() > ATTR_EPS {
-        return if a.deficits.total_deficit < b.deficits.total_deficit {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-    if a.deficits.req_warning_count != b.deficits.req_warning_count {
-        return b
-            .deficits
-            .req_warning_count
-            .cmp(&a.deficits.req_warning_count);
-    }
-    let obj_cmp = compare_objective_metrics(&a.metrics, &b.metrics);
-    if obj_cmp != Ordering::Equal {
-        return obj_cmp;
-    }
-    attr_rank(b_attr)
-        .cmp(&attr_rank(a_attr))
-        .then_with(|| b_node.cmp(&a_node))
-}
-
-fn compare_surplus_phase_candidates(
-    a: &ObjectiveMetrics,
-    a_attr: AttributeChoice,
-    a_node: u32,
-    b: &ObjectiveMetrics,
-    b_attr: AttributeChoice,
-    b_node: u32,
-) -> Ordering {
-    let obj_cmp = compare_objective_metrics(a, b);
-    if obj_cmp != Ordering::Equal {
-        return obj_cmp;
-    }
-    attr_rank(b_attr)
-        .cmp(&attr_rank(a_attr))
-        .then_with(|| b_node.cmp(&a_node))
-}
-
-/// Lexicographic comparison of two [`ObjectiveMetrics`] snapshots:
-/// 1. Lower guardrail `barrier_violation` (feasibility first!)
-/// 2. Higher `boss_full_dps`
-/// 3. Higher `total_ehp`
-/// 4. Higher `life + energy_shield`
-pub(crate) fn compare_objective_metrics(a: &ObjectiveMetrics, b: &ObjectiveMetrics) -> Ordering {
-    let barrier_diff = b.barrier_violation - a.barrier_violation;
-    if barrier_diff.abs() > METRIC_EPS {
-        return if barrier_diff > 0.0 {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-
-    let dps_diff = finite_delta(a.boss_full_dps, b.boss_full_dps);
-    if dps_diff.abs() > METRIC_EPS {
-        return if dps_diff > 0.0 {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-
-    let ehp_diff = finite_delta(a.total_ehp, b.total_ehp);
-    if ehp_diff.abs() > METRIC_EPS {
-        return if ehp_diff > 0.0 {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-
-    let pool_diff = (a.life + a.energy_shield) - (b.life + b.energy_shield);
-    if pool_diff.abs() > METRIC_EPS {
-        return if pool_diff > 0.0 {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-
-    Ordering::Equal
 }

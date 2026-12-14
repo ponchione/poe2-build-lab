@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{BuildSpec, InputFormat};
 use crate::config::WorkspacePaths;
 use crate::eval::UpstreamPins;
+use crate::guardrails::json_f64;
 use crate::guardrails::{
     OutputKeyRegistry, active_weapon_sets_for_spec, primary_skill_group_for_ws,
 };
@@ -19,6 +20,7 @@ use crate::pob::{
 };
 
 use super::clipboard::read_windows_clipboard_raw;
+use super::clipboard_filter::{extract_item_header_lines, starts_with_ascii_ci};
 use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession};
 
 /// Origin of the raw item text passed to `poe2lab item-eval`.
@@ -207,6 +209,8 @@ pub struct ItemEvalReport {
     pub worker: HelloFrame,
     pub item_source: ItemInputSource,
     pub item_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_name: Option<String>,
     pub resolved_slot: String,
     pub slot_resolution: SlotResolutionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,7 +289,7 @@ pub fn evaluate_item_with_session(
     opts: &ItemEvalOptions,
 ) -> Result<ItemEvalReport> {
     let raw_item = normalize_raw_item_text(raw_item)?;
-    let state_id = session.prepare_build(paths, sup, build_input, opts.milestone.as_deref())?;
+    let _state_id = session.prepare_build(paths, sup, build_input, opts.milestone.as_deref())?;
 
     let worker = sup
         .boot_info()
@@ -332,9 +336,21 @@ pub fn evaluate_item_with_session(
     let mut batch_entries: Vec<BatchEntry> = Vec::new();
     let mut overrides: Vec<DeltaOverride> = Vec::new();
     let mut active_baseline_map: BTreeMap<(usize, String), usize> = BTreeMap::new();
+    let mut empty_non_radius_jewel_override: BTreeMap<usize, usize> = BTreeMap::new();
+    let charm_limit = valid_info.charm_limit.max(1) as usize;
+    let active_charm_count = if valid_info.active_charm_count > 0 {
+        valid_info.active_charm_count as usize
+    } else {
+        session
+            .cached_build()
+            .spec
+            .items
+            .iter()
+            .filter(|it| it.slot.as_deref().is_some_and(is_charm_slot) && it.active)
+            .count()
+    };
 
-    let mut enqueue_target = |sup: &mut PobSupervisor,
-                              session: &mut ItemEvalSession,
+    let mut enqueue_target = |session: &mut ItemEvalSession,
                               is_primary: bool,
                               alt_index: usize,
                               target: &SlotTarget| {
@@ -349,52 +365,73 @@ pub fn evaluate_item_with_session(
             let mut active_baseline_override_idx = None;
             let mut toggle_charm = None;
             let mut toggle_flask = None;
+            let mut entry_warnings = detect_weapon_slot_warnings(&valid_info, &slot_name, ws);
 
             if (is_charm || is_flask) && !active {
-                evaluated_active = true;
-                if is_charm {
-                    toggle_charm = Some(slot_name.clone());
+                if is_charm && active_charm_count >= charm_limit {
+                    let msg = format!(
+                        "Belt charm limit ({charm_limit}) already reached ({active_charm_count} active); activating '{slot_name}' would exceed the build's charm limit — compare against an active charm slot instead."
+                    );
+                    entry_warnings.push(msg);
                 } else {
-                    toggle_flask = Some(slot_name.clone());
-                }
+                    evaluated_active = true;
+                    if is_charm {
+                        toggle_charm = Some(slot_name.clone());
+                    } else {
+                        toggle_flask = Some(slot_name.clone());
+                    }
 
-                if occupied {
-                    let key = (ws_index, slot_name.clone());
-                    let base_idx = *active_baseline_map.entry(key).or_insert_with(|| {
-                        let idx = overrides.len();
-                        overrides.push(DeltaOverride {
-                            toggle_charm: toggle_charm.clone(),
-                            toggle_flask: toggle_flask.clone(),
-                            weapon_set: Some(ws),
-                            main_socket_group: Some(group),
-                            use_full_dps: Some(true),
-                            skip_ehp: Some(false),
-                            ..Default::default()
+                    if occupied {
+                        let key = (ws_index, slot_name.clone());
+                        let base_idx = *active_baseline_map.entry(key).or_insert_with(|| {
+                            let idx = overrides.len();
+                            overrides.push(DeltaOverride {
+                                toggle_charm: toggle_charm.clone(),
+                                toggle_flask: toggle_flask.clone(),
+                                weapon_set: Some(ws),
+                                main_socket_group: Some(group),
+                                use_full_dps: Some(true),
+                                skip_ehp: Some(false),
+                                ..Default::default()
+                            });
+                            idx
                         });
-                        idx
-                    });
-                    active_baseline_override_idx = Some(base_idx);
+                        active_baseline_override_idx = Some(base_idx);
+                    }
                 }
             }
 
-            let entry_warnings =
-                detect_weapon_slot_warnings(sup, session, state_id, &valid_info, &slot_name, ws);
             for w in &entry_warnings {
                 push_unique_warning(&mut report_warnings, w);
             }
 
-            let candidate_override_idx = overrides.len();
-            overrides.push(DeltaOverride {
-                rep_slot_name: Some(slot_name.clone()),
-                rep_item_raw: Some(raw_item.clone()),
-                toggle_charm,
-                toggle_flask,
-                weapon_set: Some(ws),
-                main_socket_group: Some(group),
-                use_full_dps: Some(true),
-                skip_ehp: Some(false),
-                ..Default::default()
-            });
+            let is_empty_non_radius_tree_jewel = valid_info.item_type == "Jewel"
+                && !valid_info.has_radius
+                && !occupied
+                && parse_jewel_socket_node_id(&slot_name).is_some();
+
+            let candidate_override_idx = if is_empty_non_radius_tree_jewel
+                && let Some(&reused_idx) = empty_non_radius_jewel_override.get(&ws_index)
+            {
+                reused_idx
+            } else {
+                let idx = overrides.len();
+                overrides.push(DeltaOverride {
+                    rep_slot_name: Some(slot_name.clone()),
+                    rep_item_raw: Some(raw_item.clone()),
+                    toggle_charm,
+                    toggle_flask,
+                    weapon_set: Some(ws),
+                    main_socket_group: Some(group),
+                    use_full_dps: Some(true),
+                    skip_ehp: Some(false),
+                    ..Default::default()
+                });
+                if is_empty_non_radius_tree_jewel {
+                    empty_non_radius_jewel_override.insert(ws_index, idx);
+                }
+                idx
+            };
 
             batch_entries.push(BatchEntry {
                 is_primary,
@@ -409,9 +446,9 @@ pub fn evaluate_item_with_session(
         }
     };
 
-    enqueue_target(sup, session, true, 0, &plan.primary);
+    enqueue_target(session, true, 0, &plan.primary);
     for (alt_index, alt_target) in plan.alternates.iter().enumerate() {
-        enqueue_target(sup, session, false, alt_index, alt_target);
+        enqueue_target(session, false, alt_index, alt_target);
     }
 
     let delta_results = if overrides.is_empty() {
@@ -478,12 +515,14 @@ pub fn evaluate_item_with_session(
         let delta_res = &delta_results[entry.candidate_override_idx];
         let ws_delta = build_weapon_set_delta(
             keys,
-            ws,
-            group,
-            entry.slot_name,
-            replaced_item,
-            entry.evaluated_active,
-            entry.warnings,
+            WeaponSetDeltaMeta {
+                weapon_set: ws,
+                main_socket_group: group,
+                slot: entry.slot_name,
+                replaced_item,
+                evaluated_active: entry.evaluated_active,
+                warnings: entry.warnings,
+            },
             base_view,
             delta_res,
         )?;
@@ -516,6 +555,9 @@ pub fn evaluate_item_with_session(
         })
         .collect();
 
+    let base_name =
+        (!valid_info.base_name.trim().is_empty()).then(|| valid_info.base_name.trim().to_string());
+
     Ok(ItemEvalReport {
         build_input: cached.source.clone(),
         build_format: cached.format,
@@ -524,6 +566,7 @@ pub fn evaluate_item_with_session(
         worker,
         item_source,
         item_name,
+        base_name,
         resolved_slot,
         slot_resolution: plan.resolution,
         replaced_item,
@@ -574,11 +617,37 @@ pub fn evaluate_item(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<ItemEvalReport> {
-    let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
-    let res =
-        evaluate_item_with_supervisor(paths, &mut sup, build_input, raw_item, item_source, opts);
-    let _ = sup.shutdown();
-    res
+    let (sup_res, session_res) = std::thread::scope(|s| {
+        let sup_handle =
+            s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
+        let mut session = ItemEvalSession::new();
+        let meta_res = session.ensure_metadata(paths).map(|()| session);
+        let sup_res = sup_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("PoB2 supervisor boot thread panicked"))
+            .and_then(|r| r.map_err(anyhow::Error::from));
+        (sup_res, meta_res)
+    });
+    match (sup_res, session_res) {
+        (Ok(mut sup), Ok(mut session)) => {
+            let res = evaluate_item_with_session(
+                paths,
+                &mut sup,
+                &mut session,
+                build_input,
+                raw_item,
+                item_source,
+                opts,
+            );
+            let _ = sup.shutdown();
+            res
+        }
+        (Ok(sup), Err(err)) => {
+            let _ = sup.shutdown();
+            Err(err)
+        }
+        (Err(err), _) => Err(err),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -617,15 +686,18 @@ impl MetricBaseline<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_weapon_set_delta(
-    keys: &OutputKeyRegistry,
+struct WeaponSetDeltaMeta {
     weapon_set: u8,
     main_socket_group: usize,
     slot: String,
     replaced_item: Option<String>,
     evaluated_active: bool,
     warnings: Vec<String>,
+}
+
+fn build_weapon_set_delta(
+    keys: &OutputKeyRegistry,
+    meta: WeaponSetDeltaMeta,
     base: MetricBaseline<'_>,
     cand: &DeltaResult,
 ) -> Result<WeaponSetItemDelta> {
@@ -703,29 +775,19 @@ fn build_weapon_set_delta(
         && dex_val.base + 1e-6 >= req_dex.base
         && int_val.base + 1e-6 >= req_int.base;
     let mut deficits_after = Vec::new();
-    if str_val.candidate + 1e-6 < req_str.candidate {
-        deficits_after.push(format!(
-            "Str {:.0} < ReqStr {:.0} (short {:.0})",
-            str_val.candidate,
-            req_str.candidate,
-            req_str.candidate - str_val.candidate
-        ));
-    }
-    if dex_val.candidate + 1e-6 < req_dex.candidate {
-        deficits_after.push(format!(
-            "Dex {:.0} < ReqDex {:.0} (short {:.0})",
-            dex_val.candidate,
-            req_dex.candidate,
-            req_dex.candidate - dex_val.candidate
-        ));
-    }
-    if int_val.candidate + 1e-6 < req_int.candidate {
-        deficits_after.push(format!(
-            "Int {:.0} < ReqInt {:.0} (short {:.0})",
-            int_val.candidate,
-            req_int.candidate,
-            req_int.candidate - int_val.candidate
-        ));
+    for (label, val, req) in [
+        ("Str", &str_val, &req_str),
+        ("Dex", &dex_val, &req_dex),
+        ("Int", &int_val, &req_int),
+    ] {
+        if val.candidate + 1e-6 < req.candidate {
+            deficits_after.push(format!(
+                "{label} {:.0} < Req{label} {:.0} (short {:.0})",
+                val.candidate,
+                req.candidate,
+                req.candidate - val.candidate
+            ));
+        }
     }
     let requirements_met_after = deficits_after.is_empty();
 
@@ -756,12 +818,12 @@ fn build_weapon_set_delta(
     };
 
     Ok(WeaponSetItemDelta {
-        weapon_set,
-        main_socket_group,
-        slot,
-        replaced_item,
-        evaluated_active,
-        warnings,
+        weapon_set: meta.weapon_set,
+        main_socket_group: meta.main_socket_group,
+        slot: meta.slot,
+        replaced_item: meta.replaced_item,
+        evaluated_active: meta.evaluated_active,
+        warnings: meta.warnings,
         dps,
         max_hits,
         resists,
@@ -927,6 +989,9 @@ pub fn normalize_slot_name(slot: &str) -> Result<String> {
         "Arm 2",
         "Leg 1",
         "Leg 2",
+        "Prospero's Coin 1",
+        "Prospero's Coin 2",
+        "Trinket",
     ];
 
     for &canon in CANONICAL_SLOTS {
@@ -935,13 +1000,23 @@ pub fn normalize_slot_name(slot: &str) -> Result<String> {
         }
     }
 
-    // Accept "Jewel <node_id>" (case-insensitive prefix) and pass through other PoB2 slot names
-    // (such as item jewel sockets like "Ring 1 Jewel Socket 1") so PoB2 validates them cleanly.
     let lower = trimmed.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("jewel ") {
         let rest_trimmed = rest.trim();
         if rest_trimmed.chars().all(|c| c.is_ascii_digit()) && !rest_trimmed.is_empty() {
             return Ok(format!("Jewel {rest_trimmed}"));
+        }
+    }
+    if let Some((parent_raw, idx_raw)) = lower.rsplit_once(" jewel socket ") {
+        let idx_trimmed = idx_raw.trim();
+        if !idx_trimmed.is_empty() && idx_trimmed.chars().all(|c| c.is_ascii_digit()) {
+            let parent_trimmed = parent_raw.trim();
+            if let Some(&canon_parent) = CANONICAL_SLOTS
+                .iter()
+                .find(|c| c.eq_ignore_ascii_case(parent_trimmed))
+            {
+                return Ok(format!("{canon_parent} Jewel Socket {idx_trimmed}"));
+            }
         }
     }
 
@@ -1004,9 +1079,6 @@ fn build_slot_plan(
         );
     }
 
-    // 1. Weapon / off-hand slots: partition by hand (1 vs 2) and weapon set using PoB2's
-    //    `IsItemValidForSlot` output so Sceptres, dual-wieldable 1H weapons, Quivers, and Foci
-    //    only target valid hands on each weapon set (H22).
     let mut all_hand1: Vec<(u8, String)> = Vec::new();
     let mut all_hand2: Vec<(u8, String)> = Vec::new();
     for s in &valid_info.valid_slots {
@@ -1056,10 +1128,6 @@ fn build_slot_plan(
             ));
         }
 
-        // For Sceptres, PoE 2 typically equips them in Weapon 2 alongside a main-hand Wand/1H
-        // weapon, AND PoB2's Tier A `CalcSetup.lua:1267` omits `Sceptre` from `weaponTypeInfo`
-        // (falsely unequipping Weapon 2 when replacing Weapon 1). Route Weapon 2 as primary
-        // whenever valid, keeping Weapon 1 as an alternate comparison with an explicit warning.
         let (primary, alternates) = if valid_info.item_type == "Sceptre" && !hand2.is_empty() {
             let alts = if !hand1.is_empty() {
                 vec![SlotTarget::WeaponHand { per_ws: hand1 }]
@@ -1088,8 +1156,6 @@ fn build_slot_plan(
         ));
     }
 
-    // 2. Jewel sockets: always scan ALL allocated compatible sockets, prioritizing empty sockets
-    //    ahead of already-filled sockets (H22).
     if valid_info.item_type == "Jewel" {
         let mut jewel_slots = valid_info.valid_slots.clone();
         jewel_slots.sort_by(|a, b| {
@@ -1119,48 +1185,47 @@ fn build_slot_plan(
         ));
     }
 
-    // 3. Charms: scan ALL `Charm 1..3` slots returned by PoB2 (including empty slots!).
-    //    When no charms are currently active in baseline, prioritize empty Charm slots first;
-    //    when charms are already active, prioritize active/filled slots first so primary evaluation
-    //    cannot be silently capped by the belt's charm-slot limit (H22).
     if valid_info.item_type == "Charm" {
         let mut charm_slots = valid_info.valid_slots.clone();
-        let active_charm_count = spec
-            .items
-            .iter()
-            .filter(|it| it.slot.as_deref().is_some_and(is_charm_slot) && it.active)
-            .count();
-        if active_charm_count == 0 {
-            charm_slots.sort_by(|a, b| {
-                let ka = (
-                    is_slot_occupied(spec, a),
-                    charm_slot_index(a).unwrap_or(usize::MAX),
-                    a.as_str(),
-                );
-                let kb = (
-                    is_slot_occupied(spec, b),
-                    charm_slot_index(b).unwrap_or(usize::MAX),
-                    b.as_str(),
-                );
-                ka.cmp(&kb)
-            });
+        let active_charm_count = if valid_info.active_charm_count > 0 {
+            valid_info.active_charm_count as usize
         } else {
-            charm_slots.sort_by(|a, b| {
-                let ka = (
-                    !is_slot_active(spec, a),
-                    !is_slot_occupied(spec, a),
-                    charm_slot_index(a).unwrap_or(usize::MAX),
-                    a.as_str(),
-                );
-                let kb = (
-                    !is_slot_active(spec, b),
-                    !is_slot_occupied(spec, b),
-                    charm_slot_index(b).unwrap_or(usize::MAX),
-                    b.as_str(),
-                );
-                ka.cmp(&kb)
-            });
-        }
+            spec.items
+                .iter()
+                .filter(|it| it.slot.as_deref().is_some_and(is_charm_slot) && it.active)
+                .count()
+        };
+        charm_slots.sort_by(|a, b| {
+            let ka = (
+                if active_charm_count == 0 {
+                    false
+                } else {
+                    !is_slot_active(spec, a)
+                },
+                if active_charm_count == 0 {
+                    is_slot_occupied(spec, a)
+                } else {
+                    !is_slot_occupied(spec, a)
+                },
+                charm_slot_index(a).unwrap_or(usize::MAX),
+                a.as_str(),
+            );
+            let kb = (
+                if active_charm_count == 0 {
+                    false
+                } else {
+                    !is_slot_active(spec, b)
+                },
+                if active_charm_count == 0 {
+                    is_slot_occupied(spec, b)
+                } else {
+                    !is_slot_occupied(spec, b)
+                },
+                charm_slot_index(b).unwrap_or(usize::MAX),
+                b.as_str(),
+            );
+            ka.cmp(&kb)
+        });
         let primary = SlotTarget::Fixed(charm_slots.remove(0));
         let alternates = charm_slots.into_iter().map(SlotTarget::Fixed).collect();
         return Ok((
@@ -1173,8 +1238,6 @@ fn build_slot_plan(
         ));
     }
 
-    // 4. All remaining fixed slots (Helmet, Body Armour, Gloves, Boots, Amulet, Belt, Ring 1..3,
-    //    Flask 1/2, Arm 1..2, Leg 1..2) preserve PoB2's canonical `orderedSlots` order.
     let mut slots = valid_info.valid_slots.clone();
     let primary = SlotTarget::Fixed(slots.remove(0));
     let alternates = slots.into_iter().map(SlotTarget::Fixed).collect();
@@ -1188,17 +1251,7 @@ fn build_slot_plan(
     ))
 }
 
-/// Detect known upstream PoB2 Tier A `CalcSetup.lua:1267-1278` off-hand quirks when replacing a
-/// main-hand weapon (`Weapon 1*`):
-/// 1. `Sceptre` is omitted from `data.weaponTypeInfo`, so PoB2 treats it as two-handed and
-///    unequips legal off-hands (`Focus`, `Shield`, `Sceptre`) in `Weapon 2*`.
-/// 2. 1H weapons with `weaponTypeInfo[type].oneHand == true` (`Wand`, 1H melee weapons) bypass
-///    PoB2's off-hand unequip check, leaving incompatible `Quiver` (or Wand + melee / non-Bow +
-///    off-hand Wand) remnants equipped in `Weapon 2*`.
 fn detect_weapon_slot_warnings(
-    sup: &mut PobSupervisor,
-    session: &mut ItemEvalSession,
-    state_id: u64,
     valid_info: &ValidSlotsResult,
     slot_name: &str,
     ws: u8,
@@ -1210,29 +1263,30 @@ fn detect_weapon_slot_warnings(
     if hand != 1 || slot_ws != ws {
         return warnings;
     }
-    if valid_info.item_type != "Sceptre" && valid_info.is_two_handed {
+    let eff_two_handed = valid_info.is_two_handed
+        && !(valid_info.flag_state.giants_blood
+            && matches!(
+                valid_info.item_type.as_str(),
+                "Two Handed Axe" | "Two Handed Mace" | "Two Handed Sword"
+            ))
+        && !(valid_info.flag_state.lord_of_the_wilds && valid_info.item_type == "Talisman");
+    if valid_info.item_type != "Sceptre" && eff_two_handed {
         return warnings;
     }
 
     let w2_slot = weapon_set_slot_name(2, ws);
-    let Some(w2_raw) = session
-        .cached_build()
-        .spec
-        .items
-        .iter()
-        .find(|it| it.slot.as_deref() == Some(w2_slot.as_str()))
-        .map(|it| it.raw.clone())
-    else {
+    let Some(w2_info) = valid_info.equipped_weapon2.get(&ws.to_string()) else {
         return warnings;
     };
-
-    let Some(w2_type) = session.lookup_or_query_offhand_type(sup, state_id, &w2_raw) else {
-        return warnings;
+    let w2_type = w2_info.item_type.as_str();
+    let w2_label = if w2_info.base_name.is_empty() {
+        w2_type
+    } else {
+        w2_info.base_name.as_str()
     };
-    let w2_label = display_name_from_header(&w2_raw);
 
     if valid_info.item_type == "Sceptre" {
-        if matches!(w2_type.as_str(), "Focus" | "Shield" | "Sceptre") {
+        if matches!(w2_type, "Focus" | "Shield" | "Sceptre") {
             warnings.push(format!(
                 "PoB2 Tier A delta treats Sceptre in '{slot_name}' as two-handed (`weaponTypeInfo` omits Sceptre) and unequips legal off-hand {w2_type} '{w2_label}' in '{w2_slot}', inflating stat losses; compare the Sceptre in '{w2_slot}' instead."
             ));
@@ -1240,19 +1294,21 @@ fn detect_weapon_slot_warnings(
         return warnings;
     }
 
-    if !valid_info.is_two_handed {
+    if !eff_two_handed {
         if w2_type == "Quiver" && valid_info.item_type != "Bow" {
             warnings.push(format!(
                 "PoB2 Tier A delta kept incompatible Quiver '{w2_label}' equipped in '{w2_slot}' alongside {} in '{slot_name}' (Quivers require a Bow; deltas include remnant Quiver stats).",
                 valid_info.item_type
             ));
         } else if valid_info.item_type == "Wand"
-            && !matches!(w2_type.as_str(), "Focus" | "Shield" | "Sceptre")
+            && !matches!(w2_type, "Focus" | "Shield" | "Sceptre")
         {
             warnings.push(format!(
                 "PoB2 Tier A delta kept incompatible off-hand {w2_type} '{w2_label}' equipped in '{w2_slot}' alongside Wand in '{slot_name}' (Wands can only pair with a Focus, Shield, or Sceptre; deltas include remnant off-hand stats)."
             ));
-        } else if w2_type == "Wand" && valid_info.item_type != "Bow" {
+        } else if w2_type == "Wand"
+            && !(valid_info.item_type == "Bow" && valid_info.flag_state.arcane_archery)
+        {
             warnings.push(format!(
                 "PoB2 Tier A delta kept incompatible off-hand Wand '{w2_label}' equipped in '{w2_slot}' alongside {} in '{slot_name}' (off-hand Wands require a Bow with Arcane Archery; deltas include remnant off-hand stats).",
                 valid_info.item_type
@@ -1264,50 +1320,16 @@ fn detect_weapon_slot_warnings(
 }
 
 fn extract_item_class_header(raw: &str) -> Option<String> {
-    // Item Class is always the first non-empty line in PoE 2 clipboard text.
     let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let rest = line
-        .strip_prefix("Item Class:")
-        .or_else(|| line.strip_prefix("item class:"))?;
-    let trimmed = rest.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+    if !starts_with_ascii_ci(line, "item class:") {
+        return None;
     }
+    let trimmed = line["item class:".len()..].trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Extract up to 2 header title/base lines strictly for display naming — never parses modifiers.
 fn extract_header_candidates(raw: &str) -> Vec<String> {
-    let mut names = Vec::new();
-
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.starts_with("Item Class:")
-            || line.starts_with("item class:")
-            || line.starts_with("Rarity:")
-            || line.starts_with("rarity:")
-        {
-            continue;
-        }
-        if line == "--------"
-            || line.starts_with("Quality:")
-            || line.starts_with("LevelReq:")
-            || line.starts_with("Implicits:")
-            || line.starts_with("Sockets:")
-            || line.starts_with("Item Level:")
-            || line.starts_with("Requirements:")
-            || line.starts_with("Unique ID:")
-            || line.starts_with("Base Type Id:")
-        {
-            break;
-        }
-        names.push(line.to_string());
-        if names.len() >= 2 {
-            break;
-        }
-    }
-
-    names
+    extract_item_header_lines(raw).1
 }
 
 fn display_name_from_header(raw: &str) -> String {
@@ -1330,84 +1352,6 @@ fn equipped_item_label_for_slot(spec: &BuildSpec, slot_name: &str) -> Option<Str
         .iter()
         .find(|it| it.slot.as_deref() == Some(slot_name))?;
     Some(display_name_from_header(&item.raw))
-}
-
-/// JSON-safe `f64` codec that emits ordinary JSON numbers for all finite values while preserving
-/// `+inf`/`-inf` (such as Chaos Inoculation `ChaosMaximumHitTaken`) across JSON round-trips.
-pub(super) mod json_f64 {
-    use serde::{Deserialize, Deserializer, Serializer, de};
-
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    pub(super) enum RawJsonF64 {
-        Num(f64),
-        Str(String),
-    }
-
-    impl RawJsonF64 {
-        pub(super) fn into_f64<E: de::Error>(self) -> Result<f64, E> {
-            match self {
-                Self::Num(v) => Ok(v),
-                Self::Str(s) => match s.as_str() {
-                    "inf" | "+inf" | "Infinity" => Ok(f64::INFINITY),
-                    "-inf" | "-Infinity" => Ok(f64::NEG_INFINITY),
-                    "nan" | "NaN" => Ok(f64::NAN),
-                    other => other
-                        .parse::<f64>()
-                        .map_err(|_| de::Error::custom(format!("invalid float '{other}'"))),
-                },
-            }
-        }
-    }
-
-    pub fn serialize<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        if value.is_finite() {
-            serializer.serialize_f64(*value)
-        } else if value.is_infinite() {
-            serializer.serialize_str(if value.is_sign_positive() {
-                "inf"
-            } else {
-                "-inf"
-            })
-        } else {
-            serializer.serialize_str("nan")
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<f64, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        RawJsonF64::deserialize(deserializer)?.into_f64()
-    }
-}
-
-pub(super) mod opt_json_f64 {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    use super::json_f64::{self, RawJsonF64};
-
-    pub fn serialize<S>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            None => serializer.serialize_none(),
-            Some(v) => json_f64::serialize(v, serializer),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Option::<RawJsonF64>::deserialize(deserializer)?
-            .map(RawJsonF64::into_f64)
-            .transpose()
-    }
 }
 
 #[cfg(test)]

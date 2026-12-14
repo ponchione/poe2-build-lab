@@ -1116,6 +1116,7 @@ fn f2_m4_regress_snapshots_diff_skill_dps_minion_outputs_selectors_and_minion_st
     mutated_snap.skill_dps = Some(vec![SkillDpsEntry {
         name: "Tampered Skill".to_string(),
         dps: 999999.0,
+        non_finite_dps: None,
         count: 1.0,
         trigger: None,
         skill_part: None,

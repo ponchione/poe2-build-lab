@@ -22,17 +22,27 @@ pub(super) fn max_duelist_weapon_masteries(graph: &PassiveGraph, nodes: &BTreeSe
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct AscBranchQuery<'a> {
+    pub graph: &'a PassiveGraph,
+    pub asc: &'a AscendancyTreeInfo,
+    pub allowed: &'a BTreeSet<u32>,
+    pub gating_variants: &'a BTreeSet<(u32, u32)>,
+    pub locked_variants: &'a BTreeMap<u32, u32>,
+}
+
 pub(super) fn enumerate_next_ascendancy_branches_impl(
-    graph: &PassiveGraph,
-    asc: &AscendancyTreeInfo,
-    allowed: &BTreeSet<u32>,
+    q: &AscBranchQuery<'_>,
     alloc: &BTreeSet<u32>,
     variants: &BTreeMap<u32, u32>,
     remaining: u32,
-    gating_variants: &BTreeSet<(u32, u32)>,
-    locked_variants: &BTreeMap<u32, u32>,
 ) -> Vec<(Vec<u32>, BTreeMap<u32, u32>)> {
+    let (graph, asc, allowed, gating_variants, locked_variants) = (
+        q.graph,
+        q.asc,
+        q.allowed,
+        q.gating_variants,
+        q.locked_variants,
+    );
     let mut used_mc_parents: BTreeSet<u32> = BTreeSet::new();
     for &nid in alloc {
         if let Some(node) = graph.node(nid)

@@ -171,6 +171,7 @@
     min-inline-size: 340px;
     display: flex;
     flex-direction: column;
+    contain: layout style;
     background: var(--bg-panel);
     border-inline-start: 1px solid var(--border-subtle);
     min-block-size: 0;
@@ -1547,10 +1548,12 @@
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 120px;
 
-    &.rarity-unique { border-block-start-color: var(--poe-unique); }
+    &.rarity-unique, &.rarity-relic { border-block-start-color: var(--poe-unique); }
     &.rarity-rare { border-block-start-color: var(--accent-gold); }
     &.rarity-magic { border-block-start-color: var(--poe-magic); }
+    &.disabled { opacity: 0.55; }
   }
+  .skill-group-card.disabled { opacity: 0.55; }
 
   .gear-card-head { display: flex; justify-content: space-between; align-items: center; margin-block-end: 3px; }
   .gear-slot { font-size: 10px; text-transform: uppercase; color: var(--text-muted); font-weight: 700; }

@@ -3,16 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{BuildSpec, UptimeClaim};
+use crate::buildspec::BuildSpec;
 use crate::db::IndexDb;
-use crate::pob::EvalOutput;
+use crate::pob::{EvalOutput, OutputScalar};
 
 use super::output_keys::OutputKeyRegistry;
+pub(crate) use super::pass5_sustain::{SustainResource, spec_has_claimed_resource_sustain};
 use super::profiles::GuardrailProfile;
-use super::types::{
-    AuditFinding, FindingSeverity, is_chaos_inoculation, resolve_primary_ws,
-    strip_canonical_entity_prefix,
-};
+use super::types::{AuditFinding, FindingSeverity, is_chaos_inoculation, resolve_primary_ws};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeaponSetResourceReport {
@@ -126,30 +124,34 @@ pub fn primary_skill_group_for_ws(spec: &BuildSpec, weapon_set: u8) -> usize {
     let matches_ws = |g: &crate::buildspec::SkillGroup| {
         g.enabled && (g.sets.is_empty() || g.sets.contains(&weapon_set))
     };
-
-    if let Some((idx, _)) = spec.skills.iter().enumerate().find(|(_, g)| {
-        matches_ws(g)
-            && g.sets.len() == 1
-            && g.sets[0] == weapon_set
-            && (g.full_dps || matches!(g.role.as_str(), "clear_primary" | "boss"))
-    }) {
-        return idx + 1;
-    }
-
-    if let Some((idx, _)) = spec
-        .skills
-        .iter()
-        .enumerate()
-        .find(|(_, g)| matches_ws(g) && g.full_dps)
-    {
-        return idx + 1;
-    }
-
-    if let Some((idx, _)) = spec.skills.iter().enumerate().find(|(_, g)| matches_ws(g)) {
-        return idx + 1;
-    }
-
-    (spec.character.main_socket_group.max(1) as usize).min(spec.skills.len().max(1))
+    let dedicated = |g: &crate::buildspec::SkillGroup| g.sets.as_slice() == [weapon_set];
+    let is_passive_or_buff = |r: &str| {
+        matches!(
+            r.trim().to_ascii_lowercase().as_str(),
+            "aura"
+                | "herald"
+                | "persistent"
+                | "spirit_buff"
+                | "maintenance_buff"
+                | "triggered"
+                | "meta"
+                | "passive"
+        )
+    };
+    let find = |pred: &dyn Fn(&crate::buildspec::SkillGroup) -> bool| {
+        spec.skills
+            .iter()
+            .position(|g| matches_ws(g) && pred(g))
+            .map(|i| i + 1)
+    };
+    find(&|g| dedicated(g) && (g.full_dps || matches!(g.role.as_str(), "clear_primary" | "boss")))
+        .or_else(|| find(&|g| g.full_dps))
+        .or_else(|| find(&|g| dedicated(g) && !is_passive_or_buff(&g.role)))
+        .or_else(|| find(&|g| !is_passive_or_buff(&g.role)))
+        .or_else(|| find(&|_| true))
+        .unwrap_or_else(|| {
+            (spec.character.main_socket_group.max(1) as usize).min(spec.skills.len().max(1))
+        })
 }
 
 /// Pass 5 — Dual / multi-weapon-set resources & swap safety (§6.6).
@@ -221,12 +223,34 @@ pub fn run_pass5_resources_with_db(
         let mana_leech_rate = keys
             .optional_f64(eval, "ManaLeechRateTotal")?
             .unwrap_or(0.0);
+        let mana_on_hit_rate = keys.optional_f64(eval, "ManaOnHitRate")?.unwrap_or(0.0);
         let life_per_second_cost = keys.optional_f64(eval, "LifePerSecondCost")?.unwrap_or(0.0);
         let life_regen_recovery = keys.require_f64(eval, "LifeRegenRecovery")?;
         let life_leech_rate = keys
             .optional_f64(eval, "LifeLeechRateTotal")?
             .unwrap_or(0.0);
+        let life_on_hit_rate = keys.optional_f64(eval, "LifeOnHitRate")?.unwrap_or(0.0);
         let life = keys.require_f64(eval, "Life")?;
+        let life_unreserved = keys.optional_f64(eval, "LifeUnreserved")?.unwrap_or(life);
+        let energy_shield = keys.optional_f64(eval, "EnergyShield")?.unwrap_or(0.0);
+        let es_per_second_cost = keys.optional_f64(eval, "ESPerSecondCost")?.unwrap_or(0.0);
+        let es_regen_recovery = keys
+            .optional_f64(eval, "EnergyShieldRegenRecovery")?
+            .unwrap_or(0.0);
+        let es_leech_rate = keys
+            .optional_f64(eval, "EnergyShieldLeechRateTotal")?
+            .unwrap_or(0.0);
+        let es_on_hit_rate = keys
+            .optional_f64(eval, "EnergyShieldOnHitRate")?
+            .unwrap_or(0.0);
+        let ward = keys.optional_f64(eval, "Ward")?.unwrap_or(0.0);
+        let ward_per_second_cost = keys.optional_f64(eval, "WardPerSecondCost")?.unwrap_or(0.0);
+        let ward_regen = keys.optional_f64(eval, "WardRegenRecovery")?.unwrap_or(0.0);
+        let unreserved_nightguard = keys.optional_f64(eval, "UnreservedNightguard")?;
+        let eternal_life_warning = matches!(
+            eval.outputs.get("EternalLifeWarning"),
+            Some(OutputScalar::Bool(true))
+        );
         let total_ehp = keys.require_f64(eval, "TotalEHP")?;
         let phys_max_hit = keys.require_f64(eval, "PhysicalMaximumHitTaken")?;
         let fire_max_hit = keys.require_f64(eval, "FireMaximumHitTaken")?;
@@ -324,7 +348,7 @@ pub fn run_pass5_resources_with_db(
             }
         }
 
-        let mana_recovery = mana_regen_recovery + mana_leech_rate;
+        let mana_recovery = mana_regen_recovery + mana_leech_rate + mana_on_hit_rate.max(0.0);
         let mana_sustain_covered = mana_per_second_cost <= 1e-6
             || mana_recovery + 1e-6 >= mana_per_second_cost
             || has_claimed_mana_sustain;
@@ -335,13 +359,68 @@ pub fn run_pass5_resources_with_db(
                 5,
                 "INSUFFICIENT_MANA_SUSTAIN",
                 format!(
-                    "Weapon Set {ws}: ManaPerSecondCost is {mana_per_second_cost:.1}/s, exceeding ManaRegenRecovery+Leech ({mana_recovery:.1}/s) with no claimed mana sustain source"
+                    "Weapon Set {ws}: ManaPerSecondCost is {mana_per_second_cost:.1}/s, exceeding ManaRegenRecovery+Leech+OnHit ({mana_recovery:.1}/s) with no claimed mana sustain source"
                 ),
             ));
         }
 
         let chaos_inoculation = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
-        let life_recovery = life_regen_recovery + life_leech_rate;
+        if !chaos_inoculation && life > 1.0 + 1e-6 && life_unreserved <= 1e-6 {
+            ws_ok = false;
+            findings.push(AuditFinding::error(
+                5,
+                "NEGATIVE_LIFE",
+                format!(
+                    "Weapon Set {ws}: LifeUnreserved is {life_unreserved:.0} (total Life={life:.0}); reservations leave no unreserved Life"
+                ),
+            ));
+        }
+        if let Some(ng) = unreserved_nightguard
+            && ng < -1e-6
+        {
+            ws_ok = false;
+            findings.push(AuditFinding::error(
+                5,
+                "NEGATIVE_NIGHTGUARD",
+                format!("Weapon Set {ws}: UnreservedNightguard is {ng:.0}; Nightguard reservations exceed budget"),
+            ));
+        }
+        if eternal_life_warning {
+            ws_ok = false;
+            findings.push(AuditFinding::error(
+                5,
+                "ETERNAL_LIFE_COST_WARNING",
+                format!("Weapon Set {ws}: Eternal Life prevents paying Life cost while Energy Shield is present"),
+            ));
+        }
+        if res_cfg.require_mana_sustain && es_per_second_cost > 1e-6 {
+            let es_rec = es_regen_recovery + es_leech_rate + es_on_hit_rate.max(0.0);
+            if energy_shield <= 1e-6 || es_rec + 1e-6 < es_per_second_cost {
+                ws_ok = false;
+                findings.push(AuditFinding::error(
+                    5,
+                    "INSUFFICIENT_ES_COST_SUSTAIN",
+                    format!(
+                        "Weapon Set {ws}: ESPerSecondCost is {es_per_second_cost:.1}/s, exceeding Energy Shield recovery ({es_rec:.1}/s, ES={energy_shield:.0})"
+                    ),
+                ));
+            }
+        }
+        if res_cfg.require_mana_sustain
+            && ward_per_second_cost > 1e-6
+            && (ward <= 1e-6 || ward_regen + 1e-6 < ward_per_second_cost)
+        {
+            ws_ok = false;
+            findings.push(AuditFinding::error(
+                5,
+                "INSUFFICIENT_WARD_COST_SUSTAIN",
+                format!(
+                    "Weapon Set {ws}: WardPerSecondCost is {ward_per_second_cost:.1}/s, exceeding Runic Ward recovery ({ward_regen:.1}/s, Ward={ward:.0})"
+                ),
+            ));
+        }
+
+        let life_recovery = life_regen_recovery + life_leech_rate + life_on_hit_rate.max(0.0);
         let ci_life_cost_fatal = chaos_inoculation && life_per_second_cost > 1e-6;
         let life_sustain_covered = !ci_life_cost_fatal
             && (life_per_second_cost <= 1e-6
@@ -552,197 +631,4 @@ fn pct_drop(max_val: f64, min_val: f64) -> f64 {
     } else {
         0.0
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SustainResource {
-    Mana,
-    Life,
-}
-
-impl SustainResource {
-    fn keyword(self) -> &'static str {
-        match self {
-            Self::Mana => "mana",
-            Self::Life => "life",
-        }
-    }
-}
-
-pub(crate) fn spec_has_claimed_resource_sustain(
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    resource: SustainResource,
-    db: Option<&IndexDb>,
-) -> Result<bool> {
-    spec.uptime_claims
-        .iter()
-        .try_fold(false, |acc, c| -> Result<bool> {
-            Ok(acc
-                || claim_provides_resource_sustain(
-                    c,
-                    spec,
-                    profile.config.headline_min_uptime,
-                    resource,
-                    db,
-                )?)
-        })
-}
-
-fn claim_provides_resource_sustain(
-    claim: &UptimeClaim,
-    spec: &BuildSpec,
-    headline_min_uptime: f64,
-    resource: SustainResource,
-    db: Option<&IndexDb>,
-) -> Result<bool> {
-    if claim.uptime < headline_min_uptime {
-        return Ok(false);
-    }
-    let var_lower = claim.var.trim().to_ascii_lowercase();
-    if var_lower.starts_with("multiplier") {
-        return Ok(false);
-    }
-
-    let kind_lower = claim.source.kind.trim().to_ascii_lowercase();
-    let src_id = strip_canonical_entity_prefix(&kind_lower, &claim.source.id);
-    if src_id.is_empty() {
-        return Ok(false);
-    }
-
-    if let Some(db) = db {
-        if matches!(kind_lower.as_str(), "gem" | "skill" | "support") {
-            if let Some(row) =
-                lookup_entity_by_id_or_name(db, &["gem", "skill", "support"], src_id)?
-            {
-                return Ok(json_describes_resource_sustain(&row.json, resource));
-            }
-            return Ok(false);
-        }
-        if matches!(
-            kind_lower.as_str(),
-            "passive" | "node" | "keystone" | "notable" | "ascendancy"
-        ) {
-            if let Some(row) = lookup_entity_by_id_or_name(db, &["passive", "ascendancy"], src_id)?
-            {
-                return Ok(json_describes_resource_sustain(&row.json, resource));
-            }
-            return Ok(false);
-        }
-    }
-
-    if let Some(item) = spec
-        .items
-        .iter()
-        .find(|it| it.key.eq_ignore_ascii_case(src_id))
-    {
-        return Ok(text_describes_resource_sustain(&item.raw, resource));
-    }
-
-    let kw = resource.keyword();
-    let explicit_var = ["recov", "regen", "leech", "flask", "onkill", "onhit"]
-        .iter()
-        .any(|suffix| var_lower.contains(&format!("{kw}{suffix}")));
-    Ok(explicit_var)
-}
-
-fn lookup_entity_by_id_or_name(
-    db: &IndexDb,
-    kinds: &[&str],
-    id_or_name: &str,
-) -> Result<Option<crate::db::EntityRow>> {
-    use rusqlite::OptionalExtension;
-
-    for &kind in kinds {
-        if let Some(row) = db.get_entity(kind, id_or_name, "")? {
-            return Ok(Some(row));
-        }
-    }
-    for &kind in kinds {
-        let mut stmt = db.connection().prepare_cached(
-            "SELECT kind, id, name, scope, json FROM entities WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND scope = '' LIMIT 1",
-        )?;
-        let row = stmt
-            .query_row(rusqlite::params![kind, id_or_name], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })
-            .optional()?;
-        if let Some((k, id, name, scope, json_str)) = row {
-            let json: serde_json::Value = serde_json::from_str(&json_str)?;
-            return Ok(Some(crate::db::EntityRow {
-                kind: k,
-                id,
-                name,
-                scope,
-                json,
-            }));
-        }
-    }
-    Ok(None)
-}
-
-fn json_describes_resource_sustain(val: &serde_json::Value, resource: SustainResource) -> bool {
-    let mut lines: Vec<&str> = Vec::new();
-    collect_strings(val, &mut lines);
-    lines
-        .into_iter()
-        .any(|line| line_describes_resource_sustain(line, resource))
-}
-
-fn collect_strings<'a>(val: &'a serde_json::Value, out: &mut Vec<&'a str>) {
-    match val {
-        serde_json::Value::String(s) => out.push(s.as_str()),
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                collect_strings(item, out);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for item in map.values() {
-                collect_strings(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn text_describes_resource_sustain(raw: &str, resource: SustainResource) -> bool {
-    raw.lines()
-        .any(|line| line_describes_resource_sustain(line, resource))
-}
-
-fn line_describes_resource_sustain(line: &str, resource: SustainResource) -> bool {
-    let l = line.trim().to_ascii_lowercase();
-    if l.is_empty() {
-        return false;
-    }
-    let has_disqualifier = l.contains("cost")
-        || l.contains("reserve")
-        || l.contains("drain")
-        || l.contains("sacrifice")
-        || l.contains("burn")
-        || l.contains("spent")
-        || l.contains("lose ")
-        || l.contains("degen")
-        || l.contains("instead of");
-    if has_disqualifier {
-        return false;
-    }
-    let kw = resource.keyword();
-    if l.contains(&format!("{kw} flask")) {
-        return true;
-    }
-    l.contains(kw)
-        && (l.contains("recover")
-            || l.contains("regenerat")
-            || l.contains("leech")
-            || l.contains("recoup")
-            || l.contains("restore")
-            || l.contains("gain "))
 }

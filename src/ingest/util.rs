@@ -1,3 +1,37 @@
+/// Folds common Latin diacritics to ASCII lowercase for resilient lookup of PoE 2 names
+/// such as `Mjölner` and `The Mórrigan's Balance`.
+pub fn fold_diacritics_lower(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => {
+                out.push('a')
+            }
+            'Æ' | 'æ' => out.push_str("ae"),
+            'Ç' | 'ç' => out.push('c'),
+            'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => out.push('e'),
+            'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' => out.push('i'),
+            'Ð' | 'ð' => out.push('d'),
+            'Ñ' | 'ñ' => out.push('n'),
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => {
+                out.push('o')
+            }
+            'Œ' | 'œ' => out.push_str("oe"),
+            'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
+            'Ý' | 'ý' | 'ÿ' => out.push('y'),
+            'Þ' | 'þ' => out.push_str("th"),
+            'ß' => out.push_str("ss"),
+            '’' | '‘' => out.push('\''),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Strips PoE 2 `data.json` tooltip markup from passive stat lines:
 /// - `[Key|Display]` -> `Display`
 /// - `[Term]` -> `Term`

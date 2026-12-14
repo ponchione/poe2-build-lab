@@ -1,40 +1,38 @@
 version: 1
 max_lines: 450
-allow_attributes: 51
+allow_attributes: 27
 file_lines:
-  lua/dump_gamedata.lua: 1350
+  lua/dump_gamedata.lua: 1332
   lua/pob2_worker.lua: 2530
-  src/buildspec/schema.rs: 1006
-  src/buildspec/xml.rs: 1475
-  src/character/snapshot.rs: 1063
-  src/character/store.rs: 1015
+  src/buildspec/schema.rs: 992
+  src/buildspec/xml.rs: 1474
+  src/character/snapshot.rs: 817
+  src/character/store.rs: 915
   src/cli/optimize.rs: 943
-  src/copilot/death_log.rs: 1480
-  src/copilot/item_eval.rs: 1447
-  src/copilot/watch.rs: 609
-  src/db/mod.rs: 461
-  src/db/query.rs: 1594
-  src/export/ggg_build.rs: 1450
-  src/export/staging.rs: 451
-  src/guardrails/mod.rs: 520
-  src/guardrails/pass1_coverage.rs: 549
-  src/guardrails/pass2_config.rs: 757
-  src/guardrails/pass3_starter_gear.rs: 1115
-  src/guardrails/pass4_survivability.rs: 899
-  src/guardrails/pass5_resources.rs: 748
-  src/mcp/tools.rs: 2156
-  src/optimizer/anoint.rs: 641
-  src/optimizer/attrs.rs: 1153
-  src/optimizer/greedy.rs: 2169
-  src/optimizer/sensitivity.rs: 610
-  src/optimizer/supports.rs: 1005
+  src/copilot/death_log.rs: 1450
+  src/copilot/item_eval.rs: 1391
+  src/copilot/watch.rs: 585
+  src/db/mod.rs: 456
+  src/db/query.rs: 1432
+  src/export/ggg_build.rs: 1061
+  src/guardrails/mod.rs: 513
+  src/guardrails/pass1_coverage.rs: 540
+  src/guardrails/pass2_config.rs: 737
+  src/guardrails/pass3_starter_gear.rs: 902
+  src/guardrails/pass4_survivability.rs: 581
+  src/guardrails/pass5_resources.rs: 634
+  src/mcp/tools.rs: 2150
+  src/optimizer/anoint.rs: 634
+  src/optimizer/attrs.rs: 977
+  src/optimizer/greedy.rs: 1797
+  src/optimizer/sensitivity.rs: 485
+  src/optimizer/supports.rs: 933
   src/regress.rs: 1126
   src/synergy/radar.rs: 1136
-  src/tree/graph.rs: 1290
-  src/tree/legality.rs: 2131
-  src/tree/steiner.rs: 1127
-  src/ui/api.rs: 1737
-  src/ui/geometry.rs: 473
-  web/core.js: 773
-  web/tree-canvas.js: 999
+  src/tree/graph.rs: 1107
+  src/tree/legality.rs: 1994
+  src/tree/steiner.rs: 920
+  src/ui/api.rs: 1400
+  web/core.js: 755
+  web/tree-canvas.js: 987
 legacy_layer_edges: []

@@ -5,10 +5,10 @@ use serde_json::Value as JsonValue;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub(super) struct RawSkilltreeExport {
-    pub classes: Vec<RawClassEntry>,
-    pub nodes: BTreeMap<String, RawGeometryNode>,
-    pub skill_overrides: BTreeMap<String, RawSkillOverride>,
+pub(crate) struct RawSkilltreeExport {
+    pub(super) classes: Vec<RawClassEntry>,
+    pub(super) nodes: BTreeMap<String, RawGeometryNode>,
+    pub(super) skill_overrides: BTreeMap<String, RawSkillOverride>,
 }
 
 #[derive(Default, Deserialize)]

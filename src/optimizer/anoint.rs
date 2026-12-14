@@ -1,16 +1,19 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{BuildSpec, buildspec_to_xml};
+use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::copilot::MetricDelta;
-use crate::db::{CoverageOverallStatus, CoverageRow, IndexDb, summarize_coverage};
+use crate::db::{CoverageOverallStatus, IndexDb};
 use crate::guardrails::{MilestonesFile, OutputKeyRegistry, primary_skill_group_for_ws};
-use crate::pob::PobSupervisor;
+use crate::pob::{EvalRequestOptions, PobSupervisor};
 
-use super::anoint_eval::{evaluate_anoint_candidates, verify_anoint_tier_c};
+use super::anoint_eval::{
+    AnointEvalContext, effective_combined_dps_from_eval, evaluate_anoint_candidates,
+};
+use super::db_cache::load_anointable_notables_cached;
+use super::output_proj::ANOINT_DPS_ONLY_OUTPUT_KEYS;
 
 /// Ranking metric for amulet anoint proposals (§6.10 step 6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +69,7 @@ impl Default for AnointOptions {
             top_n: 15,
             include_unverified_coverage: false,
             candidate_node_ids: None,
-            chunk_size: 100,
+            chunk_size: 256,
             verify_top_with_tier_c: true,
             restore_base_after_tier_c: true,
         }
@@ -150,152 +153,10 @@ pub struct AnointReport {
     pub top_tier_c_verification: Option<AnointTierCVerification>,
 }
 
-#[derive(Deserialize)]
-struct LeanAnointNodeJson<'a> {
-    #[serde(default, borrow)]
-    id: Option<Cow<'a, str>>,
-    #[serde(rename = "isNotable", default)]
-    is_notable: Option<bool>,
-    #[serde(rename = "isBlighted", default)]
-    is_blighted: Option<bool>,
-    #[serde(default, borrow)]
-    recipe: Option<Vec<Option<Cow<'a, str>>>>,
-    #[serde(default, borrow)]
-    clean_stats: Option<Vec<Option<Cow<'a, str>>>>,
-    #[serde(default, borrow)]
-    stats: Option<Vec<Option<Cow<'a, str>>>>,
-}
-
 /// Loads every notable passive carrying a non-empty Distilled Emotion `recipe` from `data/poe2.db`,
 /// along with its `coverage` status and unparsed/partial stat lines.
 pub fn load_anointable_notables(db: &IndexDb) -> Result<Vec<AnointCandidate>> {
-    let mut stmt = db.connection().prepare_cached(
-        "SELECT id, name, json FROM entities \
-         WHERE kind = 'passive' AND scope = '' AND json LIKE '%\"recipe\":[\"%' \
-         ORDER BY CAST(id AS INTEGER) ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-
-    struct RawAnointRow {
-        id_str: String,
-        node_id: u32,
-        ggg_id: String,
-        name: String,
-        is_blighted: bool,
-        recipe: Vec<String>,
-        stats: Vec<String>,
-    }
-
-    let mut raw_rows: Vec<RawAnointRow> = Vec::with_capacity(1024);
-    for row in rows {
-        let (id_str, name, json_str) = row?;
-        let Ok(node_id) = id_str.parse::<u32>() else {
-            continue;
-        };
-        let parsed: LeanAnointNodeJson<'_> = serde_json::from_str(&json_str)
-            .with_context(|| format!("invalid JSON payload for passive node {id_str}"))?;
-        if !parsed.is_notable.unwrap_or(false) {
-            continue;
-        }
-        let recipe: Vec<String> = parsed
-            .recipe
-            .map(|arr| {
-                arr.into_iter()
-                    .flatten()
-                    .filter(|s| !s.is_empty())
-                    .map(Cow::into_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if recipe.is_empty() {
-            continue;
-        }
-        let ggg_id = parsed
-            .id
-            .map(Cow::into_owned)
-            .unwrap_or_else(|| id_str.clone());
-        let is_blighted = parsed.is_blighted.unwrap_or(false);
-        let stats: Vec<String> = parsed
-            .clean_stats
-            .or(parsed.stats)
-            .map(|arr| arr.into_iter().flatten().map(Cow::into_owned).collect())
-            .unwrap_or_default();
-        raw_rows.push(RawAnointRow {
-            id_str,
-            node_id,
-            ggg_id,
-            name,
-            is_blighted,
-            recipe,
-            stats,
-        });
-    }
-
-    let mut coverage_by_id: BTreeMap<String, Vec<CoverageRow>> = BTreeMap::new();
-    for id_chunk in raw_rows.chunks(500) {
-        let placeholders = vec!["?"; id_chunk.len()].join(",");
-        let sql = format!(
-            "SELECT kind, id, scope, line, status FROM coverage \
-             WHERE kind = 'passive' AND scope = '' AND id IN ({placeholders}) \
-             ORDER BY rowid"
-        );
-        let mut cov_stmt = db.connection().prepare(&sql)?;
-        let params: Vec<&dyn rusqlite::ToSql> = id_chunk
-            .iter()
-            .map(|r| &r.id_str as &dyn rusqlite::ToSql)
-            .collect();
-        let cov_rows = cov_stmt.query_map(params.as_slice(), |r| {
-            Ok(CoverageRow {
-                kind: r.get(0)?,
-                id: r.get(1)?,
-                scope: r.get(2)?,
-                line: r.get(3)?,
-                status: r.get(4)?,
-            })
-        })?;
-        for cov in cov_rows {
-            let cov = cov?;
-            coverage_by_id.entry(cov.id.clone()).or_default().push(cov);
-        }
-    }
-
-    let mut out: Vec<AnointCandidate> = Vec::with_capacity(raw_rows.len());
-    for raw in raw_rows {
-        let cov_rows = coverage_by_id
-            .get(&raw.id_str)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let (coverage_status, _counts) = summarize_coverage(cov_rows);
-        let mut unparsed_lines = Vec::new();
-        let mut partial_lines = Vec::new();
-        for c in cov_rows {
-            match c.status.as_str() {
-                "none" => unparsed_lines.push(c.line.clone()),
-                "partial" => partial_lines.push(c.line.clone()),
-                _ => {}
-            }
-        }
-        out.push(AnointCandidate {
-            node_id: raw.node_id,
-            ggg_id: raw.ggg_id,
-            name: raw.name,
-            is_blighted: raw.is_blighted,
-            recipe: raw.recipe,
-            stats: raw.stats,
-            coverage_status,
-            unparsed_lines,
-            partial_lines,
-        });
-    }
-
-    out.sort_by_key(|c| c.node_id);
-    Ok(out)
+    Ok(load_anointable_notables_cached(db)?.as_ref().clone())
 }
 
 /// Ranks unallocated notables that carry a Distilled Emotion `recipe` in `data/poe2.db` via
@@ -333,46 +194,48 @@ pub fn propose_anoints(
         .ensure_loaded_xml(&xml)
         .context("failed to load BuildSpec into PoB2 worker for anoint proposal")?;
 
-    // Nodes allocated directly on the passive tree (never proposed as an anoint).
     let mut tree_allocated: BTreeSet<u32> = BTreeSet::new();
     tree_allocated.extend(spec.tree.nodes.iter().copied());
     tree_allocated.extend(spec.tree.weapon_set_1.iter().copied());
     tree_allocated.extend(spec.tree.weapon_set_2.iter().copied());
     tree_allocated.extend(spec.tree.weapon_set_3.iter().copied());
 
-    // Load all recipe-bearing notables from `data/poe2.db` and count name multiplicity for Tier C.
-    let all_anointables = load_anointable_notables(db)?;
+    let all_anointables = load_anointable_notables_cached(db)?;
     let total_recipe_notables_in_db = all_anointables.len();
     let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut name_to_node_ids: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    for cand in &all_anointables {
+    let mut anointable_ids: BTreeSet<u32> = BTreeSet::new();
+    for cand in all_anointables.iter() {
         let lower = cand.name.to_lowercase();
         *name_counts.entry(lower.clone()).or_insert(0) += 1;
         name_to_node_ids
             .entry(lower)
             .or_default()
             .push(cand.node_id);
+        anointable_ids.insert(cand.node_id);
     }
 
-    // Any notable currently granted by an equipped item (e.g. existing amulet `Allocates X`,
-    // `{enchant}Allocates X`, or clipboard `Allocates X (enchant)`).
-    // Note: PoB2's `PassiveSpec:CollectGrantedPassiveNodesFromItems` only adds granted Sockets to
-    // `spec.allocNodes` (`kept_passives`), whereas granted Notables are applied directly inside
-    // `CalcSetup.lua:1825`, so we inspect both `kept_passives` and equipped item `Allocates` lines.
     let mut existing_anoint_set: BTreeSet<u32> = load_res
         .applied_state
         .kept_passives
         .iter()
-        .filter(|p| p.granted && !tree_allocated.contains(&p.node_id))
+        .filter(|p| {
+            p.granted && anointable_ids.contains(&p.node_id) && !tree_allocated.contains(&p.node_id)
+        })
         .map(|p| p.node_id)
         .collect();
     for item in &spec.items {
-        if item.slot.as_deref().is_none_or(str::is_empty) {
+        if !item
+            .slot
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Amulet"))
+        {
             continue;
         }
         for line in item.raw.lines() {
             if let Some(parsed) = parse_anoint_line(line)
                 && !parsed.disabled
+                && parsed.matches_variant(item.variant)
             {
                 let target_name = parsed.notable_name.to_lowercase();
                 if let Some(ids) = name_to_node_ids.get(&target_name) {
@@ -396,7 +259,7 @@ pub fn propose_anoints(
     let mut skipped_allocated_count = 0usize;
     let mut skipped_unverified_count = 0usize;
 
-    for cand in all_anointables {
+    for cand in all_anointables.iter() {
         if let Some(ref allowed) = filter_ids
             && !allowed.contains(&cand.node_id)
         {
@@ -415,7 +278,7 @@ pub fn propose_anoints(
             skipped_unverified_count += 1;
             continue;
         }
-        candidates.push(cand);
+        candidates.push(cand.clone());
     }
 
     let has_full_dps_groups = spec.skills.iter().any(|g| g.enabled && g.full_dps);
@@ -423,18 +286,16 @@ pub fn propose_anoints(
         && matches!(opts.metric, AnointMetric::FullDps | AnointMetric::Balanced);
 
     let evaluated_count = candidates.len();
-    let mut evaluated = evaluate_anoint_candidates(
-        sup,
-        keys,
-        &candidates,
-        &existing_anoint_node_ids,
-        &existing_anoint_set,
+    let eval_ctx = AnointEvalContext {
+        existing_anoint_node_ids: &existing_anoint_node_ids,
+        existing_anoint_set: &existing_anoint_set,
         weapon_set,
         main_socket_group,
         use_full_dps,
         has_full_dps_groups,
         opts,
-    )?;
+    };
+    let mut evaluated = evaluate_anoint_candidates(sup, keys, &candidates, &eval_ctx)?;
 
     evaluated.sort_by(|a, b| {
         b.score
@@ -458,17 +319,16 @@ pub fn propose_anoints(
                 .copied()
                 .unwrap_or(0)
                 == 1;
-            Some(verify_anoint_tier_c(
-                sup,
-                keys,
-                spec,
-                &milestone_ctx,
+            let tc_req = AnointTierCRequest {
+                base_spec: spec,
+                milestone_ctx: &milestone_ctx,
                 weapon_set,
                 main_socket_group,
                 top,
                 unique_name,
-                opts.restore_base_after_tier_c,
-            )?)
+                restore_base_after: opts.restore_base_after_tier_c,
+            };
+            Some(verify_anoint_tier_c(sup, keys, &tc_req)?)
         } else {
             None
         }
@@ -495,14 +355,26 @@ pub fn propose_anoints(
 pub(crate) struct ParsedAnointLine {
     pub(crate) notable_name: String,
     pub(crate) disabled: bool,
+    pub(crate) variants: Option<Vec<u32>>,
+}
+
+impl ParsedAnointLine {
+    pub(crate) fn matches_variant(&self, selected: Option<u32>) -> bool {
+        match (&self.variants, selected) {
+            (Some(vs), Some(sel)) => vs.contains(&sel),
+            (Some(_), None) => true,
+            (None, _) => true,
+        }
+    }
 }
 
 /// UTF-8-safe parser for PoB2 and PoE 2 clipboard anoint lines (`Allocates <Notable>`), handling
-/// optional leading `{enchant}` / `{crafted}` / `{implicit}` / `{tags:...}` tags and optional
-/// trailing `(enchant)` / `(implicit)` suffixes.
+/// optional leading `{enchant}` / `{crafted}` / `{implicit}` / `{tags:...}` / `{variant:...}` tags
+/// and optional trailing `(enchant)` / `(implicit)` suffixes.
 pub(crate) fn parse_anoint_line(line: &str) -> Option<ParsedAnointLine> {
     let mut s = line.trim();
     let mut disabled = false;
+    let mut variants: Option<Vec<u32>> = None;
     while s.starts_with('{') {
         let end = s.find('}')?;
         let tag = &s[1..end];
@@ -511,6 +383,16 @@ pub(crate) fn parse_anoint_line(line: &str) -> Option<ParsedAnointLine> {
         }
         if tag.eq_ignore_ascii_case("disabled") {
             disabled = true;
+        } else if let Some(rest) = tag.get(8..)
+            && tag[..8].eq_ignore_ascii_case("variant:")
+        {
+            let parsed_vs: Vec<u32> = rest
+                .split(',')
+                .filter_map(|p| p.trim().parse::<u32>().ok())
+                .collect();
+            if !parsed_vs.is_empty() {
+                variants = Some(parsed_vs);
+            }
         }
         s = s[end + 1..].trim_start();
     }
@@ -545,6 +427,7 @@ pub(crate) fn parse_anoint_line(line: &str) -> Option<ParsedAnointLine> {
     Some(ParsedAnointLine {
         notable_name: rest.to_string(),
         disabled,
+        variants,
     })
 }
 
@@ -576,8 +459,6 @@ pub fn apply_anoint_line_to_item_raw(raw: &str, notable_name: &str) -> String {
         }
     }
 
-    // Track lines inside the `Implicits: N` header block (`Item.lua:1369-1379`) so removing
-    // extra duplicate anoint lines updates `Implicits: N` without shifting explicits into implicits.
     let mut in_implicits_block = vec![false; raw_lines.len()];
     if let Some(imp_idx) = implicits_idx {
         let mut seen = 0usize;
@@ -638,4 +519,116 @@ pub fn apply_anoint_line_to_item_raw(raw: &str, notable_name: &str) -> String {
     let mut joined = out_lines.join("\n");
     joined.push('\n');
     joined
+}
+
+fn skipped_tier_c(top: &AnointRecommendation, note: String) -> AnointTierCVerification {
+    AnointTierCVerification {
+        node_id: top.node_id,
+        name: top.name.clone(),
+        verified: false,
+        tier_a_score: Some(top.score),
+        tier_c_full_dps: None,
+        tier_c_combined_dps: None,
+        note: Some(note),
+    }
+}
+
+struct AnointTierCRequest<'a> {
+    base_spec: &'a BuildSpec,
+    milestone_ctx: &'a MilestoneContext,
+    weapon_set: u8,
+    main_socket_group: usize,
+    top: &'a AnointRecommendation,
+    unique_name: bool,
+    restore_base_after: bool,
+}
+
+fn verify_anoint_tier_c(
+    sup: &mut PobSupervisor,
+    keys: &OutputKeyRegistry,
+    req: &AnointTierCRequest<'_>,
+) -> Result<AnointTierCVerification> {
+    if !req.unique_name {
+        return Ok(skipped_tier_c(
+            req.top,
+            "skipped Amulet text Tier C verification because multiple tree notables share this name"
+                .to_string(),
+        ));
+    }
+    let mut trial = req.base_spec.clone();
+    let Some(amulet) = trial.items.iter_mut().find(|it| {
+        it.slot
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Amulet"))
+    }) else {
+        return Ok(skipped_tier_c(
+            req.top,
+            "skipped Tier C verification: no Amulet equipped in spec".to_string(),
+        ));
+    };
+    amulet.raw = apply_anoint_line_to_item_raw(&amulet.raw, &req.top.name);
+    let trial_xml = buildspec_to_xml(&trial, req.milestone_ctx)?;
+    let out = match sup.load_xml(&trial_xml) {
+        Ok(loaded) => {
+            let target_lower = req.top.name.to_lowercase();
+            let line_is_target = |l: &str| {
+                parse_anoint_line(l).is_some_and(|p| p.notable_name.to_lowercase() == target_lower)
+            };
+            let anoint_unparsed = loaded.applied_state.coverage.items.iter().any(|ic| {
+                ic.slot == "Amulet"
+                    && (ic.unparsed_lines.iter().any(|l| line_is_target(l))
+                        || ic.partial_lines.iter().any(|p| line_is_target(&p.line)))
+            });
+            let eval_opts = EvalRequestOptions {
+                include_coverage: Some(false),
+                include_warnings: Some(false),
+                output_keys: Some(ANOINT_DPS_ONLY_OUTPUT_KEYS),
+                include_skill_dps: Some(false),
+                include_minion_outputs: Some(true),
+            };
+            let eval_out = sup.eval_with_options(
+                Some(req.weapon_set),
+                Some(req.main_socket_group),
+                &eval_opts,
+            )?;
+            let tc_full = keys.optional_f64(&eval_out, "FullDPS")?.unwrap_or(0.0);
+            let tc_comb = effective_combined_dps_from_eval(keys, &eval_out)?;
+            let rel_diff = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-6);
+            let dps_matches = rel_diff(tc_full, req.top.full_dps.candidate) < 1e-4
+                && rel_diff(tc_comb, req.top.combined_dps.candidate) < 1e-4;
+            let verified = !anoint_unparsed && dps_matches;
+            let note = if verified {
+                None
+            } else if anoint_unparsed {
+                Some(format!(
+                    "PoB2 failed to parse 'Allocates {}' on Amulet",
+                    req.top.name
+                ))
+            } else {
+                Some(format!(
+                    "Tier A vs Tier C DPS mismatch for 'Allocates {}' (FullDPS: {:.2} vs {:.2}, CombinedDPS: {:.2} vs {:.2})",
+                    req.top.name,
+                    req.top.full_dps.candidate,
+                    tc_full,
+                    req.top.combined_dps.candidate,
+                    tc_comb
+                ))
+            };
+            AnointTierCVerification {
+                node_id: req.top.node_id,
+                name: req.top.name.clone(),
+                verified,
+                tier_a_score: Some(req.top.score),
+                tier_c_full_dps: Some(tc_full),
+                tier_c_combined_dps: Some(tc_comb),
+                note,
+            }
+        }
+        Err(err) => skipped_tier_c(req.top, format!("Tier C amulet verification failed: {err}")),
+    };
+    if req.restore_base_after {
+        let base_xml = buildspec_to_xml(req.base_spec, req.milestone_ctx)?;
+        let _ = sup.ensure_loaded_xml(&base_xml);
+    }
+    Ok(out)
 }

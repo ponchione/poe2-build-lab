@@ -7,15 +7,9 @@ use crate::buildspec::{BuildSpec, GemSpec, ItemSpec, lookup_ascendancy, lookup_c
 use crate::guardrails::types::parse_charm_slot_index;
 use crate::tree::PassiveGraph;
 
+pub use super::ggg_item_text::format_item_additional_text;
+use super::ggg_item_text::{format_parsed_item_additional_text, parse_item_text};
 pub use crate::db::{ExportIndex, GemDbRecord, InventorySlotMapping, PassiveDbRecord};
-
-// ---------------------------------------------------------------------------
-// Strict GGG `.build` v1 Schema (`docs/SPEC.md` §2.6)
-//
-// Every struct uses `#[serde(deny_unknown_fields)]` and omits `None` optionals
-// so serialized JSON matches GGG's BuildPlanner v1 specification with zero
-// unknown fields and deserialization strictly validates external `.build` files.
-// ---------------------------------------------------------------------------
 
 /// Top-level GGG PoE 2 `.build` v1 JSON document (§2.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,10 +279,6 @@ pub fn validate_ggg_build(build: &Build) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Structured Export Warnings (§6.7 — never silently drop unsupported items)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ExportWarningCode {
@@ -455,7 +445,6 @@ fn build_passives(
 ) -> Vec<BuildPassiveEntry> {
     let milestone_label = opts.milestone_label.clone();
 
-    // Attribute choice lookup: node_id -> attribute name.
     let mut attr_choice_by_node: HashMap<u32, &'static str> = HashMap::new();
     for &nid in &spec.tree.attributes.str {
         attr_choice_by_node.insert(nid, "Strength");
@@ -467,7 +456,6 @@ fn build_passives(
         attr_choice_by_node.insert(nid, "Intelligence");
     }
 
-    // Collect (node_id -> weapon_set) for WS 0, 1, 2 (preserving first occurrence).
     let mut alloc_ws: BTreeMap<u32, u8> = BTreeMap::new();
 
     if opts.include_start_nodes {
@@ -500,7 +488,6 @@ fn build_passives(
         }
     }
 
-    // Warn on every Weapon Set 3 passive and omit from `.build` (`weapon_set` is 0..=2 in §2.6).
     let mut seen_ws3 = BTreeSet::new();
     for &nid in &spec.tree.weapon_set_3 {
         if !seen_ws3.insert(nid) {
@@ -560,12 +547,10 @@ fn build_passives(
 
         let mut note_parts: Vec<String> = Vec::new();
 
-        // Attribute choice note (§6.7).
         if let Some(&attr_name) = attr_choice_by_node.get(&nid) {
             note_parts.push(format!("Attribute: <b>{{{attr_name}}}"));
         }
 
-        // Variant choice note (§6.7).
         if let Some(&effect_id) = spec.tree.variants.get(&nid) {
             let resolved =
                 graph.resolve_node(nid, Some(spec.character.class.as_str()), valid_ascendancy);
@@ -596,7 +581,6 @@ fn build_passives(
             }
         }
 
-        // Jewel socket recommendation note (§6.7).
         if let Some(item_key) = spec.tree.jewels.get(&nid) {
             if let Some(item) = items_by_key.get(item_key.as_str()) {
                 let jewel_text = format_item_additional_text(item, &[]);
@@ -630,7 +614,6 @@ fn build_passives(
         });
     }
 
-    // Deterministic canonical ordering by passive string ID then weapon set.
     out.sort_by(|a, b| {
         a.id.cmp(&b.id)
             .then_with(|| a.weapon_set.cmp(&b.weapon_set))
@@ -658,9 +641,6 @@ fn build_skills(
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("group #{}", group_idx + 1));
 
-        // Resolve all enabled gems in this socket group against `data/poe2.db`, preserving
-        // active-skill slot positions so skipping an unknown active gem never shifts
-        // `main_active_skill` (`docs/AUDIT.md` L4).
         let mut active_candidates: Vec<Option<(&GemSpec, &GemDbRecord)>> = Vec::new();
         let mut support_candidates: Vec<(&GemSpec, &GemDbRecord)> = Vec::new();
         let mut unknown_active_present = false;
@@ -669,7 +649,24 @@ fn build_skills(
             if !gem.enabled {
                 continue;
             }
-            let Some(rec) = index.resolve_gem(&gem.id) else {
+            let resolved_rec = if !gem.id.trim().is_empty() {
+                index.resolve_gem(gem.id.trim())
+            } else {
+                gem.skill_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|sid| index.resolve_gem(sid))
+            };
+            let Some(rec) = resolved_rec else {
+                if gem.id.trim().is_empty()
+                    && gem
+                        .skill_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    continue;
+                }
                 warnings.push(ExportWarning {
                     code: ExportWarningCode::UnknownGemId,
                     milestone: milestone_label.clone(),
@@ -713,7 +710,6 @@ fn build_skills(
             continue;
         }
 
-        // Select the primary active gem via 1-based `main_active_skill` (matching BuildExportPoE2.lua:138).
         let active_idx = (group.main_active_skill.saturating_sub(1)) as usize;
         let selected_slot = if active_idx < active_candidates.len() {
             active_candidates[active_idx]
@@ -740,7 +736,6 @@ fn build_skills(
             continue;
         };
 
-        // Emit structured Meta gem warnings for every Meta active gem in the group.
         for &(_gem, rec) in active_candidates.iter().flatten() {
             if rec.is_meta {
                 warnings.push(ExportWarning {
@@ -757,8 +752,6 @@ fn build_skills(
             }
         }
 
-        // If the group's primary active skill is a Meta gem, omit this BuildSkill entry AND emit
-        // explicit warnings for every non-meta sibling active gem dropped with the group (`L4`).
         if primary_rec.is_meta {
             for &(_gem, sibling_rec) in active_candidates.iter().flatten() {
                 if !sibling_rec.is_meta {
@@ -790,7 +783,6 @@ fn build_skills(
                     additional_text: sup_text,
                 }));
             } else {
-                // Bare-string shorthand matching §2.6 and BuildExportPoE2.lua:163.
                 supports.push(BuildSupportEntry::Id(sup_rec.id.clone()));
             }
         }
@@ -843,7 +835,6 @@ fn build_inventory_slots(
     let socketed_jewel_keys: HashSet<&str> =
         spec.tree.jewels.values().map(String::as_str).collect();
 
-    // Map `spec.runes` entries like `"Helmet Rune #1" -> "Desert Rune"` onto their slot name.
     let mut runes_by_slot: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (rune_slot_key, rune_name) in &spec.runes {
         let trimmed_name = rune_name.trim();
@@ -858,9 +849,28 @@ fn build_inventory_slots(
         }
     }
 
+    let mut socketed_item_jewels: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut embedded_jewel_keys: HashSet<&str> = HashSet::new();
+    for item in &spec.items {
+        if let Some(slot_name) = item.slot.as_deref().map(str::trim)
+            && index.resolve_inventory_slot(slot_name).is_none()
+            && let Some((parent_raw, _)) =
+                slot_name.to_ascii_lowercase().rsplit_once(" jewel socket ")
+            && index.resolve_inventory_slot(parent_raw.trim()).is_some()
+        {
+            socketed_item_jewels
+                .entry(parent_raw.trim().to_string())
+                .or_default()
+                .push(format_item_additional_text(item, &[]));
+            embedded_jewel_keys.insert(item.key.as_str());
+        }
+    }
+
     let mut out = Vec::new();
     for item in &spec.items {
-        if socketed_jewel_keys.contains(item.key.as_str()) {
+        if socketed_jewel_keys.contains(item.key.as_str())
+            || embedded_jewel_keys.contains(item.key.as_str())
+        {
             continue;
         }
         let Some(slot_name) = item
@@ -904,7 +914,9 @@ fn build_inventory_slots(
         };
 
         let parsed = parse_item_text(&item.raw);
-        let unique_name = if parsed.rarity == "UNIQUE" {
+        let unique_name = if matches!(parsed.rarity.as_str(), "UNIQUE" | "RELIC")
+            && !parsed.unidentified
+        {
             let uname = parsed.title.clone().or_else(|| parsed.base_name.clone());
             if let Some(ref u) = uname
                 && !index.has_unique(u)
@@ -942,11 +954,18 @@ fn build_inventory_slots(
             });
         }
 
+        let slot_lower = slot_name.to_ascii_lowercase();
         let slot_runes = runes_by_slot
-            .get(&slot_name.to_ascii_lowercase())
+            .get(&slot_lower)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let additional_text = format_parsed_item_additional_text(item, &parsed, slot_runes);
+        let mut additional_text = format_parsed_item_additional_text(item, &parsed, slot_runes);
+        if let Some(jewels) = socketed_item_jewels.get(&slot_lower) {
+            for j in jewels {
+                additional_text.push_str("\n<b>{Socketed Jewel:}\n");
+                additional_text.push_str(j);
+            }
+        }
 
         out.push(BuildInventorySlot {
             inventory_id: mapping.inventory_id.clone(),
@@ -958,7 +977,6 @@ fn build_inventory_slots(
         });
     }
 
-    // Deterministic ordering by `(inventory_id, slot_x, slot_y)`.
     out.sort_by(|a, b| {
         a.inventory_id
             .cmp(&b.inventory_id)
@@ -968,10 +986,6 @@ fn build_inventory_slots(
 
     out
 }
-
-// ---------------------------------------------------------------------------
-// PoE 2 Short Markup Formatting & Stray-Brace Sanitization (§2.6, §6.7)
-// ---------------------------------------------------------------------------
 
 /// Strip stray `{` and `}` characters so mod/note text can never corrupt PoE 2's
 /// `<tag>{...}` markup parser (`BuildExportPoE2.lua:185-188`).
@@ -1044,407 +1058,4 @@ fn is_valid_poe2_markup_tag(tag: &str) -> bool {
 
 fn looks_like_support_gem_spec(gem: &GemSpec) -> bool {
     gem.skill_id.is_none() && gem.id.to_ascii_lowercase().contains("support")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedItemText {
-    rarity: String,
-    title: Option<String>,
-    base_name: Option<String>,
-    implicits: Vec<String>,
-    explicits: Vec<String>,
-}
-
-fn is_known_pob_mod_tag(tag_lower: &str) -> bool {
-    is_known_clipboard_line_flag(tag_lower)
-        || tag_lower.starts_with("range:")
-        || tag_lower.starts_with("variant:")
-        || tag_lower.starts_with("tags:")
-        || tag_lower.starts_with("radius:")
-        || tag_lower.starts_with("mod:")
-}
-
-fn is_known_clipboard_line_flag(flag_lower: &str) -> bool {
-    matches!(
-        flag_lower,
-        "crafted"
-            | "enchant"
-            | "fractured"
-            | "desecrated"
-            | "rune"
-            | "custom"
-            | "scourge"
-            | "crucible"
-            | "mutated"
-            | "exarch"
-            | "eater"
-            | "synthesis"
-            | "implicit"
-            | "unscalable"
-    )
-}
-
-fn is_italic_pob_mod_tag(tag_lower: &str) -> bool {
-    matches!(tag_lower, "enchant" | "rune" | "implicit" | "crafted")
-}
-
-/// Strip leading PoB2 internal mod metadata tags (`{crafted}`, `{enchant}`, `{range:0.5}`,
-/// `{variant:1}`, `{tags:...}`, `{fractured}`, `{rune}`, `{desecrated}`, `{custom}`, `{mutated}`)
-/// and trailing PoE 2 clipboard suffixes (`(implicit)`, `(enchant)`, `(rune)`, `(crafted)`,
-/// `(fractured)`, `(desecrated)`, `(mutated)`), returning `(is_special_italic, cleaned_text)`.
-fn clean_pob_mod_line(raw_line: &str) -> (bool, String) {
-    let mut s = raw_line.trim();
-    let mut is_italic_kind = false;
-
-    while s.starts_with('{') {
-        let Some(close_idx) = s.find('}') else {
-            break;
-        };
-        let tag = &s[1..close_idx];
-        let tag_lower = tag.to_ascii_lowercase();
-        if !is_known_pob_mod_tag(&tag_lower) {
-            break;
-        }
-        if is_italic_pob_mod_tag(&tag_lower) {
-            is_italic_kind = true;
-        }
-        s = s[close_idx + 1..].trim_start();
-    }
-
-    loop {
-        let trimmed = s.trim_end();
-        if !trimmed.ends_with(')') {
-            break;
-        }
-        let Some(open_idx) = trimmed.rfind('(') else {
-            break;
-        };
-        if open_idx == 0
-            || !trimmed[..open_idx]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace)
-        {
-            break;
-        }
-        let flag = &trimmed[open_idx + 1..trimmed.len() - 1];
-        let flag_lower = flag.to_ascii_lowercase();
-        if !is_known_clipboard_line_flag(&flag_lower) {
-            break;
-        }
-        if is_italic_pob_mod_tag(&flag_lower) {
-            is_italic_kind = true;
-        }
-        s = trimmed[..open_idx].trim_end();
-    }
-
-    // Strip any PoB2 `^xRRGGBB` or `^N` color escape sequences before stripping braces.
-    let without_escapes = strip_pob_color_escapes(s);
-    (is_italic_kind, strip_braces(without_escapes.trim()))
-}
-
-fn strip_pob_color_escapes(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'^' {
-            if i + 7 < bytes.len()
-                && bytes[i + 1] == b'x'
-                && bytes[i + 2..i + 8].iter().all(|b| b.is_ascii_hexdigit())
-            {
-                i += 8;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-                i += 2;
-                continue;
-            }
-        }
-        if let Some(ch) = s[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn is_item_header_metadata_line(line: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "Item Class:",
-        "Rarity:",
-        "Unique ID:",
-        "Base Type Id:",
-        "Item Level:",
-        "LevelReq:",
-        "Level:",
-        "Requirements:",
-        "Requires:",
-        "Requires Level ",
-        "Requires Class ",
-        "Str:",
-        "Dex:",
-        "Int:",
-        "Strength:",
-        "Dexterity:",
-        "Intelligence:",
-        "Quality:",
-        "Quality (",
-        "Armour:",
-        "Evasion Rating:",
-        "Evasion:",
-        "Energy Shield:",
-        "Ward:",
-        "Runic Ward:",
-        "Block:",
-        "Block chance:",
-        "Chance to Block:",
-        "Physical Damage:",
-        "Elemental Damage:",
-        "Chaos Damage:",
-        "Fire Damage:",
-        "Cold Damage:",
-        "Lightning Damage:",
-        "Critical Hit Chance:",
-        "Critical Strike Chance:",
-        "Critical Hit Range:",
-        "Attacks per Second:",
-        "Reload Time:",
-        "Weapon Range:",
-        "Spirit:",
-        "Sockets:",
-        "Rune:",
-        "Charm Slots:",
-        "Radius:",
-        "Limited to:",
-        "Memory Strands:",
-        "Talisman Tier:",
-        "Variant:",
-        "Base Variant:",
-        "Version:",
-        "Selected Variant:",
-        "Selected Version:",
-        "Selected Base Variant:",
-        "Selected Variant Group:",
-        "Has Alt Variant:",
-        "Selected Alt Variant:",
-        "Has Alt Variant Two:",
-        "Selected Alt Variant Two:",
-        "Has Alt Variant Three:",
-        "Selected Alt Variant Three:",
-        "Has Alt Variant Four:",
-        "Selected Alt Variant Four:",
-        "Has Alt Variant Five:",
-        "Selected Alt Variant Five:",
-        "Allow Duplicate Variants:",
-        "Catalyst:",
-        "CatalystQuality:",
-        "Prefix:",
-        "Prefixes:",
-        "Suffix:",
-        "Suffixes:",
-        "Crafted:",
-        "Implicit:",
-        "League:",
-        "Source:",
-        "Upgrade:",
-        "Unreleased:",
-        "Note:",
-    ];
-    if line == "--------" || PREFIXES.iter().any(|p| line.starts_with(p)) {
-        return true;
-    }
-    if let Some(rest) = line.strip_prefix("Requires ")
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-    {
-        return true;
-    }
-    // PoE 2 flask state & base recovery lines (`Item.lua:744-748`), guarded against
-    // real unique flask mods such as `"Consumes Frenzy Charges on use"`.
-    if let Some(rest) = line.strip_prefix("Recovers ")
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && rest.contains(" over ")
-        && rest.contains(" Second")
-    {
-        return true;
-    }
-    if let Some(rest) = line.strip_prefix("Consumes ")
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && rest.contains(" of ")
-        && rest.ends_with(" Charges on use")
-    {
-        return true;
-    }
-    if let Some(rest) = line.strip_prefix("Currently has ")
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && rest.ends_with(" Charges")
-    {
-        return true;
-    }
-    matches!(
-        line,
-        "Corrupted"
-            | "Twice Corrupted"
-            | "Mirrored"
-            | "Unidentified"
-            | "Sanctified"
-            | "Desecrated Prefix"
-            | "Desecrated Suffix"
-            | "Synthesised Item"
-            | "Split"
-            | "Foil Unique"
-            | "Scourged"
-            | "Shaper Item"
-            | "Elder Item"
-            | "Warlord Item"
-            | "Hunter Item"
-            | "Crusader Item"
-            | "Redeemer Item"
-            | "Searing Exarch Item"
-            | "Eater of Worlds Item"
-    )
-}
-
-fn parse_item_text(raw: &str) -> ParsedItemText {
-    let mut rarity = String::new();
-    let mut name_lines: Vec<String> = Vec::new();
-    let mut implicits: Vec<String> = Vec::new();
-    let mut explicits: Vec<String> = Vec::new();
-
-    let mut in_mods = false;
-    let mut remaining_implicits: usize = 0;
-
-    for raw_line in raw.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("Rarity:") {
-            rarity = rest.trim().to_ascii_uppercase();
-            continue;
-        }
-        if line.starts_with("Item Class:") {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("Implicits:") {
-            remaining_implicits = rest.trim().parse::<usize>().unwrap_or(0);
-            in_mods = true;
-            continue;
-        }
-
-        if !in_mods {
-            if is_item_header_metadata_line(line) {
-                if !name_lines.is_empty() {
-                    in_mods = true;
-                }
-                continue;
-            }
-            // Before `Implicits:` (or for Normal items without `Implicits:`), up to 2 lines are title/base.
-            if name_lines.len() < 2
-                && !(rarity == "NORMAL" && name_lines.len() == 1)
-                && !(rarity == "MAGIC" && name_lines.len() == 1)
-            {
-                name_lines.push(line.to_string());
-                continue;
-            }
-            in_mods = true;
-        }
-
-        if is_item_header_metadata_line(line) {
-            continue;
-        }
-
-        let (is_italic_tag, cleaned) = clean_pob_mod_line(line);
-        if cleaned.is_empty() {
-            continue;
-        }
-        if remaining_implicits > 0 {
-            remaining_implicits -= 1;
-            implicits.push(cleaned);
-        } else if is_italic_tag {
-            implicits.push(cleaned);
-        } else {
-            explicits.push(cleaned);
-        }
-    }
-
-    let (title, base_name) = match name_lines.len() {
-        0 => (None, None),
-        1 => (None, Some(name_lines[0].clone())),
-        _ => (Some(name_lines[0].clone()), Some(name_lines[1].clone())),
-    };
-
-    ParsedItemText {
-        rarity,
-        title,
-        base_name,
-        implicits,
-        explicits,
-    }
-}
-
-fn rarity_rgb_tag(rarity: &str) -> &'static str {
-    // Matches `vendor/PathOfBuilding-PoE2/src/Data/Global.lua:7-12`.
-    match rarity {
-        "MAGIC" => "<rgb(136, 136, 255)>",
-        "RARE" => "<rgb(255, 255, 119)>",
-        "UNIQUE" => "<rgb(175, 96, 37)>",
-        "RELIC" => "<rgb(96, 192, 96)>",
-        _ => "<rgb(200, 200, 200)>",
-    }
-}
-
-/// Format an item's `additional_text` using PoE 2 short markup tags (`<b>{...}`, `<i>{...}`,
-/// `<rgb(R, G, B)>{...}`) with all stray braces stripped (§2.6, §6.7).
-pub fn format_item_additional_text(item: &ItemSpec, slot_runes: &[String]) -> String {
-    let parsed = parse_item_text(&item.raw);
-    format_parsed_item_additional_text(item, &parsed, slot_runes)
-}
-
-fn format_parsed_item_additional_text(
-    item: &ItemSpec,
-    parsed: &ParsedItemText,
-    slot_runes: &[String],
-) -> String {
-    let mut parts: Vec<String> = Vec::new();
-
-    let color_tag = rarity_rgb_tag(&parsed.rarity);
-    let header_name = match (&parsed.title, &parsed.base_name) {
-        (Some(t), Some(b)) => format!("{}\n{}", strip_braces(t), strip_braces(b)),
-        (Some(t), None) => strip_braces(t),
-        (None, Some(b)) => strip_braces(b),
-        (None, None) => strip_braces(&item.key),
-    };
-    parts.push(format!("{color_tag}{{<b>{{{header_name}}}}}"));
-
-    if let Some(note) = item
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let sanitized = sanitize_note_preserving_markup(note);
-        if !sanitized.is_empty() {
-            parts.push(format!("<i>{{{sanitized}}}"));
-        }
-    }
-
-    for rune in slot_runes {
-        let cleaned = strip_braces(rune.trim());
-        if !cleaned.is_empty() {
-            parts.push(format!("<rgb(184, 218, 241)>{{<i>{{Rune: {cleaned}}}}}"));
-        }
-    }
-
-    for imp in &parsed.implicits {
-        parts.push(format!("<rgb(184, 218, 241)>{{<i>{{{imp}}}}}"));
-    }
-
-    for exp in &parsed.explicits {
-        parts.push(format!("<rgb(136, 136, 255)>{{{exp}}}"));
-    }
-
-    parts.join("\n")
 }
