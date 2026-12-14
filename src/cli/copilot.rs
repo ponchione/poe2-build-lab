@@ -40,7 +40,7 @@ pub struct ItemEvalArgs {
     #[arg(long)]
     pub slot: Option<String>,
 
-    /// Milestone checkpoint context override (act1, act3, act6, early-maps, endgame)
+    /// Milestone checkpoint context override (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
 
@@ -88,7 +88,7 @@ pub struct DeathLogArgs {
     #[arg(long, value_parser = ["balanced", "relaxed", "active"])]
     pub profile: Option<String>,
 
-    /// Milestone checkpoint override (act1, act3, act6, early-maps, endgame)
+    /// Milestone checkpoint override (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
 

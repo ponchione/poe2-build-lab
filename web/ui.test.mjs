@@ -6,7 +6,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  MILESTONES_ORDER,
   NODE_COLORS,
   VALID_NODE_KINDS,
   buildEffectiveTreePayload,
@@ -24,7 +23,6 @@ import {
   formatSkillRole,
   formatUnlockConstraints,
   formatVerdictBadge,
-  getFallbackFloors,
   getMilestoneViewState,
   getNodeVisualSpec,
   isPointerOutsideRect,
@@ -35,6 +33,12 @@ import {
   worldToScreen,
   zoomCameraAtPoint,
 } from './core.js';
+import {
+  MILESTONES_ORDER,
+  MILESTONE_LABELS,
+  MILESTONE_SHORT_LABELS,
+  getFallbackFloors,
+} from './milestones.js';
 
 import { ApiError, createApiClient, detectBootstrapMode } from './api.js';
 import {
@@ -159,7 +163,10 @@ function buildTestFixture() {
     },
     staged_milestones: [
       { milestone: 'act1', level: 16, set0: [54447, 51184], weapon_set_1: [], weapon_set_2: [], weapon_set_3: [], ascendancy: [] },
+      { milestone: 'act2', level: 32, set0: [54447, 51184, 60101], weapon_set_1: [], weapon_set_2: [], weapon_set_3: [], ascendancy: [59822] },
       { milestone: 'act3', level: 40, set0: [54447, 51184, 60101], weapon_set_1: [], weapon_set_2: [], weapon_set_3: [], ascendancy: [59822] },
+      { milestone: 'act4', level: 53, set0: [54447, 51184, 60101], weapon_set_1: [60201], weapon_set_2: [], weapon_set_3: [], ascendancy: [59822, 8415] },
+      { milestone: 'act5', level: 60, set0: [54447, 51184, 60101], weapon_set_1: [60201], weapon_set_2: [], weapon_set_3: [], ascendancy: [59822, 8415] },
       { milestone: 'act6', level: 62, set0: [54447, 51184, 60101], weapon_set_1: [60201], weapon_set_2: [], weapon_set_3: [], ascendancy: [59822, 8415] },
       { milestone: 'early-maps', level: 78, set0: [54447, 51184, 60101, 57513], weapon_set_1: [60201], weapon_set_2: [60202], weapon_set_3: [], ascendancy: [59822, 8415] },
       { milestone: 'endgame', level: 92, set0: [54447, 51184, 60101, 57513], weapon_set_1: [60201], weapon_set_2: [60202], weapon_set_3: [], ascendancy: [59822, 8415] },
@@ -323,6 +330,14 @@ test('Test fixture covers all 10 node kinds, curved orbital edges, milestones, a
 
   const milestoneNames = testFixture.overview.staged_milestones.map((m) => m.milestone);
   assert.deepEqual(milestoneNames, MILESTONES_ORDER);
+  assert.deepEqual(MILESTONES_ORDER, ['act1', 'act2', 'act3', 'act4', 'act5', 'act6', 'early-maps', 'endgame']);
+  for (const m of MILESTONES_ORDER) {
+    assert.ok(MILESTONE_LABELS[m], `missing label for ${m}`);
+    assert.ok(MILESTONE_SHORT_LABELS[m], `missing short label for ${m}`);
+    for (const profile of ['balanced', 'relaxed', 'active']) {
+      assert.ok(getFallbackFloors(profile, m).phys > 0, `missing fallback floor for ${profile}/${m}`);
+    }
+  }
   assert.ok(testFixture.overview.audit && testFixture.overview.audit.passed === true);
   assert.ok(testFixture.overview.deaths.length >= 1);
   assert.ok(testFixture.overview.loot_evals.length >= 1);

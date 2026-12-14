@@ -30,7 +30,7 @@ pub enum AnointMetric {
 /// Options controlling [`propose_anoints`].
 #[derive(Debug, Clone)]
 pub struct AnointOptions {
-    /// Override milestone (`act1`, `act3`, `act6`, `early-maps`, `endgame`).
+    /// Override milestone (`act1`..`act6`, `early-maps`, `endgame`).
     pub milestone: Option<String>,
     /// Weapon set (`1..=3`) to evaluate against (defaults to `spec.character.weapon_set`).
     pub weapon_set: Option<u8>,

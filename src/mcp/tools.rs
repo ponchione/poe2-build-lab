@@ -538,9 +538,9 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
 type Prop = (&'static str, JsonValue);
 
 const MILESTONE_CONTEXT_DESC: &str =
-    "Optional milestone checkpoint context (act1, act3, act6, early-maps, endgame).";
+    "Optional milestone checkpoint context (act1..act6, early-maps, endgame).";
 const MILESTONE_OVERRIDE_DESC: &str =
-    "Optional milestone checkpoint override (act1, act3, act6, early-maps, endgame).";
+    "Optional milestone checkpoint override (act1..act6, early-maps, endgame).";
 const PROFILE_OVERRIDE_DESC: &str = "Optional guardrail profile override.";
 const STRICT_WS_POOL_DESC: &str = "Opt in to Rule 3 strict_ws_pool check.";
 
@@ -920,7 +920,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                 ),
                 p_strs(
                     "milestones",
-                    "Optional list of specific milestones to stage (act1, act3, act6, early-maps, endgame).",
+                    "Optional list of specific milestones to stage (act1..act6, early-maps, endgame).",
                 ),
                 p_bool(
                     "unified_level_interval",
@@ -1243,7 +1243,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                     "Target endpoint (`planned`, `live`, snapshot ID, or build path; defaults to `planned`).",
                 ),
                 p_milestone(
-                    "Optional milestone override applied to both builds (act1, act3, act6, early-maps, endgame).",
+                    "Optional milestone override applied to both builds (act1..act6, early-maps, endgame).",
                 ),
                 p_timeout(),
             ],

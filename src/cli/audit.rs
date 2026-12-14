@@ -22,7 +22,7 @@ pub struct AuditArgs {
     #[arg(long, value_parser = ["balanced", "relaxed", "active"])]
     pub profile: Option<String>,
 
-    /// Milestone checkpoint context (act1, act3, act6, early-maps, endgame).
+    /// Milestone checkpoint context (act1..act6, early-maps, endgame).
     /// Defaults to spec.meta.milestone or endgame.
     #[arg(long)]
     pub milestone: Option<String>,

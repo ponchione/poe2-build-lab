@@ -275,6 +275,15 @@ fn milestone_contexts_match_spec_6_5_and_render_explicit_config() {
     assert_eq!(act1.quest_rewards.values().filter(|&&v| v).count(), 3);
     assert_eq!(act1.quest_rewards.values().filter(|&&v| !v).count(), 6);
 
+    let act2 = MilestoneContext::for_milestone("act2").expect("act2");
+    assert_eq!(act2.level, 32);
+    assert_eq!(act2.act, 2);
+    assert_eq!(act2.quest_weapon_set_points, 8);
+    assert_eq!(act2.resistance_penalty, -10);
+    assert_eq!(act2.enemy_is_boss, "Boss");
+    assert_eq!(act2.quest_rewards.values().filter(|&&v| v).count(), 4);
+    assert_eq!(act2.quest_rewards.values().filter(|&&v| !v).count(), 5);
+
     let act3 = MilestoneContext::for_milestone("act3").expect("act3");
     assert_eq!(act3.level, 40);
     assert_eq!(act3.act, 3);
@@ -283,6 +292,23 @@ fn milestone_contexts_match_spec_6_5_and_render_explicit_config() {
     assert_eq!(act3.enemy_is_boss, "Boss");
     assert_eq!(act3.quest_rewards.values().filter(|&&v| v).count(), 6);
     assert_eq!(act3.quest_rewards.values().filter(|&&v| !v).count(), 3);
+
+    let act4 = MilestoneContext::for_milestone("act4").expect("act4");
+    assert_eq!(act4.level, 53);
+    assert_eq!(act4.act, 4);
+    assert_eq!(act4.quest_weapon_set_points, 16);
+    assert_eq!(act4.resistance_penalty, -30);
+    assert_eq!(act4.enemy_is_boss, "Boss");
+    assert_eq!(act4.quest_rewards.values().filter(|&&v| v).count(), 7);
+    assert_eq!(act4.quest_rewards.values().filter(|&&v| !v).count(), 2);
+
+    let act5 = MilestoneContext::for_milestone("act5").expect("act5");
+    assert_eq!(act5.level, 60);
+    assert_eq!(act5.act, 5);
+    assert_eq!(act5.quest_weapon_set_points, 22);
+    assert_eq!(act5.resistance_penalty, -40);
+    assert_eq!(act5.enemy_is_boss, "Boss");
+    assert!(act5.quest_rewards.values().all(|&v| v));
 
     let act6 = MilestoneContext::for_milestone("act6").expect("act6");
     assert_eq!(act6.level, 62);
@@ -1200,24 +1226,20 @@ end
         );
     }
 
-    // Act 3 keeps Act 2 & Act 3 choice quests, resets all 6 Act 4 & Act 5 choice quests to "None".
-    let act3 = MilestoneContext::for_milestone("act3").expect("act3");
-    let act3_xml = buildspec_to_xml(&spec, &act3).expect("render act3");
-    let act3_parsed = xml_to_buildspec(&act3_xml).expect("parse act3");
-    for &(quest_act, key) in QUEST_REWARD_CHOICES {
-        if quest_act <= 3 {
+    for (ms_name, max_act) in [("act2", 2u8), ("act3", 3u8), ("act4", 4u8), ("act5", 5u8)] {
+        let ctx = MilestoneContext::for_milestone(ms_name).expect(ms_name);
+        let xml = buildspec_to_xml(&spec, &ctx).expect("render milestone");
+        let parsed = xml_to_buildspec(&xml).expect("parse milestone");
+        for &(quest_act, key) in QUEST_REWARD_CHOICES {
+            let expected = if quest_act <= max_act {
+                "+5% to all Elemental Resistances"
+            } else {
+                "None"
+            };
             assert_eq!(
-                act3_parsed.config.get(key),
-                Some(&ConfigValue::String(
-                    "+5% to all Elemental Resistances".to_string()
-                )),
-                "Act 3 must preserve Act {quest_act} choice quest `{key}`"
-            );
-        } else {
-            assert_eq!(
-                act3_parsed.config.get(key),
-                Some(&ConfigValue::String("None".to_string())),
-                "Act 3 must reset Act {quest_act} choice quest `{key}` to None"
+                parsed.config.get(key),
+                Some(&ConfigValue::String(expected.to_string())),
+                "{ms_name} choice quest `{key}` (act {quest_act})"
             );
         }
     }

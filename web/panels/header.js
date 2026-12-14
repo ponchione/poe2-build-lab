@@ -1,12 +1,11 @@
 import {
   CLASSES_1_0,
   GUARDRAIL_PROFILES,
-  MILESTONES_ORDER,
-  MILESTONE_LABELS,
   escapeHtml,
   formatAscendancyName,
   isPointerOutsideRect,
 } from '../core.js';
+import { MILESTONES_ORDER, MILESTONE_LABELS } from '../milestones.js';
 
 export const VALID_LAYOUT_MODES = Object.freeze(['tree', 'split', 'play']);
 

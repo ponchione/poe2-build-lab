@@ -902,12 +902,12 @@ fn share_code_round_trip_and_milestone_prefixes_verify_cleanly_in_pob2_worker() 
         (
             "regress/shadow_infiltrator_endgame.toml",
             vec![1u8, 2u8],
-            5usize,
+            8usize,
         ),
         (
             "regress/duelist_maa_triset.toml",
             vec![1u8, 2u8, 3u8],
-            4usize,
+            7usize,
         ),
     ] {
         let fpath = common::fixture_path(fixture_rel);
@@ -1239,7 +1239,7 @@ fn cli_export_subcommand_json_and_install_flags_work() {
     let report: ExportReport =
         serde_json::from_slice(&output.stdout).expect("parse ExportReport JSON");
     assert_eq!(report.slug, "duelist-maa-triset");
-    assert_eq!(report.staged_files.len(), 4);
+    assert_eq!(report.staged_files.len(), 7);
     assert!(Path::new(&report.share_code_path).is_file());
     assert!(
         report
@@ -1292,7 +1292,7 @@ fn cli_export_subcommand_json_and_install_flags_work() {
             .expect("install report")
             .installed_files
             .len(),
-        4
+        7
     );
 
     let (_iso_dir, iso_paths) = common::create_temp_workspace();

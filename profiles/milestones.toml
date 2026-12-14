@@ -39,6 +39,28 @@ max_support_gems = 2
 "questInterlude 2Khari CrossingMolten Shrine" = false
 "questInterlude 3Kriar VillageLythara" = false
 
+[milestones.act2]
+name = "act2"
+level = 32
+act = 2
+quest_weapon_set_points = 8
+resistance_penalty = -10
+enemy_is_boss = "Boss"
+ascendancy_points = 2
+max_gem_level = 9
+max_support_gems = 2
+
+[milestones.act2.quest_rewards]
+"questAct 1ClearfellBeira" = true
+"questAct 1FreythornKing In The Mists" = true
+"questAct 1Ogham ManorCandlemass" = true
+"questAct 2Spires of DesharSisters of Garukhan Shrine" = true
+"questAct 3Azak BogIgnagduk" = false
+"questAct 3Jiquani's MachinariumBlackjaw" = false
+"questAct 4Eye of HinekoraSilent Hall" = false
+"questInterlude 2Khari CrossingMolten Shrine" = false
+"questInterlude 3Kriar VillageLythara" = false
+
 [milestones.act3]
 name = "act3"
 level = 40
@@ -60,6 +82,50 @@ max_support_gems = 3
 "questAct 4Eye of HinekoraSilent Hall" = false
 "questInterlude 2Khari CrossingMolten Shrine" = false
 "questInterlude 3Kriar VillageLythara" = false
+
+[milestones.act4]
+name = "act4"
+level = 53
+act = 4
+quest_weapon_set_points = 16
+resistance_penalty = -30
+enemy_is_boss = "Boss"
+ascendancy_points = 4
+max_gem_level = 13
+max_support_gems = 3
+
+[milestones.act4.quest_rewards]
+"questAct 1ClearfellBeira" = true
+"questAct 1FreythornKing In The Mists" = true
+"questAct 1Ogham ManorCandlemass" = true
+"questAct 2Spires of DesharSisters of Garukhan Shrine" = true
+"questAct 3Azak BogIgnagduk" = true
+"questAct 3Jiquani's MachinariumBlackjaw" = true
+"questAct 4Eye of HinekoraSilent Hall" = true
+"questInterlude 2Khari CrossingMolten Shrine" = false
+"questInterlude 3Kriar VillageLythara" = false
+
+[milestones.act5]
+name = "act5"
+level = 60
+act = 5
+quest_weapon_set_points = 22
+resistance_penalty = -40
+enemy_is_boss = "Boss"
+ascendancy_points = 4
+max_gem_level = 14
+max_support_gems = 3
+
+[milestones.act5.quest_rewards]
+"questAct 1ClearfellBeira" = true
+"questAct 1FreythornKing In The Mists" = true
+"questAct 1Ogham ManorCandlemass" = true
+"questAct 2Spires of DesharSisters of Garukhan Shrine" = true
+"questAct 3Azak BogIgnagduk" = true
+"questAct 3Jiquani's MachinariumBlackjaw" = true
+"questAct 4Eye of HinekoraSilent Hall" = true
+"questInterlude 2Khari CrossingMolten Shrine" = true
+"questInterlude 3Kriar VillageLythara" = true
 
 [milestones.act6]
 name = "act6"

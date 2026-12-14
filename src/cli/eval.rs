@@ -18,7 +18,7 @@ pub struct EvalArgs {
     #[arg(long = "char")]
     pub char_slug: Option<String>,
 
-    /// Milestone checkpoint context (act1, act3, act6, early-maps, endgame)
+    /// Milestone checkpoint context (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
 
@@ -67,7 +67,10 @@ fn print_eval_pretty(r: &EvalReport) {
     let asc = if r.character.ascend_name.is_empty() || r.character.ascend_name == "None" {
         "Unascended".to_string()
     } else {
-        format!("{} ({})", r.character.ascend_name, r.character.ascend_internal_id)
+        format!(
+            "{} ({})",
+            r.character.ascend_name, r.character.ascend_internal_id
+        )
     };
     println!(
         "poe2lab eval: Level {} {} / {}",

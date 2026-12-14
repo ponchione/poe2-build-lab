@@ -60,7 +60,7 @@ pub struct CharNewArgs {
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
     pub level: Option<u8>,
 
-    /// Current milestone checkpoint (act1, act3, act6, early-maps, endgame)
+    /// Current milestone checkpoint (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
 
@@ -129,7 +129,7 @@ pub struct CharUpdateArgs {
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
     pub level: Option<u8>,
 
-    /// Update current milestone (act1, act3, act6, early-maps, endgame)
+    /// Update current milestone (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
 

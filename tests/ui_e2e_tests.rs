@@ -502,7 +502,7 @@ fn full_ui_server_e2e_workflow() {
         overview["audit"]["tree_legality"]["budget"]["strict_ws_pool"],
         false
     );
-    assert_eq!(overview["staged_milestones"].as_array().unwrap().len(), 5);
+    assert_eq!(overview["staged_milestones"].as_array().unwrap().len(), 8);
     assert!(overview["live_tree_diff"].is_null());
 
     let act1_overview_resp = http_request(
@@ -521,7 +521,7 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(act1_overview["milestone"], "act1");
     assert_eq!(
         act1_overview["staged_milestones"].as_array().unwrap().len(),
-        5
+        8
     );
     assert_eq!(act1_overview["audit"]["milestone"], "act1");
     assert_eq!(act1_overview["audit"]["tree_legality"]["legal"], true);
@@ -1317,7 +1317,7 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
             timestamp: "2026/12/13 14:10:00".to_string(),
             area_id: "G2_3".to_string(),
             area_level: 28,
-            inferred_milestone: Some("act3".to_string()),
+            inferred_milestone: Some("act2".to_string()),
         },
     );
     let zone_ev = sse.wait_for_event("zone_entered");
@@ -1347,11 +1347,11 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     let lvl_ev = sse.wait_for_event("level_up");
     assert_eq!(lvl_ev["slug"], "sorc-leveling");
     assert_eq!(lvl_ev["level"], 24);
-    assert_eq!(lvl_ev["current_milestone"], "act3");
+    assert_eq!(lvl_ev["current_milestone"], "act2");
     assert_eq!(lvl_ev["milestone_updated"], true);
     let reloaded_prof = load_character(&paths, "sorc-leveling").expect("reload sorc-leveling");
     assert_eq!(reloaded_prof.current_level, 24);
-    assert_eq!(reloaded_prof.current_milestone, "act3");
+    assert_eq!(reloaded_prof.current_milestone, "act2");
 
     handle_client_log_event(
         &state,

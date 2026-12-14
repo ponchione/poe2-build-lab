@@ -5,11 +5,11 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 
 use super::BuildSpecError;
+use super::milestones::MilestoneContext;
 use super::schema::{
     AttributeOverrides, BuildSpec, CharacterSpec, ConfigValue, CustomModifierBlock, GemSpec,
-    ItemSpec, MetaSpec, MilestoneContext, ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec,
-    lookup_ascendancy, lookup_ascendancy_by_legacy_id, lookup_ascendancy_by_name, lookup_class,
-    lookup_class_by_id,
+    ItemSpec, MetaSpec, ObjectiveSpec, SkillGroup, StarterGearSpec, TreeSpec, lookup_ascendancy,
+    lookup_ascendancy_by_legacy_id, lookup_ascendancy_by_name, lookup_class, lookup_class_by_id,
 };
 use super::xml_attrs::{
     ParsedConfigSetXml, ParsedItemSetXml, ParsedItemXml, ParsedSkillSetXml, ParsedSlotXml,

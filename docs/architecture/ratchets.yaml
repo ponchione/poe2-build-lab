@@ -4,7 +4,7 @@ allow_attributes: 51
 file_lines:
   lua/dump_gamedata.lua: 1350
   lua/pob2_worker.lua: 2530
-  src/buildspec/schema.rs: 1260
+  src/buildspec/schema.rs: 1006
   src/buildspec/xml.rs: 1475
   src/character/snapshot.rs: 1063
   src/character/store.rs: 1015
@@ -15,7 +15,7 @@ file_lines:
   src/db/mod.rs: 461
   src/db/query.rs: 1594
   src/export/ggg_build.rs: 1450
-  src/export/staging.rs: 462
+  src/export/staging.rs: 451
   src/guardrails/mod.rs: 520
   src/guardrails/pass1_coverage.rs: 549
   src/guardrails/pass2_config.rs: 757
@@ -35,6 +35,6 @@ file_lines:
   src/tree/steiner.rs: 1127
   src/ui/api.rs: 1737
   src/ui/geometry.rs: 473
-  web/core.js: 818
-  web/tree-canvas.js: 1000
+  web/core.js: 773
+  web/tree-canvas.js: 999
 legacy_layer_edges: []

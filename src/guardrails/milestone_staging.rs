@@ -11,8 +11,7 @@ use crate::tree::{PassiveGraph, TreeValidationReport, validate_tree_inferred};
 use super::milestone_prefix::{DerivePrefixOptions, build_derived_prefix_spec_with_options};
 use super::{GuardrailProfile, MilestoneProfile, StarterGearProfileFile};
 
-/// Canonical campaign-to-endgame milestone progression order (`profiles/milestones.toml`).
-pub const CANONICAL_MILESTONES: &[&str] = &["act1", "act3", "act6", "early-maps", "endgame"];
+pub use crate::buildspec::CANONICAL_MILESTONES;
 
 pub fn canonical_milestone_index(milestone: &str) -> Option<usize> {
     let target = milestone.trim();

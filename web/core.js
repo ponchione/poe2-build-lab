@@ -3,16 +3,6 @@
  * Zero DOM dependencies so every function is directly testable in Node.js (`web/ui.test.mjs`).
  */
 
-export const MILESTONES_ORDER = ['act1', 'act3', 'act6', 'early-maps', 'endgame'];
-
-export const MILESTONE_LABELS = {
-  act1: 'Act 1',
-  act3: 'Act 3',
-  act6: 'Act 6',
-  'early-maps': 'Early Maps',
-  endgame: 'Endgame',
-};
-
 export const GUARDRAIL_PROFILES = ['balanced', 'relaxed', 'active'];
 
 /**
@@ -118,33 +108,6 @@ export const CLASSES_1_0 = [
     ],
   },
 ];
-
-/**
- * Fallback Pass 4 survivability floors from `profiles/guardrails.toml` when audit is absent.
- */
-const PASS4_FLOORS = {
-  balanced: {
-    act1: { phys: 250, elem: 350, chaos: 200, elem_res: 0, chaos_res: -100, overcap: 0, recovery_pct: 0 },
-    act3: { phys: 900, elem: 1500, chaos: 700, elem_res: 35, chaos_res: -50, overcap: 0, recovery_pct: 0 },
-    act6: { phys: 2500, elem: 5000, chaos: 1800, elem_res: 70, chaos_res: 0, overcap: 0, recovery_pct: 0 },
-    'early-maps': { phys: 4500, elem: 10000, chaos: 3500, elem_res: 75, chaos_res: 25, overcap: 0, recovery_pct: 10 },
-    endgame: { phys: 8000, elem: 20000, chaos: 8000, elem_res: 75, chaos_res: 75, overcap: 30, recovery_pct: 15 },
-  },
-  relaxed: {
-    act1: { phys: 300, elem: 450, chaos: 250, elem_res: 10, chaos_res: -100, overcap: 0, recovery_pct: 0 },
-    act3: { phys: 1200, elem: 2000, chaos: 900, elem_res: 45, chaos_res: -30, overcap: 0, recovery_pct: 0 },
-    act6: { phys: 3200, elem: 6500, chaos: 2400, elem_res: 75, chaos_res: 15, overcap: 0, recovery_pct: 0 },
-    'early-maps': { phys: 6000, elem: 13000, chaos: 5000, elem_res: 75, chaos_res: 40, overcap: 15, recovery_pct: 12 },
-    endgame: { phys: 10000, elem: 25000, chaos: 12000, elem_res: 75, chaos_res: 75, overcap: 30, recovery_pct: 18 },
-  },
-  active: {
-    act1: { phys: 200, elem: 300, chaos: 150, elem_res: 0, chaos_res: -100, overcap: 0, recovery_pct: 0 },
-    act3: { phys: 750, elem: 1200, chaos: 550, elem_res: 30, chaos_res: -60, overcap: 0, recovery_pct: 0 },
-    act6: { phys: 2000, elem: 4200, chaos: 1500, elem_res: 65, chaos_res: -10, overcap: 0, recovery_pct: 0 },
-    'early-maps': { phys: 3800, elem: 8500, chaos: 3000, elem_res: 75, chaos_res: 15, overcap: 0, recovery_pct: 8 },
-    endgame: { phys: 6000, elem: 18000, chaos: 7000, elem_res: 75, chaos_res: 75, overcap: 20, recovery_pct: 12 },
-  },
-};
 
 export const NODE_COLORS = {
   unallocatedEdge: 'rgba(138, 153, 179, 0.28)',
@@ -769,14 +732,6 @@ export function formatUnlockConstraints(unlockConstraints, nodeById = null) {
 export function cleanStatText(line) {
   if (!line) return '';
   return String(line).replace(/\[(?:[^|\]]+\|)?([^\]]+)\]/g, '$1');
-}
-
-/**
- * Looks up Pass 4 survivability floor defaults for a given profile and milestone.
- */
-export function getFallbackFloors(profile = 'balanced', milestone = 'endgame') {
-  const p = PASS4_FLOORS[profile] || PASS4_FLOORS.balanced;
-  return p[milestone] || p.endgame;
 }
 
 /**

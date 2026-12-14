@@ -36,7 +36,7 @@ pub enum SupportRankMetric {
 /// Options controlling [`rank_supports`].
 #[derive(Debug, Clone)]
 pub struct SupportRankOptions {
-    /// Override milestone (`act1`, `act3`, `act6`, `early-maps`, `endgame`).
+    /// Override milestone (`act1`..`act6`, `early-maps`, `endgame`).
     pub milestone: Option<String>,
     /// 1-based socket group index in `spec.skills` to rank supports for (default: `1`).
     pub group_index: usize,

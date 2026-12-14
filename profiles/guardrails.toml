@@ -53,6 +53,20 @@ require_recovery_plan = false
 min_recovery_pct_of_pool = 0.0
 required_ailments = []
 
+[profiles.balanced.survivability.act2]
+elem_capped = false
+elem_resist_min = 20.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -75.0
+phys_max_hit = 550.0
+elem_max_hit = 850.0
+chaos_max_hit = 400.0
+require_net_positive_regen = false
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
 [profiles.balanced.survivability.act3]
 elem_capped = false
 elem_resist_min = 35.0
@@ -62,6 +76,34 @@ chaos_resist_min = -50.0
 phys_max_hit = 900.0
 elem_max_hit = 1500.0
 chaos_max_hit = 700.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.balanced.survivability.act4]
+elem_capped = false
+elem_resist_min = 50.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -30.0
+phys_max_hit = 1500.0
+elem_max_hit = 2800.0
+chaos_max_hit = 1100.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.balanced.survivability.act5]
+elem_capped = false
+elem_resist_min = 60.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -15.0
+phys_max_hit = 2000.0
+elem_max_hit = 4000.0
+chaos_max_hit = 1500.0
 require_net_positive_regen = true
 require_recovery_plan = true
 min_recovery_pct_of_pool = 0.0
@@ -151,6 +193,20 @@ require_recovery_plan = false
 min_recovery_pct_of_pool = 0.0
 required_ailments = []
 
+[profiles.relaxed.survivability.act2]
+elem_capped = false
+elem_resist_min = 25.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -65.0
+phys_max_hit = 650.0
+elem_max_hit = 1100.0
+chaos_max_hit = 500.0
+require_net_positive_regen = false
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
 [profiles.relaxed.survivability.act3]
 elem_capped = false
 elem_resist_min = 45.0
@@ -160,6 +216,34 @@ chaos_resist_min = -30.0
 phys_max_hit = 1100.0
 elem_max_hit = 1900.0
 chaos_max_hit = 900.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.relaxed.survivability.act4]
+elem_capped = false
+elem_resist_min = 55.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -15.0
+phys_max_hit = 1800.0
+elem_max_hit = 3400.0
+chaos_max_hit = 1400.0
+require_net_positive_regen = true
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.relaxed.survivability.act5]
+elem_capped = false
+elem_resist_min = 65.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = 0.0
+phys_max_hit = 2500.0
+elem_max_hit = 4800.0
+chaos_max_hit = 1800.0
 require_net_positive_regen = true
 require_recovery_plan = true
 min_recovery_pct_of_pool = 0.0
@@ -249,6 +333,20 @@ require_recovery_plan = false
 min_recovery_pct_of_pool = 0.0
 required_ailments = []
 
+[profiles.active.survivability.act2]
+elem_capped = false
+elem_resist_min = 15.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -80.0
+phys_max_hit = 450.0
+elem_max_hit = 700.0
+chaos_max_hit = 350.0
+require_net_positive_regen = false
+require_recovery_plan = false
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
 [profiles.active.survivability.act3]
 elem_capped = false
 elem_resist_min = 30.0
@@ -259,6 +357,34 @@ phys_max_hit = 750.0
 elem_max_hit = 1250.0
 chaos_max_hit = 600.0
 require_net_positive_regen = false
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.active.survivability.act4]
+elem_capped = false
+elem_resist_min = 45.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -40.0
+phys_max_hit = 1250.0
+elem_max_hit = 2300.0
+chaos_max_hit = 950.0
+require_net_positive_regen = false
+require_recovery_plan = true
+min_recovery_pct_of_pool = 0.0
+required_ailments = []
+
+[profiles.active.survivability.act5]
+elem_capped = false
+elem_resist_min = 55.0
+elem_overcap_min = 0.0
+chaos_capped_or_ci = false
+chaos_resist_min = -25.0
+phys_max_hit = 1650.0
+elem_max_hit = 3300.0
+chaos_max_hit = 1250.0
+require_net_positive_regen = true
 require_recovery_plan = true
 min_recovery_pct_of_pool = 0.0
 required_ailments = []

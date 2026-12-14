@@ -15,7 +15,7 @@ use crate::tree::{PassiveGraph, TreeValidationReport};
 pub struct WeaponSetSplitOptions {
     /// Override guardrail profile (`balanced`, `relaxed`, `active`).
     pub profile: Option<String>,
-    /// Override milestone (`act1`, `act3`, `act6`, `early-maps`, `endgame`).
+    /// Override milestone (`act1`..`act6`, `early-maps`, `endgame`).
     pub milestone: Option<String>,
     /// Enforce §6.4 Rule 3 `strict_ws_pool` check (default `false`, aligned with F4).
     pub strict_ws_pool: bool,

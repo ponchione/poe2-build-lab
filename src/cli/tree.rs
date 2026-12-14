@@ -17,7 +17,7 @@ pub struct CheckTreeArgs {
     #[arg(long = "char")]
     pub char_slug: Option<String>,
 
-    /// Milestone checkpoint context (act1, act3, act6, early-maps, endgame).
+    /// Milestone checkpoint context (act1..act6, early-maps, endgame).
     /// Defaults to spec.meta.milestone (or endgame for raw XML / share codes).
     #[arg(long)]
     pub milestone: Option<String>,

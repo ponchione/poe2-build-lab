@@ -194,7 +194,7 @@ pub fn default_sensitivity_probes() -> Vec<SensitivityProbe> {
 /// Options controlling [`run_sensitivity_report`].
 #[derive(Debug, Clone)]
 pub struct SensitivityOptions {
-    /// Override milestone (`act1`, `act3`, `act6`, `early-maps`, `endgame`).
+    /// Override milestone (`act1`..`act6`, `early-maps`, `endgame`).
     pub milestone: Option<String>,
     /// Weapon set (`1..=3`) to evaluate against (defaults to `spec.character.weapon_set`).
     pub weapon_set: Option<u8>,

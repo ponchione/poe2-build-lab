@@ -25,6 +25,16 @@ roll_fraction = 0.5
 quality = 0
 max_charms = 1
 
+[milestones.act2]
+item_level = 32
+affix_count = 3
+max_prefixes = 2
+max_suffixes = 1
+tier_offset_from_top = 1
+roll_fraction = 0.5
+quality = 0
+max_charms = 2
+
 [milestones.act3]
 item_level = 40
 affix_count = 3
@@ -33,6 +43,26 @@ max_suffixes = 2
 tier_offset_from_top = 1
 roll_fraction = 0.5
 quality = 0
+max_charms = 2
+
+[milestones.act4]
+item_level = 53
+affix_count = 3
+max_prefixes = 2
+max_suffixes = 2
+tier_offset_from_top = 1
+roll_fraction = 0.5
+quality = 5
+max_charms = 2
+
+[milestones.act5]
+item_level = 60
+affix_count = 4
+max_prefixes = 2
+max_suffixes = 2
+tier_offset_from_top = 1
+roll_fraction = 0.5
+quality = 10
 max_charms = 2
 
 [milestones.act6]

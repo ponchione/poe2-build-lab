@@ -76,7 +76,7 @@ pub struct AuditOptions {
     /// Override guardrail profile (`balanced`, `relaxed`, `active`).
     /// Defaults to `spec.meta.profile` (or `"balanced"` if empty).
     pub profile: Option<String>,
-    /// Override milestone (`act1`, `act3`, `act6`, `early-maps`, `endgame`).
+    /// Override milestone (`act1`..`act6`, `early-maps`, `endgame`).
     /// Defaults to `spec.meta.milestone` (or `"endgame"` if empty).
     pub milestone: Option<String>,
     /// Enforce §6.4 Rule 3 `strict_ws_pool` check (default `false`, aligned with F4).

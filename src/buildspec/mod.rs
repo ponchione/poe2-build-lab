@@ -1,3 +1,4 @@
+pub mod milestones;
 pub mod schema;
 pub mod share_code;
 #[cfg(test)]
@@ -17,12 +18,15 @@ use thiserror::Error;
 
 use crate::config::WorkspacePaths;
 
+pub use milestones::{
+    CANONICAL_MILESTONES, MilestoneContext, QUEST_REWARD_CHECKBOXES, QUEST_REWARD_CHOICES,
+    milestone_display_label,
+};
 pub use schema::{
     ASCENDANCIES_1_0, AilmentAnswer, AscendancyInfo, AttributeOverrides, BuildSpec,
     BuildSpecOverride, CLASSES_1_0, CharacterSpec, ClaimSource, ClassInfo, ConfigValue,
-    CustomModifierBlock, GemSpec, ItemSpec, MetaSpec, MilestoneContext, ObjectiveSpec,
-    QUEST_REWARD_CHECKBOXES, QUEST_REWARD_CHOICES, SkillGroup, StarterGearSpec, TreeSpec,
-    UptimeClaim, lookup_ascendancy, lookup_ascendancy_by_name, lookup_class,
+    CustomModifierBlock, GemSpec, ItemSpec, MetaSpec, ObjectiveSpec, SkillGroup, StarterGearSpec,
+    TreeSpec, UptimeClaim, lookup_ascendancy, lookup_ascendancy_by_name, lookup_class,
 };
 pub use share_code::{decode_share_code, encode_share_code};
 pub use xml::{
@@ -238,7 +242,7 @@ pub enum BuildSpecError {
     #[error("JSON serialization error: {0}")]
     JsonSerialize(String),
 
-    #[error("unknown milestone `{milestone}` (expected act1, act3, act6, early-maps, or endgame)")]
+    #[error("unknown milestone `{milestone}` (expected act1..act6, early-maps, or endgame)")]
     UnknownMilestone { milestone: String },
 
     #[error("invalid character level {level} (must be 1..=100)")]

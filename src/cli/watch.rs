@@ -33,7 +33,7 @@ pub struct WatchArgs {
     #[arg(long)]
     pub slot: Option<String>,
 
-    /// Optional milestone override (act1, act3, act6, early-maps, endgame)
+    /// Optional milestone override (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
 

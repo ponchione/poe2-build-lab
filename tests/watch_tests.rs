@@ -534,10 +534,14 @@ fn client_log_parser_and_milestone_inference_handle_real_poe2_1_0_lines() {
     );
 
     assert_eq!(infer_milestone_from_area("G1_town", 15), Some("act1"));
-    assert_eq!(infer_milestone_from_area("G2_town", 30), Some("act3"));
+    assert_eq!(infer_milestone_from_area("G2_town", 30), Some("act2"));
     assert_eq!(infer_milestone_from_area("G3_4", 38), Some("act3"));
-    assert_eq!(infer_milestone_from_area("G4_1", 50), Some("act6"));
-    assert_eq!(infer_milestone_from_area("G6_town", 65), Some("act6"));
+    assert_eq!(infer_milestone_from_area("G4_1", 50), Some("act4"));
+    assert_eq!(infer_milestone_from_area("G5_1", 56), Some("act5"));
+    assert_eq!(infer_milestone_from_area("G6_town", 64), Some("act6"));
+    assert_eq!(infer_milestone_from_area("UnknownZone", 28), Some("act2"));
+    assert_eq!(infer_milestone_from_area("UnknownZone", 50), Some("act4"));
+    assert_eq!(infer_milestone_from_area("UnknownZone", 58), Some("act5"));
     assert_eq!(
         infer_milestone_from_area("MapSwamp", 65),
         Some("early-maps")

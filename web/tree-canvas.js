@@ -6,11 +6,11 @@
  */
 
 import {
-  MILESTONE_LABELS, buildEffectiveTreePayload, buildEvalPreviewRequest, cleanStatText,
-  computeTreeBounds, escapeHtml, fitBoundsCamera, formatAnointRecipe, formatSignedDelta,
-  formatUnlockConstraints, formatVerdictBadge, getNodeVisualSpec, resolveRovingIndex,
-  screenToWorld, zoomCameraAtPoint,
+  buildEffectiveTreePayload, buildEvalPreviewRequest, cleanStatText, computeTreeBounds, escapeHtml,
+  fitBoundsCamera, formatAnointRecipe, formatSignedDelta, formatUnlockConstraints,
+  formatVerdictBadge, getNodeVisualSpec, resolveRovingIndex, screenToWorld, zoomCameraAtPoint,
 } from './core.js';
+import { MILESTONE_LABELS, MILESTONE_SHORT_LABELS } from './milestones.js';
 
 import {
   buildDerivedAllocState, filterPreparedTreeNodes, prepareTreeGeometry, querySpatialHitNode,
@@ -671,32 +671,31 @@ export function mountSkillTreeCanvas(container, {
     scrubberTicks.classList.toggle('hidden', compact);
 
     const view = getActiveViewState();
-    scrubberMeta.textContent = `${MILESTONE_LABELS[view.milestone] || view.milestone} · Lv ${view.level} · ${view.pointCount} pts`;
+    const activeLabel = MILESTONE_LABELS[view.milestone] || view.milestone;
+    scrubberMeta.textContent = `${activeLabel} · Lv ${view.level} · ${view.pointCount} pts`;
+    scrubberRange.setAttribute('aria-valuetext', `${activeLabel}, Level ${view.level}, ${view.pointCount} points`);
     btnLoadMilestoneEval.classList.toggle('hidden', compact || isOffline || !view.isScrubbed || !onSelectMilestoneOverview);
-
     if (compact) {
       scrubberRange.max = '0';
       scrubberRange.value = '0';
       scrubberTicks.innerHTML = '';
       return;
     }
-
     scrubberRange.max = String(staged.length - 1);
     const activeName = state.scrubbedMilestone || state.overview?.milestone || staged[staged.length - 1].milestone;
     const foundIdx = staged.findIndex((m) => m.milestone === activeName);
     const idx = foundIdx < 0 ? staged.length - 1 : foundIdx;
     scrubberRange.value = String(idx);
-
     const stagedKey = staged.map((m) => m.milestone).join('|');
     if (stagedKey !== state.lastStagedKey) {
-      scrubberTicks.innerHTML = staged
-        .map((m, i) => `<button type="button" class="tick-btn ${i === idx ? 'active' : ''}" data-tick-idx="${i}">${escapeHtml(MILESTONE_LABELS[m.milestone] || m.milestone)}</button>`)
-        .join('');
+      scrubberTicks.innerHTML = staged.map((m, i) => {
+        const full = MILESTONE_LABELS[m.milestone] || m.milestone;
+        const short = MILESTONE_SHORT_LABELS[m.milestone] || full;
+        return `<button type="button" class="tick-btn ${i === idx ? 'active' : ''}" data-tick-idx="${i}" title="${escapeHtml(full)}" aria-label="${escapeHtml(full)}">${escapeHtml(short)}</button>`;
+      }).join('');
       state.lastStagedKey = stagedKey;
     } else {
-      for (let i = 0; i < scrubberTicks.children.length; i += 1) {
-        scrubberTicks.children[i].classList.toggle('active', i === idx);
-      }
+      for (let i = 0; i < scrubberTicks.children.length; i += 1) scrubberTicks.children[i].classList.toggle('active', i === idx);
     }
   }
 

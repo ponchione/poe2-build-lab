@@ -14,6 +14,7 @@ use super::geometry::TreeGeometryResponse;
 use super::tree_assets::{OfflineTreeAssets, load_offline_tree_assets};
 
 const MODULE_ORDER: &[&str] = &[
+    "milestones.js",
     "core.js",
     "client_log.js",
     "api.js",

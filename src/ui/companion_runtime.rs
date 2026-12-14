@@ -411,10 +411,22 @@ mod tests {
         assert_eq!(advance_milestone_for_level(&milestones, "act1", 12), None);
         assert_eq!(
             advance_milestone_for_level(&milestones, "act1", 17).as_deref(),
+            Some("act2")
+        );
+        assert_eq!(
+            advance_milestone_for_level(&milestones, "act2", 35).as_deref(),
             Some("act3")
         );
         assert_eq!(
             advance_milestone_for_level(&milestones, "act3", 45).as_deref(),
+            Some("act4")
+        );
+        assert_eq!(
+            advance_milestone_for_level(&milestones, "act4", 56).as_deref(),
+            Some("act5")
+        );
+        assert_eq!(
+            advance_milestone_for_level(&milestones, "act5", 61).as_deref(),
             Some("act6")
         );
         assert_eq!(

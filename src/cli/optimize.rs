@@ -101,7 +101,7 @@ pub struct CommonTreeOptArgs {
     #[arg(long, value_parser = ["balanced", "relaxed", "active"])]
     pub profile: Option<String>,
 
-    /// Milestone checkpoint context (act1, act3, act6, early-maps, endgame)
+    /// Milestone checkpoint context (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
 
@@ -270,7 +270,7 @@ pub struct SupportsArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub replace_gem: Option<u32>,
 
-    /// Milestone checkpoint context (act1, act3, act6, early-maps, endgame)
+    /// Milestone checkpoint context (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
 
@@ -329,7 +329,7 @@ pub struct SensitivityArgs {
     #[arg(long = "char")]
     pub char_slug: Option<String>,
 
-    /// Milestone checkpoint context (act1, act3, act6, early-maps, endgame)
+    /// Milestone checkpoint context (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
 

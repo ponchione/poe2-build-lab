@@ -79,10 +79,19 @@ pub fn infer_milestone_from_area(area_id: &str, area_level: u8) -> Option<&'stat
     if lower.starts_with("g1_") {
         return Some("act1");
     }
-    if lower.starts_with("g2_") || lower.starts_with("g3_") {
+    if lower.starts_with("g2_") {
+        return Some("act2");
+    }
+    if lower.starts_with("g3_") {
         return Some("act3");
     }
-    if lower.starts_with("g4_") || lower.starts_with("g5_") || lower.starts_with("g6_") {
+    if lower.starts_with("g4_") {
+        return Some("act4");
+    }
+    if lower.starts_with("g5_") {
+        return Some("act5");
+    }
+    if lower.starts_with("g6_") {
         return Some("act6");
     }
     if lower.starts_with("map") || lower.starts_with("endgame") || lower.starts_with("atlas") {
@@ -95,8 +104,11 @@ pub fn infer_milestone_from_area(area_id: &str, area_level: u8) -> Option<&'stat
     match area_level {
         75..=100 => Some("endgame"),
         65..=74 => Some("early-maps"),
-        45..=64 => Some("act6"),
-        17..=44 => Some("act3"),
+        61..=64 => Some("act6"),
+        54..=60 => Some("act5"),
+        46..=53 => Some("act4"),
+        33..=45 => Some("act3"),
+        17..=32 => Some("act2"),
         1..=16 => Some("act1"),
         _ => None,
     }

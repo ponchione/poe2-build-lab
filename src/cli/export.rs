@@ -34,7 +34,7 @@ pub struct ExportArgs {
     #[arg(long)]
     pub install_dir: Option<PathBuf>,
 
-    /// Stage only specific milestone(s) (repeatable: act1, act3, act6, early-maps, endgame)
+    /// Stage only specific milestone(s) (repeatable: act1..act6, early-maps, endgame)
     #[arg(long = "milestone")]
     pub milestones: Vec<String>,
 

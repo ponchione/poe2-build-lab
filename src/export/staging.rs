@@ -7,6 +7,7 @@ use crate::character::store::is_windows_reserved_device_name;
 use crate::guardrails::{MilestonesFile, canonical_milestone_rank};
 use crate::tree::{PassiveGraph, TreeValidationReport};
 
+pub use crate::buildspec::milestone_display_label;
 pub use crate::guardrails::{
     CANONICAL_MILESTONES, MilestoneVariantSource, StagedMilestoneSpec, derive_milestone_variant,
 };
@@ -113,18 +114,6 @@ pub fn sanitize_filename_component(raw: &str) -> String {
         return format!("build-{collapsed}");
     }
     collapsed.to_string()
-}
-
-/// Human-friendly milestone title for `.build` `name` headers.
-pub fn milestone_display_label(milestone: &str) -> &str {
-    match milestone {
-        "act1" => "Act 1",
-        "act3" => "Act 3",
-        "act6" => "Act 6",
-        "early-maps" => "Early Maps",
-        "endgame" => "Endgame",
-        other => other,
-    }
 }
 
 /// Stage serialized `.build` artifacts across the requested milestones.

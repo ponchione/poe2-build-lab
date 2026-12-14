@@ -828,7 +828,7 @@
   .scrubber-ticks {
     display: flex;
     justify-content: space-between;
-    gap: 4px;
+    gap: 2px;
     margin-block-start: 2px;
   }
 
@@ -838,8 +838,9 @@
     color: var(--text-muted);
     font-family: inherit;
     font-size: 10px;
+    white-space: nowrap;
     cursor: pointer;
-    padding: 2px 4px;
+    padding: 2px 3px;
     border-radius: var(--radius-sm);
 
     &.active { color: var(--accent-gold); font-weight: 700; }

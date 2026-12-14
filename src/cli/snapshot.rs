@@ -75,7 +75,7 @@ pub struct SnapshotDiffArgs {
     #[arg(long)]
     pub to: Option<String>,
 
-    /// Optional milestone override applied to both builds (act1, act3, act6, early-maps, endgame)
+    /// Optional milestone override applied to both builds (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
 
@@ -144,7 +144,14 @@ fn print_save_pretty(r: &SaveSnapshotReport) {
     let e = &r.entry;
     println!(
         "poe2lab snapshot save: {} for '{}' (Lv {} {}, milestone={}, passives={}, skills={}, items={})",
-        e.id, r.slug, e.level, e.class, e.milestone, e.passive_count, e.skill_group_count, e.item_count
+        e.id,
+        r.slug,
+        e.level,
+        e.class,
+        e.milestone,
+        e.passive_count,
+        e.skill_group_count,
+        e.item_count
     );
     println!("  snapshot:   {}", e.path);
     println!("  live spec:  {}", r.live_spec_path);

@@ -61,17 +61,31 @@ fn profiles_match_poe2_db_and_spec_thresholds() {
         .verify_against_db(&db)
         .expect("milestones.toml must match data/poe2.db quest points, penalties, and checkboxes");
 
-    for name in ["act1", "act3", "act6", "early-maps", "endgame"] {
+    for name in poe2lab::buildspec::CANONICAL_MILESTONES {
         assert!(
-            milestones.milestones.contains_key(name),
+            milestones.milestones.contains_key(*name),
             "missing milestone {name}"
+        );
+        let prof = milestones.get(name).expect("profile milestone");
+        let fallback =
+            poe2lab::buildspec::MilestoneContext::for_milestone(name).expect("fallback milestone");
+        assert_eq!(
+            prof.to_milestone_context(),
+            fallback,
+            "milestone {name} mismatch"
         );
     }
     assert_eq!(milestones.get("act1").unwrap().quest_weapon_set_points, 4);
+    assert_eq!(milestones.get("act2").unwrap().quest_weapon_set_points, 8);
     assert_eq!(milestones.get("act3").unwrap().quest_weapon_set_points, 12);
+    assert_eq!(milestones.get("act4").unwrap().quest_weapon_set_points, 16);
+    assert_eq!(milestones.get("act5").unwrap().quest_weapon_set_points, 22);
     assert_eq!(milestones.get("act6").unwrap().quest_weapon_set_points, 24);
     assert_eq!(milestones.get("act1").unwrap().resistance_penalty, 0);
+    assert_eq!(milestones.get("act2").unwrap().resistance_penalty, -10);
     assert_eq!(milestones.get("act3").unwrap().resistance_penalty, -20);
+    assert_eq!(milestones.get("act4").unwrap().resistance_penalty, -30);
+    assert_eq!(milestones.get("act5").unwrap().resistance_penalty, -40);
     assert_eq!(milestones.get("act6").unwrap().resistance_penalty, -50);
     assert_eq!(
         milestones.get("early-maps").unwrap().resistance_penalty,
@@ -106,10 +120,17 @@ fn profiles_match_poe2_db_and_spec_thresholds() {
     assert_eq!(act_eg.chaos_max_hit, 7000.0);
     assert_eq!(active.playability.max_active_combat_buttons, 5);
 
-    // 3. starter_gear.toml mod groups and benchmark jewels verified against data/poe2.db.
+    for profile in [balanced, relaxed, active] {
+        for name in poe2lab::buildspec::CANONICAL_MILESTONES {
+            profile
+                .survivability_for_milestone(name)
+                .unwrap_or_else(|_| panic!("missing survivability floors for {name}"));
+        }
+    }
+
     let starter =
         StarterGearProfileFile::load_from_workspace(&paths).expect("load starter_gear.toml");
-    for name in ["act1", "act3", "act6", "early-maps", "endgame"] {
+    for name in poe2lab::buildspec::CANONICAL_MILESTONES {
         starter
             .for_milestone(name)
             .unwrap_or_else(|_| panic!("missing starter_gear milestone {name}"));

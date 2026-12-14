@@ -7,9 +7,9 @@ import {
   formatCompactNumber,
   formatInteger,
   formatSkillRole,
-  getFallbackFloors,
   resolveRovingIndex,
 } from '../core.js';
+import { getFallbackFloors } from '../milestones.js';
 
 let statsPanelInstanceSeq = 0;
 
