@@ -470,7 +470,7 @@ fn m3_1_shadow_and_triset_duelist_fixtures_pass_validator_and_cli() {
 
     // 3. CLI `poe2lab check-tree <spec> [--milestone M] --json` on both fixtures.
     for (path, expected_ws3) in [(&shadow_toml, 0u64), (&duelist_toml, 5u64)] {
-        let out = Command::new(common::poe2lab_bin())
+        let out = common::poe2lab_cmd()
             .args([
                 "--root",
                 paths.root.to_str().unwrap(),
@@ -493,7 +493,7 @@ fn m3_1_shadow_and_triset_duelist_fixtures_pass_validator_and_cli() {
     }
 
     // 4. CLI with `--milestone act1` on the endgame Shadow fixture must fail with ASCENDANCY_POINTS_OVERSPENT.
-    let out_act1 = Command::new(common::poe2lab_bin())
+    let out_act1 = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -1154,7 +1154,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         bad_spec.tree.attributes.str.retain(|&id| id != 4203); // unassigned attribute
         fs::write(&bad_path, bad_spec.to_toml_string().unwrap()).expect("write faulty.toml");
 
-        let cli_out = Command::new(common::poe2lab_bin())
+        let cli_out = common::poe2lab_cmd()
             .args([
                 "--root",
                 paths.root.to_str().unwrap(),
@@ -2052,7 +2052,7 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
     let lv80_path = tmp.path().join("shadow_lv80.toml");
     fs::write(&lv80_path, lv80_shadow.to_toml_string().unwrap()).expect("write lv80 spec");
 
-    let out_default = Command::new(common::poe2lab_bin())
+    let out_default = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -2072,7 +2072,7 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
     assert_eq!(json_def["legal"], true);
     assert_eq!(json_def["budget"]["strict_ws_pool"], false);
 
-    let out_no_strict = Command::new(common::poe2lab_bin())
+    let out_no_strict = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -2088,7 +2088,7 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
     assert_eq!(json_no_strict["legal"], true);
     assert_eq!(json_no_strict["budget"]["strict_ws_pool"], false);
 
-    let out_strict = Command::new(common::poe2lab_bin())
+    let out_strict = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -2111,7 +2111,7 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
         .collect();
     assert!(codes.contains(&"STRICT_WS_POOL_OVERSPENT"));
 
-    let out_conflict = Command::new(common::poe2lab_bin())
+    let out_conflict = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),

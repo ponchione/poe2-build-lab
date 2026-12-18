@@ -9,14 +9,18 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{create_temp_workspace, fixture_path, poe2lab_bin};
+use common::{create_temp_workspace, fixture_path, poe2lab_cmd};
 use poe2lab::buildspec::{
     BuildSpec, ClaimSource, ConfigValue, InputFormat, UptimeClaim, buildspec_to_xml,
     encode_share_code, load_buildspec_input,
 };
-use poe2lab::character::{CreateCharacterOptions, character_dir, create_character, load_character};
+use poe2lab::character::{
+    CreateCharacterOptions, UpdateCharacterOptions, character_dir, create_character,
+    load_character, update_character,
+};
 use poe2lab::copilot::{
     ClientLogEvent, ClipboardPayload, CompanionClipboardEvent, ShareCodePreview,
+    default_death_log_path, read_death_entries,
 };
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
 use poe2lab::guardrails::{
@@ -1053,7 +1057,7 @@ fn cli_ui_export_html_produces_valid_offline_bundle() {
     assert_eq!(created.slug, "cli-shadow");
 
     let html_path = tempdir.path().join("cli_snapshot.html");
-    let output = Command::new(poe2lab_bin())
+    let output = poe2lab_cmd()
         .current_dir(tempdir.path())
         .args([
             "--json",
@@ -2029,4 +2033,93 @@ fn audit_save_tree_sync_prunes_attributes_other_on_deallocate_and_reassign() {
     {
         sup.shutdown().expect("shutdown PoB2 supervisor");
     }
+}
+
+#[test]
+fn companion_adopts_fresh_character_and_ignores_lower_level_stranger() {
+    let (_tempdir, paths) = create_temp_workspace();
+    let state = AppState::initialize(
+        paths.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )
+    .expect("initialize UI AppState");
+    let new_witch = |slug: &str, level: u8| {
+        create_character(
+            &paths,
+            CreateCharacterOptions {
+                slug: slug.to_string(),
+                class: Some("Witch".to_string()),
+                current_level: Some(level),
+                activate: true,
+                ..Default::default()
+            },
+        )
+        .expect("create witch profile");
+    };
+    let level_up = |name: &str, level: u8| {
+        handle_client_log_event(
+            &state,
+            ClientLogEvent::LevelUp {
+                timestamp: "2026/12/18 15:01:00".to_string(),
+                character_name: name.to_string(),
+                class_name: "Witch".to_string(),
+                level,
+            },
+        );
+    };
+
+    new_witch("fresh-witch", 1);
+    handle_client_log_event(
+        &state,
+        ClientLogEvent::PlayerSlain {
+            timestamp: "2026/12/18 15:00:00".to_string(),
+            character_name: "Ashling".to_string(),
+        },
+    );
+    let deaths = read_death_entries(&default_death_log_path(&paths, "fresh-witch").unwrap())
+        .expect("read fresh-witch deaths");
+    assert_eq!(
+        deaths.len(),
+        1,
+        "a death before the first level-up belongs to the active unbound profile"
+    );
+    assert_eq!(
+        load_character(&paths, "fresh-witch").unwrap().in_game_name,
+        None
+    );
+
+    level_up("Ashling", 2);
+    let adopted = load_character(&paths, "fresh-witch").unwrap();
+    assert_eq!(adopted.in_game_name.as_deref(), Some("Ashling"));
+    assert_eq!(adopted.current_level, 2);
+
+    update_character(
+        &paths,
+        "fresh-witch",
+        UpdateCharacterOptions {
+            current_level: Some(30),
+            ..Default::default()
+        },
+    )
+    .expect("overstate fresh-witch level");
+    level_up("Ashling", 3);
+    assert_eq!(
+        load_character(&paths, "fresh-witch").unwrap().current_level,
+        3,
+        "Client.txt is the truth for a bound character's level"
+    );
+
+    new_witch("old-witch", 40);
+    level_up("Newcomer", 2);
+    let old = load_character(&paths, "old-witch").unwrap();
+    assert_eq!(old.in_game_name, None);
+    assert_eq!(old.current_level, 40);
+    let notice = state.companion.status_snapshot().last_error;
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|m| m.contains("Newcomer") && m.contains("old-witch")),
+        "an unmatched character must be surfaced, got {notice:?}"
+    );
 }

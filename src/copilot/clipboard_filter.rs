@@ -16,6 +16,7 @@ pub const ALLOWED_CLIPBOARD_PROCESSES: &[&str] = &[
     "PathOfExileClient",
     "Path of Building",
     "PathOfBuilding",
+    "Path of Building-PoE2",
 ];
 
 pub const VALID_POE2_RARITIES: &[&str] = &["normal", "magic", "rare", "unique", "relic"];
@@ -108,9 +109,8 @@ pub fn is_allowed_clipboard_process(proc_name: &str) -> bool {
 
 /// Check whether `proc_name` identifies a Path of Building desktop process.
 pub fn is_pob2_process(proc_name: &str) -> bool {
-    let trimmed = proc_name.trim();
-    trimmed.eq_ignore_ascii_case("Path of Building")
-        || trimmed.eq_ignore_ascii_case("PathOfBuilding")
+    let compact = proc_name.replace(' ', "").to_ascii_lowercase();
+    compact.starts_with("pathofbuilding") && is_allowed_clipboard_process(proc_name)
 }
 
 /// Detect whether `text` looks like a PoE 2 in-game Ctrl+C item or a PoB2 item block.

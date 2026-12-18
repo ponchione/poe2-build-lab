@@ -1,15 +1,17 @@
 mod common;
 
+use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
-use poe2lab::buildspec::{CLASSES_1_0, buildspec_to_xml, encode_share_code, load_buildspec_input};
+use poe2lab::buildspec::{
+    BuildSpec, CLASSES_1_0, buildspec_to_xml, encode_share_code, load_buildspec_input,
+};
 use poe2lab::character::{
     CharacterListReport, CharacterShowReport, CreateCharacterOptions, TargetResolutionSource,
     UpdateCharacterOptions, archive_character, character_dir, create_character,
-    get_active_character, list_characters, load_character, resolve_spec_target,
-    set_active_character, update_character, validate_slug,
+    get_active_character, list_characters, load_character, resolve_live_spec_target,
+    resolve_spec_target, set_active_character, update_character, validate_slug,
 };
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
 use poe2lab::mcp::{ERR_INVALID_PARAMS, McpServer, McpServerConfig};
@@ -22,7 +24,7 @@ fn run_cli_json_with_env(
     envs: &[(&str, Option<&str>)],
     allow_nonzero: bool,
 ) -> JsonValue {
-    let mut cmd = Command::new(common::poe2lab_bin());
+    let mut cmd = common::poe2lab_cmd();
     cmd.arg("--root").arg(root).arg("--json").args(args);
     cmd.env_remove("POE2LAB_CHAR");
     for &(k, v) in envs {
@@ -618,4 +620,58 @@ fn mcp_character_tools_and_char_fallback() {
         "shadow-mcp"
     );
     server.shutdown_worker();
+}
+
+#[test]
+fn character_from_plan_keeps_plan_level_and_milestone_apart_from_live_state() {
+    let (_tmp, paths) = common::create_temp_workspace();
+    let plan = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let profile = create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: "fresh-shadow".to_string(),
+            from: Some(plan.display().to_string()),
+            current_level: Some(1),
+            current_milestone: Some("act1".to_string()),
+            activate: true,
+            ..Default::default()
+        },
+    )
+    .expect("create character from an endgame plan");
+    assert_eq!(profile.current_level, 1);
+    assert_eq!(profile.current_milestone, "act1");
+
+    let spec_path = character_dir(&paths, "fresh-shadow")
+        .unwrap()
+        .join("spec.toml");
+    let saved_plan = BuildSpec::from_file(&spec_path).expect("load saved plan");
+    assert_eq!(saved_plan.character.level, 92);
+    assert_eq!(saved_plan.meta.milestone, "endgame");
+
+    let target = resolve_spec_target(&paths, None, None).expect("resolve active plan");
+    assert_eq!(target.default_milestone, None);
+    let tree = check_tree(
+        &paths,
+        common::shared_graph(),
+        &target.input,
+        target.default_milestone.as_deref(),
+        false,
+    )
+    .expect("check plan tree");
+    assert!(
+        tree.report.legal,
+        "plan must stay legal at its own milestone: {:?}",
+        tree.report.violations
+    );
+
+    let live = resolve_live_spec_target(&paths, None, None).expect("resolve live target");
+    assert_eq!(live.input, spec_path.display().to_string());
+    assert_eq!(live.default_milestone.as_deref(), Some("act1"));
+    fs::write(
+        spec_path.with_file_name("live.toml"),
+        saved_plan.to_toml_string().unwrap(),
+    )
+    .expect("write live snapshot");
+    let live = resolve_live_spec_target(&paths, None, None).expect("resolve live snapshot");
+    assert!(live.input.ends_with("live.toml"));
 }

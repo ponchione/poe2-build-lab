@@ -6,7 +6,9 @@ use axum::extract::{Path as AxumPath, State};
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::character::{character_dir, list_character_profiles, match_profile_for_game_event};
+use crate::character::{
+    list_character_profiles, live_spec_path, match_profile_for_game_event, unbound_active_profile,
+};
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, DeathLogResources,
     UpdateDeathEntryPatch, default_death_log_path, parse_area_mods,
@@ -18,6 +20,7 @@ use super::api::{
     resolve_char_profile_and_spec_path,
 };
 use super::companion::{CompanionZone, PendingDeath};
+use super::companion_progress::report_unmatched_character;
 
 /// Format a human-readable death source label from the current `Client.txt` zone.
 pub fn format_companion_death_source(zone: Option<&CompanionZone>, character_name: &str) -> String {
@@ -49,14 +52,9 @@ pub fn auto_log_companion_death(
     timestamp: &str,
     zone: Option<&CompanionZone>,
 ) -> Result<DeathLogReport, ApiError> {
-    let (clean_slug, profile, spec_path, _) =
+    let (clean_slug, profile, _, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let active_spec_path = character_dir(&state.paths, &clean_slug)?.join(&profile.active_spec);
-    let target_spec_path = if active_spec_path.is_file() {
-        active_spec_path
-    } else {
-        spec_path
-    };
+    let target_spec_path = live_spec_path(&state.paths, &profile)?;
     let source = format_companion_death_source(zone, character_name);
     let mut note_parts = vec!["Auto-logged from Client.txt".to_string()];
     if !character_name.trim().is_empty() {
@@ -107,13 +105,25 @@ pub fn handle_companion_player_slain(state: &AppState, timestamp: String, charac
         return;
     };
     let known_class = state.companion.lookup_ign_class(&character_name);
-    let Some(matched) = match_profile_for_game_event(
+    let matched = match_profile_for_game_event(
         active_slug.as_deref(),
         &chars,
         &character_name,
         known_class.as_deref(),
-    ) else {
-        warn!(target: "poe2lab::companion", ign = %character_name, "Client.txt PlayerSlain did not match any character profile");
+    )
+    .or_else(|| {
+        known_class
+            .is_none()
+            .then(|| unbound_active_profile(active_slug.as_deref(), &chars))
+            .flatten()
+    });
+    let Some(matched) = matched else {
+        report_unmatched_character(
+            state,
+            format!(
+                "Client.txt death of {character_name} matches no character profile; activate its profile or bind it with `poe2lab char update <slug> --in-game-name {character_name}`"
+            ),
+        );
         return;
     };
     let zone = state.companion.current_zone();
@@ -191,14 +201,9 @@ fn patch_death_log_sync(
     death_id: &str,
     body: PatchDeathLogRequest,
 ) -> Result<DeathLogReport, ApiError> {
-    let (clean_slug, profile, spec_path, _) =
+    let (clean_slug, profile, _, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let active_spec_path = character_dir(&state.paths, &clean_slug)?.join(&profile.active_spec);
-    let target_spec_path = if active_spec_path.is_file() {
-        active_spec_path
-    } else {
-        spec_path
-    };
+    let target_spec_path = live_spec_path(&state.paths, &profile)?;
     let damage_type = body
         .damage_type
         .as_deref()

@@ -1573,7 +1573,7 @@
 
   .field { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--text-secondary); }
   .field-wide { grid-column: 1 / -1; }
-  .form-row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-block-start: 8px; }
+  .form-row-between { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-block-start: 8px; }
   .form-row-end { display: flex; justify-content: flex-end; margin-block-start: 8px; }
   .form-error { margin-block-start: 8px; color: var(--status-bad); font-size: 12px; }
 

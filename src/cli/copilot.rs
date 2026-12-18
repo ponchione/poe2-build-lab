@@ -6,13 +6,13 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Args;
 
-use crate::character::resolve_spec_target;
+use crate::character::resolve_live_spec_target;
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, FloorRelevance,
     ItemEvalOptions, ItemEvalReport, MetricDelta, WeaponSetItemDelta, evaluate_item,
-    evaluate_item_with_supervisor, read_item_from_clipboard, read_item_from_file,
-    read_item_from_stdin, record_death,
+    evaluate_item_with_supervisor, flag_level_requirement, read_item_from_clipboard,
+    read_item_from_file, read_item_from_stdin, record_death,
 };
 use crate::pob::PobSupervisor;
 
@@ -122,7 +122,7 @@ pub fn run_item_eval(
     args: ItemEvalArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_spec_target(paths, args.build.as_deref(), args.char_slug.as_deref())?;
+    let target = resolve_live_spec_target(paths, args.build.as_deref(), args.char_slug.as_deref())?;
     let boot_timeout = Duration::from_secs(args.boot_timeout_secs);
     let request_timeout = Duration::from_secs(args.request_timeout_secs);
     let opts = ItemEvalOptions {
@@ -130,7 +130,7 @@ pub fn run_item_eval(
         milestone: args.milestone.or(target.default_milestone),
     };
 
-    let report = if args.clipboard {
+    let mut report = if args.clipboard {
         let (sup_res, clip_res) = std::thread::scope(|s| {
             let sup_handle =
                 s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
@@ -176,6 +176,9 @@ pub fn run_item_eval(
             request_timeout,
         )?
     };
+    if let Some(profile) = &target.character {
+        flag_level_requirement(&mut report, profile.current_level);
+    }
 
     if json_output {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -191,7 +194,7 @@ pub fn run_death_log(
     args: DeathLogArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_spec_target(paths, args.build.as_deref(), args.char_slug.as_deref())?;
+    let target = resolve_live_spec_target(paths, args.build.as_deref(), args.char_slug.as_deref())?;
     let damage_type = DeathDamageType::from_str(&args.damage_type)?;
     let kind = DeathDamageKind::from_str(&args.kind)?;
 

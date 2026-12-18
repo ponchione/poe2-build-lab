@@ -20,8 +20,11 @@ use crate::pob::{
 };
 
 use super::clipboard::read_windows_clipboard_raw;
-use super::clipboard_filter::{extract_item_header_lines, starts_with_ascii_ci};
 use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession};
+use super::item_text::{
+    display_name_from_header, extract_item_class_header, flag_level_requirement,
+    missing_skills_warning,
+};
 
 /// Origin of the raw item text passed to `poe2lab item-eval`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +214,8 @@ pub struct ItemEvalReport {
     pub item_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_name: Option<String>,
+    #[serde(default)]
+    pub level_requirement: u8,
     pub resolved_slot: String,
     pub slot_resolution: SlotResolutionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,7 +564,7 @@ pub fn evaluate_item_with_session(
     let base_name =
         (!valid_info.base_name.trim().is_empty()).then(|| valid_info.base_name.trim().to_string());
 
-    Ok(ItemEvalReport {
+    let mut report = ItemEvalReport {
         build_input: cached.source.clone(),
         build_format: cached.format,
         milestone: cached.resolved_milestone.clone(),
@@ -568,6 +573,7 @@ pub fn evaluate_item_with_session(
         item_source,
         item_name,
         base_name,
+        level_requirement: valid_info.level_req,
         resolved_slot,
         slot_resolution: plan.resolution,
         replaced_item,
@@ -579,7 +585,10 @@ pub fn evaluate_item_with_session(
         unparsed_lines,
         partial_lines,
         rep_item_coverage,
-    })
+    };
+    report.warnings.extend(missing_skills_warning(&cached.spec));
+    flag_level_requirement(&mut report, cached.spec.character.level);
+    Ok(report)
 }
 
 /// Evaluate a candidate item's raw text against `build_input` across every active weapon set
@@ -1318,28 +1327,6 @@ fn detect_weapon_slot_warnings(
     }
 
     warnings
-}
-
-fn extract_item_class_header(raw: &str) -> Option<String> {
-    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
-    if !starts_with_ascii_ci(line, "item class:") {
-        return None;
-    }
-    let trimmed = line["item class:".len()..].trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn extract_header_candidates(raw: &str) -> Vec<String> {
-    extract_item_header_lines(raw).1
-}
-
-fn display_name_from_header(raw: &str) -> String {
-    let names = extract_header_candidates(raw);
-    match names.len() {
-        0 => "Candidate Item".to_string(),
-        1 => names[0].clone(),
-        _ => format!("{}, {}", names[0], names[1]),
-    }
 }
 
 fn equipped_item_label_for_slot(spec: &BuildSpec, slot_name: &str) -> Option<String> {

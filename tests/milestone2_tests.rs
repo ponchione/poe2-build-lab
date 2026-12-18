@@ -3,7 +3,6 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::OnceLock;
 
 use poe2lab::buildspec::{
@@ -1210,7 +1209,7 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
     let paths = common::workspace_paths();
     let db_arg = shared_index().db_path.to_str().expect("utf8 db path");
 
-    let q_out = Command::new(common::poe2lab_bin())
+    let q_out = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -1239,7 +1238,7 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
     assert_eq!(q_resp.hits[0].coverage_counts.full, 3);
     assert_eq!(q_resp.hits[0].coverage_counts.none, 1);
 
-    let q_shadow = Command::new(common::poe2lab_bin())
+    let q_shadow = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -1261,7 +1260,7 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
     assert_eq!(q_shadow_resp.hits[0].id, "63064");
     assert_eq!(q_shadow_resp.hits[0].scope, "Shadow");
 
-    let n_shadow = Command::new(common::poe2lab_bin())
+    let n_shadow = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -1290,7 +1289,7 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
     assert_eq!(insp_shadow.coverage_lines.len(), 3);
     assert!(insp_shadow.coverage_flags.extra);
 
-    let n_duelist = Command::new(common::poe2lab_bin())
+    let n_duelist = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -1311,7 +1310,7 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
     assert!(insp_duelist.override_applied);
     assert_eq!(insp_duelist.coverage_status, CoverageOverallStatus::Full);
 
-    let q_pretty = Command::new(common::poe2lab_bin())
+    let q_pretty = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -1331,7 +1330,7 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
     assert!(q_pretty_str.contains("Fireball"));
     assert!(q_pretty_str.contains("coverage=full"));
 
-    let n_pretty = Command::new(common::poe2lab_bin())
+    let n_pretty = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -1348,7 +1347,7 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
     assert!(n_pretty_str.contains("anoint:"));
     assert!(n_pretty_str.contains("LiquidParanoia"));
 
-    let missing_out = Command::new(common::poe2lab_bin())
+    let missing_out = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),
@@ -1884,7 +1883,7 @@ fn m2_f3_m9_witch3b_metadata_and_class_ranked_marked_for_death() {
         .expect("Marked for Death Infiltrator");
     assert_eq!(mfd_infiltrator.node_id, 36_976);
 
-    let cli_out = Command::new(common::poe2lab_bin())
+    let cli_out = common::poe2lab_cmd()
         .args([
             "--root",
             paths.root.to_str().unwrap(),

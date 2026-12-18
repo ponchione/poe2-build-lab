@@ -1,11 +1,15 @@
 pub(crate) mod jsonl;
+pub mod live;
 pub mod matching;
 pub mod snapshot;
 mod snapshot_diff;
 pub mod store;
 mod validate;
 
-pub use matching::{match_character_for_game_event, match_profile_for_game_event};
+pub use live::{LIVE_SPEC, live_spec_path, resolve_live_spec_target};
+pub use matching::{
+    match_character_for_game_event, match_profile_for_game_event, unbound_active_profile,
+};
 pub use snapshot::{
     DiffGemChange, DiffGemEntry, DiffMovedPassiveNode, DiffPassiveNode, GemDiffSummary,
     ItemSlotDiff, PassiveTreeDiff, SNAPSHOT_SCHEMA_VERSION, SaveSnapshotOptions,

@@ -1214,14 +1214,13 @@ fn install_refuses_missing_directory_without_create_and_succeeds_with_create() {
 
 #[test]
 fn cli_export_subcommand_json_and_install_flags_work() {
-    let bin = common::poe2lab_bin();
     let tmp = tempdir().expect("tempdir");
     let out_dir = tmp.path().join("cli_out");
     let install_dir = tmp.path().join("cli_install_dir");
     let fixture = common::fixture_path("regress/duelist_maa_triset.toml");
 
     // 1. Plain export with --out and --json.
-    let output = Command::new(bin)
+    let output = common::poe2lab_cmd()
         .args([
             "export",
             &fixture.display().to_string(),
@@ -1249,7 +1248,7 @@ fn cli_export_subcommand_json_and_install_flags_work() {
     );
 
     // 2. CLI `--install` without `--create` into missing directory fails cleanly.
-    let fail_install = Command::new(bin)
+    let fail_install = common::poe2lab_cmd()
         .args([
             "export",
             &fixture.display().to_string(),
@@ -1265,7 +1264,7 @@ fn cli_export_subcommand_json_and_install_flags_work() {
     assert!(!install_dir.exists());
 
     // 3. CLI `--install --create` succeeds and populates `install_dir`.
-    let ok_install = Command::new(bin)
+    let ok_install = common::poe2lab_cmd()
         .args([
             "export",
             &fixture.display().to_string(),
@@ -1332,7 +1331,7 @@ fn cli_export_subcommand_json_and_install_flags_work() {
 
     // 5. Pretty (non-JSON) CLI output also accepts a PoB2 share code directly.
     let share_out = tmp.path().join("share_cli_out");
-    let pretty_out = Command::new(bin)
+    let pretty_out = common::poe2lab_cmd()
         .args([
             "export",
             &default_out_report.share_code,
@@ -1463,9 +1462,7 @@ fn f11_h23_rejects_illegal_target_and_staged_trees_and_never_installs_illegal() 
         "expected staged milestone name in error: {staged_err}"
     );
     assert!(!staged_out.exists());
-
-    let bin = common::poe2lab_bin();
-    let cli_reject = Command::new(bin)
+    let cli_reject = common::poe2lab_cmd()
         .args([
             "export",
             &bad_target_path.display().to_string(),
@@ -1476,7 +1473,7 @@ fn f11_h23_rejects_illegal_target_and_staged_trees_and_never_installs_illegal() 
         .expect("run cli export on illegal tree");
     assert!(!cli_reject.status.success());
 
-    let cli_allow = Command::new(bin)
+    let cli_allow = common::poe2lab_cmd()
         .args([
             "export",
             &bad_target_path.display().to_string(),
@@ -1498,7 +1495,7 @@ fn f11_h23_rejects_illegal_target_and_staged_trees_and_never_installs_illegal() 
     assert!(!cli_report.staged_files[0].tree_legal);
 
     let cli_install_dir = tmp.path().join("cli_illegal_planner");
-    let cli_install_refuse = Command::new(bin)
+    let cli_install_refuse = common::poe2lab_cmd()
         .args([
             "export",
             &bad_target_path.display().to_string(),

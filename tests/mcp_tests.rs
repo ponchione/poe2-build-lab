@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{poe2lab_bin, workspace_paths};
+use common::{poe2lab_cmd, workspace_paths};
 use poe2lab::config::WorkspacePaths;
 use poe2lab::db::default_db_path;
 use poe2lab::ingest::{IngestOptions, run_ingest};
@@ -42,7 +42,7 @@ fn ensure_default_index_db() {
 /// emit full structured JSON even when the build fails a guardrail or legality check).
 fn run_cli_json(args: &[&str], allow_nonzero: bool) -> JsonValue {
     let paths = workspace_paths();
-    let mut cmd = Command::new(poe2lab_bin());
+    let mut cmd = poe2lab_cmd();
     cmd.arg("--root").arg(&paths.root).arg("--json").args(args);
     let output = cmd
         .output()
@@ -78,7 +78,7 @@ struct StdioMcpClient {
 impl StdioMcpClient {
     fn spawn() -> Self {
         let paths = workspace_paths();
-        let mut child = Command::new(poe2lab_bin())
+        let mut child = poe2lab_cmd()
             .arg("--root")
             .arg(&paths.root)
             .arg("mcp")

@@ -122,6 +122,7 @@ export function mountSkillsGearPanel(container, {
           )
           .join('')}
         ${altSlots.length ? `<div class="muted small-code">Alternate slots: ${altSlots.map((a) => `${escapeHtml(a.slot)} (DPS ${formatSignedDelta(a.dps_delta_pct, null, '%')})`).join(' · ')}</div>` : ''}
+        ${(report.warnings || []).map((w) => `<div class="alert alert-warn">${escapeHtml(w)}</div>`).join('')}
         ${unparsed.length ? `<div class="alert alert-warn"><strong>Unparsed lines (${unparsed.length}):</strong><ul>${unparsed.map((u) => `<li><code>${escapeHtml(u)}</code></li>`).join('')}</ul></div>` : ''}
       </div>
     `;

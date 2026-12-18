@@ -3,7 +3,6 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use poe2lab::db::{
@@ -563,7 +562,7 @@ fn cli_synergy_json_matches_library_output() {
     )
     .expect("lib frenzy-charge");
 
-    let output = Command::new(common::poe2lab_bin())
+    let output = common::poe2lab_cmd()
         .args([
             "synergy",
             "--mechanic",
@@ -664,7 +663,7 @@ fn radar_offline_degrades_cleanly_and_cross_references_local_db() {
     }
 
     // Verify CLI `poe2lab radar --offline --json` exits 0 and emits matching structured JSON.
-    let cli_out = Command::new(common::poe2lab_bin())
+    let cli_out = common::poe2lab_cmd()
         .args([
             "radar",
             "--league",

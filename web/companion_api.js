@@ -147,6 +147,8 @@ export function formatLootEvalNotification(payload) {
   const maxHit = formatCompanionSignedPct(rec.phys_max_hit_delta_pct);
   if (dps) parts.push(`DPS ${dps}`);
   if (maxHit) parts.push(`Max Hit ${maxHit}`);
+  const warning = (rec.report?.warnings || [])[0];
+  if (warning) parts.push(warning);
   return { message: parts.join(' · '), tone: badge.tone === 'neutral' ? 'info' : badge.tone };
 }
 

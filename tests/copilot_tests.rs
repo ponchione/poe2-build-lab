@@ -3,11 +3,11 @@ mod common;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use common::{fixture_path, poe2lab_bin, shared_supervisor, workspace_paths};
+use common::{fixture_path, poe2lab_cmd, shared_supervisor, workspace_paths};
 use poe2lab::buildspec::{
     BuildSpec, InputFormat, ItemSpec, MilestoneContext, buildspec_to_xml, encode_share_code,
 };
@@ -15,9 +15,9 @@ use poe2lab::config::WorkspacePaths;
 use poe2lab::copilot::{
     DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathLogEntry, DeathLogOptions,
     DeathLogReport, FloorRelevance, ItemEvalOptions, ItemEvalReport, ItemInputSource,
-    SlotResolutionKind, default_death_log_path, evaluate_item_with_supervisor,
-    map_death_to_pass4_floors, read_death_entries, read_item_from_file, record_death,
-    record_death_with_supervisor,
+    LootEvalVerdict, SlotResolutionKind, classify_item_eval_verdict, default_death_log_path,
+    evaluate_item_with_supervisor, flag_level_requirement, map_death_to_pass4_floors,
+    read_death_entries, read_item_from_file, record_death, record_death_with_supervisor,
 };
 use poe2lab::guardrails::{
     AilmentAnswerCheck, AuditOptions, AuditReport, AuditResources, MaxHitCheck,
@@ -260,6 +260,27 @@ fn item_eval_wand_auto_weapon_sets_vs_explicit_slot() {
     assert_eq!(auto_report.weapon_sets[0].slot, "Weapon 1");
     assert_eq!(auto_report.weapon_sets[1].weapon_set, 2);
     assert_eq!(auto_report.weapon_sets[1].slot, "Weapon 1 Swap");
+
+    assert_eq!(auto_report.level_requirement, 61);
+    let level_warning = |r: &ItemEvalReport| {
+        r.warnings
+            .iter()
+            .find(|w| w.starts_with("Requires Level"))
+            .cloned()
+    };
+    assert_eq!(level_warning(&auto_report), None);
+    let mut underlevelled = auto_report.clone();
+    flag_level_requirement(&mut underlevelled, 16);
+    assert_eq!(
+        level_warning(&underlevelled).as_deref(),
+        Some("Requires Level 61; character is level 16")
+    );
+    assert_eq!(
+        classify_item_eval_verdict(&underlevelled),
+        LootEvalVerdict::Warning
+    );
+    flag_level_requirement(&mut underlevelled, 61);
+    assert_eq!(level_warning(&underlevelled), None);
 
     // WS1 Fireball gets a big DPS boost (+1 Fire Spell gem level, higher Spell/Fire dmg & Cast Speed).
     assert!(
@@ -976,12 +997,11 @@ fn death_log_appends_jsonl_with_live_pass4_and_audit_file() {
 
 #[test]
 fn cli_item_eval_and_death_log_end_to_end() {
-    let bin = poe2lab_bin();
     let spec_path = fixture_path("regress/shadow_infiltrator_endgame.toml");
     let body_path = fixture_path("items/rare_body_spirit_and_unparsed.txt");
 
     let body_raw = fs::read_to_string(&body_path).expect("read body item text");
-    let mut child = Command::new(bin)
+    let mut child = poe2lab_cmd()
         .args([
             "item-eval",
             "--build",
@@ -1017,7 +1037,7 @@ fn cli_item_eval_and_death_log_end_to_end() {
     let log_file = dir
         .path()
         .join("builds/shadow-infiltrator-endgame/deaths.jsonl");
-    let out_death = Command::new(bin)
+    let out_death = poe2lab_cmd()
         .args([
             "death-log",
             "--build",
@@ -1068,7 +1088,7 @@ fn cli_item_eval_and_death_log_end_to_end() {
     );
 
     // 4. CLI `death-log` pretty-print mode (appends second JSONL entry to the same file)
-    let out_death_pretty = Command::new(bin)
+    let out_death_pretty = poe2lab_cmd()
         .args([
             "death-log",
             "--build",
@@ -1985,9 +2005,8 @@ fn death_log_share_code_build_and_cli_hyphen_area_mods() {
 
     // 2. H23 #5: CLI `poe2lab death-log --area-mods "-12% maximum resistances"` must parse cleanly
     //    without clap rejecting leading-hyphen modifier values (plus share-code --build via CLI).
-    let bin = poe2lab_bin();
     let cli_log_file = tmp.path().join("cli_hyphen_deaths.jsonl");
-    let out = Command::new(bin)
+    let out = poe2lab_cmd()
         .args([
             "death-log",
             "--build",

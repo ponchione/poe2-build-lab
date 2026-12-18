@@ -7,20 +7,17 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::character::{
-    UpdateCharacterOptions, current_utc_iso8601, get_active_character, list_character_profiles,
-    match_profile_for_game_event, update_character,
-};
+use crate::character::{current_utc_iso8601, get_active_character};
 use crate::copilot::{
     ClientLogEvent, ClientLogTailer, ClipboardPayload, CompanionClipboardConfig,
     CompanionClipboardEvent, RECENT_STATE_TAIL_BYTES, discover_client_txt, read_recent_state,
     run_companion_clipboard_loop,
 };
-use crate::guardrails::MilestonesFile;
 
 use super::api::{AppState, api_error_message, evaluate_and_record_item_sync};
 use super::companion::{CompanionZone, PendingShareCode};
 use super::companion_death::handle_companion_player_slain;
+use super::companion_progress::handle_companion_level_up;
 use super::upstream::spawn_startup_upstream_check;
 
 const CLIENT_LOG_REDISCOVER_INTERVAL: Duration = Duration::from_secs(5);
@@ -307,61 +304,7 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             class_name,
             level,
         } => {
-            state
-                .companion
-                .remember_ign_class(&character_name, &class_name);
-            let Ok((active_slug, chars)) = list_character_profiles(&state.paths, false) else {
-                return;
-            };
-            let Some(profile) = match_profile_for_game_event(
-                active_slug.as_deref(),
-                &chars,
-                &character_name,
-                Some(&class_name),
-            ) else {
-                warn!(target: "poe2lab::companion", ign = %character_name, class = %class_name, level, "Client.txt level-up did not match any character profile");
-                return;
-            };
-            if level <= profile.current_level {
-                return;
-            }
-            let matched_slug = profile.slug.clone();
-            let previous_level = profile.current_level;
-            let resources = state.resources();
-            let next_milestone = advance_milestone_for_level(
-                &resources.milestones,
-                &profile.current_milestone,
-                level,
-            );
-            let milestone_updated = next_milestone.is_some();
-            let opts = UpdateCharacterOptions {
-                current_level: Some(level),
-                current_milestone: next_milestone,
-                ..Default::default()
-            };
-            match update_character(&state.paths, &matched_slug, opts) {
-                Ok(updated) => {
-                    info!(target: "poe2lab::companion", slug = %updated.slug, level = updated.current_level, milestone = %updated.current_milestone, "auto-updated character level from Client.txt");
-                    state.invalidate_overview_cache_slug(&matched_slug);
-                    state.companion.broadcast_json(
-                        "level_up",
-                        &json!({
-                            "timestamp": timestamp,
-                            "character_name": character_name,
-                            "class_name": class_name,
-                            "level": updated.current_level,
-                            "previous_level": previous_level,
-                            "slug": updated.slug,
-                            "current_milestone": updated.current_milestone,
-                            "milestone_updated": milestone_updated,
-                        }),
-                    );
-                }
-                Err(err) => {
-                    warn!(slug = %matched_slug, error = %err, "failed to update character level from Client.txt");
-                    state.companion.set_last_error(Some(format!("{err:#}")));
-                }
-            }
+            handle_companion_level_up(state, timestamp, character_name, class_name, level);
         }
         ClientLogEvent::PlayerSlain {
             timestamp,
@@ -370,81 +313,5 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             handle_companion_player_slain(state, timestamp, character_name);
         }
         ClientLogEvent::Connected { .. } => {}
-    }
-}
-
-/// Determine whether a character's `current_milestone` should advance for `new_level` without ever downgrading.
-pub fn advance_milestone_for_level(
-    milestones: &MilestonesFile,
-    current_milestone: &str,
-    new_level: u8,
-) -> Option<String> {
-    let mut ordered: Vec<(&str, u8)> = milestones
-        .milestones
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.level))
-        .collect();
-    ordered.sort_by_key(|&(_, lvl)| lvl);
-    if ordered.is_empty() {
-        return None;
-    }
-
-    let (target_name, target_lvl) = ordered
-        .iter()
-        .copied()
-        .find(|&(_, lvl)| new_level <= lvl)
-        .unwrap_or_else(|| *ordered.last().expect("non-empty milestones"));
-
-    let current_lvl = milestones
-        .milestones
-        .get(current_milestone)
-        .map(|m| m.level)
-        .unwrap_or(0);
-
-    (target_lvl > current_lvl && target_name != current_milestone).then(|| target_name.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::WorkspacePaths;
-
-    #[test]
-    fn milestone_advancement_progresses_monotonically_without_downgrade() {
-        let paths = WorkspacePaths::discover(None).expect("workspace");
-        let milestones = MilestonesFile::load_from_workspace(&paths).expect("milestones");
-        assert_eq!(advance_milestone_for_level(&milestones, "act1", 12), None);
-        assert_eq!(
-            advance_milestone_for_level(&milestones, "act1", 17).as_deref(),
-            Some("act2")
-        );
-        assert_eq!(
-            advance_milestone_for_level(&milestones, "act2", 35).as_deref(),
-            Some("act3")
-        );
-        assert_eq!(
-            advance_milestone_for_level(&milestones, "act3", 45).as_deref(),
-            Some("act4")
-        );
-        assert_eq!(
-            advance_milestone_for_level(&milestones, "act4", 56).as_deref(),
-            Some("act5")
-        );
-        assert_eq!(
-            advance_milestone_for_level(&milestones, "act5", 61).as_deref(),
-            Some("act6")
-        );
-        assert_eq!(
-            advance_milestone_for_level(&milestones, "act6", 68).as_deref(),
-            Some("early-maps")
-        );
-        assert_eq!(
-            advance_milestone_for_level(&milestones, "early-maps", 82).as_deref(),
-            Some("endgame")
-        );
-        assert_eq!(
-            advance_milestone_for_level(&milestones, "endgame", 25),
-            None
-        );
     }
 }

@@ -3,7 +3,6 @@ mod common;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -252,7 +251,7 @@ Requires: Level 10
     assert_eq!(load_loot_evals(&paths, "shadow-watch").unwrap().len(), 5);
 
     // 4. CLI `poe2lab watch --char shadow-watch --from-dir <dir> --json`
-    let out = Command::new(common::poe2lab_bin())
+    let out = common::poe2lab_cmd()
         .args([
             "--root",
             &paths.root.display().to_string(),
@@ -299,6 +298,7 @@ fn foreground_gate_script_and_frame_decoding_cover_allowed_ignored_and_legacy_fr
     assert!(is_allowed_clipboard_process("pathofexile_x64steam"));
     assert!(is_allowed_clipboard_process("Path of Building"));
     assert!(is_allowed_clipboard_process("PathOfBuilding"));
+    assert!(is_allowed_clipboard_process("Path of Building-PoE2"));
     assert!(!is_allowed_clipboard_process("chrome"));
     assert!(!is_allowed_clipboard_process("Code"));
     assert!(!is_allowed_clipboard_process(""));

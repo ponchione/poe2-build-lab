@@ -16,14 +16,15 @@ use crate::buildspec::{buildspec_to_xml, load_buildspec_input};
 use crate::character::{
     CharacterProfile, CreateCharacterOptions, UpdateCharacterOptions, character_dir,
     create_character, current_utc_iso8601, get_active_character, list_characters_report,
-    load_character, save_character, set_active_character, store, update_character, validate_slug,
+    live_spec_path, load_character, save_character, set_active_character, store, update_character,
+    validate_slug,
 };
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, DeathLogResources,
     ItemEvalOptions, ItemEvalSession, ItemInputSource, append_loot_eval, build_loot_eval_record,
     default_death_log_path, default_loot_evals_path, evaluate_item_with_session,
-    normalize_raw_item_text, parse_area_mods, record_death_with_resources,
+    flag_level_requirement, normalize_raw_item_text, parse_area_mods, record_death_with_resources,
 };
 use crate::db::{IndexDb, QueryOptions, QueryResponse, default_db_path, skilltree_data_path};
 use crate::eval::UpstreamPins;
@@ -1148,14 +1149,9 @@ pub(crate) fn evaluate_and_record_item_sync(
     raw_text: &str,
     slot: Option<&str>,
 ) -> Result<ItemEvalUiResponse, ApiError> {
-    let (clean_slug, profile, spec_path, _) =
+    let (clean_slug, profile, _, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let active_spec_path = character_dir(&state.paths, &clean_slug)?.join(&profile.active_spec);
-    let target_path = if active_spec_path.is_file() {
-        active_spec_path
-    } else {
-        spec_path
-    };
+    let target_path = live_spec_path(&state.paths, &profile)?;
 
     let normalized =
         normalize_raw_item_text(raw_text).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
@@ -1167,7 +1163,7 @@ pub(crate) fn evaluate_and_record_item_sync(
         milestone: Some(profile.current_milestone.clone()),
     };
 
-    let report = {
+    let mut report = {
         let mut sup = lock_ready_supervisor(state)?;
         let mut session = state
             .item_eval_session
@@ -1184,6 +1180,7 @@ pub(crate) fn evaluate_and_record_item_sync(
         )
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
     };
+    flag_level_requirement(&mut report, profile.current_level);
 
     let loot_path = default_loot_evals_path(&state.paths, &clean_slug)?;
     let existing_count = store::count_jsonl_records(&loot_path);
@@ -1352,14 +1349,9 @@ fn death_log_sync(
     slug: &str,
     body: DeathLogRequest,
 ) -> Result<DeathLogReport, ApiError> {
-    let (clean_slug, profile, spec_path, _) =
+    let (clean_slug, profile, _, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let active_spec_path = character_dir(&state.paths, &clean_slug)?.join(&profile.active_spec);
-    let target_spec_path = if active_spec_path.is_file() {
-        active_spec_path
-    } else {
-        spec_path
-    };
+    let target_spec_path = live_spec_path(&state.paths, &profile)?;
     let damage_type = DeathDamageType::from_str(&body.damage_type)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     let kind = DeathDamageKind::from_str(&body.kind)

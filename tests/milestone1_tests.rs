@@ -1,7 +1,6 @@
 mod common;
 
 use std::fs;
-use std::process::Command;
 use std::time::Duration;
 
 use poe2lab::buildspec::{
@@ -591,7 +590,7 @@ fn m1_output_keys_manifest_and_cli_eval_regress_end_to_end() {
     let shadow_toml = paths
         .root
         .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
-    let out_toml = Command::new(common::poe2lab_bin())
+    let out_toml = common::poe2lab_cmd()
         .args([
             "eval",
             &shadow_toml.display().to_string(),

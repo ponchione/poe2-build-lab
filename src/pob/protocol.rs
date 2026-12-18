@@ -323,6 +323,8 @@ pub struct ValidSlotsResult {
     pub sub_type: Option<String>,
     pub rarity: String,
     #[serde(default)]
+    pub level_req: u8,
+    #[serde(default)]
     pub is_two_handed: bool,
     #[serde(default)]
     pub has_radius: bool,

@@ -215,7 +215,6 @@ export async function bootstrapApp() {
     onChangeMilestone: async (milestone) => {
       if (!milestone || milestone === appState.milestone) return;
       appState.milestone = milestone;
-      if (appState.activeSlug && !api.isOffline) { await api.patchCharacter(appState.activeSlug, { current_milestone: milestone }); invalidateOverviewCache(appState.activeSlug); }
       await loadOverviewOnly({ preserveCamera: true });
     },
     onChangeGuardrail: async (profile) => {

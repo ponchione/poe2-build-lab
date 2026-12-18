@@ -8,8 +8,10 @@ mod death_summary;
 mod death_update;
 pub mod item_eval;
 pub mod item_session;
+mod item_text;
 #[cfg(test)]
 mod session_tests;
+mod verdict;
 pub mod watch;
 
 pub use client_log::{
@@ -47,9 +49,10 @@ pub use item_eval::{
     read_item_from_stdin,
 };
 pub use item_session::{ITEM_EVAL_OUTPUT_KEYS, ItemEvalSession};
+pub use item_text::flag_level_requirement;
+pub use verdict::{LootEvalVerdict, classify_item_eval_verdict};
 pub use watch::{
-    LootEvalRecord, LootEvalVerdict, WatchDirReport, WatchOptions, append_loot_eval,
-    append_loot_eval_to_path, build_loot_eval_record, classify_item_eval_verdict,
-    default_loot_evals_path, load_loot_evals, read_loot_evals_from_path, run_watch_dir,
-    run_watch_loop, run_watch_once,
+    LootEvalRecord, WatchDirReport, WatchOptions, append_loot_eval, append_loot_eval_to_path,
+    build_loot_eval_record, default_loot_evals_path, load_loot_evals, read_loot_evals_from_path,
+    run_watch_dir, run_watch_loop, run_watch_once,
 };

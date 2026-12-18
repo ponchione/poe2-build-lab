@@ -108,6 +108,13 @@ function M.collect_valid_slots_info(build, item, parent_slot_socket_error, worke
 	end
 
 	return {
+		item_name = tostring(item.name or item.title or ""),
+		base_name = tostring(item.baseName or ""),
+		item_type = tostring(item.type or ""),
+		sub_type = item.base and item.base.subType and tostring(item.base.subType) or nil,
+		rarity = tostring(item.rarity or ""),
+		is_two_handed = not not (item.base and item.base.tags and item.base.tags.twohand),
+		level_req = math.floor(tonumber(item.requirements and item.requirements.level) or 0),
 		valid_slots = valid_slots,
 		has_radius = item.jewelRadiusIndex ~= nil,
 		charm_limit = charm_limit,

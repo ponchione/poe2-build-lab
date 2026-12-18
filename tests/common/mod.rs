@@ -35,6 +35,12 @@ pub fn poe2lab_bin() -> &'static str {
     env!("CARGO_BIN_EXE_poe2lab")
 }
 
+pub fn poe2lab_cmd() -> std::process::Command {
+    let mut cmd = std::process::Command::new(poe2lab_bin());
+    cmd.env("POE2LAB_LOG_FILE", "off");
+    cmd
+}
+
 pub fn fixture_path(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")

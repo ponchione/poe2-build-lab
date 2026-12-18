@@ -1102,10 +1102,16 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
   });
   assert.equal(lootToast.tone, 'good');
   assert.equal(lootToast.message, 'UPGRADE · Stormcaller Wand · DPS +12.3% · Max Hit +1.5%');
-  assert.equal(
-    formatLootEvalNotification({ verdict: 'warning', record: { base_type: 'Attuned Wand', dps_delta_pct: -2.0 } }).tone,
-    'warn'
-  );
+  const warnToast = formatLootEvalNotification({
+    verdict: 'warning',
+    record: {
+      base_type: 'Attuned Wand',
+      dps_delta_pct: -2.0,
+      report: { warnings: ['Requires Level 61; character is level 3'] },
+    },
+  });
+  assert.equal(warnToast.tone, 'warn');
+  assert.ok(warnToast.message.endsWith('Requires Level 61; character is level 3'));
 
   const pendingDeath = {
     timestamp: '2026/12/13 14:20:00',

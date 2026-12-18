@@ -1846,22 +1846,9 @@ handlers.valid_slots = function(params)
 		rpc_error("INVALID_ITEM", "failed to parse item_raw")
 	end
 	local info = worker_slots.collect_valid_slots_info(build, item, parent_slot_socket_error, worker_fast, json_array, json_object)
-	return {
-		state_id = current_state_id,
-		item_name = tostring(item.name or item.title or ""),
-		base_name = tostring(item.baseName or ""),
-		item_type = tostring(item.type or ""),
-		sub_type = item.base and item.base.subType and tostring(item.base.subType) or nil,
-		rarity = tostring(item.rarity or ""),
-		is_two_handed = not not (item.base and item.base.tags and item.base.tags.twohand),
-		has_radius = info.has_radius,
-		charm_limit = info.charm_limit,
-		active_charm_count = info.active_charm_count,
-		flag_state = info.flag_state,
-		equipped_weapon2 = info.equipped_weapon2,
-		valid_slots = info.valid_slots,
-		item_coverage = inspect_item_coverage(item, ""),
-	}
+	info.state_id = current_state_id
+	info.item_coverage = inspect_item_coverage(item, "")
+	return info
 end
 
 local function resolve_toggle_item(kind, slot_raw, override, items_tab, idx)

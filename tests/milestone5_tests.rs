@@ -1,7 +1,6 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::process::Command;
 use std::time::Duration;
 
 use poe2lab::buildspec::{BuildSpec, buildspec_to_xml};
@@ -312,7 +311,7 @@ fn test_cli_solve_tree_optimize_supports_and_sensitivity_json_contracts() {
 
     let root = common::workspace_paths().root;
 
-    let solve_out = Command::new(common::poe2lab_bin())
+    let solve_out = common::poe2lab_cmd()
         .current_dir(&root)
         .args([
             "--json",
@@ -343,7 +342,7 @@ fn test_cli_solve_tree_optimize_supports_and_sensitivity_json_contracts() {
     assert!(written_spec.tree.nodes.contains(&32416));
 
     let shadow_path = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let sup_out = Command::new(common::poe2lab_bin())
+    let sup_out = common::poe2lab_cmd()
         .current_dir(&root)
         .args([
             "--json",
@@ -908,7 +907,7 @@ fn test_f10_m17_exploration_noise_validation_cli_and_lib() {
     let root = &paths.root;
 
     for (subcmd, bad) in [("solve-tree", "-0.05"), ("optimize", "0.26")] {
-        let out = Command::new(common::poe2lab_bin())
+        let out = common::poe2lab_cmd()
             .current_dir(root)
             .args([
                 subcmd,

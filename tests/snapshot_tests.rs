@@ -2,7 +2,6 @@ mod common;
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use poe2lab::buildspec::{
@@ -18,7 +17,7 @@ use poe2lab::mcp::{McpServer, McpServerConfig};
 use serde_json::{Value as JsonValue, json};
 
 fn run_cli_json(root: &Path, args: &[&str]) -> JsonValue {
-    let out = Command::new(common::poe2lab_bin())
+    let out = common::poe2lab_cmd()
         .arg("--root")
         .arg(root)
         .arg("--json")

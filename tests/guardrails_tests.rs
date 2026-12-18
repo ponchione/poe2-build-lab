@@ -2,10 +2,9 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::process::Command;
 
 use common::{
-    clean_act6_warrior_baseline, open_db, poe2lab_bin, shared_graph, shared_guardrails,
+    clean_act6_warrior_baseline, open_db, poe2lab_cmd, shared_graph, shared_guardrails,
     shared_keys, shared_milestones, shared_starter_profiles, shared_supervisor, workspace_paths,
 };
 use poe2lab::buildspec::{
@@ -888,7 +887,7 @@ fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
     let clean_spec = clean_act6_warrior_baseline();
     fs::write(&clean_path, clean_spec.to_toml_string().unwrap()).unwrap();
 
-    let out = Command::new(poe2lab_bin())
+    let out = poe2lab_cmd()
         .args([
             "audit",
             clean_path.to_str().unwrap(),
@@ -958,7 +957,7 @@ fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
     let bad_tree_path = dir.path().join("bad_tree.toml");
     fs::write(&bad_tree_path, bad_tree.to_toml_string().unwrap()).unwrap();
 
-    let out_bad = Command::new(poe2lab_bin())
+    let out_bad = poe2lab_cmd()
         .args(["audit", bad_tree_path.to_str().unwrap(), "--json"])
         .output()
         .expect("run poe2lab audit on illegal tree");
@@ -2356,7 +2355,7 @@ fn audit_default_allows_quest_points_on_set0_and_strict_ws_pool_is_opt_in() {
     fs::write(&spec_path, staged.spec.to_toml_string().unwrap()).unwrap();
     let spec_str = spec_path.to_str().unwrap();
 
-    let out_def = Command::new(poe2lab_bin())
+    let out_def = poe2lab_cmd()
         .args(["audit", spec_str, "--milestone", "act1", "--json"])
         .output()
         .expect("run poe2lab audit default");
@@ -2368,7 +2367,7 @@ fn audit_default_allows_quest_points_on_set0_and_strict_ws_pool_is_opt_in() {
     );
     assert!(json_def["pass1_coverage"].is_object());
 
-    let out_no_strict = Command::new(poe2lab_bin())
+    let out_no_strict = poe2lab_cmd()
         .args([
             "audit",
             spec_str,
@@ -2390,7 +2389,7 @@ fn audit_default_allows_quest_points_on_set0_and_strict_ws_pool_is_opt_in() {
         JsonValue::Bool(false)
     );
 
-    let out_strict = Command::new(poe2lab_bin())
+    let out_strict = poe2lab_cmd()
         .args([
             "audit",
             spec_str,
@@ -2421,7 +2420,7 @@ fn audit_default_allows_quest_points_on_set0_and_strict_ws_pool_is_opt_in() {
             .any(|v| v["code"] == "STRICT_WS_POOL_OVERSPENT")
     );
 
-    let out_conflict = Command::new(poe2lab_bin())
+    let out_conflict = poe2lab_cmd()
         .args(["audit", spec_str, "--strict-ws-pool", "--no-strict-ws-pool"])
         .output()
         .expect("run poe2lab audit conflicting strict flags");

@@ -12,6 +12,7 @@ use crate::buildspec::{
     load_buildspec_input, lookup_class,
 };
 use crate::config::{WorkspacePaths, utc_now_iso8601};
+use crate::guardrails::has_sibling_milestone_override;
 use crate::synergy::radar::DEFAULT_LEAGUE;
 
 use super::validate::{
@@ -393,7 +394,8 @@ pub fn resolve_spec_target(
     Ok(ResolvedSpecTarget {
         input: spec_path.display().to_string(),
         slug: Some(slug),
-        default_milestone: Some(profile.current_milestone.clone()),
+        default_milestone: has_sibling_milestone_override(&spec_path, &profile.current_milestone)
+            .then(|| profile.current_milestone.clone()),
         default_profile: Some(profile.guardrail_profile.clone()),
         character: Some(profile),
         source,
@@ -425,9 +427,8 @@ pub fn create_character(
     ) =
         opts.from.as_deref()
     {
-        let loaded =
-            load_buildspec_input(from_input, opts.current_milestone.as_deref(), Some(paths))
-                .with_context(|| format!("failed to import initial build from '{from_input}'"))?;
+        let loaded = load_buildspec_input(from_input, None, Some(paths))
+            .with_context(|| format!("failed to import initial build from '{from_input}'"))?;
         let mut spec = loaded.spec;
         let class_info = lookup_class(spec.character.class.trim()).ok_or_else(|| {
             anyhow::anyhow!(
@@ -462,12 +463,10 @@ pub fn create_character(
             .unwrap_or(DEFAULT_GUARDRAIL_PROFILE);
         let guardrail_profile = validate_guardrail_profile(paths, profile_raw)?;
         spec.meta.slug = slug.clone();
-        spec.meta.milestone = milestone.clone();
         spec.meta.profile = guardrail_profile.clone();
         spec.character.class = class_info.name.to_string();
         spec.character.ascendancy =
             asc_info.map_or_else(String::new, |a| a.internal_id.to_string());
-        spec.character.level = level;
         (
             class_info,
             asc_info,

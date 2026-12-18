@@ -70,6 +70,21 @@ pub fn match_profile_for_game_event<'a>(
     })
 }
 
+/// The active, non-archived profile while no in-game name is bound to it: the fallback owner of
+/// a `Client.txt` death seen before any level-up has revealed the character's class.
+pub fn unbound_active_profile<'a>(
+    active_slug: Option<&str>,
+    profiles: &'a [CharacterProfile],
+) -> Option<&'a CharacterProfile> {
+    profiles.iter().find(|c| {
+        !c.archived
+            && active_slug == Some(c.slug.as_str())
+            && c.in_game_name
+                .as_deref()
+                .is_none_or(|bound| bound.trim().is_empty())
+    })
+}
+
 fn class_matches_character(
     char_class: &str,
     char_ascendancy: Option<&str>,

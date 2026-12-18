@@ -23,7 +23,8 @@ function formatShortTime(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
-  return d.toISOString().replace('T', ' ').slice(0, 16);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 export function buildDeathRecapPrefill(pendingDeath) {
@@ -210,6 +211,7 @@ export function mountCopilotPanel(container, {
                 .map((ev) => {
                   const badge = formatVerdictBadge(ev.verdict);
                   const unparsedCount = (ev.unparsed_lines || []).length;
+                  const warnings = ev.report?.warnings || [];
                   return `
                     <tr>
                       <td><span class="badge badge-${badge.tone}">${badge.text}</span></td>
@@ -217,6 +219,7 @@ export function mountCopilotPanel(container, {
                         <strong>${escapeHtml(ev.item_name || ev.base_type || 'Item')}</strong>
                         ${ev.base_type && ev.item_name !== ev.base_type ? `<div class="muted small-code">${escapeHtml(ev.base_type)}</div>` : ''}
                         ${unparsedCount > 0 ? `<div class="tone-warn small-code">${unparsedCount} unparsed ${unparsedCount === 1 ? 'line' : 'lines'}</div>` : ''}
+                        ${warnings.map((w) => `<div class="tone-warn small-code">${escapeHtml(w)}</div>`).join('')}
                       </th>
                       <td>${escapeHtml(ev.slot || '—')}</td>
                       <td class="mono ${(ev.dps_delta_pct || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${ev.dps_delta_pct != null ? `${ev.dps_delta_pct >= 0 ? '+' : ''}${Number(ev.dps_delta_pct).toFixed(1)}%` : '—'}</td>

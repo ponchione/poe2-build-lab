@@ -1,6 +1,7 @@
 pub mod api;
 pub mod companion;
 pub mod companion_death;
+pub mod companion_progress;
 pub mod companion_routes;
 pub mod companion_runtime;
 pub mod diagnostics;
@@ -17,10 +18,11 @@ pub use companion::{
     PendingDeath, PendingShareCode, SnapshotClipboardRequest, UpdateCompanionRequest,
 };
 pub use companion_death::{auto_log_companion_death, format_companion_death_source};
+pub use companion_progress::advance_milestone_for_level;
 pub use companion_routes::CompanionEventStream;
 pub use companion_runtime::{
-    CompanionRuntimeConfig, advance_milestone_for_level, handle_client_log_event,
-    handle_clipboard_event, start_companion_runtime,
+    CompanionRuntimeConfig, handle_client_log_event, handle_clipboard_event,
+    start_companion_runtime,
 };
 pub use diagnostics::{
     ClientLogEventInput, ClientLogPayload, DiagnosticsResponse, LogsQuery, WorkerDiagnosticsView,
