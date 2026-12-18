@@ -279,4 +279,65 @@ function M.make_mod_coverage_checker()
 	return check_mod_line_coverage, check_multiline_mod_coverage, classify_mod_parse
 end
 
+function M.extract_node_mod_coverage(node, array_mt)
+	local lines = setmetatable({}, array_mt)
+	local granted_skill_ids = setmetatable({}, array_mt)
+	local inspected_mods = false
+	local any_none = false
+	local any_partial = false
+	if node and node.sd and node.mods then
+		inspected_mods = true
+		local i, n = 1, #node.sd
+		while i <= n do
+			local m = node.mods[i]
+			if m and m.isVariantName then break end
+			if m and not m.combined then
+				local line_parts = { tostring(node.sd[i]) }
+				local j = i + 1
+				while j <= n and node.mods[j] and node.mods[j].combined do
+					line_parts[#line_parts + 1] = tostring(node.sd[j])
+					j = j + 1
+				end
+				local full_line = table.concat(line_parts, " ")
+				local status
+				local extra = nil
+				if not m.list or (m.extra and #m.list == 0) then
+					status = "none"
+					any_none = true
+					if m.extra then
+						extra = tostring(m.extra)
+					end
+				elseif m.extra then
+					status = "partial"
+					any_partial = true
+					extra = tostring(m.extra)
+				else
+					status = "full"
+				end
+				lines[#lines + 1] = {
+					line = full_line,
+					status = status,
+					extra = extra,
+				}
+				for _, parsed in ipairs(m.list or {}) do
+					if parsed.name == "ExtraSkill" and type(parsed.value) == "table" and parsed.value.skillId then
+						granted_skill_ids[#granted_skill_ids + 1] = tostring(parsed.value.skillId)
+					end
+				end
+			end
+			i = i + 1
+		end
+	end
+	local has_unknown = any_none or (not inspected_mods and not not (node and rawget(node, "unknown")))
+	local has_extra = any_partial or (not inspected_mods and not not (node and rawget(node, "extra")))
+	return {
+		unknown = has_unknown,
+		extra = has_extra,
+		no_radius = not not (node and rawget(node, "noRadius")),
+		contain_jewel_socket = not not (node and rawget(node, "containJewelSocket")),
+		lines = lines,
+		granted_skill_ids = granted_skill_ids,
+	}
+end
+
 return M

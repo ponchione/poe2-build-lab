@@ -46,6 +46,8 @@ pub(super) struct LuaNodeCoverage {
     #[serde(default)]
     pub(super) lines: Vec<LuaCoverageLine>,
     #[serde(default)]
+    pub(super) granted_skill_ids: Vec<String>,
+    #[serde(default)]
     pub(super) overrides: HashMap<String, LuaNodeCoverage>,
     #[serde(default)]
     pub(super) variants: HashMap<String, LuaVariantCoverage>,

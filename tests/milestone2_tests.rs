@@ -1664,6 +1664,41 @@ fn m2_f3_h8_passive_coverage_entropy_natural_essence_and_zero_mod_extra() {
 }
 
 #[test]
+fn m2_ascendancy_coverage_summary_counts_granted_skill_lines() {
+    let db = open_shared_db();
+    let conn = db.connection();
+    let count =
+        |sql: &str| -> u64 { conn.query_row(sql, [], |r| r.get::<_, i64>(0)).expect(sql) as u64 };
+    let acolyte = db
+        .get_entity("ascendancy", "Monk3", "Monk")
+        .expect("get Monk3")
+        .expect("Monk3 exists");
+    for (status, col) in [("none", "cov_none"), ("full", "cov_full")] {
+        let passive_lines = count(&format!(
+            "SELECT COUNT(*) FROM coverage c JOIN entities e \
+             ON e.kind = c.kind AND e.id = c.id AND e.scope = c.scope \
+             WHERE e.kind = 'passive' AND e.scope = '' AND e.ascendancy_id = 'Monk3' \
+             AND c.status = '{status}'"
+        ));
+        let granted_lines = count(&format!(
+            "SELECT COALESCE(SUM(g.{col}), 0) FROM entities p, json_each(p.json, '$.clean_stats') s \
+             JOIN entities g ON g.kind = 'gem' AND g.name = substr(s.value, 15) \
+             WHERE p.kind = 'passive' AND p.scope = '' AND p.ascendancy_id = 'Monk3' \
+             AND s.value LIKE 'Grants Skill: %'"
+        ));
+        assert!(
+            granted_lines > 0,
+            "Acolyte's granted skills have {status} lines"
+        );
+        assert_eq!(
+            acolyte.json["coverage_summary"][status].as_u64(),
+            Some(passive_lines + granted_lines),
+            "Acolyte {status} summary must count its passives plus the skills they grant"
+        );
+    }
+}
+
+#[test]
 fn m2_f3_h11_m7_unique_buff_lines_multi_variants_and_exclusive_mods() {
     let db = open_shared_db();
 

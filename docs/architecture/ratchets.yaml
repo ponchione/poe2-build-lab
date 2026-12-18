@@ -2,7 +2,7 @@ version: 1
 max_lines: 450
 allow_attributes: 27
 file_lines:
-  lua/dump_gamedata.lua: 1332
+  lua/dump_gamedata.lua: 1278
   lua/pob2_worker.lua: 2480
   src/buildspec/schema.rs: 992
   src/buildspec/xml.rs: 1474

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
@@ -8,7 +8,7 @@ use crate::db::CoverageStatusCounts;
 
 use super::skilltree_overrides::insert_overrides_and_ascendancies;
 use super::skilltree_schema::{
-    LuaTreeDump, SkilltreeExport, build_passive_tags, compute_passive_mat_cols,
+    LuaNodeCoverage, LuaTreeDump, SkilltreeExport, build_passive_tags, compute_passive_mat_cols,
     extract_clean_stats, is_json_true, tally_passive_flags,
 };
 use super::types::{IngestTally, PassiveCounts};
@@ -21,6 +21,39 @@ pub(super) struct BasePassiveIndex<'a> {
     pub(super) asc_start_nodes: HashMap<String, u32>,
     pub(super) asc_cov_counts: HashMap<String, CoverageStatusCounts>,
     pub(super) node_cov_by_id: HashMap<u32, CoverageStatusCounts>,
+    pub(super) gem_cov_by_effect: HashMap<String, CoverageStatusCounts>,
+}
+
+pub(super) fn granted_skill_cov(
+    gem_cov_by_effect: &HashMap<String, CoverageStatusCounts>,
+    node: &LuaNodeCoverage,
+) -> Result<CoverageStatusCounts> {
+    let mut total = CoverageStatusCounts::default();
+    for skill_id in &node.granted_skill_ids {
+        let Some(cov) = gem_cov_by_effect.get(skill_id) else {
+            bail!("passive grants skill {skill_id}, which has no gem row in the index");
+        };
+        total += cov;
+    }
+    Ok(total)
+}
+
+fn load_gem_cov_by_effect(conn: &Connection) -> Result<HashMap<String, CoverageStatusCounts>> {
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(json, '$.granted_effect_id'), cov_full, cov_partial, cov_none \
+         FROM entities WHERE kind = 'gem' AND json_extract(json, '$.granted_effect_id') IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            CoverageStatusCounts {
+                full: r.get(1)?,
+                partial: r.get(2)?,
+                none: r.get(3)?,
+            },
+        ))
+    })?;
+    rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
 }
 
 pub(super) fn insert_skilltree(
@@ -63,6 +96,7 @@ pub(super) fn insert_skilltree(
         asc_start_nodes: HashMap::new(),
         asc_cov_counts: HashMap::new(),
         node_cov_by_id: HashMap::new(),
+        gem_cov_by_effect: load_gem_cov_by_effect(conn)?,
     };
 
     insert_base_passives(
@@ -242,13 +276,12 @@ fn insert_base_passives(
                 }
             }
             cov_counts = summary.clone();
-            index.node_cov_by_id.insert(skill_id, summary.clone());
+            let mut asc_summary = summary.clone();
+            asc_summary += &granted_skill_cov(&index.gem_cov_by_effect, node_cov)?;
             if let Some(ref aid) = asc_id {
-                let entry = index.asc_cov_counts.entry(aid.clone()).or_default();
-                entry.full += summary.full;
-                entry.partial += summary.partial;
-                entry.none += summary.none;
+                *index.asc_cov_counts.entry(aid.clone()).or_default() += &asc_summary;
             }
+            index.node_cov_by_id.insert(skill_id, asc_summary);
             enriched.insert(
                 "coverage_summary".to_string(),
                 json!({

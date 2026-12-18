@@ -1163,60 +1163,6 @@ local function dump_inventory_slots()
 	return out
 end
 
-local function extract_node_mod_coverage(node)
-	local lines = json_array()
-	local inspected_mods = false
-	local any_none = false
-	local any_partial = false
-	if node and node.sd and node.mods then
-		inspected_mods = true
-		local i, n = 1, #node.sd
-		while i <= n do
-			local m = node.mods[i]
-			if m and m.isVariantName then break end
-			if m and not m.combined then
-				local line_parts = { tostring(node.sd[i]) }
-				local j = i + 1
-				while j <= n and node.mods[j] and node.mods[j].combined do
-					line_parts[#line_parts + 1] = tostring(node.sd[j])
-					j = j + 1
-				end
-				local full_line = table.concat(line_parts, " ")
-				local status
-				local extra = nil
-				if not m.list or (m.extra and #m.list == 0) then
-					status = "none"
-					any_none = true
-					if m.extra then
-						extra = tostring(m.extra)
-					end
-				elseif m.extra then
-					status = "partial"
-					any_partial = true
-					extra = tostring(m.extra)
-				else
-					status = "full"
-				end
-				lines[#lines + 1] = {
-					line = full_line,
-					status = status,
-					extra = extra,
-				}
-			end
-			i = i + 1
-		end
-	end
-	local has_unknown = any_none or (not inspected_mods and not not (node and rawget(node, "unknown")))
-	local has_extra = any_partial or (not inspected_mods and not not (node and rawget(node, "extra")))
-	return {
-		unknown = has_unknown,
-		extra = has_extra,
-		no_radius = not not (node and rawget(node, "noRadius")),
-		contain_jewel_socket = not not (node and rawget(node, "containJewelSocket")),
-		lines = lines,
-	}
-end
-
 local function dump_tree_metadata_and_coverage()
 	local tree = main and main.tree and main.tree[latestTreeVersion]
 	if not tree then
@@ -1254,13 +1200,13 @@ local function dump_tree_metadata_and_coverage()
 	local passive_coverage = json_object()
 	for _, node_id in ipairs(sorted_numeric_keys(tree.nodes or {})) do
 		local node = tree.nodes[node_id]
-		local entry = extract_node_mod_coverage(node)
+		local entry = dump_cov.extract_node_mod_coverage(node, ARRAY_MT)
 
 		if node.isSwitchable and type(node.options) == "table" then
 			local overrides = json_object()
 			for _, opt_key in ipairs(sorted_keys(node.options)) do
 				local scope_key = asc_name_to_internal[opt_key] or tostring(opt_key)
-				overrides[scope_key] = extract_node_mod_coverage(node.options[opt_key])
+				overrides[scope_key] = dump_cov.extract_node_mod_coverage(node.options[opt_key], ARRAY_MT)
 			end
 			entry.overrides = overrides
 		end
@@ -1270,7 +1216,7 @@ local function dump_tree_metadata_and_coverage()
 			for _, opt_key in ipairs(sorted_keys(node.options)) do
 				local opt = node.options[opt_key]
 				local eff_id = tostring(opt.effectId or opt_key)
-				local vcov = extract_node_mod_coverage(opt)
+				local vcov = dump_cov.extract_node_mod_coverage(opt, ARRAY_MT)
 				variants[eff_id] = {
 					name = tostring(opt.name or ""),
 					lines = vcov.lines,

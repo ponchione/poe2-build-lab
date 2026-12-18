@@ -6,7 +6,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::db::CoverageStatusCounts;
 
-use super::skilltree::BasePassiveIndex;
+use super::skilltree::{BasePassiveIndex, granted_skill_cov};
 use super::skilltree_schema::{
     LuaTreeAscendancy, LuaTreeClass, LuaTreeDump, SkilltreeAscendancy, SkilltreeExport,
     build_passive_tags, compute_passive_mat_cols, extract_clean_stats,
@@ -53,6 +53,7 @@ impl<'a, 'b, 'c> OverrideWriter<'a, 'b, 'c> {
             merge_passive_override(base_obj, ov_obj, class_name, asc, override_skill_id);
 
         let mut ov_summary = None;
+        let mut granted_cov = CoverageStatusCounts::default();
         if let Some(ov_cov) = self
             .lua_tree
             .passive_coverage
@@ -87,6 +88,7 @@ impl<'a, 'b, 'c> OverrideWriter<'a, 'b, 'c> {
                 }),
             );
             ov_summary = Some(summary);
+            granted_cov = granted_skill_cov(&self.index.gem_cov_by_effect, ov_cov)?;
         }
 
         let (rank_tier, flags) = compute_passive_mat_cols(&merged_obj, &clean_stats);
@@ -123,7 +125,10 @@ impl<'a, 'b, 'c> OverrideWriter<'a, 'b, 'c> {
             "passive", target_str, scope, &ov_name, &tags_str, &body_str
         ])?;
         self.tally.record_fts();
-        Ok(ov_summary)
+        Ok(ov_summary.map(|mut summary| {
+            summary += &granted_cov;
+            summary
+        }))
     }
 }
 

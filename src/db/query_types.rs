@@ -44,6 +44,14 @@ impl From<CoverageRow> for CoverageLine {
     }
 }
 
+impl std::ops::AddAssign<&CoverageStatusCounts> for CoverageStatusCounts {
+    fn add_assign(&mut self, other: &CoverageStatusCounts) {
+        self.full += other.full;
+        self.partial += other.partial;
+        self.none += other.none;
+    }
+}
+
 /// Computes overall coverage status and per-status counts from coverage rows.
 pub fn summarize_coverage(rows: &[CoverageRow]) -> (CoverageOverallStatus, CoverageStatusCounts) {
     let mut counts = CoverageStatusCounts::default();
