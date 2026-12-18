@@ -2995,3 +2995,36 @@ fn regression_notable_replace_delta_does_not_undercount_on_second_full_dps_skill
         base_eval.get_f64("FullDPS").unwrap(),
     );
 }
+
+#[test]
+fn regression_adopted_default_attack_group_matches_without_shifting_following_skills() {
+    let mut sup = common::shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let spec = common::clean_act6_warrior_baseline();
+    let ctx = poe2lab::buildspec::MilestoneContext::for_milestone("act6").expect("act6 milestone");
+    let xml = poe2lab::buildspec::buildspec_to_xml(&spec, &ctx).expect("render warrior xml");
+
+    let loaded = sup
+        .load_xml(&xml)
+        .expect("unsourced Default Attack group before Leap Slam must match cleanly");
+    assert!(
+        loaded.applied_state.unresolved_gems.is_empty()
+            && loaded.applied_state.skill_mismatches.is_empty(),
+        "unexpected skill mismatches: {:?} {:?}",
+        loaded.applied_state.unresolved_gems,
+        loaded.applied_state.skill_mismatches
+    );
+
+    let bad_xml = xml.replace(
+        "Metadata/Items/Gem/SkillGemPlayerDefault1HMace",
+        "Metadata/Items/Gems/SkillGemDoesNotExist",
+    );
+    let err = sup
+        .load_xml(&bad_xml)
+        .expect_err("unknown gemId in group #1 must still fail with APPLIED_STATE_MISMATCH");
+    assert!(
+        matches!(err, WorkerError::AppliedStateMismatch { .. }),
+        "expected AppliedStateMismatch, got {err:?}"
+    );
+}

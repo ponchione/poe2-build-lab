@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "upstream": {"pob2_rev": "868135ae474ee4014a32e3bd6a4a1d7a6e1ad4e9", "skilltree_rev": "73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18", "luajit_rev": "2460b3ff93a1c955de3d62cfc825de7d68dc272e", "luautf8_rev": "1bb70d45208d4033dcc75efee968be70534dd3ab"},
-  "pob2_version": "0.25.0",
+  "upstream": {"pob2_rev": "18719539359dcfdc7a8121d88dbc6c2ca60ad816", "skilltree_rev": "73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18", "luajit_rev": "2460b3ff93a1c955de3d62cfc825de7d68dc272e", "luautf8_rev": "1bb70d45208d4033dcc75efee968be70534dd3ab"},
+  "pob2_version": "0.26.0",
   "tree_version": "1_0",
-  "total_keys": 973,
+  "total_keys": 975,
   "keys": {
     "AbsorptionCharges": {"value_type": "number"},
     "AbsorptionChargesMax": {"value_type": "number"},
@@ -255,6 +255,8 @@
     "ESHasCost": {"value_type": "bool"},
     "ESPerSecondCost": {"value_type": "number"},
     "ESPerSecondHasCost": {"value_type": "bool"},
+    "ESPercentCost": {"value_type": "number"},
+    "ESPercentHasCost": {"value_type": "bool"},
     "ESPercentPerSecondCost": {"value_type": "number"},
     "ESPercentPerSecondHasCost": {"value_type": "bool"},
     "EffectiveAttackDodgeChance": {"value_type": "number"},

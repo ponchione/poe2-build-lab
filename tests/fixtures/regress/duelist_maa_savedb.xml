@@ -27,6 +27,7 @@
 		<PlayerStat stat="LifePerSecondCost" value="0"/>
 		<PlayerStat stat="LifePercentPerSecondCost" value="0"/>
 		<PlayerStat stat="ESCost" value="0"/>
+		<PlayerStat stat="ESPercentCost" value="0"/>
 		<PlayerStat stat="ESPerSecondCost" value="0"/>
 		<PlayerStat stat="ESPercentPerSecondCost" value="0"/>
 		<PlayerStat stat="WardCost" value="0"/>
@@ -37,7 +38,7 @@
 		<PlayerStat stat="Str" value="156"/>
 		<PlayerStat stat="ReqStr" value="137"/>
 		<PlayerStat stat="Dex" value="167"/>
-		<PlayerStat stat="ReqDex" value="163"/>
+		<PlayerStat stat="ReqDex" value="147"/>
 		<PlayerStat stat="Int" value="36"/>
 		<PlayerStat stat="Devotion" value="0"/>
 		<PlayerStat stat="Tribute" value="0"/>
@@ -108,10 +109,10 @@
 		<PlayerStat stat="EffectiveMovementSpeedMod" value="1.2"/>
 		<PlayerStat stat="MovementSpeedWhileUsingSkill" value="0.36"/>
 		<PlayerStat stat="PresenceRadiusMetres" value="4"/>
-		<PlayerStat stat="FullDPS" value="2631.6369905294"/>
+		<PlayerStat stat="FullDPS" value="2998.4492290819"/>
 		<PlayerStat stat="FullDotDPS" value="0"/>
 		<FullDPSSkill skillPart="" source="" stat="Lightning Arrow" value="2033.6880264545"/>
-		<FullDPSSkill skillPart="" source="" stat="Cyclone" value="597.94896407491"/>
+		<FullDPSSkill skillPart="" source="" stat="Cyclone" value="964.7612026274"/>
 		<PlayerStat stat="PowerCharges" value="0"/>
 		<PlayerStat stat="PowerChargesMax" value="3"/>
 		<PlayerStat stat="FrenzyCharges" value="0"/>
@@ -182,7 +183,6 @@
 			<Placeholder name="ChillStacks" number="1"/>
 			<Placeholder name="ScorchStacks" number="1"/>
 			<Placeholder name="ShockStacks" number="1"/>
-			<Placeholder name="conditionCorruptingCryStages" number="10"/>
 			<Placeholder name="demonFormStacks" number="10"/>
 			<Placeholder name="enemyArmour" number="4803"/>
 			<Placeholder name="enemyChaosDamage" number="182"/>
@@ -546,8 +546,17 @@ Implicits: 0
 			<Skill enabled="true" includeInFullDPS="false" label="Wind Dancer" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="true" set2="true" set3="true">
 				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="false" enabled="true" gemId="Metadata/Items/Gem/SkillGemWindDancer" level="18" nameSpec="Wind Dancer" quality="0" skillId="WindDancerPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="WindDancer"/>
 			</Skill>
+			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="true" set2="false" set3="false" slot="Weapon 1" source="Default Attack">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemPlayerDefaultBow" level="18" nameSpec="Bow Shot" quality="0" skillId="MeleeBowPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="PlayerDefaultBow"/>
+			</Skill>
 			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="false" set2="true" set3="false" slot="Weapon 1 Swap" source="Default Attack">
-				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemPlayerDefault1HSword" level="18" nameSpec="Sword Slash" quality="0" skillId="Melee1HSwordPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="PlayerDefault1HSword"/>
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemPlayerDefaultSwordShield" level="18" nameSpec="Sword Slash" quality="0" skillId="MeleeSwordShieldPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="PlayerDefaultSwordShield"/>
+			</Skill>
+			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="false" set2="true" set3="false" slot="Weapon 2 Swap" source="Default Attack">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemParry" level="18" nameSpec="Parry" quality="0" skillId="ParryPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="Parry"/>
+			</Skill>
+			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="false" set2="false" set3="true" slot="Weapon 1 Set 3" source="Default Attack">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemPlayerDefault1HMace" level="18" nameSpec="Mace Strike" quality="0" skillId="Melee1HMacePlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="PlayerDefault1HMace"/>
 			</Skill>
 		</SkillSet>
 	</Skills>

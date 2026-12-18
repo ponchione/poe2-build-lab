@@ -1236,8 +1236,8 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
     assert_eq!(q_resp.hits.len(), 1);
     assert_eq!(q_resp.hits[0].id, "50042");
     assert_eq!(q_resp.hits[0].name, "Manifold Master");
-    assert_eq!(q_resp.hits[0].coverage_counts.full, 2);
-    assert_eq!(q_resp.hits[0].coverage_counts.none, 2);
+    assert_eq!(q_resp.hits[0].coverage_counts.full, 3);
+    assert_eq!(q_resp.hits[0].coverage_counts.none, 1);
 
     let q_shadow = Command::new(common::poe2lab_bin())
         .args([
@@ -2190,4 +2190,30 @@ fn audit_ingest_prosperos_coin_clean_names_renamed_bases_and_export_index() {
             .map(|g| g.name.as_str()),
         Some("Fireball")
     );
+}
+
+#[test]
+fn variant_nodes_exclude_display_only_option_previews_from_base_coverage() {
+    let db = open_shared_db();
+    for (node_id, option_header) in [("42151", "Maligaro's Perfection"), ("42416", "Far Shot")] {
+        let base_rows = db
+            .entity_coverage("passive", node_id, "")
+            .expect("query base passive coverage");
+        assert!(
+            !base_rows.iter().any(|r| r.line == option_header),
+            "node {node_id} base coverage leaked display-only variant header '{option_header}': {base_rows:?}"
+        );
+        let variant_rows: i64 = db
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM coverage WHERE kind = 'passive' AND id = ?1 AND scope LIKE 'variant:%'",
+                [node_id],
+                |r| r.get(0),
+            )
+            .expect("count variant coverage rows");
+        assert!(
+            variant_rows > 0,
+            "node {node_id} must still record variant-scoped coverage rows"
+        );
+    }
 }

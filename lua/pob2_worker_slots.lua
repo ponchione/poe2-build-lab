@@ -122,4 +122,55 @@ function M.collect_valid_slots_info(build, item, parent_slot_socket_error, worke
 	}
 end
 
+local function first_gem_matches(req_gem, app_gem)
+	if not req_gem or not app_gem then return false end
+	if req_gem.gem_id then
+		local gd = app_gem.gemData
+		return app_gem.gemId == req_gem.gem_id
+			or (gd ~= nil and (gd.gameId == req_gem.gem_id or gd.id == req_gem.gem_id))
+	end
+	if req_gem.skill_id then return app_gem.skillId == req_gem.skill_id end
+	return req_gem.name_spec ~= nil and app_gem.nameSpec == req_gem.name_spec
+end
+
+local function skill_group_sets_match(req_group, sg)
+	for ws = 1, 3 do
+		local k = "set" .. ws
+		if req_group[k] ~= nil and (sg[k] ~= false) ~= req_group[k] then return false end
+	end
+	return true
+end
+
+function M.find_matching_applied_group(req_group, applied_groups, matched_group_indices)
+	local req_first = req_group.gems[1]
+	if req_group.source then
+		local fallback_idx = nil
+		for idx, sg in ipairs(applied_groups) do
+			if not matched_group_indices[idx] and sg.source == req_group.source and sg.slot == req_group.slot then
+				local app_first = sg.gemList and sg.gemList[1]
+				if req_first and req_first.skill_id and app_first and app_first.skillId == req_first.skill_id then
+					return idx, sg
+				end
+				fallback_idx = fallback_idx or idx
+			end
+		end
+		return fallback_idx, fallback_idx and applied_groups[fallback_idx] or nil
+	end
+	local non_src_gem, any_src_set, any_src_gem, non_src_any = nil, nil, nil, nil
+	for idx, sg in ipairs(applied_groups) do
+		if not matched_group_indices[idx] then
+			local no_src = not sg.source or sg.source == ""
+			local gem_ok = first_gem_matches(req_first, sg.gemList and sg.gemList[1])
+			local set_ok = gem_ok and skill_group_sets_match(req_group, sg)
+			if no_src and set_ok then return idx, sg end
+			if no_src and gem_ok then non_src_gem = non_src_gem or idx end
+			if set_ok then any_src_set = any_src_set or idx end
+			if gem_ok then any_src_gem = any_src_gem or idx end
+			if no_src then non_src_any = non_src_any or idx end
+		end
+	end
+	local best = non_src_gem or any_src_set or any_src_gem or non_src_any
+	return best, best and applied_groups[best] or nil
+end
+
 return M

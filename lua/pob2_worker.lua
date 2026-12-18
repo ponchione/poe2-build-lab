@@ -408,6 +408,7 @@ local function collect_passive_coverage(alloc_node_ids)
 				local n = #node.sd
 				for i = 1, n do
 					local me = node.mods[i]
+					if me and me.isVariantName then break end
 					if me and not me.combined then
 						local line_parts = { tostring(node.sd[i]) }
 						local j = i + 1
@@ -1119,46 +1120,8 @@ local function collect_applied_state(requested, coverage_kind, coverage_op)
 	if requested and requested.skill_groups and #requested.skill_groups > 0 then
 		local matched_group_indices = {}
 
-		local function find_matching_applied_group(req_group)
-			if req_group.source then
-				local first_skill_id = req_group.gems[1] and req_group.gems[1].skill_id
-				local fallback_idx = nil
-				for idx, sg in ipairs(applied_groups) do
-					if not matched_group_indices[idx] and sg.source == req_group.source and sg.slot == req_group.slot then
-						local app_first_skill = sg.gemList and sg.gemList[1] and sg.gemList[1].skillId
-						if first_skill_id and app_first_skill == first_skill_id then
-							return idx, sg
-						end
-						if not fallback_idx then
-							fallback_idx = idx
-						end
-					end
-				end
-				if fallback_idx then
-					return fallback_idx, applied_groups[fallback_idx]
-				end
-				return nil, nil
-			else
-				for idx, sg in ipairs(applied_groups) do
-					if not matched_group_indices[idx] and (not sg.source or sg.source == "") then
-						return idx, sg
-					end
-				end
-				local first_skill_id = req_group.gems[1] and req_group.gems[1].skill_id
-				if first_skill_id then
-					for idx, sg in ipairs(applied_groups) do
-						local app_first_skill = sg.gemList and sg.gemList[1] and sg.gemList[1].skillId
-						if not matched_group_indices[idx] and app_first_skill == first_skill_id then
-							return idx, sg
-						end
-					end
-				end
-				return nil, nil
-			end
-		end
-
 		for req_g_idx, req_group in ipairs(requested.skill_groups) do
-			local app_idx, app_group = find_matching_applied_group(req_group)
+			local app_idx, app_group = worker_slots.find_matching_applied_group(req_group, applied_groups, matched_group_indices)
 			if not app_group then
 				skill_mismatches[#skill_mismatches + 1] = s_format(
 					"requested skill group #%d (source=%s, slot=%s, gems=%d) did not survive CalcSetup",

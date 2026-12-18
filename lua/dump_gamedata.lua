@@ -1170,10 +1170,10 @@ local function extract_node_mod_coverage(node)
 	local any_partial = false
 	if node and node.sd and node.mods then
 		inspected_mods = true
-		local i = 1
-		local n = #node.sd
+		local i, n = 1, #node.sd
 		while i <= n do
 			local m = node.mods[i]
+			if m and m.isVariantName then break end
 			if m and not m.combined then
 				local line_parts = { tostring(node.sd[i]) }
 				local j = i + 1

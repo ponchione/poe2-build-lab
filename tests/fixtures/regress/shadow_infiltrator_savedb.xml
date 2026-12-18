@@ -27,6 +27,7 @@
 		<PlayerStat stat="LifePerSecondCost" value="0"/>
 		<PlayerStat stat="LifePercentPerSecondCost" value="0"/>
 		<PlayerStat stat="ESCost" value="0"/>
+		<PlayerStat stat="ESPercentCost" value="0"/>
 		<PlayerStat stat="ESPerSecondCost" value="0"/>
 		<PlayerStat stat="ESPercentPerSecondCost" value="0"/>
 		<PlayerStat stat="WardCost" value="0"/>
@@ -109,8 +110,8 @@
 		<PlayerStat stat="PresenceRadiusMetres" value="4"/>
 		<PlayerStat stat="FullDPS" value="2115.6281574735"/>
 		<PlayerStat stat="FullDotDPS" value="18.984245473542"/>
-		<FullDPSSkill skillPart="" source="" stat="Ice Nova" value="1088.89176"/>
 		<FullDPSSkill skillPart="" source="" stat="Fireball" value="620.125"/>
+		<FullDPSSkill skillPart="" source="" stat="Ice Nova" value="1088.89176"/>
 		<FullDPSSkill skillPart="" source="" stat="Spark" value="387.627152"/>
 		<FullDPSSkill skillPart="" source="Fireball" stat="Best Ignite DPS" value="18.984245473542"/>
 		<PlayerStat stat="PowerCharges" value="0"/>
@@ -182,7 +183,6 @@
 			<Placeholder name="ChillStacks" number="1"/>
 			<Placeholder name="ScorchStacks" number="1"/>
 			<Placeholder name="ShockStacks" number="1"/>
-			<Placeholder name="conditionCorruptingCryStages" number="10"/>
 			<Placeholder name="demonFormStacks" number="10"/>
 			<Placeholder name="enemyArmour" number="8063"/>
 			<Placeholder name="enemyChaosDamage" number="386"/>
