@@ -1,5 +1,83 @@
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+
+/// Selectable PoB2 `statSet` entry for an active skill's primary granted effect
+/// (for example `1: Arrow`, `2: Poison Burst`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillStatSetInfo {
+    pub index: u32,
+    pub label: String,
+}
+
+/// Extracts `(primary_granted_effect_id, selectable_stat_sets)` from an indexed `gem` or `skill`
+/// entity JSON payload in PoB2's 1-based `grantedEffect.statSets` dropdown order.
+pub fn extract_primary_stat_sets(
+    entity_id: &str,
+    entity_json: &JsonValue,
+) -> (Option<String>, Vec<SkillStatSetInfo>) {
+    let primary_ge_id = entity_json
+        .get("granted_effect_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            entity_json
+                .get("granted_effects")
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|ge| {
+                        let is_sup = ge
+                            .get("is_support")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        if is_sup {
+                            None
+                        } else {
+                            ge.get("id")
+                                .and_then(JsonValue::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        }
+                    })
+                })
+        })
+        .or_else(|| {
+            let trimmed = entity_id.trim();
+            (!trimmed.is_empty() && !trimmed.starts_with("Metadata/")).then(|| trimmed.to_string())
+        });
+
+    let mut sets = Vec::new();
+    if let Some(arr) = entity_json.get("stat_sets").and_then(JsonValue::as_array) {
+        for ss in arr {
+            if let Some(ref target_ge) = primary_ge_id
+                && let Some(ss_ge) = ss
+                    .get("granted_effect_id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && ss_ge != target_ge
+            {
+                continue;
+            }
+            let idx = (sets.len() + 1) as u32;
+            let label = ss
+                .get("label")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("Stat Set {idx}"));
+            sets.push(SkillStatSetInfo { index: idx, label });
+        }
+    }
+
+    (primary_ge_id, sets)
+}
+
 /// Exact Rust port of PoB2's `calcLib.doesTypeExpressionMatch` (`Modules/CalcTools.lua:81-105`).
 ///
 /// Evaluates a postfix boolean expression over `SkillType` names with `"OR"`, `"AND"`, and `"NOT"`
@@ -143,5 +221,45 @@ mod tests {
             &skill,
             None,
         ));
+    }
+
+    #[test]
+    fn extract_primary_stat_sets_filters_companion_support_effects() {
+        let pba = serde_json::json!({
+            "granted_effect_id": "PoisonBurstArrowPlayer",
+            "stat_sets": [
+                {"label": "Arrow", "granted_effect_id": "PoisonBurstArrowPlayer"},
+                {"label": "Poison Burst", "granted_effect_id": "PoisonBurstArrowPlayer"}
+            ]
+        });
+        let (ge, sets) =
+            extract_primary_stat_sets("Metadata/Items/Gem/SkillGemPoisonBurstArrow", &pba);
+        assert_eq!(ge.as_deref(), Some("PoisonBurstArrowPlayer"));
+        assert_eq!(
+            sets,
+            vec![
+                SkillStatSetInfo {
+                    index: 1,
+                    label: "Arrow".to_string()
+                },
+                SkillStatSetInfo {
+                    index: 2,
+                    label: "Poison Burst".to_string()
+                },
+            ]
+        );
+
+        let meta = serde_json::json!({
+            "granted_effect_id": "MetaCastOnCritPlayer",
+            "stat_sets": [
+                {"label": "Cast on Critical", "granted_effect_id": "MetaCastOnCritPlayer"},
+                {"label": "SupportMetaCastOnCritPlayer", "granted_effect_id": "SupportMetaCastOnCritPlayer"}
+            ]
+        });
+        let (meta_ge, meta_sets) =
+            extract_primary_stat_sets("Metadata/Items/Gems/SkillGemCastOnCritical", &meta);
+        assert_eq!(meta_ge.as_deref(), Some("MetaCastOnCritPlayer"));
+        assert_eq!(meta_sets.len(), 1);
+        assert_eq!(meta_sets[0].label, "Cast on Critical");
     }
 }

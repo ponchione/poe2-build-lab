@@ -27,6 +27,7 @@ mod services;
 mod solve;
 mod stages;
 mod supports_eval;
+mod supports_meta;
 mod types;
 
 pub use allocation_order::build_leveling_allocation_order;

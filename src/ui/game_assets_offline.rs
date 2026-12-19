@@ -92,6 +92,14 @@ fn collect_overview_keys(
             }
         }
     }
+    for grp in &ov.skill_roadmap.active_groups {
+        gem_keys.insert(norm(&grp.active_id));
+        gem_keys.insert(norm(&grp.active_name));
+        for sup in &grp.supports {
+            gem_keys.insert(norm(&sup.id));
+            gem_keys.insert(norm(&sup.name));
+        }
+    }
     for entry in &ov.skill_roadmap.rank_order {
         gem_keys.insert(norm(&entry.name));
         gem_keys.insert(norm(&entry.gem_id));

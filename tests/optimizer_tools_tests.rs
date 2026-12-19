@@ -1617,3 +1617,158 @@ Mirrored
             .any(|l| l.contains("Nonexistent Probe Stat"))
     );
 }
+
+#[test]
+fn support_ranker_excludes_tier0_and_legacy_in_act1_and_supports_stat_set_selection() {
+    let db = common::open_db();
+    let keys = common::shared_keys();
+    let milestones = common::shared_milestones();
+
+    let spec = poe2lab::buildspec::BuildSpec::from_toml_str(
+        r#"
+[meta]
+milestone = "act1"
+
+[character]
+class = "Ranger"
+level = 16
+main_socket_group = 1
+weapon_set = 1
+
+[[skills]]
+role = "clear_primary"
+enabled = true
+sets = [1]
+full_dps = true
+label = "Poisonburst Arrow"
+main_active_skill = 1
+
+[[skills.gems]]
+id = "Metadata/Items/Gem/SkillGemPoisonBurstArrow"
+level = 5
+quality = 0
+enabled = true
+
+[[skills.gems]]
+id = "Metadata/Items/Gems/SupportGemFireInfusion"
+level = 1
+quality = 0
+enabled = true
+
+[[skills.gems]]
+id = "Metadata/Items/Gems/SupportGemMartialTempo"
+level = 1
+quality = 0
+enabled = true
+
+[[items]]
+key = "bow-act1"
+slot = "Weapon 1"
+raw = """
+Rarity: MAGIC
+Recurve Bow
+LevelReq: 16
+Implicits: 0
+45% increased Physical Damage
+Adds 4 to 8 Physical Damage
+"""
+"#,
+    )
+    .expect("parse Act 1 Poisonburst Arrow test spec");
+
+    let mut sup = common::shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let arrow_opts = SupportRankOptions {
+        milestone: Some("act1".to_string()),
+        group_index: 1,
+        replace_gem_index: Some(2),
+        stat_set: Some(1),
+        top_n: 0,
+        ..Default::default()
+    };
+    let arrow_rep = rank_supports(&mut sup, &db, keys, milestones, &spec, &arrow_opts)
+        .expect("rank Act 1 Arrow supports");
+    assert_eq!(arrow_rep.active_stat_set_index, 1);
+    assert_eq!(arrow_rep.active_stat_set_label.as_deref(), Some("Arrow"));
+    let labels: Vec<&str> = arrow_rep
+        .available_stat_sets
+        .iter()
+        .map(|s| s.label.as_str())
+        .collect();
+    assert_eq!(labels, vec!["Arrow", "Poison Burst"]);
+
+    for forbidden in [
+        "Bleed I",
+        "Bleed II",
+        "Bleed III",
+        "Poison I",
+        "Poison II",
+        "Poison III",
+        "Ballistics",
+        "Fire Penetration II",
+        "Overextend",
+    ] {
+        assert!(
+            !arrow_rep.rankings.iter().any(|r| r.name == forbidden),
+            "Act 1 support rankings must exclude Tier-0/legacy support '{forbidden}'"
+        );
+    }
+    let arrow_brutality = arrow_rep
+        .rankings
+        .iter()
+        .find(|r| r.name == "Brutality I")
+        .expect("Brutality I evaluated in Act 1");
+    assert!(
+        arrow_brutality.combined_dps.delta > 0.0,
+        "Brutality I must beat Fire Attunement on Act 1 Arrow hit, got delta={}",
+        arrow_brutality.combined_dps.delta
+    );
+
+    let burst_opts = SupportRankOptions {
+        milestone: Some("act1".to_string()),
+        group_index: 1,
+        replace_gem_index: Some(2),
+        stat_set: Some(2),
+        top_n: 0,
+        ..Default::default()
+    };
+    let burst_rep = rank_supports(&mut sup, &db, keys, milestones, &spec, &burst_opts)
+        .expect("rank Act 1 Poison Burst supports");
+    assert_eq!(burst_rep.active_stat_set_index, 2);
+    assert_eq!(
+        burst_rep.active_stat_set_label.as_deref(),
+        Some("Poison Burst")
+    );
+    let burst_escalating = burst_rep
+        .rankings
+        .iter()
+        .find(|r| r.name == "Escalating Poison")
+        .expect("Escalating Poison evaluated on Poison Burst");
+    let burst_brutality = burst_rep
+        .rankings
+        .iter()
+        .find(|r| r.name == "Brutality I")
+        .expect("Brutality I evaluated on Poison Burst");
+    assert!(
+        burst_escalating.combined_dps.delta > 0.0,
+        "Escalating Poison must boost Poison Burst DPS, got delta={}",
+        burst_escalating.combined_dps.delta
+    );
+    assert!(
+        burst_brutality.combined_dps.delta > 0.0,
+        "Brutality I must beat Fire Attunement on Poison Burst DPS, got delta={}",
+        burst_brutality.combined_dps.delta
+    );
+
+    let bad_opts = SupportRankOptions {
+        milestone: Some("act1".to_string()),
+        group_index: 1,
+        stat_set: Some(9),
+        ..Default::default()
+    };
+    let err = rank_supports(&mut sup, &db, keys, milestones, &spec, &bad_opts)
+        .expect_err("out-of-range stat_set must fail");
+    assert!(err.to_string().contains("out of range"));
+}

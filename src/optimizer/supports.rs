@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::buildspec::{BuildSpec, SkillGroup, buildspec_to_xml};
 use crate::copilot::MetricDelta;
-use crate::db::{CoverageOverallStatus, IndexDb, matches_support_type_rules};
+use crate::db::{CoverageOverallStatus, IndexDb, SkillStatSetInfo, matches_support_type_rules};
 use crate::guardrails::{
     MilestonesFile, OutputKeyRegistry, apply_default_ranged_enemy_distance_for_group,
 };
@@ -19,7 +18,11 @@ use super::output_proj::SUPPORT_OUTPUT_KEYS;
 use super::supports_eval::{
     SupportEvalContext, SupportMetrics, evaluate_support_candidates_two_pass,
 };
+use super::supports_meta::{
+    apply_group_stat_set_override, extract_string_array, resolve_skill_entity_json,
+};
 
+pub use super::supports_meta::is_conditional_support_text;
 pub use crate::db::does_type_expression_match;
 
 /// Primary DPS metric used to rank candidate support gems (§6.10).
@@ -47,6 +50,9 @@ pub struct SupportRankOptions {
     /// Optional 1-based gem index inside the target socket group to replace.
     /// `None` appends a new support gem to the end of the socket group.
     pub replace_gem_index: Option<usize>,
+    /// Optional 1-based `statSet` index override for the primary active skill in the target group
+    /// (e.g. `1` = Arrow, `2` = Poison Burst). `None` preserves the spec's existing selection.
+    pub stat_set: Option<u32>,
     /// Optional weapon set (`1..=3`); defaults to the socket group's first active weapon set.
     pub weapon_set: Option<u8>,
     /// Primary ranking metric (default: `CombinedDps`).
@@ -78,6 +84,7 @@ impl Default for SupportRankOptions {
             milestone: None,
             group_index: 1,
             replace_gem_index: None,
+            stat_set: None,
             weapon_set: None,
             metric: SupportRankMetric::CombinedDps,
             top_n: 25,
@@ -112,6 +119,10 @@ pub struct SupportCandidate {
     pub is_trigger: bool,
     #[serde(default)]
     pub is_lineage: bool,
+    #[serde(default)]
+    pub is_legacy: bool,
+    #[serde(default)]
+    pub is_hidden: bool,
     pub conditional_padding: bool,
     pub conditional_lines: Vec<String>,
     pub coverage_status: CoverageOverallStatus,
@@ -186,6 +197,11 @@ pub struct SupportRankReport {
     pub active_skill_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_gem_index: Option<usize>,
+    pub active_stat_set_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_stat_set_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_stat_sets: Vec<SkillStatSetInfo>,
     pub weapon_set: u8,
     pub metric: SupportRankMetric,
     pub total_supports_in_db: usize,
@@ -597,7 +613,11 @@ pub fn rank_supports(
             }
             let allowed = match filter_ids.as_ref() {
                 Some(a) => a.contains(c.gem_id.as_str()),
-                None => act_filter.allows_support_tier(c.tier, c.is_lineage),
+                None => {
+                    !c.is_legacy
+                        && !c.is_hidden
+                        && act_filter.allows_support_tier(c.tier, c.is_lineage)
+                }
             };
             if !allowed || (opts.exclude_conditional && c.conditional_padding) {
                 return false;
@@ -611,6 +631,11 @@ pub fn rank_supports(
         .collect();
 
     let mut eval_spec = spec.clone();
+    let resolved_stat_set = apply_group_stat_set_override(
+        db,
+        &mut eval_spec.skills[opts.group_index - 1],
+        opts.stat_set,
+    )?;
     apply_default_ranged_enemy_distance_for_group(&mut eval_spec, group, db)?;
     eval_spec.character.weapon_set = weapon_set;
     eval_spec.character.main_socket_group = opts.group_index as u32;
@@ -680,6 +705,9 @@ pub fn rank_supports(
         group_label: group.label.clone(),
         active_skill_ids: scan.active_skill_ids,
         replace_gem_index: opts.replace_gem_index,
+        active_stat_set_index: resolved_stat_set.active_stat_set_index,
+        active_stat_set_label: resolved_stat_set.active_stat_set_label,
+        available_stat_sets: resolved_stat_set.available_stat_sets,
         weapon_set,
         metric: opts.metric,
         total_supports_in_db: scan.total_supports_in_db,
@@ -694,152 +722,6 @@ pub fn rank_supports(
         baseline_mana_per_second_cost: base_snap.mana_per_second_cost,
         rankings,
     })
-}
-
-fn resolve_skill_entity_json(db: &IndexDb, skill_id: &str) -> Result<Option<JsonValue>> {
-    if let Some(skill_row) = db.get_entity("skill", skill_id, "")? {
-        return Ok(Some(skill_row.json));
-    }
-    let raw: Option<String> = db
-        .connection()
-        .query_row(
-            "SELECT json FROM entities WHERE kind = 'gem' AND scope = '' \
-             AND (json_extract(json, '$.granted_effect_id') = ?1 \
-                  OR EXISTS (SELECT 1 FROM json_each(json, '$.granted_effects') WHERE json_extract(value, '$.id') = ?1)) \
-             ORDER BY CASE WHEN json_extract(json, '$.granted_effect_id') = ?1 THEN 0 ELSE 1 END, id ASC LIMIT 1",
-            params![skill_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    raw.map(|s| {
-        serde_json::from_str(&s)
-            .with_context(|| format!("invalid JSON payload for gem matching '{skill_id}'"))
-    })
-    .transpose()
-}
-
-pub(crate) fn extract_gem_families(val: Option<&JsonValue>) -> Vec<String> {
-    match val {
-        Some(JsonValue::String(s)) => s
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(ToString::to_string)
-            .collect(),
-        Some(JsonValue::Array(arr)) => arr
-            .iter()
-            .filter_map(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(ToString::to_string)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-pub(crate) fn extract_string_array(val: Option<&JsonValue>) -> Vec<String> {
-    val.and_then(JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(JsonValue::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn collect_support_conditional_lines(
-    obj: &serde_json::Map<String, JsonValue>,
-    description: &str,
-) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let mut push_if_conditional = |raw: &str| {
-        let clean = raw.replace('\n', " ").trim().to_string();
-        if !clean.is_empty()
-            && is_conditional_support_text(&clean)
-            && !lines.iter().any(|existing| existing == &clean)
-        {
-            lines.push(clean);
-        }
-    };
-
-    if !description.is_empty() {
-        push_if_conditional(description);
-    }
-
-    if let Some(cov) = obj.get("coverage_lines").and_then(JsonValue::as_array) {
-        for item in cov {
-            if let Some(line) = item.get("line").and_then(JsonValue::as_str) {
-                push_if_conditional(line);
-            }
-        }
-    }
-
-    if let Some(stat_sets) = obj.get("stat_sets").and_then(JsonValue::as_array) {
-        for ss in stat_sets {
-            if let Some(desc_lines) = ss.get("described_lines").and_then(JsonValue::as_array) {
-                for line in desc_lines.iter().filter_map(JsonValue::as_str) {
-                    push_if_conditional(line);
-                }
-            }
-        }
-    }
-
-    lines
-}
-
-/// Detects conditional-padding clauses in support gem stat text / descriptions (mirroring
-/// Pass 2's conditional review plus PoE 2 charge/ailment/enemy-state conditions).
-pub fn is_conditional_support_text(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "if you",
-        "if you've",
-        "while ",
-        "when you",
-        "recently",
-        "on low life",
-        "on full life",
-        "against enemies",
-        "against targets",
-        "against rare",
-        "against unique",
-        "against ignited",
-        "against chilled",
-        "against frozen",
-        "against shocked",
-        "against bleeding",
-        "against poisoned",
-        "against blinded",
-        "against stunned",
-        "heavy stunned",
-        "on hit",
-        "on kill",
-        "on critical",
-        "while stationary",
-        "while moving",
-        "while surrounded",
-        "in your presence",
-        "after spending",
-        "if your hits",
-        "consume a",
-        "consumes",
-        "if enemy",
-        "if target",
-        "if the target",
-        "while you have",
-        "combo",
-        "glory",
-        "rage",
-        "infusion",
-        "parried",
-        "armour broken",
-        "fully broken",
-        "pinned",
-        "electrocute",
-        "culling strike",
-    ];
-    PATTERNS.iter().any(|pat| lower.contains(pat))
 }
 
 #[cfg(test)]

@@ -14,8 +14,9 @@ use crate::db::{
 };
 
 use super::anoint::AnointCandidate;
-use super::supports::{
-    SupportCandidate, collect_support_conditional_lines, extract_gem_families, extract_string_array,
+use super::supports::SupportCandidate;
+use super::supports_meta::{
+    collect_support_conditional_lines, extract_gem_families, extract_string_array,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +185,14 @@ fn load_all_supports_uncached(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
                 .get("is_lineage")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
+        let is_legacy = obj
+            .get("legacy")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let is_hidden = obj
+            .get("hidden")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         let description = obj
             .get("description")
             .and_then(JsonValue::as_str)
@@ -218,6 +227,8 @@ fn load_all_supports_uncached(db: &IndexDb) -> Result<Vec<SupportCandidate>> {
             support_gems_only,
             is_trigger,
             is_lineage,
+            is_legacy,
+            is_hidden,
             conditional_padding,
             conditional_lines,
             coverage_status,

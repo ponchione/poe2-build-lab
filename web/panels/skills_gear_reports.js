@@ -62,28 +62,99 @@ export function renderItemEvalResultHtml(itemEvalResult, { itemDraftText = '', i
   `;
 }
 
-export function renderSupportReportHtml(supportReport, currentOverview) {
+export function renderSupportRankToolbarHtml({
+  groupOptions = [],
+  selectedGroupIndex = 1,
+  statSets = [],
+  effectiveStatSet = 1,
+  groupSupports = [],
+  selectedReplaceGemIndex = null,
+  disabledAttr = '',
+  loadingAction = null,
+} = {}) {
+  if (!groupOptions.length) return '';
+  return `
+    <select class="select select-sm" data-support-group-select aria-label="Socket group for support ranking">
+      ${groupOptions.map((opt) => `<option value="${opt.group_index}" ${opt.group_index === selectedGroupIndex ? 'selected' : ''}>#${opt.group_index} ${escapeHtml(opt.label)}</option>`).join('')}
+    </select>
+    ${statSets.length > 1 ? `
+      <select class="select select-sm" data-support-stat-set-select aria-label="Skill stat set for support ranking">
+        ${statSets.map((ss) => `<option value="${ss.index}" ${ss.index === effectiveStatSet ? 'selected' : ''}>${escapeHtml(ss.label)}</option>`).join('')}
+      </select>
+    ` : ''}
+    ${groupSupports.length ? `
+      <select class="select select-sm" data-support-slot-select aria-label="Support ranking slot mode">
+        <option value="" ${!selectedReplaceGemIndex ? 'selected' : ''}>+ Add support</option>
+        ${groupSupports.map((s) => `<option value="${s.gem_index}" ${Number(selectedReplaceGemIndex) === Number(s.gem_index) ? 'selected' : ''}>Replace: ${escapeHtml(s.name)}</option>`).join('')}
+      </select>
+    ` : ''}
+    <button type="button" class="btn btn-sm btn-primary" data-action="rank-supports" ${disabledAttr} ${loadingAction === 'supports' ? 'disabled' : ''}>
+      ${loadingAction === 'supports' ? 'Ranking...' : 'Rank Supports'}
+    </button>
+  `;
+}
+
+export function renderSupportReportHtml(supportReport, currentOverview, { instanceId = 1 } = {}) {
   if (!supportReport) return '';
   const rows = supportReport.rankings || [];
   const ms = supportReport.milestone || currentOverview?.milestone || 'endgame';
   const meta = getMilestoneMeta(ms);
   const tierBadge = meta.allowLineage ? 'All Tiers' : `Supports ≤ T${meta.maxSupportTier}`;
+  const headingId = `support-rankings-head-${instanceId}`;
+  const activeGroups = currentOverview?.skill_roadmap?.active_groups || [];
+  const grp = activeGroups.find((g) => g.group_index === supportReport.group_index);
+  const replacedSup =
+    supportReport.replace_gem_index && grp
+      ? (grp.supports || []).find(
+          (s) => Number(s.gem_index) === Number(supportReport.replace_gem_index)
+        )
+      : null;
+  const statSetLabel = supportReport.active_stat_set_label || '';
+  const availableSets = Array.isArray(supportReport.available_stat_sets)
+    ? supportReport.available_stat_sets
+    : [];
+  const otherSets = availableSets.filter(
+    (s) => Number(s.index) !== Number(supportReport.active_stat_set_index || 1)
+  );
+  const modeLabel = replacedSup
+    ? `Replacing ${replacedSup.name}`
+    : supportReport.replace_gem_index
+      ? `Replacing #${supportReport.replace_gem_index}`
+      : 'Add Support';
+  const titleParts = [supportReport.group_label || grp?.active_name || 'Active'];
+  if (statSetLabel && availableSets.length > 1) titleParts.push(statSetLabel);
+  const dpsColLabel = supportReport.metric === 'full_dps' ? 'Full DPS Δ' : 'Comb DPS Δ';
+
   return `
     <div class="card">
       <div class="card-header-row">
-        <h3 class="subhead">Support Rankings · Group #${supportReport.group_index} (${escapeHtml(supportReport.group_label || 'Active')})</h3>
+        <div>
+          <h3 id="${headingId}" class="subhead">Support Rankings · Group #${supportReport.group_index} (${escapeHtml(titleParts.join(' · '))})</h3>
+          <div class="muted small-code">
+            ${escapeHtml(modeLabel)}${otherSets.length ? ` · Other stat sets: ${escapeHtml(otherSets.map((s) => s.label).join(', '))}` : ''}
+          </div>
+        </div>
         <span class="inline-join"><span class="badge badge-info">${escapeHtml(MILESTONE_LABELS[ms] || ms)} · ${tierBadge}</span><span class="muted mono">${supportReport.evaluated_count}/${supportReport.compatible_count}</span></span>
       </div>
-      <div class="table-wrap">
+      <div class="table-wrap" tabindex="0" role="region" aria-labelledby="${headingId}">
         <table class="data-table">
           <thead>
-            <tr><th scope="col">#</th><th scope="col">Support</th><th scope="col">Full DPS Δ</th><th scope="col">Spirit</th><th scope="col">Mana/s</th><th scope="col">Flags</th></tr>
+            <tr><th scope="col">#</th><th scope="col">Support</th><th scope="col">${dpsColLabel}</th><th scope="col">Spirit</th><th scope="col">Mana/s</th><th scope="col">Flags</th></tr>
           </thead>
           <tbody>
             ${rows
               .map((r) => {
                 const cov = formatVerdictBadge(r.coverage_status || 'full');
-                const d = r.full_dps || r.combined_dps || {};
+                const d =
+                  (supportReport.metric === 'full_dps' ? r.full_dps : r.combined_dps) ||
+                  r.full_dps ||
+                  r.combined_dps ||
+                  {};
+                const isEquipped = Boolean(
+                  replacedSup &&
+                    (r.gem_id === replacedSup.id ||
+                      String(r.name || '').toLowerCase() === String(replacedSup.name || '').toLowerCase())
+                );
                 return `
                   <tr>
                     <td class="mono">${r.rank}</td>
@@ -92,6 +163,7 @@ export function renderSupportReportHtml(supportReport, currentOverview) {
                         ${renderGemIconHtml({ id: r.gem_id || r.id || '', name: r.name }, { isSupport: true, size: 'xs' })}
                         <strong>${escapeHtml(r.name)}</strong>
                         <span class="badge badge-${cov.tone}">${cov.text}</span>
+                        ${isEquipped ? `<span class="badge badge-gold">EQUIPPED</span>` : ''}
                       </span>
                     </td>
                     <td class="mono ${(d.delta || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${formatSignedDelta(d.delta, d.pct)}</td>

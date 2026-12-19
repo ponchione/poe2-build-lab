@@ -3,9 +3,10 @@ use std::collections::{BTreeSet, HashMap};
 use serde::Serialize;
 
 use crate::buildspec::{BuildSpec, GemSpec, SkillGroup};
-use crate::db::IndexDb;
+use crate::db::{IndexDb, SkillStatSetInfo};
 
 use super::skill_roadmap_index::load_or_cache_gem_meta_index;
+use super::skill_roadmap_stage::SkillRoadmapActiveGroup;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SkillRoadmapRankEntry {
@@ -67,6 +68,8 @@ pub struct SkillRoadmapView {
     pub jeweller_order: Vec<String>,
     pub quality_order: Vec<String>,
     pub group_options: Vec<SkillRoadmapGroupOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_groups: Vec<SkillRoadmapActiveGroup>,
     pub acts: Vec<SkillRoadmapAct>,
 }
 
@@ -75,11 +78,15 @@ pub(crate) struct GemMeta {
     pub(crate) canonical_id: String,
     pub(crate) name: String,
     pub(crate) is_support: bool,
+    pub(crate) is_lineage: bool,
     pub(crate) attr: String,
     pub(crate) tier: u32,
+    pub(crate) raw_tier: Option<f64>,
     pub(crate) spirit_cost: u32,
     pub(crate) is_spirit: bool,
     pub(crate) gem_family: Option<String>,
+    pub(crate) primary_ge_id: Option<String>,
+    pub(crate) stat_sets: Vec<SkillStatSetInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -194,11 +201,15 @@ pub(crate) fn lookup_gem_meta(
             canonical_id: key.clone(),
             name: explicit_name.unwrap_or_else(|| prettify_gem_id(&key)),
             is_support: lower.contains("supportgem") || lower.ends_with("support"),
+            is_lineage: false,
             attr: "neutral".to_string(),
             tier: 0,
+            raw_tier: None,
             spirit_cost: 0,
             is_spirit: false,
             gem_family: None,
+            primary_ge_id: None,
+            stat_sets: Vec::new(),
         }
     };
 

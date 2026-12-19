@@ -14,13 +14,15 @@ use super::skill_roadmap_meta::{
     pick_primary_active_gem, resolve_group,
 };
 use super::skill_roadmap_stage::{
-    StageCtx, build_current_group_lookup, build_group_options, resolve_milestone_raw_skills,
+    StageCtx, build_active_groups, build_current_group_lookup, build_group_options,
+    resolve_milestone_raw_skills,
 };
 
 pub use super::skill_roadmap_meta::{
     SkillRoadmapAct, SkillRoadmapGroupOption, SkillRoadmapRankEntry, SkillRoadmapStep,
     SkillRoadmapView,
 };
+pub use super::skill_roadmap_stage::{SkillRoadmapActiveGroup, SkillRoadmapActiveSupport};
 
 /// Build the milestone-by-milestone Skill Gem Roadmap for the workbench UI.
 pub fn build_skill_roadmap_sync(
@@ -61,6 +63,7 @@ pub fn build_skill_roadmap_sync(
         .map(|s| build_live_index(s, &db, &mut meta_cache));
     let current_lookup = build_current_group_lookup(loaded_spec, &db, &mut meta_cache);
     let group_options = build_group_options(loaded_spec, &db, &mut meta_cache);
+    let active_groups = build_active_groups(loaded_spec, &db, &mut meta_cache);
 
     let mut stage_groups: Vec<(String, &MilestoneProfile, Vec<ResolvedGroup>)> =
         Vec::with_capacity(milestone_names.len());
@@ -131,6 +134,7 @@ pub fn build_skill_roadmap_sync(
         jeweller_order,
         quality_order,
         group_options,
+        active_groups,
         acts,
     })
 }
@@ -351,14 +355,30 @@ gems = [
         fs::write(dir.path().join("spec.act1.toml"), act1_override).unwrap();
         fs::write(dir.path().join("live.toml"), live_toml).unwrap();
 
-        let loaded = BuildSpec::from_toml_str(act6_toml).unwrap();
-        let view =
-            build_skill_roadmap_sync(dir.path(), &loaded, "act1", 15, &res).expect("build roadmap");
+        let act1_loaded = BuildSpec::from_toml_str(&format!(
+            "[character]\nclass = \"Ranger\"\nlevel = 16\n{act1_override}"
+        ))
+        .unwrap();
+        let view = build_skill_roadmap_sync(dir.path(), &act1_loaded, "act1", 15, &res)
+            .expect("build roadmap");
 
         assert!(view.has_live_spec);
         assert_eq!(view.rank_order[0].name, "Poisonburst Arrow");
         assert_eq!(view.rank_order[1].name, "Attrition");
         assert_eq!(view.jeweller_order, vec!["Poisonburst Arrow 3L"]);
+        assert_eq!(view.active_groups[0].active_name, "Poisonburst Arrow");
+        let active_sup_names: Vec<&str> = view.active_groups[0]
+            .supports
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(active_sup_names, vec!["Fire Attunement", "Rapid Attacks I"]);
+        let stat_set_labels: Vec<&str> = view.active_groups[0]
+            .stat_sets
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect();
+        assert_eq!(stat_set_labels, vec!["Arrow", "Poison Burst"]);
 
         let milestones: Vec<&str> = view.acts.iter().map(|a| a.milestone.as_str()).collect();
         assert_eq!(milestones, vec!["act1", "act3", "act4", "act5"]);
@@ -400,6 +420,7 @@ gems = [
 ]
 "#;
         fs::write(dir.path().join("live.toml"), live_act5_pob_ids).unwrap();
+        let loaded = BuildSpec::from_toml_str(act6_toml).unwrap();
         let view_act5 =
             build_skill_roadmap_sync(dir.path(), &loaded, "act5", 60, &res).expect("act5 roadmap");
         assert!(view_act5.acts[0].steps[0].live_done);

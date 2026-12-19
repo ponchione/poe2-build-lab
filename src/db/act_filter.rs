@@ -26,6 +26,10 @@ struct LeanActFilterJson<'a> {
     #[serde(default)]
     is_lineage: Option<bool>,
     #[serde(default)]
+    legacy: Option<bool>,
+    #[serde(default)]
+    hidden: Option<bool>,
+    #[serde(default)]
     level_1: Option<LeanLevelReq>,
     #[serde(default)]
     req: Option<LeanBaseReq>,
@@ -58,11 +62,20 @@ pub struct ActFilter {
 impl ActFilter {
     /// Returns true if a support gem with the given `tier` and `is_lineage` flag is available in this act.
     pub fn allows_support_tier(&self, tier: Option<f64>, is_lineage: bool) -> bool {
-        if is_lineage && !self.allow_lineage_supports {
-            return false;
+        if is_lineage {
+            return self.allow_lineage_supports;
         }
-        let rounded = tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
-        rounded == 0 || rounded <= self.max_support_tier
+        match tier {
+            None => true,
+            Some(t) => {
+                let rounded = t.round().max(0.0) as u32;
+                if rounded == 0 {
+                    self.allow_lineage_supports
+                } else {
+                    rounded <= self.max_support_tier
+                }
+            }
+        }
     }
 
     /// Returns true if an indexed entity row `(kind, json)` is available by this act split.
@@ -117,7 +130,10 @@ impl ActFilter {
                     <= u64::from(self.max_level)
             }
             "support" => {
-                if !self.allows_support_tier(val.tier, val.is_lineage.unwrap_or(false)) {
+                if val.legacy.unwrap_or(false)
+                    || val.hidden.unwrap_or(false)
+                    || !self.allows_support_tier(val.tier, val.is_lineage.unwrap_or(false))
+                {
                     return false;
                 }
                 val.level_1.and_then(|l| l.level_requirement).unwrap_or(0)
@@ -177,6 +193,17 @@ impl ActFilter {
     }
 
     fn allows_support(&self, json: &JsonValue) -> bool {
+        let is_legacy = json
+            .get("legacy")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let is_hidden = json
+            .get("hidden")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        if is_legacy || is_hidden {
+            return false;
+        }
         let is_lineage = json
             .get("is_lineage")
             .and_then(JsonValue::as_bool)
@@ -323,6 +350,34 @@ mod tests {
         assert!(af.allows_entity("support", &json!({"tier": 1.0, "is_lineage": false}), None));
         assert!(!af.allows_entity("support", &json!({"tier": 3.0, "is_lineage": false}), None));
         assert!(!af.allows_entity("support", &json!({"tier": 0.0, "is_lineage": true}), None));
+        assert!(!af.allows_entity("support", &json!({"tier": 0.0, "is_lineage": false}), None));
+        assert!(!af.allows_entity(
+            "support",
+            &json!({"tier": 1.0, "is_lineage": false, "legacy": true}),
+            None
+        ));
+
+        let endgame = ActFilter {
+            milestone: "endgame".to_string(),
+            act: 6,
+            max_level: 92,
+            max_gem_level: 20,
+            max_support_tier: 99,
+            allow_lineage_supports: true,
+            allow_ascendancy: true,
+        };
+        assert!(endgame.allows_entity("support", &json!({"tier": 0.0, "is_lineage": true}), None));
+        assert!(endgame.allows_entity("support", &json!({"tier": 0.0, "is_lineage": false}), None));
+        assert!(!endgame.allows_entity(
+            "support",
+            &json!({"tier": 0.0, "is_lineage": false, "legacy": true}),
+            None
+        ));
+        assert!(!endgame.allows_entity(
+            "support",
+            &json!({"tier": 1.0, "is_lineage": false, "hidden": true}),
+            None
+        ));
 
         assert!(af.allows_entity(
             "unique",

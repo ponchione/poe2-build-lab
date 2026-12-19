@@ -270,6 +270,10 @@ pub struct SupportsArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub replace_gem: Option<u32>,
 
+    /// Optional 1-based stat set index for multi-part active skills (e.g. 1=Arrow, 2=Poison Burst)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub stat_set: Option<u32>,
+
     /// Milestone checkpoint context (act1..act6, early-maps, endgame)
     #[arg(long)]
     pub milestone: Option<String>,
@@ -490,14 +494,12 @@ pub fn run_supports_cli(
         milestone: args.milestone.or(target.default_milestone),
         group_index: args.group as usize,
         replace_gem_index: args.replace_gem.map(|v| v as usize),
+        stat_set: args.stat_set,
         weapon_set: args.weapon_set,
         metric: args.metric.into(),
         top_n: args.top,
-        candidate_support_ids: if args.candidate_supports.is_empty() {
-            None
-        } else {
-            Some(args.candidate_supports)
-        },
+        candidate_support_ids: (!args.candidate_supports.is_empty())
+            .then_some(args.candidate_supports),
         skip_same_family: !args.include_same_family,
         exclude_conditional: args.exclude_conditional,
         exclude_unverified_coverage: args.exclude_unverified,
@@ -554,9 +556,9 @@ pub fn run_sensitivity_cli(
     Ok(ExitCode::SUCCESS)
 }
 
-// ---------------------------------------------------------------------------
-// Pretty printers
-// ---------------------------------------------------------------------------
+fn short_rev(s: &str) -> &str {
+    &s[..s.len().min(12)]
+}
 
 fn print_solve_tree_pretty(r: &SolveTreeReport) {
     let badge = if r.aborted_reason.is_some() {
@@ -573,8 +575,8 @@ fn print_solve_tree_pretty(r: &SolveTreeReport) {
     println!("  input:      {} ({})", r.input, r.input_format.as_str());
     println!(
         "  upstream:   pob2={} skilltree={}",
-        &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
-        &r.upstream.skilltree_rev[..r.upstream.skilltree_rev.len().min(12)]
+        short_rev(&r.upstream.pob2_rev),
+        short_rev(&r.upstream.skilltree_rev)
     );
     if let Some(reason) = &r.aborted_reason {
         println!("  ABORTED:    {reason}");
@@ -629,21 +631,22 @@ fn print_solve_tree_pretty(r: &SolveTreeReport) {
             ws.active_weapon_sets
         );
     }
+    let b = &r.tree_legality.budget;
+    let legal = if r.tree_legality.legal {
+        "LEGAL"
+    } else {
+        "ILLEGAL"
+    };
     println!(
-        "  tree:       {} (total={}/{}, set0={}, ws1={}, ws2={}, ws3={}, asc={}/{})",
-        if r.tree_legality.legal {
-            "LEGAL"
-        } else {
-            "ILLEGAL"
-        },
-        r.tree_legality.budget.total_points_used,
-        r.tree_legality.budget.total_points_cap,
-        r.tree_legality.budget.main_set0_used,
-        r.tree_legality.budget.weapon_set_1_used,
-        r.tree_legality.budget.weapon_set_2_used,
-        r.tree_legality.budget.weapon_set_3_used,
-        r.tree_legality.budget.ascendancy_points_used,
-        r.tree_legality.budget.ascendancy_points_cap
+        "  tree:       {legal} (total={}/{}, set0={}, ws1={}, ws2={}, ws3={}, asc={}/{})",
+        b.total_points_used,
+        b.total_points_cap,
+        b.main_set0_used,
+        b.weapon_set_1_used,
+        b.weapon_set_2_used,
+        b.weapon_set_3_used,
+        b.ascendancy_points_used,
+        b.ascendancy_points_cap
     );
     if let Some(path) = &r.written_spec_path {
         println!("  written:    {path}");
@@ -760,32 +763,22 @@ fn print_optimize_pretty(r: &OptimizeReport) {
             obj.clear_dps_floor_met,
             obj.beats_backbone
         );
+        let pf = |ok: bool| if ok { "PASS" } else { "FAIL" };
+        let b = &r.tree_legality.budget;
+        let legal = if r.tree_legality.legal {
+            "LEGAL"
+        } else {
+            "ILLEGAL"
+        };
         println!(
-            "  audit:      full={} (target={}, starter={}) | tree={} (total={}/{}, asc={}/{})",
-            if obj.passed_full_audit {
-                "PASS"
-            } else {
-                "FAIL"
-            },
-            if obj.passed_target_audit {
-                "PASS"
-            } else {
-                "FAIL"
-            },
-            if obj.passed_starter_audit {
-                "PASS"
-            } else {
-                "FAIL"
-            },
-            if r.tree_legality.legal {
-                "LEGAL"
-            } else {
-                "ILLEGAL"
-            },
-            r.tree_legality.budget.total_points_used,
-            r.tree_legality.budget.total_points_cap,
-            r.tree_legality.budget.ascendancy_points_used,
-            r.tree_legality.budget.ascendancy_points_cap
+            "  audit:      full={} (target={}, starter={}) | tree={legal} (total={}/{}, asc={}/{})",
+            pf(obj.passed_full_audit),
+            pf(obj.passed_target_audit),
+            pf(obj.passed_starter_audit),
+            b.total_points_used,
+            b.total_points_cap,
+            b.ascendancy_points_used,
+            b.ascendancy_points_cap
         );
     }
     if let Some(audit) = &r.final_audit {
@@ -807,36 +800,50 @@ fn print_optimize_pretty(r: &OptimizeReport) {
     for note in &r.notes {
         println!("  note:       {note}");
     }
+    let t = &r.timings_ms;
     println!(
         "  timings:    total={}ms (boot={}ms, pre={}ms, asc={}ms, steiner={}ms, greedy={}ms, attrs={}ms, ws={}ms, anoint={}ms, audit={}ms)",
-        r.timings_ms.total_ms,
-        r.timings_ms.worker_boot_ms,
-        r.timings_ms.preflight_ms,
-        r.timings_ms.ascendancy_ms,
-        r.timings_ms.steiner_backbone_ms,
-        r.timings_ms.greedy_fill_ms,
-        r.timings_ms.attributes_ms,
-        r.timings_ms.weapon_set_split_ms,
-        r.timings_ms.anoint_ms,
-        r.timings_ms.final_audit_ms
+        t.total_ms,
+        t.worker_boot_ms,
+        t.preflight_ms,
+        t.ascendancy_ms,
+        t.steiner_backbone_ms,
+        t.greedy_fill_ms,
+        t.attributes_ms,
+        t.weapon_set_split_ms,
+        t.anoint_ms,
+        t.final_audit_ms
     );
 }
 
 fn print_supports_pretty(r: &SupportsServiceReport) {
     let rep = &r.report;
+    let ss_tag = rep
+        .active_stat_set_label
+        .as_deref()
+        .map(|l| format!(", stat_set={} ({l})", rep.active_stat_set_index))
+        .unwrap_or_default();
     println!(
-        "poe2lab supports: group {} ({}) on WS{} [milestone={}, metric={:?}]",
+        "poe2lab supports: group {} ({}) on WS{} [milestone={}, metric={:?}{ss_tag}]",
         rep.group_index,
         rep.group_label.as_deref().unwrap_or("unnamed"),
         rep.weapon_set,
         rep.milestone,
         rep.metric
     );
+    if rep.available_stat_sets.len() > 1 {
+        let choices: Vec<String> = rep
+            .available_stat_sets
+            .iter()
+            .map(|s| format!("{}:{}", s.index, s.label))
+            .collect();
+        println!("  stat_sets:  {}", choices.join(", "));
+    }
     println!("  input:      {} ({})", r.input, r.input_format.as_str());
     println!(
         "  upstream:   pob2={} skilltree={} ({}ms)",
-        &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
-        &r.upstream.skilltree_rev[..r.upstream.skilltree_rev.len().min(12)],
+        short_rev(&r.upstream.pob2_rev),
+        short_rev(&r.upstream.skilltree_rev),
         r.duration_ms
     );
     println!(
@@ -855,33 +862,28 @@ fn print_supports_pretty(r: &SupportsServiceReport) {
     );
     println!("  top supports ({}):", rep.rankings.len());
     for s in &rep.rankings {
-        let mut flags = Vec::new();
-        if s.conditional_padding {
-            flags.push("CONDITIONAL");
-        }
-        if !s.attributes_met_after {
-            flags.push("ATTR_UNMET");
-        }
-        if !s.spirit_non_negative_after {
-            flags.push("SPIRIT_NEG");
-        }
-        if !s.unsupported_lines.is_empty() {
-            flags.push("UNVERIFIED_LINES");
-        }
+        let flags: Vec<&str> = [
+            (s.conditional_padding, "CONDITIONAL"),
+            (!s.attributes_met_after, "ATTR_UNMET"),
+            (!s.spirit_non_negative_after, "SPIRIT_NEG"),
+            (!s.unsupported_lines.is_empty(), "UNVERIFIED_LINES"),
+        ]
+        .into_iter()
+        .filter_map(|(on, label)| on.then_some(label))
+        .collect();
         let flag_str = if flags.is_empty() {
             String::new()
         } else {
             format!(" [{}]", flags.join(", "))
         };
         println!(
-            "    #{:<2} {:<30} CombDPS {} | FullDPS {} | Spirit {:+.0} | Mana/s {:+.1}{}",
+            "    #{:<2} {:<30} CombDPS {} | FullDPS {} | Spirit {:+.0} | Mana/s {:+.1}{flag_str}",
             s.rank,
             s.name,
             fmt_delta_pct(&s.combined_dps, 1),
             fmt_delta_pct(&s.full_dps, 1),
             s.spirit_cost_delta,
-            s.mana_per_second_cost.delta,
-            flag_str
+            s.mana_per_second_cost.delta
         );
     }
 }
@@ -900,8 +902,8 @@ fn print_sensitivity_pretty(r: &SensitivityServiceReport) {
     println!("  input:      {} ({})", r.input, r.input_format.as_str());
     println!(
         "  upstream:   pob2={} skilltree={} ({}ms, all_parsed={})",
-        &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
-        &r.upstream.skilltree_rev[..r.upstream.skilltree_rev.len().min(12)],
+        short_rev(&r.upstream.pob2_rev),
+        short_rev(&r.upstream.skilltree_rev),
         r.duration_ms,
         rep.all_probes_parsed_cleanly
     );
@@ -913,12 +915,8 @@ fn print_sensitivity_pretty(r: &SensitivityServiceReport) {
         rep.baseline_phys_max_hit
     );
     println!("  probes ({}):", rep.probes.len());
+    let parse_tag = |ok| if ok { "" } else { " [UNPARSED]" };
     for p in &rep.probes {
-        let parse_tag = if p.probe_parsed_cleanly {
-            ""
-        } else {
-            " [UNPARSED]"
-        };
         println!(
             "    #{:<2} {:<36} DPS {:+6.2}% | EHP {:+6.2}% | PhysMH {:+6.2}% | weight {:6.2}{}",
             p.rank,
@@ -927,7 +925,7 @@ fn print_sensitivity_pretty(r: &SensitivityServiceReport) {
             p.ehp_gain_pct,
             p.phys_max_hit_gain_pct,
             p.composite_weight,
-            parse_tag
+            parse_tag(p.probe_parsed_cleanly)
         );
     }
 }

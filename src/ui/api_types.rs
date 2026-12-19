@@ -100,11 +100,10 @@ pub struct GeometryQuery {
     pub ascendancy: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct OverviewQuery {
-    #[serde(default)]
     pub spec: Option<String>,
-    #[serde(default)]
     pub milestone: Option<String>,
 }
 
@@ -308,33 +307,29 @@ pub struct ItemEvalUiResponse {
     pub record: LootEvalRecord,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct SupportsRequest {
-    #[serde(default)]
     pub group_index: Option<usize>,
-    #[serde(default)]
+    pub replace_gem_index: Option<usize>,
+    pub stat_set: Option<u32>,
     pub top: Option<usize>,
-    #[serde(default)]
     pub milestone: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct SensitivityRequest {
-    #[serde(default)]
     pub milestone: Option<String>,
-    #[serde(default)]
     pub weapon_set: Option<u8>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct ExportRequest {
-    #[serde(default)]
     pub install: bool,
-    #[serde(default)]
     pub create_dir: bool,
-    #[serde(default)]
     pub install_dir: Option<PathBuf>,
-    #[serde(default)]
     pub milestone: Option<String>,
 }
 

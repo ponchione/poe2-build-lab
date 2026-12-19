@@ -312,6 +312,8 @@ pub(super) fn supports_sync(
     let opts = SupportRankOptions {
         milestone: Some(milestone),
         group_index: body.group_index.unwrap_or(1),
+        replace_gem_index: body.replace_gem_index,
+        stat_set: body.stat_set,
         top_n: body.top.unwrap_or(25),
         ..Default::default()
     };

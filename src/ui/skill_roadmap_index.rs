@@ -3,9 +3,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 
-use crate::db::{DbCacheKey, IndexDb};
+use crate::db::{DbCacheKey, IndexDb, SkillStatSetInfo};
 
 use super::skill_roadmap_meta::GemMeta;
+
+#[derive(Deserialize)]
+struct LeanGrantedEffect {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    is_support: bool,
+}
+
+#[derive(Deserialize)]
+struct LeanStatSet {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    granted_effect_id: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -25,6 +41,8 @@ struct LeanGemMetaJson {
     #[serde(default)]
     is_support: bool,
     #[serde(default)]
+    is_lineage: bool,
+    #[serde(default)]
     color: u64,
     #[serde(default)]
     tier: Option<f64>,
@@ -36,6 +54,12 @@ struct LeanGemMetaJson {
     gem_type: Option<String>,
     #[serde(default)]
     gem_family: Option<GemFamilyField>,
+    #[serde(default)]
+    granted_effect_id: Option<String>,
+    #[serde(default)]
+    granted_effects: Option<Vec<LeanGrantedEffect>>,
+    #[serde(default)]
+    stat_sets: Option<Vec<LeanStatSet>>,
 }
 
 pub(crate) struct GemMetaDbIndex {
@@ -94,6 +118,7 @@ impl GemMetaDbIndex {
             let (db_id, pob_id, kind, name, raw_json) = item;
             let parsed = serde_json::from_str::<LeanGemMetaJson>(&raw_json).ok();
             let is_support = kind == "support" || parsed.as_ref().is_some_and(|p| p.is_support);
+            let is_lineage = parsed.as_ref().is_some_and(|p| p.is_lineage);
             let attr = match parsed.as_ref().map_or(0, |p| p.color) {
                 1 => "str",
                 2 => "dex",
@@ -101,11 +126,13 @@ impl GemMetaDbIndex {
                 _ => "neutral",
             }
             .to_string();
-            let tier = parsed
-                .as_ref()
-                .and_then(|p| p.tier)
-                .map(|t| t.round().max(0.0) as u32)
-                .unwrap_or(0);
+            let raw_tier = parsed.as_ref().and_then(|p| p.tier);
+            let tier = raw_tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
+            let (primary_ge_id, stat_sets) = if is_support {
+                (None, Vec::new())
+            } else {
+                extract_lean_stat_sets(&db_id, parsed.as_ref())
+            };
             let spirit_cost = parsed
                 .as_ref()
                 .and_then(|p| p.level_1.as_ref())
@@ -154,11 +181,15 @@ impl GemMetaDbIndex {
                 canonical_id: db_id,
                 name,
                 is_support,
+                is_lineage,
                 attr,
                 tier,
+                raw_tier,
                 spirit_cost,
                 is_spirit,
                 gem_family,
+                primary_ge_id,
+                stat_sets,
             });
         }
 
@@ -208,6 +239,66 @@ pub(crate) fn load_or_cache_gem_meta_index(db: &IndexDb) -> Arc<GemMetaDbIndex> 
         *guard = Some((key.clone(), Arc::clone(&fresh)));
     }
     fresh
+}
+
+fn extract_lean_stat_sets(
+    entity_id: &str,
+    parsed: Option<&LeanGemMetaJson>,
+) -> (Option<String>, Vec<SkillStatSetInfo>) {
+    let Some(p) = parsed else {
+        return (None, Vec::new());
+    };
+    let primary_ge_id = p
+        .granted_effect_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            p.granted_effects.as_ref().and_then(|arr| {
+                arr.iter().find_map(|ge| {
+                    (!ge.is_support)
+                        .then(|| {
+                            ge.id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
+                        .flatten()
+                })
+            })
+        })
+        .or_else(|| {
+            let trimmed = entity_id.trim();
+            (!trimmed.is_empty() && !trimmed.starts_with("Metadata/")).then(|| trimmed.to_string())
+        });
+
+    let mut sets = Vec::new();
+    if let Some(arr) = p.stat_sets.as_ref() {
+        for ss in arr {
+            if let Some(ref target_ge) = primary_ge_id
+                && let Some(ss_ge) = ss
+                    .granted_effect_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && ss_ge != target_ge
+            {
+                continue;
+            }
+            let idx = (sets.len() + 1) as u32;
+            let label = ss
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("Stat Set {idx}"));
+            sets.push(SkillStatSetInfo { index: idx, label });
+        }
+    }
+    (primary_ge_id, sets)
 }
 
 pub(crate) fn prewarm_gem_meta_index(db: &IndexDb) {

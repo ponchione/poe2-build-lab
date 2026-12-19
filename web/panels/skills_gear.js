@@ -85,6 +85,8 @@ export function mountSkillsGearPanel(container, {
   let loadingAction = null;
   let actionError = null;
   let selectedGroupIndex = 1;
+  let selectedStatSet = null;
+  let selectedReplaceGemIndex = null;
   let itemDraftText = '';
   let itemDraftSlot = '';
   let itemTesterOpen = false;
@@ -108,6 +110,17 @@ export function mountSkillsGearPanel(container, {
     const groupCount = roadmap.group_options?.length || currentOverview.spec?.skills?.length || 0;
     if (groupCount > 0 && (selectedGroupIndex < 1 || selectedGroupIndex > groupCount)) {
       selectedGroupIndex = 1;
+      selectedStatSet = null;
+      selectedReplaceGemIndex = null;
+    }
+    const activeGroup = (roadmap.active_groups || []).find((g) => g.group_index === selectedGroupIndex);
+    if (activeGroup) {
+      const validStatSet = (activeGroup.stat_sets || []).some((s) => s.index === selectedStatSet);
+      if (selectedStatSet && !validStatSet) selectedStatSet = null;
+      const validReplace = (activeGroup.supports || []).some(
+        (s) => Number(s.gem_index) === Number(selectedReplaceGemIndex)
+      );
+      if (selectedReplaceGemIndex && !validReplace) selectedReplaceGemIndex = null;
     }
 
     const items = currentOverview.spec?.items || [];
@@ -179,9 +192,9 @@ export function mountSkillsGearPanel(container, {
         ${renderSkillRoadmapHtml(roadmap, {
           instanceId, overrides: roadmapOverrides, hideDone: hideCheckedSteps,
           showAllActs: showAllRoadmapActs, activeMilestone: activeMs, specSkills: currentOverview.spec?.skills,
-          selectedGroupIndex, isOffline, loadingAction, supportsHas,
+          selectedGroupIndex, selectedStatSet, selectedReplaceGemIndex, isOffline, loadingAction, supportsHas,
         })}
-        ${renderSupportReportHtml(supportReport, currentOverview)}
+        ${renderSupportReportHtml(supportReport, currentOverview, { instanceId })}
 
         <details class="card drawer-card" data-item-tester-drawer${drawerOpen ? ' open' : ''}>
           <summary class="drawer-summary">
@@ -285,6 +298,22 @@ export function mountSkillsGearPanel(container, {
     const groupSelect = container.querySelector('[data-support-group-select]');
     groupSelect?.addEventListener('change', () => {
       selectedGroupIndex = Number(groupSelect.value || 1);
+      selectedStatSet = null;
+      selectedReplaceGemIndex = null;
+      render();
+      container.querySelector('[data-support-group-select]')?.focus?.();
+    });
+
+    const statSetSelect = container.querySelector('[data-support-stat-set-select]');
+    statSetSelect?.addEventListener('change', () => {
+      const next = Number(statSetSelect.value || 0);
+      selectedStatSet = next > 0 ? next : null;
+    });
+
+    const slotSelect = container.querySelector('[data-support-slot-select]');
+    slotSelect?.addEventListener('change', () => {
+      const next = Number(slotSelect.value || 0);
+      selectedReplaceGemIndex = next > 0 ? next : null;
     });
 
     container.querySelector('[data-action="rank-supports"]')?.addEventListener('click', async () => {
@@ -293,7 +322,10 @@ export function mountSkillsGearPanel(container, {
       actionError = null;
       render();
       try {
-        supportReport = await onRankSupports({ group_index: selectedGroupIndex, top: 15 });
+        const req = { group_index: selectedGroupIndex, top: 15 };
+        if (selectedReplaceGemIndex) req.replace_gem_index = selectedReplaceGemIndex;
+        if (selectedStatSet) req.stat_set = selectedStatSet;
+        supportReport = await onRankSupports(req);
       } catch (err) {
         actionError = err.message || 'Support ranking failed';
       } finally {

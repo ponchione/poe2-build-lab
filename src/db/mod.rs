@@ -25,7 +25,7 @@ pub use query::{
     build_fts5_match_expr, normalize_entity_kind, summarize_coverage,
 };
 pub use schema::*;
-pub use skill_types::{does_type_expression_match, matches_support_type_rules};
+pub use skill_types::*;
 
 pub fn default_db_path(paths: &WorkspacePaths) -> PathBuf {
     paths.root.join("data").join("poe2.db")

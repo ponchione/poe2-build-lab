@@ -1,13 +1,109 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+
 use crate::buildspec::{BuildSpec, BuildSpecOverride, GemSpec, SkillGroup};
-use crate::db::IndexDb;
+use crate::db::{ActFilter, IndexDb, SkillStatSetInfo};
 use crate::guardrails::MilestoneProfile;
 
 use super::skill_roadmap_meta::{
     GemMeta, SkillRoadmapGroupOption, canonical_gem_key, lookup_gem_meta, pick_primary_active_gem,
 };
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillRoadmapActiveSupport {
+    pub gem_index: usize,
+    pub id: String,
+    pub name: String,
+    pub level: u32,
+    pub attr: String,
+    pub tier: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillRoadmapActiveGroup {
+    pub group_index: usize,
+    pub label: String,
+    pub active_id: String,
+    pub active_name: String,
+    pub active_level: u32,
+    pub attr: String,
+    pub sets: Vec<u8>,
+    pub full_dps: bool,
+    pub active_stat_set: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stat_sets: Vec<SkillStatSetInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supports: Vec<SkillRoadmapActiveSupport>,
+}
+
+pub(crate) fn build_active_groups(
+    spec: &BuildSpec,
+    db: &IndexDb,
+    cache: &mut HashMap<String, GemMeta>,
+) -> Vec<SkillRoadmapActiveGroup> {
+    let mut out = Vec::new();
+    for (idx, grp) in spec.skills.iter().enumerate() {
+        if !grp.enabled {
+            continue;
+        }
+        let Some(active) = pick_primary_active_gem(grp, db, cache) else {
+            continue;
+        };
+        let active_meta = lookup_gem_meta(active, db, cache);
+        let active_stat_set = active_meta
+            .primary_ge_id
+            .as_deref()
+            .and_then(|ge| active.stat_set.get(ge).copied())
+            .unwrap_or(1);
+        let mut supports = Vec::new();
+        for (gi, gem) in grp.gems.iter().enumerate() {
+            if !gem.enabled || std::ptr::eq(gem, active) {
+                continue;
+            }
+            let gm = lookup_gem_meta(gem, db, cache);
+            if gm.is_support {
+                supports.push(SkillRoadmapActiveSupport {
+                    gem_index: gi + 1,
+                    id: gm.canonical_id,
+                    name: gm.name,
+                    level: gem.level.max(1),
+                    attr: gm.attr,
+                    tier: gm.tier,
+                });
+            }
+        }
+        let mut sets = if grp.sets.is_empty() {
+            vec![1]
+        } else {
+            grp.sets.clone()
+        };
+        sets.sort_unstable();
+        sets.dedup();
+        let label = grp
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| active_meta.name.clone());
+        out.push(SkillRoadmapActiveGroup {
+            group_index: idx + 1,
+            label,
+            active_id: active_meta.canonical_id,
+            active_name: active_meta.name,
+            active_level: active.level.max(1),
+            attr: active_meta.attr,
+            sets,
+            full_dps: grp.full_dps,
+            active_stat_set,
+            stat_sets: active_meta.stat_sets,
+            supports,
+        });
+    }
+    out
+}
 
 pub(crate) fn build_current_group_lookup(
     spec: &BuildSpec,
@@ -94,7 +190,7 @@ pub(crate) fn resolve_milestone_raw_skills(
 
     let max_gem = ms_prof.max_gem_level.max(1);
     let max_sup = ms_prof.max_support_gems as usize;
-    let max_sup_tier = u32::from(ms_prof.act.clamp(1, 5));
+    let act_filter = ms_prof.to_act_filter();
     let mut staged = Vec::new();
 
     for group in &base_spec.skills {
@@ -126,7 +222,7 @@ pub(crate) fn resolve_milestone_raw_skills(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let merged_sups =
-            merge_milestone_supports(carried, &target_sups, max_sup, max_sup_tier, db, meta_cache);
+            merge_milestone_supports(carried, &target_sups, max_sup, &act_filter, db, meta_cache);
 
         let mut cloned = group.clone();
         let mut active_gem = active.clone();
@@ -141,15 +237,15 @@ fn merge_milestone_supports(
     carried: &[GemSpec],
     target_sups: &[GemSpec],
     max_sup: usize,
-    max_sup_tier: u32,
+    act_filter: &ActFilter,
     db: &IndexDb,
     meta_cache: &mut HashMap<String, GemMeta>,
 ) -> Vec<GemSpec> {
     let unlocked_targets: Vec<&GemSpec> = target_sups
         .iter()
         .filter(|g| {
-            let t = lookup_gem_meta(g, db, meta_cache).tier;
-            t == 0 || t <= max_sup_tier
+            let meta = lookup_gem_meta(g, db, meta_cache);
+            act_filter.allows_support_tier(meta.raw_tier, meta.is_lineage)
         })
         .collect();
 

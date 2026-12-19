@@ -388,38 +388,27 @@ struct OptimizeToolArgs {
     request_timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct SupportsToolArgs {
-    #[serde(default)]
     spec: Option<String>,
-    #[serde(default, rename = "char")]
+    #[serde(rename = "char")]
     char_slug: Option<String>,
     #[serde(default = "default_group_1")]
     group: usize,
-    #[serde(default)]
     replace_gem: Option<usize>,
-    #[serde(default)]
+    stat_set: Option<u32>,
     milestone: Option<String>,
-    #[serde(default)]
     weapon_set: Option<u8>,
-    #[serde(default)]
     metric: SupportRankMetric,
     #[serde(default = "default_supports_top")]
     top: usize,
-    #[serde(default)]
     candidate_supports: Vec<String>,
-    #[serde(default)]
     include_same_family: bool,
-    #[serde(default)]
     exclude_conditional: bool,
-    #[serde(default)]
     exclude_unverified: bool,
-    #[serde(default)]
     level: Option<u32>,
-    #[serde(default)]
     quality: u32,
-    #[serde(default)]
     request_timeout_secs: Option<u64>,
 }
 
@@ -1041,13 +1030,19 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                     "group",
                     1,
                     Some(1),
-                    "1-based socket group index in spec.skills to rank supports for.",
+                    "1-based socket group index in spec.skills.",
                 ),
                 p_int(
                     "replace_gem",
                     1,
                     None,
-                    "Optional 1-based gem index inside the socket group to replace (default: append new slot).",
+                    "Optional 1-based gem index to replace.",
+                ),
+                p_int(
+                    "stat_set",
+                    1,
+                    None,
+                    "Optional 1-based statSet index (e.g. 1=Arrow, 2=Poison Burst).",
                 ),
                 p_milestone(MILESTONE_OVERRIDE_DESC),
                 p_int_range(
@@ -1066,26 +1061,26 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                     "top",
                     0,
                     Some(25),
-                    "Maximum number of ranked supports returned (0 = return all evaluated).",
+                    "Max ranked supports returned (0 = all).",
                 ),
                 p_strs(
                     "candidate_supports",
-                    "Optional explicit list of support gameId(s) to evaluate.",
+                    "Optional explicit support gameId(s) to evaluate.",
                 ),
                 p_bool(
                     "include_same_family",
                     false,
-                    "Include supports already in the group or sharing a gem_family with an existing support.",
+                    "Include existing or same-family supports.",
                 ),
                 p_bool(
                     "exclude_conditional",
                     false,
-                    "Exclude conditional-padding supports instead of merely flagging them.",
+                    "Exclude conditional-padding supports.",
                 ),
                 p_bool(
                     "exclude_unverified",
                     false,
-                    "Exclude supports with unsupported stat lines in PoB2 coverage.",
+                    "Exclude supports with unparsed lines.",
                 ),
                 p_int("level", 0, None, "Optional support gem level override."),
                 p_int("quality", 0, Some(0), "Support gem quality."),
@@ -1917,14 +1912,12 @@ fn execute_supports(
         milestone: effective_milestone,
         group_index: args.group,
         replace_gem_index: args.replace_gem,
+        stat_set: args.stat_set,
         weapon_set: args.weapon_set,
         metric: args.metric,
         top_n: args.top,
-        candidate_support_ids: if args.candidate_supports.is_empty() {
-            None
-        } else {
-            Some(args.candidate_supports)
-        },
+        candidate_support_ids: (!args.candidate_supports.is_empty())
+            .then_some(args.candidate_supports),
         skip_same_family: !args.include_same_family,
         exclude_conditional: args.exclude_conditional,
         exclude_unverified_coverage: args.exclude_unverified,

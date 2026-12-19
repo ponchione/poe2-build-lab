@@ -1852,24 +1852,126 @@ test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, c
   const act1RoadmapHtml = renderSkillRoadmapHtml(
     {
       current_milestone: 'act1',
-      rank_order: [{ name: 'Fireball', attr: 'int', park: false, note: 'Max' }],
+      rank_order: [
+        { name: 'Poisonburst Arrow', gem_id: 'Metadata/Items/Gem/SkillGemPoisonBurstArrow', attr: 'dex', park: false, note: 'Always max first' },
+        { name: 'Attrition', gem_id: 'Metadata/Items/Gem/SkillGemAttrition', attr: 'str', park: false, note: 'Max' },
+      ],
       jeweller_order: [],
       quality_order: [],
-      group_options: [{ group_index: 1, label: 'Fireball', active_name: 'Fireball' }],
+      group_options: [{ group_index: 1, label: 'Poisonburst Arrow', active_name: 'Poisonburst Arrow' }],
+      active_groups: [
+        {
+          group_index: 1,
+          label: 'Poisonburst Arrow',
+          active_id: 'Metadata/Items/Gem/SkillGemPoisonBurstArrow',
+          active_name: 'Poisonburst Arrow',
+          active_level: 5,
+          attr: 'dex',
+          sets: [1],
+          full_dps: true,
+          active_stat_set: 1,
+          stat_sets: [{ index: 1, label: 'Arrow' }, { index: 2, label: 'Poison Burst' }],
+          supports: [
+            { gem_index: 2, id: 'Metadata/Items/Gems/SupportGemFireInfusion', name: 'Fire Attunement', level: 1, attr: 'str', tier: 1 },
+            { gem_index: 3, id: 'Metadata/Items/Gems/SupportGemMartialTempo', name: 'Rapid Attacks I', level: 1, attr: 'dex', tier: 1 },
+          ],
+        },
+      ],
       acts: [
-        { milestone: 'act1', label: 'Act 1', sub: 'Lv 16', is_current: true, steps: [{ id: 'a1', kind: 'Skill', attr: 'int', main: 'Fireball', meta: '', detail: '', live_done: false }] },
-        { milestone: 'act2', label: 'Act 2', sub: 'Lv 32', is_current: false, steps: [{ id: 'a2', kind: 'Swap', attr: 'int', main: 'Act2OnlySwap', meta: '', detail: '', live_done: false }] },
+        { milestone: 'act1', label: 'Act 1', sub: 'Lv 16', is_current: true, steps: [{ id: 'a1', kind: 'Skill', attr: 'dex', main: 'Poisonburst Arrow', meta: '', detail: '', live_done: false }] },
+        { milestone: 'act2', label: 'Act 2', sub: 'Lv 32', is_current: false, steps: [{ id: 'a2', kind: 'Swap', attr: 'dex', main: 'Act2OnlySwap', meta: '', detail: '', live_done: false }] },
       ],
     },
     {
       showAllActs: false,
       activeMilestone: 'act1',
-      specSkills: [{ enabled: true, full_dps: true, sets: [1], gems: [{ name_spec: 'Fireball', level: 5 }, { name_spec: 'Arcane Tempo', is_support: true, level: 5 }] }],
+      selectedGroupIndex: 1,
+      selectedStatSet: 2,
+      selectedReplaceGemIndex: 2,
+      specSkills: [
+        {
+          enabled: true,
+          full_dps: true,
+          sets: [1],
+          gems: [
+            { id: 'Metadata/Items/Gem/SkillGemPoisonBurstArrow', level: 5 },
+            { id: 'Metadata/Items/Gems/SupportGemFireInfusion', level: 1 },
+            { id: 'Metadata/Items/Gems/SupportGemMartialTempo', level: 1 },
+          ],
+        },
+      ],
     }
   );
   assert.ok(act1RoadmapHtml.includes('Active Setup in Act 1'));
-  assert.ok(act1RoadmapHtml.includes('Arcane Tempo'));
+  assert.ok(act1RoadmapHtml.includes('Fire Attunement'));
+  assert.ok(act1RoadmapHtml.includes('Rapid Attacks I'));
+  assert.ok(!act1RoadmapHtml.includes('Fire Infusion'));
+  assert.ok(!act1RoadmapHtml.includes('Martial Tempo'));
+  assert.ok(act1RoadmapHtml.includes('1. Poisonburst Arrow'));
+  assert.ok(act1RoadmapHtml.includes('data-support-stat-set-select'));
+  assert.ok(act1RoadmapHtml.includes('Poison Burst'));
+  assert.ok(act1RoadmapHtml.includes('Replace: Fire Attunement'));
   assert.ok(!act1RoadmapHtml.includes('Act2OnlySwap'));
+
+  const { renderSupportReportHtml } = await import('./panels/skills_gear_reports.js');
+  const supportReportHtml = renderSupportReportHtml(
+    {
+      milestone: 'act1',
+      group_index: 1,
+      group_label: 'Poisonburst Arrow',
+      replace_gem_index: 2,
+      active_stat_set_index: 2,
+      active_stat_set_label: 'Poison Burst',
+      available_stat_sets: [{ index: 1, label: 'Arrow' }, { index: 2, label: 'Poison Burst' }],
+      metric: 'combined_dps',
+      evaluated_count: 42,
+      compatible_count: 278,
+      rankings: [
+        {
+          rank: 1,
+          gem_id: 'Metadata/Items/Gems/SupportGemBrutality',
+          name: 'Brutality I',
+          coverage_status: 'full',
+          combined_dps: { delta: 4.2, pct: 8.2 },
+          full_dps: { delta: 4.2, pct: 8.2 },
+          spirit_cost_delta: 0,
+          mana_per_second_cost: { delta: 1.3 },
+          attributes_met_after: true,
+          spirit_non_negative_after: true,
+        },
+        {
+          rank: 2,
+          gem_id: 'Metadata/Items/Gems/SupportGemFireInfusion',
+          name: 'Fire Attunement',
+          coverage_status: 'full',
+          combined_dps: { delta: 0, pct: 0 },
+          full_dps: { delta: 0, pct: 0 },
+          spirit_cost_delta: 0,
+          mana_per_second_cost: { delta: 0 },
+          attributes_met_after: true,
+          spirit_non_negative_after: true,
+        },
+      ],
+    },
+    {
+      milestone: 'act1',
+      skill_roadmap: {
+        active_groups: [
+          {
+            group_index: 1,
+            active_name: 'Poisonburst Arrow',
+            supports: [{ gem_index: 2, id: 'Metadata/Items/Gems/SupportGemFireInfusion', name: 'Fire Attunement' }],
+          },
+        ],
+      },
+    },
+    { instanceId: 7 }
+  );
+  assert.ok(supportReportHtml.includes('Poison Burst'));
+  assert.ok(supportReportHtml.includes('Replacing Fire Attunement'));
+  assert.ok(supportReportHtml.includes('Other stat sets: Arrow'));
+  assert.ok(supportReportHtml.includes('EQUIPPED'));
+  assert.ok(supportReportHtml.includes('role="region" aria-labelledby="support-rankings-head-7"'));
 
   const cpBox = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
   const cp = mountCopilotPanel(cpBox, { isOffline: false });
