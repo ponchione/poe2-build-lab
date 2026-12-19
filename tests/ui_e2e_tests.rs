@@ -935,6 +935,55 @@ fn full_ui_server_e2e_workflow() {
         "expected Act 1 support ranking to filter out higher-tier and lineage supports"
     );
 
+    let spec_before_opt = fs::read_to_string(
+        character_dir(&paths, "shadow-endgame")
+            .unwrap()
+            .join("spec.toml"),
+    )
+    .expect("read spec before optional supports");
+    let opt_supports_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/supports",
+        Some(&json!({
+            "gem_id": "Metadata/Items/Gem/SkillGemVineArrow",
+            "stat_set": 2,
+            "top": 5,
+            "milestone": "act1"
+        })),
+    );
+    assert_eq!(
+        opt_supports_resp.status,
+        200,
+        "body={}",
+        opt_supports_resp.text()
+    );
+    let opt_supp_json = opt_supports_resp.json();
+    assert_eq!(opt_supp_json["group_label"], "Vine Arrow");
+    assert_eq!(opt_supp_json["active_stat_set_index"], 2);
+    assert_eq!(opt_supp_json["active_stat_set_label"], "Vines");
+    assert!(
+        !opt_supp_json["rankings"].as_array().unwrap().is_empty(),
+        "expected non-empty optional gem support rankings"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            character_dir(&paths, "shadow-endgame")
+                .unwrap()
+                .join("spec.toml"),
+        )
+        .expect("read spec after optional supports"),
+        spec_before_opt,
+        "optional support ranking must not mutate spec.toml"
+    );
+    let bad_opt_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/supports",
+        Some(&json!({ "gem_id": "Metadata/Items/Gems/SupportGemBrutality", "milestone": "act1" })),
+    );
+    assert_eq!(bad_opt_resp.status, 400);
+
     // 10. /api/characters/:slug/sensitivity
     let sens_resp = http_request(
         addr,
@@ -3982,4 +4031,184 @@ Breach Precursor Tablet
     );
 
     rt.block_on(handle.shutdown()).expect("shutdown server");
+}
+
+#[test]
+fn skill_roadmap_optional_skills_adapt_to_build_archetype_and_report_honest_coverage() {
+    let paths = poe2lab::config::WorkspacePaths::discover(None).expect("discover workspace");
+    let res = poe2lab::ui::LoadedGameResources::load(&paths).expect("load game resources");
+    let dir = tempfile::TempDir::new().expect("tempdir");
+
+    let poison_bow = BuildSpec::from_toml_str(
+        r#"
+[meta]
+slug = "poison-bow-opt"
+milestone = "act6"
+
+[character]
+class = "Ranger"
+level = 16
+main_socket_group = 1
+
+[[skills]]
+role = "clear_primary"
+sets = [1]
+full_dps = true
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemPoisonBurstArrow", level = 5 },
+  { id = "Metadata/Items/Gems/SupportGemBrutality" },
+]
+
+[[skills]]
+role = "aura_reservation"
+sets = [1]
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemAttrition", level = 4 },
+]
+
+[[items]]
+key = "bow"
+slot = "Weapon 1"
+raw = """
+Rarity: MAGIC
+Recurve Bow
+"""
+"#,
+    )
+    .expect("parse poison bow spec");
+
+    let ctx = poe2lab::ui::skill_roadmap::BuildOptionContext {
+        str_val: 17.0,
+        dex_val: 45.0,
+        int_val: 29.0,
+        spirit_total: 30.0,
+        spirit_unreserved: 0.0,
+        evasion: 180.0,
+        armour: 0.0,
+        energy_shield: 45.0,
+    };
+    let view = poe2lab::ui::skill_roadmap::build_skill_roadmap_sync(
+        dir.path(),
+        &poison_bow,
+        "act1",
+        16,
+        &res,
+        Some(&ctx),
+    )
+    .expect("build poison bow roadmap");
+
+    let act1 = view
+        .optional_acts
+        .iter()
+        .find(|a| a.milestone == "act1")
+        .expect("act1 optional skills");
+    let act1_names: Vec<&str> = act1.options.iter().map(|o| o.name.as_str()).collect();
+    assert!(act1_names.contains(&"Vine Arrow"), "got {act1_names:?}");
+    assert!(act1_names.contains(&"Escape Shot"), "got {act1_names:?}");
+    assert!(act1_names.contains(&"Barrage"), "got {act1_names:?}");
+    assert!(!act1_names.contains(&"Poisonburst Arrow"));
+    assert!(!act1_names.contains(&"Attrition"));
+    assert!(!act1_names.contains(&"Lightning Arrow"));
+    assert!(!act1_names.contains(&"Fireball"));
+    assert!(!act1_names.contains(&"Earthquake"));
+
+    let vine = act1
+        .options
+        .iter()
+        .find(|o| o.name == "Vine Arrow")
+        .unwrap();
+    assert_eq!(vine.tier, 3);
+    assert!(!vine.pob_verified);
+    assert!(vine.unparsed_count > 0);
+
+    let act2 = view
+        .optional_acts
+        .iter()
+        .find(|a| a.milestone == "act2")
+        .expect("act2 optional skills");
+    let act2_names: Vec<&str> = act2.options.iter().map(|o| o.name.as_str()).collect();
+    assert!(act2_names.contains(&"Gas Arrow"), "got {act2_names:?}");
+    assert!(
+        act2_names.contains(&"Herald of Plague"),
+        "got {act2_names:?}"
+    );
+    assert!(act2_names.contains(&"Despair"), "got {act2_names:?}");
+    let despair = act2.options.iter().find(|o| o.name == "Despair").unwrap();
+    assert!(despair.pob_verified);
+    assert_eq!(despair.unparsed_count, 0);
+
+    let act3_view = poe2lab::ui::skill_roadmap::build_skill_roadmap_sync(
+        dir.path(),
+        &poison_bow,
+        "act3",
+        40,
+        &res,
+        Some(&ctx),
+    )
+    .expect("build act3 roadmap");
+    let act3 = act3_view
+        .optional_acts
+        .iter()
+        .find(|a| a.milestone == "act3")
+        .expect("act3 fallback optional skills");
+    assert!(act3.from_earlier);
+    assert!(!act3.options.is_empty());
+
+    let fire_spell = BuildSpec::from_toml_str(
+        r#"
+[meta]
+slug = "fire-sorc-opt"
+milestone = "act2"
+
+[character]
+class = "Sorceress"
+level = 16
+main_socket_group = 1
+
+[[skills]]
+role = "clear_primary"
+sets = [1]
+full_dps = true
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemFireball", level = 5 },
+]
+
+[[items]]
+key = "staff"
+slot = "Weapon 1"
+raw = """
+Rarity: MAGIC
+Pyrophyte Staff
+"""
+"#,
+    )
+    .expect("parse fire spell spec");
+    let spell_view = poe2lab::ui::skill_roadmap::build_skill_roadmap_sync(
+        dir.path(),
+        &fire_spell,
+        "act1",
+        16,
+        &res,
+        None,
+    )
+    .expect("build fire spell roadmap");
+    let spell_act1: Vec<&str> = spell_view
+        .optional_acts
+        .iter()
+        .find(|a| a.milestone == "act1")
+        .expect("spell act1")
+        .options
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect();
+    assert!(!spell_act1.contains(&"Herald of Ash"), "got {spell_act1:?}");
+    assert!(
+        !spell_act1.contains(&"Vaulting Impact"),
+        "got {spell_act1:?}"
+    );
+    assert!(!spell_act1.contains(&"Vine Arrow"), "got {spell_act1:?}");
+    assert!(
+        spell_act1.contains(&"Frost Bomb") || spell_act1.contains(&"Raging Spirits"),
+        "got {spell_act1:?}"
+    );
 }

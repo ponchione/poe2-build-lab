@@ -170,15 +170,22 @@ export function renderSupportRankToolbarHtml({
   `;
 }
 
-export function renderSupportReportHtml(supportReport, currentOverview, { instanceId = 1 } = {}) {
+export function renderSupportReportHtml(
+  supportReport,
+  currentOverview,
+  { instanceId = 1, supportTarget = null, isOffline = false, loadingAction = null } = {}
+) {
   if (!supportReport) return '';
   const rows = supportReport.rankings || [];
   const ms = supportReport.milestone || currentOverview?.milestone || 'endgame';
   const meta = getMilestoneMeta(ms);
   const tierBadge = meta.allowLineage ? 'All Tiers' : `Supports ≤ T${meta.maxSupportTier}`;
   const headingId = `support-rankings-head-${instanceId}`;
+  const isOptional = Boolean(supportTarget?.optional);
   const activeGroups = currentOverview?.skill_roadmap?.active_groups || [];
-  const grp = activeGroups.find((g) => g.group_index === supportReport.group_index);
+  const grp = isOptional
+    ? null
+    : activeGroups.find((g) => g.group_index === supportReport.group_index);
   const replacedSup =
     supportReport.replace_gem_index && grp
       ? (grp.supports || []).find(
@@ -186,32 +193,54 @@ export function renderSupportReportHtml(supportReport, currentOverview, { instan
         )
       : null;
   const statSetLabel = supportReport.active_stat_set_label || '';
+  const activeSetIdx = Number(supportReport.active_stat_set_index || 1);
   const availableSets = Array.isArray(supportReport.available_stat_sets)
     ? supportReport.available_stat_sets
     : [];
-  const otherSets = availableSets.filter(
-    (s) => Number(s.index) !== Number(supportReport.active_stat_set_index || 1)
-  );
-  const modeLabel = replacedSup
-    ? `Replacing ${replacedSup.name}`
-    : supportReport.replace_gem_index
-      ? `Replacing #${supportReport.replace_gem_index}`
-      : 'Add Support';
-  const titleParts = [supportReport.group_label || grp?.active_name || 'Active'];
+  const otherSets = availableSets.filter((s) => Number(s.index) !== activeSetIdx);
+  const modeLabel = isOptional
+    ? 'Optional skill preview (not added to spec.toml)'
+    : replacedSup
+      ? `Replacing ${replacedSup.name}`
+      : supportReport.replace_gem_index
+        ? `Replacing #${supportReport.replace_gem_index}`
+        : 'Add Support';
+  const titleParts = [
+    supportTarget?.name || supportReport.group_label || grp?.active_name || 'Active',
+  ];
   if (statSetLabel && availableSets.length > 1) titleParts.push(statSetLabel);
+  const scopePrefix = isOptional ? 'Optional' : `Group #${supportReport.group_index}`;
   const dpsColLabel = supportReport.metric === 'full_dps' ? 'Full DPS Δ' : 'Comb DPS Δ';
+  const statSetSwitcherHtml =
+    availableSets.length > 1
+      ? `<div class="segmented support-statset-bar" role="group" aria-label="Skill stat set">${availableSets
+          .map(
+            (s) =>
+              `<button type="button" class="seg-btn ${Number(s.index) === activeSetIdx ? 'active' : ''}" data-report-stat-set="${Number(s.index)}" aria-pressed="${Number(s.index) === activeSetIdx}" ${isOffline || loadingAction === 'supports' ? 'disabled' : ''}>${escapeHtml(s.label)}</button>`
+          )
+          .join('')}</div>`
+      : '';
+  const optionalCaveatHtml =
+    isOptional && Number(supportTarget.unparsed_count || 0) > 0
+      ? `<div class="alert alert-warn">PoB2 caveat: ${escapeHtml(titleParts[0])} has ${Number(supportTarget.unparsed_count)} unparsed line(s) — rankings reflect parsed PoB2 damage and cost only.</div>`
+      : '';
 
   return `
     <div class="card">
       <div class="card-header-row">
         <div>
-          <h3 id="${headingId}" class="subhead">Support Rankings · Group #${supportReport.group_index} (${escapeHtml(titleParts.join(' · '))})</h3>
+          <h3 id="${headingId}" class="subhead">Support Rankings · ${scopePrefix} (${escapeHtml(titleParts.join(' · '))})</h3>
           <div class="muted small-code">
             ${escapeHtml(modeLabel)}${otherSets.length ? ` · Other stat sets: ${escapeHtml(otherSets.map((s) => s.label).join(', '))}` : ''}
           </div>
         </div>
-        <span class="inline-join"><span class="badge badge-info">${escapeHtml(MILESTONE_LABELS[ms] || ms)} · ${tierBadge}</span><span class="muted mono">${supportReport.evaluated_count}/${supportReport.compatible_count}</span></span>
+        <span class="inline-join">
+          ${statSetSwitcherHtml}
+          <span class="badge badge-info">${escapeHtml(MILESTONE_LABELS[ms] || ms)} · ${tierBadge}</span>
+          <span class="muted mono">${supportReport.evaluated_count}/${supportReport.compatible_count}</span>
+        </span>
       </div>
+      ${optionalCaveatHtml}
       <div class="table-wrap" tabindex="0" role="region" aria-labelledby="${headingId}">
         <table class="data-table">
           <thead>

@@ -173,7 +173,7 @@ fn resolve_unlocked_gems(
     res: &LoadedGameResources,
 ) -> Vec<String> {
     let Ok(roadmap) =
-        build_skill_roadmap_sync(char_dir, base_spec, current_milestone, new_level, res)
+        build_skill_roadmap_sync(char_dir, base_spec, current_milestone, new_level, res, None)
     else {
         return Vec::new();
     };

@@ -59,6 +59,35 @@ pub struct SkillRoadmapGroupOption {
     pub active_name: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillRoadmapOption {
+    pub id: String,
+    pub gem_id: String,
+    pub name: String,
+    pub attr: String,
+    pub category: String,
+    pub tier: u32,
+    pub is_spirit: bool,
+    pub spirit_cost: u32,
+    pub req_label: String,
+    pub why: String,
+    pub description: String,
+    pub pob_verified: bool,
+    pub unparsed_count: u32,
+    pub live_equipped: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillRoadmapOptionalAct {
+    pub milestone: String,
+    pub label: String,
+    pub sub: String,
+    pub max_gem_level: u32,
+    pub is_current: bool,
+    pub from_earlier: bool,
+    pub options: Vec<SkillRoadmapOption>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SkillRoadmapView {
     pub current_milestone: String,
@@ -71,6 +100,8 @@ pub struct SkillRoadmapView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_groups: Vec<SkillRoadmapActiveGroup>,
     pub acts: Vec<SkillRoadmapAct>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_acts: Vec<SkillRoadmapOptionalAct>,
 }
 
 #[derive(Debug, Clone)]

@@ -29,7 +29,7 @@ use super::{
     OverviewResponse, OverviewTreeState, TreeStateAttributeChoices, lock_ready_supervisor,
     resolve_char_profile_and_spec_path,
 };
-use crate::ui::skill_roadmap::build_skill_roadmap_sync;
+use crate::ui::skill_roadmap::{BuildOptionContext, build_skill_roadmap_sync};
 use crate::ui::tree_progression::{build_tree_progression_sync, resolve_set0_leveling_order};
 
 pub fn compute_overview_sync(
@@ -199,12 +199,14 @@ pub fn compute_overview_sync(
     };
     let staged_milestones =
         build_staged_milestones_sync(&res, &stage_base_spec, stage_path, &profile)?;
+    let option_ctx = BuildOptionContext::from_eval_outputs(&eval_outputs);
     let skill_roadmap = build_skill_roadmap_sync(
         &char_dir,
         &spec,
         &effective_milestone,
         spec.character.level,
         &res,
+        Some(&option_ctx),
     )?;
     let tree_progression = build_tree_progression_sync(
         &char_dir,

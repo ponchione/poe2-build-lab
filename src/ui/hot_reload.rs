@@ -388,6 +388,7 @@ pub fn prewarm_ui_caches(
     }
     if let Ok(db) = res.db_pool.checkout() {
         super::skill_roadmap_index::prewarm_gem_meta_index(&db);
+        super::skill_roadmap_options_catalog::prewarm_optional_catalog(&db);
         let _ = super::tree_progression_schedule::load_quest_point_grants(&db);
         let _ = crate::guardrails::db_cache::prewarm_readonly_caches(&db);
     }

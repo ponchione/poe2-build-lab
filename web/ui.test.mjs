@@ -136,6 +136,7 @@ import { isEditableTarget } from './app.js';
 import { formatCharacterOptionLabel, normalizeLayoutMode } from './panels/header.js';
 import { buildDeathRecapPrefill, getDeathEntryKey, mountCopilotPanel } from './panels/copilot.js';
 import { extractGearCardModLines, formatWeaponSetsLabel, mountSkillsGearPanel } from './panels/skills_gear.js';
+import { renderSupportReportHtml } from './panels/skills_gear_reports.js';
 import {
   isRoadmapStepChecked,
   loadSavedRoadmapChecks,
@@ -650,7 +651,7 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
 });
 
 test('All UI ES6 modules import cleanly without DOM globals and contain zero external CDN links', async () => {
-  const [appMod, appChromeMod, hotReloadMod, compApiMod, compHudMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, renderPassesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
+  const [appMod, appChromeMod, hotReloadMod, compApiMod, compHudMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, renderPassesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapOptsMod, roadmapMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
     import('./app.js'),
     import('./app_chrome.js'),
     import('./hot_reload.js'),
@@ -666,6 +667,7 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
     import('./panels/act_bar.js'),
     import('./panels/header.js'),
     import('./panels/stats.js'),
+    import('./panels/skill_roadmap_options.js'),
     import('./panels/skill_roadmap.js'),
     import('./panels/skills_gear.js'),
     import('./panels/copilot.js'),
@@ -688,6 +690,7 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   assert.equal(typeof actBarMod.mountActSplitBar, 'function');
   assert.equal(typeof headerMod.mountHeaderPanel, 'function');
   assert.equal(typeof statsMod.mountStatsPanel, 'function');
+  assert.equal(typeof roadmapOptsMod.renderSkillRoadmapOptionsHtml, 'function');
   assert.equal(typeof roadmapMod.renderSkillRoadmapHtml, 'function');
   assert.equal(typeof skillsMod.mountSkillsGearPanel, 'function');
   assert.equal(typeof copilotMod.mountCopilotPanel, 'function');
@@ -1669,6 +1672,60 @@ test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, pers
         ],
       },
     ],
+    optional_acts: [
+      {
+        milestone: 'act1',
+        label: 'Act 1',
+        sub: 'Gems T1–T5',
+        max_gem_level: 5,
+        is_current: true,
+        from_earlier: false,
+        options: [
+          {
+            id: 'act1:opt:vine',
+            gem_id: 'Metadata/Items/Gem/SkillGemVineArrow',
+            name: 'Vine Arrow',
+            attr: 'dex',
+            category: 'Combo',
+            tier: 3,
+            is_spirit: false,
+            spirit_cost: 0,
+            req_label: 'Dex · On-stat',
+            why: 'Poison combo',
+            description: 'Plants vines that slow and scale from Poison.',
+            pob_verified: false,
+            unparsed_count: 4,
+            live_equipped: false,
+          },
+        ],
+      },
+      {
+        milestone: 'act2',
+        label: 'Act 2',
+        sub: 'Gems T7–T9',
+        max_gem_level: 9,
+        is_current: false,
+        from_earlier: false,
+        options: [
+          {
+            id: 'act2:opt:despair',
+            gem_id: 'Metadata/Items/Gems/SkillGemDespair',
+            name: 'Despair',
+            attr: 'int',
+            category: 'Curse',
+            tier: 9,
+            is_spirit: false,
+            spirit_cost: 0,
+            req_label: 'Int · Off-stat',
+            why: 'Lowers enemy Chaos Resistance',
+            description: 'Curses enemies to lower Chaos Resistance.',
+            pob_verified: true,
+            unparsed_count: 0,
+            live_equipped: false,
+          },
+        ],
+      },
+    ],
   };
 
   const fullHtml = renderSkillRoadmapHtml(roadmap, { instanceId: 7, overrides: {}, hideDone: false });
@@ -1681,6 +1738,80 @@ test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, pers
   assert.ok(fullHtml.includes('id="rm-step-7-1"'));
   assert.ok(fullHtml.includes('aria-describedby="rm-step-7-1-desc"'));
   assert.ok(fullHtml.includes('Rapid Attacks I'));
+  assert.ok(fullHtml.includes('roadmap-options-drawer'));
+  assert.ok(fullHtml.includes('<article class="roadmap-option-card">'));
+  assert.ok(fullHtml.includes('Partial PoB2 (4 unparsed)'));
+  assert.ok(fullHtml.includes('PoB2 Verified'));
+  assert.ok(fullHtml.includes('Despair'));
+  const summaryMatch = fullHtml.match(/<summary class="roadmap-options-summary">([\s\S]*?)<\/summary>/);
+  assert.ok(summaryMatch && !/<h[1-6]\b/i.test(summaryMatch[1]));
+
+  const act1OnlyHtml = renderSkillRoadmapHtml(roadmap, {
+    instanceId: 7,
+    overrides: {},
+    hideDone: false,
+    showAllActs: false,
+    activeMilestone: 'act1',
+  });
+  assert.ok(act1OnlyHtml.includes('Optional skills in Act 1'));
+  assert.ok(act1OnlyHtml.includes('Vine Arrow'));
+  assert.ok(act1OnlyHtml.includes('data-action="rank-optional-supports"'));
+  assert.ok(act1OnlyHtml.includes('aria-label="Rank supports for Vine Arrow"'));
+  assert.ok(!act1OnlyHtml.includes('Lowers enemy Chaos Resistance'));
+
+  const offlineOptHtml = renderSkillRoadmapHtml(roadmap, {
+    instanceId: 7,
+    overrides: {},
+    hideDone: false,
+    showAllActs: false,
+    activeMilestone: 'act1',
+    isOffline: true,
+  });
+  assert.ok(offlineOptHtml.includes('Disabled in Offline Snapshot mode'));
+
+  const optReportHtml = renderSupportReportHtml(
+    {
+      milestone: 'act1',
+      group_index: 3,
+      group_label: 'Vine Arrow',
+      active_stat_set_index: 2,
+      active_stat_set_label: 'Vines',
+      available_stat_sets: [
+        { index: 1, label: 'Impact' },
+        { index: 2, label: 'Vines' },
+      ],
+      metric: 'combined_dps',
+      evaluated_count: 10,
+      compatible_count: 50,
+      rankings: [
+        {
+          rank: 1,
+          gem_id: 'Metadata/Items/Gems/SupportGemSwiftAffliction',
+          name: 'Swift Affliction I',
+          coverage_status: 'full',
+          combined_dps: { delta: 4.2, pct: 35.0 },
+          spirit_cost_delta: 0,
+          mana_per_second_cost: { delta: 0 },
+          attributes_met_after: true,
+          spirit_non_negative_after: true,
+        },
+      ],
+    },
+    testFixture.overview,
+    {
+      instanceId: 7,
+      supportTarget: {
+        optional: true,
+        gem_id: 'Metadata/Items/Gem/SkillGemVineArrow',
+        name: 'Vine Arrow',
+        unparsed_count: 4,
+      },
+    }
+  );
+  assert.ok(optReportHtml.includes('Support Rankings · Optional (Vine Arrow · Vines)'));
+  assert.ok(optReportHtml.includes('data-report-stat-set="1"'));
+  assert.ok(optReportHtml.includes('data-report-stat-set="2"'));
+  assert.ok(optReportHtml.includes('Vine Arrow has 4 unparsed line(s)'));
 
   const hiddenHtml = renderSkillRoadmapHtml(roadmap, { instanceId: 7, overrides: {}, hideDone: true });
   assert.ok(!hiddenHtml.includes('act1:pba'));

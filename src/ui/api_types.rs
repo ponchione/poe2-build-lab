@@ -344,6 +344,8 @@ pub struct SupportsRequest {
     pub top: Option<usize>,
     pub milestone: Option<String>,
     pub spec_source: Option<String>,
+    pub gem_id: Option<String>,
+    pub gem_level: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]

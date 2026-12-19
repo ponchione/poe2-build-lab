@@ -115,6 +115,16 @@ fn collect_overview_keys(
             }
         }
     }
+    for opt_act in &ov.skill_roadmap.optional_acts {
+        for opt in &opt_act.options {
+            let k = norm(&opt.gem_id);
+            if k.contains("/gem/") {
+                gem_keys.insert(k.replace("/gem/", "/gems/"));
+            }
+            gem_keys.insert(k);
+            gem_keys.insert(norm(&opt.name));
+        }
+    }
     for loot in &ov.loot_evals {
         if !loot.item_name.trim().is_empty() {
             item_names.insert(norm(&loot.item_name));

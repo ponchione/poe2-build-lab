@@ -13,15 +13,17 @@ use super::skill_roadmap_meta::{
     GemMeta, LiveSkillIndex, ResolvedGroup, build_live_index, canonical_gem_key, lookup_gem_meta,
     pick_primary_active_gem, resolve_group,
 };
+use super::skill_roadmap_options::build_optional_acts;
 use super::skill_roadmap_stage::{
     StageCtx, build_active_groups, build_current_group_lookup, build_group_options,
     resolve_milestone_raw_skills,
 };
 
 pub use super::skill_roadmap_meta::{
-    SkillRoadmapAct, SkillRoadmapGroupOption, SkillRoadmapRankEntry, SkillRoadmapStep,
-    SkillRoadmapView,
+    SkillRoadmapAct, SkillRoadmapGroupOption, SkillRoadmapOption, SkillRoadmapOptionalAct,
+    SkillRoadmapRankEntry, SkillRoadmapStep, SkillRoadmapView,
 };
+pub use super::skill_roadmap_options::BuildOptionContext;
 pub use super::skill_roadmap_stage::{SkillRoadmapActiveGroup, SkillRoadmapActiveSupport};
 
 /// Build the milestone-by-milestone Skill Gem Roadmap for the workbench UI.
@@ -31,6 +33,7 @@ pub fn build_skill_roadmap_sync(
     effective_milestone: &str,
     current_level: u8,
     res: &LoadedGameResources,
+    option_ctx: Option<&BuildOptionContext>,
 ) -> Result<SkillRoadmapView> {
     let planned_path = char_dir.join("spec.toml");
     let base_spec = if planned_path.is_file() {
@@ -125,6 +128,15 @@ pub fn build_skill_roadmap_sync(
     let jeweller_order = build_jeweller_order(&rank_order, final_groups);
     let quality_order = build_quality_order(&rank_order, final_groups);
     let acts = build_roadmap_acts(&stage_groups, &current_ms, &rank_order, live_index.as_ref());
+    let optional_acts = build_optional_acts(
+        &base_spec,
+        loaded_spec,
+        &stage_groups,
+        &current_ms,
+        live_index.as_ref(),
+        option_ctx,
+        &db,
+    );
 
     Ok(SkillRoadmapView {
         current_milestone: current_ms,
@@ -136,6 +148,7 @@ pub fn build_skill_roadmap_sync(
         group_options,
         active_groups,
         acts,
+        optional_acts,
     })
 }
 
@@ -359,7 +372,7 @@ gems = [
             "[character]\nclass = \"Ranger\"\nlevel = 16\n{act1_override}"
         ))
         .unwrap();
-        let view = build_skill_roadmap_sync(dir.path(), &act1_loaded, "act1", 15, &res)
+        let view = build_skill_roadmap_sync(dir.path(), &act1_loaded, "act1", 15, &res, None)
             .expect("build roadmap");
 
         assert!(view.has_live_spec);
@@ -421,8 +434,8 @@ gems = [
 "#;
         fs::write(dir.path().join("live.toml"), live_act5_pob_ids).unwrap();
         let loaded = BuildSpec::from_toml_str(act6_toml).unwrap();
-        let view_act5 =
-            build_skill_roadmap_sync(dir.path(), &loaded, "act5", 60, &res).expect("act5 roadmap");
+        let view_act5 = build_skill_roadmap_sync(dir.path(), &loaded, "act5", 60, &res, None)
+            .expect("act5 roadmap");
         assert!(view_act5.acts[0].steps[0].live_done);
         assert!(!view_act5.acts[0].steps[1].live_done);
         assert!(view_act5.acts[1].steps[0].live_done);

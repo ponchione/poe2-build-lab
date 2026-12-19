@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 
-use crate::buildspec::buildspec_to_xml;
+use crate::buildspec::{GemSpec, SkillGroup, buildspec_to_xml};
 use crate::guardrails::primary_skill_group_for_ws;
 use crate::optimizer::{
     SensitivityOptions, SensitivityServiceReport, SupportRankOptions, SupportsServiceReport,
@@ -23,6 +23,7 @@ use super::{
     SensitivityRequest, SupportsRequest, lock_ready_supervisor, resolve_char_profile_and_spec_path,
 };
 use crate::ui::server::http_cache::fnv1a_64;
+use crate::ui::skill_roadmap_index::load_or_cache_gem_meta_index;
 
 fn normalize_pob2_attr_choice(raw: &str) -> Result<&'static str, ApiError> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -305,26 +306,80 @@ pub(super) fn supports_sync(
         &norm_source,
         &milestone,
     )?;
-    if resolved.spec.skills.is_empty() {
-        return Err(ApiError::BadRequest(format!(
-            "character has no skill groups configured in {}",
-            if norm_source == "live" {
+    let db = res.db_pool.checkout()?;
+    let mut eval_spec = resolved.spec;
+    let (group_index, replace_gem_index) = if let Some(raw_gem_id) = body
+        .gem_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let meta = load_or_cache_gem_meta_index(&db)
+            .lookup(raw_gem_id)
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!("unknown active gem '{raw_gem_id}' in poe2.db"))
+            })?;
+        if meta.is_support {
+            return Err(ApiError::BadRequest(format!(
+                "'{}' is a support gem, expected an active or spirit gem",
+                meta.name
+            )));
+        }
+        let ms_max = res
+            .milestones
+            .get(&milestone)
+            .map(|m| m.max_gem_level)
+            .unwrap_or(1);
+        let level = body
+            .gem_level
+            .unwrap_or_else(|| ms_max.max(meta.tier))
+            .clamp(1, 20);
+        let ws = eval_spec.character.weapon_set.clamp(1, 3);
+        eval_spec.skills.push(SkillGroup {
+            role: if meta.is_spirit {
+                "aura_reservation"
+            } else {
+                "optional"
+            }
+            .to_string(),
+            enabled: true,
+            sets: vec![ws],
+            full_dps: false,
+            label: Some(meta.name),
+            main_active_skill: 1,
+            gems: vec![GemSpec {
+                id: meta.canonical_id,
+                level,
+                quality: 0,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        (eval_spec.skills.len(), None)
+    } else {
+        if eval_spec.skills.is_empty() {
+            let src_file = if norm_source == "live" {
                 "live.toml"
             } else {
                 "spec.toml"
-            }
-        )));
-    }
+            };
+            return Err(ApiError::BadRequest(format!(
+                "character has no skill groups configured in {src_file}"
+            )));
+        }
+        (body.group_index.unwrap_or(1), body.replace_gem_index)
+    };
     let opts = SupportRankOptions {
         milestone: Some(milestone),
-        group_index: body.group_index.unwrap_or(1),
-        replace_gem_index: body.replace_gem_index,
+        group_index,
+        replace_gem_index,
         stat_set: body.stat_set,
         top_n: body.top.unwrap_or(25),
         ..Default::default()
     };
     let mut sup = lock_ready_supervisor(state)?;
-    let db = res.db_pool.checkout()?;
     supports_with_supervisor(
         &state.paths,
         &mut sup,
@@ -333,7 +388,7 @@ pub(super) fn supports_sync(
         &res.milestones,
         resolved.input_source,
         resolved.input_format,
-        &resolved.spec,
+        &eval_spec,
         &opts,
     )
     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))

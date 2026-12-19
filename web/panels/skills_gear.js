@@ -18,6 +18,7 @@ import {
   resolveSkillRoadmap,
   saveRoadmapChecks,
 } from './skill_roadmap.js';
+import { wireSupportRankControls } from './skill_roadmap_options.js';
 import {
   renderItemTesterDrawerHtml,
   renderSensitivityReportHtml,
@@ -85,9 +86,9 @@ export function mountSkillsGearPanel(container, {
       : true
   );
 
-  let currentOverview = null, supportReport = null, sensitivityReport = null, itemEvalResult = null;
-  let loadingAction = null, actionError = null, selectedGroupIndex = 1, selectedStatSet = null;
-  let selectedReplaceGemIndex = null, itemDraftText = '', itemDraftSlot = '', itemTesterOpen = false;
+  let currentOverview = null, supportReport = null, supportTarget = null, sensitivityReport = null, itemEvalResult = null;
+  let loadingAction = null, loadingOptionalGemId = null, actionError = null, selectedGroupIndex = 1, selectedStatSet = null;
+  let selectedReplaceGemIndex = null, itemDraftText = '', itemDraftSlot = '', itemTesterOpen = false, optionalSkillsOpen = false;
   let hideCheckedSteps = false, showAllRoadmapActs = false, roadmapOverrides = {};
   let gearViewMode = loadSavedGearViewMode(), gearWeaponSet = 1;
 
@@ -146,21 +147,8 @@ export function mountSkillsGearPanel(container, {
 
     const gearHtml = showPaperdoll
       ? gearViewMode === 'cards' && items.length > 0
-        ? renderGearCardsHtml(items, {
-            runesBySlotRaw: runesBySlot,
-            jewelsByKey,
-            itemIssuesBySlot,
-            isLiveEditable,
-            extractLines: extractGearCardModLines,
-          })
-        : renderGearPaperdollHtml(items, {
-            instanceId,
-            weaponSet: gearWeaponSet,
-            runesBySlotRaw: runesBySlot,
-            jewelsByKey,
-            itemIssuesBySlot,
-            isLiveEditable,
-          })
+        ? renderGearCardsHtml(items, { runesBySlotRaw: runesBySlot, jewelsByKey, itemIssuesBySlot, isLiveEditable, extractLines: extractGearCardModLines })
+        : renderGearPaperdollHtml(items, { instanceId, weaponSet: gearWeaponSet, runesBySlotRaw: runesBySlot, jewelsByKey, itemIssuesBySlot, isLiveEditable })
       : `<div class="panel-muted">No equipped items in spec (evaluated against starter-gear templates).</div>`;
 
     const wsToggleHtml =
@@ -199,8 +187,11 @@ export function mountSkillsGearPanel(container, {
           instanceId, overrides: roadmapOverrides, hideDone: hideCheckedSteps,
           showAllActs: showAllRoadmapActs, activeMilestone: activeMs, specSkills: currentOverview.spec?.skills,
           selectedGroupIndex, selectedStatSet, selectedReplaceGemIndex, isOffline, isLiveView, loadingAction, supportsHas,
+          optionsOpen: optionalSkillsOpen, loadingOptionalGemId,
         })}
-        ${renderSupportReportHtml(supportReport, currentOverview, { instanceId })}
+        ${renderSupportReportHtml(supportReport, currentOverview, {
+          instanceId, supportTarget, isOffline, loadingAction,
+        })}
         ${renderItemTesterDrawerHtml({
           drawerOpen, isLiveView, msLabel, isOffline, disabledAttr, loadingAction,
           itemDraftText, itemDraftSlot, itemEvalResult, hasLiveSpec,
@@ -251,6 +242,9 @@ export function mountSkillsGearPanel(container, {
 
     const drawerEl = container.querySelector('[data-item-tester-drawer]');
     drawerEl?.addEventListener('toggle', () => { itemTesterOpen = drawerEl.open; });
+
+    const optDrawerEl = container.querySelector('[data-roadmap-options-drawer]');
+    optDrawerEl?.addEventListener('toggle', () => { optionalSkillsOpen = optDrawerEl.open; });
 
     const allActsToggle = container.querySelector('[data-roadmap-show-all]');
     allActsToggle?.addEventListener('change', () => {
@@ -342,22 +336,32 @@ export function mountSkillsGearPanel(container, {
       selectedReplaceGemIndex = next > 0 ? next : null;
     });
 
-    container.querySelector('[data-action="rank-supports"]')?.addEventListener('click', async () => {
+    const runSupportRankRequest = async (req, targetMeta) => {
       if (isOffline || !onRankSupports) return;
       loadingAction = 'supports';
+      loadingOptionalGemId = targetMeta?.optional ? targetMeta.gem_id : null;
       actionError = null;
       render();
       try {
-        const req = { group_index: selectedGroupIndex, top: 15 };
-        if (selectedReplaceGemIndex) req.replace_gem_index = selectedReplaceGemIndex;
-        if (selectedStatSet) req.stat_set = selectedStatSet;
+        supportTarget = targetMeta;
         supportReport = await onRankSupports(req);
       } catch (err) {
         actionError = err.message || 'Support ranking failed';
       } finally {
         loadingAction = null;
+        loadingOptionalGemId = null;
         render();
       }
+    };
+
+    wireSupportRankControls(container, {
+      getSelectedGroupIndex: () => selectedGroupIndex,
+      getSelectedStatSet: () => selectedStatSet,
+      setSelectedStatSet: (v) => { selectedStatSet = v; },
+      getSelectedReplaceGemIndex: () => selectedReplaceGemIndex,
+      getSupportTarget: () => supportTarget,
+      onKeepOptionsOpen: () => { optionalSkillsOpen = true; },
+      runSupportRankRequest,
     });
 
     container.querySelector('[data-action="run-sensitivity"]')?.addEventListener('click', async () => {
@@ -418,12 +422,15 @@ export function mountSkillsGearPanel(container, {
       currentOverview = overview;
       if (prevKey !== nextKey) {
         supportReport = null;
+        supportTarget = null;
+        loadingOptionalGemId = null;
         sensitivityReport = null;
         itemEvalResult = null;
         actionError = null;
       }
       if (prevSlug !== nextSlug) {
         itemTesterOpen = false;
+        optionalSkillsOpen = false;
         selectedGroupIndex = 1;
         roadmapOverrides = nextSlug ? loadSavedRoadmapChecks(nextSlug) : {};
       }

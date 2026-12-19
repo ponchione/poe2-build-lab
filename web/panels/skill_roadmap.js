@@ -2,6 +2,7 @@ import { escapeHtml } from '../core.js';
 import { renderGemIconHtml } from '../game_assets.js';
 import { MILESTONE_LABELS, getMilestoneMeta } from '../milestones.js';
 import { renderActiveActSkillsHtml } from './live_skills_controls.js';
+import { renderSkillRoadmapOptionsHtml } from './skill_roadmap_options.js';
 import { renderSupportRankToolbarHtml } from './skills_gear_reports.js';
 
 const ROADMAP_STORAGE_PREFIX = 'poe2lab.roadmapChecks.';
@@ -211,19 +212,11 @@ function renderStepDetailHtml(step, detailId) {
 export function renderSkillRoadmapHtml(
   roadmap,
   {
-    instanceId = 1,
-    overrides = {},
-    hideDone = false,
-    showAllActs = true,
-    activeMilestone = null,
-    specSkills = null,
-    selectedGroupIndex = 1,
-    selectedStatSet = null,
-    selectedReplaceGemIndex = null,
-    isOffline = false,
-    isLiveView = false,
-    loadingAction = null,
-    supportsHas = true,
+    instanceId = 1, overrides = {}, hideDone = false, showAllActs = true,
+    activeMilestone = null, specSkills = null, selectedGroupIndex = 1,
+    selectedStatSet = null, selectedReplaceGemIndex = null, isOffline = false,
+    isLiveView = false, loadingAction = null, supportsHas = true,
+    optionsOpen = false, loadingOptionalGemId = null,
   } = {}
 ) {
   const hasLiveSpec = Boolean(roadmap?.has_live_spec);
@@ -364,6 +357,11 @@ export function renderSkillRoadmapHtml(
           ? `<div class="panel-muted">All ${totalSteps} roadmap steps checked off. Uncheck "Hide checked" to review them.</div>`
           : `<div class="roadmap-acts">${actsHtml}</div>`;
 
+  const optionsHtml = renderSkillRoadmapOptionsHtml(roadmap?.optional_acts, {
+    activeMilestone: activeMs, msLabel, showAllActs, optionsOpen,
+    isOffline, loadingGemId: loadingOptionalGemId,
+  });
+
   return `
     <div class="card roadmap-card">
       <div class="card-header-row roadmap-head">
@@ -383,20 +381,15 @@ export function renderSkillRoadmapHtml(
             <span>Hide checked</span>
           </label>
           ${renderSupportRankToolbarHtml({
-            groupOptions,
-            selectedGroupIndex,
-            statSets,
-            effectiveStatSet,
-            groupSupports,
-            selectedReplaceGemIndex,
-            disabledAttr,
-            loadingAction,
+            groupOptions, selectedGroupIndex, statSets, effectiveStatSet,
+            groupSupports, selectedReplaceGemIndex, disabledAttr, loadingAction,
           })}
         </div>
       </div>
       ${activeSkillsHtml}
       ${summaryHtml}
       ${bodyHtml}
+      ${optionsHtml}
     </div>
   `;
 }
