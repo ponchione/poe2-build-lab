@@ -1,18 +1,20 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Result;
 
-use crate::buildspec::{BuildSpec, BuildSpecOverride, SkillGroup};
-use crate::db::IndexDb;
+use crate::buildspec::{BuildSpec, GemSpec};
 use crate::export::resolve_milestones_to_stage;
 use crate::guardrails::{MilestoneProfile, MilestonesFile, canonical_milestone_rank};
 
 use super::api::LoadedGameResources;
 use super::skill_roadmap_acts::build_roadmap_acts;
 use super::skill_roadmap_meta::{
-    GemMeta, LiveSkillIndex, ResolvedGroup, build_current_group_lookup, build_group_options,
-    build_live_index, lookup_gem_meta, pick_primary_active_gem, resolve_group,
+    GemMeta, LiveSkillIndex, ResolvedGroup, build_live_index, canonical_gem_key, lookup_gem_meta,
+    pick_primary_active_gem, resolve_group,
+};
+use super::skill_roadmap_stage::{
+    StageCtx, build_current_group_lookup, build_group_options, resolve_milestone_raw_skills,
 };
 
 pub use super::skill_roadmap_meta::{
@@ -62,17 +64,42 @@ pub fn build_skill_roadmap_sync(
 
     let mut stage_groups: Vec<(String, &MilestoneProfile, Vec<ResolvedGroup>)> =
         Vec::with_capacity(milestone_names.len());
+    let mut prev_supports: HashMap<String, Vec<GemSpec>> = HashMap::new();
+    let stage_ctx = StageCtx {
+        planned_path: &planned_path,
+        base_spec: &base_spec,
+        base_target: &base_target,
+        db: &db,
+    };
     for ms_name in &milestone_names {
         let ms_prof = res.milestones.get(ms_name)?;
         let raw_skills = resolve_milestone_raw_skills(
-            &planned_path,
-            &base_spec,
-            &base_target,
+            &stage_ctx,
             ms_name,
             ms_prof,
-            &db,
+            &prev_supports,
             &mut meta_cache,
         );
+        prev_supports.clear();
+        for grp in &raw_skills {
+            if !grp.enabled {
+                continue;
+            }
+            if let Some(active) = pick_primary_active_gem(grp, &db, &mut meta_cache) {
+                let key = canonical_gem_key(active, &db, &mut meta_cache);
+                let sups: Vec<GemSpec> = grp
+                    .gems
+                    .iter()
+                    .filter(|g| {
+                        g.enabled
+                            && !std::ptr::eq(*g, active)
+                            && lookup_gem_meta(g, &db, &mut meta_cache).is_support
+                    })
+                    .cloned()
+                    .collect();
+                prev_supports.insert(key, sups);
+            }
+        }
         let resolved: Vec<ResolvedGroup> = raw_skills
             .iter()
             .filter(|g| g.enabled)
@@ -115,73 +142,6 @@ fn normalize_milestone(raw: &str, milestones: &MilestonesFile) -> String {
     } else {
         milestones.default_milestone.clone()
     }
-}
-
-fn find_sibling_override_path(planned_path: &Path, milestone: &str) -> Option<PathBuf> {
-    let parent = planned_path.parent()?;
-    ["toml", "json"]
-        .into_iter()
-        .map(|ext| parent.join(format!("spec.{milestone}.{ext}")))
-        .find(|p| p.is_file())
-}
-
-fn resolve_milestone_raw_skills(
-    planned_path: &Path,
-    base_spec: &BuildSpec,
-    base_target: &str,
-    ms_name: &str,
-    ms_prof: &MilestoneProfile,
-    db: &IndexDb,
-    meta_cache: &mut HashMap<String, GemMeta>,
-) -> Vec<SkillGroup> {
-    if let Some(ov_path) = find_sibling_override_path(planned_path, ms_name)
-        && let Ok(ov) = BuildSpecOverride::from_file(&ov_path)
-        && let Some(skills) = ov.skills
-    {
-        return skills;
-    }
-    if ms_name == base_target {
-        return base_spec.skills.clone();
-    }
-
-    let max_gem = ms_prof.max_gem_level.max(1);
-    let max_sup = ms_prof.max_support_gems as usize;
-    let mut staged = Vec::new();
-    for group in &base_spec.skills {
-        if !group.enabled {
-            continue;
-        }
-        let Some(active) = pick_primary_active_gem(group, db, meta_cache) else {
-            continue;
-        };
-        let active_meta = lookup_gem_meta(active, db, meta_cache);
-        if active_meta.tier > 0 && active_meta.tier > max_gem {
-            continue;
-        }
-        let mut cloned = group.clone();
-        let mut kept_sups = 0usize;
-        let mut filtered = Vec::with_capacity(cloned.gems.len());
-        for mut gem in cloned.gems.drain(..) {
-            if !gem.enabled {
-                continue;
-            }
-            let gm = lookup_gem_meta(&gem, db, meta_cache);
-            if gm.is_support {
-                if kept_sups >= max_sup {
-                    continue;
-                }
-                kept_sups += 1;
-            } else {
-                gem.level = gem.level.min(max_gem);
-            }
-            filtered.push(gem);
-        }
-        cloned.gems = filtered;
-        if !cloned.gems.is_empty() {
-            staged.push(cloned);
-        }
-    }
-    staged
 }
 
 fn rank_tier_and_note(
@@ -334,20 +294,20 @@ mod tests {
     use crate::config::WorkspacePaths;
 
     #[test]
-    fn skill_roadmap_resolves_db_names_milestone_swaps_and_live_progress() {
+    fn skill_roadmap_gates_support_tiers_preserves_same_family_and_checks_live_tier() {
         let paths = WorkspacePaths::discover(None).expect("discover workspace");
         let res = LoadedGameResources::load(&paths).expect("load game resources");
         let dir = TempDir::new().expect("tempdir");
 
-        let endgame_toml = r#"
+        let act6_toml = r#"
 [meta]
 slug = "poison-ranger"
-milestone = "endgame"
+milestone = "act6"
 
 [character]
 class = "Ranger"
-ascendancy = "Ranger3"
-level = 92
+ascendancy = "Ranger1"
+level = 62
 main_socket_group = 1
 
 [[skills]]
@@ -355,17 +315,17 @@ role = "clear_primary"
 sets = [1]
 full_dps = true
 gems = [
-  { id = "Metadata/Items/Gems/SkillGemPoisonburstArrow", level = 20, quality = 20 },
-  { id = "Metadata/Items/Gems/SupportGemMartialTempo" },
-  { id = "Metadata/Items/Gems/SupportGemBurstingPlague" },
-  { id = "Metadata/Items/Gems/SupportGemEscalatingPoison" },
+  { id = "Metadata/Items/Gem/SkillGemPoisonBurstArrow", level = 14 },
+  { id = "Metadata/Items/Gem/SupportGemHeft" },
+  { id = "Metadata/Items/Gems/SupportGemLongshotTwo" },
+  { id = "Metadata/Items/Gems/SupportGemMartialTempoTwo" },
 ]
 
 [[skills]]
-role = "aura"
+role = "aura_reservation"
 sets = [1]
 gems = [
-  { id = "Metadata/Items/Gems/SkillGemAttrition", level = 20 },
+  { id = "Metadata/Items/Gem/SkillGemAttrition", level = 14 },
 ]
 "#;
         let act1_override = r#"
@@ -374,72 +334,78 @@ role = "clear_primary"
 sets = [1]
 full_dps = true
 gems = [
-  { id = "Metadata/Items/Gems/SkillGemPoisonburstArrow", level = 5 },
-  { id = "Metadata/Items/Gems/SupportGemMartialTempo" },
+  { id = "Metadata/Items/Gem/SkillGemPoisonBurstArrow", level = 5 },
   { id = "Metadata/Items/Gems/SupportGemFireInfusion" },
+  { id = "Metadata/Items/Gems/SupportGemMartialTempo" },
 ]
 
 [[skills]]
-role = "aura"
+role = "aura_reservation"
 sets = [1]
 gems = [
-  { id = "Metadata/Items/Gems/SkillGemAttrition", level = 4 },
+  { id = "Metadata/Items/Gem/SkillGemAttrition", level = 4 },
 ]
 "#;
         let live_toml = format!("[character]\nclass = \"Ranger\"\nlevel = 15\n{act1_override}");
-        fs::write(dir.path().join("spec.toml"), endgame_toml).unwrap();
+        fs::write(dir.path().join("spec.toml"), act6_toml).unwrap();
         fs::write(dir.path().join("spec.act1.toml"), act1_override).unwrap();
         fs::write(dir.path().join("live.toml"), live_toml).unwrap();
 
-        let loaded = BuildSpec::from_toml_str(endgame_toml).unwrap();
+        let loaded = BuildSpec::from_toml_str(act6_toml).unwrap();
         let view =
             build_skill_roadmap_sync(dir.path(), &loaded, "act1", 15, &res).expect("build roadmap");
 
         assert!(view.has_live_spec);
-        assert_eq!(view.current_milestone, "act1");
         assert_eq!(view.rank_order[0].name, "Poisonburst Arrow");
         assert_eq!(view.rank_order[1].name, "Attrition");
         assert_eq!(view.jeweller_order, vec!["Poisonburst Arrow 3L"]);
 
-        let act1 = view
-            .acts
-            .iter()
-            .find(|a| a.milestone == "act1")
-            .expect("act1");
-        assert!(act1.is_current);
-        let pba_step = act1
-            .steps
-            .iter()
-            .find(|s| s.main == "Poisonburst Arrow")
-            .unwrap();
-        assert!(pba_step.live_done);
-        assert!(
-            pba_step.detail.contains("Rapid Attacks I"),
-            "detail={}",
-            pba_step.detail
-        );
-        assert!(
-            pba_step.detail.contains("Fire Attunement"),
-            "detail={}",
-            pba_step.detail
-        );
+        let milestones: Vec<&str> = view.acts.iter().map(|a| a.milestone.as_str()).collect();
+        assert_eq!(milestones, vec!["act1", "act3", "act4", "act5"]);
 
-        let swap_step = view
-            .acts
-            .iter()
-            .flat_map(|a| a.steps.iter())
-            .find(|s| s.kind == "Swap" && s.main.contains("Fire Attunement"))
-            .expect("support swap step");
-        assert!(!swap_step.live_done);
-        assert!(swap_step.main.contains("Bursting Plague"));
+        let pba_act1 = &view.acts[0].steps[0];
+        assert!(pba_act1.live_done);
+        assert!(pba_act1.detail.contains("Fire Attunement"));
+        assert!(pba_act1.detail.contains("Rapid Attacks I"));
 
-        let link3_step = view
-            .acts
-            .iter()
-            .flat_map(|a| a.steps.iter())
-            .find(|s| s.kind == "3-Link")
-            .expect("3-link step");
-        assert!(link3_step.meta.contains("Lesser Jeweller"));
-        assert!(!link3_step.live_done);
+        let act3_step = &view.acts[1].steps[0];
+        assert_eq!(act3_step.kind, "3-Link");
+        assert!(act3_step.main.contains("Longshot II"));
+        assert!(!act3_step.live_done);
+
+        let act4_step = &view.acts[2].steps[0];
+        assert_eq!(act4_step.kind, "Swap");
+        assert_eq!(act4_step.main, "Rapid Attacks I → Rapid Attacks II");
+        assert!(!act4_step.live_done);
+
+        let act5_step = &view.acts[3].steps[0];
+        assert_eq!(act5_step.kind, "Swap");
+        assert_eq!(act5_step.main, "Fire Attunement → Heft");
+        assert!(!act5_step.live_done);
+
+        let live_act5_pob_ids = r#"
+[character]
+class = "Ranger"
+level = 60
+
+[[skills]]
+role = "clear_primary"
+sets = [1]
+full_dps = true
+gems = [
+  { id = "Metadata/Items/Gems/SkillGemPoisonBurstArrow", level = 14 },
+  { id = "Metadata/Items/Gems/SkillGemHeftSupport" },
+  { id = "Metadata/Items/Gems/SkillGemFarCombatSupportTwo" },
+  { id = "Metadata/Items/Gems/SkillGemRapidAttacksSupportTwo" },
+]
+"#;
+        fs::write(dir.path().join("live.toml"), live_act5_pob_ids).unwrap();
+        let view_act5 =
+            build_skill_roadmap_sync(dir.path(), &loaded, "act5", 60, &res).expect("act5 roadmap");
+        assert!(view_act5.acts[0].steps[0].live_done);
+        assert!(!view_act5.acts[0].steps[1].live_done);
+        assert!(view_act5.acts[1].steps[0].live_done);
+        assert!(view_act5.acts[2].steps[0].live_done);
+        assert!(view_act5.acts[3].steps[0].live_done);
     }
 }

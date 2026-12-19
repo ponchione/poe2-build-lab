@@ -12,6 +12,7 @@ pub mod server;
 pub mod skill_roadmap;
 mod skill_roadmap_acts;
 mod skill_roadmap_meta;
+mod skill_roadmap_stage;
 pub mod tree_assets;
 pub mod upstream;
 

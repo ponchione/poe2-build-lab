@@ -68,6 +68,7 @@ pub struct SkillRoadmapView {
 
 #[derive(Debug, Clone)]
 pub(crate) struct GemMeta {
+    pub(crate) canonical_id: String,
     pub(crate) name: String,
     pub(crate) is_support: bool,
     pub(crate) attr: String,
@@ -106,7 +107,7 @@ pub(crate) struct ResolvedGroup {
 pub(crate) struct LiveSkillIndex {
     pub(crate) active_levels: HashMap<String, u32>,
     pub(crate) active_supports: HashMap<String, BTreeSet<String>>,
-    pub(crate) active_families: HashMap<String, BTreeSet<String>>,
+    pub(crate) active_family_max_tier: HashMap<String, HashMap<String, u32>>,
 }
 
 pub(crate) fn gem_identity_key(gem: &GemSpec) -> String {
@@ -120,8 +121,16 @@ pub(crate) fn gem_identity_key(gem: &GemSpec) -> String {
     {
         sid.to_string()
     } else {
-        gem.name_spec.clone().unwrap_or_default()
+        gem.name_spec.clone().unwrap_or_default().trim().to_string()
     }
+}
+
+pub(crate) fn canonical_gem_key(
+    gem: &GemSpec,
+    db: &IndexDb,
+    cache: &mut HashMap<String, GemMeta>,
+) -> String {
+    lookup_gem_meta(gem, db, cache).canonical_id
 }
 
 pub(crate) fn prettify_gem_id(raw: &str) -> String {
@@ -156,24 +165,35 @@ pub(crate) fn lookup_gem_meta(
     if let Some(hit) = cache.get(&key) {
         return hit.clone();
     }
-    let row: Option<(String, String, String)> = if key.is_empty() {
+    let row: Option<(String, String, String, String)> = if key.is_empty() {
         None
     } else {
         db.connection()
             .query_row(
-                "SELECT kind, name, json FROM entities \
+                "SELECT id, kind, name, json FROM entities \
                  WHERE kind IN ('gem', 'support', 'skill') AND scope = '' \
-                   AND (id = ?1 OR pob_id = ?1) \
-                 ORDER BY CASE kind WHEN 'gem' THEN 0 WHEN 'support' THEN 1 ELSE 2 END LIMIT 1",
+                   AND (id = ?1 OR pob_id = ?1 OR id COLLATE NOCASE = ?1 \
+                        OR pob_id COLLATE NOCASE = ?1 OR name COLLATE NOCASE = ?1) \
+                 ORDER BY CASE WHEN id = ?1 THEN 0 WHEN pob_id = ?1 THEN 1 \
+                               WHEN id COLLATE NOCASE = ?1 THEN 2 \
+                               WHEN pob_id COLLATE NOCASE = ?1 THEN 3 ELSE 4 END, \
+                          CASE kind WHEN 'gem' THEN 0 WHEN 'support' THEN 1 ELSE 2 END LIMIT 1",
                 params![&key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .ok()
             .flatten()
     };
 
-    let meta = if let Some((kind, name, raw_json)) = row {
+    let explicit_name = gem
+        .name_spec
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let meta = if let Some((db_id, kind, name, raw_json)) = row {
         let val: JsonValue = serde_json::from_str(&raw_json).unwrap_or(JsonValue::Null);
         let is_support = kind == "support"
             || val
@@ -222,20 +242,15 @@ pub(crate) fn lookup_gem_meta(
             })
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let display_name = gem
-            .name_spec
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| {
-                if name.trim().is_empty() {
-                    prettify_gem_id(&key)
-                } else {
-                    name
-                }
-            });
+        let display_name = explicit_name.unwrap_or_else(|| {
+            if name.trim().is_empty() {
+                prettify_gem_id(&key)
+            } else {
+                name
+            }
+        });
         GemMeta {
+            canonical_id: db_id,
             name: display_name,
             is_support,
             attr,
@@ -246,15 +261,9 @@ pub(crate) fn lookup_gem_meta(
         }
     } else {
         let lower = key.to_ascii_lowercase();
-        let display_name = gem
-            .name_spec
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| prettify_gem_id(&key));
         GemMeta {
-            name: display_name,
+            canonical_id: key.clone(),
+            name: explicit_name.unwrap_or_else(|| prettify_gem_id(&key)),
             is_support: lower.contains("supportgem") || lower.ends_with("support"),
             attr: "neutral".to_string(),
             tier: 0,
@@ -287,51 +296,6 @@ pub(crate) fn pick_primary_active_gem<'a>(
         .or_else(|| group.gems.iter().find(|g| g.enabled))
 }
 
-pub(crate) fn build_current_group_lookup(
-    spec: &BuildSpec,
-    db: &IndexDb,
-    cache: &mut HashMap<String, GemMeta>,
-) -> HashMap<String, usize> {
-    let mut map = HashMap::new();
-    for (idx, grp) in spec.skills.iter().enumerate() {
-        if let Some(active) = pick_primary_active_gem(grp, db, cache) {
-            let key = gem_identity_key(active);
-            if !key.is_empty() {
-                map.entry(key).or_insert(idx + 1);
-            }
-        }
-    }
-    map
-}
-
-pub(crate) fn build_group_options(
-    spec: &BuildSpec,
-    db: &IndexDb,
-    cache: &mut HashMap<String, GemMeta>,
-) -> Vec<SkillRoadmapGroupOption> {
-    spec.skills
-        .iter()
-        .enumerate()
-        .map(|(idx, grp)| {
-            let active_name = pick_primary_active_gem(grp, db, cache)
-                .map(|g| lookup_gem_meta(g, db, cache).name)
-                .unwrap_or_else(|| format!("Group {}", idx + 1));
-            let label = grp
-                .label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| active_name.clone());
-            SkillRoadmapGroupOption {
-                group_index: idx + 1,
-                label,
-                active_name,
-            }
-        })
-        .collect()
-}
-
 pub(crate) fn resolve_group(
     group: &SkillGroup,
     current_group_lookup: &HashMap<String, usize>,
@@ -339,8 +303,8 @@ pub(crate) fn resolve_group(
     cache: &mut HashMap<String, GemMeta>,
 ) -> Option<ResolvedGroup> {
     let active = pick_primary_active_gem(group, db, cache)?;
-    let active_key = gem_identity_key(active);
     let active_meta = lookup_gem_meta(active, db, cache);
+    let active_key = active_meta.canonical_id.clone();
     let role_lower = group.role.trim().to_ascii_lowercase();
     let role_is_spirit = matches!(
         role_lower.as_str(),
@@ -355,7 +319,7 @@ pub(crate) fn resolve_group(
         let gm = lookup_gem_meta(gem, db, cache);
         if gm.is_support {
             supports.push(ResolvedSupport {
-                key: gem_identity_key(gem),
+                key: gm.canonical_id,
                 name: gm.name,
                 attr: gm.attr,
                 tier: gm.tier,
@@ -396,7 +360,7 @@ pub(crate) fn build_live_index(
 ) -> LiveSkillIndex {
     let mut active_levels = HashMap::new();
     let mut active_supports: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut active_families: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut active_family_max_tier: HashMap<String, HashMap<String, u32>> = HashMap::new();
     let empty_lookup = HashMap::new();
 
     for grp in &live_spec.skills {
@@ -409,11 +373,14 @@ pub(crate) fn build_live_index(
                 .and_modify(|lv: &mut u32| *lv = (*lv).max(rg.active_level))
                 .or_insert(rg.active_level);
             let sup_set = active_supports.entry(rg.active_key.clone()).or_default();
-            let fam_set = active_families.entry(rg.active_key).or_default();
+            let fam_map = active_family_max_tier.entry(rg.active_key).or_default();
             for s in rg.supports {
                 sup_set.insert(s.key);
                 if let Some(fam) = s.gem_family {
-                    fam_set.insert(fam.to_ascii_lowercase());
+                    fam_map
+                        .entry(fam.to_ascii_lowercase())
+                        .and_modify(|t| *t = (*t).max(s.tier))
+                        .or_insert(s.tier);
                 }
             }
         }
@@ -422,7 +389,7 @@ pub(crate) fn build_live_index(
     LiveSkillIndex {
         active_levels,
         active_supports,
-        active_families,
+        active_family_max_tier,
     }
 }
 
@@ -438,9 +405,13 @@ pub(crate) fn live_has_support(
     {
         return true;
     }
+    if sup.tier == 0 {
+        return false;
+    }
     sup.gem_family.as_ref().is_some_and(|fam| {
-        live.active_families
+        live.active_family_max_tier
             .get(active_key)
-            .is_some_and(|fams| fams.contains(&fam.to_ascii_lowercase()))
+            .and_then(|fams| fams.get(&fam.to_ascii_lowercase()))
+            .is_some_and(|&live_tier| live_tier >= sup.tier)
     })
 }
