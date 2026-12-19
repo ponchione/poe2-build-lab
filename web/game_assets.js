@@ -1,4 +1,5 @@
 import { escapeHtml } from './core.js';
+import { appendAssetRevision } from './hot_reload.js';
 
 const GA_DEFAULT_STATE = {
   loaded: false,
@@ -6,21 +7,19 @@ const GA_DEFAULT_STATE = {
   mode: 'live',
   manifest: null,
   images: null,
-  compactSkills: new Map(),
-  compactSupports: new Map(),
-  sortedBaseKeys: [],
+  compactSkills: null,
+  compactSupports: null,
+  sortedBaseKeys: null,
 };
 
-let gaState = {
-  ...GA_DEFAULT_STATE,
-  compactSkills: new Map(),
-  compactSupports: new Map(),
-  sortedBaseKeys: [],
-};
+let gaState = { ...GA_DEFAULT_STATE };
+let gaLoadPromise = null;
+let gaSharedSpriteGetter = null;
 
 const gaListeners = new Set();
 const gaPortraitCache = new Map();
 const gaPortraitInflight = new Map();
+const gaItemArtCache = new Map();
 
 function gaNorm(raw) {
   return String(raw || '').trim().toLowerCase();
@@ -45,41 +44,55 @@ function gaPrettifyId(raw) {
     .trim();
 }
 
-function gaIndexManifest(manifest, images, mode) {
-  const compactSkills = new Map();
-  const compactSupports = new Map();
-  const sortedBaseKeys = [];
+function gaHasAnyKey(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  for (const _ in obj) return true;
+  return false;
+}
 
-  if (manifest && typeof manifest === 'object') {
-    for (const [k, v] of Object.entries(manifest.skills || {})) {
-      const ck = gaCompact(k);
-      if (ck && !compactSkills.has(ck)) compactSkills.set(ck, v);
-    }
-    for (const [k, v] of Object.entries(manifest.supports || {})) {
-      const ck = gaCompact(k);
-      if (ck && !compactSupports.has(ck)) compactSupports.set(ck, v);
-    }
-    for (const k of Object.keys(manifest.bases || {})) {
-      if (k.length >= 4) sortedBaseKeys.push(k);
-    }
-    sortedBaseKeys.sort((a, b) => b.length - a.length);
+function gaEnsureCompactMap(stateField, manifestKey) {
+  if (gaState[stateField]) return gaState[stateField];
+  const map = new Map();
+  for (const [k, v] of Object.entries(gaState.manifest?.[manifestKey] || {})) {
+    const ck = gaCompact(k);
+    if (ck && !map.has(ck)) map.set(ck, v);
   }
+  gaState[stateField] = map;
+  return map;
+}
 
+function gaEnsureSortedBaseKeys() {
+  if (gaState.sortedBaseKeys) return gaState.sortedBaseKeys;
+  const keys = Object.keys(gaState.manifest?.bases || {}).filter((k) => k.length >= 4);
+  keys.sort((a, b) => b.length - a.length);
+  gaState.sortedBaseKeys = keys;
+  return keys;
+}
+
+function gaIndexManifest(manifest, images, mode) {
+  gaItemArtCache.clear();
   gaState = {
     loaded: true,
-    available: Boolean(
-      manifest &&
-        (Object.keys(manifest.bases || {}).length > 0 ||
-          Object.keys(manifest.skills || {}).length > 0 ||
-          Object.keys(manifest.uniques || {}).length > 0)
-    ),
+    available: Boolean(manifest && (gaHasAnyKey(manifest.bases) || gaHasAnyKey(manifest.skills) || gaHasAnyKey(manifest.uniques))),
     mode,
     manifest: manifest || null,
     images: images || null,
-    compactSkills,
-    compactSupports,
-    sortedBaseKeys,
+    compactSkills: null,
+    compactSupports: null,
+    sortedBaseKeys: null,
   };
+}
+
+export function registerPortraitSpriteProvider(getter) {
+  gaSharedSpriteGetter = typeof getter === 'function' ? getter : null;
+}
+
+export function resetGameAssetsCache() {
+  gaLoadPromise = null;
+  gaPortraitCache.clear();
+  gaPortraitInflight.clear();
+  gaItemArtCache.clear();
+  gaState = { ...GA_DEFAULT_STATE };
 }
 
 function gaNotifyListeners() {
@@ -105,37 +118,41 @@ export function hasGameAssets() {
   return Boolean(gaState.available);
 }
 
-export async function loadGameAssets({
-  mode = 'live',
-  bootstrap = null,
-  fetchFn = globalThis.fetch?.bind(globalThis),
-} = {}) {
+export async function loadGameAssets({ mode = 'live', bootstrap = null, fetchFn, force = false } = {}) {
   if (mode === 'offline') {
     const offline = bootstrap?.game_assets || null;
     gaIndexManifest(offline?.manifest || null, offline?.images || null, 'offline');
     gaNotifyListeners();
     return gaState;
   }
-  if (!fetchFn) {
+  const resolvedFetch = fetchFn || globalThis.fetch?.bind(globalThis);
+  if (!resolvedFetch) {
     gaIndexManifest(null, null, 'live');
     return gaState;
   }
-  try {
-    const res = await fetchFn('/game-assets/manifest.json', {
-      headers: { Accept: 'application/json' },
-    });
-    if (!res.ok) {
+  if (!force && !fetchFn && gaState.loaded && gaState.mode === 'live') return gaState;
+  if (!force && !fetchFn && gaLoadPromise) return gaLoadPromise;
+  const task = (async () => {
+    try {
+      const res = await resolvedFetch(appendAssetRevision('/game-assets/manifest.json'), { headers: { Accept: 'application/json' } });
+      if (!res.ok) { gaIndexManifest(null, null, 'live'); return gaState; }
+      const manifest = await res.json();
+      gaIndexManifest(manifest, null, 'live');
+      gaNotifyListeners();
+      return gaState;
+    } catch {
       gaIndexManifest(null, null, 'live');
       return gaState;
     }
-    const manifest = await res.json();
-    gaIndexManifest(manifest, null, 'live');
-    gaNotifyListeners();
-    return gaState;
-  } catch {
-    gaIndexManifest(null, null, 'live');
-    return gaState;
-  }
+  })();
+  if (!fetchFn) gaLoadPromise = task;
+  return task;
+}
+
+export function ensureGameAssetsLoaded({ mode = 'live', bootstrap = null } = {}) {
+  if (gaState.loaded) return Promise.resolve(gaState);
+  if (gaLoadPromise) return gaLoadPromise;
+  return loadGameAssets({ mode, bootstrap });
 }
 
 export function resolveGameAssetUrl(relPath) {
@@ -143,7 +160,7 @@ export function resolveGameAssetUrl(relPath) {
   if (gaState.mode === 'offline') {
     return gaState.images?.[relPath] || null;
   }
-  return `/game-assets/${relPath}`;
+  return appendAssetRevision(`/game-assets/${relPath}`);
 }
 
 export function resolveItemArt({ title = '', baseName = '', rarity = '', raw = '' } = {}) {
@@ -152,40 +169,43 @@ export function resolveItemArt({ title = '', baseName = '', rarity = '', raw = '
   const rar = gaNorm(rarity);
   const tKey = gaNorm(title);
   const bKey = gaNorm(baseName);
+  const cacheKey = tKey || bKey ? `${rar}|${tKey}|${bKey}` : '';
+  if (cacheKey && gaItemArtCache.has(cacheKey)) return gaItemArtCache.get(cacheKey);
+  const remember = (res) => {
+    if (cacheKey) {
+      if (gaItemArtCache.size > 512) gaItemArtCache.clear();
+      gaItemArtCache.set(cacheKey, res);
+    }
+    return res;
+  };
 
   if ((rar === 'unique' || rar === 'relic' || tKey) && tKey && m.uniques?.[tKey]) {
     const u = m.uniques[tKey];
     const bFallback = bKey ? m.bases?.[bKey] : null;
     const url = resolveGameAssetUrl(u.icon);
-    if (url) {
-      return {
-        url,
-        w: u.w || bFallback?.w || 1,
-        h: u.h || bFallback?.h || 1,
-        isUnique: true,
-      };
-    }
+    if (url) return remember({ url, w: u.w || bFallback?.w || 1, h: u.h || bFallback?.h || 1, isUnique: true });
   }
 
   for (const key of [bKey, tKey]) {
     if (key && m.bases?.[key]) {
       const b = m.bases[key];
       const url = resolveGameAssetUrl(b.icon);
-      if (url) return { url, w: b.w || 1, h: b.h || 1, isUnique: false };
+      if (url) return remember({ url, w: b.w || 1, h: b.h || 1, isUnique: false });
     }
   }
 
   const haystack = bKey || tKey || gaNorm(String(raw || '').split(/\r?\n/)[2] || '');
-  if (haystack && gaState.sortedBaseKeys.length) {
-    for (const candidate of gaState.sortedBaseKeys) {
+  if (haystack) {
+    const sortedBaseKeys = gaEnsureSortedBaseKeys();
+    for (const candidate of sortedBaseKeys) {
       if (haystack.includes(candidate)) {
         const b = m.bases[candidate];
         const url = resolveGameAssetUrl(b.icon);
-        if (url) return { url, w: b.w || 1, h: b.h || 1, isUnique: false };
+        if (url) return remember({ url, w: b.w || 1, h: b.h || 1, isUnique: false });
       }
     }
   }
-  return null;
+  return remember(null);
 }
 
 export function resolveRuneIcon(runeName) {
@@ -214,10 +234,11 @@ export function resolveSkillIcon(gemOrName) {
     const direct = m.skills?.[k] || m.skills?.[gaAltGemId(k)];
     if (direct) return resolveGameAssetUrl(direct);
   }
+  const compactSkills = gaEnsureCompactMap('compactSkills', 'skills');
   for (const raw of candidates) {
     const ck = gaCompact(raw);
-    if (ck && gaState.compactSkills.has(ck)) {
-      return resolveGameAssetUrl(gaState.compactSkills.get(ck));
+    if (ck && compactSkills.has(ck)) {
+      return resolveGameAssetUrl(compactSkills.get(ck));
     }
   }
   return null;
@@ -252,10 +273,11 @@ export function resolveSupportArt(gemOrName) {
       }
     }
   }
+  const compactSupports = gaEnsureCompactMap('compactSupports', 'supports');
   for (const raw of candidates) {
     const ck = gaCompact(raw);
-    if (ck && gaState.compactSupports.has(ck)) {
-      const hit = gaState.compactSupports.get(ck);
+    if (ck && compactSupports.has(ck)) {
+      const hit = compactSupports.get(ck);
       const url = resolveGameAssetUrl(hit.icon);
       if (url) return { url, lineage: Boolean(hit.lineage) };
     }
@@ -363,15 +385,39 @@ export async function loadClassPortraitDataUrl(className, ascendancyId = '', {
 
   const task = (async () => {
     try {
+      const renderCrop = (img, rect) => {
+        const size = 64;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        const cropW = Math.min(rect.w, rect.h);
+        const sx = rect.x + Math.round((rect.w - cropW) * 0.5);
+        const sy = rect.y + Math.round((rect.h - cropW) * 0.25);
+        ctx.drawImage(img, sx, sy, cropW, cropW, 0, 0, size, size);
+        return canvas.toDataURL('image/webp', 0.88);
+      };
+
+      const shared = gaSharedSpriteGetter?.(spec.atlas, spec.frameKey)
+        || gaSharedSpriteGetter?.(spec.atlas, spec.fallbackKey);
+      if (shared?.image) {
+        const dataUrl = renderCrop(shared.image, shared);
+        if (dataUrl) {
+          gaPortraitCache.set(cacheKey, dataUrl);
+          return dataUrl;
+        }
+      }
+
       let manifest = null;
       let imgSrc = null;
       if (mode === 'offline') {
         manifest = bootstrap?.tree_assets?.manifests?.[spec.atlas] || null;
         imgSrc = bootstrap?.tree_assets?.images?.[spec.atlas] || null;
       } else if (fetchFn) {
-        const res = await fetchFn(`/tree-assets/${spec.atlas}.json`);
+        const res = await fetchFn(appendAssetRevision(`/tree-assets/${spec.atlas}.json`));
         if (res.ok) manifest = await res.json();
-        imgSrc = `/tree-assets/${spec.atlas}.webp`;
+        imgSrc = appendAssetRevision(`/tree-assets/${spec.atlas}.webp`);
       }
       const frames = manifest?.frames || {};
       const rect = frames[spec.frameKey]?.frame || frames[spec.fallbackKey]?.frame;
@@ -383,18 +429,8 @@ export async function loadClassPortraitDataUrl(className, ascendancyId = '', {
         el.onerror = reject;
         el.src = imgSrc;
       });
-      const size = 64;
-      const canvas = document.createElement('canvas');
-      canvas.width = size;
-      canvas.height = size;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      const cropW = Math.min(rect.w, rect.h);
-      const sx = rect.x + Math.round((rect.w - cropW) * 0.5);
-      const sy = rect.y + Math.round((rect.h - cropW) * 0.25);
-      ctx.drawImage(img, sx, sy, cropW, cropW, 0, 0, size, size);
-      const dataUrl = canvas.toDataURL('image/webp', 0.88);
-      gaPortraitCache.set(cacheKey, dataUrl);
+      const dataUrl = renderCrop(img, rect);
+      if (dataUrl) gaPortraitCache.set(cacheKey, dataUrl);
       return dataUrl;
     } catch {
       return null;

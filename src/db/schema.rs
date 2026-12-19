@@ -1,3 +1,65 @@
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+/// File-identity stamp for a read-only SQLite database, used to key process-wide caches without
+/// running `PRAGMA query_only` or `stat()` on every cache lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DbCacheKey {
+    pub path: String,
+    pub file_len: u64,
+    pub mtime_nanos: u128,
+}
+
+pub(super) fn validate_schema_version(
+    conn: &rusqlite::Connection,
+    path: &Path,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, bail};
+    use rusqlite::OptionalExtension;
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .with_context(|| {
+            format!(
+                "index database {} is missing a valid `meta` table; rebuild with `poe2lab ingest`",
+                path.display()
+            )
+        })?;
+    match version.as_deref() {
+        Some(v) if v == SCHEMA_VERSION => Ok(()),
+        Some(other) => bail!(
+            "index database {} has unsupported meta.schema_version '{}' (expected '{}'); rebuild with `poe2lab ingest`",
+            path.display(),
+            other,
+            SCHEMA_VERSION
+        ),
+        None => bail!(
+            "index database {} is missing meta.schema_version (expected '{}'); rebuild with `poe2lab ingest`",
+            path.display(),
+            SCHEMA_VERSION
+        ),
+    }
+}
+
+pub(super) fn compute_readonly_cache_key(path: &Path) -> Option<DbCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(DbCacheKey {
+        path: path.to_string_lossy().into_owned(),
+        file_len: meta.len(),
+        mtime_nanos,
+    })
+}
+
 /// Current SQLite mechanics-index schema version stored in `meta.schema_version`.
 pub const SCHEMA_VERSION: &str = "2";
 

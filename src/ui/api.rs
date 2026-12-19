@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -31,14 +30,10 @@ use crate::eval::UpstreamPins;
 use crate::export::ExportIndex;
 use crate::guardrails::{
     GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
-    primary_skill_group_for_ws,
 };
 use crate::logging::LogStore;
-use crate::optimizer::{
-    SensitivityOptions, SensitivityServiceReport, SupportRankOptions, SupportsServiceReport,
-    sensitivity_with_supervisor, supports_with_supervisor,
-};
-use crate::pob::{DeltaNodeAdd, DeltaOverride, DeltaRequestOptions, PobSupervisor, WorkerError};
+use crate::optimizer::{SensitivityServiceReport, SupportsServiceReport};
+use crate::pob::{PobSupervisor, WorkerError};
 use crate::synergy::{SynergyOptions, SynergyReport, query_synergies_with_act_filter};
 use crate::tree::{PassiveGraph, validate_tree_inferred};
 
@@ -50,24 +45,27 @@ mod api_milestone;
 mod api_overview;
 #[path = "api_pool.rs"]
 mod api_pool;
+#[path = "api_preview.rs"]
+mod api_preview;
 #[path = "api_types.rs"]
 mod api_types;
 
 pub use self::api_overview::compute_overview_sync;
+pub use self::api_pool::ApiError;
+pub(crate) use self::api_pool::LoggedApiError;
 pub use self::api_types::*;
 
-use self::api_cache::{
-    CachedPreviewBaseline, CachedPreviewSpec, EVAL_PREVIEW_OUTPUT_KEYS, OverviewCache,
-    PreviewBaselineCache, PreviewBaselineKey, PreviewMetrics, PreviewSpecKey,
-};
+use self::api_cache::{OverviewCache, PreviewBaselineCache};
 use self::api_milestone::{
     apply_tree_save_payload, export_sync, resolve_optional_act_filter, resolve_ui_milestone_spec,
     save_milestone_tree_spec,
 };
-use self::api_pool::{IndexDbPool, file_sig, sibling_overrides_sig};
+use self::api_pool::{CopilotLogsCache, IndexDbPool, SynergyCacheKey, SynergyResponseCache};
+use self::api_preview::{eval_preview_sync, sensitivity_sync, supports_sync};
 use super::companion::{BuildAutoInstallEvent, CompanionState};
 use super::geometry::TreeGeometryCache;
-use super::server::http_cache::{TreeAssetsState, accepts_gzip, etag_matches, fnv1a_64};
+use super::hot_reload::HotReloadEvent;
+use super::server::http_cache::{TreeAssetsState, WebStaticCache, accepts_gzip, etag_matches};
 use super::tree_assets::{RawSkilltreeExport, TreeVisualCatalog};
 
 #[derive(Debug, serde::Deserialize)]
@@ -201,9 +199,14 @@ pub struct AppState {
     pub companion: Arc<CompanionState>,
     pub log_store: Arc<LogStore>,
     pub(crate) tree_assets: Arc<TreeAssetsState>,
+    pub(crate) game_assets: Arc<TreeAssetsState>,
+    pub(crate) web_cache: Arc<WebStaticCache>,
+    pub(crate) builds_gate: Arc<super::hot_reload::HotReloadBuildsGate>,
     resources: Arc<RwLock<Arc<LoadedGameResources>>>,
     overview_cache: Arc<OverviewCache>,
     preview_cache: Arc<PreviewBaselineCache>,
+    synergy_cache: Arc<SynergyResponseCache>,
+    copilot_logs_cache: Arc<CopilotLogsCache>,
     item_eval_session: Arc<Mutex<ItemEvalSession>>,
 }
 
@@ -237,6 +240,13 @@ impl AppState {
         item_eval_session
             .set_shared_metadata(resources.upstream.clone(), (*resources.keys).clone());
         let tree_assets = Arc::new(TreeAssetsState::new(paths.skilltree_dir().join("assets")));
+        let game_assets = Arc::new(TreeAssetsState::new(
+            crate::ingest::default_game_assets_dir(&paths),
+        ));
+        let web_cache = Arc::new(WebStaticCache::new(paths.web_dir()));
+        let builds_gate = Arc::new(super::hot_reload::HotReloadBuildsGate::new(
+            paths.builds_dir(),
+        ));
         Ok(Self {
             paths,
             supervisor: Arc::new(Mutex::new(supervisor)),
@@ -245,9 +255,14 @@ impl AppState {
             companion: Arc::new(CompanionState::new(&resources.upstream)),
             log_store: super::diagnostics::default_ui_log_store(),
             tree_assets,
+            game_assets,
+            web_cache,
+            builds_gate,
             resources: Arc::new(RwLock::new(Arc::new(resources))),
             overview_cache: Arc::new(OverviewCache::new()),
             preview_cache: Arc::new(PreviewBaselineCache::new()),
+            synergy_cache: Arc::new(SynergyResponseCache::new()),
+            copilot_logs_cache: Arc::new(CopilotLogsCache::new()),
             item_eval_session: Arc::new(Mutex::new(item_eval_session)),
         })
     }
@@ -263,6 +278,31 @@ impl AppState {
         self.overview_cache.invalidate_slug(slug);
     }
 
+    pub(crate) fn clear_preview_and_logs_caches(&self) {
+        self.preview_cache.clear();
+        self.copilot_logs_cache.clear();
+    }
+
+    pub(crate) fn clear_asset_and_query_caches(&self) {
+        self.overview_cache.clear();
+        self.preview_cache.clear();
+        self.synergy_cache.clear();
+        self.copilot_logs_cache.clear();
+        self.tree_assets.clear();
+        self.game_assets.clear();
+        self.web_cache.clear();
+    }
+
+    pub(crate) fn reload_static_resources(&self) -> Result<()> {
+        let fresh = LoadedGameResources::load(&self.paths)?;
+        let mut guard = self
+            .resources
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Arc::new(fresh);
+        Ok(())
+    }
+
     /// Hot-reload `data/poe2.db`, passive tree graph/geometry, profiles, caches, and `PobSupervisor`
     /// after `scripts/bump-upstream.sh --apply` updates pinned upstream commits.
     pub fn reload_after_upstream_apply(&self) -> Result<UpstreamPins> {
@@ -276,9 +316,7 @@ impl AppState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = Arc::new(fresh);
         }
-        self.overview_cache.clear();
-        self.preview_cache.clear();
-        self.tree_assets.clear();
+        self.clear_asset_and_query_caches();
         if let Ok(mut session) = self.item_eval_session.lock() {
             let mut fresh_session = ItemEvalSession::new();
             fresh_session.set_shared_metadata(new_pins.clone(), new_keys);
@@ -298,6 +336,17 @@ impl AppState {
         };
         let _ = old_sup.shutdown();
         self.companion.upstream().set_current_pins(&new_pins);
+        let rev = self.companion.bump_asset_rev();
+        self.companion.broadcast_json(
+            "hot_reload",
+            &HotReloadEvent {
+                kind: "assets".to_string(),
+                rev,
+                boot_id: self.companion.boot_id().to_string(),
+                slug: None,
+                paths: vec!["upstream".to_string()],
+            },
+        );
         Ok(new_pins)
     }
 }
@@ -315,6 +364,8 @@ pub async fn get_health(
             skilltree_rev: res.upstream.skilltree_rev.clone(),
             active_character,
             server_version: env!("CARGO_PKG_VERSION").to_string(),
+            boot_id: state_cloned.companion.boot_id().to_string(),
+            asset_rev: state_cloned.companion.asset_rev(),
         })
     })
     .await
@@ -365,6 +416,7 @@ pub async fn post_character(
             notes: body.notes,
             activate: body.activate,
         };
+        let _guard = state_cloned.builds_gate.begin_internal_write();
         let created = create_character(&state_cloned.paths, opts)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         state_cloned.overview_cache.invalidate_slug(&created.slug);
@@ -389,6 +441,7 @@ pub async fn post_active_character(
         {
             return Err(ApiError::NotFound(format!("character '{slug}' not found")));
         }
+        let _guard = state_cloned.builds_gate.begin_internal_write();
         let profile = set_active_character(&state_cloned.paths, &slug)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         Ok(SetActiveResponse {
@@ -419,27 +472,23 @@ pub async fn patch_character(
             )));
         }
 
+        let non_empty = |raw: String| {
+            let t = raw.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
         let opts = UpdateCharacterOptions {
             display_name: body.display_name,
-            in_game_name: body.in_game_name.map(|raw| {
-                let t = raw.trim().to_string();
-                if t.is_empty() { None } else { Some(t) }
-            }),
-            ascendancy: body.ascendancy.map(|raw| {
-                let t = raw.trim().to_string();
-                if t.is_empty() { None } else { Some(t) }
-            }),
+            in_game_name: body.in_game_name.map(non_empty),
+            ascendancy: body.ascendancy.map(non_empty),
             league: body.league,
             current_level: body.current_level,
             current_milestone: body.current_milestone,
             guardrail_profile: body.guardrail_profile,
             active_spec: body.active_spec,
             tags: body.tags,
-            notes: body.notes.map(|raw| {
-                let t = raw.trim().to_string();
-                if t.is_empty() { None } else { Some(t) }
-            }),
+            notes: body.notes.map(non_empty),
         };
+        let _guard = state_cloned.builds_gate.begin_internal_write();
         let updated = update_character(&state_cloned.paths, &clean_slug, opts)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         state_cloned.overview_cache.invalidate_slug(&clean_slug);
@@ -455,36 +504,50 @@ pub async fn get_tree_geometry(
     Query(query): Query<GeometryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let (raw_bytes, gz_bytes, etag) = tokio::task::spawn_blocking(move || {
-        let (class_name, asc_opt) = match query
-            .class
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(cls) => (cls.to_string(), query.ascendancy),
-            None => {
-                if let Some(active) = get_active_character(&state_cloned.paths)? {
-                    let prof = load_character(&state_cloned.paths, &active)?;
-                    (prof.class, query.ascendancy.or(prof.ascendancy))
-                } else {
-                    ("Witch".to_string(), query.ascendancy)
+    let explicit_class = query
+        .class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let fast_hit = if let Some(ref cls) = explicit_class {
+        let res = state.resources();
+        res.geometry_cache
+            .get_encoded_if_cached(&res.graph, cls, query.ascendancy.as_deref())
+            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
+    } else {
+        None
+    };
+
+    let (raw_bytes, gz_bytes, etag) = if let Some(hit) = fast_hit {
+        hit
+    } else {
+        let state_cloned = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || {
+            let (class_name, asc_opt) = match explicit_class {
+                Some(cls) => (cls, query.ascendancy),
+                None => {
+                    if let Some(active) = get_active_character(&state_cloned.paths)? {
+                        let prof = load_character(&state_cloned.paths, &active)?;
+                        (prof.class, query.ascendancy.or(prof.ascendancy))
+                    } else {
+                        ("Witch".to_string(), query.ascendancy)
+                    }
                 }
-            }
-        };
+            };
 
-        let res = state_cloned.resources();
-        let (_, raw, gz, etag) = res
-            .geometry_cache
-            .get_or_build_encoded(&res.graph, &class_name, asc_opt.as_deref())
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        Ok::<_, ApiError>((raw, gz, etag))
-    })
-    .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("geometry task failed: {e}")))??;
+            let res = state_cloned.resources();
+            let (_, raw, gz, etag) = res
+                .geometry_cache
+                .get_or_build_encoded(&res.graph, &class_name, asc_opt.as_deref())
+                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+            Ok::<_, ApiError>((raw, gz, etag))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("geometry task failed: {e}")))??
+    };
 
-    let cache_ctrl = HeaderValue::from_static("public, max-age=86400");
+    let cache_ctrl = HeaderValue::from_static("no-cache");
     let vary = HeaderValue::from_static("Accept-Encoding");
     let etag_val = HeaderValue::from_str(&etag).ok();
 
@@ -658,18 +721,36 @@ pub async fn get_synergy(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SynergyQuery>,
 ) -> Result<Json<SynergyReport>, ApiError> {
+    let mechanic = query
+        .mechanic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let include_unverified = query.include_unverified.unwrap_or(false);
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let milestone_norm = query
+        .milestone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let cache_key = SynergyCacheKey {
+        mechanic: mechanic.clone(),
+        include_unverified,
+        limit,
+        milestone: milestone_norm.clone(),
+    };
+    if let Some(hit) = state.synergy_cache.get(&cache_key) {
+        return Ok(Json((*hit).clone()));
+    }
     let opts = SynergyOptions {
-        mechanic: query
-            .mechanic
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        include_unverified: query.include_unverified.unwrap_or(false),
-        limit: query.limit.unwrap_or(20).clamp(1, 100),
+        mechanic,
+        include_unverified,
+        limit,
     };
     let res = state.resources();
-    let act_filter = resolve_optional_act_filter(&res, query.milestone.as_deref())?;
+    let act_filter = resolve_optional_act_filter(&res, milestone_norm.as_deref())?;
     let pool = Arc::clone(&res.db_pool);
     let resp = tokio::task::spawn_blocking(move || {
         let db = pool.checkout()?;
@@ -678,6 +759,9 @@ pub async fn get_synergy(
     .await
     .map_err(|e| ApiError::Internal(anyhow::anyhow!("synergy task failed: {e}")))?
     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    state
+        .synergy_cache
+        .insert(cache_key, Arc::new(resp.clone()));
     Ok(Json(resp))
 }
 
@@ -734,263 +818,6 @@ pub(crate) fn api_error_message(err: &ApiError) -> String {
         | ApiError::TreeIllegal { message: msg, .. } => msg.clone(),
         ApiError::Internal(e) => format!("{e:#}"),
     }
-}
-
-fn normalize_pob2_attr_choice(raw: &str) -> Result<&'static str, ApiError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "str" | "strength" => Ok("Strength"),
-        "dex" | "dexterity" => Ok("Dexterity"),
-        "int" | "intelligence" => Ok("Intelligence"),
-        other => Err(ApiError::BadRequest(format!(
-            "invalid attribute choice '{other}' (expected str, dex, or int)"
-        ))),
-    }
-}
-
-fn eval_preview_sync(
-    state: &AppState,
-    slug: &str,
-    body: EvalPreviewRequest,
-) -> Result<EvalPreviewResponse, ApiError> {
-    let spec_src = body.spec_source.as_deref().unwrap_or("planned");
-    let (_, profile, spec_path, norm_source) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, spec_src)?;
-    let effective_milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
-    let res = state.resources();
-    let ms_profile = res
-        .milestones
-        .get(&effective_milestone)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let milestone_ctx = ms_profile.to_milestone_context();
-
-    let base_spec_sig = file_sig(&spec_path);
-    let sibling_sig = spec_path.parent().map(sibling_overrides_sig).unwrap_or(0);
-    let spec_key = PreviewSpecKey {
-        spec_path: spec_path.clone(),
-        milestone: effective_milestone.clone(),
-        base_spec_sig: base_spec_sig.clone(),
-        sibling_override_sig: sibling_sig,
-    };
-    let cached_spec = if let Some(hit) = state.preview_cache.get_spec(&spec_key) {
-        hit
-    } else {
-        let resolved = resolve_ui_milestone_spec(
-            &state.paths,
-            &res,
-            &profile,
-            &spec_path,
-            &norm_source,
-            &effective_milestone,
-        )?;
-        let (_, base_validation) =
-            validate_tree_inferred(&res.graph, &resolved.spec, &milestone_ctx, false);
-        let base_xml = buildspec_to_xml(&resolved.spec, &milestone_ctx)
-            .context("failed to render base XML for eval-preview")?;
-        let built = CachedPreviewSpec {
-            base_xml_hash: fnv1a_64(base_xml.as_bytes()),
-            base_xml_len: base_xml.len(),
-            base_spec: Arc::new(resolved.spec),
-            base_xml: Arc::new(base_xml),
-            base_points_used: base_validation.budget.total_points_used,
-            base_asc_points_used: base_validation.budget.ascendancy_points_used,
-        };
-        state.preview_cache.insert_spec(spec_key, built.clone());
-        built
-    };
-    let base_spec = &cached_spec.base_spec;
-    let mut candidate_spec = (**base_spec).clone();
-
-    let mut remove_set: BTreeSet<u32> = body.remove_nodes.iter().copied().collect();
-    for add in &body.add_nodes {
-        if add.weapon_set > 3 {
-            return Err(ApiError::BadRequest(format!(
-                "invalid weapon_set {} for node {}",
-                add.weapon_set, add.id
-            )));
-        }
-        let was_allocated = candidate_spec.tree.nodes.contains(&add.id)
-            || candidate_spec.tree.weapon_set_1.contains(&add.id)
-            || candidate_spec.tree.weapon_set_2.contains(&add.id)
-            || candidate_spec.tree.weapon_set_3.contains(&add.id);
-        if was_allocated {
-            remove_set.insert(add.id);
-        }
-    }
-
-    for &nid in &remove_set {
-        candidate_spec.tree.nodes.retain(|&id| id != nid);
-        candidate_spec.tree.weapon_set_1.retain(|&id| id != nid);
-        candidate_spec.tree.weapon_set_2.retain(|&id| id != nid);
-        candidate_spec.tree.weapon_set_3.retain(|&id| id != nid);
-        candidate_spec.tree.attributes.str.retain(|&id| id != nid);
-        candidate_spec.tree.attributes.dex.retain(|&id| id != nid);
-        candidate_spec.tree.attributes.int.retain(|&id| id != nid);
-        candidate_spec.tree.attributes.other.remove(&nid);
-        candidate_spec.tree.variants.remove(&nid);
-    }
-
-    let mut delta_adds: Vec<DeltaNodeAdd> = Vec::with_capacity(body.add_nodes.len());
-    let mut edited_non_zero_ws: BTreeSet<u8> = BTreeSet::new();
-    for add in &body.add_nodes {
-        match add.weapon_set {
-            0 => candidate_spec.tree.nodes.push(add.id),
-            1 => {
-                candidate_spec.tree.weapon_set_1.push(add.id);
-                edited_non_zero_ws.insert(1);
-            }
-            2 => {
-                candidate_spec.tree.weapon_set_2.push(add.id);
-                edited_non_zero_ws.insert(2);
-            }
-            3 => {
-                candidate_spec.tree.weapon_set_3.push(add.id);
-                edited_non_zero_ws.insert(3);
-            }
-            _ => {}
-        }
-        let mut attr_opt: Option<String> = None;
-        if let Some(ref raw_attr) = add.attribute {
-            let pob_attr = normalize_pob2_attr_choice(raw_attr)?;
-            attr_opt = Some(pob_attr.to_string());
-            match pob_attr {
-                "Strength" => candidate_spec.tree.attributes.str.push(add.id),
-                "Dexterity" => candidate_spec.tree.attributes.dex.push(add.id),
-                "Intelligence" => candidate_spec.tree.attributes.int.push(add.id),
-                _ => {}
-            }
-        }
-        if let Some(effect_id) = add.variant_effect_id {
-            candidate_spec.tree.variants.insert(add.id, effect_id);
-        }
-        delta_adds.push(DeltaNodeAdd {
-            node_id: add.id,
-            alloc_mode: add.weapon_set,
-            attribute: attr_opt,
-            variant_effect_id: add.variant_effect_id,
-        });
-    }
-
-    let (_, cand_validation) =
-        validate_tree_inferred(&res.graph, &candidate_spec, &milestone_ctx, false);
-
-    let target_ws = if edited_non_zero_ws.len() == 1 {
-        *edited_non_zero_ws.iter().next().expect("single ws")
-    } else {
-        base_spec.character.weapon_set.clamp(1, 3)
-    };
-    let primary_group = primary_skill_group_for_ws(base_spec, target_ws);
-
-    let base_points_used = cached_spec.base_points_used;
-    let base_asc_points_used = cached_spec.base_asc_points_used;
-    let mut points_delta =
-        cand_validation.budget.total_points_used as i64 - base_points_used as i64;
-    if points_delta == 0 {
-        points_delta =
-            cand_validation.budget.ascendancy_points_used as i64 - base_asc_points_used as i64;
-    }
-
-    if !cand_validation.legal {
-        return Ok(EvalPreviewResponse {
-            legal: false,
-            violations: cand_validation.violations,
-            points_delta,
-            deltas: EvalPreviewDeltas::default(),
-        });
-    }
-
-    let base_xml = cached_spec.base_xml.as_str();
-    let baseline_key = PreviewBaselineKey {
-        base_xml_hash: cached_spec.base_xml_hash,
-        base_xml_len: cached_spec.base_xml_len,
-        target_ws,
-        primary_group,
-    };
-    let cached_baseline = state.preview_cache.get(&baseline_key, &base_spec_sig);
-
-    let remove_list: Vec<u32> = remove_set.into_iter().collect();
-    let candidate_override = DeltaOverride {
-        add_nodes: if delta_adds.is_empty() {
-            None
-        } else {
-            Some(delta_adds)
-        },
-        remove_nodes: if remove_list.is_empty() {
-            None
-        } else {
-            Some(remove_list)
-        },
-        weapon_set: Some(target_ws),
-        main_socket_group: Some(primary_group),
-        use_full_dps: Some(true),
-        ..Default::default()
-    };
-    let delta_opts = DeltaRequestOptions {
-        output_keys: Some(EVAL_PREVIEW_OUTPUT_KEYS),
-        include_skill_dps: Some(false),
-        include_minion_outputs: Some(false),
-        include_requirement_warnings: Some(false),
-    };
-
-    let (base_metrics, cand_metrics) = if let Some(cached) = cached_baseline {
-        let results = {
-            let mut sup = lock_ready_supervisor(state)?;
-            sup.ensure_loaded_xml(base_xml)
-                .map_err(|e| anyhow::anyhow!("PoB2 worker failed to load base build: {e}"))?;
-            sup.delta_with_options(&[candidate_override], &delta_opts)
-                .map_err(|e| anyhow::anyhow!("PoB2 Tier A delta failed: {e}"))?
-        };
-        let cand_out = results
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("missing candidate delta result"))?;
-        (cached.outputs, PreviewMetrics::from_delta(cand_out))
-    } else {
-        let baseline_override = DeltaOverride {
-            weapon_set: Some(target_ws),
-            main_socket_group: Some(primary_group),
-            use_full_dps: Some(true),
-            ..Default::default()
-        };
-        let results = {
-            let mut sup = lock_ready_supervisor(state)?;
-            sup.ensure_loaded_xml(base_xml)
-                .map_err(|e| anyhow::anyhow!("PoB2 worker failed to load base build: {e}"))?;
-            sup.delta_with_options(&[baseline_override, candidate_override], &delta_opts)
-                .map_err(|e| anyhow::anyhow!("PoB2 Tier A delta failed: {e}"))?
-        };
-        let base_out = results
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("missing baseline delta result"))?;
-        let cand_out = results
-            .get(1)
-            .ok_or_else(|| anyhow::anyhow!("missing candidate delta result"))?;
-        let base_metrics = PreviewMetrics::from_delta(base_out);
-        let cand_metrics = PreviewMetrics::from_delta(cand_out);
-        state.preview_cache.insert(
-            baseline_key,
-            CachedPreviewBaseline {
-                outputs: base_metrics,
-                base_points_used,
-                base_asc_points_used,
-                base_spec_sig,
-            },
-        );
-        (base_metrics, cand_metrics)
-    };
-
-    let deltas = cand_metrics.deltas_from(base_metrics);
-
-    Ok(EvalPreviewResponse {
-        legal: true,
-        violations: Vec::new(),
-        points_delta,
-        deltas,
-    })
 }
 
 fn save_tree_sync(
@@ -1065,16 +892,18 @@ fn save_tree_sync(
         })?;
     }
 
-    save_milestone_tree_spec(
-        &spec_path,
-        &effective_milestone,
-        resolved.is_target_milestone,
-        ms_profile,
-        &candidate_spec,
-    )?;
-
-    profile.updated_at = current_utc_iso8601();
-    save_character(&state.paths, &profile)?;
+    {
+        let _guard = state.builds_gate.begin_internal_write();
+        save_milestone_tree_spec(
+            &spec_path,
+            &effective_milestone,
+            resolved.is_target_milestone,
+            ms_profile,
+            &candidate_spec,
+        )?;
+        profile.updated_at = current_utc_iso8601();
+        save_character(&state.paths, &profile)?;
+    }
     state.overview_cache.invalidate_slug(&clean_slug);
     state.preview_cache.clear();
 
@@ -1194,105 +1023,16 @@ pub(crate) fn evaluate_and_record_item_sync(
     let existing_count = store::count_jsonl_records(&loot_path);
     let record_id = format!("loot-{:04}", existing_count + 1);
     let record = build_loot_eval_record(record_id, normalized, report.clone());
-    append_loot_eval(&state.paths, &clean_slug, &record)?;
+    {
+        let _guard = state.builds_gate.begin_internal_write();
+        append_loot_eval(&state.paths, &clean_slug, &record)?;
+    }
 
     Ok(ItemEvalUiResponse {
         verdict: record.verdict,
         report,
         record,
     })
-}
-
-fn supports_sync(
-    state: &AppState,
-    slug: &str,
-    body: SupportsRequest,
-) -> Result<SupportsServiceReport, ApiError> {
-    let (_, profile, spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
-    let res = state.resources();
-    let resolved = resolve_ui_milestone_spec(
-        &state.paths,
-        &res,
-        &profile,
-        &spec_path,
-        "planned",
-        &milestone,
-    )?;
-    if resolved.spec.skills.is_empty() {
-        return Err(ApiError::BadRequest(
-            "character has no skill groups configured in spec.toml".to_string(),
-        ));
-    }
-    let opts = SupportRankOptions {
-        milestone: Some(milestone),
-        group_index: body.group_index.unwrap_or(1),
-        top_n: body.top.unwrap_or(25),
-        ..Default::default()
-    };
-    let mut sup = lock_ready_supervisor(state)?;
-    let db = res.db_pool.checkout()?;
-    supports_with_supervisor(
-        &state.paths,
-        &mut sup,
-        &db,
-        &res.keys,
-        &res.milestones,
-        resolved.input_source,
-        resolved.input_format,
-        &resolved.spec,
-        &opts,
-    )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
-}
-
-fn sensitivity_sync(
-    state: &AppState,
-    slug: &str,
-    body: SensitivityRequest,
-) -> Result<SensitivityServiceReport, ApiError> {
-    let (_, profile, spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
-    let res = state.resources();
-    let resolved = resolve_ui_milestone_spec(
-        &state.paths,
-        &res,
-        &profile,
-        &spec_path,
-        "planned",
-        &milestone,
-    )?;
-    let opts = SensitivityOptions {
-        milestone: Some(milestone),
-        weapon_set: body.weapon_set,
-        ..Default::default()
-    };
-    let mut sup = lock_ready_supervisor(state)?;
-    sensitivity_with_supervisor(
-        &state.paths,
-        &mut sup,
-        &res.keys,
-        &res.milestones,
-        resolved.input_source,
-        resolved.input_format,
-        &resolved.spec,
-        &opts,
-    )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
 }
 
 fn death_log_sync(
@@ -1363,6 +1103,7 @@ fn death_log_sync(
             guardrails: Some(&res.guardrails),
         };
         let mut sup = lock_ready_supervisor(state)?;
+        let _guard = state.builds_gate.begin_internal_write();
         record_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
     };

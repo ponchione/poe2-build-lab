@@ -31,7 +31,7 @@ export function mountExplorerPanel(container, {
   let querySeq = 0;
 
   onGameAssetsReady(() => {
-    if (searchResp || synergyResp) render();
+    if ((searchResp || synergyResp) && !container?.hidden) render();
   });
 
   function renderEntityIconBadge(entity) {

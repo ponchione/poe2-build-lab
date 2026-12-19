@@ -284,6 +284,40 @@ pub(crate) fn solve_kmb_from_cache(
         }
     }
     let (mut pruned_count, mut non_terminals) = (0usize, Vec::new());
+    {
+        let mut deg = vec![0u16; graph.node_count()];
+        let mut leaf_q = VecDeque::new();
+        for &idx in &v_s_members {
+            let d = graph
+                .neighbor_indices(idx)
+                .iter()
+                .filter(|&&v| v_s_mask[v as usize])
+                .count() as u16;
+            deg[idx as usize] = d;
+            if d <= 1 && !is_protected[idx as usize] {
+                leaf_q.push_back(idx);
+            }
+        }
+        while let Some(cand) = leaf_q.pop_front() {
+            if !v_s_mask[cand as usize] || is_protected[cand as usize] {
+                continue;
+            }
+            v_s_mask[cand as usize] = false;
+            pruned_count += 1;
+            for &nb in graph.neighbor_indices(cand) {
+                let ni = nb as usize;
+                if v_s_mask[ni] {
+                    deg[ni] = deg[ni].saturating_sub(1);
+                    if deg[ni] <= 1 && !is_protected[ni] {
+                        leaf_q.push_back(nb);
+                    }
+                }
+            }
+        }
+        if pruned_count > 0 {
+            v_s_members.retain(|&idx| v_s_mask[idx as usize]);
+        }
+    }
     loop {
         let depoch = cache.bfs_within(graph, &v_s_mask, u16::MAX);
         non_terminals.clear();

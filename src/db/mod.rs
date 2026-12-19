@@ -10,7 +10,7 @@ pub mod skill_types;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,7 @@ impl CoverageStatusCounts {
 /// Handle over a `data/poe2.db` SQLite + FTS5 mechanics index.
 pub struct IndexDb {
     conn: Connection,
+    readonly_cache_key: Option<DbCacheKey>,
 }
 
 impl IndexDb {
@@ -95,43 +96,27 @@ impl IndexDb {
              PRAGMA mmap_size = 67108864;\n",
         )
         .context("failed to configure SQLite read-only pragmas")?;
-        let db = Self { conn };
-        db.validate_schema_version(path)?;
+        let readonly_cache_key = compute_readonly_cache_key(path);
+        let db = Self {
+            conn,
+            readonly_cache_key,
+        };
+        validate_schema_version(&db.conn, path)?;
         Ok(db)
     }
 
-    fn validate_schema_version(&self, path: &Path) -> Result<()> {
-        let version: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
-            .optional()
-            .with_context(|| {
-                format!(
-                    "index database {} is missing a valid `meta` table; rebuild with `poe2lab ingest`",
-                    path.display()
-                )
-            })?;
-        match version.as_deref() {
-            Some(v) if v == SCHEMA_VERSION => Ok(()),
-            Some(other) => bail!(
-                "index database {} has unsupported meta.schema_version '{}' (expected '{}'); rebuild with `poe2lab ingest`",
-                path.display(),
-                other,
-                SCHEMA_VERSION
-            ),
-            None => bail!(
-                "index database {} is missing meta.schema_version (expected '{}'); rebuild with `poe2lab ingest`",
-                path.display(),
-                SCHEMA_VERSION
-            ),
-        }
+    pub fn readonly_cache_key(&self) -> Option<&DbCacheKey> {
+        self.readonly_cache_key.as_ref()
     }
 
     /// Opens an existing (or new) mechanics index database in read-write mode.
     pub fn open_readwrite(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open index database {}", path.display()))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            readonly_cache_key: None,
+        })
     }
 
     /// Creates a brand-new database at `path` initialized with [`SCHEMA_TABLES_SQL`] and fast
@@ -154,22 +139,31 @@ impl IndexDb {
         .context("failed to configure SQLite ingest pragmas")?;
         conn.execute_batch(SCHEMA_TABLES_SQL)
             .context("failed to initialize poe2.db SQLite + FTS5 tables")?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            readonly_cache_key: None,
+        })
     }
 
     /// Creates all secondary indexes after bulk inserts have completed.
     pub fn create_secondary_indexes(&self) -> Result<()> {
         self.conn
-            .execute_batch(SCHEMA_INDEXES_SQL)
+            .execute_batch(&format!("BEGIN;\n{SCHEMA_INDEXES_SQL}\nCOMMIT;"))
             .context("failed to create poe2.db secondary indexes")
     }
 
-    /// Finalizes a freshly built database before closing and renaming into place, ensuring
-    /// secondary indexes exist, FTS5 is optimized, locking/journal modes are reset, and
-    /// query statistics are up to date.
+    /// Finalizes a freshly built database before closing and renaming into place.
     pub fn finalize_for_rename(self) -> Result<()> {
+        self.finalize_for_rename_with_backfill(true)
+    }
+
+    /// Finalizes a freshly built database, skipping redundant materialized-column backfill when
+    /// `run_backfill` is false (all columns already populated during ingest).
+    pub fn finalize_for_rename_with_backfill(self, run_backfill: bool) -> Result<()> {
         self.create_secondary_indexes()?;
-        backfill_materialized_columns(&self.conn)?;
+        if run_backfill {
+            backfill_materialized_columns(&self.conn)?;
+        }
         self.conn
             .execute_batch(
                 "INSERT INTO search_fts(search_fts) VALUES('optimize');\n\

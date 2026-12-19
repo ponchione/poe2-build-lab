@@ -1,60 +1,19 @@
 import { NODE_COLORS, screenToWorld } from './core.js';
 import { drawProgressionStepBadges } from './tree-hud.js';
+import {
+  drawBatchedSpritePass,
+  drawCachedWorldEdges,
+  drawVectorFallbackNode,
+  resolveFallbackEdgeColor,
+  strokePreparedEdgeList,
+} from './tree-render-passes.js';
 import { querySpatialVisibleNodes } from './tree-spatial.js';
-import { drawVectorFallbackNode } from './tree-sprites.js';
 
 const LOD_SCALE_THRESHOLD = 0.045;
-
-function appendPreparedEdge(ctx, pe, camX, camY, scale, halfW, halfH) {
-  const arc = pe.arc;
-  if (arc.type === 'arc') {
-    const sx = (arc.startX - camX) * scale + halfW;
-    const sy = (arc.startY - camY) * scale + halfH;
-    const cx = (arc.cx - camX) * scale + halfW;
-    const cy = (arc.cy - camY) * scale + halfH;
-    ctx.moveTo(sx, sy);
-    ctx.arc(cx, cy, arc.radius * scale, arc.startAngle, arc.endAngle, arc.anticlockwise);
-  } else {
-    ctx.moveTo((pe.x1 - camX) * scale + halfW, (pe.y1 - camY) * scale + halfH);
-    ctx.lineTo((pe.x2 - camX) * scale + halfW, (pe.y2 - camY) * scale + halfH);
-  }
-}
-
-function resolveActiveEdgeColor(aFrom, aTo) {
-  if (aFrom.diffState === 'removed_live' || aTo.diffState === 'removed_live') {
-    return NODE_COLORS.diffRespec;
-  }
-  if (aFrom.diffState === 'added_planned' || aTo.diffState === 'added_planned') {
-    return NODE_COLORS.diffAdd;
-  }
-  if (aFrom.previewState === 'preview_add' || aTo.previewState === 'preview_add') {
-    return NODE_COLORS.previewAdd;
-  }
-  if (aFrom.isAscendancy || aTo.isAscendancy) return NODE_COLORS.ascendancy;
-  const ws = Math.max(aFrom.set || 0, aTo.set || 0);
-  if (ws === 1) return NODE_COLORS.ws1;
-  if (ws === 2) return NODE_COLORS.ws2;
-  if (ws === 3) return NODE_COLORS.ws3;
-  return NODE_COLORS.set0;
-}
-
-function strokeEdgeList(ctx, list, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, color, width) {
-  ctx.beginPath();
-  let any = false;
-  for (let i = 0; i < list.length; i += 1) {
-    const pe = list[i];
-    if (pe.maxX < minVisX || pe.minX > maxVisX || pe.maxY < minVisY || pe.minY > maxVisY) continue;
-    appendPreparedEdge(ctx, pe, camX, camY, scale, halfW, halfH);
-    any = true;
-  }
-  if (any) {
-    ctx.strokeStyle = color;
-    ctx.lineWidth = width;
-    ctx.stroke();
-  }
-}
+const MAX_SEARCH_OVERLAY_LABELS = 60;
 
 export function drawBatchedTreeEdges(ctx, preparedEdges, allocById, cam, tl, br, showDiff, spritesReady, derived = null) {
+  if (derived && drawCachedWorldEdges(ctx, derived, cam, spritesReady)) return;
   const { x: camX, y: camY, scale } = cam;
   const halfW = cam.viewW / 2;
   const halfH = cam.viewH / 2;
@@ -78,19 +37,19 @@ export function drawBatchedTreeEdges(ctx, preparedEdges, allocById, cam, tl, br,
       const aFrom = allocById.get(pe.fromId);
       const aTo = allocById.get(pe.toId);
       if ((aFrom?.allocated && aTo?.allocated) || (showDiff && (aFrom?.diffState || aTo?.diffState))) {
-        const color = resolveActiveEdgeColor(aFrom, aTo);
+        const color = resolveFallbackEdgeColor(aFrom, aTo);
         let list = activeBuckets.get(color);
         if (!list) { list = []; activeBuckets.set(color, list); }
         list.push(pe);
       } else unalloc.push(pe);
     }
   }
-  strokeEdgeList(ctx, unalloc, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, unallocColor, unallocW);
+  strokePreparedEdgeList(ctx, unalloc, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, unallocColor, unallocW);
   if (derived?.futureEdges?.length) {
-    strokeEdgeList(ctx, derived.futureEdges, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, 'rgba(226, 188, 103, 0.3)', Math.max(1.5, 17 * scale));
+    strokePreparedEdgeList(ctx, derived.futureEdges, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, 'rgba(226, 188, 103, 0.3)', Math.max(1.5, 17 * scale));
   }
   for (const [color, list] of activeBuckets) {
-    strokeEdgeList(ctx, list, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, color, activeW);
+    strokePreparedEdgeList(ctx, list, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, color, activeW);
   }
 }
 
@@ -210,6 +169,7 @@ export function createTreeSceneRenderer(spriteStore) {
   }
 
   const visibleNodesBuf = [];
+  const spriteBatchBuf = [];
 
   function drawStaticLayer(targetCtx, prepared, derived, cam, showDiff, spritesReady, tl, br) {
     const scale = cam.scale;
@@ -220,6 +180,7 @@ export function createTreeSceneRenderer(spriteStore) {
     const lowDetail = scale < LOD_SCALE_THRESHOLD;
     const geometry = prepared.geometry;
     const activeAscendancy = geometry.ascendancy || '';
+    const spritesVer = spriteStore.getVersion();
 
     spriteStore.drawBackdrop(targetCtx, cam, geometry, prepared.startNode, prepared.visibleAscPlates);
 
@@ -230,6 +191,7 @@ export function createTreeSceneRenderer(spriteStore) {
     drawBatchedTreeEdges(targetCtx, prepared.preparedEdges, derived.allocById, cam, tl, br, showDiff, spritesReady, derived);
 
     const staticLabels = [], lodSmallCoords = [], futureCoords = [], progBadges = [];
+    spriteBatchBuf.length = 0;
     const wantBadges = Boolean(derived.showStepBadges && scale >= 0.055);
     const allocById = derived.allocById;
     const canAllocateIds = derived.canAllocateIds;
@@ -254,13 +216,41 @@ export function createTreeSceneRenderer(spriteStore) {
 
       const r = Math.max(3.2, meta.spec.radius * scale);
       const spriteFrameR = Math.max(3.8, meta.dims.frameRadius * scale);
-      const drewSprite =
-        spritesReady &&
-        spriteStore.drawSpriteNode(targetCtx, meta.node, sx, sy, scale, alloc, {
-          canAllocate: canAllocateIds.has(meta.id),
-          activeAscendancy,
-          dims: meta.dims,
-        });
+      let drewSprite = false;
+      if (spritesReady) {
+        if (meta.kind === 'class_start') {
+          targetCtx.beginPath();
+          targetCtx.arc(sx, sy, spriteFrameR * 0.82, 0, Math.PI * 2);
+          targetCtx.fillStyle = 'rgba(226, 188, 103, 0.14)';
+          targetCtx.fill();
+          targetCtx.lineWidth = Math.max(1.8, spriteFrameR * 0.14);
+          targetCtx.strokeStyle = NODE_COLORS.set0;
+          targetCtx.stroke();
+          drewSprite = true;
+        } else {
+          let resolved = alloc._spVer === spritesVer ? alloc._sp : undefined;
+          if (resolved === undefined) {
+            resolved = spriteStore.resolveNodeSprites(meta.node, alloc, { canAllocate: canAllocateIds.has(meta.id) });
+            alloc._sp = resolved;
+            alloc._spVer = spritesVer;
+          }
+          if (resolved) {
+            const iconR = meta.dims.iconRadius > 0 ? Math.max(2.6, meta.dims.iconRadius * scale) : 0;
+            spriteBatchBuf.push({
+              sx,
+              sy,
+              frameR: spriteFrameR,
+              iconR,
+              alloc,
+              frameSprite: resolved.frameSprite,
+              iconSprite: resolved.iconSprite,
+              jewelSprite: resolved.jewelSprite,
+              dimmed: meta.node.is_oracle && activeAscendancy !== 'Druid1' && !alloc.allocated,
+            });
+            drewSprite = true;
+          }
+        }
+      }
       if (!drewSprite) drawVectorFallbackNode(targetCtx, meta.node, sx, sy, r, alloc, {});
       if (alloc.isFuturePlanned) futureCoords.push(sx, sy, (drewSprite ? spriteFrameR : r) + 3);
       if (alloc.progStep && (wantBadges || alloc.isProgTarget)) {
@@ -274,6 +264,8 @@ export function createTreeSceneRenderer(spriteStore) {
       );
       if (cand) staticLabels.push(cand);
     }
+
+    if (spriteBatchBuf.length > 0) drawBatchedSpritePass(targetCtx, spriteBatchBuf, spriteStore);
 
     if (lodSmallCoords.length > 0) {
       targetCtx.beginPath();
@@ -337,7 +329,7 @@ export function createTreeSceneRenderer(spriteStore) {
         anyPulse = true;
 
         const alloc = derived.allocById.get(meta.id);
-        if (alloc) {
+        if (alloc && overlayLabels.length < MAX_SEARCH_OVERLAY_LABELS) {
           const cand = resolveSceneLabelCandidate(
             meta,
             alloc,

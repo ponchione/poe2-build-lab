@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
 use crate::copilot::ShareCodePreview;
 use crate::eval::UpstreamPins;
 
+use super::hot_reload::generate_boot_id;
 use super::upstream::{UpstreamManager, UpstreamStatus};
 
 const SSE_BROADCAST_CAPACITY: usize = 128;
@@ -72,31 +73,13 @@ pub struct CompanionStatus {
     pub last_auto_install: Option<BuildAutoInstallEvent>,
     pub last_error: Option<String>,
     pub upstream: UpstreamStatus,
+    #[serde(default)]
+    pub boot_id: String,
+    #[serde(default)]
+    pub asset_rev: u64,
 }
 
-/// Request payload for `POST /api/companion`.
-#[derive(Debug, Default, Deserialize)]
-pub struct UpdateCompanionRequest {
-    #[serde(default)]
-    pub watch_enabled: Option<bool>,
-    #[serde(default)]
-    pub auto_install_build: Option<bool>,
-    #[serde(default)]
-    pub client_log_enabled: Option<bool>,
-    #[serde(default)]
-    pub clear_pending_share_code: Option<bool>,
-    #[serde(default)]
-    pub clear_pending_death: Option<bool>,
-}
-
-/// Request payload for `POST /api/characters/{slug}/snapshot-clipboard`.
-#[derive(Debug, Default, Deserialize)]
-pub struct SnapshotClipboardRequest {
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default)]
-    pub note: Option<String>,
-}
+pub use super::companion_routes::{SnapshotClipboardRequest, UpdateCompanionRequest};
 
 /// Broadcast SSE frame payload.
 #[derive(Debug, Clone)]
@@ -121,6 +104,8 @@ struct CompanionInner {
 
 /// Shared companion runtime state, SSE event broadcaster, and cooperative shutdown coordinator.
 pub struct CompanionState {
+    boot_id: String,
+    asset_rev: AtomicU64,
     companion_mode: AtomicBool,
     watch_enabled: AtomicBool,
     watch_paused: Arc<AtomicBool>,
@@ -138,7 +123,10 @@ impl CompanionState {
     pub fn new(pins: &UpstreamPins) -> Self {
         let (events_tx, _) = broadcast::channel(SSE_BROADCAST_CAPACITY);
         let (shutdown_tx, _) = watch::channel(false);
+        let (boot_id, initial_rev) = generate_boot_id();
         Self {
+            boot_id,
+            asset_rev: AtomicU64::new(initial_rev),
             companion_mode: AtomicBool::new(false),
             watch_enabled: AtomicBool::new(false),
             watch_paused: Arc::new(AtomicBool::new(true)),
@@ -151,6 +139,18 @@ impl CompanionState {
             shutdown_tx,
             threads: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    pub fn asset_rev(&self) -> u64 {
+        self.asset_rev.load(Ordering::Relaxed)
+    }
+
+    pub fn bump_asset_rev(&self) -> u64 {
+        self.asset_rev.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     pub fn upstream(&self) -> &Arc<UpstreamManager> {
@@ -248,6 +248,8 @@ impl CompanionState {
             last_auto_install: guard.last_auto_install.clone(),
             last_error: guard.last_error.clone(),
             upstream: self.upstream.status(),
+            boot_id: self.boot_id.clone(),
+            asset_rev: self.asset_rev.load(Ordering::Relaxed),
         }
     }
 

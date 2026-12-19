@@ -194,7 +194,7 @@ pub fn propose_anoints(
     let xml = buildspec_to_xml(&eval_spec, &milestone_ctx)
         .context("failed to render BuildSpec XML for anoint proposal")?;
     let load_res = sup
-        .ensure_loaded_xml(&xml)
+        .ensure_loaded_xml_fast(&xml)
         .context("failed to load BuildSpec into PoB2 worker for anoint proposal")?;
 
     let tree_allocated = crate::guardrails::types::collect_allocated_passives(spec, None);

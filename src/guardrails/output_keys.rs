@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -8,6 +10,92 @@ use thiserror::Error;
 
 use crate::config::WorkspacePaths;
 use crate::pob::{DeltaResult, EvalOutput};
+
+pub(crate) const AUDIT_EVAL_OUTPUT_KEYS: &[&str] = &[
+    "FullDPS",
+    "CombinedDPS",
+    "TotalDPS",
+    "TotalDotDPS",
+    "TotalEHP",
+    "Life",
+    "LifeUnreserved",
+    "EnergyShield",
+    "Mana",
+    "ManaUnreserved",
+    "Spirit",
+    "SpiritUnreserved",
+    "Armour",
+    "Evasion",
+    "Ward",
+    "Str",
+    "Dex",
+    "Int",
+    "ReqStr",
+    "ReqStrString",
+    "ReqDex",
+    "ReqDexString",
+    "ReqInt",
+    "ReqIntString",
+    "PhysicalMaximumHitTaken",
+    "FireMaximumHitTaken",
+    "ColdMaximumHitTaken",
+    "LightningMaximumHitTaken",
+    "ChaosMaximumHitTaken",
+    "PhysicalEnemyDamage",
+    "FireEnemyDamage",
+    "ColdEnemyDamage",
+    "LightningEnemyDamage",
+    "ChaosEnemyDamage",
+    "FireResist",
+    "ColdResist",
+    "LightningResist",
+    "ChaosResist",
+    "FireResistOverCap",
+    "ColdResistOverCap",
+    "LightningResistOverCap",
+    "ChaosResistOverCap",
+    "MissingFireResist",
+    "MissingColdResist",
+    "MissingLightningResist",
+    "MissingChaosResist",
+    "LifeRegenRecovery",
+    "EnergyShieldRegenRecovery",
+    "EnergyShieldRecharge",
+    "LifeRecharge",
+    "LifeLeechRateTotal",
+    "EnergyShieldLeechRateTotal",
+    "LifeFlaskRecovery",
+    "LifeRecoupRecoveryAvg",
+    "EnergyShieldRecoupRecoveryAvg",
+    "LifeOnHitRate",
+    "EnergyShieldOnHitRate",
+    "WardRegenRecovery",
+    "ManaRegenRecovery",
+    "ManaLeechRateTotal",
+    "ManaOnHitRate",
+    "ManaPerSecondCost",
+    "LifePerSecondCost",
+    "ESPerSecondCost",
+    "WardPerSecondCost",
+    "UnreservedNightguard",
+    "EternalLifeWarning",
+    "sharedMindOverMatter",
+    "CharmLimit",
+    "StunAvoidChance",
+    "StunThreshold",
+    "AilmentThreshold",
+    "FreezeAvoidChance",
+    "BleedAvoidChance",
+    "PoisonAvoidChance",
+    "ShockAvoidChance",
+    "IgniteAvoidChance",
+    "ChillAvoidChance",
+    "CurseAvoidChance",
+    "ChannelTime",
+    "Speed",
+    "AverageDamage",
+    "Duration",
+];
 
 pub fn output_keys_fixture_path(paths: &WorkspacePaths) -> PathBuf {
     paths
@@ -47,11 +135,36 @@ pub struct OutputKeyRegistry {
 
 impl OutputKeyRegistry {
     pub fn load_from_path(path: &Path) -> Result<Self> {
+        type Stamp = (u64, u64, u32);
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Stamp, OutputKeyRegistry)>>> =
+            OnceLock::new();
+        let stamp = fs::metadata(path).ok().map(|m| {
+            let (s, ns) = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+            (m.len(), s, ns)
+        });
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(st) = stamp
+            && let Ok(guard) = cache.lock()
+            && let Some((prev_st, reg)) = guard.get(path)
+            && *prev_st == st
+        {
+            return Ok(reg.clone());
+        }
         let text = fs::read_to_string(path)
             .with_context(|| format!("failed to read output keys fixture {}", path.display()))?;
         let fixture: OutputKeysFixture = serde_json::from_str(&text)
             .with_context(|| format!("failed to parse {}", path.display()))?;
-        Ok(Self { fixture })
+        let reg = Self { fixture };
+        if let Some(st) = stamp
+            && let Ok(mut guard) = cache.lock()
+        {
+            guard.insert(path.to_path_buf(), (st, reg.clone()));
+        }
+        Ok(reg)
     }
 
     pub fn load_from_workspace(paths: &WorkspacePaths) -> Result<Self> {

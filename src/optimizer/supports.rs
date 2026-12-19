@@ -17,7 +17,7 @@ use super::db_cache::load_all_supports_cached;
 use super::helpers::resolve_milestone_name;
 use super::output_proj::SUPPORT_OUTPUT_KEYS;
 use super::supports_eval::{
-    SupportEvalContext, SupportMetrics, evaluate_support_candidates_batched,
+    SupportEvalContext, SupportMetrics, evaluate_support_candidates_two_pass,
 };
 
 pub use crate::db::does_type_expression_match;
@@ -617,7 +617,7 @@ pub fn rank_supports(
 
     let base_xml = buildspec_to_xml(&eval_spec, &milestone_ctx)
         .context("failed to render BuildSpec XML for support ranker")?;
-    sup.ensure_loaded_xml(&base_xml)
+    sup.ensure_loaded_xml_fast(&base_xml)
         .context("failed to load BuildSpec into PoB2 worker for support ranker")?;
 
     let base_eval_opts = EvalRequestOptions {
@@ -631,7 +631,17 @@ pub fn rank_supports(
         .eval_with_options(Some(weapon_set), Some(opts.group_index), &base_eval_opts)
         .context("failed to evaluate baseline build for support ranker")?;
     let base_snap = SupportMetrics::from_eval(keys, &base_eval)?;
-    let needs_full_dps = eval_spec.skills.iter().any(|g| g.enabled && g.full_dps);
+    let full_dps_group_count = eval_spec
+        .skills
+        .iter()
+        .filter(|g| g.enabled && g.full_dps)
+        .count();
+    let needs_full_dps = full_dps_group_count > 0;
+    let use_two_pass_full_dps = needs_full_dps
+        && full_dps_group_count > 1
+        && opts.metric != SupportRankMetric::FullDps
+        && opts.top_n > 0
+        && candidates.len() > opts.top_n;
     let include_minion = base_eval.minion_outputs.is_some();
 
     let target_gem_index = opts.replace_gem_index.unwrap_or(group.gems.len() + 1);
@@ -649,18 +659,13 @@ pub fn rank_supports(
         opts,
         delta_opts: &delta_opts,
     };
-    let (mut rankings, skipped_errors) =
-        evaluate_support_candidates_batched(sup, keys, &candidates, &eval_ctx)?;
-
-    let evaluated_count = rankings.len();
-
-    rankings.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| b.full_dps.delta.total_cmp(&a.full_dps.delta))
-            .then_with(|| a.spirit_cost_delta.total_cmp(&b.spirit_cost_delta))
-            .then_with(|| a.gem_id.cmp(&b.gem_id))
-    });
+    let (mut rankings, skipped_errors, evaluated_count) = evaluate_support_candidates_two_pass(
+        sup,
+        keys,
+        &candidates,
+        &eval_ctx,
+        use_two_pass_full_dps,
+    )?;
 
     if opts.top_n > 0 && rankings.len() > opts.top_n {
         rankings.truncate(opts.top_n);
@@ -893,36 +898,16 @@ mod tests {
             })
             .expect("mutate SwapGem");
             let eval_out = sup.eval(Some(ws), Some(group_idx)).expect("eval mutated");
-            let m_full = keys
-                .optional_f64(&eval_out, "FullDPS")
-                .unwrap()
-                .unwrap_or(0.0);
-            let m_comb = keys
-                .optional_f64(&eval_out, "CombinedDPS")
-                .unwrap()
-                .unwrap_or(0.0);
-            let m_spirit_unres = keys.require_f64(&eval_out, "SpiritUnreserved").unwrap();
-            let m_mana_ps = keys
-                .optional_f64(&eval_out, "ManaPerSecondCost")
-                .unwrap()
-                .unwrap_or(0.0);
-            let m_req_str = keys
-                .require_f64_with_fallback(&eval_out, "ReqStr", "ReqStrString")
-                .unwrap();
-            let m_req_dex = keys
-                .require_f64_with_fallback(&eval_out, "ReqDex", "ReqDexString")
-                .unwrap();
-            let m_req_int = keys
-                .require_f64_with_fallback(&eval_out, "ReqInt", "ReqIntString")
-                .unwrap();
-
-            assert!((rec.full_dps.candidate - m_full).abs() <= 1e-3);
-            assert!((rec.combined_dps.candidate - m_comb).abs() <= 1e-3);
-            assert!((rec.spirit_unreserved.candidate - m_spirit_unres).abs() <= 1e-6);
-            assert!((rec.mana_per_second_cost.candidate - m_mana_ps).abs() <= 1e-6);
-            assert!((rec.req_str.candidate - m_req_str).abs() <= 1e-6);
-            assert!((rec.req_dex.candidate - m_req_dex).abs() <= 1e-6);
-            assert!((rec.req_int.candidate - m_req_int).abs() <= 1e-6);
+            let opt = |k| keys.optional_f64(&eval_out, k).unwrap().unwrap_or(0.0);
+            let req = |k, fb| keys.require_f64_with_fallback(&eval_out, k, fb).unwrap();
+            assert!((rec.full_dps.candidate - opt("FullDPS")).abs() <= 1e-3);
+            assert!((rec.combined_dps.candidate - opt("CombinedDPS")).abs() <= 1e-3);
+            let m_spirit = keys.require_f64(&eval_out, "SpiritUnreserved").unwrap();
+            assert!((rec.spirit_unreserved.candidate - m_spirit).abs() <= 1e-6);
+            assert!((rec.mana_per_second_cost.candidate - opt("ManaPerSecondCost")).abs() <= 1e-6);
+            assert!((rec.req_str.candidate - req("ReqStr", "ReqStrString")).abs() <= 1e-6);
+            assert!((rec.req_dex.candidate - req("ReqDex", "ReqDexString")).abs() <= 1e-6);
+            assert!((rec.req_int.candidate - req("ReqInt", "ReqIntString")).abs() <= 1e-6);
         }
 
         let _ = sup.shutdown();

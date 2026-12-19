@@ -53,7 +53,7 @@ pub fn record_death(
         let (sup_res, graph_res) = std::thread::scope(|s| {
             let sup_handle =
                 s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
-            let graph_res = PassiveGraph::load_from_workspace(paths);
+            let graph_res = PassiveGraph::load_cached_from_workspace(paths);
             let sup_res = sup_handle
                 .join()
                 .map_err(|_| anyhow::anyhow!("PoB2 supervisor boot thread panicked"))

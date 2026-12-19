@@ -45,6 +45,7 @@ function require(name)
 end
 
 local worker_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local worker_json = dofile(worker_dir .. "pob2_worker_json.lua")
 local worker_fast = dofile(worker_dir .. "pob2_worker_fast.lua")
 local worker_fulldps = dofile(worker_dir .. "pob2_worker_fulldps.lua")
 local worker_slots = dofile(worker_dir .. "pob2_worker_slots.lua")
@@ -141,6 +142,7 @@ if main then
 	if main.rareDB then main.rareDB.loading = nil end
 	install_lazy_unique_db()
 	build = main.modes["BUILD"]
+	worker_fast.install_headless_refresh_stat_list(build)
 end
 
 if common and common.classes and not common.classes["CompareTab"] then
@@ -158,7 +160,6 @@ local function ensure_calcs_tab_patched()
 	if not calcs_tab_class then return end
 	calcs_tab_class.BuildOutput = function(self, validateWeaponSets)
 		self.powerBuildFlag = true
-		for _, node in pairs(self.build.spec.nodes) do node.finalModList = node.modList end
 		self.mainEnv = worker_fast.build_headless_main_env(self.build, self.calcs, worker_fulldps, populate_env_cost_warnings)
 		if self.build.skillsTab:ReconcileSocketGroupWeaponSets(self.mainEnv, validateWeaponSets) then
 			wipeGlobalCache()
@@ -192,101 +193,10 @@ _G.Inflate = function() error("Inflate is disabled in headless pob2_worker", 2) 
 _G.Deflate = function() error("Deflate is disabled in headless pob2_worker", 2) end
 
 local dkjson = require("dkjson")
-local OBJECT_MT, ARRAY_MT, RAW_JSON_MT = { __jsontype = "object" }, { __jsontype = "array" }, {}
-local function json_object(t) return setmetatable(t or {}, OBJECT_MT) end
-local function json_array(t) return setmetatable(t or {}, ARRAY_MT) end
-local function json_raw(s) return setmetatable({ s }, RAW_JSON_MT) end
-
-local s_find, s_gsub, s_byte, s_format, t_concat, m_huge =
-	string.find, string.gsub, string.byte, string.format, table.concat, math.huge
-local JSON_ESCAPE_MAP = { ['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
-
-local function json_escape_char(c)
-	return JSON_ESCAPE_MAP[c] or s_format("\\u%04x", s_byte(c))
-end
-
-local function encode_json_string(s)
-	if not s_find(s, '[%z\1-\31"\\\127]') then return '"' .. s .. '"' end
-	return '"' .. s_gsub(s, '[%z\1-\31"\\\127]', json_escape_char) .. '"'
-end
-
-local encode_json_value
-encode_json_value = function(v, buf, idx)
-	local vt = type(v)
-	if vt == "string" then
-		buf[idx + 1] = encode_json_string(v); return idx + 1
-	elseif vt == "number" then
-		buf[idx + 1] = (v ~= v or v >= m_huge or v <= -m_huge) and "null" or tostring(v); return idx + 1
-	elseif vt == "boolean" then
-		buf[idx + 1] = v and "true" or "false"; return idx + 1
-	elseif vt == "nil" then
-		buf[idx + 1] = "null"; return idx + 1
-	elseif vt ~= "table" then
-		error("fast_json_encode unsupported type: " .. vt, 2)
-	end
-	local mt = getmetatable(v)
-	if mt == RAW_JSON_MT then
-		buf[idx + 1] = v[1]; return idx + 1
-	end
-	local jtype = mt and mt.__jsontype
-	local is_array = (jtype == "array")
-	if jtype == nil then
-		local n = #v
-		if n > 0 then
-			is_array = true
-			local count = 0
-			for k in pairs(v) do
-				count = count + 1
-				if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then is_array = false; break end
-			end
-			if count ~= n then is_array = false end
-		end
-	end
-	if is_array then
-		idx = idx + 1; buf[idx] = "["
-		for i = 1, #v do
-			if i > 1 then idx = idx + 1; buf[idx] = "," end
-			idx = encode_json_value(v[i], buf, idx)
-		end
-		idx = idx + 1; buf[idx] = "]"; return idx
-	end
-	idx = idx + 1; buf[idx] = "{"
-	local first = true
-	for k, val in pairs(v) do
-		local kt = type(k)
-		if (kt == "string" or kt == "number") and val ~= nil then
-			if not first then idx = idx + 1; buf[idx] = "," else first = false end
-			buf[idx + 1] = encode_json_string(kt == "string" and k or tostring(k))
-			buf[idx + 2] = ":"
-			idx = encode_json_value(val, buf, idx + 2)
-		end
-	end
-	idx = idx + 1; buf[idx] = "}"; return idx
-end
-
-local JSON_KEY_COLON_CACHE = {}
-local JSON_COMMA_KEY_COLON_CACHE = {}
-local JSON_KEY_CACHE_SIZE = 0
-
-local function get_json_key_colon(k, with_comma)
-	local cache = with_comma and JSON_COMMA_KEY_COLON_CACHE or JSON_KEY_COLON_CACHE
-	local cached = cache[k]
-	if cached then return cached end
-	local base = encode_json_string(k) .. ":"
-	local comma_base = "," .. base
-	if JSON_KEY_CACHE_SIZE < 4096 then
-		JSON_KEY_COLON_CACHE[k] = base
-		JSON_COMMA_KEY_COLON_CACHE[k] = comma_base
-		JSON_KEY_CACHE_SIZE = JSON_KEY_CACHE_SIZE + 1
-	end
-	return with_comma and comma_base or base
-end
-
-local JSON_ENCODE_BUF = {}
-local function fast_json_encode(val)
-	local end_idx = encode_json_value(val, JSON_ENCODE_BUF, 0)
-	return t_concat(JSON_ENCODE_BUF, "", 1, end_idx)
-end
+local json_object, json_array, json_raw = worker_json.json_object, worker_json.json_array, worker_json.json_raw
+local fast_json_encode, encode_scalar_map_pair, normalize_output_keys =
+	worker_json.fast_json_encode, worker_json.encode_scalar_map_pair, worker_json.normalize_output_keys
+local s_find, s_format, t_concat, m_huge = string.find, string.format, table.concat, math.huge
 
 local function compare_keys(a, b)
 	return type(a) == type(b) and (a < b) or (tostring(a) < tostring(b))
@@ -409,7 +319,7 @@ local function collect_passive_coverage(alloc_node_ids)
 				for i = 1, n do
 					local me = node.mods[i]
 					if me and me.isVariantName then break end
-					if me and not me.combined then
+					if me and not me.combined and (not me.list or me.extra) then
 						local line_parts = { tostring(node.sd[i]) }
 						local j = i + 1
 						while j <= n and node.mods[j] and node.mods[j].combined do
@@ -417,9 +327,9 @@ local function collect_passive_coverage(alloc_node_ids)
 							j = j + 1
 						end
 						local full_line = t_concat(line_parts, " ")
-						if not me.list or (me.extra and #me.list == 0) then
+						if not me.list or #me.list == 0 then
 							unparsed[#unparsed + 1] = full_line
-						elseif me.extra then
+						else
 							partial[#partial + 1] = { line = full_line, extra = tostring(me.extra) }
 						end
 					end
@@ -856,14 +766,27 @@ local REQ_WARNING_STATS = { ReqStr = true, ReqDex = true, ReqInt = true }
 local function collect_requirement_warnings(output)
 	local warnings = json_array()
 	if not output or not build or not build.displayStats then return warnings end
-	for _, sd in ipairs(build.displayStats) do
-		if sd.warnFunc and sd.stat then
-			local sv = output[sd.stat]
-			if sv and sd.childStat then sv = sv[sd.childStat] end
-			if sv and (not sd.condFunc or sd.condFunc(sv, output)) then
-				local ok, msg = pcall(sd.warnFunc, sv, output)
-				if ok and type(msg) == "string" and msg ~= "" then
-					if REQ_WARNING_STATS[sd.stat] or s_find(msg:lower(), "do not meet", 1, true) or s_find(msg:lower(), "requirement", 1, true) then
+	local warn_stats = delta_state_cache and delta_state_cache.req_warn_stats
+	if not warn_stats then
+		warn_stats = {}
+		for i = 1, #build.displayStats do
+			local sd = build.displayStats[i]
+			if sd and sd.warnFunc and sd.stat then warn_stats[#warn_stats + 1] = sd end
+		end
+		if delta_state_cache then delta_state_cache.req_warn_stats = warn_stats end
+	end
+	for i = 1, #warn_stats do
+		local sd = warn_stats[i]
+		local sv = output[sd.stat]
+		if sv and sd.childStat then sv = sv[sd.childStat] end
+		if sv and (not sd.condFunc or sd.condFunc(sv, output)) then
+			local ok, msg = pcall(sd.warnFunc, sv, output)
+			if ok and type(msg) == "string" and msg ~= "" then
+				if REQ_WARNING_STATS[sd.stat] then
+					warnings[#warnings + 1] = msg
+				else
+					local low = msg:lower()
+					if s_find(low, "do not meet", 1, true) or s_find(low, "requirement", 1, true) then
 						warnings[#warnings + 1] = msg
 					end
 				end
@@ -997,7 +920,9 @@ local function is_option_unlocked(option, alloc_nodes, extra_add_ids)
 	return false
 end
 
-local function collect_applied_state(requested, coverage_kind, coverage_op)
+local EMPTY_COVERAGE_RAW = json_raw('{"total_passives":0,"passives":[],"total_items":0,"items":[],"total_gems":0,"gems":[]}')
+
+local function collect_applied_state(requested, coverage_kind, coverage_op, skip_coverage)
 	local spec = build.spec
 	local tree = spec.tree
 	local cur_class = tree.classes[spec.curClassId]
@@ -1377,7 +1302,12 @@ local function collect_applied_state(requested, coverage_kind, coverage_op)
 		warnings[#warnings + 1] = "Character rune slot(s) inactive without SocketRunesOnCharacter: " .. t_concat(inactive_char_runes, ", ")
 	end
 	local coverage
-	if coverage_kind then
+	if skip_coverage then
+		coverage_cache.state_id = 0
+		coverage_cache.coverage_obj = nil
+		coverage_cache.coverage_json_raw = nil
+		coverage = EMPTY_COVERAGE_RAW
+	elseif coverage_kind then
 		coverage = collect_coverage_incremental(coverage_kind, coverage_op, alloc_node_ids)
 	else
 		coverage = collect_coverage_full(alloc_node_ids)
@@ -1413,81 +1343,6 @@ local function collect_applied_state(requested, coverage_kind, coverage_op)
 	}
 end
 
-local SCALAR_OUT_BUF = { "{" }
-local SCALAR_NF_BUF = { "{" }
-
-local function encode_scalar_entry(k, v, out_buf, out_idx, nf_buf, nf_idx)
-	local vt = type(v)
-	if vt == "number" then
-		if v ~= v then
-			nf_buf[nf_idx + 1] = get_json_key_colon(k, nf_idx > 1)
-			nf_buf[nf_idx + 2] = '"nan"'
-			return out_idx, nf_idx + 2
-		elseif v >= m_huge then
-			nf_buf[nf_idx + 1] = get_json_key_colon(k, nf_idx > 1)
-			nf_buf[nf_idx + 2] = '"inf"'
-			return out_idx, nf_idx + 2
-		elseif v <= -m_huge then
-			nf_buf[nf_idx + 1] = get_json_key_colon(k, nf_idx > 1)
-			nf_buf[nf_idx + 2] = '"-inf"'
-			return out_idx, nf_idx + 2
-		else
-			out_buf[out_idx + 1] = get_json_key_colon(k, out_idx > 1)
-			out_buf[out_idx + 2] = tostring(v)
-			return out_idx + 2, nf_idx
-		end
-	elseif vt == "boolean" then
-		out_buf[out_idx + 1] = get_json_key_colon(k, out_idx > 1)
-		out_buf[out_idx + 2] = v and "true" or "false"
-		return out_idx + 2, nf_idx
-	elseif vt == "string" then
-		out_buf[out_idx + 1] = get_json_key_colon(k, out_idx > 1)
-		out_buf[out_idx + 2] = encode_json_string(v)
-		return out_idx + 2, nf_idx
-	end
-	return out_idx, nf_idx
-end
-
-local function encode_scalar_map_pair(tbl, filter_keys)
-	if type(tbl) ~= "table" then return json_raw("{}"), json_raw("{}") end
-	local out_buf, out_idx, nf_buf, nf_idx = SCALAR_OUT_BUF, 1, SCALAR_NF_BUF, 1
-	if filter_keys then
-		for i = 1, #filter_keys do
-			local k = filter_keys[i]
-			local v = tbl[k]
-			if v == nil then
-				local prefix, sub = k:match("^(MainHand|OffHand)%.(.+)$")
-				if prefix and type(tbl[prefix]) == "table" then v = tbl[prefix][sub] end
-			end
-			if v ~= nil then
-				out_idx, nf_idx = encode_scalar_entry(k, v, out_buf, out_idx, nf_buf, nf_idx)
-			end
-		end
-	else
-		for k, v in pairs(tbl) do
-			if type(k) == "string" then
-				out_idx, nf_idx = encode_scalar_entry(k, v, out_buf, out_idx, nf_buf, nf_idx)
-			end
-		end
-	end
-	out_buf[out_idx + 1] = "}"
-	nf_buf[nf_idx + 1] = "}"
-	return json_raw(t_concat(out_buf, "", 1, out_idx + 1)), json_raw(t_concat(nf_buf, "", 1, nf_idx + 1))
-end
-
-local function normalize_output_keys(raw_keys)
-	if type(raw_keys) ~= "table" then return nil end
-	local seen, out = {}, {}
-	for i = 1, #raw_keys do
-		local k = raw_keys[i]
-		if type(k) == "string" and not seen[k] then
-			seen[k] = true
-			out[#out + 1] = k
-		end
-	end
-	return out
-end
-
 local function serialize_skill_dps(tbl)
 	local out = json_array()
 	if type(tbl) ~= "table" then return out end
@@ -1498,13 +1353,13 @@ local function serialize_skill_dps(tbl)
 			elseif dps ~= dps then dps, nf_dps = 0, "nan"
 			elseif dps >= m_huge then dps, nf_dps = 0, "inf"
 			elseif dps <= -m_huge then dps, nf_dps = 0, "-inf" end
-			out[#out + 1] = {
+			out[#out + 1] = json_object({
 				name = tostring(entry.name or ""), dps = dps, non_finite_dps = nf_dps,
 				count = tonumber(entry.count) or 1,
 				trigger = entry.trigger and tostring(entry.trigger) or nil,
 				skill_part = entry.skillPart and tostring(entry.skillPart) or nil,
 				source = entry.source and tostring(entry.source) or nil,
-			}
+			})
 		end
 	end
 	return out
@@ -1582,9 +1437,8 @@ local function has_full_dps_groups()
 	return false
 end
 
-local function run_delta_calc(calcs, override, entry, use_full_dps, skip_ehp, run_full_dps, want_req_warnings, state_cache)
-	wipe_calculator_cache()
-	local env, cached_player_db, cached_enemy_db, cached_minion_db = worker_fast.init_delta_env(calcs, build, override, entry, state_cache)
+local function run_delta_calc(calcs, override, entry, use_full_dps, skip_ehp, run_full_dps, want_req_warnings, state_cache, boss_key)
+	local env, cached_player_db, cached_enemy_db, cached_minion_db = worker_fast.init_delta_env(calcs, build, override, entry, state_cache, boss_key)
 	env.triggerSourceCache = {}
 	calcs.perform(env, skip_ehp)
 	local main_out = env.player.output
@@ -1709,9 +1563,14 @@ handlers.load = function(params)
 		rebuild_and_refresh()
 	end
 
+	local base_boss = "None"
+	if build.configTab and build.configTab.configSets then
+		local cs = build.configTab.configSets[build.configTab.activeConfigSetId]
+		if cs and cs.input and type(cs.input.enemyIsBoss) == "string" then base_boss = cs.input.enemyIsBoss end
+	end
 	current_state_id = current_state_id + 1
-	delta_state_cache = worker_fast.new_state_cache(current_state_id)
-	local applied_state = collect_applied_state(requested)
+	delta_state_cache = worker_fast.new_state_cache(current_state_id, base_boss)
+	local applied_state = collect_applied_state(requested, nil, nil, params.include_coverage == false)
 	if collectgarbage("count") > 300 * 1024 then
 		collectgarbage("collect")
 	end
@@ -1749,7 +1608,16 @@ local function run_overridden_eval(calcs, override, include_warnings)
 	local main_env = build.calcsTab and build.calcsTab.mainEnv
 	local iw_snap = worker_fast.snapshot_item_warnings(main_env)
 	local ok_run, res_or_err = xpcall(function()
-		local env, c_player, c_enemy, c_minion = calcs.initEnv(build, "CALCULATOR", override)
+		local spec_env = nil
+		if delta_state_cache then
+			local tier = worker_fast.ensure_tier(delta_state_cache, delta_state_cache.base_boss, build, calcs)
+			spec_env = {
+				cachedPlayerDB = tier.base_player_db,
+				cachedEnemyDB = tier.base_enemy_db,
+				cachedMinionDB = tier.base_minion_db,
+			}
+		end
+		local env, c_player, c_enemy, c_minion = calcs.initEnv(build, "CALCULATOR", override, spec_env)
 		env.triggerSourceCache = {}
 		calcs.perform(env, false)
 		local main_out = env.player.output
@@ -1878,8 +1746,36 @@ handlers.delta = function(params)
 	local describe_stats = build.data and build.data.describeStats
 	local skill_stat_map = (build.data and build.data.skillStatMap) or {}
 	local include_alt_quality = current_include_alt_quality()
+	local base_boss = (delta_state_cache and delta_state_cache.base_boss) or "None"
+	local batch_boss_state, batch_swap_state = nil, nil
 
-	for idx, entry in ipairs(params.overrides) do
+	local function restore_batch_swap()
+		if not batch_swap_state then return end
+		local grp = batch_swap_state.group
+		for i = #grp.gemList, 1, -1 do grp.gemList[i] = nil end
+		for i = 1, #batch_swap_state.prev_gems do grp.gemList[i] = batch_swap_state.prev_gems[i] end
+		grp.displayLabel, grp.usingSkillSet = batch_swap_state.prev_label, batch_swap_state.prev_using_set
+		grp.set1, grp.set2, grp.set3 = batch_swap_state.prev_set1, batch_swap_state.prev_set2, batch_swap_state.prev_set3
+		batch_swap_state = nil
+		build.skillsTab:ProcessSocketGroup(grp)
+	end
+
+	local function restore_batch_boss()
+		if not batch_boss_state then return end
+		local cfg_set = batch_boss_state.cfg_set
+		cfg_set.input.enemyIsBoss = batch_boss_state.prev_val
+		if batch_boss_state.boss_ctrl then batch_boss_state.boss_ctrl.selIndex = batch_boss_state.prev_sel end
+		if cfg_set.placeholder then
+			wipeTable(cfg_set.placeholder)
+			for pk, pv in pairs(batch_boss_state.placeholder_snap) do cfg_set.placeholder[pk] = pv end
+		end
+		batch_boss_state = nil
+		build.configTab:BuildModList()
+	end
+
+	local function run_batch()
+		wipe_calculator_cache()
+		for idx, entry in ipairs(params.overrides) do
 		if type(entry) ~= "table" then rpc_error("INVALID_OVERRIDE", s_format("override #%d must be an object", idx)) end
 		local override, pending_add_nodes, rep_item_coverage = {}, nil, nil
 		local extra_parsed_mods, extra_mods_coverage, pending_enemy_is_boss, pending_swap_gem, swap_gem_coverage = nil, nil, nil, nil, nil
@@ -2012,13 +1908,14 @@ handlers.delta = function(params)
 			if not group then rpc_error("INVALID_OVERRIDE", s_format("override #%d: socket group %d does not exist", idx, sg.group_index)) end
 			if group.source ~= nil and sg.gem_index == 1 then rpc_error("INVALID_OVERRIDE", s_format("override #%d: cannot modify granted skill at gem_index 1", idx)) end
 			if group.noSupports and sg.gem_index > 1 then rpc_error("INVALID_OVERRIDE", s_format("override #%d: socket group %d does not accept support gems", idx, sg.group_index)) end
+			local orig_gem_count = (batch_swap_state and batch_swap_state.group_index == sg.group_index) and #batch_swap_state.prev_gems or #group.gemList
 			local gem_inst = nil
 			if sg.gem_id == nil then
-				if sg.gem_index < 1 or sg.gem_index > #group.gemList then
+				if sg.gem_index < 1 or sg.gem_index > orig_gem_count then
 					rpc_error("INVALID_OVERRIDE", s_format("override #%d: gem_index %d out of range for removal", idx, sg.gem_index))
 				end
 			else
-				if sg.gem_index < 1 or sg.gem_index > #group.gemList + 1 then
+				if sg.gem_index < 1 or sg.gem_index > orig_gem_count + 1 then
 					rpc_error("INVALID_OVERRIDE", s_format("override #%d: gem_index %d out of range", idx, sg.gem_index))
 				end
 				local gem_data, granted_only = resolve_gem_or_skill(tostring(sg.gem_id), sg.variant_id)
@@ -2030,6 +1927,7 @@ handlers.delta = function(params)
 			pending_swap_gem = {
 				group = group, group_index = sg.group_index, gem_index = sg.gem_index,
 				gem_inst = gem_inst, requested_level = sg.level, include_coverage = not not entry.include_swap_gem_coverage,
+				cov_key = sg.gem_id and (tostring(sg.gem_id) .. "\0" .. tostring(sg.variant_id or "") .. "\0" .. tostring(sg.level or "") .. "\0" .. tostring(sg.quality or 0) .. "\0" .. tostring(include_alt_quality)) or nil,
 			}
 		end
 		if entry.extra_mods ~= nil then
@@ -2073,22 +1971,35 @@ handlers.delta = function(params)
 		end
 
 		local saved_group_ws, prev_active_ws = nil, active_item_set and active_item_set.weaponSet
-		if override.weaponSet ~= nil and active_item_set then
+		if override.weaponSet ~= nil and active_item_set and override.weaponSet ~= prev_active_ws then
 			saved_group_ws = snapshot_group_weapon_sets()
 			active_item_set.weaponSet = override.weaponSet
 		end
 
-		local saved_boss_state = nil
-		if pending_enemy_is_boss ~= nil and build.configTab then
-			local cfg_set = build.configTab.configSets[build.configTab.activeConfigSetId]
-			if cfg_set and cfg_set.input and cfg_set.input.enemyIsBoss ~= pending_enemy_is_boss then
-				local boss_ctrl = build.configTab.varControls and build.configTab.varControls.enemyIsBoss
-				local placeholder_snap = {}
-				for pk, pv in pairs(cfg_set.placeholder or {}) do placeholder_snap[pk] = pv end
-				saved_boss_state = { cfg_set = cfg_set, prev_val = cfg_set.input.enemyIsBoss, boss_ctrl = boss_ctrl, prev_sel = boss_ctrl and boss_ctrl.selIndex, placeholder_snap = placeholder_snap }
-				cfg_set.input.enemyIsBoss = pending_enemy_is_boss
-				if boss_ctrl then boss_ctrl:SelByValue(pending_enemy_is_boss, "val") end
-				build.configTab:BuildModList()
+		local desired_boss = pending_enemy_is_boss or base_boss
+		local current_boss = (batch_boss_state and batch_boss_state.cur_val) or base_boss
+		if desired_boss ~= current_boss and build.configTab then
+			if desired_boss == base_boss then
+				restore_batch_boss()
+			else
+				local cfg_set = build.configTab.configSets[build.configTab.activeConfigSetId]
+				if cfg_set and cfg_set.input then
+					local boss_ctrl = build.configTab.varControls and build.configTab.varControls.enemyIsBoss
+					if not batch_boss_state then
+						local placeholder_snap = {}
+						for pk, pv in pairs(cfg_set.placeholder or {}) do placeholder_snap[pk] = pv end
+						batch_boss_state = {
+							cfg_set = cfg_set, prev_val = cfg_set.input.enemyIsBoss,
+							boss_ctrl = boss_ctrl, prev_sel = boss_ctrl and boss_ctrl.selIndex,
+							placeholder_snap = placeholder_snap, cur_val = desired_boss,
+						}
+					else
+						batch_boss_state.cur_val = desired_boss
+					end
+					cfg_set.input.enemyIsBoss = desired_boss
+					if boss_ctrl then boss_ctrl:SelByValue(desired_boss, "val") end
+					build.configTab:BuildModList()
+				end
 			end
 		end
 
@@ -2101,15 +2012,28 @@ handlers.delta = function(params)
 			build.configTab.modList = probe_list
 		end
 
-		local saved_swap_gem, swap_gem_clamp_err = nil, nil
+		if batch_swap_state and (not pending_swap_gem or batch_swap_state.group_index ~= pending_swap_gem.group_index or batch_swap_state.gem_index ~= pending_swap_gem.gem_index) then
+			restore_batch_swap()
+		end
+
+		local swap_gem_clamp_err = nil
 		local iw_snap = worker_fast.snapshot_item_warnings(main_env)
 		if pending_swap_gem then
-			local grp, prev_gems = pending_swap_gem.group, {}
-			for i = 1, #grp.gemList do prev_gems[i] = grp.gemList[i] end
-			saved_swap_gem = {
-				group = grp, prev_gems = prev_gems, prev_label = grp.displayLabel,
-				prev_using_set = grp.usingSkillSet, prev_set1 = grp.set1, prev_set2 = grp.set2, prev_set3 = grp.set3,
-			}
+			local grp = pending_swap_gem.group
+			if not batch_swap_state then
+				local prev_gems = {}
+				for i = 1, #grp.gemList do prev_gems[i] = grp.gemList[i] end
+				batch_swap_state = {
+					group_index = pending_swap_gem.group_index, gem_index = pending_swap_gem.gem_index,
+					group = grp, prev_gems = prev_gems, prev_label = grp.displayLabel,
+					prev_using_set = grp.usingSkillSet, prev_set1 = grp.set1, prev_set2 = grp.set2, prev_set3 = grp.set3,
+				}
+			else
+				for i = #grp.gemList, 1, -1 do grp.gemList[i] = nil end
+				for i = 1, #batch_swap_state.prev_gems do grp.gemList[i] = batch_swap_state.prev_gems[i] end
+				grp.displayLabel, grp.usingSkillSet = batch_swap_state.prev_label, batch_swap_state.prev_using_set
+				grp.set1, grp.set2, grp.set3 = batch_swap_state.prev_set1, batch_swap_state.prev_set2, batch_swap_state.prev_set3
+			end
 			if pending_swap_gem.gem_inst == nil then table.remove(grp.gemList, pending_swap_gem.gem_index)
 			else grp.gemList[pending_swap_gem.gem_index] = pending_swap_gem.gem_inst end
 			build.skillsTab:ProcessSocketGroup(grp)
@@ -2118,11 +2042,25 @@ handlers.delta = function(params)
 				and pending_swap_gem.gem_inst.level ~= pending_swap_gem.requested_level then
 				swap_gem_clamp_err = s_format("override #%d: swap_gem #%d.%d ('%s') level clamped: requested %d, applied %s", idx, pending_swap_gem.group_index, pending_swap_gem.gem_index, tostring(pending_swap_gem.gem_inst.nameSpec or pending_swap_gem.gem_inst.gemId or ""), pending_swap_gem.requested_level, tostring(pending_swap_gem.gem_inst.level))
 			elseif pending_swap_gem.include_coverage and pending_swap_gem.gem_inst then
-				local _, cov = inspect_single_gem_coverage(
-					pending_swap_gem.group_index, pending_swap_gem.gem_index, pending_swap_gem.gem_inst,
-					describe_stats, skill_stat_map, include_alt_quality
-				)
-				swap_gem_coverage = cov
+				local cov_cache = delta_state_cache and delta_state_cache.swap_gem_cov
+				local ckey = pending_swap_gem.cov_key
+				if cov_cache and ckey and cov_cache[ckey] ~= nil then
+					local cached = cov_cache[ckey]
+					if cached then
+						swap_gem_coverage = json_object({
+							group_index = pending_swap_gem.group_index, gem_index = pending_swap_gem.gem_index,
+							gem_id = cached.gem_id, skill_id = cached.skill_id, name = cached.name,
+							is_support = cached.is_support, unsupported_lines = cached.unsupported_lines,
+						})
+					end
+				else
+					local _, cov = inspect_single_gem_coverage(
+						pending_swap_gem.group_index, pending_swap_gem.gem_index, pending_swap_gem.gem_inst,
+						describe_stats, skill_stat_map, include_alt_quality
+					)
+					if cov_cache and ckey then cov_cache[ckey] = cov or false end
+					swap_gem_coverage = cov
+				end
 			end
 		end
 
@@ -2130,30 +2068,12 @@ handlers.delta = function(params)
 		if not swap_gem_clamp_err then
 			ok_calc, calc_out, req_warnings = xpcall(
 				run_delta_calc, debug.traceback, calcs, override, entry,
-				use_full_dps, skip_ehp, base_has_full_dps, want_req_warnings, delta_state_cache
+				use_full_dps, skip_ehp, base_has_full_dps, want_req_warnings, delta_state_cache, desired_boss
 			)
 		end
 
 		worker_fast.restore_item_warnings(iw_snap, nil)
-		if saved_swap_gem then
-			local grp = saved_swap_gem.group
-			for i = #grp.gemList, 1, -1 do grp.gemList[i] = nil end
-			for i = 1, #saved_swap_gem.prev_gems do grp.gemList[i] = saved_swap_gem.prev_gems[i] end
-			grp.displayLabel, grp.usingSkillSet = saved_swap_gem.prev_label, saved_swap_gem.prev_using_set
-			grp.set1, grp.set2, grp.set3 = saved_swap_gem.prev_set1, saved_swap_gem.prev_set2, saved_swap_gem.prev_set3
-			build.skillsTab:ProcessSocketGroup(grp)
-		end
 		if prev_config_mod_list ~= nil and build.configTab then build.configTab.modList = prev_config_mod_list end
-		if saved_boss_state then
-			local cfg_set = saved_boss_state.cfg_set
-			cfg_set.input.enemyIsBoss = saved_boss_state.prev_val
-			if saved_boss_state.boss_ctrl then saved_boss_state.boss_ctrl.selIndex = saved_boss_state.prev_sel end
-			if cfg_set.placeholder then
-				wipeTable(cfg_set.placeholder)
-				for pk, pv in pairs(saved_boss_state.placeholder_snap) do cfg_set.placeholder[pk] = pv end
-			end
-			build.configTab:BuildModList()
-		end
 		if saved_group_ws ~= nil then
 			if active_item_set then active_item_set.weaponSet = prev_active_ws end
 			restore_group_weapon_sets(saved_group_ws)
@@ -2173,14 +2093,23 @@ handlers.delta = function(params)
 
 		local outputs, non_finite, skill_dps, minion_outputs, minion_non_finite =
 			serialize_output_table(calc_out, filter_keys, include_skill_dps, include_minion_outputs)
-		local entry_res = {
+		local entry_res = json_object({
 			outputs = outputs, non_finite_outputs = non_finite, skill_dps = skill_dps,
 			minion_outputs = minion_outputs, minion_non_finite_outputs = minion_non_finite,
 			rep_item_coverage = rep_item_coverage, extra_mods_coverage = extra_mods_coverage, swap_gem_coverage = swap_gem_coverage,
-		}
+		})
 		if req_warnings ~= nil then entry_res.requirement_warnings = req_warnings end
 		results[#results + 1] = entry_res
+		end
 	end
+
+	local ok_batch, batch_err = xpcall(run_batch, function(e)
+		return is_rpc_error(e) and e or debug.traceback(e)
+	end)
+	restore_batch_swap()
+	restore_batch_boss()
+	wipe_calculator_cache()
+	if not ok_batch then error(batch_err, 0) end
 
 	return { state_id = current_state_id, results = results }
 end

@@ -1,9 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use axum::Json;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
@@ -16,73 +13,6 @@ use crate::tree::TreeViolation;
 use crate::ui::skill_roadmap::SkillRoadmapView;
 use crate::ui::tree_progression::TreeProgressionView;
 
-#[derive(Debug, Clone)]
-pub(crate) struct LoggedApiError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-#[derive(Debug)]
-pub enum ApiError {
-    BadRequest(String),
-    NotFound(String),
-    Conflict(String),
-    TreeIllegal {
-        message: String,
-        violations: Vec<TreeViolation>,
-    },
-    Internal(anyhow::Error),
-}
-
-impl From<anyhow::Error> for ApiError {
-    fn from(err: anyhow::Error) -> Self {
-        Self::Internal(err)
-    }
-}
-
-fn json_error_response(status: StatusCode, code: &'static str, message: String) -> Response {
-    let mut resp = (
-        status,
-        Json(serde_json::json!({ "error": message, "code": code })),
-    )
-        .into_response();
-    resp.extensions_mut()
-        .insert(LoggedApiError { code, message });
-    resp
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        match self {
-            Self::BadRequest(msg) => {
-                json_error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", msg)
-            }
-            Self::NotFound(msg) => json_error_response(StatusCode::NOT_FOUND, "NOT_FOUND", msg),
-            Self::Conflict(msg) => json_error_response(StatusCode::CONFLICT, "CONFLICT", msg),
-            Self::TreeIllegal {
-                message,
-                violations,
-            } => {
-                let mut resp = (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(serde_json::json!({ "error": message, "code": "TREE_ILLEGAL", "legal": false, "violations": violations })),
-                )
-                    .into_response();
-                resp.extensions_mut().insert(LoggedApiError {
-                    code: "TREE_ILLEGAL",
-                    message,
-                });
-                resp
-            }
-            Self::Internal(err) => json_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL_ERROR",
-                format!("{err:#}"),
-            ),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthResponse {
     pub ok: bool,
@@ -90,6 +20,8 @@ pub struct HealthResponse {
     pub skilltree_rev: String,
     pub active_character: Option<String>,
     pub server_version: String,
+    pub boot_id: String,
+    pub asset_rev: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -225,16 +225,23 @@ fn strip_ascii_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
         .map(|_| &s[..start])
 }
 
+const ITEM_HEADER_KEYS: &str = "Rarity|Variant|Version|Selected Variant|Selected Version|\
+Selected Base Variant|Selected Variant Group|Selected Alt Variant|Selected Alt Variant Two|\
+Selected Alt Variant Three|Selected Alt Variant Four|Selected Alt Variant Five|Base Variant|\
+Limited to|Radius|Charm Slots|Unique ID|Base Type Id|Item Level|Quality|Sockets|Implicits|\
+League|Source";
+const ITEM_FLAG_LINES: &[&str] = &["Corrupted", "Twice Corrupted", "Mirrored", "Sanctified"];
+const DECORATOR_SUFFIXES: &str =
+    " (enchant)| (implicit)| (crafted)| (fractured)| (desecrated)| (mutated)| (rune)";
+
 fn is_item_header_line(line: &str) -> bool {
     if let Some((key, _)) = line.split_once(':') {
-        return "Rarity|Variant|Version|Selected Variant|Selected Version|Selected Base Variant|Selected Variant Group|Selected Alt Variant|Selected Alt Variant Two|Selected Alt Variant Three|Selected Alt Variant Four|Selected Alt Variant Five|Base Variant|Limited to|Radius|Charm Slots|Unique ID|Base Type Id|Item Level|Quality|Sockets|Implicits|League|Source"
+        return ITEM_HEADER_KEYS
             .split('|')
             .any(|k| key.eq_ignore_ascii_case(k));
     }
     strip_ascii_prefix(line, "Requires").is_some()
-        || "Corrupted|Twice Corrupted|Mirrored|Sanctified"
-            .split('|')
-            .any(|s| line.eq_ignore_ascii_case(s))
+        || ITEM_FLAG_LINES.iter().any(|s| line.eq_ignore_ascii_case(s))
 }
 
 fn csv_u32_active(spec: &str, pred: impl Fn(u32) -> bool) -> bool {
@@ -262,10 +269,10 @@ fn strip_item_mod_decorators(line: &str) -> Cow<'_, str> {
 }
 
 fn strip_decorator_suffixes(mut s: &str) -> &str {
-    const SUFFIXES: &str =
-        " (enchant)| (implicit)| (crafted)| (fractured)| (desecrated)| (mutated)| (rune)";
     while s.ends_with(')')
-        && let Some(p) = SUFFIXES.split('|').find_map(|f| strip_ascii_suffix(s, f))
+        && let Some(p) = DECORATOR_SUFFIXES
+            .split('|')
+            .find_map(|f| strip_ascii_suffix(s, f))
     {
         s = p.trim_end();
     }

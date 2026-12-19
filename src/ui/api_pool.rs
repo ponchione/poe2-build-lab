@@ -1,15 +1,197 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 
+use crate::copilot::{DeathLogEntry, LootEvalRecord};
 use crate::db::IndexDb;
+use crate::synergy::SynergyReport;
+use crate::tree::TreeViolation;
 
 const MAX_IDLE_DB_CONNS: usize = 8;
+const MAX_SYNERGY_CACHE_ENTRIES: usize = 32;
+const MAX_COPILOT_LOGS_CACHE_ENTRIES: usize = 32;
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoggedApiError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub enum ApiError {
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    TreeIllegal {
+        message: String,
+        violations: Vec<TreeViolation>,
+    },
+    Internal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Internal(err)
+    }
+}
+
+fn json_error_response(status: StatusCode, code: &'static str, message: String) -> Response {
+    let mut resp = (
+        status,
+        Json(serde_json::json!({ "error": message, "code": code })),
+    )
+        .into_response();
+    resp.extensions_mut()
+        .insert(LoggedApiError { code, message });
+    resp
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::BadRequest(msg) => {
+                json_error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", msg)
+            }
+            Self::NotFound(msg) => json_error_response(StatusCode::NOT_FOUND, "NOT_FOUND", msg),
+            Self::Conflict(msg) => json_error_response(StatusCode::CONFLICT, "CONFLICT", msg),
+            Self::TreeIllegal {
+                message,
+                violations,
+            } => {
+                let mut resp = (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({ "error": message, "code": "TREE_ILLEGAL", "legal": false, "violations": violations })),
+                )
+                    .into_response();
+                resp.extensions_mut().insert(LoggedApiError {
+                    code: "TREE_ILLEGAL",
+                    message,
+                });
+                resp
+            }
+            Self::Internal(err) => json_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                format!("{err:#}"),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct SynergyCacheKey {
+    pub(super) mechanic: Option<String>,
+    pub(super) include_unverified: bool,
+    pub(super) limit: usize,
+    pub(super) milestone: Option<String>,
+}
+
+pub(super) struct SynergyResponseCache {
+    entries: RwLock<HashMap<SynergyCacheKey, Arc<SynergyReport>>>,
+}
+
+impl SynergyResponseCache {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(super) fn get(&self, key: &SynergyCacheKey) -> Option<Arc<SynergyReport>> {
+        self.entries
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(key).cloned())
+    }
+
+    pub(super) fn insert(&self, key: SynergyCacheKey, report: Arc<SynergyReport>) {
+        if let Ok(mut guard) = self.entries.write() {
+            if guard.len() >= MAX_SYNERGY_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, report);
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedCopilotLogs {
+    deaths_sig: Option<FileSig>,
+    loot_sig: Option<FileSig>,
+    deaths: Arc<Vec<DeathLogEntry>>,
+    loot_evals: Arc<Vec<LootEvalRecord>>,
+}
+
+pub(super) struct CopilotLogsCache {
+    entries: RwLock<HashMap<String, CachedCopilotLogs>>,
+}
+
+pub(super) type CopilotLogsPair = (Arc<Vec<DeathLogEntry>>, Arc<Vec<LootEvalRecord>>);
+
+impl CopilotLogsCache {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(super) fn get(
+        &self,
+        slug: &str,
+        deaths_sig: &Option<FileSig>,
+        loot_sig: &Option<FileSig>,
+    ) -> Option<CopilotLogsPair> {
+        self.entries.read().ok().and_then(|guard| {
+            let entry = guard.get(slug)?;
+            (entry.deaths_sig == *deaths_sig && entry.loot_sig == *loot_sig)
+                .then(|| (Arc::clone(&entry.deaths), Arc::clone(&entry.loot_evals)))
+        })
+    }
+
+    pub(super) fn insert(
+        &self,
+        slug: String,
+        deaths_sig: Option<FileSig>,
+        loot_sig: Option<FileSig>,
+        deaths: Arc<Vec<DeathLogEntry>>,
+        loot_evals: Arc<Vec<LootEvalRecord>>,
+    ) {
+        if let Ok(mut guard) = self.entries.write() {
+            if guard.len() >= MAX_COPILOT_LOGS_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(
+                slug,
+                CachedCopilotLogs {
+                    deaths_sig,
+                    loot_sig,
+                    deaths,
+                    loot_evals,
+                },
+            );
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
+        }
+    }
+}
 
 fn fnv1a_feed_u64(hash: &mut u64, value: u64) {
     for b in value.to_le_bytes() {
@@ -183,6 +365,34 @@ pub(super) fn build_headline_stats(outputs: &BTreeMap<String, OutputScalar>) -> 
         crit_chance: finite("CritChance"),
         crit_multi: finite("CritMultiplier") * 100.0,
     }
+}
+
+pub(super) fn read_recent_copilot_logs(
+    paths: &crate::config::WorkspacePaths,
+    cache: &CopilotLogsCache,
+    clean_slug: &str,
+) -> Result<(Vec<DeathLogEntry>, Vec<LootEvalRecord>)> {
+    let deaths_path = crate::copilot::default_death_log_path(paths, clean_slug)?;
+    let loot_path = crate::copilot::default_loot_evals_path(paths, clean_slug)?;
+    let deaths_sig = file_sig(&deaths_path);
+    let loot_sig = file_sig(&loot_path);
+    if let Some((deaths, loot_evals)) = cache.get(clean_slug, &deaths_sig, &loot_sig) {
+        return Ok(((*deaths).clone(), (*loot_evals).clone()));
+    }
+    let mut deaths = crate::copilot::read_death_entries(&deaths_path)?;
+    deaths.reverse();
+    let mut loot_evals = crate::copilot::load_loot_evals(paths, clean_slug)?;
+    loot_evals.reverse();
+    let deaths_arc = Arc::new(deaths);
+    let loot_arc = Arc::new(loot_evals);
+    cache.insert(
+        clean_slug.to_string(),
+        deaths_sig,
+        loot_sig,
+        Arc::clone(&deaths_arc),
+        Arc::clone(&loot_arc),
+    );
+    Ok(((*deaths_arc).clone(), (*loot_arc).clone()))
 }
 
 pub(super) fn strip_braces_prefix(mut s: &str) -> &str {

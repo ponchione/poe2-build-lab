@@ -304,7 +304,7 @@ export function mountCompanionControls({
 }
 
 export function wireCompanionWorkbench({
-  mode, headerPanel, copilotPanel, appState, api,
+  mode, headerPanel, copilotPanel, appState, api, hotReload = null,
   invalidateOverviewCache, invalidateAllCaches, loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
 }) {
   const client = createCompanionClient({ mode });
@@ -350,9 +350,15 @@ export function wireCompanionWorkbench({
   if (mode === 'live') {
     subscription = client.subscribe({
       onConnectionChange: (state) => controls.setConnectionState(state),
+      onServerBootDetected: (health) => hotReload?.noteBootId(health?.boot_id, health?.asset_rev),
       onEvent: async (eventName, payload) => {
+        if (eventName === 'hot_reload') {
+          hotReload?.handleHotReload(payload);
+          return;
+        }
         controls.applyEvent(eventName, payload);
         if (eventName === 'companion_state') {
+          hotReload?.noteBootId(payload?.boot_id, payload?.asset_rev);
           copilotPanel.setPendingDeath?.(payload?.pending_death || null);
           wasCheckingUpstream = Boolean(payload?.upstream?.checking);
           wasApplyingUpstream = Boolean(payload?.upstream?.applying);

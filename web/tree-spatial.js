@@ -23,7 +23,7 @@ function spatialCellKey(cx, cy) {
   return ((cx + SPATIAL_KEY_BIAS) << 16) | ((cy + SPATIAL_KEY_BIAS) & 0xffff);
 }
 
-export function createNodeSpatialIndex(nodes, cellSize = 256) {
+export function createNodeSpatialIndex(nodes, cellSize = 256, preparedNodes = null) {
   const cells = new Map();
   let minX = Infinity;
   let maxX = -Infinity;
@@ -32,7 +32,10 @@ export function createNodeSpatialIndex(nodes, cellSize = 256) {
   let maxSpriteR = 0;
   let maxVectorR = 0;
 
-  for (const node of nodes || []) {
+  const list = preparedNodes || nodes || [];
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    const node = preparedNodes ? item.node : item;
     const x = node.x;
     const y = node.y;
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
@@ -41,8 +44,8 @@ export function createNodeSpatialIndex(nodes, cellSize = 256) {
     if (y < minY) minY = y;
     if (y > maxY) maxY = y;
 
-    const spriteHitR = resolveNodeSpriteDimensions(node).frameRadius * 1.08;
-    const vectorHitR = getNodeVisualSpec(node.kind).radius * 1.45;
+    const spriteHitR = (preparedNodes ? item.dims.frameRadius : resolveNodeSpriteDimensions(node).frameRadius) * 1.08;
+    const vectorHitR = (preparedNodes ? item.spec.radius : getNodeVisualSpec(node.kind).radius) * 1.45;
     if (spriteHitR > maxSpriteR) maxSpriteR = spriteHitR;
     if (vectorHitR > maxVectorR) maxVectorR = vectorHitR;
 
@@ -138,12 +141,6 @@ export function prepareTreeGeometry(geometry) {
     const node = nodes[i];
     nodeById.set(node.id, node);
     const cleanName = node.name ? cleanStatText(node.name) : '';
-    const variantSearchParts = [];
-    for (const ve of node.variant_effects || []) {
-      if (ve?.name) variantSearchParts.push(cleanStatText(ve.name));
-      for (const s of ve?.stats || []) variantSearchParts.push(cleanStatText(s));
-    }
-    const cleanStatsJoined = (node.stats || []).map(cleanStatText).join(' ');
     const meta = {
       node,
       id: node.id,
@@ -159,11 +156,12 @@ export function prepareTreeGeometry(geometry) {
       spec: getNodeVisualSpec(node.kind),
       cleanName,
       labelWidth: null,
-      searchName: cleanName.toLowerCase(),
-      searchId: String(node.id),
-      searchStringId: (node.string_id || '').toLowerCase(),
-      searchStats: `${cleanStatsJoined} ${variantSearchParts.join(' ')}`.toLowerCase(),
-      searchRecipe: (node.anoint_recipe || []).join(' ').toLowerCase(),
+      searchReady: false,
+      searchName: '',
+      searchId: '',
+      searchStringId: '',
+      searchStats: '',
+      searchRecipe: '',
     };
     preparedNodes[i] = meta;
     metaById.set(node.id, meta);
@@ -224,10 +222,27 @@ export function prepareTreeGeometry(geometry) {
     preparedEdges,
     visibleAscPlates,
     visibleDecorations,
-    spatialIndex: createNodeSpatialIndex(nodes, 256),
+    spatialIndex: createNodeSpatialIndex(nodes, 256, preparedNodes),
     startNode: nodeById.get(geometry.class_start_node_id) || null,
     bounds: geometry.bounds || computeTreeBounds(nodes),
   };
+}
+
+function ensureSearchFields(m) {
+  if (m.searchReady) return;
+  const node = m.node;
+  const variantSearchParts = [];
+  for (const ve of node.variant_effects || []) {
+    if (ve?.name) variantSearchParts.push(cleanStatText(ve.name));
+    for (const s of ve?.stats || []) variantSearchParts.push(cleanStatText(s));
+  }
+  const cleanStatsJoined = (node.stats || []).map(cleanStatText).join(' ');
+  m.searchName = m.cleanName.toLowerCase();
+  m.searchId = String(node.id);
+  m.searchStringId = (node.string_id || '').toLowerCase();
+  m.searchStats = `${cleanStatsJoined} ${variantSearchParts.join(' ')}`.toLowerCase();
+  m.searchRecipe = (node.anoint_recipe || []).join(' ').toLowerCase();
+  m.searchReady = true;
 }
 
 export function filterPreparedTreeNodes(preparedNodes, query, limit = 20) {
@@ -238,6 +253,7 @@ export function filterPreparedTreeNodes(preparedNodes, query, limit = 20) {
   const scored = [];
   for (let i = 0; i < preparedNodes.length; i += 1) {
     const m = preparedNodes[i];
+    if (!m.searchReady) ensureSearchFields(m);
     let score = 0;
     if (m.searchId === q) score = 100;
     else if (m.searchName === q) score = 95;

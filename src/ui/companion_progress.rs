@@ -76,7 +76,11 @@ pub fn handle_companion_level_up(
         current_milestone: next_milestone,
         ..Default::default()
     };
-    match update_character(&state.paths, &slug, opts) {
+    let update_res = {
+        let _guard = state.builds_gate.begin_internal_write();
+        update_character(&state.paths, &slug, opts)
+    };
+    match update_res {
         Ok(updated) => {
             info!(target: "poe2lab::companion", slug = %updated.slug, level = updated.current_level, milestone = %updated.current_milestone, "auto-updated character level from Client.txt");
             state.invalidate_overview_cache_slug(&slug);

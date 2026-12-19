@@ -4,7 +4,7 @@ use crate::buildspec::BuildSpec;
 use crate::pob::{DeltaResult, OutputScalar};
 use crate::tree::{EngineTreeGrants, PassiveGraph, PassiveNode};
 
-use super::greedy::{CandidateTargetKind, ObjectiveMetrics, PathBundle, boss_scoring_spec};
+use super::greedy::{CandidateTargetKind, ObjectiveMetrics, PathBundle};
 
 const INERT_EPS: f64 = 1e-9;
 
@@ -232,11 +232,18 @@ pub(crate) fn spec_has_potential_radius_jewel(spec: &BuildSpec) -> bool {
 }
 
 pub(crate) fn spec_matches_boss_scoring(spec: &BuildSpec) -> bool {
-    let boss = boss_scoring_spec(spec);
-    boss.skills
+    let has_boss_role = spec
+        .skills
         .iter()
-        .zip(spec.skills.iter())
-        .all(|(a, b)| a.full_dps == b.full_dps)
+        .any(|g| g.enabled && g.role.eq_ignore_ascii_case("boss"));
+    if has_boss_role {
+        spec.skills
+            .iter()
+            .all(|g| g.full_dps == (g.enabled && g.role.eq_ignore_ascii_case("boss")))
+    } else {
+        spec.skills.iter().any(|g| g.enabled && g.full_dps)
+            || !spec.skills.iter().any(|g| g.enabled)
+    }
 }
 
 pub(crate) fn collect_connected_subset(

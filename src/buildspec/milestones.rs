@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
@@ -235,6 +237,30 @@ fn default_quest_rewards_for_act(act: u8) -> BTreeMap<String, bool> {
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MilestonesStamp {
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
+fn milestones_file_stamp(path: &Path) -> Option<MilestonesStamp> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    Some(MilestonesStamp {
+        len: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+    })
+}
+
 impl WorkspaceMilestonesToml {
     fn load(path: &Path) -> Result<Self, BuildSpecError> {
         let text = fs::read_to_string(path).map_err(|source| BuildSpecError::Io {
@@ -244,16 +270,30 @@ impl WorkspaceMilestonesToml {
         toml::from_str(&text).map_err(|e| BuildSpecError::TomlParse(e.to_string()))
     }
 
-    fn load_for_workspace(paths: Option<&WorkspacePaths>) -> Result<Option<Self>, BuildSpecError> {
+    fn load_for_workspace(
+        paths: Option<&WorkspacePaths>,
+    ) -> Result<Option<Arc<Self>>, BuildSpecError> {
+        type MilestonesCacheEntry = (MilestonesStamp, Arc<WorkspaceMilestonesToml>);
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, MilestonesCacheEntry>>> = OnceLock::new();
         let Some(ws) = paths else {
             return Ok(None);
         };
         let profile_path = ws.root.join("profiles").join("milestones.toml");
-        if profile_path.is_file() {
-            Ok(Some(Self::load(&profile_path)?))
-        } else {
-            Ok(None)
+        let Some(stamp) = milestones_file_stamp(&profile_path) else {
+            return Ok(None);
+        };
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some((prev_stamp, parsed)) = guard.get(&profile_path)
+            && *prev_stamp == stamp
+        {
+            return Ok(Some(Arc::clone(parsed)));
         }
+        let parsed = Arc::new(Self::load(&profile_path)?);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(profile_path, (stamp, Arc::clone(&parsed)));
+        }
+        Ok(Some(parsed))
     }
 
     fn resolve_context(&self, name: &str) -> Result<MilestoneContext, BuildSpecError> {

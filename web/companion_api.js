@@ -16,6 +16,7 @@ export const COMPANION_SSE_EVENTS = Object.freeze([
   'death_updated',
   'upstream_status',
   'build_auto_installed',
+  'hot_reload',
 ]);
 
 function createDefaultUpstreamStatus() {
@@ -338,44 +339,96 @@ export function createCompanionClient({
       return companionRequestJson('/api/session/shutdown', { method: 'POST', body: {} });
     },
 
-    subscribe({ onEvent, onConnectionChange } = {}) {
-      if (!isLive || typeof EventSourceCtor !== 'function') {
-        return { close() {} };
-      }
-      const source = new EventSourceCtor('/api/events');
-      let closed = false;
-      const handleOpen = () => { if (!closed) onConnectionChange?.('open'); };
-      const handleError = () => {
-        if (!closed) {
-          const nextState = source.readyState === 2 ? 'closed' : 'reconnecting';
-          getActiveClientLogger()?.reportSseState(nextState);
-          onConnectionChange?.(nextState);
-        }
+    subscribe({ onEvent, onConnectionChange, onServerBootDetected } = {}) {
+      if (!isLive || typeof EventSourceCtor !== 'function') return { close() {} };
+      let closed = false, source = null, listeners = [], reconnectTimer = null, backoffMs = 300, state = 'connecting';
+
+      const detach = () => {
+        if (!source) return;
+        source.removeEventListener('open', onOpen);
+        source.removeEventListener('error', onError);
+        for (const [ev, fn] of listeners) source.removeEventListener(ev, fn);
+        source.close();
+        source = null;
+        listeners = [];
       };
-      const listeners = [];
-      for (const eventName of COMPANION_SSE_EVENTS) {
-        const handler = (ev) => {
+
+      const scheduleReconnect = () => {
+        if (closed || reconnectTimer !== null) return;
+        const delay = backoffMs;
+        backoffMs = Math.min(2000, Math.round(backoffMs * 1.6));
+        reconnectTimer = setTimeout(async () => {
+          reconnectTimer = null;
           if (closed) return;
-          const payload = parseCompanionSseJson(ev?.data);
-          if (payload !== null) onEvent?.(eventName, payload);
-        };
-        source.addEventListener(eventName, handler);
-        listeners.push([eventName, handler]);
-      }
-      source.addEventListener('open', handleOpen);
-      source.addEventListener('error', handleError);
+          if (typeof fetchFn === 'function') {
+            try {
+              const res = await fetchFn('/api/health', { method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' } });
+              if (!res.ok) { scheduleReconnect(); return; }
+              const health = await res.json().catch(() => null);
+              if (closed) return;
+              if (health?.ok) onServerBootDetected?.(health);
+            } catch { scheduleReconnect(); return; }
+          }
+          if (!closed) connect();
+        }, delay);
+      };
+
+      const onOpen = () => {
+        if (closed) return;
+        backoffMs = 300;
+        state = 'open';
+        if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        onConnectionChange?.('open');
+      };
+
+      const onError = () => {
+        if (closed) return;
+        const isClosed = !source || source.readyState === 2;
+        state = 'reconnecting';
+        getActiveClientLogger()?.reportSseState('reconnecting');
+        onConnectionChange?.('reconnecting');
+        if (isClosed) { detach(); scheduleReconnect(); }
+      };
+
+      const connect = () => {
+        if (closed) return;
+        detach();
+        const next = new EventSourceCtor('/api/events');
+        source = next;
+        listeners = COMPANION_SSE_EVENTS.map((evName) => {
+          const fn = (ev) => {
+            if (closed || source !== next) return;
+            const payload = parseCompanionSseJson(ev?.data);
+            if (payload !== null) onEvent?.(evName, payload);
+          };
+          next.addEventListener(evName, fn);
+          return [evName, fn];
+        });
+        next.addEventListener('open', onOpen);
+        next.addEventListener('error', onError);
+      };
+
+      const onVisible = () => {
+        if (closed || typeof document === 'undefined' || document.hidden || state === 'open' || source) return;
+        backoffMs = 300;
+        if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        scheduleReconnect();
+      };
+
       const close = () => {
         if (closed) return;
         closed = true;
+        if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; }
         windowObj?.removeEventListener?.('pagehide', close);
         windowObj?.removeEventListener?.('beforeunload', close);
-        source.removeEventListener('open', handleOpen);
-        source.removeEventListener('error', handleError);
-        for (const [eventName, handler] of listeners) source.removeEventListener(eventName, handler);
-        source.close();
+        if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onVisible);
+        detach();
       };
+
       windowObj?.addEventListener?.('pagehide', close, { once: true });
       windowObj?.addEventListener?.('beforeunload', close, { once: true });
+      if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onVisible);
+      connect();
       return { close };
     },
   };

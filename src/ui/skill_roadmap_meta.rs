@@ -1,11 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
 
-use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
-use serde_json::Value as JsonValue;
 
 use crate::buildspec::{BuildSpec, GemSpec, SkillGroup};
 use crate::db::IndexDb;
+
+use super::skill_roadmap_index::load_or_cache_gem_meta_index;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SkillRoadmapRankEntry {
@@ -169,27 +169,6 @@ pub(crate) fn lookup_gem_meta(
     if let Some(hit) = cache.get(&key) {
         return hit.clone();
     }
-    let row: Option<(String, String, String, String)> = if key.is_empty() {
-        None
-    } else {
-        db.connection()
-            .query_row(
-                "SELECT id, kind, name, json FROM entities \
-                 WHERE kind IN ('gem', 'support', 'skill') AND scope = '' \
-                   AND (id = ?1 OR pob_id = ?1 OR id COLLATE NOCASE = ?1 \
-                        OR pob_id COLLATE NOCASE = ?1 OR name COLLATE NOCASE = ?1) \
-                 ORDER BY CASE WHEN id = ?1 THEN 0 WHEN pob_id = ?1 THEN 1 \
-                               WHEN id COLLATE NOCASE = ?1 THEN 2 \
-                               WHEN pob_id COLLATE NOCASE = ?1 THEN 3 ELSE 4 END, \
-                          CASE kind WHEN 'gem' THEN 0 WHEN 'support' THEN 1 ELSE 2 END LIMIT 1",
-                params![&key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()
-    };
-
     let explicit_name = gem
         .name_spec
         .as_deref()
@@ -197,72 +176,18 @@ pub(crate) fn lookup_gem_meta(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let meta = if let Some((db_id, kind, name, raw_json)) = row {
-        let val: JsonValue = serde_json::from_str(&raw_json).unwrap_or(JsonValue::Null);
-        let is_support = kind == "support"
-            || val
-                .get("is_support")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
-        let attr = match val.get("color").and_then(JsonValue::as_u64).unwrap_or(0) {
-            1 => "str",
-            2 => "dex",
-            3 => "int",
-            _ => "neutral",
-        }
-        .to_string();
-        let tier = val
-            .get("tier")
-            .and_then(JsonValue::as_f64)
-            .map(|t| t.round().max(0.0) as u32)
-            .unwrap_or(0);
-        let spirit_cost = val
-            .pointer("/level_1/spiritReservationFlat")
-            .and_then(JsonValue::as_f64)
-            .map(|v| v.round().max(0.0) as u32)
-            .unwrap_or(0);
-        let tag_str = val
-            .get("tag_string")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let gem_type = val
-            .get("gem_type")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_spirit = spirit_cost > 0
-            || (!is_support
-                && (tag_str.contains("persistent")
-                    || tag_str.contains("herald")
-                    || (gem_type == "buff" && tag_str.contains("aura"))));
-        let gem_family = val
-            .get("gem_family")
-            .and_then(|v| {
-                v.as_str().map(ToOwned::to_owned).or_else(|| {
-                    v.as_array()
-                        .and_then(|a| a.first()?.as_str().map(ToOwned::to_owned))
-                })
-            })
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let display_name = explicit_name.unwrap_or_else(|| {
-            if name.trim().is_empty() {
+    let meta = if !key.is_empty()
+        && let Some(found) = load_or_cache_gem_meta_index(db).lookup(&key)
+    {
+        let mut cloned = found.clone();
+        cloned.name = explicit_name.unwrap_or_else(|| {
+            if cloned.name.trim().is_empty() {
                 prettify_gem_id(&key)
             } else {
-                name
+                cloned.name
             }
         });
-        GemMeta {
-            canonical_id: db_id,
-            name: display_name,
-            is_support,
-            attr,
-            tier,
-            spirit_cost,
-            is_spirit,
-            gem_family,
-        }
+        cloned
     } else {
         let lower = key.to_ascii_lowercase();
         GemMeta {

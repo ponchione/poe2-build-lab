@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
+use serde::Deserialize;
 
-use crate::db::IndexDb;
+use crate::db::{DbCacheKey, IndexDb};
 use crate::guardrails::{CANONICAL_MILESTONES, MilestonesFile};
 use crate::tree::PassiveGraph;
 
@@ -74,8 +76,25 @@ impl StageTracker {
     }
 }
 
-/// Loads all PoE 2 v1.0 quest skill point grants from `data/poe2.db`.
-pub(crate) fn load_quest_point_grants(db: &IndexDb) -> Result<Vec<QuestPointGrant>> {
+#[derive(Deserialize)]
+struct LeanQuestGrantJson {
+    #[serde(default)]
+    quest_points: u64,
+    #[serde(default)]
+    act: u64,
+    #[serde(default)]
+    index: u64,
+    #[serde(default)]
+    area_level: Option<u64>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    area: Option<String>,
+    #[serde(default)]
+    info: Option<String>,
+}
+
+fn query_quest_point_grants(db: &IndexDb) -> Result<Vec<QuestPointGrant>> {
     let mut stmt = db.connection().prepare_cached(
         "SELECT json FROM entities WHERE kind = 'quest_reward' \
          AND COALESCE(json_extract(json, '$.quest_points'), 0) > 0",
@@ -84,62 +103,51 @@ pub(crate) fn load_quest_point_grants(db: &IndexDb) -> Result<Vec<QuestPointGran
     let mut grants = Vec::new();
     for row in rows {
         let raw = row?;
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let Ok(val) = serde_json::from_str::<LeanQuestGrantJson>(&raw) else {
             continue;
         };
-        let points = val
-            .get("quest_points")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u8::try_from(v).ok())
-            .unwrap_or(0);
+        let Ok(points) = u8::try_from(val.quest_points) else {
+            continue;
+        };
         if points == 0 {
             continue;
         }
-        let act = val
-            .get("act")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u8::try_from(v).ok())
-            .unwrap_or(0);
-        let index = val
-            .get("index")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        let area_level = val
-            .get("area_level")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u8::try_from(v).ok())
-            .unwrap_or(1);
-        let description = val
-            .get("description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let area = val
-            .get("area")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let boss = val
-            .get("info")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
         grants.push(QuestPointGrant {
-            act,
-            index,
-            description,
-            area,
-            boss,
+            act: u8::try_from(val.act).unwrap_or(0),
+            index: u32::try_from(val.index).unwrap_or(0),
+            description: val.description.unwrap_or_default().trim().to_string(),
+            area: val.area.unwrap_or_default().trim().to_string(),
+            boss: val.info.unwrap_or_default().trim().to_string(),
             points,
-            area_level,
+            area_level: val
+                .area_level
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(1),
         });
     }
     grants.sort_by_key(|g| (g.act, g.index, g.area_level));
     Ok(grants)
+}
+
+/// Loads all PoE 2 v1.0 quest skill point grants from `data/poe2.db`, cached by read-only DB key.
+pub(crate) fn load_quest_point_grants(db: &IndexDb) -> Result<Arc<Vec<QuestPointGrant>>> {
+    type CachedQuestGrants = (DbCacheKey, Arc<Vec<QuestPointGrant>>);
+    static CACHE: OnceLock<Mutex<Option<CachedQuestGrants>>> = OnceLock::new();
+    let Some(key) = db.readonly_cache_key() else {
+        return Ok(Arc::new(query_quest_point_grants(db)?));
+    };
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = slot.lock()
+        && let Some((cached_key, cached)) = guard.as_ref()
+        && cached_key == key
+    {
+        return Ok(Arc::clone(cached));
+    }
+    let fresh = Arc::new(query_quest_point_grants(db)?);
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((key.clone(), Arc::clone(&fresh)));
+    }
+    Ok(fresh)
 }
 
 /// Builds the chronological interleaved Level-Up + Quest Book point stream from Lv 2 to `max_level`.

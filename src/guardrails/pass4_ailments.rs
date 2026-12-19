@@ -338,9 +338,8 @@ fn verify_single_declared_answer(
 }
 
 fn item_lines_match(item: &ItemSpec, db: &IndexDb, pred: impl Fn(&str) -> bool) -> Result<bool> {
-    let mut lines = collect_item_stat_lines(&item.raw);
-    lines.extend(load_item_db_lines(&item.raw, db)?);
-    Ok(lines.iter().any(|line| pred(line)))
+    Ok(collect_item_stat_lines(&item.raw).iter().any(|l| pred(l))
+        || load_item_db_lines(&item.raw, db)?.iter().any(|l| pred(l)))
 }
 
 fn verify_item_ailment_answer(

@@ -3,7 +3,6 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
 
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
@@ -182,8 +181,11 @@ pub(super) fn bridge_poe2_db_aliases(paths: &WorkspacePaths, pending: &mut Pendi
         return;
     };
     let Ok(mut stmt) = db.connection().prepare(
-        "SELECT kind, id, name, pob_id, json FROM entities \
-         WHERE kind IN ('gem', 'support', 'skill') AND scope = ''",
+        "SELECT kind, id, name, pob_id, \
+         json_extract(json, '$.granted_effect_id'), \
+         json_extract(json, '$.base_type_name'), \
+         json_extract(json, '$.icon') \
+         FROM entities WHERE kind IN ('gem', 'support', 'skill') AND scope = ''",
     ) else {
         return;
     };
@@ -193,31 +195,23 @@ pub(super) fn bridge_poe2_db_aliases(paths: &WorkspacePaths, pending: &mut Pendi
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
         ))
     }) else {
         return;
     };
 
     for row in rows.flatten() {
-        let (kind, id, name, pob_id, raw_json) = row;
-        let val: JsonValue = serde_json::from_str(&raw_json).unwrap_or(JsonValue::Null);
+        let (kind, id, name, pob_id, ge_opt, base_opt, icon_opt) = row;
         let id_k = norm_key(&id);
         let name_k = norm_key(&name);
         let pob_k = norm_key(&pob_id);
-        let ge_k = val
-            .get("granted_effect_id")
-            .and_then(JsonValue::as_str)
-            .map(norm_key)
-            .unwrap_or_default();
-        let base_k = val
-            .get("base_type_name")
-            .and_then(JsonValue::as_str)
-            .map(norm_key)
-            .unwrap_or_default();
-        let direct_icon = val
-            .get("icon")
-            .and_then(JsonValue::as_str)
+        let ge_k = ge_opt.as_deref().map(norm_key).unwrap_or_default();
+        let base_k = base_opt.as_deref().map(norm_key).unwrap_or_default();
+        let direct_icon = icon_opt
+            .as_deref()
             .map(normalize_virtual_path)
             .filter(|s| s.ends_with(".dds"));
         let alt_gem_id = if id_k.contains("/gems/") {

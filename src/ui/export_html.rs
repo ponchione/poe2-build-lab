@@ -17,11 +17,13 @@ use super::tree_assets::{OfflineTreeAssets, load_offline_tree_assets};
 const MODULE_ORDER: &[&str] = &[
     "milestones.js",
     "core.js",
+    "hot_reload.js",
     "game_assets.js",
     "client_log.js",
     "api.js",
     "companion_api.js",
     "tree-sprite-spec.js",
+    "tree-render-passes.js",
     "tree-spatial.js",
     "tree-sprites.js",
     "tree-scene.js",
@@ -40,6 +42,7 @@ const MODULE_ORDER: &[&str] = &[
     "panels/copilot.js",
     "panels/explorer.js",
     "panels/companion_bar.js",
+    "app_chrome.js",
     "app.js",
 ];
 

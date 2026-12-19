@@ -687,6 +687,8 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
     let eval_opts = EvalRequestOptions {
         include_coverage: Some(false),
+        output_keys: Some(super::output_keys::AUDIT_EVAL_OUTPUT_KEYS),
+        include_skill_dps: Some(false),
         ..Default::default()
     };
     for &ws in &used_ws {
@@ -841,20 +843,13 @@ fn verify_build_enabler_unique(
 }
 
 fn coverage_name_matches_title(ic_name: &str, title: &str) -> bool {
-    let ic_trimmed = ic_name.trim();
-    let title_trimmed = title.trim();
-    if ic_trimmed.is_empty() || title_trimmed.is_empty() {
-        return false;
-    }
-    if ic_trimmed.eq_ignore_ascii_case(title_trimmed) {
-        return true;
-    }
-    if let Some((ic_title, _base)) = ic_trimmed.rsplit_once(',')
-        && ic_title.trim().eq_ignore_ascii_case(title_trimmed)
-    {
-        return true;
-    }
-    false
+    let (ic, title) = (ic_name.trim(), title.trim());
+    !ic.is_empty()
+        && !title.is_empty()
+        && (ic.eq_ignore_ascii_case(title)
+            || ic
+                .rsplit_once(',')
+                .is_some_and(|(t, _)| t.trim().eq_ignore_ascii_case(title)))
 }
 
 #[cfg(test)]

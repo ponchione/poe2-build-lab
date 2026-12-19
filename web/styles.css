@@ -9,6 +9,7 @@
   --bg-card: #141c2b;
   --bg-elevated: #1c2638;
   --bg-hover: #243148;
+  --bg-surface: var(--bg-card);
 
   --surface-glass: color-mix(in oklab, var(--bg-panel) 90%, transparent);
   --surface-overlay: color-mix(in oklab, var(--bg-panel) 96%, transparent);
@@ -146,6 +147,7 @@
     flex: 1 1 auto;
     min-inline-size: 0;
     background: var(--bg-void);
+    container: tree-pane / inline-size;
   }
 
   .tree-mount {
@@ -707,12 +709,11 @@
     padding: 14px 5px;
     border-inline-end: none;
     border-radius: var(--radius-md) 0 0 var(--radius-md);
-    background: var(--surface-glass);
+    background: var(--surface-overlay);
     border-color: var(--border-control);
     color: var(--text-secondary);
     line-height: 1;
     font-size: 13px;
-    backdrop-filter: blur(8px);
     box-shadow: var(--shadow-sm);
 
     @media (hover: hover) {
@@ -741,8 +742,7 @@
   .tree-toolbar,
   .tree-legend,
   .tree-split-pill {
-    background: var(--surface-glass);
-    backdrop-filter: blur(8px);
+    background: var(--surface-overlay);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-lg);
     pointer-events: auto;
@@ -990,6 +990,7 @@
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-lg);
+    contain: layout style;
     pointer-events: none;
     z-index: 15;
   }
@@ -1754,6 +1755,8 @@
 
   .roadmap-act {
     padding: 8px 10px;
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 160px;
 
     &.is-current {
       border-color: var(--border-strong);
@@ -2123,10 +2126,19 @@
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-lg);
     padding: 8px 9px;
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 160px;
 
     &.is-current {
       border-color: var(--border-strong);
       background: color-mix(in oklab, var(--accent-gold) 6%, var(--bg-input));
+    }
+  }
+
+  @supports not (content-visibility: auto) {
+    .tp-act,
+    .roadmap-act {
+      contain: layout style paint;
     }
   }
 
@@ -2733,7 +2745,6 @@
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-xl);
     box-shadow: var(--shadow-lg);
-    backdrop-filter: blur(8px);
     text-align: center;
     color: var(--text-primary);
   }

@@ -11,11 +11,14 @@ mod role_cues;
 mod text_match;
 mod types;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 
-use crate::db::{ActFilter, IndexDb, build_fts5_match_expr, load_base_level_requirements};
+use crate::db::{
+    ActFilter, DbCacheKey, IndexDb, build_fts5_match_expr, load_base_level_requirements,
+};
 
 use evaluate::{
     EntityExtractCache, MechanicEvalParams, db_has_materialized_columns, evaluate_single_mechanic,
@@ -24,6 +27,7 @@ use evaluate::{
 use queries::{SAVED_MECHANIC_QUERIES, normalize_mechanic_key};
 use ranking::{compare_pairs, select_cross_mechanic_pairs, summarize_excluded};
 use text_match::extract_custom_match_terms;
+use types::PassiveOverrideMap;
 
 pub use queries::{SavedMechanicQuery, resolve_saved_mechanic, saved_mechanic_queries};
 pub use types::{
@@ -37,6 +41,36 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
 }
 
 /// Runs synergy queries optionally gated to entities available by `act_filter`.
+struct SynergyDbMeta {
+    has_materialized: bool,
+    passive_overrides: PassiveOverrideMap,
+    base_levels: HashMap<String, u8>,
+}
+
+fn load_synergy_db_meta(db: &IndexDb) -> Result<Arc<SynergyDbMeta>> {
+    type CachedSynergyMeta = (DbCacheKey, Arc<SynergyDbMeta>);
+    static CACHE: OnceLock<Mutex<Option<CachedSynergyMeta>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(key) = db.readonly_cache_key()
+        && let Ok(guard) = cache.lock()
+        && let Some((ck, cv)) = guard.as_ref()
+        && ck == key
+    {
+        return Ok(Arc::clone(cv));
+    }
+    let meta = Arc::new(SynergyDbMeta {
+        has_materialized: db_has_materialized_columns(db),
+        passive_overrides: preload_passive_overrides(db)?,
+        base_levels: load_base_level_requirements(db)?,
+    });
+    if let Some(key) = db.readonly_cache_key()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = Some((key.clone(), Arc::clone(&meta)));
+    }
+    Ok(meta)
+}
+
 pub fn query_synergies_with_act_filter(
     db: &IndexDb,
     opts: &SynergyOptions,
@@ -47,11 +81,10 @@ pub fn query_synergies_with_act_filter(
         .map(|q| q.id.to_string())
         .collect();
 
-    let has_materialized = db_has_materialized_columns(db);
-    let passive_overrides = preload_passive_overrides(db)?;
-    let base_levels = act_filter
-        .map(|_| load_base_level_requirements(db))
-        .transpose()?;
+    let db_meta = load_synergy_db_meta(db)?;
+    let has_materialized = db_meta.has_materialized;
+    let passive_overrides = &db_meta.passive_overrides;
+    let base_levels = act_filter.map(|_| &db_meta.base_levels);
     let milestone = act_filter.map(|af| af.milestone.clone());
     let mut extract_cache = EntityExtractCache::new();
 
@@ -104,7 +137,7 @@ pub fn query_synergies_with_act_filter(
             db,
             has_materialized,
             None,
-            &passive_overrides,
+            passive_overrides,
             &mut extract_cache,
             &MechanicEvalParams {
                 mechanic_id: &mechanic_id,
@@ -118,7 +151,7 @@ pub fn query_synergies_with_act_filter(
                 side_return_limit: opts.limit.max(10),
                 compute_excluded_summary: true,
                 act_filter,
-                base_levels: base_levels.as_ref(),
+                base_levels,
             },
         )?;
 
@@ -166,7 +199,7 @@ pub fn query_synergies_with_act_filter(
                 db,
                 has_materialized,
                 coverage_map.as_ref(),
-                &passive_overrides,
+                passive_overrides,
                 &mut extract_cache,
                 &MechanicEvalParams {
                     mechanic_id: saved.id,
@@ -180,7 +213,7 @@ pub fn query_synergies_with_act_filter(
                     side_return_limit: 0,
                     compute_excluded_summary: false,
                     act_filter,
-                    base_levels: base_levels.as_ref(),
+                    base_levels,
                 },
             )?;
             for ex in eval.all_excluded {

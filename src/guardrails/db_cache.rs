@@ -1,14 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
+use serde::Deserialize;
 
-use crate::db::IndexDb;
+use crate::db::{DbCacheKey, IndexDb};
 
 use super::playability_caps::{
-    GroupDbCapabilities, merge_active_capabilities, merge_support_capabilities,
+    GroupDbCapabilities, LeanCapabilityJson, merge_active_capabilities, merge_support_capabilities,
 };
 
 #[derive(Debug, Clone)]
@@ -33,11 +32,14 @@ pub(crate) struct GuardrailDbCache {
     pub(crate) skill_caps_by_id_lower: HashMap<String, CachedEntityCaps>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DbCacheKey {
-    path: String,
-    file_len: u64,
-    mtime_nanos: u128,
+#[derive(Deserialize)]
+struct LeanQuestRewardJson {
+    #[serde(default)]
+    config_var: Option<String>,
+    #[serde(default)]
+    options: Vec<String>,
+    #[serde(default)]
+    act: u8,
 }
 
 type CachedEntry = (DbCacheKey, Arc<GuardrailDbCache>);
@@ -45,8 +47,8 @@ static GUARDRAIL_DB_CACHE: OnceLock<Mutex<Option<CachedEntry>>> = OnceLock::new(
 
 impl GuardrailDbCache {
     pub(crate) fn load_or_cached(db: &IndexDb) -> Result<Arc<Self>> {
-        let key = readonly_db_cache_key(db);
-        if let Some(ref k) = key {
+        let key = db.readonly_cache_key();
+        if let Some(k) = key {
             let guard = GUARDRAIL_DB_CACHE
                 .get_or_init(|| Mutex::new(None))
                 .lock()
@@ -63,7 +65,7 @@ impl GuardrailDbCache {
                 .get_or_init(|| Mutex::new(None))
                 .lock()
                 .expect("guardrail db cache mutex poisoned");
-            *guard = Some((k, Arc::clone(&loaded)));
+            *guard = Some((k.clone(), Arc::clone(&loaded)));
         }
         Ok(loaded)
     }
@@ -78,28 +80,23 @@ impl GuardrailDbCache {
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for row in rows {
                 let raw = row?;
-                let val: serde_json::Value = serde_json::from_str(&raw)?;
-                let Some(var) = val.get("config_var").and_then(serde_json::Value::as_str) else {
+                let val: LeanQuestRewardJson = serde_json::from_str(&raw)?;
+                let Some(var) = val.config_var else {
                     continue;
                 };
-                let Some(opts) = val.get("options").and_then(serde_json::Value::as_array) else {
-                    continue;
-                };
-                if opts.is_empty() {
+                if val.options.is_empty() {
                     continue;
                 }
-                let act = val
-                    .get("act")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as u8;
                 let mut valid_options = BTreeSet::new();
                 valid_options.insert("None".to_string());
-                for opt in opts {
-                    if let Some(s) = opt.as_str() {
-                        valid_options.insert(s.to_string());
-                    }
-                }
-                quest_options.insert(var.to_string(), QuestOptionSpec { act, valid_options });
+                valid_options.extend(val.options);
+                quest_options.insert(
+                    var,
+                    QuestOptionSpec {
+                        act: val.act,
+                        valid_options,
+                    },
+                );
             }
         }
 
@@ -115,9 +112,9 @@ impl GuardrailDbCache {
             }
         }
 
-        let mut support_ids_lower = HashSet::new();
-        let mut gem_caps_by_id_lower = HashMap::new();
-        let mut skill_caps_by_id_lower = HashMap::new();
+        let mut support_ids_lower = HashSet::with_capacity(512);
+        let mut gem_caps_by_id_lower = HashMap::with_capacity(1600);
+        let mut skill_caps_by_id_lower = HashMap::with_capacity(1600);
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT kind, id, pob_id, json FROM entities \
@@ -133,12 +130,8 @@ impl GuardrailDbCache {
             })?;
             for row in rows {
                 let (kind, id, pob_id, json_str) = row?;
-                let val: serde_json::Value = serde_json::from_str(&json_str)?;
-                let is_support = kind == "support"
-                    || val
-                        .get("is_support")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
+                let val: LeanCapabilityJson = serde_json::from_str(&json_str)?;
+                let is_support = kind == "support" || val.is_support;
                 let mut caps = GroupDbCapabilities::default();
                 if is_support {
                     merge_support_capabilities(&val, &mut caps);
@@ -146,8 +139,7 @@ impl GuardrailDbCache {
                     merge_active_capabilities(&val, &mut caps);
                 }
                 let granted_effect_id_lower = val
-                    .get("granted_effect_id")
-                    .and_then(serde_json::Value::as_str)
+                    .granted_effect_id
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_ascii_lowercase());
                 let id_lower = id.to_ascii_lowercase();
@@ -200,28 +192,8 @@ impl GuardrailDbCache {
     }
 }
 
-fn readonly_db_cache_key(db: &IndexDb) -> Option<DbCacheKey> {
-    let conn = db.connection();
-    let query_only: i64 = conn
-        .query_row("PRAGMA query_only", [], |r| r.get(0))
-        .unwrap_or(0);
-    if query_only == 0 {
-        return None;
-    }
-    let path_str = conn.path()?;
-    if path_str.is_empty() {
-        return None;
-    }
-    let meta = std::fs::metadata(Path::new(path_str)).ok()?;
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Some(DbCacheKey {
-        path: path_str.to_string(),
-        file_len: meta.len(),
-        mtime_nanos,
-    })
+pub(crate) fn prewarm_readonly_caches(db: &IndexDb) -> Result<()> {
+    let _ = GuardrailDbCache::load_or_cached(db)?;
+    let _ = super::starter_catalog::StarterGearCatalog::load_or_cached(db)?;
+    Ok(())
 }

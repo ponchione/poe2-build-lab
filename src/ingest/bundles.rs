@@ -203,6 +203,19 @@ impl BundleArchive {
         let bundle_path = self.bundles_dir.join(format!("{bundle_name}.bundle.bin"));
         decompress_bundle_range(&bundle_path, entry.offset, entry.size)
     }
+
+    pub fn read_bundle_entries(
+        &self,
+        bundle_index: u32,
+        entries: &[BundleFileEntry],
+    ) -> Result<Vec<Result<Vec<u8>>>> {
+        let Some(bundle_name) = self.bundle_names.get(bundle_index as usize) else {
+            bail!("invalid bundle_index {bundle_index}");
+        };
+        let bundle_path = self.bundles_dir.join(format!("{bundle_name}.bundle.bin"));
+        let ranges: Vec<(u32, u32)> = entries.iter().map(|e| (e.offset, e.size)).collect();
+        super::bundles_codec::decompress_bundle_ranges(&bundle_path, &ranges)
+    }
 }
 
 pub fn normalize_virtual_path(raw: &str) -> String {

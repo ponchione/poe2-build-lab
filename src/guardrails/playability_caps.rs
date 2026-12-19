@@ -117,110 +117,115 @@ fn inspect_group_caps_cached(group: &SkillGroup, cache: &GuardrailDbCache) -> Gr
     caps
 }
 
-fn json_str_list_contains(val: &serde_json::Value, field: &str, needle: &str) -> bool {
-    val.get(field)
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .any(|s| s.eq_ignore_ascii_case(needle))
-        })
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct LeanCapabilityJson {
+    #[serde(default)]
+    pub(crate) is_support: bool,
+    #[serde(default)]
+    pub(crate) granted_effect_id: Option<String>,
+    #[serde(default)]
+    pub(crate) is_trigger: bool,
+    #[serde(default)]
+    pub(crate) tags: Vec<String>,
+    #[serde(default)]
+    pub(crate) skill_types: Vec<String>,
+    #[serde(default)]
+    pub(crate) add_skill_types: Vec<String>,
+    #[serde(default)]
+    pub(crate) weapon_types: Vec<String>,
 }
 
-pub(crate) fn merge_support_capabilities(json: &serde_json::Value, caps: &mut GroupDbCapabilities) {
-    if json_str_list_contains(json, "add_skill_types", "TriggersOtherSkill")
-        || json_str_list_contains(json, "add_skill_types", "Triggers")
+fn str_slice_contains_ci(list: &[String], needle: &str) -> bool {
+    list.iter().any(|s| s.eq_ignore_ascii_case(needle))
+}
+
+pub(crate) fn merge_support_capabilities(
+    json: &LeanCapabilityJson,
+    caps: &mut GroupDbCapabilities,
+) {
+    if str_slice_contains_ci(&json.add_skill_types, "TriggersOtherSkill")
+        || str_slice_contains_ci(&json.add_skill_types, "Triggers")
     {
         caps.is_triggered_or_meta = true;
     }
-    if json_str_list_contains(json, "add_skill_types", "IsBlasphemy")
-        || json_str_list_contains(json, "skill_types", "IsBlasphemy")
+    if str_slice_contains_ci(&json.add_skill_types, "IsBlasphemy")
+        || str_slice_contains_ci(&json.skill_types, "IsBlasphemy")
     {
         caps.is_aura = true;
         caps.is_persistent = true;
     }
 }
 
-pub(crate) fn merge_active_capabilities(json: &serde_json::Value, caps: &mut GroupDbCapabilities) {
-    let is_warcry = json_str_list_contains(json, "tags", "warcry")
-        || json_str_list_contains(json, "skill_types", "Warcry");
-    let has_travel = json_str_list_contains(json, "tags", "travel")
-        || json_str_list_contains(json, "skill_types", "Travel")
-        || json_str_list_contains(json, "skill_types", "Movement");
-    let is_manual_attack_or_totem = json_str_list_contains(json, "skill_types", "Totem")
-        || json_str_list_contains(json, "skill_types", "Attack")
-        || json_str_list_contains(json, "skill_types", "Slam")
-        || json_str_list_contains(json, "skill_types", "Strike");
+pub(crate) fn merge_active_capabilities(json: &LeanCapabilityJson, caps: &mut GroupDbCapabilities) {
+    let is_warcry = str_slice_contains_ci(&json.tags, "warcry")
+        || str_slice_contains_ci(&json.skill_types, "Warcry");
+    let has_travel = str_slice_contains_ci(&json.tags, "travel")
+        || str_slice_contains_ci(&json.skill_types, "Travel")
+        || str_slice_contains_ci(&json.skill_types, "Movement");
+    let is_manual_attack_or_totem = str_slice_contains_ci(&json.skill_types, "Totem")
+        || str_slice_contains_ci(&json.skill_types, "Attack")
+        || str_slice_contains_ci(&json.skill_types, "Slam")
+        || str_slice_contains_ci(&json.skill_types, "Strike");
 
     if has_travel {
         caps.is_movement = true;
     }
 
-    if json_str_list_contains(json, "tags", "persistent")
-        || json_str_list_contains(json, "skill_types", "Persistent")
-        || json_str_list_contains(json, "skill_types", "HasReservation")
-        || json_str_list_contains(json, "skill_types", "OngoingSkill")
+    if str_slice_contains_ci(&json.tags, "persistent")
+        || str_slice_contains_ci(&json.skill_types, "Persistent")
+        || str_slice_contains_ci(&json.skill_types, "HasReservation")
+        || str_slice_contains_ci(&json.skill_types, "OngoingSkill")
     {
         caps.is_persistent = true;
     }
 
-    if json_str_list_contains(json, "tags", "aura")
-        || json_str_list_contains(json, "skill_types", "Aura")
-        || json_str_list_contains(json, "skill_types", "IsBlasphemy")
+    if str_slice_contains_ci(&json.tags, "aura")
+        || str_slice_contains_ci(&json.skill_types, "Aura")
+        || str_slice_contains_ci(&json.skill_types, "IsBlasphemy")
     {
         caps.is_aura = true;
     }
 
-    if json_str_list_contains(json, "tags", "herald")
-        || json_str_list_contains(json, "skill_types", "Herald")
+    if str_slice_contains_ci(&json.tags, "herald")
+        || str_slice_contains_ci(&json.skill_types, "Herald")
     {
         caps.is_herald = true;
     }
 
-    let is_trigger_flag = json
-        .get("is_trigger")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let has_triggers_type = json_str_list_contains(json, "skill_types", "TriggersOtherSkill")
-        || json_str_list_contains(json, "skill_types", "Triggers");
-    let is_meta_or_invocation = json_str_list_contains(json, "tags", "meta")
-        || json_str_list_contains(json, "tags", "invocation")
-        || json_str_list_contains(json, "skill_types", "Meta")
-        || json_str_list_contains(json, "skill_types", "Invocation")
+    let has_triggers_type = str_slice_contains_ci(&json.skill_types, "TriggersOtherSkill")
+        || str_slice_contains_ci(&json.skill_types, "Triggers");
+    let is_meta_or_invocation = str_slice_contains_ci(&json.tags, "meta")
+        || str_slice_contains_ci(&json.tags, "invocation")
+        || str_slice_contains_ci(&json.skill_types, "Meta")
+        || str_slice_contains_ci(&json.skill_types, "Invocation")
         || (has_triggers_type && !is_warcry && !is_manual_attack_or_totem);
-    let is_inbuilt_trigger = (json_str_list_contains(json, "skill_types", "Triggered")
-        || json_str_list_contains(json, "skill_types", "InbuiltTrigger"))
+    let is_inbuilt_trigger = (str_slice_contains_ci(&json.skill_types, "Triggered")
+        || str_slice_contains_ci(&json.skill_types, "InbuiltTrigger"))
         && !is_warcry
         && !has_travel;
 
-    if is_trigger_flag || is_meta_or_invocation || is_inbuilt_trigger {
+    if json.is_trigger || is_meta_or_invocation || is_inbuilt_trigger {
         caps.is_triggered_or_meta = true;
     }
 
-    if json_str_list_contains(json, "skill_types", "NoAttackOrCastTime") && !is_warcry {
+    if str_slice_contains_ci(&json.skill_types, "NoAttackOrCastTime") && !is_warcry {
         caps.no_attack_or_cast_time = true;
     }
 
-    let is_melee = json_str_list_contains(json, "tags", "melee")
-        || json_str_list_contains(json, "skill_types", "Melee");
-    let is_minion = json_str_list_contains(json, "tags", "minion")
-        || json_str_list_contains(json, "skill_types", "CreatesMinion")
-        || json_str_list_contains(json, "skill_types", "Minion");
-    let ranged_only_weapons = json
-        .get("weapon_types")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| {
-            !arr.is_empty()
-                && arr.iter().all(|v| {
-                    v.as_str().is_some_and(|s| {
-                        s.eq_ignore_ascii_case("Bow") || s.eq_ignore_ascii_case("Crossbow")
-                    })
-                })
-        });
-    let has_projectile = json_str_list_contains(json, "tags", "projectile")
-        || json_str_list_contains(json, "skill_types", "Projectile")
-        || json_str_list_contains(json, "skill_types", "Bow")
-        || json_str_list_contains(json, "skill_types", "CrossbowSkill")
+    let is_melee = str_slice_contains_ci(&json.tags, "melee")
+        || str_slice_contains_ci(&json.skill_types, "Melee");
+    let is_minion = str_slice_contains_ci(&json.tags, "minion")
+        || str_slice_contains_ci(&json.skill_types, "CreatesMinion")
+        || str_slice_contains_ci(&json.skill_types, "Minion");
+    let ranged_only_weapons = !json.weapon_types.is_empty()
+        && json
+            .weapon_types
+            .iter()
+            .all(|s| s.eq_ignore_ascii_case("Bow") || s.eq_ignore_ascii_case("Crossbow"));
+    let has_projectile = str_slice_contains_ci(&json.tags, "projectile")
+        || str_slice_contains_ci(&json.skill_types, "Projectile")
+        || str_slice_contains_ci(&json.skill_types, "Bow")
+        || str_slice_contains_ci(&json.skill_types, "CrossbowSkill")
         || ranged_only_weapons;
     if is_melee {
         caps.is_melee = true;

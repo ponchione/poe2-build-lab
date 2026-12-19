@@ -124,39 +124,63 @@ pub fn extract_dds_icons_parallel(
 
     work.sort_by_key(|(_, _, e)| (e.bundle_index, e.offset));
 
+    type DecodeItem = (String, String, BundleFileEntry);
+    let mut groups: Vec<(u32, Vec<DecodeItem>)> = Vec::new();
+    for item in work {
+        let bidx = item.2.bundle_index;
+        if let Some(last) = groups.last_mut()
+            && last.0 == bidx
+        {
+            last.1.push(item);
+        } else {
+            groups.push((bidx, vec![item]));
+        }
+    }
+
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(4);
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let next_group = std::sync::atomic::AtomicUsize::new(0);
     let ok_map: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
     let fail_count = std::sync::atomic::AtomicUsize::new(0);
 
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
+                let mut local_ok: Vec<(String, String, u64)> = Vec::new();
                 loop {
-                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((norm, rel, entry)) = work.get(i) else {
+                    let g = next_group.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((bidx, items)) = groups.get(g) else {
                         break;
                     };
-                    let res = archive
-                        .read_entry(*entry)
-                        .and_then(|raw| dds_bytes_to_webp(&raw, norm))
-                        .and_then(|webp| {
-                            let dst = out_dir.join(rel);
-                            fs::write(&dst, &webp)?;
-                            Ok(webp.len() as u64)
-                        });
-                    match res {
-                        Ok(nbytes) => {
-                            if let Ok(mut guard) = ok_map.lock() {
-                                guard.push((norm.clone(), rel.clone(), nbytes));
+                    let entries: Vec<BundleFileEntry> = items.iter().map(|(_, _, e)| *e).collect();
+                    let raw_results = match archive.read_bundle_entries(*bidx, &entries) {
+                        Ok(r) => r,
+                        Err(_) => {
+                            fail_count.fetch_add(items.len(), std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    for ((norm, rel, _), raw_res) in items.iter().zip(raw_results) {
+                        let res = raw_res
+                            .and_then(|raw| dds_bytes_to_webp(&raw, norm))
+                            .and_then(|webp| {
+                                let dst = out_dir.join(rel);
+                                fs::write(&dst, &webp)?;
+                                Ok(webp.len() as u64)
+                            });
+                        match res {
+                            Ok(nbytes) => local_ok.push((norm.clone(), rel.clone(), nbytes)),
+                            Err(_) => {
+                                fail_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
-                        Err(_) => {
-                            fail_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
                     }
+                }
+                if !local_ok.is_empty()
+                    && let Ok(mut guard) = ok_map.lock()
+                {
+                    guard.extend(local_ok);
                 }
             });
         }

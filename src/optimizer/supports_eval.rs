@@ -112,6 +112,58 @@ pub(crate) struct SupportEvalContext<'a> {
     pub(crate) delta_opts: &'a DeltaRequestOptions<'a>,
 }
 
+pub(crate) fn evaluate_support_candidates_two_pass(
+    sup: &mut PobSupervisor,
+    keys: &OutputKeyRegistry,
+    candidates: &[SupportCandidate],
+    ctx: &SupportEvalContext<'_>,
+    use_two_pass_full_dps: bool,
+) -> Result<(Vec<SupportEvaluation>, Vec<String>, usize)> {
+    let pass1_ctx = SupportEvalContext {
+        needs_full_dps: ctx.needs_full_dps && !use_two_pass_full_dps,
+        ..*ctx
+    };
+    let (mut rankings, mut skipped_errors) =
+        evaluate_support_candidates_batched(sup, keys, candidates, &pass1_ctx)?;
+    let evaluated_count = rankings.len();
+    let sort_rankings = |items: &mut Vec<SupportEvaluation>| {
+        items.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.full_dps.delta.total_cmp(&a.full_dps.delta))
+                .then_with(|| a.spirit_cost_delta.total_cmp(&b.spirit_cost_delta))
+                .then_with(|| a.gem_id.cmp(&b.gem_id))
+        });
+    };
+    sort_rankings(&mut rankings);
+
+    if use_two_pass_full_dps && !rankings.is_empty() {
+        let shortlist_len = (ctx.opts.top_n + 6).min(rankings.len());
+        let shortlist_ids: std::collections::HashSet<(&str, Option<&str>)> = rankings
+            .iter()
+            .take(shortlist_len)
+            .map(|r| (r.gem_id.as_str(), r.variant_id.as_deref()))
+            .collect();
+        let shortlist_cands: Vec<_> = candidates
+            .iter()
+            .filter(|c| shortlist_ids.contains(&(c.gem_id.as_str(), c.variant_id.as_deref())))
+            .cloned()
+            .collect();
+        if !shortlist_cands.is_empty() {
+            let full_ctx = SupportEvalContext {
+                needs_full_dps: true,
+                ..*ctx
+            };
+            let (mut full_rankings, extra_errs) =
+                evaluate_support_candidates_batched(sup, keys, &shortlist_cands, &full_ctx)?;
+            skipped_errors.extend(extra_errs);
+            sort_rankings(&mut full_rankings);
+            rankings = full_rankings;
+        }
+    }
+    Ok((rankings, skipped_errors, evaluated_count))
+}
+
 pub(crate) fn evaluate_support_candidates_batched(
     sup: &mut PobSupervisor,
     keys: &OutputKeyRegistry,

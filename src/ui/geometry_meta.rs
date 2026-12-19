@@ -49,7 +49,7 @@ pub(super) fn build_unlock_constraints_json(
 pub(super) fn load_passive_coverage_map(db: &IndexDb) -> Result<HashMap<(u32, String), String>> {
     let mut stmt = db
         .connection()
-        .prepare("SELECT id, scope, status FROM coverage WHERE kind = 'passive'")?;
+        .prepare_cached("SELECT id, scope, status FROM coverage WHERE kind = 'passive'")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -119,8 +119,8 @@ pub(super) fn resolve_class_and_asc<'a>(
 }
 
 pub(super) fn load_passive_recipes_map(db: &IndexDb) -> Result<HashMap<u32, Vec<String>>> {
-    let mut stmt = db.connection().prepare(
-        "SELECT id, json_extract(json, '$.recipe') FROM entities WHERE kind = 'passive' AND scope = '' AND json_extract(json, '$.recipe') IS NOT NULL AND json_extract(json, '$.recipe') != '[]'",
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT id, json_extract(json, '$.recipe') FROM entities WHERE kind = 'passive' AND scope = '' AND (flags & 16) != 0 AND json_extract(json, '$.recipe') IS NOT NULL AND json_extract(json, '$.recipe') != '[]'",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut out = HashMap::new();

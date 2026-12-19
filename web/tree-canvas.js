@@ -10,7 +10,7 @@ import {
 } from './tree-spatial.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { createTreeSceneRenderer } from './tree-scene.js';
-import { buildNodeTooltipHtml, buildPreviewHudHtml } from './tree-hud.js';
+import { buildNodeTooltipHtml, buildPreviewHudHtml, buildTreeCanvasShellHtml } from './tree-hud.js';
 
 export function mountSkillTreeCanvas(container, {
   isOffline = false,
@@ -20,90 +20,7 @@ export function mountSkillTreeCanvas(container, {
   onToggleStepsDrawer = null,
   onNodeSelect = null,
 } = {}) {
-  container.innerHTML = `
-    <div class="tree-pane-shell">
-      <aside class="tree-steps-drawer hidden" data-tree-steps-drawer aria-label="Passive Tree Progression Steps"></aside>
-      <div class="tree-stage">
-        <canvas id="tree-canvas-el" class="tree-canvas" aria-label="Interactive PoE 2 Passive Skill Tree"></canvas>
-
-        <div class="tree-hud-top">
-          <div class="tree-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Skill tree controls" aria-controls="tree-canvas-el">
-            <button type="button" class="btn btn-sm" data-action="toggle-steps" aria-pressed="false" title="Toggle Tree Steps Progression Drawer (P)">Steps</button>
-            <button type="button" class="btn btn-sm" data-action="center-start" title="Center on Class Start (0)">Start</button>
-            <button type="button" class="btn btn-sm" data-action="fit-allocated" title="Fit Allocated Nodes (F)">Fit</button>
-            <button type="button" class="btn btn-sm" data-action="zoom-asc" title="Zoom to Ascendancy Tree">Asc</button>
-            <button type="button" class="btn btn-sm" data-action="toggle-diff" aria-pressed="false" title="Live vs Planned Diff — highlight differences between live and planned trees">Diff</button>
-            <button type="button" class="btn btn-sm" data-action="toggle-preview" aria-pressed="false" title="What-If Preview — click nodes to measure live PoB2 deltas">What-If</button>
-            <button type="button" class="btn btn-sm" data-action="reset-view" title="Reset View — fit entire loaded tree">Reset</button>
-          </div>
-
-        <search class="tree-search" aria-label="Filter passive skill tree">
-          <div class="search-input-wrap">
-            <input type="search" class="input input-sm" data-tree-search placeholder="Search passives or stats..." aria-label="Search skill tree nodes" />
-            <span class="search-count" data-search-count></span>
-          </div>
-          <div class="search-results hidden" data-search-results role="listbox"></div>
-        </search>
-      </div>
-
-      <div class="tree-preview-controls hidden" data-preview-controls>
-        <span class="badge badge-accent">PREVIEW MODE</span>
-        <label class="inline-field">
-          <span>Set</span>
-          <select data-preview-ws aria-label="Target Weapon Set for added nodes">
-            <option value="0">Set 0 (Main / Gold)</option>
-            <option value="1">WS 1 (Crimson)</option>
-            <option value="2">WS 2 (Cyan)</option>
-            <option value="3">WS 3 (Violet)</option>
-          </select>
-        </label>
-        <label class="inline-field">
-          <span>Attr</span>
-          <select data-preview-attr aria-label="Attribute choice for generic attribute nodes">
-            <option value="int">Int</option>
-            <option value="dex">Dex</option>
-            <option value="str">Str</option>
-          </select>
-        </label>
-        <label class="inline-field hidden" data-preview-variant-wrap>
-          <span>Variant</span>
-          <select data-preview-variant aria-label="Variant effect choice"></select>
-        </label>
-        <span class="hint-text">Click nodes to stage add/remove</span>
-      </div>
-
-      <div class="tree-hud-bottom">
-        <details class="tree-legend" data-tree-legend>
-          <summary class="legend-summary">
-            <span class="legend-dots" aria-hidden="true">
-              <i class="dot dot-set0"></i>
-              <i class="dot dot-ws1"></i>
-              <i class="dot dot-ws2"></i>
-              <i class="dot dot-ws3"></i>
-            </span>
-            <span>Legend</span>
-          </summary>
-          <div class="legend-items">
-            <span><i class="dot dot-set0"></i>Set 0</span>
-            <span><i class="dot dot-ws1"></i>WS 1</span>
-            <span><i class="dot dot-ws2"></i>WS 2</span>
-            <span><i class="dot dot-ws3"></i>WS 3</span>
-            <span><i class="dot dot-anointed"></i>Anointed</span>
-            <span><i class="dot dot-future"></i>Future Act</span>
-            <span><i class="dot dot-diff-add"></i>Next</span>
-            <span><i class="dot dot-diff-respec"></i>Respec</span>
-          </div>
-        </details>
-
-        <div class="tree-split-pill hidden" data-tree-split-pill></div>
-      </div>
-
-      <div class="preview-hud hidden" data-preview-hud role="status" aria-live="polite"></div>
-
-      <div class="node-tooltip hidden" data-node-tooltip role="tooltip"></div>
-      </div>
-    </div>
-  `;
+  container.innerHTML = buildTreeCanvasShellHtml();
 
   const stepsDrawerEl = container.querySelector('[data-tree-steps-drawer]');
   const stage = container.querySelector('.tree-stage');
@@ -166,7 +83,7 @@ export function mountSkillTreeCanvas(container, {
     tooltipNodeId: null, tooltipAllocVersion: -1, tooltipPreviewMode: false, ttW: 310, ttH: 160,
     isDragging: false, dragMoved: false, dragStartX: 0, dragStartY: 0, camStartX: 0, camStartY: 0,
     pendingMouse: null, mouseRafId: null, rafId: null, resizeRafId: null, wheelSettleId: null,
-    isWheelZooming: false, canvasSkipped: false, activeVariantNodeId: null, pulsePhase: 0, lastPulseTs: 0,
+    isWheelZooming: false, canvasSkipped: false, activeVariantNodeId: null, pulsePhase: 0, lastPulseTs: 0, searchPulseUntil: 0,
     progOverlay: { stepByNodeId: null, steps: null, scrubStepIndex: null, showBadges: false, targetNodeId: null },
   };
 
@@ -291,7 +208,7 @@ export function mountSkillTreeCanvas(container, {
           state.cam.scale += ds * 0.24;
           keepLooping = true;
         }
-      } else if (!reducedMotion && state.searchMatchedIds.size > 0) {
+      } else if (!reducedMotion && state.searchMatchedIds.size > 0 && ts < state.searchPulseUntil) {
         if (ts - state.lastPulseTs < 50 && !needsAnimation) {
           shouldDrawNow = false;
           keepLooping = true;
@@ -300,6 +217,8 @@ export function mountSkillTreeCanvas(container, {
           state.pulsePhase = (ts * 0.004) % (Math.PI * 2);
           keepLooping = true;
         }
+      } else if (state.searchMatchedIds.size > 0 && state.pulsePhase !== 0) {
+        state.pulsePhase = 0;
       }
 
       if (shouldDrawNow) draw();
@@ -604,17 +523,15 @@ export function mountSkillTreeCanvas(container, {
     state.searchMatchedMeta = matchedMeta;
 
     if (!state.searchQuery.trim()) {
+      state.searchPulseUntil = 0;
       searchCount.textContent = '';
       searchResultsEl.classList.add('hidden');
     } else {
+      state.searchPulseUntil = matchedIds.size > 0 ? (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 3000 : 0;
       searchCount.textContent = `${matchedIds.size} match${matchedIds.size === 1 ? '' : 'es'}`;
-      if (results.length === 0) {
-        searchResultsEl.innerHTML = `<div class="search-empty">No nodes match "${escapeHtml(state.searchQuery)}"</div>`;
-      } else {
-        searchResultsEl.innerHTML = results
-          .map((n) => `<button type="button" class="search-result-item" data-jump-id="${n.id}"><span class="sr-name">${escapeHtml(n.name || `#${n.id}`)}</span><span class="sr-meta">${escapeHtml(n.kind)} · #${n.id}</span></button>`)
-          .join('');
-      }
+      searchResultsEl.innerHTML = results.length === 0
+        ? `<div class="search-empty">No nodes match "${escapeHtml(state.searchQuery)}"</div>`
+        : results.map((n) => `<button type="button" class="search-result-item" data-jump-id="${n.id}"><span class="sr-name">${escapeHtml(n.name || `#${n.id}`)}</span><span class="sr-meta">${escapeHtml(n.kind)} · #${n.id}</span></button>`).join('');
       searchResultsEl.classList.remove('hidden');
     }
     scheduleDraw();
@@ -676,15 +593,12 @@ export function mountSkillTreeCanvas(container, {
     'wheel',
     (e) => {
       e.preventDefault();
-      refreshCanvasRect();
+      if (!state.canvasRect) refreshCanvasRect();
       const rect = state.canvasRect;
       state.animTarget = null;
       state.isWheelZooming = true;
       clearTimeout(state.wheelSettleId);
-      state.wheelSettleId = setTimeout(() => {
-        state.isWheelZooming = false;
-        scheduleDraw();
-      }, 120);
+      state.wheelSettleId = setTimeout(() => { state.isWheelZooming = false; scheduleDraw(); }, 120);
       state.cam = zoomCameraAtPoint(state.cam, e.clientX - rect.left, e.clientY - rect.top, e.deltaY < 0 ? 1.16 : 1 / 1.16);
       scheduleDraw();
     },
@@ -849,11 +763,18 @@ export function mountSkillTreeCanvas(container, {
   });
 
   return {
-    setData({ geometry, overview, preserveCamera = false } = {}) {
+    setData({ geometry, overview, preserveCamera = false, progOverlay = null } = {}) {
       const nextGeom = geometry || null;
       const geomChanged = nextGeom !== state.geometry;
       state.geometry = nextGeom;
       state.overview = overview || null;
+      if (progOverlay) {
+        state.progOverlay = {
+          stepByNodeId: progOverlay.stepByNodeId || null, steps: progOverlay.steps || null,
+          scrubStepIndex: progOverlay.scrubStepIndex ?? null, showBadges: Boolean(progOverlay.showBadges),
+          targetNodeId: progOverlay.targetNodeId ?? null,
+        };
+      }
       if (geomChanged) {
         state.prepared = prepareTreeGeometry(nextGeom);
         state.nodeById = state.prepared ? state.prepared.nodeById : new Map();
@@ -924,6 +845,22 @@ export function mountSkillTreeCanvas(container, {
       scheduleResize();
     },
 
+    getCamera: () => ({ x: state.cam.x, y: state.cam.y, scale: state.cam.scale }),
+    setCamera(nextCam) {
+      if (!nextCam || !Number.isFinite(nextCam.x) || !Number.isFinite(nextCam.y) || !Number.isFinite(nextCam.scale)) return;
+      state.animTarget = null;
+      state.cam = { ...state.cam, x: nextCam.x, y: nextCam.y, scale: nextCam.scale };
+      scheduleDraw();
+    },
+    getSelectedNodeId: () => state.selectedNodeId,
+    setSelectedNodeId(id) { state.selectedNodeId = id ?? null; scheduleDraw(); },
+    reloadAssets() {
+      spriteStore.clear();
+      sceneRenderer.invalidate();
+      if (state.geometry) spriteStore.ensureForGeometry(state.geometry);
+      scheduleDraw();
+    },
+    getSprite: (atlasName, frameKey) => spriteStore.getSprite(atlasName, frameKey),
     getStepsDrawerMount: () => stepsDrawerEl,
     fitAllocated,
     clearPreview,

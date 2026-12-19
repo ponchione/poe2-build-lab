@@ -80,7 +80,7 @@ export function mountCopilotPanel(container, {
   let showAllDeaths = false;
 
   onGameAssetsReady(() => {
-    if (currentOverview) render();
+    if (currentOverview && !container?.hidden) render();
   });
 
   function captureFormDraft() {

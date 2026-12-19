@@ -74,6 +74,7 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
   const isOffline = mode === 'offline';
   let isSyncing = false;
   let lastPortraitKey = '';
+  let lastCharOptionsHtml = '';
 
   container.innerHTML = `
     <header class="workbench-header">
@@ -366,13 +367,15 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
         const chars = charactersResp?.characters || [];
         const activeChar = chars.find((c) => c.slug === activeSlug) || null;
         if (chars.length === 0) {
-          charSelect.innerHTML = `<option value="">(No characters yet)</option>`;
+          const emptyHtml = `<option value="">(No characters yet)</option>`;
+          if (lastCharOptionsHtml !== emptyHtml) { charSelect.innerHTML = emptyHtml; lastCharOptionsHtml = emptyHtml; }
           charSelect.disabled = true;
         } else {
           charSelect.disabled = isOffline && chars.length <= 1;
-          charSelect.innerHTML = chars
-            .map((c) => `<option value="${escapeHtml(c.slug)}" ${c.slug === activeSlug ? 'selected' : ''}>${escapeHtml(formatCharacterOptionLabel(c))}</option>`)
+          const optsHtml = chars
+            .map((c) => `<option value="${escapeHtml(c.slug)}">${escapeHtml(formatCharacterOptionLabel(c))}</option>`)
             .join('');
+          if (lastCharOptionsHtml !== optsHtml) { charSelect.innerHTML = optsHtml; lastCharOptionsHtml = optsHtml; }
           if (activeSlug) charSelect.value = activeSlug;
         }
         if (ignInput) ignInput.value = activeChar?.in_game_name || '';

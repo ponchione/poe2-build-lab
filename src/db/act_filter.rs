@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -5,6 +6,42 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::db::IndexDb;
+
+#[derive(Deserialize)]
+struct LeanLevelReq {
+    #[serde(default, rename = "levelRequirement")]
+    level_requirement: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct LeanBaseReq {
+    #[serde(default)]
+    level: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct LeanActFilterJson<'a> {
+    #[serde(default)]
+    tier: Option<f64>,
+    #[serde(default)]
+    is_lineage: Option<bool>,
+    #[serde(default)]
+    level_1: Option<LeanLevelReq>,
+    #[serde(default)]
+    req: Option<LeanBaseReq>,
+    #[serde(default, borrow)]
+    raw: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    base_name: Option<Cow<'a, str>>,
+    #[serde(default)]
+    level: Option<u64>,
+    #[serde(default)]
+    act: Option<u64>,
+    #[serde(default, borrow, rename = "ascendancyId")]
+    ascendancy_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "ascendancyName")]
+    ascendancy_name: Option<Cow<'a, str>>,
+}
 
 /// Act-level availability bounds derived from a canonical milestone profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,7 +85,7 @@ impl ActFilter {
         }
     }
 
-    /// Parses raw JSON only for entity kinds that require field inspection under this act filter.
+    /// Parses raw JSON via a lean borrowed projection only for entity kinds that require inspection.
     pub fn allows_entity_str(
         &self,
         kind: &str,
@@ -67,10 +104,60 @@ impl ActFilter {
         ) {
             return true;
         }
-        let Ok(val) = serde_json::from_str::<JsonValue>(json_str) else {
+        let Ok(val) = serde_json::from_str::<LeanActFilterJson<'_>>(json_str) else {
             return true;
         };
-        self.allows_entity(kind, &val, base_levels)
+        match kind {
+            "gem" => {
+                let tier = val.tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
+                if tier > 0 && tier > self.max_gem_level {
+                    return false;
+                }
+                val.level_1.and_then(|l| l.level_requirement).unwrap_or(0)
+                    <= u64::from(self.max_level)
+            }
+            "support" => {
+                if !self.allows_support_tier(val.tier, val.is_lineage.unwrap_or(false)) {
+                    return false;
+                }
+                val.level_1.and_then(|l| l.level_requirement).unwrap_or(0)
+                    <= u64::from(self.max_level)
+            }
+            "base" => val.req.and_then(|r| r.level).unwrap_or(0) <= u64::from(self.max_level),
+            "unique" => {
+                let raw_lvl = val
+                    .raw
+                    .as_deref()
+                    .and_then(parse_raw_level_requirement)
+                    .unwrap_or(0);
+                let base_lvl = base_levels
+                    .and_then(|map| {
+                        val.base_name
+                            .as_deref()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .and_then(|k| map.get(&k).copied())
+                    })
+                    .unwrap_or(0);
+                raw_lvl.max(base_lvl) <= self.max_level
+            }
+            "mod" => val.level.unwrap_or(0) <= u64::from(self.max_level),
+            "quest_reward" => {
+                let q_act = val.act.unwrap_or(0);
+                q_act == 0 || q_act <= u64::from(self.act)
+            }
+            "passive" => {
+                let has_asc_id = val
+                    .ascendancy_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_asc_name = val
+                    .ascendancy_name
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                !has_asc_id && !has_asc_name
+            }
+            _ => true,
+        }
     }
 
     fn allows_gem(&self, json: &JsonValue) -> bool {

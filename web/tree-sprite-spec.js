@@ -1,4 +1,5 @@
 import { getActiveClientLogger } from './client_log.js';
+import { appendAssetRevision } from './hot_reload.js';
 
 export const CORE_SPRITE_ATLASES = [
   'background',
@@ -10,6 +11,12 @@ export const CORE_SPRITE_ATLASES = [
   'mastery-effect-disabled',
   'jewel',
 ];
+
+const SECONDARY_CORE_ATLASES = new Set([
+  'group-background',
+  'mastery-effect-active',
+  'mastery-effect-disabled',
+]);
 
 export const ATTRIBUTE_ICON_PATHS = {
   str: 'Art/2DArt/SkillIcons/passives/plusstrength.png',
@@ -254,8 +261,8 @@ export function createAtlasRegistry({
     }
 
     const encoded = encodeURIComponent(name);
-    const jsonUrl = `${baseUrl}/${encoded}.json`;
-    const webpUrl = `${baseUrl}/${encoded}.webp`;
+    const jsonUrl = appendAssetRevision(`${baseUrl}/${encoded}.json`);
+    const webpUrl = appendAssetRevision(`${baseUrl}/${encoded}.webp`);
     const manifestPromise = fetchFn(jsonUrl, { headers: { Accept: 'application/json' } })
       .then((res) => (res.ok ? res.json() : null))
       .catch(() => null);
@@ -296,17 +303,35 @@ export function createAtlasRegistry({
     loadImageViaElement(name, entry, webpUrl, isPriority);
   }
 
-  function ensureForGeometry(geometry) {
-    const { priority, deferred } = splitRequiredAtlasNames(geometry, { isOffline, offlineAssets });
-    for (const name of deferred) {
-      if (!atlases.has(name)) deferredQueue.add(name);
+  function requestAtlas(name) {
+    if (!name || atlases.has(name)) return;
+    ensureAtlas(name, false);
+  }
+
+  function clear() {
+    for (const entry of atlases.values()) {
+      if (typeof entry.image?.close === 'function') {
+        try { entry.image.close(); } catch {}
+      }
     }
+    atlases.clear();
+    pendingPriority.clear();
+    deferredQueue.clear();
+    readyBatch.length = 0;
+  }
+
+  function ensureForGeometry(geometry) {
+    const { priority } = splitRequiredAtlasNames(geometry, { isOffline, offlineAssets });
     for (const name of priority) {
-      deferredQueue.delete(name);
-      ensureAtlas(name, true);
+      if (!isOffline && SECONDARY_CORE_ATLASES.has(name)) {
+        if (!atlases.has(name)) deferredQueue.add(name);
+      } else {
+        deferredQueue.delete(name);
+        ensureAtlas(name, true);
+      }
     }
     flushDeferredIfReady();
   }
 
-  return { atlases, ensureForGeometry };
+  return { atlases, ensureForGeometry, requestAtlas, clear };
 }

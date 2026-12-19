@@ -71,6 +71,8 @@ pub(crate) struct EmptyParams {}
 #[derive(Serialize)]
 pub(crate) struct LoadParams<'a> {
     pub xml: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_coverage: Option<bool>,
 }
 
 #[derive(Serialize)]

@@ -10,6 +10,86 @@ import {
 } from './core.js';
 import { MILESTONE_LABELS } from './milestones.js';
 
+export function buildTreeCanvasShellHtml() {
+  return `
+    <div class="tree-pane-shell">
+      <aside class="tree-steps-drawer hidden" data-tree-steps-drawer aria-label="Passive Tree Progression Steps"></aside>
+      <div class="tree-stage">
+        <canvas id="tree-canvas-el" class="tree-canvas" aria-label="Interactive PoE 2 Passive Skill Tree"></canvas>
+        <div class="tree-hud-top">
+          <div class="tree-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Skill tree controls" aria-controls="tree-canvas-el">
+            <button type="button" class="btn btn-sm" data-action="toggle-steps" aria-pressed="false" title="Toggle Tree Steps Progression Drawer (P)">Steps</button>
+            <button type="button" class="btn btn-sm" data-action="center-start" title="Center on Class Start (0)">Start</button>
+            <button type="button" class="btn btn-sm" data-action="fit-allocated" title="Fit Allocated Nodes (F)">Fit</button>
+            <button type="button" class="btn btn-sm" data-action="zoom-asc" title="Zoom to Ascendancy Tree">Asc</button>
+            <button type="button" class="btn btn-sm" data-action="toggle-diff" aria-pressed="false" title="Live vs Planned Diff — highlight differences between live and planned trees">Diff</button>
+            <button type="button" class="btn btn-sm" data-action="toggle-preview" aria-pressed="false" title="What-If Preview — click nodes to measure live PoB2 deltas">What-If</button>
+            <button type="button" class="btn btn-sm" data-action="reset-view" title="Reset View — fit entire loaded tree">Reset</button>
+          </div>
+          <search class="tree-search" aria-label="Filter passive skill tree">
+            <div class="search-input-wrap">
+              <input type="search" class="input input-sm" data-tree-search placeholder="Search passives or stats..." aria-label="Search skill tree nodes" />
+              <span class="search-count" data-search-count></span>
+            </div>
+            <div class="search-results hidden" data-search-results role="listbox"></div>
+          </search>
+        </div>
+        <div class="tree-preview-controls hidden" data-preview-controls>
+          <span class="badge badge-accent">PREVIEW MODE</span>
+          <label class="inline-field">
+            <span>Set</span>
+            <select data-preview-ws aria-label="Target Weapon Set for added nodes">
+              <option value="0">Set 0 (Main / Gold)</option>
+              <option value="1">WS 1 (Crimson)</option>
+              <option value="2">WS 2 (Cyan)</option>
+              <option value="3">WS 3 (Violet)</option>
+            </select>
+          </label>
+          <label class="inline-field">
+            <span>Attr</span>
+            <select data-preview-attr aria-label="Attribute choice for generic attribute nodes">
+              <option value="int">Int</option>
+              <option value="dex">Dex</option>
+              <option value="str">Str</option>
+            </select>
+          </label>
+          <label class="inline-field hidden" data-preview-variant-wrap>
+            <span>Variant</span>
+            <select data-preview-variant aria-label="Variant effect choice"></select>
+          </label>
+          <span class="hint-text">Click nodes to stage add/remove</span>
+        </div>
+        <div class="tree-hud-bottom">
+          <details class="tree-legend" data-tree-legend>
+            <summary class="legend-summary">
+              <span class="legend-dots" aria-hidden="true">
+                <i class="dot dot-set0"></i>
+                <i class="dot dot-ws1"></i>
+                <i class="dot dot-ws2"></i>
+                <i class="dot dot-ws3"></i>
+              </span>
+              <span>Legend</span>
+            </summary>
+            <div class="legend-items">
+              <span><i class="dot dot-set0"></i>Set 0</span>
+              <span><i class="dot dot-ws1"></i>WS 1</span>
+              <span><i class="dot dot-ws2"></i>WS 2</span>
+              <span><i class="dot dot-ws3"></i>WS 3</span>
+              <span><i class="dot dot-anointed"></i>Anointed</span>
+              <span><i class="dot dot-future"></i>Future Act</span>
+              <span><i class="dot dot-diff-add"></i>Next</span>
+              <span><i class="dot dot-diff-respec"></i>Respec</span>
+            </div>
+          </details>
+          <div class="tree-split-pill hidden" data-tree-split-pill></div>
+        </div>
+        <div class="preview-hud hidden" data-preview-hud role="status" aria-live="polite"></div>
+        <div class="node-tooltip hidden" data-node-tooltip role="tooltip"></div>
+      </div>
+    </div>
+  `;
+}
+
 export function buildNodeTooltipHtml(node, alloc, { nodeById, overview, previewMode, activeMilestone = null }) {
   const cov = formatVerdictBadge(node.coverage || 'full');
   const spec = getNodeVisualSpec(node.kind);
@@ -160,6 +240,8 @@ export function buildPreviewHudHtml({
   `;
 }
 
+const badgeTextWidthCache = new Map();
+
 export function drawProgressionStepBadges(ctx, badgeQueue) {
   if (!badgeQueue || badgeQueue.length === 0) return;
   badgeQueue.sort((a, b) => b.priority - a.priority);
@@ -181,7 +263,13 @@ export function drawProgressionStepBadges(ctx, badgeQueue) {
     }
     const text = item.text;
     if (!text) continue;
-    const boxW = Math.max(20, ctx.measureText(text).width + 8);
+    let measured = badgeTextWidthCache.get(text);
+    if (measured === undefined) {
+      measured = ctx.measureText(text).width;
+      if (badgeTextWidthCache.size > 256) badgeTextWidthCache.clear();
+      badgeTextWidthCache.set(text, measured);
+    }
+    const boxW = Math.max(20, measured + 8);
     const x1 = item.bx;
     const y1 = item.by - boxH / 2;
     const x2 = x1 + boxW;

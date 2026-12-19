@@ -641,13 +641,16 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
 });
 
 test('All UI ES6 modules import cleanly without DOM globals and contain zero external CDN links', async () => {
-  const [appMod, compApiMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
+  const [appMod, appChromeMod, hotReloadMod, compApiMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, renderPassesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
     import('./app.js'),
+    import('./app_chrome.js'),
+    import('./hot_reload.js'),
     import('./companion_api.js'),
     import('./panels/companion_bar.js'),
     import('./tree-sprite-spec.js'),
     import('./tree-spatial.js'),
     import('./tree-sprites.js'),
+    import('./tree-render-passes.js'),
     import('./tree-scene.js'),
     import('./tree-canvas.js'),
     import('./panels/act_bar.js'),
@@ -660,12 +663,15 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   ]);
 
   assert.equal(typeof appMod.bootstrapApp, 'function');
+  assert.equal(typeof appChromeMod.createWorkbenchDataCache, 'function');
+  assert.equal(typeof hotReloadMod.createHotReloadController, 'function');
   assert.equal(typeof compApiMod.createCompanionClient, 'function');
   assert.equal(typeof compBarMod.mountCompanionControls, 'function');
   assert.equal(typeof compBarMod.wireCompanionWorkbench, 'function');
   assert.equal(typeof spriteSpecMod.resolveNodeFrameKey, 'function');
   assert.equal(typeof spatialMod.createNodeSpatialIndex, 'function');
   assert.equal(typeof spritesMod.createTreeSpriteStore, 'function');
+  assert.equal(typeof renderPassesMod.drawCachedWorldEdges, 'function');
   assert.equal(typeof sceneMod.createTreeSceneRenderer, 'function');
   assert.equal(typeof treeMod.mountSkillTreeCanvas, 'function');
   assert.equal(typeof actBarMod.mountActSplitBar, 'function');
@@ -1106,8 +1112,9 @@ test('Roving focus index navigation and dialog backdrop hit-testing behave corre
 });
 
 test('Companion SSE state reducer, banner/upstream/death formatters, and live vs offline client isolation', async () => {
-  assert.equal(COMPANION_SSE_EVENTS.length, 9);
+  assert.equal(COMPANION_SSE_EVENTS.length, 10);
   assert.ok(COMPANION_SSE_EVENTS.includes('death_updated'));
+  assert.ok(COMPANION_SSE_EVENTS.includes('hot_reload'));
 
   let state = createDefaultCompanionState();
   assert.equal(hasCompanionAlert(state), false);
@@ -2081,4 +2088,110 @@ test('Tree progression clusters, scrubber derived allocation, tooltip step badge
   );
   assert.ok(tt.includes('Pt #2 · Q · Crowbell 1/2'));
   assert.ok(tt.includes('Open Mind'));
+});
+
+test('Hot reload controller swaps CSS in place, clears caches on boot_id change, busts asset URLs, and stays inert offline', async () => {
+  const {
+    appendAssetRevision,
+    consumeHotReloadViewState,
+    createHotReloadController,
+    saveHotReloadViewState,
+    setAssetRevision,
+  } = await import('./hot_reload.js');
+
+  setAssetRevision(42);
+  assert.equal(appendAssetRevision('/tree-assets/skills.webp'), '/tree-assets/skills.webp?v=42');
+  assert.equal(appendAssetRevision('/game-assets/manifest.json?raw=1'), '/game-assets/manifest.json?raw=1&v=42');
+  assert.equal(appendAssetRevision('data:image/png;base64,AAA'), 'data:image/png;base64,AAA');
+
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  assert.equal(
+    saveHotReloadViewState(
+      { activeTab: 'skills', activeSlug: 'sorc', specSource: 'planned', milestone: 'act2', camera: { x: 1, y: 2, scale: 0.5 }, selectedNodeId: 123 },
+      mockStorage
+    ),
+    true
+  );
+  const restored = consumeHotReloadViewState(mockStorage);
+  assert.equal(restored.activeTab, 'skills');
+  assert.equal(restored.activeSlug, 'sorc');
+  assert.equal(restored.selectedNodeId, 123);
+  assert.equal(consumeHotReloadViewState(mockStorage), null);
+
+  const offlineHr = createHotReloadController({ mode: 'offline' });
+  assert.equal(offlineHr.consumeSavedState(), null);
+  assert.equal(offlineHr.getBootId(), '');
+
+  let removedOld = false;
+  const insertedLinks = [];
+  const oldLink = {
+    getAttribute: (k) => (k === 'href' ? 'styles.css' : null),
+    parentNode: {},
+    after(el) { insertedLinks.push(el); },
+    remove() { removedOld = true; },
+  };
+  const mockDoc = {
+    querySelectorAll: () => [oldLink],
+    createElement: () => {
+      const listeners = new Map();
+      return {
+        rel: '',
+        href: '',
+        addEventListener(ev, fn) { listeners.set(ev, fn); },
+        fire(ev) { listeners.get(ev)?.(); },
+        remove() {},
+      };
+    },
+  };
+  const deletedCaches = [];
+  let reloaded = false;
+  const mockWin = {
+    caches: {
+      keys: async () => ['poe2-cache-v1'],
+      delete: async (k) => { deletedCaches.push(k); return true; },
+    },
+    location: { reload: () => { reloaded = true; } },
+  };
+
+  let assetsReloadCount = 0;
+  let dataReloadCount = 0;
+  const toasts = [];
+  const hr = createHotReloadController({
+    mode: 'live',
+    documentObj: mockDoc,
+    windowObj: mockWin,
+    storage: mockStorage,
+    getViewState: () => ({ activeTab: 'copilot', activeSlug: 'sorc', milestone: 'act1' }),
+    onAssetsReload: () => { assetsReloadCount += 1; },
+    onDataReload: () => { dataReloadCount += 1; },
+    onToast: (msg) => toasts.push(msg),
+  });
+
+  hr.noteBootId('boot-aaa', 1);
+  assert.equal(hr.getBootId(), 'boot-aaa');
+  hr.handleHotReload({ kind: 'css', rev: 2, boot_id: 'boot-aaa', paths: ['styles.css'] });
+  assert.equal(insertedLinks.length, 1);
+  assert.equal(insertedLinks[0].href, 'styles.css?v=2');
+  insertedLinks[0].fire('load');
+  assert.equal(removedOld, true);
+
+  hr.handleHotReload({ kind: 'assets', rev: 3, boot_id: 'boot-aaa', paths: ['data/game-assets/manifest.json'] });
+  assert.equal(assetsReloadCount, 1);
+
+  hr.markLocalMutation();
+  hr.handleHotReload({ kind: 'data', rev: 4, boot_id: 'boot-aaa', slug: 'sorc', paths: ['sorc/spec.toml'] });
+  assert.equal(dataReloadCount, 0);
+
+  hr.noteBootId('boot-bbb', 1);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(reloaded, true);
+  assert.deepEqual(deletedCaches, ['poe2-cache-v1']);
+  const afterRestart = consumeHotReloadViewState(mockStorage);
+  assert.equal(afterRestart?.activeTab, 'copilot');
+  assert.ok(toasts.some((m) => m.includes('Styles updated')));
 });

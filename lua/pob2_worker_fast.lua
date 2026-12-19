@@ -1,36 +1,21 @@
-local M = {}
+local worker_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local worker_delta = dofile(worker_dir .. "pob2_worker_delta.lua")
 
-local ITEM_FAST_ACCELERATE = {
-	requirementsItems = true,
-}
+local M = {}
 
 local SPEC_TREE_CFG = { source = "Tree" }
 
-local ITEM_SENSITIVE_MODS = {
-	GiantsBlood = true,
-	InstrumentsOfPower = true,
-	LordOfTheWilds = true,
-	ArcaneArchery = true,
-	AdditionalRingSlot = true,
-	EnableProsperosCoins = true,
-	AdditionalWeaponSet = true,
-	CanUseBonded = true,
-	GemlingQuality = true,
-	CannotGainSpiritFromEquipment = true,
-	SocketRunesOnCharacter = true,
-	ExtraJewelFunc = true,
-	GrantedPassive = true,
-	GrantedAscendancyNode = true,
-	CanNotUseHelm = true,
-	DisablesItem = true,
-	CharmLimit = true,
-	EffectOfBonusesFromQuiver = true,
-	EffectOfBonusesFromAmulet = true,
-	EffectOfBonusesFromWand = true,
-	EffectOfBonusesFromFocus = true,
-	NonUniqueTimeLostJewelRadius = true,
-	AttributeRequirements = true,
-	IgnoreAttributeRequirements = true,
+local COST_WARNING_POOLS = {
+	{ "Life", "LifeCostWarningList" },
+	{ "Mana", "ManaCostWarningList" },
+	{ "Runic Ward", "WardCostWarningList" },
+	{ "Rage", "RageCostWarningList" },
+	{ "Energy Shield", "ESCostWarningList" },
+}
+
+local PCT_COST_WARNING_POOLS = {
+	{ "Unreserved life", "LifePercentCostPercentCostWarningList" },
+	{ "Unreserved Mana", "ManaPercentCostPercentCostWarningList" },
 }
 
 local function make_dummy_image_handle()
@@ -61,6 +46,95 @@ local function spec_has_class_start_distance_jewel(spec)
 	return false
 end
 
+local function filter_warn_stats(stat_list)
+	local out = {}
+	if type(stat_list) ~= "table" then return out end
+	for i = 1, #stat_list do
+		local sd = stat_list[i]
+		if sd and sd.stat and sd.warnFunc then
+			out[#out + 1] = sd
+		end
+	end
+	return out
+end
+
+local function insert_if_new(lines, seen, v)
+	if v and not seen[v] then
+		seen[v] = true
+		lines[#lines + 1] = v
+	end
+end
+
+local function sort_skill_dps(a, b)
+	return ((a.dps or 0) * (a.count or 1)) > ((b.dps or 0) * (b.count or 1))
+end
+
+local function collect_actor_stat_warnings(warnings_lines, seen, warn_stats, actor)
+	if not actor or not actor.output then return end
+	local skill_flags = actor.mainSkill and actor.mainSkill.activeEffect and actor.mainSkill.activeEffect.statSet
+		and actor.mainSkill.activeEffect.statSet.skillFlags or {}
+	local out = actor.output
+	if type(out.SkillDPS) == "table" and #out.SkillDPS > 1 then
+		table.sort(out.SkillDPS, sort_skill_dps)
+	end
+	for i = 1, #warn_stats do
+		local sd = warn_stats[i]
+		if not sd.flag or skill_flags[sd.flag] then
+			local sv = out[sd.stat]
+			if sv and sd.childStat then sv = sv[sd.childStat] end
+			if sv and (not sd.condFunc or sd.condFunc(sv, out)) then
+				local v = sd.warnFunc(sv, out)
+				if v then insert_if_new(warnings_lines, seen, v) end
+			end
+		end
+	end
+	for i = 1, #COST_WARNING_POOLS do
+		local pair = COST_WARNING_POOLS[i]
+		local list = out[pair[2]]
+		if list and #list > 0 then
+			local pool_name = (out.EnergyShieldProtectsMana and pair[1] == "Mana") and "Energy Shield and Mana" or pair[1]
+			insert_if_new(warnings_lines, seen, "You do not have enough " .. pool_name .. " to use: " .. table.concat(list, ", "))
+		end
+	end
+	for i = 1, #PCT_COST_WARNING_POOLS do
+		local pair = PCT_COST_WARNING_POOLS[i]
+		local list = out[pair[2]]
+		if list and #list > 0 then
+			insert_if_new(warnings_lines, seen, "You do not have enough " .. pair[1] .. "% to use: " .. table.concat(list, ", "))
+		end
+	end
+	if out.EternalLifeWarning then
+		insert_if_new(warnings_lines, seen, "You cannot pay Life costs of skills while You have Energy Shield and have Eternal Life allocated")
+	end
+end
+
+function M.install_headless_refresh_stat_list(build_obj)
+	if not build_obj or build_obj._worker_refresh_patched then return end
+	build_obj.RefreshStatList = function(self)
+		local lines, seen = {}, {}
+		if self.controls and self.controls.warnings then
+			self.controls.warnings.lines = lines
+		end
+		if not self._worker_warn_stats or self._worker_warn_stats_src ~= self.displayStats then
+			self._worker_warn_stats_src = self.displayStats
+			self._worker_warn_stats = filter_warn_stats(self.displayStats)
+			self._worker_minion_warn_stats = filter_warn_stats(self.minionDisplayStats)
+		end
+		local main_env = self.calcsTab and self.calcsTab.mainEnv
+		if main_env then
+			if main_env.minion then
+				collect_actor_stat_warnings(lines, seen, self._worker_minion_warn_stats, main_env.minion)
+			end
+			if main_env.player then
+				collect_actor_stat_warnings(lines, seen, self._worker_warn_stats, main_env.player)
+			end
+		end
+		if self.InsertItemWarnings then self:InsertItemWarnings() end
+		if self.EstimatePlayerProgress then self:EstimatePlayerProgress() end
+	end
+	build_obj._worker_refresh_patched = true
+end
+
 function M.install_boot_hooks()
 	local orig_load_module = _G.LoadModule
 	if type(orig_load_module) ~= "function" then return end
@@ -71,14 +145,35 @@ function M.install_boot_hooks()
 		BuildQuery = function() end,
 	}
 	local empty_sections = {}
+	local empty_table = {}
+	local cached_display_stats = nil
 	local passive_tree_view_stub_installed = false
 	local poe_api_stub_installed = false
+	local breakdown_stub_installed = false
 
 	_G.LoadModule = function(name, ...)
 		if name == "Classes/CompareBuySimilar" then
 			return buy_similar_stub
 		elseif name == "Modules/CalcSections" then
 			return empty_sections
+		elseif name == "Data/Rares" or name == "Modules/BuildList" then
+			return empty_table
+		elseif name == "Modules/BuildSiteTools" then
+			_G.buildSites = { websiteList = {} }
+			return _G.buildSites
+		elseif name == "Modules/BuildDisplayStats" then
+			if not cached_display_stats then
+				cached_display_stats = orig_load_module(name, ...)
+			end
+			return cached_display_stats
+		elseif name == "Classes/CalcBreakdownControl" then
+			if not breakdown_stub_installed and common and common.classes and not common.classes["CalcBreakdownControl"] then
+				local cls = newClass("CalcBreakdownControl")
+				function cls:CalcBreakdownControl() return self end
+				function cls:SetBreakdownData() end
+				breakdown_stub_installed = true
+			end
+			return
 		elseif name == "Classes/PassiveTreeView" then
 			if not passive_tree_view_stub_installed and common and common.classes and not common.classes["PassiveTreeView"] then
 				local cls = newClass("PassiveTreeView")
@@ -129,6 +224,18 @@ function M.install_boot_hooks()
 					end
 				end
 				pt.BuildConnector = function() return {} end
+				if type(pt.PassiveTree) == "function" then
+					local orig_ctor = pt.PassiveTree
+					pt.PassiveTree = function(self, ...)
+						local ml = _G.modLib
+						local orig_fmt = ml and ml.formatMod
+						if orig_fmt then ml.formatMod = function() return "" end end
+						local ok, res = pcall(orig_ctor, self, ...)
+						if orig_fmt then ml.formatMod = orig_fmt end
+						if not ok then error(res, 0) end
+						return res
+					end
+				end
 				pt._worker_headless_patched = true
 			end
 		elseif name == "Classes/PassiveSpec" and common and common.classes and common.classes["PassiveSpec"] then
@@ -249,159 +356,6 @@ function M.build_headless_main_env(build, calcs, fulldps_mod, populate_cost_warn
 	return env
 end
 
-function M.node_affects_items_or_skills(node)
-	if not node then return true end
-	if node.id == 39935 or node.dn == "Necromantic Talisman" then return true end
-	if node.type == "Socket" or node.isJewelSocket or node.containJewelSocket or node.isBlighted then
-		return true
-	end
-	if node.grantedSkills and #node.grantedSkills > 0 then return true end
-	local ml = node.modList
-	if ml then
-		for i = 1, #ml do
-			local mn = ml[i] and ml[i].name
-			if type(mn) == "string" then
-				if ITEM_SENSITIVE_MODS[mn]
-					or mn:sub(1, 15) == "EffectOfBonuses"
-					or mn:find("Jewel", 1, true)
-					or mn:find("Socket", 1, true)
-					or mn:find("Rune", 1, true)
-					or mn:find("Radius", 1, true)
-				then
-					return true
-				end
-			end
-		end
-	end
-	return false
-end
-
-function M.can_use_item_accelerated_delta(override, entry, state_cache)
-	if not state_cache or not state_cache.item_accel_safe then return false end
-	if entry.rep_slot_name ~= nil or entry.toggle_flask ~= nil or entry.toggle_charm ~= nil
-		or entry.swap_gem ~= nil or entry.weapon_set ~= nil or entry.main_socket_group ~= nil
-		or entry.enemy_is_boss ~= nil or entry.extra_mods ~= nil
-	then
-		return false
-	end
-	if override.addNodes then
-		for node in pairs(override.addNodes) do
-			if type(node) == "table" and M.node_affects_items_or_skills(node) then return false end
-		end
-	end
-	if override.removeNodes then
-		for node in pairs(override.removeNodes) do
-			if type(node) == "table" and M.node_affects_items_or_skills(node) then return false end
-		end
-	end
-	return true
-end
-
-function M.new_state_cache(state_id)
-	return {
-		state_id = state_id,
-		base_player_db = nil,
-		base_enemy_db = nil,
-		base_minion_db = nil,
-		fast_env = nil,
-		fast_ws_envs = nil,
-		item_accel_safe = nil,
-		parsed_items = {},
-		parsed_items_count = 0,
-	}
-end
-
-local function env_disables_item_accel(env)
-	return (env.radiusJewelList and #env.radiusJewelList > 0)
-		or (env.modDB and (env.modDB:HasMod("LIST", nil, "ExtraJewelFunc") or env.modDB:HasMod("LIST", nil, "GrantedAscendancyNode")))
-		or env.talismanModList ~= nil
-end
-
-function M.ensure_state_dbs(cache, build, calcs)
-	if cache.base_player_db then return cache end
-	local env, c_player, c_enemy, c_minion = calcs.initEnv(build, "CALCULATOR", {})
-	M.preserve_accelerated_item_mods(env)
-	local unsafe = env_disables_item_accel(env)
-	local ws_envs = {}
-	if env.weaponSetEnvs then
-		for ws, wenv in pairs(env.weaponSetEnvs) do
-			M.preserve_accelerated_item_mods(wenv)
-			ws_envs[ws] = wenv
-			if env_disables_item_accel(wenv) then unsafe = true end
-		end
-	end
-	cache.base_player_db = c_player
-	cache.base_enemy_db = c_enemy
-	cache.base_minion_db = c_minion
-	cache.fast_env = env
-	cache.fast_ws_envs = ws_envs
-	cache.item_accel_safe = not unsafe
-	if GlobalCache and GlobalCache.cachedData and GlobalCache.cachedData.CALCULATOR then
-		wipeTable(GlobalCache.cachedData.CALCULATOR)
-	end
-	return cache
-end
-
-local function reset_reusable_env(env, override)
-	if not env then return end
-	if env.player then env.player.weaponData2 = nil end
-	env.itemWarnings = {}
-	env.explodeSources = {}
-	env.override = override
-end
-
-function M.init_delta_env(calcs, build, override, entry, state_cache)
-	if not (state_cache and entry.enemy_is_boss == nil and entry.extra_mods == nil) then
-		return calcs.initEnv(build, "CALCULATOR", override)
-	end
-	M.ensure_state_dbs(state_cache, build, calcs)
-	local c_player, c_enemy, c_minion = state_cache.base_player_db, state_cache.base_enemy_db, state_cache.base_minion_db
-	local use_item_accel = M.can_use_item_accelerated_delta(override, entry, state_cache)
-	local function make_spec_env(reusable_env, ov)
-		if reusable_env then
-			reset_reusable_env(reusable_env, ov)
-			return { cachedPlayerDB = c_player, cachedEnemyDB = c_enemy, cachedMinionDB = c_minion, env = reusable_env, accelerate = ITEM_FAST_ACCELERATE }
-		end
-		return { cachedPlayerDB = c_player, cachedEnemyDB = c_enemy, cachedMinionDB = c_minion }
-	end
-	local orig_init_env = calcs.initEnv
-	calcs.initEnv = function(b, m, ov, se)
-		if se == nil and ov and ov.skipWeaponSetContexts then
-			local ws_env = use_item_accel and state_cache.fast_ws_envs and state_cache.fast_ws_envs[ov.weaponSet] or nil
-			local res_env, rp, re, rm = orig_init_env(b, m, ov, make_spec_env(ws_env, ov))
-			if ws_env then state_cache.fast_ws_envs[ov.weaponSet] = res_env end
-			return res_env, rp, re, rm
-		end
-		return orig_init_env(b, m, ov, se)
-	end
-	local spec_env = make_spec_env(use_item_accel and state_cache.fast_env or nil, override)
-	local ok, env = pcall(orig_init_env, build, "CALCULATOR", override, spec_env)
-	calcs.initEnv = orig_init_env
-	if not ok then error(env, 0) end
-	if use_item_accel then state_cache.fast_env = env end
-	return env, c_player, c_enemy, c_minion
-end
-
-function M.get_or_parse_item(cache, raw_text)
-	if cache and cache.parsed_items[raw_text] ~= nil then
-		return cache.parsed_items[raw_text]
-	end
-	local item = new("Item"):Item(raw_text)
-	if not item or not item.base then return nil end
-	local is_radius_jewel = item.jewelRadiusIndex ~= nil
-		or (type(item.baseName) == "string"
-			and (item.baseName:find("Time%-Lost") ~= nil or item.baseName:find("Timeless Jewel") ~= nil))
-	if cache and not is_radius_jewel then
-		if cache.parsed_items_count >= 64 then
-			cache.parsed_items = {}
-			cache.parsed_items_count = 0
-		end
-		cache.parsed_items[raw_text] = item
-		cache.parsed_items_count = cache.parsed_items_count + 1
-	end
-	return item
-end
-
 function M.snapshot_item_warnings(main_env)
 	local iw = main_env and main_env.itemWarnings
 	if not iw then return nil end
@@ -441,5 +395,19 @@ function M.restore_item_warnings(snap, copy_into_env)
 	handle_field("socketLimitWarning", snap.had_sock, snap.sock_len)
 end
 
-M.ITEM_FAST_ACCELERATE = ITEM_FAST_ACCELERATE
+function M.new_state_cache(state_id, base_boss)
+	return worker_delta.new_state_cache(state_id, base_boss)
+end
+
+function M.ensure_tier(state_cache, boss_key, build, calcs)
+	return worker_delta.ensure_tier(state_cache, boss_key, build, calcs, M.preserve_accelerated_item_mods)
+end
+
+function M.init_delta_env(calcs, build, override, entry, state_cache, boss_key)
+	return worker_delta.init_delta_env(calcs, build, override, entry, state_cache, boss_key, M.preserve_accelerated_item_mods)
+end
+
+M.node_affects_items_or_skills = worker_delta.node_affects_items_or_skills
+M.get_or_parse_item = worker_delta.get_or_parse_item
+M.ITEM_FAST_ACCELERATE = worker_delta.ITEM_FAST_ACCELERATE
 return M

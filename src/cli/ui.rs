@@ -9,12 +9,10 @@ use clap::Args;
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::character::{
-    get_active_character, list_characters, load_character, set_active_character,
-};
+use crate::character::{get_active_character, set_active_character};
 use crate::config::WorkspacePaths;
 use crate::ui::{
-    AppState, CompanionRuntimeConfig, export_standalone_html, open_in_browser,
+    AppState, CompanionRuntimeConfig, export_standalone_html, open_in_browser, prewarm_ui_caches,
     probe_existing_ui_server, spawn_ui_server, start_companion_runtime, wait_for_shutdown_signal,
 };
 
@@ -184,26 +182,14 @@ pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<Ex
         let prewarm_active = active_character.clone();
         let prewarm_res = state.resources();
         tokio::task::spawn_blocking(move || {
-            let target = prewarm_active
-                .and_then(|slug| load_character(&prewarm_paths, &slug).ok())
-                .map(|prof| (prof.class, prof.ascendancy))
-                .or_else(|| {
-                    list_characters(&prewarm_paths, false)
-                        .ok()
-                        .and_then(|chars| chars.into_iter().next())
-                        .map(|summary| (summary.class, summary.ascendancy))
-                });
-            if let Some((class_name, asc_opt)) = target {
-                let _ = prewarm_res.geometry_cache.get_or_build_encoded(
-                    &prewarm_res.graph,
-                    &class_name,
-                    asc_opt.as_deref(),
-                );
-            }
+            prewarm_ui_caches(&prewarm_paths, &prewarm_res, prewarm_active);
         });
 
         if args.open {
-            launch_browser(&url, json_output);
+            let open_url = url.clone();
+            tokio::task::spawn_blocking(move || {
+                launch_browser(&open_url, json_output);
+            });
         }
 
         tokio::select! {

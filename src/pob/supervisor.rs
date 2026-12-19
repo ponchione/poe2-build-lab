@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ pub struct PobSupervisor {
     pending_boot: Option<JoinHandle<Result<PobWorker, WorkerError>>>,
     current_state_id: Option<u64>,
     last_base_xml: Option<String>,
-    cached_load: Option<(u64, LoadResult)>,
+    cached_load: Option<(u64, bool, Arc<LoadResult>)>,
     committed_mutations: Vec<MutateOp>,
     restart_count: u64,
 }
@@ -140,33 +141,64 @@ impl PobSupervisor {
     /// Returns the cached verified [`LoadResult`] if `xml` is already loaded cleanly with zero
     /// pending mutations; otherwise reloads via [`Self::load_xml`].
     pub fn ensure_loaded_xml(&mut self, xml: &str) -> Result<LoadResult, WorkerError> {
+        self.ensure_loaded_xml_inner(xml, true)
+            .map(|r| (*r).clone())
+    }
+
+    /// Ensures `xml` is loaded cleanly (reusing any clean cached load without cloning),
+    /// skipping full gem/item coverage collection when a reload is required.
+    pub fn ensure_loaded_xml_fast(&mut self, xml: &str) -> Result<Arc<LoadResult>, WorkerError> {
+        self.ensure_loaded_xml_inner(xml, false)
+    }
+
+    fn ensure_loaded_xml_inner(
+        &mut self,
+        xml: &str,
+        require_coverage: bool,
+    ) -> Result<Arc<LoadResult>, WorkerError> {
         if self.committed_mutations.is_empty()
             && self.worker.is_some()
             && self.current_state_id.is_some()
         {
             let xml_hash = hash_xml(xml);
-            if let Some((cached_hash, cached_result)) = &self.cached_load
+            if let Some((cached_hash, has_cov, cached_result)) = &self.cached_load
                 && *cached_hash == xml_hash
+                && (!require_coverage || *has_cov)
                 && self.last_base_xml.as_deref() == Some(xml)
             {
-                return Ok(cached_result.clone());
+                return Ok(Arc::clone(cached_result));
             }
         }
-        self.load_xml(xml)
+        self.load_xml_inner(xml, require_coverage)
     }
 
     /// Loads a build XML and fails with [`WorkerError::AppliedStateMismatch`] if PoB2 silently
     /// dropped passives, left generic attributes unassigned, failed to resolve gems, or failed
     /// to equip items (§6.2).
     pub fn load_xml(&mut self, xml: &str) -> Result<LoadResult, WorkerError> {
+        self.load_xml_inner(xml, true).map(|r| (*r).clone())
+    }
+
+    /// Loads a build XML without computing full gem/item coverage (still checking all
+    /// `APPLIED_STATE_MISMATCH` invariants).
+    pub fn load_xml_fast(&mut self, xml: &str) -> Result<Arc<LoadResult>, WorkerError> {
+        self.load_xml_inner(xml, false)
+    }
+
+    fn load_xml_inner(
+        &mut self,
+        xml: &str,
+        include_coverage: bool,
+    ) -> Result<Arc<LoadResult>, WorkerError> {
         self.cached_load = None;
         self.ensure_worker()?;
         let timeout = self.request_timeout;
+        let cov_opt = (!include_coverage).then_some(false);
         let load_res = self
             .worker
             .as_mut()
             .expect("worker ensured")
-            .load(xml, timeout);
+            .load_with_options(xml, cov_opt, timeout);
 
         match load_res {
             Ok(result) => {
@@ -205,8 +237,9 @@ impl PobSupervisor {
                 self.current_state_id = Some(result.state_id);
                 self.last_base_xml = Some(xml.to_string());
                 self.committed_mutations.clear();
-                self.cached_load = Some((hash_xml(xml), result.clone()));
-                Ok(result)
+                let arc = Arc::new(result);
+                self.cached_load = Some((hash_xml(xml), include_coverage, Arc::clone(&arc)));
+                Ok(arc)
             }
             Err(err) => Err(self.poison_and_recover(format!("load failed: {err}"))),
         }

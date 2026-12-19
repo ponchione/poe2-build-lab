@@ -58,7 +58,7 @@ pub(super) struct CachedOverviewCore {
 
 /// Thread-safe cache for expensive PoB2 overview computations, keyed by character file signatures.
 pub(super) struct OverviewCache {
-    entries: RwLock<HashMap<OverviewCacheKey, CachedOverviewCore>>,
+    entries: RwLock<HashMap<OverviewCacheKey, Arc<CachedOverviewCore>>>,
 }
 
 impl OverviewCache {
@@ -68,14 +68,14 @@ impl OverviewCache {
         }
     }
 
-    pub(super) fn get(&self, key: &OverviewCacheKey) -> Option<CachedOverviewCore> {
+    pub(super) fn get(&self, key: &OverviewCacheKey) -> Option<Arc<CachedOverviewCore>> {
         self.entries
             .read()
             .ok()
             .and_then(|guard| guard.get(key).cloned())
     }
 
-    pub(super) fn insert(&self, key: OverviewCacheKey, value: CachedOverviewCore) {
+    pub(super) fn insert(&self, key: OverviewCacheKey, value: Arc<CachedOverviewCore>) {
         if let Ok(mut guard) = self.entries.write() {
             guard.retain(|existing, _| {
                 !(existing.slug == key.slug
@@ -323,8 +323,8 @@ mod tests {
             slug: "beta".to_string(),
             ..key_a.clone()
         };
-        ov_cache.insert(key_a.clone(), dummy_overview_core(1000.0));
-        ov_cache.insert(key_b.clone(), dummy_overview_core(2000.0));
+        ov_cache.insert(key_a.clone(), Arc::new(dummy_overview_core(1000.0)));
+        ov_cache.insert(key_b.clone(), Arc::new(dummy_overview_core(2000.0)));
         assert_eq!(ov_cache.get(&key_a).unwrap().eval.headline.full_dps, 1000.0);
 
         fs::write(&live_path, "live").unwrap();
@@ -342,7 +342,7 @@ mod tests {
         assert!(has_sibling_milestone_override(&spec_path, "act3"));
         assert!(!has_sibling_milestone_override(&spec_path, "act6"));
 
-        ov_cache.insert(key_a_live.clone(), dummy_overview_core(1500.0));
+        ov_cache.insert(key_a_live.clone(), Arc::new(dummy_overview_core(1500.0)));
         assert_eq!(ov_cache.len(), 2);
         assert!(ov_cache.get(&key_a).is_none());
 

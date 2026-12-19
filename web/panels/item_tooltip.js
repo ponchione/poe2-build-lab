@@ -20,6 +20,8 @@ let tipPopoverHintChecked = false;
 let tipSupportsPopoverHint = false;
 let tipGlobalListenersInstalled = false;
 const tipOwnedTriggers = new WeakSet();
+const tipKeydownWiredContainers = new WeakSet();
+const tipActiveFallbackByContainer = new WeakMap();
 
 export function extractSlotRunesMap(rawRunes) {
   const bySlot = new Map();
@@ -128,10 +130,10 @@ export function parseDetailedPoeItem(raw, slotRunes = []) {
   };
 }
 
-export function renderPoeItemTooltipHtml(item, { slotLabel = '', slotRunes = [], hasCovIssue = false } = {}) {
-  const d = parseDetailedPoeItem(item?.raw || '', slotRunes);
+export function renderPoeItemTooltipHtml(item, { slotLabel = '', slotRunes = [], hasCovIssue = false, detailed = null, art: providedArt = undefined } = {}) {
+  const d = detailed || parseDetailedPoeItem(item?.raw || '', slotRunes);
   const rar = (d.rarity || 'Normal').toLowerCase();
-  const art = resolveItemArt({ title: d.title, baseName: d.baseName, rarity: d.rarity, raw: item?.raw });
+  const art = providedArt !== undefined ? providedArt : resolveItemArt({ title: d.title, baseName: d.baseName, rarity: d.rarity, raw: item?.raw });
 
   const propsHtml = d.properties.length
     ? `<div class="poe-tip-section poe-tip-props">${d.properties
@@ -296,7 +298,6 @@ export function wirePaperdollTooltips(container) {
     typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
 
   const triggers = Array.from(container.querySelectorAll('[interestfor]'));
-  let activeFallbackTip = null;
 
   const hideFallbackTip = (tip, trigger) => {
     if (!tip) return;
@@ -308,7 +309,7 @@ export function wirePaperdollTooltips(container) {
       tip.classList.remove('is-open');
       if (trigger) trigger.setAttribute('aria-expanded', 'false');
     }
-    if (activeFallbackTip === tip) activeFallbackTip = null;
+    if (tipActiveFallbackByContainer.get(container) === tip) tipActiveFallbackByContainer.delete(container);
   };
 
   for (const trigger of triggers) {
@@ -334,8 +335,9 @@ export function wirePaperdollTooltips(container) {
     };
     const openTip = () => {
       cancelClose();
-      if (activeFallbackTip && activeFallbackTip !== tip) {
-        hideFallbackTip(activeFallbackTip);
+      const prevTip = tipActiveFallbackByContainer.get(container);
+      if (prevTip && prevTip !== tip) {
+        hideFallbackTip(prevTip);
       }
       if (supportsNativePopover) {
         try {
@@ -345,7 +347,7 @@ export function wirePaperdollTooltips(container) {
         tip.classList.add('is-open');
         trigger.setAttribute('aria-expanded', 'true');
       }
-      activeFallbackTip = tip;
+      tipActiveFallbackByContainer.set(container, tip);
       positionTooltipNearAnchor(trigger, tip);
     };
     const scheduleClose = () => {
@@ -369,11 +371,11 @@ export function wirePaperdollTooltips(container) {
     tip.addEventListener('pointerleave', scheduleClose);
   }
 
-  if (!supportsNativePopover) {
+  if (!supportsNativePopover && !tipKeydownWiredContainers.has(container)) {
+    tipKeydownWiredContainers.add(container);
     container.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && activeFallbackTip) {
-        hideFallbackTip(activeFallbackTip);
-      }
+      const activeTip = tipActiveFallbackByContainer.get(container);
+      if (e.key === 'Escape' && activeTip) hideFallbackTip(activeTip);
     });
   }
 }

@@ -9,6 +9,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_core::Stream;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
@@ -18,11 +19,32 @@ use crate::character::{
 };
 
 use super::api::{ApiError, AppState, lock_ready_supervisor};
-use super::companion::{
-    CompanionSseEvent, CompanionState, CompanionStatus, SnapshotClipboardRequest,
-    UpdateCompanionRequest,
-};
+use super::companion::{CompanionSseEvent, CompanionState, CompanionStatus};
 use super::upstream::{UpstreamStatus, trigger_upstream_apply, trigger_upstream_check};
+
+/// Request payload for `POST /api/companion`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateCompanionRequest {
+    #[serde(default)]
+    pub watch_enabled: Option<bool>,
+    #[serde(default)]
+    pub auto_install_build: Option<bool>,
+    #[serde(default)]
+    pub client_log_enabled: Option<bool>,
+    #[serde(default)]
+    pub clear_pending_share_code: Option<bool>,
+    #[serde(default)]
+    pub clear_pending_death: Option<bool>,
+}
+
+/// Request payload for `POST /api/characters/{slug}/snapshot-clipboard`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SnapshotClipboardRequest {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
 
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
@@ -207,6 +229,7 @@ pub async fn post_snapshot_clipboard(
 
         let saved = {
             let mut sup = lock_ready_supervisor(&state_cloned)?;
+            let _guard = state_cloned.builds_gate.begin_internal_write();
             save_snapshot_with_supervisor(&state_cloned.paths, &mut sup, &opts)
                 .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
         };

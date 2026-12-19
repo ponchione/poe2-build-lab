@@ -95,7 +95,7 @@ export function mountSkillsGearPanel(container, {
   let gearWeaponSet = 1;
 
   onGameAssetsReady(() => {
-    if (currentOverview) render();
+    if (currentOverview && !container?.hidden) render();
   });
 
   function render() {

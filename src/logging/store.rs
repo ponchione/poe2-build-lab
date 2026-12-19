@@ -3,12 +3,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 pub const DEFAULT_RING_CAPACITY: usize = 500;
+const LOG_WRITER_QUEUE_CAPACITY: usize = 2048;
 
 /// One structured application log record stored in the ring buffer and JSONL log file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +56,85 @@ pub struct LogDiagnosticsSummary {
     pub recent_errors: Vec<LogEntry>,
 }
 
+enum LogWriteMsg {
+    Entry(LogEntry),
+    Flush(mpsc::Sender<()>),
+    Shutdown,
+}
+
+struct AsyncLogWriter {
+    tx: Option<SyncSender<LogWriteMsg>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AsyncLogWriter {
+    fn spawn(path: PathBuf, max_bytes: u64) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<LogWriteMsg>(LOG_WRITER_QUEUE_CAPACITY);
+        let handle = thread::Builder::new()
+            .name("poe2lab-log-writer".to_string())
+            .spawn(move || {
+                let (mut writer, mut bytes_written) =
+                    open_log_file(&path).map_or((None, 0), |(file, size)| (Some(file), size));
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        LogWriteMsg::Entry(entry) => {
+                            write_jsonl_line(
+                                &path,
+                                max_bytes,
+                                &mut writer,
+                                &mut bytes_written,
+                                &entry,
+                            );
+                        }
+                        LogWriteMsg::Flush(ack) => {
+                            if let Some(w) = writer.as_mut() {
+                                let _ = w.flush();
+                            }
+                            let _ = ack.send(());
+                        }
+                        LogWriteMsg::Shutdown => {
+                            if let Some(w) = writer.as_mut() {
+                                let _ = w.flush();
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: handle.as_ref().map(|_| tx),
+            handle,
+        }
+    }
+
+    fn enqueue(&self, entry: LogEntry, flush_sync: bool) {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        if flush_sync {
+            let _ = tx.send(LogWriteMsg::Entry(entry));
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if tx.send(LogWriteMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        } else {
+            let _ = tx.try_send(LogWriteMsg::Entry(entry));
+        }
+    }
+}
+
+impl Drop for AsyncLogWriter {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(LogWriteMsg::Shutdown);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct LogStoreInner {
     next_seq: u64,
     total_events: u64,
@@ -60,8 +142,6 @@ struct LogStoreInner {
     error_count: u64,
     client_error_count: u64,
     ring: VecDeque<LogEntry>,
-    writer: Option<File>,
-    bytes_written: u64,
 }
 
 /// Thread-safe in-memory ring buffer paired with an append-only size-rotating JSONL sink.
@@ -72,9 +152,9 @@ pub struct LogStore {
     started_at: String,
     started_instant: Instant,
     log_file: Option<PathBuf>,
-    max_file_bytes: u64,
     ring_capacity: usize,
     inner: Mutex<LogStoreInner>,
+    writer: Option<AsyncLogWriter>,
 }
 
 impl LogStore {
@@ -97,10 +177,10 @@ impl LogStore {
         let now_ms = unix_millis();
         let session_id = format!("s-{now_ms}-{:04x}", pid & 0xffff);
         let started_at = format_utc_millis(now_ms);
-        let (writer, bytes_written) = log_file
-            .as_deref()
-            .and_then(open_log_file)
-            .map_or((None, 0), |(file, size)| (Some(file), size));
+        let max_bytes = max_file_bytes.max(1024);
+        let writer = log_file
+            .clone()
+            .map(|path| AsyncLogWriter::spawn(path, max_bytes));
 
         Self {
             session_id,
@@ -109,7 +189,6 @@ impl LogStore {
             started_at,
             started_instant: Instant::now(),
             log_file,
-            max_file_bytes: max_file_bytes.max(1024),
             ring_capacity: ring_capacity.max(16),
             inner: Mutex::new(LogStoreInner {
                 next_seq: 0,
@@ -118,9 +197,8 @@ impl LogStore {
                 error_count: 0,
                 client_error_count: 0,
                 ring: VecDeque::with_capacity(ring_capacity.clamp(16, 2048)),
-                writer,
-                bytes_written,
             }),
+            writer,
         }
     }
 
@@ -171,9 +249,10 @@ impl LogStore {
             guard.ring.pop_front();
         }
         guard.ring.push_back(entry.clone());
+        drop(guard);
 
-        if let Some(path) = self.log_file.as_deref() {
-            write_jsonl_line(path, self.max_file_bytes, &mut guard, &entry);
+        if let Some(writer) = self.writer.as_ref() {
+            writer.enqueue(entry.clone(), level_upper == "ERROR");
         }
 
         entry
@@ -293,37 +372,42 @@ fn open_log_file(path: &Path) -> Option<(File, u64)> {
     Some((file, size))
 }
 
-fn write_jsonl_line(path: &Path, max_bytes: u64, inner: &mut LogStoreInner, entry: &LogEntry) {
+fn write_jsonl_line(
+    path: &Path,
+    max_bytes: u64,
+    writer_slot: &mut Option<File>,
+    bytes_written: &mut u64,
+    entry: &LogEntry,
+) {
     let Ok(mut line) = serde_json::to_string(entry) else {
         return;
     };
     line.push('\n');
     let line_len = line.len() as u64;
 
-    if inner.writer.is_none()
+    if writer_slot.is_none()
         && let Some((file, size)) = open_log_file(path)
     {
-        inner.writer = Some(file);
-        inner.bytes_written = size;
+        *writer_slot = Some(file);
+        *bytes_written = size;
     }
 
-    if inner.bytes_written > 0 && inner.bytes_written.saturating_add(line_len) > max_bytes {
-        inner.writer.take();
+    if *bytes_written > 0 && bytes_written.saturating_add(line_len) > max_bytes {
+        writer_slot.take();
         let mut rotated = path.as_os_str().to_os_string();
         rotated.push(".1");
         let _ = fs::rename(path, PathBuf::from(rotated));
         if let Some((file, size)) = open_log_file(path) {
-            inner.writer = Some(file);
-            inner.bytes_written = size;
+            *writer_slot = Some(file);
+            *bytes_written = size;
         }
     }
 
-    if let Some(writer) = inner.writer.as_mut() {
+    if let Some(writer) = writer_slot.as_mut() {
         if writer.write_all(line.as_bytes()).is_ok() {
-            let _ = writer.flush();
-            inner.bytes_written = inner.bytes_written.saturating_add(line_len);
+            *bytes_written = bytes_written.saturating_add(line_len);
         } else {
-            inner.writer.take();
+            writer_slot.take();
         }
     }
 }

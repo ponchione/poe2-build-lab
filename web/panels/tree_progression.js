@@ -117,9 +117,23 @@ export function createTreeProgressionController({
     if (nextScrollEl && prevScrollTop > 0) nextScrollEl.scrollTop = prevScrollTop;
   }
 
+  let scrubRafId = null;
+  let pendingScrubHost = null;
+
   function renderAll({ renderPanel = true } = {}) {
     renderHost(drawerMount, 'drawer', 1);
-    if (renderPanel) renderHost(panelMount, 'panel', 2);
+    if (renderPanel && !panelMount?.hidden) renderHost(panelMount, 'panel', 2);
+  }
+
+  function patchSelectedRowClass(host, nid) {
+    if (!host?.querySelectorAll) return false;
+    const prev = host.querySelectorAll('.tp-step-row.is-selected');
+    prev.forEach((el) => el.classList.remove('is-selected'));
+    if (nid == null) return true;
+    const targets = host.querySelectorAll(`[data-tp-focus-node="${nid}"]`);
+    if (targets.length === 0) return false;
+    targets.forEach((btn) => btn.closest?.('.tp-step-row')?.classList?.add('is-selected'));
+    return true;
   }
 
   function stepBy(delta) {
@@ -207,9 +221,23 @@ export function createTreeProgressionController({
         'aria-valuetext',
         step ? `Step ${val} of ${total}, ${step.source_label}, ${step.name}` : `Step 0 of ${total}, Class Start`
       );
-      emitOverlay();
-      if (host === drawerMount) renderHost(panelMount, 'panel', 2);
-      else renderHost(drawerMount, 'drawer', 1);
+      pendingScrubHost = host;
+      const flushScrub = () => {
+        scrubRafId = null;
+        const src = pendingScrubHost;
+        pendingScrubHost = null;
+        emitOverlay();
+        if (src === drawerMount) {
+          if (!panelMount?.hidden) renderHost(panelMount, 'panel', 2);
+        } else {
+          renderHost(drawerMount, 'drawer', 1);
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        if (scrubRafId === null) scrubRafId = requestAnimationFrame(flushScrub);
+      } else {
+        flushScrub();
+      }
     });
 
     host.addEventListener('click', (e) => {
@@ -258,7 +286,7 @@ export function createTreeProgressionController({
   bindHostEvents(panelMount);
 
   return {
-    update(overview, geometry, { renderPanel = true } = {}) {
+    update(overview, geometry, { renderPanel = true, emit = true } = {}) {
       const nextSlug = overview?.character?.slug || null;
       if (nextSlug !== state.slug) {
         state.slug = nextSlug;
@@ -275,7 +303,7 @@ export function createTreeProgressionController({
         const maxSteps = state.progression?.steps?.length || 0;
         if (state.scrubStepIndex > maxSteps) state.scrubStepIndex = null;
       }
-      emitOverlay();
+      if (emit) emitOverlay();
       onDrawerToggle?.(state.drawerOpen);
       renderAll({ renderPanel });
     },
@@ -289,10 +317,20 @@ export function createTreeProgressionController({
       if (nid === state.selectedNodeId) return;
       state.selectedNodeId = nid;
       const step = nid != null ? state.stepByNodeId.get(nid) : null;
+      let openedNewCluster = false;
       if (step) {
-        state.openClusters.add(`${step.milestone}:${step.pool}:${step.cluster_name || 'Passive Path'}`);
+        const key = `${step.milestone}:${step.pool}:${step.cluster_name || 'Passive Path'}`;
+        if (!state.openClusters.has(key)) {
+          state.openClusters.add(key);
+          openedNewCluster = true;
+        }
       }
-      renderAll();
+      if (openedNewCluster) {
+        renderAll();
+      } else {
+        if (state.drawerOpen && !patchSelectedRowClass(drawerMount, nid)) renderHost(drawerMount, 'drawer', 1);
+        if (!panelMount?.hidden && !patchSelectedRowClass(panelMount, nid)) renderHost(panelMount, 'panel', 2);
+      }
     },
     clearScrub,
     stepBy,

@@ -1,15 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tracing::warn;
 
 use crate::buildspec::{BuildSpec, LoadedBuildSpec};
 use crate::character::{character_dir, diff_passive_trees};
-use crate::config::WorkspacePaths;
-use crate::copilot::{
-    DeathLogEntry, LootEvalRecord, default_death_log_path, load_loot_evals, read_death_entries,
-};
 use crate::eval::{EvalOptions, evaluate_loaded_with_supervisor};
 use crate::guardrails::{
     AuditContext, AuditOptions, AuditResources, audit_spec_with_eval_and_context,
@@ -23,7 +20,10 @@ use super::api_cache::{CachedOverviewCore, OverviewCacheKey};
 use super::api_milestone::{
     build_staged_milestones_sync, resolve_ui_milestone_spec, split_set0_and_ascendancy,
 };
-use super::api_pool::{build_headline_stats, file_sig, sibling_overrides_sig, strip_braces_prefix};
+use super::api_pool::{
+    build_headline_stats, file_sig, read_recent_copilot_logs, sibling_overrides_sig,
+    strip_braces_prefix,
+};
 use super::{
     ApiError, AppState, LiveTreeDiffResponse, LoadedGameResources, OverviewEvalBlock,
     OverviewResponse, OverviewTreeState, TreeStateAttributeChoices, lock_ready_supervisor,
@@ -31,17 +31,6 @@ use super::{
 };
 use crate::ui::skill_roadmap::build_skill_roadmap_sync;
 use crate::ui::tree_progression::{build_tree_progression_sync, resolve_set0_leveling_order};
-
-fn read_recent_copilot_logs(
-    paths: &WorkspacePaths,
-    clean_slug: &str,
-) -> Result<(Vec<DeathLogEntry>, Vec<LootEvalRecord>)> {
-    let mut deaths = read_death_entries(&default_death_log_path(paths, clean_slug)?)?;
-    deaths.reverse();
-    let mut loot_evals = load_loot_evals(paths, clean_slug)?;
-    loot_evals.reverse();
-    Ok((deaths, loot_evals))
-}
 
 pub fn compute_overview_sync(
     state: &AppState,
@@ -75,20 +64,21 @@ pub fn compute_overview_sync(
     };
 
     if let Some(cached) = state.overview_cache.get(&cache_key) {
-        let (deaths, loot_evals) = read_recent_copilot_logs(&state.paths, &clean_slug)?;
+        let (deaths, loot_evals) =
+            read_recent_copilot_logs(&state.paths, &state.copilot_logs_cache, &clean_slug)?;
         return Ok(OverviewResponse {
             character: profile,
             spec_source: norm_source,
             milestone: effective_milestone,
-            milestone_source: cached.milestone_source,
-            spec: cached.spec,
-            tree_state: cached.tree_state,
-            live_tree_diff: cached.live_tree_diff,
-            staged_milestones: cached.staged_milestones,
-            skill_roadmap: cached.skill_roadmap,
-            tree_progression: cached.tree_progression,
-            eval: cached.eval,
-            audit: cached.audit,
+            milestone_source: cached.milestone_source.clone(),
+            spec: cached.spec.clone(),
+            tree_state: cached.tree_state.clone(),
+            live_tree_diff: cached.live_tree_diff.clone(),
+            staged_milestones: cached.staged_milestones.clone(),
+            skill_roadmap: cached.skill_roadmap.clone(),
+            tree_progression: cached.tree_progression.clone(),
+            eval: cached.eval.clone(),
+            audit: cached.audit.clone(),
             deaths,
             loot_evals,
         });
@@ -237,7 +227,7 @@ pub fn compute_overview_sync(
         warnings: eval_warnings,
     };
 
-    let core = CachedOverviewCore {
+    let core = Arc::new(CachedOverviewCore {
         milestone_source: resolved.source,
         spec,
         tree_state,
@@ -247,24 +237,25 @@ pub fn compute_overview_sync(
         tree_progression,
         eval,
         audit: audit_report,
-    };
-    state.overview_cache.insert(cache_key, core.clone());
+    });
+    state.overview_cache.insert(cache_key, Arc::clone(&core));
 
-    let (deaths, loot_evals) = read_recent_copilot_logs(&state.paths, &clean_slug)?;
+    let (deaths, loot_evals) =
+        read_recent_copilot_logs(&state.paths, &state.copilot_logs_cache, &clean_slug)?;
 
     Ok(OverviewResponse {
         character: profile,
         spec_source: norm_source,
         milestone: effective_milestone,
-        milestone_source: core.milestone_source,
-        spec: core.spec,
-        tree_state: core.tree_state,
-        live_tree_diff: core.live_tree_diff,
-        staged_milestones: core.staged_milestones,
-        skill_roadmap: core.skill_roadmap,
-        tree_progression: core.tree_progression,
-        eval: core.eval,
-        audit: core.audit,
+        milestone_source: core.milestone_source.clone(),
+        spec: core.spec.clone(),
+        tree_state: core.tree_state.clone(),
+        live_tree_diff: core.live_tree_diff.clone(),
+        staged_milestones: core.staged_milestones.clone(),
+        skill_roadmap: core.skill_roadmap.clone(),
+        tree_progression: core.tree_progression.clone(),
+        eval: core.eval.clone(),
+        audit: core.audit.clone(),
         deaths,
         loot_evals,
     })
@@ -308,6 +299,7 @@ fn build_overview_tree_state(
     let asc_opt =
         (!spec.character.ascendancy.is_empty()).then_some(spec.character.ascendancy.as_str());
 
+    let mut anoint_names: Vec<&str> = Vec::new();
     for item in &spec.items {
         if item.slot.is_none() && !socketed_jewel_keys.contains(item.key.as_str()) {
             continue;
@@ -324,18 +316,46 @@ fn build_overview_tree_state(
                     .trim_end_matches("(implicit)")
                     .trim_end_matches("(crafted)")
                     .trim();
-                for (&nid, base_node) in graph.nodes() {
-                    let resolved = graph
-                        .resolve_node_ref(nid, Some(&spec.character.class), asc_opt)
-                        .unwrap_or(base_node);
-                    if resolved.is_notable
-                        && (resolved.name.eq_ignore_ascii_case(clean_name)
-                            || clean_skilltree_stat_text(&resolved.name)
-                                .eq_ignore_ascii_case(clean_name))
-                    {
-                        anointed_set.insert(nid);
-                    }
+                if !clean_name.is_empty() {
+                    anoint_names.push(clean_name);
                 }
+            }
+        }
+    }
+    if !anoint_names.is_empty() {
+        let cls_ov = graph
+            .class(&spec.character.class)
+            .map(|c| &c.override_pairs);
+        let asc_ov = asc_opt
+            .and_then(|a| graph.ascendancy(a))
+            .map(|a| &a.override_pairs);
+        for (&nid, base_node) in graph.nodes() {
+            let has_ov = cls_ov.is_some_and(|m| m.contains_key(&nid))
+                || asc_ov.is_some_and(|m| m.contains_key(&nid));
+            if !base_node.is_notable && !has_ov {
+                continue;
+            }
+            let resolved = if has_ov {
+                graph
+                    .resolve_node_ref(nid, Some(&spec.character.class), asc_opt)
+                    .unwrap_or(base_node)
+            } else {
+                base_node
+            };
+            if !resolved.is_notable {
+                continue;
+            }
+            let cleaned_opt = resolved
+                .name
+                .contains('[')
+                .then(|| clean_skilltree_stat_text(&resolved.name));
+            if anoint_names.iter().any(|target| {
+                resolved.name.eq_ignore_ascii_case(target)
+                    || cleaned_opt
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(target))
+            }) {
+                anointed_set.insert(nid);
             }
         }
     }

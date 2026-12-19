@@ -280,7 +280,12 @@ pub(super) fn evaluate_single_mechanic(
     let mut candidates: Vec<CandidateRecord> = Vec::new();
 
     for (kind, id, name, scope, json_str, mat_cov) in raw_rows {
-        if let Some(af) = eval_params.act_filter
+        let cached = extract_cache
+            .get(kind.as_str())
+            .and_then(|by_id| by_id.get(id.as_str()))
+            .is_some_and(|by_scope| by_scope.contains_key(scope.as_str()));
+        if !cached
+            && let Some(af) = eval_params.act_filter
             && !af.allows_entity_str(&kind, &json_str, eval_params.base_levels)
         {
             continue;
@@ -306,10 +311,6 @@ pub(super) fn evaluate_single_mechanic(
             continue;
         }
 
-        let cached = extract_cache
-            .get(kind.as_str())
-            .and_then(|by_id| by_id.get(id.as_str()))
-            .is_some_and(|by_scope| by_scope.contains_key(scope.as_str()));
         if !cached {
             let raw_json: LeanEntityJson = serde_json::from_str(&json_str)
                 .with_context(|| format!("invalid JSON payload for {kind}:{id}:{scope}"))?;

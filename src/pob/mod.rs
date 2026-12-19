@@ -311,7 +311,23 @@ impl PobWorker {
     }
 
     pub fn load(&mut self, xml: &str, timeout: Duration) -> Result<LoadResult, WorkerError> {
-        self.call_typed("load", &LoadParams { xml }, timeout)
+        self.load_with_options(xml, None, timeout)
+    }
+
+    pub fn load_with_options(
+        &mut self,
+        xml: &str,
+        include_coverage: Option<bool>,
+        timeout: Duration,
+    ) -> Result<LoadResult, WorkerError> {
+        self.call_typed(
+            "load",
+            &LoadParams {
+                xml,
+                include_coverage,
+            },
+            timeout,
+        )
     }
 
     pub fn eval(

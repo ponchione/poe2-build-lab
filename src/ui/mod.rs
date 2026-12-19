@@ -8,10 +8,12 @@ pub mod diagnostics;
 pub mod export_html;
 pub mod game_assets_offline;
 pub mod geometry;
+pub mod hot_reload;
 pub mod open_browser;
 pub mod server;
 pub mod skill_roadmap;
 mod skill_roadmap_acts;
+mod skill_roadmap_index;
 mod skill_roadmap_meta;
 mod skill_roadmap_stage;
 pub mod tree_assets;
@@ -40,6 +42,7 @@ pub use geometry::{
     GeometryEdge, GeometryNode, GeometryVariantEffect, TreeBounds, TreeGeometryCache,
     TreeGeometryResponse,
 };
+pub use hot_reload::{HotReloadEvent, prewarm_ui_caches};
 pub use open_browser::open_in_browser;
 pub use server::{
     UiServerHandle, build_ui_router, probe_existing_ui_server, spawn_ui_server,

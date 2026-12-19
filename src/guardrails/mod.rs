@@ -1,5 +1,5 @@
 mod ailment_match;
-mod db_cache;
+pub(crate) mod db_cache;
 pub mod json_f64;
 mod milestone_prefix;
 pub mod milestone_staging;

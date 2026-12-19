@@ -16,7 +16,8 @@ use tokio::net::TcpListener;
 pub(crate) mod http_cache;
 
 use self::http_cache::{
-    TreeAssetsState, gzip_response_middleware, serve_game_asset, serve_tree_asset, serve_web_static,
+    WebStaticCache, api_no_cache_middleware, gzip_response_middleware, serve_game_asset,
+    serve_tree_asset, serve_web_static,
 };
 use super::api::{
     AppState, get_characters, get_health, get_overview, get_search, get_synergy, get_tree_geometry,
@@ -30,6 +31,7 @@ use super::companion_routes::{
     post_snapshot_clipboard, post_upstream_apply, post_upstream_check,
 };
 use super::diagnostics::{get_diagnostics, get_logs, http_logging_middleware, post_client_log};
+use super::hot_reload::start_hot_reload_watcher;
 
 /// Handle to a running loopback `poe2lab ui` HTTP server (`127.0.0.1:<port>`).
 pub struct UiServerHandle {
@@ -95,20 +97,23 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         )
         .route("/search", get(get_search))
         .route("/synergy", get(get_synergy))
-        .fallback(api_not_found);
+        .fallback(api_not_found)
+        .layer(middleware::from_fn(api_no_cache_middleware));
 
     let tree_assets_router = Router::new()
         .fallback(get(serve_tree_asset))
         .with_state(Arc::clone(&state.tree_assets));
-    let game_assets_state = Arc::new(TreeAssetsState::new(
-        crate::ingest::default_game_assets_dir(&state.paths),
-    ));
     let game_assets_router = Router::new()
         .fallback(get(serve_game_asset))
-        .with_state(game_assets_state);
+        .with_state(Arc::clone(&state.game_assets));
+    let web_cache = if state.web_cache.dir == web_dir {
+        Arc::clone(&state.web_cache)
+    } else {
+        Arc::new(WebStaticCache::new(web_dir))
+    };
     let static_router = Router::new()
         .fallback(get(serve_web_static))
-        .with_state(Arc::new(web_dir));
+        .with_state(web_cache);
 
     Router::new()
         .nest("/api", api_router)
@@ -154,6 +159,7 @@ pub async fn spawn_ui_server(state: Arc<AppState>, port: u16) -> Result<UiServer
 
     let companion = Arc::clone(&state.companion);
     let mut shutdown_rx = companion.subscribe_shutdown();
+    start_hot_reload_watcher(Arc::clone(&state));
     let app = build_ui_router(state, web_dir);
 
     let task = tokio::spawn(async move {
@@ -257,7 +263,8 @@ pub async fn wait_for_shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::http_cache::{
-        TreeAssetsState, gzip_response_middleware, serve_tree_asset, serve_web_static,
+        TreeAssetsState, WebStaticCache, gzip_response_middleware, serve_tree_asset,
+        serve_web_static,
     };
     use super::*;
     use flate2::read::GzDecoder;
@@ -328,7 +335,7 @@ mod tests {
             .fallback_service(
                 Router::new()
                     .fallback(get(serve_web_static))
-                    .with_state(Arc::new(web_dir)),
+                    .with_state(Arc::new(WebStaticCache::new(web_dir.clone()))),
             )
             .layer(middleware::from_fn(gzip_response_middleware));
 
@@ -411,6 +418,22 @@ mod tests {
             raw_get(addr, "/tiny.js", &[("Accept-Encoding", "gzip")]).await;
         assert_eq!(st_tiny, 200);
         assert!(!hdrs_tiny.contains_key("content-encoding"));
+
+        let updated_js = format!("export const data = '{}';\n", "y".repeat(1200));
+        std::fs::write(web_dir.join("app.js"), &updated_js).unwrap();
+        let (st_js2, hdrs_js2, body_js2) = raw_get(
+            addr,
+            "/app.js",
+            &[("Accept-Encoding", "gzip"), ("If-None-Match", &js_etag)],
+        )
+        .await;
+        assert_eq!(st_js2, 200);
+        assert_ne!(hdrs_js2["etag"], js_etag);
+        let mut js_decoded2 = String::new();
+        GzDecoder::new(&body_js2[..])
+            .read_to_string(&mut js_decoded2)
+            .unwrap();
+        assert_eq!(js_decoded2, updated_js);
 
         let (st_trav, _, _) = raw_get(addr, "/tree-assets/..%2Fweb/app.js", &[]).await;
         assert_eq!(st_trav, 404);

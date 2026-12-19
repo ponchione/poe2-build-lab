@@ -315,6 +315,9 @@ function M.calc_full_dps_fast(build, calcs, override, base_env, cached_player_db
 					local sk_override = copyTable(override or {}, true)
 					sk_override.weaponSet = ws
 					sk_override.mainSocketGroup = isValueInArray(build.skillsTab.socketGroupList, source_skill.socketGroup)
+					if not base_env.weaponSetEnvs then
+						sk_override.skipWeaponSetContexts = true
+					end
 					set_env = calcs.initEnv(build, "CALCULATOR", sk_override, {
 						cachedPlayerDB = cached_player_db,
 						cachedEnemyDB = cached_enemy_db,

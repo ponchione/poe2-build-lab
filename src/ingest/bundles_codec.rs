@@ -185,6 +185,97 @@ pub(super) fn decompress_bundle_range(path: &Path, offset: u32, size: u32) -> Re
     Ok(slice_buf)
 }
 
+pub(super) fn decompress_bundle_ranges(
+    path: &Path,
+    ranges: &[(u32, u32)],
+) -> Result<Vec<Result<Vec<u8>>>> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut file =
+        File::open(path).with_context(|| format!("failed to open bundle {}", path.display()))?;
+    let hdr = read_bundle_header_from_file(&mut file)?;
+    let chunk_sz = u64::from(hdr.chunk_size);
+    let mut chunk_offsets = Vec::with_capacity(hdr.chunk_sizes.len());
+    let mut acc = hdr.data_start;
+    for &sz in &hdr.chunk_sizes {
+        chunk_offsets.push(acc);
+        acc += u64::from(sz);
+    }
+
+    let mut extractor = Extractor::new();
+    let mut comp_buf = Vec::new();
+    let mut uncomp_buf = vec![0u8; hdr.chunk_size as usize];
+    let mut cached_chunk: Option<(usize, usize)> = None;
+    let mut file_pos: Option<u64> = None;
+    let mut out = Vec::with_capacity(ranges.len());
+
+    for &(offset, size) in ranges {
+        if size == 0 {
+            out.push(Ok(Vec::new()));
+            continue;
+        }
+        let start = u64::from(offset);
+        let end = start + u64::from(size);
+        if end > hdr.uncompressed_size {
+            out.push(Err(anyhow::anyhow!(
+                "requested range {start}..{end} exceeds bundle uncompressed size {}",
+                hdr.uncompressed_size
+            )));
+            continue;
+        }
+        let first_chunk = (start / chunk_sz) as usize;
+        let last_chunk = ((end - 1) / chunk_sz) as usize;
+        let mut slice_buf = Vec::with_capacity(size as usize);
+        let mut entry_err: Option<anyhow::Error> = None;
+
+        for chunk_idx in first_chunk..=last_chunk {
+            let chunk_start = (chunk_idx as u64) * chunk_sz;
+            let chunk_uncomp = match cached_chunk {
+                Some((idx, len)) if idx == chunk_idx => len,
+                _ => {
+                    let target_pos = chunk_offsets[chunk_idx];
+                    if file_pos != Some(target_pos)
+                        && let Err(e) = file.seek(SeekFrom::Start(target_pos))
+                    {
+                        entry_err = Some(e.into());
+                        break;
+                    }
+                    let comp_len = hdr.chunk_sizes[chunk_idx] as usize;
+                    comp_buf.resize(comp_len, 0);
+                    if let Err(e) = file.read_exact(&mut comp_buf) {
+                        file_pos = None;
+                        entry_err = Some(e.into());
+                        break;
+                    }
+                    file_pos = Some(target_pos + comp_len as u64);
+                    let len = (hdr.uncompressed_size - chunk_start).min(chunk_sz) as usize;
+                    if let Err(e) =
+                        decompress_chunk(&mut extractor, &comp_buf, &mut uncomp_buf[..len])
+                    {
+                        cached_chunk = None;
+                        entry_err = Some(e);
+                        break;
+                    }
+                    cached_chunk = Some((chunk_idx, len));
+                    len
+                }
+            };
+            let lo = start.saturating_sub(chunk_start) as usize;
+            let hi = (end - chunk_start).min(chunk_uncomp as u64) as usize;
+            slice_buf.extend_from_slice(&uncomp_buf[lo..hi]);
+        }
+
+        if let Some(err) = entry_err {
+            out.push(Err(err));
+        } else {
+            out.push(Ok(slice_buf));
+        }
+    }
+
+    Ok(out)
+}
+
 fn fnv1a_64_bytes(data: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in data {

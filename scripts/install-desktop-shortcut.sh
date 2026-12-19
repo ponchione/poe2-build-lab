@@ -56,9 +56,9 @@ escape_ps_single() {
 
 launcher_script="${repo_dir}/scripts/play-companion.sh"
 if [[ -n "$distro" ]]; then
-    wsl_args="-d ${distro} -- ${launcher_script}"
+    wsl_args="-d ${distro} -- ${launcher_script} --release"
 else
-    wsl_args="-- ${launcher_script}"
+    wsl_args="-- ${launcher_script} --release"
 fi
 
 ps_args="$(escape_ps_single "$wsl_args")"

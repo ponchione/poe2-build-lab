@@ -92,6 +92,7 @@ pub fn auto_log_companion_death(
             guardrails: Some(&res.guardrails),
         };
         let mut sup = lock_ready_supervisor(state)?;
+        let _guard = state.builds_gate.begin_internal_write();
         record_auto_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
     };
@@ -238,6 +239,7 @@ fn patch_death_log_sync(
             guardrails: Some(&res.guardrails),
         };
         let mut sup = lock_ready_supervisor(state)?;
+        let _guard = state.builds_gate.begin_internal_write();
         update_death_entry_with_resources(
             &state.paths,
             Some(&mut sup),

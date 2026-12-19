@@ -137,7 +137,7 @@ function renderPaperdollSlotHtml({
         <span class="pd-slot-caption" aria-hidden="true">${escapeHtml(displayName)}</span>
       </button>
       <div id="${escapeHtml(tipId)}" popover="hint" class="gear-tip-popover">
-        ${renderPoeItemTooltipHtml(item, { slotLabel, slotRunes, hasCovIssue })}
+        ${renderPoeItemTooltipHtml(item, { slotLabel, slotRunes, hasCovIssue, detailed, art })}
       </div>
     </div>
   `;

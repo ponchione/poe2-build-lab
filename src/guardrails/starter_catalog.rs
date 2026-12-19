@@ -1,13 +1,11 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
 use serde::Deserialize;
 
-use crate::db::IndexDb;
+use crate::db::{DbCacheKey, IndexDb};
 
 #[derive(Debug, Clone)]
 pub(crate) struct DbBaseEntry {
@@ -59,13 +57,6 @@ pub(crate) struct StarterGearCatalog {
     pub(crate) mods_by_group: HashMap<String, Vec<DbModEntry>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DbCacheKey {
-    path: String,
-    file_len: u64,
-    mtime_nanos: u128,
-}
-
 type CachedCatalogEntry = (DbCacheKey, Arc<StarterGearCatalog>);
 
 static CATALOG_CACHE: OnceLock<Mutex<Option<CachedCatalogEntry>>> = OnceLock::new();
@@ -114,8 +105,8 @@ impl StarterGearCatalog {
     /// Returns a cached [`StarterGearCatalog`] for read-only file-backed DBs, or loads a fresh
     /// catalog for read-write / in-memory databases.
     pub(crate) fn load_or_cached(db: &IndexDb) -> Result<Arc<Self>> {
-        let cache_key = readonly_db_cache_key(db);
-        if let Some(ref key) = cache_key {
+        let cache_key = db.readonly_cache_key();
+        if let Some(key) = cache_key {
             let guard = CATALOG_CACHE
                 .get_or_init(|| Mutex::new(None))
                 .lock()
@@ -133,7 +124,7 @@ impl StarterGearCatalog {
                 .get_or_init(|| Mutex::new(None))
                 .lock()
                 .expect("starter catalog cache mutex poisoned");
-            *guard = Some((key, Arc::clone(&loaded)));
+            *guard = Some((key.clone(), Arc::clone(&loaded)));
         }
         Ok(loaded)
     }
@@ -214,32 +205,6 @@ impl StarterGearCatalog {
                     .then_with(|| b.name.cmp(&a.name))
             })
     }
-}
-
-fn readonly_db_cache_key(db: &IndexDb) -> Option<DbCacheKey> {
-    let conn = db.connection();
-    let query_only: i64 = conn
-        .query_row("PRAGMA query_only", [], |r| r.get(0))
-        .unwrap_or(0);
-    if query_only == 0 {
-        return None;
-    }
-    let path_str = conn.path()?;
-    if path_str.is_empty() {
-        return None;
-    }
-    let meta = std::fs::metadata(Path::new(path_str)).ok()?;
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Some(DbCacheKey {
-        path: path_str.to_string(),
-        file_len: meta.len(),
-        mtime_nanos,
-    })
 }
 
 fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {

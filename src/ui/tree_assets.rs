@@ -375,6 +375,10 @@ fn build_class_and_ascendancy_plates(
 /// `{ "frames": { "<key>": { "frame": { "x", "y", "w", "h" } } } }`.
 pub fn compact_atlas_manifest(raw_bytes: &[u8]) -> Result<JsonValue> {
     let raw: JsonValue = serde_json::from_slice(raw_bytes)?;
+    Ok(compact_atlas_manifest_value(&raw))
+}
+
+pub(crate) fn compact_atlas_manifest_value(raw: &JsonValue) -> JsonValue {
     let mut frames = serde_json::Map::new();
     if let Some(map) = raw.get("frames").and_then(JsonValue::as_object) {
         for (key, entry) in map {
@@ -394,5 +398,5 @@ pub fn compact_atlas_manifest(raw_bytes: &[u8]) -> Result<JsonValue> {
     }
     let mut root = serde_json::Map::with_capacity(1);
     root.insert("frames".to_string(), JsonValue::Object(frames));
-    Ok(JsonValue::Object(root))
+    JsonValue::Object(root)
 }

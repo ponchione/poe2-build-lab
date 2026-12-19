@@ -309,8 +309,8 @@ pub(crate) fn evaluate_live_pass4(
     let graph = match resources.graph {
         Some(g) => g,
         None => {
-            owned_graph = PassiveGraph::load_from_workspace(paths)?;
-            &owned_graph
+            owned_graph = PassiveGraph::load_cached_from_workspace(paths)?;
+            owned_graph.as_ref()
         }
     };
     let owned_db;

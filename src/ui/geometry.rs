@@ -208,6 +208,25 @@ impl TreeGeometryCache {
         Ok(built)
     }
 
+    /// Return pre-encoded geometry bytes immediately if already cached for `(class_name, ascendancy)`.
+    pub fn get_encoded_if_cached(
+        &self,
+        graph: &PassiveGraph,
+        class_name: &str,
+        ascendancy: Option<&str>,
+    ) -> Result<Option<(Bytes, Bytes, String)>> {
+        let (cls, asc_info) = resolve_class_and_asc(graph, class_name, ascendancy)?;
+        let asc_id_str = asc_info.map_or("", |a| a.id.as_str());
+        let cache_key = (cls.name.clone(), asc_id_str.to_string());
+        if let Ok(guard) = self.cache.read()
+            && let Some(entry) = guard.get(&cache_key)
+            && let Some((ref raw, ref gz, ref etag)) = entry.encoded
+        {
+            return Ok(Some((raw.clone(), gz.clone(), etag.clone())));
+        }
+        Ok(None)
+    }
+
     /// Resolve and cache the geometry payload along with pre-serialized raw JSON, gzip JSON, and
     /// weak ETag bytes for zero-recompression `/api/tree/geometry` responses.
     pub fn get_or_build_encoded(
