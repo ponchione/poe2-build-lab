@@ -9,6 +9,9 @@ pub mod export_html;
 pub mod geometry;
 pub mod open_browser;
 pub mod server;
+pub mod skill_roadmap;
+mod skill_roadmap_acts;
+mod skill_roadmap_meta;
 pub mod tree_assets;
 pub mod upstream;
 

@@ -85,7 +85,14 @@ import { createTreeSpriteStore } from './tree-sprites.js';
 import { isEditableTarget } from './app.js';
 import { formatCharacterOptionLabel, normalizeLayoutMode } from './panels/header.js';
 import { buildDeathRecapPrefill, getDeathEntryKey, mountCopilotPanel } from './panels/copilot.js';
-import { extractGearCardModLines, formatWeaponSetsLabel } from './panels/skills_gear.js';
+import { extractGearCardModLines, formatWeaponSetsLabel, mountSkillsGearPanel } from './panels/skills_gear.js';
+import {
+  isRoadmapStepChecked,
+  loadSavedRoadmapChecks,
+  renderSkillRoadmapHtml,
+  resolveSkillRoadmap,
+  saveRoadmapChecks,
+} from './panels/skill_roadmap.js';
 import { formatCountLabel, formatMaxHitRatioMeta, mountStatsPanel } from './panels/stats.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -593,7 +600,7 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
 });
 
 test('All UI ES6 modules import cleanly without DOM globals and contain zero external CDN links', async () => {
-  const [appMod, compApiMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, sceneMod, treeMod, headerMod, statsMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
+  const [appMod, compApiMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, sceneMod, treeMod, headerMod, statsMod, roadmapMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
     import('./app.js'),
     import('./companion_api.js'),
     import('./panels/companion_bar.js'),
@@ -604,6 +611,7 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
     import('./tree-canvas.js'),
     import('./panels/header.js'),
     import('./panels/stats.js'),
+    import('./panels/skill_roadmap.js'),
     import('./panels/skills_gear.js'),
     import('./panels/copilot.js'),
     import('./panels/explorer.js'),
@@ -620,6 +628,7 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   assert.equal(typeof treeMod.mountSkillTreeCanvas, 'function');
   assert.equal(typeof headerMod.mountHeaderPanel, 'function');
   assert.equal(typeof statsMod.mountStatsPanel, 'function');
+  assert.equal(typeof roadmapMod.renderSkillRoadmapHtml, 'function');
   assert.equal(typeof skillsMod.mountSkillsGearPanel, 'function');
   assert.equal(typeof copilotMod.mountCopilotPanel, 'function');
   assert.equal(typeof explorerMod.mountExplorerPanel, 'function');
@@ -1532,4 +1541,109 @@ test('PoE 2 v1.0 UI fidelity: CI immunity, cleaned variant search, variant edits
   assert.ok(mods.includes('[enchant] Allocates Open Mind'));
   assert.ok(mods.includes('[implicit] +10 to all Attributes'));
   assert.ok(!mods.some((m) => m.includes('Corrupted') || m.includes('Item Level')));
+});
+
+test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, persistence, and raw fallback', () => {
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+
+  saveRoadmapChecks('poison-ranger', { 'act2:swap': true }, fakeStorage);
+  const loadedChecks = loadSavedRoadmapChecks('poison-ranger', fakeStorage);
+  assert.equal(loadedChecks['act2:swap'], true);
+  assert.equal(isRoadmapStepChecked({ id: 'act1:pba', live_done: true }, loadedChecks), true);
+  assert.equal(isRoadmapStepChecked({ id: 'act1:pba', live_done: true }, { 'act1:pba': false }), false);
+  assert.equal(isRoadmapStepChecked({ id: 'act2:swap', live_done: false }, loadedChecks), true);
+
+  const roadmap = {
+    current_milestone: 'act1',
+    current_level: 15,
+    has_live_spec: true,
+    rank_order: [
+      { name: 'Poisonburst Arrow', attr: 'dex', park: false, note: 'Always max first' },
+      { name: 'Vine Arrow', attr: 'dex', park: true, note: 'Park @ L3' },
+    ],
+    jeweller_order: ['Poisonburst Arrow 3L'],
+    quality_order: ['Poisonburst Arrow'],
+    group_options: [{ group_index: 1, label: 'Poisonburst Arrow', active_name: 'Poisonburst Arrow' }],
+    acts: [
+      {
+        milestone: 'act1',
+        label: 'Act 1',
+        sub: 'Lv 1–16 · Gems ≤ L5 · 2-Link',
+        is_current: true,
+        steps: [
+          {
+            id: 'act1:pba',
+            kind: 'Skill',
+            attr: 'dex',
+            main: 'Poisonburst Arrow',
+            meta: 'Skill T1 · WS 1',
+            detail: 'Link: 1. Rapid Attacks I → 2. Fire Attunement',
+            live_done: true,
+          },
+        ],
+      },
+      {
+        milestone: 'act2',
+        label: 'Act 2',
+        sub: 'Lv 17–32 · Gems ≤ L9 · 2-Link',
+        is_current: false,
+        steps: [
+          {
+            id: 'act2:swap',
+            kind: 'Swap',
+            attr: 'dex',
+            main: 'Fire Attunement → Bursting Plague',
+            meta: 'Support T2',
+            detail: 'On Poisonburst Arrow (socket #2)',
+            live_done: false,
+          },
+        ],
+      },
+    ],
+  };
+
+  const fullHtml = renderSkillRoadmapHtml(roadmap, { instanceId: 7, overrides: {}, hideDone: false });
+  assert.ok(fullHtml.includes('Rank-Up Order:'));
+  assert.ok(fullHtml.includes('1. Poisonburst Arrow'));
+  assert.ok(fullHtml.includes('Vine Arrow (Park @ L3)'));
+  assert.ok(fullHtml.includes('Jeweller’s:'));
+  assert.ok(fullHtml.includes('You are here'));
+  assert.ok(fullHtml.includes('for="rm-step-7-1"'));
+  assert.ok(fullHtml.includes('id="rm-step-7-1"'));
+  assert.ok(fullHtml.includes('aria-describedby="rm-step-7-1-desc"'));
+  assert.ok(fullHtml.includes('Rapid Attacks I'));
+
+  const hiddenHtml = renderSkillRoadmapHtml(roadmap, { instanceId: 7, overrides: {}, hideDone: true });
+  assert.ok(!hiddenHtml.includes('act1:pba'));
+  assert.ok(hiddenHtml.includes('Fire Attunement → Bursting Plague'));
+
+  const fallback = resolveSkillRoadmap({
+    milestone: 'act1',
+    character: { current_level: 14 },
+    spec: {
+      skills: [
+        {
+          role: 'clear_primary',
+          full_dps: true,
+          sets: [1],
+          gems: [
+            { id: 'Metadata/Items/Gems/SkillGemPoisonburstArrow', level: 5 },
+            { id: 'Metadata/Items/Gems/SupportGemMartialTempo' },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(fallback.acts.length, 1);
+  assert.equal(fallback.acts[0].steps[0].main, 'Poisonburst Arrow');
+
+  const host = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  const panel = mountSkillsGearPanel(host, { isOffline: true });
+  panel.update({ ...testFixture.overview, skill_roadmap: roadmap });
+  assert.ok(host.innerHTML.includes('Skill Gem Roadmap'));
+  assert.ok(host.innerHTML.includes('Affix Sensitivity'));
 });

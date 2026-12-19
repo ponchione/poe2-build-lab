@@ -29,6 +29,7 @@ use super::{
     OverviewResponse, OverviewTreeState, StagedMilestoneView, TreeStateAttributeChoices,
     lock_ready_supervisor, resolve_char_profile_and_spec_path,
 };
+use crate::ui::skill_roadmap::build_skill_roadmap_sync;
 
 fn read_recent_copilot_logs(
     paths: &WorkspacePaths,
@@ -83,6 +84,7 @@ pub fn compute_overview_sync(
             tree_state: cached.tree_state,
             live_tree_diff: cached.live_tree_diff,
             staged_milestones: cached.staged_milestones,
+            skill_roadmap: cached.skill_roadmap,
             eval: cached.eval,
             audit: cached.audit,
             deaths,
@@ -173,6 +175,13 @@ pub fn compute_overview_sync(
 
     let spec = loaded.spec;
     let staged_milestones = build_staged_milestones_sync(&res, &spec, &spec_path, &profile)?;
+    let skill_roadmap = build_skill_roadmap_sync(
+        &char_dir,
+        &spec,
+        &effective_milestone,
+        profile.current_level,
+        &res,
+    )?;
     let tree_state = build_overview_tree_state(&res.graph, &spec, &eval_passive_cov);
     let live_tree_diff = compute_live_tree_diff(
         &char_dir,
@@ -195,6 +204,7 @@ pub fn compute_overview_sync(
         tree_state,
         live_tree_diff,
         staged_milestones,
+        skill_roadmap,
         eval,
         audit: audit_report,
     };
@@ -210,6 +220,7 @@ pub fn compute_overview_sync(
         tree_state: core.tree_state,
         live_tree_diff: core.live_tree_diff,
         staged_milestones: core.staged_milestones,
+        skill_roadmap: core.skill_roadmap,
         eval: core.eval,
         audit: core.audit,
         deaths,

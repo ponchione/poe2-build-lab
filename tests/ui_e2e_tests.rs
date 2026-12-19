@@ -514,6 +514,18 @@ fn full_ui_server_e2e_workflow() {
         false
     );
     assert_eq!(overview["staged_milestones"].as_array().unwrap().len(), 8);
+    assert!(
+        !overview["skill_roadmap"]["acts"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !overview["skill_roadmap"]["rank_order"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert!(overview["live_tree_diff"].is_null());
 
     let act1_overview_resp = http_request(
@@ -530,6 +542,7 @@ fn full_ui_server_e2e_workflow() {
     );
     let act1_overview = act1_overview_resp.json();
     assert_eq!(act1_overview["milestone"], "act1");
+    assert_eq!(act1_overview["skill_roadmap"]["current_milestone"], "act1");
     assert_eq!(
         act1_overview["staged_milestones"].as_array().unwrap().len(),
         8

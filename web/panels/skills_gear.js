@@ -1,15 +1,18 @@
-/**
- * Skills, Supports Ranker, Affix Sensitivity, Gear Slots & Raw Item Tester Panel.
- */
-
 import {
   escapeHtml,
   formatCompactNumber,
   formatSignedDelta,
-  formatSkillRole,
   formatVerdictBadge,
   parseRawItemHeader,
 } from '../core.js';
+import {
+  loadSavedRoadmapChecks,
+  renderSkillRoadmapHtml,
+  resolveSkillRoadmap,
+  saveRoadmapChecks,
+} from './skill_roadmap.js';
+
+let skillsPanelInstanceSeq = 0;
 
 const GEAR_HEADER_PREFIXES = [
   'Item Class:', 'Rarity:', 'Requires:', 'LevelReq:', 'Item Level:', 'Quality:', 'Implicits:', 'Sockets:',
@@ -51,31 +54,19 @@ export function extractGearCardModLines(raw, parsed = parseRawItemHeader(raw), m
     .slice(0, maxLines);
 }
 
-function isSupportGemSpec(gem, idx, mainActiveIdx) {
-  if (typeof gem.is_support === 'boolean') return gem.is_support;
-  const raw = String(gem.id || gem.skill_id || '');
-  if (/SupportGem|Support$/i.test(raw)) return true;
-  if (/SkillGem/i.test(raw) || (gem.skill_id && !gem.id)) return false;
-  return idx !== mainActiveIdx;
-}
-
-function shortGemName(gem) {
-  if (gem.name_spec) return gem.name_spec;
-  if (gem.name) return gem.name;
-  const raw = gem.id || gem.skill_id || 'Unknown Gem';
-  const tail = raw.split('/').pop() || raw;
-  return tail
-    .replace(/^(SkillGem|SupportGem)/, '')
-    .replace(/([a-z])([A-Z])/g, '$1 $2')
-    .trim();
-}
-
 export function mountSkillsGearPanel(container, {
   isOffline = false,
   onRankSupports,
   onRunSensitivity,
   onEvalItem,
 } = {}) {
+  const instanceId = ++skillsPanelInstanceSeq;
+  const supportsHas = Boolean(
+    typeof globalThis.CSS !== 'undefined' && typeof globalThis.CSS.supports === 'function'
+      ? globalThis.CSS.supports('selector(:has(*))')
+      : true
+  );
+
   let currentOverview = null;
   let supportReport = null;
   let sensitivityReport = null;
@@ -86,6 +77,8 @@ export function mountSkillsGearPanel(container, {
   let itemDraftText = '';
   let itemDraftSlot = '';
   let itemTesterOpen = false;
+  let hideCheckedSteps = false;
+  let roadmapOverrides = {};
 
   function renderItemEvalResult() {
     if (!itemEvalResult) return '';
@@ -132,7 +125,7 @@ export function mountSkillsGearPanel(container, {
     if (!supportReport) return '';
     const rows = supportReport.rankings || [];
     return `
-      <div class="subcard">
+      <div class="card">
         <div class="card-header-row">
           <h3 class="subhead">Support Rankings · Group #${supportReport.group_index} (${escapeHtml(supportReport.group_label || 'Active')})</h3>
           <span class="muted mono">${supportReport.evaluated_count}/${supportReport.compatible_count} compatible</span>
@@ -211,11 +204,16 @@ export function mountSkillsGearPanel(container, {
 
   function render() {
     if (!currentOverview) {
-      container.innerHTML = `<div class="panel-empty">Select a character to view skills, support ranking, and gear.</div>`;
+      container.innerHTML = `<div class="panel-empty">Select a character to view skill gem roadmap, support ranking, and gear.</div>`;
       return;
     }
 
-    const skills = currentOverview.spec?.skills || [];
+    const roadmap = resolveSkillRoadmap(currentOverview);
+    const groupCount = roadmap.group_options?.length || currentOverview.spec?.skills?.length || 0;
+    if (groupCount > 0 && (selectedGroupIndex < 1 || selectedGroupIndex > groupCount)) {
+      selectedGroupIndex = 1;
+    }
+
     const items = currentOverview.spec?.items || [];
     const runesBySlot = currentOverview.spec?.runes || {};
     const jewelsByKey = new Map();
@@ -225,43 +223,6 @@ export function mountSkillsGearPanel(container, {
     const itemIssuesBySlot = new Set(
       (currentOverview.audit?.pass1_coverage?.item_issues || []).map((x) => String(x.slot || x.name || ''))
     );
-
-    const skillsHtml = skills.length
-      ? skills
-          .map((grp, idx) => {
-            const gNum = idx + 1;
-            const mainIdx = Math.max(0, Number(grp.main_active_skill || 1) - 1);
-            const label = grp.label || shortGemName(grp.gems?.[mainIdx] || grp.gems?.[0] || {}) || `Group ${gNum}`;
-            const roleLabel = formatSkillRole(grp.role);
-            return `
-              <div class="skill-group-card ${gNum === selectedGroupIndex ? 'selected' : ''} ${grp.enabled === false ? 'disabled' : ''}">
-                <div class="skill-group-head">
-                  <div>
-                    <strong>#${gNum} ${escapeHtml(label)}</strong>
-                    ${roleLabel ? `<span class="badge badge-neutral">${escapeHtml(roleLabel)}</span>` : ''}
-                    ${grp.full_dps ? `<span class="badge badge-gold">FullDPS</span>` : ''}
-                    ${grp.stage ? `<span class="badge badge-neutral">${escapeHtml(grp.stage)}</span>` : ''}
-                    ${grp.enabled === false ? `<span class="badge badge-bad">OFF</span>` : ''}
-                  </div>
-                  <span class="mono muted">${escapeHtml(formatWeaponSetsLabel(grp.sets))}</span>
-                </div>
-                <div class="gem-pills">
-                  ${(grp.gems || [])
-                    .map(
-                      (g, gi) => `
-                    <span class="gem-pill ${isSupportGemSpec(g, gi, mainIdx) ? 'support-gem' : 'active-gem'} ${g.enabled === false ? 'disabled' : ''}">
-                      ${escapeHtml(shortGemName(g))}
-                      <small class="mono">L${g.level || 1}${g.quality ? `/Q${g.quality}` : ''}</small>
-                    </span>
-                  `
-                    )
-                    .join('')}
-                </div>
-              </div>
-            `;
-          })
-          .join('')
-      : `<div class="panel-muted">No skill groups configured in spec.</div>`;
 
     const gearHtml = items.length
       ? `<div class="gear-grid">
@@ -312,25 +273,16 @@ export function mountSkillsGearPanel(container, {
       <div class="panel-stack">
         ${actionError ? `<div class="alert alert-bad" role="alert">${escapeHtml(actionError)}</div>` : ''}
 
-        <div class="card">
-          <div class="card-header-row">
-            <h2 class="card-title">Skill Groups &amp; Optimization</h2>
-            <div class="inline-join">
-              <select class="select select-sm" data-support-group-select aria-label="Socket group for support ranking">
-                ${skills.map((g, i) => `<option value="${i + 1}" ${i + 1 === selectedGroupIndex ? 'selected' : ''}>Group #${i + 1}: ${escapeHtml(g.label || shortGemName(g.gems?.[0] || {}))}</option>`).join('')}
-              </select>
-              <button type="button" class="btn btn-sm btn-primary" data-action="rank-supports" ${disabledAttr} ${loadingAction === 'supports' ? 'disabled' : ''}>
-                ${loadingAction === 'supports' ? 'Ranking...' : 'Rank Supports'}
-              </button>
-              <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${loadingAction === 'sensitivity' ? 'disabled' : ''}>
-                ${loadingAction === 'sensitivity' ? 'Probing...' : 'Affix Sensitivity'}
-              </button>
-            </div>
-          </div>
-          <div class="skills-list">${skillsHtml}</div>
-          ${renderSupportReport()}
-          ${renderSensitivityReport()}
-        </div>
+        ${renderSkillRoadmapHtml(roadmap, {
+          instanceId,
+          overrides: roadmapOverrides,
+          hideDone: hideCheckedSteps,
+          selectedGroupIndex,
+          isOffline,
+          loadingAction,
+          supportsHas,
+        })}
+        ${renderSupportReport()}
 
         <details class="card drawer-card" data-item-tester-drawer${drawerOpen ? ' open' : ''}>
           <summary class="drawer-summary">
@@ -358,7 +310,13 @@ export function mountSkillsGearPanel(container, {
         </details>
 
         <div class="card">
-          <h2 class="card-title">Equipped Gear (${items.length})</h2>
+          <div class="card-header-row">
+            <h2 class="card-title">Equipped Gear (${items.length})</h2>
+            <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${loadingAction === 'sensitivity' ? 'disabled' : ''}>
+              ${loadingAction === 'sensitivity' ? 'Probing...' : 'Affix Sensitivity'}
+            </button>
+          </div>
+          ${renderSensitivityReport()}
           ${gearHtml}
         </div>
       </div>
@@ -367,6 +325,30 @@ export function mountSkillsGearPanel(container, {
     const drawerEl = container.querySelector('[data-item-tester-drawer]');
     drawerEl?.addEventListener('toggle', () => {
       itemTesterOpen = drawerEl.open;
+    });
+
+    const hideToggle = container.querySelector('[data-roadmap-hide-done]');
+    hideToggle?.addEventListener('change', () => {
+      hideCheckedSteps = Boolean(hideToggle.checked);
+      render();
+      container.querySelector('[data-roadmap-hide-done]')?.focus?.();
+    });
+
+    container.querySelectorAll('[data-roadmap-check]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const stepId = cb.dataset.roadmapCheck;
+        if (!stepId) return;
+        roadmapOverrides[stepId] = Boolean(cb.checked);
+        const slug = currentOverview?.character?.slug;
+        if (slug) saveRoadmapChecks(slug, roadmapOverrides);
+        if (hideCheckedSteps && cb.checked) {
+          render();
+          const nextCb = container.querySelector('[data-roadmap-check]') || container.querySelector('[data-roadmap-hide-done]');
+          nextCb?.focus?.();
+        } else if (!supportsHas) {
+          cb.closest('[data-roadmap-step-row]')?.classList.toggle('is-checked', Boolean(cb.checked));
+        }
+      });
     });
 
     const groupSelect = container.querySelector('[data-support-group-select]');
@@ -443,7 +425,11 @@ export function mountSkillsGearPanel(container, {
       sensitivityReport = null;
       itemEvalResult = null;
       actionError = null;
-      if (prevSlug !== nextSlug) itemTesterOpen = false;
+      if (prevSlug !== nextSlug) {
+        itemTesterOpen = false;
+        selectedGroupIndex = 1;
+        roadmapOverrides = nextSlug ? loadSavedRoadmapChecks(nextSlug) : {};
+      }
       render();
     },
   };

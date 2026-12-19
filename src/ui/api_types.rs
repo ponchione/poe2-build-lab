@@ -13,6 +13,7 @@ use crate::export::ExportWarning;
 use crate::guardrails::AuditReport;
 use crate::pob::OutputScalar;
 use crate::tree::TreeViolation;
+use crate::ui::skill_roadmap::SkillRoadmapView;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoggedApiError {
@@ -268,6 +269,7 @@ pub struct OverviewResponse {
     pub tree_state: OverviewTreeState,
     pub live_tree_diff: Option<LiveTreeDiffResponse>,
     pub staged_milestones: Vec<StagedMilestoneView>,
+    pub skill_roadmap: SkillRoadmapView,
     pub eval: OverviewEvalBlock,
     pub audit: Option<AuditReport>,
     pub deaths: Vec<DeathLogEntry>,
