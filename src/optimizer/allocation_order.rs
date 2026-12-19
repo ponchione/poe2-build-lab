@@ -14,7 +14,7 @@ const KEYSTONE_LEVELING_PENALTY: u32 = 8;
 /// orders any remaining `pinned_initial` nodes and newly added nodes by completing nearby
 /// combat/defense notable clusters early rather than front-loading bare attribute highways or
 /// interleaving unrelated branches via raw BFS.
-pub(crate) fn build_leveling_allocation_order(
+pub fn build_leveling_allocation_order(
     graph: &PassiveGraph,
     spec: &BuildSpec,
     grants: &EngineTreeGrants,

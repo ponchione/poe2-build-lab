@@ -32,6 +32,8 @@ const MODULE_ORDER: &[&str] = &[
     "panels/stats.js",
     "panels/item_tooltip.js",
     "panels/gear_paperdoll.js",
+    "panels/tree_progression_view.js",
+    "panels/tree_progression.js",
     "panels/skill_roadmap.js",
     "panels/skills_gear_reports.js",
     "panels/skills_gear.js",

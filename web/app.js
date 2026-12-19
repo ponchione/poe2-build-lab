@@ -9,6 +9,7 @@ import { mountExplorerPanel } from './panels/explorer.js';
 import { mountHeaderPanel, normalizeLayoutMode } from './panels/header.js';
 import { mountSkillsGearPanel } from './panels/skills_gear.js';
 import { mountStatsPanel } from './panels/stats.js';
+import { createTreeProgressionController } from './panels/tree_progression.js';
 import { mountSkillTreeCanvas } from './tree-canvas.js';
 
 export function isEditableTarget(target) {
@@ -56,6 +57,7 @@ export async function bootstrapApp() {
     if (!dirtyTabs.has(tabName)) return;
     dirtyTabs.delete(tabName);
     if (tabName === 'stats') statsPanel.render(appState.overview);
+    else if (tabName === 'progression') treeProgression.renderPanel();
     else if (tabName === 'skills') skillsPanel.update(appState.overview);
     else if (tabName === 'copilot') copilotPanel.update(appState.overview);
   }
@@ -206,8 +208,7 @@ export async function bootstrapApp() {
       const nextSlug = created?.slug || payload.slug;
       invalidateOverviewCache(nextSlug);
       appState.charactersResp = await api.listCharacters();
-      appState.activeSlug = nextSlug;
-      appState.specSource = 'planned';
+      appState.activeSlug = nextSlug; appState.specSource = 'planned';
       await loadActiveCharacter({ preserveCamera: false });
       showToast(`Created profile ${nextSlug}`, 'good');
     },
@@ -217,8 +218,7 @@ export async function bootstrapApp() {
       appState.milestone = milestone;
       if (!api.isOffline) writeSavedActSplit(appState.activeSlug, milestone);
       pushHeaderState(true);
-      treeCanvas.previewMilestone?.(milestone);
-      explorerPanel.setMilestone?.(milestone);
+      treeProgression?.clearScrub(); treeCanvas.previewMilestone?.(milestone); explorerPanel.setMilestone?.(milestone);
       await loadOverviewOnly({ preserveCamera: true });
     },
     onChangeGuardrail: async (profile) => {
@@ -273,28 +273,23 @@ export async function bootstrapApp() {
     onUpdateDeath: async (deathId, body) => {
       if (!appState.activeSlug || !deathId) return null;
       const res = await api.updateDeath(appState.activeSlug, deathId, body);
-      if (!upsertOverviewDeath(res?.entry, deathId)) {
-        invalidateOverviewCache(appState.activeSlug);
-        await loadOverviewOnly({ preserveCamera: true, force: true });
-      }
-      showToast('Updated death tag & Pass 4 floor check', 'good');
-      return res;
+      if (!upsertOverviewDeath(res?.entry, deathId)) { invalidateOverviewCache(appState.activeSlug); await loadOverviewOnly({ preserveCamera: true, force: true }); }
+      showToast('Updated death tag & Pass 4 floor check', 'good'); return res;
     },
     onLogDeath: async (body) => {
       if (!appState.activeSlug) return null;
       const res = await api.logDeath(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...body });
-      if (!upsertOverviewDeath(res?.entry)) {
-        invalidateOverviewCache(appState.activeSlug);
-        await loadOverviewOnly({ preserveCamera: true, force: true });
-      }
-      showToast(`Logged ${MILESTONE_LABELS[appState.milestone] || appState.milestone} death recap & checked floors`, 'warn');
-      return res;
+      if (!upsertOverviewDeath(res?.entry)) { invalidateOverviewCache(appState.activeSlug); await loadOverviewOnly({ preserveCamera: true, force: true }); }
+      showToast(`Logged ${MILESTONE_LABELS[appState.milestone] || appState.milestone} death recap & checked floors`, 'warn'); return res;
     },
   });
 
+  let treeProgression = null;
   const treeCanvas = mountSkillTreeCanvas(treeMount, {
     isOffline: api.isOffline,
     treeAssets: bootstrap?.tree_assets || null,
+    onToggleStepsDrawer: () => treeProgression?.toggleDrawer(),
+    onNodeSelect: (id) => treeProgression?.selectNode(id),
     onPreviewEvaluate: async (body, opts) => (appState.activeSlug ? api.evalPreview(appState.activeSlug, { spec_source: appState.specSource, ...body }, opts) : null),
     onTreeSave: async (body) => {
       if (!appState.activeSlug) return;
@@ -306,6 +301,11 @@ export async function bootstrapApp() {
       const isOverride = appState.overview?.milestone_source && typeof appState.overview.milestone_source === 'object' && 'override_file' in appState.overview.milestone_source;
       showToast(isOverride ? `Saved ${MILESTONE_LABELS[savedMs] || savedMs} split tree (spec.${savedMs}.toml)` : 'Saved updated passive tree to spec.toml', 'good');
     },
+  });
+  treeProgression = createTreeProgressionController({
+    drawerMount: treeCanvas.getStepsDrawerMount(), panelMount: document.getElementById('panel-progression'), isOffline: api.isOffline,
+    onFocusNode: (id) => treeCanvas.focusNode(id), onOverlayChange: (ov) => treeCanvas.setProgressionOverlay(ov),
+    onDrawerToggle: (open) => treeCanvas.setStepsDrawerOpen(open),
   });
 
   const explorerPanel = mountExplorerPanel(document.getElementById('panel-explorer'), { isOffline: api.isOffline, onSearch: (o) => api.searchIndex(o), onSynergy: (o) => api.querySynergy(o), onFocusNode: (id) => treeCanvas.focusNode(id) });
@@ -324,16 +324,15 @@ export async function bootstrapApp() {
     if (e.key === '/') {
       const searchEl = document.querySelector('[data-tree-search]');
       if (searchEl) { e.preventDefault(); searchEl.focus(); searchEl.select?.(); }
-    } else if (e.key === 'f' || e.key === 'F') {
-      e.preventDefault(); treeCanvas.fitAllocated();
-    } else if (e.key === ']') {
-      e.preventDefault(); toggleInspectorDock();
-    } else if (e.key === '[') {
-      e.preventDefault(); toggleTreePane();
+    } else if (e.key === 'f' || e.key === 'F') { e.preventDefault(); treeCanvas.fitAllocated();
+    } else if (e.key === 'p' || e.key === 'P') { e.preventDefault(); treeProgression?.toggleDrawer();
+    } else if (e.key === ']') { e.preventDefault(); toggleInspectorDock();
+    } else if (e.key === '[') { e.preventDefault(); toggleTreePane();
     } else if (e.key === 'Escape') {
       const searchEl = document.querySelector('[data-tree-search]');
       if (searchEl?.value) { searchEl.value = ''; searchEl.dispatchEvent(new Event('input', { bubbles: true })); }
       treeCanvas.clearPreview();
+      treeProgression?.clearScrub();
     }
   });
 
@@ -367,7 +366,9 @@ export async function bootstrapApp() {
     }
 
     treeCanvas.setData({ geometry: appState.geometry, overview: appState.overview, preserveCamera });
+    treeProgression.update(appState.overview, appState.geometry, { renderPanel: appState.activeTab === 'progression' });
     dirtyTabs.add('stats');
+    if (appState.activeTab !== 'progression') dirtyTabs.add('progression');
     if (updateSkillsPanel) dirtyTabs.add('skills');
     dirtyTabs.add('copilot');
     flushTabIfDirty(appState.activeTab);

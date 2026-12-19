@@ -3086,3 +3086,114 @@ done
         custom_lock
     );
 }
+
+#[test]
+fn overview_tree_progression_orders_levels_quests_ws_ascendancy_and_live_sync() {
+    let (_tmp, paths) = create_temp_workspace();
+    let fixture = fixture_path("regress/shadow_infiltrator_endgame.toml");
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: "shadow-prog".to_string(),
+            display_name: Some("Shadow Prog".to_string()),
+            class: None,
+            ascendancy: None,
+            league: None,
+            current_level: Some(92),
+            current_milestone: Some("endgame".to_string()),
+            guardrail_profile: Some("balanced".to_string()),
+            from: Some(fixture.display().to_string()),
+            tags: vec![],
+            notes: None,
+            activate: true,
+        },
+    )
+    .expect("create character");
+
+    let state = AppState::initialize(
+        paths.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    )
+    .expect("initialize AppState");
+    let ov = compute_overview_sync(&state, "shadow-prog", "planned", Some("endgame"))
+        .expect("compute planned overview");
+    let tp = &ov.tree_progression;
+
+    assert!(!tp.has_live_spec);
+    assert_eq!(tp.total_points, 90);
+    assert_eq!(tp.total_ascendancy_points, 8);
+    assert!(
+        tp.steps.len() >= 98,
+        "expected >= 98 steps (86 set0 + 4 ws1 + 4 ws2 + 8 asc), got {}",
+        tp.steps.len()
+    );
+    assert_eq!(tp.steps[0].estimated_level, 2);
+    assert_eq!(tp.steps[0].source_label, "Lv 2");
+    assert_eq!(tp.steps[0].short_badge, "L2");
+    assert!(
+        tp.steps.iter().any(|s| s.source_kind == "quest"
+            && s.quest_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("Crowbell"))),
+        "expected ground-truth Act 1 Crowbell quest +2 banner"
+    );
+    assert!(
+        tp.steps.iter().any(
+            |s| s.pool == "ws1" && s.paired_with.as_deref().is_some_and(|p| p.contains("WS2:"))
+        ),
+        "expected paired WS1/WS2 weapon-set progression steps"
+    );
+    assert!(
+        tp.steps
+            .iter()
+            .any(|s| s.pool == "asc" && s.source_label.starts_with("Trial 1")),
+        "expected Ascendancy Trial 1 steps"
+    );
+    assert!(
+        tp.steps.iter().any(|s| s.attribute_choice.is_some()),
+        "expected resolved STR/DEX/INT attribute choices on travel nodes"
+    );
+    assert!(
+        tp.steps.iter().any(|s| s.variant_name.is_some()),
+        "expected resolved variant choice on The Grand Heist"
+    );
+    assert!(
+        tp.steps.iter().any(|s| s.jewel_name.is_some()),
+        "expected resolved socketed jewel label on jewel socket"
+    );
+    assert!(
+        tp.acts.iter().any(|a| a.milestone == "act1")
+            && tp.acts.iter().any(|a| a.milestone == "act2"),
+        "expected staged acts summary"
+    );
+
+    let act1_spec = ov
+        .staged_milestones
+        .iter()
+        .find(|s| s.milestone == "act1")
+        .expect("act1 stage");
+    let mut live_spec = ov.spec.clone();
+    live_spec.character.level = 16;
+    live_spec.tree.nodes = act1_spec.set0.clone();
+    live_spec.tree.weapon_set_1.clear();
+    live_spec.tree.weapon_set_2.clear();
+    live_spec.tree.weapon_set_3.clear();
+    let live_path = character_dir(&paths, "shadow-prog")
+        .unwrap()
+        .join("live.toml");
+    fs::write(&live_path, live_spec.to_toml_string().unwrap()).expect("write live.toml");
+
+    let ov_live = compute_overview_sync(&state, "shadow-prog", "planned", Some("act1"))
+        .expect("compute overview with live.toml");
+    assert!(ov_live.tree_progression.has_live_spec);
+    assert_eq!(
+        ov_live.tree_progression.live_allocated_count,
+        act1_spec.set0.len()
+    );
+    let next_idx = ov_live
+        .tree_progression
+        .next_step_index
+        .expect("expected next unallocated step after act1 live.toml");
+    assert_eq!(next_idx, act1_spec.set0.len() + 1);
+}

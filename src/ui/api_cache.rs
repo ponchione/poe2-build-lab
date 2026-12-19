@@ -12,6 +12,7 @@ use super::{
     StagedMilestoneView,
 };
 use crate::ui::skill_roadmap::SkillRoadmapView;
+use crate::ui::tree_progression::TreeProgressionView;
 
 const MAX_OVERVIEW_CACHE_ENTRIES: usize = 64;
 const MAX_PREVIEW_CACHE_ENTRIES: usize = 32;
@@ -50,6 +51,7 @@ pub(super) struct CachedOverviewCore {
     pub(super) live_tree_diff: Option<LiveTreeDiffResponse>,
     pub(super) staged_milestones: Vec<StagedMilestoneView>,
     pub(super) skill_roadmap: SkillRoadmapView,
+    pub(super) tree_progression: TreeProgressionView,
     pub(super) eval: OverviewEvalBlock,
     pub(super) audit: Option<AuditReport>,
 }
@@ -285,6 +287,7 @@ mod tests {
             live_tree_diff: None,
             staged_milestones: Vec::new(),
             skill_roadmap: SkillRoadmapView::default(),
+            tree_progression: TreeProgressionView::default(),
             eval: OverviewEvalBlock {
                 headline: HeadlineStats {
                     full_dps,

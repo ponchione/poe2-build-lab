@@ -29,6 +29,7 @@ mod stages;
 mod supports_eval;
 mod types;
 
+pub use allocation_order::build_leveling_allocation_order;
 pub use anoint::{
     AnointCandidate, AnointMetric, AnointOptions, AnointRecommendation, AnointReport,
     AnointTierCVerification, apply_anoint_line_to_item_raw, load_anointable_notables,

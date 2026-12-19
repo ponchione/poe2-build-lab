@@ -1,10 +1,3 @@
-/**
- * Interactive 60fps HiDPI HTML5 Canvas Passive Skill Tree Controller.
- * Implements curved orbital arcs, distinct §6.13 node glyphs, weapon-set & anoint coloring,
- * live-vs-planned diff overlays, leveling milestone scrubbing, live node search,
- * rich hover tooltips, and interactive What-If preview staging.
- */
-
 import {
   buildEffectiveTreePayload, buildEvalPreviewRequest,
   computeTreeBounds, escapeHtml, fitBoundsCamera,
@@ -24,20 +17,25 @@ export function mountSkillTreeCanvas(container, {
   treeAssets = null,
   onPreviewEvaluate = null,
   onTreeSave = null,
+  onToggleStepsDrawer = null,
+  onNodeSelect = null,
 } = {}) {
   container.innerHTML = `
-    <div class="tree-stage">
-      <canvas id="tree-canvas-el" class="tree-canvas" aria-label="Interactive PoE 2 Passive Skill Tree"></canvas>
+    <div class="tree-pane-shell">
+      <aside class="tree-steps-drawer hidden" data-tree-steps-drawer aria-label="Passive Tree Progression Steps"></aside>
+      <div class="tree-stage">
+        <canvas id="tree-canvas-el" class="tree-canvas" aria-label="Interactive PoE 2 Passive Skill Tree"></canvas>
 
-      <div class="tree-hud-top">
-        <div class="tree-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Skill tree controls" aria-controls="tree-canvas-el">
-          <button type="button" class="btn btn-sm" data-action="center-start" title="Center on Class Start (0)">Start</button>
-          <button type="button" class="btn btn-sm" data-action="fit-allocated" title="Fit Allocated Nodes (F)">Fit</button>
-          <button type="button" class="btn btn-sm" data-action="zoom-asc" title="Zoom to Ascendancy Tree">Asc</button>
-          <button type="button" class="btn btn-sm" data-action="toggle-diff" aria-pressed="false" title="Live vs Planned Diff — highlight differences between live and planned trees">Diff</button>
-          <button type="button" class="btn btn-sm" data-action="toggle-preview" aria-pressed="false" title="What-If Preview — click nodes to measure live PoB2 deltas">What-If</button>
-          <button type="button" class="btn btn-sm" data-action="reset-view" title="Reset View — fit entire loaded tree">Reset</button>
-        </div>
+        <div class="tree-hud-top">
+          <div class="tree-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Skill tree controls" aria-controls="tree-canvas-el">
+            <button type="button" class="btn btn-sm" data-action="toggle-steps" aria-pressed="false" title="Toggle Tree Steps Progression Drawer (P)">Steps</button>
+            <button type="button" class="btn btn-sm" data-action="center-start" title="Center on Class Start (0)">Start</button>
+            <button type="button" class="btn btn-sm" data-action="fit-allocated" title="Fit Allocated Nodes (F)">Fit</button>
+            <button type="button" class="btn btn-sm" data-action="zoom-asc" title="Zoom to Ascendancy Tree">Asc</button>
+            <button type="button" class="btn btn-sm" data-action="toggle-diff" aria-pressed="false" title="Live vs Planned Diff — highlight differences between live and planned trees">Diff</button>
+            <button type="button" class="btn btn-sm" data-action="toggle-preview" aria-pressed="false" title="What-If Preview — click nodes to measure live PoB2 deltas">What-If</button>
+            <button type="button" class="btn btn-sm" data-action="reset-view" title="Reset View — fit entire loaded tree">Reset</button>
+          </div>
 
         <search class="tree-search" aria-label="Filter passive skill tree">
           <div class="search-input-wrap">
@@ -103,13 +101,16 @@ export function mountSkillTreeCanvas(container, {
       <div class="preview-hud hidden" data-preview-hud role="status" aria-live="polite"></div>
 
       <div class="node-tooltip hidden" data-node-tooltip role="tooltip"></div>
+      </div>
     </div>
   `;
 
+  const stepsDrawerEl = container.querySelector('[data-tree-steps-drawer]');
   const stage = container.querySelector('.tree-stage');
   const canvas = container.querySelector('.tree-canvas');
   const ctx = canvas.getContext('2d', { alpha: false });
 
+  const btnToggleSteps = container.querySelector('[data-action="toggle-steps"]');
   const btnCenterStart = container.querySelector('[data-action="center-start"]');
   const btnFitAlloc = container.querySelector('[data-action="fit-allocated"]');
   const btnZoomAsc = container.querySelector('[data-action="zoom-asc"]');
@@ -155,53 +156,18 @@ export function mountSkillTreeCanvas(container, {
   }
 
   const state = {
-    geometry: null,
-    overview: null,
-    prepared: null,
-    derivedAlloc: null,
-    allocVersion: 0,
-    nodeById: new Map(),
-    bounds: computeTreeBounds([]),
-    cam: { x: 0, y: 0, scale: 0.08, viewW: 800, viewH: 600 },
-    canvasRect: null,
-    animTarget: null,
-    showDiff: false,
-    previewMode: false,
-    pendingAdd: new Map(),
-    pendingRemove: new Set(),
-    previewEval: null,
-    previewLoading: false,
-    previewError: null,
-    previewSeq: 0,
-    previewAbort: null,
-    scrubbedMilestone: null,
-    searchQuery: '',
-    searchMatchedIds: new Set(),
-    searchMatchedMeta: [],
-    searchDebounceId: null,
-    hoveredNodeId: null,
-    selectedNodeId: null,
-    tooltipNodeId: null,
-    tooltipAllocVersion: -1,
-    tooltipPreviewMode: false,
-    ttW: 310,
-    ttH: 160,
-    isDragging: false,
-    dragMoved: false,
-    dragStartX: 0,
-    dragStartY: 0,
-    camStartX: 0,
-    camStartY: 0,
-    pendingMouse: null,
-    mouseRafId: null,
-    rafId: null,
-    resizeRafId: null,
-    wheelSettleId: null,
-    isWheelZooming: false,
-    canvasSkipped: false,
-    activeVariantNodeId: null,
-    pulsePhase: 0,
-    lastPulseTs: 0,
+    geometry: null, overview: null, prepared: null, derivedAlloc: null, allocVersion: 0,
+    nodeById: new Map(), bounds: computeTreeBounds([]),
+    cam: { x: 0, y: 0, scale: 0.08, viewW: 800, viewH: 600 }, canvasRect: null, animTarget: null,
+    showDiff: false, previewMode: false, pendingAdd: new Map(), pendingRemove: new Set(),
+    previewEval: null, previewLoading: false, previewError: null, previewSeq: 0, previewAbort: null,
+    scrubbedMilestone: null, searchQuery: '', searchMatchedIds: new Set(), searchMatchedMeta: [],
+    searchDebounceId: null, hoveredNodeId: null, selectedNodeId: null,
+    tooltipNodeId: null, tooltipAllocVersion: -1, tooltipPreviewMode: false, ttW: 310, ttH: 160,
+    isDragging: false, dragMoved: false, dragStartX: 0, dragStartY: 0, camStartX: 0, camStartY: 0,
+    pendingMouse: null, mouseRafId: null, rafId: null, resizeRafId: null, wheelSettleId: null,
+    isWheelZooming: false, canvasSkipped: false, activeVariantNodeId: null, pulsePhase: 0, lastPulseTs: 0,
+    progOverlay: { stepByNodeId: null, steps: null, scrubStepIndex: null, showBadges: false, targetNodeId: null },
   };
 
   tooltipEl.style.left = '0px';
@@ -241,11 +207,12 @@ export function mountSkillTreeCanvas(container, {
 
   function getDerivedAlloc() {
     if (!state.derivedAlloc) {
+      const po = state.progOverlay;
       state.derivedAlloc = buildDerivedAllocState(state.prepared, state.overview, {
-        scrubbedMilestone: state.scrubbedMilestone,
-        showDiff: state.showDiff,
-        pendingAdd: state.pendingAdd,
-        pendingRemove: state.pendingRemove,
+        scrubbedMilestone: state.scrubbedMilestone, showDiff: state.showDiff,
+        pendingAdd: state.pendingAdd, pendingRemove: state.pendingRemove,
+        progressionStepById: po.stepByNodeId, progressionSteps: po.steps,
+        scrubStepIndex: po.scrubStepIndex, showStepBadges: po.showBadges, progTargetNodeId: po.targetNodeId,
       });
     }
     return state.derivedAlloc;
@@ -567,6 +534,7 @@ export function mountSkillTreeCanvas(container, {
   function handleNodeClick(node) {
     state.selectedNodeId = node ? node.id : null;
     if (!node || !state.previewMode || isOffline) {
+      onNodeSelect?.(state.selectedNodeId);
       scheduleDraw();
       return;
     }
@@ -615,10 +583,11 @@ export function mountSkillTreeCanvas(container, {
     const derived = getDerivedAlloc();
     const view = derived.viewState;
     const activeLabel = MILESTONE_LABELS[view.milestone] || view.milestone;
+    const stepPart = view.isStepScrub ? `Step ${view.scrubStepIndex} · ` : '';
     const newPart = derived.newInActCount > 0 ? ` <span class="split-pill-new">(+${derived.newInActCount} new)</span>` : '';
     const srcBadge = formatMilestoneSourceBadge(state.overview.milestone_source, state.overview.spec_source);
     splitPillEl.innerHTML = `
-      <span class="split-pill-main">${escapeHtml(activeLabel)} · Lv ${view.level} · ${view.pointCount} pts${newPart}</span>
+      <span class="split-pill-main">${escapeHtml(`${stepPart}${activeLabel} · Lv ${view.level} · ${view.pointCount} pts`)}${newPart}</span>
       <span class="badge badge-${srcBadge.tone}">${escapeHtml(srcBadge.label)}</span>
     `;
     splitPillEl.classList.remove('hidden');
@@ -861,6 +830,7 @@ export function mountSkillTreeCanvas(container, {
     animateCameraTo(fitBoundsCamera(state.bounds, state.cam.viewW, state.cam.viewH, 70));
   }
 
+  btnToggleSteps?.addEventListener('click', () => onToggleStepsDrawer?.());
   btnCenterStart.addEventListener('click', centerOnStart);
   btnFitAlloc.addEventListener('click', fitAllocated);
   btnZoomAsc.addEventListener('click', zoomAscendancy);
@@ -936,6 +906,25 @@ export function mountSkillTreeCanvas(container, {
       }
     },
 
+    setProgressionOverlay(overlay = {}) {
+      state.progOverlay = {
+        stepByNodeId: overlay.stepByNodeId || null, steps: overlay.steps || null,
+        scrubStepIndex: overlay.scrubStepIndex ?? null, showBadges: Boolean(overlay.showBadges),
+        targetNodeId: overlay.targetNodeId ?? null,
+      };
+      markAllocDirty();
+      renderSplitPill();
+      scheduleDraw();
+    },
+
+    setStepsDrawerOpen(open) {
+      const isOpen = Boolean(open);
+      btnToggleSteps?.setAttribute('aria-pressed', String(isOpen));
+      btnToggleSteps?.classList.toggle('btn-active', isOpen);
+      scheduleResize();
+    },
+
+    getStepsDrawerMount: () => stepsDrawerEl,
     fitAllocated,
     clearPreview,
   };

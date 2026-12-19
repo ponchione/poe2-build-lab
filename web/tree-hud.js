@@ -63,6 +63,12 @@ export function buildNodeTooltipHtml(node, alloc, { nodeById, overview, previewM
   else if (alloc.diffState === 'removed_live') statusBadge += `<span class="badge badge-bad">To Respec (Live)</span>`;
   if (alloc.previewState === 'preview_add') statusBadge += `<span class="badge badge-good">+Preview</span>`;
   else if (alloc.previewState === 'preview_remove') statusBadge += `<span class="badge badge-bad">-Preview</span>`;
+  const progStep = alloc.progStep || null;
+  if (progStep) {
+    const ptPart = progStep.point_number != null ? `Pt #${progStep.point_number} · ` : '';
+    const tone = alloc.isProgTarget ? 'good' : progStep.source_kind === 'quest' ? 'warn' : 'info';
+    statusBadge += `<span class="badge badge-${tone}">${escapeHtml(`${ptPart}${progStep.source_label}`)}</span>`;
+  }
   const msKey = activeMilestone || overview?.milestone || '';
   if (alloc.isNewInAct && msKey) {
     statusBadge += `<span class="badge badge-info">New in ${escapeHtml(MILESTONE_LABELS[msKey] || msKey)}</span>`;
@@ -71,6 +77,10 @@ export function buildNodeTooltipHtml(node, alloc, { nodeById, overview, previewM
   } else if (alloc.isFuturePlanned && alloc.firstMilestone) {
     statusBadge += `<span class="badge badge-warn">Planned: ${escapeHtml(MILESTONE_LABELS[alloc.firstMilestone] || alloc.firstMilestone)}</span>`;
   }
+
+  const progHtml = progStep
+    ? `<div class="tt-section"><strong>Progression:</strong> ${escapeHtml(progStep.cluster_name || 'Passive Path')} (${escapeHtml(MILESTONE_LABELS[progStep.milestone] || progStep.milestone)} · ~Lv ${progStep.estimated_level})${progStep.paired_with ? `<div class="tt-muted">Paired: ${escapeHtml(progStep.paired_with)}</div>` : ''}</div>`
+    : '';
 
   const previewHint = previewMode
     ? `<div class="tt-hint">${alloc.allocated ? 'Click to stage removal' : 'Click to stage allocation'}</div>`
@@ -91,6 +101,7 @@ export function buildNodeTooltipHtml(node, alloc, { nodeById, overview, previewM
     ${anointHtml}
     ${variantHtml}
     ${jewelHtml}
+    ${progHtml}
     ${previewHint}
     ${metaFooter}
   `;
@@ -147,4 +158,58 @@ export function buildPreviewHudHtml({
     ` : ''}
     ${violationsHtml}
   `;
+}
+
+export function drawProgressionStepBadges(ctx, badgeQueue) {
+  if (!badgeQueue || badgeQueue.length === 0) return;
+  badgeQueue.sort((a, b) => b.priority - a.priority);
+  ctx.save();
+  ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const placed = [];
+  const boxH = 14;
+
+  for (let i = 0; i < badgeQueue.length; i += 1) {
+    const item = badgeQueue[i];
+    if (item.isTarget) {
+      ctx.beginPath();
+      ctx.arc(item.cx, item.cy, item.ringR, 0, Math.PI * 2);
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }
+    const text = item.text;
+    if (!text) continue;
+    const boxW = Math.max(20, ctx.measureText(text).width + 8);
+    const x1 = item.bx;
+    const y1 = item.by - boxH / 2;
+    const x2 = x1 + boxW;
+    const y2 = y1 + boxH;
+    if (!item.isTarget && placed.some((b) => x1 - 2 < b.x2 && x2 + 2 > b.x1 && y1 - 2 < b.y2 && y2 + 2 > b.y1)) {
+      continue;
+    }
+    placed.push({ x1, y1, x2, y2 });
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x1, y1, boxW, boxH, 3);
+    else ctx.rect(x1, y1, boxW, boxH);
+    ctx.fillStyle = item.isTarget
+      ? 'rgba(5, 150, 105, 0.94)'
+      : item.allocated
+        ? 'rgba(11, 16, 25, 0.92)'
+        : 'rgba(15, 21, 32, 0.78)';
+    ctx.fill();
+    ctx.strokeStyle = item.isTarget
+      ? '#34d399'
+      : item.isQuest
+        ? 'rgba(245, 185, 66, 0.85)'
+        : item.allocated
+          ? 'rgba(226, 188, 103, 0.72)'
+          : 'rgba(138, 153, 179, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = item.isTarget ? '#ecfdf5' : item.allocated ? '#f8fafc' : '#b6c2d6';
+    ctx.fillText(text, x1 + boxW / 2, y1 + boxH / 2 + 0.5);
+  }
+  ctx.restore();
 }

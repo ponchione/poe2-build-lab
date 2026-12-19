@@ -14,6 +14,7 @@ use crate::guardrails::{AuditReport, MilestoneVariantSource};
 use crate::pob::OutputScalar;
 use crate::tree::TreeViolation;
 use crate::ui::skill_roadmap::SkillRoadmapView;
+use crate::ui::tree_progression::TreeProgressionView;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoggedApiError {
@@ -268,6 +269,7 @@ pub struct OverviewResponse {
     pub live_tree_diff: Option<LiveTreeDiffResponse>,
     pub staged_milestones: Vec<StagedMilestoneView>,
     pub skill_roadmap: SkillRoadmapView,
+    pub tree_progression: TreeProgressionView,
     pub eval: OverviewEvalBlock,
     pub audit: Option<AuditReport>,
     pub deaths: Vec<DeathLogEntry>,

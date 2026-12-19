@@ -15,6 +15,9 @@ mod skill_roadmap_acts;
 mod skill_roadmap_meta;
 mod skill_roadmap_stage;
 pub mod tree_assets;
+pub mod tree_progression;
+mod tree_progression_schedule;
+mod tree_progression_types;
 pub mod upstream;
 
 pub use api::{AppState, LoadedGameResources};

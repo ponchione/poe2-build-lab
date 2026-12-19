@@ -111,6 +111,15 @@ import {
   querySpatialHitNode,
 } from './tree-spatial.js';
 import { buildNodeTooltipHtml, buildPreviewHudHtml } from './tree-hud.js';
+import {
+  buildProgressionClusterGroups,
+  buildProgressionStepByNodeMap,
+  isTreeStepChecked,
+  loadSavedTreeChecks,
+  renderTreeProgressionHtml,
+  resolveTreeProgression,
+  saveTreeChecks,
+} from './panels/tree_progression_view.js';
 import { mountActSplitBar } from './panels/act_bar.js';
 import { mountExplorerPanel } from './panels/explorer.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
@@ -1967,4 +1976,109 @@ test('Game assets resolver, PoE 2 tooltips, rune sockets, and Mobalytics paper-d
   assert.ok(cardsHtml.includes('gear-rune-chip'));
 
   setGameAssetsForTest(null, 'live');
+});
+
+test('Tree progression clusters, scrubber derived allocation, tooltip step badge, and check persistence', () => {
+  const prog = {
+    current_milestone: 'act1',
+    current_level: 16,
+    has_live_spec: true,
+    total_points: 3,
+    total_ascendancy_points: 0,
+    live_allocated_count: 1,
+    next_step_index: 2,
+    acts: [
+      { milestone: 'act1', label: 'Act 1', level: 16, is_current: true, start_step_index: 1, end_step_index: 2, points_added: 2, asc_added: 0 },
+      { milestone: 'act2', label: 'Act 2', level: 32, is_current: false, start_step_index: 3, end_step_index: 3, points_added: 1, asc_added: 0 },
+    ],
+    steps: [
+      {
+        step_index: 1, point_number: 1, node_id: 51184, name: 'Spell Damage', kind: 'small', pool: 'set0',
+        action: 'allocate', milestone: 'act1', estimated_level: 2, source_kind: 'level', source_label: 'Lv 2',
+        short_badge: 'L2', cluster_name: 'Open Mind', stats: ['12% increased Spell Damage'], live_done: true,
+      },
+      {
+        step_index: 2, point_number: 2, node_id: 42077, name: 'Open Mind', kind: 'notable', pool: 'set0',
+        action: 'allocate', milestone: 'act1', estimated_level: 10, source_kind: 'quest', source_label: 'Q · Crowbell 1/2',
+        short_badge: 'Q1', quest_banner: 'Act 1: Hunting Grounds — Crowbell (+2 WS pts · ~Lv 10)',
+        cluster_name: 'Open Mind', attribute_choice: null, stats: ['25% increased Mana Regeneration Rate'], live_done: false,
+      },
+      {
+        step_index: 3, point_number: 3, node_id: 60101, name: 'Attribute', kind: 'attribute', pool: 'set0',
+        action: 'allocate', milestone: 'act2', estimated_level: 17, source_kind: 'level', source_label: 'Lv 17',
+        short_badge: 'L17', cluster_name: 'Path to Keystone', attribute_choice: 'INT', stats: ['+5 to Intelligence'], live_done: false,
+      },
+    ],
+  };
+
+  const clusters = buildProgressionClusterGroups(prog.steps);
+  assert.equal(clusters.length, 2);
+  assert.equal(clusters[0].name, 'Open Mind');
+  assert.equal(clusters[0].steps.length, 2);
+  assert.equal(clusters[0].minLevel, 2);
+  assert.equal(clusters[0].maxLevel, 10);
+
+  const storeMap = new Map();
+  const mockStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+  };
+  saveTreeChecks('hero', { '42077': true }, mockStorage);
+  const loaded = loadSavedTreeChecks('hero', mockStorage);
+  assert.equal(isTreeStepChecked(prog.steps[0], loaded), true);
+  assert.equal(isTreeStepChecked(prog.steps[1], loaded), true);
+  assert.equal(isTreeStepChecked(prog.steps[2], loaded), false);
+
+  const groupedHtml = renderTreeProgressionHtml(prog, {
+    variant: 'panel',
+    grouped: true,
+    showBadges: true,
+    showAllActs: true,
+    activeMilestone: 'act1',
+    scrubStepIndex: 1,
+    overrides: {},
+  });
+  assert.ok(groupedHtml.includes('data-tp-cluster="act1:set0:Open Mind"'));
+  assert.ok(groupedHtml.includes('Hunting Grounds — Crowbell'));
+  assert.ok(groupedHtml.includes('Step 1/3 · Lv 2'));
+  assert.ok(groupedHtml.includes('+5 INT'));
+  assert.ok(groupedHtml.includes('Reset to Act'));
+
+  const act1OnlyHtml = renderTreeProgressionHtml(prog, {
+    variant: 'drawer',
+    grouped: false,
+    showAllActs: false,
+    activeMilestone: 'act1',
+    overrides: {},
+  });
+  assert.ok(act1OnlyHtml.includes('Open Mind'));
+  assert.ok(!act1OnlyHtml.includes('Lv 17'));
+
+  const fallback = resolveTreeProgression(testFixture.overview, testFixture.geometry);
+  assert.ok(fallback.steps.length > 0);
+  assert.equal(fallback.steps[0].source_label, 'Lv 2');
+
+  const prepared = prepareTreeGeometry(testFixture.geometry);
+  const byId = buildProgressionStepByNodeMap(prog);
+  const derived = buildDerivedAllocState(prepared, testFixture.overview, {
+    progressionStepById: byId,
+    progressionSteps: prog.steps,
+    scrubStepIndex: 1,
+    showStepBadges: true,
+    progTargetNodeId: 42077,
+  });
+  assert.equal(derived.viewState.isStepScrub, true);
+  assert.equal(derived.viewState.set0.has(51184), true);
+  assert.equal(derived.viewState.set0.has(42077), false);
+  assert.equal(derived.allocById.get(42077).isFuturePlanned, true);
+  assert.equal(derived.allocById.get(42077).isProgTarget, true);
+  assert.equal(derived.allocById.get(42077).progStep.short_badge, 'Q1');
+
+  const tt = buildNodeTooltipHtml(
+    testFixture.geometry.nodes.find((n) => n.id === 42077),
+    derived.allocById.get(42077),
+    { nodeById: prepared.nodeById, overview: testFixture.overview, previewMode: false, activeMilestone: 'act1' }
+  );
+  assert.ok(tt.includes('Pt #2 · Q · Crowbell 1/2'));
+  assert.ok(tt.includes('Open Mind'));
 });

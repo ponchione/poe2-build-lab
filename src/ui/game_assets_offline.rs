@@ -326,6 +326,7 @@ gems = [
             live_tree_diff: None,
             staged_milestones: Vec::new(),
             skill_roadmap: SkillRoadmapView::default(),
+            tree_progression: crate::ui::tree_progression::TreeProgressionView::default(),
             eval: OverviewEvalBlock::default(),
             audit: None,
             deaths: Vec::new(),

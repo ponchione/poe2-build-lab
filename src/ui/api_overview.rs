@@ -30,6 +30,7 @@ use super::{
     resolve_char_profile_and_spec_path,
 };
 use crate::ui::skill_roadmap::build_skill_roadmap_sync;
+use crate::ui::tree_progression::{build_tree_progression_sync, resolve_set0_leveling_order};
 
 fn read_recent_copilot_logs(
     paths: &WorkspacePaths,
@@ -85,6 +86,7 @@ pub fn compute_overview_sync(
             live_tree_diff: cached.live_tree_diff,
             staged_milestones: cached.staged_milestones,
             skill_roadmap: cached.skill_roadmap,
+            tree_progression: cached.tree_progression,
             eval: cached.eval,
             audit: cached.audit,
             deaths,
@@ -210,6 +212,14 @@ pub fn compute_overview_sync(
         spec.character.level,
         &res,
     )?;
+    let tree_progression = build_tree_progression_sync(
+        &char_dir,
+        &stage_base_spec,
+        &staged_milestones,
+        &effective_milestone,
+        spec.character.level,
+        &res,
+    )?;
     let tree_state = build_overview_tree_state(&res.graph, &spec, &eval_passive_cov);
     let live_tree_diff = compute_live_tree_diff(
         &char_dir,
@@ -234,6 +244,7 @@ pub fn compute_overview_sync(
         live_tree_diff,
         staged_milestones,
         skill_roadmap,
+        tree_progression,
         eval,
         audit: audit_report,
     };
@@ -251,6 +262,7 @@ pub fn compute_overview_sync(
         live_tree_diff: core.live_tree_diff,
         staged_milestones: core.staged_milestones,
         skill_roadmap: core.skill_roadmap,
+        tree_progression: core.tree_progression,
         eval: core.eval,
         audit: core.audit,
         deaths,
@@ -341,7 +353,7 @@ fn build_overview_tree_state(
         .map(|(&k, v)| (k.to_string(), v.clone()))
         .collect();
     let allocation_order = if spec.tree.allocation_order.is_empty() {
-        set0.clone()
+        resolve_set0_leveling_order(graph, spec)
     } else {
         spec.tree.allocation_order.clone()
     };

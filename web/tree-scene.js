@@ -1,4 +1,5 @@
 import { NODE_COLORS, screenToWorld } from './core.js';
+import { drawProgressionStepBadges } from './tree-hud.js';
 import { querySpatialVisibleNodes } from './tree-spatial.js';
 import { drawVectorFallbackNode } from './tree-sprites.js';
 
@@ -228,9 +229,8 @@ export function createTreeSceneRenderer(spriteStore) {
 
     drawBatchedTreeEdges(targetCtx, prepared.preparedEdges, derived.allocById, cam, tl, br, showDiff, spritesReady, derived);
 
-    const staticLabels = [];
-    const lodSmallCoords = [];
-    const futureCoords = [];
+    const staticLabels = [], lodSmallCoords = [], futureCoords = [], progBadges = [];
+    const wantBadges = Boolean(derived.showStepBadges && scale >= 0.055);
     const allocById = derived.allocById;
     const canAllocateIds = derived.canAllocateIds;
     const viewArea = (br.x - tl.x) * (br.y - tl.y);
@@ -263,6 +263,10 @@ export function createTreeSceneRenderer(spriteStore) {
         });
       if (!drewSprite) drawVectorFallbackNode(targetCtx, meta.node, sx, sy, r, alloc, {});
       if (alloc.isFuturePlanned) futureCoords.push(sx, sy, (drewSprite ? spriteFrameR : r) + 3);
+      if (alloc.progStep && (wantBadges || alloc.isProgTarget)) {
+        const nr = drewSprite ? spriteFrameR : r;
+        progBadges.push({ cx: sx, cy: sy, ringR: nr + 5, bx: sx + nr + 3, by: sy - nr * 0.55, text: wantBadges ? alloc.progStep.short_badge : '', allocated: alloc.allocated, isTarget: alloc.isProgTarget, isQuest: alloc.progStep.source_kind === 'quest', priority: alloc.isProgTarget ? 100 : alloc.allocated ? (meta.isMajor ? 75 : 55) : 30 });
+      }
 
       const cand = resolveSceneLabelCandidate(
         meta, alloc, sx, sy, drewSprite ? spriteFrameR + 6 : r + 11,
@@ -303,6 +307,7 @@ export function createTreeSceneRenderer(spriteStore) {
     }
 
     if (staticLabels.length > 0) drawPassiveLabelList(targetCtx, staticLabels);
+    if (progBadges.length > 0) drawProgressionStepBadges(targetCtx, progBadges);
   }
 
   function drawOverlay(ctx, prepared, derived, overlayState, cam, spritesReady, tl, br) {
@@ -385,16 +390,7 @@ export function createTreeSceneRenderer(spriteStore) {
         drawVectorFallbackNode(ctx, meta.node, sx, sy, r, alloc, { isHovered, isSelected });
       }
       if (!isSearchMatch) {
-        const cand = resolveSceneLabelCandidate(
-          meta,
-          alloc,
-          sx,
-          sy,
-          drewSprite ? spriteFrameR + 6 : r + 11,
-          { isHovered, isSelected, isSearchMatch: false },
-          scale,
-          drewSprite
-        );
+        const cand = resolveSceneLabelCandidate(meta, alloc, sx, sy, drewSprite ? spriteFrameR + 6 : r + 11, { isHovered, isSelected, isSearchMatch: false }, scale, drewSprite);
         if (cand) overlayLabels.push(cand);
       }
     }
