@@ -13,6 +13,7 @@ mod synergy;
 mod tree;
 mod ui;
 mod watch;
+mod waystone;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -62,6 +63,7 @@ impl Commands {
             Self::Audit(_) => "audit",
             Self::Export(_) => "export",
             Self::ItemEval(_) => "item-eval",
+            Self::WaystoneEval(_) => "waystone-eval",
             Self::DeathLog(_) => "death-log",
             Self::SolveTree(_) => "solve-tree",
             Self::Optimize(_) => "optimize",
@@ -106,6 +108,8 @@ pub enum Commands {
     Export(export::ExportArgs),
     /// Compare a dropped/clipboard item against a build via PoB2's item parser across active weapon sets (§6.8)
     ItemEval(copilot::ItemEvalArgs),
+    /// Analyze a copied PoE 2 Waystone against the character's live PoB2 defenses and ModMap.lua
+    WaystoneEval(waystone::WaystoneEvalArgs),
     /// Append a structured death record to builds/<slug>/deaths.jsonl and map it to Pass 4 survivability floors (§6.8)
     DeathLog(copilot::DeathLogArgs),
     /// Solve a legal passive tree (Ascendancy -> Steiner backbone -> Greedy fill -> Attributes -> optional WS split) (§6.10)
@@ -158,6 +162,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Audit(args) => audit::run(&paths, args, cli.json),
         Commands::Export(args) => export::run(&paths, args, cli.json),
         Commands::ItemEval(args) => copilot::run_item_eval(&paths, args, cli.json),
+        Commands::WaystoneEval(args) => waystone::run(&paths, args, cli.json),
         Commands::DeathLog(args) => copilot::run_death_log(&paths, args, cli.json),
         Commands::SolveTree(args) => optimize::run_solve_tree_cli(&paths, args, cli.json),
         Commands::Optimize(args) => optimize::run_optimize_cli(&paths, args, cli.json),
@@ -245,6 +250,12 @@ fn print_doctor_pretty(r: &DoctorReport) {
             .build_planner_dir
             .as_deref()
             .unwrap_or("unknown")
+    );
+    println!(
+        "  display:    mode={}, overlay_compatible={}, config={}",
+        r.poe2_display.display_mode.as_str(),
+        r.poe2_display.overlay_compatible,
+        r.poe2_display.config_path.as_deref().unwrap_or("not found")
     );
     for note in &r.notes {
         println!("  note:       {note}");

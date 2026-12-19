@@ -1,29 +1,21 @@
-import { escapeHtml, formatSignedDelta, formatVerdictBadge, isInfiniteValue } from '../core.js';
-import { onGameAssetsReady, renderItemThumbHtml } from '../game_assets.js';
-import { MILESTONE_LABELS, MILESTONE_SHORT_LABELS, filterRecordsByMilestone } from '../milestones.js';
-import { slotToSilhouetteKind } from './gear_paperdoll.js';
+import { escapeHtml } from '../core.js';
+import { onGameAssetsReady } from '../game_assets.js';
+import { MILESTONE_LABELS, filterRecordsByMilestone } from '../milestones.js';
+import {
+  QUICK_DEATH_DAMAGE_TAGS,
+  renderDeathCardHtml,
+  renderLootHistoryTableHtml,
+  resolveDeathEntryKey,
+} from './copilot_death_card.js';
+import { createClipboardInsightsController } from './copilot_insights.js';
+import {
+  mountDeathScreenshotLightbox,
+  renderQuestChecklistHtml,
+} from './copilot_quests.js';
 
 const DAMAGE_TYPES = ['physical', 'fire', 'cold', 'lightning', 'chaos', 'elemental', 'bleed', 'poison', 'ignite', 'freeze', 'shock', 'electrocute', 'stun', 'mixed', 'unknown'];
-
-export const QUICK_DEATH_DAMAGE_TAGS = Object.freeze([
-  { value: 'physical', label: 'Phys' }, { value: 'fire', label: 'Fire' }, { value: 'cold', label: 'Cold' },
-  { value: 'lightning', label: 'Light' }, { value: 'chaos', label: 'Chaos' }, { value: 'bleed', label: 'Bleed' },
-  { value: 'poison', label: 'Poison' }, { value: 'ignite', label: 'Ignite' }, { value: 'freeze', label: 'Freeze' },
-  { value: 'shock', label: 'Shock' }, { value: 'electrocute', label: 'Elec' }, { value: 'stun', label: 'Stun' },
-]);
-
-export function getDeathEntryKey(entry) {
-  if (!entry || typeof entry !== 'object') return '';
-  return String(entry.id || entry.timestamp_utc || '').trim();
-}
-
-function formatShortTime(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
+export const getDeathEntryKey = (entry) => resolveDeathEntryKey(entry);
+export const getCopilotDeathTags = () => QUICK_DEATH_DAMAGE_TAGS;
 
 export function buildDeathRecapPrefill(pendingDeath) {
   if (!pendingDeath || typeof pendingDeath !== 'object') return null;
@@ -31,13 +23,8 @@ export function buildDeathRecapPrefill(pendingDeath) {
   const hasLevel = pendingDeath.area_level !== null && pendingDeath.area_level !== undefined && pendingDeath.area_level !== '';
   const areaLevel = hasLevel ? Number(pendingDeath.area_level) : null;
   const charName = String(pendingDeath.character_name || '').trim();
-  const zonePart = areaLabel
-    ? areaLevel !== null && !Number.isNaN(areaLevel)
-      ? `${areaLabel} (Lv ${areaLevel})`
-      : areaLabel
-    : areaLevel !== null && !Number.isNaN(areaLevel)
-      ? `Lv ${areaLevel}`
-      : '';
+  const hasNumLevel = areaLevel !== null && !Number.isNaN(areaLevel);
+  const zonePart = areaLabel ? (hasNumLevel ? `${areaLabel} (Lv ${areaLevel})` : areaLabel) : hasNumLevel ? `Lv ${areaLevel}` : '';
   const noteParts = [];
   if (zonePart) noteParts.push(`Zone: ${zonePart}`);
   if (pendingDeath.area_name && pendingDeath.area_id) noteParts.push(`Area ID: ${pendingDeath.area_id}`);
@@ -47,41 +34,41 @@ export function buildDeathRecapPrefill(pendingDeath) {
   const verb = isAutoLogged ? 'Death logged' : 'Slain';
   const suffix = isAutoLogged ? 'Tag damage type below' : 'Pre-fill Death Recap';
   return {
-    source: zonePart ? `Slain in ${zonePart}` : '',
-    notes: noteParts.join(' · '),
-    zoneLabel: zonePart || 'Unknown zone',
-    isAutoLogged,
-    deathId: pendingDeath.death_id || pendingDeath.entry?.id || pendingDeath.entry?.timestamp_utc || null,
-    bannerText: areaLabel && areaLevel !== null && !Number.isNaN(areaLevel)
-      ? `${verb} in ${areaLabel} (Lv ${areaLevel}) — ${suffix}`
-      : areaLabel
-        ? `${verb} in ${areaLabel} — ${suffix}`
-        : `${verb}${charName ? ` (${charName})` : ''} — ${suffix}`,
+    source: zonePart ? `Slain in ${zonePart}` : '', notes: noteParts.join(' · '), zoneLabel: zonePart || 'Unknown zone',
+    isAutoLogged, deathId: pendingDeath.death_id || pendingDeath.entry?.id || pendingDeath.entry?.timestamp_utc || null,
+    bannerText: areaLabel && hasNumLevel ? `${verb} in ${areaLabel} (Lv ${areaLevel}) — ${suffix}`
+      : areaLabel ? `${verb} in ${areaLabel} — ${suffix}` : `${verb}${charName ? ` (${charName})` : ''} — ${suffix}`,
   };
 }
 
 export function mountCopilotPanel(container, {
-  isOffline = false,
-  onLogDeath,
-  onUpdateDeath,
-  onDismissPendingDeath,
+  isOffline = false, onLogDeath, onUpdateDeath, onDismissPendingDeath,
+  onEquipLootRecord, getDeathScreenshotUrl, onUpdateQuest, onInspectClipboard,
 } = {}) {
-  let currentOverview = null;
-  let pendingDeath = null;
-  let draftValues = null;
-  let submitting = false;
-  let formError = null;
-  let manualDrawerOpen = false;
-  let expandedTagDeathId = null;
-  let highlightedDeathId = null;
-  let updatingDeathId = null;
-  let tagError = null;
-  let showAllLoot = false;
-  let showAllDeaths = false;
+  let currentOverview = null, pendingDeath = null, draftValues = null, submitting = false, formError = null;
+  let manualDrawerOpen = false, expandedTagDeathId = null, editingDeathId = null, highlightedDeathId = null;
+  let updatingDeathId = null, equippingLootId = null, tagError = null, showAllLoot = false, showAllDeaths = false;
+  let currentZone = null, activeQuestZone = null, updatingQuestId = null, questError = null, showAllQuestActs = false, questDrawerOpen = false;
+  let lightbox = null;
+  const insightsCtrl = createClipboardInsightsController({ isOffline, onInspectClipboard, onRender: () => render() });
+
+  function ensureLightbox() {
+    if (!lightbox && typeof document !== 'undefined' && document.body) {
+      let host = document.querySelector('[data-death-lightbox-host]');
+      if (!host) { host = document.createElement('div'); host.dataset.deathLightboxHost = '1'; document.body.appendChild(host); }
+      lightbox = mountDeathScreenshotLightbox(host);
+    }
+    return lightbox;
+  }
 
   onGameAssetsReady(() => {
     if (currentOverview && !container?.hidden) render();
   });
+
+  function getAllDeaths(overview) {
+    const deathsRaw = overview?.deaths;
+    return Array.isArray(deathsRaw) ? deathsRaw : Array.isArray(deathsRaw?.entries) ? deathsRaw.entries : [];
+  }
 
   function captureFormDraft() {
     const form = container?.querySelector?.('[data-death-form]');
@@ -118,76 +105,23 @@ export function mountCopilotPanel(container, {
 
   function focusEntry(deathId) {
     if (!deathId) return;
+    if (currentOverview && !showAllDeaths) {
+      const activeMs = currentOverview.milestone || currentOverview.character?.current_milestone || 'endgame';
+      const allDeaths = getAllDeaths(currentOverview);
+      const visible = filterRecordsByMilestone(allDeaths, activeMs, { includeAll: false });
+      const existsInAll = allDeaths.some((d) => getDeathEntryKey(d) === deathId);
+      const existsInVisible = visible.some((d) => getDeathEntryKey(d) === deathId);
+      if (existsInAll && !existsInVisible) {
+        showAllDeaths = true;
+      }
+    }
     highlightedDeathId = deathId;
     expandedTagDeathId = deathId;
     render();
-    const card = container?.querySelector?.(`[data-death-card="${CSS.escape ? CSS.escape(deathId) : deathId}"]`);
+    const escapedId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(deathId) : deathId;
+    const card = container?.querySelector?.(`[data-death-card="${escapedId}"]`);
     card?.scrollIntoView?.({ block: 'nearest' });
     card?.querySelector?.('[data-death-tag-dmg]')?.focus?.();
-  }
-
-  function renderDeathCard(d) {
-    const entryKey = getDeathEntryKey(d);
-    const dmg = String(d.damage_type || 'unknown').toLowerCase();
-    const kind = String(d.kind || 'hit').toLowerCase();
-    const isUnknown = dmg === 'unknown';
-    const isUpdating = Boolean(entryKey && updatingDeathId === entryKey);
-    const canTag = !isOffline && Boolean(onUpdateDeath) && Boolean(entryKey);
-    const showTagger = canTag && (isUnknown || expandedTagDeathId === entryKey);
-    const isHighlighted = Boolean(entryKey && highlightedDeathId === entryKey);
-
-    const taggerHtml = showTagger
-      ? `
-        <div class="death-quick-tagger" data-death-tagger="${escapeHtml(entryKey)}">
-          <div class="death-tagger-head">
-            <span>${isUpdating ? 'Re-analyzing Pass 4 floors...' : 'Tag fatal damage (optional, from PoE 2 Death Summary)'}</span>
-            <div class="inline-join">
-              <button type="button" class="chip-btn death-tag-chip ${kind === 'hit' ? 'active' : ''}" data-death-tag-kind="hit" data-death-id="${escapeHtml(entryKey)}" aria-pressed="${kind === 'hit'}" ${isUpdating ? 'disabled' : ''}>Hit</button>
-              <button type="button" class="chip-btn death-tag-chip ${kind === 'dot' ? 'active' : ''}" data-death-tag-kind="dot" data-death-id="${escapeHtml(entryKey)}" aria-pressed="${kind === 'dot'}" ${isUpdating ? 'disabled' : ''}>DoT</button>
-            </div>
-          </div>
-          <div class="death-tag-chips">
-            ${QUICK_DEATH_DAMAGE_TAGS.map((tag) => `<button type="button" class="chip-btn death-tag-chip ${dmg === tag.value ? 'active' : ''}" data-death-tag-dmg="${tag.value}" data-death-id="${escapeHtml(entryKey)}" aria-pressed="${dmg === tag.value}" ${isUpdating ? 'disabled' : ''}>${escapeHtml(tag.label)}</button>`).join('')}
-          </div>
-        </div>
-      `
-      : '';
-
-    return `
-      <div class="death-card ${isHighlighted ? 'is-highlighted' : ''}" data-death-card="${escapeHtml(entryKey)}">
-        <div class="death-head">
-          <div class="death-head-left">
-            <span class="badge badge-${isUnknown ? 'warn' : 'bad'}">${escapeHtml(dmg.toUpperCase())}</span>
-            <span class="badge badge-neutral">${escapeHtml(kind.toUpperCase())}</span>
-            ${d.milestone ? `<span class="badge badge-info">${escapeHtml(MILESTONE_SHORT_LABELS[d.milestone] || d.milestone)}</span>` : ''}
-            ${d.auto_logged ? `<span class="badge badge-accent">AUTO</span>` : ''}
-            <strong>${escapeHtml(d.source || 'Unknown Source')}</strong>
-          </div>
-          <div class="inline-join">
-            ${canTag && !isUnknown ? `<button type="button" class="btn btn-xs" data-toggle-death-tagger="${escapeHtml(entryKey)}" aria-expanded="${showTagger}">${showTagger ? 'Done' : 'Tag'}</button>` : ''}
-            <span class="muted mono">${escapeHtml(formatShortTime(d.timestamp_utc))}</span>
-          </div>
-        </div>
-        ${(d.area_mods || []).length ? `<div class="death-mods">Area mods: ${d.area_mods.map((m) => `<span class="tag-chip">${escapeHtml(m)}</span>`).join(' ')}</div>` : ''}
-        ${d.notes ? `<div class="death-notes">${escapeHtml(d.notes)}</div>` : ''}
-        ${(d.implicated_floors || []).length ? `
-          <div class="death-floors">
-            ${d.implicated_floors
-              .map(
-                (fl) => `
-              <div class="floor-chip ${fl.floor_passed === false ? 'fail' : 'ok'}">
-                <strong>${escapeHtml(fl.layer || fl.floor_key)}</strong>
-                <span class="mono">${isInfiniteValue(fl.current_value) ? 'IMMUNE (CI)' : fl.current_value != null && Number.isFinite(Number(fl.current_value)) ? Math.round(Number(fl.current_value)).toLocaleString('en-US') : escapeHtml(fl.current_summary || '—')} (${escapeHtml(fl.floor_requirement || '')})</span>
-              </div>
-            `
-              )
-              .join('')}
-          </div>
-        ` : ''}
-        ${d.recommendation ? `<div class="death-rec"><strong>Co-Pilot:</strong> ${escapeHtml(d.recommendation)}</div>` : ''}
-        ${taggerHtml}
-      </div>
-    `;
   }
 
   function render() {
@@ -196,64 +130,53 @@ export function mountCopilotPanel(container, {
       return;
     }
 
+    const activeSlug = currentOverview.character?.slug || null;
     const activeMs = currentOverview.milestone || currentOverview.character?.current_milestone || 'endgame';
     const msLabel = MILESTONE_LABELS[activeMs] || activeMs;
+    const hasLiveSpec = Boolean(
+      currentOverview.skill_roadmap?.has_live_spec ||
+        currentOverview.tree_progression?.has_live_spec ||
+        currentOverview.live_tree_diff ||
+        currentOverview.spec_source === 'live'
+    );
     const allLootEvals = Array.isArray(currentOverview.loot_evals) ? currentOverview.loot_evals : [];
     const lootEvals = filterRecordsByMilestone(allLootEvals, activeMs, { includeAll: showAllLoot });
-    const deathsRaw = currentOverview.deaths;
-    const allDeaths = Array.isArray(deathsRaw) ? deathsRaw : Array.isArray(deathsRaw?.entries) ? deathsRaw.entries : [];
+    const allDeaths = getAllDeaths(currentOverview);
     const deaths = filterRecordsByMilestone(allDeaths, activeMs, { includeAll: showAllDeaths });
 
-    const lootHtml = lootEvals.length
-      ? `
-        <div class="table-wrap loot-table-wrap" tabindex="0" role="region" aria-labelledby="loot-history-heading">
-          <table class="data-table loot-table">
-            <thead>
-              <tr><th scope="col">Verdict</th><th scope="col">Item</th><th scope="col">Slot</th><th scope="col">DPS Δ</th><th scope="col">Phys Max Δ</th><th scope="col">EHP Δ</th></tr>
-            </thead>
-            <tbody>
-              ${lootEvals
-                .map((ev) => {
-                  const badge = formatVerdictBadge(ev.verdict);
-                  const unparsedCount = (ev.unparsed_lines || []).length;
-                  const warnings = ev.report?.warnings || [];
-                  const msPill = ev.milestone ? ` <span class="badge badge-info">${escapeHtml(MILESTONE_SHORT_LABELS[ev.milestone] || ev.milestone)}</span>` : '';
-                  const thumb = renderItemThumbHtml({ title: ev.item_name, baseName: ev.base_type || ev.item_name, slotKind: slotToSilhouetteKind(ev.slot), size: 'xs' });
-                  return `
-                    <tr>
-                      <td><span class="badge badge-${badge.tone}">${badge.text}</span></td>
-                      <th scope="row">
-                        <div class="loot-item-cell">${thumb}<div>
-                          <strong>${escapeHtml(ev.item_name || ev.base_type || 'Item')}</strong>${msPill}
-                          ${ev.base_type && ev.item_name !== ev.base_type ? `<div class="muted small-code">${escapeHtml(ev.base_type)}</div>` : ''}
-                          ${unparsedCount > 0 ? `<div class="tone-warn small-code">${unparsedCount} unparsed ${unparsedCount === 1 ? 'line' : 'lines'}</div>` : ''}
-                          ${warnings.map((w) => `<div class="tone-warn small-code">${escapeHtml(w)}</div>`).join('')}
-                        </div></div>
-                      </th>
-                      <td>${escapeHtml(ev.slot || '—')}</td>
-                      <td class="mono ${(ev.dps_delta_pct || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${ev.dps_delta_pct != null ? `${ev.dps_delta_pct >= 0 ? '+' : ''}${Number(ev.dps_delta_pct).toFixed(1)}%` : '—'}</td>
-                      <td class="mono">${ev.phys_max_hit_delta_pct != null ? formatSignedDelta(ev.phys_max_hit_delta_pct, null, '%') : '—'}</td>
-                      <td class="mono">${ev.ehp_delta_pct != null ? formatSignedDelta(ev.ehp_delta_pct, null, '%') : '—'}</td>
-                    </tr>
-                  `;
-                })
-                .join('')}
-            </tbody>
-          </table>
-        </div>
-      `
-      : allLootEvals.length > 0
-        ? `<div class="panel-muted">No drops evaluated in ${escapeHtml(msLabel)} (${allLootEvals.length} in other acts). Toggle "All acts" to view history.</div>`
-        : `<div class="panel-muted">No evaluated drops yet. Copy an item in PoE 2 while Companion is live, or paste one in Skills &amp; Gear.</div>`;
+    const lootHtml = renderLootHistoryTableHtml(lootEvals, {
+      allLootCount: allLootEvals.length,
+      msLabel,
+      hasLiveSpec,
+      isOffline,
+      canEquip: Boolean(onEquipLootRecord),
+      equippingLootId,
+    });
 
     const deathsHtml = deaths.length
-      ? deaths.map(renderDeathCard).join('')
+      ? deaths
+          .map((d) =>
+            renderDeathCardHtml(d, {
+              isOffline, hasUpdateCallback: Boolean(onUpdateDeath), hasLiveSpec,
+              updatingDeathId, expandedTagDeathId, editingDeathId, highlightedDeathId,
+              screenshotUrl: d.screenshot_file ? getDeathScreenshotUrl?.(getDeathEntryKey(d)) : null,
+            })
+          )
+          .join('')
       : allDeaths.length > 0
         ? `<div class="panel-muted">No deaths logged in ${escapeHtml(msLabel)} (${allDeaths.length} in other acts). Toggle "All acts" to view all recaps.</div>`
         : `<div class="panel-muted">No deaths logged yet. Deaths detected in <code>Client.txt</code> are logged automatically.</div>`;
+    const questChecklistHtml = renderQuestChecklistHtml(currentOverview.quest_tracker, {
+      currentZone, activeQuestZone, isOffline, updatingQuestId,
+      showAllActs: showAllQuestActs, currentMilestone: activeMs, open: questDrawerOpen, questError,
+    });
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
-    const prefillInfo = !isOffline ? buildDeathRecapPrefill(pendingDeath) : null;
+    const matchingPending =
+      pendingDeath && (!pendingDeath.slug || !activeSlug || pendingDeath.slug === activeSlug)
+        ? pendingDeath
+        : null;
+    const prefillInfo = !isOffline ? buildDeathRecapPrefill(matchingPending) : null;
     const pendingBannerHtml = prefillInfo
       ? `
         <div class="pending-death-banner" data-pending-death-banner role="status">
@@ -278,6 +201,8 @@ export function mountCopilotPanel(container, {
 
     container.innerHTML = `
       <div class="panel-stack">
+        ${insightsCtrl.renderSectionHtml({ activeSlug, msLabel })}
+        ${questChecklistHtml}
         <div class="card">
           <div class="card-header-row">
             <h2 id="loot-history-heading" class="card-title">Loot Evaluation History (${escapeHtml(lootCountLabel)})</h2>
@@ -324,15 +249,52 @@ export function mountCopilotPanel(container, {
       </div>
     `;
 
+    insightsCtrl.bindEvents(container);
     container.querySelector('[data-copilot-all-loot]')?.addEventListener('change', (e) => { showAllLoot = Boolean(e.target.checked); render(); });
     container.querySelector('[data-copilot-all-deaths]')?.addEventListener('change', (e) => { showAllDeaths = Boolean(e.target.checked); render(); });
 
+    container.querySelectorAll('[data-equip-loot-id]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (isOffline || !onEquipLootRecord || equippingLootId) return;
+        const id = btn.dataset.equipLootId;
+        const rec = allLootEvals.find((r) => String(r.id || '') === id);
+        if (!rec?.raw_text) return;
+        equippingLootId = id;
+        render();
+        try {
+          await onEquipLootRecord(rec);
+        } finally {
+          equippingLootId = null;
+          render();
+        }
+      });
+    });
+
     const drawerEl = container.querySelector('[data-death-manual-drawer]');
     drawerEl?.addEventListener('toggle', () => { manualDrawerOpen = drawerEl.open; });
+    const questEl = container.querySelector('[data-quest-checklist]');
+    questEl?.addEventListener('toggle', () => { questDrawerOpen = questEl.open; });
+    container.querySelector('[data-quest-all-acts]')?.addEventListener('change', (e) => { showAllQuestActs = Boolean(e.target.checked); questDrawerOpen = true; render(); });
+    const runQuestUpdate = async (questId, body) => {
+      if (isOffline || !onUpdateQuest || !questId || updatingQuestId) return;
+      updatingQuestId = questId; questError = null; questDrawerOpen = true; render();
+      try { await onUpdateQuest({ quest_id: questId, ...body }); }
+      catch (err) { questError = err.message || 'Failed to update quest reward'; }
+      finally { updatingQuestId = null; render(); }
+    };
+    container.querySelectorAll('[data-quest-claim]').forEach((btn) => {
+      btn.addEventListener('click', () => runQuestUpdate(btn.dataset.questClaim, { claimed: btn.dataset.questNext === 'true' }));
+    });
+    container.querySelectorAll('[data-quest-choice]').forEach((sel) => {
+      sel.addEventListener('change', () => runQuestUpdate(sel.dataset.questChoice, { option: sel.value || null, claimed: Boolean(sel.value) }));
+    });
+    container.querySelectorAll('[data-death-lightbox-url]').forEach((btn) => {
+      btn.addEventListener('click', () => ensureLightbox()?.open(btn.dataset.deathLightboxUrl, btn.dataset.deathLightboxTitle));
+    });
 
     container.querySelector('[data-prefill-death]')?.addEventListener('click', () => {
       if (prefillInfo?.isAutoLogged && prefillInfo.deathId) focusEntry(prefillInfo.deathId);
-      else applyPrefillDraft(pendingDeath, { focus: true });
+      else applyPrefillDraft(matchingPending, { focus: true });
     });
     container.querySelector('[data-dismiss-death]')?.addEventListener('click', async () => {
       pendingDeath = null;
@@ -347,6 +309,16 @@ export function mountCopilotPanel(container, {
         render();
       });
     });
+    container.querySelectorAll('[data-toggle-death-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.toggleDeathEdit;
+        editingDeathId = editingDeathId === id ? null : id;
+        render();
+      });
+    });
+    container.querySelectorAll('[data-cancel-death-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => { editingDeathId = null; render(); });
+    });
 
     const handleQuickTag = async (deathId, patch) => {
       if (isOffline || !onUpdateDeath || !deathId || updatingDeathId) return;
@@ -356,11 +328,12 @@ export function mountCopilotPanel(container, {
       try {
         await onUpdateDeath(deathId, patch);
         if (patch.damage_type && expandedTagDeathId === deathId) expandedTagDeathId = null;
+        if (patch.source !== undefined && editingDeathId === deathId) editingDeathId = null;
         if (pendingDeath && (pendingDeath.death_id === deathId || pendingDeath.entry?.id === deathId)) {
           pendingDeath = null;
         }
       } catch (err) {
-        tagError = err.message || 'Failed to update death tag';
+        tagError = err.message || 'Failed to update death recap';
       } finally {
         updatingDeathId = null;
         render();
@@ -372,6 +345,19 @@ export function mountCopilotPanel(container, {
     });
     container.querySelectorAll('[data-death-tag-kind]').forEach((btn) => {
       btn.addEventListener('click', () => handleQuickTag(btn.dataset.deathId, { kind: btn.dataset.deathTagKind }));
+    });
+    container.querySelectorAll('[data-death-edit-form]').forEach((editForm) => {
+      editForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const deathId = editForm.dataset.deathEditForm;
+        const fd = new FormData(editForm);
+        const source = String(fd.get('source') || '').trim();
+        if (!source) return;
+        const modsStr = String(fd.get('area_mods') || '').trim();
+        const area_mods = modsStr ? modsStr.split(',').map((s) => s.trim()).filter(Boolean) : [];
+        const notes = String(fd.get('notes') || '').trim();
+        await handleQuickTag(deathId, { source, area_mods, notes });
+      });
     });
 
     const form = container.querySelector('[data-death-form]');
@@ -402,7 +388,7 @@ export function mountCopilotPanel(container, {
         await onLogDeath(payload);
         draftValues = null;
         manualDrawerOpen = false;
-        if (pendingDeath) {
+        if (matchingPending) {
           pendingDeath = null;
           await onDismissPendingDeath?.();
         }
@@ -434,6 +420,24 @@ export function mountCopilotPanel(container, {
     },
     focusDeathEntry(deathId) {
       focusEntry(deathId);
+    },
+    setZoneContext({ currentZone: nextZone = null, activeQuestZone: nextQuest = null } = {}) {
+      currentZone = nextZone;
+      activeQuestZone = nextQuest;
+      if (currentOverview && !container?.hidden) render();
+    },
+    openQuestChecklist() {
+      questDrawerOpen = true;
+      if (currentOverview) render();
+      container?.querySelector?.('[data-quest-checklist]')?.scrollIntoView?.({ block: 'nearest' });
+    },
+    setClipboardInsights(list) {
+      insightsCtrl.setInsights(list);
+      if (currentOverview && !container?.hidden) render();
+    },
+    addClipboardInsight(insight) {
+      insightsCtrl.addInsight(insight);
+      if (currentOverview && !container?.hidden) render();
     },
   };
 }

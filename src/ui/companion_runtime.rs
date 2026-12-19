@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::character::{current_utc_iso8601, get_active_character};
+use crate::character::{
+    current_utc_iso8601, get_active_character, live_spec_file_path, load_character,
+};
 use crate::copilot::{
     ClientLogEvent, ClientLogTailer, ClipboardPayload, CompanionClipboardConfig,
     CompanionClipboardEvent, RECENT_STATE_TAIL_BYTES, discover_client_txt, read_recent_state,
@@ -15,9 +17,17 @@ use crate::copilot::{
 };
 
 use super::api::{AppState, api_error_message, evaluate_and_record_item_sync};
-use super::companion::{CompanionZone, PendingShareCode};
+use super::companion::{ClipboardMode, CompanionZone, PendingShareCode};
+use super::companion_clipboard::handle_companion_clipboard_insight;
 use super::companion_death::handle_companion_player_slain;
-use super::companion_progress::handle_companion_level_up;
+use super::companion_export::{
+    attach_captured_death_screenshot, trigger_companion_live_build_hot_reload,
+};
+use super::companion_hud::{build_live_equip_hud_toast, build_loot_eval_hud_toast};
+use super::companion_progress::{catch_up_character_from_recent_state, handle_companion_level_up};
+use super::companion_quests::{emit_quest_zone_alert_for_area, handle_npc_dialogue_for_quests};
+use super::live_ops::equip_live_item_sync;
+use super::live_routes::LiveEquipRequest;
 use super::upstream::spawn_startup_upstream_check;
 
 const CLIENT_LOG_REDISCOVER_INTERVAL: Duration = Duration::from_secs(5);
@@ -115,6 +125,10 @@ fn run_client_log_loop(
                     .companion
                     .broadcast_json("companion_state", &state.companion.status_snapshot());
             }
+            if let Some(captured) = state.companion.poll_death_screenshot_capture(&state.paths) {
+                attach_captured_death_screenshot(&state, captured);
+            }
+
             sleep_interruptible(&stop, poll_interval);
             continue;
         }
@@ -141,6 +155,10 @@ fn run_client_log_loop(
                     state.companion.set_last_error(Some(format!("{err:#}")));
                 }
             }
+        }
+
+        if let Some(captured) = state.companion.poll_death_screenshot_capture(&state.paths) {
+            attach_captured_death_screenshot(&state, captured);
         }
 
         sleep_interruptible(&stop, poll_interval);
@@ -171,17 +189,32 @@ fn attach_client_log(
         ) {
             state.companion.remember_ign_class(name, class_name);
         }
-        if let (Some(area_id), Some(area_level)) = (recent.area_id, recent.area_level) {
-            state.companion.set_current_zone(CompanionZone {
+        if let (Some(area_id), Some(area_level)) = (recent.area_id.clone(), recent.area_level) {
+            let resolved = state.resources().world_areas.resolve(&area_id, area_level);
+            let zone = CompanionZone {
                 timestamp: recent
                     .last_event_timestamp
+                    .clone()
                     .unwrap_or_else(current_utc_iso8601),
-                area_id,
-                area_name: recent.area_name,
-                area_level,
-                inferred_milestone: recent.inferred_milestone,
-            });
+                area_id: resolved.area_id.clone(),
+                area_name: resolved.area_name.or_else(|| recent.area_name.clone()),
+                area_level: resolved.area_level,
+                inferred_milestone: resolved
+                    .inferred_milestone
+                    .or_else(|| recent.inferred_milestone.clone()),
+                act: resolved.act,
+                zone_tag: Some(resolved.zone_tag),
+                is_town: resolved.is_town,
+                loading_duration_ms: None,
+            };
+            let area_label = zone
+                .area_name
+                .clone()
+                .unwrap_or_else(|| zone.area_id.clone());
+            state.companion.set_current_zone(zone.clone());
+            emit_quest_zone_alert_for_area(state, &zone.area_id, &area_label, zone.act);
         }
+        catch_up_character_from_recent_state(state, &recent);
     }
 
     match ClientLogTailer::open(&found) {
@@ -226,17 +259,56 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                         return;
                     }
                 };
+                if state.companion.clipboard_mode() == ClipboardMode::Equip {
+                    let req = LiveEquipRequest {
+                        raw_text: Some(raw_text),
+                        ..Default::default()
+                    };
+                    match equip_live_item_sync(state, &slug, req) {
+                        Ok(resp) => {
+                            state.companion.clear_clipboard_warning();
+                            state.companion.set_last_error(None);
+                            state
+                                .companion
+                                .dispatch_hud_toast(build_live_equip_hud_toast(
+                                    resp.item_name.as_deref(),
+                                    &resp.slot,
+                                    resp.replaced_item.as_deref(),
+                                ));
+                            info!(target: "poe2lab::companion", slug = %slug, slot = %resp.slot, item = resp.item_name.as_deref().unwrap_or(""), "equipped clipboard item into live.toml");
+                        }
+                        Err(err) => {
+                            let msg = api_error_message(&err);
+                            warn!(slug = %slug, error = %msg, "companion clipboard live equip failed");
+                            state.companion.set_last_error(Some(msg));
+                            state.companion.broadcast_json(
+                                "companion_state",
+                                &state.companion.status_snapshot(),
+                            );
+                        }
+                    }
+                    return;
+                }
                 match evaluate_and_record_item_sync(state, &slug, &raw_text, None, None, None) {
                     Ok(resp) => {
                         state.companion.clear_clipboard_warning();
                         info!(target: "poe2lab::companion", slug = %slug, item = %resp.record.item_name, verdict = ?resp.verdict, "evaluated clipboard item");
                         state.companion.set_last_error(None);
+                        state
+                            .companion
+                            .dispatch_hud_toast(build_loot_eval_hud_toast(
+                                &resp.record,
+                                &resp.report,
+                            ));
+                        let has_live_spec =
+                            live_spec_file_path(&state.paths, &slug).is_ok_and(|p| p.is_file());
                         state.companion.broadcast_json(
                             "loot_eval",
                             &json!({
                                 "slug": slug,
                                 "verdict": resp.verdict,
                                 "record": resp.record,
+                                "has_live_spec": has_live_spec,
                             }),
                         );
                     }
@@ -244,8 +316,18 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                         let msg = api_error_message(&err);
                         warn!(slug = %slug, error = %msg, "companion clipboard item evaluation failed");
                         state.companion.set_last_error(Some(msg));
+                        state
+                            .companion
+                            .broadcast_json("companion_state", &state.companion.status_snapshot());
                     }
                 }
+            }
+            ClipboardPayload::Waystone(_)
+            | ClipboardPayload::PrecursorTablet(_)
+            | ClipboardPayload::Gem(_)
+            | ClipboardPayload::UncutGem(_)
+            | ClipboardPayload::Socketable(_) => {
+                handle_companion_clipboard_insight(state, payload);
             }
             ClipboardPayload::Pob2ShareCode { code, preview } => {
                 info!(target: "poe2lab::companion", source_app = source_app.as_deref().unwrap_or(""), class = %preview.class, level = preview.level, passives = preview.passive_count, "detected PoB2 share code");
@@ -282,21 +364,65 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             area_level,
             inferred_milestone,
         } => {
+            let prev_zone = state.companion.current_zone();
+            let resolved = state.resources().world_areas.resolve(&area_id, area_level);
             let zone = CompanionZone {
                 timestamp,
-                area_id,
-                area_name: None,
-                area_level,
-                inferred_milestone,
+                area_id: resolved.area_id,
+                area_name: resolved.area_name,
+                area_level: resolved.area_level,
+                inferred_milestone: resolved.inferred_milestone.or(inferred_milestone),
+                act: resolved.act,
+                zone_tag: Some(resolved.zone_tag),
+                is_town: resolved.is_town,
+                loading_duration_ms: None,
             };
             info!(target: "poe2lab::companion", area_id = %zone.area_id, area_level = zone.area_level, milestone = zone.inferred_milestone.as_deref().unwrap_or(""), "zone entered");
             state.companion.set_current_zone(zone.clone());
+            state
+                .companion
+                .dispatch_hud_zone_event(prev_zone.as_ref(), &zone);
             state.companion.broadcast_json("zone_entered", &zone);
+            let area_label = zone.area_name.as_deref().unwrap_or(zone.area_id.as_str());
+            emit_quest_zone_alert_for_area(state, &zone.area_id, area_label, zone.act);
+            if state.companion.auto_install_build()
+                && let Some(ms) = zone.inferred_milestone.as_deref()
+                && let Ok(Some(slug)) = get_active_character(&state.paths)
+                && state.companion.should_auto_install_milestone(&slug, ms)
+                && let Ok(profile) = load_character(&state.paths, &slug)
+            {
+                trigger_companion_live_build_hot_reload(state, &slug, profile.current_level, ms);
+            }
         }
         ClientLogEvent::SceneChanged { area_name, .. } => {
+            let prev_zone = state.companion.current_zone();
             if let Some(zone) = state.companion.update_current_zone_name(area_name) {
+                state
+                    .companion
+                    .dispatch_hud_zone_event(prev_zone.as_ref(), &zone);
                 state.companion.broadcast_json("zone_entered", &zone);
             }
+        }
+        ClientLogEvent::LoadingScreen {
+            area_name,
+            duration_ms,
+            ..
+        } => {
+            if let Some(zone) = state
+                .companion
+                .update_current_zone_loading(area_name, duration_ms)
+            {
+                state.companion.broadcast_json("zone_entered", &zone);
+            }
+        }
+        ClientLogEvent::LogFileOpened => {
+            state.companion.clear_current_zone();
+            state
+                .companion
+                .broadcast_json("companion_state", &state.companion.status_snapshot());
+        }
+        ClientLogEvent::NpcDialogue { speaker, .. } => {
+            handle_npc_dialogue_for_quests(state, &speaker);
         }
         ClientLogEvent::LevelUp {
             timestamp,

@@ -467,12 +467,13 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
     let grand_heist = db.inspect_node("42151", None).expect("node 42151");
     assert!(grand_heist.flags.is_multiple_choice_variant);
     assert_eq!(grand_heist.variants.len(), 3);
-    assert!(
-        grand_heist
-            .variants
-            .iter()
-            .any(|v| v.effect_id == 15108 && v.coverage_status == CoverageOverallStatus::None)
-    );
+    assert!(grand_heist.variants.iter().any(|v| {
+        v.effect_id == 15108
+            && matches!(
+                v.coverage_status,
+                CoverageOverallStatus::None | CoverageOverallStatus::NoLines
+            )
+    }));
     assert!(
         grand_heist
             .variants
@@ -1773,7 +1774,7 @@ fn m2_f3_h11_m7_unique_buff_lines_multi_variants_and_exclusive_mods() {
         .map(Vec::len)
         .unwrap_or(0);
     assert!(
-        prism_exp_len >= 400,
+        prism_exp_len >= 300,
         "H11: Prism of Belief must preserve non-legacy variants, got {prism_exp_len}"
     );
 

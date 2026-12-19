@@ -2116,7 +2116,10 @@ fn item_eval_active_charm_in_spec_does_not_double_toggle() {
 fn audit_relic_rarity_and_shock_electrocute_death_types() {
     let relic_text = "Item Class: Amulets\nRarity: Relic\nAstramentis\nStellar Amulet\n--------\n+100 to all Attributes\n";
     assert!(
-        poe2lab::copilot::is_poe2_item_clipboard(relic_text),
+        matches!(
+            poe2lab::copilot::classify_clipboard_payload(None, relic_text),
+            poe2lab::copilot::ClipboardPayload::Poe2Item(_)
+        ),
         "Relic rarity clipboard text must be accepted"
     );
 

@@ -202,9 +202,13 @@ export function buildPreviewHudHtml({
   const legalTone = ev ? (ev.legal ? 'good' : 'bad') : 'neutral';
   const legalText = previewLoading ? 'EVALUATING...' : ev ? (ev.legal ? 'LEGAL' : 'ILLEGAL') : 'PENDING';
   const msLabel = activeMilestone ? MILESTONE_LABELS[activeMilestone] || activeMilestone : '';
-  const saveLabel = !isTargetMilestone && msLabel ? `Save ${msLabel} Split` : 'Apply & Save';
+  const saveLabel = isLiveView
+    ? 'Save to Live'
+    : !isTargetMilestone && msLabel
+      ? `Save ${msLabel} Split`
+      : 'Apply & Save';
   const saveTitle = isLiveView
-    ? 'Switch to Planned spec to save tree edits'
+    ? 'Save updated live passive tree to live.toml (never modifies spec.toml)'
     : !isTargetMilestone && activeMilestone
       ? `Save edits to spec.${activeMilestone}.toml without overwriting spec.toml`
       : 'Save updated passive tree to spec.toml';
@@ -223,7 +227,7 @@ export function buildPreviewHudHtml({
         <span class="mono">(${ev?.points_delta >= 0 ? '+' : ''}${ev?.points_delta ?? pendingAddCount - pendingRemoveCount} pts)</span>
       </div>
       <div class="preview-hud-actions">
-        <button type="button" class="btn btn-xs btn-primary" data-action="apply-preview" ${previewLoading || isLiveView || (ev && !ev.legal) ? 'disabled' : ''} title="${escapeHtml(saveTitle)}">${escapeHtml(saveLabel)}</button>
+        <button type="button" class="btn btn-xs btn-primary" data-action="apply-preview" ${previewLoading || (ev && !ev.legal) ? 'disabled' : ''} title="${escapeHtml(saveTitle)}">${escapeHtml(saveLabel)}</button>
         <button type="button" class="btn btn-xs" data-action="clear-preview">Clear Preview</button>
       </div>
     </div>

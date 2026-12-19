@@ -322,6 +322,8 @@ gems = [
                 active_spec: "planned".into(),
                 tags: Vec::new(),
                 notes: None,
+                quest_flags: BTreeMap::new(),
+                quest_choices: BTreeMap::new(),
                 archived: false,
                 created_at: String::new(),
                 updated_at: String::new(),
@@ -339,6 +341,7 @@ gems = [
             audit: None,
             deaths: Vec::new(),
             loot_evals: Vec::new(),
+            quest_tracker: Default::default(),
         };
 
         let mut overviews = BTreeMap::new();

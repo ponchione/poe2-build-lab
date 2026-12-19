@@ -1,106 +1,31 @@
-use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
-use crate::copilot::ShareCodePreview;
+use crate::config::WorkspacePaths;
+use crate::copilot::{
+    CapturedDeathScreenshot, DEATH_SCREENSHOT_WINDOW_SECS, DeathScreenshotWatcher,
+    HudOverlayBridge, HudToastMessage, QuestZoneAlert, discover_screenshots_dir,
+};
 use crate::eval::UpstreamPins;
 
+use super::companion_hud::{CompanionHudManager, HudTestResponse};
+pub use super::companion_routes::{SnapshotClipboardRequest, UpdateCompanionRequest};
+use super::companion_types::CompanionInner;
+pub use super::companion_types::{
+    BuildAutoInstallEvent, ClipboardMode, CompanionSseEvent, CompanionStatus, CompanionZone,
+    PendingDeath, PendingShareCode,
+};
 use super::hot_reload::generate_boot_id;
-use super::upstream::{UpstreamManager, UpstreamStatus};
+use super::upstream::UpstreamManager;
 
 const SSE_BROADCAST_CAPACITY: usize = 128;
-
-/// Most recent PoE 2 area reported by `Client.txt`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompanionZone {
-    pub timestamp: String,
-    pub area_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub area_name: Option<String>,
-    pub area_level: u8,
-    pub inferred_milestone: Option<String>,
-}
-
-/// Detected PoB2 share code awaiting explicit user confirmation before overwriting `live.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingShareCode {
-    pub code: String,
-    pub source_app: Option<String>,
-    pub preview: ShareCodePreview,
-    pub detected_at: String,
-}
-
-/// Unlogged or recently auto-logged in-game death captured from `Client.txt` `PlayerSlain`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingDeath {
-    pub timestamp: String,
-    pub character_name: String,
-    pub slug: Option<String>,
-    pub area_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub area_name: Option<String>,
-    pub area_level: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub death_id: Option<String>,
-}
-
-/// Result of an automatic `.build` export + WSL `BuildPlanner` install after tree save.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BuildAutoInstallEvent {
-    pub slug: String,
-    pub ok: bool,
-    pub installed_paths: Vec<String>,
-    pub error: Option<String>,
-}
-
-/// Complete JSON snapshot returned by `GET /api/companion`, `POST /api/companion`, and SSE `companion_state`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompanionStatus {
-    pub companion_mode: bool,
-    pub watch_enabled: bool,
-    pub auto_install_build: bool,
-    pub client_log_enabled: bool,
-    pub client_txt_path: Option<String>,
-    pub client_log_attached: bool,
-    pub current_zone: Option<CompanionZone>,
-    pub pending_share_code: Option<PendingShareCode>,
-    pub pending_death: Option<PendingDeath>,
-    pub last_auto_install: Option<BuildAutoInstallEvent>,
-    pub last_error: Option<String>,
-    pub upstream: UpstreamStatus,
-    #[serde(default)]
-    pub boot_id: String,
-    #[serde(default)]
-    pub asset_rev: u64,
-}
-
-pub use super::companion_routes::{SnapshotClipboardRequest, UpdateCompanionRequest};
-
-/// Broadcast SSE frame payload.
-#[derive(Debug, Clone)]
-pub struct CompanionSseEvent {
-    pub event: String,
-    pub data: String,
-}
-
-#[derive(Debug, Default)]
-struct CompanionInner {
-    client_txt_path: Option<String>,
-    client_log_attached: bool,
-    client_log_missing_logged: bool,
-    last_clipboard_warning: Option<String>,
-    current_zone: Option<CompanionZone>,
-    pending_share_code: Option<PendingShareCode>,
-    pending_death: Option<PendingDeath>,
-    last_auto_install: Option<BuildAutoInstallEvent>,
-    last_error: Option<String>,
-    known_ign_classes: HashMap<String, String>,
-}
 
 /// Shared companion runtime state, SSE event broadcaster, and cooperative shutdown coordinator.
 pub struct CompanionState {
@@ -112,9 +37,11 @@ pub struct CompanionState {
     auto_install_build: AtomicBool,
     client_log_enabled: AtomicBool,
     stop_flag: Arc<AtomicBool>,
-    inner: Mutex<CompanionInner>,
+    pub(super) inner: Mutex<CompanionInner>,
     events_tx: broadcast::Sender<CompanionSseEvent>,
     upstream: Arc<UpstreamManager>,
+    hud: CompanionHudManager,
+    screenshot_watcher: Mutex<DeathScreenshotWatcher>,
     shutdown_tx: watch::Sender<bool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -136,6 +63,8 @@ impl CompanionState {
             inner: Mutex::new(CompanionInner::default()),
             events_tx,
             upstream: Arc::new(UpstreamManager::new(pins)),
+            hud: CompanionHudManager::new(),
+            screenshot_watcher: Mutex::new(DeathScreenshotWatcher::new()),
             shutdown_tx,
             threads: Mutex::new(Vec::new()),
         }
@@ -169,6 +98,13 @@ impl CompanionState {
         self.client_log_enabled.load(Ordering::Relaxed)
     }
 
+    pub fn clipboard_mode(&self) -> ClipboardMode {
+        self.inner
+            .lock()
+            .map(|guard| guard.clipboard_mode)
+            .unwrap_or(ClipboardMode::Evaluate)
+    }
+
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop_flag)
     }
@@ -184,6 +120,7 @@ impl CompanionState {
         self.client_log_enabled.store(true, Ordering::Relaxed);
         self.auto_install_build
             .store(auto_install_build, Ordering::Relaxed);
+        self.hud.enable_companion_defaults();
     }
 
     pub fn register_thread(&self, handle: JoinHandle<()>) {
@@ -220,6 +157,7 @@ impl CompanionState {
 
     pub fn join_background_threads(&self) {
         self.request_shutdown();
+        self.hud.shutdown();
         let handles: Vec<JoinHandle<()>> = self
             .threads
             .lock()
@@ -230,6 +168,26 @@ impl CompanionState {
         }
     }
 
+    pub fn dispatch_hud_toast(&self, toast: HudToastMessage) -> bool {
+        self.hud.dispatch_toast(toast)
+    }
+
+    pub fn dispatch_hud_zone_event(
+        &self,
+        prev: Option<&CompanionZone>,
+        zone: &CompanionZone,
+    ) -> bool {
+        self.hud.dispatch_zone_event(prev, zone)
+    }
+
+    pub fn dispatch_hud_test(&self, corner: Option<&str>) -> HudTestResponse {
+        self.hud.dispatch_test(corner)
+    }
+
+    pub fn replace_hud_bridge(&self, bridge: HudOverlayBridge) {
+        self.hud.replace_bridge(bridge);
+    }
+
     pub fn status_snapshot(&self) -> CompanionStatus {
         let guard = self
             .inner
@@ -238,15 +196,23 @@ impl CompanionState {
         CompanionStatus {
             companion_mode: self.companion_mode.load(Ordering::Relaxed),
             watch_enabled: self.watch_enabled.load(Ordering::Relaxed),
+            clipboard_mode: guard.clipboard_mode,
             auto_install_build: self.auto_install_build.load(Ordering::Relaxed),
             client_log_enabled: self.client_log_enabled.load(Ordering::Relaxed),
+            hud_overlay_enabled: self.hud.hud_overlay_enabled(),
+            audio_cues_enabled: self.hud.audio_cues_enabled(),
+            hud_corner: self.hud.hud_corner().as_str().to_string(),
+            hud_backend_available: self.hud.hud_backend_available(),
+            poe2_display: self.hud.poe2_display(),
             client_txt_path: guard.client_txt_path.clone(),
             client_log_attached: guard.client_log_attached,
             current_zone: guard.current_zone.clone(),
+            active_quest_zone: guard.active_quest_zone.clone(),
             pending_share_code: guard.pending_share_code.clone(),
             pending_death: guard.pending_death.clone(),
             last_auto_install: guard.last_auto_install.clone(),
             last_error: guard.last_error.clone(),
+            recent_insights: guard.recent_insights.clone(),
             upstream: self.upstream.status(),
             boot_id: self.boot_id.clone(),
             asset_rev: self.asset_rev.load(Ordering::Relaxed),
@@ -264,11 +230,19 @@ impl CompanionState {
         if let Some(enabled) = req.client_log_enabled {
             self.client_log_enabled.store(enabled, Ordering::Relaxed);
         }
+        self.hud.apply_settings(
+            req.hud_overlay_enabled,
+            req.audio_cues_enabled,
+            req.hud_corner.as_deref(),
+        );
         info!(
             target: "poe2lab::companion",
             watch_enabled = ?req.watch_enabled,
             auto_install_build = ?req.auto_install_build,
             client_log_enabled = ?req.client_log_enabled,
+            hud_overlay_enabled = ?req.hud_overlay_enabled,
+            audio_cues_enabled = ?req.audio_cues_enabled,
+            hud_corner = ?req.hud_corner,
             "updated companion settings"
         );
         {
@@ -276,6 +250,9 @@ impl CompanionState {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(mode) = req.clipboard_mode {
+                guard.clipboard_mode = mode;
+            }
             if req.clear_pending_share_code == Some(true) {
                 guard.pending_share_code = None;
             }
@@ -290,31 +267,23 @@ impl CompanionState {
 
     pub fn set_client_log_attached(&self, path: Option<String>, attached: bool) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.client_txt_path = path;
-            guard.client_log_attached = attached;
-            if attached {
-                guard.client_log_missing_logged = false;
-            }
+            guard.set_client_log_attached(path, attached);
         }
     }
 
     pub fn log_client_txt_missing_once(&self, explicit_path: Option<&str>) {
-        if let Ok(mut guard) = self.inner.lock()
-            && !guard.client_log_missing_logged
+        if self
+            .inner
+            .lock()
+            .is_ok_and(|mut g| g.mark_client_log_missing_once())
         {
-            guard.client_log_missing_logged = true;
-            warn!(
-                target: "poe2lab::companion",
-                explicit_path = explicit_path.unwrap_or(""),
-                "Client.txt not found; polling for discovery"
-            );
+            warn!(target: "poe2lab::companion", explicit_path = explicit_path.unwrap_or(""), "Client.txt not found; polling for discovery");
         }
     }
 
     pub fn log_clipboard_warning(&self, msg: &str) {
         if let Ok(mut guard) = self.inner.lock() {
-            if guard.last_clipboard_warning.as_deref() != Some(msg) {
-                guard.last_clipboard_warning = Some(msg.to_string());
+            if guard.note_clipboard_warning(msg) {
                 warn!(target: "poe2lab::companion", warning = %msg, "clipboard watcher warning");
             } else {
                 debug!(target: "poe2lab::companion", warning = %msg, "clipboard watcher warning");
@@ -334,11 +303,75 @@ impl CompanionState {
         }
     }
 
+    pub fn clear_current_zone(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.current_zone = None;
+            guard.active_quest_zone = None;
+        }
+    }
+
+    pub fn set_active_quest_zone(&self, alert: Option<QuestZoneAlert>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.active_quest_zone = alert;
+        }
+    }
+
     pub fn update_current_zone_name(&self, area_name: String) -> Option<CompanionZone> {
-        let mut guard = self.inner.lock().ok()?;
-        let zone = guard.current_zone.as_mut()?;
-        zone.area_name = Some(area_name);
-        Some(zone.clone())
+        self.inner.lock().ok()?.update_zone_name(area_name)
+    }
+
+    pub fn update_current_zone_loading(
+        &self,
+        area_name: String,
+        duration_ms: u64,
+    ) -> Option<CompanionZone> {
+        self.inner
+            .lock()
+            .ok()?
+            .update_zone_loading(area_name, duration_ms)
+    }
+
+    pub fn should_auto_install_milestone(&self, slug: &str, milestone: &str) -> bool {
+        self.inner.lock().ok().is_some_and(|g| {
+            g.last_auto_install_milestones.get(slug).map(String::as_str) != Some(milestone)
+        })
+    }
+
+    pub fn note_auto_install_milestone(&self, slug: &str, milestone: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard
+                .last_auto_install_milestones
+                .insert(slug.to_string(), milestone.to_string());
+        }
+    }
+
+    pub fn arm_death_screenshot_watch(
+        &self,
+        slug: String,
+        death_id: String,
+        explicit_dir: Option<PathBuf>,
+    ) {
+        let Some(dir) = discover_screenshots_dir(explicit_dir.as_deref()) else {
+            return;
+        };
+        if let Ok(mut watcher) = self.screenshot_watcher.lock() {
+            watcher.arm(
+                slug,
+                death_id,
+                dir,
+                Duration::from_secs(DEATH_SCREENSHOT_WINDOW_SECS),
+            );
+        }
+    }
+
+    pub fn poll_death_screenshot_capture(
+        &self,
+        paths: &WorkspacePaths,
+    ) -> Option<CapturedDeathScreenshot> {
+        self.screenshot_watcher
+            .lock()
+            .ok()
+            .and_then(|mut w| w.poll_capture(paths).ok().flatten())
     }
 
     pub fn current_zone(&self) -> Option<CompanionZone> {
@@ -374,17 +407,9 @@ impl CompanionState {
     }
 
     pub fn clear_pending_death_if_matches(&self, death_id: &str) -> bool {
-        if let Ok(mut guard) = self.inner.lock()
-            && guard
-                .pending_death
-                .as_ref()
-                .and_then(|p| p.death_id.as_deref())
-                == Some(death_id)
-        {
-            guard.pending_death = None;
-            return true;
-        }
-        false
+        self.inner
+            .lock()
+            .is_ok_and(|mut g| g.clear_pending_death_if_matches(death_id))
     }
 
     pub fn record_auto_install(&self, event: BuildAutoInstallEvent) {
@@ -401,22 +426,16 @@ impl CompanionState {
     }
 
     pub fn remember_ign_class(&self, character_name: &str, class_name: &str) {
-        let key = character_name.trim().to_ascii_lowercase();
-        let val = class_name.trim();
-        if !key.is_empty()
-            && !val.is_empty()
-            && let Ok(mut guard) = self.inner.lock()
-        {
-            guard.known_ign_classes.insert(key, val.to_string());
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.remember_ign_class(character_name, class_name);
         }
     }
 
     pub fn lookup_ign_class(&self, character_name: &str) -> Option<String> {
-        let key = character_name.trim().to_ascii_lowercase();
         self.inner
             .lock()
             .ok()
-            .and_then(|guard| guard.known_ign_classes.get(&key).cloned())
+            .and_then(|g| g.lookup_ign_class(character_name))
     }
 
     pub fn broadcast_json<T: Serialize>(&self, event_name: &str, payload: &T) {

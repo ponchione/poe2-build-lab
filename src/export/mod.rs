@@ -1,6 +1,9 @@
+pub mod filter;
+mod filter_rules;
 pub mod ggg_build;
 mod ggg_item_text;
 pub mod install;
+pub mod live_notes;
 pub mod staging;
 #[cfg(test)]
 mod tests;
@@ -20,6 +23,11 @@ use crate::guardrails::{
 };
 use crate::tree::{PassiveGraph, TreeValidationReport, TreeViolation, validate_tree_inferred};
 
+pub use filter::{
+    FILTER_DIR_ENV, FilterExportOptions, FilterExportReport, GeneratedBuildFilter,
+    generate_build_filter, resolve_poe2_filter_dir, run_filter_export, run_filter_export_with_db,
+    validate_filter_syntax,
+};
 pub use ggg_build::{
     Build, BuildInventorySlot, BuildPassive, BuildPassiveEntry, BuildSkill, BuildSkillEntry,
     BuildSupport, BuildSupportEntry, ExportIndex, ExportWarning, ExportWarningCode, GemDbRecord,
@@ -33,6 +41,7 @@ pub use install::{
     load_config_build_planner_dir, normalize_install_path, pure_windows_to_wsl_path,
     resolve_build_planner_dir,
 };
+pub use live_notes::{LiveBuildNotes, apply_live_notes_to_build};
 pub use staging::{
     CANONICAL_MILESTONES, MilestoneVariantSource, StagedBuildArtifact, StagedMilestoneSpec,
     StagingMode, build_staged_artifacts, derive_milestone_variant, milestone_display_label,
@@ -58,6 +67,8 @@ pub struct ExportOptions {
     pub link: Option<String>,
     /// Enforce §6.4 Rule 3 `strict_ws_pool` when deriving and validating milestone prefix trees.
     pub strict_ws_pool: bool,
+    /// Optional concise live companion notes injected into `.build` descriptions and `additional_text`.
+    pub live_notes: Option<LiveBuildNotes>,
 }
 
 /// Summary of one exported `.build` file written to disk.
@@ -291,7 +302,12 @@ pub fn run_export_with_resources(
     let mut written_build_paths = Vec::with_capacity(artifacts.len());
     let mut all_warnings: Vec<ExportWarning> = Vec::new();
 
-    for artifact in artifacts {
+    for mut artifact in artifacts {
+        if let Some(notes) = opts.live_notes.as_ref() {
+            apply_live_notes_to_build(&mut artifact.serialized.build, notes);
+            artifact.serialized.json = serde_json::to_string_pretty(&artifact.serialized.build)
+                .context("failed to serialize .build with live notes")?;
+        }
         validate_ggg_build(&artifact.serialized.build).with_context(|| {
             format!(
                 "internal error: emitted .build `{}` failed §2.6 schema validation",
@@ -413,20 +429,21 @@ fn resolve_slug(spec: &crate::buildspec::BuildSpec, base_spec_path: Option<&Path
     if !trimmed.is_empty() {
         return trimmed.to_string();
     }
-    if let Some(p) = base_spec_path
-        && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-    {
-        let stem = stem.trim();
-        if !stem.is_empty() && stem != "spec" {
+    if let Some(p) = base_spec_path {
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()).map(str::trim)
+            && !stem.is_empty()
+            && stem != "spec"
+        {
             return stem.to_string();
         }
-        if let Some(parent_name) = p
+        if let Some(parent) = p
             .parent()
             .and_then(|d| d.file_name())
             .and_then(|s| s.to_str())
-            && !parent_name.trim().is_empty()
+            .map(str::trim)
+            && !parent.is_empty()
         {
-            return parent_name.trim().to_string();
+            return parent.to_string();
         }
     }
     "unnamed-build".to_string()

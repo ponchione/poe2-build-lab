@@ -3,6 +3,7 @@ mod context_stamp;
 pub mod protocol;
 pub mod server;
 pub mod tools;
+mod validation;
 
 pub use context::{McpSessionCache, ToolExecutionContext};
 pub use protocol::{

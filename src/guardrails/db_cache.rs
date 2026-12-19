@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::Result;
 use serde::Deserialize;
 
+use crate::buildspec::BuildSpec;
 use crate::db::{DbCacheKey, IndexDb};
+use crate::tree::PassiveGraph;
 
 use super::playability_caps::{
     GroupDbCapabilities, LeanCapabilityJson, merge_active_capabilities, merge_support_capabilities,
@@ -196,4 +198,104 @@ pub(crate) fn prewarm_readonly_caches(db: &IndexDb) -> Result<()> {
     let _ = GuardrailDbCache::load_or_cached(db)?;
     let _ = super::starter_catalog::StarterGearCatalog::load_or_cached(db)?;
     Ok(())
+}
+
+pub(crate) fn append_static_passive_variant_issues(
+    spec: &BuildSpec,
+    nid: u32,
+    graph: &PassiveGraph,
+    db: &IndexDb,
+    issues: &mut Vec<String>,
+) -> Result<()> {
+    let Some(&eff_id) = spec.tree.variants.get(&nid) else {
+        return Ok(());
+    };
+    let id_str = nid.to_string();
+    let scope = format!("variant:{eff_id}");
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT line, status FROM coverage \
+         WHERE kind = 'passive' AND id = ?1 AND scope = ?2 \
+         ORDER BY rowid",
+    )?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map(rusqlite::params![&id_str, &scope], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let node_name = graph
+        .node(nid)
+        .map(|n| n.name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("passive");
+    if rows.is_empty() {
+        if let Some(eff) = graph.node(nid).and_then(|n| n.variant_effect(eff_id)) {
+            for stat in &eff.clean_stats {
+                let line = stat.trim();
+                if !line.is_empty() && !issues.iter().any(|existing| existing.contains(line)) {
+                    issues.push(format!(
+                        "passive {nid} ('{node_name}' variant {eff_id}) unparsed: {line}"
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    for (line, status) in rows {
+        if status != "none" && status != "partial" {
+            continue;
+        }
+        if issues.iter().any(|existing| existing.contains(&line)) {
+            continue;
+        }
+        let label = if status == "partial" {
+            "partial"
+        } else {
+            "unparsed"
+        };
+        issues.push(format!(
+            "passive {nid} ('{node_name}' variant {eff_id}) {label}: {line}"
+        ));
+    }
+    Ok(())
+}
+
+fn strip_anoint_tags(line: &str) -> &str {
+    let mut s = line.trim();
+    for prefix in ["{enchant}", "{crafted}", "{implicit}"] {
+        if s.len() >= prefix.len()
+            && let Some(head) = s.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            s = s[prefix.len()..].trim_start();
+        }
+    }
+    for suffix in ["(enchant)", "(implicit)", "(crafted)"] {
+        if s.len() >= suffix.len() {
+            let split_at = s.len() - suffix.len();
+            if let Some(tail) = s.get(split_at..)
+                && tail.eq_ignore_ascii_case(suffix)
+            {
+                s = s[..split_at].trim_end();
+            }
+        }
+    }
+    s
+}
+
+pub(crate) fn item_allocates_passive_name(spec: &BuildSpec, target: &str) -> bool {
+    for item in &spec.items {
+        if !super::types::is_item_equipped_or_socketed(spec, item) {
+            continue;
+        }
+        for line in item.raw.lines() {
+            let clean = strip_anoint_tags(line);
+            if let Some(head) = clean.get(..10)
+                && head.eq_ignore_ascii_case("allocates ")
+                && clean[10..].trim().eq_ignore_ascii_case(target)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }

@@ -90,6 +90,7 @@ pub const VALID_ENTITY_KINDS: &[&str] = &[
     "quest_reward",
     "inventory_slot",
     "config_option",
+    "world_area",
 ];
 
 /// SQLite + FTS5 core table definitions created prior to bulk ingest inserts.

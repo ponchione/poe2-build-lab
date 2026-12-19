@@ -4,21 +4,20 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use serde::{Deserialize, Deserializer, Serialize};
+use anyhow::Result;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value as JsonValue, json};
 
 use crate::buildspec::load_buildspec_input;
 use crate::character::{
     CharacterUseReport, ResolvedSpecTarget, SnapshotDiffOptions, character_dir,
-    diff_snapshots_with_supervisor, list_characters_report, resolve_spec_target,
-    set_active_character, show_character, validate_slug as validate_character_slug,
+    diff_snapshots_with_supervisor, list_characters_report, set_active_character, show_character,
+    validate_slug as validate_character_slug,
 };
-use crate::config::WorkspacePaths;
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, ItemEvalOptions,
-    ItemInputSource, evaluate_item_with_session, normalize_raw_item_text, read_item_from_clipboard,
-    read_item_from_file,
+    ItemInputSource, evaluate_item_with_session, flag_level_requirement, normalize_raw_item_text,
+    read_item_from_clipboard, read_item_from_file,
 };
 use crate::db::QueryOptions;
 use crate::doctor::run_doctor;
@@ -40,6 +39,12 @@ use crate::tree::{CheckTreeCliReport, WeaponSetSplitOptions, check_tree};
 
 use super::context::ToolExecutionContext;
 use super::protocol::{CallToolResult, ToolDefinition};
+use super::validation::{
+    parse_tool_args, resolve_mcp_build_target, resolve_mcp_live_build_target,
+    serialize_tool_report, validate_benchmark_jewel_opt, validate_exploration_noise,
+    validate_positive_u64, validate_positive_u64_opt, validate_positive_usize_opt,
+    validate_profile_opt, validate_weapon_set_opt,
+};
 
 /// Canonical ordered list of all 19 MCP tools exposed by `poe2lab mcp` (M6.2 + F12 + M8).
 pub const TOOL_NAMES: &[&str] = &[
@@ -782,7 +787,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                 ),
                 p_str(
                     "kind",
-                    "Optional entity kind filter (gem, support, skill, unique, base, mod, passive, ascendancy, quest_reward, inventory_slot, config_option).",
+                    "Optional entity kind filter (gem, support, skill, unique, base, mod, passive, ascendancy, quest_reward, inventory_slot, config_option, world_area).",
                 ),
                 p_str(
                     "scope",
@@ -1391,6 +1396,7 @@ pub fn dispatch_tool(
                 install_dir: args.install_dir,
                 link: args.link,
                 strict_ws_pool: args.strict_ws_pool,
+                live_notes: None,
             };
             ctx.ensure_export_resources()
                 .map_err(ToolDispatchError::ExecutionFailed)?;
@@ -1403,7 +1409,7 @@ pub fn dispatch_tool(
         "item_eval" => {
             let args: ItemEvalToolArgs = parse_tool_args(name, args_value)?;
             validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_build_target(
+            let target = resolve_mcp_live_build_target(
                 ctx.paths,
                 args.build.as_deref(),
                 args.char_slug.as_deref(),
@@ -1425,7 +1431,7 @@ pub fn dispatch_tool(
                 .map_err(|e| ToolDispatchError::InvalidArguments(e.to_string()))?;
             let kind = DeathDamageKind::from_str(&args.kind)
                 .map_err(|e| ToolDispatchError::InvalidArguments(e.to_string()))?;
-            let target = resolve_mcp_build_target(
+            let target = resolve_mcp_live_build_target(
                 ctx.paths,
                 args.build.as_deref(),
                 args.char_slug.as_deref(),
@@ -1701,19 +1707,24 @@ fn execute_item_eval(
 
     ctx.ensure_item_eval_session()
         .map_err(ToolDispatchError::ExecutionFailed)?;
-    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
-        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-        evaluate_item_with_session(
-            paths,
-            sup,
-            &mut cache.item_session,
-            &target.input,
-            &raw_item,
-            item_source,
-            &opts,
-        )
-    })
-    .map_err(ToolDispatchError::ExecutionFailed)
+    let mut report = ctx
+        .run_with_timeout(args.request_timeout_secs, |paths, cache| {
+            let sup = cache.supervisor.as_mut().expect("supervisor ensured");
+            evaluate_item_with_session(
+                paths,
+                sup,
+                &mut cache.item_session,
+                &target.input,
+                &raw_item,
+                item_source,
+                &opts,
+            )
+        })
+        .map_err(ToolDispatchError::ExecutionFailed)?;
+    if let Some(profile) = &target.character {
+        flag_level_requirement(&mut report, profile.current_level);
+    }
+    Ok(report)
 }
 
 fn execute_death_log(
@@ -1989,129 +2000,12 @@ fn execute_sensitivity(
     })
 }
 
-fn resolve_mcp_build_target(
-    paths: &WorkspacePaths,
-    explicit: Option<&str>,
-    char_slug: Option<&str>,
-    explicit_field: &str,
-) -> std::result::Result<ResolvedSpecTarget, ToolDispatchError> {
-    if explicit.is_some() && char_slug.is_some() {
-        return Err(ToolDispatchError::InvalidArguments(format!(
-            "cannot specify both '{explicit_field}' and 'char'"
-        )));
-    }
-    if let Some(raw) = explicit
-        && raw.trim().is_empty()
-    {
-        return Err(ToolDispatchError::InvalidArguments(format!(
-            "'{explicit_field}' must not be empty"
-        )));
-    }
-    if let Some(ch) = char_slug
-        && let Err(err) = validate_character_slug(ch.trim())
-    {
-        return Err(ToolDispatchError::InvalidArguments(err.to_string()));
-    }
-    resolve_spec_target(paths, explicit, char_slug).map_err(ToolDispatchError::ExecutionFailed)
-}
-
-fn parse_tool_args<T: for<'de> Deserialize<'de>>(
-    tool_name: &str,
-    val: JsonValue,
-) -> std::result::Result<T, ToolDispatchError> {
-    serde_json::from_value(val).map_err(|err| {
-        ToolDispatchError::InvalidArguments(format!(
-            "invalid arguments for tool '{tool_name}': {err}"
-        ))
-    })
-}
-
-fn serialize_tool_report<T: Serialize>(
-    report: &T,
-) -> std::result::Result<CallToolResult, ToolDispatchError> {
-    CallToolResult::from_serializable(report)
-        .context("failed to serialize tool report to JSON")
-        .map_err(ToolDispatchError::ExecutionFailed)
-}
-
-fn validate_positive_u64(v: u64, field: &str) -> std::result::Result<(), ToolDispatchError> {
-    if v == 0 {
-        return Err(ToolDispatchError::InvalidArguments(format!(
-            "'{field}' must be >= 1"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_positive_u64_opt(
-    v: Option<u64>,
-    field: &str,
-) -> std::result::Result<(), ToolDispatchError> {
-    if let Some(n) = v {
-        validate_positive_u64(n, field)?;
-    }
-    Ok(())
-}
-
-fn validate_positive_usize_opt(
-    v: Option<usize>,
-    field: &str,
-) -> std::result::Result<(), ToolDispatchError> {
-    if let Some(0) = v {
-        return Err(ToolDispatchError::InvalidArguments(format!(
-            "'{field}' must be >= 1"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_weapon_set_opt(ws: Option<u8>) -> std::result::Result<(), ToolDispatchError> {
-    if let Some(n) = ws
-        && !(1..=3).contains(&n)
-    {
-        return Err(ToolDispatchError::InvalidArguments(format!(
-            "'weapon_set' must be 1, 2, or 3 (got {n})"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_profile_opt(profile: Option<&str>) -> std::result::Result<(), ToolDispatchError> {
-    if let Some(p) = profile
-        && !matches!(p, "balanced" | "relaxed" | "active")
-    {
-        return Err(ToolDispatchError::InvalidArguments(format!(
-            "'profile' must be one of 'balanced', 'relaxed', 'active' (got '{p}')"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_benchmark_jewel_opt(jewel: Option<&str>) -> std::result::Result<(), ToolDispatchError> {
-    if let Some(j) = jewel
-        && !matches!(j, "ruby" | "emerald" | "sapphire")
-    {
-        return Err(ToolDispatchError::InvalidArguments(format!(
-            "'benchmark_jewel' must be one of 'ruby', 'emerald', 'sapphire' (got '{j}')"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_exploration_noise(noise: f64) -> std::result::Result<(), ToolDispatchError> {
-    if !noise.is_finite() || !(0.0..=0.25).contains(&noise) {
-        return Err(ToolDispatchError::InvalidArguments(format!(
-            "'exploration_noise' must be finite and within 0.0..=0.25 (got {noise})"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use super::*;
+    use crate::config::WorkspacePaths;
     use crate::mcp::{McpServer, McpServerConfig};
 
     #[test]
@@ -2139,5 +2033,55 @@ mod tests {
         let via_io_val: JsonValue =
             serde_json::from_slice(&out_bytes).expect("parse run_io output");
         assert_eq!(via_io_val, via_handle_val);
+    }
+
+    #[test]
+    fn mcp_live_build_target_prefers_live_toml_while_planned_target_uses_spec_toml() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let real_paths = WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
+            .expect("workspace paths");
+        let profiles_dst = dir.path().join("profiles");
+        std::fs::create_dir_all(&profiles_dst).expect("mkdir profiles");
+        for entry in std::fs::read_dir(real_paths.root.join("profiles")).expect("read profiles") {
+            let entry = entry.expect("dir entry");
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), profiles_dst.join(entry.file_name()))
+                    .expect("copy profile");
+            }
+        }
+        let temp_paths = WorkspacePaths {
+            root: dir.path().to_path_buf(),
+        };
+        let profile = crate::character::create_character(
+            &temp_paths,
+            crate::character::CreateCharacterOptions {
+                slug: "mcp-live-test".to_string(),
+                display_name: Some("MCP Live".to_string()),
+                class: Some("Witch".to_string()),
+                ascendancy: None,
+                league: None,
+                current_level: Some(10),
+                current_milestone: Some("act1".to_string()),
+                guardrail_profile: Some("balanced".to_string()),
+                from: None,
+                tags: Vec::new(),
+                notes: None,
+                activate: true,
+            },
+        )
+        .expect("create char");
+        let live_spec =
+            crate::character::build_fresh_live_spec(&profile, None, "act1").expect("fresh live");
+        let live_path =
+            crate::character::write_live_spec_atomic(&temp_paths, &profile.slug, &live_spec)
+                .expect("write live");
+
+        let planned = resolve_mcp_build_target(&temp_paths, None, Some(&profile.slug), "spec")
+            .expect("planned target");
+        assert!(planned.input.ends_with("spec.toml"));
+
+        let live = resolve_mcp_live_build_target(&temp_paths, None, Some(&profile.slug), "build")
+            .expect("live target");
+        assert_eq!(PathBuf::from(&live.input), live_path);
     }
 }

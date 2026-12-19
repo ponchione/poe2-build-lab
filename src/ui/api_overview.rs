@@ -66,6 +66,9 @@ pub fn compute_overview_sync(
     if let Some(cached) = state.overview_cache.get(&cache_key) {
         let (deaths, loot_evals) =
             read_recent_copilot_logs(&state.paths, &state.copilot_logs_cache, &clean_slug)?;
+        let quest_tracker = res
+            .quest_catalog
+            .build_tracker_view(&profile.quest_flags, &profile.quest_choices);
         return Ok(OverviewResponse {
             character: profile,
             spec_source: norm_source,
@@ -81,6 +84,7 @@ pub fn compute_overview_sync(
             audit: cached.audit.clone(),
             deaths,
             loot_evals,
+            quest_tracker,
         });
     }
 
@@ -242,6 +246,9 @@ pub fn compute_overview_sync(
 
     let (deaths, loot_evals) =
         read_recent_copilot_logs(&state.paths, &state.copilot_logs_cache, &clean_slug)?;
+    let quest_tracker = res
+        .quest_catalog
+        .build_tracker_view(&profile.quest_flags, &profile.quest_choices);
 
     Ok(OverviewResponse {
         character: profile,
@@ -258,6 +265,7 @@ pub fn compute_overview_sync(
         audit: core.audit.clone(),
         deaths,
         loot_evals,
+        quest_tracker,
     })
 }
 

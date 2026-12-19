@@ -15,15 +15,16 @@ use crate::buildspec::buildspec_to_xml;
 use crate::character::{
     CharacterProfile, CreateCharacterOptions, UpdateCharacterOptions, character_dir,
     create_character, current_utc_iso8601, get_active_character, list_characters_report,
-    live_spec_path, load_character, save_character, set_active_character, store, update_character,
-    validate_slug,
+    live_spec_path, load_character, save_character, set_active_character, store,
+    sync_live_spec_profile_fields, update_character, validate_slug,
 };
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, DeathLogResources,
-    ItemEvalOptions, ItemEvalSession, ItemInputSource, append_loot_eval, build_loot_eval_record,
-    default_death_log_path, default_loot_evals_path, evaluate_item_with_session,
-    flag_level_requirement, normalize_raw_item_text, parse_area_mods, record_death_with_resources,
+    ItemEvalOptions, ItemEvalSession, ItemInputSource, QuestRewardCatalog, WorldAreaCatalog,
+    append_loot_eval, build_loot_eval_record, default_death_log_path, default_loot_evals_path,
+    evaluate_item_with_session, flag_level_requirement, normalize_raw_item_text, parse_area_mods,
+    record_death_with_resources,
 };
 use crate::db::{IndexDb, QueryOptions, QueryResponse, default_db_path, skilltree_data_path};
 use crate::eval::UpstreamPins;
@@ -40,7 +41,7 @@ use crate::tree::{PassiveGraph, validate_tree_inferred};
 #[path = "api_cache.rs"]
 mod api_cache;
 #[path = "api_milestone.rs"]
-mod api_milestone;
+pub(crate) mod api_milestone;
 #[path = "api_overview.rs"]
 mod api_overview;
 #[path = "api_pool.rs"]
@@ -56,10 +57,8 @@ pub(crate) use self::api_pool::LoggedApiError;
 pub use self::api_types::*;
 
 use self::api_cache::{OverviewCache, PreviewBaselineCache};
-use self::api_milestone::{
-    apply_tree_save_payload, export_sync, resolve_optional_act_filter, resolve_ui_milestone_spec,
-    save_milestone_tree_spec,
-};
+pub(crate) use self::api_milestone::{apply_tree_save_payload, resolve_ui_milestone_spec};
+use self::api_milestone::{export_sync, resolve_optional_act_filter, save_milestone_tree_spec};
 use self::api_pool::{CopilotLogsCache, IndexDbPool, SynergyCacheKey, SynergyResponseCache};
 use self::api_preview::{eval_preview_sync, sensitivity_sync, supports_sync};
 use super::companion::{BuildAutoInstallEvent, CompanionState};
@@ -67,30 +66,6 @@ use super::geometry::TreeGeometryCache;
 use super::hot_reload::HotReloadEvent;
 use super::server::http_cache::{TreeAssetsState, WebStaticCache, accepts_gzip, etag_matches};
 use super::tree_assets::{RawSkilltreeExport, TreeVisualCatalog};
-
-#[derive(Debug, serde::Deserialize)]
-pub struct SearchQuery {
-    #[serde(default)]
-    pub q: String,
-    #[serde(default)]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub milestone: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-pub struct SynergyQuery {
-    #[serde(default)]
-    pub mechanic: Option<String>,
-    #[serde(default)]
-    pub include_unverified: Option<bool>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub milestone: Option<String>,
-}
 
 /// Reloadable game data and static index bundle swapped atomically on upstream apply.
 pub struct LoadedGameResources {
@@ -101,6 +76,8 @@ pub struct LoadedGameResources {
     pub guardrails: Arc<GuardrailsFile>,
     pub starter_profiles: Arc<StarterGearProfileFile>,
     pub export_index: Arc<ExportIndex>,
+    pub world_areas: Arc<WorldAreaCatalog>,
+    pub quest_catalog: Arc<QuestRewardCatalog>,
     pub upstream: UpstreamPins,
     pub(crate) db_pool: Arc<IndexDbPool>,
 }
@@ -122,12 +99,15 @@ impl LoadedGameResources {
 
         let (
             (graph, geometry_cache, db_geom),
-            export_index,
+            (export_index, world_areas, quest_catalog),
             (upstream, keys, milestones, guardrails, starter_profiles),
         ) = std::thread::scope(|scope| -> Result<_> {
-            let export_handle = scope.spawn(|| -> Result<ExportIndex> {
+            let export_handle = scope.spawn(|| {
                 let db = IndexDb::open_readonly(&db_path)?;
-                ExportIndex::load(&db)
+                let exp = ExportIndex::load(&db)?;
+                let areas = WorldAreaCatalog::load_from_db(&db)?;
+                let quests = QuestRewardCatalog::load_from_db(&db, &areas)?;
+                Ok::<_, anyhow::Error>((exp, areas, quests))
             });
             let profiles_handle = scope.spawn(
                 || -> Result<(
@@ -184,6 +164,8 @@ impl LoadedGameResources {
             guardrails: Arc::new(guardrails),
             starter_profiles: Arc::new(starter_profiles),
             export_index: Arc::new(export_index),
+            world_areas: Arc::new(world_areas),
+            quest_catalog: Arc::new(quest_catalog),
             upstream,
             db_pool: Arc::new(IndexDbPool::with_initial(db_path, db_geom)),
         })
@@ -207,7 +189,7 @@ pub struct AppState {
     preview_cache: Arc<PreviewBaselineCache>,
     synergy_cache: Arc<SynergyResponseCache>,
     copilot_logs_cache: Arc<CopilotLogsCache>,
-    item_eval_session: Arc<Mutex<ItemEvalSession>>,
+    pub(crate) item_eval_session: Arc<Mutex<ItemEvalSession>>,
 }
 
 impl AppState {
@@ -276,6 +258,14 @@ impl AppState {
 
     pub fn invalidate_overview_cache_slug(&self, slug: &str) {
         self.overview_cache.invalidate_slug(slug);
+    }
+
+    pub fn invalidate_character_caches(&self, slug: &str) {
+        self.overview_cache.invalidate_slug(slug);
+        self.preview_cache.clear();
+        if let Ok(mut session) = self.item_eval_session.lock() {
+            session.invalidate_cached_build();
+        }
     }
 
     pub(crate) fn clear_preview_and_logs_caches(&self) {
@@ -476,6 +466,9 @@ pub async fn patch_character(
             let t = raw.trim();
             (!t.is_empty()).then(|| t.to_string())
         };
+        let sync_level = body.current_level;
+        let sync_asc_flag = body.ascendancy.is_some();
+        let sync_ms = body.current_milestone.clone();
         let opts = UpdateCharacterOptions {
             display_name: body.display_name,
             in_game_name: body.in_game_name.map(non_empty),
@@ -491,7 +484,15 @@ pub async fn patch_character(
         let _guard = state_cloned.builds_gate.begin_internal_write();
         let updated = update_character(&state_cloned.paths, &clean_slug, opts)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        state_cloned.overview_cache.invalidate_slug(&clean_slug);
+        let asc_arg = sync_asc_flag.then_some(updated.ascendancy.as_deref());
+        let _ = sync_live_spec_profile_fields(
+            &state_cloned.paths,
+            &clean_slug,
+            sync_level,
+            asc_arg,
+            sync_ms.as_deref(),
+        );
+        state_cloned.invalidate_character_caches(&clean_slug);
         Ok(updated)
     })
     .await
@@ -904,8 +905,7 @@ fn save_tree_sync(
         profile.updated_at = current_utc_iso8601();
         save_character(&state.paths, &profile)?;
     }
-    state.overview_cache.invalidate_slug(&clean_slug);
-    state.preview_cache.clear();
+    state.invalidate_character_caches(&clean_slug);
 
     if should_auto_install {
         let auto_req = ExportRequest {

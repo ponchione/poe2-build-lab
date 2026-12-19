@@ -155,6 +155,13 @@ export function createWorkbenchDataCache(api) {
     for (const k of overviewCache.keys()) if (!slug || k.startsWith(`${slug}|`)) overviewCache.delete(k);
   }
 
+  function patchOverviewCacheForSlug(slug, mutator) {
+    if (!slug || typeof mutator !== 'function') return;
+    for (const [k, ov] of overviewCache.entries()) {
+      if (k.startsWith(`${slug}|`) && ov) mutator(ov);
+    }
+  }
+
   function invalidateAllCaches() {
     overviewCache.clear();
     geometryCache.clear();
@@ -165,6 +172,7 @@ export function createWorkbenchDataCache(api) {
     fetchOverviewOnce,
     setOverviewCache,
     invalidateOverviewCache,
+    patchOverviewCacheForSlug,
     invalidateAllCaches,
   };
 }

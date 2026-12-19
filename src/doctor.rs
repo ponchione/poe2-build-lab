@@ -8,6 +8,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::config::{RuntimeManifest, VendorLock, WorkspacePaths, discover_wsl_build_planner_dir};
+use crate::copilot::{Poe2DisplayConfigCheck, discover_poe2_display_config_from_roots};
 use crate::pob::{PobWorker, WorkerBootInfo};
 
 #[derive(Debug, Clone, Serialize)]
@@ -20,6 +21,7 @@ pub struct DoctorReport {
     pub vendor_skilltree: GitRepoCheck,
     pub worker: WorkerCheck,
     pub wsl_interop: WslInteropCheck,
+    pub poe2_display: Poe2DisplayConfigCheck,
     pub issues: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -86,7 +88,7 @@ pub fn run_doctor(paths: &WorkspacePaths, boot_timeout: Duration) -> Result<Doct
         let mut issues = Vec::new();
         let mut notes = Vec::new();
 
-        let (lock, vendor_lock_check) = match paths.load_vendor_lock() {
+        let (lock, vendor_lock) = match paths.load_vendor_lock() {
             Ok(lock) => (
                 Some(lock),
                 LockCheck {
@@ -95,12 +97,13 @@ pub fn run_doctor(paths: &WorkspacePaths, boot_timeout: Duration) -> Result<Doct
                 },
             ),
             Err(err) => {
-                issues.push(format!("vendor.lock: {err}"));
+                let msg = err.to_string();
+                issues.push(format!("vendor.lock: {msg}"));
                 (
                     None,
                     LockCheck {
                         ok: false,
-                        error: Some(err.to_string()),
+                        error: Some(msg),
                     },
                 )
             }
@@ -113,15 +116,14 @@ pub fn run_doctor(paths: &WorkspacePaths, boot_timeout: Duration) -> Result<Doct
             }));
         }
 
-        let pob2_dir = paths.pob2_dir();
-        let skilltree_dir = paths.skilltree_dir();
-        let pob2_expected = lock.as_ref().map(|l| l.pob2.rev.as_str());
-        let skilltree_expected = lock.as_ref().map(|l| l.skilltree.rev.as_str());
-        let (mut vendor_pob2, mut vendor_skilltree) = thread::scope(|git_scope| {
-            let pob2_handle = git_scope.spawn(|| check_git_repo(&pob2_dir, pob2_expected));
-            let skilltree = check_git_repo(&skilltree_dir, skilltree_expected);
-            let pob2 = pob2_handle.join().expect("pob2 git check thread panicked");
-            (pob2, skilltree)
+        let (pob2_dir, skilltree_dir) = (paths.pob2_dir(), paths.skilltree_dir());
+        let (pob2_expected, skilltree_expected) = lock.as_ref().map_or((None, None), |l| {
+            (Some(l.pob2.rev.as_str()), Some(l.skilltree.rev.as_str()))
+        });
+        let (mut vendor_pob2, mut vendor_skilltree) = thread::scope(|s| {
+            let h = s.spawn(|| check_git_repo(&pob2_dir, pob2_expected));
+            let st = check_git_repo(&skilltree_dir, skilltree_expected);
+            (h.join().expect("pob2 git check thread panicked"), st)
         });
 
         for (label, repo) in [
@@ -137,50 +139,19 @@ pub fn run_doctor(paths: &WorkspacePaths, boot_timeout: Duration) -> Result<Doct
             }
         }
 
-        let worker = if runtime.luajit_exists && runtime.luautf8_exists && vendor_pob2.exists {
-            match PobWorker::spawn(paths, boot_timeout) {
-                Ok(w) => {
-                    let info = w.boot_info().clone();
-                    let err = w.shutdown().err().map(|e| {
-                        issues.push(format!("worker shutdown error: {e}"));
-                        e.to_string()
-                    });
-                    WorkerCheck {
-                        ok: err.is_none(),
-                        boot_info: Some(info),
-                        error: err,
-                    }
-                }
-                Err(err) => {
-                    issues.push(format!("worker boot failed: {err}"));
-                    WorkerCheck {
-                        ok: false,
-                        boot_info: None,
-                        error: Some(err.to_string()),
-                    }
-                }
-            }
-        } else {
-            let msg =
-                "skipped worker boot because runtime or PathOfBuilding-PoE2 is missing".to_string();
-            issues.push(msg.clone());
-            WorkerCheck {
-                ok: false,
-                boot_info: None,
-                error: Some(msg),
-            }
-        };
+        let worker = check_worker(
+            paths,
+            boot_timeout,
+            runtime.luajit_exists && runtime.luautf8_exists && vendor_pob2.exists,
+            &mut issues,
+        );
 
-        let (pob2_after, skilltree_after) = thread::scope(|git_scope| {
-            let pob2_handle =
-                git_scope.spawn(|| vendor_pob2.exists.then(|| git_status_clean(&pob2_dir)));
-            let skilltree_after = vendor_skilltree
+        let (pob2_after, skilltree_after) = thread::scope(|s| {
+            let h = s.spawn(|| vendor_pob2.exists.then(|| git_status_clean(&pob2_dir)));
+            let st = vendor_skilltree
                 .exists
                 .then(|| git_status_clean(&skilltree_dir));
-            let pob2_after = pob2_handle
-                .join()
-                .expect("pob2 post-boot git check panicked");
-            (pob2_after, skilltree_after)
+            (h.join().expect("pob2 post-boot git check panicked"), st)
         });
         apply_git_clean_after(
             pob2_after,
@@ -195,38 +166,64 @@ pub fn run_doctor(paths: &WorkspacePaths, boot_timeout: Duration) -> Result<Doct
             "vendor/poe2-skilltree-export",
         );
 
-        let wsl_interop = wsl_handle.join().expect("wsl interop check panicked");
+        let (wsl_interop, poe2_display) = wsl_handle.join().expect("wsl interop check panicked");
         if !wsl_interop.powershell_reachable {
-            notes.push(
-                "powershell.exe is not reachable; WSL2->Windows --install export and clipboard helpers will be unavailable."
-                    .to_string(),
-            );
+            notes.push("powershell.exe is not reachable; WSL2->Windows --install export and clipboard helpers will be unavailable.".to_string());
         } else if !wsl_interop.build_planner_exists {
-            notes.push(
-                "Windows BuildPlanner directory not found yet (launch PoE 2 once or create it with --create during export)."
-                    .to_string(),
-            );
+            notes.push("Windows BuildPlanner directory not found yet (launch PoE 2 once or create it with --create during export).".to_string());
+        }
+        if let Some(warn) = &poe2_display.warning {
+            notes.push(warn.clone());
         }
 
-        let healthy = vendor_lock_check.ok
-            && runtime.ok
-            && vendor_pob2.ok
-            && vendor_skilltree.ok
-            && worker.ok;
-
+        let healthy =
+            vendor_lock.ok && runtime.ok && vendor_pob2.ok && vendor_skilltree.ok && worker.ok;
         Ok(DoctorReport {
             healthy,
             workspace_root: paths.root.display().to_string(),
-            vendor_lock: vendor_lock_check,
+            vendor_lock,
             runtime,
             vendor_pob2,
             vendor_skilltree,
             worker,
             wsl_interop,
+            poe2_display,
             issues,
             notes,
         })
     })
+}
+
+fn check_worker(
+    paths: &WorkspacePaths,
+    timeout: Duration,
+    ready: bool,
+    issues: &mut Vec<String>,
+) -> WorkerCheck {
+    let (boot_info, error) = if !ready {
+        let msg = "skipped worker boot because runtime or PathOfBuilding-PoE2 is missing";
+        (None, Some(msg.to_string()))
+    } else {
+        match PobWorker::spawn(paths, timeout) {
+            Ok(w) => {
+                let info = w.boot_info().clone();
+                let err = w
+                    .shutdown()
+                    .err()
+                    .map(|e| format!("worker shutdown error: {e}"));
+                (Some(info), err)
+            }
+            Err(e) => (None, Some(format!("worker boot failed: {e}"))),
+        }
+    };
+    if let Some(msg) = &error {
+        issues.push(msg.clone());
+    }
+    WorkerCheck {
+        ok: error.is_none(),
+        boot_info,
+        error,
+    }
 }
 
 fn check_runtime(paths: &WorkspacePaths, lock: Option<&VendorLock>) -> RuntimeCheck {
@@ -244,13 +241,13 @@ fn check_runtime(paths: &WorkspacePaths, lock: Option<&VendorLock>) -> RuntimeCh
     let error = if ok {
         None
     } else if !luajit_exists || !luautf8_exists {
-        Some("missing .runtime/bin/luajit or .runtime/lib/lua-utf8.so; run ./scripts/setup-luajit.sh".to_string())
+        Some("missing .runtime/bin/luajit or .runtime/lib/lua-utf8.so; run ./scripts/setup-luajit.sh".into())
     } else if let Some(err) = manifest_err {
         Some(format!(
             "invalid .runtime/manifest.json ({err}); run ./scripts/setup-luajit.sh"
         ))
     } else {
-        Some(".runtime/manifest.json SHAs do not match vendor.lock; run ./scripts/setup-luajit.sh --force".to_string())
+        Some(".runtime/manifest.json SHAs do not match vendor.lock; run ./scripts/setup-luajit.sh --force".into())
     };
 
     RuntimeCheck {
@@ -265,35 +262,29 @@ fn check_runtime(paths: &WorkspacePaths, lock: Option<&VendorLock>) -> RuntimeCh
 
 fn check_git_repo(dir: &Path, expected_rev: Option<&str>) -> GitRepoCheck {
     if !dir.join(".git").exists() {
-        return git_repo_error(
-            false,
-            expected_rev,
-            format!(
-                "missing git repo at {}; run ./scripts/sync-upstream.sh",
-                dir.display()
-            ),
+        let msg = format!(
+            "missing git repo at {}; run ./scripts/sync-upstream.sh",
+            dir.display()
         );
+        return git_repo_error(false, expected_rev, msg);
     }
 
     let (rev_out, status_res) = thread::scope(|s| {
-        let status_handle = s.spawn(|| git_status_clean(dir));
-        let rev_out = Command::new("git")
+        let h = s.spawn(|| git_status_clean(dir));
+        let rev = Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(dir)
             .output();
-        let status_res = status_handle.join().expect("git status thread panicked");
-        (rev_out, status_res)
+        (rev, h.join().expect("git status thread panicked"))
     });
     let actual_rev = match rev_out {
         Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).trim().to_string()),
         Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
             return git_repo_error(
                 true,
                 expected_rev,
-                format!(
-                    "git rev-parse HEAD failed: {}",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                ),
+                format!("git rev-parse HEAD failed: {}", err.trim()),
             );
         }
         Err(e) => return git_repo_error(true, expected_rev, format!("failed to run git: {e}")),
@@ -307,10 +298,10 @@ fn check_git_repo(dir: &Path, expected_rev: Option<&str>) -> GitRepoCheck {
     } else if let Some(err) = status_err {
         Some(err)
     } else if !rev_matches {
+        let act = actual_rev.as_deref().unwrap_or("?");
+        let exp = expected_rev.unwrap_or("?");
         Some(format!(
-            "HEAD {} != vendor.lock {}; run ./scripts/sync-upstream.sh",
-            actual_rev.as_deref().unwrap_or("?"),
-            expected_rev.unwrap_or("?")
+            "HEAD {act} != vendor.lock {exp}; run ./scripts/sync-upstream.sh"
         ))
     } else {
         Some(format!(
@@ -353,73 +344,81 @@ fn apply_git_clean_after(
     check.clean_after_boot = clean_after;
     if let Some(e) = err {
         check.ok = false;
-        check.error = Some(e.clone());
         issues.push(format!("{label} post-boot git check failed: {e}"));
-    } else if clean_after == Some(false) {
-        let before_set: BTreeSet<&str> = check.dirty_files.iter().map(String::as_str).collect();
-        let newly_dirty: Vec<String> = dirty_after
-            .iter()
-            .filter(|p| !before_set.contains(p.as_str()))
-            .cloned()
-            .collect();
-        check.ok = false;
-        check.dirty_files = dirty_after;
-        let msg = if check.clean_before_boot == Some(true) {
-            Some(format!(
-                "worker boot dirtied working tree ({} path(s)): {}",
-                check.dirty_files.len(),
-                check.dirty_files.join(", ")
-            ))
-        } else if !newly_dirty.is_empty() {
-            Some(format!(
-                "worker boot dirtied {} additional path(s): {}",
-                newly_dirty.len(),
-                newly_dirty.join(", ")
-            ))
-        } else {
-            None
-        };
-        if let Some(msg) = msg {
-            issues.push(format!("{label}: {msg}"));
-            check.error = Some(msg);
-        }
+        check.error = Some(e);
+        return;
+    }
+    if clean_after != Some(false) {
+        return;
+    }
+    let before: BTreeSet<&str> = check.dirty_files.iter().map(String::as_str).collect();
+    let newly: Vec<&str> = dirty_after
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !before.contains(p))
+        .collect();
+    check.ok = false;
+    let msg = if check.clean_before_boot == Some(true) {
+        format!(
+            "worker boot dirtied working tree ({} path(s)): {}",
+            dirty_after.len(),
+            dirty_after.join(", ")
+        )
+    } else if !newly.is_empty() {
+        format!(
+            "worker boot dirtied {} additional path(s): {}",
+            newly.len(),
+            newly.join(", ")
+        )
+    } else {
+        String::new()
+    };
+    check.dirty_files = dirty_after;
+    if !msg.is_empty() {
+        issues.push(format!("{label}: {msg}"));
+        check.error = Some(msg);
     }
 }
 
 fn git_status_clean(dir: &Path) -> (Option<bool>, Vec<String>, Option<String>) {
-    match Command::new("git")
+    let out = match Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["status", "--porcelain"])
         .current_dir(dir)
         .output()
     {
-        Ok(o) if o.status.success() => {
-            let lines: Vec<String> = String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-            (Some(lines.is_empty()), lines, None)
+        Ok(o) => o,
+        Err(e) => {
+            return (
+                None,
+                Vec::new(),
+                Some(format!("failed to run git status: {e}")),
+            );
         }
-        Ok(o) => (
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return (
             None,
             Vec::new(),
-            Some(format!(
-                "git status failed: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            )),
-        ),
-        Err(e) => (
-            None,
-            Vec::new(),
-            Some(format!("failed to run git status: {e}")),
-        ),
+            Some(format!("git status failed: {}", stderr.trim())),
+        );
     }
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    (Some(lines.is_empty()), lines, None)
 }
 
-fn check_wsl_interop() -> WslInteropCheck {
+fn check_wsl_interop() -> (WslInteropCheck, Poe2DisplayConfigCheck) {
     let discovery = discover_wsl_build_planner_dir();
+    let poe2_display = discover_poe2_display_config_from_roots(
+        discovery.windows_user_profile.as_deref(),
+        discovery.windows_documents.as_deref(),
+    );
     let candidates = discovery
         .candidates
         .into_iter()
@@ -436,7 +435,7 @@ fn check_wsl_interop() -> WslInteropCheck {
         .and_then(|c| c.wsl_path)
         .map(|p| p.display().to_string());
 
-    WslInteropCheck {
+    let wsl = WslInteropCheck {
         powershell_reachable: discovery.powershell_reachable,
         windows_user_profile: discovery.windows_user_profile,
         windows_documents: discovery.windows_documents,
@@ -444,5 +443,6 @@ fn check_wsl_interop() -> WslInteropCheck {
         build_planner_dir,
         build_planner_exists: discovery.build_planner_exists,
         error: discovery.error,
-    }
+    };
+    (wsl, poe2_display)
 }

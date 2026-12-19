@@ -137,7 +137,7 @@ fn print_ingest_pretty(r: &IngestReport) {
         r.counts.playable_classes,
     );
     println!(
-        "  gamedata:   {} gems, {} supports, {} skills, {} uniques, {} bases, {} mods, {} quests, {} config, {} slots",
+        "  gamedata:   {} gems, {} supports, {} skills, {} uniques, {} bases, {} mods, {} quests, {} config, {} slots, {} areas",
         r.counts.gems,
         r.counts.supports,
         r.counts.skills,
@@ -147,6 +147,7 @@ fn print_ingest_pretty(r: &IngestReport) {
         r.counts.quest_rewards,
         r.counts.config_options,
         r.counts.inventory_slots,
+        r.counts.world_areas,
     );
     println!(
         "  coverage:   {} lines (full={}, partial={}, none={}), fts_rows={}",

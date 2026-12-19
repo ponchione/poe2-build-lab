@@ -1,52 +1,33 @@
-/**
- * Live Companion SSE stream, REST API client, state reducer, and pure formatting helpers.
- */
-
 import { ApiError, fetchJson } from './api.js';
 import { getActiveClientLogger } from './client_log.js';
 import { escapeHtml, formatAscendancyName, formatCompactNumber, formatVerdictBadge } from './core.js';
+import { formatBaselineProvenance } from './live_state.js';
 
 export const COMPANION_SSE_EVENTS = Object.freeze([
-  'companion_state',
-  'loot_eval',
-  'share_code_detected',
-  'zone_entered',
-  'level_up',
-  'player_slain',
-  'death_updated',
-  'upstream_status',
-  'build_auto_installed',
-  'hot_reload',
+  'companion_state', 'loot_eval', 'clipboard_insight', 'live_updated', 'share_code_detected',
+  'zone_entered', 'quest_zone', 'level_up', 'player_slain',
+  'death_updated', 'upstream_status', 'build_auto_installed', 'hot_reload',
 ]);
 
 function createDefaultUpstreamStatus() {
   return {
-    checking: false,
-    applying: false,
-    update_available: false,
-    current_pob2_rev: '',
-    remote_pob2_rev: null,
-    current_skilltree_rev: '',
-    remote_skilltree_rev: null,
-    checked_at: null,
-    qualification_report: null,
-    last_error: null,
+    checking: false, applying: false, update_available: false,
+    current_pob2_rev: '', remote_pob2_rev: null,
+    current_skilltree_rev: '', remote_skilltree_rev: null,
+    checked_at: null, qualification_report: null, last_error: null,
   };
 }
 
 export function createDefaultCompanionState() {
   return {
-    companion_mode: false,
-    watch_enabled: false,
-    auto_install_build: false,
-    client_log_enabled: false,
-    client_txt_path: null,
-    client_log_attached: false,
-    current_zone: null,
-    pending_share_code: null,
-    pending_death: null,
-    last_auto_install: null,
-    last_error: null,
+    companion_mode: false, watch_enabled: false, clipboard_mode: 'evaluate',
+    auto_install_build: false, client_log_enabled: false,
+    hud_overlay_enabled: false, audio_cues_enabled: false,
+    hud_corner: 'top_right', hud_backend_available: false, poe2_display: null,
+    client_txt_path: null, client_log_attached: false,
+    current_zone: null, active_quest_zone: null,
+    pending_share_code: null, pending_death: null,
+    last_auto_install: null, last_error: null, recent_insights: [],
     upstream: createDefaultUpstreamStatus(),
   };
 }
@@ -77,8 +58,12 @@ export function applyCompanionSseEvent(prevState, eventName, payload) {
       return { ...base, ...payload, upstream: { ...base.upstream, ...(payload.upstream || {}) } };
     case 'share_code_detected':
       return { ...base, pending_share_code: payload };
-    case 'zone_entered':
-      return { ...base, current_zone: payload };
+    case 'zone_entered': {
+      const keepQuest = base.active_quest_zone?.area_id === payload.area_id ? base.active_quest_zone : null;
+      return { ...base, current_zone: payload, active_quest_zone: keepQuest };
+    }
+    case 'quest_zone':
+      return { ...base, active_quest_zone: payload };
     case 'player_slain':
       return { ...base, pending_death: payload };
     case 'death_updated': {
@@ -90,7 +75,14 @@ export function applyCompanionSseEvent(prevState, eventName, payload) {
       return { ...base, upstream: { ...base.upstream, ...payload } };
     case 'build_auto_installed':
       return { ...base, last_auto_install: payload };
+    case 'clipboard_insight': {
+      const prev = Array.isArray(base.recent_insights) ? base.recent_insights : [];
+      const id = String(payload.id || '');
+      const next = [payload, ...(id ? prev.filter((item) => String(item?.id || '') !== id) : prev)].slice(0, 20);
+      return { ...base, recent_insights: next, last_error: null };
+    }
     case 'loot_eval':
+    case 'live_updated':
       return { ...base, last_error: null };
     case 'level_up':
     default:
@@ -106,7 +98,12 @@ function formatCompanionSignedPct(val) {
 
 export function hasCompanionAlert(status) {
   if (!status) return false;
-  return Boolean(status.upstream?.update_available || status.pending_share_code || status.pending_death);
+  return Boolean(
+    status.upstream?.update_available ||
+      status.pending_share_code ||
+      status.pending_death ||
+      status.last_error
+  );
 }
 
 export function getCompanionIndicator(status, connectionState = 'connecting', mode = 'live') {
@@ -121,11 +118,18 @@ export function getCompanionIndicator(status, connectionState = 'connecting', mo
   return { dotClass: 'status-idle', label: 'Idle', tone: 'neutral' };
 }
 
+const ZONE_TAG_BADGES = Object.freeze({
+  pinnacle: 'Pinnacle', trial_sekhemas: 'Sekhemas', trial_chaos: 'Chaos',
+  conqueror: 'Conqueror', map: 'Map', hideout: 'Hideout',
+});
+
 export function formatCompanionZone(zone) {
   if (!zone) return null;
   const label = String(zone.area_name || zone.area_id || '').trim();
   if (!label) return null;
-  return zone.area_level != null ? `${label} · Lv ${zone.area_level}` : label;
+  const tag = ZONE_TAG_BADGES[String(zone.zone_tag || '').toLowerCase()] || '';
+  const base = zone.area_level != null ? `${label} · Lv ${zone.area_level}` : label;
+  return tag ? `${base} · ${tag}` : base;
 }
 
 export function formatShareCodeBanner(pending) {
@@ -153,6 +157,12 @@ export function formatLootEvalNotification(payload) {
   const maxHit = formatCompanionSignedPct(rec.phys_max_hit_delta_pct);
   if (dps) parts.push(`DPS ${dps}`);
   if (maxHit) parts.push(`Max Hit ${maxHit}`);
+  const prov = formatBaselineProvenance({
+    baselineSource: rec.baseline_source || rec.report?.baseline_source,
+    baselineLevel: rec.baseline_level ?? rec.report?.baseline_level,
+    hasLiveSpec: typeof payload?.has_live_spec === 'boolean' ? payload.has_live_spec : null,
+  });
+  if (prov) parts.push(prov.label);
   const warning = (rec.report?.warnings || [])[0];
   if (warning) parts.push(warning);
   return { message: parts.join(' · '), tone: badge.tone === 'neutral' ? 'info' : badge.tone };
@@ -313,6 +323,10 @@ export function createCompanionClient({
 
     async updateCompanion(body = {}) {
       return companionRequestJson('/api/companion', { method: 'POST', body });
+    },
+
+    async testHud(body = {}) {
+      return companionRequestJson('/api/companion/hud-test', { method: 'POST', body });
     },
 
     async snapshotClipboard(slug, body = {}) {

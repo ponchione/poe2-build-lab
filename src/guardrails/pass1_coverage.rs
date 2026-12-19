@@ -75,14 +75,28 @@ pub fn run_pass1_coverage(
         }
         let (kind, target) = split_core_mechanic(trimmed);
         let check = match kind.as_str() {
-            "passive" => {
-                check_core_passive(trimmed, &target, spec, &allocated_passives, coverage, graph)
-            }
+            "passive" => check_core_passive(
+                trimmed,
+                &target,
+                spec,
+                &allocated_passives,
+                coverage,
+                graph,
+                db,
+            )?,
             "gem" | "support" => check_core_gem(trimmed, &kind, &target, spec, coverage, db)?,
             "item" | "unique" => check_core_item(trimmed, &kind, &target, spec, coverage),
             _ => {
                 if target.parse::<u32>().is_ok() {
-                    check_core_passive(trimmed, &target, spec, &allocated_passives, coverage, graph)
+                    check_core_passive(
+                        trimmed,
+                        &target,
+                        spec,
+                        &allocated_passives,
+                        coverage,
+                        graph,
+                        db,
+                    )?
                 } else {
                     let passive_chk = check_core_passive(
                         trimmed,
@@ -91,7 +105,8 @@ pub fn run_pass1_coverage(
                         &allocated_passives,
                         coverage,
                         graph,
-                    );
+                        db,
+                    )?;
                     if passive_chk.present_in_build {
                         passive_chk
                     } else {
@@ -250,47 +265,6 @@ fn split_core_mechanic(raw: &str) -> (String, String) {
     ("auto".to_string(), raw.trim().to_string())
 }
 
-fn strip_anoint_tags(line: &str) -> &str {
-    let mut s = line.trim();
-    for prefix in ["{enchant}", "{crafted}", "{implicit}"] {
-        if s.len() >= prefix.len()
-            && let Some(head) = s.get(..prefix.len())
-            && head.eq_ignore_ascii_case(prefix)
-        {
-            s = s[prefix.len()..].trim_start();
-        }
-    }
-    for suffix in ["(enchant)", "(implicit)", "(crafted)"] {
-        if s.len() >= suffix.len() {
-            let split_at = s.len() - suffix.len();
-            if let Some(tail) = s.get(split_at..)
-                && tail.eq_ignore_ascii_case(suffix)
-            {
-                s = s[..split_at].trim_end();
-            }
-        }
-    }
-    s
-}
-
-fn item_allocates_passive_name(spec: &BuildSpec, target: &str) -> bool {
-    for item in &spec.items {
-        if !is_item_equipped_or_socketed(spec, item) {
-            continue;
-        }
-        for line in item.raw.lines() {
-            let clean = strip_anoint_tags(line);
-            if let Some(head) = clean.get(..10)
-                && head.eq_ignore_ascii_case("allocates ")
-                && clean[10..].trim().eq_ignore_ascii_case(target)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn check_core_passive(
     declared: &str,
     target: &str,
@@ -298,7 +272,8 @@ fn check_core_passive(
     allocated_passives: &BTreeSet<u32>,
     coverage: &CoverageReport,
     graph: &PassiveGraph,
-) -> CoreMechanicCheck {
+    db: &IndexDb,
+) -> Result<CoreMechanicCheck> {
     let cls_opt =
         (!spec.character.class.trim().is_empty()).then_some(spec.character.class.as_str());
     let asc_opt = resolve_ascendancy_id(graph, &spec.character.ascendancy);
@@ -335,7 +310,7 @@ fn check_core_passive(
                 matched_ids.insert(pc.node_id);
             }
         }
-        if item_allocates_passive_name(spec, target) {
+        if super::db_cache::item_allocates_passive_name(spec, target) {
             anoint_present = true;
             for node in graph.nodes().values() {
                 if (node.is_blighted || node.is_notable) && node.name.eq_ignore_ascii_case(target) {
@@ -371,19 +346,20 @@ fn check_core_passive(
                 ));
             }
         }
+        super::db_cache::append_static_passive_variant_issues(spec, *nid, graph, db, &mut issues)?;
     }
     if !present_in_build {
         issues.push(format!("passive '{target}' is not allocated in the build"));
     }
 
-    CoreMechanicCheck {
+    Ok(CoreMechanicCheck {
         declared: declared.to_string(),
         kind: "passive".to_string(),
         target: target.to_string(),
         present_in_build,
         fully_parsed: present_in_build && issues.is_empty(),
         issues,
-    }
+    })
 }
 
 fn check_core_gem(

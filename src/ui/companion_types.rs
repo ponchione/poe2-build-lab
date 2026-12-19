@@ -1,0 +1,210 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::copilot::{ClipboardInsight, Poe2DisplayConfigCheck, QuestZoneAlert, ShareCodePreview};
+
+const MAX_RECENT_INSIGHTS: usize = 20;
+
+use super::upstream::UpstreamStatus;
+
+#[derive(Debug, Default)]
+pub(super) struct CompanionInner {
+    pub(super) clipboard_mode: ClipboardMode,
+    pub(super) client_txt_path: Option<String>,
+    pub(super) client_log_attached: bool,
+    pub(super) client_log_missing_logged: bool,
+    pub(super) last_clipboard_warning: Option<String>,
+    pub(super) current_zone: Option<CompanionZone>,
+    pub(super) active_quest_zone: Option<QuestZoneAlert>,
+    pub(super) pending_share_code: Option<PendingShareCode>,
+    pub(super) pending_death: Option<PendingDeath>,
+    pub(super) last_auto_install: Option<BuildAutoInstallEvent>,
+    pub(super) last_auto_install_milestones: HashMap<String, String>,
+    pub(super) last_error: Option<String>,
+    pub(super) recent_insights: Vec<ClipboardInsight>,
+    pub(super) known_ign_classes: HashMap<String, String>,
+}
+
+impl CompanionInner {
+    pub(super) fn update_zone_loading(
+        &mut self,
+        area_name: String,
+        duration_ms: u64,
+    ) -> Option<CompanionZone> {
+        let zone = self.current_zone.as_mut()?;
+        if zone.area_name.is_none() && !area_name.trim().is_empty() {
+            zone.area_name = Some(area_name);
+        }
+        zone.loading_duration_ms = Some(duration_ms);
+        Some(zone.clone())
+    }
+
+    pub(super) fn clear_pending_death_if_matches(&mut self, death_id: &str) -> bool {
+        if self
+            .pending_death
+            .as_ref()
+            .and_then(|p| p.death_id.as_deref())
+            == Some(death_id)
+        {
+            self.pending_death = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn remember_ign_class(&mut self, character_name: &str, class_name: &str) {
+        let key = character_name.trim().to_ascii_lowercase();
+        let val = class_name.trim();
+        if !key.is_empty() && !val.is_empty() {
+            self.known_ign_classes.insert(key, val.to_string());
+        }
+    }
+
+    pub(super) fn lookup_ign_class(&self, character_name: &str) -> Option<String> {
+        let key = character_name.trim().to_ascii_lowercase();
+        self.known_ign_classes.get(&key).cloned()
+    }
+
+    pub(super) fn push_clipboard_insight(&mut self, insight: ClipboardInsight) {
+        self.recent_insights.retain(|i| i.id != insight.id);
+        self.recent_insights.insert(0, insight);
+        if self.recent_insights.len() > MAX_RECENT_INSIGHTS {
+            self.recent_insights.truncate(MAX_RECENT_INSIGHTS);
+        }
+    }
+
+    pub(super) fn set_client_log_attached(&mut self, path: Option<String>, attached: bool) {
+        self.client_txt_path = path;
+        self.client_log_attached = attached;
+        if attached {
+            self.client_log_missing_logged = false;
+        }
+    }
+
+    pub(super) fn mark_client_log_missing_once(&mut self) -> bool {
+        if self.client_log_missing_logged {
+            return false;
+        }
+        self.client_log_missing_logged = true;
+        true
+    }
+
+    pub(super) fn note_clipboard_warning(&mut self, msg: &str) -> bool {
+        if self.last_clipboard_warning.as_deref() == Some(msg) {
+            return false;
+        }
+        self.last_clipboard_warning = Some(msg.to_string());
+        true
+    }
+
+    pub(super) fn update_zone_name(&mut self, area_name: String) -> Option<CompanionZone> {
+        let zone = self.current_zone.as_mut()?;
+        zone.area_name = Some(area_name);
+        Some(zone.clone())
+    }
+}
+
+/// Most recent PoE 2 area reported by `Client.txt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionZone {
+    pub timestamp: String,
+    pub area_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_name: Option<String>,
+    pub area_level: u8,
+    pub inferred_milestone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_tag: Option<String>,
+    #[serde(default)]
+    pub is_town: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loading_duration_ms: Option<u64>,
+}
+
+/// Detected PoB2 share code awaiting explicit user confirmation before overwriting `live.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingShareCode {
+    pub code: String,
+    pub source_app: Option<String>,
+    pub preview: ShareCodePreview,
+    pub detected_at: String,
+}
+
+/// Unlogged or recently auto-logged in-game death captured from `Client.txt` `PlayerSlain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDeath {
+    pub timestamp: String,
+    pub character_name: String,
+    pub slug: Option<String>,
+    pub area_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_name: Option<String>,
+    pub area_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub death_id: Option<String>,
+}
+
+/// Result of an automatic `.build` export + WSL `BuildPlanner` install after tree save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildAutoInstallEvent {
+    pub slug: String,
+    pub ok: bool,
+    pub installed_paths: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Clipboard handling mode when the Companion watcher intercepts a PoE 2 `Ctrl+C` item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMode {
+    #[default]
+    Evaluate,
+    Equip,
+}
+
+/// Complete JSON snapshot returned by `GET /api/companion`, `POST /api/companion`, and SSE `companion_state`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompanionStatus {
+    pub companion_mode: bool,
+    pub watch_enabled: bool,
+    #[serde(default)]
+    pub clipboard_mode: ClipboardMode,
+    pub auto_install_build: bool,
+    pub client_log_enabled: bool,
+    #[serde(default)]
+    pub hud_overlay_enabled: bool,
+    #[serde(default)]
+    pub audio_cues_enabled: bool,
+    #[serde(default)]
+    pub hud_corner: String,
+    #[serde(default)]
+    pub hud_backend_available: bool,
+    #[serde(default)]
+    pub poe2_display: Poe2DisplayConfigCheck,
+    pub client_txt_path: Option<String>,
+    pub client_log_attached: bool,
+    pub current_zone: Option<CompanionZone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_quest_zone: Option<QuestZoneAlert>,
+    pub pending_share_code: Option<PendingShareCode>,
+    pub pending_death: Option<PendingDeath>,
+    pub last_auto_install: Option<BuildAutoInstallEvent>,
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_insights: Vec<ClipboardInsight>,
+    pub upstream: UpstreamStatus,
+    #[serde(default)]
+    pub boot_id: String,
+    #[serde(default)]
+    pub asset_rev: u64,
+}
+
+/// Broadcast SSE frame payload.
+#[derive(Debug, Clone)]
+pub struct CompanionSseEvent {
+    pub event: String,
+    pub data: String,
+}

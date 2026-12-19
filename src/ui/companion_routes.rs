@@ -19,7 +19,7 @@ use crate::character::{
 };
 
 use super::api::{ApiError, AppState, lock_ready_supervisor};
-use super::companion::{CompanionSseEvent, CompanionState, CompanionStatus};
+use super::companion::{ClipboardMode, CompanionSseEvent, CompanionState, CompanionStatus};
 use super::upstream::{UpstreamStatus, trigger_upstream_apply, trigger_upstream_check};
 
 /// Request payload for `POST /api/companion`.
@@ -28,9 +28,17 @@ pub struct UpdateCompanionRequest {
     #[serde(default)]
     pub watch_enabled: Option<bool>,
     #[serde(default)]
+    pub clipboard_mode: Option<ClipboardMode>,
+    #[serde(default)]
     pub auto_install_build: Option<bool>,
     #[serde(default)]
     pub client_log_enabled: Option<bool>,
+    #[serde(default)]
+    pub hud_overlay_enabled: Option<bool>,
+    #[serde(default)]
+    pub audio_cues_enabled: Option<bool>,
+    #[serde(default)]
+    pub hud_corner: Option<String>,
     #[serde(default)]
     pub clear_pending_share_code: Option<bool>,
     #[serde(default)]
@@ -235,7 +243,14 @@ pub async fn post_snapshot_clipboard(
         };
 
         state_cloned.companion.clear_pending_share_code();
-        state_cloned.invalidate_overview_cache_slug(&clean_slug);
+        state_cloned.invalidate_character_caches(&clean_slug);
+        state_cloned.companion.broadcast_json(
+            "live_updated",
+            &json!({
+                "slug": clean_slug,
+                "kind": "snapshot",
+            }),
+        );
         state_cloned
             .companion
             .broadcast_json("companion_state", &state_cloned.companion.status_snapshot());

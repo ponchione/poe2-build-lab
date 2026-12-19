@@ -1,7 +1,15 @@
-import { CLASSES_1_0, GUARDRAIL_PROFILES, escapeHtml, formatAscendancyName, isPointerOutsideRect } from '../core.js';
+import { CLASSES_1_0, escapeHtml, formatAscendancyName } from '../core.js';
 import { loadClassPortraitDataUrl } from '../game_assets.js';
-import { MILESTONES_ORDER, MILESTONE_LABELS } from '../milestones.js';
+import { MILESTONE_LABELS } from '../milestones.js';
 import { mountActSplitBar } from './act_bar.js';
+import { formatLiveZonePill } from './companion_zone.js';
+import { renderBuildExportHtml, renderFilterExportHtml } from './header_export.js';
+import {
+  attachNativeModalBehavior,
+  buildWorkbenchHeaderShellHtml,
+  closeNativeModalDialog,
+  openNativeModalDialog,
+} from './live_dialogs.js';
 
 export const VALID_LAYOUT_MODES = Object.freeze(['tree', 'split', 'play']);
 
@@ -19,156 +27,43 @@ export function formatCharacterOptionLabel(char) {
   return classPart ? `${name} (Lv${level} · ${classPart})` : `${name} (Lv${level})`;
 }
 
-let cachedDisplayTransition;
-function canTransitionDisplay() {
-  if (cachedDisplayTransition !== undefined) return cachedDisplayTransition;
-  if (typeof document === 'undefined' || !window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body) {
-    return false;
+function buildAscendancyOptionsHtml(className) {
+  const cls = CLASSES_1_0.find((c) => c.name === className);
+  const opts = [`<option value="">None (Base Class)</option>`];
+  if (cls) {
+    for (const a of cls.ascendancies) {
+      opts.push(`<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`);
+    }
   }
-  const probe = document.createElement('div');
-  probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
-  document.body.appendChild(probe);
-  getComputedStyle(probe).display;
-  probe.style.display = 'none';
-  cachedDisplayTransition = getComputedStyle(probe).display === 'block';
-  probe.remove();
-  return cachedDisplayTransition;
+  return opts.join('');
 }
 
-function supportsTopLayerExit() {
-  return Boolean(typeof window !== 'undefined' && window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay());
-}
-
-function openModalDialog(dialog) {
-  if (!dialog || dialog.open) return;
-  dialog.removeAttribute('data-closing');
-  if (typeof dialog.showModal === 'function') dialog.showModal();
-  else dialog.setAttribute('open', '');
-}
-
-async function closeModalDialog(dialog) {
-  if (!dialog || !dialog.open) return;
-  if (!supportsTopLayerExit()) {
-    dialog.setAttribute('data-closing', '');
-    const anims = typeof dialog.getAnimations === 'function' ? dialog.getAnimations({ subtree: true }) : [];
-    if (anims.length > 0) await Promise.race([Promise.allSettled(anims.map((a) => a.finished)), new Promise((r) => setTimeout(r, 400))]);
-    if (!dialog.hasAttribute('data-closing')) return;
-    dialog.removeAttribute('data-closing');
-  }
-  if (typeof dialog.close === 'function') dialog.close();
-  else dialog.removeAttribute('open');
-}
-
-function attachModalBehavior(dialog) {
-  if (!dialog) return;
-  dialog.addEventListener('close', () => { dialog.removeAttribute('data-closing'); dialog.returnValue = ''; });
-  dialog.addEventListener('cancel', (e) => { if (!supportsTopLayerExit()) { e.preventDefault(); closeModalDialog(dialog); } });
-  if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-    let pressedOutside = false;
-    dialog.addEventListener('pointerdown', (e) => { pressedOutside = isPointerOutsideRect(dialog.getBoundingClientRect(), e.clientX, e.clientY); });
-    dialog.addEventListener('pointerup', (e) => { if (pressedOutside && isPointerOutsideRect(dialog.getBoundingClientRect(), e.clientX, e.clientY)) closeModalDialog(dialog); pressedOutside = false; });
-  }
-}
-
-export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, onSwitchCharacter, onCreateCharacter, onChangeSpecSource, onChangeMilestone, onChangeGuardrail, onExportBuild, onChangeLayoutMode, onUpdateInGameName } = {}) {
+export function mountHeaderPanel(
+  container,
+  {
+    mode = 'live',
+    bootstrap = null,
+    onSwitchCharacter,
+    onCreateCharacter,
+    onChangeSpecSource,
+    onStartLiveClick,
+    onChangeMilestone,
+    onChangeGuardrail,
+    onExportBuild,
+    onExportFilter,
+    onChangeLayoutMode,
+    onUpdateInGameName,
+    onUpdateCharacterMeta,
+  } = {}
+) {
   const isOffline = mode === 'offline';
   let isSyncing = false;
   let lastPortraitKey = '';
   let lastCharOptionsHtml = '';
+  let lastMetaClass = '';
+  let currentHasLiveSpec = false;
 
-  container.innerHTML = `
-    <header class="workbench-header">
-      <div class="brand-cluster">
-        <div class="brand-mark" aria-hidden="true">⚔</div>
-        <h1 class="brand-title">poe2lab</h1>
-        <span class="mode-badge hidden" data-mode-badge></span>
-      </div>
-
-      <div class="header-controls">
-        <div class="char-picker-cluster">
-          <span class="header-char-portrait hidden" data-char-portrait aria-hidden="true"></span>
-          <select class="select select-sm char-select" data-char-select aria-label="Active character profile" title="Active character profile"></select>
-        </div>
-
-        <div class="segmented" role="group" aria-label="Spec source">
-          <button type="button" class="seg-btn active" data-spec-btn="planned" title="Inspect planned build specification (spec.toml)">Planned</button>
-          <button type="button" class="seg-btn" data-spec-btn="live" title="Inspect live character snapshot (live.toml)">Live</button>
-        </div>
-
-        <div class="act-split-slot" data-act-split-slot></div>
-
-        <div class="segmented layout-segmented" role="group" aria-label="Workbench layout view">
-          <button type="button" class="seg-btn" data-layout-btn="tree" aria-pressed="false" title="Tree focus — hide inspector (])">Tree</button>
-          <button type="button" class="seg-btn active" data-layout-btn="split" aria-pressed="true" title="Split view — show tree and inspector">Split</button>
-          <button type="button" class="seg-btn" data-layout-btn="play" aria-pressed="false" title="Play focus — hide tree for full-height Co-Pilot & Stats ([)">Play</button>
-        </div>
-
-        <div class="header-actions">
-          <button type="button" id="build-menu-trigger-btn" class="btn btn-sm build-menu-trigger" popovertarget="build-menu-popover" data-action="build-menu-toggle" title="Build settings, export, and character actions">Build ▾</button>
-          <span class="companion-trigger-slot" data-companion-trigger-slot></span>
-        </div>
-      </div>
-    </header>
-
-    <div id="build-menu-popover" popover="auto" class="build-menu-popover" aria-label="Build Settings and Actions">
-      <div class="build-menu-head">
-        <span class="build-menu-title">Build &amp; Export</span>
-        <button type="button" class="btn-icon" data-build-menu-close aria-label="Close Build menu">✕</button>
-      </div>
-      <label class="field">
-        <span>Guardrail Profile</span>
-        <select class="select select-sm" data-guardrail-select aria-label="Guardrail profile">
-          ${GUARDRAIL_PROFILES.map((p) => `<option value="${p}">${escapeHtml(p[0].toUpperCase() + p.slice(1))}</option>`).join('')}
-        </select>
-      </label>
-      <form class="inline-join" data-ign-form>
-        <input type="text" class="input input-sm" data-ign-input placeholder="In-Game Name (Client.txt)" aria-label="In-Game Character Name" />
-        <button type="submit" class="btn btn-sm" data-ign-save>Save IGN</button>
-      </form>
-      <div class="build-menu-actions">
-        <button type="button" class="btn btn-sm" data-action="copy-pob2" title="Generate and copy PoB2 Share Code">Copy PoB2 Code</button>
-        <button type="button" class="btn btn-sm btn-gold" data-action="install-build" title="Export & install .build files into Windows BuildPlanner">Install .build</button>
-        <button type="button" class="btn btn-sm" data-action="open-new-char" title="Create new character profile">+ New Character</button>
-      </div>
-      <div class="build-menu-foot">
-        <div class="header-status" data-header-status title="Connecting to poe2lab workbench...">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span class="brand-rev mono" data-health-rev>Connecting...</span>
-        </div>
-      </div>
-    </div>
-
-    <dialog class="modal-dialog" closedby="any" data-new-char-modal aria-labelledby="new-char-title">
-      <div class="modal-header">
-        <h2 id="new-char-title">Create Character Profile</h2>
-        <button type="button" class="btn-icon" data-action="close-new-char" aria-label="Close">✕</button>
-      </div>
-      <form data-new-char-form class="modal-form">
-        <div class="form-grid">
-          <label class="field"><span>Slug (folder id)</span><input type="text" name="slug" class="input" required autofocus pattern="[a-z0-9_-]+" placeholder="e.g. blood-mage-alt" /></label>
-          <label class="field"><span>Display Name</span><input type="text" name="display_name" class="input" placeholder="e.g. Sanguine Weaver" /></label>
-          <label class="field"><span>Class</span><select name="class" class="select" data-new-class>${CLASSES_1_0.map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`).join('')}</select></label>
-          <label class="field"><span>Ascendancy</span><select name="ascendancy" class="select" data-new-asc></select></label>
-          <label class="field"><span>Level</span><input type="number" name="current_level" class="input" min="1" max="100" value="1" /></label>
-          <label class="field"><span>Milestone</span><select name="current_milestone" class="select">${MILESTONES_ORDER.map((m) => `<option value="${m}">${escapeHtml(MILESTONE_LABELS[m])}</option>`).join('')}</select></label>
-          <label class="field"><span>Guardrail Profile</span><select name="guardrail_profile" class="select">${GUARDRAIL_PROFILES.map((p) => `<option value="${p}">${escapeHtml(p)}</option>`).join('')}</select></label>
-        </div>
-        <div class="form-error hidden" data-new-char-err role="alert"></div>
-        <div class="modal-footer">
-          <button type="button" class="btn" data-action="close-new-char">Cancel</button>
-          <button type="submit" class="btn btn-primary">Create Profile</button>
-        </div>
-      </form>
-    </dialog>
-
-    <dialog class="modal-dialog" closedby="any" data-export-modal aria-labelledby="export-modal-title">
-      <div class="modal-header">
-        <h2 id="export-modal-title">Export Report</h2>
-        <button type="button" class="btn-icon" data-action="close-export-modal" aria-label="Close" autofocus>✕</button>
-      </div>
-      <div class="export-modal-body" data-export-body></div>
-    </dialog>
-  `;
+  container.innerHTML = buildWorkbenchHeaderShellHtml();
 
   const modeBadge = container.querySelector('[data-mode-badge]');
   const headerStatus = container.querySelector('[data-header-status]');
@@ -179,13 +74,22 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
   const specBtns = container.querySelectorAll('[data-spec-btn]');
   const layoutBtns = container.querySelectorAll('[data-layout-btn]');
   const actSplitSlot = container.querySelector('[data-act-split-slot]');
-  const actSplitBar = mountActSplitBar(actSplitSlot, { mode, onSelectMilestone: (ms) => { if (!isSyncing && onChangeMilestone) onChangeMilestone(ms); } });
+  const actSplitBar = mountActSplitBar(actSplitSlot, {
+    mode,
+    onSelectMilestone: (ms) => {
+      if (!isSyncing && onChangeMilestone) onChangeMilestone(ms);
+    },
+  });
   const guardrailSelect = container.querySelector('[data-guardrail-select]');
-  const ignForm = container.querySelector('[data-ign-form]');
+  const metaForm = container.querySelector('[data-profile-meta-form]');
+  const levelInput = container.querySelector('[data-level-input]');
+  const ascInput = container.querySelector('[data-asc-input]');
   const ignInput = container.querySelector('[data-ign-input]');
-  const ignSaveBtn = container.querySelector('[data-ign-save]');
+  const metaSaveBtn = container.querySelector('[data-meta-save]');
   const btnCopyPob = container.querySelector('[data-action="copy-pob2"]');
   const btnInstallBuild = container.querySelector('[data-action="install-build"]');
+  const btnExportFilter = container.querySelector('[data-action="export-filter"]');
+  const liveZonePill = container.querySelector('[data-live-zone-pill]');
   const buildTrigger = container.querySelector('[data-action="build-menu-toggle"]');
   const buildPopover = container.querySelector('#build-menu-popover');
   const buildCloseBtn = container.querySelector('[data-build-menu-close]');
@@ -198,7 +102,8 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
   const exportModal = container.querySelector('[data-export-modal]');
   const exportBody = container.querySelector('[data-export-body]');
 
-  const supportsNativePopover = typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
+  const supportsNativePopover =
+    typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
   const hideBuildMenu = ({ restoreFocus = false } = {}) => {
     if (!buildPopover) return;
     if (supportsNativePopover && typeof buildPopover.hidePopover === 'function') {
@@ -212,7 +117,9 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
   if (buildPopover && !supportsNativePopover && buildTrigger) {
     buildTrigger.addEventListener('click', () => buildPopover.classList.toggle('is-open'));
     document.addEventListener('pointerdown', (e) => {
-      if (buildPopover.classList.contains('is-open') && !buildPopover.contains(e.target) && !buildTrigger.contains(e.target)) hideBuildMenu();
+      if (buildPopover.classList.contains('is-open') && !buildPopover.contains(e.target) && !buildTrigger.contains(e.target)) {
+        hideBuildMenu();
+      }
     });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && buildPopover.classList.contains('is-open')) hideBuildMenu({ restoreFocus: true });
@@ -224,7 +131,10 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
     modeBadge.textContent = 'OFFLINE';
     modeBadge.className = 'mode-badge mode-offline';
     modeBadge.title = 'Read-only Offline Snapshot bundle';
-    for (const el of [btnNewChar, btnCopyPob, btnInstallBuild, guardrailSelect, ignInput, ignSaveBtn, ...specBtns]) {
+    for (const el of [
+      btnNewChar, btnCopyPob, btnInstallBuild, btnExportFilter, guardrailSelect,
+      levelInput, ascInput, ignInput, metaSaveBtn, ...specBtns,
+    ]) {
       if (el) { el.disabled = true; el.title = 'Disabled in Offline Snapshot mode'; }
     }
   } else {
@@ -232,31 +142,26 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
     modeBadge.className = 'mode-badge hidden';
   }
 
-  function populateAscendancyOptions() {
-    const cls = CLASSES_1_0.find((c) => c.name === newClassSelect.value);
-    const opts = [`<option value="">None (Base Class)</option>`];
-    if (cls) {
-      for (const a of cls.ascendancies) opts.push(`<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)}</option>`);
-    }
-    newAscSelect.innerHTML = opts.join('');
+  function populateNewCharAscendancy() {
+    newAscSelect.innerHTML = buildAscendancyOptionsHtml(newClassSelect.value);
   }
-  newClassSelect.addEventListener('change', populateAscendancyOptions);
-  populateAscendancyOptions();
+  newClassSelect.addEventListener('change', populateNewCharAscendancy);
+  populateNewCharAscendancy();
 
-  attachModalBehavior(modal);
-  attachModalBehavior(exportModal);
+  attachNativeModalBehavior(modal);
+  attachNativeModalBehavior(exportModal);
 
   btnNewChar.addEventListener('click', () => {
     if (isOffline) return;
     hideBuildMenu();
     newCharErr.classList.add('hidden');
-    openModalDialog(modal);
+    openNativeModalDialog(modal);
   });
   container.querySelectorAll('[data-action="close-new-char"]').forEach((btn) => {
-    btn.addEventListener('click', () => closeModalDialog(modal));
+    btn.addEventListener('click', () => closeNativeModalDialog(modal));
   });
   container.querySelector('[data-action="close-export-modal"]').addEventListener('click', () => {
-    closeModalDialog(exportModal);
+    closeNativeModalDialog(exportModal);
   });
 
   newCharForm.addEventListener('submit', async (e) => {
@@ -275,9 +180,9 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
     try {
       newCharErr.classList.add('hidden');
       await onCreateCharacter(payload);
-      await closeModalDialog(modal);
+      await closeNativeModalDialog(modal);
       newCharForm.reset();
-      populateAscendancyOptions();
+      populateNewCharAscendancy();
     } catch (err) {
       newCharErr.textContent = err.message || 'Failed to create character';
       newCharErr.classList.remove('hidden');
@@ -287,16 +192,35 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
   charSelect.addEventListener('change', () => {
     if (!isSyncing && onSwitchCharacter && charSelect.value) onSwitchCharacter(charSelect.value);
   });
-  ignForm?.addEventListener('submit', async (e) => {
+
+  metaForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (isOffline || !onUpdateInGameName) return;
-    try { await onUpdateInGameName(String(ignInput?.value || '').trim()); hideBuildMenu(); } catch {}
+    if (isOffline) return;
+    const in_game_name = String(ignInput?.value || '').trim();
+    const rawLevel = Number(levelInput?.value || 1);
+    const current_level = Number.isFinite(rawLevel) ? Math.max(1, Math.min(100, Math.round(rawLevel))) : 1;
+    const ascendancy = String(ascInput?.value || '').trim();
+    try {
+      if (onUpdateCharacterMeta) {
+        await onUpdateCharacterMeta({ in_game_name, current_level, ascendancy });
+      } else if (onUpdateInGameName) {
+        await onUpdateInGameName(in_game_name);
+      }
+      hideBuildMenu();
+    } catch {}
   });
+
   specBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
-      if (!isSyncing && !isOffline && !btn.disabled && onChangeSpecSource) onChangeSpecSource(btn.dataset.specBtn);
+      if (isSyncing || isOffline || btn.disabled) return;
+      if (btn.dataset.specBtn === 'live' && !currentHasLiveSpec) {
+        onStartLiveClick?.();
+        return;
+      }
+      onChangeSpecSource?.(btn.dataset.specBtn);
     });
   });
+
   layoutBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       if (!isSyncing && onChangeLayoutMode) onChangeLayoutMode(normalizeLayoutMode(btn.dataset.layoutBtn));
@@ -318,28 +242,37 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
       if (!install && res.share_code && navigator.clipboard?.writeText) {
         try { await navigator.clipboard.writeText(res.share_code); } catch {}
       }
-      const filesHtml = (res.files || []).map((f) => `<li><code>${escapeHtml(typeof f === 'string' ? f : f.filename || f.path || JSON.stringify(f))}</code></li>`).join('');
-      const installedHtml = (res.installed_paths || []).map((p) => `<li><code>${escapeHtml(p)}</code></li>`).join('');
-      const warningsHtml = (res.warnings || []).map((w) => `<li>${escapeHtml(typeof w === 'string' ? w : w.message || JSON.stringify(w))}</li>`).join('');
-
-      exportBody.innerHTML = `
-        <div class="export-block">
-          <div class="field-label">PoB2 Share Code</div>
-          <textarea class="textarea mono" rows="4" readonly>${escapeHtml(res.share_code || '')}</textarea>
-        </div>
-        ${filesHtml ? `<div class="export-block"><div class="field-label">Staged .build Files</div><ul class="compact-list">${filesHtml}</ul></div>` : ''}
-        ${installedHtml ? `<div class="export-block"><div class="field-label">Installed to BuildPlanner</div><ul class="compact-list">${installedHtml}</ul></div>` : ''}
-        ${warningsHtml ? `<div class="export-block alert alert-warn"><div class="field-label">Export Warnings</div><ul class="compact-list">${warningsHtml}</ul></div>` : ''}
-      `;
-      openModalDialog(exportModal);
+      exportBody.innerHTML = renderBuildExportHtml(res);
+      openNativeModalDialog(exportModal);
     } catch (err) {
       exportBody.innerHTML = `<div class="alert alert-bad" role="alert">${escapeHtml(err.message || 'Export failed')}</div>`;
-      openModalDialog(exportModal);
+      openNativeModalDialog(exportModal);
+    }
+  }
+
+  async function handleExportFilter(install) {
+    if (isOffline || !onExportFilter) return;
+    hideBuildMenu();
+    try {
+      const res = await onExportFilter({ install, create_dir: install });
+      if (!res) return;
+      exportBody.innerHTML = renderFilterExportHtml(res, { canInstall: !isOffline });
+      exportBody.querySelector('[data-action="copy-filter-text"]')?.addEventListener('click', async () => {
+        if (res.filter_text && navigator.clipboard?.writeText) {
+          try { await navigator.clipboard.writeText(res.filter_text); } catch {}
+        }
+      });
+      exportBody.querySelector('[data-action="install-filter-file"]')?.addEventListener('click', () => handleExportFilter(true));
+      openNativeModalDialog(exportModal);
+    } catch (err) {
+      exportBody.innerHTML = `<div class="alert alert-bad" role="alert">${escapeHtml(err.message || 'Loot filter export failed')}</div>`;
+      openNativeModalDialog(exportModal);
     }
   }
 
   btnCopyPob.addEventListener('click', () => handleExport(false));
   btnInstallBuild.addEventListener('click', () => handleExport(true));
+  btnExportFilter?.addEventListener('click', () => handleExportFilter(false));
 
   function syncLayoutButtons(layoutMode) {
     const clean = normalizeLayoutMode(layoutMode);
@@ -351,7 +284,19 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
   }
 
   return {
-    update({ health, charactersResp, activeSlug, specSource, milestone, guardrailProfile, hasLiveSnapshot = false, layoutMode = 'split', stagedMilestones = [], availableMilestones = null, milestoneLoading = false }) {
+    update({
+      health,
+      charactersResp,
+      activeSlug,
+      specSource,
+      milestone,
+      guardrailProfile,
+      hasLiveSnapshot = false,
+      layoutMode = 'split',
+      stagedMilestones = [],
+      availableMilestones = null,
+      milestoneLoading = false,
+    }) {
       isSyncing = true;
       try {
         if (health) {
@@ -379,6 +324,15 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
           if (activeSlug) charSelect.value = activeSlug;
         }
         if (ignInput) ignInput.value = activeChar?.in_game_name || '';
+        if (levelInput) levelInput.value = String(activeChar?.current_level || 1);
+        if (ascInput) {
+          const clsName = activeChar?.class || '';
+          if (clsName !== lastMetaClass) {
+            lastMetaClass = clsName;
+            ascInput.innerHTML = buildAscendancyOptionsHtml(clsName);
+          }
+          ascInput.value = activeChar?.ascendancy || '';
+        }
         const portraitKey = activeChar?.class ? `${activeChar.class}|${activeChar.ascendancy || ''}` : '';
         if (charPortrait && portraitKey !== lastPortraitKey) {
           lastPortraitKey = portraitKey;
@@ -397,25 +351,39 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
             });
           }
         }
-        const hasLiveSpec = typeof activeChar?.has_live_spec === 'boolean' ? activeChar.has_live_spec : Boolean(hasLiveSnapshot);
+        const hasLiveSpec =
+          typeof activeChar?.has_live_spec === 'boolean' ? activeChar.has_live_spec : Boolean(hasLiveSnapshot);
+        currentHasLiveSpec = hasLiveSpec;
         specBtns.forEach((btn) => {
           const isLiveBtn = btn.dataset.specBtn === 'live';
           const active = btn.dataset.specBtn === (specSource || 'planned');
           btn.classList.toggle('active', active);
           btn.setAttribute('aria-pressed', String(active));
+          btn.classList.toggle('is-start-live', !isOffline && isLiveBtn && !hasLiveSpec);
           if (isOffline) {
             btn.disabled = true;
             btn.title = 'Disabled in Offline Snapshot mode';
+            if (isLiveBtn) btn.textContent = 'Live';
           } else if (isLiveBtn && !hasLiveSpec) {
-            btn.disabled = true;
-            btn.title = 'No live.toml snapshot yet — run `poe2lab char snapshot` to compare your live character';
+            btn.disabled = false;
+            btn.textContent = 'Start Live';
+            btn.title = 'Initialize live.toml to track your real in-game gear, passives, and gems';
           } else {
             btn.disabled = false;
-            btn.title = isLiveBtn ? 'Inspect live character snapshot (live.toml)' : 'Inspect planned build specification (spec.toml)';
+            if (isLiveBtn) btn.textContent = 'Live';
+            btn.title = isLiveBtn
+              ? 'Inspect & edit live character sheet (live.toml)'
+              : 'Inspect planned build specification (spec.toml)';
           }
         });
         if (milestone) {
-          actSplitBar?.update({ milestone, liveMilestone: activeChar?.current_milestone || null, stagedMilestones, availableMilestones, loading: milestoneLoading });
+          actSplitBar?.update({
+            milestone,
+            liveMilestone: activeChar?.current_milestone || null,
+            stagedMilestones,
+            availableMilestones,
+            loading: milestoneLoading,
+          });
           if (btnCopyPob && !isOffline) {
             const msLabel = MILESTONE_LABELS[milestone] || milestone;
             btnCopyPob.textContent = `Copy PoB2 Code (${msLabel})`;
@@ -429,11 +397,24 @@ export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, o
       }
     },
     setLayoutMode: syncLayoutButtons,
+    setCurrentZone(zone) {
+      if (!liveZonePill) return;
+      const info = formatLiveZonePill(zone);
+      if (!info) {
+        liveZonePill.textContent = '';
+        liveZonePill.title = '';
+        liveZonePill.className = 'header-zone-pill hidden';
+        return;
+      }
+      liveZonePill.textContent = info.text;
+      liveZonePill.title = info.title;
+      liveZonePill.className = `header-zone-pill tone-${info.tone}`;
+    },
     openNewCharacterModal() {
       if (isOffline) return;
       hideBuildMenu();
       newCharErr.classList.add('hidden');
-      openModalDialog(modal);
+      openNativeModalDialog(modal);
     },
     getCompanionTriggerMount() {
       return container.querySelector('[data-companion-trigger-slot]');

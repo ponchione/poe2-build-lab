@@ -5,4 +5,102 @@
 schema_version = 1
 target_patch = "1.0"
 
-entities = []
+[[entities]]
+kind = "quest_reward"
+id = "overlay_act5_g5_7_eternal_pantheon"
+name = "Act 5: Eternal Pantheon (Phanos, Last Disciple of Auria)"
+scope = "Act 5"
+source_url = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/blob/dev/src/Data/WorldAreas.lua"
+verified_on = "2026-12-19"
+tags = ["Act 5", "Eternal Pantheon", "quest", "overlay_hint"]
+body = "1.0 Act 5 campaign boss zone (G5_7); check permanent quest rewards in Oriath while upstream PoB2 QuestRewards.lua still lists pre-1.0 Interludes."
+
+[entities.payload]
+id = "overlay_act5_g5_7_eternal_pantheon"
+index = 101
+act = 5
+description = "Act 5"
+area = "Eternal Pantheon"
+area_ids = ["G5_7"]
+info = "Phanos, Last Disciple of Auria"
+stat = "Act 5 campaign zone hint — verify Oriath permanent quest rewards (upstream PoB2 QuestRewards.lua still lists EA Interludes)"
+options = []
+quest_points = 0
+area_level = 56
+use_config = false
+is_overlay_hint = true
+
+[[entities]]
+kind = "quest_reward"
+id = "overlay_act5_g5_8_2_blighted_crypt"
+name = "Act 5: Blighted Crypt (Heart of the Blight)"
+scope = "Act 5"
+source_url = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/blob/dev/src/Data/WorldAreas.lua"
+verified_on = "2026-12-19"
+tags = ["Act 5", "Blighted Crypt", "quest", "overlay_hint"]
+body = "1.0 Act 5 side-boss zone (G5_8_2); check permanent quest rewards while upstream PoB2 QuestRewards.lua still lists pre-1.0 Interludes."
+
+[entities.payload]
+id = "overlay_act5_g5_8_2_blighted_crypt"
+index = 102
+act = 5
+description = "Act 5"
+area = "Blighted Crypt"
+area_ids = ["G5_8_2"]
+info = "Heart of the Blight"
+stat = "Act 5 side-boss zone hint — check permanent quest rewards (upstream PoB2 QuestRewards.lua still lists EA Interludes)"
+options = []
+quest_points = 0
+area_level = 58
+use_config = false
+is_overlay_hint = true
+
+[[entities]]
+kind = "quest_reward"
+id = "overlay_act5_g5_16_square_of_the_saviour"
+name = "Act 5: Square of the Saviour (Lumerius, the Saviour)"
+scope = "Act 5"
+source_url = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/blob/dev/src/Data/WorldAreas.lua"
+verified_on = "2026-12-19"
+tags = ["Act 5", "Square of the Saviour", "quest", "overlay_hint"]
+body = "1.0 Act 5 capstone boss zone (G5_16); check Act 5 completion rewards before entering Act 6."
+
+[entities.payload]
+id = "overlay_act5_g5_16_square_of_the_saviour"
+index = 103
+act = 5
+description = "Act 5"
+area = "Square of the Saviour"
+area_ids = ["G5_16"]
+info = "Lumerius, the Saviour"
+stat = "Act 5 capstone zone hint — verify all Act 5 permanent rewards & resistance penalty before Act 6"
+options = []
+quest_points = 0
+area_level = 60
+use_config = false
+is_overlay_hint = true
+
+[[entities]]
+kind = "quest_reward"
+id = "overlay_act6_g6_6_2_nexus_of_nightmare"
+name = "Act 6: Nexus of Nightmare (The Beast)"
+scope = "Act 6"
+source_url = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/blob/dev/src/Data/WorldAreas.lua"
+verified_on = "2026-12-19"
+tags = ["Act 6", "Nexus of Nightmare", "quest", "overlay_hint"]
+body = "1.0 Act 6 finale zone (G6_6_2); check final campaign quest rewards & endgame resistance penalty."
+
+[entities.payload]
+id = "overlay_act6_g6_6_2_nexus_of_nightmare"
+index = 104
+act = 6
+description = "Act 6"
+area = "Nexus of Nightmare"
+area_ids = ["G6_6_2"]
+info = "The Beast"
+stat = "Act 6 campaign finale hint — verify final permanent quest rewards before Early Maps"
+options = []
+quest_points = 0
+area_level = 64
+use_config = false
+is_overlay_hint = true

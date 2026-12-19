@@ -1,5 +1,6 @@
 import {
   buildProgressionStepByNodeMap,
+  isTreeStepChecked,
   loadSavedTreeChecks,
   renderTreeProgressionHtml,
   resolveTreeProgression,
@@ -31,6 +32,7 @@ export function createTreeProgressionController({
   onFocusNode = null,
   onOverlayChange = null,
   onDrawerToggle = null,
+  onToggleLiveNode = null,
 } = {}) {
   const supportsHas = Boolean(
     typeof globalThis.CSS !== 'undefined' && typeof globalThis.CSS.supports === 'function'
@@ -57,12 +59,13 @@ export function createTreeProgressionController({
 
   function getCanvasOverlay() {
     const steps = state.progression?.steps || [];
-    const targetStep =
-      state.scrubStepIndex != null && state.scrubStepIndex > 0
-        ? steps[state.scrubStepIndex - 1] || null
-        : state.progression?.next_step_index != null
-          ? steps[state.progression.next_step_index - 1] || null
-          : null;
+    const hasLive = Boolean(state.progression?.has_live_spec);
+    let targetStep = null;
+    if (state.scrubStepIndex != null && state.scrubStepIndex > 0) {
+      targetStep = steps[state.scrubStepIndex - 1] || null;
+    } else {
+      targetStep = steps.find((s) => !isTreeStepChecked(s, state.overrides, hasLive)) || null;
+    }
     return {
       stepByNodeId: state.stepByNodeId,
       steps,
@@ -170,12 +173,33 @@ export function createTreeProgressionController({
   function bindHostEvents(host) {
     if (!host) return;
 
-    host.addEventListener('change', (e) => {
+    host.addEventListener('change', async (e) => {
       const checkEl = e.target.closest?.('[data-tp-check]');
       if (checkEl) {
         const key = String(checkEl.dataset.tpCheck);
+        const hasLive = Boolean(state.progression?.has_live_spec);
+        if (hasLive && !isOffline && onToggleLiveNode) {
+          const nid = Number(key);
+          const rowIdx = Number(checkEl.closest?.('[data-tp-step-row]')?.dataset?.tpStepRow || 0);
+          const step =
+            (rowIdx > 0 ? state.progression?.steps?.[rowIdx - 1] : null) ||
+            state.stepByNodeId.get(nid) ||
+            { node_id: nid, pool: 'set0', action: 'allocate' };
+          const checked = Boolean(checkEl.checked);
+          const allocated = step.action === 'respec' ? !checked : checked;
+          checkEl.disabled = true;
+          try {
+            await onToggleLiveNode(step, allocated);
+          } catch {
+            checkEl.checked = !checked;
+          } finally {
+            checkEl.disabled = false;
+          }
+          return;
+        }
         state.overrides = { ...state.overrides, [key]: Boolean(checkEl.checked) };
         if (state.slug) saveTreeChecks(state.slug, state.overrides);
+        emitOverlay();
         renderAll();
         return;
       }

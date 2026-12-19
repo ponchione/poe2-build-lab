@@ -83,6 +83,7 @@ export function createApiClient({
   fetchFn = globalThis.fetch?.bind(globalThis),
 } = {}) {
   const requestJson = (url, options = {}) => fetchJson(fetchFn, url, options);
+  const apiUrl = (url) => url;
 
   function requireWritable(actionName) {
     if (mode === 'offline') {
@@ -188,9 +189,49 @@ export function createApiClient({
       });
     },
 
+    async initLiveSpec(slug, body = {}) {
+      requireWritable('Initializing live character state');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/init`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    async equipLiveItem(slug, body = {}) {
+      requireWritable('Equipping item to live character');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/equip`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    async saveLiveTree(slug, body = {}) {
+      requireWritable('Updating live passive tree');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/tree`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    async updateLiveSkills(slug, body = {}) {
+      requireWritable('Updating live skill gems');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/skills`, {
+        method: 'POST',
+        body,
+      });
+    },
+
     async evalItem(slug, body) {
       requireWritable('Item evaluation');
       return requestJson(`/api/characters/${encodeURIComponent(slug)}/item-eval`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    async inspectClipboard(slug, body) {
+      requireWritable('Clipboard inspection');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/clipboard-inspect`, {
         method: 'POST',
         body,
       });
@@ -218,6 +259,27 @@ export function createApiClient({
         method: 'POST',
         body,
       });
+    },
+
+    async exportFilter(slug, body = {}) {
+      requireWritable('Exporting build loot filter');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/export-filter`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    async updateCharacterQuest(slug, body = {}) {
+      requireWritable('Updating campaign quest reward');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/quests`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    getDeathScreenshotUrl(slug, deathId) {
+      if (mode === 'offline' || !slug || !deathId) return null;
+      return apiUrl(`/api/characters/${encodeURIComponent(slug)}/deaths/${encodeURIComponent(deathId)}/screenshot`);
     },
 
     async logDeath(slug, body) {

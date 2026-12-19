@@ -285,7 +285,7 @@ pub(crate) fn find_sibling_override(base_path: &Path, milestone: &str) -> Option
     stem.filter(|s| !s.is_empty())
         .and_then(find_for)
         .or_else(|| {
-            if stem != Some("spec") {
+            if stem != Some("spec") && stem != Some("live") {
                 find_for("spec")
             } else {
                 None

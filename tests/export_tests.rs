@@ -2403,3 +2403,117 @@ fn parse_item_text_decrements_remaining_implicits_for_disabled_implicit_lines() 
     );
     assert_valid_poe2_markup_braces(&text_one);
 }
+
+#[test]
+fn build_loot_filter_and_live_notes_export_produce_valid_outputs() {
+    use poe2lab::export::{
+        FilterExportOptions, LiveBuildNotes, apply_live_notes_to_build, build_ggg_build,
+        generate_build_filter, run_filter_export_with_db, validate_filter_syntax,
+        validate_ggg_build, validate_ggg_build_json,
+    };
+
+    let paths = common::workspace_paths();
+    let db = common::open_db();
+    let index = shared_export_index();
+    let graph = common::shared_graph();
+    let fixture = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let loaded = poe2lab::buildspec::load_buildspec_input(
+        &fixture.display().to_string(),
+        Some("endgame"),
+        Some(&paths),
+    )
+    .expect("load shadow fixture");
+
+    let generated = generate_build_filter(&loaded.spec, &db, "shadow-test", 74, "early-maps")
+        .expect("generate build filter");
+    validate_filter_syntax(&generated.filter_text).expect("valid .filter syntax");
+    assert!(generated.rule_blocks_count >= 5);
+    assert!(!generated.weapon_types.is_empty());
+    assert!(!generated.armour_archetypes.is_empty());
+    assert!(generated.filter_text.contains("Uncut Skill Gem"));
+    assert!(generated.filter_text.contains("Uncut Spirit Gem"));
+
+    let tmp = tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("poe2_filters");
+    let opts = FilterExportOptions {
+        out_dir: Some(tmp.path().join("out")),
+        milestone: Some("early-maps".to_string()),
+        level_override: Some(74),
+        install: true,
+        create: true,
+        install_dir: Some(install_dir.clone()),
+    };
+    let report = run_filter_export_with_db(
+        &paths,
+        &loaded.spec,
+        &db,
+        "shadow-test",
+        74,
+        "early-maps",
+        &opts,
+    )
+    .expect("run filter export");
+    assert_eq!(report.filename, "poe2lab_shadow-test.filter");
+    assert!(Path::new(&report.output_path).is_file());
+    let installed = report.installed_path.expect("installed_path");
+    assert!(Path::new(&installed).is_file());
+
+    let (mut build, _) = build_ggg_build(
+        &loaded.spec,
+        graph,
+        index,
+        &SerializeBuildOptions::for_milestone(
+            "Shadow Live".to_string(),
+            Some("early-maps".to_string()),
+        ),
+    )
+    .expect("build_ggg_build");
+    let first_passive_id = build
+        .passives
+        .as_ref()
+        .and_then(|p| p.first())
+        .map(|p| p.id().to_string())
+        .expect("first passive id");
+    let first_skill_id = build
+        .skills
+        .as_ref()
+        .and_then(|s| s.first())
+        .map(|s| s.id().to_string())
+        .expect("first skill id");
+
+    apply_live_notes_to_build(
+        &mut build,
+        &LiveBuildNotes {
+            current_level: 74,
+            current_milestone: "early-maps".to_string(),
+            next_passives: vec![(first_passive_id.clone(), "Next Key Node".to_string())],
+            unlocked_gems: vec![(first_skill_id.clone(), "Main Skill".to_string())],
+            survivability_gaps: vec!["Chaos Resist -10% (>= 35%)".to_string()],
+        },
+    );
+    validate_ggg_build(&build).expect("live notes build valid");
+    let rendered = serde_json::to_string_pretty(&build).expect("serialize live notes build");
+    validate_ggg_build_json(&rendered).expect("strict GGG v1 JSON valid");
+    assert!(
+        build
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("Lv 74") && d.contains("Chaos Resist")),
+        "description={:?}",
+        build.description
+    );
+    assert!(build.passives.as_ref().unwrap().iter().any(|p| {
+        p.id() == first_passive_id
+            && p.additional_text()
+                .is_some_and(|t| t.contains("NEXT PASSIVE #1"))
+    }));
+    assert!(
+        build
+            .skills
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|s| s.id() == first_skill_id
+                && matches!(s, poe2lab::export::BuildSkillEntry::Object(o) if o.additional_text.as_deref().is_some_and(|t| t.contains("UNLOCKED"))))
+    );
+}

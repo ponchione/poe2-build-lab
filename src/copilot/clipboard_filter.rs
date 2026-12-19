@@ -1,12 +1,11 @@
-use quick_xml::Reader;
-use quick_xml::events::{BytesStart, Event};
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::decode_share_code;
+use super::clipboard_share::try_decode_pob2_share_code;
+pub use super::clipboard_share::{
+    MAX_SHARE_CODE_BYTES, MIN_SHARE_CODE_BYTES, ShareCodePreview, parse_share_code_preview_xml,
+};
 
 pub const MAX_ITEM_CLIPBOARD_BYTES: usize = 16_384;
-pub const MIN_SHARE_CODE_BYTES: usize = 80;
-pub const MAX_SHARE_CODE_BYTES: usize = 200_000;
 
 pub const ALLOWED_CLIPBOARD_PROCESSES: &[&str] = &[
     "PathOfExileSteam",
@@ -21,21 +20,16 @@ pub const ALLOWED_CLIPBOARD_PROCESSES: &[&str] = &[
 
 pub const VALID_POE2_RARITIES: &[&str] = &["normal", "magic", "rare", "unique", "relic"];
 
-/// Lightweight build metadata extracted from a decoded PoB2 share code without invoking PoB2.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShareCodePreview {
-    pub class: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ascendancy: Option<String>,
-    pub level: u8,
-    pub passive_count: usize,
-}
-
-/// Classified clipboard content emitted by the companion clipboard watcher.
+/// Classified clipboard content emitted by the companion clipboard watcher and unified inspector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipboardPayload {
     Poe2Item(String),
+    Waystone(String),
+    PrecursorTablet(String),
+    Gem(String),
+    UncutGem(String),
+    Socketable(String),
     Pob2ShareCode {
         code: String,
         preview: ShareCodePreview,
@@ -80,7 +74,10 @@ pub(crate) fn extract_item_header_lines(raw: &str) -> (Option<String>, Vec<Strin
             break;
         }
         names.push(line.to_string());
-        let max_lines = if matches!(rarity.as_deref(), Some("normal" | "magic")) {
+        let max_lines = if matches!(
+            rarity.as_deref(),
+            Some("normal" | "magic" | "gem" | "currency")
+        ) {
             1
         } else {
             2
@@ -113,35 +110,9 @@ pub fn is_pob2_process(proc_name: &str) -> bool {
     compact.starts_with("pathofbuilding") && is_allowed_clipboard_process(proc_name)
 }
 
-/// Detect whether `text` looks like a PoE 2 in-game Ctrl+C item or a PoB2 item block.
-pub fn is_poe2_item_clipboard(text: &str) -> bool {
-    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = stripped
-        .split(['\n', '\r'])
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
-
-    let Some(first) = lines.next() else {
-        return false;
-    };
-    let Some(second) = lines.next() else {
-        return false;
-    };
-    if first.starts_with('<') || first.starts_with('{') || first.starts_with('[') {
-        return false;
-    }
-
-    if starts_with_ascii_ci(first, "item class:") {
-        return starts_with_ascii_ci(second, "rarity:")
-            || lines
-                .next()
-                .is_some_and(|third| starts_with_ascii_ci(third, "rarity:"));
-    }
-    starts_with_ascii_ci(first, "rarity:") && !starts_with_ascii_ci(second, "rarity:")
-}
-
-/// Strictly classify clipboard text into a PoE 2 item, a decoded PoB2 share code with preview
-/// metadata, or [`ClipboardPayload::Ignored`].
+/// Strictly classify clipboard text into an equippable PoE 2 item, Waystone, Precursor Tablet,
+/// cut Skill/Support/Spirit Gem, Uncut Gem, Socketable (Rune/Soul Core/Idol), decoded PoB2 share
+/// code with preview metadata, or [`ClipboardPayload::Ignored`].
 pub fn classify_clipboard_payload(source_app: Option<&str>, text: &str) -> ClipboardPayload {
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
     if stripped.trim().is_empty() {
@@ -149,8 +120,8 @@ pub fn classify_clipboard_payload(source_app: Option<&str>, text: &str) -> Clipb
     }
 
     let allow_pob2_block = source_app.is_none_or(is_pob2_process);
-    if is_strict_poe2_item(stripped, allow_pob2_block) {
-        return ClipboardPayload::Poe2Item(stripped.to_string());
+    if let Some(classified) = classify_structured_poe2_payload(stripped, allow_pob2_block) {
+        return classified;
     }
 
     if let Some((code, preview)) = try_decode_pob2_share_code(stripped) {
@@ -167,249 +138,258 @@ fn contains_url_scheme(text: &str) -> bool {
     })
 }
 
-fn extract_valid_rarity(line: &str) -> Option<&str> {
+fn extract_rarity_value(line: &str) -> Option<&str> {
     if !starts_with_ascii_ci(line, "rarity:") {
         return None;
     }
     let value = line["rarity:".len()..].trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn is_valid_item_rarity(val: &str) -> bool {
     VALID_POE2_RARITIES
         .iter()
-        .copied()
-        .find(|valid| valid.eq_ignore_ascii_case(value))
+        .any(|valid| valid.eq_ignore_ascii_case(val))
 }
 
 fn is_section_separator(line: &str) -> bool {
     line.len() >= 8 && line.bytes().all(|b| b == b'-')
 }
 
-fn is_strict_poe2_item(stripped: &str, allow_pob2_block: bool) -> bool {
+pub(crate) fn is_equippable_item_class(class_val: &str) -> bool {
+    let lower = class_val.trim().to_ascii_lowercase();
+    let singular = lower.strip_suffix('s').unwrap_or(lower.as_str());
+    matches!(
+        lower.as_str(),
+        "foci" | "quarterstaves" | "staves" | "warstaves" | "body armours" | "boots" | "gloves"
+    ) || matches!(
+        singular,
+        "amulet"
+            | "belt"
+            | "body armour"
+            | "boot"
+            | "bow"
+            | "buckler"
+            | "charm"
+            | "claw"
+            | "crest shield"
+            | "crossbow"
+            | "dagger"
+            | "fishing rod"
+            | "flail"
+            | "flask"
+            | "focus"
+            | "glove"
+            | "helmet"
+            | "hybrid flask"
+            | "jewel"
+            | "life flask"
+            | "mana flask"
+            | "one hand axe"
+            | "one hand mace"
+            | "one hand sword"
+            | "prospero's coin"
+            | "quarterstaff"
+            | "quiver"
+            | "ring"
+            | "sceptre"
+            | "shield"
+            | "spear"
+            | "staff"
+            | "talisman"
+            | "targe"
+            | "thrusting one hand sword"
+            | "time-lost jewel"
+            | "timeless jewel"
+            | "tower shield"
+            | "transcendent arm"
+            | "transcendent leg"
+            | "transcendent limb"
+            | "trap"
+            | "trap tool"
+            | "trinket"
+            | "two hand axe"
+            | "two hand mace"
+            | "two hand sword"
+            | "utility flask"
+            | "wand"
+            | "warstaff"
+    )
+}
+
+fn is_uncut_gem_class(lower: &str) -> bool {
+    matches!(
+        lower,
+        "uncut skill gem"
+            | "uncut skill gems"
+            | "uncut support gem"
+            | "uncut support gems"
+            | "uncut spirit gem"
+            | "uncut spirit gems"
+    )
+}
+
+fn is_cut_gem_class(lower: &str) -> bool {
+    matches!(
+        lower,
+        "skill gem"
+            | "skill gems"
+            | "active skill gem"
+            | "active skill gems"
+            | "support gem"
+            | "support gems"
+            | "spirit gem"
+            | "spirit gems"
+            | "meta gem"
+            | "meta gems"
+    )
+}
+
+fn is_socketable_class(lower: &str) -> bool {
+    matches!(lower, "socketable" | "socketables" | "augment" | "augments")
+}
+
+fn is_uncut_gem_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("uncut skill gem")
+        || lower.starts_with("uncut support gem")
+        || lower.starts_with("uncut spirit gem")
+}
+
+fn classify_structured_poe2_payload(
+    stripped: &str,
+    allow_pob2_block: bool,
+) -> Option<ClipboardPayload> {
     if stripped.len() > MAX_ITEM_CLIPBOARD_BYTES || contains_url_scheme(stripped) {
-        return false;
+        return None;
     }
 
-    let mut lines = stripped
+    let lines: Vec<&str> = stripped
         .split(['\n', '\r'])
         .map(str::trim)
-        .filter(|l| !l.is_empty());
-
-    let Some(first) = lines.next() else {
-        return false;
-    };
-    let Some(second) = lines.next() else {
-        return false;
-    };
-    if first.starts_with('<') || first.starts_with('{') || first.starts_with('[') {
-        return false;
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return None;
     }
+
+    let first = lines[0];
+    let second = lines[1];
+    if first.starts_with('<') || first.starts_with('{') || first.starts_with('[') {
+        return None;
+    }
+
+    let has_separator = lines.iter().copied().any(is_section_separator);
 
     if starts_with_ascii_ci(first, "item class:") {
         let class_val = first["item class:".len()..].trim();
         if class_val.is_empty() {
-            return false;
+            return None;
         }
-        let has_valid_rarity = extract_valid_rarity(second).is_some()
-            || lines
-                .next()
-                .is_some_and(|third| extract_valid_rarity(third).is_some());
-        if !has_valid_rarity {
-            return false;
+        let class_lower = class_val.to_ascii_lowercase();
+        let (rarity_idx, rarity_val) =
+            extract_rarity_value(second)
+                .map(|r| (1usize, r))
+                .or_else(|| {
+                    lines
+                        .get(2)
+                        .and_then(|l| extract_rarity_value(l))
+                        .map(|r| (2usize, r))
+                })?;
+        let name_line = lines.get(rarity_idx + 1).copied().unwrap_or("");
+
+        if matches!(class_lower.as_str(), "waystone" | "waystones") {
+            return (is_valid_item_rarity(rarity_val) && has_separator)
+                .then(|| ClipboardPayload::Waystone(stripped.to_string()));
         }
-        return lines.any(is_section_separator);
-    }
 
-    allow_pob2_block
-        && extract_valid_rarity(first).is_some()
-        && !starts_with_ascii_ci(second, "rarity:")
-        && !second.starts_with('<')
-        && !second.starts_with('{')
-        && !second.starts_with('[')
-}
-
-fn is_single_token_base64url(token: &str) -> bool {
-    if !(MIN_SHARE_CODE_BYTES..=MAX_SHARE_CODE_BYTES).contains(&token.len()) {
-        return false;
-    }
-    let unpadded = token.trim_end_matches('=');
-    let pad_len = token.len() - unpadded.len();
-    if pad_len > 2 || (pad_len > 0 && !token.len().is_multiple_of(4)) {
-        return false;
-    }
-    !unpadded.is_empty()
-        && unpadded
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn try_decode_pob2_share_code(stripped: &str) -> Option<(String, ShareCodePreview)> {
-    let token = stripped.trim();
-    if !is_single_token_base64url(token) {
-        return None;
-    }
-    let xml = decode_share_code(token).ok()?;
-    let preview = parse_share_code_preview_xml(&xml)?;
-    Some((token.to_string(), preview))
-}
-
-/// Extract class, ascendancy, level, and active passive count from decoded `<PathOfBuilding2>` XML.
-pub fn parse_share_code_preview_xml(xml: &str) -> Option<ShareCodePreview> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-
-    let mut saw_root = false;
-    let mut saw_build = false;
-    let mut class = String::new();
-    let mut ascendancy: Option<String> = None;
-    let mut level: u8 = 1;
-    let mut in_tree = false;
-    let mut active_spec_idx: usize = 1;
-    let mut spec_counts: Vec<usize> = Vec::new();
-    let mut buf = Vec::new();
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => {
-                let name = e.name();
-                let tag = name.as_ref();
-                if !saw_root {
-                    if tag != b"PathOfBuilding2" {
-                        return None;
-                    }
-                    saw_root = true;
-                } else if tag == b"Build" && !saw_build {
-                    saw_build = true;
-                    extract_build_attrs(e, &mut class, &mut ascendancy, &mut level);
-                } else if tag == b"Tree" {
-                    in_tree = true;
-                    active_spec_idx = extract_active_spec_index(e).unwrap_or(1);
-                } else if in_tree && tag == b"Spec" {
-                    spec_counts.push(extract_spec_node_count(e));
-                }
-            }
-            Ok(Event::Empty(ref e)) => {
-                let name = e.name();
-                let tag = name.as_ref();
-                if !saw_root {
-                    return None;
-                }
-                if tag == b"Build" && !saw_build {
-                    saw_build = true;
-                    extract_build_attrs(e, &mut class, &mut ascendancy, &mut level);
-                } else if in_tree && tag == b"Spec" {
-                    spec_counts.push(extract_spec_node_count(e));
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                if e.name().as_ref() == b"Tree" {
-                    in_tree = false;
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(_) => return None,
-            _ => {}
+        if matches!(
+            class_lower.as_str(),
+            "tablet" | "tablets" | "precursor tablet" | "precursor tablets"
+        ) {
+            return (is_valid_item_rarity(rarity_val) && has_separator)
+                .then(|| ClipboardPayload::PrecursorTablet(stripped.to_string()));
         }
-        buf.clear();
-    }
 
-    if !saw_root || !saw_build || class.is_empty() {
-        return None;
-    }
-
-    let passive_count = active_spec_idx
-        .checked_sub(1)
-        .and_then(|idx| spec_counts.get(idx).copied())
-        .or_else(|| spec_counts.first().copied())
-        .unwrap_or(0);
-
-    Some(ShareCodePreview {
-        class,
-        ascendancy,
-        level,
-        passive_count,
-    })
-}
-
-fn extract_build_attrs(
-    elem: &BytesStart<'_>,
-    class: &mut String,
-    ascendancy: &mut Option<String>,
-    level: &mut u8,
-) {
-    for attr in elem.attributes().flatten() {
-        let Ok(val) = attr.unescape_value() else {
-            continue;
-        };
-        let trimmed = val.trim();
-        match attr.key.as_ref() {
-            b"className" => {
-                if !trimmed.is_empty() {
-                    *class = trimmed.to_string();
-                }
-            }
-            b"ascendClassName" => {
-                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
-                    *ascendancy = Some(trimmed.to_string());
-                }
-            }
-            b"level" => {
-                if let Ok(parsed) = trimmed.parse::<u8>()
-                    && (1..=100).contains(&parsed)
-                {
-                    *level = parsed;
-                }
-            }
-            _ => {}
+        if is_uncut_gem_class(&class_lower) {
+            let valid_rarity = rarity_val.eq_ignore_ascii_case("currency")
+                || rarity_val.eq_ignore_ascii_case("normal")
+                || rarity_val.eq_ignore_ascii_case("gem");
+            let has_level_or_sep = has_separator
+                || lines.iter().any(|l| {
+                    starts_with_ascii_ci(l, "level:")
+                        || starts_with_ascii_ci(l, "tier:")
+                        || starts_with_ascii_ci(l, "gem level:")
+                });
+            return (valid_rarity && has_level_or_sep)
+                .then(|| ClipboardPayload::UncutGem(stripped.to_string()));
         }
-    }
-}
 
-fn extract_active_spec_index(elem: &BytesStart<'_>) -> Option<usize> {
-    for attr in elem.attributes().flatten() {
-        if attr.key.as_ref() == b"activeSpec"
-            && let Ok(val) = attr.unescape_value()
-            && let Ok(idx) = val.trim().parse::<usize>()
+        if matches!(class_lower.as_str(), "currency" | "stackable currency")
+            && (rarity_val.eq_ignore_ascii_case("currency")
+                || rarity_val.eq_ignore_ascii_case("normal"))
+            && is_uncut_gem_name(name_line)
         {
-            return Some(idx.max(1));
+            return has_separator.then(|| ClipboardPayload::UncutGem(stripped.to_string()));
+        }
+
+        if is_cut_gem_class(&class_lower) || rarity_val.eq_ignore_ascii_case("gem") {
+            let valid_rarity = rarity_val.eq_ignore_ascii_case("gem")
+                || rarity_val.eq_ignore_ascii_case("normal")
+                || rarity_val.eq_ignore_ascii_case("unique");
+            return (valid_rarity && has_separator)
+                .then(|| ClipboardPayload::Gem(stripped.to_string()));
+        }
+
+        if is_socketable_class(&class_lower) {
+            let valid_rarity = rarity_val.eq_ignore_ascii_case("currency")
+                || rarity_val.eq_ignore_ascii_case("normal");
+            return (valid_rarity && has_separator)
+                .then(|| ClipboardPayload::Socketable(stripped.to_string()));
+        }
+
+        if is_equippable_item_class(class_val) && is_valid_item_rarity(rarity_val) && has_separator
+        {
+            return Some(ClipboardPayload::Poe2Item(stripped.to_string()));
+        }
+
+        return None;
+    }
+
+    if let Some(rarity_val) = extract_rarity_value(first) {
+        if starts_with_ascii_ci(second, "rarity:")
+            || second.starts_with('<')
+            || second.starts_with('{')
+            || second.starts_with('[')
+        {
+            return None;
+        }
+        if rarity_val.eq_ignore_ascii_case("gem") {
+            let has_gem_marker = lines.iter().skip(2).any(|l| {
+                starts_with_ascii_ci(l, "level:")
+                    || starts_with_ascii_ci(l, "gem level:")
+                    || starts_with_ascii_ci(l, "tier:")
+                    || starts_with_ascii_ci(l, "requirements:")
+                    || starts_with_ascii_ci(l, "requires:")
+                    || starts_with_ascii_ci(l, "cost multiplier:")
+                    || starts_with_ascii_ci(l, "reservation:")
+            });
+            if has_separator && has_gem_marker {
+                return Some(ClipboardPayload::Gem(stripped.to_string()));
+            }
+            return None;
+        }
+        if allow_pob2_block && is_valid_item_rarity(rarity_val) {
+            return Some(ClipboardPayload::Poe2Item(stripped.to_string()));
         }
     }
+
     None
-}
-
-fn extract_spec_node_count(elem: &BytesStart<'_>) -> usize {
-    for attr in elem.attributes().flatten() {
-        if attr.key.as_ref() == b"nodes"
-            && let Ok(val) = attr.unescape_value()
-        {
-            return val
-                .split(',')
-                .map(str::trim)
-                .filter(|seg| !seg.is_empty() && seg.parse::<u32>().is_ok())
-                .count();
-        }
-    }
-    0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn is_poe2_item_clipboard_handles_variants_without_allocating_lines() {
-        assert!(is_poe2_item_clipboard(
-            "\u{feff}Item Class: Helmets\r\nRarity: Rare\r\nEclipse Visage\r\n"
-        ));
-        assert!(is_poe2_item_clipboard(
-            "ITEM CLASS: Body Armours\rSome Extra Line\rRARITY: UNIQUE\rKaom's Heart"
-        ));
-        assert!(is_poe2_item_clipboard("Rarity: MAGIC\nSapphire Jewel"));
-        assert!(!is_poe2_item_clipboard("Rarity: Rare\nRarity: Rare"));
-        assert!(!is_poe2_item_clipboard("Item Class: Helmets"));
-        assert!(!is_poe2_item_clipboard("<PathOfBuilding2>\nRarity: Rare"));
-        assert!(!is_poe2_item_clipboard(
-            "{\"Item Class\": \"Helmets\"}\nRarity: Rare"
-        ));
-        assert!(!is_poe2_item_clipboard("   \r\n\t  "));
-    }
 
     #[test]
     fn contains_url_scheme_handles_multibyte_utf8_without_panicking() {

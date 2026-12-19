@@ -817,3 +817,693 @@ fn character_in_game_name_persistence_and_game_event_matching_safety() {
     .expect("clear in_game_name");
     assert_eq!(cleared.in_game_name, None);
 }
+
+#[test]
+fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
+    use poe2lab::copilot::{
+        DeathScreenshotWatcher, QuestRewardCatalog, WorldAreaCatalog, ZoneCategory,
+        death_screenshots_dir, resolve_safe_death_screenshot_path, validate_death_id_filename,
+        validate_png_bytes,
+    };
+    use std::collections::BTreeMap;
+
+    let db = common::open_db();
+    let areas = WorldAreaCatalog::load_from_db(&db).expect("load WorldAreaCatalog");
+    assert!(
+        areas.len() >= 540,
+        "expected >= 540 1.0 world areas, got {}",
+        areas.len()
+    );
+
+    let freythorn = areas.resolve("G1_12", 11);
+    assert_eq!(freythorn.area_name.as_deref(), Some("Freythorn"));
+    assert_eq!(freythorn.act, Some(1));
+    assert_eq!(freythorn.category, ZoneCategory::Campaign);
+    assert_eq!(freythorn.inferred_milestone.as_deref(), Some("act1"));
+
+    let act5_end = areas.resolve("G5_16", 59);
+    assert_eq!(act5_end.area_name.as_deref(), Some("Square of the Saviour"));
+    assert_eq!(act5_end.act, Some(5));
+    assert_eq!(act5_end.inferred_milestone.as_deref(), Some("act5"));
+
+    let sekhemas = areas.resolve("Sanctum_1", 22);
+    assert_eq!(sekhemas.category, ZoneCategory::TrialSekhemas);
+    assert_eq!(sekhemas.zone_tag, "trial_sekhemas");
+
+    let pinnacle = areas.resolve("MapUberBoss_IronCitadel", 82);
+    assert_eq!(pinnacle.category, ZoneCategory::Pinnacle);
+    assert_eq!(pinnacle.inferred_milestone.as_deref(), Some("endgame"));
+
+    let conq = areas.resolve("Conquerors_Caravan", 78);
+    assert_eq!(conq.category, ZoneCategory::Conqueror);
+
+    let hideout = areas.resolve("HideoutArcaneIsle", 60);
+    assert_eq!(hideout.category, ZoneCategory::Hideout);
+    assert_eq!(hideout.inferred_milestone, None);
+
+    assert_eq!(
+        parse_client_log_line("2026/12/19 10:00:00 ***** LOG FILE OPENING *****"),
+        Some(ClientLogEvent::LogFileOpened)
+    );
+    assert_eq!(
+        parse_client_log_line(
+            "2026/12/19 10:01:02 12345 [INFO Client 4444] [LOADING SCREEN] (Freythorn) Duration = 1.84 seconds"
+        ),
+        Some(ClientLogEvent::LoadingScreen {
+            timestamp: "2026/12/19 10:01:02".to_string(),
+            area_name: "Freythorn".to_string(),
+            duration_ms: 1840,
+        })
+    );
+    assert_eq!(
+        parse_client_log_line(
+            "2026/12/19 10:01:05 12346 [INFO Client 4444] : #GlobalTroll: Hero has been slain."
+        ),
+        None
+    );
+
+    let quests = QuestRewardCatalog::load_from_db(&db, &areas).expect("load QuestRewardCatalog");
+    let empty_b = BTreeMap::new();
+    let empty_s = BTreeMap::new();
+    let frey_unclaimed = quests.unclaimed_for_area("G1_12", &empty_b, &empty_s);
+    assert_eq!(frey_unclaimed.len(), 1);
+    assert_eq!(
+        frey_unclaimed[0].entry.id,
+        "questAct 1FreythornKing In The Mists"
+    );
+    assert!(
+        quests
+            .match_dialogue_hint("G1_12", "The King in the Mists", &empty_b, &empty_s)
+            .is_some()
+    );
+
+    let mut claimed_flags = BTreeMap::new();
+    claimed_flags.insert("questAct 1FreythornKing In The Mists".to_string(), true);
+    assert!(
+        quests
+            .unclaimed_for_area("G1_12", &claimed_flags, &empty_s)
+            .is_empty()
+    );
+
+    let g5_hints = quests.unclaimed_for_area("G5_16", &empty_b, &empty_s);
+    assert_eq!(g5_hints.len(), 1);
+    assert!(g5_hints[0].entry.is_overlay_hint);
+
+    assert!(validate_death_id_filename("../escape").is_err());
+    assert!(validate_death_id_filename("a/b").is_err());
+    assert!(validate_png_bytes(b"not a png").is_err());
+    assert!(validate_png_bytes(b"\x89PNG\r\n\x1a\ntruncated").is_err());
+
+    let mut minimal_png = Vec::new();
+    minimal_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    minimal_png.extend_from_slice(&[
+        0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77,
+        0x53, 0xDE,
+    ]);
+    minimal_png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
+    assert!(validate_png_bytes(&minimal_png).is_ok());
+
+    let (_tmp, paths) = common::create_temp_workspace();
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: "shot-char".to_string(),
+            display_name: Some("Shot Char".to_string()),
+            class: Some("Witch".to_string()),
+            ascendancy: None,
+            league: Some("Standard".to_string()),
+            current_level: Some(20),
+            current_milestone: Some("act2".to_string()),
+            guardrail_profile: Some("balanced".to_string()),
+            activate: true,
+            ..Default::default()
+        },
+    )
+    .expect("create shot-char");
+
+    let shots_dir = paths.root.join("fake_poe2_screenshots");
+    fs::create_dir_all(&shots_dir).expect("mkdir shots_dir");
+    fs::write(shots_dir.join("screenshot-0001.png"), &minimal_png).expect("pre-existing shot");
+
+    let mut watcher = DeathScreenshotWatcher::new();
+    watcher.arm(
+        "shot-char".to_string(),
+        "death-2026-01".to_string(),
+        shots_dir.clone(),
+        Duration::from_secs(60),
+    );
+    assert!(
+        watcher
+            .poll_capture(&paths)
+            .expect("poll pre-existing")
+            .is_none(),
+        "pre-existing screenshots must not be attached"
+    );
+
+    fs::write(shots_dir.join("screenshot-0002.png"), b"not-valid-png").expect("invalid png");
+    assert!(
+        watcher
+            .poll_capture(&paths)
+            .expect("poll invalid")
+            .is_none()
+    );
+
+    fs::write(shots_dir.join("screenshot-0003.png"), &minimal_png).expect("new f8 screenshot");
+    let captured = watcher
+        .poll_capture(&paths)
+        .expect("poll capture")
+        .expect("expected captured F8 screenshot");
+    assert_eq!(captured.slug, "shot-char");
+    assert_eq!(captured.death_id, "death-2026-01");
+    assert_eq!(captured.screenshot_file, "death-2026-01.png");
+    assert_eq!(captured.bytes, minimal_png.len());
+
+    let safe_path = resolve_safe_death_screenshot_path(&paths, "shot-char", "death-2026-01")
+        .expect("safe path");
+    assert!(safe_path.starts_with(death_screenshots_dir(&paths, "shot-char").unwrap()));
+    assert_eq!(fs::read(&safe_path).expect("read copied png"), minimal_png);
+}
+
+#[test]
+fn smart_clipboard_classifier_distinguishes_waystones_tablets_gems_uncut_socketables_and_rejects_non_gear()
+ {
+    let waystone_ctrl_c = "\
+Item Class: Waystones
+Rarity: Rare
+Doom Spire
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+Waystone Drop Chance: +120% (augmented)
+--------
+Item Level: 80
+--------
+-11% maximum Player Resistances
+Monsters deal 38% of Damage as Extra Cold
+";
+    assert_eq!(
+        classify_clipboard_payload(Some("PathOfExileSteam"), waystone_ctrl_c),
+        ClipboardPayload::Waystone(waystone_ctrl_c.to_string())
+    );
+
+    let waystone_ctrl_alt_c = "\
+Item Class: Waystones
+Rarity: Magic
+Exposed Waystone (Tier 14) of Exposure
+--------
+Waystone Tier: 14
+--------
+{ Prefix Modifier \"Exposed\" (Tier: 1) }
+-11(-12--9)% maximum Player Resistances
+";
+    assert_eq!(
+        classify_clipboard_payload(Some("PathOfExileSteam"), waystone_ctrl_alt_c),
+        ClipboardPayload::Waystone(waystone_ctrl_alt_c.to_string())
+    );
+
+    let tablet_singular = "\
+Item Class: Tablet
+Rarity: Magic
+Breach Precursor Tablet of the Hoard
+--------
+Item Level: 79
+--------
+6 Maps in Range contain a Breach (implicit)
+--------
+14% increased Quantity of Items found in your Maps
+";
+    assert_eq!(
+        classify_clipboard_payload(Some("PathOfExileSteam"), tablet_singular),
+        ClipboardPayload::PrecursorTablet(tablet_singular.to_string())
+    );
+
+    let tablet_plural = tablet_singular.replace("Item Class: Tablet", "Item Class: Tablets");
+    assert_eq!(
+        classify_clipboard_payload(Some("PathOfExileSteam"), &tablet_plural),
+        ClipboardPayload::PrecursorTablet(tablet_plural.clone())
+    );
+
+    let cut_gem = "\
+Item Class: Skill Gems
+Rarity: Gem
+Fireball
+--------
+Spell, Projectile, Fire, AoE
+Level: 19
+Quality: +20% (augmented)
+Sockets: 4
+--------
+Item Level: 80
+";
+    assert_eq!(
+        classify_clipboard_payload(Some("PathOfExileSteam"), cut_gem),
+        ClipboardPayload::Gem(cut_gem.to_string())
+    );
+
+    let g_panel_gem = "\
+Rarity: Gem
+Fireball
+--------
+Spell, Projectile, Fire
+Level: 18
+Quality: +10% (augmented)
+";
+    assert_eq!(
+        classify_clipboard_payload(Some("PathOfExileSteam"), g_panel_gem),
+        ClipboardPayload::Gem(g_panel_gem.to_string())
+    );
+
+    let uncut_skill = "\
+Item Class: Uncut Skill Gems
+Rarity: Currency
+Uncut Skill Gem
+--------
+Level: 14
+--------
+Right click to engrave a Skill Gem.
+";
+    assert_eq!(
+        classify_clipboard_payload(Some("PathOfExileSteam"), uncut_skill),
+        ClipboardPayload::UncutGem(uncut_skill.to_string())
+    );
+
+    let uncut_currency_fallback = "\
+Item Class: Stackable Currency
+Rarity: Currency
+Uncut Support Gem
+--------
+Level: 2
+--------
+Right click to engrave a Support Gem.
+";
+    assert_eq!(
+        classify_clipboard_payload(Some("PathOfExileSteam"), uncut_currency_fallback),
+        ClipboardPayload::UncutGem(uncut_currency_fallback.to_string())
+    );
+
+    let desert_rune = "\
+Item Class: Socketable
+Rarity: Currency
+Desert Rune
+--------
+Stack Size: 1/20
+--------
+Requires: Level 15
+--------
+Martial Weapons: Adds 7 to 11 Fire Damage
+Armour: +14% to Fire Resistance
+";
+    assert_eq!(
+        classify_clipboard_payload(Some("PathOfExileSteam"), desert_rune),
+        ClipboardPayload::Socketable(desert_rune.to_string())
+    );
+
+    let normal_rune = desert_rune.replace("Rarity: Currency", "Rarity: Normal");
+    assert_eq!(
+        classify_clipboard_payload(Some("PathOfExileSteam"), &normal_rune),
+        ClipboardPayload::Socketable(normal_rune.clone())
+    );
+
+    for non_gear in [
+        "Item Class: Stackable Currency\nRarity: Currency\nExalted Orb\n--------\nStack Size: 5/20\n",
+        "Item Class: Quest Items\nRarity: Normal\nKabala's Relic\n--------\nReturn to town.\n",
+        "Item Class: Relics\nRarity: Magic\nUrn Relic\n--------\n10% increased Honour Resistance\n",
+        "Item Class: Omen\nRarity: Currency\nOmen of Amelioration\n--------\nActive while in inventory.\n",
+    ] {
+        assert_eq!(
+            classify_clipboard_payload(Some("PathOfExileSteam"), non_gear),
+            ClipboardPayload::Ignored,
+            "non-equippable item must be ignored: {non_gear}"
+        );
+    }
+}
+
+#[test]
+fn waystone_danger_checker_and_tablet_parser_evaluate_character_defenses_and_ctrl_alt_c() {
+    use poe2lab::config::WorkspacePaths;
+    use poe2lab::copilot::{
+        CharacterDefenseSnapshot, WaystoneEvalReport, WaystoneSeverity,
+        evaluate_waystone_against_defenses, evaluate_waystone_with_supervisor,
+        parse_precursor_tablet,
+    };
+    use poe2lab::pob::PobSupervisor;
+    use std::path::Path;
+
+    let paths = WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
+        .expect("workspace paths");
+
+    let deadly_waystone = "\
+Item Class: Waystones
+Rarity: Rare
+Blight Vault
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+Revives Available: 1
+Item Quantity: +34% (augmented)
+Item Rarity: +72% (augmented)
+Monster Pack Size: +21% (augmented)
+Waystone Drop Chance: +180% (augmented)
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Exposed\" (Tier: 1) }
+-11(-12--9)% maximum Player Resistances
+{ Suffix Modifier \"of Penetration\" (Tier: 1) }
+Monster Damage Penetrates 25(20-25)% Elemental Resistances
+{ Suffix Modifier \"of Elemental Weakness\" (Tier: 1) }
+Players are Cursed with Elemental Weakness
+{ Suffix Modifier \"of Smothering\" (Tier: 1) }
+Players have 40(40-40)% less Recovery Rate of Life and Energy Shield
+";
+
+    let fragile_defenses = CharacterDefenseSnapshot {
+        life: 2400.0,
+        energy_shield: 1200.0,
+        fire_res: 75.0,
+        cold_res: 75.0,
+        lightning_res: 75.0,
+        chaos_res: 20.0,
+        fire_cap: 75.0,
+        cold_cap: 75.0,
+        lightning_cap: 75.0,
+        chaos_cap: 75.0,
+        fire_overcap: 5.0,
+        cold_overcap: 8.0,
+        lightning_overcap: 2.0,
+        life_regen: 180.0,
+        es_recharge: 400.0,
+        ..Default::default()
+    };
+
+    let rep = evaluate_waystone_against_defenses(&paths, deadly_waystone, &fragile_defenses);
+    assert_eq!(rep.verdict, WaystoneSeverity::Danger);
+    assert_eq!(rep.waystone.tier, Some(15));
+    assert_eq!(rep.waystone.item_quantity_pct, Some(34));
+    assert_eq!(rep.waystone.revives_available, Some(1));
+    assert!(
+        rep.danger_count >= 3,
+        "expected >=3 danger mods, got {rep:?}"
+    );
+    assert!(
+        !rep.compound_warnings.is_empty(),
+        "expected compound lethality warning"
+    );
+    assert!(
+        rep.flagged_mods
+            .iter()
+            .any(|m| m.mod_line == "-11% maximum Player Resistances"),
+        "Ctrl+Alt+C roll range must normalize cleanly: {:?}",
+        rep.flagged_mods
+    );
+
+    let chaos_and_leech_map = "\
+Item Class: Waystones
+Rarity: Magic
+Venomous Waystone (Tier 12)
+--------
+Waystone Tier: 12
+--------
+Monsters gain 28% of Damage as Extra Chaos Damage
+Monsters cannot be Leeched from
+";
+    let ci_zero_leech = CharacterDefenseSnapshot {
+        life: 1.0,
+        energy_shield: 6500.0,
+        chaos_inoculation: true,
+        chaos_res: 100.0,
+        fire_res: 75.0,
+        cold_res: 75.0,
+        lightning_res: 75.0,
+        fire_cap: 75.0,
+        cold_cap: 75.0,
+        lightning_cap: 75.0,
+        es_recharge: 900.0,
+        ..Default::default()
+    };
+    let ci_rep = evaluate_waystone_against_defenses(&paths, chaos_and_leech_map, &ci_zero_leech);
+    assert_eq!(
+        ci_rep.verdict,
+        WaystoneSeverity::Safe,
+        "CI zero-leech build should treat Extra Chaos + No Leech as SAFE: {ci_rep:?}"
+    );
+
+    let tablet_text = "\
+Item Class: Tablet
+Rarity: Magic
+Breach Precursor Tablet of Bounty
+--------
+Item Level: 80
+--------
+7 Maps in Range contain a Breach (implicit)
+--------
+18% increased Rarity of Items found in your Maps
+";
+    let tablet = parse_precursor_tablet(tablet_text);
+    assert_eq!(tablet.tablet_type, "Breach");
+    assert_eq!(tablet.maps_in_range, Some(7));
+    assert_eq!(tablet.implicit_mods.len(), 1);
+    assert_eq!(tablet.explicit_mods.len(), 1);
+
+    let fixture_spec = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let mut sup = PobSupervisor::new(
+        paths.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )
+    .expect("spawn PoB2 supervisor");
+    let live_rep = evaluate_waystone_with_supervisor(
+        &paths,
+        &mut sup,
+        &fixture_spec.display().to_string(),
+        Some("endgame"),
+        deadly_waystone,
+    )
+    .expect("live waystone eval");
+    assert_eq!(live_rep.verdict, WaystoneSeverity::Danger);
+    assert!(live_rep.defenses.life > 0.0 || live_rep.defenses.energy_shield > 0.0);
+
+    let ws_tmp = tempfile::NamedTempFile::new().expect("temp waystone file");
+    fs::write(ws_tmp.path(), deadly_waystone).expect("write temp waystone");
+    let cli = common::poe2lab_cmd()
+        .args([
+            "--root",
+            &paths.root.display().to_string(),
+            "--json",
+            "waystone-eval",
+            "--build",
+            &fixture_spec.display().to_string(),
+            "--file",
+            &ws_tmp.path().display().to_string(),
+        ])
+        .output()
+        .expect("run poe2lab waystone-eval");
+    assert!(
+        cli.status.success(),
+        "waystone-eval CLI failed: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let parsed_cli: WaystoneEvalReport =
+        serde_json::from_slice(&cli.stdout).expect("parse WaystoneEvalReport JSON");
+    assert_eq!(parsed_cli.verdict, WaystoneSeverity::Danger);
+}
+
+#[test]
+fn cut_gem_and_uncut_gem_advisors_resolve_ground_truth_db_tiers_and_probe_supports() {
+    use poe2lab::buildspec::BuildSpec;
+    use poe2lab::config::WorkspacePaths;
+    use poe2lab::copilot::{
+        GemAdviceStatus, evaluate_cut_gem_clipboard, evaluate_uncut_gem_clipboard,
+    };
+    use poe2lab::db::IndexDb;
+    use poe2lab::pob::PobSupervisor;
+    use std::path::Path;
+
+    let paths = WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
+        .expect("workspace paths");
+    let db = IndexDb::open_readonly(&paths.root.join("data/poe2.db")).expect("open poe2.db");
+    let fixture_spec_path = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let planned = BuildSpec::from_file(&fixture_spec_path).expect("load fixture BuildSpec");
+
+    let mut live = planned.clone();
+    live.skills[0].gems[0].level = 15;
+    live.skills[0].gems[0].quality = 0;
+    live.skills[0].gems.pop();
+    live.skills
+        .retain(|g| g.label.as_deref() != Some("Ghost Dance"));
+
+    let fireball_upgrade = "\
+Item Class: Skill Gems
+Rarity: Gem
+Fireball
+--------
+Spell, Projectile, Fire
+Level: 19
+Quality: +20% (augmented)
+Sockets: 4
+";
+    let cut_rep =
+        evaluate_cut_gem_clipboard(&paths, &db, &planned, Some(&live), fireball_upgrade, None);
+    assert_eq!(cut_rep.status, GemAdviceStatus::Upgrade);
+    assert!(cut_rep.db_match.is_some());
+    assert!(!cut_rep.planned_matches.is_empty());
+
+    let fireball_lower = "\
+Rarity: Gem
+Fireball
+--------
+Level: 10
+";
+    let lower_rep =
+        evaluate_cut_gem_clipboard(&paths, &db, &planned, Some(&live), fireball_lower, None);
+    assert_eq!(lower_rep.status, GemAdviceStatus::Lower);
+
+    let mut sup = PobSupervisor::new(
+        paths.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )
+    .expect("spawn PoB2 supervisor");
+    let off_build_support = "\
+Item Class: Support Gems
+Rarity: Gem
+Fire Attunement
+--------
+Support, Fire
+Level: 1
+";
+    let sup_rep = evaluate_cut_gem_clipboard(
+        &paths,
+        &db,
+        &planned,
+        Some(&live),
+        off_build_support,
+        Some((
+            &mut sup,
+            &fixture_spec_path.display().to_string(),
+            Some("endgame"),
+        )),
+    );
+    let probe = sup_rep
+        .support_probe
+        .as_ref()
+        .expect("expected live PoB2 support probe for off-build support");
+    assert!(
+        probe.compatible,
+        "Fire Attunement should be compatible with Fireball: {probe:?}"
+    );
+    assert!(probe.coverage_verified);
+    assert!(probe.dps_delta_pct.is_some());
+
+    let uncut_skill = "\
+Item Class: Uncut Skill Gems
+Rarity: Currency
+Uncut Skill Gem
+--------
+Level: 19
+";
+    let uncut_skill_rep = evaluate_uncut_gem_clipboard(&db, &planned, Some(&live), uncut_skill);
+    assert!(
+        uncut_skill_rep
+            .recommendations
+            .iter()
+            .any(|r| r.gem_name == "Fireball" && r.action == "upgrade_level"),
+        "expected Fireball upgrade_level recommendation: {uncut_skill_rep:?}"
+    );
+
+    let uncut_spirit = "\
+Item Class: Uncut Spirit Gems
+Rarity: Currency
+Uncut Spirit Gem
+--------
+Level: 16
+";
+    let uncut_spirit_rep = evaluate_uncut_gem_clipboard(&db, &planned, Some(&live), uncut_spirit);
+    assert!(
+        uncut_spirit_rep
+            .recommendations
+            .iter()
+            .any(|r| r.gem_name == "Ghost Dance" && r.action == "cut_new"),
+        "expected Ghost Dance cut_new recommendation: {uncut_spirit_rep:?}"
+    );
+
+    let uncut_support = "\
+Item Class: Uncut Support Gems
+Rarity: Currency
+Uncut Support Gem
+--------
+Tier: 3
+";
+    let uncut_sup_rep = evaluate_uncut_gem_clipboard(&db, &planned, Some(&live), uncut_support);
+    assert!(
+        !uncut_sup_rep.recommendations.is_empty(),
+        "expected missing planned support recommendation: {uncut_sup_rep:?}"
+    );
+}
+
+#[test]
+fn socketable_rune_simulator_evaluates_real_pob2_slot_deltas() {
+    use poe2lab::config::WorkspacePaths;
+    use poe2lab::copilot::{ItemEvalSession, evaluate_socketable_with_session};
+    use poe2lab::db::IndexDb;
+    use poe2lab::pob::PobSupervisor;
+    use std::path::Path;
+
+    let paths = WorkspacePaths::discover(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
+        .expect("workspace paths");
+    let db = IndexDb::open_readonly(&paths.root.join("data/poe2.db")).expect("open poe2.db");
+    let fixture_spec = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
+
+    let mut sup = PobSupervisor::new(
+        paths.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )
+    .expect("spawn PoB2 supervisor");
+    let mut session = ItemEvalSession::new();
+
+    let desert_rune = "\
+Item Class: Socketable
+Rarity: Currency
+Desert Rune
+--------
+Stack Size: 1/20
+--------
+Requires: Level 15
+--------
+Wand: Gain 14% of Damage as Extra Fire Damage
+Armour: +14% to Fire Resistance
+";
+    let rep = evaluate_socketable_with_session(
+        &paths,
+        &db,
+        &mut sup,
+        &mut session,
+        &fixture_spec.display().to_string(),
+        Some("endgame"),
+        desert_rune,
+    )
+    .expect("evaluate Desert Rune");
+
+    assert!(rep.db_rune.is_some());
+    assert!(
+        !rep.slot_simulations.is_empty(),
+        "expected at least one eligible slot for Desert Rune: {rep:?}"
+    );
+    let wand_sim = rep
+        .slot_simulations
+        .iter()
+        .find(|s| s.slot == "Weapon 1")
+        .expect("expected Weapon 1 (Dueling Wand) simulation");
+    assert!(
+        wand_sim.dps_delta.delta > 0.0,
+        "Desert Rune on Dueling Wand must yield positive PoB2 DPS delta: {wand_sim:?}"
+    );
+    assert!(
+        rep.slot_simulations
+            .iter()
+            .any(|s| s.slot != "Weapon 1" && s.fire_res_delta >= 0.0),
+        "expected armour slot simulations too: {:?}",
+        rep.slot_simulations
+    );
+}

@@ -75,6 +75,8 @@ pub struct IngestCounts {
     pub quest_rewards: usize,
     pub config_options: usize,
     pub inventory_slots: usize,
+    #[serde(default)]
+    pub world_areas: usize,
     pub coverage_total: usize,
     pub coverage_by_status: CoverageStatusCounts,
     pub coverage_by_kind: BTreeMap<String, CoverageStatusCounts>,

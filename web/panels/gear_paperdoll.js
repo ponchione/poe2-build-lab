@@ -82,12 +82,14 @@ function renderRuneOverlayHtml(runes, socketCount) {
 function renderPaperdollSlotHtml({
   area,
   slotKey,
+  canonicalSlot,
   slotLabel,
   silhouette,
   item,
   ghostItem = null,
   slotRunes = [],
   hasCovIssue = false,
+  isLiveEditable = false,
   tipId,
 }) {
   if (!item) {
@@ -99,6 +101,14 @@ function renderPaperdollSlotHtml({
           ${gArt?.url ? `<img class="pd-item-img pd-ghost-img" src="${escapeHtml(gArt.url)}" alt="" loading="lazy" decoding="async" />` : renderSlotSilhouetteSvg(silhouette)}
           <span class="pd-slot-tag">${escapeHtml(slotLabel)}</span>
         </div>
+      `;
+    }
+    if (isLiveEditable) {
+      return `
+        <button type="button" class="pd-slot pd-area-${area} is-empty is-live-slot" data-live-slot="${escapeHtml(canonicalSlot)}" aria-label="${escapeHtml(slotLabel)} (empty — click to equip live item)" title="Click to paste & equip item into ${escapeHtml(canonicalSlot)}">
+          ${renderSlotSilhouetteSvg(silhouette)}
+          <span class="pd-slot-tag">${escapeHtml(slotLabel)} +</span>
+        </button>
       `;
     }
     return `
@@ -113,7 +123,7 @@ function renderPaperdollSlotHtml({
   const rar = (detailed.rarity || 'Normal').toLowerCase();
   const art = resolveItemArt({ title: detailed.title, baseName: detailed.baseName, rarity: detailed.rarity, raw: item.raw });
   const displayName = detailed.title || detailed.baseName || slotLabel;
-  const accessibleName = `${slotLabel}: ${displayName}${detailed.title && detailed.baseName ? ` (${detailed.baseName})` : ''}, ${detailed.rarity}`;
+  const accessibleName = `${slotLabel}: ${displayName}${detailed.title && detailed.baseName ? ` (${detailed.baseName})` : ''}, ${detailed.rarity}${isLiveEditable ? ' — click to edit live slot' : ''}`;
   const isInactive = item.active === false;
 
   const cornerBadges = [];
@@ -124,8 +134,9 @@ function renderPaperdollSlotHtml({
     <div class="pd-slot-wrap pd-area-${area}">
       <button
         type="button"
-        class="pd-slot rarity-${escapeHtml(rar)}${isInactive ? ' is-inactive' : ''}"
+        class="pd-slot rarity-${escapeHtml(rar)}${isInactive ? ' is-inactive' : ''}${isLiveEditable ? ' is-live-slot' : ''}"
         data-pd-slot="${escapeHtml(slotKey)}"
+        ${isLiveEditable ? `data-live-slot="${escapeHtml(canonicalSlot)}"` : ''}
         interestfor="${escapeHtml(tipId)}"
         popovertarget="${escapeHtml(tipId)}"
         popovertargetaction="show"
@@ -149,6 +160,7 @@ export function renderGearPaperdollHtml(items, {
   runesBySlotRaw = {},
   jewelsByKey = new Map(),
   itemIssuesBySlot = new Set(),
+  isLiveEditable = false,
 } = {}) {
   const runesMap = extractSlotRunesMap(runesBySlotRaw);
   const bySlot = new Map();
@@ -177,45 +189,49 @@ export function renderGearPaperdollHtml(items, {
   };
 
   let tipSeq = 0;
-  const mkSlot = (area, slotKey, slotLabel, silhouette, itemOverride, ghost = null) => {
+  const mkSlot = (area, slotKey, canonicalSlot, slotLabel, silhouette, itemOverride, ghost = null) => {
     const it = itemOverride !== undefined ? itemOverride : bySlot.get(slotKey) || null;
     const actualKey = it?.slot ? String(it.slot).trim().toLowerCase() : slotKey;
     return renderPaperdollSlotHtml({
       area,
       slotKey: actualKey,
+      canonicalSlot: it?.slot || canonicalSlot,
       slotLabel,
       silhouette,
       item: it,
       ghostItem: ghost,
       slotRunes: getRunes(actualKey),
       hasCovIssue: hasIssue(it, slotLabel),
+      isLiveEditable,
       tipId: `gear-tip-${instanceId}-${++tipSeq}`,
     });
   };
 
+  const ws1Canonical = weaponSet === 2 ? 'Weapon 1 Swap' : weaponSet === 3 ? 'Weapon 1 Set 3' : 'Weapon 1';
+  const ws2Canonical = weaponSet === 2 ? 'Weapon 2 Swap' : weaponSet === 3 ? 'Weapon 2 Set 3' : 'Weapon 2';
   const mainGridHtml = `
     <div class="paperdoll-main${hasRing3 ? ' has-ring3' : ''}">
-      ${mkSlot('weapon1', ws1Key, weaponSet > 1 ? `Weapon 1 (WS${weaponSet})` : 'Weapon 1', 'weapon', w1Item)}
-      ${mkSlot('helmet', 'helmet', 'Helmet', 'helmet')}
-      ${mkSlot('weapon2', ws2Key, weaponSet > 1 ? `Weapon 2 (WS${weaponSet})` : 'Weapon 2', 'offhand', w2Item, ghostOffhand)}
-      ${mkSlot('ring1', 'ring 1', 'Ring 1', 'ring')}
-      ${mkSlot('body', 'body armour', 'Body Armour', 'body')}
-      ${mkSlot('amulet', 'amulet', 'Amulet', 'amulet')}
-      ${mkSlot('ring2', 'ring 2', 'Ring 2', 'ring')}
-      ${hasRing3 ? mkSlot('ring3', 'ring 3', 'Ring 3', 'ring') : ''}
-      ${mkSlot('gloves', 'gloves', 'Gloves', 'gloves')}
-      ${mkSlot('belt', 'belt', 'Belt', 'belt')}
-      ${mkSlot('boots', 'boots', 'Boots', 'boots')}
+      ${mkSlot('weapon1', ws1Key, ws1Canonical, weaponSet > 1 ? `Weapon 1 (WS${weaponSet})` : 'Weapon 1', 'weapon', w1Item)}
+      ${mkSlot('helmet', 'helmet', 'Helmet', 'Helmet', 'helmet')}
+      ${mkSlot('weapon2', ws2Key, ws2Canonical, weaponSet > 1 ? `Weapon 2 (WS${weaponSet})` : 'Weapon 2', 'offhand', w2Item, ghostOffhand)}
+      ${mkSlot('ring1', 'ring 1', 'Ring 1', 'Ring 1', 'ring')}
+      ${mkSlot('body', 'body armour', 'Body Armour', 'Body Armour', 'body')}
+      ${mkSlot('amulet', 'amulet', 'Amulet', 'Amulet', 'amulet')}
+      ${mkSlot('ring2', 'ring 2', 'Ring 2', 'Ring 2', 'ring')}
+      ${hasRing3 ? mkSlot('ring3', 'ring 3', 'Ring 3', 'Ring 3', 'ring') : ''}
+      ${mkSlot('gloves', 'gloves', 'Gloves', 'Gloves', 'gloves')}
+      ${mkSlot('belt', 'belt', 'Belt', 'Belt', 'belt')}
+      ${mkSlot('boots', 'boots', 'Boots', 'Boots', 'boots')}
     </div>
   `;
 
   const trayHtml = `
     <div class="paperdoll-tray">
-      ${mkSlot('flask1', 'flask 1', 'Life Flask', 'flask')}
-      ${mkSlot('charm1', 'charm 1', 'Charm 1', 'charm')}
-      ${mkSlot('charm2', 'charm 2', 'Charm 2', 'charm')}
-      ${mkSlot('charm3', 'charm 3', 'Charm 3', 'charm')}
-      ${mkSlot('flask2', 'flask 2', 'Mana Flask', 'flask')}
+      ${mkSlot('flask1', 'flask 1', 'Flask 1', 'Life Flask', 'flask')}
+      ${mkSlot('charm1', 'charm 1', 'Charm 1', 'Charm 1', 'charm')}
+      ${mkSlot('charm2', 'charm 2', 'Charm 2', 'Charm 2', 'charm')}
+      ${mkSlot('charm3', 'charm 3', 'Charm 3', 'Charm 3', 'charm')}
+      ${mkSlot('flask2', 'flask 2', 'Flask 2', 'Mana Flask', 'flask')}
     </div>
   `;
 
@@ -231,8 +247,9 @@ export function renderGearPaperdollHtml(items, {
           ${coinsAndJewels
             .map((it) => {
               const nid = !it.slot ? jewelsByKey.get(String(it.key || '')) : null;
+              const canonical = it.slot || (nid != null ? `Jewel ${nid}` : it.key || 'Jewel');
               const label = it.slot || (nid != null ? `Jewel #${nid}` : it.key || 'Jewel');
-              return mkSlot('extra', label.toLowerCase(), label, 'jewel', it);
+              return mkSlot('extra', label.toLowerCase(), canonical, label, 'jewel', it);
             })
             .join('')}
         </div>
@@ -247,6 +264,7 @@ export function renderGearCardsHtml(items, {
   runesBySlotRaw = {},
   jewelsByKey = new Map(),
   itemIssuesBySlot = new Set(),
+  isLiveEditable = false,
   extractLines,
 } = {}) {
   const runesMap = extractSlotRunesMap(runesBySlotRaw);
@@ -259,6 +277,7 @@ export function renderGearCardsHtml(items, {
           const bodyLines = extractLines(it.raw || '', parsed, 6);
           const jewelNodeId = !it.slot ? jewelsByKey.get(String(it.key || '')) : null;
           const slotLabel = it.slot || (jewelNodeId != null ? `Jewel #${jewelNodeId}` : it.key);
+          const canonicalSlot = it.slot || (jewelNodeId != null ? `Jewel ${jewelNodeId}` : it.key);
           const slotRunes = it.slot ? runesMap.get(String(it.slot).trim().toLowerCase()) || [] : [];
           const hasCovIssue =
             itemIssuesBySlot.has(String(it.slot || '')) || itemIssuesBySlot.has(parsed.title || parsed.baseName);
@@ -301,6 +320,14 @@ export function renderGearCardsHtml(items, {
               <ul class="gear-mods">
                 ${bodyLines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}
               </ul>
+              ${
+                isLiveEditable
+                  ? `<div class="gear-card-actions">
+                      <button type="button" class="btn btn-xs" data-live-slot="${escapeHtml(canonicalSlot)}">Replace</button>
+                      <button type="button" class="btn btn-xs btn-danger" data-live-unequip="${escapeHtml(canonicalSlot)}">Unequip</button>
+                    </div>`
+                  : ''
+              }
             </div>
           `;
         })

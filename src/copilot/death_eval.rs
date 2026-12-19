@@ -246,6 +246,10 @@ fn load_matching_audit_snapshot(
         return Ok(Some((report, "audit_file".to_string())));
     }
 
+    if crate::character::is_live_spec_path(build_input) {
+        return Ok(None);
+    }
+
     let build_mtime = Path::new(build_input.trim())
         .metadata()
         .ok()

@@ -1,14 +1,24 @@
 pub mod api;
 pub mod companion;
+pub mod companion_clipboard;
 pub mod companion_death;
+pub mod companion_export;
+pub mod companion_hud;
+mod companion_hud_events;
+mod companion_hud_format;
+mod companion_hud_level;
 pub mod companion_progress;
+pub mod companion_quests;
 pub mod companion_routes;
 pub mod companion_runtime;
+mod companion_types;
 pub mod diagnostics;
 pub mod export_html;
 pub mod game_assets_offline;
 pub mod geometry;
 pub mod hot_reload;
+mod live_ops;
+pub mod live_routes;
 pub mod open_browser;
 pub mod server;
 pub mod skill_roadmap;
@@ -24,11 +34,22 @@ pub mod upstream;
 
 pub use api::{AppState, LoadedGameResources};
 pub use companion::{
-    BuildAutoInstallEvent, CompanionSseEvent, CompanionState, CompanionStatus, CompanionZone,
-    PendingDeath, PendingShareCode, SnapshotClipboardRequest, UpdateCompanionRequest,
+    BuildAutoInstallEvent, ClipboardMode, CompanionSseEvent, CompanionState, CompanionStatus,
+    CompanionZone, PendingDeath, PendingShareCode, SnapshotClipboardRequest,
+    UpdateCompanionRequest,
+};
+pub use companion_clipboard::{
+    ClipboardInspectRequest, ClipboardInspectResponse, evaluate_clipboard_insight_sync,
+    handle_companion_clipboard_insight,
 };
 pub use companion_death::{auto_log_companion_death, format_companion_death_source};
-pub use companion_progress::advance_milestone_for_level;
+pub use companion_export::{ExportFilterRequest, trigger_companion_live_build_hot_reload};
+pub use companion_hud::{
+    CompanionHudManager, HudTestRequest, HudTestResponse, build_death_hud_toast,
+    build_level_up_hud_toast, build_loot_eval_hud_toast, build_zone_hud_toast,
+};
+pub use companion_progress::{advance_milestone_for_level, catch_up_character_from_recent_state};
+pub use companion_quests::{UpdateCharacterQuestRequest, UpdateCharacterQuestResponse};
 pub use companion_routes::CompanionEventStream;
 pub use companion_runtime::{
     CompanionRuntimeConfig, handle_client_log_event, handle_clipboard_event,
@@ -43,6 +64,10 @@ pub use geometry::{
     TreeGeometryResponse,
 };
 pub use hot_reload::{HotReloadEvent, prewarm_ui_caches};
+pub use live_routes::{
+    LiveEquipRequest, LiveEquipResponse, LiveInitRequest, LiveSkillsRequest, LiveTreeRequest,
+    LiveTreeToggle,
+};
 pub use open_browser::open_in_browser;
 pub use server::{
     UiServerHandle, build_ui_router, probe_existing_ui_server, spawn_ui_server,

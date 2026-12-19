@@ -6,14 +6,27 @@ import {
   parseRawItemHeader,
 } from '../core.js';
 import { renderGemIconHtml, renderItemThumbHtml } from '../game_assets.js';
+import { renderBaselineBadgeHtml } from '../live_state.js';
 import { MILESTONE_LABELS, getMilestoneMeta } from '../milestones.js';
+import { renderClipboardInsightCardHtml } from './copilot_insights.js';
 import { slotToSilhouetteKind } from './gear_paperdoll.js';
 
-export function renderItemEvalResultHtml(itemEvalResult, { itemDraftText = '', itemDraftSlot = '' } = {}) {
+export function renderItemEvalResultHtml(
+  itemEvalResult,
+  { itemDraftText = '', itemDraftSlot = '', hasLiveSpec = null, isOffline = false, equipping = false } = {}
+) {
   if (!itemEvalResult) return '';
+  if (itemEvalResult.result_kind === 'insight' && itemEvalResult.insight) {
+    return renderClipboardInsightCardHtml(itemEvalResult.insight, { idPrefix: 'tester' });
+  }
   const verdict = itemEvalResult.verdict || (itemEvalResult.has_unparsed_lines ? 'warning' : 'sidegrade');
   const report = itemEvalResult.report || itemEvalResult;
   const badge = formatVerdictBadge(verdict);
+  const provBadge = renderBaselineBadgeHtml({
+    baselineSource: report.baseline_source,
+    baselineLevel: report.baseline_level,
+    hasLiveSpec,
+  });
   const sets = report.weapon_sets || [];
   const unparsed = report.unparsed_lines || [];
   const altSlots = report.alternate_slot_comparisons || [];
@@ -26,6 +39,7 @@ export function renderItemEvalResultHtml(itemEvalResult, { itemDraftText = '', i
     raw: itemDraftText,
     size: 'sm',
   });
+  const canEquip = !isOffline && Boolean(String(itemDraftText || '').trim());
 
   return `
     <div class="subcard eval-result-card">
@@ -38,7 +52,11 @@ export function renderItemEvalResultHtml(itemEvalResult, { itemDraftText = '', i
             ${report.replaced_item ? `<span class="muted">(vs ${escapeHtml(report.replaced_item)})</span>` : ''}
           </div>
         </div>
-        <span class="badge badge-${badge.tone}">${badge.text}</span>
+        <span class="inline-join">
+          ${provBadge}
+          <span class="badge badge-${badge.tone}">${badge.text}</span>
+          ${canEquip ? `<button type="button" class="btn btn-xs btn-gold" data-action="equip-eval-item" ${equipping ? 'disabled' : ''}>${equipping ? 'Equipping...' : 'Equip to Live'}</button>` : ''}
+        </span>
       </div>
       ${sets
         .map(
@@ -59,6 +77,64 @@ export function renderItemEvalResultHtml(itemEvalResult, { itemDraftText = '', i
       ${(report.warnings || []).map((w) => `<div class="alert alert-warn">${escapeHtml(w)}</div>`).join('')}
       ${unparsed.length ? `<div class="alert alert-warn"><strong>Unparsed lines (${unparsed.length}):</strong><ul>${unparsed.map((u) => `<li><code>${escapeHtml(u)}</code></li>`).join('')}</ul></div>` : ''}
     </div>
+  `;
+}
+
+const ITEM_TESTER_BASE_SLOTS = [
+  'Weapon 1', 'Weapon 2', 'Weapon 1 Swap', 'Weapon 2 Swap', 'Weapon 1 Set 3', 'Weapon 2 Set 3',
+  'Helmet', 'Body Armour', 'Gloves', 'Boots', 'Amulet', 'Ring 1', 'Ring 2', 'Ring 3', 'Belt',
+  'Flask 1', 'Flask 2', 'Charm 1', 'Charm 2', 'Charm 3', "Prospero's Coin 1", "Prospero's Coin 2",
+];
+
+export function renderItemTesterDrawerHtml({
+  drawerOpen,
+  isLiveView,
+  msLabel,
+  isOffline,
+  disabledAttr,
+  loadingAction,
+  itemDraftText,
+  itemDraftSlot,
+  itemEvalResult,
+  hasLiveSpec,
+  jewelNodeIds = [],
+}) {
+  const slotOptions = [
+    ...ITEM_TESTER_BASE_SLOTS,
+    ...jewelNodeIds.map((nid) => `Jewel ${nid}`),
+  ];
+  const targetLabel = isLiveView ? 'Live' : msLabel;
+  return `
+    <details class="card drawer-card" data-item-tester-drawer${drawerOpen ? ' open' : ''}>
+      <summary class="drawer-summary">
+        <span class="card-title">Raw PoE 2 Item Tester (Ctrl+C)</span>
+        <span class="muted small-code">${itemEvalResult ? 'Result ready' : `Test vs ${escapeHtml(targetLabel)}`}</span>
+      </summary>
+      <div class="drawer-body">
+        <form class="item-eval-form" data-item-eval-form>
+          <textarea class="textarea mono" rows="6" name="raw_text" placeholder="Paste raw PoE 2 Ctrl+C / Ctrl+Alt+C text (Gear, Waystone, Tablet, Gem, Uncut Gem, or Rune/Soul Core)" ${isOffline ? 'disabled' : ''}>${escapeHtml(itemDraftText)}</textarea>
+          <div class="form-row-between">
+            <label class="inline-field">
+              <span>Override Slot</span>
+              <select class="select select-sm" name="slot" ${isOffline ? 'disabled' : ''}>
+                <option value="">Auto-detect from Item Class</option>
+                ${slotOptions.map((s) => `<option value="${escapeHtml(s)}" ${itemDraftSlot === s ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('')}
+              </select>
+            </label>
+            <button type="submit" class="btn btn-sm btn-gold" ${disabledAttr} ${loadingAction === 'item' ? 'disabled' : ''}>
+              ${loadingAction === 'item' ? 'Evaluating...' : `Evaluate vs ${escapeHtml(targetLabel)}`}
+            </button>
+          </div>
+        </form>
+        ${renderItemEvalResultHtml(itemEvalResult, {
+          itemDraftText,
+          itemDraftSlot,
+          hasLiveSpec,
+          isOffline,
+          equipping: loadingAction === 'equip',
+        })}
+      </div>
+    </details>
   `;
 }
 

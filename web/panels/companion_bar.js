@@ -1,135 +1,56 @@
-/**
- * Live Companion header trigger, anchored control popover, share-code banner, and SSE workbench bridge.
- */
-
 import { isPointerOutsideRect } from '../core.js';
 import {
-  applyCompanionSseEvent, createCompanionClient, createDefaultCompanionState,
-  formatAutoInstallSummary, formatCompanionZone, formatLootEvalNotification,
-  formatPendingDeathToast, formatShareCodeBanner, formatUpstreamUpdateToast,
-  getCompanionIndicator, hasCompanionAlert, renderShareBannerHtml,
+  applyCompanionSseEvent, createCompanionClient, createDefaultCompanionState, formatAutoInstallSummary,
+  formatCompanionZone, formatLootEvalNotification, formatPendingDeathToast, formatShareCodeBanner,
+  formatUpstreamUpdateToast, getCompanionIndicator, hasCompanionAlert, renderShareBannerHtml,
   renderUpstreamCardHtml, upstreamUpdateKey,
 } from '../companion_api.js';
-
-function openCompanionDialog(dialog) {
-  if (!dialog || dialog.open) return;
-  if (typeof dialog.showModal === 'function') dialog.showModal();
-  else dialog.setAttribute('open', '');
-}
+import { formatLiveUpdatedToast } from '../live_state.js';
+import { mountCompanionHudControls, playBrowserHudChime, resolveCompanionHudChime } from './companion_hud_controls.js';
+import {
+  bindCompanionOverlayFallbacks, buildCompanionBannersHtml, buildCompanionOverlayHtml,
+  buildCompanionTriggerHtml, formatClipboardModeMeta, patchOverviewDeaths, patchOverviewLootEvals,
+} from './companion_view.js';
+import { createCompanionZoneCoordinator } from './companion_zone.js';
+import { formatClipboardInsightNotification } from './copilot_insights.js';
 
 export function mountCompanionControls({
   triggerHost, bannerHost, overlayHost, mode = 'live',
   companionClient, getActiveSlug, onSnapshotSaved, onToast, onStopRequested,
 } = {}) {
   const isLive = mode === 'live';
-  let status = createDefaultCompanionState();
-  let connectionState = isLive ? 'connecting' : mode;
-  let savingSnapshot = false;
-  let toggling = false;
-  let hasHydrated = false;
-  let lastBannerHtml = '';
-  let lastUpstreamHtml = '';
+  let status = createDefaultCompanionState(), connectionState = isLive ? 'connecting' : mode;
+  let savingSnapshot = false, toggling = false, hasHydrated = false, lastBannerHtml = '', lastUpstreamHtml = '';
 
-  if (triggerHost) {
-    triggerHost.innerHTML = `<button type="button" id="companion-trigger-btn" class="btn btn-sm companion-trigger" popovertarget="companion-popover" data-action="companion-toggle" ${isLive ? '' : 'disabled'} title="${isLive ? 'Live Companion status, watcher & upstream updates' : 'Live Companion controls require poe2lab ui'}"><span class="status-dot" data-companion-dot aria-hidden="true"></span><span>Companion</span><span class="companion-alert-dot hidden" data-companion-alert-dot aria-hidden="true"></span></button>`;
-  }
-
-  if (bannerHost) {
-    bannerHost.innerHTML = `<div class="companion-banner hidden" data-share-banner role="status" aria-live="polite"></div>`;
-  }
-
-  if (overlayHost) {
-    overlayHost.innerHTML = `
-      <div id="companion-popover" popover="auto" class="companion-popover" aria-label="Live Companion Controls">
-        <div class="companion-pop-head">
-          <div class="inline-join"><h2 class="companion-pop-title">Live Companion</h2><span class="badge badge-neutral" data-comp-state-pill>Idle</span></div>
-          <button type="button" class="btn-icon" data-comp-close aria-label="Close Companion panel">✕</button>
-        </div>
-        <label class="companion-toggle-row">
-          <div class="companion-toggle-copy">
-            <div class="inline-join"><span class="companion-row-title">Clipboard Watcher</span><span class="badge badge-neutral" data-comp-watch-badge>Watch: PAUSED</span></div>
-            <span class="companion-sub">Foreground-gated to PoE 2 + PoB2 only</span>
-          </div>
-          <input type="checkbox" switch data-comp-toggle="watch_enabled" />
-        </label>
-        <label class="companion-toggle-row">
-          <div class="companion-toggle-copy">
-            <span class="companion-row-title">Auto-install .build on Save</span>
-            <span class="companion-sub" data-comp-autoinstall-meta>Exports to Windows BuildPlanner on tree save</span>
-          </div>
-          <input type="checkbox" switch data-comp-toggle="auto_install_build" />
-        </label>
-        <label class="companion-toggle-row">
-          <div class="companion-toggle-copy">
-            <div class="inline-join"><span class="companion-row-title">Game Log (Client.txt)</span><span class="badge badge-neutral" data-comp-log-badge>Off</span></div>
-            <span class="companion-sub mono" data-comp-zone-meta>No zone detected yet</span>
-          </div>
-          <input type="checkbox" switch data-comp-toggle="client_log_enabled" />
-        </label>
-        <div class="companion-upstream-card" data-comp-upstream-card></div>
-        <div class="alert alert-bad hidden" data-comp-last-err role="alert"></div>
-        <div class="companion-pop-foot">
-          <span class="companion-sub">Loopback 127.0.0.1</span>
-          <button type="button" class="btn btn-sm btn-danger" commandfor="companion-shutdown-dialog" command="show-modal" data-comp-stop-btn>Stop Session</button>
-        </div>
-      </div>
-      <dialog id="companion-shutdown-dialog" class="modal-dialog" closedby="any" aria-labelledby="companion-shutdown-title">
-        <div class="modal-header"><h2 id="companion-shutdown-title">Stop Live Companion Session?</h2></div>
-        <p class="companion-dialog-copy">This gracefully stops the local poe2lab server, clipboard watcher, and Client.txt tailer.</p>
-        <form method="dialog" class="modal-footer">
-          <button type="submit" value="cancel" class="btn" autofocus>Cancel</button>
-          <button type="submit" value="confirm" class="btn btn-danger">Stop Session</button>
-        </form>
-      </dialog>
-      <dialog id="companion-stopped-dialog" class="modal-dialog" closedby="none" aria-labelledby="companion-stopped-title">
-        <div class="modal-header"><h2 id="companion-stopped-title">Session Stopped</h2></div>
-        <p class="companion-dialog-copy">Session stopped — you may close this tab.</p>
-      </dialog>
-    `;
-  }
+  if (triggerHost) triggerHost.innerHTML = buildCompanionTriggerHtml(isLive);
+  if (bannerHost) bannerHost.innerHTML = buildCompanionBannersHtml();
+  if (overlayHost) overlayHost.innerHTML = buildCompanionOverlayHtml();
 
   const triggerBtn = triggerHost?.querySelector('[data-action="companion-toggle"]');
   const triggerDot = triggerHost?.querySelector('[data-companion-dot]');
+  const scanPill = triggerHost?.querySelector('[data-companion-scan-pill]');
   const alertDot = triggerHost?.querySelector('[data-companion-alert-dot]');
   const shareBanner = bannerHost?.querySelector('[data-share-banner]');
-  const popoverEl = overlayHost?.querySelector('#companion-popover');
-  const closePopBtn = overlayHost?.querySelector('[data-comp-close]');
-  const statePill = overlayHost?.querySelector('[data-comp-state-pill]');
-  const watchBadge = overlayHost?.querySelector('[data-comp-watch-badge]');
-  const autoInstallMeta = overlayHost?.querySelector('[data-comp-autoinstall-meta]');
-  const logBadge = overlayHost?.querySelector('[data-comp-log-badge]');
-  const zoneMeta = overlayHost?.querySelector('[data-comp-zone-meta]');
-  const upstreamCard = overlayHost?.querySelector('[data-comp-upstream-card]');
-  const lastErrEl = overlayHost?.querySelector('[data-comp-last-err]');
-  const stopBtn = overlayHost?.querySelector('[data-comp-stop-btn]');
-  const shutdownDialog = overlayHost?.querySelector('#companion-shutdown-dialog');
-  const stoppedDialog = overlayHost?.querySelector('#companion-stopped-dialog');
+  const scanBanner = bannerHost?.querySelector('[data-scan-gear-banner]');
+  const scanDoneBtn = bannerHost?.querySelector('[data-scan-gear-done]');
+  const q = (sel) => overlayHost?.querySelector(sel);
+  const popoverEl = q('#companion-popover'), closePopBtn = q('[data-comp-close]'), statePill = q('[data-comp-state-pill]');
+  const watchBadge = q('[data-comp-watch-badge]'), autoInstallMeta = q('[data-comp-autoinstall-meta]');
+  const clipModeMeta = q('[data-comp-mode-meta]');
+  const clipModeBtns = Array.from(overlayHost?.querySelectorAll('[data-comp-clip-mode]') || []);
+  const logBadge = q('[data-comp-log-badge]'), zoneMeta = q('[data-comp-zone-meta]'), hudMount = q('[data-comp-hud-mount]');
+  const upstreamCard = q('[data-comp-upstream-card]'), lastErrEl = q('[data-comp-last-err]'), stopBtn = q('[data-comp-stop-btn]');
+  const shutdownDialog = q('#companion-shutdown-dialog'), stoppedDialog = q('#companion-stopped-dialog');
   const toggleInputs = Array.from(overlayHost?.querySelectorAll('[data-comp-toggle]') || []);
+  const hudControls = mountCompanionHudControls({ host: hudMount, isLive, companionClient, onStateChange: setState, onToast });
 
   if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
     toggleInputs.forEach((input) => input.setAttribute('role', 'switch'));
   }
 
-  const supportsNativePopover = typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
-  const hidePopoverPanel = ({ restoreFocus = false } = {}) => {
-    if (!popoverEl) return;
-    if (supportsNativePopover && typeof popoverEl.hidePopover === 'function') {
-      try { popoverEl.hidePopover(); } catch {}
-    } else {
-      popoverEl.classList.remove('is-open');
-    }
-    if (restoreFocus) triggerBtn?.focus();
-  };
-
-  if (popoverEl && !supportsNativePopover && triggerBtn) {
-    triggerBtn.addEventListener('click', () => { if (isLive) popoverEl.classList.toggle('is-open'); });
-    document.addEventListener('pointerdown', (e) => {
-      if (popoverEl.classList.contains('is-open') && !popoverEl.contains(e.target) && !triggerBtn.contains(e.target)) hidePopoverPanel();
-    });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && popoverEl.classList.contains('is-open')) hidePopoverPanel({ restoreFocus: true });
-    });
-  }
+  const { hidePopoverPanel, openDialog: openCompanionDialog } = bindCompanionOverlayFallbacks({
+    popoverEl, triggerBtn, stopBtn, shutdownDialog, isLive, isPointerOutsideRectFn: isPointerOutsideRect,
+  });
 
   popoverEl?.addEventListener('toggle', (e) => {
     if (e.newState === 'open' && isLive && !hasHydrated && companionClient) {
@@ -137,19 +58,6 @@ export function mountCompanionControls({
     }
   });
   closePopBtn?.addEventListener('click', () => hidePopoverPanel({ restoreFocus: true }));
-
-  if (stopBtn && shutdownDialog && typeof HTMLButtonElement !== 'undefined' && !('commandForElement' in HTMLButtonElement.prototype)) {
-    stopBtn.addEventListener('click', () => { hidePopoverPanel(); openCompanionDialog(shutdownDialog); });
-  } else {
-    stopBtn?.addEventListener('click', () => hidePopoverPanel());
-  }
-
-  if (shutdownDialog && typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-    let pressedOut = false;
-    const isOut = (e) => isPointerOutsideRect(shutdownDialog.getBoundingClientRect(), e.clientX, e.clientY);
-    shutdownDialog.addEventListener('pointerdown', (e) => { pressedOut = isOut(e); });
-    shutdownDialog.addEventListener('pointerup', (e) => { if (pressedOut && isOut(e)) shutdownDialog.close(); pressedOut = false; });
-  }
 
   shutdownDialog?.addEventListener('close', async () => {
     const choice = shutdownDialog.returnValue;
@@ -166,6 +74,32 @@ export function mountCompanionControls({
     }
   });
   stoppedDialog?.addEventListener('cancel', (e) => e.preventDefault());
+
+  async function applyClipboardMode(nextMode, { enableWatch = false } = {}) {
+    if (!isLive || !companionClient || toggling) return;
+    toggling = true;
+    render();
+    try {
+      const payload = { clipboard_mode: nextMode };
+      if (enableWatch) payload.watch_enabled = true;
+      const next = await companionClient.updateCompanion(payload);
+      if (next) setState(next);
+    } catch (err) {
+      onToast?.(err.message || 'Failed to update clipboard mode', 'bad');
+    } finally {
+      toggling = false;
+      render();
+    }
+  }
+
+  clipModeBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetMode = btn.dataset.compClipMode === 'equip' ? 'equip' : 'evaluate';
+      if (targetMode === (status.clipboard_mode || 'evaluate')) return;
+      applyClipboardMode(targetMode, { enableWatch: targetMode === 'equip' && !status.watch_enabled });
+    });
+  });
+  scanDoneBtn?.addEventListener('click', () => applyClipboardMode('evaluate'));
 
   toggleInputs.forEach((input) => {
     input.addEventListener('change', async () => {
@@ -256,13 +190,24 @@ export function mountCompanionControls({
 
   function render() {
     const ind = getCompanionIndicator(status, connectionState, mode);
+    const clipMode = status.clipboard_mode === 'equip' ? 'equip' : 'evaluate';
+    const isScanning = isLive && Boolean(status.watch_enabled) && clipMode === 'equip';
     if (triggerDot) triggerDot.className = `status-dot ${ind.dotClass}`;
+    if (scanPill) scanPill.classList.toggle('hidden', !isScanning);
     if (alertDot) alertDot.classList.toggle('hidden', !isLive || !hasCompanionAlert(status));
+    if (scanBanner) scanBanner.classList.toggle('hidden', !isScanning);
     if (statePill) { statePill.className = `badge badge-${ind.tone}`; statePill.textContent = ind.label; }
     if (watchBadge) {
       watchBadge.className = `badge badge-${status.watch_enabled ? 'good' : 'neutral'}`;
       watchBadge.textContent = status.watch_enabled ? 'Watch: ON' : 'Watch: PAUSED';
     }
+    if (clipModeMeta) clipModeMeta.textContent = formatClipboardModeMeta(clipMode, status.watch_enabled);
+    clipModeBtns.forEach((btn) => {
+      const active = btn.dataset.compClipMode === clipMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      btn.disabled = !isLive || toggling || connectionState === 'stopped';
+    });
     if (autoInstallMeta) autoInstallMeta.textContent = formatAutoInstallSummary(status.last_auto_install);
     if (logBadge) {
       logBadge.className = `badge badge-${!status.client_log_enabled ? 'neutral' : status.client_log_attached ? 'good' : 'warn'}`;
@@ -278,6 +223,7 @@ export function mountCompanionControls({
     }
     if (lastErrEl) { lastErrEl.textContent = status.last_error || ''; lastErrEl.classList.toggle('hidden', !status.last_error); }
     if (stopBtn) stopBtn.disabled = !isLive || connectionState === 'stopped';
+    hudControls.update(status, { connectionState });
     renderUpstreamCard();
     renderShareBanner();
   }
@@ -291,6 +237,7 @@ export function mountCompanionControls({
   render();
   return {
     setState,
+    getState: () => status,
     applyEvent(eventName, payload) {
       status = applyCompanionSseEvent(status, eventName, payload);
       if (eventName === 'companion_state') hasHydrated = true;
@@ -298,6 +245,7 @@ export function mountCompanionControls({
       return status;
     },
     setConnectionState(next) { connectionState = next; render(); },
+    setClipboardMode: applyClipboardMode,
     applyUpstream: () => runUpstreamAction(false),
     render,
   };
@@ -305,13 +253,15 @@ export function mountCompanionControls({
 
 export function wireCompanionWorkbench({
   mode, headerPanel, copilotPanel, appState, api, hotReload = null,
-  invalidateOverviewCache, invalidateAllCaches, loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
+  invalidateOverviewCache, patchOverviewCacheForSlug, invalidateAllCaches,
+  loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
+  onEquipLootRecord = null, onSwitchMilestone = null,
 }) {
   const client = createCompanionClient({ mode });
-  let subscription = null;
-  let wasCheckingUpstream = false;
-  let wasApplyingUpstream = false;
-  let promptedUpstreamKey = '';
+  let subscription = null, wasCheckingUpstream = false, wasApplyingUpstream = false, promptedUpstreamKey = '';
+  const zoneCoordinator = createCompanionZoneCoordinator({
+    headerPanel, copilotPanel, appState, showToast, onSwitchMilestone, setWorkbenchTab,
+  });
 
   const controls = mountCompanionControls({
     triggerHost: headerPanel.getCompanionTriggerMount?.(),
@@ -329,13 +279,15 @@ export function wireCompanionWorkbench({
     },
   });
 
-  const upsertDeathFromSse = (slug, entry, deathId) => {
-    if (entry && deathId && slug === appState.activeSlug && appState.overview) {
-      const list = Array.isArray(appState.overview.deaths) ? appState.overview.deaths : [];
-      const exists = list.some((d) => (d.id || d.timestamp_utc) === deathId);
-      appState.overview.deaths = exists ? list.map((d) => ((d.id || d.timestamp_utc) === deathId ? entry : d)) : [entry, ...list];
-      copilotPanel.update(appState.overview);
-    } else if (slug) invalidateOverviewCache(slug);
+  const patchDeathsAcrossCache = (slug, entry, deathId) => {
+    if (!slug) return;
+    if (entry && deathId) {
+      patchOverviewCacheForSlug?.(slug, (ov) => patchOverviewDeaths(ov, entry, deathId));
+      if (slug === appState.activeSlug && appState.overview) {
+        patchOverviewDeaths(appState.overview, entry, deathId);
+        copilotPanel.update(appState.overview);
+      }
+    } else invalidateOverviewCache(slug);
   };
 
   const maybePromptUpstreamUpdate = (up) => {
@@ -356,27 +308,55 @@ export function wireCompanionWorkbench({
           hotReload?.handleHotReload(payload);
           return;
         }
-        controls.applyEvent(eventName, payload);
+        const prevZone = controls.getState?.()?.current_zone || null;
+        const nextStatus = controls.applyEvent(eventName, payload);
+        if (nextStatus?.audio_cues_enabled && !nextStatus?.hud_backend_available) {
+          const chime = resolveCompanionHudChime(eventName, payload, prevZone);
+          if (chime) playBrowserHudChime(chime);
+        }
         if (eventName === 'companion_state') {
           hotReload?.noteBootId(payload?.boot_id, payload?.asset_rev);
           copilotPanel.setPendingDeath?.(payload?.pending_death || null);
+          copilotPanel.setClipboardInsights?.(payload?.recent_insights || []);
+          zoneCoordinator.syncFromCompanionState(payload);
           wasCheckingUpstream = Boolean(payload?.upstream?.checking);
           wasApplyingUpstream = Boolean(payload?.upstream?.applying);
           maybePromptUpstreamUpdate(payload?.upstream);
+        } else if (eventName === 'zone_entered') {
+          zoneCoordinator.handleZoneEntered(payload);
+        } else if (eventName === 'quest_zone') {
+          zoneCoordinator.handleQuestZone(payload);
         } else if (eventName === 'share_code_detected') {
           if (typeof document !== 'undefined' && typeof document.ariaNotify === 'function') document.ariaNotify(formatShareCodeBanner(payload));
+        } else if (eventName === 'live_updated') {
+          const slug = payload?.slug;
+          if (slug) invalidateOverviewCache(slug);
+          showToast(formatLiveUpdatedToast(payload), 'good');
+          try {
+            appState.charactersResp = await api.listCharacters();
+            if (!slug || slug === appState.activeSlug) await loadOverviewOnly({ preserveCamera: true, force: true });
+            else syncAllPanels({ preserveCamera: true, updateSkillsPanel: false });
+          } catch {}
+        } else if (eventName === 'clipboard_insight') {
+          copilotPanel.addClipboardInsight?.(payload);
+          const hasOpenModal = typeof document !== 'undefined' && Boolean(document.querySelector('dialog[open]'));
+          if (!hasOpenModal) {
+            const toast = formatClipboardInsightNotification(payload);
+            showToast(toast.message, toast.tone, { label: 'View', onClick: () => setWorkbenchTab('copilot') });
+          }
         } else if (eventName === 'loot_eval') {
-          const toast = formatLootEvalNotification(payload);
-          showToast(toast.message, toast.tone);
-          if (payload?.slug === appState.activeSlug) {
-            if (payload?.record && appState.overview) {
-              const prev = Array.isArray(appState.overview.loot_evals) ? appState.overview.loot_evals : [];
-              appState.overview.loot_evals = [payload.record, ...prev.filter((r) => r.id !== payload.record.id)];
+          const toast = formatLootEvalNotification(payload), rec = payload?.record || null;
+          const action = rec?.raw_text && onEquipLootRecord ? { label: 'Equip to Live', onClick: () => onEquipLootRecord(rec) } : null;
+          showToast(toast.message, toast.tone, action);
+          if (payload?.slug && rec) {
+            patchOverviewCacheForSlug?.(payload.slug, (ov) => patchOverviewLootEvals(ov, rec));
+            if (payload.slug === appState.activeSlug && appState.overview) {
+              patchOverviewLootEvals(appState.overview, rec);
               copilotPanel.update(appState.overview);
-            } else {
-              invalidateOverviewCache(appState.activeSlug);
-              await loadOverviewOnly({ preserveCamera: true, updateSkillsPanel: false, force: true });
             }
+          } else if (payload?.slug === appState.activeSlug) {
+            invalidateOverviewCache(appState.activeSlug);
+            await loadOverviewOnly({ preserveCamera: true, updateSkillsPanel: false, force: true });
           }
         } else if (eventName === 'level_up') {
           if (payload?.slug) invalidateOverviewCache(payload.slug);
@@ -385,15 +365,14 @@ export function wireCompanionWorkbench({
           try {
             appState.charactersResp = await api.listCharacters();
             if (payload?.slug && payload.slug === appState.activeSlug) {
-              if (payload.current_milestone) appState.milestone = payload.current_milestone;
+              if (payload.milestone_updated && payload.current_milestone) appState.milestone = payload.current_milestone;
               await loadOverviewOnly({ preserveCamera: true, force: true });
             } else syncAllPanels({ preserveCamera: true, updateSkillsPanel: false });
           } catch {}
         } else if (eventName === 'player_slain') {
           copilotPanel.setPendingDeath?.(payload);
-          const entry = payload?.entry || null;
-          const deathId = payload?.death_id || entry?.id || entry?.timestamp_utc || null;
-          upsertDeathFromSse(payload?.slug, entry, deathId);
+          const entry = payload?.entry || null, deathId = payload?.death_id || entry?.id || entry?.timestamp_utc || null;
+          patchDeathsAcrossCache(payload?.slug, entry, deathId);
           showToast(formatPendingDeathToast(payload), 'warn', {
             label: deathId ? 'Tag' : 'Pre-fill',
             onClick: () => {
@@ -404,16 +383,12 @@ export function wireCompanionWorkbench({
           });
         } else if (eventName === 'death_updated') {
           const entry = payload?.entry || null;
-          upsertDeathFromSse(payload?.slug, entry, entry?.id || entry?.timestamp_utc || null);
+          patchDeathsAcrossCache(payload?.slug, entry, entry?.id || entry?.timestamp_utc || null);
         } else if (eventName === 'build_auto_installed') {
           const n = (payload?.installed_paths || []).length;
-          showToast(
-            payload?.ok ? `Auto-installed .build (${n} ${n === 1 ? 'file' : 'files'})` : `Auto-install .build warning: ${payload?.error || 'failed'}`,
-            payload?.ok ? 'good' : 'warn'
-          );
+          showToast(payload?.ok ? `Auto-installed .build (${n} ${n === 1 ? 'file' : 'files'})` : `Auto-install .build warning: ${payload?.error || 'failed'}`, payload?.ok ? 'good' : 'warn');
         } else if (eventName === 'upstream_status') {
-          const checkingNow = Boolean(payload?.checking);
-          const applyingNow = Boolean(payload?.applying);
+          const checkingNow = Boolean(payload?.checking), applyingNow = Boolean(payload?.applying);
           if (wasApplyingUpstream && !applyingNow) {
             if (payload?.last_error) showToast(`Upstream apply failed: ${payload.last_error}`, 'bad');
             else {
@@ -422,15 +397,12 @@ export function wireCompanionWorkbench({
                 appState.health = await api.getHealth();
                 await loadActiveCharacter({ preserveCamera: true });
                 showToast('PoB2 upstream applied & workbench reloaded', 'good');
-              } catch (err) {
-                showToast(err.message || 'Reload after upstream apply failed', 'warn');
-              }
+              } catch (err) { showToast(err.message || 'Reload after upstream apply failed', 'warn'); }
             }
           } else if (wasCheckingUpstream && !checkingNow && payload?.qualification_report) {
             showToast(payload?.last_error ? `Upstream check error: ${payload.last_error}` : 'Upstream impact qualification ready', payload?.last_error ? 'bad' : 'info');
           } else if (!checkingNow && !applyingNow) maybePromptUpstreamUpdate(payload);
-          wasCheckingUpstream = checkingNow;
-          wasApplyingUpstream = applyingNow;
+          wasCheckingUpstream = checkingNow; wasApplyingUpstream = applyingNow;
         }
       },
     });
@@ -438,6 +410,7 @@ export function wireCompanionWorkbench({
 
   return {
     controls,
+    setClipboardMode: (nextMode, opts) => controls.setClipboardMode(nextMode, opts),
     async clearPendingDeath() {
       if (mode !== 'live') return;
       try { const snap = await client.updateCompanion({ clear_pending_death: true }); if (snap) controls.setState(snap); copilotPanel.setPendingDeath?.(null); }

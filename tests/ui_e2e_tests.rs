@@ -19,8 +19,8 @@ use poe2lab::character::{
     load_character, update_character,
 };
 use poe2lab::copilot::{
-    ClientLogEvent, ClipboardPayload, CompanionClipboardEvent, ShareCodePreview,
-    default_death_log_path, read_death_entries,
+    ClientLogEvent, ClipboardPayload, CompanionClipboardEvent, HudChime, HudCorner,
+    HudOverlayBridge, HudToastKind, ShareCodePreview, default_death_log_path, read_death_entries,
 };
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
 use poe2lab::guardrails::{
@@ -1441,6 +1441,9 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     assert_eq!(bind_ign.status, 200, "body={}", bind_ign.text());
     assert_eq!(bind_ign.json()["in_game_name"], "SorcRunner");
 
+    let (hud_bridge, hud_log) = HudOverlayBridge::new_recording();
+    state.companion.replace_hud_bridge(hud_bridge);
+
     let initial_comp = http_request(addr, "GET", "/api/companion", None);
     assert_eq!(initial_comp.status, 200);
     let comp_json = initial_comp.json();
@@ -1448,6 +1451,10 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     assert_eq!(comp_json["watch_enabled"], false);
     assert_eq!(comp_json["auto_install_build"], false);
     assert_eq!(comp_json["client_log_enabled"], false);
+    assert_eq!(comp_json["hud_overlay_enabled"], false);
+    assert_eq!(comp_json["audio_cues_enabled"], false);
+    assert_eq!(comp_json["hud_corner"], "top_right");
+    assert!(comp_json["poe2_display"].is_object());
     assert!(comp_json["pending_share_code"].is_null());
     assert!(comp_json["pending_death"].is_null());
 
@@ -1465,6 +1472,17 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     assert_eq!(init_payload["watch_enabled"], false);
     assert_eq!(init_payload["auto_install_build"], false);
 
+    let fake_planner_dir = paths.root.join("fake_build_planner");
+    fs::create_dir_all(&fake_planner_dir).expect("create fake_build_planner dir");
+    fs::write(
+        paths.root.join("poe2lab.toml"),
+        format!(
+            "[export]\nbuild_planner_dir = {:?}\n",
+            fake_planner_dir.display().to_string()
+        ),
+    )
+    .expect("write isolated poe2lab.toml");
+
     let toggled = http_request(
         addr,
         "POST",
@@ -1472,7 +1490,10 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
         Some(&json!({
             "watch_enabled": true,
             "auto_install_build": true,
-            "client_log_enabled": true
+            "client_log_enabled": true,
+            "hud_overlay_enabled": true,
+            "audio_cues_enabled": true,
+            "hud_corner": "bottom_right"
         })),
     );
     assert_eq!(toggled.status, 200, "body={}", toggled.text());
@@ -1480,11 +1501,30 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     assert_eq!(toggled_json["watch_enabled"], true);
     assert_eq!(toggled_json["auto_install_build"], true);
     assert_eq!(toggled_json["client_log_enabled"], true);
+    assert_eq!(toggled_json["hud_overlay_enabled"], true);
+    assert_eq!(toggled_json["audio_cues_enabled"], true);
+    assert_eq!(toggled_json["hud_corner"], "bottom_right");
 
     let live_state_ev = sse.wait_for_event("companion_state");
     assert_eq!(live_state_ev["watch_enabled"], true);
     assert_eq!(live_state_ev["auto_install_build"], true);
     assert_eq!(live_state_ev["client_log_enabled"], true);
+    assert_eq!(live_state_ev["hud_overlay_enabled"], true);
+    assert_eq!(live_state_ev["audio_cues_enabled"], true);
+    assert_eq!(live_state_ev["hud_corner"], "bottom_right");
+
+    let hud_test = http_request(
+        addr,
+        "POST",
+        "/api/companion/hud-test",
+        Some(&json!({ "corner": "bottom_right" })),
+    );
+    assert_eq!(hud_test.status, 200, "body={}", hud_test.text());
+    let hud_test_json = hud_test.json();
+    assert_eq!(hud_test_json["ok"], true);
+    assert_eq!(hud_test_json["dispatched"], true);
+    assert_eq!(hud_test_json["corner"], "bottom_right");
+    assert_eq!(hud_test_json["toast"]["kind"], "info");
 
     handle_client_log_event(
         &state,
@@ -1524,6 +1564,9 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     assert_eq!(lvl_ev["level"], 24);
     assert_eq!(lvl_ev["current_milestone"], "act2");
     assert_eq!(lvl_ev["milestone_updated"], true);
+    let lvl_auto = sse.wait_for_event("build_auto_installed");
+    assert_eq!(lvl_auto["slug"], "sorc-leveling");
+    assert_eq!(lvl_auto["ok"], true);
     let reloaded_prof = load_character(&paths, "sorc-leveling").expect("reload sorc-leveling");
     assert_eq!(reloaded_prof.current_level, 24);
     assert_eq!(reloaded_prof.current_milestone, "act2");
@@ -1658,23 +1701,51 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     let loot_ev = sse.wait_for_event("loot_eval");
     assert_eq!(loot_ev["slug"], "shadow-comp");
     assert!(loot_ev["verdict"].is_string());
+
+    let recorded_hud = hud_log.lock().unwrap();
+    assert!(
+        recorded_hud
+            .iter()
+            .any(|(t, o)| t.kind == HudToastKind::Info && o.corner == HudCorner::BottomRight),
+        "expected HUD test preview toast"
+    );
+    assert!(
+        recorded_hud
+            .iter()
+            .any(|(t, _)| t.kind == HudToastKind::ZoneQuest && t.chime == Some(HudChime::Quest)),
+        "expected zone_quest milestone HUD toast"
+    );
+    assert!(
+        recorded_hud
+            .iter()
+            .any(|(t, _)| t.kind == HudToastKind::LevelUp && t.chime == Some(HudChime::LevelUp)),
+        "expected level_up HUD toast"
+    );
+    assert!(
+        recorded_hud
+            .iter()
+            .any(|(t, _)| t.kind == HudToastKind::Death
+                && t.subtitle
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Vastiri Outskirts"))),
+        "expected death HUD toast with area"
+    );
+    assert!(
+        recorded_hud
+            .iter()
+            .any(|(t, _)| t.kind == HudToastKind::LootEval
+                && t.metrics
+                    .iter()
+                    .any(|m| m.contains("DPS") && m.contains("Phys Max Hit") && m.contains("EHP"))),
+        "expected loot_eval HUD toast with DPS/Phys Max Hit/EHP metrics"
+    );
+    drop(recorded_hud);
     assert!(
         character_dir(&paths, "shadow-comp")
             .unwrap()
             .join("loot_evals.jsonl")
             .is_file()
     );
-
-    let fake_planner_dir = paths.root.join("fake_build_planner");
-    fs::create_dir_all(&fake_planner_dir).expect("create fake_build_planner dir");
-    fs::write(
-        paths.root.join("poe2lab.toml"),
-        format!(
-            "[export]\nbuild_planner_dir = {:?}\n",
-            fake_planner_dir.display().to_string()
-        ),
-    )
-    .expect("write isolated poe2lab.toml");
 
     let save_body = json!({
         "set0": live_ov_json["tree_state"]["set0"],
@@ -3196,4 +3267,719 @@ fn overview_tree_progression_orders_levels_quests_ws_ascendancy_and_live_sync() 
         .next_step_index
         .expect("expected next unallocated step after act1 live.toml");
     assert_eq!(next_idx, act1_spec.set0.len() + 1);
+}
+
+#[test]
+fn ui_e2e_quest_tracker_filter_export_and_death_screenshot_routes() {
+    use poe2lab::copilot::death_screenshots_dir;
+
+    let (_tmp, paths) = create_temp_workspace();
+    let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: "shadow-s4".to_string(),
+            display_name: Some("Shadow S4".to_string()),
+            class: Some("Shadow".to_string()),
+            ascendancy: Some("Infiltrator".to_string()),
+            league: Some("Standard".to_string()),
+            current_level: Some(16),
+            current_milestone: Some("act1".to_string()),
+            guardrail_profile: Some("balanced".to_string()),
+            from: Some(fixture_spec.display().to_string()),
+            activate: true,
+            ..Default::default()
+        },
+    )
+    .expect("create shadow-s4");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let state = Arc::new(
+        AppState::initialize(
+            paths.clone(),
+            Duration::from_secs(90),
+            Duration::from_secs(60),
+        )
+        .expect("AppState"),
+    );
+    let handle = rt
+        .block_on(spawn_ui_server(Arc::clone(&state), 0))
+        .expect("spawn_ui_server");
+    let addr = handle.addr;
+
+    let ov_before = http_request(
+        addr,
+        "GET",
+        "/api/characters/shadow-s4/overview?milestone=act1",
+        None,
+    );
+    assert_eq!(ov_before.status, 200, "body={}", ov_before.text());
+    let before_json = ov_before.json();
+    let total_quests = before_json["quest_tracker"]["total_count"]
+        .as_u64()
+        .expect("quest_tracker.total_count");
+    assert!(total_quests >= 25);
+    let cold_before = before_json["eval"]["headline"]["cold_res"]
+        .as_f64()
+        .expect("cold_res before");
+
+    let unclaim_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-s4/quests",
+        Some(&json!({
+            "quest_id": "questAct 1ClearfellBeira",
+            "claimed": false
+        })),
+    );
+    assert_eq!(unclaim_resp.status, 200, "body={}", unclaim_resp.text());
+    let ov_unclaimed = http_request(
+        addr,
+        "GET",
+        "/api/characters/shadow-s4/overview?milestone=act1",
+        None,
+    )
+    .json();
+    let cold_unclaimed = ov_unclaimed["eval"]["headline"]["cold_res"]
+        .as_f64()
+        .expect("cold_res unclaimed");
+
+    let claim_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-s4/quests",
+        Some(&json!({
+            "quest_id": "questAct 1ClearfellBeira",
+            "claimed": true
+        })),
+    );
+    assert_eq!(claim_resp.status, 200, "body={}", claim_resp.text());
+    let ov_claimed = http_request(
+        addr,
+        "GET",
+        "/api/characters/shadow-s4/overview?milestone=act1",
+        None,
+    )
+    .json();
+    let cold_claimed = ov_claimed["eval"]["headline"]["cold_res"]
+        .as_f64()
+        .expect("cold_res claimed");
+    assert!(
+        (cold_claimed - cold_unclaimed - 10.0).abs() < 0.01,
+        "expected Beira +10% Cold Resist via real PoB2 (before={cold_before}, unclaimed={cold_unclaimed}, claimed={cold_claimed})"
+    );
+
+    let filter_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-s4/export-filter",
+        Some(&json!({ "install": false, "milestone": "act1" })),
+    );
+    assert_eq!(filter_resp.status, 200, "body={}", filter_resp.text());
+    let filter_json = filter_resp.json();
+    assert_eq!(filter_json["filename"], "poe2lab_shadow-s4.filter");
+    assert!(filter_json["rule_blocks_count"].as_u64().unwrap_or(0) >= 5);
+    assert!(
+        filter_json["filter_text"]
+            .as_str()
+            .is_some_and(|s| s.contains("Show"))
+    );
+
+    let mut minimal_png = Vec::new();
+    minimal_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    minimal_png.extend_from_slice(&[
+        0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77,
+        0x53, 0xDE,
+    ]);
+    minimal_png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
+    let shots_dir = death_screenshots_dir(&paths, "shadow-s4").expect("shots dir");
+    fs::create_dir_all(&shots_dir).expect("mkdir shots dir");
+    fs::write(shots_dir.join("death-s4-01.png"), &minimal_png).expect("write test png");
+
+    let img_resp = http_request(
+        addr,
+        "GET",
+        "/api/characters/shadow-s4/deaths/death-s4-01/screenshot",
+        None,
+    );
+    assert_eq!(img_resp.status, 200);
+    assert_eq!(
+        img_resp.headers.get("content-type").map(String::as_str),
+        Some("image/png")
+    );
+    assert_eq!(img_resp.body, minimal_png);
+
+    let traversal_resp = http_request(
+        addr,
+        "GET",
+        "/api/characters/shadow-s4/deaths/..%2Fcharacter.toml/screenshot",
+        None,
+    );
+    assert_eq!(
+        traversal_resp.status,
+        400,
+        "path traversal must be rejected: {}",
+        traversal_resp.text()
+    );
+
+    rt.block_on(handle.shutdown()).expect("shutdown ui server");
+}
+
+#[test]
+fn live_character_state_engine_and_companion_scan_gear_e2e() {
+    let (_tempdir, paths) = create_temp_workspace();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let spec_fixture = fixture_path("regress/shadow_infiltrator_endgame.toml");
+    let created = create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: "live-e2e".to_string(),
+            display_name: Some("Live E2E".to_string()),
+            class: None,
+            ascendancy: None,
+            league: Some("Standard".to_string()),
+            current_level: Some(9),
+            current_milestone: Some("act1".to_string()),
+            guardrail_profile: Some("balanced".to_string()),
+            from: Some(spec_fixture.display().to_string()),
+            tags: Vec::new(),
+            notes: None,
+            activate: true,
+        },
+    )
+    .expect("create character");
+
+    let char_dir = character_dir(&paths, &created.slug).expect("char dir");
+    let planned_before = fs::read_to_string(char_dir.join("spec.toml")).expect("read spec.toml");
+    fs::write(char_dir.join("spec.act1.toml"), "[character]\nlevel = 16\n")
+        .expect("write spec.act1.toml");
+
+    let state = Arc::new(
+        AppState::initialize(
+            paths.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .expect("initialize UI AppState"),
+    );
+    let handle = rt
+        .block_on(spawn_ui_server(Arc::clone(&state), 0))
+        .expect("spawn server");
+    let addr = handle.addr;
+
+    let ring_raw_1 = "Item Class: Rings\nRarity: Magic\nSapphire Ring\n--------\nRequirements:\nLevel: 8\n--------\n+22% to Cold Resistance (implicit)\n--------\n+18 to maximum Life\n";
+    let ring_raw_2 = "Item Class: Rings\nRarity: Magic\nRuby Ring\n--------\nRequirements:\nLevel: 8\n--------\n+22% to Fire Resistance (implicit)\n--------\n+16 to maximum Life\n";
+
+    let pre_eval = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/item-eval",
+        Some(&json!({ "raw_text": ring_raw_1, "milestone": "act1" })),
+    );
+    assert_eq!(pre_eval.status, 200, "body={}", pre_eval.text());
+    let pre_json = pre_eval.json();
+    assert_eq!(pre_json["report"]["baseline_source"], "planned");
+    assert_eq!(pre_json["report"]["baseline_level"], 16);
+    assert_eq!(pre_json["record"]["baseline_source"], "planned");
+    assert_eq!(pre_json["record"]["baseline_level"], 16);
+
+    let init_planned = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/live/init",
+        Some(&json!({ "mode": "from_planned", "milestone": "act1" })),
+    );
+    assert_eq!(init_planned.status, 200, "body={}", init_planned.text());
+    let init_planned_json = init_planned.json();
+    assert_eq!(init_planned_json["spec_source"], "live");
+    assert_eq!(init_planned_json["spec"]["character"]["level"], 9);
+
+    let init_fresh = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/live/init",
+        Some(&json!({ "mode": "fresh", "milestone": "act1" })),
+    );
+    assert_eq!(init_fresh.status, 200, "body={}", init_fresh.text());
+    let init_fresh_json = init_fresh.json();
+    assert_eq!(init_fresh_json["spec"]["character"]["level"], 9);
+    assert_eq!(
+        init_fresh_json["spec"]["items"].as_array().map(Vec::len),
+        Some(0)
+    );
+
+    let live_ov = http_request(
+        addr,
+        "GET",
+        "/api/characters/live-e2e/overview?spec=live&milestone=act1",
+        None,
+    );
+    assert_eq!(live_ov.status, 200, "body={}", live_ov.text());
+    assert_eq!(
+        live_ov.json()["spec"]["character"]["level"],
+        9,
+        "live.toml must never inherit spec.act1.toml level 16"
+    );
+
+    let eq1 = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/live/equip",
+        Some(&json!({ "raw_text": ring_raw_1, "milestone": "act1" })),
+    );
+    assert_eq!(eq1.status, 200, "body={}", eq1.text());
+    assert_eq!(eq1.json()["slot"], "Ring 1");
+
+    let eq2 = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/live/equip",
+        Some(&json!({ "raw_text": ring_raw_2, "milestone": "act1" })),
+    );
+    assert_eq!(eq2.status, 200, "body={}", eq2.text());
+    assert_eq!(eq2.json()["slot"], "Ring 2");
+
+    let uneq = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/live/equip",
+        Some(&json!({ "slot": "Ring 2", "unequip": true, "milestone": "act1" })),
+    );
+    assert_eq!(uneq.status, 200, "body={}", uneq.text());
+    assert_eq!(
+        uneq.json()["overview"]["spec"]["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let planned_ov = compute_overview_sync(&state, "live-e2e", "planned", Some("act1"))
+        .expect("planned overview");
+    let first_step = planned_ov
+        .tree_progression
+        .steps
+        .first()
+        .expect("at least one progression step");
+    let legal_toggle = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/live/tree",
+        Some(&json!({
+            "milestone": "act1",
+            "toggle_node": {
+                "node_id": first_step.node_id,
+                "allocated": true,
+                "pool": "set0",
+                "attribute": first_step.attribute_choice,
+            }
+        })),
+    );
+    assert_eq!(legal_toggle.status, 200, "body={}", legal_toggle.text());
+    assert!(
+        legal_toggle.json()["tree_state"]["set0"]
+            .as_array()
+            .expect("set0")
+            .iter()
+            .any(|v| v.as_u64() == Some(u64::from(first_step.node_id)))
+    );
+
+    let far_node = planned_ov
+        .tree_progression
+        .steps
+        .last()
+        .expect("last step")
+        .node_id;
+    if far_node != first_step.node_id {
+        let illegal_toggle = http_request(
+            addr,
+            "POST",
+            "/api/characters/live-e2e/live/tree",
+            Some(&json!({
+                "milestone": "act1",
+                "toggle_node": { "node_id": far_node, "allocated": true, "pool": "set0" }
+            })),
+        );
+        assert_eq!(illegal_toggle.status, 422, "body={}", illegal_toggle.text());
+    }
+
+    let add_skill = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/live/skills",
+        Some(&json!({
+            "milestone": "act1",
+            "action": "add_group",
+            "gem_id": "Lightning Arrow",
+            "level": 3,
+        })),
+    );
+    assert_eq!(add_skill.status, 200, "body={}", add_skill.text());
+    assert_eq!(
+        add_skill.json()["spec"]["skills"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let bump_skill = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/live/skills",
+        Some(&json!({
+            "milestone": "act1",
+            "action": "set_gem_level",
+            "group_index": 1,
+            "gem_index": 1,
+            "level": 4,
+        })),
+    );
+    assert_eq!(bump_skill.status, 200, "body={}", bump_skill.text());
+    assert_eq!(
+        bump_skill.json()["spec"]["skills"][0]["gems"][0]["level"],
+        4
+    );
+
+    let live_sup = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/supports",
+        Some(&json!({ "group_index": 1, "top": 3, "milestone": "act1", "spec_source": "live" })),
+    );
+    assert_eq!(live_sup.status, 200, "body={}", live_sup.text());
+    assert!(
+        live_sup.json()["input"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("live.toml"))
+    );
+
+    let live_sens = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/sensitivity",
+        Some(&json!({ "milestone": "act1", "spec_source": "live" })),
+    );
+    assert_eq!(live_sens.status, 200, "body={}", live_sens.text());
+    assert!(
+        live_sens.json()["input"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("live.toml"))
+    );
+
+    let post_eval = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/item-eval",
+        Some(&json!({ "raw_text": ring_raw_2, "milestone": "act1" })),
+    );
+    assert_eq!(post_eval.status, 200, "body={}", post_eval.text());
+    assert_eq!(post_eval.json()["report"]["baseline_source"], "live");
+    assert_eq!(post_eval.json()["report"]["baseline_level"], 9);
+
+    fs::write(char_dir.join("latest_audit.json"), "{\"bogus\":true}")
+        .expect("write dummy planned audit cache");
+    let death_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/deaths",
+        Some(&json!({
+            "damage_type": "cold",
+            "kind": "hit",
+            "source": "Act 1 Boss",
+            "milestone": "act1",
+            "spec_source": "live",
+        })),
+    );
+    assert_eq!(death_resp.status, 200, "body={}", death_resp.text());
+    let death_json = death_resp.json();
+    assert_eq!(death_json["entry"]["baseline_source"], "live");
+    assert_eq!(death_json["entry"]["baseline_level"], 9);
+
+    let mut sse_rx = state.companion.subscribe_events();
+    let comp_mode = http_request(
+        addr,
+        "POST",
+        "/api/companion",
+        Some(&json!({ "watch_enabled": true, "clipboard_mode": "equip" })),
+    );
+    assert_eq!(comp_mode.status, 200, "body={}", comp_mode.text());
+    assert_eq!(comp_mode.json()["clipboard_mode"], "equip");
+
+    handle_clipboard_event(
+        &state,
+        CompanionClipboardEvent::Payload {
+            source_app: Some("PathOfExileSteam".to_string()),
+            payload: ClipboardPayload::Poe2Item(ring_raw_2.to_string()),
+        },
+    );
+    let mut saw_live_updated = false;
+    while let Ok(ev) = sse_rx.try_recv() {
+        if ev.event == "live_updated" {
+            saw_live_updated = true;
+        }
+    }
+    assert!(
+        saw_live_updated,
+        "expected live_updated SSE broadcast from Scan Gear equip"
+    );
+
+    handle_client_log_event(
+        &state,
+        ClientLogEvent::LevelUp {
+            timestamp: "2026/12/19 15:00:00".to_string(),
+            character_name: "ShadowRunner".to_string(),
+            class_name: "Infiltrator".to_string(),
+            level: 10,
+        },
+    );
+    let updated_prof = load_character(&paths, "live-e2e").expect("reload profile");
+    assert_eq!(updated_prof.current_level, 10);
+    assert_eq!(updated_prof.ascendancy.as_deref(), Some("Shadow2"));
+    let updated_live = BuildSpec::from_file(&char_dir.join("live.toml")).expect("reload live.toml");
+    assert_eq!(updated_live.character.level, 10);
+    assert_eq!(updated_live.character.ascendancy, "Shadow2");
+
+    poe2lab::ui::catch_up_character_from_recent_state(
+        &state,
+        &poe2lab::copilot::ClientLogRecentState {
+            character_name: Some("ShadowRunner".to_string()),
+            class_name: Some("Infiltrator".to_string()),
+            level: Some(18),
+            inferred_milestone: Some("act2".to_string()),
+            ..Default::default()
+        },
+    );
+    let caught_up_prof = load_character(&paths, "live-e2e").expect("reload caught up profile");
+    assert_eq!(caught_up_prof.current_level, 18);
+    assert_eq!(caught_up_prof.current_milestone, "act2");
+    let caught_up_live =
+        BuildSpec::from_file(&char_dir.join("live.toml")).expect("reload live.toml");
+    assert_eq!(caught_up_live.character.level, 18);
+
+    let planned_after = fs::read_to_string(char_dir.join("spec.toml")).expect("read spec.toml");
+    assert_eq!(
+        planned_before, planned_after,
+        "live mutations must never modify spec.toml"
+    );
+
+    rt.block_on(handle.shutdown()).expect("shutdown server");
+}
+
+#[test]
+fn ui_e2e_smart_clipboard_intelligence_routes_and_companion_sse() {
+    let (_tmp, paths) = create_temp_workspace();
+    let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: "shadow-clip".to_string(),
+            display_name: Some("Shadow Clip".to_string()),
+            class: Some("Shadow".to_string()),
+            ascendancy: Some("Infiltrator".to_string()),
+            league: Some("Standard".to_string()),
+            current_level: Some(92),
+            current_milestone: Some("endgame".to_string()),
+            guardrail_profile: Some("balanced".to_string()),
+            from: Some(fixture_spec.display().to_string()),
+            activate: true,
+            ..Default::default()
+        },
+    )
+    .expect("create shadow-clip");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let state = Arc::new(
+        AppState::initialize(
+            paths.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .expect("initialize UI AppState"),
+    );
+    let handle = rt
+        .block_on(spawn_ui_server(Arc::clone(&state), 0))
+        .expect("spawn UI server");
+    let addr = handle.addr;
+
+    let mut sse_rx = state.companion.subscribe_events();
+
+    let waystone_raw = "\
+Item Class: Waystones
+Rarity: Rare
+Grim Vault
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+--------
+-11% maximum Player Resistances
+Monster Damage Penetrates 25% Elemental Resistances
+";
+    let tablet_raw = "\
+Item Class: Tablet
+Rarity: Magic
+Breach Precursor Tablet
+--------
+6 Maps in Range contain a Breach (implicit)
+--------
+15% increased Quantity of Items found in your Maps
+";
+
+    handle_clipboard_event(
+        &state,
+        CompanionClipboardEvent::Payload {
+            source_app: Some("PathOfExileSteam".to_string()),
+            payload: ClipboardPayload::Waystone(waystone_raw.to_string()),
+        },
+    );
+    handle_clipboard_event(
+        &state,
+        CompanionClipboardEvent::Payload {
+            source_app: Some("PathOfExileSteam".to_string()),
+            payload: ClipboardPayload::PrecursorTablet(tablet_raw.to_string()),
+        },
+    );
+
+    let mut insight_kinds = Vec::new();
+    while let Ok(ev) = sse_rx.try_recv() {
+        if ev.event == "clipboard_insight" {
+            let parsed: Value = serde_json::from_str(&ev.data).expect("insight SSE JSON");
+            insight_kinds.push(parsed["kind"].as_str().unwrap_or("").to_string());
+        }
+    }
+    assert!(
+        insight_kinds.iter().any(|k| k == "waystone"),
+        "expected waystone SSE event, got {insight_kinds:?}"
+    );
+    assert!(
+        insight_kinds.iter().any(|k| k == "precursor_tablet"),
+        "expected precursor_tablet SSE event, got {insight_kinds:?}"
+    );
+
+    let comp_status = http_request(addr, "GET", "/api/companion", None);
+    assert_eq!(comp_status.status, 200, "body={}", comp_status.text());
+    let comp_json = comp_status.json();
+    assert!(
+        comp_json["last_error"].is_null(),
+        "Waystone/Tablet clipboard events must never pollute last_error: {comp_json}"
+    );
+    assert!(
+        comp_json["recent_insights"]
+            .as_array()
+            .is_some_and(|arr| arr.len() >= 2),
+        "expected recent_insights populated: {comp_json}"
+    );
+
+    let ws_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-clip/clipboard-inspect",
+        Some(&json!({ "raw_text": waystone_raw })),
+    );
+    assert_eq!(ws_resp.status, 200, "body={}", ws_resp.text());
+    let ws_json = ws_resp.json();
+    assert_eq!(ws_json["result_kind"], "insight");
+    assert_eq!(ws_json["insight"]["kind"], "waystone");
+    assert_eq!(ws_json["insight"]["severity"], "danger");
+
+    let tab_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-clip/clipboard-inspect",
+        Some(&json!({ "raw_text": tablet_raw })),
+    );
+    assert_eq!(tab_resp.status, 200, "body={}", tab_resp.text());
+    let tab_json = tab_resp.json();
+    assert_eq!(tab_json["result_kind"], "insight");
+    assert_eq!(tab_json["insight"]["kind"], "precursor_tablet");
+
+    let gem_raw = "Item Class: Skill Gems\nRarity: Gem\nFireball\n--------\nLevel: 20\nQuality: +20% (augmented)\n";
+    let gem_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-clip/clipboard-inspect",
+        Some(&json!({ "raw_text": gem_raw })),
+    );
+    assert_eq!(gem_resp.status, 200, "body={}", gem_resp.text());
+    assert_eq!(gem_resp.json()["insight"]["kind"], "gem");
+
+    let uncut_raw =
+        "Item Class: Uncut Support Gems\nRarity: Currency\nUncut Support Gem\n--------\nTier: 2\n";
+    let uncut_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-clip/clipboard-inspect",
+        Some(&json!({ "raw_text": uncut_raw })),
+    );
+    assert_eq!(uncut_resp.status, 200, "body={}", uncut_resp.text());
+    assert_eq!(uncut_resp.json()["insight"]["kind"], "uncut_gem");
+
+    let rune_raw = "Item Class: Socketable\nRarity: Currency\nDesert Rune\n--------\nRequires: Level 15\n--------\nWand: Gain 14% of Damage as Extra Fire Damage\nArmour: +14% to Fire Resistance\n";
+    let rune_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-clip/clipboard-inspect",
+        Some(&json!({ "raw_text": rune_raw })),
+    );
+    assert_eq!(rune_resp.status, 200, "body={}", rune_resp.text());
+    let rune_json = rune_resp.json();
+    assert_eq!(rune_json["result_kind"], "insight");
+    assert_eq!(rune_json["insight"]["kind"], "socketable");
+    assert!(
+        rune_json["insight"]["detail"]["slot_simulations"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty())
+    );
+
+    let helm_raw = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt")).unwrap();
+    let gear_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-clip/clipboard-inspect",
+        Some(&json!({ "raw_text": helm_raw })),
+    );
+    assert_eq!(gear_resp.status, 200, "body={}", gear_resp.text());
+    assert_eq!(gear_resp.json()["result_kind"], "item");
+
+    let noise_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-clip/clipboard-inspect",
+        Some(&json!({ "raw_text": "hello world not an item" })),
+    );
+    assert_eq!(noise_resp.status, 400, "body={}", noise_resp.text());
+
+    let out_html = _tmp.path().join("offline_clipboard_insights.html");
+    export_standalone_html(&state, &out_html, Some("shadow-clip"))
+        .expect("export standalone offline HTML");
+    let html = fs::read_to_string(&out_html).expect("read exported HTML");
+    assert!(html.contains("panels/copilot_insights.js"));
+    let script_marker = "<script>\n(function () {";
+    let start = html
+        .find(script_marker)
+        .expect("bundled inline IIFE script start");
+    let script_body = &html[start + "<script>\n".len()..];
+    let end = script_body
+        .find("\n    </script>")
+        .expect("bundled inline IIFE script end");
+    let js_path = _tmp.path().join("bundled_insights_check.js");
+    fs::write(&js_path, &script_body[..end]).expect("write bundled js");
+    let node_check = Command::new("node")
+        .arg("--check")
+        .arg(&js_path)
+        .output()
+        .expect("run node --check on bundled HTML JS");
+    assert!(
+        node_check.status.success(),
+        "bundled offline JS failed node --check: {}",
+        String::from_utf8_lossy(&node_check.stderr)
+    );
+
+    rt.block_on(handle.shutdown()).expect("shutdown server");
 }

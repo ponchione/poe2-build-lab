@@ -822,7 +822,7 @@ impl BuildSpec {
                     candidates.push(parent.join(format!("{s}.{m}.toml")));
                     candidates.push(parent.join(format!("{s}.{m}.json")));
                 }
-                if stem != Some("spec") {
+                if stem != Some("spec") && stem != Some("live") {
                     candidates.push(parent.join(format!("spec.{m}.toml")));
                     candidates.push(parent.join(format!("spec.{m}.json")));
                 }

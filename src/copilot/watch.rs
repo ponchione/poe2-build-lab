@@ -14,9 +14,8 @@ use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::pob::PobSupervisor;
 
 use super::clipboard::{ClipboardPollEvent, ClipboardPoller, read_windows_clipboard_raw};
-use super::clipboard_filter::{
-    ClipboardPayload, classify_clipboard_payload, extract_item_header_lines, is_poe2_item_clipboard,
-};
+use super::clipboard_filter::{ClipboardPayload, classify_clipboard_payload};
+use super::item_text::extract_base_type;
 
 use super::verdict::summarize_headline_pcts;
 use super::{
@@ -33,6 +32,10 @@ pub struct LootEvalRecord {
     pub base_type: String,
     pub slot: String,
     pub verdict: LootEvalVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_level: Option<u8>,
     pub dps_delta_pct: f64,
     pub phys_max_hit_delta_pct: f64,
     pub ehp_delta_pct: f64,
@@ -131,6 +134,8 @@ pub fn build_loot_eval_record(
         .or_else(|| extract_base_type(&raw_text))
         .unwrap_or_else(|| report.item_name.clone());
 
+    let baseline_source = report.baseline_source.clone();
+    let baseline_level = report.baseline_level;
     LootEvalRecord {
         id,
         timestamp,
@@ -138,6 +143,8 @@ pub fn build_loot_eval_record(
         base_type,
         slot: report.resolved_slot.clone(),
         verdict,
+        baseline_source,
+        baseline_level,
         dps_delta_pct,
         phys_max_hit_delta_pct,
         ehp_delta_pct,
@@ -179,11 +186,11 @@ pub fn run_watch_once(
         None => (read_windows_clipboard_raw()?, ItemInputSource::Clipboard),
     };
 
-    if !is_poe2_item_clipboard(&raw_text) {
+    let ClipboardPayload::Poe2Item(item_text) = classify_clipboard_payload(None, &raw_text) else {
         return Ok(None);
-    }
+    };
 
-    let normalized = normalize_raw_item_text(&raw_text)?;
+    let normalized = normalize_raw_item_text(&item_text)?;
     let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
     let mut session = ItemEvalSession::new();
     let mut eval_count = count_jsonl_records(&log_path);
@@ -255,11 +262,11 @@ pub fn run_watch_dir(
                 continue;
             }
         };
-        if !is_poe2_item_clipboard(&raw) {
+        let ClipboardPayload::Poe2Item(item_text) = classify_clipboard_payload(None, &raw) else {
             skipped_non_items += 1;
             continue;
-        }
-        let normalized = match normalize_raw_item_text(&raw) {
+        };
+        let normalized = match normalize_raw_item_text(&item_text) {
             Ok(n) => n,
             Err(err) => {
                 errors.push(format!("{}: {err}", path.display()));
@@ -375,7 +382,7 @@ where
                             }
                         }
                     }
-                    ClipboardPayload::Pob2ShareCode { .. } | ClipboardPayload::Ignored => {
+                    _ => {
                         let trimmed = text.trim();
                         if !trimmed.is_empty() {
                             last_seen = Some(trimmed.to_string());
@@ -442,13 +449,4 @@ fn evaluate_and_log_item(
     append_loot_eval_to_path(ctx.log_path, &record)?;
     *eval_count += 1;
     Ok(record)
-}
-
-fn extract_base_type(raw_text: &str) -> Option<String> {
-    let (_rarity, header_lines) = extract_item_header_lines(raw_text);
-    if header_lines.len() >= 2 {
-        Some(header_lines[1].clone())
-    } else {
-        header_lines.into_iter().next()
-    }
 }

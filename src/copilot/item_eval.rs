@@ -1,13 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{self, Read};
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, InputFormat};
+use crate::character::is_live_spec_path;
 use crate::config::WorkspacePaths;
 use crate::eval::UpstreamPins;
 use crate::guardrails::json_f64;
@@ -19,11 +17,13 @@ use crate::pob::{
     PobSupervisor, ValidSlotsResult,
 };
 
-use super::clipboard::read_windows_clipboard_raw;
 use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession};
 use super::item_text::{
     display_name_from_header, extract_item_class_header, flag_level_requirement,
     missing_skills_warning,
+};
+pub use super::item_text::{
+    normalize_raw_item_text, read_item_from_clipboard, read_item_from_file, read_item_from_stdin,
 };
 
 /// Origin of the raw item text passed to `poe2lab item-eval`.
@@ -208,6 +208,10 @@ pub struct ItemEvalReport {
     pub build_format: InputFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub milestone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_level: Option<u8>,
     pub upstream: UpstreamPins,
     pub worker: HelloFrame,
     pub item_source: ItemInputSource,
@@ -233,53 +237,6 @@ pub struct ItemEvalReport {
     pub partial_lines: Vec<PartialModLine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rep_item_coverage: Option<ItemCoverage>,
-}
-
-/// Normalize line endings and leading UTF-8 BOM without modifying item syntax or parsing mods.
-pub fn normalize_raw_item_text(raw: &str) -> Result<String> {
-    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized.trim().is_empty() {
-        bail!("item text is empty; provide --item <file>, --clipboard, or pipe item text on stdin");
-    }
-    Ok(normalized)
-}
-
-/// Read raw item text from a file path (or stdin when `path` is `"-"`).
-pub fn read_item_from_file(path: &Path) -> Result<(String, ItemInputSource)> {
-    if path == Path::new("-") {
-        return read_item_from_stdin();
-    }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read item file {}", path.display()))?;
-    let normalized = normalize_raw_item_text(&raw)?;
-    Ok((
-        normalized,
-        ItemInputSource::File {
-            path: path.display().to_string(),
-        },
-    ))
-}
-
-/// Read raw item text from standard input.
-pub fn read_item_from_stdin() -> Result<(String, ItemInputSource)> {
-    let mut buf = String::new();
-    io::stdin()
-        .read_to_string(&mut buf)
-        .context("failed to read item text from stdin")?;
-    let normalized = normalize_raw_item_text(&buf)?;
-    Ok((normalized, ItemInputSource::Stdin))
-}
-
-/// Read raw item text from the Windows clipboard via WSL2 interop (`powershell.exe -NoProfile Get-Clipboard`).
-pub fn read_item_from_clipboard() -> Result<(String, ItemInputSource)> {
-    let raw = read_windows_clipboard_raw().context(
-        "failed to read Windows clipboard (pass --item <file> or pipe via stdin if outside WSL2)",
-    )?;
-    let normalized = normalize_raw_item_text(&raw).context(
-        "Windows clipboard did not contain non-empty item text (copy an item in PoE 2 with Ctrl+C first)",
-    )?;
-    Ok((normalized, ItemInputSource::Clipboard))
 }
 
 /// Evaluate a candidate item's raw text against `build_input` across every active weapon set
@@ -564,10 +521,18 @@ pub fn evaluate_item_with_session(
     let base_name =
         (!valid_info.base_name.trim().is_empty()).then(|| valid_info.base_name.trim().to_string());
 
+    let baseline_source = Some(if is_live_spec_path(&cached.source) {
+        "live".to_string()
+    } else {
+        "planned".to_string()
+    });
+    let baseline_level = Some(cached.spec.character.level);
     let mut report = ItemEvalReport {
         build_input: cached.source.clone(),
         build_format: cached.format,
         milestone: cached.resolved_milestone.clone(),
+        baseline_source,
+        baseline_level,
         upstream: session.upstream().clone(),
         worker,
         item_source,

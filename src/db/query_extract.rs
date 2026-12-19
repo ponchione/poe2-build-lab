@@ -131,6 +131,14 @@ pub(crate) fn extract_entity_tags(kind: &str, scope: &str, json_val: &JsonValue)
                 push_unique(id);
             }
         }
+        "world_area" => {
+            if let Some(cat) = json_str(obj, "category") {
+                push_unique(cat);
+            }
+            for t in json_str_vec(obj, "tags") {
+                push_unique(&t);
+            }
+        }
         _ => {}
     }
 
@@ -286,11 +294,22 @@ pub(crate) fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonVal
     };
     let mut meta = JsonMap::new();
 
-    let copy_if_present = |dst: &mut JsonMap<String, JsonValue>, src_key: &str, dst_key: &str| {
-        if let Some(v) = obj.get(src_key)
-            && !v.is_null()
-        {
-            dst.insert(dst_key.to_string(), v.clone());
+    let copy_pairs = |dst: &mut JsonMap<String, JsonValue>, pairs: &[(&str, &str)]| {
+        for &(src_key, dst_key) in pairs {
+            if let Some(v) = obj.get(src_key)
+                && !v.is_null()
+            {
+                dst.insert(dst_key.to_string(), v.clone());
+            }
+        }
+    };
+    let copy_same = |dst: &mut JsonMap<String, JsonValue>, keys_ws: &str| {
+        for k in keys_ws.split_whitespace() {
+            if let Some(v) = obj.get(k)
+                && !v.is_null()
+            {
+                dst.insert(k.to_string(), v.clone());
+            }
         }
     };
 
@@ -300,143 +319,75 @@ pub(crate) fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonVal
                 "passive_kind".to_string(),
                 json!(classify_passive_kind(obj)),
             );
-            copy_if_present(&mut meta, "skill", "node_id");
-            copy_if_present(&mut meta, "id", "ggg_id");
-            copy_if_present(&mut meta, "ascendancyId", "ascendancy_id");
-            copy_if_present(&mut meta, "ascendancy_name", "ascendancy_name");
-            copy_if_present(&mut meta, "ascendancy_class", "ascendancy_class");
-            copy_if_present(&mut meta, "recipe", "anoint_recipe");
-            copy_if_present(&mut meta, "unlockConstraint", "unlock_constraint");
-            copy_if_present(&mut meta, "base_name", "base_name");
-            copy_if_present(&mut meta, "override_skill", "override_skill");
-            copy_if_present(&mut meta, "grantedPassivePoints", "granted_passive_points");
-            copy_if_present(
+            copy_pairs(
                 &mut meta,
-                "weaponPassivePointsGranted",
-                "weapon_passive_points_granted",
+                &[
+                    ("skill", "node_id"),
+                    ("id", "ggg_id"),
+                    ("ascendancyId", "ascendancy_id"),
+                    ("ascendancy_name", "ascendancy_name"),
+                    ("ascendancy_class", "ascendancy_class"),
+                    ("recipe", "anoint_recipe"),
+                    ("unlockConstraint", "unlock_constraint"),
+                    ("base_name", "base_name"),
+                    ("override_skill", "override_skill"),
+                    ("grantedPassivePoints", "granted_passive_points"),
+                    (
+                        "weaponPassivePointsGranted",
+                        "weapon_passive_points_granted",
+                    ),
+                    ("coverage_summary", "coverage_summary"),
+                ],
             );
-            copy_if_present(&mut meta, "coverage_summary", "coverage_summary");
         }
-        "gem" | "support" => {
-            for k in [
-                "pob_id",
-                "granted_effect_id",
-                "additional_granted_effect_ids",
-                "gem_type",
-                "gem_family",
-                "tier",
-                "is_support",
-                "req_str",
-                "req_dex",
-                "req_int",
-                "natural_max_level",
-                "cast_time",
-                "tag_string",
-                "skill_types",
-                "minion_skill_types",
-                "ignore_minion_types",
-                "support_gems_only",
-                "cannot_be_supported",
-                "is_trigger",
-            ] {
-                copy_if_present(&mut meta, k, k);
-            }
-        }
-        "skill" => {
-            for k in [
-                "is_support",
-                "from_item",
-                "cast_time",
-                "levels_count",
-                "skill_types",
-                "minion_skill_types",
-                "ignore_minion_types",
-                "support_gems_only",
-                "cannot_be_supported",
-                "is_trigger",
-            ] {
-                copy_if_present(&mut meta, k, k);
-            }
-        }
-        "unique" => {
-            for k in [
-                "full_name",
-                "base_name",
-                "item_type",
-                "category",
-                "league",
-                "variants",
-            ] {
-                copy_if_present(&mut meta, k, k);
-            }
-        }
+        "gem" | "support" => copy_same(
+            &mut meta,
+            "pob_id granted_effect_id additional_granted_effect_ids gem_type gem_family tier is_support req_str req_dex req_int natural_max_level cast_time tag_string skill_types minion_skill_types ignore_minion_types support_gems_only cannot_be_supported is_trigger",
+        ),
+        "skill" => copy_same(
+            &mut meta,
+            "is_support from_item cast_time levels_count skill_types minion_skill_types ignore_minion_types support_gems_only cannot_be_supported is_trigger",
+        ),
+        "unique" => copy_same(
+            &mut meta,
+            "full_name base_name item_type category league variants",
+        ),
         "base" => {
-            copy_if_present(&mut meta, "type", "item_type");
-            for k in [
-                "sub_type",
-                "socket_limit",
-                "quality",
-                "hidden",
-                "req",
-                "weapon",
-                "armour",
-                "flask",
-                "charm",
-            ] {
-                copy_if_present(&mut meta, k, k);
-            }
+            copy_pairs(&mut meta, &[("type", "item_type")]);
+            copy_same(
+                &mut meta,
+                "sub_type socket_limit quality hidden req weapon armour flask charm",
+            );
         }
-        "mod" => {
-            for k in [
-                "category", "mod_type", "affix", "group", "level", "mod_tags",
-            ] {
-                copy_if_present(&mut meta, k, k);
-            }
-        }
+        "mod" => copy_same(&mut meta, "category mod_type affix group level mod_tags"),
         "ascendancy" => {
-            for k in [
-                "class",
-                "base_ascendancy_id",
-                "class_integer_id",
-                "class_start_node_id",
-                "ascend_class_id",
-                "start_node_id",
-                "node_count",
-            ] {
-                copy_if_present(&mut meta, k, k);
-            }
+            copy_same(
+                &mut meta,
+                "class base_ascendancy_id class_integer_id class_start_node_id ascend_class_id start_node_id node_count coverage_summary",
+            );
             if let Some(op) = obj.get("override_pairs").and_then(JsonValue::as_object) {
                 meta.insert("override_count".to_string(), json!(op.len()));
             }
-            copy_if_present(&mut meta, "coverage_summary", "coverage_summary");
         }
-        "quest_reward" => {
-            for k in [
-                "act",
-                "area",
-                "info",
-                "quest_points",
-                "area_level",
-                "config_var",
-                "use_config",
-            ] {
-                copy_if_present(&mut meta, k, k);
-            }
-        }
-        "config_option" => {
-            copy_if_present(&mut meta, "section", "section");
-            copy_if_present(&mut meta, "var", "var");
-            copy_if_present(&mut meta, "type", "option_type");
-            copy_if_present(&mut meta, "default_state", "default_state");
-            copy_if_present(&mut meta, "default_index", "default_index");
-        }
-        "inventory_slot" => {
-            copy_if_present(&mut meta, "id", "inventory_id");
-            copy_if_present(&mut meta, "slot_x", "slot_x");
-        }
+        "quest_reward" => copy_same(
+            &mut meta,
+            "act area info quest_points area_level config_var use_config",
+        ),
+        "config_option" => copy_pairs(
+            &mut meta,
+            &[
+                ("section", "section"),
+                ("var", "var"),
+                ("type", "option_type"),
+                ("default_state", "default_state"),
+                ("default_index", "default_index"),
+            ],
+        ),
+        "inventory_slot" => copy_pairs(&mut meta, &[("id", "inventory_id"), ("slot_x", "slot_x")]),
+        "world_area" => copy_same(&mut meta, "act level is_map is_hideout is_town category"),
         _ => {}
     }
 
-    copy_if_present(&mut meta, "_overlay", "overlay");
+    copy_pairs(&mut meta, &[("_overlay", "overlay")]);
     JsonValue::Object(meta)
 }

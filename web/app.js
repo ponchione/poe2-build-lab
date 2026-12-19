@@ -22,11 +22,18 @@ import {
   resetGameAssetsCache,
 } from './game_assets.js';
 import { createHotReloadController } from './hot_reload.js';
-import { MILESTONE_LABELS, readSavedActSplit, writeSavedActSplit } from './milestones.js';
+import {
+  createLiveActionsController,
+  ensureLiveDialogsHost,
+  resolveInitialSpecSource,
+  writeSavedSpecSource,
+} from './live_state.js';
+import { readSavedActSplit, writeSavedActSplit } from './milestones.js';
 import { wireCompanionWorkbench } from './panels/companion_bar.js';
 import { mountCopilotPanel } from './panels/copilot.js';
 import { mountExplorerPanel } from './panels/explorer.js';
 import { mountHeaderPanel, normalizeLayoutMode } from './panels/header.js';
+import { mountLiveDialogs } from './panels/live_dialogs.js';
 import { mountSkillsGearPanel } from './panels/skills_gear.js';
 import { mountStatsPanel } from './panels/stats.js';
 import { createTreeProgressionController } from './panels/tree_progression.js';
@@ -66,7 +73,13 @@ export async function bootstrapApp() {
   };
 
   const dataCache = createWorkbenchDataCache(api);
-  const { fetchGeometryOnce, fetchOverviewOnce, invalidateOverviewCache, invalidateAllCaches } = dataCache;
+  const {
+    fetchGeometryOnce,
+    fetchOverviewOnce,
+    invalidateOverviewCache,
+    patchOverviewCacheForSlug,
+    invalidateAllCaches,
+  } = dataCache;
   const dirtyTabs = new Set();
   let activeLoadSeq = 0;
 
@@ -110,6 +123,8 @@ export async function bootstrapApp() {
   const toggleTreePane = () => setLayoutMode(appState.layoutMode === 'play' ? 'split' : 'play');
 
   function upsertOverviewDeath(entry, targetId = null) {
+    if (!entry) return false;
+    patchOverviewCacheForSlug(appState.activeSlug, (ov) => upsertDeathInOverview(ov, entry, targetId));
     if (!upsertDeathInOverview(appState.overview, entry, targetId)) return false;
     if (appState.activeTab === 'copilot') copilotPanel.update(appState.overview);
     else dirtyTabs.add('copilot');
@@ -125,7 +140,7 @@ export async function bootstrapApp() {
   });
   toggleDockBtn?.addEventListener('click', () => toggleInspectorDock());
 
-  let treeCanvas = null, treeProgression = null, companion = null;
+  let treeCanvas = null, treeProgression = null, companion = null, liveDialogs = null;
 
   const hotReload = createHotReloadController({
     mode,
@@ -157,100 +172,96 @@ export async function bootstrapApp() {
     },
   });
 
+  const liveActions = createLiveActionsController({
+    appState, api, hotReload, dataCache,
+    getCompanion: () => companion,
+    syncAllPanels: (opts) => syncAllPanels(opts),
+    loadOverviewOnly: (opts) => loadOverviewOnly(opts),
+    loadActiveCharacter: (opts) => loadActiveCharacter(opts),
+    showToast,
+  });
+
+  const openStartLiveDialog = () => {
+    const chars = appState.charactersResp?.characters || [];
+    const activeChar = chars.find((c) => c.slug === appState.activeSlug) || appState.overview?.character;
+    liveDialogs?.openLiveInitDialog({
+      charName: activeChar?.display_name || activeChar?.slug || 'Character',
+      level: activeChar?.current_level || 1,
+      milestone: appState.milestone,
+    });
+  };
+
+  const switchMilestone = async (milestone) => {
+    if (!milestone || milestone === appState.milestone) return;
+    appState.milestone = milestone;
+    if (!api.isOffline) writeSavedActSplit(appState.activeSlug, milestone);
+    pushHeaderState(true);
+    treeProgression?.clearScrub();
+    if (appState.specSource !== 'live') treeCanvas.previewMilestone?.(milestone);
+    explorerPanel.setMilestone?.(milestone);
+    await loadOverviewOnly({ preserveCamera: true });
+  };
+
   const headerPanel = mountHeaderPanel(headerMount, {
     mode,
     bootstrap,
-    onSwitchCharacter: async (slug) => {
-      if (!slug || slug === appState.activeSlug) return;
-      hotReload.markLocalMutation();
-      if (!api.isOffline) await api.setActiveCharacter(slug);
-      appState.activeSlug = slug;
-      await loadActiveCharacter({ preserveCamera: false });
-      showToast(`Switched to ${slug}`, 'good');
+    onSwitchCharacter: (slug) => liveActions.switchCharacter(slug),
+    onCreateCharacter: (payload) => liveActions.createCharacter(payload),
+    onChangeSpecSource: async (spec) => {
+      if (spec && spec !== appState.specSource) {
+        appState.specSource = spec;
+        if (!api.isOffline) writeSavedSpecSource(appState.activeSlug, spec);
+        await loadOverviewOnly({ preserveCamera: true });
+      }
     },
-    onCreateCharacter: async (payload) => {
-      hotReload.markLocalMutation();
-      const created = await api.createCharacter({ ...payload, activate: true });
-      const nextSlug = created?.slug || payload.slug;
-      invalidateOverviewCache(nextSlug);
-      appState.charactersResp = await api.listCharacters();
-      appState.activeSlug = nextSlug; appState.specSource = 'planned';
-      await loadActiveCharacter({ preserveCamera: false });
-      showToast(`Created profile ${nextSlug}`, 'good');
-    },
-    onChangeSpecSource: async (spec) => { if (spec && spec !== appState.specSource) { appState.specSource = spec; await loadOverviewOnly({ preserveCamera: true }); } },
-    onChangeMilestone: async (milestone) => {
-      if (!milestone || milestone === appState.milestone) return;
-      appState.milestone = milestone;
-      if (!api.isOffline) writeSavedActSplit(appState.activeSlug, milestone);
-      pushHeaderState(true);
-      treeProgression?.clearScrub(); treeCanvas.previewMilestone?.(milestone); explorerPanel.setMilestone?.(milestone);
-      await loadOverviewOnly({ preserveCamera: true });
-    },
-    onChangeGuardrail: async (profile) => {
-      if (!profile || profile === appState.guardrailProfile) return;
-      hotReload.markLocalMutation();
-      appState.guardrailProfile = profile;
-      if (appState.activeSlug && !api.isOffline) { await api.patchCharacter(appState.activeSlug, { guardrail_profile: profile }); invalidateOverviewCache(appState.activeSlug); }
-      await loadOverviewOnly({ preserveCamera: true, force: true });
-      showToast(`Guardrail profile: ${profile}`, 'info');
-    },
+    onStartLiveClick: openStartLiveDialog,
+    onChangeMilestone: switchMilestone,
+    onChangeGuardrail: (profile) => liveActions.changeGuardrail(profile),
     onChangeLayoutMode: (nextMode) => setLayoutMode(nextMode),
-    onUpdateInGameName: async (in_game_name) => {
-      if (!appState.activeSlug || api.isOffline) return;
-      hotReload.markLocalMutation();
-      const updated = await api.patchCharacter(appState.activeSlug, { in_game_name });
-      appState.charactersResp = await api.listCharacters();
-      if (appState.overview?.character && updated) appState.overview.character = updated;
-      syncAllPanels({ preserveCamera: true, updateSkillsPanel: false });
-      showToast(in_game_name ? `Bound IGN: ${in_game_name}` : 'Cleared character IGN', 'good');
-    },
-    onExportBuild: async ({ install, create_dir }) => {
-      if (!appState.activeSlug) return null;
-      const ms = appState.milestone;
-      const res = await api.exportBuild(appState.activeSlug, { install, create_dir, milestone: install ? undefined : ms });
-      showToast(install ? 'Installed .build files' : `Generated PoB2 share code (${MILESTONE_LABELS[ms] || ms})`, 'good');
-      return res;
-    },
+    onUpdateCharacterMeta: (meta) => liveActions.updateCharacterMeta(meta),
+    onExportBuild: (opts) => liveActions.exportBuild(opts),
+    onExportFilter: (opts) => liveActions.exportFilter(opts),
   });
 
   const statsPanel = mountStatsPanel(document.getElementById('panel-stats'));
   const skillsPanel = mountSkillsGearPanel(document.getElementById('panel-skills'), {
     isOffline: api.isOffline,
-    onRankSupports: async (body) => (appState.activeSlug ? api.rankSupports(appState.activeSlug, { milestone: appState.milestone, ...body }) : null),
-    onRunSensitivity: async (body) => (appState.activeSlug ? api.runSensitivity(appState.activeSlug, { milestone: appState.milestone, ...(body || {}) }) : null),
+    onRankSupports: (body) => (appState.activeSlug ? api.rankSupports(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...body }) : null),
+    onRunSensitivity: (body) => (appState.activeSlug ? api.runSensitivity(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...(body || {}) }) : null),
     onEvalItem: async (body) => {
-      if (!appState.activeSlug) return null;
-      hotReload.markLocalMutation();
-      const res = await api.evalItem(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...body });
-      if (res?.record && appState.overview) {
-        appState.overview.loot_evals = [res.record, ...(appState.overview.loot_evals || [])];
-        if (appState.activeTab === 'copilot') copilotPanel.update(appState.overview);
-        else dirtyTabs.add('copilot');
-        return res;
-      }
-      invalidateOverviewCache(appState.activeSlug);
-      await loadOverviewOnly({ preserveCamera: true, updateSkillsPanel: false, force: true });
-      return res;
+      const resp = await liveActions.inspectClipboardWithCache(body, {
+        onCopilotDirty: () => { if (appState.activeTab === 'copilot') copilotPanel.update(appState.overview); else dirtyTabs.add('copilot'); },
+        onInsight: (insight) => copilotPanel.addClipboardInsight?.(insight),
+      });
+      return resp?.result_kind === 'item' ? resp.item_eval : resp;
     },
+    onEquipLive: (payload) => liveActions.equipLive(payload),
+    onOpenSlotDialog: (ctx) => liveDialogs?.openSlotActionDialog(ctx),
+    onStartLiveClick: openStartLiveDialog,
+    onStartScanGear: () => liveActions.startScanGear(),
+    onToggleLiveSkillStep: (stepId, completed) => liveActions.toggleLiveSkillStep(stepId, completed),
+    onUpdateLiveSkills: (action) => liveActions.updateLiveSkills(action),
   });
 
   const copilotPanel = mountCopilotPanel(document.getElementById('panel-copilot'), {
     isOffline: api.isOffline,
     onDismissPendingDeath: () => companion?.clearPendingDeath(),
-    onUpdateDeath: async (deathId, body) => {
-      if (!appState.activeSlug || !deathId) return null;
-      hotReload.markLocalMutation();
-      const res = await api.updateDeath(appState.activeSlug, deathId, body);
-      if (!upsertOverviewDeath(res?.entry, deathId)) { invalidateOverviewCache(appState.activeSlug); await loadOverviewOnly({ preserveCamera: true, force: true }); }
-      showToast('Updated death tag & Pass 4 floor check', 'good'); return res;
-    },
-    onLogDeath: async (body) => {
-      if (!appState.activeSlug) return null;
-      hotReload.markLocalMutation();
-      const res = await api.logDeath(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...body });
-      if (!upsertOverviewDeath(res?.entry)) { invalidateOverviewCache(appState.activeSlug); await loadOverviewOnly({ preserveCamera: true, force: true }); }
-      showToast(`Logged ${MILESTONE_LABELS[appState.milestone] || appState.milestone} death recap & checked floors`, 'warn'); return res;
+    onEquipLootRecord: (rec) => liveActions.equipLive({ raw_text: rec.raw_text, slot: rec.slot || undefined, unequip: false }),
+    getDeathScreenshotUrl: (deathId) => api.getDeathScreenshotUrl(appState.activeSlug, deathId),
+    onUpdateQuest: (body) => liveActions.updateQuestReward(body),
+    onUpdateDeath: (deathId, body) => liveActions.updateDeath(deathId, body, upsertOverviewDeath),
+    onLogDeath: (body) => liveActions.logDeath(body, upsertOverviewDeath),
+    onInspectClipboard: (body) => liveActions.inspectClipboardWithCache(body, {
+      onCopilotDirty: () => { if (appState.activeTab === 'copilot') copilotPanel.update(appState.overview); else dirtyTabs.add('copilot'); },
+    }),
+  });
+
+  liveDialogs = mountLiveDialogs(ensureLiveDialogsHost(appRoot), {
+    onInitLive: (opts) => liveActions.initLive(opts),
+    onEquipLive: (payload) => liveActions.equipLive(payload),
+    onTestSlot: ({ slot, rawText }) => {
+      setWorkbenchTab('skills');
+      skillsPanel.prefillItemTester({ slot, rawText });
     },
   });
 
@@ -260,23 +271,14 @@ export async function bootstrapApp() {
     onToggleStepsDrawer: () => treeProgression?.toggleDrawer(),
     onNodeSelect: (id) => treeProgression?.selectNode(id),
     onPreviewEvaluate: async (body, opts) => (appState.activeSlug ? api.evalPreview(appState.activeSlug, { spec_source: appState.specSource, ...body }, opts) : null),
-    onTreeSave: async (body) => {
-      if (!appState.activeSlug) return;
-      hotReload.markLocalMutation();
-      invalidateOverviewCache(appState.activeSlug);
-      appState.overview = await api.saveTree(appState.activeSlug, { milestone: appState.milestone, ...body });
-      const savedMs = appState.overview?.milestone || appState.milestone;
-      dataCache.setOverviewCache(appState.activeSlug, appState.specSource, savedMs, appState.guardrailProfile, appState.overview);
-      syncAllPanels({ preserveCamera: true });
-      const isOverride = appState.overview?.milestone_source && typeof appState.overview.milestone_source === 'object' && 'override_file' in appState.overview.milestone_source;
-      showToast(isOverride ? `Saved ${MILESTONE_LABELS[savedMs] || savedMs} split tree (spec.${savedMs}.toml)` : 'Saved updated passive tree to spec.toml', 'good');
-    },
+    onTreeSave: (body) => liveActions.saveTreeEdits(body),
   });
   registerPortraitSpriteProvider((atlasName, frameKey) => treeCanvas.getSprite(atlasName, frameKey));
   treeProgression = createTreeProgressionController({
     drawerMount: treeCanvas.getStepsDrawerMount(), panelMount: document.getElementById('panel-progression'), isOffline: api.isOffline,
     onFocusNode: (id) => treeCanvas.focusNode(id), onOverlayChange: (ov) => treeCanvas.setProgressionOverlay(ov),
     onDrawerToggle: (open) => treeCanvas.setStepsDrawerOpen(open),
+    onToggleLiveNode: (step, allocated) => liveActions.toggleLiveNode(step, allocated),
   });
 
   const explorerPanel = mountExplorerPanel(document.getElementById('panel-explorer'), { isOffline: api.isOffline, onSearch: (o) => api.searchIndex(o), onSynergy: (o) => api.querySynergy(o), onFocusNode: (id) => treeCanvas.focusNode(id) });
@@ -288,7 +290,10 @@ export async function bootstrapApp() {
 
   companion = wireCompanionWorkbench({
     mode, headerPanel, copilotPanel, appState, api, hotReload,
-    invalidateOverviewCache, invalidateAllCaches, loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
+    invalidateOverviewCache, patchOverviewCacheForSlug, invalidateAllCaches,
+    loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
+    onEquipLootRecord: (rec) => liveActions.equipLive({ raw_text: rec.raw_text, slot: rec.slot || undefined, unequip: false }),
+    onSwitchMilestone: switchMilestone,
   });
 
   setLayoutMode(appState.layoutMode, { persist: false });
@@ -358,7 +363,7 @@ export async function bootstrapApp() {
     }
   }
 
-  async function loadActiveCharacter({ preserveCamera = false } = {}) {
+  async function loadActiveCharacter({ preserveCamera = false, restoredSpecSource = null } = {}) {
     const seq = ++activeLoadSeq;
     const chars = appState.charactersResp?.characters || [];
     if (chars.length === 0) {
@@ -372,7 +377,12 @@ export async function bootstrapApp() {
       appState.milestone = (!api.isOffline && readSavedActSplit(activeChar.slug)) || activeChar.current_milestone || 'endgame';
     }
     appState.guardrailProfile = activeChar.guardrail_profile || 'balanced';
-    if (activeChar.has_live_spec === false && appState.specSource === 'live') appState.specSource = 'planned';
+    appState.specSource = resolveInitialSpecSource({
+      slug: activeChar.slug,
+      hasLiveSpec: Boolean(activeChar.has_live_spec),
+      isOffline: api.isOffline,
+      restoredSpecSource: restoredSpecSource || (preserveCamera ? appState.specSource : null),
+    });
     let overviewSettled = false;
     const [overview, geometry] = await Promise.all([
       fetchOverviewOnce(appState.activeSlug, appState.specSource, appState.milestone, appState.guardrailProfile).then((ov) => ((overviewSettled = true), ov)),
@@ -408,7 +418,10 @@ export async function bootstrapApp() {
     } else {
       appState.activeSlug = appState.charactersResp.active_slug || appState.charactersResp.characters?.[0]?.slug || null;
     }
-    await loadActiveCharacter({ preserveCamera: Boolean(restoredView?.milestone) });
+    await loadActiveCharacter({
+      preserveCamera: Boolean(restoredView?.milestone),
+      restoredSpecSource: restoredView?.specSource || null,
+    });
     if (restoredView) {
       if (restoredView.activeTab) setWorkbenchTab(restoredView.activeTab);
       if (restoredView.camera) treeCanvas.setCamera(restoredView.camera);

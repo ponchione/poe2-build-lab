@@ -608,7 +608,7 @@ def check_web_api_seam() -> list[str]:
     }
     js_routes: set[str] = set()
     route_re = re.compile(
-        r"""(?:requestJson|companionRequestJson|EventSourceCtor)\(\s*['"`](/api/(?:[^'"`\\]|\\.)+)['"`]|CLIENT_LOG_ENDPOINT\s*=\s*['"`](/api/(?:[^'"`\\]|\\.)+)['"`]"""
+        r"""(?:requestJson|companionRequestJson|EventSourceCtor|apiUrl)\(\s*['"`](/api/(?:[^'"`\\]|\\.)+)['"`]|CLIENT_LOG_ENDPOINT\s*=\s*['"`](/api/(?:[^'"`\\]|\\.)+)['"`]"""
     )
     for rel in ("web/api.js", "web/companion_api.js", "web/client_log.js"):
         js_file = ROOT / rel

@@ -184,13 +184,19 @@ impl MilestoneContext {
             .map(|&(_, key)| key)
     }
 
+    /// Strip only the milestone environment keys (`resistancePenalty`, `enemyIsBoss`) while
+    /// preserving explicit quest-reward flags stored in `live.toml`.
+    pub fn strip_milestone_env_config(&self, config: &mut BTreeMap<String, ConfigValue>) {
+        config.remove("resistancePenalty");
+        config.remove("enemyIsBoss");
+    }
+
     /// Strip milestone-owned config keys (`resistancePenalty`, `enemyIsBoss`, all quest reward
     /// checkboxes, and any choice quest rewards from acts later than `self.act`) so overriding
     /// a milestone on an XML or share-code build applies cleanly without leaking baseline keys
     /// or future-act quest choices.
     pub fn strip_milestone_owned_config(&self, config: &mut BTreeMap<String, ConfigValue>) {
-        config.remove("resistancePenalty");
-        config.remove("enemyIsBoss");
+        self.strip_milestone_env_config(config);
         for &(_, quest_key) in QUEST_REWARD_CHECKBOXES {
             config.remove(quest_key);
         }

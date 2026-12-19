@@ -22,8 +22,9 @@ export function saveTreeChecks(slug, overrides, storage = globalThis.window?.loc
   } catch {}
 }
 
-export function isTreeStepChecked(step, overrides = {}) {
+export function isTreeStepChecked(step, overrides = {}, hasLiveSpec = false) {
   if (!step) return false;
+  if (hasLiveSpec) return Boolean(step.live_done);
   const key = String(step.node_id);
   if (overrides && Object.hasOwn(overrides, key)) {
     return Boolean(overrides[key]);
@@ -234,15 +235,16 @@ export function renderTreeProgressionHtml(
   const activeMs = activeMilestone || progression?.current_milestone || 'endgame';
   const acts = showAllActs ? allActs : allActs.filter((a) => a.milestone === activeMs);
   const compact = variant === 'drawer';
+  const hasLiveSpec = Boolean(progression?.has_live_spec);
 
   let nextStep = null;
   for (const s of allSteps) {
-    if (!isTreeStepChecked(s, overrides)) {
+    if (!isTreeStepChecked(s, overrides, hasLiveSpec)) {
       nextStep = s;
       break;
     }
   }
-  const doneCount = allSteps.filter((s) => isTreeStepChecked(s, overrides)).length;
+  const doneCount = allSteps.filter((s) => isTreeStepChecked(s, overrides, hasLiveSpec)).length;
   const scrubVal = scrubStepIndex != null ? Math.max(0, Math.min(totalSteps, scrubStepIndex)) : totalSteps;
   const scrubbedStep = scrubVal > 0 ? allSteps[scrubVal - 1] : null;
   const scrubLabel = scrubStepIndex == null
@@ -267,7 +269,7 @@ export function renderTreeProgressionHtml(
     .map((act) => {
       const actSteps = allSteps.filter((s) => s.milestone === act.milestone);
       const filtered = hideDone
-        ? actSteps.filter((s) => !isTreeStepChecked(s, overrides))
+        ? actSteps.filter((s) => !isTreeStepChecked(s, overrides, hasLiveSpec))
         : actSteps;
       if (!filtered.length) return '';
       visibleCount += filtered.length;
@@ -278,7 +280,7 @@ export function renderTreeProgressionHtml(
         contentHtml = clusters
           .map((c) => {
             const hasNext = Boolean(nextStep && c.steps.some((s) => s.step_index === nextStep.step_index));
-            const allDone = c.steps.every((s) => isTreeStepChecked(s, overrides));
+            const allDone = c.steps.every((s) => isTreeStepChecked(s, overrides, hasLiveSpec));
             const isOpen = openClusters.has(c.key) || hasNext;
             const lvSpan = c.minLevel === c.maxLevel ? `Lv ${c.minLevel}` : `Lv ${c.minLevel}–${c.maxLevel}`;
             const statusPill = hasNext
@@ -294,7 +296,7 @@ export function renderTreeProgressionHtml(
                 renderStepRowHtml(s, {
                   instanceId,
                   variant,
-                  checked: isTreeStepChecked(s, overrides),
+                  checked: isTreeStepChecked(s, overrides, hasLiveSpec),
                   isNext: Boolean(nextStep && nextStep.step_index === s.step_index),
                   isSelected: selectedNodeId != null && Number(selectedNodeId) === Number(s.node_id),
                   isScrubbed: scrubStepIndex != null && s.step_index > scrubStepIndex,
@@ -330,7 +332,7 @@ export function renderTreeProgressionHtml(
             return `${qHtml}${renderStepRowHtml(s, {
               instanceId,
               variant,
-              checked: isTreeStepChecked(s, overrides),
+              checked: isTreeStepChecked(s, overrides, hasLiveSpec),
               isNext: Boolean(nextStep && nextStep.step_index === s.step_index),
               isSelected: selectedNodeId != null && Number(selectedNodeId) === Number(s.node_id),
               isScrubbed: scrubStepIndex != null && s.step_index > scrubStepIndex,

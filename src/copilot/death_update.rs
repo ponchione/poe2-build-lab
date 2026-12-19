@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
+use crate::character::is_live_spec_path;
 use crate::config::WorkspacePaths;
 use crate::pob::PobSupervisor;
 use crate::tree::PassiveGraph;
@@ -36,6 +37,7 @@ pub struct UpdateDeathEntryPatch {
     pub source: Option<String>,
     pub area_mods: Option<Vec<String>>,
     pub notes: Option<Option<String>>,
+    pub screenshot_file: Option<Option<String>>,
 }
 
 /// Top-level convenience entry point for `poe2lab death-log`.
@@ -168,6 +170,14 @@ pub fn update_death_entry_with_resources(
             .map(ToOwned::to_owned),
         None => existing.notes.clone(),
     };
+    let screenshot_file = match &patch.screenshot_file {
+        Some(next) => next
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        None => existing.screenshot_file.clone(),
+    };
 
     let needs_remap = damage_type != existing.damage_type
         || kind != existing.kind
@@ -185,12 +195,15 @@ pub fn update_death_entry_with_resources(
             build_input: existing.build_input.clone(),
             profile: existing.profile.clone(),
             milestone: existing.milestone.clone(),
+            baseline_source: existing.baseline_source.clone(),
+            baseline_level: existing.baseline_level,
             damage_type,
             kind,
             source,
             area_mods,
             notes,
             auto_logged: existing.auto_logged,
+            screenshot_file,
             implicated_floors: existing.implicated_floors.clone(),
             area_mod_factors: existing.area_mod_factors.clone(),
             audit_source: existing.audit_source.clone(),
@@ -242,6 +255,12 @@ pub fn update_death_entry_with_resources(
             pass4_opt.as_ref(),
         );
 
+        let baseline_source = Some(if is_live_spec_path(&prepared.build_source) {
+            "live".to_string()
+        } else {
+            "planned".to_string()
+        });
+        let baseline_level = Some(prepared.spec.character.level);
         DeathLogEntry {
             schema_version: existing.schema_version,
             id: existing
@@ -253,12 +272,15 @@ pub fn update_death_entry_with_resources(
             build_input: prepared.build_source,
             profile: prepared.effective_profile,
             milestone: prepared.effective_milestone,
+            baseline_source,
+            baseline_level,
             damage_type,
             kind,
             source,
             area_mods,
             notes,
             auto_logged: existing.auto_logged,
+            screenshot_file,
             implicated_floors,
             area_mod_factors,
             audit_source,

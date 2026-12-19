@@ -1,5 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {
+  COMPANION_HUD_CORNER_OPTIONS,
+  formatPoe2DisplayModeLabel,
+  mountCompanionHudControls,
+  normalizeCompanionHudCorner,
+  playBrowserHudChime,
+  renderCompanionHudDisplayNotice,
+  resolveCompanionHudChime,
+} from './panels/companion_hud_controls.js';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -641,11 +650,12 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
 });
 
 test('All UI ES6 modules import cleanly without DOM globals and contain zero external CDN links', async () => {
-  const [appMod, appChromeMod, hotReloadMod, compApiMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, renderPassesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
+  const [appMod, appChromeMod, hotReloadMod, compApiMod, compHudMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, renderPassesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
     import('./app.js'),
     import('./app_chrome.js'),
     import('./hot_reload.js'),
     import('./companion_api.js'),
+    import('./panels/companion_hud_controls.js'),
     import('./panels/companion_bar.js'),
     import('./tree-sprite-spec.js'),
     import('./tree-spatial.js'),
@@ -666,6 +676,7 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   assert.equal(typeof appChromeMod.createWorkbenchDataCache, 'function');
   assert.equal(typeof hotReloadMod.createHotReloadController, 'function');
   assert.equal(typeof compApiMod.createCompanionClient, 'function');
+  assert.equal(typeof compHudMod.mountCompanionHudControls, 'function');
   assert.equal(typeof compBarMod.mountCompanionControls, 'function');
   assert.equal(typeof compBarMod.wireCompanionWorkbench, 'function');
   assert.equal(typeof spriteSpecMod.resolveNodeFrameKey, 'function');
@@ -1112,8 +1123,10 @@ test('Roving focus index navigation and dialog backdrop hit-testing behave corre
 });
 
 test('Companion SSE state reducer, banner/upstream/death formatters, and live vs offline client isolation', async () => {
-  assert.equal(COMPANION_SSE_EVENTS.length, 10);
+  assert.equal(COMPANION_SSE_EVENTS.length, 13);
+  assert.ok(COMPANION_SSE_EVENTS.includes('clipboard_insight'));
   assert.ok(COMPANION_SSE_EVENTS.includes('death_updated'));
+  assert.ok(COMPANION_SSE_EVENTS.includes('quest_zone'));
   assert.ok(COMPANION_SSE_EVENTS.includes('hot_reload'));
 
   let state = createDefaultCompanionState();
@@ -1323,7 +1336,8 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
   sub.close();
 
   await liveClient.getStatus();
-  await liveClient.updateCompanion({ watch_enabled: true, auto_install_build: true });
+  await liveClient.updateCompanion({ watch_enabled: true, auto_install_build: true, hud_overlay_enabled: true, audio_cues_enabled: true, hud_corner: 'bottom_right' });
+  await liveClient.testHud({ corner: 'bottom_right' });
   await liveClient.snapshotClipboard('sorc-varashta', { note: 'live sync' });
   await liveClient.getUpstreamStatus();
   await liveClient.checkUpstream();
@@ -1335,6 +1349,7 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
     [
       'GET /api/companion',
       'POST /api/companion',
+      'POST /api/companion/hud-test',
       'POST /api/characters/sorc-varashta/snapshot-clipboard',
       'GET /api/upstream/status',
       'POST /api/upstream/check',
@@ -2296,4 +2311,615 @@ test('Hot reload controller swaps CSS in place, clears caches on boot_id change,
   const afterRestart = consumeHotReloadViewState(mockStorage);
   assert.equal(afterRestart?.activeTab, 'copilot');
   assert.ok(toasts.some((m) => m.includes('Styles updated')));
+});
+
+test('Companion HUD controls normalize corners, surface Exclusive Fullscreen warning, and drive browser Web Audio chimes', () => {
+  assert.equal(COMPANION_HUD_CORNER_OPTIONS.length, 4);
+  assert.equal(normalizeCompanionHudCorner('BOTTOM-LEFT'), 'bottom_left');
+  assert.equal(normalizeCompanionHudCorner('unknown'), 'top_right');
+  assert.equal(formatPoe2DisplayModeLabel('borderless_windowed'), 'Windowed Fullscreen');
+  assert.equal(formatPoe2DisplayModeLabel('fullscreen'), 'Exclusive Fullscreen');
+  assert.equal(formatPoe2DisplayModeLabel('windowed'), 'Windowed');
+
+  assert.equal(resolveCompanionHudChime('loot_eval', { verdict: 'upgrade' }), 'upgrade');
+  assert.equal(resolveCompanionHudChime('loot_eval', { verdict: 'downgrade' }), 'downgrade');
+  assert.equal(resolveCompanionHudChime('loot_eval', { verdict: 'warning' }), 'warning');
+  assert.equal(resolveCompanionHudChime('loot_eval', { verdict: 'sidegrade' }), null);
+  assert.equal(resolveCompanionHudChime('level_up', { level: 18 }), 'level_up');
+  assert.equal(resolveCompanionHudChime('player_slain', {}), 'warning');
+  assert.equal(
+    resolveCompanionHudChime('zone_entered', { inferred_milestone: 'act2' }, { inferred_milestone: 'act1' }),
+    'quest'
+  );
+  assert.equal(
+    resolveCompanionHudChime('zone_entered', { inferred_milestone: 'act2' }, { inferred_milestone: 'act2' }),
+    null
+  );
+
+  const fsWarn = renderCompanionHudDisplayNotice({
+    found: true,
+    display_mode: 'fullscreen',
+    overlay_compatible: false,
+    warning: 'Exclusive Fullscreen blocks overlay; audio cues still work.',
+  });
+  assert.ok(fsWarn.includes('alert-warn'));
+  assert.ok(fsWarn.includes('Exclusive Fullscreen'));
+  assert.equal(
+    renderCompanionHudDisplayNotice({ found: true, display_mode: 'borderless_windowed', overlay_compatible: true }),
+    ''
+  );
+
+  const startedNotes = [];
+  class FakeAudioContext {
+    constructor() {
+      this.currentTime = 1.0;
+      this.state = 'running';
+      this.destination = {};
+    }
+    createOscillator() {
+      const osc = {
+        type: '',
+        frequency: { setValueAtTime: (freq, at) => startedNotes.push({ freq, at }) },
+        connect() {},
+        start() {},
+        stop() {},
+      };
+      return osc;
+    }
+    createGain() {
+      return {
+        gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+        connect() {},
+      };
+    }
+  }
+  assert.equal(playBrowserHudChime('upgrade', FakeAudioContext), true);
+  assert.equal(startedNotes.length, 3);
+  assert.equal(playBrowserHudChime('unknown_chime', FakeAudioContext), false);
+  assert.equal(typeof mountCompanionHudControls, 'function');
+});
+
+test('WorldAreas zone pill, quest_zone SSE checklist, filter export preview, and F8 death screenshot thumbnail', async () => {
+  const { formatLiveZonePill, createCompanionZoneCoordinator } = await import('./panels/companion_zone.js');
+  const { formatQuestZoneToast, renderDeathScreenshotHtml, renderQuestChecklistHtml } = await import('./panels/copilot_quests.js');
+  const { renderFilterExportHtml } = await import('./panels/header_export.js');
+
+  assert.equal(
+    formatCompanionZone({ area_id: 'MapUberBoss_IronCitadel', area_name: 'The Iron Citadel', area_level: 82, zone_tag: 'pinnacle' }),
+    'The Iron Citadel · Lv 82 · Pinnacle'
+  );
+  const pill = formatLiveZonePill({
+    area_id: 'G1_12',
+    area_name: 'Freythorn',
+    area_level: 11,
+    act: 1,
+    zone_tag: 'campaign',
+    loading_duration_ms: 1450,
+  });
+  assert.equal(pill.text, 'Freythorn · Lv 11');
+  assert.ok(pill.title.includes('Act 1'));
+  assert.ok(pill.title.includes('1.45s'));
+
+  let state = createDefaultCompanionState();
+  const alert = {
+    slug: 'sorc',
+    area_id: 'G1_12',
+    area_name: 'Freythorn',
+    act: 1,
+    dialogue_hint: 'King in the Mists spotted',
+    rewards: [
+      {
+        entry: {
+          id: 'act1_king_in_the_mists',
+          act: 1,
+          area: 'Freythorn',
+          area_ids: ['G1_12'],
+          boss: 'The King in the Mists',
+          info: 'Ritual Altar',
+          stat: '+30 to Spirit',
+          options: [],
+          is_overlay_hint: false,
+          upstream_drift: false,
+        },
+        claimed: false,
+        selected_option: null,
+      },
+    ],
+  };
+  state = applyCompanionSseEvent(state, 'quest_zone', alert);
+  assert.equal(state.active_quest_zone?.area_id, 'G1_12');
+  assert.ok(formatQuestZoneToast(alert).includes('Permanent Reward in Freythorn'));
+  assert.ok(formatQuestZoneToast(alert).includes('+30 to Spirit'));
+
+  state = applyCompanionSseEvent(state, 'zone_entered', { area_id: 'G2_1', area_name: 'Ardura Caravan', area_level: 17 });
+  assert.equal(state.active_quest_zone, null);
+
+  const checklistHtml = renderQuestChecklistHtml(
+    {
+      claimed_count: 1,
+      total_count: 2,
+      entries: [
+        alert.rewards[0],
+        {
+          entry: {
+            id: 'act3_venom_crypts',
+            act: 3,
+            area: 'Venom Crypts',
+            area_ids: ['G3_4'],
+            info: 'Servi Draught',
+            stat: 'Choice',
+            options: ['25% Stun Threshold', '30% Ailment Threshold', '25% Mana Regen'],
+            is_overlay_hint: false,
+            upstream_drift: false,
+          },
+          claimed: true,
+          selected_option: '25% Mana Regen',
+        },
+      ],
+    },
+    { currentZone: { area_id: 'G1_12', act: 1 }, activeQuestZone: alert, showAllActs: true }
+  );
+  assert.ok(checklistHtml.includes('IN ZONE'));
+  assert.ok(checklistHtml.includes('data-quest-claim="act1_king_in_the_mists"'));
+  assert.ok(checklistHtml.includes('data-quest-choice="act3_venom_crypts"'));
+  assert.ok(checklistHtml.includes('King in the Mists spotted'));
+
+  const thumbHtml = renderDeathScreenshotHtml(
+    { id: 'd1', source: 'Zarokh slam', screenshot_file: 'd1.png' },
+    '/api/characters/sorc/deaths/d1/screenshot'
+  );
+  assert.ok(thumbHtml.includes('loading="lazy"'));
+  assert.ok(thumbHtml.includes('width="220"'));
+  assert.ok(thumbHtml.includes('height="124"'));
+  assert.ok(!thumbHtml.includes('fetchpriority="low"'));
+
+  const filterHtml = renderFilterExportHtml({
+    filename: 'poe2lab_sorc.filter',
+    rule_blocks_count: 14,
+    base_types_count: 28,
+    level: 45,
+    weapon_types: ['Staff'],
+    armour_archetypes: ['ES'],
+    target_unique_bases: ['Gold Ring'],
+    filter_text: 'Show\n    Class == "Staves"',
+  });
+  assert.ok(filterHtml.includes('14 rules'));
+  assert.ok(filterHtml.includes('28 bases'));
+  assert.ok(filterHtml.includes('Unique: Gold Ring'));
+  assert.ok(filterHtml.includes('data-action="install-filter-file"'));
+
+  const liveCalls = [];
+  const liveApi = createApiClient({
+    mode: 'live',
+    fetchFn: async (url, opts) => {
+      liveCalls.push({ url, method: opts.method });
+      return { ok: true, status: 200, text: async () => '{}' };
+    },
+  });
+  assert.equal(liveApi.getDeathScreenshotUrl('sorc', 'd1'), '/api/characters/sorc/deaths/d1/screenshot');
+  await liveApi.updateCharacterQuest('sorc', { quest_id: 'act1_king_in_the_mists', claimed: true });
+  await liveApi.exportFilter('sorc', { install: false });
+  assert.deepEqual(liveCalls.map((c) => c.url), [
+    '/api/characters/sorc/quests',
+    '/api/characters/sorc/export-filter',
+  ]);
+  const offlineApi = createApiClient({ mode: 'offline' });
+  assert.equal(offlineApi.getDeathScreenshotUrl('sorc', 'd1'), null);
+
+  const toasts = [];
+  let switchedMs = null;
+  const coord = createCompanionZoneCoordinator({
+    headerPanel: { setCurrentZone() {} },
+    copilotPanel: { setZoneContext() {} },
+    appState: { milestone: 'act1' },
+    showToast: (msg, tone, action) => toasts.push({ msg, tone, action }),
+    onSwitchMilestone: (ms) => { switchedMs = ms; },
+  });
+  coord.handleZoneEntered({ area_id: 'G2_4_1', area_name: 'Keth', area_level: 25, inferred_milestone: 'act2', is_town: false });
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].action.label, 'Switch to Act 2');
+  toasts[0].action.onClick();
+  assert.equal(switchedMs, 'act2');
+});
+
+test('Live-first UX, baseline provenance, progression sync, Live HUD save, and Co-Pilot/Skills SSE fixes', async () => {
+  const {
+    formatBaselineProvenance,
+    formatLiveUpdatedToast,
+    resolveInitialSpecSource,
+    writeSavedSpecSource,
+  } = await import('./live_state.js');
+  const { renderItemEvalResultHtml } = await import('./panels/skills_gear_reports.js');
+  const { renderGearPaperdollHtml } = await import('./panels/gear_paperdoll.js');
+  const { renderDeathCardHtml, renderLootHistoryTableHtml } = await import('./panels/copilot_death_card.js');
+  const { isTreeStepChecked } = await import('./panels/tree_progression_view.js');
+  const { createTreeProgressionController } = await import('./panels/tree_progression.js');
+  const { isRoadmapStepChecked } = await import('./panels/skill_roadmap.js');
+  const { buildPreviewHudHtml } = await import('./tree-hud.js');
+
+  assert.ok(COMPANION_SSE_EVENTS.includes('live_updated'));
+  assert.equal(hasCompanionAlert({ last_error: 'Clipboard watcher warning' }), true);
+
+  const memStore = new Map();
+  const fakeStorage = {
+    getItem: (k) => (memStore.has(k) ? memStore.get(k) : null),
+    setItem: (k, v) => memStore.set(k, String(v)),
+  };
+  assert.equal(
+    resolveInitialSpecSource({ slug: 'ranger', hasLiveSpec: true, isOffline: false, storage: fakeStorage }),
+    'live'
+  );
+  assert.equal(
+    resolveInitialSpecSource({ slug: 'ranger', hasLiveSpec: false, isOffline: false, storage: fakeStorage }),
+    'planned'
+  );
+  assert.equal(
+    resolveInitialSpecSource({ slug: 'ranger', hasLiveSpec: true, isOffline: true, storage: fakeStorage }),
+    'planned'
+  );
+  writeSavedSpecSource('ranger', 'planned', fakeStorage);
+  assert.equal(
+    resolveInitialSpecSource({ slug: 'ranger', hasLiveSpec: true, isOffline: false, storage: fakeStorage }),
+    'planned'
+  );
+
+  const liveProv = formatBaselineProvenance({ baselineSource: 'live', baselineLevel: 9, hasLiveSpec: true });
+  assert.equal(liveProv.tone, 'good');
+  assert.equal(liveProv.label, 'vs Live Lv 9');
+  const fallbackProv = formatBaselineProvenance({ baselineSource: 'planned', baselineLevel: 16, hasLiveSpec: false });
+  assert.equal(fallbackProv.tone, 'warn');
+  assert.equal(fallbackProv.isPlannedFallback, true);
+  assert.ok(fallbackProv.label.includes('vs Planned Lv 16'));
+  assert.ok(formatLiveUpdatedToast({ kind: 'equip', item_name: 'Iron Ring', slot: 'Ring 1', auto_initialized: true }).includes('Ring 1'));
+
+  const lootToast = formatLootEvalNotification({
+    verdict: 'downgrade',
+    has_live_spec: false,
+    record: {
+      item_name: 'Bronze Bow',
+      dps_delta_pct: -12.4,
+      baseline_source: 'planned',
+      baseline_level: 16,
+    },
+  });
+  assert.ok(lootToast.message.includes('vs Planned Lv 16'));
+
+  assert.equal(isTreeStepChecked({ node_id: 101, live_done: false }, { '101': true }, true), false);
+  assert.equal(isTreeStepChecked({ node_id: 101, live_done: true }, { '101': false }, true), true);
+  assert.equal(isTreeStepChecked({ node_id: 101, live_done: false }, { '101': true }, false), true);
+  assert.equal(isRoadmapStepChecked({ id: 'act1:cut:g1', live_done: false }, { 'act1:cut:g1': true }, true), false);
+  assert.equal(isRoadmapStepChecked({ id: 'act1:cut:g1', live_done: true }, { 'act1:cut:g1': false }, true), true);
+
+  const liveHudHtml = buildPreviewHudHtml({
+    pendingAddCount: 1,
+    pendingRemoveCount: 0,
+    previewEval: { legal: true, points_delta: 1, deltas: { full_dps: 120, full_dps_pct: 5 } },
+    previewLoading: false,
+    previewError: null,
+    isLiveView: true,
+    activeMilestone: 'act1',
+    isTargetMilestone: false,
+  });
+  assert.ok(liveHudHtml.includes('Save to Live'));
+  assert.ok(!liveHudHtml.includes('data-action="apply-preview" disabled'));
+
+  const evalCardHtml = renderItemEvalResultHtml(
+    {
+      verdict: 'upgrade',
+      report: {
+        item_name: 'Tempest Bow',
+        resolved_slot: 'Weapon 1',
+        baseline_source: 'planned',
+        baseline_level: 16,
+        weapon_sets: [],
+      },
+    },
+    { itemDraftText: 'Item Class: Bows\nRarity: Rare\nTempest Bow', hasLiveSpec: false, isOffline: false }
+  );
+  assert.ok(evalCardHtml.includes('data-action="equip-eval-item"'));
+  assert.ok(evalCardHtml.includes('vs Planned Lv 16'));
+
+  const livePdHtml = renderGearPaperdollHtml([], { isLiveEditable: true });
+  assert.ok(livePdHtml.includes('data-live-slot="Weapon 1"'));
+  assert.ok(livePdHtml.includes('data-live-slot="Ring 1"'));
+
+  const deathCardHtml = renderDeathCardHtml(
+    {
+      id: 'd-auto-1',
+      timestamp_utc: '2026-12-19T12:00:00Z',
+      damage_type: 'unknown',
+      kind: 'hit',
+      milestone: 'act1',
+      auto_logged: true,
+      source: 'Clearfell (Lv 9)',
+      baseline_source: 'live',
+      baseline_level: 9,
+      area_mods: ['Extra Cold'],
+      notes: 'stood in slam',
+    },
+    { hasUpdateCallback: true, hasLiveSpec: true, editingDeathId: 'd-auto-1' }
+  );
+  assert.ok(deathCardHtml.includes('vs Live Lv 9'));
+  assert.ok(deathCardHtml.includes('data-toggle-death-edit="d-auto-1"'));
+  assert.ok(deathCardHtml.includes('data-death-edit-form="d-auto-1"'));
+
+  const lootTableHtml = renderLootHistoryTableHtml(
+    [
+      {
+        id: 'loot-0001',
+        verdict: 'upgrade',
+        item_name: 'Iron Ring',
+        slot: 'Ring 1',
+        dps_delta_pct: 4.5,
+        raw_text: 'Item Class: Rings\nRarity: Magic\nIron Ring',
+        baseline_source: 'live',
+        baseline_level: 9,
+      },
+    ],
+    { allLootCount: 1, msLabel: 'Act 1', hasLiveSpec: true, canEquip: true }
+  );
+  assert.ok(lootTableHtml.includes('vs Live Lv 9'));
+  assert.ok(lootTableHtml.includes('data-equip-loot-id="loot-0001"'));
+
+  const liveCalls = [];
+  const liveApi = createApiClient({
+    mode: 'live',
+    fetchFn: async (url, opts) => {
+      liveCalls.push({ url, method: opts.method, body: opts.body ? JSON.parse(opts.body) : null });
+      return { ok: true, status: 200, text: async () => '{}' };
+    },
+  });
+  await liveApi.initLiveSpec('ranger', { mode: 'fresh', milestone: 'act1' });
+  await liveApi.equipLiveItem('ranger', { raw_text: 'Item Class: Rings\nRarity: Normal\nIron Ring' });
+  await liveApi.saveLiveTree('ranger', { toggle_node: { node_id: 1001, allocated: true } });
+  await liveApi.updateLiveSkills('ranger', { action: 'add_group', gem_id: 'Lightning Arrow' });
+  assert.deepEqual(
+    liveCalls.map((c) => `${c.method} ${c.url}`),
+    [
+      'POST /api/characters/ranger/live/init',
+      'POST /api/characters/ranger/live/equip',
+      'POST /api/characters/ranger/live/tree',
+      'POST /api/characters/ranger/live/skills',
+    ]
+  );
+
+  const overlays = [];
+  const listeners = new Map();
+  const fakePanel = {
+    hidden: false,
+    innerHTML: '',
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => listeners.set(ev, fn),
+  };
+  const progCtrl = createTreeProgressionController({
+    panelMount: fakePanel,
+    onOverlayChange: (ov) => overlays.push(ov),
+  });
+  progCtrl.update(
+    {
+      character: { slug: 'ranger', current_level: 9, current_milestone: 'act1' },
+      milestone: 'act1',
+      tree_progression: {
+        current_milestone: 'act1',
+        current_level: 9,
+        has_live_spec: false,
+        total_points: 2,
+        total_ascendancy_points: 0,
+        live_allocated_count: 0,
+        next_step_index: 1,
+        acts: [{ milestone: 'act1', label: 'Act 1', level: 16, is_current: true, start_step_index: 1, end_step_index: 2, points_added: 2, asc_added: 0 }],
+        steps: [
+          { step_index: 1, point_number: 1, node_id: 501, name: 'Node A', kind: 'small', pool: 'set0', action: 'allocate', milestone: 'act1', estimated_level: 2, source_label: 'Lv 2', short_badge: 'L2', cluster_name: 'Start', stats: [], live_done: false },
+          { step_index: 2, point_number: 2, node_id: 502, name: 'Node B', kind: 'small', pool: 'set0', action: 'allocate', milestone: 'act1', estimated_level: 3, source_label: 'Lv 3', short_badge: 'L3', cluster_name: 'Start', stats: [], live_done: false },
+        ],
+      },
+    },
+    null,
+    { renderPanel: false, emit: true }
+  );
+  assert.equal(progCtrl.getCanvasOverlay().targetNodeId, 501);
+  const changeFn = listeners.get('change');
+  await changeFn({
+    target: {
+      closest: (sel) => (sel === '[data-tp-check]' ? { dataset: { tpCheck: '501' }, checked: true } : null),
+      matches: () => false,
+    },
+  });
+  assert.equal(progCtrl.getCanvasOverlay().targetNodeId, 502);
+  assert.equal(overlays.at(-1).targetNodeId, 502);
+});
+
+test('Smart Clipboard Intelligence: SSE reducer, all 5 insight card kinds, Item Tester integration, and inspectClipboard API', async () => {
+  const {
+    formatClipboardInsightNotification,
+    mergeClipboardInsight,
+    renderClipboardInsightCardHtml,
+  } = await import('./panels/copilot_insights.js');
+  const { renderItemEvalResultHtml } = await import('./panels/skills_gear_reports.js');
+
+  const waystoneInsight = {
+    id: 'insight-00001',
+    timestamp: '2026-12-19T20:00:00Z',
+    slug: 'ranger',
+    milestone: 'endgame',
+    kind: 'waystone',
+    severity: 'danger',
+    headline: 'WAYSTONE DANGER (T15) — 2 dangerous mod(s)',
+    summary: '-11% maximum Player Resistances: Reduces elemental caps.',
+    detail: {
+      kind: 'waystone',
+      verdict: 'danger',
+      danger_count: 2,
+      caution_count: 0,
+      safe_mod_count: 1,
+      compound_warnings: ['Compounding lethality: -Max Res + Elemental Penetration stack multiplicatively.'],
+      flagged_mods: [
+        {
+          mod_line: '-11% maximum Player Resistances',
+          modmap_affix: 'Exposed',
+          category: 'max_res',
+          severity: 'danger',
+          explanation: 'Drops effective Fire/Cold/Lightning cap to 64%.',
+        },
+      ],
+      waystone: {
+        tier: 15,
+        area_level: 79,
+        waystone_drop_chance_pct: 120,
+        item_quantity_pct: 32,
+        item_rarity_pct: 64,
+        pack_size_pct: 18,
+        revives_available: 1,
+        mods: [
+          { normalized: '-11% maximum Player Resistances', affix_name: 'Exposed' },
+          { normalized: '25% increased Monster Life', affix_name: 'Armoured' },
+        ],
+      },
+      defenses: { fire_res: 75, fire_overcap: 14, cold_overcap: 20, lightning_overcap: 8 },
+    },
+  };
+
+  let st = applyCompanionSseEvent({ ...createDefaultCompanionState(), last_error: 'stale err' }, 'clipboard_insight', waystoneInsight);
+  assert.equal(st.last_error, null);
+  assert.equal(st.recent_insights.length, 1);
+  assert.equal(st.recent_insights[0].id, 'insight-00001');
+  st = applyCompanionSseEvent(st, 'clipboard_insight', waystoneInsight);
+  assert.equal(st.recent_insights.length, 1);
+
+  const toast = formatClipboardInsightNotification(waystoneInsight);
+  assert.equal(toast.tone, 'bad');
+  assert.ok(toast.message.includes('WAYSTONE DANGER (T15)'));
+
+  const wsHtml = renderClipboardInsightCardHtml(waystoneInsight);
+  assert.ok(wsHtml.includes('<article class="insight-card insight-sev-danger"'));
+  assert.ok(wsHtml.includes('Compounding lethality'));
+  assert.ok(wsHtml.includes('Safe / Unflagged Modifiers (1)'));
+  assert.ok(wsHtml.includes('14/20/8%'));
+
+  const tabletHtml = renderClipboardInsightCardHtml({
+    id: 'insight-00002',
+    kind: 'precursor_tablet',
+    severity: 'info',
+    headline: 'TABLET — Breach: Breach Precursor Tablet · 6 uses',
+    summary: '6 Maps in Range contain a Breach',
+    detail: {
+      kind: 'precursor_tablet',
+      tablet_type: 'Breach',
+      rarity: 'Magic',
+      uses_remaining: 6,
+      maps_in_range: 6,
+      implicit_mods: ['6 Maps in Range contain a Breach'],
+      explicit_mods: ['14% increased Quantity of Items found in your Maps'],
+    },
+  });
+  assert.ok(tabletHtml.includes('Breach'));
+  assert.ok(tabletHtml.includes('[implicit] 6 Maps in Range contain a Breach'));
+
+  const gemHtml = renderClipboardInsightCardHtml({
+    id: 'insight-00003',
+    kind: 'gem',
+    severity: 'good',
+    headline: 'GEM UPGRADE — Spark Lv 18 (20% Q)',
+    summary: 'Upgrades live Spark Lv 15 (0% Q) in Group #1.',
+    detail: {
+      kind: 'gem',
+      status: 'upgrade',
+      parsed: { name: 'Spark', gem_kind: 'skill', level: 18, quality: 20, sockets: 4 },
+      planned_matches: [
+        { group_index: 1, group_label: 'Spark', active_name: 'Spark', planned_level: 20, planned_quality: 20, in_live: true, live_level: 15, live_quality: 0 },
+      ],
+      support_probe: { group_index: 1, active_name: 'Spark', compatible: true, coverage_verified: true, dps_delta_pct: 11.4, note: '+11.4% Full DPS' },
+    },
+  });
+  assert.ok(gemHtml.includes('PoB2 Support Probe'));
+  assert.ok(gemHtml.includes('Planned Lv 20/20%'));
+
+  const uncutHtml = renderClipboardInsightCardHtml({
+    id: 'insight-00004',
+    kind: 'uncut_gem',
+    severity: 'good',
+    headline: 'UNCUT SUPPORT GEM (T2) — 1 recommendation',
+    summary: 'Cut Considered Casting (T2) for Group #1 Spark.',
+    detail: {
+      kind: 'uncut_gem',
+      has_live_spec: true,
+      parsed: { name: 'Uncut Support Gem', gem_kind: 'support', level_or_tier: 2 },
+      recommendations: [
+        { priority: 1, action: 'cut_new', gem_name: 'Considered Casting', attr: 'Int', gem_tier: 2, group_index: 1, group_label: 'Spark', reason: 'Planned in Group #1' },
+      ],
+      already_satisfied: ['Arcane Tempo'],
+      future_unlocks: ['Spell Echo (T3)'],
+    },
+  });
+  assert.ok(uncutHtml.includes('role="region" aria-labelledby='));
+  assert.ok(uncutHtml.includes('<th scope="col">Gem</th>'));
+  assert.ok(uncutHtml.includes('Considered Casting'));
+  assert.ok(uncutHtml.includes('Higher-Tier Planned Unlocks (1)'));
+
+  const runeInsight = {
+    id: 'insight-00005',
+    kind: 'socketable',
+    severity: 'good',
+    headline: 'RUNE — Iron Rune · Best: Weapon 1 (+6.4% DPS)',
+    summary: 'Simulated across 2 eligible slots on WS 1.',
+    detail: {
+      kind: 'socketable',
+      weapon_set: 1,
+      best_slot: 'Weapon 1',
+      parsed: { name: 'Iron Rune' },
+      db_rune: { mod_type: 'Rune' },
+      slot_simulations: [
+        {
+          slot: 'Weapon 1',
+          item_name: 'Dusk Bow',
+          socket_mode: 'fill_open',
+          applied_lines: ['20% increased Physical Damage'],
+          dps_delta: { delta: 420, pct: 6.4 },
+          ehp_delta: { delta: 0, pct: 0 },
+          phys_max_hit_delta: { delta: 0, pct: 0 },
+          fire_res_delta: 0,
+          cold_res_delta: 0,
+          lightning_res_delta: 0,
+          chaos_res_delta: 0,
+          spirit_delta: 0,
+        },
+      ],
+      warnings: [],
+    },
+  };
+  const runeHtml = renderClipboardInsightCardHtml(runeInsight);
+  assert.ok(runeHtml.includes('BEST'));
+  assert.ok(runeHtml.includes('Dusk Bow'));
+  assert.ok(runeHtml.includes('+6.4%'));
+
+  const testerInsightHtml = renderItemEvalResultHtml({ result_kind: 'insight', insight: runeInsight });
+  assert.ok(testerInsightHtml.includes('data-insight-kind="socketable"'));
+  assert.ok(!testerInsightHtml.includes('data-action="equip-eval-item"'));
+
+  assert.equal(mergeClipboardInsight([waystoneInsight], runeInsight, 2).length, 2);
+
+  const cpBox = { innerHTML: '', hidden: false, querySelector: () => null, querySelectorAll: () => [] };
+  const cp = mountCopilotPanel(cpBox, { isOffline: false });
+  cp.update({ character: { slug: 'ranger' }, milestone: 'endgame', loot_evals: [], deaths: [] });
+  cp.addClipboardInsight(waystoneInsight);
+  assert.ok(cpBox.innerHTML.includes('Clipboard Intelligence (1)'));
+  assert.ok(cpBox.innerHTML.includes('WAYSTONE DANGER (T15)'));
+  assert.ok(cpBox.innerHTML.includes('data-clipboard-inspect-form'));
+
+  const calls = [];
+  const liveApi = createApiClient({
+    mode: 'live',
+    fetchFn: async (url, opts) => {
+      calls.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ result_kind: 'insight', insight: runeInsight }) };
+    },
+  });
+  const inspectRes = await liveApi.inspectClipboard('ranger', { raw_text: 'Item Class: Socketable\nRarity: Currency\nIron Rune\n--------\nMartial Weapons: 20% increased Physical Damage' });
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, '/api/characters/ranger/clipboard-inspect');
+  assert.equal(inspectRes.result_kind, 'insight');
+
+  const offlineApi = createApiClient({ mode: 'offline', bootstrap: {} });
+  await assert.rejects(() => offlineApi.inspectClipboard('ranger', { raw_text: 'test' }), { code: 'OFFLINE_READ_ONLY' });
 });

@@ -15,6 +15,7 @@ mod tables;
 mod tests;
 mod types;
 mod util;
+mod world_areas;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -181,6 +182,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
             inserter.insert_quest_rewards(&dump.quest_rewards)?;
             inserter.insert_config_options(&dump.config_options)?;
             inserter.insert_inventory_slots(&dump.inventory_slots)?;
+            inserter.insert_world_areas(&dump.world_areas)?;
             mods_by_category
         };
 
@@ -240,6 +242,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
     let quest_rewards_count = entities_by_kind.get("quest_reward").copied().unwrap_or(0);
     let config_options_count = entities_by_kind.get("config_option").copied().unwrap_or(0);
     let inventory_slots_count = entities_by_kind.get("inventory_slot").copied().unwrap_or(0);
+    let world_areas_count = entities_by_kind.get("world_area").copied().unwrap_or(0);
 
     Ok(IngestReport {
         db_path: db_path.display().to_string(),
@@ -280,6 +283,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
             quest_rewards: quest_rewards_count,
             config_options: config_options_count,
             inventory_slots: inventory_slots_count,
+            world_areas: world_areas_count,
             coverage_total,
             coverage_by_status,
             coverage_by_kind,

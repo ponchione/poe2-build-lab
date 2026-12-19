@@ -20,6 +20,7 @@ use super::api::{
     resolve_char_profile_and_spec_path,
 };
 use super::companion::{CompanionZone, PendingDeath};
+use super::companion_hud::build_death_hud_toast;
 use super::companion_progress::report_unmatched_character;
 
 /// Format a human-readable death source label from the current `Client.txt` zone.
@@ -155,6 +156,11 @@ pub fn handle_companion_player_slain(state: &AppState, timestamp: String, charac
     let death_id = logged_entry
         .as_ref()
         .and_then(|e| e.id.clone().or_else(|| Some(e.timestamp_utc.clone())));
+    if let Some(ref did) = death_id {
+        state
+            .companion
+            .arm_death_screenshot_watch(matched.slug.clone(), did.clone(), None);
+    }
     let pending = PendingDeath {
         timestamp,
         character_name,
@@ -165,6 +171,11 @@ pub fn handle_companion_player_slain(state: &AppState, timestamp: String, charac
         death_id,
     };
     state.companion.set_pending_death(pending.clone());
+    state.companion.dispatch_hud_toast(build_death_hud_toast(
+        &pending.character_name,
+        zone.as_ref(),
+        logged_entry.as_ref(),
+    ));
     state.companion.broadcast_json(
         "player_slain",
         &json!({
@@ -226,6 +237,7 @@ fn patch_death_log_sync(
             let trimmed = n.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         }),
+        screenshot_file: None,
     };
 
     let log_path = default_death_log_path(&state.paths, &clean_slug)?;

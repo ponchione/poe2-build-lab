@@ -22,6 +22,8 @@ pub(super) struct LuaGamedataDump {
     pub(super) quest_rewards: Vec<LuaQuestRewardEntry>,
     pub(super) config_options: Vec<LuaConfigOptionEntry>,
     pub(super) inventory_slots: Vec<LuaInventorySlotEntry>,
+    #[serde(default)]
+    pub(super) world_areas: Vec<LuaWorldAreaEntry>,
     pub(super) tree: LuaTreeDump,
 }
 
@@ -308,6 +310,24 @@ pub(super) struct LuaInventorySlotEntry {
     pub(super) slot_name: String,
     pub(super) id: String,
     pub(super) slot_x: u32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct LuaWorldAreaEntry {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) display_name: String,
+    pub(super) act: u8,
+    pub(super) level: u8,
+    pub(super) is_map: bool,
+    pub(super) is_hideout: bool,
+    pub(super) is_town: bool,
+    pub(super) category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) description: Option<String>,
+    pub(super) tags: Vec<String>,
+    pub(super) boss_varieties: Vec<String>,
 }
 
 fn json_str<'a>(map: &'a JsonMap<String, JsonValue>, key: &str) -> Option<&'a str> {

@@ -11,6 +11,7 @@ import {
   saveGearViewMode,
 } from './gear_paperdoll.js';
 import { wirePaperdollTooltips } from './item_tooltip.js';
+import { bindLiveSkillsAndGearControls } from './live_skills_controls.js';
 import {
   loadSavedRoadmapChecks,
   renderSkillRoadmapHtml,
@@ -18,7 +19,7 @@ import {
   saveRoadmapChecks,
 } from './skill_roadmap.js';
 import {
-  renderItemEvalResultHtml,
+  renderItemTesterDrawerHtml,
   renderSensitivityReportHtml,
   renderSupportReportHtml,
 } from './skills_gear_reports.js';
@@ -70,6 +71,12 @@ export function mountSkillsGearPanel(container, {
   onRankSupports,
   onRunSensitivity,
   onEvalItem,
+  onEquipLive,
+  onOpenSlotDialog,
+  onStartLiveClick,
+  onStartScanGear,
+  onToggleLiveSkillStep,
+  onUpdateLiveSkills,
 } = {}) {
   const instanceId = ++skillsPanelInstanceSeq;
   const supportsHas = Boolean(
@@ -78,23 +85,11 @@ export function mountSkillsGearPanel(container, {
       : true
   );
 
-  let currentOverview = null;
-  let supportReport = null;
-  let sensitivityReport = null;
-  let itemEvalResult = null;
-  let loadingAction = null;
-  let actionError = null;
-  let selectedGroupIndex = 1;
-  let selectedStatSet = null;
-  let selectedReplaceGemIndex = null;
-  let itemDraftText = '';
-  let itemDraftSlot = '';
-  let itemTesterOpen = false;
-  let hideCheckedSteps = false;
-  let showAllRoadmapActs = false;
-  let roadmapOverrides = {};
-  let gearViewMode = loadSavedGearViewMode();
-  let gearWeaponSet = 1;
+  let currentOverview = null, supportReport = null, sensitivityReport = null, itemEvalResult = null;
+  let loadingAction = null, actionError = null, selectedGroupIndex = 1, selectedStatSet = null;
+  let selectedReplaceGemIndex = null, itemDraftText = '', itemDraftSlot = '', itemTesterOpen = false;
+  let hideCheckedSteps = false, showAllRoadmapActs = false, roadmapOverrides = {};
+  let gearViewMode = loadSavedGearViewMode(), gearWeaponSet = 1;
 
   onGameAssetsReady(() => {
     if (currentOverview && !container?.hidden) render();
@@ -139,12 +134,23 @@ export function mountSkillsGearPanel(container, {
       gearWeaponSet = 1;
     }
 
-    const gearHtml = items.length
-      ? gearViewMode === 'cards'
+    const isLiveView = currentOverview.spec_source === 'live';
+    const isLiveEditable = isLiveView && !isOffline;
+    const hasLiveSpec = Boolean(
+      currentOverview.skill_roadmap?.has_live_spec ||
+        currentOverview.tree_progression?.has_live_spec ||
+        currentOverview.live_tree_diff ||
+        isLiveView
+    );
+    const showPaperdoll = items.length > 0 || isLiveEditable;
+
+    const gearHtml = showPaperdoll
+      ? gearViewMode === 'cards' && items.length > 0
         ? renderGearCardsHtml(items, {
             runesBySlotRaw: runesBySlot,
             jewelsByKey,
             itemIssuesBySlot,
+            isLiveEditable,
             extractLines: extractGearCardModLines,
           })
         : renderGearPaperdollHtml(items, {
@@ -153,6 +159,7 @@ export function mountSkillsGearPanel(container, {
             runesBySlotRaw: runesBySlot,
             jewelsByKey,
             itemIssuesBySlot,
+            isLiveEditable,
           })
       : `<div class="panel-muted">No equipped items in spec (evaluated against starter-gear templates).</div>`;
 
@@ -172,12 +179,11 @@ export function mountSkillsGearPanel(container, {
         </div>`
       : '';
 
-    const slotOptions = [
-      'Weapon 1', 'Weapon 2', 'Weapon 1 Swap', 'Weapon 2 Swap', 'Weapon 1 Set 3', 'Weapon 2 Set 3',
-      'Helmet', 'Body Armour', 'Gloves', 'Boots', 'Amulet', 'Ring 1', 'Ring 2', 'Ring 3', 'Belt',
-      'Flask 1', 'Flask 2', 'Charm 1', 'Charm 2', 'Charm 3', "Prospero's Coin 1", "Prospero's Coin 2",
-      ...Object.keys(currentOverview.tree_state?.jewels || {}).map((nid) => `Jewel ${nid}`),
-    ];
+    const liveGearPromptHtml = !isOffline && !hasLiveSpec
+      ? `<div class="live-callout-banner"><span>No Live sheet yet — loot checks compare against Planned target gear.</span><button type="button" class="btn btn-xs btn-gold" data-action="start-live">Start Live Tracking</button></div>`
+      : isLiveEditable
+        ? `<div class="live-slot-hint muted small-code">Click any slot to paste/equip, test, or unequip — or use Scan Gear to Ctrl+C items straight from PoE 2.</div>`
+        : '';
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
     const drawerOpen = itemTesterOpen || loadingAction === 'item' || Boolean(itemEvalResult);
@@ -192,39 +198,20 @@ export function mountSkillsGearPanel(container, {
         ${renderSkillRoadmapHtml(roadmap, {
           instanceId, overrides: roadmapOverrides, hideDone: hideCheckedSteps,
           showAllActs: showAllRoadmapActs, activeMilestone: activeMs, specSkills: currentOverview.spec?.skills,
-          selectedGroupIndex, selectedStatSet, selectedReplaceGemIndex, isOffline, loadingAction, supportsHas,
+          selectedGroupIndex, selectedStatSet, selectedReplaceGemIndex, isOffline, isLiveView, loadingAction, supportsHas,
         })}
         ${renderSupportReportHtml(supportReport, currentOverview, { instanceId })}
-
-        <details class="card drawer-card" data-item-tester-drawer${drawerOpen ? ' open' : ''}>
-          <summary class="drawer-summary">
-            <span class="card-title">Raw PoE 2 Item Tester (Ctrl+C)</span>
-            <span class="muted small-code">${itemEvalResult ? 'Result ready' : `Test vs ${escapeHtml(msLabel)}`}</span>
-          </summary>
-          <div class="drawer-body">
-            <form class="item-eval-form" data-item-eval-form>
-              <textarea class="textarea mono" rows="6" name="raw_text" placeholder="Paste raw PoE 2 Ctrl+C item text here (Item Class: ... / Rarity: ...)" ${isOffline ? 'disabled' : ''}>${escapeHtml(itemDraftText)}</textarea>
-              <div class="form-row-between">
-                <label class="inline-field">
-                  <span>Override Slot</span>
-                  <select class="select select-sm" name="slot" ${isOffline ? 'disabled' : ''}>
-                    <option value="">Auto-detect from Item Class</option>
-                    ${slotOptions.map((s) => `<option value="${escapeHtml(s)}" ${itemDraftSlot === s ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('')}
-                  </select>
-                </label>
-                <button type="submit" class="btn btn-sm btn-gold" ${disabledAttr} ${loadingAction === 'item' ? 'disabled' : ''}>
-                  ${loadingAction === 'item' ? 'Evaluating...' : `Evaluate vs ${escapeHtml(msLabel)}`}
-                </button>
-              </div>
-            </form>
-            ${renderItemEvalResultHtml(itemEvalResult, { itemDraftText, itemDraftSlot })}
-          </div>
-        </details>
+        ${renderItemTesterDrawerHtml({
+          drawerOpen, isLiveView, msLabel, isOffline, disabledAttr, loadingAction,
+          itemDraftText, itemDraftSlot, itemEvalResult, hasLiveSpec,
+          jewelNodeIds: Object.keys(currentOverview.tree_state?.jewels || {}),
+        })}
 
         <div class="card">
           <div class="card-header-row gear-head-row">
             <div class="inline-join"><h2 class="card-title">Equipped Gear (${items.length})</h2><span class="badge badge-${srcBadge.tone}">${escapeHtml(msLabel)} · ${escapeHtml(srcBadge.label)}</span></div>
             <div class="inline-join">
+              ${!isOffline && isLiveView ? `<button type="button" class="btn btn-sm btn-gold" data-action="scan-gear">Scan Gear</button>` : ''}
               ${wsToggleHtml}
               ${viewToggleHtml}
               <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${loadingAction === 'sensitivity' ? 'disabled' : ''}>
@@ -232,6 +219,7 @@ export function mountSkillsGearPanel(container, {
               </button>
             </div>
           </div>
+          ${liveGearPromptHtml}
           ${renderSensitivityReportHtml(sensitivityReport, currentOverview)}
           ${gearHtml}
         </div>
@@ -279,20 +267,58 @@ export function mountSkillsGearPanel(container, {
     });
 
     container.querySelectorAll('[data-roadmap-check]').forEach((cb) => {
-      cb.addEventListener('change', () => {
+      cb.addEventListener('change', async () => {
         const stepId = cb.dataset.roadmapCheck;
         if (!stepId) return;
-        roadmapOverrides[stepId] = Boolean(cb.checked);
+        const checked = Boolean(cb.checked);
+        if (hasLiveSpec && !isOffline && onToggleLiveSkillStep) {
+          cb.disabled = true;
+          actionError = null;
+          try {
+            await onToggleLiveSkillStep(stepId, checked);
+          } catch (err) {
+            cb.checked = !checked;
+            actionError = err?.message || 'Failed to sync skill roadmap step to live.toml';
+            render();
+          } finally {
+            cb.disabled = false;
+          }
+          return;
+        }
+        roadmapOverrides[stepId] = checked;
         const slug = currentOverview?.character?.slug;
         if (slug) saveRoadmapChecks(slug, roadmapOverrides);
-        if (hideCheckedSteps && cb.checked) {
+        if (hideCheckedSteps && checked) {
           render();
           const nextCb = container.querySelector('[data-roadmap-check]') || container.querySelector('[data-roadmap-hide-done]');
           nextCb?.focus?.();
         } else if (!supportsHas) {
-          cb.closest('[data-roadmap-step-row]')?.classList.toggle('is-checked', Boolean(cb.checked));
+          cb.closest('[data-roadmap-step-row]')?.classList.toggle('is-checked', checked);
         }
       });
+    });
+
+    bindLiveSkillsAndGearControls(container, {
+      isOffline,
+      isLiveEditable,
+      items,
+      jewelsByKey,
+      onUpdateLiveSkills,
+      onStartLiveClick,
+      onStartScanGear,
+      onEquipLive,
+      onOpenSlotDialog,
+      getEvalEquipPayload: () =>
+        itemDraftText.trim()
+          ? {
+              raw_text: itemDraftText,
+              slot: itemEvalResult?.report?.resolved_slot || itemDraftSlot || undefined,
+              unequip: false,
+            }
+          : null,
+      setBusyAction: (next) => { loadingAction = next; },
+      setError: (err) => { actionError = err; },
+      rerender: render,
     });
 
     const groupSelect = container.querySelector('[data-support-group-select]');
@@ -382,18 +408,35 @@ export function mountSkillsGearPanel(container, {
   return {
     update(overview) {
       const prevSlug = currentOverview?.character?.slug || null;
+      const prevKey = currentOverview
+        ? `${prevSlug || ''}|${currentOverview.spec_source || ''}|${currentOverview.milestone || ''}`
+        : '';
       const nextSlug = overview?.character?.slug || null;
+      const nextKey = overview
+        ? `${nextSlug || ''}|${overview.spec_source || ''}|${overview.milestone || ''}`
+        : '';
       currentOverview = overview;
-      supportReport = null;
-      sensitivityReport = null;
-      itemEvalResult = null;
-      actionError = null;
+      if (prevKey !== nextKey) {
+        supportReport = null;
+        sensitivityReport = null;
+        itemEvalResult = null;
+        actionError = null;
+      }
       if (prevSlug !== nextSlug) {
         itemTesterOpen = false;
         selectedGroupIndex = 1;
         roadmapOverrides = nextSlug ? loadSavedRoadmapChecks(nextSlug) : {};
       }
       render();
+    },
+    prefillItemTester({ slot = '', rawText = '' } = {}) {
+      itemDraftSlot = String(slot || '');
+      if (rawText) itemDraftText = String(rawText);
+      itemTesterOpen = true;
+      render();
+      const ta = container.querySelector('[data-item-eval-form] textarea[name="raw_text"]');
+      ta?.scrollIntoView?.({ block: 'nearest' });
+      ta?.focus?.();
     },
   };
 }

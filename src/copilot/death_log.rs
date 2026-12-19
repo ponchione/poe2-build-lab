@@ -5,6 +5,7 @@ use std::str::FromStr;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::character::is_live_spec_path;
 use crate::character::jsonl::{append_jsonl_record, read_jsonl_records};
 use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::guardrails::{MaxHitCheck, Pass4SurvivabilityReport, ResistCheck, SurvivabilityFloors};
@@ -15,7 +16,7 @@ pub use super::death_eval::{
     DeathLogResources, PreparedDeathLog, prepare_death_log, prepare_death_log_with_resources,
 };
 use super::death_summary::analyze_area_mods;
-pub use super::death_summary::summarize_death_history_from_path;
+pub use super::death_summary::{parse_area_mods, summarize_death_history_from_path};
 use super::death_update::next_death_entry_id;
 pub use super::death_update::{
     UpdateDeathEntryPatch, record_auto_death_with_resources, record_death,
@@ -171,6 +172,10 @@ pub struct DeathLogEntry {
     pub build_input: String,
     pub profile: String,
     pub milestone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_level: Option<u8>,
     pub damage_type: DeathDamageType,
     pub kind: DeathDamageKind,
     pub source: String,
@@ -180,6 +185,8 @@ pub struct DeathLogEntry {
     pub notes: Option<String>,
     #[serde(default)]
     pub auto_logged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_file: Option<String>,
     pub implicated_floors: Vec<ImplicatedFloor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub area_mod_factors: Vec<String>,
@@ -222,40 +229,6 @@ pub struct DeathLogOptions {
     pub log_file: Option<PathBuf>,
     /// Skip live PoB2 Pass 4 evaluation when no cached audit file is present (maps against profile floors only).
     pub no_eval: bool,
-}
-
-/// Normalize raw `--area-mods` CLI entries (supports repeated flags and comma/semicolon-separated strings).
-pub fn parse_area_mods(raw_mods: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in raw_mods {
-        for part in split_area_mod_list(entry) {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
-            }
-        }
-    }
-    out
-}
-
-fn split_area_mod_list(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let mut parts = Vec::new();
-    let mut start = 0;
-    for (idx, &b) in bytes.iter().enumerate() {
-        let is_sep = b == b';'
-            || (b == b','
-                && !(idx > 0
-                    && idx + 1 < bytes.len()
-                    && bytes[idx - 1].is_ascii_digit()
-                    && bytes[idx + 1].is_ascii_digit()));
-        if is_sep {
-            parts.push(&s[start..idx]);
-            start = idx + 1;
-        }
-    }
-    parts.push(&s[start..]);
-    parts
 }
 
 /// Returns the default death-log JSONL path for `slug`: `<workspace>/builds/<slug>/deaths.jsonl`.
@@ -332,6 +305,12 @@ pub(crate) fn finish_death_log_inner(
         pass4_opt.as_ref(),
     );
 
+    let baseline_source = Some(if is_live_spec_path(&build_source) {
+        "live".to_string()
+    } else {
+        "planned".to_string()
+    });
+    let baseline_level = Some(spec.character.level);
     let entry = DeathLogEntry {
         schema_version: DEATH_LOG_SCHEMA_VERSION,
         id: Some(next_death_entry_id()),
@@ -340,6 +319,8 @@ pub(crate) fn finish_death_log_inner(
         build_input: build_source,
         profile: effective_profile,
         milestone: effective_milestone,
+        baseline_source,
+        baseline_level,
         damage_type: opts.damage_type,
         kind: opts.kind,
         source: opts.source.trim().to_string(),
@@ -351,6 +332,7 @@ pub(crate) fn finish_death_log_inner(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
         auto_logged,
+        screenshot_file: None,
         implicated_floors,
         area_mod_factors,
         audit_source,

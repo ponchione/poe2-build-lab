@@ -147,7 +147,7 @@ impl OverlayFile {
 fn is_single_scope_overlay_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "gem" | "support" | "skill" | "unique" | "base" | "inventory_slot"
+        "gem" | "support" | "skill" | "unique" | "base" | "inventory_slot" | "world_area"
     )
 }
 

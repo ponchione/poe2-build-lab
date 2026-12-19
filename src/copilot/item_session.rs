@@ -158,6 +158,10 @@ impl ItemEvalSession {
         self.keys = Some(keys);
     }
 
+    pub fn invalidate_cached_build(&mut self) {
+        self.cached_build = None;
+    }
+
     #[cfg(test)]
     pub(super) fn cached_xml_hash(&self) -> Option<u64> {
         self.cached_build
@@ -322,7 +326,7 @@ fn collect_tracked_files(
                 if let Some(s) = stem.filter(|s| !s.is_empty()) {
                     track_prefix(s);
                 }
-                if stem != Some("spec") {
+                if stem != Some("spec") && stem != Some("live") {
                     track_prefix("spec");
                 }
             }

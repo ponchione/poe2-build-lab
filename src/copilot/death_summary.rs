@@ -7,6 +7,40 @@ use serde::Deserialize;
 
 use super::death_log::{DeathDamageKind, DeathDamageType, DeathHistorySummary, FloorRelevance};
 
+/// Normalize raw `--area-mods` CLI entries (supports repeated flags and comma/semicolon-separated strings).
+pub fn parse_area_mods(raw_mods: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in raw_mods {
+        for part in split_area_mod_list(entry) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn split_area_mod_list(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_sep = b == b';'
+            || (b == b','
+                && !(idx > 0
+                    && idx + 1 < bytes.len()
+                    && bytes[idx - 1].is_ascii_digit()
+                    && bytes[idx + 1].is_ascii_digit()));
+        if is_sep {
+            parts.push(&s[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
 pub(crate) struct AreaModAnalysis {
     pub(crate) resist_pressure: bool,
     pub(crate) recovery_pressure: bool,

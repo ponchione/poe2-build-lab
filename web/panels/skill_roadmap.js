@@ -1,6 +1,7 @@
 import { escapeHtml } from '../core.js';
 import { renderGemIconHtml } from '../game_assets.js';
 import { MILESTONE_LABELS, getMilestoneMeta } from '../milestones.js';
+import { renderActiveActSkillsHtml } from './live_skills_controls.js';
 import { renderSupportRankToolbarHtml } from './skills_gear_reports.js';
 
 const ROADMAP_STORAGE_PREFIX = 'poe2lab.roadmapChecks.';
@@ -53,8 +54,9 @@ export function saveRoadmapChecks(slug, overrides, storage = globalThis.window?.
   } catch {}
 }
 
-export function isRoadmapStepChecked(step, overrides = {}) {
+export function isRoadmapStepChecked(step, overrides = {}, hasLiveSpec = false) {
   if (!step) return false;
+  if (hasLiveSpec) return Boolean(step.live_done);
   if (overrides && Object.hasOwn(overrides, step.id)) {
     return Boolean(overrides[step.id]);
   }
@@ -175,59 +177,6 @@ function normalizeActiveGroups(activeGroups, specSkills) {
     .filter(Boolean);
 }
 
-function renderActiveActSkillsHtml(groups, msLabel) {
-  if (!groups.length) return '';
-  const cards = groups
-    .map((grp) => {
-      const sets = Array.isArray(grp.sets) && grp.sets.length ? grp.sets : [1];
-      const wsTag = sets.length < 3 ? `WS ${sets.join('+')}` : '';
-      const activeIconHtml = renderGemIconHtml(
-        { id: grp.active_id, name: grp.active_name },
-        { isSupport: false, attr: grp.attr, size: 'lg' }
-      );
-      const supports = Array.isArray(grp.supports) ? grp.supports : [];
-      const supChainHtml = supports.length
-        ? `<div class="active-skill-chain">${supports
-            .map(
-              (s) => `
-          <span class="active-sup-chip" title="${escapeHtml(`${s.name}${s.level ? ` L${s.level}` : ''}`)}">
-            ${renderGemIconHtml({ id: s.id, name: s.name }, { isSupport: true, attr: s.attr, size: 'xs' })}
-            <span class="active-sup-name">${escapeHtml(s.name)}${s.level ? ` <span class="muted mono">L${s.level}</span>` : ''}</span>
-          </span>
-        `
-            )
-            .join('')}</div>`
-        : `<div class="active-skill-links muted small-code">Unlinked</div>`;
-      return `
-      <div class="active-skill-row">
-        <div class="active-skill-main">
-          <div class="active-skill-icon-wrap">
-            ${activeIconHtml}
-            ${grp.active_level ? `<span class="gem-lv-pill mono">L${grp.active_level}</span>` : ''}
-          </div>
-          <div class="active-skill-body">
-            <div class="active-skill-head">
-              <strong>${escapeHtml(grp.active_name)}</strong>
-              <span class="inline-join">
-                ${wsTag ? `<span class="muted small-code mono">${escapeHtml(wsTag)}</span>` : ''}
-                ${grp.full_dps ? `<span class="badge badge-gold">Main</span>` : ''}
-              </span>
-            </div>
-            ${supChainHtml}
-          </div>
-        </div>
-      </div>
-    `;
-    })
-    .join('');
-  return `
-    <div class="active-skills-section" data-active-act-skills>
-      <div class="active-skills-title">Active Setup in ${escapeHtml(msLabel)} (${groups.length} ${groups.length === 1 ? 'group' : 'groups'})</div>
-      <div class="active-skills-grid">${cards}</div>
-    </div>
-  `;
-}
-
 function renderStepIconHtml(step) {
   const k = String(step?.kind || '').toLowerCase();
   const isSupStep =
@@ -272,10 +221,12 @@ export function renderSkillRoadmapHtml(
     selectedStatSet = null,
     selectedReplaceGemIndex = null,
     isOffline = false,
+    isLiveView = false,
     loadingAction = null,
     supportsHas = true,
   } = {}
 ) {
+  const hasLiveSpec = Boolean(roadmap?.has_live_spec);
   const rawRankOrder = Array.isArray(roadmap?.rank_order) ? roadmap.rank_order : [];
   const jewellerOrder = Array.isArray(roadmap?.jeweller_order) ? roadmap.jeweller_order : [];
   const qualityOrder = Array.isArray(roadmap?.quality_order) ? roadmap.quality_order : [];
@@ -311,7 +262,11 @@ export function renderSkillRoadmapHtml(
   const hideCheckId = `roadmap-hide-${instanceId}`;
   const allActsCheckId = `roadmap-all-acts-${instanceId}`;
   const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
-  const activeSkillsHtml = !showAllActs ? renderActiveActSkillsHtml(activeGroups, msLabel) : '';
+  const isLiveEditable = isLiveView && !isOffline;
+  const activeSkillsHtml =
+    !showAllActs || isLiveEditable
+      ? renderActiveActSkillsHtml(activeGroups, msLabel, { isLiveEditable, loadingAction })
+      : '';
 
   const nonParked = rankOrder.filter((r) => !r.park);
   const parked = rankOrder.filter((r) => r.park);
@@ -357,7 +312,7 @@ export function renderSkillRoadmapHtml(
       totalSteps += steps.length;
       const rowsHtml = steps
         .map((step) => {
-          const checked = isRoadmapStepChecked(step, overrides);
+          const checked = isRoadmapStepChecked(step, overrides, hasLiveSpec);
           if (hideDone && checked) return '';
           visibleStepsCount += 1;
           const inputId = `rm-step-${instanceId}-${++stepSeq}`;

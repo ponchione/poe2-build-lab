@@ -14,7 +14,7 @@ pub struct QueryArgs {
     #[arg(required = true, num_args = 1..)]
     pub text: Vec<String>,
 
-    /// Filter by entity kind (gem, support, skill, unique, base, mod, passive, ascendancy, quest_reward, inventory_slot, config_option)
+    /// Filter by entity kind (gem, support, skill, unique, base, mod, passive, ascendancy, quest_reward, inventory_slot, config_option, world_area)
     #[arg(long)]
     pub kind: Option<String>,
 

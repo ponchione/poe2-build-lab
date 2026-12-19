@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
 use crate::character::{CharacterProfile, CharacterSummary};
-use crate::copilot::{DeathLogEntry, ItemEvalReport, LootEvalRecord, LootEvalVerdict};
+use crate::copilot::{
+    DeathLogEntry, ItemEvalReport, LootEvalRecord, LootEvalVerdict, QuestTrackerView,
+};
 use crate::export::ExportWarning;
 use crate::guardrails::{AuditReport, MilestoneVariantSource};
 use crate::pob::OutputScalar;
@@ -90,6 +92,30 @@ pub struct PatchCharacterRequest {
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub milestone: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SynergyQuery {
+    #[serde(default)]
+    pub mechanic: Option<String>,
+    #[serde(default)]
+    pub include_unverified: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub milestone: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,6 +231,8 @@ pub struct OverviewResponse {
     pub audit: Option<AuditReport>,
     pub deaths: Vec<DeathLogEntry>,
     pub loot_evals: Vec<LootEvalRecord>,
+    #[serde(default)]
+    pub quest_tracker: QuestTrackerView,
 }
 
 #[derive(Debug, Deserialize)]
@@ -315,6 +343,7 @@ pub struct SupportsRequest {
     pub stat_set: Option<u32>,
     pub top: Option<usize>,
     pub milestone: Option<String>,
+    pub spec_source: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -322,6 +351,7 @@ pub struct SupportsRequest {
 pub struct SensitivityRequest {
     pub milestone: Option<String>,
     pub weapon_set: Option<u8>,
+    pub spec_source: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

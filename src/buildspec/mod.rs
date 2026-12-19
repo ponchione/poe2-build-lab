@@ -108,11 +108,21 @@ pub fn load_buildspec_input(
         )
         .context("failed to resolve milestone from profiles/milestones.toml")?;
 
+    let is_live_file = !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && Path::new(trimmed)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("live"));
+
     if is_xml_or_code {
         spec.meta.milestone = effective_milestone.clone();
         if milestone.is_some() {
             milestone_context.strip_milestone_owned_config(&mut spec.config);
         }
+    } else if is_live_file {
+        spec.meta.milestone = effective_milestone.clone();
+        milestone_context.strip_milestone_env_config(&mut spec.config);
     }
 
     Ok(LoadedBuildSpec {

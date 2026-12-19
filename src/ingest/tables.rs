@@ -10,9 +10,10 @@ use crate::db::{
 
 use super::lua_dump::{
     LuaBaseEntry, LuaConfigOptionEntry, LuaCoverageLine, LuaGemEntry, LuaInventorySlotEntry,
-    LuaModEntry, LuaQuestRewardEntry, LuaSkillEntry, LuaUniqueEntry,
+    LuaModEntry, LuaQuestRewardEntry, LuaSkillEntry, LuaUniqueEntry, LuaWorldAreaEntry,
 };
 use super::types::IngestTally;
+use super::world_areas::classify_world_area;
 
 pub(super) struct EntityMatCols<'a> {
     pub(super) rank_tier: i64,
@@ -381,6 +382,55 @@ impl<'a, 'b> TableInserter<'a, 'b> {
                     ..Default::default()
                 },
                 s,
+                &[],
+                (&tags_str, &body_str),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn insert_world_areas(&mut self, areas: &[LuaWorldAreaEntry]) -> Result<()> {
+        for a in areas {
+            let (is_hideout, is_town, category) =
+                classify_world_area(&a.id, a.is_map, a.is_hideout);
+            let stored = LuaWorldAreaEntry {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                display_name: a.display_name.clone(),
+                act: a.act,
+                level: a.level,
+                is_map: a.is_map,
+                is_hideout,
+                is_town,
+                category: category.to_string(),
+                description: a.description.clone(),
+                tags: a.tags.clone(),
+                boss_varieties: a.boss_varieties.clone(),
+            };
+            let mut tags: Vec<&str> = vec![category];
+            if is_town {
+                tags.push("town");
+            }
+            if is_hideout {
+                tags.push("hideout");
+            }
+            if a.is_map {
+                tags.push("map");
+            }
+            tags.extend(a.tags.iter().map(String::as_str));
+            let tags_str = format!("act{} {}", a.act, tags.join(" "));
+            let mut body_parts: Vec<&str> = Vec::new();
+            body_parts.extend(a.description.as_deref());
+            body_parts.extend(a.boss_varieties.iter().map(String::as_str));
+            let body_str = body_parts.join("\n");
+            self.record(
+                ("world_area", &a.id, ""),
+                &a.name,
+                EntityMatCols {
+                    rank_tier: 1,
+                    ..Default::default()
+                },
+                &stored,
                 &[],
                 (&tags_str, &body_str),
             )?;

@@ -17,10 +17,10 @@ use poe2lab::buildspec::{
     xml_to_buildspec,
 };
 use poe2lab::copilot::{
-    DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathLogOptions, FloorRelevance,
-    ItemEvalOptions, LootEvalVerdict, classify_item_eval_verdict, evaluate_item_with_supervisor,
-    is_poe2_item_clipboard, parse_area_mods, read_death_entries, read_item_from_file,
-    record_death_with_supervisor, summarize_death_history,
+    ClipboardPayload, DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathLogOptions,
+    FloorRelevance, ItemEvalOptions, LootEvalVerdict, classify_clipboard_payload,
+    classify_item_eval_verdict, evaluate_item_with_supervisor, parse_area_mods, read_death_entries,
+    read_item_from_file, record_death_with_supervisor, summarize_death_history,
 };
 use poe2lab::db::{CoverageOverallStatus, summarize_coverage};
 use poe2lab::guardrails::types::{FindingSeverity, detect_staged_channel_dps_from_eval};
@@ -2060,7 +2060,10 @@ fn real_gameplay_items_fixture_bin_sweep() {
         let (raw_item, source) = read_item_from_file(path)
             .unwrap_or_else(|e| panic!("failed to read fixture {filename}: {e}"));
         assert!(
-            is_poe2_item_clipboard(&raw_item),
+            matches!(
+                classify_clipboard_payload(None, &raw_item),
+                ClipboardPayload::Poe2Item(_)
+            ),
             "fixture {filename} must be recognized as PoE 2 clipboard item text"
         );
 

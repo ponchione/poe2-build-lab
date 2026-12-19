@@ -15,6 +15,7 @@ use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::guardrails::has_sibling_milestone_override;
 use crate::synergy::radar::DEFAULT_LEAGUE;
 
+pub(crate) use super::validate::is_windows_reserved_device_name;
 use super::validate::{
     non_empty_trimmed, normalize_tags, playable_class_names_csv, validate_guardrail_profile,
     validate_level, validate_milestone_name,
@@ -27,18 +28,6 @@ pub const CHARACTER_SCHEMA_VERSION: u32 = 1;
 pub const ACTIVE_CHARACTER_ENV: &str = "POE2LAB_CHAR";
 pub const DEFAULT_ACTIVE_SPEC: &str = "spec.toml";
 pub const DEFAULT_GUARDRAIL_PROFILE: &str = "balanced";
-
-const WINDOWS_RESERVED_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
-    "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
-
-pub(crate) fn is_windows_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
-    WINDOWS_RESERVED_NAMES
-        .iter()
-        .any(|reserved| reserved.eq_ignore_ascii_case(stem))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterProfile {
@@ -64,6 +53,10 @@ pub struct CharacterProfile {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quest_flags: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quest_choices: BTreeMap<String, String>,
     #[serde(default)]
     pub archived: bool,
     pub created_at: String,
@@ -202,7 +195,7 @@ pub fn validate_slug(slug: &str) -> Result<String> {
             "invalid character slug '{slug}': must match [a-z0-9_-]+ (lowercase ASCII letters, digits, '-' or '_')"
         );
     }
-    if WINDOWS_RESERVED_NAMES.contains(&slug) {
+    if is_windows_reserved_device_name(slug) {
         bail!("invalid character slug '{slug}': '{slug}' is a Windows reserved filename");
     }
     Ok(slug.to_string())
@@ -554,6 +547,8 @@ pub fn create_character(
         active_spec: DEFAULT_ACTIVE_SPEC.to_string(),
         tags,
         notes,
+        quest_flags: BTreeMap::new(),
+        quest_choices: BTreeMap::new(),
         archived: false,
         created_at: now.clone(),
         updated_at: now,

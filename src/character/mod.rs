@@ -1,12 +1,25 @@
 pub(crate) mod jsonl;
 pub mod live;
+pub mod live_edit;
+pub mod live_gear;
+pub mod live_skills;
 pub mod matching;
 pub mod snapshot;
 mod snapshot_diff;
 pub mod store;
 mod validate;
 
-pub use live::{LIVE_SPEC, live_spec_path, resolve_live_spec_target};
+pub use live::{LIVE_SPEC, is_live_spec_path, live_spec_path, resolve_live_spec_target};
+pub use live_edit::{
+    LiveInitMode, build_fresh_live_spec, build_from_planned_live_spec,
+    detect_ascendancy_internal_id, live_spec_file_path, load_live_spec,
+    sync_live_spec_profile_fields, write_live_spec_atomic,
+};
+pub use live_gear::{
+    LiveTreeToggleParams, apply_live_equip_mutation, apply_live_tree_toggle,
+    apply_live_unequip_mutation, parse_jewel_slot_node_id, resolve_equip_slot,
+};
+pub use live_skills::{LiveSkillAction, apply_live_skill_action};
 pub use matching::{
     match_character_for_game_event, match_profile_for_game_event, unbound_active_profile,
 };

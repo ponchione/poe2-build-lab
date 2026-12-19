@@ -58,7 +58,7 @@ pub(crate) fn resolve_ui_milestone_spec(
         .milestones
         .get(effective_milestone)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let milestone_context = ms_profile.to_milestone_context();
+    let mut milestone_context = ms_profile.to_milestone_context();
     let spec_path_str = spec_path.display().to_string();
 
     let base_loaded = load_buildspec_input(&spec_path_str, None, Some(paths))
@@ -70,70 +70,59 @@ pub(crate) fn resolve_ui_milestone_spec(
     };
     let is_target_milestone = effective_milestone.eq_ignore_ascii_case(orig_milestone);
 
-    if norm_source == "live" {
+    let (mut final_spec, source) = if norm_source == "live" {
         let mut live_spec = base_spec.clone();
         live_spec.meta.milestone = effective_milestone.to_string();
-        milestone_context.strip_milestone_owned_config(&mut live_spec.config);
-        return Ok(ResolvedUiMilestoneSpec {
-            base_spec,
-            spec: live_spec,
-            milestone: effective_milestone.to_string(),
-            milestone_context,
-            source: MilestoneVariantSource::TargetSpec,
-            input_source: base_loaded.source,
-            input_format: base_loaded.format,
-            is_target_milestone,
-        });
-    }
-
-    let has_override = has_sibling_milestone_override(spec_path, effective_milestone);
-    let orig_pos = canonical_milestone_index(orig_milestone);
-    let req_pos = canonical_milestone_index(effective_milestone);
-    let needs_staging = has_override || matches!((req_pos, orig_pos), (Some(r), Some(o)) if r < o);
-
-    if needs_staging {
-        let guardrail_profile = res
-            .guardrails
-            .get(&profile.guardrail_profile)
+        milestone_context.strip_milestone_env_config(&mut live_spec.config);
+        (live_spec, MilestoneVariantSource::TargetSpec)
+    } else {
+        let has_override = has_sibling_milestone_override(spec_path, effective_milestone);
+        let orig_pos = canonical_milestone_index(orig_milestone);
+        let req_pos = canonical_milestone_index(effective_milestone);
+        let needs_staging =
+            has_override || matches!((req_pos, orig_pos), (Some(r), Some(o)) if r < o);
+        if needs_staging {
+            let guardrail_profile = res
+                .guardrails
+                .get(&profile.guardrail_profile)
+                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+            let db = res.db_pool.checkout()?;
+            let mut staged = derive_milestone_variant_opt_index(
+                &base_spec,
+                Some(spec_path),
+                ms_profile,
+                guardrail_profile,
+                &res.starter_profiles,
+                &res.graph,
+                Some(&res.export_index),
+                &db,
+                false,
+                req_pos.unwrap_or(0),
+            )
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        let db = res.db_pool.checkout()?;
-        let mut staged = derive_milestone_variant_opt_index(
-            &base_spec,
-            Some(spec_path),
-            ms_profile,
-            guardrail_profile,
-            &res.starter_profiles,
-            &res.graph,
-            Some(&res.export_index),
-            &db,
-            false,
-            req_pos.unwrap_or(0),
-        )
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        milestone_context.strip_milestone_owned_config(&mut staged.spec.config);
-        return Ok(ResolvedUiMilestoneSpec {
-            base_spec,
-            spec: staged.spec,
-            milestone: effective_milestone.to_string(),
-            milestone_context,
-            source: staged.source,
-            input_source: base_loaded.source,
-            input_format: base_loaded.format,
-            is_target_milestone,
-        });
-    }
-
-    let mut target_spec = base_spec.clone();
-    target_spec.meta.milestone = effective_milestone.to_string();
-    if !is_target_milestone {
-        milestone_context.strip_milestone_owned_config(&mut target_spec.config);
-    }
+            milestone_context.strip_milestone_owned_config(&mut staged.spec.config);
+            (staged.spec, staged.source)
+        } else {
+            let mut target_spec = base_spec.clone();
+            target_spec.meta.milestone = effective_milestone.to_string();
+            if !is_target_milestone {
+                milestone_context.strip_milestone_owned_config(&mut target_spec.config);
+            }
+            (target_spec, MilestoneVariantSource::TargetSpec)
+        }
+    };
+    res.quest_catalog.apply_character_quest_overrides(
+        &mut final_spec,
+        &mut milestone_context,
+        &profile.quest_flags,
+        &profile.quest_choices,
+    );
     Ok(ResolvedUiMilestoneSpec {
         base_spec,
-        spec: target_spec,
+        spec: final_spec,
         milestone: effective_milestone.to_string(),
         milestone_context,
-        source: MilestoneVariantSource::TargetSpec,
+        source,
         input_source: base_loaded.source,
         input_format: base_loaded.format,
         is_target_milestone,

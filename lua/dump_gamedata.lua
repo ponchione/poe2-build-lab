@@ -15,6 +15,7 @@ end
 local script_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
 local dump_fast = dofile(script_dir .. "dump_gamedata_fast.lua")
 local dump_cov = dofile(script_dir .. "dump_gamedata_coverage.lua")
+local dump_areas = dofile(script_dir .. "dump_gamedata_areas.lua")
 dump_fast.bootstrap_lean_pob2(stderr)
 
 local OBJECT_MT = { __jsontype = "object" }
@@ -1149,20 +1150,6 @@ local function dump_config_options()
 	return out
 end
 
-local function dump_inventory_slots()
-	local out = json_array()
-	local map = data.buildFileInventorySlotMap or {}
-	for _, slot_name in ipairs(sorted_keys(map)) do
-		local entry = map[slot_name]
-		out[#out + 1] = {
-			slot_name = tostring(slot_name),
-			id = tostring(entry.id or ""),
-			slot_x = entry.slot_x or 0,
-		}
-	end
-	return out
-end
-
 local function dump_tree_metadata_and_coverage()
 	local tree = main and main.tree and main.tree[latestTreeVersion]
 	if not tree then
@@ -1258,7 +1245,8 @@ local payload = {
 	mods = dump_mods(),
 	quest_rewards = dump_quest_rewards(),
 	config_options = dump_config_options(),
-	inventory_slots = dump_inventory_slots(),
+	inventory_slots = dump_areas.dump_inventory_slots(data.buildFileInventorySlotMap, sorted_keys, ARRAY_MT),
+	world_areas = dump_areas.dump_world_areas(data.worldAreas, sorted_keys, ARRAY_MT),
 	tree = dump_tree_metadata_and_coverage(),
 }
 

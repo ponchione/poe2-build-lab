@@ -286,8 +286,9 @@ pub(super) fn supports_sync(
     slug: &str,
     body: SupportsRequest,
 ) -> Result<SupportsServiceReport, ApiError> {
-    let (_, profile, spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
+    let spec_src = body.spec_source.as_deref().unwrap_or("planned");
+    let (_, profile, spec_path, norm_source) =
+        resolve_char_profile_and_spec_path(&state.paths, slug, spec_src)?;
     let milestone = body
         .milestone
         .as_deref()
@@ -301,13 +302,18 @@ pub(super) fn supports_sync(
         &res,
         &profile,
         &spec_path,
-        "planned",
+        &norm_source,
         &milestone,
     )?;
     if resolved.spec.skills.is_empty() {
-        return Err(ApiError::BadRequest(
-            "character has no skill groups configured in spec.toml".to_string(),
-        ));
+        return Err(ApiError::BadRequest(format!(
+            "character has no skill groups configured in {}",
+            if norm_source == "live" {
+                "live.toml"
+            } else {
+                "spec.toml"
+            }
+        )));
     }
     let opts = SupportRankOptions {
         milestone: Some(milestone),
@@ -338,8 +344,9 @@ pub(super) fn sensitivity_sync(
     slug: &str,
     body: SensitivityRequest,
 ) -> Result<SensitivityServiceReport, ApiError> {
-    let (_, profile, spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
+    let spec_src = body.spec_source.as_deref().unwrap_or("planned");
+    let (_, profile, spec_path, norm_source) =
+        resolve_char_profile_and_spec_path(&state.paths, slug, spec_src)?;
     let milestone = body
         .milestone
         .as_deref()
@@ -353,7 +360,7 @@ pub(super) fn sensitivity_sync(
         &res,
         &profile,
         &spec_path,
-        "planned",
+        &norm_source,
         &milestone,
     )?;
     let opts = SensitivityOptions {
