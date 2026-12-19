@@ -4,6 +4,11 @@ import {
   formatVerdictBadge,
   isInfiniteValue,
 } from '../core.js';
+import {
+  MILESTONE_LABELS,
+  MILESTONE_SHORT_LABELS,
+  filterRecordsByMilestone,
+} from '../milestones.js';
 
 const DAMAGE_TYPES = ['physical', 'fire', 'cold', 'lightning', 'chaos', 'elemental', 'bleed', 'poison', 'ignite', 'freeze', 'shock', 'electrocute', 'stun', 'mixed', 'unknown'];
 
@@ -78,6 +83,8 @@ export function mountCopilotPanel(container, {
   let highlightedDeathId = null;
   let updatingDeathId = null;
   let tagError = null;
+  let showAllLoot = false;
+  let showAllDeaths = false;
 
   function captureFormDraft() {
     const form = container?.querySelector?.('[data-death-form]');
@@ -155,6 +162,7 @@ export function mountCopilotPanel(container, {
           <div class="death-head-left">
             <span class="badge badge-${isUnknown ? 'warn' : 'bad'}">${escapeHtml(dmg.toUpperCase())}</span>
             <span class="badge badge-neutral">${escapeHtml(kind.toUpperCase())}</span>
+            ${d.milestone ? `<span class="badge badge-info">${escapeHtml(MILESTONE_SHORT_LABELS[d.milestone] || d.milestone)}</span>` : ''}
             ${d.auto_logged ? `<span class="badge badge-accent">AUTO</span>` : ''}
             <strong>${escapeHtml(d.source || 'Unknown Source')}</strong>
           </div>
@@ -191,13 +199,13 @@ export function mountCopilotPanel(container, {
       return;
     }
 
-    const lootEvals = Array.isArray(currentOverview.loot_evals) ? currentOverview.loot_evals : [];
+    const activeMs = currentOverview.milestone || currentOverview.character?.current_milestone || 'endgame';
+    const msLabel = MILESTONE_LABELS[activeMs] || activeMs;
+    const allLootEvals = Array.isArray(currentOverview.loot_evals) ? currentOverview.loot_evals : [];
+    const lootEvals = filterRecordsByMilestone(allLootEvals, activeMs, { includeAll: showAllLoot });
     const deathsRaw = currentOverview.deaths;
-    const deaths = Array.isArray(deathsRaw)
-      ? deathsRaw
-      : Array.isArray(deathsRaw?.entries)
-        ? deathsRaw.entries
-        : [];
+    const allDeaths = Array.isArray(deathsRaw) ? deathsRaw : Array.isArray(deathsRaw?.entries) ? deathsRaw.entries : [];
+    const deaths = filterRecordsByMilestone(allDeaths, activeMs, { includeAll: showAllDeaths });
 
     const lootHtml = lootEvals.length
       ? `
@@ -212,11 +220,12 @@ export function mountCopilotPanel(container, {
                   const badge = formatVerdictBadge(ev.verdict);
                   const unparsedCount = (ev.unparsed_lines || []).length;
                   const warnings = ev.report?.warnings || [];
+                  const msPill = ev.milestone ? ` <span class="badge badge-info">${escapeHtml(MILESTONE_SHORT_LABELS[ev.milestone] || ev.milestone)}</span>` : '';
                   return `
                     <tr>
                       <td><span class="badge badge-${badge.tone}">${badge.text}</span></td>
                       <th scope="row">
-                        <strong>${escapeHtml(ev.item_name || ev.base_type || 'Item')}</strong>
+                        <strong>${escapeHtml(ev.item_name || ev.base_type || 'Item')}</strong>${msPill}
                         ${ev.base_type && ev.item_name !== ev.base_type ? `<div class="muted small-code">${escapeHtml(ev.base_type)}</div>` : ''}
                         ${unparsedCount > 0 ? `<div class="tone-warn small-code">${unparsedCount} unparsed ${unparsedCount === 1 ? 'line' : 'lines'}</div>` : ''}
                         ${warnings.map((w) => `<div class="tone-warn small-code">${escapeHtml(w)}</div>`).join('')}
@@ -233,11 +242,15 @@ export function mountCopilotPanel(container, {
           </table>
         </div>
       `
-      : `<div class="panel-muted">No evaluated drops yet. Copy an item in PoE 2 while Companion is live, or paste one in Skills &amp; Gear.</div>`;
+      : allLootEvals.length > 0
+        ? `<div class="panel-muted">No drops evaluated in ${escapeHtml(msLabel)} (${allLootEvals.length} in other acts). Toggle "All acts" to view history.</div>`
+        : `<div class="panel-muted">No evaluated drops yet. Copy an item in PoE 2 while Companion is live, or paste one in Skills &amp; Gear.</div>`;
 
     const deathsHtml = deaths.length
       ? deaths.map(renderDeathCard).join('')
-      : `<div class="panel-muted">No deaths logged yet. Deaths detected in <code>Client.txt</code> are logged automatically.</div>`;
+      : allDeaths.length > 0
+        ? `<div class="panel-muted">No deaths logged in ${escapeHtml(msLabel)} (${allDeaths.length} in other acts). Toggle "All acts" to view all recaps.</div>`
+        : `<div class="panel-muted">No deaths logged yet. Deaths detected in <code>Client.txt</code> are logged automatically.</div>`;
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
     const prefillInfo = !isOffline ? buildDeathRecapPrefill(pendingDeath) : null;
@@ -260,20 +273,29 @@ export function mountCopilotPanel(container, {
     const valNotes = draftValues?.notes || '';
     const drawerIsOpen = manualDrawerOpen || Boolean(formError) || submitting;
 
+    const lootCountLabel = showAllLoot || lootEvals.length === allLootEvals.length ? `${lootEvals.length}` : `${lootEvals.length} in ${msLabel} · ${allLootEvals.length}`;
+    const deathCountLabel = showAllDeaths || deaths.length === allDeaths.length ? `${deaths.length}` : `${deaths.length} in ${msLabel} · ${allDeaths.length}`;
+
     container.innerHTML = `
       <div class="panel-stack">
         <div class="card">
           <div class="card-header-row">
-            <h2 id="loot-history-heading" class="card-title">Loot Evaluation History (${lootEvals.length})</h2>
-            <span class="muted small-code">Clipboard &amp; Item Tester</span>
+            <h2 id="loot-history-heading" class="card-title">Loot Evaluation History (${escapeHtml(lootCountLabel)})</h2>
+            <div class="inline-join">
+              ${allLootEvals.length > 0 ? `<label class="roadmap-hide-toggle"><input type="checkbox" class="roadmap-check" data-copilot-all-loot ${showAllLoot ? 'checked' : ''} /><span>All acts</span></label>` : ''}
+              <span class="muted small-code">${escapeHtml(msLabel)}</span>
+            </div>
           </div>
           ${lootHtml}
         </div>
 
         <div class="card">
           <div class="card-header-row">
-            <h2 class="card-title">Death Recap Log (${deaths.length})</h2>
-            <span class="muted small-code">Auto-logged via Client.txt</span>
+            <h2 class="card-title">Death Recap Log (${escapeHtml(deathCountLabel)})</h2>
+            <div class="inline-join">
+              ${allDeaths.length > 0 ? `<label class="roadmap-hide-toggle"><input type="checkbox" class="roadmap-check" data-copilot-all-deaths ${showAllDeaths ? 'checked' : ''} /><span>All acts</span></label>` : ''}
+              <span class="muted small-code">${escapeHtml(msLabel)}</span>
+            </div>
           </div>
           ${pendingBannerHtml}
           ${tagError ? `<div class="alert alert-bad" role="alert">${escapeHtml(tagError)}</div>` : ''}
@@ -283,7 +305,7 @@ export function mountCopilotPanel(container, {
         <details class="card drawer-card" data-death-manual-drawer${drawerIsOpen ? ' open' : ''}>
           <summary class="drawer-summary">
             <span class="card-title">Log Death Manually</span>
-            <span class="muted small-code">Boss move / area mods</span>
+            <span class="muted small-code">${escapeHtml(msLabel)} · Boss move / area mods</span>
           </summary>
           <div class="drawer-body">
             ${formError ? `<div class="alert alert-bad" role="alert">${escapeHtml(formError)}</div>` : ''}
@@ -295,12 +317,15 @@ export function mountCopilotPanel(container, {
                 <label class="field field-wide"><span>Area Mods (comma-separated)</span><input type="text" name="area_mods" class="input input-sm" value="${escapeHtml(valMods)}" placeholder="e.g. -12% max res, monsters deal extra chaos" ${isOffline ? 'disabled' : ''} /></label>
                 <label class="field field-wide"><span>Notes</span><input type="text" name="notes" class="input input-sm" value="${escapeHtml(valNotes)}" placeholder="Optional positioning / flask / charm notes" ${isOffline ? 'disabled' : ''} /></label>
               </div>
-              <div class="form-row-end"><button type="submit" class="btn btn-sm btn-primary" ${disabledAttr} ${submitting ? 'disabled' : ''}>${submitting ? 'Logging...' : 'Log Death & Analyze Floors'}</button></div>
+              <div class="form-row-end"><button type="submit" class="btn btn-sm btn-primary" ${disabledAttr} ${submitting ? 'disabled' : ''}>${submitting ? 'Logging...' : `Log Death (${escapeHtml(msLabel)}) & Analyze Floors`}</button></div>
             </form>
           </div>
         </details>
       </div>
     `;
+
+    container.querySelector('[data-copilot-all-loot]')?.addEventListener('change', (e) => { showAllLoot = Boolean(e.target.checked); render(); });
+    container.querySelector('[data-copilot-all-deaths]')?.addEventListener('change', (e) => { showAllDeaths = Boolean(e.target.checked); render(); });
 
     const drawerEl = container.querySelector('[data-death-manual-drawer]');
     drawerEl?.addEventListener('toggle', () => { manualDrawerOpen = drawerEl.open; });

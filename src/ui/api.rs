@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tracing::warn;
 
-use crate::buildspec::{buildspec_to_xml, load_buildspec_input};
+use crate::buildspec::buildspec_to_xml;
 use crate::character::{
     CharacterProfile, CreateCharacterOptions, UpdateCharacterOptions, character_dir,
     create_character, current_utc_iso8601, get_active_character, list_characters_report,
@@ -28,10 +28,10 @@ use crate::copilot::{
 };
 use crate::db::{IndexDb, QueryOptions, QueryResponse, default_db_path, skilltree_data_path};
 use crate::eval::UpstreamPins;
-use crate::export::{ExportIndex, ExportOptions, ExportResources, run_export_with_resources};
+use crate::export::ExportIndex;
 use crate::guardrails::{
     GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
-    has_sibling_milestone_override, primary_skill_group_for_ws,
+    primary_skill_group_for_ws,
 };
 use crate::logging::LogStore;
 use crate::optimizer::{
@@ -39,11 +39,13 @@ use crate::optimizer::{
     sensitivity_with_supervisor, supports_with_supervisor,
 };
 use crate::pob::{DeltaNodeAdd, DeltaOverride, DeltaRequestOptions, PobSupervisor, WorkerError};
-use crate::synergy::{SynergyOptions, SynergyReport, query_synergies};
+use crate::synergy::{SynergyOptions, SynergyReport, query_synergies_with_act_filter};
 use crate::tree::{PassiveGraph, validate_tree_inferred};
 
 #[path = "api_cache.rs"]
 mod api_cache;
+#[path = "api_milestone.rs"]
+mod api_milestone;
 #[path = "api_overview.rs"]
 mod api_overview;
 #[path = "api_pool.rs"]
@@ -57,6 +59,10 @@ pub use self::api_types::*;
 use self::api_cache::{
     CachedPreviewBaseline, CachedPreviewSpec, EVAL_PREVIEW_OUTPUT_KEYS, OverviewCache,
     PreviewBaselineCache, PreviewBaselineKey, PreviewMetrics, PreviewSpecKey,
+};
+use self::api_milestone::{
+    apply_tree_save_payload, export_sync, resolve_optional_act_filter, resolve_ui_milestone_spec,
+    save_milestone_tree_spec,
 };
 use self::api_pool::{IndexDbPool, file_sig, sibling_overrides_sig};
 use super::companion::{BuildAutoInstallEvent, CompanionState};
@@ -72,6 +78,8 @@ pub struct SearchQuery {
     pub kind: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub milestone: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -82,6 +90,8 @@ pub struct SynergyQuery {
     pub include_unverified: Option<bool>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub milestone: Option<String>,
 }
 
 /// Reloadable game data and static index bundle swapped atomically on upstream apply.
@@ -623,16 +633,19 @@ pub async fn get_search(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let pool = Arc::clone(&state.resources().db_pool);
+    let res = state.resources();
+    let act_filter = resolve_optional_act_filter(&res, query.milestone.as_deref())?;
+    let pool = Arc::clone(&res.db_pool);
     let resp = tokio::task::spawn_blocking(move || {
         let db = pool.checkout()?;
-        db.query(
+        db.query_with_act_filter(
             &q_trimmed,
             &QueryOptions {
                 kind,
                 scope: None,
                 limit,
             },
+            act_filter.as_ref(),
         )
     })
     .await
@@ -655,10 +668,12 @@ pub async fn get_synergy(
         include_unverified: query.include_unverified.unwrap_or(false),
         limit: query.limit.unwrap_or(20).clamp(1, 100),
     };
-    let pool = Arc::clone(&state.resources().db_pool);
+    let res = state.resources();
+    let act_filter = resolve_optional_act_filter(&res, query.milestone.as_deref())?;
+    let pool = Arc::clone(&res.db_pool);
     let resp = tokio::task::spawn_blocking(move || {
         let db = pool.checkout()?;
-        query_synergies(&db, &opts)
+        query_synergies_with_act_filter(&db, &opts, act_filter.as_ref())
     })
     .await
     .map_err(|e| ApiError::Internal(anyhow::anyhow!("synergy task failed: {e}")))?
@@ -737,8 +752,9 @@ fn eval_preview_sync(
     slug: &str,
     body: EvalPreviewRequest,
 ) -> Result<EvalPreviewResponse, ApiError> {
-    let (_, profile, spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
+    let spec_src = body.spec_source.as_deref().unwrap_or("planned");
+    let (_, profile, spec_path, norm_source) =
+        resolve_char_profile_and_spec_path(&state.paths, slug, spec_src)?;
     let effective_milestone = body
         .milestone
         .as_deref()
@@ -764,20 +780,22 @@ fn eval_preview_sync(
     let cached_spec = if let Some(hit) = state.preview_cache.get_spec(&spec_key) {
         hit
     } else {
-        let loaded = load_buildspec_input(
-            &spec_path.display().to_string(),
-            Some(&effective_milestone),
-            Some(&state.paths),
-        )
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        let resolved = resolve_ui_milestone_spec(
+            &state.paths,
+            &res,
+            &profile,
+            &spec_path,
+            &norm_source,
+            &effective_milestone,
+        )?;
         let (_, base_validation) =
-            validate_tree_inferred(&res.graph, &loaded.spec, &milestone_ctx, false);
-        let base_xml = buildspec_to_xml(&loaded.spec, &milestone_ctx)
+            validate_tree_inferred(&res.graph, &resolved.spec, &milestone_ctx, false);
+        let base_xml = buildspec_to_xml(&resolved.spec, &milestone_ctx)
             .context("failed to render base XML for eval-preview")?;
         let built = CachedPreviewSpec {
             base_xml_hash: fnv1a_64(base_xml.as_bytes()),
             base_xml_len: base_xml.len(),
-            base_spec: Arc::new(loaded.spec),
+            base_spec: Arc::new(resolved.spec),
             base_xml: Arc::new(base_xml),
             base_points_used: base_validation.budget.total_points_used,
             base_asc_points_used: base_validation.budget.ascendancy_points_used,
@@ -1000,11 +1018,6 @@ fn save_tree_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or(&profile.current_milestone)
         .to_string();
-    if has_sibling_milestone_override(&spec_path, &effective_milestone) {
-        return Err(ApiError::BadRequest(format!(
-            "cannot overwrite base spec.toml while viewing sibling milestone override for '{effective_milestone}'"
-        )));
-    }
     let res = state.resources();
     let ms_profile = res
         .milestones
@@ -1012,58 +1025,16 @@ fn save_tree_sync(
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     let milestone_ctx = ms_profile.to_milestone_context();
 
-    let loaded = load_buildspec_input(&spec_path.display().to_string(), None, Some(&state.paths))
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let mut candidate_spec = loaded.spec;
-
-    let mut merged_set0 = Vec::with_capacity(body.set0.len() + body.ascendancy.len());
-    let mut seen_set0 = BTreeSet::new();
-    for nid in body.set0.into_iter().chain(body.ascendancy) {
-        if seen_set0.insert(nid) {
-            merged_set0.push(nid);
-        }
-    }
-    candidate_spec.tree.nodes = merged_set0;
-    candidate_spec.tree.weapon_set_1 = body.weapon_set_1;
-    candidate_spec.tree.weapon_set_2 = body.weapon_set_2;
-    candidate_spec.tree.weapon_set_3 = body.weapon_set_3;
-
-    if let Some(attrs) = body.attributes {
-        candidate_spec.tree.attributes.str = attrs.str;
-        candidate_spec.tree.attributes.dex = attrs.dex;
-        candidate_spec.tree.attributes.int = attrs.int;
-    }
-
-    let mut parsed_variants = BTreeMap::new();
-    for (k, v) in body.variants {
-        let nid: u32 = k
-            .trim()
-            .parse()
-            .map_err(|_| ApiError::BadRequest(format!("invalid variant node ID '{k}'")))?;
-        parsed_variants.insert(nid, v);
-    }
-    candidate_spec.tree.variants = parsed_variants;
-
-    let alloc: BTreeSet<u32> = candidate_spec
-        .tree
-        .nodes
-        .iter()
-        .chain(candidate_spec.tree.weapon_set_1.iter())
-        .chain(candidate_spec.tree.weapon_set_2.iter())
-        .chain(candidate_spec.tree.weapon_set_3.iter())
-        .copied()
-        .collect();
-    let tree = &mut candidate_spec.tree;
-    tree.jewels.retain(|nid, _| alloc.contains(nid));
-    tree.variants.retain(|nid, _| alloc.contains(nid));
-    tree.allocation_order.retain(|nid| alloc.contains(nid));
-    let attrs = &mut tree.attributes;
-    attrs.other.retain(|nid, _| {
-        alloc.contains(nid)
-            && !attrs.str.contains(nid)
-            && !attrs.dex.contains(nid)
-            && !attrs.int.contains(nid)
-    });
+    let resolved = resolve_ui_milestone_spec(
+        &state.paths,
+        &res,
+        &profile,
+        &spec_path,
+        "planned",
+        &effective_milestone,
+    )?;
+    let mut candidate_spec = resolved.spec;
+    apply_tree_save_payload(&mut candidate_spec, body)?;
 
     let (_, validation) =
         validate_tree_inferred(&res.graph, &candidate_spec, &milestone_ctx, false);
@@ -1094,11 +1065,13 @@ fn save_tree_sync(
         })?;
     }
 
-    let toml_text = candidate_spec
-        .to_toml_string()
-        .context("failed to serialize updated BuildSpec")?;
-    fs::write(&spec_path, toml_text)
-        .with_context(|| format!("failed to write {}", spec_path.display()))?;
+    save_milestone_tree_spec(
+        &spec_path,
+        &effective_milestone,
+        resolved.is_target_milestone,
+        ms_profile,
+        &candidate_spec,
+    )?;
 
     profile.updated_at = current_utc_iso8601();
     save_character(&state.paths, &profile)?;
@@ -1110,6 +1083,7 @@ fn save_tree_sync(
             install: true,
             create_dir: true,
             install_dir: None,
+            milestone: None,
         };
         let event = match export_sync(state, &clean_slug, auto_req) {
             Ok(exp) => BuildAutoInstallEvent {
@@ -1140,7 +1114,14 @@ fn item_eval_sync(
     slug: &str,
     body: ItemEvalRequest,
 ) -> Result<ItemEvalUiResponse, ApiError> {
-    evaluate_and_record_item_sync(state, slug, &body.raw_text, body.slot.as_deref())
+    evaluate_and_record_item_sync(
+        state,
+        slug,
+        &body.raw_text,
+        body.slot.as_deref(),
+        body.milestone.as_deref(),
+        body.spec_source.as_deref(),
+    )
 }
 
 pub(crate) fn evaluate_and_record_item_sync(
@@ -1148,10 +1129,37 @@ pub(crate) fn evaluate_and_record_item_sync(
     slug: &str,
     raw_text: &str,
     slot: Option<&str>,
+    milestone_override: Option<&str>,
+    spec_source_override: Option<&str>,
 ) -> Result<ItemEvalUiResponse, ApiError> {
-    let (clean_slug, profile, _, _) =
+    let (clean_slug, profile, planned_spec_path, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let target_path = live_spec_path(&state.paths, &profile)?;
+    let effective_milestone = milestone_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&profile.current_milestone)
+        .to_string();
+    let use_planned = spec_source_override
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("planned"));
+
+    let (build_input, eval_level) = if use_planned {
+        let res = state.resources();
+        let resolved = resolve_ui_milestone_spec(
+            &state.paths,
+            &res,
+            &profile,
+            &planned_spec_path,
+            "planned",
+            &effective_milestone,
+        )?;
+        let xml = buildspec_to_xml(&resolved.spec, &resolved.milestone_context)
+            .context("failed to render Act Split XML for item-eval")?;
+        (xml, resolved.spec.character.level)
+    } else {
+        let target_path = live_spec_path(&state.paths, &profile)?;
+        (target_path.display().to_string(), profile.current_level)
+    };
 
     let normalized =
         normalize_raw_item_text(raw_text).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
@@ -1160,7 +1168,7 @@ pub(crate) fn evaluate_and_record_item_sync(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
-        milestone: Some(profile.current_milestone.clone()),
+        milestone: Some(effective_milestone),
     };
 
     let mut report = {
@@ -1173,14 +1181,14 @@ pub(crate) fn evaluate_and_record_item_sync(
             &state.paths,
             &mut sup,
             &mut session,
-            &target_path.display().to_string(),
+            &build_input,
             &normalized,
             ItemInputSource::Inline,
             &opts,
         )
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
     };
-    flag_level_requirement(&mut report, profile.current_level);
+    flag_level_requirement(&mut report, eval_level);
 
     let loot_path = default_loot_evals_path(&state.paths, &clean_slug)?;
     let existing_count = store::count_jsonl_records(&loot_path);
@@ -1209,39 +1217,37 @@ fn supports_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or(&profile.current_milestone)
         .to_string();
-    let loaded = load_buildspec_input(
-        &spec_path.display().to_string(),
-        Some(&milestone),
-        Some(&state.paths),
-    )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-
-    if loaded.spec.skills.is_empty() {
+    let res = state.resources();
+    let resolved = resolve_ui_milestone_spec(
+        &state.paths,
+        &res,
+        &profile,
+        &spec_path,
+        "planned",
+        &milestone,
+    )?;
+    if resolved.spec.skills.is_empty() {
         return Err(ApiError::BadRequest(
             "character has no skill groups configured in spec.toml".to_string(),
         ));
     }
-
     let opts = SupportRankOptions {
         milestone: Some(milestone),
         group_index: body.group_index.unwrap_or(1),
         top_n: body.top.unwrap_or(25),
         ..Default::default()
     };
-
-    let res = state.resources();
     let mut sup = lock_ready_supervisor(state)?;
     let db = res.db_pool.checkout()?;
-
     supports_with_supervisor(
         &state.paths,
         &mut sup,
         &db,
         &res.keys,
         &res.milestones,
-        loaded.source,
-        loaded.format,
-        &loaded.spec,
+        resolved.input_source,
+        resolved.input_format,
+        &resolved.spec,
         &opts,
     )
     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
@@ -1261,87 +1267,32 @@ fn sensitivity_sync(
         .filter(|s| !s.is_empty())
         .unwrap_or(&profile.current_milestone)
         .to_string();
-    let loaded = load_buildspec_input(
-        &spec_path.display().to_string(),
-        Some(&milestone),
-        Some(&state.paths),
-    )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-
+    let res = state.resources();
+    let resolved = resolve_ui_milestone_spec(
+        &state.paths,
+        &res,
+        &profile,
+        &spec_path,
+        "planned",
+        &milestone,
+    )?;
     let opts = SensitivityOptions {
         milestone: Some(milestone),
         weapon_set: body.weapon_set,
         ..Default::default()
     };
-
-    let res = state.resources();
     let mut sup = lock_ready_supervisor(state)?;
-
     sensitivity_with_supervisor(
         &state.paths,
         &mut sup,
         &res.keys,
         &res.milestones,
-        loaded.source,
-        loaded.format,
-        &loaded.spec,
+        resolved.input_source,
+        resolved.input_format,
+        &resolved.spec,
         &opts,
     )
     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
-}
-
-fn export_sync(
-    state: &AppState,
-    slug: &str,
-    body: ExportRequest,
-) -> Result<ExportUiResponse, ApiError> {
-    let (clean_slug, _, spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let out_dir = character_dir(&state.paths, &clean_slug)?.join("export");
-    let opts = ExportOptions {
-        out_dir: Some(out_dir),
-        install: body.install,
-        create: body.create_dir,
-        install_dir: body.install_dir,
-        ..Default::default()
-    };
-
-    let res = state.resources();
-    let db = res.db_pool.checkout()?;
-    let resources = ExportResources {
-        db: &db,
-        index: &res.export_index,
-        graph: &res.graph,
-        milestones: &res.milestones,
-        guardrails: &res.guardrails,
-        starter_profile: &res.starter_profiles,
-    };
-    let report = run_export_with_resources(
-        &state.paths,
-        &spec_path.display().to_string(),
-        &opts,
-        false,
-        &resources,
-    )
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-
-    let files = report.staged_files.into_iter().map(|f| f.path).collect();
-    let installed_paths = report
-        .install
-        .map(|inst| {
-            inst.installed_files
-                .into_iter()
-                .map(|r| r.destination_path)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    Ok(ExportUiResponse {
-        share_code: report.share_code,
-        files,
-        installed_paths,
-        warnings: report.warnings,
-    })
 }
 
 fn death_log_sync(
@@ -1349,9 +1300,15 @@ fn death_log_sync(
     slug: &str,
     body: DeathLogRequest,
 ) -> Result<DeathLogReport, ApiError> {
-    let (clean_slug, profile, _, _) =
+    let (clean_slug, profile, planned_spec_path, _) =
         resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let target_spec_path = live_spec_path(&state.paths, &profile)?;
+    let effective_milestone = body
+        .milestone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&profile.current_milestone)
+        .to_string();
     let damage_type = DeathDamageType::from_str(&body.damage_type)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     let kind = DeathDamageKind::from_str(&body.kind)
@@ -1361,21 +1318,42 @@ fn death_log_sync(
             "death source must not be empty".to_string(),
         ));
     }
+    let res = state.resources();
+    let use_planned = body
+        .spec_source
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("planned"));
+    let build_input = if use_planned {
+        let resolved = resolve_ui_milestone_spec(
+            &state.paths,
+            &res,
+            &profile,
+            &planned_spec_path,
+            "planned",
+            &effective_milestone,
+        )?;
+        buildspec_to_xml(&resolved.spec, &resolved.milestone_context)
+            .context("failed to render Act Split XML for death-log")?
+    } else {
+        live_spec_path(&state.paths, &profile)?
+            .display()
+            .to_string()
+    };
     let opts = DeathLogOptions {
-        build_input: target_spec_path.display().to_string(),
+        build_input,
         damage_type,
         kind,
         source: body.source,
         area_mods: parse_area_mods(&body.area_mods),
         notes: body.notes,
         profile: Some(profile.guardrail_profile),
-        milestone: Some(profile.current_milestone),
+        milestone: Some(effective_milestone),
         slug: Some(clean_slug.clone()),
         audit_file: None,
         log_file: Some(default_death_log_path(&state.paths, &clean_slug)?),
         no_eval: false,
     };
-    let res = state.resources();
     let report = {
         let db = res.db_pool.checkout()?;
         let resources = DeathLogResources {

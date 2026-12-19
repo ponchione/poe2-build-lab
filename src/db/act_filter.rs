@@ -1,0 +1,261 @@
+use std::collections::HashMap;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+
+use crate::db::IndexDb;
+
+/// Act-level availability bounds derived from a canonical milestone profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActFilter {
+    pub milestone: String,
+    pub act: u8,
+    pub max_level: u8,
+    pub max_gem_level: u32,
+    pub max_support_tier: u32,
+    pub allow_lineage_supports: bool,
+    pub allow_ascendancy: bool,
+}
+
+impl ActFilter {
+    /// Returns true if a support gem with the given `tier` and `is_lineage` flag is available in this act.
+    pub fn allows_support_tier(&self, tier: Option<f64>, is_lineage: bool) -> bool {
+        if is_lineage && !self.allow_lineage_supports {
+            return false;
+        }
+        let rounded = tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
+        rounded == 0 || rounded <= self.max_support_tier
+    }
+
+    /// Returns true if an indexed entity row `(kind, json)` is available by this act split.
+    pub fn allows_entity(
+        &self,
+        kind: &str,
+        json: &JsonValue,
+        base_levels: Option<&HashMap<String, u8>>,
+    ) -> bool {
+        match kind {
+            "gem" => self.allows_gem(json),
+            "support" => self.allows_support(json),
+            "base" => self.allows_base(json),
+            "unique" => self.allows_unique(json, base_levels),
+            "mod" => self.allows_mod(json),
+            "quest_reward" => self.allows_quest_reward(json),
+            "ascendancy" => self.allow_ascendancy,
+            "passive" => self.allows_passive(json),
+            _ => true,
+        }
+    }
+
+    /// Parses raw JSON only for entity kinds that require field inspection under this act filter.
+    pub fn allows_entity_str(
+        &self,
+        kind: &str,
+        json_str: &str,
+        base_levels: Option<&HashMap<String, u8>>,
+    ) -> bool {
+        if kind == "ascendancy" {
+            return self.allow_ascendancy;
+        }
+        if kind == "passive" && self.allow_ascendancy {
+            return true;
+        }
+        if !matches!(
+            kind,
+            "gem" | "support" | "base" | "unique" | "mod" | "quest_reward" | "passive"
+        ) {
+            return true;
+        }
+        let Ok(val) = serde_json::from_str::<JsonValue>(json_str) else {
+            return true;
+        };
+        self.allows_entity(kind, &val, base_levels)
+    }
+
+    fn allows_gem(&self, json: &JsonValue) -> bool {
+        let tier = json
+            .get("tier")
+            .and_then(JsonValue::as_f64)
+            .map(|t| t.round().max(0.0) as u32)
+            .unwrap_or(0);
+        if tier > 0 && tier > self.max_gem_level {
+            return false;
+        }
+        let req_lvl = json
+            .pointer("/level_1/levelRequirement")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        req_lvl <= u64::from(self.max_level)
+    }
+
+    fn allows_support(&self, json: &JsonValue) -> bool {
+        let is_lineage = json
+            .get("is_lineage")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let tier = json.get("tier").and_then(JsonValue::as_f64);
+        if !self.allows_support_tier(tier, is_lineage) {
+            return false;
+        }
+        let req_lvl = json
+            .pointer("/level_1/levelRequirement")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        req_lvl <= u64::from(self.max_level)
+    }
+
+    fn allows_base(&self, json: &JsonValue) -> bool {
+        let req_lvl = json
+            .pointer("/req/level")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        req_lvl <= u64::from(self.max_level)
+    }
+
+    fn allows_unique(&self, json: &JsonValue, base_levels: Option<&HashMap<String, u8>>) -> bool {
+        let raw_lvl = json
+            .get("raw")
+            .and_then(JsonValue::as_str)
+            .and_then(parse_raw_level_requirement)
+            .unwrap_or(0);
+        let base_lvl = base_levels
+            .and_then(|map| {
+                json.get("base_name")
+                    .and_then(JsonValue::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .and_then(|k| map.get(&k).copied())
+            })
+            .unwrap_or(0);
+        raw_lvl.max(base_lvl) <= self.max_level
+    }
+
+    fn allows_mod(&self, json: &JsonValue) -> bool {
+        let lvl = json.get("level").and_then(JsonValue::as_u64).unwrap_or(0);
+        lvl <= u64::from(self.max_level)
+    }
+
+    fn allows_quest_reward(&self, json: &JsonValue) -> bool {
+        let q_act = json.get("act").and_then(JsonValue::as_u64).unwrap_or(0);
+        q_act == 0 || q_act <= u64::from(self.act)
+    }
+
+    fn allows_passive(&self, json: &JsonValue) -> bool {
+        if self.allow_ascendancy {
+            return true;
+        }
+        let has_asc_id = json
+            .get("ascendancyId")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_asc_name = json
+            .get("ascendancyName")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        !has_asc_id && !has_asc_name
+    }
+}
+
+/// Loads lowercase base-item name to required character level mapping for unique-item act filtering.
+pub fn load_base_level_requirements(db: &IndexDb) -> Result<HashMap<String, u8>> {
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT name, json_extract(json, '$.req.level') FROM entities WHERE kind = 'base' AND scope = ''",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+    })?;
+    let mut map = HashMap::with_capacity(2048);
+    for row in rows {
+        let (name, lvl_opt) = row?;
+        if let Some(lvl) = lvl_opt
+            && lvl > 0
+        {
+            let clamped = lvl.min(100) as u8;
+            let key = name.trim().to_ascii_lowercase();
+            map.entry(key)
+                .and_modify(|cur: &mut u8| *cur = (*cur).min(clamped))
+                .or_insert(clamped);
+        }
+    }
+    Ok(map)
+}
+
+fn parse_raw_level_requirement(raw: &str) -> Option<u8> {
+    let mut max_req: Option<u8> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("Requires Level ")
+            .or_else(|| trimmed.strip_prefix("LevelReq:"))
+            .map(str::trim);
+        if let Some(val_str) = rest {
+            let digits: String = val_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(parsed) = digits.parse::<u8>() {
+                max_req = Some(max_req.map_or(parsed, |cur| cur.max(parsed)));
+            }
+        }
+    }
+    max_req
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn act1_filter() -> ActFilter {
+        ActFilter {
+            milestone: "act1".to_string(),
+            act: 1,
+            max_level: 16,
+            max_gem_level: 5,
+            max_support_tier: 1,
+            allow_lineage_supports: false,
+            allow_ascendancy: false,
+        }
+    }
+
+    #[test]
+    fn act_filter_gates_gems_supports_uniques_mods_quests_and_ascendancy() {
+        let af = act1_filter();
+        let mut bases = HashMap::new();
+        bases.insert("siphoning wand".to_string(), 65);
+        bases.insert("wooden club".to_string(), 1);
+
+        assert!(af.allows_entity(
+            "gem",
+            &json!({"tier": 3.0, "level_1": {"levelRequirement": 0}}),
+            None
+        ));
+        assert!(!af.allows_entity(
+            "gem",
+            &json!({"tier": 11.0, "level_1": {"levelRequirement": 0}}),
+            None
+        ));
+
+        assert!(af.allows_entity("support", &json!({"tier": 1.0, "is_lineage": false}), None));
+        assert!(!af.allows_entity("support", &json!({"tier": 3.0, "is_lineage": false}), None));
+        assert!(!af.allows_entity("support", &json!({"tier": 0.0, "is_lineage": true}), None));
+
+        assert!(af.allows_entity(
+            "unique",
+            &json!({"base_name": "Wooden Club", "raw": "Rarity: UNIQUE"}),
+            Some(&bases)
+        ));
+        assert!(!af.allows_entity(
+            "unique",
+            &json!({"base_name": "Siphoning Wand", "raw": "Requires Level 65"}),
+            Some(&bases)
+        ));
+
+        assert!(af.allows_entity("mod", &json!({"level": 12}), None));
+        assert!(!af.allows_entity("mod", &json!({"level": 45}), None));
+
+        assert!(af.allows_entity("quest_reward", &json!({"act": 1}), None));
+        assert!(!af.allows_entity("quest_reward", &json!({"act": 3}), None));
+
+        assert!(!af.allows_entity("ascendancy", &json!({"id": "Ranger1"}), None));
+        assert!(!af.allows_entity("passive", &json!({"ascendancyId": "Ranger1"}), None));
+        assert!(af.allows_entity("passive", &json!({"name": "Shock Chance"}), None));
+    }
+}

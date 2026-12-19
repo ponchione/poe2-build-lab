@@ -37,7 +37,16 @@ import {
   MILESTONES_ORDER,
   MILESTONE_LABELS,
   MILESTONE_SHORT_LABELS,
+  filterRecordsByMilestone,
+  formatMilestoneFilterSummary,
+  formatMilestoneSourceBadge,
   getFallbackFloors,
+  getMilestoneMeta,
+  getNodeFirstMilestoneMap,
+  getPreviousMilestoneNodes,
+  readSavedActSplit,
+  stepMilestone,
+  writeSavedActSplit,
 } from './milestones.js';
 
 import { ApiError, createApiClient, detectBootstrapMode } from './api.js';
@@ -76,11 +85,15 @@ import {
   splitRequiredAtlasNames,
 } from './tree-sprite-spec.js';
 import {
+  buildDerivedAllocState,
   createNodeSpatialIndex,
   filterPreparedTreeNodes,
   prepareTreeGeometry,
   querySpatialHitNode,
 } from './tree-spatial.js';
+import { buildNodeTooltipHtml, buildPreviewHudHtml } from './tree-hud.js';
+import { mountActSplitBar } from './panels/act_bar.js';
+import { mountExplorerPanel } from './panels/explorer.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { isEditableTarget } from './app.js';
 import { formatCharacterOptionLabel, normalizeLayoutMode } from './panels/header.js';
@@ -600,7 +613,7 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
 });
 
 test('All UI ES6 modules import cleanly without DOM globals and contain zero external CDN links', async () => {
-  const [appMod, compApiMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, sceneMod, treeMod, headerMod, statsMod, roadmapMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
+  const [appMod, compApiMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
     import('./app.js'),
     import('./companion_api.js'),
     import('./panels/companion_bar.js'),
@@ -609,6 +622,7 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
     import('./tree-sprites.js'),
     import('./tree-scene.js'),
     import('./tree-canvas.js'),
+    import('./panels/act_bar.js'),
     import('./panels/header.js'),
     import('./panels/stats.js'),
     import('./panels/skill_roadmap.js'),
@@ -626,6 +640,7 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   assert.equal(typeof spritesMod.createTreeSpriteStore, 'function');
   assert.equal(typeof sceneMod.createTreeSceneRenderer, 'function');
   assert.equal(typeof treeMod.mountSkillTreeCanvas, 'function');
+  assert.equal(typeof actBarMod.mountActSplitBar, 'function');
   assert.equal(typeof headerMod.mountHeaderPanel, 'function');
   assert.equal(typeof statsMod.mountStatsPanel, 'function');
   assert.equal(typeof roadmapMod.renderSkillRoadmapHtml, 'function');
@@ -1646,4 +1661,208 @@ test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, pers
   panel.update({ ...testFixture.overview, skill_roadmap: roadmap });
   assert.ok(host.innerHTML.includes('Skill Gem Roadmap'));
   assert.ok(host.innerHTML.includes('Affix Sensitivity'));
+});
+
+test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, co-pilot, and explorer consistently', async () => {
+  assert.equal(stepMilestone('act1', -1), 'act1');
+  assert.equal(stepMilestone('act1', 1), 'act2');
+  assert.equal(stepMilestone('endgame', 1), 'endgame');
+  assert.equal(stepMilestone('act1', 1, ['act1', 'act4', 'endgame']), 'act4');
+  assert.equal(getMilestoneMeta('act1').maxSupportTier, 1);
+  assert.equal(getMilestoneMeta('act1').allowLineage, false);
+  assert.equal(getMilestoneMeta('endgame').allowLineage, true);
+  assert.ok(formatMilestoneFilterSummary('act2').includes('Act 2'));
+  assert.ok(formatMilestoneFilterSummary('act2').includes('Supports ≤ T2'));
+  assert.equal(formatMilestoneSourceBadge('derived_prefix', 'planned').label, 'Derived Split');
+  assert.equal(formatMilestoneSourceBadge({ override_file: 'spec.act1.toml' }, 'planned').label, 'Custom Split');
+  assert.equal(formatMilestoneSourceBadge('target_spec', 'live').label, 'Live Snapshot');
+
+  const mem = new Map();
+  const fakeStorage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)) };
+  writeSavedActSplit('witch-1', 'act3', fakeStorage);
+  assert.equal(readSavedActSplit('witch-1', fakeStorage), 'act3');
+  assert.equal(readSavedActSplit('missing', fakeStorage), null);
+
+  const firstByNode = getNodeFirstMilestoneMap(testFixture.overview.staged_milestones);
+  assert.equal(firstByNode.get(51184), 'act1');
+  assert.equal(firstByNode.get(60101), 'act2');
+  assert.equal(firstByNode.get(57513), 'early-maps');
+  const prevAct2 = getPreviousMilestoneNodes(testFixture.overview.staged_milestones, 'act2');
+  assert.equal(prevAct2.has(51184), true);
+  assert.equal(prevAct2.has(60101), false);
+
+  const prep = prepareTreeGeometry(testFixture.geometry);
+  const derivedAct2 = buildDerivedAllocState(prep, testFixture.overview, { scrubbedMilestone: 'act2' });
+  assert.equal(derivedAct2.allocById.get(60101).isNewInAct, true);
+  assert.equal(derivedAct2.allocById.get(57513).isFuturePlanned, true);
+  assert.ok(derivedAct2.newInActCount >= 1);
+  assert.ok(derivedAct2.futureEdges.length > 0);
+
+  const futureTooltip = buildNodeTooltipHtml(
+    prep.nodeById.get(57513),
+    derivedAct2.allocById.get(57513),
+    { nodeById: prep.nodeById, overview: testFixture.overview, previewMode: false, activeMilestone: 'act2' }
+  );
+  assert.ok(futureTooltip.includes('Planned: Early Maps'));
+  const newTooltip = buildNodeTooltipHtml(
+    prep.nodeById.get(60101),
+    derivedAct2.allocById.get(60101),
+    { nodeById: prep.nodeById, overview: testFixture.overview, previewMode: false, activeMilestone: 'act2' }
+  );
+  assert.ok(newTooltip.includes('New in Act 2'));
+  const splitSaveHud = buildPreviewHudHtml({
+    pendingAddCount: 1,
+    pendingRemoveCount: 0,
+    previewEval: { legal: true, points_delta: 1, deltas: {} },
+    previewLoading: false,
+    previewError: null,
+    isLiveView: false,
+    activeMilestone: 'act1',
+    isTargetMilestone: false,
+  });
+  assert.ok(splitSaveHud.includes('Save Act 1 Split'));
+
+  const makeMockBtn = (attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const listeners = {};
+    return {
+      dataset: {},
+      title: '',
+      tabIndex: 0,
+      setAttribute: (k, v) => map.set(k, String(v)),
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      removeAttribute: (k) => map.delete(k),
+      toggleAttribute: (k, force) => { if (force) map.set(k, ''); else map.delete(k); },
+      addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); },
+      click: () => (listeners.click || []).forEach((fn) => fn()),
+      focus: () => {},
+    };
+  };
+  const prevBtn = makeMockBtn();
+  const nextBtn = makeMockBtn();
+  const splitBtns = MILESTONES_ORDER.map((m) => {
+    const b = makeMockBtn();
+    b.dataset.actBtn = m;
+    return b;
+  });
+  const toolbarEl = { classList: { toggle: () => {} }, addEventListener: () => {} };
+  const barHost = {
+    innerHTML: '',
+    querySelector: (sel) => {
+      if (sel === '[data-milestone-scrubber]') return toolbarEl;
+      if (sel === '[data-act-step="-1"]') return prevBtn;
+      if (sel === '[data-act-step="1"]') return nextBtn;
+      return null;
+    },
+    querySelectorAll: (sel) => (sel === '[data-act-btn]' ? splitBtns : []),
+  };
+  const picked = [];
+  const bar = mountActSplitBar(barHost, { mode: 'offline', onSelectMilestone: (m) => picked.push(m) });
+  assert.ok(barHost.innerHTML.includes('role="toolbar"'));
+  assert.ok(barHost.innerHTML.includes('focusgroup="toolbar wrap"'));
+  bar.update({
+    milestone: 'act1',
+    liveMilestone: 'act2',
+    stagedMilestones: [{ milestone: 'act1', level: 16, point_count: 19, has_override: true }],
+    availableMilestones: ['act1', 'act2', 'endgame'],
+  });
+  assert.equal(splitBtns[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(splitBtns[0].dataset.hasOverride, 'true');
+  assert.equal(splitBtns[1].dataset.isLiveCurrent, 'true');
+  assert.equal(splitBtns[2].getAttribute('aria-disabled'), 'true');
+  assert.equal(prevBtn.getAttribute('aria-disabled'), 'true');
+  prevBtn.click();
+  splitBtns[2].click();
+  assert.deepEqual(picked, []);
+  nextBtn.click();
+  assert.deepEqual(picked, ['act2']);
+
+  const offlineClient = createApiClient({
+    mode: 'offline',
+    bootstrap: {
+      active_slug: 'hero',
+      overviews: { hero: { milestone: 'endgame', eval: { headline: { full_dps: 9000 } } } },
+      overviews_by_milestone: {
+        hero: {
+          act1: { milestone: 'act1', eval: { headline: { full_dps: 450 } } },
+          endgame: { milestone: 'endgame', eval: { headline: { full_dps: 9000 } } },
+        },
+      },
+    },
+  });
+  assert.deepEqual(offlineClient.getAvailableOfflineMilestones('hero'), ['act1', 'endgame']);
+  assert.equal((await offlineClient.getOverview('hero', { milestone: 'act1' })).eval.headline.full_dps, 450);
+  assert.equal((await offlineClient.getOverview('hero', { milestone: 'endgame' })).eval.headline.full_dps, 9000);
+
+  const fetchedUrls = [];
+  const liveClient = createApiClient({
+    mode: 'live',
+    fetchFn: async (url) => {
+      fetchedUrls.push(url);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ hits: [], pairs: [] }) };
+    },
+  });
+  await liveClient.searchIndex({ q: 'wand', kind: 'base', limit: 10, milestone: 'act1' });
+  await liveClient.querySynergy({ mechanic: 'bleed', include_unverified: false, limit: 10, milestone: 'act2' });
+  assert.ok(fetchedUrls[0].includes('milestone=act1'));
+  assert.ok(fetchedUrls[1].includes('milestone=act2'));
+
+  const filteredRecs = filterRecordsByMilestone(
+    [{ id: 1, milestone: 'act1' }, { id: 2, milestone: 'endgame' }, { id: 3 }],
+    'act1'
+  );
+  assert.deepEqual(filteredRecs.map((r) => r.id), [1, 3]);
+  assert.equal(filterRecordsByMilestone([{ id: 1, milestone: 'act1' }, { id: 2, milestone: 'endgame' }], 'act1', { includeAll: true }).length, 2);
+
+  const act1RoadmapHtml = renderSkillRoadmapHtml(
+    {
+      current_milestone: 'act1',
+      rank_order: [{ name: 'Fireball', attr: 'int', park: false, note: 'Max' }],
+      jeweller_order: [],
+      quality_order: [],
+      group_options: [{ group_index: 1, label: 'Fireball', active_name: 'Fireball' }],
+      acts: [
+        { milestone: 'act1', label: 'Act 1', sub: 'Lv 16', is_current: true, steps: [{ id: 'a1', kind: 'Skill', attr: 'int', main: 'Fireball', meta: '', detail: '', live_done: false }] },
+        { milestone: 'act2', label: 'Act 2', sub: 'Lv 32', is_current: false, steps: [{ id: 'a2', kind: 'Swap', attr: 'int', main: 'Act2OnlySwap', meta: '', detail: '', live_done: false }] },
+      ],
+    },
+    {
+      showAllActs: false,
+      activeMilestone: 'act1',
+      specSkills: [{ enabled: true, full_dps: true, sets: [1], gems: [{ name_spec: 'Fireball', level: 5 }, { name_spec: 'Arcane Tempo', is_support: true, level: 5 }] }],
+    }
+  );
+  assert.ok(act1RoadmapHtml.includes('Active Setup in Act 1'));
+  assert.ok(act1RoadmapHtml.includes('Arcane Tempo'));
+  assert.ok(!act1RoadmapHtml.includes('Act2OnlySwap'));
+
+  const cpBox = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  const cp = mountCopilotPanel(cpBox, { isOffline: false });
+  cp.update({
+    milestone: 'act1',
+    loot_evals: [
+      { verdict: 'upgrade', item_name: 'Act1Wand', milestone: 'act1', slot: 'Weapon 1', dps_delta_pct: 5 },
+      { verdict: 'upgrade', item_name: 'EndgameWand', milestone: 'endgame', slot: 'Weapon 1', dps_delta_pct: 12 },
+    ],
+    deaths: [
+      { id: 'd1', milestone: 'act1', damage_type: 'physical', kind: 'hit', source: 'Act1Boss' },
+      { id: 'd2', milestone: 'endgame', damage_type: 'chaos', kind: 'hit', source: 'EndgameBoss' },
+    ],
+  });
+  assert.ok(cpBox.innerHTML.includes('Act1Wand'));
+  assert.ok(!cpBox.innerHTML.includes('EndgameWand'));
+  assert.ok(cpBox.innerHTML.includes('Act1Boss'));
+  assert.ok(!cpBox.innerHTML.includes('EndgameBoss'));
+  assert.ok(cpBox.innerHTML.includes('Log Death (Act 1)'));
+
+  const expCalls = [];
+  const expBox = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  const exp = mountExplorerPanel(expBox, {
+    isOffline: false,
+    onSearch: async (o) => { expCalls.push(['search', o]); return { query: o.q, hits: [] }; },
+    onSynergy: async (o) => { expCalls.push(['synergy', o]); return { pairs: [] }; },
+  });
+  exp.setMilestone('act1');
+  assert.ok(expBox.innerHTML.includes('Filter to <strong>Act 1</strong>'));
+  assert.ok(expBox.innerHTML.includes('Supports ≤ T1'));
 });

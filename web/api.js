@@ -148,8 +148,21 @@ export function createApiClient({
       return requestJson(`/api/tree/geometry${buildQuery({ class: className, ascendancy })}`, { method: 'GET' });
     },
 
+    getAvailableOfflineMilestones(slug) {
+      if (mode !== 'offline') return null;
+      const byMs = bootstrap?.overviews_by_milestone?.[slug];
+      if (byMs && typeof byMs === 'object') {
+        const keys = Object.keys(byMs);
+        if (keys.length > 0) return keys;
+      }
+      const fallbackOv = bootstrap?.overviews?.[slug] || bootstrap?.overview;
+      return fallbackOv?.milestone ? [fallbackOv.milestone] : null;
+    },
+
     async getOverview(slug, { spec = 'planned', milestone = 'endgame' } = {}) {
       if (mode === 'offline') {
+        const byMs = bootstrap?.overviews_by_milestone?.[slug];
+        if (byMs && milestone && byMs[milestone]) return byMs[milestone];
         const byMap = bootstrap?.overviews;
         return byMap?.[slug] || bootstrap?.overview || byMap?.[bootstrap?.active_slug] || Object.values(byMap || {})[0] || null;
       }
@@ -223,18 +236,18 @@ export function createApiClient({
       });
     },
 
-    async searchIndex({ q, kind = '', limit = 20 } = {}) {
+    async searchIndex({ q, kind = '', limit = 20, milestone = '' } = {}) {
       if (mode === 'offline') {
         throw new ApiError('Server search is unavailable in Offline Snapshot mode.', {
           status: 403,
           code: 'OFFLINE_READ_ONLY',
         });
       }
-      const qs = buildQuery({ q, kind: kind || undefined, limit });
+      const qs = buildQuery({ q, kind: kind || undefined, limit, milestone: milestone || undefined });
       return requestJson(`/api/search${qs}`, { method: 'GET' });
     },
 
-    async querySynergy({ mechanic = '', include_unverified = false, limit = 20 } = {}) {
+    async querySynergy({ mechanic = '', include_unverified = false, limit = 20, milestone = '' } = {}) {
       if (mode === 'offline') {
         throw new ApiError('Synergy database queries are unavailable in Offline Snapshot mode.', {
           status: 403,
@@ -245,6 +258,7 @@ export function createApiClient({
         mechanic,
         include_unverified: Boolean(include_unverified),
         limit,
+        milestone: milestone || undefined,
       });
       return requestJson(`/api/synergy${qs}`, { method: 'GET' });
     },

@@ -3,6 +3,7 @@
  */
 
 import { cleanStatText, escapeHtml, formatVerdictBadge, resolveRovingIndex } from '../core.js';
+import { MILESTONE_LABELS, formatMilestoneFilterSummary, normalizeMilestone } from '../milestones.js';
 
 const ENTITY_KINDS = ['', 'gem', 'support', 'unique', 'passive', 'ascendancy', 'mod', 'base'];
 
@@ -28,6 +29,9 @@ export function mountExplorerPanel(container, {
   let synergyResp = null;
   let loading = false;
   let errorMsg = null;
+  let activeMilestone = 'endgame';
+  let filterByAct = true;
+  let querySeq = 0;
 
   function renderSearchResults() {
     if (loading && subTab === 'search') {
@@ -134,6 +138,17 @@ export function mountExplorerPanel(container, {
 
     const disabledAttr = isOffline ? 'disabled' : '';
     const activeChipTerm = !isOffline && (synergyResp || loading) ? synergyTerm : '';
+    const msLabel = MILESTONE_LABELS[activeMilestone] || activeMilestone;
+    const actSummary = formatMilestoneFilterSummary(activeMilestone);
+    const actFilterBarHtml = `
+      <div class="filter-bar-row" data-explorer-act-filter>
+        <label class="checkbox-inline">
+          <input type="checkbox" data-exp-act-toggle ${filterByAct ? 'checked' : ''} ${disabledAttr} />
+          <span>Filter to <strong>${escapeHtml(msLabel)}</strong></span>
+        </label>
+        <span class="muted small-code mono">${escapeHtml(filterByAct ? actSummary : 'Showing all acts & endgame')}</span>
+      </div>
+    `;
 
     container.innerHTML = `
       <div class="panel-stack">
@@ -144,6 +159,8 @@ export function mountExplorerPanel(container, {
           <button type="button" id="exp-tab-search" class="seg-btn ${subTab === 'search' ? 'active' : ''}" data-exp-tab="search" role="tab" aria-selected="${subTab === 'search'}" tabindex="${subTab === 'search' ? '0' : '-1'}"${subTab === 'search' ? ' focusgroupstart' : ''}>Index Search</button>
           <button type="button" id="exp-tab-synergy" class="seg-btn ${subTab === 'synergy' ? 'active' : ''}" data-exp-tab="synergy" role="tab" aria-selected="${subTab === 'synergy'}" tabindex="${subTab === 'synergy' ? '0' : '-1'}"${subTab === 'synergy' ? ' focusgroupstart' : ''}>Synergy Explorer</button>
         </div>
+
+        ${actFilterBarHtml}
 
         ${
           subTab === 'search'
@@ -212,6 +229,12 @@ export function mountExplorerPanel(container, {
       });
     }
 
+    const actToggle = container.querySelector('[data-exp-act-toggle]');
+    actToggle?.addEventListener('change', () => {
+      filterByAct = Boolean(actToggle.checked);
+      refreshActiveQuery();
+    });
+
     const searchForm = container.querySelector('[data-search-form]');
     searchForm?.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -220,17 +243,7 @@ export function mountExplorerPanel(container, {
       searchQuery = String(fd.get('q') || '').trim();
       searchKind = String(fd.get('kind') || '');
       if (!searchQuery) return;
-      loading = true;
-      errorMsg = null;
-      render();
-      try {
-        searchResp = await onSearch({ q: searchQuery, kind: searchKind, limit: 20 });
-      } catch (err) {
-        errorMsg = err.message || 'Search failed';
-      } finally {
-        loading = false;
-        render();
-      }
+      await runSearchQuery();
     });
 
     const synForm = container.querySelector('[data-synergy-form]');
@@ -261,24 +274,62 @@ export function mountExplorerPanel(container, {
     });
   }
 
-  async function runSynergyQuery() {
+  async function runSearchQuery() {
+    if (isOffline || !onSearch || !searchQuery) { render(); return; }
+    const seq = ++querySeq;
     loading = true;
     errorMsg = null;
     render();
     try {
-      synergyResp = await onSynergy({
-        mechanic: synergyTerm,
-        include_unverified: includeUnverified,
-        limit: 20,
-      });
+      const resp = await onSearch({ q: searchQuery, kind: searchKind, limit: 20, milestone: filterByAct ? activeMilestone : '' });
+      if (seq !== querySeq) return;
+      searchResp = resp;
     } catch (err) {
-      errorMsg = err.message || 'Synergy query failed';
+      if (seq !== querySeq) return;
+      errorMsg = err.message || 'Search failed';
     } finally {
-      loading = false;
-      render();
+      if (seq === querySeq) { loading = false; render(); }
     }
   }
 
+  async function runSynergyQuery() {
+    if (isOffline || !onSynergy || !synergyTerm) { render(); return; }
+    const seq = ++querySeq;
+    loading = true;
+    errorMsg = null;
+    render();
+    try {
+      const resp = await onSynergy({
+        mechanic: synergyTerm,
+        include_unverified: includeUnverified,
+        limit: 20,
+        milestone: filterByAct ? activeMilestone : '',
+      });
+      if (seq !== querySeq) return;
+      synergyResp = resp;
+    } catch (err) {
+      if (seq !== querySeq) return;
+      errorMsg = err.message || 'Synergy query failed';
+    } finally {
+      if (seq === querySeq) { loading = false; render(); }
+    }
+  }
+
+  function refreshActiveQuery() {
+    if (subTab === 'search' && searchQuery && searchResp) runSearchQuery();
+    else if (subTab === 'synergy' && synergyTerm && synergyResp) runSynergyQuery();
+    else render();
+  }
+
   render();
-  return { render };
+  return {
+    render,
+    setMilestone(milestone) {
+      const next = normalizeMilestone(milestone, activeMilestone);
+      if (next === activeMilestone) return;
+      activeMilestone = next;
+      if (filterByAct) refreshActiveQuery();
+      else render();
+    },
+  };
 }

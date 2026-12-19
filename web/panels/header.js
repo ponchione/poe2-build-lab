@@ -6,6 +6,7 @@ import {
   isPointerOutsideRect,
 } from '../core.js';
 import { MILESTONES_ORDER, MILESTONE_LABELS } from '../milestones.js';
+import { mountActSplitBar } from './act_bar.js';
 
 export const VALID_LAYOUT_MODES = Object.freeze(['tree', 'split', 'play']);
 
@@ -104,9 +105,7 @@ export function mountHeaderPanel(container, {
           <button type="button" class="seg-btn" data-spec-btn="live" title="Inspect live character snapshot (live.toml)">Live</button>
         </div>
 
-        <select class="select select-sm milestone-select" data-milestone-select aria-label="Target milestone" title="Target milestone">
-          ${MILESTONES_ORDER.map((m) => `<option value="${m}">${escapeHtml(MILESTONE_LABELS[m])}</option>`).join('')}
-        </select>
+        <div class="act-split-slot" data-act-split-slot></div>
 
         <div class="segmented layout-segmented" role="group" aria-label="Workbench layout view">
           <button type="button" class="seg-btn" data-layout-btn="tree" aria-pressed="false" title="Tree focus — hide inspector (])">Tree</button>
@@ -188,7 +187,13 @@ export function mountHeaderPanel(container, {
   const btnNewChar = container.querySelector('[data-action="open-new-char"]');
   const specBtns = container.querySelectorAll('[data-spec-btn]');
   const layoutBtns = container.querySelectorAll('[data-layout-btn]');
-  const milestoneSelect = container.querySelector('[data-milestone-select]');
+  const actSplitSlot = container.querySelector('[data-act-split-slot]');
+  const actSplitBar = mountActSplitBar(actSplitSlot, {
+    mode,
+    onSelectMilestone: (ms) => {
+      if (!isSyncing && onChangeMilestone) onChangeMilestone(ms);
+    },
+  });
   const guardrailSelect = container.querySelector('[data-guardrail-select]');
   const ignForm = container.querySelector('[data-ign-form]');
   const ignInput = container.querySelector('[data-ign-input]');
@@ -233,7 +238,7 @@ export function mountHeaderPanel(container, {
     modeBadge.textContent = 'OFFLINE';
     modeBadge.className = 'mode-badge mode-offline';
     modeBadge.title = 'Read-only Offline Snapshot bundle';
-    for (const el of [btnNewChar, btnCopyPob, btnInstallBuild, guardrailSelect, milestoneSelect, ignInput, ignSaveBtn, ...specBtns]) {
+    for (const el of [btnNewChar, btnCopyPob, btnInstallBuild, guardrailSelect, ignInput, ignSaveBtn, ...specBtns]) {
       if (el) { el.disabled = true; el.title = 'Disabled in Offline Snapshot mode'; }
     }
   } else {
@@ -311,9 +316,6 @@ export function mountHeaderPanel(container, {
       if (!isSyncing && onChangeLayoutMode) onChangeLayoutMode(normalizeLayoutMode(btn.dataset.layoutBtn));
     });
   });
-  milestoneSelect.addEventListener('change', () => {
-    if (!isSyncing && !isOffline && onChangeMilestone) onChangeMilestone(milestoneSelect.value);
-  });
   guardrailSelect.addEventListener('change', () => {
     if (!isSyncing && !isOffline && onChangeGuardrail) {
       hideBuildMenu();
@@ -363,7 +365,7 @@ export function mountHeaderPanel(container, {
   }
 
   return {
-    update({ health, charactersResp, activeSlug, specSource, milestone, guardrailProfile, hasLiveSnapshot = false, layoutMode = 'split' }) {
+    update({ health, charactersResp, activeSlug, specSource, milestone, guardrailProfile, hasLiveSnapshot = false, layoutMode = 'split', stagedMilestones = [], availableMilestones = null, milestoneLoading = false }) {
       isSyncing = true;
       try {
         if (health) {
@@ -406,7 +408,14 @@ export function mountHeaderPanel(container, {
             btn.title = isLiveBtn ? 'Inspect live character snapshot (live.toml)' : 'Inspect planned build specification (spec.toml)';
           }
         });
-        if (milestone) milestoneSelect.value = milestone;
+        if (milestone) {
+          actSplitBar?.update({ milestone, liveMilestone: activeChar?.current_milestone || null, stagedMilestones, availableMilestones, loading: milestoneLoading });
+          if (btnCopyPob && !isOffline) {
+            const msLabel = MILESTONE_LABELS[milestone] || milestone;
+            btnCopyPob.textContent = `Copy PoB2 Code (${msLabel})`;
+            btnCopyPob.title = `Generate and copy PoB2 Share Code for ${msLabel}`;
+          }
+        }
         if (guardrailProfile) guardrailSelect.value = guardrailProfile;
         syncLayoutButtons(layoutMode);
       } finally {

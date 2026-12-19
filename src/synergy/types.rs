@@ -134,6 +134,8 @@ pub struct SynergyReport {
     pub resolved_saved_query: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fts_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
     pub include_unverified: bool,
     pub limit: usize,
     pub total_pairs_found: usize,

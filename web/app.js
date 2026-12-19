@@ -5,6 +5,7 @@
 import { createApiClient, detectBootstrapMode } from './api.js';
 import { createClientLogger, installGlobalClientLogger, setActiveClientLogger } from './client_log.js';
 import { escapeHtml, resolveRovingIndex } from './core.js';
+import { MILESTONE_LABELS, readSavedActSplit, writeSavedActSplit } from './milestones.js';
 import { wireCompanionWorkbench } from './panels/companion_bar.js';
 import { mountCopilotPanel } from './panels/copilot.js';
 import { mountExplorerPanel } from './panels/explorer.js';
@@ -215,6 +216,10 @@ export async function bootstrapApp() {
     onChangeMilestone: async (milestone) => {
       if (!milestone || milestone === appState.milestone) return;
       appState.milestone = milestone;
+      if (!api.isOffline) writeSavedActSplit(appState.activeSlug, milestone);
+      pushHeaderState(true);
+      treeCanvas.previewMilestone?.(milestone);
+      explorerPanel.setMilestone?.(milestone);
       await loadOverviewOnly({ preserveCamera: true });
     },
     onChangeGuardrail: async (profile) => {
@@ -235,8 +240,9 @@ export async function bootstrapApp() {
     },
     onExportBuild: async ({ install, create_dir }) => {
       if (!appState.activeSlug) return null;
-      const res = await api.exportBuild(appState.activeSlug, { install, create_dir });
-      showToast(install ? 'Installed .build files' : 'Generated PoB2 share code', 'good');
+      const ms = appState.milestone;
+      const res = await api.exportBuild(appState.activeSlug, { install, create_dir, milestone: install ? undefined : ms });
+      showToast(install ? 'Installed .build files' : `Generated PoB2 share code (${MILESTONE_LABELS[ms] || ms})`, 'good');
       return res;
     },
   });
@@ -249,7 +255,7 @@ export async function bootstrapApp() {
     onRunSensitivity: async (body) => (appState.activeSlug ? api.runSensitivity(appState.activeSlug, { milestone: appState.milestone, ...(body || {}) }) : null),
     onEvalItem: async (body) => {
       if (!appState.activeSlug) return null;
-      const res = await api.evalItem(appState.activeSlug, body);
+      const res = await api.evalItem(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...body });
       if (res?.record && appState.overview) {
         appState.overview.loot_evals = [res.record, ...(appState.overview.loot_evals || [])];
         copilotPanel.update(appState.overview);
@@ -277,12 +283,12 @@ export async function bootstrapApp() {
     },
     onLogDeath: async (body) => {
       if (!appState.activeSlug) return null;
-      const res = await api.logDeath(appState.activeSlug, body);
+      const res = await api.logDeath(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...body });
       if (!upsertOverviewDeath(res?.entry)) {
         invalidateOverviewCache(appState.activeSlug);
         await loadOverviewOnly({ preserveCamera: true, force: true });
       }
-      showToast('Logged death recap & checked Pass 4 floors', 'warn');
+      showToast(`Logged ${MILESTONE_LABELS[appState.milestone] || appState.milestone} death recap & checked floors`, 'warn');
       return res;
     },
   });
@@ -290,19 +296,20 @@ export async function bootstrapApp() {
   const treeCanvas = mountSkillTreeCanvas(treeMount, {
     isOffline: api.isOffline,
     treeAssets: bootstrap?.tree_assets || null,
-    onPreviewEvaluate: async (body, opts) => (appState.activeSlug ? api.evalPreview(appState.activeSlug, body, opts) : null),
+    onPreviewEvaluate: async (body, opts) => (appState.activeSlug ? api.evalPreview(appState.activeSlug, { spec_source: appState.specSource, ...body }, opts) : null),
     onTreeSave: async (body) => {
       if (!appState.activeSlug) return;
       invalidateOverviewCache(appState.activeSlug);
-      appState.overview = await api.saveTree(appState.activeSlug, body);
-      if (appState.overview) overviewCache.set(`${appState.activeSlug}|${appState.specSource}|${appState.overview.milestone || appState.milestone}|${appState.guardrailProfile}`, appState.overview);
+      appState.overview = await api.saveTree(appState.activeSlug, { milestone: appState.milestone, ...body });
+      const savedMs = appState.overview?.milestone || appState.milestone;
+      if (appState.overview) overviewCache.set(`${appState.activeSlug}|${appState.specSource}|${savedMs}|${appState.guardrailProfile}`, appState.overview);
       syncAllPanels({ preserveCamera: true });
-      showToast('Saved updated passive tree to spec.toml', 'good');
+      const isOverride = appState.overview?.milestone_source && typeof appState.overview.milestone_source === 'object' && 'override_file' in appState.overview.milestone_source;
+      showToast(isOverride ? `Saved ${MILESTONE_LABELS[savedMs] || savedMs} split tree (spec.${savedMs}.toml)` : 'Saved updated passive tree to spec.toml', 'good');
     },
-    onSelectMilestoneOverview: async (milestone) => { if (!milestone) return; appState.milestone = milestone; await loadOverviewOnly({ preserveCamera: true }); showToast(`Loaded PoB2 eval for ${milestone}`, 'info'); },
   });
 
-  mountExplorerPanel(document.getElementById('panel-explorer'), { isOffline: api.isOffline, onSearch: (o) => api.searchIndex(o), onSynergy: (o) => api.querySynergy(o), onFocusNode: (id) => treeCanvas.focusNode(id) });
+  const explorerPanel = mountExplorerPanel(document.getElementById('panel-explorer'), { isOffline: api.isOffline, onSearch: (o) => api.searchIndex(o), onSynergy: (o) => api.querySynergy(o), onFocusNode: (id) => treeCanvas.focusNode(id) });
 
   companion = wireCompanionWorkbench({
     mode, headerPanel, copilotPanel, appState, api,
@@ -331,20 +338,25 @@ export async function bootstrapApp() {
     }
   });
 
-  function syncAllPanels({ preserveCamera = false, updateSkillsPanel = true } = {}) {
-    const chars = appState.charactersResp?.characters || [];
-    const activeChar = chars.find((c) => c.slug === appState.activeSlug) || appState.overview?.character || null;
-
-    if (activeChar) {
-      appState.milestone = appState.overview?.milestone || activeChar.current_milestone || appState.milestone;
-      appState.guardrailProfile = activeChar.guardrail_profile || appState.guardrailProfile;
-    }
-
+  function pushHeaderState(milestoneLoading = false) {
     headerPanel.update({
       health: appState.health, charactersResp: appState.charactersResp, activeSlug: appState.activeSlug,
       specSource: appState.specSource, milestone: appState.milestone, guardrailProfile: appState.guardrailProfile,
       hasLiveSnapshot: Boolean(appState.overview?.live_tree_diff), layoutMode: appState.layoutMode,
+      stagedMilestones: appState.overview?.staged_milestones || [],
+      availableMilestones: api.getAvailableOfflineMilestones(appState.activeSlug), milestoneLoading,
     });
+  }
+
+  function syncAllPanels({ preserveCamera = false, updateSkillsPanel = true } = {}) {
+    const chars = appState.charactersResp?.characters || [];
+    const activeChar = chars.find((c) => c.slug === appState.activeSlug) || appState.overview?.character || null;
+    if (activeChar) {
+      appState.milestone = appState.overview?.milestone || appState.milestone || activeChar.current_milestone || 'endgame';
+      appState.guardrailProfile = activeChar.guardrail_profile || appState.guardrailProfile;
+    }
+    pushHeaderState(false);
+    explorerPanel.setMilestone?.(appState.milestone);
 
     if (emptyMount) {
       const isEmpty = !appState.booting && chars.length === 0 && !appState.overview;
@@ -379,7 +391,7 @@ export async function bootstrapApp() {
       syncAllPanels({ preserveCamera, updateSkillsPanel });
     } catch (err) {
       clientLogger.report({ level: 'error', kind: 'overview_error', message: err?.message || 'Failed to load build overview', stack: err?.stack, code: err?.code, status: err?.status });
-      if (seq === activeLoadSeq) showToast(err.message || 'Failed to load build overview', 'bad');
+      if (seq === activeLoadSeq) { pushHeaderState(false); showToast(err.message || 'Failed to load build overview', 'bad'); }
     }
   }
 
@@ -393,32 +405,23 @@ export async function bootstrapApp() {
 
     const activeChar = chars.find((c) => c.slug === appState.activeSlug) || chars[0];
     appState.activeSlug = activeChar.slug;
-    appState.milestone = activeChar.current_milestone || 'endgame';
+    appState.milestone = (!api.isOffline && readSavedActSplit(activeChar.slug)) || activeChar.current_milestone || 'endgame';
     appState.guardrailProfile = activeChar.guardrail_profile || 'balanced';
     if (activeChar.has_live_spec === false && appState.specSource === 'live') appState.specSource = 'planned';
-
     let overviewSettled = false;
     const [overview, geometry] = await Promise.all([
-      fetchOverviewOnce(appState.activeSlug, appState.specSource, appState.milestone, appState.guardrailProfile)
-        .then((ov) => ((overviewSettled = true), ov)),
+      fetchOverviewOnce(appState.activeSlug, appState.specSource, appState.milestone, appState.guardrailProfile).then((ov) => ((overviewSettled = true), ov)),
       fetchGeometryOnce(activeChar.class, activeChar.ascendancy || '').then((geom) => {
-        if (seq === activeLoadSeq && !overviewSettled && geom) {
-          appState.geometry = geom;
-          treeCanvas.setData({ geometry: geom, overview: null, preserveCamera: false });
-        }
+        if (seq === activeLoadSeq && !overviewSettled && geom) { appState.geometry = geom; treeCanvas.setData({ geometry: geom, overview: null, preserveCamera: false }); }
         return geom;
       }),
     ]);
-
     if (seq !== activeLoadSeq) return;
     appState.booting = false;
     appState.overview = overview;
     const specCls = overview?.spec?.character?.class || activeChar.class;
     const specAsc = overview?.spec?.character?.ascendancy ?? activeChar.ascendancy ?? '';
-    appState.geometry =
-      specCls !== activeChar.class || specAsc !== (activeChar.ascendancy || '')
-        ? await fetchGeometryOnce(specCls, specAsc)
-        : geometry;
+    appState.geometry = specCls !== activeChar.class || specAsc !== (activeChar.ascendancy || '') ? await fetchGeometryOnce(specCls, specAsc) : geometry;
     if (seq !== activeLoadSeq) return;
     syncAllPanels({ preserveCamera });
   }
@@ -428,7 +431,6 @@ export async function bootstrapApp() {
     appState.health = health;
     appState.charactersResp = charactersResp || { active_slug: null, characters: [] };
     appState.activeSlug = appState.charactersResp.active_slug || health?.active_character || appState.charactersResp.characters?.[0]?.slug || null;
-
     await loadActiveCharacter({ preserveCamera: false });
   } catch (err) {
     appState.booting = false;

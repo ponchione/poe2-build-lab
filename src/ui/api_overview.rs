@@ -4,30 +4,30 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use tracing::warn;
 
-use crate::buildspec::BuildSpec;
-use crate::character::{CharacterProfile, character_dir, diff_passive_trees};
+use crate::buildspec::{BuildSpec, LoadedBuildSpec};
+use crate::character::{character_dir, diff_passive_trees};
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     DeathLogEntry, LootEvalRecord, default_death_log_path, load_loot_evals, read_death_entries,
 };
 use crate::eval::{EvalOptions, evaluate_loaded_with_supervisor};
-use crate::export::resolve_milestones_to_stage;
 use crate::guardrails::{
     AuditContext, AuditOptions, AuditResources, audit_spec_with_eval_and_context,
-    derive_milestone_tree_only, has_sibling_milestone_override, primary_skill_group_for_ws,
+    derive_milestone_tree_only, primary_skill_group_for_ws,
 };
 use crate::ingest::clean_skilltree_stat_text;
 use crate::pob::PassiveCoverage;
 use crate::tree::PassiveGraph;
 
 use super::api_cache::{CachedOverviewCore, OverviewCacheKey};
-use super::api_pool::{
-    build_headline_stats, file_sig, load_overview_spec, sibling_overrides_sig, strip_braces_prefix,
+use super::api_milestone::{
+    build_staged_milestones_sync, resolve_ui_milestone_spec, split_set0_and_ascendancy,
 };
+use super::api_pool::{build_headline_stats, file_sig, sibling_overrides_sig, strip_braces_prefix};
 use super::{
     ApiError, AppState, LiveTreeDiffResponse, LoadedGameResources, OverviewEvalBlock,
-    OverviewResponse, OverviewTreeState, StagedMilestoneView, TreeStateAttributeChoices,
-    lock_ready_supervisor, resolve_char_profile_and_spec_path,
+    OverviewResponse, OverviewTreeState, TreeStateAttributeChoices, lock_ready_supervisor,
+    resolve_char_profile_and_spec_path,
 };
 use crate::ui::skill_roadmap::build_skill_roadmap_sync;
 
@@ -57,8 +57,7 @@ pub fn compute_overview_sync(
         .unwrap_or(&profile.current_milestone)
         .to_string();
     let res = state.resources();
-    let ms_profile = res
-        .milestones
+    res.milestones
         .get(&effective_milestone)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
 
@@ -80,6 +79,7 @@ pub fn compute_overview_sync(
             character: profile,
             spec_source: norm_source,
             milestone: effective_milestone,
+            milestone_source: cached.milestone_source,
             spec: cached.spec,
             tree_state: cached.tree_state,
             live_tree_diff: cached.live_tree_diff,
@@ -92,8 +92,22 @@ pub fn compute_overview_sync(
         });
     }
 
-    let loaded = load_overview_spec(&spec_path, &effective_milestone, ms_profile, &state.paths)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let resolved = resolve_ui_milestone_spec(
+        &state.paths,
+        &res,
+        &profile,
+        &spec_path,
+        &norm_source,
+        &effective_milestone,
+    )?;
+    let loaded = LoadedBuildSpec {
+        source: resolved.input_source.clone(),
+        format: resolved.input_format,
+        spec: resolved.spec.clone(),
+        milestone: resolved.milestone.clone(),
+        milestone_context: resolved.milestone_context.clone(),
+        raw_xml: None,
+    };
 
     let (audit_report, eval_outputs, eval_warnings, eval_passive_cov) = {
         let mut sup = lock_ready_supervisor(state)?;
@@ -174,22 +188,36 @@ pub fn compute_overview_sync(
     };
 
     let spec = loaded.spec;
-    let staged_milestones = build_staged_milestones_sync(&res, &spec, &spec_path, &profile)?;
+    let planned_path = char_dir.join("spec.toml");
+    let stage_base_spec = if norm_source == "planned" {
+        resolved.base_spec.clone()
+    } else if planned_path.is_file() {
+        BuildSpec::from_file(&planned_path).unwrap_or_else(|_| resolved.base_spec.clone())
+    } else {
+        resolved.base_spec.clone()
+    };
+    let stage_path = if planned_path.is_file() {
+        &planned_path
+    } else {
+        spec_path.as_path()
+    };
+    let staged_milestones =
+        build_staged_milestones_sync(&res, &stage_base_spec, stage_path, &profile)?;
     let skill_roadmap = build_skill_roadmap_sync(
         &char_dir,
         &spec,
         &effective_milestone,
-        profile.current_level,
+        spec.character.level,
         &res,
     )?;
     let tree_state = build_overview_tree_state(&res.graph, &spec, &eval_passive_cov);
     let live_tree_diff = compute_live_tree_diff(
         &char_dir,
-        &res.graph,
+        &res,
         &norm_source,
-        &spec_path,
         &effective_milestone,
         &spec,
+        &stage_base_spec,
     )?;
 
     let headline = build_headline_stats(&eval_outputs);
@@ -200,6 +228,7 @@ pub fn compute_overview_sync(
     };
 
     let core = CachedOverviewCore {
+        milestone_source: resolved.source,
         spec,
         tree_state,
         live_tree_diff,
@@ -216,6 +245,7 @@ pub fn compute_overview_sync(
         character: profile,
         spec_source: norm_source,
         milestone: effective_milestone,
+        milestone_source: core.milestone_source,
         spec: core.spec,
         tree_state: core.tree_state,
         live_tree_diff: core.live_tree_diff,
@@ -226,80 +256,6 @@ pub fn compute_overview_sync(
         deaths,
         loot_evals,
     })
-}
-
-fn build_staged_milestones_sync(
-    res: &LoadedGameResources,
-    spec: &BuildSpec,
-    spec_path: &Path,
-    profile: &CharacterProfile,
-) -> Result<Vec<StagedMilestoneView>> {
-    let target_milestone = if spec.meta.milestone.trim().is_empty() {
-        profile.current_milestone.as_str()
-    } else {
-        spec.meta.milestone.trim()
-    };
-    let milestone_names = resolve_milestones_to_stage(&res.milestones, target_milestone, None)?;
-
-    let mut staged = Vec::with_capacity(milestone_names.len());
-    for (idx, ms_name) in milestone_names.iter().enumerate() {
-        let ms_profile = res.milestones.get(ms_name)?;
-        let derived =
-            derive_milestone_tree_only(spec, Some(spec_path), ms_profile, &res.graph, false, idx)?;
-        let (set0, ascendancy) = split_set0_and_ascendancy(&res.graph, &derived.spec);
-        let ws_max = derived
-            .spec
-            .tree
-            .weapon_set_1
-            .len()
-            .max(derived.spec.tree.weapon_set_2.len())
-            .max(derived.spec.tree.weapon_set_3.len());
-        let point_count = set0.len() + ws_max;
-        let variants = derived
-            .spec
-            .tree
-            .variants
-            .iter()
-            .map(|(&k, &v)| (k.to_string(), v))
-            .collect();
-        staged.push(StagedMilestoneView {
-            milestone: derived.milestone,
-            level: derived.level,
-            set0,
-            weapon_set_1: derived.spec.tree.weapon_set_1,
-            weapon_set_2: derived.spec.tree.weapon_set_2,
-            weapon_set_3: derived.spec.tree.weapon_set_3,
-            ascendancy,
-            attributes: TreeStateAttributeChoices {
-                str: derived.spec.tree.attributes.str,
-                dex: derived.spec.tree.attributes.dex,
-                int: derived.spec.tree.attributes.int,
-            },
-            variants,
-            point_count,
-        });
-    }
-    Ok(staged)
-}
-
-fn split_set0_and_ascendancy(graph: &PassiveGraph, spec: &BuildSpec) -> (Vec<u32>, Vec<u32>) {
-    let mut set0 = Vec::new();
-    let mut ascendancy = Vec::new();
-    for &nid in &spec.tree.nodes {
-        let Some(node) = graph.node(nid) else {
-            set0.push(nid);
-            continue;
-        };
-        if node.is_start_node() {
-            continue;
-        }
-        if node.ascendancy_id.is_some() {
-            ascendancy.push(nid);
-        } else {
-            set0.push(nid);
-        }
-    }
-    (set0, ascendancy)
 }
 
 fn build_overview_tree_state(
@@ -410,32 +366,32 @@ fn build_overview_tree_state(
 
 fn compute_live_tree_diff(
     char_dir: &Path,
-    graph: &PassiveGraph,
+    res: &LoadedGameResources,
     loaded_source: &str,
-    loaded_spec_path: &Path,
     effective_milestone: &str,
     loaded_spec: &BuildSpec,
+    planned_base_spec: &BuildSpec,
 ) -> Result<Option<LiveTreeDiffResponse>> {
     let planned_path = char_dir.join("spec.toml");
     let live_path = char_dir.join("live.toml");
     if !planned_path.is_file() || !live_path.is_file() {
         return Ok(None);
     }
-    let has_override = has_sibling_milestone_override(loaded_spec_path, effective_milestone);
-    let diff = if loaded_source == "planned" && !has_override {
+    let diff = if loaded_source == "planned" {
         let live = BuildSpec::from_file(&live_path)
             .with_context(|| format!("failed to parse {}", live_path.display()))?;
-        diff_passive_trees(graph, &live, loaded_spec)
-    } else if loaded_source == "live" && !has_override {
-        let planned = BuildSpec::from_file(&planned_path)
-            .with_context(|| format!("failed to parse {}", planned_path.display()))?;
-        diff_passive_trees(graph, loaded_spec, &planned)
+        diff_passive_trees(&res.graph, &live, loaded_spec)
     } else {
-        let planned = BuildSpec::from_file(&planned_path)
-            .with_context(|| format!("failed to parse {}", planned_path.display()))?;
-        let live = BuildSpec::from_file(&live_path)
-            .with_context(|| format!("failed to parse {}", live_path.display()))?;
-        diff_passive_trees(graph, &live, &planned)
+        let ms_prof = res.milestones.get(effective_milestone)?;
+        let planned_stage = derive_milestone_tree_only(
+            planned_base_spec,
+            Some(&planned_path),
+            ms_prof,
+            &res.graph,
+            false,
+            0,
+        )?;
+        diff_passive_trees(&res.graph, loaded_spec, &planned_stage.spec)
     };
     Ok(Some(LiveTreeDiffResponse {
         only_in_planned: diff.added.into_iter().map(|n| n.id).collect(),

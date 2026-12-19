@@ -5,8 +5,9 @@ use anyhow::Result;
 use clap::Args;
 
 use crate::config::WorkspacePaths;
+use crate::guardrails::MilestonesFile;
 use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, RadarReport, run_radar};
-use crate::synergy::{SynergyOptions, SynergyReport, query_synergies};
+use crate::synergy::{SynergyOptions, SynergyReport, query_synergies_with_act_filter};
 
 #[derive(Debug, Args)]
 pub struct SynergyArgs {
@@ -14,6 +15,10 @@ pub struct SynergyArgs {
     /// When omitted, runs all saved SQLite/FTS5 synergy queries and surfaces diverse top verified pairs.
     #[arg(long)]
     pub mechanic: Option<String>,
+
+    /// Filter synergy candidates to entities available by the target milestone (act1..act6, early-maps, endgame)
+    #[arg(long)]
+    pub milestone: Option<String>,
 
     /// Include entities whose PoB2 coverage is partial, none, or no_lines (defaults strictly to full coverage)
     #[arg(long)]
@@ -73,13 +78,24 @@ pub fn run_synergy(
     json_output: bool,
 ) -> Result<ExitCode> {
     let db = super::open_index_db(paths, args.db)?;
-    let report = query_synergies(
+    let act_filter = args
+        .milestone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| {
+            let milestones = MilestonesFile::load_from_workspace(paths)?;
+            Ok::<_, anyhow::Error>(milestones.get(m)?.to_act_filter())
+        })
+        .transpose()?;
+    let report = query_synergies_with_act_filter(
         &db,
         &SynergyOptions {
             mechanic: args.mechanic,
             include_unverified: args.include_unverified,
             limit: args.limit as usize,
         },
+        act_filter.as_ref(),
     )?;
 
     if json_output {

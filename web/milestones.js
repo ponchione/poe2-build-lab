@@ -31,6 +31,17 @@ export const MILESTONE_SHORT_LABELS = {
   endgame: 'End',
 };
 
+export const MILESTONE_META = Object.freeze({
+  act1: Object.freeze({ act: 1, level: 16, maxGemLevel: 5, maxSupportTier: 1, maxSupportGems: 2, resPenalty: 0, ascendancyPoints: 0, allowLineage: false, allowAscendancy: false, shortBtn: '1' }),
+  act2: Object.freeze({ act: 2, level: 32, maxGemLevel: 9, maxSupportTier: 2, maxSupportGems: 2, resPenalty: -10, ascendancyPoints: 2, allowLineage: false, allowAscendancy: true, shortBtn: '2' }),
+  act3: Object.freeze({ act: 3, level: 40, maxGemLevel: 10, maxSupportTier: 3, maxSupportGems: 3, resPenalty: -20, ascendancyPoints: 2, allowLineage: false, allowAscendancy: true, shortBtn: '3' }),
+  act4: Object.freeze({ act: 4, level: 53, maxGemLevel: 13, maxSupportTier: 4, maxSupportGems: 3, resPenalty: -30, ascendancyPoints: 4, allowLineage: false, allowAscendancy: true, shortBtn: '4' }),
+  act5: Object.freeze({ act: 5, level: 60, maxGemLevel: 14, maxSupportTier: 5, maxSupportGems: 3, resPenalty: -40, ascendancyPoints: 4, allowLineage: false, allowAscendancy: true, shortBtn: '5' }),
+  act6: Object.freeze({ act: 6, level: 62, maxGemLevel: 14, maxSupportTier: 5, maxSupportGems: 3, resPenalty: -50, ascendancyPoints: 4, allowLineage: false, allowAscendancy: true, shortBtn: '6' }),
+  'early-maps': Object.freeze({ act: 6, level: 78, maxGemLevel: 18, maxSupportTier: 99, maxSupportGems: 4, resPenalty: -60, ascendancyPoints: 6, allowLineage: true, allowAscendancy: true, shortBtn: 'Maps' }),
+  endgame: Object.freeze({ act: 6, level: 92, maxGemLevel: 20, maxSupportTier: 99, maxSupportGems: 5, resPenalty: -60, ascendancyPoints: 8, allowLineage: true, allowAscendancy: true, shortBtn: 'End' }),
+});
+
 const PASS4_FLOORS = {
   balanced: {
     act1: { phys: 250, elem: 350, chaos: 200, elem_res: 0, chaos_res: -100, overcap: 0, recovery_pct: 0 },
@@ -67,4 +78,111 @@ const PASS4_FLOORS = {
 export function getFallbackFloors(profile = 'balanced', milestone = 'endgame') {
   const p = PASS4_FLOORS[profile] || PASS4_FLOORS.balanced;
   return p[milestone] || p.endgame;
+}
+
+export function normalizeMilestone(milestone, fallback = 'endgame') {
+  const clean = String(milestone || '').trim().toLowerCase();
+  return MILESTONES_ORDER.includes(clean) ? clean : fallback;
+}
+
+export function getMilestoneMeta(milestone = 'endgame') {
+  return MILESTONE_META[normalizeMilestone(milestone)] || MILESTONE_META.endgame;
+}
+
+export function stepMilestone(current, delta, allowedList = MILESTONES_ORDER) {
+  const ordered = Array.isArray(allowedList) && allowedList.length
+    ? MILESTONES_ORDER.filter((m) => allowedList.includes(m))
+    : MILESTONES_ORDER;
+  if (!ordered.length) return normalizeMilestone(current);
+  const idx = ordered.indexOf(normalizeMilestone(current, ordered[0]));
+  const baseIdx = idx >= 0 ? idx : 0;
+  const nextIdx = Math.max(0, Math.min(ordered.length - 1, baseIdx + Math.sign(delta || 0)));
+  return ordered[nextIdx];
+}
+
+export function formatMilestoneFilterSummary(milestone = 'endgame') {
+  const ms = normalizeMilestone(milestone);
+  const meta = getMilestoneMeta(ms);
+  const label = MILESTONE_LABELS[ms] || ms;
+  const supPart = meta.allowLineage ? 'All Supports' : `Supports ≤ T${meta.maxSupportTier}`;
+  return `${label} · Lv ≤ ${meta.level} · Gems ≤ L${meta.maxGemLevel} · ${supPart} · ≤ ${meta.maxSupportGems} sup`;
+}
+
+export function formatMilestoneSourceBadge(milestoneSource, specSource = 'planned') {
+  if (specSource === 'live') return { label: 'Live Snapshot', tone: 'good' };
+  const src = String(milestoneSource || '').toLowerCase();
+  if (src === 'override_file' || src === 'overridefile' || (milestoneSource && typeof milestoneSource === 'object' && 'override_file' in milestoneSource)) {
+    return { label: 'Custom Split', tone: 'gold' };
+  }
+  if (src === 'derived_prefix' || src === 'derivedprefix') {
+    return { label: 'Derived Split', tone: 'info' };
+  }
+  return { label: 'Target Build', tone: 'neutral' };
+}
+
+function collectStagedNodes(stage) {
+  const ids = new Set();
+  if (!stage) return ids;
+  for (const list of [stage.set0, stage.weapon_set_1, stage.weapon_set_2, stage.weapon_set_3, stage.ascendancy]) {
+    if (!Array.isArray(list)) continue;
+    for (const id of list) ids.add(Number(id));
+  }
+  return ids;
+}
+
+export function getNodeFirstMilestoneMap(stagedMilestones) {
+  const firstByNode = new Map();
+  if (!Array.isArray(stagedMilestones) || !stagedMilestones.length) return firstByNode;
+  const byMs = new Map(stagedMilestones.map((s) => [s.milestone, s]));
+  for (const ms of MILESTONES_ORDER) {
+    const stage = byMs.get(ms);
+    if (!stage) continue;
+    for (const id of collectStagedNodes(stage)) {
+      if (!firstByNode.has(id)) firstByNode.set(id, ms);
+    }
+  }
+  return firstByNode;
+}
+
+export function getPreviousMilestoneNodes(stagedMilestones, activeMilestone) {
+  const prevIds = new Set();
+  if (!Array.isArray(stagedMilestones) || !stagedMilestones.length) return prevIds;
+  const activeIdx = MILESTONES_ORDER.indexOf(normalizeMilestone(activeMilestone));
+  if (activeIdx <= 0) return prevIds;
+  const byMs = new Map(stagedMilestones.map((s) => [s.milestone, s]));
+  for (let i = activeIdx - 1; i >= 0; i -= 1) {
+    const stage = byMs.get(MILESTONES_ORDER[i]);
+    if (stage) return collectStagedNodes(stage);
+  }
+  return prevIds;
+}
+
+export function filterRecordsByMilestone(records, milestone, { includeAll = false } = {}) {
+  const list = Array.isArray(records) ? records : [];
+  if (includeAll || !milestone) return list;
+  const target = normalizeMilestone(milestone, '');
+  if (!target) return list;
+  return list.filter((rec) => {
+    const recMs = String(rec?.milestone || '').trim().toLowerCase();
+    return !recMs || recMs === target;
+  });
+}
+
+export function readSavedActSplit(slug, storage = globalThis.window?.localStorage) {
+  if (!slug || !storage) return null;
+  try {
+    const raw = storage.getItem(`poe2lab.actSplit.${slug}`);
+    return raw && MILESTONES_ORDER.includes(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSavedActSplit(slug, milestone, storage = globalThis.window?.localStorage) {
+  if (!slug || !milestone || !storage) return;
+  const norm = normalizeMilestone(milestone, '');
+  if (!norm) return;
+  try {
+    storage.setItem(`poe2lab.actSplit.${slug}`, norm);
+  } catch {}
 }

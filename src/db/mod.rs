@@ -1,3 +1,4 @@
+pub mod act_filter;
 pub mod export_index;
 mod export_index_load;
 pub mod query;
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::WorkspacePaths;
 
+pub use act_filter::{ActFilter, load_base_level_requirements};
 pub use export_index::{ExportIndex, GemDbRecord, InventorySlotMapping, PassiveDbRecord};
 pub use query::{
     CoverageLine, CoverageOverallStatus, NodeCoverageFlags, NodeFlags, NodeInspection,
@@ -101,11 +103,7 @@ impl IndexDb {
     fn validate_schema_version(&self, path: &Path) -> Result<()> {
         let version: Option<String> = self
             .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
             .optional()
             .with_context(|| {
                 format!(

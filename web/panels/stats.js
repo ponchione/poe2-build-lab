@@ -10,7 +10,7 @@ import {
   isInfiniteValue,
   resolveRovingIndex,
 } from '../core.js';
-import { getFallbackFloors } from '../milestones.js';
+import { MILESTONE_LABELS, formatMilestoneSourceBadge, getFallbackFloors } from '../milestones.js';
 
 let statsPanelInstanceSeq = 0;
 
@@ -400,8 +400,14 @@ export function mountStatsPanel(container) {
       ? `<div class="alert alert-warn"><strong>PoB2 Warnings (${warnings.length}):</strong><ul>${warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul></div>`
       : '';
 
+    const msLabel = MILESTONE_LABELS[milestone] || milestone;
+    const splitLevel = overview.spec?.character?.level || overview.character?.current_level || 1;
+    const srcBadge = formatMilestoneSourceBadge(overview.milestone_source, overview.spec_source);
+    const splitBannerHtml = `<div class="split-context-bar" data-stats-split-context><div class="inline-join"><strong>${escapeHtml(msLabel)}</strong><span class="muted mono">Lv ${formatInteger(splitLevel)}</span></div><div class="inline-join"><span class="badge badge-${srcBadge.tone}">${escapeHtml(srcBadge.label)}</span><span class="badge badge-neutral">${escapeHtml(profile)}</span></div></div>`;
+
     container.innerHTML = `
       <div class="panel-stack">
+        ${splitBannerHtml}
         ${engineUnverifiedBanner}
         ${coverageWarningsHtml}
         <div class="headline-grid">
@@ -411,7 +417,7 @@ export function mountStatsPanel(container) {
           <div class="stat-card stat-sky"><div class="stat-label">Energy Shield</div><div class="stat-value mono">${formatInteger(h.energy_shield)}</div><div class="stat-sub mono">Mana ${formatInteger(h.mana)} (+${Number(h.mana_regen || 0).toFixed(0)}/s)</div></div>
         </div>
         <div class="card">
-          <div class="card-header-row"><h2 class="card-title">Pass 4 Max Hit vs Floors</h2><span class="badge badge-neutral">${escapeHtml(profile)} · ${escapeHtml(milestone)}</span></div>
+          <div class="card-header-row"><h2 class="card-title">Pass 4 Max Hit vs Floors</h2><span class="badge badge-neutral">${escapeHtml(profile)} · ${escapeHtml(msLabel)}</span></div>
           <div class="bars-stack">${maxHitList.map((m) => renderBarRow(m.damage_type[0].toUpperCase() + m.damage_type.slice(1), m.max_hit, m.floor, formatMaxHitRatioMeta(m), m.passed, m.damage_type === 'chaos' && (isCiBuild || isInfiniteValue(m.max_hit)))).join('')}</div>
         </div>
         <div class="card">

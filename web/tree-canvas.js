@@ -10,7 +10,7 @@ import {
   computeTreeBounds, escapeHtml, fitBoundsCamera,
   resolveRovingIndex, screenToWorld, zoomCameraAtPoint,
 } from './core.js';
-import { MILESTONE_LABELS, MILESTONE_SHORT_LABELS } from './milestones.js';
+import { MILESTONE_LABELS, formatMilestoneSourceBadge } from './milestones.js';
 
 import {
   buildDerivedAllocState, filterPreparedTreeNodes, prepareTreeGeometry, querySpatialHitNode,
@@ -24,7 +24,6 @@ export function mountSkillTreeCanvas(container, {
   treeAssets = null,
   onPreviewEvaluate = null,
   onTreeSave = null,
-  onSelectMilestoneOverview = null,
 } = {}) {
   container.innerHTML = `
     <div class="tree-stage">
@@ -92,20 +91,13 @@ export function mountSkillTreeCanvas(container, {
             <span><i class="dot dot-ws2"></i>WS 2</span>
             <span><i class="dot dot-ws3"></i>WS 3</span>
             <span><i class="dot dot-anointed"></i>Anointed</span>
+            <span><i class="dot dot-future"></i>Future Act</span>
             <span><i class="dot dot-diff-add"></i>Next</span>
             <span><i class="dot dot-diff-respec"></i>Respec</span>
           </div>
         </details>
 
-        <div class="milestone-bar hidden" data-milestone-scrubber>
-          <div class="scrubber-header">
-            <span class="scrubber-label">Milestone</span>
-            <span class="scrubber-meta" data-scrubber-meta>Endgame · Lv 92 · 0 pts</span>
-            <button type="button" class="btn btn-xs hidden" data-action="load-milestone-overview" title="Reload full PoB2 eval & audit for this milestone">Eval Milestone</button>
-          </div>
-          <input type="range" min="0" max="0" step="1" value="0" data-milestone-range aria-label="Leveling milestone scrubber" />
-          <div class="scrubber-ticks" data-scrubber-ticks></div>
-        </div>
+        <div class="tree-split-pill hidden" data-tree-split-pill></div>
       </div>
 
       <div class="preview-hud hidden" data-preview-hud role="status" aria-live="polite"></div>
@@ -124,7 +116,6 @@ export function mountSkillTreeCanvas(container, {
   const btnToggleDiff = container.querySelector('[data-action="toggle-diff"]');
   const btnTogglePreview = container.querySelector('[data-action="toggle-preview"]');
   const btnReset = container.querySelector('[data-action="reset-view"]');
-  const btnLoadMilestoneEval = container.querySelector('[data-action="load-milestone-overview"]');
 
   const previewControls = container.querySelector('[data-preview-controls]');
   const selectPreviewWs = container.querySelector('[data-preview-ws]');
@@ -137,10 +128,7 @@ export function mountSkillTreeCanvas(container, {
   const searchCount = container.querySelector('[data-search-count]');
   const searchResultsEl = container.querySelector('[data-search-results]');
 
-  const scrubberEl = container.querySelector('[data-milestone-scrubber]');
-  const scrubberRange = container.querySelector('[data-milestone-range]');
-  const scrubberMeta = container.querySelector('[data-scrubber-meta]');
-  const scrubberTicks = container.querySelector('[data-scrubber-ticks]');
+  const splitPillEl = container.querySelector('[data-tree-split-pill]');
   const tooltipEl = container.querySelector('[data-node-tooltip]');
 
   const toolbarEl = container.querySelector('.tree-toolbar');
@@ -187,7 +175,6 @@ export function mountSkillTreeCanvas(container, {
     previewSeq: 0,
     previewAbort: null,
     scrubbedMilestone: null,
-    lastStagedKey: '',
     searchQuery: '',
     searchMatchedIds: new Set(),
     searchMatchedMeta: [],
@@ -396,7 +383,8 @@ export function mountSkillTreeCanvas(container, {
     ) {
       return;
     }
-    const alloc = getDerivedAlloc().allocById.get(node.id) || {
+    const derived = getDerivedAlloc();
+    const alloc = derived.allocById.get(node.id) || {
       allocated: false, isAnointed: false, isAscendancy: false, set: null,
       attributeChoice: null, variantEffectId: null, socketedJewelKey: null, diffState: null, previewState: null,
     };
@@ -404,6 +392,7 @@ export function mountSkillTreeCanvas(container, {
       nodeById: state.nodeById,
       overview: state.overview,
       previewMode: state.previewMode,
+      activeMilestone: derived.viewState.milestone,
     });
     tooltipEl.classList.remove('hidden');
     state.ttW = tooltipEl.offsetWidth || 310;
@@ -450,6 +439,8 @@ export function mountSkillTreeCanvas(container, {
       return;
     }
 
+    const activeMs = state.scrubbedMilestone || state.overview?.milestone || null;
+    const isTargetMilestone = !state.overview?.milestone_source || state.overview.milestone_source === 'target_spec';
     previewHud.innerHTML = buildPreviewHudHtml({
       pendingAddCount: state.pendingAdd.size,
       pendingRemoveCount: state.pendingRemove.size,
@@ -457,6 +448,8 @@ export function mountSkillTreeCanvas(container, {
       previewLoading: state.previewLoading,
       previewError: state.previewError,
       isLiveView: state.overview?.spec_source === 'live',
+      activeMilestone: activeMs,
+      isTargetMilestone,
     });
     previewHud.classList.remove('hidden');
 
@@ -613,70 +606,23 @@ export function mountSkillTreeCanvas(container, {
     scheduleDraw();
   }
 
-  function selectMilestone(milestone) {
-    if (!milestone || milestone === state.scrubbedMilestone) return;
-    state.scrubbedMilestone = milestone;
-    markAllocDirty();
-    renderMilestoneScrubber();
-    scheduleDraw();
-  }
-
-  function renderMilestoneScrubber() {
+  function renderSplitPill() {
+    if (!splitPillEl) return;
     if (!state.overview) {
-      scrubberEl.classList.add('hidden');
+      splitPillEl.classList.add('hidden');
       return;
     }
-    const staged = Array.isArray(state.overview.staged_milestones) ? state.overview.staged_milestones : [];
-    const compact = staged.length <= 1;
-    scrubberEl.classList.remove('hidden');
-    scrubberEl.classList.toggle('milestone-compact', compact);
-    scrubberRange.classList.toggle('hidden', compact);
-    scrubberTicks.classList.toggle('hidden', compact);
-
-    const view = getActiveViewState();
+    const derived = getDerivedAlloc();
+    const view = derived.viewState;
     const activeLabel = MILESTONE_LABELS[view.milestone] || view.milestone;
-    scrubberMeta.textContent = `${activeLabel} · Lv ${view.level} · ${view.pointCount} pts`;
-    scrubberRange.setAttribute('aria-valuetext', `${activeLabel}, Level ${view.level}, ${view.pointCount} points`);
-    btnLoadMilestoneEval.classList.toggle('hidden', compact || isOffline || !view.isScrubbed || !onSelectMilestoneOverview);
-    if (compact) {
-      scrubberRange.max = '0';
-      scrubberRange.value = '0';
-      scrubberTicks.innerHTML = '';
-      return;
-    }
-    scrubberRange.max = String(staged.length - 1);
-    const activeName = state.scrubbedMilestone || state.overview?.milestone || staged[staged.length - 1].milestone;
-    const foundIdx = staged.findIndex((m) => m.milestone === activeName);
-    const idx = foundIdx < 0 ? staged.length - 1 : foundIdx;
-    scrubberRange.value = String(idx);
-    const stagedKey = staged.map((m) => m.milestone).join('|');
-    if (stagedKey !== state.lastStagedKey) {
-      scrubberTicks.innerHTML = staged.map((m, i) => {
-        const full = MILESTONE_LABELS[m.milestone] || m.milestone;
-        const short = MILESTONE_SHORT_LABELS[m.milestone] || full;
-        return `<button type="button" class="tick-btn ${i === idx ? 'active' : ''}" data-tick-idx="${i}" title="${escapeHtml(full)}" aria-label="${escapeHtml(full)}">${escapeHtml(short)}</button>`;
-      }).join('');
-      state.lastStagedKey = stagedKey;
-    } else {
-      for (let i = 0; i < scrubberTicks.children.length; i += 1) scrubberTicks.children[i].classList.toggle('active', i === idx);
-    }
+    const newPart = derived.newInActCount > 0 ? ` <span class="split-pill-new">(+${derived.newInActCount} new)</span>` : '';
+    const srcBadge = formatMilestoneSourceBadge(state.overview.milestone_source, state.overview.spec_source);
+    splitPillEl.innerHTML = `
+      <span class="split-pill-main">${escapeHtml(activeLabel)} · Lv ${view.level} · ${view.pointCount} pts${newPart}</span>
+      <span class="badge badge-${srcBadge.tone}">${escapeHtml(srcBadge.label)}</span>
+    `;
+    splitPillEl.classList.remove('hidden');
   }
-
-  scrubberTicks.addEventListener('click', (e) => {
-    const btn = e.target.closest?.('[data-tick-idx]');
-    if (!btn) return;
-    const staged = state.overview?.staged_milestones || [];
-    selectMilestone(staged[Number(btn.dataset.tickIdx)]?.milestone);
-  });
-
-  scrubberRange.addEventListener('input', () => {
-    const staged = state.overview?.staged_milestones || [];
-    selectMilestone(staged[Number(scrubberRange.value)]?.milestone);
-  });
-
-  btnLoadMilestoneEval.addEventListener('click', () => {
-    if (state.scrubbedMilestone && onSelectMilestoneOverview) onSelectMilestoneOverview(state.scrubbedMilestone);
-  });
 
   function updateSearch() {
     state.searchQuery = searchInput.value;
@@ -968,8 +914,17 @@ export function mountSkillTreeCanvas(container, {
       }
 
       if (state.searchQuery.trim() && geomChanged) updateSearch();
-      renderMilestoneScrubber();
+      renderSplitPill();
       renderPreviewHud();
+      scheduleDraw();
+    },
+
+    previewMilestone(milestone) {
+      if (!milestone || !state.overview) return;
+      if (state.pendingAdd.size > 0 || state.pendingRemove.size > 0) clearPreview();
+      state.scrubbedMilestone = milestone;
+      markAllocDirty();
+      renderSplitPill();
       scheduleDraw();
     },
 

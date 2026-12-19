@@ -5,7 +5,9 @@ use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::db::query_extract::{build_entity_metadata, extract_entity_stats, extract_entity_tags};
-use crate::db::{CoverageRow, EntityRow, IndexDb, VALID_ENTITY_KINDS};
+use crate::db::{
+    ActFilter, CoverageRow, EntityRow, IndexDb, VALID_ENTITY_KINDS, load_base_level_requirements,
+};
 use crate::ingest::{clean_skilltree_stat_text, fold_diacritics_lower};
 
 pub use crate::db::query_types::{
@@ -148,6 +150,16 @@ impl IndexDb {
     /// case-insensitive name boost, entity prominence tiering, stat-less mastery placeholder
     /// exclusion/demotion unless `"mastery"` is queried, and deterministic tie-breaking).
     pub fn query(&self, text: &str, opts: &QueryOptions) -> Result<QueryResponse> {
+        self.query_with_act_filter(text, opts, None)
+    }
+
+    /// Performs a ranked FTS5 lookup optionally filtered to entities available by `act_filter`.
+    pub fn query_with_act_filter(
+        &self,
+        text: &str,
+        opts: &QueryOptions,
+        act_filter: Option<&ActFilter>,
+    ) -> Result<QueryResponse> {
         let query_trimmed = text.trim();
         let fts_expr = build_fts5_match_expr(query_trimmed)?;
         let kind = match opts.kind.as_deref() {
@@ -155,6 +167,7 @@ impl IndexDb {
             _ => None,
         };
         let scope = opts.scope.as_deref().map(|s| s.trim().to_string());
+        let milestone = act_filter.map(|af| af.milestone.clone());
 
         if opts.limit == 0 {
             return Ok(QueryResponse {
@@ -162,11 +175,17 @@ impl IndexDb {
                 fts_expr,
                 kind,
                 scope,
+                milestone,
                 limit: 0,
                 total_returned: 0,
                 hits: Vec::new(),
             });
         }
+
+        let need_bases = act_filter.is_some() && kind.as_deref().is_none_or(|k| k == "unique");
+        let base_levels = need_bases
+            .then(|| load_base_level_requirements(self))
+            .transpose()?;
 
         let mut pending_hits: Vec<(String, String, String, String, f64, JsonValue)> = Vec::new();
         let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
@@ -185,11 +204,16 @@ impl IndexDb {
                 sql.push_str(&format!(" AND LOWER(scope) = LOWER(?{})", bind.len() + 1));
                 bind.push(rusqlite::types::Value::Text(sc.clone()));
             }
+            let exact_limit = if act_filter.is_some() {
+                opts.limit.saturating_mul(4).max(40)
+            } else {
+                opts.limit
+            };
             sql.push_str(&format!(
                 " ORDER BY CASE WHEN scope = '' THEN 0 ELSE 1 END ASC, kind ASC, scope ASC LIMIT ?{}",
                 bind.len() + 1
             ));
-            bind.push(rusqlite::types::Value::Integer(opts.limit as i64));
+            bind.push(rusqlite::types::Value::Integer(exact_limit as i64));
 
             let mut stmt = self.connection().prepare_cached(&sql)?;
             let rows = stmt.query_map(params_from_iter(bind), |r| {
@@ -203,13 +227,18 @@ impl IndexDb {
             })?;
 
             for row in rows {
+                if pending_hits.len() >= opts.limit {
+                    break;
+                }
                 let (ekind, eid, ename, escope, json_str) = row?;
-                let key = (ekind.clone(), eid.clone(), escope.clone());
-                if seen.insert(key) {
-                    let json_val: JsonValue =
-                        serde_json::from_str(&json_str).with_context(|| {
-                            format!("invalid JSON payload for {ekind}:{eid}:{escope}")
-                        })?;
+                let json_val: JsonValue = serde_json::from_str(&json_str)
+                    .with_context(|| format!("invalid JSON payload for {ekind}:{eid}:{escope}"))?;
+                if act_filter
+                    .is_some_and(|af| !af.allows_entity(&ekind, &json_val, base_levels.as_ref()))
+                {
+                    continue;
+                }
+                if seen.insert((ekind.clone(), eid.clone(), escope.clone())) {
                     pending_hits.push((ekind, eid, ename, escope, 1000.0, json_val));
                 }
             }
@@ -217,7 +246,12 @@ impl IndexDb {
 
         if pending_hits.len() < opts.limit {
             let remaining = opts.limit - pending_hits.len();
-            let fetch_limit = remaining.saturating_add(pending_hits.len());
+            let raw_fetch = remaining.saturating_add(pending_hits.len());
+            let fetch_limit = if act_filter.is_some() {
+                raw_fetch.saturating_mul(8).clamp(80, 600)
+            } else {
+                raw_fetch
+            };
             let mentions_mastery = query_mentions_mastery(query_trimmed);
 
             let mut sql = String::from(
@@ -263,10 +297,7 @@ impl IndexDb {
                  (score + {ENTITY_RANK_BOOST_SQL}) DESC, \
                  e.rank_tier ASC, \
                  CASE WHEN e.scope = '' THEN 0 ELSE 1 END ASC, \
-                 e.kind ASC, \
-                 e.id ASC, \
-                 e.scope ASC \
-                 LIMIT ?{limit_idx}"
+                 e.kind ASC, e.id ASC, e.scope ASC LIMIT ?{limit_idx}"
             ));
 
             let mut stmt = self.connection().prepare_cached(&sql)?;
@@ -286,12 +317,14 @@ impl IndexDb {
                     break;
                 }
                 let (ekind, eid, ename, escope, json_str, score) = row?;
-                let key = (ekind.clone(), eid.clone(), escope.clone());
-                if seen.insert(key) {
-                    let json_val: JsonValue =
-                        serde_json::from_str(&json_str).with_context(|| {
-                            format!("invalid JSON payload for {ekind}:{eid}:{escope}")
-                        })?;
+                let json_val: JsonValue = serde_json::from_str(&json_str)
+                    .with_context(|| format!("invalid JSON payload for {ekind}:{eid}:{escope}"))?;
+                if act_filter
+                    .is_some_and(|af| !af.allows_entity(&ekind, &json_val, base_levels.as_ref()))
+                {
+                    continue;
+                }
+                if seen.insert((ekind.clone(), eid.clone(), escope.clone())) {
                     pending_hits.push((ekind, eid, ename, escope, score, json_val));
                 }
             }
@@ -318,6 +351,7 @@ impl IndexDb {
             fts_expr,
             kind,
             scope,
+            milestone,
             limit: opts.limit,
             total_returned,
             hits,
@@ -1360,73 +1394,5 @@ pub(crate) fn extract_passive_clean_stats(obj: &JsonMap<String, JsonValue>) -> V
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fts5_builder_handles_punctuation_phrases_prefixes_and_operators() {
-        assert_eq!(
-            build_fts5_match_expr("Target: Cadigan's Forge").unwrap(),
-            r#""Target:" "Cadigan's" "Forge""#
-        );
-        assert_eq!(
-            build_fts5_match_expr("Battle-hardened").unwrap(),
-            r#""Battle-hardened""#
-        );
-        assert_eq!(
-            build_fts5_match_expr(r#""additional Weapon Set" +10%"#).unwrap(),
-            r#""additional Weapon Set" "+10%""#
-        );
-        assert_eq!(
-            build_fts5_match_expr("poison OR bleed*").unwrap(),
-            r#""poison" OR "bleed"*"#
-        );
-        assert_eq!(
-            build_fts5_match_expr("OR poison OR OR bleed AND").unwrap(),
-            r#""poison" OR "bleed""#
-        );
-        assert_eq!(
-            build_fts5_match_expr("Rare or Unique").unwrap(),
-            r#""Rare" "or" "Unique""#
-        );
-        assert!(build_fts5_match_expr("   ").is_err());
-        assert!(build_fts5_match_expr("+ - : /").is_err());
-    }
-
-    #[test]
-    fn normalize_kind_validates_known_kinds() {
-        assert_eq!(normalize_entity_kind("GEM").unwrap(), "gem");
-        assert_eq!(normalize_entity_kind("Passive").unwrap(), "passive");
-        assert_eq!(normalize_entity_kind("ascendancy").unwrap(), "ascendancy");
-        assert!(normalize_entity_kind("gems").is_err());
-        assert!(normalize_entity_kind("banana").is_err());
-    }
-
-    #[test]
-    fn summarize_coverage_classifies_all_states() {
-        let mk = |status: &str| CoverageRow {
-            kind: "passive".to_string(),
-            id: "1".to_string(),
-            scope: String::new(),
-            line: "x".to_string(),
-            status: status.to_string(),
-        };
-        assert_eq!(summarize_coverage(&[]).0, CoverageOverallStatus::NoLines);
-        assert_eq!(
-            summarize_coverage(&[mk("full"), mk("full")]).0,
-            CoverageOverallStatus::Full
-        );
-        assert_eq!(
-            summarize_coverage(&[mk("none"), mk("none")]).0,
-            CoverageOverallStatus::None
-        );
-        assert_eq!(
-            summarize_coverage(&[mk("full"), mk("none")]).0,
-            CoverageOverallStatus::Partial
-        );
-        assert_eq!(
-            summarize_coverage(&[mk("partial")]).0,
-            CoverageOverallStatus::Partial
-        );
-    }
-}
+#[path = "query_tests.rs"]
+mod tests;

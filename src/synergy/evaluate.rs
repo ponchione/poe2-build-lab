@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, params_from_iter};
 
 use crate::db::{
-    CoverageOverallStatus, CoverageStatusCounts, ENTITY_FLAG_ASCENDANCY,
+    ActFilter, CoverageOverallStatus, CoverageStatusCounts, ENTITY_FLAG_ASCENDANCY,
     ENTITY_FLAG_ASCENDANCY_START, ENTITY_FLAG_JEWEL_SOCKET, ENTITY_FLAG_KEYSTONE,
     ENTITY_FLAG_NOTABLE, IndexDb,
 };
@@ -33,6 +33,8 @@ pub(super) struct MechanicEvalParams<'a> {
     pub(super) max_per_entity: usize,
     pub(super) side_return_limit: usize,
     pub(super) compute_excluded_summary: bool,
+    pub(super) act_filter: Option<&'a ActFilter>,
+    pub(super) base_levels: Option<&'a HashMap<String, u8>>,
 }
 
 pub(super) fn db_has_materialized_columns(db: &IndexDb) -> bool {
@@ -264,14 +266,11 @@ pub(super) fn evaluate_single_mechanic(
     let local_coverage;
     let fallback_cov_map = if has_materialized {
         None
+    } else if let Some(preloaded) = coverage_map {
+        Some(preloaded)
     } else {
-        match coverage_map {
-            Some(preloaded) => Some(preloaded),
-            None => {
-                local_coverage = load_coverage_counts_for_rows(db, &raw_rows)?;
-                Some(&local_coverage)
-            }
-        }
+        local_coverage = load_coverage_counts_for_rows(db, &raw_rows)?;
+        Some(&local_coverage)
     };
 
     let mut base_passive_names: HashMap<String, String> = HashMap::new();
@@ -281,10 +280,13 @@ pub(super) fn evaluate_single_mechanic(
     let mut candidates: Vec<CandidateRecord> = Vec::new();
 
     for (kind, id, name, scope, json_str, mat_cov) in raw_rows {
-        let cov_counts = match fallback_cov_map {
-            Some(m) => lookup_coverage(m, &kind, &id, &scope),
-            None => mat_cov,
-        };
+        if let Some(af) = eval_params.act_filter
+            && !af.allows_entity_str(&kind, &json_str, eval_params.base_levels)
+        {
+            continue;
+        }
+        let cov_counts =
+            fallback_cov_map.map_or(mat_cov, |m| lookup_coverage(m, &kind, &id, &scope));
         let cov_status = coverage_status_from_counts(&cov_counts);
 
         if kind != "passive"

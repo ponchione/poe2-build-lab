@@ -6,6 +6,11 @@ import {
   parseRawItemHeader,
 } from '../core.js';
 import {
+  MILESTONE_LABELS,
+  formatMilestoneSourceBadge,
+  getMilestoneMeta,
+} from '../milestones.js';
+import {
   loadSavedRoadmapChecks,
   renderSkillRoadmapHtml,
   resolveSkillRoadmap,
@@ -78,6 +83,7 @@ export function mountSkillsGearPanel(container, {
   let itemDraftSlot = '';
   let itemTesterOpen = false;
   let hideCheckedSteps = false;
+  let showAllRoadmapActs = false;
   let roadmapOverrides = {};
 
   function renderItemEvalResult() {
@@ -124,11 +130,14 @@ export function mountSkillsGearPanel(container, {
   function renderSupportReport() {
     if (!supportReport) return '';
     const rows = supportReport.rankings || [];
+    const ms = supportReport.milestone || currentOverview?.milestone || 'endgame';
+    const meta = getMilestoneMeta(ms);
+    const tierBadge = meta.allowLineage ? 'All Tiers' : `Supports ≤ T${meta.maxSupportTier}`;
     return `
       <div class="card">
         <div class="card-header-row">
           <h3 class="subhead">Support Rankings · Group #${supportReport.group_index} (${escapeHtml(supportReport.group_label || 'Active')})</h3>
-          <span class="muted mono">${supportReport.evaluated_count}/${supportReport.compatible_count} compatible</span>
+          <span class="inline-join"><span class="badge badge-info">${escapeHtml(MILESTONE_LABELS[ms] || ms)} · ${tierBadge}</span><span class="muted mono">${supportReport.evaluated_count}/${supportReport.compatible_count}</span></span>
         </div>
         <div class="table-wrap">
           <table class="data-table">
@@ -169,10 +178,11 @@ export function mountSkillsGearPanel(container, {
   function renderSensitivityReport() {
     if (!sensitivityReport) return '';
     const probes = sensitivityReport.probes || [];
+    const ms = sensitivityReport.milestone || currentOverview?.milestone || 'endgame';
     return `
       <div class="subcard">
         <div class="card-header-row">
-          <h3 class="subhead">Affix Sensitivity Weights (WS ${sensitivityReport.weapon_set})</h3>
+          <h3 class="subhead">Affix Sensitivity (WS ${sensitivityReport.weapon_set} · ${escapeHtml(MILESTONE_LABELS[ms] || ms)})</h3>
           <span class="muted mono">Base DPS ${formatCompactNumber(sensitivityReport.baseline_full_dps)} · EHP ${formatCompactNumber(sensitivityReport.baseline_total_ehp)}</span>
         </div>
         <div class="table-wrap">
@@ -268,26 +278,25 @@ export function mountSkillsGearPanel(container, {
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
     const drawerOpen = itemTesterOpen || loadingAction === 'item' || Boolean(itemEvalResult);
+    const activeMs = currentOverview.milestone || 'endgame';
+    const msLabel = MILESTONE_LABELS[activeMs] || activeMs;
+    const srcBadge = formatMilestoneSourceBadge(currentOverview.milestone_source, currentOverview.spec_source);
 
     container.innerHTML = `
       <div class="panel-stack">
         ${actionError ? `<div class="alert alert-bad" role="alert">${escapeHtml(actionError)}</div>` : ''}
 
         ${renderSkillRoadmapHtml(roadmap, {
-          instanceId,
-          overrides: roadmapOverrides,
-          hideDone: hideCheckedSteps,
-          selectedGroupIndex,
-          isOffline,
-          loadingAction,
-          supportsHas,
+          instanceId, overrides: roadmapOverrides, hideDone: hideCheckedSteps,
+          showAllActs: showAllRoadmapActs, activeMilestone: activeMs, specSkills: currentOverview.spec?.skills,
+          selectedGroupIndex, isOffline, loadingAction, supportsHas,
         })}
         ${renderSupportReport()}
 
         <details class="card drawer-card" data-item-tester-drawer${drawerOpen ? ' open' : ''}>
           <summary class="drawer-summary">
             <span class="card-title">Raw PoE 2 Item Tester (Ctrl+C)</span>
-            <span class="muted small-code">${itemEvalResult ? 'Result ready' : 'Paste clipboard item'}</span>
+            <span class="muted small-code">${itemEvalResult ? 'Result ready' : `Test vs ${escapeHtml(msLabel)}`}</span>
           </summary>
           <div class="drawer-body">
             <form class="item-eval-form" data-item-eval-form>
@@ -301,7 +310,7 @@ export function mountSkillsGearPanel(container, {
                   </select>
                 </label>
                 <button type="submit" class="btn btn-sm btn-gold" ${disabledAttr} ${loadingAction === 'item' ? 'disabled' : ''}>
-                  ${loadingAction === 'item' ? 'Evaluating...' : 'Evaluate vs Equipped'}
+                  ${loadingAction === 'item' ? 'Evaluating...' : `Evaluate vs ${escapeHtml(msLabel)}`}
                 </button>
               </div>
             </form>
@@ -311,7 +320,7 @@ export function mountSkillsGearPanel(container, {
 
         <div class="card">
           <div class="card-header-row">
-            <h2 class="card-title">Equipped Gear (${items.length})</h2>
+            <div class="inline-join"><h2 class="card-title">Equipped Gear (${items.length})</h2><span class="badge badge-${srcBadge.tone}">${escapeHtml(msLabel)} · ${escapeHtml(srcBadge.label)}</span></div>
             <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${loadingAction === 'sensitivity' ? 'disabled' : ''}>
               ${loadingAction === 'sensitivity' ? 'Probing...' : 'Affix Sensitivity'}
             </button>
@@ -323,8 +332,13 @@ export function mountSkillsGearPanel(container, {
     `;
 
     const drawerEl = container.querySelector('[data-item-tester-drawer]');
-    drawerEl?.addEventListener('toggle', () => {
-      itemTesterOpen = drawerEl.open;
+    drawerEl?.addEventListener('toggle', () => { itemTesterOpen = drawerEl.open; });
+
+    const allActsToggle = container.querySelector('[data-roadmap-show-all]');
+    allActsToggle?.addEventListener('change', () => {
+      showAllRoadmapActs = Boolean(allActsToggle.checked);
+      render();
+      container.querySelector('[data-roadmap-show-all]')?.focus?.();
     });
 
     const hideToggle = container.querySelector('[data-roadmap-hide-done]');

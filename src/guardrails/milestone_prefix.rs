@@ -235,6 +235,7 @@ pub(crate) fn build_derived_prefix_spec_with_options(
     if opts.derive_skills {
         let max_gem_level = milestone.max_gem_level.max(1);
         let max_supports = milestone.max_support_gems as usize;
+        let act_filter = milestone.to_act_filter();
 
         for group in &mut derived.skills {
             if !grants.additional_weapon_set {
@@ -249,15 +250,13 @@ pub(crate) fn build_derived_prefix_spec_with_options(
             let mut kept_supports = 0usize;
             let mut filtered_gems = Vec::with_capacity(group.gems.len());
             for mut gem in group.gems.drain(..) {
-                let is_support = if let Some(idx) = index {
-                    idx.resolve_gem(&gem.id).is_some_and(|rec| rec.is_support)
-                } else if let Some(db_ref) = db {
-                    is_gem_support_in_db_exact(&gem.id, db_ref)?
-                } else {
-                    false
-                };
-                if is_support && gem.enabled {
-                    if kept_supports >= max_supports {
+                let support_info = lookup_support_gate_info(&gem.id, index, db)?;
+                if let Some((tier, is_lineage)) = support_info
+                    && gem.enabled
+                {
+                    if !act_filter.allows_support_tier(tier, is_lineage)
+                        || kept_supports >= max_supports
+                    {
                         continue;
                     }
                     kept_supports += 1;
@@ -321,18 +320,35 @@ pub(crate) fn build_derived_prefix_spec_with_options(
     Ok(derived)
 }
 
-fn is_gem_support_in_db_exact(gem_id: &str, db: &IndexDb) -> Result<bool> {
+fn lookup_support_gate_info(
+    gem_id: &str,
+    index: Option<&ExportIndex>,
+    db: Option<&IndexDb>,
+) -> Result<Option<(Option<f64>, bool)>> {
     use rusqlite::OptionalExtension;
 
-    let mut stmt = db.connection().prepare_cached(
-        "SELECT kind FROM entities \
-         WHERE kind IN ('gem', 'support') AND (id = ?1 OR pob_id = ?1) LIMIT 1",
-    )?;
-    if let Some(kind) = stmt
-        .query_row([gem_id], |r| r.get::<_, String>(0))
-        .optional()?
-    {
-        return Ok(kind == "support");
+    if let Some(db_ref) = db {
+        let mut stmt = db_ref.connection().prepare_cached(
+            "SELECT kind, json_extract(json, '$.tier'), json_extract(json, '$.is_lineage') FROM entities \
+             WHERE kind IN ('gem', 'support') AND (id = ?1 OR pob_id = ?1) LIMIT 1",
+        )?;
+        if let Some((kind, tier, is_lin)) = stmt
+            .query_row([gem_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<f64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .optional()?
+        {
+            return Ok((kind == "support").then_some((tier, is_lin.unwrap_or(0) != 0)));
+        }
     }
-    Ok(false)
+    if let Some(idx) = index
+        && idx.resolve_gem(gem_id).is_some_and(|rec| rec.is_support)
+    {
+        return Ok(Some((None, false)));
+    }
+    Ok(None)
 }

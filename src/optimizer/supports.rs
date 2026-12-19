@@ -545,6 +545,7 @@ pub fn rank_supports(
     );
     let milestone_profile = milestones.get(effective_milestone)?;
     let milestone_ctx = milestone_profile.to_milestone_context();
+    let act_filter = milestone_profile.to_act_filter();
 
     let weapon_set = opts.weapon_set.unwrap_or_else(|| {
         group
@@ -578,10 +579,10 @@ pub fn rank_supports(
     }
     let mut skipped_existing_or_family_count = scan.skipped_existing_or_family_count;
 
-    let filter_ids: Option<BTreeSet<String>> = opts
+    let filter_ids: Option<BTreeSet<&str>> = opts
         .candidate_support_ids
         .as_ref()
-        .map(|ids| ids.iter().cloned().collect());
+        .map(|ids| ids.iter().map(String::as_str).collect());
 
     let candidates: Vec<SupportCandidate> = scan
         .compatible
@@ -594,21 +595,18 @@ pub fn rank_supports(
                 skipped_existing_or_family_count += 1;
                 return false;
             }
-            if filter_ids.as_ref().is_some_and(|a| !a.contains(&c.gem_id)) {
+            let allowed = match filter_ids.as_ref() {
+                Some(a) => a.contains(c.gem_id.as_str()),
+                None => act_filter.allows_support_tier(c.tier, c.is_lineage),
+            };
+            if !allowed || (opts.exclude_conditional && c.conditional_padding) {
                 return false;
             }
-            if opts.exclude_conditional && c.conditional_padding {
-                return false;
-            }
-            if opts.exclude_unverified_coverage
-                && !matches!(
+            !opts.exclude_unverified_coverage
+                || matches!(
                     c.coverage_status,
                     CoverageOverallStatus::Full | CoverageOverallStatus::NoLines
                 )
-            {
-                return false;
-            }
-            true
         })
         .collect();
 

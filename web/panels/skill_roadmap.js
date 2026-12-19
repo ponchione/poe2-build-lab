@@ -1,5 +1,5 @@
 import { escapeHtml } from '../core.js';
-import { MILESTONE_LABELS } from '../milestones.js';
+import { MILESTONE_LABELS, getMilestoneMeta } from '../milestones.js';
 
 const ROADMAP_STORAGE_PREFIX = 'poe2lab.roadmapChecks.';
 
@@ -145,27 +145,85 @@ export function resolveSkillRoadmap(overview) {
   };
 }
 
+function renderActiveActSkillsHtml(specSkills, msLabel) {
+  const enabled = (Array.isArray(specSkills) ? specSkills : []).filter((g) => g && g.enabled !== false && Array.isArray(g.gems) && g.gems.length > 0);
+  if (!enabled.length) return '';
+  const cards = enabled.map((grp, idx) => {
+    const gems = grp.gems.filter((g) => g && g.enabled !== false);
+    const mainIdx = Math.max(0, Number(grp.main_active_skill || 1) - 1);
+    const active = gems[mainIdx] || gems[0];
+    if (!active) return '';
+    const activeName = roadmapShortName(active);
+    const supports = gems.filter((g, gi) => gi !== mainIdx && roadmapIsSupport(g, gi, mainIdx));
+    const sets = Array.isArray(grp.sets) && grp.sets.length ? grp.sets : [1];
+    const wsTag = sets.length < 3 ? `WS ${sets.join('+')}` : '';
+    const supText = supports.length
+      ? supports.map((s) => `${roadmapShortName(s)}${s.level ? ` L${s.level}` : ''}`).join(' · ')
+      : 'Unlinked';
+    return `
+      <div class="active-skill-row">
+        <div class="active-skill-head">
+          <strong>${escapeHtml(activeName)}</strong>
+          <span class="inline-join">
+            ${active.level ? `<span class="badge badge-neutral">L${active.level}</span>` : ''}
+            ${wsTag ? `<span class="muted small-code mono">${escapeHtml(wsTag)}</span>` : ''}
+            ${grp.full_dps ? `<span class="badge badge-gold">Main</span>` : ''}
+          </span>
+        </div>
+        <div class="active-skill-links muted small-code">${escapeHtml(supText)}</div>
+      </div>
+    `;
+  }).filter(Boolean).join('');
+  if (!cards) return '';
+  return `
+    <div class="active-skills-section" data-active-act-skills>
+      <div class="active-skills-title">Active Setup in ${escapeHtml(msLabel)} (${enabled.length} ${enabled.length === 1 ? 'group' : 'groups'})</div>
+      <div class="active-skills-grid">${cards}</div>
+    </div>
+  `;
+}
+
 export function renderSkillRoadmapHtml(
   roadmap,
   {
     instanceId = 1,
     overrides = {},
     hideDone = false,
+    showAllActs = true,
+    activeMilestone = null,
+    specSkills = null,
     selectedGroupIndex = 1,
     isOffline = false,
     loadingAction = null,
     supportsHas = true,
   } = {}
 ) {
-  const rankOrder = Array.isArray(roadmap?.rank_order) ? roadmap.rank_order : [];
+  const rawRankOrder = Array.isArray(roadmap?.rank_order) ? roadmap.rank_order : [];
   const jewellerOrder = Array.isArray(roadmap?.jeweller_order) ? roadmap.jeweller_order : [];
   const qualityOrder = Array.isArray(roadmap?.quality_order) ? roadmap.quality_order : [];
   const groupOptions = Array.isArray(roadmap?.group_options) ? roadmap.group_options : [];
-  const acts = Array.isArray(roadmap?.acts) ? roadmap.acts : [];
-  const msLabel = MILESTONE_LABELS[roadmap?.current_milestone] || roadmap?.current_milestone || '';
-  const levelTag = roadmap?.current_level ? `${msLabel} · Lv ${roadmap.current_level}` : msLabel;
+  const allActs = Array.isArray(roadmap?.acts) ? roadmap.acts : [];
+  const activeMs = activeMilestone || roadmap?.current_milestone || 'endgame';
+  const msLabel = MILESTONE_LABELS[activeMs] || activeMs;
+  const meta = getMilestoneMeta(activeMs);
+  const acts = showAllActs ? allActs : allActs.filter((a) => a.milestone === activeMs);
+
+  let rankOrder = rawRankOrder;
+  if (!showAllActs && Array.isArray(specSkills) && specSkills.length > 0) {
+    const activeNames = new Set(
+      specSkills
+        .filter((g) => g && g.enabled !== false)
+        .flatMap((g) => (g.gems || []).filter((gem) => gem.enabled !== false).map((gem) => roadmapShortName(gem).toLowerCase()))
+    );
+    const scoped = rawRankOrder.filter((r) => activeNames.has(String(r.name || '').toLowerCase()));
+    if (scoped.length > 0) rankOrder = scoped;
+  }
+
+  const levelTag = `${msLabel} · Lv ${meta.level} · Gems ≤ L${meta.maxGemLevel}`;
   const hideCheckId = `roadmap-hide-${instanceId}`;
+  const allActsCheckId = `roadmap-all-acts-${instanceId}`;
   const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
+  const activeSkillsHtml = !showAllActs ? renderActiveActSkillsHtml(specSkills, msLabel) : '';
 
   const nonParked = rankOrder.filter((r) => !r.park);
   const parked = rankOrder.filter((r) => r.park);
@@ -255,11 +313,13 @@ export function renderSkillRoadmapHtml(
     .join('');
 
   const bodyHtml =
-    totalSteps === 0
+    allActs.length === 0
       ? `<div class="panel-muted">No skill groups configured in spec.</div>`
-      : visibleStepsCount === 0
-        ? `<div class="panel-muted">All ${totalSteps} roadmap steps checked off. Uncheck "Hide checked" to review them.</div>`
-        : `<div class="roadmap-acts">${actsHtml}</div>`;
+      : totalSteps === 0
+        ? `<div class="panel-muted">No new gem swaps in ${escapeHtml(msLabel)} — hold active setup &amp; rank gems up to L${meta.maxGemLevel}. Toggle "All acts" to view the full timeline.</div>`
+        : visibleStepsCount === 0
+          ? `<div class="panel-muted">All ${totalSteps} roadmap steps checked off. Uncheck "Hide checked" to review them.</div>`
+          : `<div class="roadmap-acts">${actsHtml}</div>`;
 
   return `
     <div class="card roadmap-card">
@@ -269,6 +329,12 @@ export function renderSkillRoadmapHtml(
           ${levelTag ? `<span class="muted small-code mono">${escapeHtml(levelTag)}</span>` : ''}
         </div>
         <div class="inline-join">
+          ${allActs.length > 1 ? `
+            <label class="roadmap-hide-toggle" for="${allActsCheckId}">
+              <input type="checkbox" id="${allActsCheckId}" class="roadmap-check" data-roadmap-show-all ${showAllActs ? 'checked' : ''} />
+              <span>All acts</span>
+            </label>
+          ` : ''}
           <label class="roadmap-hide-toggle" for="${hideCheckId}">
             <input type="checkbox" id="${hideCheckId}" class="roadmap-check" data-roadmap-hide-done ${hideDone ? 'checked' : ''} />
             <span>Hide checked</span>
@@ -283,6 +349,7 @@ export function renderSkillRoadmapHtml(
           ` : ''}
         </div>
       </div>
+      ${activeSkillsHtml}
       ${summaryHtml}
       ${bodyHtml}
     </div>

@@ -10,7 +10,7 @@ use crate::buildspec::BuildSpec;
 use crate::character::{CharacterProfile, CharacterSummary};
 use crate::copilot::{DeathLogEntry, ItemEvalReport, LootEvalRecord, LootEvalVerdict};
 use crate::export::ExportWarning;
-use crate::guardrails::AuditReport;
+use crate::guardrails::{AuditReport, MilestoneVariantSource};
 use crate::pob::OutputScalar;
 use crate::tree::TreeViolation;
 use crate::ui::skill_roadmap::SkillRoadmapView;
@@ -64,12 +64,7 @@ impl IntoResponse for ApiError {
             } => {
                 let mut resp = (
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(serde_json::json!({
-                        "error": message,
-                        "code": "TREE_ILLEGAL",
-                        "legal": false,
-                        "violations": violations,
-                    })),
+                    Json(serde_json::json!({ "error": message, "code": "TREE_ILLEGAL", "legal": false, "violations": violations })),
                 )
                     .into_response();
                 resp.extensions_mut().insert(LoggedApiError {
@@ -212,6 +207,8 @@ pub struct LiveTreeDiffResponse {
 pub struct StagedMilestoneView {
     pub milestone: String,
     pub level: u8,
+    #[serde(default)]
+    pub has_override: bool,
     pub set0: Vec<u32>,
     pub weapon_set_1: Vec<u32>,
     pub weapon_set_2: Vec<u32>,
@@ -265,6 +262,7 @@ pub struct OverviewResponse {
     pub character: CharacterProfile,
     pub spec_source: String,
     pub milestone: String,
+    pub milestone_source: MilestoneVariantSource,
     pub spec: BuildSpec,
     pub tree_state: OverviewTreeState,
     pub live_tree_diff: Option<LiveTreeDiffResponse>,
@@ -295,6 +293,8 @@ pub struct EvalPreviewRequest {
     pub remove_nodes: Vec<u32>,
     #[serde(default)]
     pub milestone: Option<String>,
+    #[serde(default)]
+    pub spec_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -361,6 +361,10 @@ pub struct ItemEvalRequest {
     pub raw_text: String,
     #[serde(default)]
     pub slot: Option<String>,
+    #[serde(default)]
+    pub milestone: Option<String>,
+    #[serde(default)]
+    pub spec_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -396,6 +400,8 @@ pub struct ExportRequest {
     pub create_dir: bool,
     #[serde(default)]
     pub install_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub milestone: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -416,6 +422,10 @@ pub struct DeathLogRequest {
     pub area_mods: Vec<String>,
     #[serde(default)]
     pub notes: Option<String>,
+    #[serde(default)]
+    pub milestone: Option<String>,
+    #[serde(default)]
+    pub spec_source: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

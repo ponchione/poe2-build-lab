@@ -8,8 +8,9 @@ import {
   getNodeVisualSpec,
   parseRawItemHeader,
 } from './core.js';
+import { MILESTONE_LABELS } from './milestones.js';
 
-export function buildNodeTooltipHtml(node, alloc, { nodeById, overview, previewMode }) {
+export function buildNodeTooltipHtml(node, alloc, { nodeById, overview, previewMode, activeMilestone = null }) {
   const cov = formatVerdictBadge(node.coverage || 'full');
   const spec = getNodeVisualSpec(node.kind);
   const statsHtml = (node.stats || []).length
@@ -62,6 +63,14 @@ export function buildNodeTooltipHtml(node, alloc, { nodeById, overview, previewM
   else if (alloc.diffState === 'removed_live') statusBadge += `<span class="badge badge-bad">To Respec (Live)</span>`;
   if (alloc.previewState === 'preview_add') statusBadge += `<span class="badge badge-good">+Preview</span>`;
   else if (alloc.previewState === 'preview_remove') statusBadge += `<span class="badge badge-bad">-Preview</span>`;
+  const msKey = activeMilestone || overview?.milestone || '';
+  if (alloc.isNewInAct && msKey) {
+    statusBadge += `<span class="badge badge-info">New in ${escapeHtml(MILESTONE_LABELS[msKey] || msKey)}</span>`;
+  } else if (alloc.allocated && alloc.firstMilestone) {
+    statusBadge += `<span class="badge badge-neutral">Since ${escapeHtml(MILESTONE_LABELS[alloc.firstMilestone] || alloc.firstMilestone)}</span>`;
+  } else if (alloc.isFuturePlanned && alloc.firstMilestone) {
+    statusBadge += `<span class="badge badge-warn">Planned: ${escapeHtml(MILESTONE_LABELS[alloc.firstMilestone] || alloc.firstMilestone)}</span>`;
+  }
 
   const previewHint = previewMode
     ? `<div class="tt-hint">${alloc.allocated ? 'Click to stage removal' : 'Click to stage allocation'}</div>`
@@ -94,11 +103,20 @@ export function buildPreviewHudHtml({
   previewLoading,
   previewError,
   isLiveView,
+  activeMilestone = null,
+  isTargetMilestone = true,
 }) {
   const ev = previewEval;
   const d = ev?.deltas || {};
   const legalTone = ev ? (ev.legal ? 'good' : 'bad') : 'neutral';
   const legalText = previewLoading ? 'EVALUATING...' : ev ? (ev.legal ? 'LEGAL' : 'ILLEGAL') : 'PENDING';
+  const msLabel = activeMilestone ? MILESTONE_LABELS[activeMilestone] || activeMilestone : '';
+  const saveLabel = !isTargetMilestone && msLabel ? `Save ${msLabel} Split` : 'Apply & Save';
+  const saveTitle = isLiveView
+    ? 'Switch to Planned spec to save tree edits'
+    : !isTargetMilestone && activeMilestone
+      ? `Save edits to spec.${activeMilestone}.toml without overwriting spec.toml`
+      : 'Save updated passive tree to spec.toml';
   const violationsHtml =
     ev?.violations?.length
       ? `<ul class="preview-violations">${ev.violations.map((v) => `<li><code>${escapeHtml(v.code)}</code>: ${escapeHtml(v.message)}</li>`).join('')}</ul>`
@@ -114,7 +132,7 @@ export function buildPreviewHudHtml({
         <span class="mono">(${ev?.points_delta >= 0 ? '+' : ''}${ev?.points_delta ?? pendingAddCount - pendingRemoveCount} pts)</span>
       </div>
       <div class="preview-hud-actions">
-        <button type="button" class="btn btn-xs btn-primary" data-action="apply-preview" ${previewLoading || isLiveView || (ev && !ev.legal) ? 'disabled' : ''} ${isLiveView ? 'title="Switch to Planned spec to save tree edits"' : ''}>Apply &amp; Save</button>
+        <button type="button" class="btn btn-xs btn-primary" data-action="apply-preview" ${previewLoading || isLiveView || (ev && !ev.legal) ? 'disabled' : ''} title="${escapeHtml(saveTitle)}">${escapeHtml(saveLabel)}</button>
         <button type="button" class="btn btn-xs" data-action="clear-preview">Clear Preview</button>
       </div>
     </div>

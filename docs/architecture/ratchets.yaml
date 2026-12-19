@@ -12,8 +12,8 @@ file_lines:
   src/copilot/death_log.rs: 1450
   src/copilot/item_eval.rs: 1378
   src/copilot/watch.rs: 454
-  src/db/mod.rs: 456
-  src/db/query.rs: 1432
+  src/db/mod.rs: 454
+  src/db/query.rs: 1398
   src/export/ggg_build.rs: 1061
   src/guardrails/mod.rs: 508
   src/guardrails/pass1_coverage.rs: 540
@@ -26,13 +26,13 @@ file_lines:
   src/optimizer/attrs.rs: 977
   src/optimizer/greedy.rs: 1626
   src/optimizer/sensitivity.rs: 485
-  src/optimizer/supports.rs: 932
+  src/optimizer/supports.rs: 930
   src/regress.rs: 1126
   src/synergy/radar.rs: 1136
   src/tree/graph.rs: 1107
   src/tree/legality.rs: 1994
   src/tree/steiner.rs: 919
-  src/ui/api.rs: 1392
+  src/ui/api.rs: 1370
   web/core.js: 755
-  web/tree-canvas.js: 987
+  web/tree-canvas.js: 942
 legacy_layer_edges: []

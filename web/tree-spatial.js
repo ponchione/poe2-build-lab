@@ -9,6 +9,10 @@ import {
   resolveNodeAllocation,
 } from './core.js';
 import {
+  getNodeFirstMilestoneMap,
+  getPreviousMilestoneNodes,
+} from './milestones.js';
+import {
   filterVisibleAscendancyPlates,
   resolveNodeSpriteDimensions,
 } from './tree-sprite-spec.js';
@@ -280,19 +284,25 @@ export function buildDerivedAllocState(
 ) {
   const viewState = getMilestoneViewState(overview, scrubbedMilestone);
   const diffSets = computeLivePlannedDiff(overview?.live_tree_diff);
+  const firstMilestoneByNode = getNodeFirstMilestoneMap(overview?.staged_milestones);
+  const prevMilestoneNodes = getPreviousMilestoneNodes(overview?.staged_milestones, viewState.milestone);
   const allocById = new Map();
   const allocatedGroupIds = new Set();
   const canAllocateIds = new Set();
   const unallocEdges = [];
+  const futureEdges = [];
   const activeEdgeBuckets = new Map();
+  let newInActCount = 0;
 
   if (!prepared) {
-    return { viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds, unallocEdges, activeEdgeBuckets };
+    return { viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds, unallocEdges, futureEdges, activeEdgeBuckets, newInActCount };
   }
 
+  const classStartId = prepared.geometry.class_start_node_id;
+  const ascStartId = prepared.geometry.ascendancy_start_node_id;
   const allocOpts = {
-    classStartId: prepared.geometry.class_start_node_id,
-    ascStartId: prepared.geometry.ascendancy_start_node_id,
+    classStartId,
+    ascStartId,
     diffSets,
     showDiff,
     pendingAdd,
@@ -302,6 +312,17 @@ export function buildDerivedAllocState(
   for (let i = 0; i < prepared.preparedNodes.length; i += 1) {
     const node = prepared.preparedNodes[i].node;
     const alloc = resolveNodeAllocation(node.id, viewState, allocOpts);
+    const firstMs = firstMilestoneByNode.get(node.id) || null;
+    alloc.firstMilestone = firstMs;
+    alloc.isNewInAct = Boolean(
+      alloc.allocated &&
+        prevMilestoneNodes.size > 0 &&
+        !prevMilestoneNodes.has(node.id) &&
+        node.id !== classStartId &&
+        node.id !== ascStartId
+    );
+    alloc.isFuturePlanned = Boolean(!alloc.allocated && firstMs);
+    if (alloc.isNewInAct) newInActCount += 1;
     allocById.set(node.id, alloc);
     if (alloc.allocated && node.group_id != null) allocatedGroupIds.add(node.group_id);
   }
@@ -323,10 +344,16 @@ export function buildDerivedAllocState(
         activeEdgeBuckets.set(color, list);
       }
       list.push(pe);
+    } else if (
+      (aFrom?.allocated || aFrom?.isFuturePlanned) &&
+      (aTo?.allocated || aTo?.isFuturePlanned) &&
+      (aFrom?.isFuturePlanned || aTo?.isFuturePlanned)
+    ) {
+      futureEdges.push(pe);
     } else {
       unallocEdges.push(pe);
     }
   }
 
-  return { viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds, unallocEdges, activeEdgeBuckets };
+  return { viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds, unallocEdges, futureEdges, activeEdgeBuckets, newInActCount };
 }

@@ -559,6 +559,22 @@ fn full_ui_server_e2e_workflow() {
     );
     assert!(act1_overview["audit"]["pass1_coverage"].is_object());
     assert!(act1_overview["audit"]["pass6_playability"].is_object());
+    assert_eq!(act1_overview["spec"]["character"]["level"], 16);
+    assert_eq!(act1_overview["milestone_source"], "derived_prefix");
+    assert_eq!(
+        act1_overview["tree_state"]["set0"]
+            .as_array()
+            .unwrap()
+            .len(),
+        19
+    );
+    let act1_full_dps = act1_overview["eval"]["headline"]["full_dps"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        act1_full_dps > 0.0 && act1_full_dps < full_dps,
+        "expected Act 1 split DPS ({act1_full_dps}) to be positive and lower than Endgame DPS ({full_dps})"
+    );
 
     // Build lookup maps from Shadow geometry and current tree_state for real graph-connected node tests
     let shadow_node_map: HashMap<u32, &Value> = shadow_nodes
@@ -899,6 +915,25 @@ fn full_ui_server_e2e_workflow() {
         !supp_json["rankings"].as_array().unwrap().is_empty(),
         "expected non-empty support gem rankings"
     );
+    let endgame_supp_eval = supp_json["evaluated_count"].as_u64().unwrap();
+    let act1_supports_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/supports",
+        Some(&json!({ "group_index": 1, "top": 5, "milestone": "act1" })),
+    );
+    assert_eq!(
+        act1_supports_resp.status,
+        200,
+        "body={}",
+        act1_supports_resp.text()
+    );
+    let act1_supp_json = act1_supports_resp.json();
+    assert_eq!(act1_supp_json["milestone"], "act1");
+    assert!(
+        act1_supp_json["evaluated_count"].as_u64().unwrap() < endgame_supp_eval,
+        "expected Act 1 support ranking to filter out higher-tier and lineage supports"
+    );
 
     // 10. /api/characters/:slug/sensitivity
     let sens_resp = http_request(
@@ -961,6 +996,53 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(synergy_resp.status, 200, "body={}", synergy_resp.text());
     assert!(synergy_resp.json()["pairs"].is_array());
 
+    let act1_search_resp = http_request(
+        addr,
+        "GET",
+        "/api/search?q=wand&kind=base&limit=20&milestone=act1",
+        None,
+    );
+    assert_eq!(
+        act1_search_resp.status,
+        200,
+        "body={}",
+        act1_search_resp.text()
+    );
+    let act1_search_json = act1_search_resp.json();
+    assert_eq!(act1_search_json["milestone"], "act1");
+    for hit in act1_search_json["hits"].as_array().unwrap() {
+        let req_lv = hit["metadata"]["req_level"].as_u64().unwrap_or(0);
+        assert!(
+            req_lv <= 16,
+            "unexpected high-level base in Act 1 search: {hit}"
+        );
+    }
+
+    let act1_synergy_resp = http_request(
+        addr,
+        "GET",
+        "/api/synergy?mechanic=bleed&include_unverified=false&limit=10&milestone=act1",
+        None,
+    );
+    assert_eq!(
+        act1_synergy_resp.status,
+        200,
+        "body={}",
+        act1_synergy_resp.text()
+    );
+    let act1_syn_json = act1_synergy_resp.json();
+    assert_eq!(act1_syn_json["milestone"], "act1");
+    for pair in act1_syn_json["pairs"].as_array().unwrap() {
+        assert!(
+            pair["enabler"]["ascendancy_id"].is_null(),
+            "Act 1 synergy should exclude ascendancy enablers"
+        );
+        assert!(
+            pair["payoff"]["ascendancy_id"].is_null(),
+            "Act 1 synergy should exclude ascendancy payoffs"
+        );
+    }
+
     // 13. /api/characters/:slug/export
     let export_resp = http_request(
         addr,
@@ -976,6 +1058,24 @@ fn full_ui_server_e2e_workflow() {
     for f in files {
         assert!(Path::new(f.as_str().unwrap()).is_file());
     }
+    let act1_export_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/export",
+        Some(&json!({ "install": false, "milestone": "act1" })),
+    );
+    assert_eq!(
+        act1_export_resp.status,
+        200,
+        "body={}",
+        act1_export_resp.text()
+    );
+    let act1_share_code = act1_export_resp.json()["share_code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!act1_share_code.is_empty());
+    assert_ne!(act1_share_code, exp_json["share_code"].as_str().unwrap());
 
     // 14. Offline HTML export (via AppState) + XSS </script> escaping + node --check
     let html_out = tempdir.path().join("snapshot.html");
@@ -1021,6 +1121,54 @@ fn full_ui_server_e2e_workflow() {
             .is_some_and(|s| s.starts_with("data:image/webp;base64,"))
     );
     assert!(bootstrap_val["tree_assets"]["manifests"]["frame"]["frames"].is_object());
+    assert_eq!(
+        bootstrap_val["overviews_by_milestone"]["shadow-endgame"]["act1"]["spec"]["character"]["level"],
+        16
+    );
+    assert_eq!(
+        bootstrap_val["overviews_by_milestone"]["shadow-endgame"]["endgame"]["spec"]["character"]["level"],
+        92
+    );
+
+    let act1_save_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/shadow-endgame/tree/save",
+        Some(&json!({
+            "milestone": "act1",
+            "set0": act1_overview["tree_state"]["set0"],
+            "weapon_set_1": act1_overview["tree_state"]["weapon_set_1"],
+            "weapon_set_2": act1_overview["tree_state"]["weapon_set_2"],
+            "weapon_set_3": act1_overview["tree_state"]["weapon_set_3"],
+            "attributes": act1_overview["tree_state"]["attributes"],
+            "variants": act1_overview["tree_state"]["variants"],
+        })),
+    );
+    assert_eq!(act1_save_resp.status, 200, "body={}", act1_save_resp.text());
+    let act1_saved = act1_save_resp.json();
+    assert_eq!(act1_saved["milestone"], "act1");
+    assert!(act1_saved["milestone_source"]["override_file"].is_string());
+    assert!(
+        character_dir(&paths, "shadow-endgame")
+            .unwrap()
+            .join("spec.act1.toml")
+            .is_file()
+    );
+    let act1_staged = act1_saved["staged_milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["milestone"] == "act1")
+        .unwrap();
+    assert_eq!(act1_staged["has_override"], true);
+    let endgame_after_split_save = http_request(
+        addr,
+        "GET",
+        "/api/characters/shadow-endgame/overview?spec=planned&milestone=endgame",
+        None,
+    )
+    .json();
+    assert_eq!(endgame_after_split_save["spec"]["character"]["level"], 92);
 
     let bundle_check_path = tempdir.path().join("bundle_check.js");
     fs::write(&bundle_check_path, &scripts[1]).expect("write bundle_check.js");

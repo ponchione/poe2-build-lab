@@ -85,6 +85,9 @@ export function drawBatchedTreeEdges(ctx, preparedEdges, allocById, cam, tl, br,
     }
   }
   strokeEdgeList(ctx, unalloc, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, unallocColor, unallocW);
+  if (derived?.futureEdges?.length) {
+    strokeEdgeList(ctx, derived.futureEdges, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, 'rgba(226, 188, 103, 0.3)', Math.max(1.5, 17 * scale));
+  }
   for (const [color, list] of activeBuckets) {
     strokeEdgeList(ctx, list, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, color, activeW);
   }
@@ -227,6 +230,7 @@ export function createTreeSceneRenderer(spriteStore) {
 
     const staticLabels = [];
     const lodSmallCoords = [];
+    const futureCoords = [];
     const allocById = derived.allocById;
     const canAllocateIds = derived.canAllocateIds;
     const viewArea = (br.x - tl.x) * (br.y - tl.y);
@@ -243,7 +247,7 @@ export function createTreeSceneRenderer(spriteStore) {
       const sy = (meta.y - camY) * scale + halfH;
       const alloc = allocById.get(meta.id);
 
-      if (lowDetail && !alloc.allocated && !alloc.diffState && !alloc.previewState && (meta.kind === 'small' || meta.kind === 'attribute')) {
+      if (lowDetail && !alloc.allocated && !alloc.diffState && !alloc.previewState && !alloc.isFuturePlanned && (meta.kind === 'small' || meta.kind === 'attribute')) {
         lodSmallCoords.push(sx, sy, Math.max(2.2, meta.dims.frameRadius * scale * 0.65));
         continue;
       }
@@ -258,6 +262,7 @@ export function createTreeSceneRenderer(spriteStore) {
           dims: meta.dims,
         });
       if (!drewSprite) drawVectorFallbackNode(targetCtx, meta.node, sx, sy, r, alloc, {});
+      if (alloc.isFuturePlanned) futureCoords.push(sx, sy, (drewSprite ? spriteFrameR : r) + 3);
 
       const cand = resolveSceneLabelCandidate(
         meta, alloc, sx, sy, drewSprite ? spriteFrameR + 6 : r + 11,
@@ -280,6 +285,21 @@ export function createTreeSceneRenderer(spriteStore) {
       targetCtx.lineWidth = 1;
       targetCtx.strokeStyle = spritesReady ? 'rgba(130, 122, 108, 0.72)' : NODE_COLORS.unallocatedStroke;
       targetCtx.stroke();
+    }
+
+    if (futureCoords.length > 0) {
+      targetCtx.save();
+      targetCtx.beginPath();
+      for (let i = 0; i < futureCoords.length; i += 3) {
+        const fx = futureCoords[i], fy = futureCoords[i + 1], fr = futureCoords[i + 2];
+        targetCtx.moveTo(fx + fr, fy);
+        targetCtx.arc(fx, fy, fr, 0, Math.PI * 2);
+      }
+      targetCtx.setLineDash([4, 3]);
+      targetCtx.lineWidth = 1.5;
+      targetCtx.strokeStyle = 'rgba(226, 188, 103, 0.55)';
+      targetCtx.stroke();
+      targetCtx.restore();
     }
 
     if (staticLabels.length > 0) drawPassiveLabelList(targetCtx, staticLabels);

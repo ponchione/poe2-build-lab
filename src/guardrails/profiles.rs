@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::MilestoneContext;
 use crate::config::WorkspacePaths;
-use crate::db::IndexDb;
+use crate::db::{ActFilter, IndexDb};
 
 pub fn milestones_profile_path(paths: &WorkspacePaths) -> PathBuf {
     paths.root.join("profiles").join("milestones.toml")
@@ -72,6 +72,24 @@ impl MilestoneProfile {
             enemy_is_boss: self.enemy_is_boss.clone(),
             ascendancy_points: self.ascendancy_points,
             quest_rewards: self.quest_rewards.clone(),
+        }
+    }
+
+    /// Convert this milestone profile into an [`ActFilter`] for gating gems, supports, items, and ascendancies.
+    pub fn to_act_filter(&self) -> ActFilter {
+        let is_maps = matches!(self.name.as_str(), "early-maps" | "endgame");
+        ActFilter {
+            milestone: self.name.clone(),
+            act: self.act,
+            max_level: self.level,
+            max_gem_level: self.max_gem_level,
+            max_support_tier: if is_maps {
+                u32::MAX
+            } else {
+                u32::from(self.act.clamp(1, 5))
+            },
+            allow_lineage_supports: is_maps,
+            allow_ascendancy: self.ascendancy_points > 0,
         }
     }
 }

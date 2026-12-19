@@ -226,7 +226,7 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                         return;
                     }
                 };
-                match evaluate_and_record_item_sync(state, &slug, &raw_text, None) {
+                match evaluate_and_record_item_sync(state, &slug, &raw_text, None, None, None) {
                     Ok(resp) => {
                         state.companion.clear_clipboard_warning();
                         info!(target: "poe2lab::companion", slug = %slug, item = %resp.record.item_name, verdict = ?resp.verdict, "evaluated clipboard item");

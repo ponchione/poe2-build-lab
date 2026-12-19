@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use crate::buildspec::BuildSpec;
-use crate::guardrails::AuditReport;
+use crate::guardrails::{AuditReport, MilestoneVariantSource};
 use crate::pob::DeltaResult;
 
 use super::api_pool::FileSig;
@@ -44,6 +44,7 @@ pub(super) struct OverviewCacheKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct CachedOverviewCore {
+    pub(super) milestone_source: MilestoneVariantSource,
     pub(super) spec: BuildSpec,
     pub(super) tree_state: OverviewTreeState,
     pub(super) live_tree_diff: Option<LiveTreeDiffResponse>,
@@ -278,6 +279,7 @@ mod tests {
         )
         .unwrap();
         CachedOverviewCore {
+            milestone_source: MilestoneVariantSource::TargetSpec,
             spec,
             tree_state: OverviewTreeState::default(),
             live_tree_diff: None,

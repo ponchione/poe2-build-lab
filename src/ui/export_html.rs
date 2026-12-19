@@ -25,6 +25,7 @@ const MODULE_ORDER: &[&str] = &[
     "tree-scene.js",
     "tree-hud.js",
     "tree-canvas.js",
+    "panels/act_bar.js",
     "panels/header.js",
     "panels/stats.js",
     "panels/skill_roadmap.js",
@@ -44,6 +45,8 @@ pub struct OfflineBootstrapPayload {
     pub characters: Vec<CharacterSummary>,
     pub geometries: BTreeMap<String, TreeGeometryResponse>,
     pub overviews: BTreeMap<String, OverviewResponse>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overviews_by_milestone: BTreeMap<String, BTreeMap<String, OverviewResponse>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_assets: Option<OfflineTreeAssets>,
 }
@@ -269,6 +272,8 @@ pub fn export_standalone_html(
     let res = state.resources();
     let mut geometries: BTreeMap<String, Arc<TreeGeometryResponse>> = BTreeMap::new();
     let mut overviews: BTreeMap<String, OverviewResponse> = BTreeMap::new();
+    let mut overviews_by_milestone: BTreeMap<String, BTreeMap<String, OverviewResponse>> =
+        BTreeMap::new();
 
     for summary in &characters {
         let asc_str = summary.ascendancy.as_deref().unwrap_or("");
@@ -288,7 +293,25 @@ pub fn export_standalone_html(
             Some(&summary.current_milestone),
         )
         .map_err(|e| anyhow::anyhow!("failed to build overview for '{}': {:?}", summary.slug, e))?;
+        let mut by_ms = BTreeMap::new();
+        let staged_names: Vec<String> = ov
+            .staged_milestones
+            .iter()
+            .map(|m| m.milestone.clone())
+            .collect();
+        by_ms.insert(ov.milestone.clone(), ov.clone());
+        for ms_name in staged_names {
+            if by_ms.contains_key(&ms_name) {
+                continue;
+            }
+            if let Ok(stage_ov) =
+                compute_overview_sync(state, &summary.slug, "planned", Some(&ms_name))
+            {
+                by_ms.insert(ms_name, stage_ov);
+            }
+        }
         overviews.insert(summary.slug.clone(), ov);
+        overviews_by_milestone.insert(summary.slug.clone(), by_ms);
     }
 
     let geometries: BTreeMap<String, TreeGeometryResponse> = geometries
@@ -307,6 +330,7 @@ pub fn export_standalone_html(
         characters: characters.clone(),
         geometries,
         overviews,
+        overviews_by_milestone,
         tree_assets,
     };
 

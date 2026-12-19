@@ -98,6 +98,8 @@ pub struct QueryResponse {
     pub fts_expr: String,
     pub kind: Option<String>,
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
     pub limit: usize,
     pub total_returned: usize,
     pub hits: Vec<QueryHit>,

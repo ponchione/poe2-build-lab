@@ -6,6 +6,7 @@ use clap::Args;
 
 use crate::config::WorkspacePaths;
 use crate::db::{NodeInspection, QueryOptions, QueryResponse};
+use crate::guardrails::MilestonesFile;
 
 #[derive(Debug, Args)]
 pub struct QueryArgs {
@@ -20,6 +21,10 @@ pub struct QueryArgs {
     /// Filter by entity scope (e.g. Shadow, Duelist, Witch3b, Item, Charm, Act 1)
     #[arg(long)]
     pub scope: Option<String>,
+
+    /// Filter results to entities available by the target milestone (act1..act6, early-maps, endgame)
+    #[arg(long)]
+    pub milestone: Option<String>,
 
     /// Maximum number of ranked hits to return
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
@@ -47,14 +52,25 @@ pub struct NodeArgs {
 
 pub fn run_query(paths: &WorkspacePaths, args: QueryArgs, json_output: bool) -> Result<ExitCode> {
     let db = super::open_index_db(paths, args.db)?;
+    let act_filter = args
+        .milestone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| {
+            let milestones = MilestonesFile::load_from_workspace(paths)?;
+            Ok::<_, anyhow::Error>(milestones.get(m)?.to_act_filter())
+        })
+        .transpose()?;
     let query_text = args.text.join(" ");
-    let response = db.query(
+    let response = db.query_with_act_filter(
         &query_text,
         &QueryOptions {
             kind: args.kind,
             scope: args.scope,
             limit: args.limit as usize,
         },
+        act_filter.as_ref(),
     )?;
 
     if json_output {
