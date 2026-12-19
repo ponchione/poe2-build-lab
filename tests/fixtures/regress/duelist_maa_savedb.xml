@@ -64,7 +64,7 @@
 		<PlayerStat stat="LifeLeechAmountTotal" value="0"/>
 		<PlayerStat stat="LifeLeechDuration" value="1"/>
 		<PlayerStat stat="Mana" value="443"/>
-		<PlayerStat stat="Spec:ManaInc" value="0"/>
+		<PlayerStat stat="Spec:ManaInc" value="5"/>
 		<PlayerStat stat="ManaUnreserved" value="443"/>
 		<PlayerStat stat="ManaUnreservedPercent" value="100"/>
 		<PlayerStat stat="ManaRegenRecovery" value="17.7"/>
@@ -119,63 +119,13 @@
 		<PlayerStat stat="FrenzyChargesMax" value="3"/>
 		<PlayerStat stat="EnduranceCharges" value="0"/>
 		<PlayerStat stat="EnduranceChargesMax" value="3"/>
-		<Buffs buffList="Wind Dancer" combatList="" curseList=""/>
-		<TimelessData devotionVariant1="1" devotionVariant2="1" searchList="" searchListFallback="" socketFilterDistance="0"/>
+		<Buffs/>
+		<TimelessData devotionVariant1="1" devotionVariant2="1" searchList="" searchListFallback=""/>
 	</Build>
 	<Calcs>
 		<Input name="misc_buffMode" string="EFFECTIVE"/>
 		<Input name="skill_number" number="1"/>
 		<Section collapsed="false" id="SkillSelect" subsection="ViewSkillDetails"/>
-		<Section collapsed="false" id="HitDamage" subsection="SkillHitDamage"/>
-		<Section collapsed="false" id="Warcries" subsection="EmpoweredStats"/>
-		<Section collapsed="false" id="Dot" subsection="SkillDamageoverTime"/>
-		<Section collapsed="false" id="Speed" subsection="AttackCastRate"/>
-		<Section collapsed="false" id="Crit" subsection="Crits"/>
-		<Section collapsed="false" id="Impale" subsection="Impale"/>
-		<Section collapsed="false" id="SkillTypeStats" subsection="SkilltypespecificStats"/>
-		<Section collapsed="false" id="HitChance" subsection="Accuracy"/>
-		<Section collapsed="false" id="Bleed" subsection="Bleed"/>
-		<Section collapsed="false" id="Poison" subsection="Poison"/>
-		<Section collapsed="false" id="Ignite" subsection="Ignite"/>
-		<Section collapsed="false" id="Decay" subsection="Decay"/>
-		<Section collapsed="false" id="DecayDebuff" subsection="DecayDebuff"/>
-		<Section collapsed="false" id="LeechGain" subsection="LeechGainonHit"/>
-		<Section collapsed="false" id="EleAilments" subsection="NonDamagingAilments"/>
-		<Section collapsed="false" id="MiscEffects" subsection="OtherEffects"/>
-		<Section collapsed="false" id="Attributes" subsection="Attributes"/>
-		<Section collapsed="false" id="Life" subsection="Life"/>
-		<Section collapsed="false" id="Mana" subsection="Mana"/>
-		<Section collapsed="false" id="Spirit" subsection="Spirit"/>
-		<Section collapsed="false" id="EnergyShield" subsection="EnergyShield"/>
-		<Section collapsed="false" id="Ward" subsection="RunicWard"/>
-		<Section collapsed="false" id="Resist" subsection="Resists"/>
-		<Section collapsed="false" id="Armour" subsection="Armour"/>
-		<Section collapsed="false" id="Evasion" subsection="Evasion"/>
-		<Section collapsed="false" id="DamageAvoidance" subsection="DamageAvoidance"/>
-		<Section collapsed="false" id="DamageAvoidance" subsection="Block"/>
-		<Section collapsed="false" id="DamageAvoidance" subsection="Dodge"/>
-		<Section collapsed="false" id="DamageAvoidance" subsection="Deflection"/>
-		<Section collapsed="false" id="Flasks" subsection="Flasks"/>
-		<Section collapsed="true" id="Flasks" subsection="UtilityFlasks"/>
-		<Section collapsed="true" id="Flasks" subsection="LifeFlasks"/>
-		<Section collapsed="true" id="Flasks" subsection="ManaFlasks"/>
-		<Section collapsed="true" id="Flasks" subsection="Charms"/>
-		<Section collapsed="true" id="Rage" subsection="Rage"/>
-		<Section collapsed="true" id="Charges" subsection="Charges"/>
-		<Section collapsed="true" id="Charges" subsection="Endurance"/>
-		<Section collapsed="true" id="Charges" subsection="Frenzy"/>
-		<Section collapsed="true" id="Charges" subsection="Power"/>
-		<Section collapsed="false" id="MiscDefences" subsection="OtherDefences"/>
-		<Section collapsed="false" id="MiscDefences" subsection="StunDuration"/>
-		<Section collapsed="true" id="MiscDefences" subsection="OtherAvoidance"/>
-		<Section collapsed="true" id="MiscDefences" subsection="OtherAilmentDefences"/>
-		<Section collapsed="false" id="DamageTaken" subsection="DamageTaken"/>
-		<Section collapsed="false" id="DamageTaken" subsection="DamagingHits"/>
-		<Section collapsed="false" id="DamageTaken" subsection="EffectiveHealthPool"/>
-		<Section collapsed="false" id="DamageTaken" subsection="MaximumHitTaken"/>
-		<Section collapsed="true" id="DamageTaken" subsection="RecoupandHitTakenOverTime"/>
-		<Section collapsed="false" id="DamageTaken" subsection="DotsandBuildDegens"/>
-		<Section collapsed="true" id="DamageTaken" subsection="EnemyDegens"/>
 	</Calcs>
 	<Config activeConfigSet="1">
 		<ConfigSet id="1" title="Default">
@@ -204,8 +154,11 @@
 			<Placeholder name="enemySpeed" number="700"/>
 			<Placeholder name="monsterPower" number="20"/>
 			<Placeholder name="multiplierCurrentEnergyShield" number="100"/>
+			<Placeholder name="multiplierDarkWhisper" number="10"/>
 			<Placeholder name="multiplierDifferentAmmoFired" number="1"/>
 			<Placeholder name="multiplierDifferentGrenadeFired" number="1"/>
+			<Placeholder name="multiplierLeviathanScale" number="10"/>
+			<Placeholder name="multiplierSacrificialFlame" number="3"/>
 			<Placeholder name="multiplierStunnedRecently" number="1"/>
 			<Placeholder name="multiplierWarcryUsedRecently" number="1"/>
 			<Placeholder name="multiplierWitheredStackCountSelf" number="10"/>
@@ -546,24 +499,24 @@ Implicits: 0
 			<Skill enabled="true" includeInFullDPS="false" label="Wind Dancer" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="true" set2="true" set3="true">
 				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="false" enabled="true" gemId="Metadata/Items/Gem/SkillGemWindDancer" level="18" nameSpec="Wind Dancer" quality="0" skillId="WindDancerPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="WindDancer"/>
 			</Skill>
-			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="true" set2="false" set3="false" slot="Weapon 1" source="Default Attack">
-				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemPlayerDefaultBow" level="18" nameSpec="Bow Shot" quality="0" skillId="MeleeBowPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="PlayerDefaultBow"/>
+			<Skill enabled="true" includeInFullDPS="nil" label="" mainActiveSkill="1" mainActiveSkillCalcs="nil" set1="true" set2="false" set3="false" slot="Weapon 1" source="Default Attack">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemPlayerDefaultBow" level="18" nameSpec="Bow Shot" quality="0" skillId="MeleeBowPlayer" variantId="PlayerDefaultBow"/>
 			</Skill>
-			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="false" set2="true" set3="false" slot="Weapon 1 Swap" source="Default Attack">
-				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemPlayerDefaultSwordShield" level="18" nameSpec="Sword Slash" quality="0" skillId="MeleeSwordShieldPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="PlayerDefaultSwordShield"/>
+			<Skill enabled="true" includeInFullDPS="nil" label="" mainActiveSkill="nil" mainActiveSkillCalcs="nil" set1="false" set2="true" set3="false" slot="Weapon 1 Swap" source="Default Attack">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemPlayerDefaultSwordShield" level="18" nameSpec="Sword Slash" quality="0" skillId="MeleeSwordShieldPlayer" variantId="PlayerDefaultSwordShield"/>
 			</Skill>
-			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="false" set2="true" set3="false" slot="Weapon 2 Swap" source="Default Attack">
-				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemParry" level="18" nameSpec="Parry" quality="0" skillId="ParryPlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="Parry"/>
+			<Skill enabled="true" includeInFullDPS="nil" label="" mainActiveSkill="nil" mainActiveSkillCalcs="nil" set1="false" set2="true" set3="false" slot="Weapon 2 Swap" source="Default Attack">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemParry" level="18" nameSpec="Parry" quality="0" skillId="ParryPlayer" variantId="Parry"/>
 			</Skill>
-			<Skill enabled="true" includeInFullDPS="false" label="" mainActiveSkill="1" mainActiveSkillCalcs="1" set1="false" set2="false" set3="true" slot="Weapon 1 Set 3" source="Default Attack">
-				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemPlayerDefault1HMace" level="18" nameSpec="Mace Strike" quality="0" skillId="Melee1HMacePlayer" statSetIndex="nil" statSetIndexCalcs="nil" variantId="PlayerDefault1HMace"/>
+			<Skill enabled="true" includeInFullDPS="nil" label="" mainActiveSkill="nil" mainActiveSkillCalcs="nil" set1="false" set2="false" set3="true" slot="Weapon 1 Set 3" source="Default Attack">
+				<Gem corruptLevel="0" corrupted="false" count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" gemId="Metadata/Items/Gem/SkillGemPlayerDefault1HMace" level="18" nameSpec="Mace Strike" quality="0" skillId="Melee1HMacePlayer" variantId="PlayerDefault1HMace"/>
 			</Skill>
 		</SkillSet>
 	</Skills>
 	<Tree activeSpec="1">
-		<Spec ascendClassId="1" ascendancyInternalId="Duelist1" classId="3" classInternalId="3" masteryEffects="" nodes="97,2455,7183,7628,7741,7922,8092,8115,9857,10247,10271,11257,11311,11329,11753,11916,13081,13241,13562,14091,14254,14926,14997,15617,22556,23650,23993,24766,25374,26520,28370,28510,28693,28860,29328,29558,34061,34463,36170,36449,37190,37361,37450,38057,38779,41646,42350,42459,42500,42981,43383,43895,44605,45394,45962,45969,47150,47856,48588,48589,48635,48670,49280,49657,50042,50609,50986,51299,52442,52684,53589,53853,55231,56104,56910,58038,58783,59779,59881,59915,60191,61438,62386,63526,64995" secondaryAscendClassId="nil" treeVersion="1_0">
+		<Spec ascendClassId="1" ascendancyInternalId="Duelist1" classId="3" classInternalId="3" masteryEffects="" nodes="97,2455,7183,7628,7741,7922,8092,8115,9654,9857,10247,10271,11257,11311,11329,11753,11916,13081,13241,13562,14091,14254,14354,14926,14997,15617,17386,22556,23650,23993,24766,25374,26520,28370,28510,28693,28860,29328,29558,34061,34463,34570,36170,36449,37190,37361,37450,38057,38779,41646,42350,42459,42500,42981,43383,43895,44605,45394,45962,45969,46213,47150,47856,48343,48588,48589,48635,48670,49123,49280,49308,49657,50042,50609,50986,51299,52442,52684,53589,53853,55231,55625,56104,56910,58038,58783,59779,59881,59915,60191,61438,62386,63526,64995" secondaryAscendClassId="nil" treeVersion="1_0">
 			<URL>
-				https://www.pathofexile.com/passive-skill-tree/AAAABgMBUwBhCZccDx3MHj0e8h-cH7MmgSgHKB8r-SwvLEEt6S6MMxkzuTT6Nws3rjpOOpU9AVgcXGJduWC-Yx5nmG7Sb15wFXC8cpBzdoUNhp-NSo5hkUaR8ZJKlKmXe6KupW6l26YEp-Wpd6t3rj2xUrOKs5G4Lrrwvcy9zb37vh7AgMH5w3rFschjzNrNzNFV0l3Xv9so3k7ituWf6YPp6eoL6x_v_vgm_eMAAA==
+				https://www.pathofexile.com/passive-skill-tree/AAAABgMBXABhCZccDx3MHj0e8h-cH7MltiaBKAcoHyv5LC8sQS3pLowzGTO5NPo3CzeuOBI6TjqVPQFD6lgcXGJduWC-Yx5nmG7Sb15wFXC8cpBzdoUNhp-HCo1KjmGRRpHxkkqUqZd7oq6lbqXbpgSn5al3q3euPbFSs4qzkbSFuC668LzXvcy9zb37vh6_48CAwJzB-cN6xbHIY8zazczRVdJd17_ZSdso3k7ituWf6YPp6eoL6x_v_vgm_eMAAA==
 			</URL>
 			<WeaponSet1 nodes="7183,7922,15617,45962,48589"/>
 			<WeaponSet2 nodes="10271,11257,22556,24766,58038"/>
@@ -576,5 +529,5 @@ Implicits: 0
 			</Overrides>
 		</Spec>
 	</Tree>
-	<TreeView searchStr="" showStatDifferences="true" zoomLevel="3" zoomX="0" zoomY="0"/>
+	<TreeView/>
 </PathOfBuilding2>

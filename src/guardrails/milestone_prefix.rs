@@ -2,10 +2,11 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 
-use crate::buildspec::BuildSpec;
+use crate::buildspec::{BuildSpec, QUEST_REWARD_PASSIVE_ACTS};
 use crate::db::{ExportIndex, IndexDb};
 use crate::tree::{EngineTreeGrants, PassiveGraph};
 
+use super::db_cache::GuardrailDbCache;
 use super::milestone_tree::{
     select_ascendancy_prefix, select_main_set0_prefix, select_weapon_set_prefix,
 };
@@ -170,6 +171,25 @@ pub(crate) fn build_derived_prefix_spec_with_options(
         };
 
         let mut combined_set0 = kept_set0;
+        let db_quest_nodes = db.map(GuardrailDbCache::load_or_cached).transpose()?;
+        for &nid in &target_spec.tree.nodes {
+            if !combined_set0.contains(&nid)
+                && graph
+                    .node(nid)
+                    .is_some_and(|n| n.is_free && n.ascendancy_id.is_none())
+            {
+                let quest_act = match db_quest_nodes.as_deref() {
+                    Some(cache) => cache.quest_reward_nodes.get(&nid).map(|q| q.act),
+                    None => QUEST_REWARD_PASSIVE_ACTS
+                        .iter()
+                        .find(|&&(_, id)| id == nid)
+                        .map(|&(act, _)| act),
+                };
+                if quest_act.is_some_and(|act| act <= milestone.act) {
+                    combined_set0.push(nid);
+                }
+            }
+        }
         combined_set0.extend(kept_asc);
 
         let all_allocated: BTreeSet<u32> = combined_set0

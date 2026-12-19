@@ -2253,7 +2253,7 @@ fn regression_spirit_and_charm_limit_tier_a_equals_tier_c_across_full_dps() {
     let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
 
     let build_xml = |extra_node: Option<&str>, belt_charm_slots: Option<u8>| {
-        let base_nodes = "44683,10364,55342,42857,52980,44343,55276,13411,34136,29479,24825,16460,6772,60505,28050,63888,35901,27500,42658,63566,43044,7526";
+        let base_nodes = "44683,10364,55342,42857,52980,44343,55276,13411,34136,29479,24825,16460,6772,60505,28050,63888,35901,27500,42658,63566,43044,7526,46213,14354,55625";
         let nodes = match extra_node {
             Some(n) => format!("{base_nodes},{n}"),
             None => base_nodes.to_string(),

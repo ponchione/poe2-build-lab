@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use crate::buildspec::{AilmentAnswer, BuildSpec, ConfigValue, ItemSpec};
+use crate::buildspec::{AilmentAnswer, BuildSpec, ItemSpec};
 use crate::db::IndexDb;
 use crate::tree::PassiveGraph;
 use crate::tree::item_effects::{item_charm_slot_effect, parse_charm_slot_mod_line};
@@ -152,16 +152,6 @@ fn effective_charm_slot_limit(
                 total = total.saturating_add(parse_charm_slot_mod_line(&lower).unwrap_or(0));
             }
         }
-    }
-    if let Some(ConfigValue::String(choice)) =
-        spec.config.get("questAct 2Valley of the TitansMedallion")
-    {
-        total = total.saturating_add(
-            choice
-                .lines()
-                .filter_map(|l| parse_charm_slot_mod_line(&l.trim().to_ascii_lowercase()))
-                .sum(),
-        );
     }
     total.min(3)
 }

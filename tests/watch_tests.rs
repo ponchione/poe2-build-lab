@@ -415,7 +415,7 @@ fn classify_clipboard_payload_filters_items_share_codes_and_noise() {
             assert_eq!(preview.class, "Shadow");
             assert_eq!(preview.ascendancy.as_deref(), Some("Infiltrator"));
             assert_eq!(preview.level, 92);
-            assert_eq!(preview.passive_count, 104);
+            assert_eq!(preview.passive_count, 113);
         }
         other => panic!("expected Pob2ShareCode, got {other:?}"),
     }
@@ -889,7 +889,7 @@ fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
     assert_eq!(frey_unclaimed.len(), 1);
     assert_eq!(
         frey_unclaimed[0].entry.id,
-        "questAct 1FreythornKing In The Mists"
+        "QuestFlagRewardPassiveSpiritDraught1Used"
     );
     assert!(
         quests
@@ -898,7 +898,7 @@ fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
     );
 
     let mut claimed_flags = BTreeMap::new();
-    claimed_flags.insert("questAct 1FreythornKing In The Mists".to_string(), true);
+    claimed_flags.insert("QuestFlagRewardPassiveSpiritDraught1Used".to_string(), true);
     assert!(
         quests
             .unclaimed_for_area("G1_12", &claimed_flags, &empty_s)

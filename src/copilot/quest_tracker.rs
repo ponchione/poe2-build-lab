@@ -3,10 +3,20 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{BuildSpec, ConfigValue, MilestoneContext};
+use crate::buildspec::{BuildSpec, MilestoneContext};
 use crate::db::IndexDb;
 
 use super::world_areas::WorldAreaCatalog;
+
+/// Variant choice entry for an `isMultipleChoiceVariant` campaign quest passive node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestVariantOption {
+    pub effect_id: u32,
+    pub name: String,
+    pub label: String,
+    #[serde(default)]
+    pub stats: Vec<String>,
+}
 
 /// Ground-truth campaign permanent quest reward entry joined with `WorldAreas.lua` IDs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,13 +34,15 @@ pub struct QuestRewardEntry {
     #[serde(default)]
     pub options: Vec<String>,
     #[serde(default)]
+    pub variant_options: Vec<QuestVariantOption>,
+    #[serde(default)]
     pub quest_points: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area_level: Option<u8>,
-    #[serde(default)]
-    pub use_config: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_var: Option<String>,
+    pub passive_node_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_string_id: Option<String>,
     #[serde(default)]
     pub is_overlay_hint: bool,
     #[serde(default)]
@@ -40,6 +52,25 @@ pub struct QuestRewardEntry {
 impl QuestRewardEntry {
     pub fn is_choice(&self) -> bool {
         !self.options.is_empty()
+    }
+
+    pub fn resolve_variant_effect_id(&self, choice: &str) -> Option<u32> {
+        let trimmed = choice.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        if let Ok(eid) = trimmed.parse::<u32>()
+            && self.variant_options.iter().any(|opt| opt.effect_id == eid)
+        {
+            return Some(eid);
+        }
+        self.variant_options
+            .iter()
+            .find(|opt| {
+                opt.label.eq_ignore_ascii_case(trimmed)
+                    || (!opt.name.is_empty() && opt.name.eq_ignore_ascii_case(trimmed))
+            })
+            .map(|opt| opt.effect_id)
     }
 
     pub fn summary_label(&self) -> String {
@@ -106,10 +137,11 @@ struct RawQuestRewardJson {
     info: String,
     stat: Option<String>,
     options: Vec<String>,
+    variant_options: Vec<QuestVariantOption>,
     quest_points: u8,
     area_level: Option<u8>,
-    use_config: bool,
-    config_var: Option<String>,
+    passive_node_id: Option<u32>,
+    passive_string_id: Option<String>,
     is_overlay_hint: bool,
 }
 
@@ -147,7 +179,8 @@ impl QuestRewardCatalog {
             if area_ids.is_empty() && act > 0 {
                 area_ids = world_areas.find_ids_by_act_and_name(act, &parsed.area);
             }
-            let upstream_drift = !parsed.is_overlay_hint && area_ids.is_empty();
+            let upstream_drift =
+                !parsed.is_overlay_hint && parsed.quest_points == 0 && area_ids.is_empty();
             entries.push(QuestRewardEntry {
                 id: parsed.id,
                 index: parsed.index,
@@ -158,10 +191,11 @@ impl QuestRewardCatalog {
                 info: parsed.info,
                 stat: parsed.stat,
                 options: parsed.options,
+                variant_options: parsed.variant_options,
                 quest_points: parsed.quest_points,
                 area_level: parsed.area_level,
-                use_config: parsed.use_config,
-                config_var: parsed.config_var,
+                passive_node_id: parsed.passive_node_id,
+                passive_string_id: parsed.passive_string_id,
                 is_overlay_hint: parsed.is_overlay_hint,
                 upstream_drift,
             });
@@ -303,11 +337,11 @@ impl QuestRewardCatalog {
         None
     }
 
-    /// Apply explicit character quest overrides onto `spec.config` and `milestone_ctx` for live PoB2 evaluation.
+    /// Apply explicit character quest passive allocations onto `spec.tree` for live PoB2 evaluation.
     pub fn apply_character_quest_overrides(
         &self,
         spec: &mut BuildSpec,
-        milestone_ctx: &mut MilestoneContext,
+        milestone_ctx: &MilestoneContext,
         quest_flags: &BTreeMap<String, bool>,
         quest_choices: &BTreeMap<String, String>,
     ) {
@@ -315,38 +349,40 @@ impl QuestRewardCatalog {
             let Some(entry) = self.get(quest_id) else {
                 continue;
             };
-            if entry.use_config
-                && !entry.is_choice()
-                && let Some(var) = entry.config_var.as_deref()
-            {
-                milestone_ctx.quest_rewards.insert(var.to_string(), claimed);
-                spec.config
-                    .insert(var.to_string(), ConfigValue::Bool(claimed));
+            let Some(nid) = entry.passive_node_id else {
+                continue;
+            };
+            if entry.is_choice() {
+                continue;
+            }
+            if claimed && entry.act <= milestone_ctx.act {
+                allocate_quest_passive_node(spec, nid, None);
+            } else {
+                deallocate_quest_passive_node(spec, nid);
             }
         }
         for (quest_id, choice) in quest_choices {
             let Some(entry) = self.get(quest_id) else {
                 continue;
             };
-            if entry.use_config
-                && entry.is_choice()
-                && entry.act <= milestone_ctx.act
-                && let Some(var) = entry.config_var.as_deref()
+            let Some(nid) = entry.passive_node_id else {
+                continue;
+            };
+            if !entry.is_choice() {
+                continue;
+            }
+            if entry.act <= milestone_ctx.act
+                && let Some(eff_id) = entry.resolve_variant_effect_id(choice)
             {
-                let trimmed = choice.trim();
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-                    spec.config
-                        .insert(var.to_string(), ConfigValue::String("None".to_string()));
-                } else if entry.options.iter().any(|opt| opt == trimmed) {
-                    spec.config
-                        .insert(var.to_string(), ConfigValue::String(trimmed.to_string()));
-                }
+                allocate_quest_passive_node(spec, nid, Some(eff_id));
+            } else {
+                deallocate_quest_passive_node(spec, nid);
             }
         }
     }
 
-    /// Sync one quest reward update into a `live.toml` `BuildSpec`'s `[config]` section when applicable.
-    pub fn sync_live_spec_quest_config(
+    /// Sync one quest reward update into a `live.toml` `BuildSpec`'s `[tree]` passive allocations.
+    pub fn sync_live_spec_quest_reward(
         &self,
         live_spec: &mut BuildSpec,
         quest_id: &str,
@@ -356,26 +392,44 @@ impl QuestRewardCatalog {
         let Some(entry) = self.get(quest_id) else {
             return false;
         };
-        if !entry.use_config {
-            return false;
-        }
-        let Some(var) = entry.config_var.as_deref() else {
+        let Some(nid) = entry.passive_node_id else {
             return false;
         };
         if entry.is_choice() {
-            let val = option
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
-                .unwrap_or("None");
-            live_spec
-                .config
-                .insert(var.to_string(), ConfigValue::String(val.to_string()));
+            if claimed && let Some(eff_id) = option.and_then(|o| entry.resolve_variant_effect_id(o))
+            {
+                allocate_quest_passive_node(live_spec, nid, Some(eff_id));
+            } else {
+                deallocate_quest_passive_node(live_spec, nid);
+            }
             true
         } else {
-            live_spec
-                .config
-                .insert(var.to_string(), ConfigValue::Bool(claimed));
+            if claimed {
+                allocate_quest_passive_node(live_spec, nid, None);
+            } else {
+                deallocate_quest_passive_node(live_spec, nid);
+            }
             true
         }
     }
+}
+
+fn allocate_quest_passive_node(spec: &mut BuildSpec, nid: u32, variant_effect: Option<u32>) {
+    spec.tree.weapon_set_1.retain(|&id| id != nid);
+    spec.tree.weapon_set_2.retain(|&id| id != nid);
+    spec.tree.weapon_set_3.retain(|&id| id != nid);
+    if !spec.tree.nodes.contains(&nid) {
+        spec.tree.nodes.push(nid);
+    }
+    if let Some(eff_id) = variant_effect {
+        spec.tree.variants.insert(nid, eff_id);
+    }
+}
+
+fn deallocate_quest_passive_node(spec: &mut BuildSpec, nid: u32) {
+    spec.tree.nodes.retain(|&id| id != nid);
+    spec.tree.weapon_set_1.retain(|&id| id != nid);
+    spec.tree.weapon_set_2.retain(|&id| id != nid);
+    spec.tree.weapon_set_3.retain(|&id| id != nid);
+    spec.tree.variants.remove(&nid);
 }

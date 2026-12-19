@@ -251,7 +251,7 @@ fn m2_ingest_reproducible_and_exact_spec_2_3_counts() {
         .collect();
     assert_eq!(
         cumulative,
-        vec![4, 8, 12, 16, 22, 24],
+        vec![4, 8, 12, 16, 20, 24],
         "§2.3: cumulative quest weapon-set points across Acts 1-6"
     );
 }
@@ -1782,10 +1782,22 @@ fn m2_f3_h11_m7_unique_buff_lines_multi_variants_and_exclusive_mods() {
         .get_entity("unique", "Against the Darkness, Time-Lost Diamond", "")
         .expect("get Against the Darkness")
         .expect("Against the Darkness exists");
+    let atd_exp: Vec<&str> = atd.json["explicit_lines"]
+        .as_array()
+        .expect("Against the Darkness explicit_lines")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
     assert_eq!(
-        atd.json["explicit_lines"].as_array().map(Vec::len),
-        Some(23),
-        "H11: Against the Darkness must preserve all 23 non-legacy variants"
+        atd_exp.len(),
+        21,
+        "H11: Against the Darkness must preserve all 21 current non-legacy variants"
+    );
+    assert!(
+        !atd_exp
+            .iter()
+            .any(|l| l.contains("increased maximum Life") || l.contains("increased maximum Mana")),
+        "Against the Darkness must exclude legacy Pre-0.2.0 %Life/%Mana lines: {atd_exp:?}"
     );
 
     let cm = db

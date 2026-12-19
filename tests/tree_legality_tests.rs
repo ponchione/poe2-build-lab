@@ -220,12 +220,11 @@ fn m3_1_graph_invariant_exact_match_with_pob2_spec_linked() {
     let graph = common::shared_graph();
     let stats = graph.stats();
 
-    // Exact §2.3 & §6.4 counts on PassiveGraph.
-    assert_eq!(graph.node_count(), 5_422, "exact 5,422 real passive nodes");
+    assert_eq!(graph.node_count(), 5_443, "exact 5,443 real passive nodes");
     assert_eq!(
         graph.edge_count(),
-        5_695,
-        "exact 5,695 cleaned symmetric edges"
+        5_701,
+        "exact 5,701 cleaned symmetric edges"
     );
     assert_eq!(
         stats.playable_classes, 10,
@@ -238,13 +237,13 @@ fn m3_1_graph_invariant_exact_match_with_pob2_spec_linked() {
     assert_eq!(stats.notables, 1_326);
     assert_eq!(stats.keystones, 38);
     assert_eq!(stats.jewel_sockets, 67);
-    assert_eq!(stats.masteries, 435);
+    assert_eq!(stats.masteries, 434);
     assert_eq!(stats.generic_attributes, 305);
     assert_eq!(stats.blighted, 23);
-    assert_eq!(stats.free_nodes, 10);
-    assert_eq!(stats.variant_nodes, 15);
-    assert_eq!(stats.multiple_choice_parents, 1);
-    assert_eq!(stats.multiple_choice_options, 3);
+    assert_eq!(stats.free_nodes, 29);
+    assert_eq!(stats.variant_nodes, 21);
+    assert_eq!(stats.multiple_choice_parents, 2);
+    assert_eq!(stats.multiple_choice_options, 5);
     assert_eq!(
         stats.unlock_constraint_nodes + stats.variant_requirement_nodes,
         225,
@@ -343,8 +342,8 @@ print(dkjson.encode({ nodes = nodes, edges = edges, only_image_count = only_imag
 
     let pob_nodes: BTreeSet<u32> = pob.nodes.into_iter().collect();
     let rust_nodes: BTreeSet<u32> = graph.nodes().keys().copied().collect();
-    assert_eq!(pob_nodes.len(), 5_422);
-    assert_eq!(pob.only_image_count, 435);
+    assert_eq!(pob_nodes.len(), 5_443);
+    assert_eq!(pob.only_image_count, 434);
     assert_eq!(
         rust_nodes, pob_nodes,
         "PassiveGraph node IDs must match PoB2 spec.nodes 1:1"
@@ -352,7 +351,7 @@ print(dkjson.encode({ nodes = nodes, edges = edges, only_image_count = only_imag
 
     let pob_edges: BTreeSet<(u32, u32)> = pob.edges.into_iter().map(|[a, b]| (a, b)).collect();
     let rust_edges: BTreeSet<(u32, u32)> = graph.edges().iter().copied().collect();
-    assert_eq!(pob_edges.len(), 5_695);
+    assert_eq!(pob_edges.len(), 5_701);
     assert_eq!(
         rust_edges, pob_edges,
         "PassiveGraph undirected edges must match PoB2 spec.nodes[*].linked 1:1"
@@ -436,6 +435,19 @@ fn m3_1_shadow_and_triset_duelist_fixtures_pass_validator_and_cli() {
     assert_eq!(shadow_report.budget.weapon_set_2_used, 4);
     assert_eq!(shadow_report.budget.weapon_set_3_used, 0);
     assert_eq!(shadow_report.budget.ascendancy_points_used, 8);
+    assert_eq!(shadow_report.budget.free_nodes_allocated, 9);
+
+    let mut bad_quest_ws = shadow_spec.clone();
+    bad_quest_ws.tree.nodes.retain(|&id| id != 34570);
+    bad_quest_ws.tree.weapon_set_1.push(34570);
+    let bad_quest_rep = validate_tree(graph, &bad_quest_ws, &shadow_ms, &shadow_grants);
+    assert!(!bad_quest_rep.legal);
+    assert!(
+        bad_quest_rep
+            .violations
+            .iter()
+            .any(|v| v.code == ViolationCode::GlobalNodeInWeaponSet && v.node_ids == vec![34570])
+    );
 
     // 2. Duelist (Master at Arms, 3 weapon sets via Manifold Master 50042 + Passive Points 34463)
     let duelist_toml = common::fixture_path("regress/duelist_maa_triset.toml");
@@ -845,7 +857,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_ok.violations
         );
         assert_eq!(rep_ok.budget.ascendancy_points_used, 8);
-        assert_eq!(rep_ok.budget.free_nodes_allocated, 3);
+        assert_eq!(rep_ok.budget.free_nodes_allocated, 12);
         assert_eq!(rep_ok.budget.multiple_choice_options_allocated, 1);
 
         // 5c. 4 free Weapon Masteries exceeds Master at Arms stat-text limit of 3 (1 per Weapon Set).
@@ -1611,7 +1623,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[],
             target_asc_paid: 8,
         },
-        // Ranger / Pathfinder with Path Seeker (16433) -> Path of the Sorceress (+4 ExtraPoints & AlternateClassStart)
         FuzzScenario {
             class: "Ranger",
             ascendancy: "Ranger3",
@@ -1620,8 +1631,8 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             target_set0: 70,
             target_ws_per_set: 8,
             balance_weapon_sets: true,
-            force_asc_nodes: &[16433],
-            force_variants: &[(16433, 12795)],
+            force_asc_nodes: &[16433, 12795],
+            force_variants: &[],
             target_asc_paid: 8,
         },
         // Warrior / Smith of Kitava (free node 9988)
@@ -1791,7 +1802,7 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
         let mut pf = empty_spec("Ranger", "Ranger3", 92, "endgame");
         let asc_path = shortest_asc_path(graph, "Ranger3", 16433).expect("asc path to 16433");
         pf.tree.nodes.extend(asc_path);
-        pf.tree.variants.insert(16433, 12795); // Path of the Sorceress (+4 pts, Sorceress start 54447)
+        pf.tree.nodes.push(12795);
         // Add 3 nodes starting directly from Sorceress start 54447 (NOT connected to Ranger start 50459!).
         let sorc_start = graph.class("Sorceress").unwrap().start_node_id;
         let mut cur = sorc_start;

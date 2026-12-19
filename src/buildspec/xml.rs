@@ -50,8 +50,8 @@ impl Default for XmlRenderOptions {
 
 /// Render a `BuildSpec` plus `MilestoneContext` into a PoB2 `<PathOfBuilding2>` save XML document.
 ///
-/// Always writes explicit `resistancePenalty`, quest reward flags, and `enemyIsBoss` from
-/// `milestone` rather than relying on PoB2 endgame defaults (§6.5).
+/// Always writes explicit `resistancePenalty` and `enemyIsBoss` from `milestone`
+/// rather than relying on PoB2 endgame defaults (§6.5).
 pub fn buildspec_to_xml(
     spec: &BuildSpec,
     milestone: &MilestoneContext,
@@ -773,9 +773,6 @@ fn build_effective_config<'a>(
         "enemyIsBoss",
         EffectiveConfigVal::Str(milestone.enemy_is_boss.as_str()),
     );
-    for (quest_key, &enabled) in &milestone.quest_rewards {
-        map.insert(quest_key.as_str(), EffectiveConfigVal::Bool(enabled));
-    }
 
     for (k, v) in &spec.config {
         map.insert(k.as_str(), EffectiveConfigVal::from_config_value(v));
@@ -788,10 +785,6 @@ fn build_effective_config<'a>(
                 map.insert(var, EffectiveConfigVal::from_config_value(&claim.value));
             }
         }
-    }
-
-    for choice_key in milestone.future_act_quest_choices() {
-        map.insert(choice_key, EffectiveConfigVal::Str("None"));
     }
 
     for (&name, &value) in &map {

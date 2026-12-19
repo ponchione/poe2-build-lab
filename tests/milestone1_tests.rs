@@ -843,9 +843,12 @@ Grants Skill: Level 18 Chaos Bolt
 <PathOfBuilding2>
 	<Build level="16" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
 	<Tree activeSpec="1">
-		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683" masteryEffects="">
+		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683,30762,61559,7855,48343" masteryEffects="">
 			<Sockets/>
 			<Overrides>
+				<VariantOverride nodeId="30762" effectId="24890"/>
+				<VariantOverride nodeId="61559" effectId="37405"/>
+				<VariantOverride nodeId="7855" effectId="47471"/>
 				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
 			</Overrides>
 		</Spec>
@@ -860,10 +863,6 @@ Grants Skill: Level 18 Chaos Bolt
 		<ConfigSet id="1" title="Default">
 			<Input name="resistancePenalty" number="-60"/>
 			<Input name="enemyIsBoss" string="Pinnacle"/>
-			<Input name="questAct 4Halls Of The DeadTawhoa's Test" string="+5% to Lightning Resistance"/>
-			<Input name="questAct 4Halls Of The DeadTasalio's Test" string="+5% to Cold Resistance"/>
-			<Input name="questAct 4Halls Of The DeadNgamahu's Test" string="+5% to Fire Resistance"/>
-			<Input name="questInterlude 2QimahSeven Pillars" string="+5% to all Elemental Resistances"/>
 		</ConfigSet>
 	</Config>
 </PathOfBuilding2>
@@ -899,23 +898,13 @@ Grants Skill: Level 18 Chaos Bolt
         .expect("eval quest_leak_xml under act1");
     let rep_clean = evaluate_with_supervisor(&paths, &mut sup, clean_act1_xml, &act1_opts)
         .expect("eval clean_act1_xml under act1");
-    for res_key in ["FireResist", "ColdResist", "LightningResist"] {
+    for res_key in ["FireResist", "ColdResist", "LightningResist", "Life"] {
         assert_sig6(
             &format!("h6_no_act4_5_leak_{res_key}"),
             rep_leaked.get_f64(res_key).unwrap(),
             rep_clean.get_f64(res_key).unwrap(),
         );
     }
-    assert!(
-        !rep_leaked
-            .non_default_config
-            .contains_key("questAct 4Halls Of The DeadTawhoa's Test")
-    );
-    assert!(
-        !rep_leaked
-            .non_default_config
-            .contains_key("questInterlude 2QimahSeven Pillars")
-    );
 
     // duelist_maa_savedb.xml (early-maps enemyIsBoss="Boss") evaluated under --milestone endgame
     // strips "Boss" and applies endgame's "Pinnacle" (which is PoB2's defaultIndex=3, so it is no

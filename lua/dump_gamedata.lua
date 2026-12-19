@@ -16,6 +16,7 @@ local script_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
 local dump_fast = dofile(script_dir .. "dump_gamedata_fast.lua")
 local dump_cov = dofile(script_dir .. "dump_gamedata_coverage.lua")
 local dump_areas = dofile(script_dir .. "dump_gamedata_areas.lua")
+local dump_quests = dofile(script_dir .. "dump_gamedata_quests.lua")
 dump_fast.bootstrap_lean_pob2(stderr)
 
 local OBJECT_MT = { __jsontype = "object" }
@@ -1023,65 +1024,15 @@ local function dump_mods()
 end
 
 local function dump_quest_rewards()
-	local out = json_array()
-	for idx, q in ipairs(data.questRewards or {}) do
-		local use_config = (q.useConfig ~= false)
-		local config_var = nil
-		if use_config then
-			config_var = "quest" .. tostring(q.Description or "") .. tostring(q.Area or "") .. tostring(q.Info or "")
-		end
-
-		local cov_lines = json_array()
-		local function add_stat_coverage(str)
-			for line in tostring(str):gmatch("[^\r\n]+") do
-				local stripped = strip_pob_colors(line):gsub("^%s+", ""):gsub("%s+$", "")
-				if stripped ~= "" then
-					local cov = check_mod_line_coverage(stripped, false)
-					if cov then
-						cov_lines[#cov_lines + 1] = cov
-					end
-				end
-			end
-		end
-
-		if q.Stat and use_config then
-			add_stat_coverage(q.Stat)
-		end
-		local options_arr = json_array()
-		if type(q.Options) == "table" then
-			for _, opt in ipairs(q.Options) do
-				local opt_str = tostring(opt)
-				options_arr[#options_arr + 1] = opt_str
-				add_stat_coverage(opt_str)
-			end
-		end
-
-		local id = config_var
-			or string.format(
-				"quest_act%d_%02d_%s_%s",
-				q.Act or 0,
-				idx,
-				tostring(q.Area or ""):gsub("%s+", ""),
-				tostring(q.Info or ""):gsub("%s+", "")
-			)
-
-		out[#out + 1] = {
-			id = id,
-			index = idx,
-			act = q.Act,
-			description = tostring(q.Description or ""),
-			area = tostring(q.Area or ""),
-			info = tostring(q.Info or ""),
-			stat = q.Stat and tostring(q.Stat) or nil,
-			options = options_arr,
-			quest_points = q.questPoints or 0,
-			area_level = q.AreaLevel,
-			use_config = use_config,
-			config_var = config_var,
-			coverage_lines = cov_lines,
-		}
-	end
-	return out
+	local tree = main and main.tree and main.tree[latestTreeVersion]
+	return dump_quests.dump_quest_rewards(
+		tree,
+		data.worldAreas,
+		check_mod_line_coverage,
+		strip_pob_colors,
+		sorted_numeric_keys,
+		ARRAY_MT
+	)
 end
 
 local function dump_config_options()

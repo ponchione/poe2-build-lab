@@ -853,17 +853,16 @@ fn h16_normalizes_non_enabler_unique_charms_and_strips_dropped_claim_config_vars
     let mut spec = load_shadow_fixture();
     spec.meta.milestone = "early-maps".to_string(); // max_charms = 2
 
-    // Keep Alpha's Howl as the single valid build_enabler.
     let helm = spec.items.iter_mut().find(|i| i.key == "helm").unwrap();
     helm.build_enabler = true;
     helm.raw = r#"Rarity: UNIQUE
-Alpha's Howl
-Plumed Cap
+Atziri's Disdain
+Gold Circlet
 Implicits: 0
-90% increased Evasion Rating
-+60 to Spirit
-+60% to Cold Resistance
-Presence Radius is doubled
++80 to maximum Mana
+15% increased Rarity of Items found
+Gain 12% of maximum Life as Extra maximum Energy Shield
+10% of Damage taken bypasses Energy Shield
 "#
     .to_string();
 
@@ -983,7 +982,7 @@ Excess Life Recovery added as Guard for 10 seconds
             value: SpecConfigValue::Bool(true),
             source: ClaimSource {
                 kind: "unique".to_string(),
-                id: "Alpha's Howl".to_string(),
+                id: "Atziri's Disdain".to_string(),
             },
             uptime: 1.0,
         },

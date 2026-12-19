@@ -78,8 +78,8 @@ fn is_conservative_sim_config_key(key: &str) -> bool {
 
 /// Pass 2 — Honest configuration (§6.6).
 ///
-/// - Establishes the baseline: PoB2 defaults + milestone context (`resistancePenalty`, `enemyIsBoss`,
-///   act-gated quest checkboxes, and act-gated quest option choices verified in `data/poe2.db`).
+/// - Establishes the baseline: PoB2 defaults + milestone context (`resistancePenalty`, `enemyIsBoss`)
+///   and act-gated permanent quest passive nodes verified in `data/poe2.db`.
 /// - Rejects any non-default config input or active flask/charm toggle lacking a valid
 ///   `uptime_claims` entry whose source gem, passive, or item is present and enabled.
 /// - Separates claims below `profile.config.headline_min_uptime` into `burst_only_vars` and
@@ -98,7 +98,20 @@ pub fn run_pass2_config(
     let min_uptime = profile.config.headline_min_uptime;
 
     let db_cache = GuardrailDbCache::load_or_cached(db)?;
-    let quest_options = &db_cache.quest_options;
+    for nid in collect_allocated_passives(spec, None) {
+        if let Some(qnode) = db_cache.quest_reward_nodes.get(&nid)
+            && qnode.act > milestone.act
+        {
+            findings.push(AuditFinding::error(
+                2,
+                "FUTURE_ACT_QUEST_REWARD",
+                format!(
+                    "quest reward passive '{}' ({nid}) is from Act {}, unavailable in milestone '{}' (Act {})",
+                    qnode.info, qnode.act, milestone.name, milestone.act
+                ),
+            ));
+        }
+    }
 
     let mut custom_mods: Vec<String> = Vec::new();
     for cm in &applied_state.custom_mods {
@@ -240,69 +253,6 @@ pub fn run_pass2_config(
                 |v| spec_value_matches_str(v, &milestone.enemy_is_boss),
                 &mut findings,
             );
-            continue;
-        }
-        if let Some(&expected_enabled) = milestone.quest_rewards.get(key) {
-            let applied_mismatch = applied_state
-                .non_default_config
-                .get(key)
-                .is_some_and(|v| !pob_value_matches_bool(v, expected_enabled));
-            let spec_mismatch = spec
-                .config
-                .get(key)
-                .is_some_and(|v| !spec_value_matches_bool(v, expected_enabled));
-            if applied_mismatch || spec_mismatch {
-                findings.push(AuditFinding::error(
-                    2,
-                    "MILESTONE_BASELINE_TAMPERED",
-                    format!(
-                        "quest reward '{}' does not match milestone '{}' (act {}, expected {})",
-                        key, milestone.name, milestone.act, expected_enabled
-                    ),
-                ));
-            }
-            continue;
-        }
-
-        if let Some(qopt) = quest_options.get(key) {
-            let chosen = applied_state
-                .non_default_config
-                .get(key)
-                .and_then(|v| match v {
-                    PobConfigValue::String(s) => Some(s.as_str()),
-                    _ => None,
-                })
-                .or_else(|| {
-                    spec.config.get(key).and_then(|v| match v {
-                        SpecConfigValue::String(s) => Some(s.as_str()),
-                        _ => None,
-                    })
-                });
-            if let Some(choice) = chosen
-                && !choice.eq_ignore_ascii_case("None")
-                && !choice.is_empty()
-            {
-                if qopt.act > milestone.act {
-                    findings.push(AuditFinding::error(
-                        2,
-                        "FUTURE_ACT_QUEST_REWARD",
-                        format!(
-                            "quest reward choice '{}' = '{}' is from Act {}, unavailable in milestone '{}' (Act {})",
-                            key, choice, qopt.act, milestone.name, milestone.act
-                        ),
-                    ));
-                } else if !qopt.valid_options.contains(choice) {
-                    unclaimed_config_keys.push(key.clone());
-                    findings.push(AuditFinding::error(
-                        2,
-                        "UNCLAIMED_CONFIG_TOGGLE",
-                        format!(
-                            "quest reward choice '{}' has unrecognized option '{}'",
-                            key, choice
-                        ),
-                    ));
-                }
-            }
             continue;
         }
 
@@ -717,14 +667,6 @@ fn pob_value_matches_str(val: &PobConfigValue, expected: &str) -> bool {
 
 fn spec_value_matches_str(val: &SpecConfigValue, expected: &str) -> bool {
     matches!(val, SpecConfigValue::String(s) if s == expected)
-}
-
-fn pob_value_matches_bool(val: &PobConfigValue, expected: bool) -> bool {
-    matches!(val, PobConfigValue::Bool(b) if *b == expected)
-}
-
-fn spec_value_matches_bool(val: &SpecConfigValue, expected: bool) -> bool {
-    matches!(val, SpecConfigValue::Bool(b) if *b == expected)
 }
 
 fn is_falsy_spec_val(val: &SpecConfigValue) -> bool {

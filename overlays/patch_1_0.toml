@@ -13,7 +13,7 @@ scope = "Act 5"
 source_url = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/blob/dev/src/Data/WorldAreas.lua"
 verified_on = "2026-12-19"
 tags = ["Act 5", "Eternal Pantheon", "quest", "overlay_hint"]
-body = "1.0 Act 5 campaign boss zone (G5_7); check permanent quest rewards in Oriath while upstream PoB2 QuestRewards.lua still lists pre-1.0 Interludes."
+body = "1.0 Act 5 campaign boss zone (G5_7); verify permanent Oriath quest rewards and weapon-set skill books."
 
 [entities.payload]
 id = "overlay_act5_g5_7_eternal_pantheon"
@@ -23,11 +23,10 @@ description = "Act 5"
 area = "Eternal Pantheon"
 area_ids = ["G5_7"]
 info = "Phanos, Last Disciple of Auria"
-stat = "Act 5 campaign zone hint — verify Oriath permanent quest rewards (upstream PoB2 QuestRewards.lua still lists EA Interludes)"
+stat = "Act 5 campaign zone hint — verify Oriath permanent quest rewards and weapon-set skill books"
 options = []
 quest_points = 0
 area_level = 56
-use_config = false
 is_overlay_hint = true
 
 [[entities]]
@@ -38,7 +37,7 @@ scope = "Act 5"
 source_url = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/blob/dev/src/Data/WorldAreas.lua"
 verified_on = "2026-12-19"
 tags = ["Act 5", "Blighted Crypt", "quest", "overlay_hint"]
-body = "1.0 Act 5 side-boss zone (G5_8_2); check permanent quest rewards while upstream PoB2 QuestRewards.lua still lists pre-1.0 Interludes."
+body = "1.0 Act 5 side-boss zone (G5_8_2); verify permanent Oriath quest rewards and weapon-set skill books."
 
 [entities.payload]
 id = "overlay_act5_g5_8_2_blighted_crypt"
@@ -48,11 +47,10 @@ description = "Act 5"
 area = "Blighted Crypt"
 area_ids = ["G5_8_2"]
 info = "Heart of the Blight"
-stat = "Act 5 side-boss zone hint — check permanent quest rewards (upstream PoB2 QuestRewards.lua still lists EA Interludes)"
+stat = "Act 5 side-boss zone hint — verify Oriath permanent quest rewards and weapon-set skill books"
 options = []
 quest_points = 0
 area_level = 58
-use_config = false
 is_overlay_hint = true
 
 [[entities]]
@@ -77,7 +75,6 @@ stat = "Act 5 capstone zone hint — verify all Act 5 permanent rewards & resist
 options = []
 quest_points = 0
 area_level = 60
-use_config = false
 is_overlay_hint = true
 
 [[entities]]
@@ -102,5 +99,4 @@ stat = "Act 6 campaign finale hint — verify final permanent quest rewards befo
 options = []
 quest_points = 0
 area_level = 64
-use_config = false
 is_overlay_hint = true

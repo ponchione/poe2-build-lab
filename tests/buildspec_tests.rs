@@ -1,15 +1,15 @@
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::process::Command;
 
 use poe2lab::buildspec::{
-    BuildSpec, BuildSpecError, ConfigValue, InputFormat, MilestoneContext, QUEST_REWARD_CHECKBOXES,
-    QUEST_REWARD_CHOICES, XmlRenderOptions, buildspec_to_xml, buildspec_to_xml_with_options,
+    BuildSpec, BuildSpecError, ConfigValue, InputFormat, MilestoneContext,
+    QUEST_REWARD_PASSIVE_ACTS, XmlRenderOptions, buildspec_to_xml, buildspec_to_xml_with_options,
     decode_share_code, encode_share_code, load_buildspec_input, xml_to_buildspec,
 };
 use poe2lab::config::WorkspacePaths;
+use poe2lab::ingest::{PobTreeJson, pob2_tree_json_path};
 use tempfile::tempdir;
 
 /// Real PoE 2 v1.0 Shadow (Infiltrator) spec using verified node IDs and gem gameIds
@@ -116,7 +116,7 @@ kind = "charm"
 item = "charm-1"
 
 [config]
-"questAct 2Valley of the TitansMedallion" = "30% increased Charm Charges Gained\n\t+1 Charm Slot"
+enemyDistance = 20
 
 [[uptime_claims]]
 var = "conditionEnemyShocked"
@@ -272,8 +272,6 @@ fn milestone_contexts_match_spec_6_5_and_render_explicit_config() {
     assert_eq!(act1.quest_weapon_set_points, 4);
     assert_eq!(act1.resistance_penalty, 0);
     assert_eq!(act1.enemy_is_boss, "Boss");
-    assert_eq!(act1.quest_rewards.values().filter(|&&v| v).count(), 3);
-    assert_eq!(act1.quest_rewards.values().filter(|&&v| !v).count(), 6);
 
     let act2 = MilestoneContext::for_milestone("act2").expect("act2");
     assert_eq!(act2.level, 32);
@@ -281,8 +279,6 @@ fn milestone_contexts_match_spec_6_5_and_render_explicit_config() {
     assert_eq!(act2.quest_weapon_set_points, 8);
     assert_eq!(act2.resistance_penalty, -10);
     assert_eq!(act2.enemy_is_boss, "Boss");
-    assert_eq!(act2.quest_rewards.values().filter(|&&v| v).count(), 4);
-    assert_eq!(act2.quest_rewards.values().filter(|&&v| !v).count(), 5);
 
     let act3 = MilestoneContext::for_milestone("act3").expect("act3");
     assert_eq!(act3.level, 40);
@@ -290,8 +286,6 @@ fn milestone_contexts_match_spec_6_5_and_render_explicit_config() {
     assert_eq!(act3.quest_weapon_set_points, 12);
     assert_eq!(act3.resistance_penalty, -20);
     assert_eq!(act3.enemy_is_boss, "Boss");
-    assert_eq!(act3.quest_rewards.values().filter(|&&v| v).count(), 6);
-    assert_eq!(act3.quest_rewards.values().filter(|&&v| !v).count(), 3);
 
     let act4 = MilestoneContext::for_milestone("act4").expect("act4");
     assert_eq!(act4.level, 53);
@@ -299,23 +293,20 @@ fn milestone_contexts_match_spec_6_5_and_render_explicit_config() {
     assert_eq!(act4.quest_weapon_set_points, 16);
     assert_eq!(act4.resistance_penalty, -30);
     assert_eq!(act4.enemy_is_boss, "Boss");
-    assert_eq!(act4.quest_rewards.values().filter(|&&v| v).count(), 7);
-    assert_eq!(act4.quest_rewards.values().filter(|&&v| !v).count(), 2);
 
     let act5 = MilestoneContext::for_milestone("act5").expect("act5");
     assert_eq!(act5.level, 60);
     assert_eq!(act5.act, 5);
-    assert_eq!(act5.quest_weapon_set_points, 22);
+    assert_eq!(act5.quest_weapon_set_points, 20);
     assert_eq!(act5.resistance_penalty, -40);
     assert_eq!(act5.enemy_is_boss, "Boss");
-    assert!(act5.quest_rewards.values().all(|&v| v));
 
     let act6 = MilestoneContext::for_milestone("act6").expect("act6");
     assert_eq!(act6.level, 62);
+    assert_eq!(act6.act, 6);
     assert_eq!(act6.quest_weapon_set_points, 24);
     assert_eq!(act6.resistance_penalty, -50);
     assert_eq!(act6.enemy_is_boss, "Boss");
-    assert!(act6.quest_rewards.values().all(|&v| v));
 
     let early = MilestoneContext::for_milestone("early-maps").expect("early-maps");
     assert_eq!(early.level, 78);
@@ -330,16 +321,12 @@ fn milestone_contexts_match_spec_6_5_and_render_explicit_config() {
     let err = MilestoneContext::for_milestone("act2-invalid").expect_err("unknown milestone");
     assert!(matches!(err, BuildSpecError::UnknownMilestone { .. }));
 
-    // Verify Act 1 XML explicitly disables later-act quest rewards and sets resistancePenalty=0.
     let spec = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
     let xml = buildspec_to_xml(&spec, &act1).expect("render act1 XML");
     assert!(xml.contains(r#"<Input name="resistancePenalty" number="0"/>"#));
     assert!(xml.contains(r#"<Input name="enemyIsBoss" string="Boss"/>"#));
-    assert!(xml.contains(r#"<Input name="questAct 1FreythornKing In The Mists" boolean="true"/>"#));
-    assert!(xml.contains(r#"<Input name="questAct 3Azak BogIgnagduk" boolean="false"/>"#));
-    assert!(
-        xml.contains(r#"<Input name="questInterlude 3Kriar VillageLythara" boolean="false"/>"#)
-    );
+    assert!(!xml.contains("questAct "));
+    assert!(!xml.contains("questInterlude "));
 }
 
 #[test]
@@ -422,7 +409,7 @@ fn xml_writer_produces_valid_pob2_structure_and_required_attributes() {
     )
     .expect("render without claims");
     assert!(!xml_no_claims.contains("conditionEnemyShocked"));
-    assert!(xml_no_claims.contains("questAct 2Valley of the TitansMedallion"));
+    assert!(xml_no_claims.contains(r#"<Input name="enemyDistance" number="20"/>"#));
     assert!(xml_no_claims.contains(r#"<Input name="resistancePenalty" number="-60"/>"#));
 }
 
@@ -505,12 +492,8 @@ fn round_trip_buildspec_to_xml_to_buildspec_preserves_shadow_and_duelist() {
         Some(&ConfigValue::Int(5))
     );
     assert_eq!(
-        shadow_parsed
-            .config
-            .get("questAct 2Valley of the TitansMedallion"),
-        Some(&ConfigValue::String(
-            "30% increased Charm Charges Gained\n\t+1 Charm Slot".to_string()
-        ))
+        shadow_parsed.config.get("enemyDistance"),
+        Some(&ConfigValue::Int(20))
     );
 
     // Second round-trip is literal structural identity!
@@ -1143,119 +1126,62 @@ fn h5_round_trips_custom_modifier_blocks_stat_set_corrupted_enable_global_and_mi
 }
 
 #[test]
-fn h6_all_choice_quests_match_upstream_quest_rewards_lua_and_reset_by_act() {
-    // 1. Verify QUEST_REWARD_CHOICES (8 entries) and QUEST_REWARD_CHECKBOXES (9 entries)
-    //    directly against `vendor/PathOfBuilding-PoE2/src/Data/QuestRewards.lua` when present.
-    assert_eq!(QUEST_REWARD_CHECKBOXES.len(), 9);
-    assert_eq!(QUEST_REWARD_CHOICES.len(), 8);
+fn h6_all_quest_passives_match_upstream_tree_and_strip_by_act() {
+    assert_eq!(QUEST_REWARD_PASSIVE_ACTS.len(), 19);
 
     let paths = common::workspace_paths();
-    let quest_lua_path = paths.pob2_src_dir().join("Data").join("QuestRewards.lua");
-    if quest_lua_path.is_file() && paths.luajit_bin().is_file() {
-        let lua_check = r#"
-local qr = dofile("Data/QuestRewards.lua")
-for _, q in ipairs(qr) do
-    if q.useConfig ~= false then
-        local key = "quest" .. q.Description .. q.Area .. q.Info
-        local kind = q.Options and "choice" or "checkbox"
-        io.stdout:write(string.format("%s|%d|%s\n", kind, q.Act, key))
-    end
-end
-"#;
-        let output = Command::new(paths.luajit_bin())
-            .arg("-e")
-            .arg(lua_check)
-            .current_dir(paths.pob2_src_dir())
-            .output()
-            .expect("run luajit against QuestRewards.lua");
-        assert!(
-            output.status.success(),
-            "QuestRewards.lua probe failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
-        let mut lua_checkboxes = Vec::new();
-        let mut lua_choices = Vec::new();
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.splitn(3, '|').collect();
-            assert_eq!(parts.len(), 3, "unexpected line: {line}");
-            let act: u8 = parts[1].parse().expect("parse act");
-            let key = parts[2].to_string();
-            if parts[0] == "choice" {
-                lua_choices.push((act, key));
-            } else {
-                lua_checkboxes.push((act, key));
-            }
-        }
-        let rust_checkboxes: Vec<(u8, String)> = QUEST_REWARD_CHECKBOXES
-            .iter()
-            .map(|&(a, k)| (a, k.to_string()))
+    let pob_tree_path = pob2_tree_json_path(&paths);
+    if pob_tree_path.is_file() {
+        let pob = PobTreeJson::load(&pob_tree_path).expect("load PoB2 TreeData/1_0/tree.json");
+        let upstream_ids: BTreeSet<u32> = pob
+            .numeric_nodes()
+            .into_iter()
+            .filter(|(_, n)| {
+                n.is_free_allocate
+                    && n.string_id
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("QuestFlagRewardPassive"))
+            })
+            .map(|(nid, _)| nid)
             .collect();
-        let rust_choices: Vec<(u8, String)> = QUEST_REWARD_CHOICES
+        let rust_ids: BTreeSet<u32> = QUEST_REWARD_PASSIVE_ACTS
             .iter()
-            .map(|&(a, k)| (a, k.to_string()))
+            .map(|&(_, nid)| nid)
             .collect();
         assert_eq!(
-            rust_checkboxes, lua_checkboxes,
-            "QUEST_REWARD_CHECKBOXES drifted from Data/QuestRewards.lua"
-        );
-        assert_eq!(
-            rust_choices, lua_choices,
-            "QUEST_REWARD_CHOICES drifted from Data/QuestRewards.lua"
+            rust_ids, upstream_ids,
+            "QUEST_REWARD_PASSIVE_ACTS drifted from TreeData/1_0/tree.json QuestFlagRewardPassive* nodes"
         );
     }
 
-    // 2. Put all 8 choice quests into spec.config and verify act-gating across act1, act3, act6.
-    let mut spec = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
-    for &(_, key) in QUEST_REWARD_CHOICES {
-        spec.config.insert(
-            key.to_string(),
-            ConfigValue::String("+5% to all Elemental Resistances".to_string()),
-        );
+    let mut base_spec = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
+    for &(_, nid) in QUEST_REWARD_PASSIVE_ACTS {
+        base_spec.tree.nodes.push(nid);
     }
+    base_spec.tree.variants.insert(22820, 59392);
+    base_spec.tree.variants.insert(30762, 24890);
 
-    // Act 1 resets all 8 Act 2-5 choice quests to "None".
-    let act1 = MilestoneContext::for_milestone("act1").expect("act1");
-    let act1_xml = buildspec_to_xml(&spec, &act1).expect("render act1");
-    let act1_parsed = xml_to_buildspec(&act1_xml).expect("parse act1");
-    for &(_, key) in QUEST_REWARD_CHOICES {
-        assert_eq!(
-            act1_parsed.config.get(key),
-            Some(&ConfigValue::String("None".to_string())),
-            "Act 1 must reset choice quest `{key}` to None"
-        );
-    }
-
-    for (ms_name, max_act) in [("act2", 2u8), ("act3", 3u8), ("act4", 4u8), ("act5", 5u8)] {
+    for (ms_name, max_act) in [
+        ("act1", 1u8),
+        ("act2", 2u8),
+        ("act3", 3u8),
+        ("act4", 4u8),
+        ("act5", 5u8),
+        ("act6", 6u8),
+    ] {
         let ctx = MilestoneContext::for_milestone(ms_name).expect(ms_name);
-        let xml = buildspec_to_xml(&spec, &ctx).expect("render milestone");
-        let parsed = xml_to_buildspec(&xml).expect("parse milestone");
-        for &(quest_act, key) in QUEST_REWARD_CHOICES {
-            let expected = if quest_act <= max_act {
-                "+5% to all Elemental Resistances"
-            } else {
-                "None"
-            };
+        let mut tree = base_spec.tree.clone();
+        ctx.strip_future_act_quest_passives(&mut tree);
+        for &(quest_act, nid) in QUEST_REWARD_PASSIVE_ACTS {
+            let kept = tree.nodes.contains(&nid);
             assert_eq!(
-                parsed.config.get(key),
-                Some(&ConfigValue::String(expected.to_string())),
-                "{ms_name} choice quest `{key}` (act {quest_act})"
+                kept,
+                quest_act <= max_act,
+                "{ms_name} quest passive {nid} (act {quest_act})"
             );
         }
-    }
-
-    // Act 6 preserves all 8 choice quests.
-    let act6 = MilestoneContext::for_milestone("act6").expect("act6");
-    let act6_xml = buildspec_to_xml(&spec, &act6).expect("render act6");
-    let act6_parsed = xml_to_buildspec(&act6_xml).expect("parse act6");
-    for &(_, key) in QUEST_REWARD_CHOICES {
-        assert_eq!(
-            act6_parsed.config.get(key),
-            Some(&ConfigValue::String(
-                "+5% to all Elemental Resistances".to_string()
-            )),
-            "Act 6 must preserve choice quest `{key}`"
-        );
+        assert_eq!(tree.variants.contains_key(&22820), max_act >= 2);
+        assert_eq!(tree.variants.contains_key(&30762), max_act >= 4);
     }
 }
 
@@ -1304,7 +1230,7 @@ jewels = { 38296 = "jewel-override" }
 "Helmet Rune #1" = "Storm Rune"
 
 [config]
-"questAct 3Venom CryptsVenom Draught" = "25% increased Mana Regeneration Rate"
+deliriousPercentage = 40
 "#,
     )
     .expect("write stem override");
@@ -1345,16 +1271,13 @@ jewels = { 38296 = "jewel-override" }
         merged.config.get("conditionEnemyShocked"),
         Some(&ConfigValue::Bool(true))
     );
-    assert!(
-        merged
-            .config
-            .contains_key("questAct 2Valley of the TitansMedallion")
+    assert_eq!(
+        merged.config.get("enemyDistance"),
+        Some(&ConfigValue::Int(20))
     );
     assert_eq!(
-        merged.config.get("questAct 3Venom CryptsVenom Draught"),
-        Some(&ConfigValue::String(
-            "25% increased Mana Regeneration Rate".to_string()
-        ))
+        merged.config.get("deliriousPercentage"),
+        Some(&ConfigValue::Int(40))
     );
 
     let explicit_order = dir.path().join("my_shadow.act1.toml");
@@ -1436,26 +1359,17 @@ ascendancy_points = 8
         root: dir.path().to_path_buf(),
     };
 
-    // Build an XML that has early-maps enemyIsBoss="Boss", Act 4 Tawhoa's Test, Act 5 Seven Pillars,
-    // plus a lawful non-milestone config key (`conditionEnemyShocked`).
     let mut spec = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
-    spec.config.insert(
-        "questAct 4Halls Of The DeadTawhoa's Test".to_string(),
-        ConfigValue::String("+5% to Lightning Resistance".to_string()),
-    );
-    spec.config.insert(
-        "questInterlude 2QimahSeven Pillars".to_string(),
-        ConfigValue::String("+5% to all Elemental Resistances".to_string()),
-    );
+    spec.tree.nodes.push(34570);
+    spec.tree.nodes.push(30762);
+    spec.tree.nodes.push(48343);
+    spec.tree.variants.insert(30762, 24890);
     let early_ctx = MilestoneContext::for_milestone("early-maps").expect("early-maps");
     let raw_xml = buildspec_to_xml(&spec, &early_ctx).expect("render early-maps XML");
     let share_code = encode_share_code(&raw_xml).expect("encode share code");
     let xml_path = dir.path().join("build.xml");
     fs::write(&xml_path, &raw_xml).expect("write xml");
 
-    // 1. Overriding XML with `--milestone endgame` loads custom milestones.toml (level 95, -50 res)
-    //    and strips `enemyIsBoss` ("Boss") + `resistancePenalty` + quest checkboxes while preserving
-    //    lawful Act 4/5 choices and non-milestone config keys.
     let loaded_endgame = load_buildspec_input(
         &xml_path.display().to_string(),
         Some("endgame"),
@@ -1469,37 +1383,25 @@ ascendancy_points = 8
     assert_eq!(loaded_endgame.milestone_context.enemy_is_boss, "Pinnacle");
     assert!(!loaded_endgame.spec.config.contains_key("enemyIsBoss"));
     assert!(!loaded_endgame.spec.config.contains_key("resistancePenalty"));
-    assert!(
-        loaded_endgame
-            .spec
-            .config
-            .contains_key("questAct 4Halls Of The DeadTawhoa's Test")
-    );
-    assert!(
-        loaded_endgame
-            .spec
-            .config
-            .contains_key("questInterlude 2QimahSeven Pillars")
-    );
+    assert!(loaded_endgame.spec.tree.nodes.contains(&34570));
+    assert!(loaded_endgame.spec.tree.nodes.contains(&30762));
+    assert!(loaded_endgame.spec.tree.nodes.contains(&48343));
+    assert_eq!(loaded_endgame.spec.tree.variants.get(&30762), Some(&24890));
     assert_eq!(
         loaded_endgame.spec.config.get("conditionEnemyShocked"),
         Some(&ConfigValue::Bool(true))
     );
 
-    // 2. Overriding share code with `--milestone act1` loads custom milestones.toml (level 19, -10 res)
-    //    and strips all Act 2-5 choice quests as well as milestone baseline keys.
     let loaded_act1 =
         load_buildspec_input(&share_code, Some("act1"), Some(&custom_ws)).expect("load code act1");
     assert_eq!(loaded_act1.format, InputFormat::ShareCode);
     assert_eq!(loaded_act1.milestone, "act1");
     assert_eq!(loaded_act1.milestone_context.level, 19);
     assert_eq!(loaded_act1.milestone_context.resistance_penalty, -10);
-    for &(_, choice_key) in QUEST_REWARD_CHOICES {
-        assert!(
-            !loaded_act1.spec.config.contains_key(choice_key),
-            "Act 1 milestone override must strip future choice quest `{choice_key}`"
-        );
-    }
+    assert!(loaded_act1.spec.tree.nodes.contains(&34570));
+    assert!(!loaded_act1.spec.tree.nodes.contains(&30762));
+    assert!(!loaded_act1.spec.tree.nodes.contains(&48343));
+    assert!(!loaded_act1.spec.tree.variants.contains_key(&30762));
     assert_eq!(
         loaded_act1.spec.config.get("conditionEnemyShocked"),
         Some(&ConfigValue::Bool(true))

@@ -252,19 +252,30 @@ pub(super) struct LuaModEntry {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub(super) struct LuaQuestVariantOption {
+    pub(super) effect_id: u32,
+    pub(super) name: String,
+    pub(super) label: String,
+    pub(super) stats: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct LuaQuestRewardEntry {
     pub(super) id: String,
     pub(super) index: usize,
     pub(super) act: Option<u32>,
     pub(super) description: String,
     pub(super) area: String,
+    pub(super) area_ids: Vec<String>,
     pub(super) info: String,
     pub(super) stat: Option<String>,
     pub(super) options: Vec<String>,
+    pub(super) variant_options: Vec<LuaQuestVariantOption>,
     pub(super) quest_points: u32,
     pub(super) area_level: Option<u32>,
-    pub(super) use_config: bool,
-    pub(super) config_var: Option<String>,
+    pub(super) passive_node_id: Option<u32>,
+    pub(super) passive_string_id: Option<String>,
     pub(super) coverage_lines: Vec<LuaCoverageLine>,
 }
 

@@ -1674,11 +1674,21 @@ fn f11_m15_allocation_order_prefix_fidelity_and_bfs_fallback() {
     )
     .expect("derive act1 with allocation_order");
     assert!(ordered_stage.tree_validation.legal);
+    let ordered_paid: Vec<u32> = ordered_stage
+        .spec
+        .tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&id| !graph.node(id).is_some_and(|n| n.is_free))
+        .collect();
     assert_eq!(
-        ordered_stage.spec.tree.nodes,
+        ordered_paid,
         branch_a[..19],
-        "act1 Set-0 prefix must follow allocation_order strictly instead of BFS halo"
+        "act1 Set-0 paid prefix must follow allocation_order strictly instead of BFS halo"
     );
+    assert!(ordered_stage.spec.tree.nodes.contains(&34570));
+    assert!(!ordered_stage.spec.tree.nodes.contains(&48343));
     assert!(!ordered_stage.spec.tree.nodes.contains(&branch_b_root));
 
     spec.tree.allocation_order = branch_a[..6].to_vec();
@@ -1687,14 +1697,22 @@ fn f11_m15_allocation_order_prefix_fidelity_and_bfs_fallback() {
     )
     .expect("derive act1 with partial allocation_order");
     assert!(partial_stage.tree_validation.legal);
-    assert_eq!(partial_stage.spec.tree.nodes.len(), 19);
+    let partial_paid: Vec<u32> = partial_stage
+        .spec
+        .tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&id| !graph.node(id).is_some_and(|n| n.is_free))
+        .collect();
+    assert_eq!(partial_paid.len(), 19);
     assert_eq!(
-        &partial_stage.spec.tree.nodes[..6],
+        &partial_paid[..6],
         &branch_a[..6],
         "partial allocation_order must be consumed first"
     );
     assert!(
-        partial_stage.spec.tree.nodes[6..].contains(&branch_b_root),
+        partial_paid[6..].contains(&branch_b_root),
         "BFS fallback after consuming partial allocation_order should pick closer start neighbor branch_b_root"
     );
 

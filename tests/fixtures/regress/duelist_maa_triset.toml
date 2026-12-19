@@ -29,6 +29,8 @@ nodes = [
   60191, 61438, 63526, 64995,
   # Master at Arms ascendancy (4 nodes from ascendancy start 62386, including Manifold Master 50042)
   34463, 42459, 45394, 50042,
+  # Permanent Act 1-5 campaign quest passives (isFreeAllocate, 0 passive points)
+  9654, 14354, 17386, 34570, 46213, 48343, 49123, 49308, 55625,
 ]
 weapon_set_1 = [7183, 7922, 15617, 45962, 48589]
 weapon_set_2 = [10271, 11257, 22556, 24766, 58038]

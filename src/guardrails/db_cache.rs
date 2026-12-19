@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
@@ -13,9 +13,9 @@ use super::playability_caps::{
 };
 
 #[derive(Debug, Clone)]
-pub(crate) struct QuestOptionSpec {
+pub(crate) struct QuestPassiveSpec {
     pub(crate) act: u8,
-    pub(crate) valid_options: BTreeSet<String>,
+    pub(crate) info: String,
 }
 
 #[derive(Debug, Clone)]
@@ -27,7 +27,7 @@ pub(crate) struct CachedEntityCaps {
 
 #[derive(Debug)]
 pub(crate) struct GuardrailDbCache {
-    pub(crate) quest_options: BTreeMap<String, QuestOptionSpec>,
+    pub(crate) quest_reward_nodes: BTreeMap<u32, QuestPassiveSpec>,
     pub(crate) timeless_uniques_lower: HashSet<String>,
     pub(crate) support_ids_lower: HashSet<String>,
     pub(crate) gem_caps_by_id_lower: HashMap<String, CachedEntityCaps>,
@@ -37,9 +37,9 @@ pub(crate) struct GuardrailDbCache {
 #[derive(Deserialize)]
 struct LeanQuestRewardJson {
     #[serde(default)]
-    config_var: Option<String>,
+    passive_node_id: Option<u32>,
     #[serde(default)]
-    options: Vec<String>,
+    info: String,
     #[serde(default)]
     act: u8,
 }
@@ -75,7 +75,7 @@ impl GuardrailDbCache {
     fn load(db: &IndexDb) -> Result<Self> {
         let conn = db.connection();
 
-        let mut quest_options = BTreeMap::new();
+        let mut quest_reward_nodes = BTreeMap::new();
         {
             let mut stmt =
                 conn.prepare_cached("SELECT json FROM entities WHERE kind = 'quest_reward'")?;
@@ -83,20 +83,14 @@ impl GuardrailDbCache {
             for row in rows {
                 let raw = row?;
                 let val: LeanQuestRewardJson = serde_json::from_str(&raw)?;
-                let Some(var) = val.config_var else {
+                let Some(nid) = val.passive_node_id else {
                     continue;
                 };
-                if val.options.is_empty() {
-                    continue;
-                }
-                let mut valid_options = BTreeSet::new();
-                valid_options.insert("None".to_string());
-                valid_options.extend(val.options);
-                quest_options.insert(
-                    var,
-                    QuestOptionSpec {
+                quest_reward_nodes.insert(
+                    nid,
+                    QuestPassiveSpec {
                         act: val.act,
-                        valid_options,
+                        info: val.info,
                     },
                 );
             }
@@ -172,7 +166,7 @@ impl GuardrailDbCache {
         }
 
         Ok(Self {
-            quest_options,
+            quest_reward_nodes,
             timeless_uniques_lower,
             support_ids_lower,
             gem_caps_by_id_lower,

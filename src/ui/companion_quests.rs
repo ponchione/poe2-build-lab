@@ -103,7 +103,7 @@ fn update_character_quest_sync(
         let live_path = live_spec_file_path(&state.paths, &clean_slug)?;
         if live_path.is_file()
             && let Ok(mut live_spec) = BuildSpec::from_file(&live_path)
-            && res.quest_catalog.sync_live_spec_quest_config(
+            && res.quest_catalog.sync_live_spec_quest_reward(
                 &mut live_spec,
                 &entry.id,
                 claimed,

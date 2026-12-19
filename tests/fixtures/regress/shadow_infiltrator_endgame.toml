@@ -31,6 +31,8 @@ nodes = [
   59603, 61196, 62841, 62984, 63064, 64643,
   # Infiltrator ascendancy (8 nodes from ascendancy start 45406)
   30803, 36668, 38263, 42151, 43555, 52001, 56451, 58418,
+  # Permanent Act 1-5 campaign quest passives (isFreeAllocate, 0 passive points)
+  9654, 14354, 17386, 34570, 46213, 48343, 49123, 49308, 55625,
 ]
 weapon_set_1 = [1869, 14890, 27095, 48658]
 weapon_set_2 = [5766, 16705, 26596, 32016]

@@ -32,6 +32,7 @@ use crate::export::ExportIndex;
 use crate::guardrails::{
     GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
 };
+use crate::ingest::pob2_tree_json_path;
 use crate::logging::LogStore;
 use crate::optimizer::{SensitivityServiceReport, SupportsServiceReport};
 use crate::pob::{PobSupervisor, WorkerError};
@@ -95,7 +96,6 @@ impl LoadedGameResources {
 
         let data_bytes = fs::read(&data_path)
             .with_context(|| format!("failed to read passive tree data {}", data_path.display()))?;
-        let data_bytes_ref = data_bytes.as_slice();
 
         let (
             (graph, geometry_cache, db_geom),
@@ -109,30 +109,25 @@ impl LoadedGameResources {
                 let quests = QuestRewardCatalog::load_from_db(&db, &areas)?;
                 Ok::<_, anyhow::Error>((exp, areas, quests))
             });
-            let profiles_handle = scope.spawn(
-                || -> Result<(
-                    UpstreamPins,
-                    OutputKeyRegistry,
-                    MilestonesFile,
-                    GuardrailsFile,
-                    StarterGearProfileFile,
-                )> {
-                    let lock = paths.load_vendor_lock()?;
-                    let upstream = UpstreamPins::from_lock(&lock);
-                    let keys = OutputKeyRegistry::load_from_workspace(paths)?;
-                    let milestones = MilestonesFile::load_from_workspace(paths)?;
-                    let guardrails = GuardrailsFile::load_from_workspace(paths)?;
-                    let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
-                    Ok((upstream, keys, milestones, guardrails, starter_profiles))
-                },
-            );
+            let profiles_handle = scope.spawn(|| -> Result<_> {
+                let lock = paths.load_vendor_lock()?;
+                let upstream = UpstreamPins::from_lock(&lock);
+                let keys = OutputKeyRegistry::load_from_workspace(paths)?;
+                let milestones = MilestonesFile::load_from_workspace(paths)?;
+                let guardrails = GuardrailsFile::load_from_workspace(paths)?;
+                let starter_profiles = StarterGearProfileFile::load_from_workspace(paths)?;
+                Ok((upstream, keys, milestones, guardrails, starter_profiles))
+            });
             let raw_visuals_handle = scope.spawn(|| -> Result<RawSkilltreeExport> {
-                TreeVisualCatalog::parse_raw(data_bytes_ref)
+                TreeVisualCatalog::parse_raw(&data_bytes)
             });
 
-            let graph = PassiveGraph::from_data_json_bytes(data_bytes_ref).with_context(|| {
-                format!("failed to parse passive tree data {}", data_path.display())
-            })?;
+            let pob_tree_path = pob2_tree_json_path(paths);
+            let graph =
+                PassiveGraph::from_data_json_and_pob_tree_path(&data_bytes, Some(&pob_tree_path))
+                    .with_context(|| {
+                    format!("failed to parse passive tree data {}", data_path.display())
+                })?;
             let raw_visuals = raw_visuals_handle
                 .join()
                 .map_err(|_| anyhow::anyhow!("tree visual parser thread panicked"))??;

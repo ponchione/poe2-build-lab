@@ -2,6 +2,7 @@ pub mod graph;
 mod graph_types;
 pub(crate) mod item_effects;
 pub mod legality;
+mod pob_tree_sync;
 pub mod steiner;
 mod steiner_kmb;
 pub mod weapon_set;
@@ -111,6 +112,7 @@ pub(crate) mod raw_tree {
     #[serde(default)]
     pub(crate) struct RawVariantEffect {
         pub(crate) effect: Option<FlexU32>,
+        pub(crate) name: Option<String>,
         pub(crate) stats: Option<Vec<String>>,
     }
 

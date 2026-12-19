@@ -1,18 +1,20 @@
 # Path of Exile 2 v1.0 (Conquerors of Wraeclast) Milestone Contexts (§6.5)
 #
 # Ground-truth sourcing:
-#   - `quest_weapon_set_points` and `quest_rewards` checkboxes are sourced from
-#     `data/poe2.db` (`entities WHERE kind = 'quest_reward'`, dumped from PoB2 `Data/QuestRewards.lua`).
+#   - `quest_weapon_set_points` is sourced from `data/poe2.db` (`entities WHERE kind = 'quest_reward'`,
+#     dumped from PoB2 `Modules/Build.lua` `self.acts`).
 #     Cumulative quest weapon-set points by Act: Act 1 = 4, Act 2 = 8, Act 3 = 12,
-#     Act 4 = 16, Act 5 (Interludes 1-3) = 22, Act 6 (Epilog) = 24.
+#     Act 4 = 16, Act 5 = 20, Act 6 = 24.
+#   - Permanent campaign quest stat rewards are `isFreeAllocate` passive tree nodes
+#     (`QuestFlagRewardPassive*`) allocated in `[tree] nodes` (and `[tree.variants]` for choices),
+#     not `[config]` keys (PoB2 removed `Data/QuestRewards.lua` in PR #2951).
 #   - `resistance_penalty` values are sourced from `data/poe2.db`
 #     (`entities WHERE kind = 'config_option' AND id = 'resistancePenalty'`,
 #     dumped from PoB2 `Modules/ConfigOptions.lua`):
 #     Act 1 = 0, Act 2 = -10, Act 3 = -20, Act 4 = -30, Act 5 = -40, Act 6 = -50, Endgame = -60.
 #   - `max_gem_level` values are sourced from PoB2 1.0 `Data/Skills/*.lua` skill gem
 #     `levelRequirement` curves (highest gem level with `levelRequirement <= milestone.level`).
-#   - `ascendancy_points` and `max_support_gems` follow §6.5 / §8 Q7 provisional schedules
-#     and remain tunable as Q7 is confirmed in live 1.0 play.
+#   - `ascendancy_points` and `max_support_gems` follow §6.5 / §8 Q7 schedules.
 
 schema_version = 1
 default_milestone = "endgame"
@@ -28,17 +30,6 @@ ascendancy_points = 0
 max_gem_level = 5
 max_support_gems = 2
 
-[milestones.act1.quest_rewards]
-"questAct 1ClearfellBeira" = true
-"questAct 1FreythornKing In The Mists" = true
-"questAct 1Ogham ManorCandlemass" = true
-"questAct 2Spires of DesharSisters of Garukhan Shrine" = false
-"questAct 3Azak BogIgnagduk" = false
-"questAct 3Jiquani's MachinariumBlackjaw" = false
-"questAct 4Eye of HinekoraSilent Hall" = false
-"questInterlude 2Khari CrossingMolten Shrine" = false
-"questInterlude 3Kriar VillageLythara" = false
-
 [milestones.act2]
 name = "act2"
 level = 32
@@ -49,17 +40,6 @@ enemy_is_boss = "Boss"
 ascendancy_points = 2
 max_gem_level = 9
 max_support_gems = 2
-
-[milestones.act2.quest_rewards]
-"questAct 1ClearfellBeira" = true
-"questAct 1FreythornKing In The Mists" = true
-"questAct 1Ogham ManorCandlemass" = true
-"questAct 2Spires of DesharSisters of Garukhan Shrine" = true
-"questAct 3Azak BogIgnagduk" = false
-"questAct 3Jiquani's MachinariumBlackjaw" = false
-"questAct 4Eye of HinekoraSilent Hall" = false
-"questInterlude 2Khari CrossingMolten Shrine" = false
-"questInterlude 3Kriar VillageLythara" = false
 
 [milestones.act3]
 name = "act3"
@@ -72,17 +52,6 @@ ascendancy_points = 2
 max_gem_level = 10
 max_support_gems = 3
 
-[milestones.act3.quest_rewards]
-"questAct 1ClearfellBeira" = true
-"questAct 1FreythornKing In The Mists" = true
-"questAct 1Ogham ManorCandlemass" = true
-"questAct 2Spires of DesharSisters of Garukhan Shrine" = true
-"questAct 3Azak BogIgnagduk" = true
-"questAct 3Jiquani's MachinariumBlackjaw" = true
-"questAct 4Eye of HinekoraSilent Hall" = false
-"questInterlude 2Khari CrossingMolten Shrine" = false
-"questInterlude 3Kriar VillageLythara" = false
-
 [milestones.act4]
 name = "act4"
 level = 53
@@ -94,38 +63,16 @@ ascendancy_points = 4
 max_gem_level = 13
 max_support_gems = 3
 
-[milestones.act4.quest_rewards]
-"questAct 1ClearfellBeira" = true
-"questAct 1FreythornKing In The Mists" = true
-"questAct 1Ogham ManorCandlemass" = true
-"questAct 2Spires of DesharSisters of Garukhan Shrine" = true
-"questAct 3Azak BogIgnagduk" = true
-"questAct 3Jiquani's MachinariumBlackjaw" = true
-"questAct 4Eye of HinekoraSilent Hall" = true
-"questInterlude 2Khari CrossingMolten Shrine" = false
-"questInterlude 3Kriar VillageLythara" = false
-
 [milestones.act5]
 name = "act5"
 level = 60
 act = 5
-quest_weapon_set_points = 22
+quest_weapon_set_points = 20
 resistance_penalty = -40
 enemy_is_boss = "Boss"
 ascendancy_points = 4
 max_gem_level = 14
 max_support_gems = 3
-
-[milestones.act5.quest_rewards]
-"questAct 1ClearfellBeira" = true
-"questAct 1FreythornKing In The Mists" = true
-"questAct 1Ogham ManorCandlemass" = true
-"questAct 2Spires of DesharSisters of Garukhan Shrine" = true
-"questAct 3Azak BogIgnagduk" = true
-"questAct 3Jiquani's MachinariumBlackjaw" = true
-"questAct 4Eye of HinekoraSilent Hall" = true
-"questInterlude 2Khari CrossingMolten Shrine" = true
-"questInterlude 3Kriar VillageLythara" = true
 
 [milestones.act6]
 name = "act6"
@@ -138,17 +85,6 @@ ascendancy_points = 4
 max_gem_level = 14
 max_support_gems = 3
 
-[milestones.act6.quest_rewards]
-"questAct 1ClearfellBeira" = true
-"questAct 1FreythornKing In The Mists" = true
-"questAct 1Ogham ManorCandlemass" = true
-"questAct 2Spires of DesharSisters of Garukhan Shrine" = true
-"questAct 3Azak BogIgnagduk" = true
-"questAct 3Jiquani's MachinariumBlackjaw" = true
-"questAct 4Eye of HinekoraSilent Hall" = true
-"questInterlude 2Khari CrossingMolten Shrine" = true
-"questInterlude 3Kriar VillageLythara" = true
-
 [milestones.early-maps]
 name = "early-maps"
 level = 78
@@ -160,17 +96,6 @@ ascendancy_points = 6
 max_gem_level = 18
 max_support_gems = 4
 
-[milestones.early-maps.quest_rewards]
-"questAct 1ClearfellBeira" = true
-"questAct 1FreythornKing In The Mists" = true
-"questAct 1Ogham ManorCandlemass" = true
-"questAct 2Spires of DesharSisters of Garukhan Shrine" = true
-"questAct 3Azak BogIgnagduk" = true
-"questAct 3Jiquani's MachinariumBlackjaw" = true
-"questAct 4Eye of HinekoraSilent Hall" = true
-"questInterlude 2Khari CrossingMolten Shrine" = true
-"questInterlude 3Kriar VillageLythara" = true
-
 [milestones.endgame]
 name = "endgame"
 level = 92
@@ -181,14 +106,3 @@ enemy_is_boss = "Pinnacle"
 ascendancy_points = 8
 max_gem_level = 20
 max_support_gems = 5
-
-[milestones.endgame.quest_rewards]
-"questAct 1ClearfellBeira" = true
-"questAct 1FreythornKing In The Mists" = true
-"questAct 1Ogham ManorCandlemass" = true
-"questAct 2Spires of DesharSisters of Garukhan Shrine" = true
-"questAct 3Azak BogIgnagduk" = true
-"questAct 3Jiquani's MachinariumBlackjaw" = true
-"questAct 4Eye of HinekoraSilent Hall" = true
-"questInterlude 2Khari CrossingMolten Shrine" = true
-"questInterlude 3Kriar VillageLythara" = true

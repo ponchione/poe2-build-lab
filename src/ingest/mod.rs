@@ -7,6 +7,7 @@ mod game_assets_manifest;
 mod lua_dump;
 mod overlay;
 mod overlay_enrich;
+mod pob_tree;
 mod skilltree;
 mod skilltree_overrides;
 mod skilltree_schema;
@@ -45,6 +46,7 @@ pub use game_assets::{
 };
 pub use overlay::{OverlayCoverageLine, OverlayEntity, OverlayFile};
 pub(crate) use overlay_enrich::{extract_overlay_unique_lines_from_raw, strip_leading_pob_tags};
+pub use pob_tree::{PobTreeJson, parse_granted_passive_points_from_stats, pob2_tree_json_path};
 pub use types::{
     IngestCounts, IngestOptions, IngestReport, IngestTimings, IngestUpstreamMeta, OverlaySummary,
     PassiveCounts,
@@ -95,6 +97,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
         .with_context(|| format!("failed to create directory {}", db_dir.display()))?;
 
     let data_json_path = skilltree_data_path(paths);
+    let pob_tree_path = pob2_tree_json_path(paths);
     let (overlay_res, tree_res, lua_res) = std::thread::scope(|s| {
         let prep_handle = s.spawn(|| {
             let overlay_res = OverlayFile::load_and_validate(&overlay_path);
@@ -103,8 +106,12 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
                 let data_json_bytes = fs::read(&data_json_path)
                     .with_context(|| format!("failed to read {}", data_json_path.display()))?;
                 let data_json_sha256 = sha256_hex(&data_json_bytes);
-                let skilltree: SkilltreeExport = serde_json::from_slice(&data_json_bytes)
+                let mut skilltree: SkilltreeExport = serde_json::from_slice(&data_json_bytes)
                     .with_context(|| format!("failed to parse {}", data_json_path.display()))?;
+                if pob_tree_path.is_file() {
+                    let pob_tree = PobTreeJson::load(&pob_tree_path)?;
+                    pob_tree::reconcile_skilltree_export(&mut skilltree, &pob_tree);
+                }
                 let skilltree_parse_ms = tree_start.elapsed().as_millis() as u64;
                 Ok((data_json_sha256, skilltree, skilltree_parse_ms))
             })();

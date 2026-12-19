@@ -828,14 +828,12 @@ fn validate_tree_with_context<'a>(
         valid_alloc_mode[idx as usize] = mode;
         let node = ctx.resolve(nid).unwrap_or_else(|| graph.node_by_idx(idx));
         if mode > 0 && node.is_global_only() {
-            let kind = if node.is_keystone {
-                "keystone"
-            } else if node.is_jewel_socket {
-                "jewel socket"
-            } else if node.ascendancy_id.is_some() {
-                "ascendancy node"
-            } else {
-                "start node"
+            let kind = match () {
+                _ if node.is_keystone => "keystone",
+                _ if node.is_jewel_socket => "jewel socket",
+                _ if node.ascendancy_id.is_some() => "ascendancy node",
+                _ if node.is_free => "free passive node",
+                _ => "start node",
             };
             err!(
                 2,
@@ -974,7 +972,8 @@ fn validate_tree_with_context<'a>(
             if !is_main_non_start(graph, idx) {
                 continue;
             }
-            let ok = radius_ref.contains(idx)
+            let ok = (mode == 0 && graph.node_by_idx(idx).is_free)
+                || radius_ref.contains(idx)
                 || match mode {
                     0 => reachable_set0_ref.contains(idx),
                     1..=3 => reachable_ws[(mode - 1) as usize].contains(idx),

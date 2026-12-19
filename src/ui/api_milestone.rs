@@ -58,7 +58,7 @@ pub(crate) fn resolve_ui_milestone_spec(
         .milestones
         .get(effective_milestone)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let mut milestone_context = ms_profile.to_milestone_context();
+    let milestone_context = ms_profile.to_milestone_context();
     let spec_path_str = spec_path.display().to_string();
 
     let base_loaded = load_buildspec_input(&spec_path_str, None, Some(paths))
@@ -113,7 +113,7 @@ pub(crate) fn resolve_ui_milestone_spec(
     };
     res.quest_catalog.apply_character_quest_overrides(
         &mut final_spec,
-        &mut milestone_context,
+        &milestone_context,
         &profile.quest_flags,
         &profile.quest_choices,
     );
@@ -327,7 +327,11 @@ pub(crate) fn build_staged_milestones_sync(
             .len()
             .max(derived.spec.tree.weapon_set_2.len())
             .max(derived.spec.tree.weapon_set_3.len());
-        let point_count = set0.len() + ws_max;
+        let point_count = set0
+            .iter()
+            .filter(|&&nid| !res.graph.node(nid).is_some_and(|n| n.is_free))
+            .count()
+            + ws_max;
         let variants = derived
             .spec
             .tree

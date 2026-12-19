@@ -3,7 +3,7 @@
   "input_format": "pob2_xml",
   "milestone": null,
   "upstream": {
-    "pob2_rev": "18719539359dcfdc7a8121d88dbc6c2ca60ad816",
+    "pob2_rev": "ce38506610c879247e771e0ff37223e1bd9ace59",
     "skilltree_rev": "73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18",
     "luajit_rev": "2460b3ff93a1c955de3d62cfc825de7d68dc272e",
     "luautf8_rev": "1bb70d45208d4033dcc75efee968be70534dd3ab"
@@ -24,6 +24,7 @@
     "AfflictionCharges": 0.0,
     "AfflictionChargesMax": 0.0,
     "AfflictionChargesMin": 0.0,
+    "AftershockEffect": 1.0,
     "AilmentThreshold": 1075.0,
     "AilmentWarcryEffect": 1.0,
     "AncestralCallCooldown": 0.0,
@@ -621,7 +622,7 @@
     "Spec:EnergyShieldInc": 0.0,
     "Spec:EvasionInc": 95.0,
     "Spec:LifeInc": 5.0,
-    "Spec:ManaInc": 0.0,
+    "Spec:ManaInc": 5.0,
     "SpectreAllyDamageMitigation": 0.0,
     "Speed": 1.9321,
     "SpellBlockChance": 0.0,
@@ -759,12 +760,12 @@
     }
   ],
   "coverage_summary": {
-    "total_passives": 85,
+    "total_passives": 94,
     "passive_issues": 2,
     "total_items": 17,
-    "item_issues": 3,
+    "item_issues": 2,
     "total_gems": 13,
-    "gem_issues": 5
+    "gem_issues": 4
   },
   "warnings": []
 }

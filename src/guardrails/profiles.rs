@@ -56,8 +56,6 @@ pub struct MilestoneProfile {
     pub ascendancy_points: u8,
     pub max_gem_level: u32,
     pub max_support_gems: u32,
-    #[serde(default)]
-    pub quest_rewards: BTreeMap<String, bool>,
 }
 
 impl MilestoneProfile {
@@ -71,7 +69,6 @@ impl MilestoneProfile {
             resistance_penalty: self.resistance_penalty,
             enemy_is_boss: self.enemy_is_boss.clone(),
             ascendancy_points: self.ascendancy_points,
-            quest_rewards: self.quest_rewards.clone(),
         }
     }
 
@@ -107,12 +104,11 @@ impl MilestonesFile {
         lookup_profile_entry(&self.milestones, name, "unknown milestone")
     }
 
-    /// Cross-verify that every milestone's `quest_weapon_set_points`, `resistance_penalty`,
-    /// and `quest_rewards` checkboxes match ground truth in `data/poe2.db`.
+    /// Cross-verify that every milestone's `quest_weapon_set_points` and `resistance_penalty`
+    /// match ground truth in `data/poe2.db`, and that permanent quest passive nodes are indexed.
     pub fn verify_against_db(&self, db: &IndexDb) -> Result<()> {
-        // 1. Read cumulative quest weapon-set points and boolean quest checkboxes from `quest_reward`.
         let mut pts_by_act: BTreeMap<u8, u8> = BTreeMap::new();
-        let mut checkboxes_by_var: BTreeMap<String, u8> = BTreeMap::new();
+        let mut quest_passive_count = 0usize;
         {
             let mut stmt = db
                 .connection()
@@ -129,26 +125,25 @@ impl MilestonesFile {
                     .get("quest_points")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0) as u8;
-                *pts_by_act.entry(act).or_insert(0) += pts;
-
-                let use_cfg = val
-                    .get("use_config")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let has_options = val
-                    .get("options")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|a| !a.is_empty());
-                if use_cfg
-                    && !has_options
-                    && let Some(var) = val.get("config_var").and_then(serde_json::Value::as_str)
+                if pts > 0 {
+                    *pts_by_act.entry(act).or_insert(0) += pts;
+                }
+                if val
+                    .get("passive_node_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some()
                 {
-                    checkboxes_by_var.insert(var.to_string(), act);
+                    quest_passive_count += 1;
                 }
             }
         }
+        if pts_by_act.is_empty() {
+            bail!("data/poe2.db has no quest_reward weapon-set skill point entries");
+        }
+        if quest_passive_count == 0 {
+            bail!("data/poe2.db has no QuestFlagRewardPassive quest_reward entries");
+        }
 
-        // 2. Read allowed `resistancePenalty` values from `config_option`.
         let res_pen_json_str: String = db
             .connection()
             .query_row(
@@ -170,7 +165,6 @@ impl MilestonesFile {
             }
         }
 
-        // 3. Verify each milestone entry.
         for (key, m) in &self.milestones {
             let expected_ws: u8 = pts_by_act
                 .iter()
@@ -179,7 +173,7 @@ impl MilestonesFile {
                 .sum();
             if m.quest_weapon_set_points != expected_ws {
                 bail!(
-                    "milestone '{}' has quest_weapon_set_points={} but data/poe2.db QuestRewards yields {} for act {}",
+                    "milestone '{}' has quest_weapon_set_points={} but data/poe2.db quest_reward yields {} for act {}",
                     key,
                     m.quest_weapon_set_points,
                     expected_ws,
@@ -193,20 +187,6 @@ impl MilestonesFile {
                     m.resistance_penalty,
                     allowed_penalties
                 );
-            }
-            for (var, &quest_act) in &checkboxes_by_var {
-                let expected = quest_act <= m.act;
-                let actual = m.quest_rewards.get(var).copied();
-                if actual != Some(expected) {
-                    bail!(
-                        "milestone '{}' quest_rewards['{}'] is {:?}, expected Some({}) from data/poe2.db (act {})",
-                        key,
-                        var,
-                        actual,
-                        expected,
-                        quest_act
-                    );
-                }
             }
         }
 

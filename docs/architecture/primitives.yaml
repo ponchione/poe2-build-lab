@@ -65,7 +65,7 @@ primitives:
     depends_on: ["workspace-config"]
     invariants:
       - "BuildSpec -> XML -> PoB2 load -> save_xml -> BuildSpec round-trips preserve passives, weapon sets, attribute/variant overrides, skills, skillId-granted skills, items, and configs."
-      - "XML rendering always emits explicit milestone resistancePenalty, quest reward flags, and enemyIsBoss rather than relying on PoB2 defaults."
+      - "XML rendering always emits explicit milestone resistancePenalty and enemyIsBoss rather than relying on PoB2 defaults, while permanent quest rewards live as isFreeAllocate passive nodes."
       - "Item/tree/Default-Attack granted skills keep explicit skill_id separate from gem_id so CalcSetup never deletes their supports."
     avoid:
       - "Conflating skillId into gemId or letting XML serialization omit any of strNodes/dexNodes/intNodes."
@@ -119,6 +119,7 @@ primitives:
       - "src/tree/graph_types.rs"
       - "src/tree/item_effects.rs"
       - "src/tree/legality.rs"
+      - "src/tree/pob_tree_sync.rs"
       - "src/tree/steiner.rs"
       - "src/tree/steiner_kmb.rs"
     entrypoint: "src/tree/legality.rs"

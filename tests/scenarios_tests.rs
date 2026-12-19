@@ -23,7 +23,7 @@ use poe2lab::copilot::{
     read_item_from_file, record_death_with_supervisor, summarize_death_history,
 };
 use poe2lab::db::{CoverageOverallStatus, summarize_coverage};
-use poe2lab::guardrails::types::{FindingSeverity, detect_staged_channel_dps_from_eval};
+use poe2lab::guardrails::types::detect_staged_channel_dps_from_eval;
 use poe2lab::guardrails::{
     AuditOptions, AuditResources, active_weapon_sets_for_spec, audit_spec_with_supervisor,
     primary_skill_group_for_ws, run_pass4_survivability, run_pass5_resources_with_db,
@@ -746,13 +746,15 @@ fn scenario_matrix_tier_a_equals_tier_c_across_all_eight_archetypes() {
             "EnergyShield",
         ],
     );
-    let fb_diag = detect_staged_channel_dps_from_eval(&fb_eval)
-        .expect("10-stage Flameblast must trigger staged channel DPS diagnostic");
+    let fb_total = fb_eval.get_f64("TotalDPS").unwrap();
+    let fb_avg = fb_eval.get_f64("AverageDamage").unwrap();
+    let fb_ch = fb_eval.get_f64("ChannelTime").unwrap();
+    let fb_eff = fb_avg / fb_ch;
     assert!(
-        fb_diag.inflation_factor > 5.0,
-        "expected ~10x Flameblast inflation factor, got {}",
-        fb_diag.inflation_factor
+        ((fb_total - fb_eff).abs() / fb_eff) < 0.01,
+        "10-stage Flameblast TotalDPS ({fb_total}) should match AverageDamage/ChannelTime ({fb_eff})"
     );
+    assert!(detect_staged_channel_dps_from_eval(&fb_eval).is_none());
 
     let bm_spec = build_blood_magic_life_cost_spec(graph);
     let bm_frontier = find_non_attribute_frontier_node(graph, &bm_spec);
@@ -1663,18 +1665,19 @@ fn scenario_matrix_guardrails_pass1_through_pass6_negative_checks() {
 
     let fb_spec = build_staged_channel_flameblast_spec(graph);
     let r_fb = audit_with_shared_supervisor(&fb_spec, &fast_opts);
-    let fb_warn = r_fb
-        .findings
-        .iter()
-        .find(|f| f.code == "STAGED_CHANNEL_DPS_INFLATED")
-        .expect("10-stage Flameblast must emit STAGED_CHANNEL_DPS_INFLATED");
-    assert_eq!(fb_warn.pass, 2);
-    assert_eq!(fb_warn.severity, FindingSeverity::Warning);
     assert!(
-        r_fb.headline_metrics
-            .as_ref()
-            .and_then(|m| m.effective_channel_dps)
-            .is_some_and(|v| v > 0.0)
+        !r_fb.has_finding_code("STAGED_CHANNEL_DPS_INFLATED"),
+        "uninflated 10-stage Flameblast must not emit false positive STAGED_CHANNEL_DPS_INFLATED"
+    );
+    assert!(
+        poe2lab::guardrails::types::detect_staged_channel_dps_inflation(
+            Some(2.5),
+            Some(4.0),
+            Some(6120.0),
+            Some(24480.0),
+            Some(24480.0),
+        )
+        .is_some_and(|d| d.inflation_factor > 5.0)
     );
 
     let mut pass3_enablers = clean_act6_warrior_baseline();

@@ -105,12 +105,18 @@ impl PassiveNode {
 
     /// True if PoB2 / PoE 2 requires this node to always be in Weapon Set 0 (§6.4 Rule 2,
     /// `PassiveSpec.lua:1113-1118`): keystones, jewel sockets (including `containJewelSocket`),
-    /// ascendancy nodes, and start nodes.
+    /// ascendancy nodes, start nodes, and free-allocate nodes (`isFreeAllocate`).
     pub fn is_global_only(&self) -> bool {
         self.is_keystone
             || self.is_jewel_socket
             || self.ascendancy_id.is_some()
             || self.is_start_node()
+            || self.is_free
+    }
+
+    /// True for PoE 2 v1.0 permanent campaign quest reward passives (`QuestFlagRewardPassive*`).
+    pub fn is_quest_reward_node(&self) -> bool {
+        self.is_free && self.string_id.starts_with("QuestFlagRewardPassive")
     }
 
     /// True if this node is never allocatable in the passive tree graph (mastery `OnlyImage`

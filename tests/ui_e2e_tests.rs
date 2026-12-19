@@ -566,7 +566,7 @@ fn full_ui_server_e2e_workflow() {
             .as_array()
             .unwrap()
             .len(),
-        19
+        22
     );
     let act1_full_dps = act1_overview["eval"]["headline"]["full_dps"]
         .as_f64()
@@ -3255,8 +3255,8 @@ fn overview_tree_progression_orders_levels_quests_ws_ascendancy_and_live_sync() 
         tp.steps.iter().any(|s| s.source_kind == "quest"
             && s.quest_banner
                 .as_deref()
-                .is_some_and(|b| b.contains("Crowbell"))),
-        "expected ground-truth Act 1 Crowbell quest +2 banner"
+                .is_some_and(|b| b.contains("Act 1") && b.contains("+4 WS pts"))),
+        "expected ground-truth Act 1 campaign weapon-set quest +4 banner"
     );
     assert!(
         tp.steps.iter().any(
@@ -3380,7 +3380,7 @@ fn ui_e2e_quest_tracker_filter_export_and_death_screenshot_routes() {
         "POST",
         "/api/characters/shadow-s4/quests",
         Some(&json!({
-            "quest_id": "questAct 1ClearfellBeira",
+            "quest_id": "QuestFlagRewardPassiveCroneDropUsed",
             "claimed": false
         })),
     );
@@ -3401,7 +3401,7 @@ fn ui_e2e_quest_tracker_filter_export_and_death_screenshot_routes() {
         "POST",
         "/api/characters/shadow-s4/quests",
         Some(&json!({
-            "quest_id": "questAct 1ClearfellBeira",
+            "quest_id": "QuestFlagRewardPassiveCroneDropUsed",
             "claimed": true
         })),
     );

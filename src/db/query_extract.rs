@@ -371,7 +371,7 @@ pub(crate) fn build_entity_metadata(kind: &str, json_val: &JsonValue) -> JsonVal
         }
         "quest_reward" => copy_same(
             &mut meta,
-            "act area info quest_points area_level config_var use_config",
+            "act area info quest_points area_level passive_node_id passive_string_id",
         ),
         "config_option" => copy_pairs(
             &mut meta,

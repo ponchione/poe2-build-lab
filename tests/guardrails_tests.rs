@@ -82,7 +82,7 @@ fn profiles_match_poe2_db_and_spec_thresholds() {
     assert_eq!(milestones.get("act2").unwrap().quest_weapon_set_points, 8);
     assert_eq!(milestones.get("act3").unwrap().quest_weapon_set_points, 12);
     assert_eq!(milestones.get("act4").unwrap().quest_weapon_set_points, 16);
-    assert_eq!(milestones.get("act5").unwrap().quest_weapon_set_points, 22);
+    assert_eq!(milestones.get("act5").unwrap().quest_weapon_set_points, 20);
     assert_eq!(milestones.get("act6").unwrap().quest_weapon_set_points, 24);
     assert_eq!(milestones.get("act1").unwrap().resistance_penalty, 0);
     assert_eq!(milestones.get("act2").unwrap().resistance_penalty, -10);
@@ -337,11 +337,21 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
     let fire_eg = keys.require_f64(&eval_endgame, "FireResist").unwrap();
     let chaos_act1 = keys.require_f64(&eval_act1, "ChaosResist").unwrap();
     let chaos_eg = keys.require_f64(&eval_endgame, "ChaosResist").unwrap();
-    // Act 1 has 0% penalty and no Fire quest (+10% Cold only); Endgame has -60% penalty + +10% Fire quest (Blackjaw) = -50%.
     assert!(
-        (fire_act1 - 0.0).abs() < 1e-6 && (fire_eg - (-50.0)).abs() < 1e-6,
-        "expected FireResist act1=0%, endgame=-50% (-60% penalty + 10% Act 3 Blackjaw); got act1={fire_act1}, endgame={fire_eg}"
+        (fire_act1 - 0.0).abs() < 1e-6 && (fire_eg - (-60.0)).abs() < 1e-6,
+        "expected bare FireResist act1=0%, endgame=-60% penalty; got act1={fire_act1}, endgame={fire_eg}"
     );
+    let mut fire_quest_spec = bare_spec.clone();
+    fire_quest_spec.tree.nodes.push(49123);
+    let fire_quest_xml = buildspec_to_xml(&fire_quest_spec, &endgame_ctx).unwrap();
+    sup.load_xml(&fire_quest_xml).unwrap();
+    let eval_fire_quest = sup.eval(Some(1), None).unwrap();
+    let fire_eg_quest = keys.require_f64(&eval_fire_quest, "FireResist").unwrap();
+    assert!(
+        (fire_eg_quest - (-50.0)).abs() < 1e-6,
+        "expected FireResist=-50% with Act 3 Blackjaw passive 49123; got {fire_eg_quest}"
+    );
+    sup.load_xml(&endgame_xml).unwrap();
     assert!(
         (chaos_act1 - 0.0).abs() < 1e-6 && (chaos_eg - 0.0).abs() < 1e-6,
         "PoE 2 resistancePenalty applies to Elemental resists only (Chaos stays 0%); got act1={chaos_act1}, endgame={chaos_eg}"
@@ -982,7 +992,7 @@ mod f7_regression_tests {
     };
     use poe2lab::eval::{EvalOptions, InputFormat, evaluate_with_supervisor};
     use poe2lab::guardrails::types::{
-        EvalMetricsSummary, FindingSeverity, detect_staged_channel_dps_from_eval,
+        EvalMetricsSummary, detect_staged_channel_dps_from_eval,
         detect_staged_channel_dps_inflation,
     };
     use poe2lab::guardrails::{
@@ -2118,25 +2128,24 @@ Withered Wand
         let raw_full = eval_rep.get_f64("FullDPS").unwrap();
         let avg_dmg = eval_rep.get_f64("AverageDamage").unwrap();
         let ch_time = eval_rep.get_f64("ChannelTime").unwrap();
+        let speed = eval_rep.get_f64("Speed").unwrap();
         let expected_eff = avg_dmg / ch_time;
 
         assert!(
-            raw_full > expected_eff * 5.0,
-            "expected ~10x raw FullDPS={raw_full} vs effective={expected_eff}"
+            ((raw_total - expected_eff).abs() / expected_eff) < 0.01,
+            "PoB2 c9d28774 Flameblast TotalDPS={raw_total} should match AverageDamage/ChannelTime={expected_eff}"
         );
         assert!(
-            eval_rep
-                .effective_channel_dps
-                .is_some_and(|v| ((v - expected_eff).abs() / expected_eff) < 1e-6),
-            "EvalReport.effective_channel_dps mismatch: {:?} vs expected {expected_eff}",
+            eval_rep.effective_channel_dps.is_none(),
+            "uninflated Flameblast must not emit false positive effective_channel_dps: {:?}",
             eval_rep.effective_channel_dps
         );
         assert!(
-            eval_rep
+            !eval_rep
                 .warnings
                 .iter()
                 .any(|w| w.contains("STAGED_CHANNEL_DPS_INFLATED")),
-            "expected STAGED_CHANNEL_DPS_INFLATED warning in EvalReport.warnings: {:?}",
+            "uninflated Flameblast must not emit STAGED_CHANNEL_DPS_INFLATED: {:?}",
             eval_rep.warnings
         );
         let headline = audit_rep.headline_metrics.as_ref().unwrap();
@@ -2148,18 +2157,38 @@ Withered Wand
             headline.total_dps, raw_total,
             "raw PoB2 TotalDPS parity must stay untouched"
         );
+
+        let synthetic_inflated = poe2lab::guardrails::types::detect_staged_channel_dps_inflation(
+            Some(ch_time),
+            Some(speed),
+            Some(avg_dmg),
+            Some(expected_eff * 10.0),
+            Some(expected_eff * 10.0),
+        )
+        .expect("10x inflated staged channel DPS must still trigger detector");
+        assert!((synthetic_inflated.inflation_factor - 10.0).abs() < 1e-6);
         assert!(
-            headline
-                .effective_channel_dps
-                .is_some_and(|v| ((v - expected_eff).abs() / expected_eff) < 1e-6)
+            ((synthetic_inflated.effective_channel_dps - expected_eff).abs() / expected_eff) < 1e-6
         );
-        let warning_finding = audit_rep
-            .findings
-            .iter()
-            .find(|f| f.code == "STAGED_CHANNEL_DPS_INFLATED")
-            .expect("expected STAGED_CHANNEL_DPS_INFLATED AuditFinding");
-        assert_eq!(warning_finding.severity, FindingSeverity::Warning);
-        assert_eq!(warning_finding.pass, 2);
+
+        let mut future_quest_spec = clean_act6_warrior_baseline();
+        future_quest_spec.meta.milestone = "act1".to_string();
+        let future_rep = run_audit_in_test(
+            &future_quest_spec,
+            &AuditOptions {
+                milestone: Some("act1".to_string()),
+                skip_starter_gear: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            future_rep
+                .findings
+                .iter()
+                .any(|f| f.pass == 2 && f.code == "FUTURE_ACT_QUEST_REWARD"),
+            "Act 2-5 quest passives allocated under act1 must emit FUTURE_ACT_QUEST_REWARD: {:?}",
+            future_rep.findings
+        );
 
         // Non-channeled spells (`Fireball`, `Arc`) must NOT trigger STAGED_CHANNEL_DPS_INFLATED.
         for (label, gem_id) in [

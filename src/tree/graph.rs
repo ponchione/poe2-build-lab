@@ -1,19 +1,20 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
 use crate::config::WorkspacePaths;
-use crate::db::skilltree_data_path;
-use crate::ingest::clean_skilltree_stat_text;
+use crate::ingest::{PobTreeJson, clean_skilltree_stat_text};
 
 pub use super::graph_types::{
     AscendancyTreeInfo, ClassTreeInfo, GraphStats, PassiveNode, SkillOverride, VariantEffect,
     VariantRequirement,
+};
+use super::pob_tree_sync::{
+    load_cached_graph_for_workspace, load_cached_graph_pair, reconcile_raw_tree_with_pob,
 };
 use super::raw_tree::{
     FlexOverridePairs, FlexU32, POB_JEWEL_DISTANCE_MULTIPLIER, POB_JEWEL_RADII, POB_ORBIT_RADII,
@@ -64,43 +65,19 @@ pub struct PassiveGraph {
     blighted_sockets_by_lower_name: HashMap<String, u32>,
 }
 
-type CachedGraphEntry = ((u64, SystemTime), Arc<PassiveGraph>);
-
-fn graph_cache() -> &'static Mutex<HashMap<PathBuf, CachedGraphEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedGraphEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 impl PassiveGraph {
-    /// Load a process-cached `Arc<PassiveGraph>` from `vendor/poe2-skilltree-export/data.json`,
-    /// invalidated automatically if the file size or mtime changes.
+    /// Load a process-cached `Arc<PassiveGraph>` reconciled with PoB2 `TreeData/1_0/tree.json`,
+    /// invalidated automatically if either file's size or mtime changes.
     pub fn load_cached_from_workspace(paths: &WorkspacePaths) -> Result<Arc<Self>> {
-        Self::load_cached_from_data_json(&skilltree_data_path(paths))
+        load_cached_graph_for_workspace(paths)
     }
 
     /// Load a process-cached `Arc<PassiveGraph>` from a GGG `data.json` file.
     pub fn load_cached_from_data_json(path: &Path) -> Result<Arc<Self>> {
-        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let meta = fs::metadata(&canon)
-            .with_context(|| format!("failed to stat passive tree data {}", path.display()))?;
-        let stamp = (
-            meta.len(),
-            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-        );
-        if let Ok(guard) = graph_cache().lock()
-            && let Some((cached_stamp, graph)) = guard.get(&canon)
-            && *cached_stamp == stamp
-        {
-            return Ok(Arc::clone(graph));
-        }
-        let parsed = Arc::new(Self::load_from_data_json(&canon)?);
-        if let Ok(mut guard) = graph_cache().lock() {
-            guard.insert(canon, (stamp, Arc::clone(&parsed)));
-        }
-        Ok(parsed)
+        load_cached_graph_pair(path, None)
     }
 
-    /// Load the 1.0 passive tree graph from `vendor/poe2-skilltree-export/data.json` inside `paths`.
+    /// Load the 1.0 passive tree graph reconciled with PoB2 `TreeData/1_0/tree.json` inside `paths`.
     pub fn load_from_workspace(paths: &WorkspacePaths) -> Result<Self> {
         Ok((*Self::load_cached_from_workspace(paths)?).clone())
     }
@@ -115,7 +92,22 @@ impl PassiveGraph {
 
     /// Parse a cleaned passive tree graph from raw `data.json` bytes.
     pub fn from_data_json_bytes(bytes: &[u8]) -> Result<Self> {
-        let raw: RawSkilltreeExport = serde_json::from_slice(bytes)?;
+        Self::from_data_json_and_pob_tree_path(bytes, None)
+    }
+
+    /// Parse a passive tree graph from raw `data.json` bytes and optionally reconcile against
+    /// PoB2's `TreeData/1_0/tree.json`.
+    pub fn from_data_json_and_pob_tree_path(
+        bytes: &[u8],
+        pob_tree_path: Option<&Path>,
+    ) -> Result<Self> {
+        let mut raw: RawSkilltreeExport = serde_json::from_slice(bytes)?;
+        if let Some(p) = pob_tree_path
+            && p.is_file()
+        {
+            let pob = PobTreeJson::load(p)?;
+            reconcile_raw_tree_with_pob(&mut raw, &pob);
+        }
         Self::from_raw_export(raw)
     }
 
@@ -297,7 +289,11 @@ impl PassiveGraph {
                         .unwrap_or_else(|| extract_alternate_class_starts(&clean_stats));
                     variant_effects.push(VariantEffect {
                         effect_id: eff_id,
-                        name: ov.map(|o| o.name.clone()).unwrap_or_default(),
+                        name: eff
+                            .name
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| ov.map(|o| o.name.clone()))
+                            .unwrap_or_default(),
                         stats,
                         clean_stats,
                         granted_passive_points: ov
@@ -1056,8 +1052,8 @@ mod tests {
     fn dense_graph_index_and_resolve_node_ref_parity() {
         let paths = WorkspacePaths::discover(None).expect("workspace");
         let graph = PassiveGraph::load_from_workspace(&paths).expect("load graph");
-        assert_eq!(graph.node_count(), 5_422);
-        assert_eq!(graph.edge_count(), 5_695);
+        assert_eq!(graph.node_count(), 5_443);
+        assert_eq!(graph.edge_count(), 5_701);
         assert_eq!(graph.dense_len(), graph.node_count());
 
         for (&nid, node) in graph.nodes() {

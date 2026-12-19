@@ -19,8 +19,7 @@ use thiserror::Error;
 use crate::config::WorkspacePaths;
 
 pub use milestones::{
-    CANONICAL_MILESTONES, MilestoneContext, QUEST_REWARD_CHECKBOXES, QUEST_REWARD_CHOICES,
-    milestone_display_label,
+    CANONICAL_MILESTONES, MilestoneContext, QUEST_REWARD_PASSIVE_ACTS, milestone_display_label,
 };
 pub use schema::{
     ASCENDANCIES_1_0, AilmentAnswer, AscendancyInfo, AttributeOverrides, BuildSpec,
@@ -78,8 +77,7 @@ pub struct LoadedBuildSpec {
 /// - For TOML/JSON specs, merges sibling `<stem>.<m>.toml`/`.json` (or `spec.<m>.toml`/`.json`)
 ///   when `milestone` is provided.
 /// - For PoB2 XML / share codes, strips milestone-owned config keys (`resistancePenalty`,
-///   `enemyIsBoss`, quest checkboxes, and act-gated choice quests from acts later than the target
-///   milestone) when `milestone` is overridden.
+///   `enemyIsBoss`) when `milestone` is overridden.
 pub fn load_buildspec_input(
     input: &str,
     milestone: Option<&str>,
@@ -119,6 +117,7 @@ pub fn load_buildspec_input(
         spec.meta.milestone = effective_milestone.clone();
         if milestone.is_some() {
             milestone_context.strip_milestone_owned_config(&mut spec.config);
+            milestone_context.strip_future_act_quest_passives(&mut spec.tree);
         }
     } else if is_live_file {
         spec.meta.milestone = effective_milestone.clone();

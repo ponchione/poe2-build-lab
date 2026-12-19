@@ -3054,3 +3054,159 @@ test('Smart Clipboard Intelligence: SSE reducer, all 5 insight card kinds, Item 
   const offlineApi = createApiClient({ mode: 'offline', bootstrap: {} });
   await assert.rejects(() => offlineApi.inspectClipboard('ranger', { raw_text: 'test' }), { code: 'OFFLINE_READ_ONLY' });
 });
+
+test('bootstrapApp initializes hotReload and panels without TDZ ReferenceError', async () => {
+  const { bootstrapApp } = await import('./app.js');
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  const prevEventSource = globalThis.EventSource;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevHtmlEl = globalThis.HTMLElement;
+  const prevResizeObs = globalThis.ResizeObserver;
+
+  const makeEl = (id = '') => {
+    const attrs = new Map();
+    const classes = new Set();
+    const children = [];
+    const subEls = new Map();
+    const el = {
+      id,
+      tagName: 'DIV',
+      dataset: {},
+      style: {},
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      hidden: false,
+      disabled: false,
+      checked: false,
+      open: false,
+      tabIndex: 0,
+      scrollTop: 0,
+      clientWidth: 800,
+      clientHeight: 600,
+      classList: {
+        add: (...xs) => xs.forEach((x) => classes.add(x)),
+        remove: (...xs) => xs.forEach((x) => classes.delete(x)),
+        toggle: (x, force) => (force === undefined ? (classes.has(x) ? (classes.delete(x), false) : (classes.add(x), true)) : (force ? classes.add(x) : classes.delete(x), Boolean(force))),
+        contains: (x) => classes.has(x),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      removeAttribute: (k) => attrs.delete(k),
+      toggleAttribute: (k, force) => (force ? attrs.set(k, '') : attrs.delete(k)),
+      addEventListener() {},
+      removeEventListener() {},
+      appendChild: (c) => { children.push(c); c.parentNode = el; return c; },
+      remove() {},
+      showModal() { el.open = true; },
+      close() { el.open = false; },
+      focus() {},
+      scrollIntoView() {},
+      querySelector: (sel) => {
+        if (!subEls.has(sel)) subEls.set(sel, makeEl(sel));
+        return subEls.get(sel);
+      },
+      querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      getContext: () => ({
+        save() {}, restore() {}, setTransform() {}, clearRect() {}, fillRect() {},
+        beginPath() {}, arc() {}, fill() {}, stroke() {}, moveTo() {}, lineTo() {},
+        fillText() {}, measureText: () => ({ width: 0 }), drawImage() {}, setLineDash() {},
+        createRadialGradient: () => ({ addColorStop() {} }),
+        createLinearGradient: () => ({ addColorStop() {} }),
+      }),
+    };
+    return el;
+  };
+
+  const ids = {
+    app: makeEl('app'),
+    'header-mount': makeEl('header-mount'),
+    'tree-mount': makeEl('tree-mount'),
+    'empty-state-mount': makeEl('empty-state-mount'),
+    'toast-mount': makeEl('toast-mount'),
+    'panel-stats': makeEl('panel-stats'),
+    'panel-skills': makeEl('panel-skills'),
+    'panel-copilot': makeEl('panel-copilot'),
+    'panel-explorer': makeEl('panel-explorer'),
+    'panel-progression': makeEl('panel-progression'),
+  };
+  const workspaceGrid = makeEl('workspace-grid');
+  const inspectorBody = makeEl('inspector-body');
+  const toggleDockBtn = makeEl('toggle-dock');
+  const tablistEl = makeEl('tablist');
+  const fetchUrls = [];
+  const errors = [];
+
+  globalThis.window = {
+    location: { protocol: 'http:', host: '127.0.0.1:3737', origin: 'http://127.0.0.1:3737', href: 'http://127.0.0.1:3737/' },
+    devicePixelRatio: 1,
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+  };
+  globalThis.document = {
+    readyState: 'complete',
+    documentElement: makeEl('html'),
+    body: makeEl('body'),
+    getElementById: (id) => ids[id] || null,
+    querySelector: (sel) => ({
+      '.workspace-grid': workspaceGrid,
+      '.inspector-body': inspectorBody,
+      '[data-toggle-dock]': toggleDockBtn,
+      '.inspector-tabs': tablistEl,
+    }[sel] || null),
+    querySelectorAll: () => [],
+    createElement: (tag) => Object.assign(makeEl(tag), { tagName: String(tag).toUpperCase() }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.EventSource = class {
+    addEventListener() {}
+    close() {}
+  };
+  globalThis.HTMLElement = class {};
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    fetchUrls.push(u);
+    if (u.includes('/api/client-log')) {
+      errors.push(u);
+      return { ok: true, status: 204, text: async () => '' };
+    }
+    if (u.includes('/api/health')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, boot_id: 'boot-1', asset_rev: '1', upstream: {} }) };
+    }
+    if (u.includes('/api/characters')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ active_slug: null, characters: [] }) };
+    }
+    if (u.includes('/api/companion/status')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ active: false, client_log_path: null, current_zone: null }) };
+    }
+    return { ok: true, status: 200, text: async () => '{}' };
+  };
+
+  try {
+    await bootstrapApp();
+    assert.equal(ids.app.dataset.booted, '1');
+    assert.ok(fetchUrls.some((u) => u.includes('/api/health')));
+    assert.ok(fetchUrls.some((u) => u.includes('/api/characters')));
+    assert.deepEqual(errors, []);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.fetch = prevFetch;
+    globalThis.EventSource = prevEventSource;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.HTMLElement = prevHtmlEl;
+    globalThis.ResizeObserver = prevResizeObs;
+  }
+});

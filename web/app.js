@@ -86,11 +86,11 @@ export async function bootstrapApp() {
   function flushTabIfDirty(tabName) {
     if (!dirtyTabs.has(tabName)) return;
     dirtyTabs.delete(tabName);
-    if (tabName === 'stats') statsPanel.render(appState.overview);
-    else if (tabName === 'progression') treeProgression.renderPanel();
-    else if (tabName === 'skills') skillsPanel.update(appState.overview);
-    else if (tabName === 'copilot') copilotPanel.update(appState.overview);
-    else if (tabName === 'explorer') explorerPanel.render();
+    if (tabName === 'stats') statsPanel?.render(appState.overview);
+    else if (tabName === 'progression') treeProgression?.renderPanel();
+    else if (tabName === 'skills') skillsPanel?.update(appState.overview);
+    else if (tabName === 'copilot') copilotPanel?.update(appState.overview);
+    else if (tabName === 'explorer') explorerPanel?.render();
   }
 
   function setWorkbenchTab(tabName, { moveFocus = false } = {}) {
@@ -140,6 +140,7 @@ export async function bootstrapApp() {
   });
   toggleDockBtn?.addEventListener('click', () => toggleInspectorDock());
 
+  let headerPanel = null, statsPanel = null, skillsPanel = null, copilotPanel = null, explorerPanel = null;
   let treeCanvas = null, treeProgression = null, companion = null, liveDialogs = null;
 
   const hotReload = createHotReloadController({
@@ -202,7 +203,7 @@ export async function bootstrapApp() {
     await loadOverviewOnly({ preserveCamera: true });
   };
 
-  const headerPanel = mountHeaderPanel(headerMount, {
+  headerPanel = mountHeaderPanel(headerMount, {
     mode,
     bootstrap,
     onSwitchCharacter: (slug) => liveActions.switchCharacter(slug),
@@ -223,8 +224,8 @@ export async function bootstrapApp() {
     onExportFilter: (opts) => liveActions.exportFilter(opts),
   });
 
-  const statsPanel = mountStatsPanel(document.getElementById('panel-stats'));
-  const skillsPanel = mountSkillsGearPanel(document.getElementById('panel-skills'), {
+  statsPanel = mountStatsPanel(document.getElementById('panel-stats'));
+  skillsPanel = mountSkillsGearPanel(document.getElementById('panel-skills'), {
     isOffline: api.isOffline,
     onRankSupports: (body) => (appState.activeSlug ? api.rankSupports(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...body }) : null),
     onRunSensitivity: (body) => (appState.activeSlug ? api.runSensitivity(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...(body || {}) }) : null),
@@ -243,7 +244,7 @@ export async function bootstrapApp() {
     onUpdateLiveSkills: (action) => liveActions.updateLiveSkills(action),
   });
 
-  const copilotPanel = mountCopilotPanel(document.getElementById('panel-copilot'), {
+  copilotPanel = mountCopilotPanel(document.getElementById('panel-copilot'), {
     isOffline: api.isOffline,
     onDismissPendingDeath: () => companion?.clearPendingDeath(),
     onEquipLootRecord: (rec) => liveActions.equipLive({ raw_text: rec.raw_text, slot: rec.slot || undefined, unequip: false }),
@@ -281,7 +282,7 @@ export async function bootstrapApp() {
     onToggleLiveNode: (step, allocated) => liveActions.toggleLiveNode(step, allocated),
   });
 
-  const explorerPanel = mountExplorerPanel(document.getElementById('panel-explorer'), { isOffline: api.isOffline, onSearch: (o) => api.searchIndex(o), onSynergy: (o) => api.querySynergy(o), onFocusNode: (id) => treeCanvas.focusNode(id) });
+  explorerPanel = mountExplorerPanel(document.getElementById('panel-explorer'), { isOffline: api.isOffline, onSearch: (o) => api.searchIndex(o), onSynergy: (o) => api.querySynergy(o), onFocusNode: (id) => treeCanvas.focusNode(id) });
 
   onGameAssetsReady(() => {
     dirtyTabs.add('skills'); dirtyTabs.add('copilot'); dirtyTabs.add('explorer');

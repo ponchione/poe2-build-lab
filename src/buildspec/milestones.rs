@@ -9,7 +9,31 @@ use serde::{Deserialize, Serialize};
 use crate::config::WorkspacePaths;
 
 use super::BuildSpecError;
-use super::schema::ConfigValue;
+use super::schema::{ConfigValue, TreeSpec};
+
+/// Permanent campaign quest passive nodes (`QuestFlagRewardPassive*`, `isFreeAllocate = true`)
+/// from PoB2 `TreeData/1_0/tree.json`, paired with the campaign act in which each reward is earned.
+pub const QUEST_REWARD_PASSIVE_ACTS: &[(u8, u32)] = &[
+    (1, 34570),
+    (1, 46213),
+    (1, 17386),
+    (2, 22820),
+    (2, 44745),
+    (2, 49308),
+    (3, 7753),
+    (3, 52660),
+    (3, 49123),
+    (3, 14354),
+    (3, 55625),
+    (4, 9654),
+    (4, 64768),
+    (4, 7855),
+    (4, 30762),
+    (4, 61559),
+    (4, 57906),
+    (4, 61963),
+    (5, 48343),
+];
 
 /// Canonical campaign-to-endgame milestone progression order (`profiles/milestones.toml`).
 pub const CANONICAL_MILESTONES: &[&str] = &[
@@ -38,40 +62,9 @@ pub fn milestone_display_label(milestone: &str) -> &str {
     }
 }
 
-/// Boolean quest-reward config inputs from `Data/QuestRewards.lua` + `Modules/ConfigOptions.lua:72`,
-/// paired with the act in which each reward is earned.
-/// In PoB2 all 9 default to `true`, so earlier milestones must explicitly set later-act keys to `false`.
-pub const QUEST_REWARD_CHECKBOXES: &[(u8, &str)] = &[
-    (1, "questAct 1ClearfellBeira"),
-    (1, "questAct 1FreythornKing In The Mists"),
-    (1, "questAct 1Ogham ManorCandlemass"),
-    (2, "questAct 2Spires of DesharSisters of Garukhan Shrine"),
-    (3, "questAct 3Azak BogIgnagduk"),
-    (3, "questAct 3Jiquani's MachinariumBlackjaw"),
-    (4, "questAct 4Eye of HinekoraSilent Hall"),
-    (5, "questInterlude 2Khari CrossingMolten Shrine"),
-    (5, "questInterlude 3Kriar VillageLythara"),
-];
-
-/// Act-gated choice quest-reward config inputs (`Options` + `useConfig = true`) from
-/// `vendor/PathOfBuilding-PoE2/src/Data/QuestRewards.lua` + `Modules/ConfigOptions.lua:72`,
-/// paired with the act in which each reward is earned.
-/// In PoB2 all 8 default to `"None"`, so evaluating an earlier milestone must reset any choice
-/// whose `act > milestone.act` back to `"None"` (and strip it on XML/share-code milestone override).
-pub const QUEST_REWARD_CHOICES: &[(u8, &str)] = &[
-    (2, "questAct 2Valley of the TitansMedallion"),
-    (3, "questAct 3Venom CryptsVenom Draught"),
-    (4, "questAct 4Eye of HinekoraTribal Medicine"),
-    (4, "questAct 4Halls Of The DeadTawhoa's Test"),
-    (4, "questAct 4Halls Of The DeadTasalio's Test"),
-    (4, "questAct 4Halls Of The DeadNgamahu's Test"),
-    (4, "questAct 4Abandoned PrisonGoddess of Justice"),
-    (5, "questInterlude 2QimahSeven Pillars"),
-];
-
 /// Evaluation checkpoint context.
-/// XML rendering always writes explicit `resistancePenalty`, quest reward flags,
-/// and `enemyIsBoss` from this context rather than relying on PoB2 endgame defaults.
+/// XML rendering always writes explicit `resistancePenalty` and `enemyIsBoss`
+/// from this context rather than relying on PoB2 endgame defaults.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MilestoneContext {
     pub name: String,
@@ -82,9 +75,6 @@ pub struct MilestoneContext {
     pub enemy_is_boss: String,
     #[serde(default)]
     pub ascendancy_points: u8,
-    /// Explicit boolean quest reward config vars (`quest...` -> enabled).
-    #[serde(default)]
-    pub quest_rewards: BTreeMap<String, bool>,
 }
 
 impl MilestoneContext {
@@ -96,7 +86,7 @@ impl MilestoneContext {
             "act2" => (32, 2, 8, -10, "Boss", 2),
             "act3" => (40, 3, 12, -20, "Boss", 2),
             "act4" => (53, 4, 16, -30, "Boss", 4),
-            "act5" => (60, 5, 22, -40, "Boss", 4),
+            "act5" => (60, 5, 20, -40, "Boss", 4),
             "act6" => (62, 6, 24, -50, "Boss", 4),
             "early-maps" => (78, 6, 24, -60, "Boss", 6),
             "endgame" => (92, 6, 24, -60, "Pinnacle", 8),
@@ -115,7 +105,6 @@ impl MilestoneContext {
             resistance_penalty: res_penalty,
             enemy_is_boss: enemy_is_boss.to_string(),
             ascendancy_points: asc_points,
-            quest_rewards: default_quest_rewards_for_act(act),
         })
     }
 
@@ -174,37 +163,30 @@ impl MilestoneContext {
         Ok((effective, ctx))
     }
 
-    /// Iterator over all act-gated choice quest config keys from `Data/QuestRewards.lua`
-    /// that belong to a later act than `self.act` and must be reset to `"None"`.
-    pub fn future_act_quest_choices(&self) -> impl Iterator<Item = &'static str> {
-        let act = self.act;
-        QUEST_REWARD_CHOICES
-            .iter()
-            .filter(move |&&(quest_act, _)| quest_act > act)
-            .map(|&(_, key)| key)
-    }
-
-    /// Strip only the milestone environment keys (`resistancePenalty`, `enemyIsBoss`) while
-    /// preserving explicit quest-reward flags stored in `live.toml`.
+    /// Strip milestone environment config keys (`resistancePenalty`, `enemyIsBoss`).
     pub fn strip_milestone_env_config(&self, config: &mut BTreeMap<String, ConfigValue>) {
         config.remove("resistancePenalty");
         config.remove("enemyIsBoss");
     }
 
-    /// Strip milestone-owned config keys (`resistancePenalty`, `enemyIsBoss`, all quest reward
-    /// checkboxes, and any choice quest rewards from acts later than `self.act`) so overriding
-    /// a milestone on an XML or share-code build applies cleanly without leaking baseline keys
-    /// or future-act quest choices.
+    /// Strip milestone-owned config keys (`resistancePenalty`, `enemyIsBoss`) so overriding
+    /// a milestone on an XML or share-code build applies cleanly without leaking baseline keys.
     pub fn strip_milestone_owned_config(&self, config: &mut BTreeMap<String, ConfigValue>) {
         self.strip_milestone_env_config(config);
-        for &(_, quest_key) in QUEST_REWARD_CHECKBOXES {
-            config.remove(quest_key);
-        }
-        for quest_key in self.quest_rewards.keys() {
-            config.remove(quest_key.as_str());
-        }
-        for choice_key in self.future_act_quest_choices() {
-            config.remove(choice_key);
+    }
+
+    /// Strip permanent campaign quest passive nodes earned in acts later than `self.act`
+    /// when overriding an external XML or share-code build to an earlier milestone.
+    pub fn strip_future_act_quest_passives(&self, tree: &mut TreeSpec) {
+        let act = self.act;
+        for &(quest_act, nid) in QUEST_REWARD_PASSIVE_ACTS {
+            if quest_act > act {
+                tree.nodes.retain(|&id| id != nid);
+                tree.weapon_set_1.retain(|&id| id != nid);
+                tree.weapon_set_2.retain(|&id| id != nid);
+                tree.weapon_set_3.retain(|&id| id != nid);
+                tree.variants.remove(&nid);
+            }
         }
     }
 }
@@ -232,15 +214,6 @@ struct WorkspaceMilestoneEntry {
     enemy_is_boss: String,
     #[serde(default)]
     ascendancy_points: u8,
-    #[serde(default)]
-    quest_rewards: BTreeMap<String, bool>,
-}
-
-fn default_quest_rewards_for_act(act: u8) -> BTreeMap<String, bool> {
-    QUEST_REWARD_CHECKBOXES
-        .iter()
-        .map(|&(quest_act, key)| (key.to_string(), quest_act <= act))
-        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,11 +293,6 @@ impl WorkspaceMilestoneEntry {
         } else {
             self.name.clone()
         };
-        let quest_rewards = if self.quest_rewards.is_empty() {
-            default_quest_rewards_for_act(self.act)
-        } else {
-            self.quest_rewards.clone()
-        };
         MilestoneContext {
             name,
             level: self.level,
@@ -333,7 +301,6 @@ impl WorkspaceMilestoneEntry {
             resistance_penalty: self.resistance_penalty,
             enemy_is_boss: self.enemy_is_boss.clone(),
             ascendancy_points: self.ascendancy_points,
-            quest_rewards,
         }
     }
 }
