@@ -18,9 +18,9 @@ struct RawCutBranch {
 pub(super) struct Set0CutBranchCache<'a> {
     graph: &'a PassiveGraph,
     main_root_indices: Vec<u16>,
-    set0_main_mask: Vec<bool>,
+    connected_set0_mask: Vec<bool>,
     ws_masks: [Vec<bool>; 4],
-    ws_indices: [Vec<u16>; 4],
+    connected_ws_indices: [Vec<u16>; 4],
     ws_sets: [BTreeSet<u32>; 4],
     external_dependents: BTreeMap<u32, Vec<u32>>,
     branches: Vec<RawCutBranch>,
@@ -128,12 +128,53 @@ impl<'a> Set0CutBranchCache<'a> {
         }
 
         let mut stamps = vec![0u32; dense_len];
-        let mut cur_stamp = 0u32;
+        let mut cur_stamp = 1u32;
         let mut queue: VecDeque<u16> = VecDeque::with_capacity(set0_main_pairs.len() + 8);
+        dense_bfs_reachable(
+            graph,
+            &main_root_indices,
+            &mut stamps,
+            cur_stamp,
+            &mut queue,
+            |idx| set0_main_mask[idx as usize],
+        );
+        let mut connected_set0_mask = vec![false; dense_len];
+        let mut connected_set0_pairs: Vec<(u32, u16)> = Vec::with_capacity(set0_main_pairs.len());
+        let mut unconnected_set0_pairs: Vec<(u32, u16)> = Vec::new();
+        for &(nid, idx) in &set0_main_pairs {
+            if stamps[idx as usize] == cur_stamp {
+                connected_set0_mask[idx as usize] = true;
+                connected_set0_pairs.push((nid, idx));
+            } else {
+                unconnected_set0_pairs.push((nid, idx));
+            }
+        }
+        let mut connected_ws_indices: [Vec<u16>; 4] =
+            [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for k in 1..=3 {
+            if ws_indices[k].is_empty() {
+                continue;
+            }
+            cur_stamp += 1;
+            let ws_mask = &ws_masks[k];
+            dense_bfs_reachable(
+                graph,
+                &main_root_indices,
+                &mut stamps,
+                cur_stamp,
+                &mut queue,
+                |idx| connected_set0_mask[idx as usize] || ws_mask[idx as usize],
+            );
+            connected_ws_indices[k] = ws_indices[k]
+                .iter()
+                .copied()
+                .filter(|&idx| stamps[idx as usize] == cur_stamp)
+                .collect();
+        }
         let mut seen_branches: BTreeSet<Vec<u32>> = BTreeSet::new();
         let mut branches: Vec<RawCutBranch> = Vec::new();
 
-        for &(root_u, root_idx) in &set0_main_pairs {
+        for &(root_u, root_idx) in &connected_set0_pairs {
             let Some(u_node) = graph.node(root_u) else {
                 continue;
             };
@@ -148,7 +189,7 @@ impl<'a> Set0CutBranchCache<'a> {
                 &mut stamps,
                 cur_stamp,
                 &mut queue,
-                |idx| idx != root_idx && set0_main_mask[idx as usize],
+                |idx| idx != root_idx && connected_set0_mask[idx as usize],
             );
 
             let mut branch_ids: Vec<u32> = Vec::new();
@@ -156,7 +197,7 @@ impl<'a> Set0CutBranchCache<'a> {
             let mut has_global = false;
             let mut has_required = false;
             let mut too_large = false;
-            for &(nid, idx) in &set0_main_pairs {
+            for &(nid, idx) in &connected_set0_pairs {
                 if stamps[idx as usize] != cur_stamp {
                     if branch_ids.len() >= max_branch_size {
                         too_large = true;
@@ -188,11 +229,7 @@ impl<'a> Set0CutBranchCache<'a> {
                 .iter()
                 .filter_map(|&nid| {
                     let resolved = graph.resolve_node_ref(nid, Some(&class_info.name), asc_opt)?;
-                    if resolved.is_notable {
-                        Some(resolved.name.clone())
-                    } else {
-                        None
-                    }
+                    resolved.is_notable.then(|| resolved.name.clone())
                 })
                 .collect();
 
@@ -204,13 +241,34 @@ impl<'a> Set0CutBranchCache<'a> {
                 has_required,
             });
         }
+        for &(nid, idx) in &unconnected_set0_pairs {
+            if graph.node(nid).is_none_or(|n| n.is_global_only()) {
+                continue;
+            }
+            let branch_ids = vec![nid];
+            if !seen_branches.insert(branch_ids.clone()) {
+                continue;
+            }
+            let notable_names = graph
+                .resolve_node_ref(nid, Some(&class_info.name), asc_opt)
+                .filter(|r| r.is_notable)
+                .map(|r| vec![r.name.clone()])
+                .unwrap_or_default();
+            branches.push(RawCutBranch {
+                root_node_id: nid,
+                node_ids: branch_ids,
+                node_indices: vec![idx],
+                notable_names,
+                has_required: required_set.contains(&nid),
+            });
+        }
 
         Some(Self {
             graph,
             main_root_indices,
-            set0_main_mask,
+            connected_set0_mask,
             ws_masks,
-            ws_indices,
+            connected_ws_indices,
             ws_sets,
             external_dependents,
             branches,
@@ -266,7 +324,7 @@ impl<'a> Set0CutBranchCache<'a> {
 
             if valid {
                 for k in 1..=3 {
-                    if k == target_ws as usize || self.ws_indices[k].is_empty() {
+                    if k == target_ws as usize || self.connected_ws_indices[k].is_empty() {
                         continue;
                     }
                     cur_stamp += 1;
@@ -278,11 +336,11 @@ impl<'a> Set0CutBranchCache<'a> {
                         cur_stamp,
                         &mut queue,
                         |idx| {
-                            (self.set0_main_mask[idx as usize] && !branch_mask[idx as usize])
+                            (self.connected_set0_mask[idx as usize] && !branch_mask[idx as usize])
                                 || ws_mask[idx as usize]
                         },
                     );
-                    if !self.ws_indices[k]
+                    if !self.connected_ws_indices[k]
                         .iter()
                         .all(|&idx| stamps[idx as usize] == cur_stamp)
                     {

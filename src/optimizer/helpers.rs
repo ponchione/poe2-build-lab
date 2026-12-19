@@ -333,6 +333,11 @@ pub(super) fn finalize_allocation_order(
             preferred.push(id);
         }
     }
+    for &id in &set0_main_nodes {
+        if pref_seen.insert(id) {
+            preferred.push(id);
+        }
+    }
 
     let mut frontier: BTreeSet<u32> = main_roots;
     let mut remaining = preferred;
@@ -351,7 +356,9 @@ pub(super) fn finalize_allocation_order(
         }
         let idx = picked_idx.unwrap_or(0);
         let nid = remaining.remove(idx);
-        frontier.insert(nid);
+        if picked_idx.is_some() {
+            frontier.insert(nid);
+        }
         ordered.push(nid);
     }
 

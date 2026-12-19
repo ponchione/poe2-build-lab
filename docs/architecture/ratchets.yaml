@@ -1,6 +1,6 @@
 version: 1
 max_lines: 450
-allow_attributes: 27
+allow_attributes: 26
 file_lines:
   lua/dump_gamedata.lua: 1278
   lua/pob2_worker.lua: 2480
@@ -24,7 +24,7 @@ file_lines:
   src/mcp/tools.rs: 2150
   src/optimizer/anoint.rs: 634
   src/optimizer/attrs.rs: 977
-  src/optimizer/greedy.rs: 1797
+  src/optimizer/greedy.rs: 1627
   src/optimizer/sensitivity.rs: 485
   src/optimizer/supports.rs: 933
   src/regress.rs: 1126

@@ -16,7 +16,8 @@ use poe2lab::optimizer::{
 use poe2lab::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, EvalOutput, OutputScalar};
 use poe2lab::tree::{
     EngineTreeGrants, PassiveGraph, SteinerError, SteinerOptions, WeaponSetSplitOptions,
-    optimize_weapon_set_split, solve_kmb_steiner_subgraph, solve_steiner_backbone, validate_tree,
+    enumerate_set0_leaf_branches, optimize_weapon_set_split, solve_kmb_steiner_subgraph,
+    solve_steiner_backbone, validate_tree, validate_tree_inferred,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1988,4 +1989,351 @@ fn objective_resource_penalties_match_pass5_parity() {
     );
     let m_with_mom = eval_map(&mom);
     assert!(m_no_mom.recovery_deficit > 0.0 && m_with_mom.recovery_deficit == 0.0);
+}
+
+#[test]
+fn test_oracle_entwined_realities_radius_nodes_stay_legal_during_fill() {
+    let graph = common::shared_graph();
+    let keys = common::shared_keys();
+    let milestones = common::shared_milestones();
+    let guardrails = common::shared_guardrails();
+    let starter_profiles = common::shared_starter_profiles();
+    let endgame_profile = milestones.get("endgame").unwrap();
+    let endgame_ctx = endgame_profile.to_milestone_context();
+    let balanced = guardrails.get("balanced").unwrap();
+
+    let mut oracle = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
+    oracle.character.class = "Druid".to_string();
+    oracle.character.ascendancy = "Druid1".to_string();
+    oracle.character.weapon_set = 1;
+    oracle.character.main_socket_group = 1;
+    oracle.tree.nodes.clear();
+    oracle.tree.weapon_set_1.clear();
+    oracle.tree.weapon_set_2.clear();
+    oracle.tree.weapon_set_3.clear();
+    oracle.tree.attributes = AttributeOverrides::default();
+    oracle.tree.variants.clear();
+    oracle.tree.jewels.clear();
+    oracle.tree.required = vec![32905, 45918];
+    oracle.objective.clear_dps_floor = 0.0;
+    oracle.skills.retain(|s| s.sets.contains(&1));
+    if let Some(first) = oracle.skills.first_mut() {
+        first.role = "boss".to_string();
+        first.sets = vec![1];
+        first.full_dps = true;
+    }
+
+    let backbone = solve_steiner_backbone(graph, &oracle, &endgame_ctx, &SteinerOptions::default())
+        .expect("Oracle Steiner backbone");
+    let backbone_spec = backbone.apply_to_spec(&oracle, graph);
+
+    let mut radius_probe = backbone_spec.clone();
+    radius_probe.tree.nodes.push(36474);
+    radius_probe.tree.nodes.sort_unstable();
+    radius_probe.tree.nodes.dedup();
+    let (probe_grants, probe_val) =
+        validate_tree_inferred(graph, &radius_probe, &endgame_ctx, false);
+    assert!(
+        probe_val.legal,
+        "unconnected inside-radius notable 36474 should be legal under Entwined Realities: {:?}",
+        probe_val.violations
+    );
+
+    let blocked = BTreeSet::new();
+    let bundles =
+        enumerate_candidate_bundles(graph, &radius_probe, &probe_grants, 10, 10, true, &blocked);
+    assert!(!bundles.is_empty());
+    for bundle in &bundles {
+        let mut cand = radius_probe.clone();
+        cand.tree.nodes.extend(bundle.nodes.iter().copied());
+        cand.tree.nodes.sort_unstable();
+        cand.tree.nodes.dedup();
+        cand.tree
+            .attributes
+            .int
+            .extend(bundle.generic_attribute_nodes.iter().copied());
+        cand.tree.attributes.int.sort_unstable();
+        cand.tree.attributes.int.dedup();
+        let (_, val) = validate_tree_inferred(graph, &cand, &endgame_ctx, false);
+        assert!(
+            val.legal,
+            "frontier bundle targeting {} ({}) produced illegal tree {:?}: nodes={:?}",
+            bundle.target_node_id, bundle.target_name, val.violations, bundle.nodes
+        );
+    }
+    let cut_branches =
+        enumerate_set0_leaf_branches(graph, &radius_probe, &probe_grants, 1, 10, true);
+    for br in &cut_branches {
+        if !br.node_ids.contains(&36474) {
+            continue;
+        }
+        assert_eq!(
+            br.node_ids,
+            vec![36474],
+            "unconnected radius notable 36474 must not be swept into connected cut branches: {:?}",
+            br.node_ids
+        );
+    }
+
+    let mut sup = common::shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let fill_cfg = GreedyFillConfig {
+        seed: 0,
+        max_bundle_cost: 10,
+        max_candidates_per_step: Some(60),
+        max_main_points: None,
+        ..Default::default()
+    };
+    let fill_res = greedy_fill(
+        graph,
+        &backbone_spec,
+        endgame_profile,
+        balanced,
+        starter_profiles,
+        keys,
+        &mut sup,
+        &fill_cfg,
+    )
+    .expect("Oracle endgame greedy_fill must not fail tree validation");
+
+    assert!(
+        fill_res.tree_validation.legal,
+        "Oracle filled tree must pass validate_tree: {:?}",
+        fill_res.tree_validation.violations
+    );
+    assert!(
+        fill_res.final_points_used >= fill_res.initial_points_used + 20,
+        "Oracle fill must allocate substantially beyond backbone ({} -> {})",
+        fill_res.initial_points_used,
+        fill_res.final_points_used
+    );
+    let final_xml = buildspec_to_xml(&fill_res.spec, &endgame_ctx).unwrap();
+    let final_load = sup
+        .load_xml(&final_xml)
+        .expect("Oracle filled tree must load in Tier C with 0 drops");
+    assert!(final_load.applied_state.dropped_passives.is_empty());
+
+    let mut prefix_spec = backbone_spec.clone();
+    let mut prefix_set: BTreeSet<u32> = prefix_spec.tree.nodes.iter().copied().collect();
+    for &nid in &fill_res.allocation_order {
+        if prefix_set.insert(nid) {
+            prefix_spec.tree.nodes = prefix_set.iter().copied().collect();
+            if graph.node(nid).is_some_and(|n| n.is_generic_attribute) {
+                prefix_spec.tree.attributes.int.push(nid);
+                prefix_spec.tree.attributes.int.sort_unstable();
+                prefix_spec.tree.attributes.int.dedup();
+            }
+            let (_, step_val) = validate_tree_inferred(graph, &prefix_spec, &endgame_ctx, false);
+            assert!(
+                step_val.legal,
+                "allocation_order prefix adding {nid} became illegal: {:?}",
+                step_val.violations
+            );
+        }
+    }
+}
+
+#[test]
+fn test_stormweaver_tree_search_escapes_local_optima_and_matches_lich_tree() {
+    let graph = common::shared_graph();
+    let keys = common::shared_keys();
+    let milestones = common::shared_milestones();
+    let guardrails = common::shared_guardrails();
+    let starter_profiles = common::shared_starter_profiles();
+    let endgame_profile = milestones.get("endgame").unwrap();
+    let endgame_ctx = endgame_profile.to_milestone_context();
+    let balanced = guardrails.get("balanced").unwrap();
+    let floors = balanced.survivability_for_milestone("endgame").unwrap();
+
+    let make_caster = |class_name: &str, asc_id: &str, asc_nodes: &[u32]| -> BuildSpec {
+        let mut s = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
+        s.character.class = class_name.to_string();
+        s.character.ascendancy = asc_id.to_string();
+        s.character.weapon_set = 1;
+        s.character.main_socket_group = 1;
+        s.tree.nodes = asc_nodes.to_vec();
+        s.tree.weapon_set_1.clear();
+        s.tree.weapon_set_2.clear();
+        s.tree.weapon_set_3.clear();
+        s.tree.attributes = AttributeOverrides::default();
+        s.tree.variants.clear();
+        s.tree.jewels.clear();
+        s.tree.required = asc_nodes.to_vec();
+        s.objective.clear_dps_floor = 0.0;
+        s.skills = vec![poe2lab::buildspec::SkillGroup {
+            role: "boss".to_string(),
+            sets: vec![1],
+            full_dps: true,
+            label: Some("Spark".to_string()),
+            gems: vec![
+                poe2lab::buildspec::GemSpec {
+                    id: "Metadata/Items/Gems/SkillGemSpark".to_string(),
+                    level: 20,
+                    quality: 20,
+                    ..Default::default()
+                },
+                poe2lab::buildspec::GemSpec {
+                    id: "Metadata/Items/Gems/SupportGemControlledDestruction".to_string(),
+                    ..Default::default()
+                },
+                poe2lab::buildspec::GemSpec {
+                    id: "Metadata/Items/Gems/SupportGemElementalFocus".to_string(),
+                    ..Default::default()
+                },
+                poe2lab::buildspec::GemSpec {
+                    id: "Metadata/Items/Gem/SupportGemConsideredCasting".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }];
+        if let Some(body) = s
+            .items
+            .iter_mut()
+            .find(|it| it.slot.as_deref() == Some("Body Armour"))
+        {
+            body.raw = "\
+Rarity: RARE
+Astral Robe
+Sacramental Robe
+Quality: 20
+LevelReq: 80
+Implicits: 0
++900 to maximum Energy Shield
+200% increased Energy Shield
++1200 to maximum Life
+Regenerate 2000 Life per second
++150 to Strength
++150 to Dexterity
++150 to Intelligence
+500% increased Mana Regeneration Rate
++40% to Fire Resistance
++40% to Cold Resistance
++40% to Lightning Resistance
++40% to Chaos Resistance"
+                .to_string();
+        }
+        s
+    };
+
+    let sw_asc: &[u32] = &[2857, 7998, 8867, 12882, 39640, 49759, 64789, 65413];
+    let li_asc: &[u32] = &[2877, 20772, 26085, 28431, 33141, 33570, 36696, 51142];
+    let sw_base = make_caster("Sorceress", "Sorceress1", sw_asc);
+    let li_base = make_caster("Witch", "Witch3", li_asc);
+    let sw_bb = solve_steiner_backbone(graph, &sw_base, &endgame_ctx, &SteinerOptions::default())
+        .expect("Stormweaver backbone")
+        .apply_to_spec(&sw_base, graph);
+    let li_bb = solve_steiner_backbone(graph, &li_base, &endgame_ctx, &SteinerOptions::default())
+        .expect("Lich backbone")
+        .apply_to_spec(&li_base, graph);
+
+    let mut sup = common::shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cfg = GreedyFillConfig {
+        seed: 0,
+        max_bundle_cost: 10,
+        max_candidates_per_step: None,
+        max_main_points: Some(75),
+        ..Default::default()
+    };
+    let sw_res = greedy_fill(
+        graph,
+        &sw_bb,
+        endgame_profile,
+        balanced,
+        starter_profiles,
+        keys,
+        &mut sup,
+        &cfg,
+    )
+    .expect("Stormweaver endgame greedy_fill");
+    let li_res = greedy_fill(
+        graph,
+        &li_bb,
+        endgame_profile,
+        balanced,
+        starter_profiles,
+        keys,
+        &mut sup,
+        &cfg,
+    )
+    .expect("Lich endgame greedy_fill");
+
+    assert!(sw_res.tree_validation.legal);
+    assert!(sw_res.final_metrics.feasible);
+    assert!(li_res.tree_validation.legal);
+
+    let mut transplanted = sw_res.spec.clone();
+    let sw_asc_set: BTreeSet<u32> = sw_res
+        .spec
+        .tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&id| graph.node(id).is_some_and(|n| n.ascendancy_id.is_some()))
+        .collect();
+    let li_main_nodes: Vec<u32> = li_res
+        .spec
+        .tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&id| graph.node(id).is_some_and(|n| n.ascendancy_id.is_none()))
+        .collect();
+    let mut tx_nodes: BTreeSet<u32> = sw_asc_set;
+    tx_nodes.extend(li_main_nodes);
+    transplanted.tree.nodes = tx_nodes.into_iter().collect();
+    transplanted.tree.attributes = li_res.spec.tree.attributes.clone();
+    transplanted.tree.jewels = li_res.spec.tree.jewels.clone();
+    for item in &li_res.spec.items {
+        if !transplanted.items.iter().any(|it| it.key == item.key) {
+            transplanted.items.push(item.clone());
+        }
+    }
+    let (_, tx_val) = validate_tree_inferred(graph, &transplanted, &endgame_ctx, false);
+    assert!(
+        tx_val.legal,
+        "Lich main tree transplanted onto Stormweaver must be legal: {:?}",
+        tx_val.violations
+    );
+
+    let tx_boss = boss_scoring_spec(&transplanted);
+    let tx_xml = buildspec_to_xml(&tx_boss, &endgame_ctx).unwrap();
+    let tx_load = sup.load_xml(&tx_xml).expect("load transplanted SW+LI tree");
+    assert!(tx_load.applied_state.dropped_passives.is_empty());
+    let primary_ws = tx_boss.character.weapon_set.clamp(1, 3);
+    let primary_group = primary_skill_group_for_ws(&tx_boss, primary_ws);
+    let tx_eval = sup.eval(Some(primary_ws), Some(primary_group)).unwrap();
+    let tx_metrics = evaluate_outputs_objective(
+        &tx_boss,
+        balanced,
+        floors,
+        keys,
+        ObjectiveOutputs {
+            outputs: &tx_eval.outputs,
+            non_finite: &tx_eval.non_finite_outputs,
+            minion_outputs: tx_eval.minion_outputs.as_ref(),
+        },
+        None,
+        false,
+    )
+    .unwrap();
+
+    if tx_metrics.feasible {
+        assert!(
+            sw_res.final_metrics.boss_full_dps >= tx_metrics.boss_full_dps * 0.95,
+            "Stormweaver tree ({:.1} DPS) must not collapse below Lich-transplanted tree ({:.1} DPS)",
+            sw_res.final_metrics.boss_full_dps,
+            tx_metrics.boss_full_dps
+        );
+    }
+    assert!(
+        sw_res.spec.tree.nodes.contains(&45918)
+            && sw_res.spec.tree.nodes.contains(&57513)
+            && sw_res.spec.tree.nodes.contains(&19044),
+        "Stormweaver endgame caster search should escape local optimum to Mind Over Matter + Eldritch Battery + Arcane Intensity (dps={:.1})",
+        sw_res.final_metrics.boss_full_dps
+    );
 }

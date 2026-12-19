@@ -218,6 +218,11 @@ function M.apply_main_extra_outputs(env, output)
 	output["Spec:ArmourInc"] = mod_db:Sum("INC", SPEC_TREE_CFG, "Armour", "ArmourAndEvasion")
 	output["Spec:EvasionInc"] = mod_db:Sum("INC", SPEC_TREE_CFG, "Evasion", "ArmourAndEvasion")
 	output["Spec:EnergyShieldInc"] = mod_db:Sum("INC", SPEC_TREE_CFG, "EnergyShield")
+	if not output.EternalLifeWarning and mod_db:Flag(nil, "EternalLife") and (output.EnergyShieldRecoveryCap or 0) > 0 then
+		if (output.LifeCost or 0) > 0 or (output.LifePerSecondCost or 0) > 0 then
+			output.EternalLifeWarning = true
+		end
+	end
 end
 
 function M.build_headless_main_env(build, calcs, fulldps_mod, populate_cost_warnings)

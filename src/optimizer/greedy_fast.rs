@@ -77,6 +77,14 @@ pub(crate) struct BaseRawScalarSnapshot {
     pub(crate) chaos_res: f64,
     pub(crate) life_regen: f64,
     pub(crate) es_regen: f64,
+    pub(crate) life_recoup: f64,
+    pub(crate) es_recoup: f64,
+    pub(crate) es_recharge: f64,
+    pub(crate) mana_regen: f64,
+    pub(crate) mana_leech: f64,
+    pub(crate) mana_cost: f64,
+    pub(crate) life_cost: f64,
+    pub(crate) es_cost: f64,
 }
 
 impl BaseRawScalarSnapshot {
@@ -92,6 +100,14 @@ impl BaseRawScalarSnapshot {
             chaos_res: g("ChaosResist"),
             life_regen: g("LifeRegenRecovery"),
             es_regen: g("EnergyShieldRegenRecovery"),
+            life_recoup: g("LifeRecoupRecoveryAvg"),
+            es_recoup: g("EnergyShieldRecoupRecoveryAvg"),
+            es_recharge: g("EnergyShieldRecharge"),
+            mana_regen: g("ManaRegenRecovery"),
+            mana_leech: g("ManaLeechRateTotal"),
+            mana_cost: g("ManaPerSecondCost"),
+            life_cost: g("LifePerSecondCost"),
+            es_cost: g("ESPerSecondCost"),
         }
     }
 
@@ -109,6 +125,14 @@ impl BaseRawScalarSnapshot {
             && eq(self.chaos_res, "ChaosResist")
             && eq(self.life_regen, "LifeRegenRecovery")
             && eq(self.es_regen, "EnergyShieldRegenRecovery")
+            && eq(self.life_recoup, "LifeRecoupRecoveryAvg")
+            && eq(self.es_recoup, "EnergyShieldRecoupRecoveryAvg")
+            && eq(self.es_recharge, "EnergyShieldRecharge")
+            && eq(self.mana_regen, "ManaRegenRecovery")
+            && eq(self.mana_leech, "ManaLeechRateTotal")
+            && eq(self.mana_cost, "ManaPerSecondCost")
+            && eq(self.life_cost, "LifePerSecondCost")
+            && eq(self.es_cost, "ESPerSecondCost")
     }
 }
 
@@ -215,6 +239,23 @@ pub(crate) fn spec_matches_boss_scoring(spec: &BuildSpec) -> bool {
         .all(|(a, b)| a.full_dps == b.full_dps)
 }
 
+pub(crate) fn collect_connected_subset(
+    graph: &PassiveGraph,
+    roots: &BTreeSet<u32>,
+    allowed: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    let mut connected = BTreeSet::new();
+    let mut queue: VecDeque<u32> = roots.iter().copied().collect();
+    while let Some(u) = queue.pop_front() {
+        for &v in graph.neighbors(u) {
+            if allowed.contains(&v) && connected.insert(v) {
+                queue.push_back(v);
+            }
+        }
+    }
+    connected
+}
+
 pub(crate) fn order_bundle_nodes_bfs(
     graph: &PassiveGraph,
     spec: &BuildSpec,
@@ -225,7 +266,7 @@ pub(crate) fn order_bundle_nodes_bfs(
         return bundle_nodes.to_vec();
     }
     let mut remaining: BTreeSet<u32> = bundle_nodes.iter().copied().collect();
-    let mut seeds: BTreeSet<u32> = spec
+    let alloc_main: BTreeSet<u32> = spec
         .tree
         .nodes
         .iter()
@@ -233,19 +274,21 @@ pub(crate) fn order_bundle_nodes_bfs(
         .filter(|&id| {
             graph
                 .node(id)
-                .is_some_and(|n| n.ascendancy_id.is_none() && !n.is_blighted)
+                .is_some_and(|n| n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted)
         })
         .collect();
+    let mut roots: BTreeSet<u32> = BTreeSet::new();
     if let Some(cls) = graph.class(&spec.character.class) {
-        seeds.insert(cls.start_node_id);
+        roots.insert(cls.start_node_id);
     }
     for &alt in &engine_grants.alternate_class_start_nodes {
         if graph.node(alt).is_some_and(PassiveNode::is_class_start) {
-            seeds.insert(alt);
+            roots.insert(alt);
         }
     }
-
-    let mut queue: VecDeque<u32> = seeds.into_iter().collect();
+    let mut visited: BTreeSet<u32> = collect_connected_subset(graph, &roots, &alloc_main);
+    visited.extend(roots.iter().copied());
+    let mut queue: VecDeque<u32> = visited.iter().copied().collect();
     let mut ordered: Vec<u32> = Vec::with_capacity(remaining.len());
 
     while let Some(u) = queue.pop_front() {
@@ -253,7 +296,10 @@ pub(crate) fn order_bundle_nodes_bfs(
         nbrs.sort_unstable();
         for v in nbrs {
             if remaining.remove(&v) {
+                visited.insert(v);
                 ordered.push(v);
+                queue.push_back(v);
+            } else if alloc_main.contains(&v) && visited.insert(v) {
                 queue.push_back(v);
             }
         }

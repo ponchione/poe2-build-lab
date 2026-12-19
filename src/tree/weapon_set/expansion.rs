@@ -90,11 +90,30 @@ pub(super) fn enumerate_all_ws_expansion_bundles(
     occupied.extend(excluded_set0.iter().copied());
 
     let mut anchors: BTreeSet<u32> = BTreeSet::new();
+    let mut conn_set0: BTreeSet<u32> = BTreeSet::new();
+    let mut seed_q: VecDeque<u32> = main_roots.iter().copied().collect();
+    while let Some(u) = seed_q.pop_front() {
+        for &v in graph.neighbors(u) {
+            if set0_active.contains(&v) && conn_set0.insert(v) {
+                seed_q.push_back(v);
+            }
+        }
+    }
     anchors.extend(main_roots.iter().copied());
-    anchors.extend(set0_active.iter().copied());
-    anchors.extend(target_ws_set.iter().copied());
+    anchors.extend(conn_set0.iter().copied());
+    let mut ws_q: VecDeque<u32> = anchors.iter().copied().collect();
+    while let Some(u) = ws_q.pop_front() {
+        for &v in graph.neighbors(u) {
+            if target_ws_set.contains(&v) && anchors.insert(v) {
+                ws_q.push_back(v);
+            }
+        }
+    }
 
-    let mut available_for_constraints: BTreeSet<u32> = anchors.clone();
+    let mut available_for_constraints: BTreeSet<u32> = BTreeSet::new();
+    available_for_constraints.extend(main_roots.iter().copied());
+    available_for_constraints.extend(set0_active.iter().copied());
+    available_for_constraints.extend(target_ws_set.iter().copied());
     for &nid in &spec.tree.nodes {
         if graph.node(nid).is_some_and(|n| n.ascendancy_id.is_some()) {
             available_for_constraints.insert(nid);
