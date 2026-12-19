@@ -55,6 +55,7 @@ impl Commands {
             Self::Eval(_) => "eval",
             Self::Regress(_) => "regress",
             Self::Ingest(_) => "ingest",
+            Self::ExtractAssets(_) => "extract-assets",
             Self::Query(_) => "query",
             Self::Node(_) => "node",
             Self::CheckTree(_) => "check-tree",
@@ -91,6 +92,8 @@ pub enum Commands {
     Regress(regress::RegressArgs),
     /// Dump PoB2 gamedata + skilltree export + overlay into data/poe2.db (SQLite + FTS5)
     Ingest(ingest::IngestArgs),
+    /// Extract PoE 2 v1.0 2D item, unique, skill, support, and rune icons from local Steam/client Bundles2 into data/game-assets/
+    ExtractAssets(ingest::ExtractAssetsArgs),
     /// Search the local SQLite + FTS5 mechanics index (gems, supports, uniques, bases, mods, passives, ascendancies)
     Query(query::QueryArgs),
     /// Inspect a passive node by numeric ID or name with optional class overridePairs, neighbors, unlock constraints, anoint recipe, and coverage
@@ -148,6 +151,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Eval(args) => eval::run(&paths, args, cli.json),
         Commands::Regress(args) => regress::run(&paths, args, cli.json),
         Commands::Ingest(args) => ingest::run(&paths, args, cli.json),
+        Commands::ExtractAssets(args) => ingest::run_extract_assets(&paths, args, cli.json),
         Commands::Query(args) => query::run_query(&paths, args, cli.json),
         Commands::Node(args) => query::run_node(&paths, args, cli.json),
         Commands::CheckTree(args) => tree::run_check_tree(&paths, args, cli.json),

@@ -33,6 +33,10 @@ pub struct SkillRoadmapStep {
     pub live_done: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gem_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supports: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

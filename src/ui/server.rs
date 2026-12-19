@@ -15,7 +15,9 @@ use tokio::net::TcpListener;
 #[path = "http_cache.rs"]
 pub(crate) mod http_cache;
 
-use self::http_cache::{gzip_response_middleware, serve_tree_asset, serve_web_static};
+use self::http_cache::{
+    TreeAssetsState, gzip_response_middleware, serve_game_asset, serve_tree_asset, serve_web_static,
+};
 use super::api::{
     AppState, get_characters, get_health, get_overview, get_search, get_synergy, get_tree_geometry,
     patch_character, post_active_character, post_character, post_death_log, post_eval_preview,
@@ -98,6 +100,12 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
     let tree_assets_router = Router::new()
         .fallback(get(serve_tree_asset))
         .with_state(Arc::clone(&state.tree_assets));
+    let game_assets_state = Arc::new(TreeAssetsState::new(
+        crate::ingest::default_game_assets_dir(&state.paths),
+    ));
+    let game_assets_router = Router::new()
+        .fallback(get(serve_game_asset))
+        .with_state(game_assets_state);
     let static_router = Router::new()
         .fallback(get(serve_web_static))
         .with_state(Arc::new(web_dir));
@@ -105,6 +113,7 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
     Router::new()
         .nest("/api", api_router)
         .nest("/tree-assets", tree_assets_router)
+        .nest("/game-assets", game_assets_router)
         .fallback_service(static_router)
         .layer(middleware::from_fn(gzip_response_middleware))
         .layer(middleware::from_fn_with_state(

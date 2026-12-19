@@ -51,6 +51,25 @@ import {
 
 import { ApiError, createApiClient, detectBootstrapMode } from './api.js';
 import {
+  loadGameAssets,
+  resolveEntityIcon,
+  resolveItemArt,
+  resolveRuneIcon,
+  resolveSkillIcon,
+  resolveSupportArt,
+  setGameAssetsForTest,
+} from './game_assets.js';
+import {
+  isTwoHandBlockingOffhand,
+  renderGearCardsHtml,
+  renderGearPaperdollHtml,
+} from './panels/gear_paperdoll.js';
+import {
+  extractSlotRunesMap,
+  parseDetailedPoeItem,
+  renderPoeItemTooltipHtml,
+} from './panels/item_tooltip.js';
+import {
   CLIENT_LOG_ENDPOINT,
   createClientLogger,
   installGlobalClientLogger,
@@ -1865,4 +1884,87 @@ test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, c
   exp.setMilestone('act1');
   assert.ok(expBox.innerHTML.includes('Filter to <strong>Act 1</strong>'));
   assert.ok(expBox.innerHTML.includes('Supports ≤ T1'));
+});
+
+test('Game assets resolver, PoE 2 tooltips, rune sockets, and Mobalytics paper-doll layout', async () => {
+  await loadGameAssets({
+    mode: 'offline',
+    bootstrap: {
+      game_assets: {
+        manifest: {
+          version: 1,
+          bases: {
+            'recurve bow': { icon: 'icons/bow.webp', w: 2, h: 4 },
+            'sacral quiver': { icon: 'icons/quiver.webp', w: 2, h: 3 },
+            'gothic quarterstaff': { icon: 'icons/staff.webp', w: 2, h: 4 },
+          },
+          uniques: {
+            "death's harp": { icon: 'icons/harp.webp', w: 2, h: 4 },
+          },
+          skills: {
+            'poisonburst arrow': 'icons/pba.webp',
+            'metadata/items/gems/skillgempoisonburstarrow': 'icons/pba.webp',
+          },
+          supports: {
+            'rapid attacks i': { icon: 'icons/rapid.webp', lineage: false },
+            'atalui\'s bloodletting': { icon: 'icons/blood.webp', lineage: true },
+          },
+          runes: {
+            'iron rune': 'icons/iron.webp',
+          },
+        },
+        images: {
+          'icons/bow.webp': 'data:image/webp;base64,BOW',
+          'icons/quiver.webp': 'data:image/webp;base64,QUIVER',
+          'icons/staff.webp': 'data:image/webp;base64,STAFF',
+          'icons/harp.webp': 'data:image/webp;base64,HARP',
+          'icons/pba.webp': 'data:image/webp;base64,PBA',
+          'icons/rapid.webp': 'data:image/webp;base64,RAPID',
+          'icons/blood.webp': 'data:image/webp;base64,BLOOD',
+          'icons/iron.webp': 'data:image/webp;base64,IRON',
+        },
+      },
+    },
+  });
+
+  assert.equal(resolveItemArt({ title: "Death's Harp", baseName: 'Dualstring Bow', rarity: 'Unique' })?.url, 'data:image/webp;base64,HARP');
+  assert.equal(resolveItemArt({ baseName: 'Serrated Recurve Bow of the Fox', rarity: 'Magic' })?.url, 'data:image/webp;base64,BOW');
+  assert.equal(resolveSkillIcon({ id: 'Metadata/Items/Gem/SkillGemPoisonBurstArrow', name_spec: 'Poison Burst Arrow' }), 'data:image/webp;base64,PBA');
+  assert.deepEqual(resolveSupportArt('Rapid Attacks II'), { url: 'data:image/webp;base64,RAPID', lineage: false });
+  assert.deepEqual(resolveSupportArt("Atalui's Bloodletting"), { url: 'data:image/webp;base64,BLOOD', lineage: true });
+  assert.equal(resolveRuneIcon('Iron Rune'), 'data:image/webp;base64,IRON');
+  assert.equal(resolveEntityIcon({ kind: 'unique', name: "Death's Harp" })?.frame, 'unique');
+
+  const runeMap = extractSlotRunesMap({ 'Weapon 1 Rune 2': 'Storm Rune', 'Weapon 1 Rune 1': 'Iron Rune' });
+  assert.deepEqual(runeMap.get('weapon 1'), ['Iron Rune', 'Storm Rune']);
+
+  const bowRaw = 'Item Class: Bows\nRarity: Magic\nRecurve Bow\nSockets: S S\nItem Level: 16\n45% increased Physical Damage\n';
+  const staffRaw = 'Item Class: Quarterstaves\nRarity: Rare\nDoom Spire\nGothic Quarterstaff\nSockets: S S\n';
+  assert.equal(isTwoHandBlockingOffhand(bowRaw), false);
+  assert.equal(isTwoHandBlockingOffhand(staffRaw), true);
+
+  const detailed = parseDetailedPoeItem(bowRaw, ['Iron Rune']);
+  assert.equal(detailed.socketCount, 2);
+  assert.equal(detailed.itemLevel, '16');
+  const tipHtml = renderPoeItemTooltipHtml({ raw: bowRaw }, { slotLabel: 'Weapon 1', slotRunes: ['Iron Rune'] });
+  assert.ok(tipHtml.includes('poe-item-tooltip rarity-magic'));
+  assert.ok(tipHtml.includes('data:image/webp;base64,IRON'));
+
+  const paperdollHtml = renderGearPaperdollHtml(
+    [{ key: 'w1', slot: 'Weapon 1', raw: staffRaw }],
+    { instanceId: 9, runesBySlotRaw: { 'Weapon 1 Rune 1': 'Iron Rune' } }
+  );
+  assert.ok(paperdollHtml.includes('pd-ghost-img'));
+  assert.ok(paperdollHtml.includes('pd-rune-socket is-filled'));
+  assert.ok(paperdollHtml.includes('pd-rune-socket is-empty'));
+  assert.ok(paperdollHtml.includes('popover="hint"'));
+
+  const cardsHtml = renderGearCardsHtml(
+    [{ key: 'w1', slot: 'Weapon 1', raw: bowRaw }],
+    { runesBySlotRaw: { 'Weapon 1 Rune 1': 'Iron Rune' }, extractLines: extractGearCardModLines }
+  );
+  assert.ok(cardsHtml.includes('data:image/webp;base64,BOW'));
+  assert.ok(cardsHtml.includes('gear-rune-chip'));
+
+  setGameAssetsForTest(null, 'live');
 });

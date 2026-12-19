@@ -10,12 +10,14 @@ use crate::character::{CharacterSummary, get_active_character, list_characters, 
 use crate::config::WorkspacePaths;
 
 use super::api::{AppState, OverviewResponse, compute_overview_sync};
+use super::game_assets_offline::{OfflineGameAssets, load_offline_game_assets};
 use super::geometry::TreeGeometryResponse;
 use super::tree_assets::{OfflineTreeAssets, load_offline_tree_assets};
 
 const MODULE_ORDER: &[&str] = &[
     "milestones.js",
     "core.js",
+    "game_assets.js",
     "client_log.js",
     "api.js",
     "companion_api.js",
@@ -28,7 +30,10 @@ const MODULE_ORDER: &[&str] = &[
     "panels/act_bar.js",
     "panels/header.js",
     "panels/stats.js",
+    "panels/item_tooltip.js",
+    "panels/gear_paperdoll.js",
     "panels/skill_roadmap.js",
+    "panels/skills_gear_reports.js",
     "panels/skills_gear.js",
     "panels/copilot.js",
     "panels/explorer.js",
@@ -49,6 +54,8 @@ pub struct OfflineBootstrapPayload {
     pub overviews_by_milestone: BTreeMap<String, BTreeMap<String, OverviewResponse>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_assets: Option<OfflineTreeAssets>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_assets: Option<OfflineGameAssets>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -321,6 +328,7 @@ pub fn export_standalone_html(
 
     let class_names: Vec<&str> = characters.iter().map(|c| c.class.as_str()).collect();
     let tree_assets = load_offline_tree_assets(&state.paths, &class_names)?;
+    let game_assets = load_offline_game_assets(&state.paths, &overviews, &overviews_by_milestone)?;
 
     let bootstrap = OfflineBootstrapPayload {
         offline: true,
@@ -332,6 +340,7 @@ pub fn export_standalone_html(
         overviews,
         overviews_by_milestone,
         tree_assets,
+        game_assets,
     };
 
     let html = render_standalone_html(&state.paths, &bootstrap)?;

@@ -5,7 +5,70 @@ use anyhow::Result;
 use clap::Args;
 
 use crate::config::WorkspacePaths;
-use crate::ingest::{IngestOptions, IngestReport, run_ingest};
+use crate::ingest::{
+    ExtractAssetsOptions, ExtractAssetsReport, IngestOptions, IngestReport, extract_game_assets,
+    run_ingest,
+};
+
+#[derive(Debug, Args)]
+pub struct ExtractAssetsArgs {
+    /// Override local Path of Exile 2 installation directory (auto-discovered from Steam if omitted)
+    #[arg(long = "game-dir")]
+    pub game_dir: Option<PathBuf>,
+
+    /// Override output directory for extracted WebP icons and manifest (defaults to data/game-assets)
+    #[arg(long = "out-dir")]
+    pub out_dir: Option<PathBuf>,
+
+    /// Re-decode existing WebP icons even when already cached on disk
+    #[arg(long)]
+    pub force: bool,
+}
+
+pub fn run_extract_assets(
+    paths: &WorkspacePaths,
+    args: ExtractAssetsArgs,
+    json_output: bool,
+) -> Result<ExitCode> {
+    let report = extract_game_assets(
+        paths,
+        &ExtractAssetsOptions {
+            game_dir: args.game_dir,
+            out_dir: args.out_dir,
+            force: args.force,
+        },
+    )?;
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_extract_assets_pretty(&report);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_extract_assets_pretty(r: &ExtractAssetsReport) {
+    println!(
+        "poe2lab extract-assets: OK -> {} ({}ms)",
+        r.out_dir, r.elapsed_ms
+    );
+    println!(
+        "  source:   {} ({} bundle paths)",
+        r.source_dir, r.bundle_files_indexed
+    );
+    println!(
+        "  icons:    decoded={} reused={} missing={} failed={} ({:.1} MB written)",
+        r.icons_decoded,
+        r.icons_reused,
+        r.icons_missing,
+        r.icons_failed,
+        r.bytes_written as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  mappings: {} bases, {} uniques, {} skills, {} supports, {} runes",
+        r.bases_mapped, r.uniques_mapped, r.skills_mapped, r.supports_mapped, r.runes_mapped
+    );
+}
 
 #[derive(Debug, Args)]
 pub struct IngestArgs {

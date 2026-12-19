@@ -159,6 +159,8 @@ fn build_cut_step(ms_name: &str, g: &ResolvedGroup) -> (SkillRoadmapStep, LiveCh
         detail,
         live_done: false,
         group_index: g.group_index,
+        gem_id: Some(g.active_key.clone()),
+        supports: g.supports.iter().map(|s| s.name.clone()).collect(),
     };
     let check = LiveCheck::Cut {
         active_key: g.active_key.clone(),
@@ -226,6 +228,8 @@ pub(crate) fn build_roadmap_acts(
                         detail,
                         live_done: false,
                         group_index: g.group_index,
+                        gem_id: Some(g.active_key.clone()),
+                        supports: g.supports.iter().map(|s| s.name.clone()).collect(),
                     });
                     checks.push(LiveCheck::Cut {
                         active_key: g.active_key.clone(),
@@ -266,6 +270,8 @@ pub(crate) fn build_roadmap_acts(
                 ),
                 live_done: false,
                 group_index: rank_order.first().and_then(|r| r.group_index),
+                gem_id: rank_order.first().map(|r| r.gem_id.clone()),
+                supports: Vec::new(),
             });
             checks.push(LiveCheck::Rank {
                 top_gem_id: rank_order.first().map(|r| r.gem_id.clone()),
@@ -392,6 +398,8 @@ fn emit_group_diff_steps(
                 detail: format!("On {} (socket #{slot_num})", cur.active_name),
                 live_done: false,
                 group_index: cur.group_index,
+                gem_id: Some(sup.key.clone()),
+                supports: vec![old_sup.name.clone(), sup.name.clone()],
             });
             checks.push(LiveCheck::Support {
                 active_key: cur.active_key.clone(),
@@ -423,6 +431,8 @@ fn emit_group_diff_steps(
             detail: format!("Socket #{next_link} on {}", cur.active_name),
             live_done: false,
             group_index: cur.group_index,
+            gem_id: Some(sup.key.clone()),
+            supports: vec![sup.name.clone()],
         });
         checks.push(LiveCheck::Support {
             active_key: cur.active_key.clone(),

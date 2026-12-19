@@ -1,3 +1,9 @@
+pub mod bundles;
+mod bundles_codec;
+pub mod dat64;
+pub mod game_assets;
+mod game_assets_decode;
+mod game_assets_manifest;
 mod lua_dump;
 mod overlay;
 mod overlay_enrich;
@@ -31,6 +37,11 @@ use skilltree_schema::SkilltreeExport;
 use tables::TableInserter;
 use types::IngestTally;
 
+pub use game_assets::{
+    ExtractAssetsOptions, ExtractAssetsReport, GAME_ASSETS_MANIFEST_VERSION, GameAssetsManifest,
+    ItemArtEntry, SupportArtEntry, default_game_assets_dir, extract_game_assets,
+    load_game_assets_manifest,
+};
 pub use overlay::{OverlayCoverageLine, OverlayEntity, OverlayFile};
 pub(crate) use overlay_enrich::{extract_overlay_unique_lines_from_raw, strip_leading_pob_tags};
 pub use types::{

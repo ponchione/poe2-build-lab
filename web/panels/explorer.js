@@ -1,8 +1,5 @@
-/**
- * Mechanics & Synergy Explorer Panel wrapping `GET /api/search` and `GET /api/synergy`.
- */
-
 import { cleanStatText, escapeHtml, formatVerdictBadge, resolveRovingIndex } from '../core.js';
+import { onGameAssetsReady, resolveEntityIcon } from '../game_assets.js';
 import { MILESTONE_LABELS, formatMilestoneFilterSummary, normalizeMilestone } from '../milestones.js';
 
 const ENTITY_KINDS = ['', 'gem', 'support', 'unique', 'passive', 'ascendancy', 'mod', 'base'];
@@ -33,6 +30,16 @@ export function mountExplorerPanel(container, {
   let filterByAct = true;
   let querySeq = 0;
 
+  onGameAssetsReady(() => {
+    if (searchResp || synergyResp) render();
+  });
+
+  function renderEntityIconBadge(entity) {
+    const icon = resolveEntityIcon(entity);
+    if (!icon?.url) return '';
+    return `<span class="entity-icon-wrap frame-${escapeHtml(icon.frame)}" aria-hidden="true"><img class="entity-icon-img" src="${escapeHtml(icon.url)}" alt="" loading="lazy" decoding="async" /></span>`;
+  }
+
   function renderSearchResults() {
     if (loading && subTab === 'search') {
       return `<div class="panel-muted">Searching index for "${escapeHtml(searchQuery)}"...</div>`;
@@ -53,7 +60,8 @@ export function mountExplorerPanel(container, {
             return `
               <div class="entity-card">
                 <div class="entity-head">
-                  <div>
+                  <div class="inline-join">
+                    ${renderEntityIconBadge(hit)}
                     <span class="badge badge-neutral">${escapeHtml(hit.kind)}</span>
                     <strong>${escapeHtml(hit.name)}</strong>
                     ${hit.scope ? `<span class="muted">(${escapeHtml(hit.scope)})</span>` : ''}
@@ -110,13 +118,13 @@ export function mountExplorerPanel(container, {
                 <div class="synergy-pair-row">
                   <div class="pair-side">
                     <div class="pair-role">ENABLER · ${escapeHtml(en.kind || '')}</div>
-                    <strong>${escapeHtml(en.name || '')}</strong>
+                    <div class="inline-join">${renderEntityIconBadge(en)}<strong>${escapeHtml(en.name || '')}</strong></div>
                     ${(en.matched_lines || []).slice(0, 2).map((l) => `<div class="small-code muted">${escapeHtml(cleanStatText(l))}</div>`).join('')}
                   </div>
                   <div class="pair-arrow" aria-hidden="true">→</div>
                   <div class="pair-side">
                     <div class="pair-role">PAYOFF · ${escapeHtml(py.kind || '')}</div>
-                    <strong>${escapeHtml(py.name || '')}</strong>
+                    <div class="inline-join">${renderEntityIconBadge(py)}<strong>${escapeHtml(py.name || '')}</strong></div>
                     ${(py.matched_lines || []).slice(0, 2).map((l) => `<div class="small-code muted">${escapeHtml(cleanStatText(l))}</div>`).join('')}
                   </div>
                 </div>

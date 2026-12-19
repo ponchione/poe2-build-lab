@@ -3,7 +3,7 @@ SHELL := /usr/bin/env bash
 
 BASE ?= HEAD
 
-.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck tighten-ratchets strip-comments doctor regress ingest bump-upstream upgrade fmt ui play install-desktop-shortcut watch
+.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck tighten-ratchets strip-comments doctor regress ingest extract-assets bump-upstream upgrade fmt ui play install-desktop-shortcut watch
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -43,6 +43,9 @@ regress: ## Run PoB2 regression parity suite against pinned baselines
 
 ingest: ## Rebuild data/poe2.db from pinned vendor/ and overlays/patch_1_0.toml
 	@cargo run --quiet -- ingest --json
+
+extract-assets: ## Extract PoE 2 v1.0 item/gem/rune icons from local Steam install into data/game-assets/
+	@cargo run --quiet -- extract-assets
 
 bump-upstream: ## Qualify latest PoB2 dev and skilltree in an isolated worktree before bumping vendor.lock
 	@scripts/bump-upstream.sh

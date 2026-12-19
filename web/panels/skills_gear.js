@@ -1,21 +1,27 @@
-import {
-  escapeHtml,
-  formatCompactNumber,
-  formatSignedDelta,
-  formatVerdictBadge,
-  parseRawItemHeader,
-} from '../core.js';
+import { escapeHtml, parseRawItemHeader } from '../core.js';
+import { onGameAssetsReady } from '../game_assets.js';
 import {
   MILESTONE_LABELS,
   formatMilestoneSourceBadge,
-  getMilestoneMeta,
 } from '../milestones.js';
+import {
+  loadSavedGearViewMode,
+  renderGearCardsHtml,
+  renderGearPaperdollHtml,
+  saveGearViewMode,
+} from './gear_paperdoll.js';
+import { wirePaperdollTooltips } from './item_tooltip.js';
 import {
   loadSavedRoadmapChecks,
   renderSkillRoadmapHtml,
   resolveSkillRoadmap,
   saveRoadmapChecks,
 } from './skill_roadmap.js';
+import {
+  renderItemEvalResultHtml,
+  renderSensitivityReportHtml,
+  renderSupportReportHtml,
+} from './skills_gear_reports.js';
 
 let skillsPanelInstanceSeq = 0;
 
@@ -85,132 +91,12 @@ export function mountSkillsGearPanel(container, {
   let hideCheckedSteps = false;
   let showAllRoadmapActs = false;
   let roadmapOverrides = {};
+  let gearViewMode = loadSavedGearViewMode();
+  let gearWeaponSet = 1;
 
-  function renderItemEvalResult() {
-    if (!itemEvalResult) return '';
-    const verdict = itemEvalResult.verdict || (itemEvalResult.has_unparsed_lines ? 'warning' : 'sidegrade');
-    const report = itemEvalResult.report || itemEvalResult;
-    const badge = formatVerdictBadge(verdict);
-    const sets = report.weapon_sets || [];
-    const unparsed = report.unparsed_lines || [];
-    const altSlots = report.alternate_slot_comparisons || [];
-
-    return `
-      <div class="subcard eval-result-card">
-        <div class="card-header-row">
-          <div>
-            <strong>${escapeHtml(report.item_name || 'Evaluated Item')}</strong>
-            <span class="muted">→ ${escapeHtml(report.resolved_slot || 'Unknown Slot')}</span>
-            ${report.replaced_item ? `<span class="muted">(vs ${escapeHtml(report.replaced_item)})</span>` : ''}
-          </div>
-          <span class="badge badge-${badge.tone}">${badge.text}</span>
-        </div>
-        ${sets
-          .map(
-            (ws) => `
-          <div class="ws-delta-row mono">
-            <span class="badge badge-neutral">WS ${ws.weapon_set}</span>
-            <span>DPS: <strong class="${(ws.dps?.full_dps?.delta || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${formatSignedDelta(ws.dps?.full_dps?.delta, ws.dps?.full_dps?.pct)}</strong></span>
-            <span>EHP: <strong class="${(ws.max_hits?.total_ehp?.delta || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${formatSignedDelta(ws.max_hits?.total_ehp?.delta, ws.max_hits?.total_ehp?.pct)}</strong></span>
-            <span>Phys: <strong>${formatSignedDelta(ws.max_hits?.physical?.delta)}</strong></span>
-            <span>Res F/C/L/Ch: <strong>${formatSignedDelta(ws.resists?.fire?.delta)}/${formatSignedDelta(ws.resists?.cold?.delta)}/${formatSignedDelta(ws.resists?.lightning?.delta)}/${formatSignedDelta(ws.resists?.chaos?.delta)}</strong></span>
-            <span>Spirit: <strong>${formatSignedDelta(ws.spirit?.spirit_unreserved?.delta)}</strong></span>
-            ${ws.attributes && !ws.attributes.requirements_met_after ? `<span class="badge badge-bad">Attr Deficit: ${escapeHtml((ws.attributes.deficits_after || []).join(', '))}</span>` : ''}
-          </div>
-        `
-          )
-          .join('')}
-        ${altSlots.length ? `<div class="muted small-code">Alternate slots: ${altSlots.map((a) => `${escapeHtml(a.slot)} (DPS ${formatSignedDelta(a.dps_delta_pct, null, '%')})`).join(' · ')}</div>` : ''}
-        ${(report.warnings || []).map((w) => `<div class="alert alert-warn">${escapeHtml(w)}</div>`).join('')}
-        ${unparsed.length ? `<div class="alert alert-warn"><strong>Unparsed lines (${unparsed.length}):</strong><ul>${unparsed.map((u) => `<li><code>${escapeHtml(u)}</code></li>`).join('')}</ul></div>` : ''}
-      </div>
-    `;
-  }
-
-  function renderSupportReport() {
-    if (!supportReport) return '';
-    const rows = supportReport.rankings || [];
-    const ms = supportReport.milestone || currentOverview?.milestone || 'endgame';
-    const meta = getMilestoneMeta(ms);
-    const tierBadge = meta.allowLineage ? 'All Tiers' : `Supports ≤ T${meta.maxSupportTier}`;
-    return `
-      <div class="card">
-        <div class="card-header-row">
-          <h3 class="subhead">Support Rankings · Group #${supportReport.group_index} (${escapeHtml(supportReport.group_label || 'Active')})</h3>
-          <span class="inline-join"><span class="badge badge-info">${escapeHtml(MILESTONE_LABELS[ms] || ms)} · ${tierBadge}</span><span class="muted mono">${supportReport.evaluated_count}/${supportReport.compatible_count}</span></span>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr><th scope="col">#</th><th scope="col">Support</th><th scope="col">Full DPS Δ</th><th scope="col">Spirit</th><th scope="col">Mana/s</th><th scope="col">Flags</th></tr>
-            </thead>
-            <tbody>
-              ${rows
-                .map((r) => {
-                  const cov = formatVerdictBadge(r.coverage_status || 'full');
-                  const d = r.full_dps || r.combined_dps || {};
-                  return `
-                    <tr>
-                      <td class="mono">${r.rank}</td>
-                      <td>
-                        <strong>${escapeHtml(r.name)}</strong>
-                        <span class="badge badge-${cov.tone}">${cov.text}</span>
-                      </td>
-                      <td class="mono ${(d.delta || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${formatSignedDelta(d.delta, d.pct)}</td>
-                      <td class="mono">${r.spirit_cost_delta > 0 ? `-${r.spirit_cost_delta}` : '0'}</td>
-                      <td class="mono">${formatSignedDelta(r.mana_per_second_cost?.delta)}</td>
-                      <td>
-                        ${r.conditional_padding ? `<span class="badge badge-warn" title="${escapeHtml((r.conditional_lines || []).join('; '))}">CONDITIONAL</span>` : ''}
-                        ${!r.attributes_met_after ? `<span class="badge badge-bad">ATTR</span>` : ''}
-                        ${!r.spirit_non_negative_after ? `<span class="badge badge-bad">SPIRIT</span>` : ''}
-                      </td>
-                    </tr>
-                  `;
-                })
-                .join('')}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `;
-  }
-
-  function renderSensitivityReport() {
-    if (!sensitivityReport) return '';
-    const probes = sensitivityReport.probes || [];
-    const ms = sensitivityReport.milestone || currentOverview?.milestone || 'endgame';
-    return `
-      <div class="subcard">
-        <div class="card-header-row">
-          <h3 class="subhead">Affix Sensitivity (WS ${sensitivityReport.weapon_set} · ${escapeHtml(MILESTONE_LABELS[ms] || ms)})</h3>
-          <span class="muted mono">Base DPS ${formatCompactNumber(sensitivityReport.baseline_full_dps)} · EHP ${formatCompactNumber(sensitivityReport.baseline_total_ehp)}</span>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr><th scope="col">#</th><th scope="col">Probe Affix</th><th scope="col">Axis</th><th scope="col">DPS Δ%</th><th scope="col">EHP Δ%</th><th scope="col">Phys Max Δ%</th></tr>
-            </thead>
-            <tbody>
-              ${probes
-                .map(
-                  (p) => `
-                <tr>
-                  <td class="mono">${p.rank}</td>
-                  <td><strong>${escapeHtml(p.label)}</strong><div class="muted small-code">${escapeHtml(p.mod_line)}</div></td>
-                  <td><span class="badge badge-neutral">${escapeHtml(p.category)}</span></td>
-                  <td class="mono ${(p.dps_gain_pct || 0) > 0 ? 'tone-good' : ''}">${Number(p.dps_gain_pct || 0).toFixed(2)}%</td>
-                  <td class="mono ${(p.ehp_gain_pct || 0) > 0 ? 'tone-good' : ''}">${Number(p.ehp_gain_pct || 0).toFixed(2)}%</td>
-                  <td class="mono">${Number(p.phys_max_hit_gain_pct || 0).toFixed(2)}%</td>
-                </tr>
-              `
-                )
-                .join('')}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `;
-  }
+  onGameAssetsReady(() => {
+    if (currentOverview) render();
+  });
 
   function render() {
     if (!currentOverview) {
@@ -234,40 +120,44 @@ export function mountSkillsGearPanel(container, {
       (currentOverview.audit?.pass1_coverage?.item_issues || []).map((x) => String(x.slot || x.name || ''))
     );
 
+    const hasWs2 = items.some((it) => /swap$/i.test(String(it.slot || '')));
+    const hasWs3 = items.some((it) => /set 3$/i.test(String(it.slot || '')));
+    if ((gearWeaponSet === 2 && !hasWs2) || (gearWeaponSet === 3 && !hasWs3)) {
+      gearWeaponSet = 1;
+    }
+
     const gearHtml = items.length
-      ? `<div class="gear-grid">
-          ${items
-            .map((it) => {
-              const parsed = parseRawItemHeader(it.raw || '');
-              const rarityClass = `rarity-${parsed.rarity.toLowerCase()}`;
-              const bodyLines = extractGearCardModLines(it.raw || '', parsed, 6);
-              const jewelNodeId = !it.slot ? jewelsByKey.get(String(it.key || '')) : null;
-              const slotLabel = it.slot || (jewelNodeId != null ? `Jewel #${jewelNodeId}` : it.key);
-              const slotRunes = it.slot && Array.isArray(runesBySlot[it.slot]) ? runesBySlot[it.slot] : [];
-              const hasCovIssue = itemIssuesBySlot.has(String(it.slot || '')) || itemIssuesBySlot.has(parsed.title || parsed.baseName);
-              return `
-                <div class="gear-card ${rarityClass} ${it.active === false ? 'disabled' : ''}">
-                  <div class="gear-card-head">
-                    <span class="gear-slot">${escapeHtml(slotLabel)}</span>
-                    <span class="inline-join">
-                      ${it.build_enabler ? `<span class="badge badge-gold">Enabler</span>` : ''}
-                      ${it.active === false ? `<span class="badge badge-neutral">Inactive</span>` : ''}
-                      ${hasCovIssue ? `<span class="badge badge-warn">Partial PoB2</span>` : ''}
-                      <span class="badge badge-neutral">${escapeHtml(parsed.rarity)}</span>
-                    </span>
-                  </div>
-                  <div class="gear-name">${escapeHtml(parsed.title || parsed.baseName)}</div>
-                  ${parsed.title ? `<div class="gear-base">${escapeHtml(parsed.baseName)}</div>` : ''}
-                  ${slotRunes.length ? `<div class="small-code muted">Runes: ${slotRunes.map(escapeHtml).join(', ')}</div>` : ''}
-                  <ul class="gear-mods">
-                    ${bodyLines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}
-                  </ul>
-                </div>
-              `;
-            })
-            .join('')}
-        </div>`
+      ? gearViewMode === 'cards'
+        ? renderGearCardsHtml(items, {
+            runesBySlotRaw: runesBySlot,
+            jewelsByKey,
+            itemIssuesBySlot,
+            extractLines: extractGearCardModLines,
+          })
+        : renderGearPaperdollHtml(items, {
+            instanceId,
+            weaponSet: gearWeaponSet,
+            runesBySlotRaw: runesBySlot,
+            jewelsByKey,
+            itemIssuesBySlot,
+          })
       : `<div class="panel-muted">No equipped items in spec (evaluated against starter-gear templates).</div>`;
+
+    const wsToggleHtml =
+      gearViewMode === 'paperdoll' && (hasWs2 || hasWs3)
+        ? `<div class="segmented" role="group" aria-label="Weapon set">
+            <button type="button" class="seg-btn ${gearWeaponSet === 1 ? 'active' : ''}" data-gear-ws="1" aria-pressed="${gearWeaponSet === 1}">WS I</button>
+            ${hasWs2 ? `<button type="button" class="seg-btn ${gearWeaponSet === 2 ? 'active' : ''}" data-gear-ws="2" aria-pressed="${gearWeaponSet === 2}">WS II</button>` : ''}
+            ${hasWs3 ? `<button type="button" class="seg-btn ${gearWeaponSet === 3 ? 'active' : ''}" data-gear-ws="3" aria-pressed="${gearWeaponSet === 3}">WS III</button>` : ''}
+          </div>`
+        : '';
+
+    const viewToggleHtml = items.length
+      ? `<div class="segmented" role="group" aria-label="Gear view mode">
+          <button type="button" class="seg-btn ${gearViewMode === 'paperdoll' ? 'active' : ''}" data-gear-view="paperdoll" aria-pressed="${gearViewMode === 'paperdoll'}">Paper Doll</button>
+          <button type="button" class="seg-btn ${gearViewMode === 'cards' ? 'active' : ''}" data-gear-view="cards" aria-pressed="${gearViewMode === 'cards'}">Cards</button>
+        </div>`
+      : '';
 
     const slotOptions = [
       'Weapon 1', 'Weapon 2', 'Weapon 1 Swap', 'Weapon 2 Swap', 'Weapon 1 Set 3', 'Weapon 2 Set 3',
@@ -291,7 +181,7 @@ export function mountSkillsGearPanel(container, {
           showAllActs: showAllRoadmapActs, activeMilestone: activeMs, specSkills: currentOverview.spec?.skills,
           selectedGroupIndex, isOffline, loadingAction, supportsHas,
         })}
-        ${renderSupportReport()}
+        ${renderSupportReportHtml(supportReport, currentOverview)}
 
         <details class="card drawer-card" data-item-tester-drawer${drawerOpen ? ' open' : ''}>
           <summary class="drawer-summary">
@@ -314,22 +204,49 @@ export function mountSkillsGearPanel(container, {
                 </button>
               </div>
             </form>
-            ${renderItemEvalResult()}
+            ${renderItemEvalResultHtml(itemEvalResult, { itemDraftText, itemDraftSlot })}
           </div>
         </details>
 
         <div class="card">
-          <div class="card-header-row">
+          <div class="card-header-row gear-head-row">
             <div class="inline-join"><h2 class="card-title">Equipped Gear (${items.length})</h2><span class="badge badge-${srcBadge.tone}">${escapeHtml(msLabel)} · ${escapeHtml(srcBadge.label)}</span></div>
-            <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${loadingAction === 'sensitivity' ? 'disabled' : ''}>
-              ${loadingAction === 'sensitivity' ? 'Probing...' : 'Affix Sensitivity'}
-            </button>
+            <div class="inline-join">
+              ${wsToggleHtml}
+              ${viewToggleHtml}
+              <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${loadingAction === 'sensitivity' ? 'disabled' : ''}>
+                ${loadingAction === 'sensitivity' ? 'Probing...' : 'Affix Sensitivity'}
+              </button>
+            </div>
           </div>
-          ${renderSensitivityReport()}
+          ${renderSensitivityReportHtml(sensitivityReport, currentOverview)}
           ${gearHtml}
         </div>
       </div>
     `;
+
+    if (gearViewMode === 'paperdoll') {
+      wirePaperdollTooltips(container);
+    }
+
+    container.querySelectorAll('[data-gear-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.gearView === 'cards' ? 'cards' : 'paperdoll';
+        if (next === gearViewMode) return;
+        gearViewMode = next;
+        saveGearViewMode(next);
+        render();
+      });
+    });
+
+    container.querySelectorAll('[data-gear-ws]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = Number(btn.dataset.gearWs || 1);
+        if (next === gearWeaponSet) return;
+        gearWeaponSet = next;
+        render();
+      });
+    });
 
     const drawerEl = container.querySelector('[data-item-tester-drawer]');
     drawerEl?.addEventListener('toggle', () => { itemTesterOpen = drawerEl.open; });

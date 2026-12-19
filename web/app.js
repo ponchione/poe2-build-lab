@@ -1,10 +1,7 @@
-/**
- * Main entry point for poe2-build-lab Interactive Skill Tree & Workbench UI.
- */
-
 import { createApiClient, detectBootstrapMode } from './api.js';
 import { createClientLogger, installGlobalClientLogger, setActiveClientLogger } from './client_log.js';
 import { escapeHtml, resolveRovingIndex } from './core.js';
+import { loadGameAssets } from './game_assets.js';
 import { MILESTONE_LABELS, readSavedActSplit, writeSavedActSplit } from './milestones.js';
 import { wireCompanionWorkbench } from './panels/companion_bar.js';
 import { mountCopilotPanel } from './panels/copilot.js';
@@ -28,6 +25,7 @@ export async function bootstrapApp() {
   if (appRoot) appRoot.dataset.booting = '1';
 
   const { mode, bootstrap } = detectBootstrapMode(window);
+  loadGameAssets({ mode, bootstrap });
   const clientLogger = setActiveClientLogger(createClientLogger({ mode }));
   installGlobalClientLogger(clientLogger);
   const api = createApiClient({ mode, bootstrap });
@@ -195,6 +193,7 @@ export async function bootstrapApp() {
 
   const headerPanel = mountHeaderPanel(headerMount, {
     mode,
+    bootstrap,
     onSwitchCharacter: async (slug) => {
       if (!slug || slug === appState.activeSlug) return;
       if (!api.isOffline) await api.setActiveCharacter(slug);

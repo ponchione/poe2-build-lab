@@ -6,6 +6,7 @@ pub mod companion_routes;
 pub mod companion_runtime;
 pub mod diagnostics;
 pub mod export_html;
+pub mod game_assets_offline;
 pub mod geometry;
 pub mod open_browser;
 pub mod server;

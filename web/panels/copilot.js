@@ -1,14 +1,7 @@
-import {
-  escapeHtml,
-  formatSignedDelta,
-  formatVerdictBadge,
-  isInfiniteValue,
-} from '../core.js';
-import {
-  MILESTONE_LABELS,
-  MILESTONE_SHORT_LABELS,
-  filterRecordsByMilestone,
-} from '../milestones.js';
+import { escapeHtml, formatSignedDelta, formatVerdictBadge, isInfiniteValue } from '../core.js';
+import { onGameAssetsReady, renderItemThumbHtml } from '../game_assets.js';
+import { MILESTONE_LABELS, MILESTONE_SHORT_LABELS, filterRecordsByMilestone } from '../milestones.js';
+import { slotToSilhouetteKind } from './gear_paperdoll.js';
 
 const DAMAGE_TYPES = ['physical', 'fire', 'cold', 'lightning', 'chaos', 'elemental', 'bleed', 'poison', 'ignite', 'freeze', 'shock', 'electrocute', 'stun', 'mixed', 'unknown'];
 
@@ -85,6 +78,10 @@ export function mountCopilotPanel(container, {
   let tagError = null;
   let showAllLoot = false;
   let showAllDeaths = false;
+
+  onGameAssetsReady(() => {
+    if (currentOverview) render();
+  });
 
   function captureFormDraft() {
     const form = container?.querySelector?.('[data-death-form]');
@@ -221,14 +218,17 @@ export function mountCopilotPanel(container, {
                   const unparsedCount = (ev.unparsed_lines || []).length;
                   const warnings = ev.report?.warnings || [];
                   const msPill = ev.milestone ? ` <span class="badge badge-info">${escapeHtml(MILESTONE_SHORT_LABELS[ev.milestone] || ev.milestone)}</span>` : '';
+                  const thumb = renderItemThumbHtml({ title: ev.item_name, baseName: ev.base_type || ev.item_name, slotKind: slotToSilhouetteKind(ev.slot), size: 'xs' });
                   return `
                     <tr>
                       <td><span class="badge badge-${badge.tone}">${badge.text}</span></td>
                       <th scope="row">
-                        <strong>${escapeHtml(ev.item_name || ev.base_type || 'Item')}</strong>${msPill}
-                        ${ev.base_type && ev.item_name !== ev.base_type ? `<div class="muted small-code">${escapeHtml(ev.base_type)}</div>` : ''}
-                        ${unparsedCount > 0 ? `<div class="tone-warn small-code">${unparsedCount} unparsed ${unparsedCount === 1 ? 'line' : 'lines'}</div>` : ''}
-                        ${warnings.map((w) => `<div class="tone-warn small-code">${escapeHtml(w)}</div>`).join('')}
+                        <div class="loot-item-cell">${thumb}<div>
+                          <strong>${escapeHtml(ev.item_name || ev.base_type || 'Item')}</strong>${msPill}
+                          ${ev.base_type && ev.item_name !== ev.base_type ? `<div class="muted small-code">${escapeHtml(ev.base_type)}</div>` : ''}
+                          ${unparsedCount > 0 ? `<div class="tone-warn small-code">${unparsedCount} unparsed ${unparsedCount === 1 ? 'line' : 'lines'}</div>` : ''}
+                          ${warnings.map((w) => `<div class="tone-warn small-code">${escapeHtml(w)}</div>`).join('')}
+                        </div></div>
                       </th>
                       <td>${escapeHtml(ev.slot || '—')}</td>
                       <td class="mono ${(ev.dps_delta_pct || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${ev.dps_delta_pct != null ? `${ev.dps_delta_pct >= 0 ? '+' : ''}${Number(ev.dps_delta_pct).toFixed(1)}%` : '—'}</td>

@@ -1,10 +1,5 @@
-import {
-  CLASSES_1_0,
-  GUARDRAIL_PROFILES,
-  escapeHtml,
-  formatAscendancyName,
-  isPointerOutsideRect,
-} from '../core.js';
+import { CLASSES_1_0, GUARDRAIL_PROFILES, escapeHtml, formatAscendancyName, isPointerOutsideRect } from '../core.js';
+import { loadClassPortraitDataUrl } from '../game_assets.js';
 import { MILESTONES_ORDER, MILESTONE_LABELS } from '../milestones.js';
 import { mountActSplitBar } from './act_bar.js';
 
@@ -75,19 +70,10 @@ function attachModalBehavior(dialog) {
   }
 }
 
-export function mountHeaderPanel(container, {
-  mode = 'live',
-  onSwitchCharacter,
-  onCreateCharacter,
-  onChangeSpecSource,
-  onChangeMilestone,
-  onChangeGuardrail,
-  onExportBuild,
-  onChangeLayoutMode,
-  onUpdateInGameName,
-} = {}) {
+export function mountHeaderPanel(container, { mode = 'live', bootstrap = null, onSwitchCharacter, onCreateCharacter, onChangeSpecSource, onChangeMilestone, onChangeGuardrail, onExportBuild, onChangeLayoutMode, onUpdateInGameName } = {}) {
   const isOffline = mode === 'offline';
   let isSyncing = false;
+  let lastPortraitKey = '';
 
   container.innerHTML = `
     <header class="workbench-header">
@@ -98,7 +84,10 @@ export function mountHeaderPanel(container, {
       </div>
 
       <div class="header-controls">
-        <select class="select select-sm char-select" data-char-select aria-label="Active character profile" title="Active character profile"></select>
+        <div class="char-picker-cluster">
+          <span class="header-char-portrait hidden" data-char-portrait aria-hidden="true"></span>
+          <select class="select select-sm char-select" data-char-select aria-label="Active character profile" title="Active character profile"></select>
+        </div>
 
         <div class="segmented" role="group" aria-label="Spec source">
           <button type="button" class="seg-btn active" data-spec-btn="planned" title="Inspect planned build specification (spec.toml)">Planned</button>
@@ -183,17 +172,13 @@ export function mountHeaderPanel(container, {
   const modeBadge = container.querySelector('[data-mode-badge]');
   const headerStatus = container.querySelector('[data-header-status]');
   const healthRev = container.querySelector('[data-health-rev]');
+  const charPortrait = container.querySelector('[data-char-portrait]');
   const charSelect = container.querySelector('[data-char-select]');
   const btnNewChar = container.querySelector('[data-action="open-new-char"]');
   const specBtns = container.querySelectorAll('[data-spec-btn]');
   const layoutBtns = container.querySelectorAll('[data-layout-btn]');
   const actSplitSlot = container.querySelector('[data-act-split-slot]');
-  const actSplitBar = mountActSplitBar(actSplitSlot, {
-    mode,
-    onSelectMilestone: (ms) => {
-      if (!isSyncing && onChangeMilestone) onChangeMilestone(ms);
-    },
-  });
+  const actSplitBar = mountActSplitBar(actSplitSlot, { mode, onSelectMilestone: (ms) => { if (!isSyncing && onChangeMilestone) onChangeMilestone(ms); } });
   const guardrailSelect = container.querySelector('[data-guardrail-select]');
   const ignForm = container.querySelector('[data-ign-form]');
   const ignInput = container.querySelector('[data-ign-input]');
@@ -391,6 +376,24 @@ export function mountHeaderPanel(container, {
           if (activeSlug) charSelect.value = activeSlug;
         }
         if (ignInput) ignInput.value = activeChar?.in_game_name || '';
+        const portraitKey = activeChar?.class ? `${activeChar.class}|${activeChar.ascendancy || ''}` : '';
+        if (charPortrait && portraitKey !== lastPortraitKey) {
+          lastPortraitKey = portraitKey;
+          if (!portraitKey) {
+            charPortrait.classList.add('hidden');
+            charPortrait.innerHTML = '';
+          } else {
+            loadClassPortraitDataUrl(activeChar.class, activeChar.ascendancy || '', { mode, bootstrap }).then((url) => {
+              if (lastPortraitKey !== portraitKey) return;
+              if (url) {
+                charPortrait.innerHTML = `<img class="header-portrait-img" src="${escapeHtml(url)}" alt="" />`;
+                charPortrait.classList.remove('hidden');
+              } else {
+                charPortrait.classList.add('hidden');
+              }
+            });
+          }
+        }
         const hasLiveSpec = typeof activeChar?.has_live_spec === 'boolean' ? activeChar.has_live_spec : Boolean(hasLiveSnapshot);
         specBtns.forEach((btn) => {
           const isLiveBtn = btn.dataset.specBtn === 'live';

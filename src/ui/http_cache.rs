@@ -25,7 +25,7 @@ struct CachedTreeAsset {
 }
 
 pub(crate) struct TreeAssetsState {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     cache: RwLock<HashMap<String, CachedTreeAsset>>,
 }
 
@@ -230,6 +230,18 @@ pub(crate) async fn serve_tree_asset(
             .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
     res
+}
+
+pub(crate) async fn serve_game_asset(
+    State(assets): State<Arc<TreeAssetsState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if uri.path().ends_with(".json") {
+        let dir = Arc::new(assets.dir.clone());
+        return serve_web_static(State(dir), uri, headers).await;
+    }
+    serve_tree_asset(State(assets), uri, headers).await
 }
 
 pub(crate) async fn serve_web_static(

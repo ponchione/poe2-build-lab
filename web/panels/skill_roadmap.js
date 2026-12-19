@@ -1,4 +1,5 @@
 import { escapeHtml } from '../core.js';
+import { renderGemIconHtml } from '../game_assets.js';
 import { MILESTONE_LABELS, getMilestoneMeta } from '../milestones.js';
 
 const ROADMAP_STORAGE_PREFIX = 'poe2lab.roadmapChecks.';
@@ -30,11 +31,6 @@ function roadmapKindClass(kind) {
   if (k.includes('link')) return 'kind-link';
   if (k === 'rank') return 'kind-rank';
   return 'kind-skill';
-}
-
-function roadmapAttrDot(attr) {
-  const clean = attr === 'str' || attr === 'dex' || attr === 'int' ? attr : 'neutral';
-  return `<span class="gem-attr-dot attr-${clean}" aria-hidden="true"></span>`;
 }
 
 export function loadSavedRoadmapChecks(slug, storage = globalThis.window?.localStorage) {
@@ -148,7 +144,7 @@ export function resolveSkillRoadmap(overview) {
 function renderActiveActSkillsHtml(specSkills, msLabel) {
   const enabled = (Array.isArray(specSkills) ? specSkills : []).filter((g) => g && g.enabled !== false && Array.isArray(g.gems) && g.gems.length > 0);
   if (!enabled.length) return '';
-  const cards = enabled.map((grp, idx) => {
+  const cards = enabled.map((grp) => {
     const gems = grp.gems.filter((g) => g && g.enabled !== false);
     const mainIdx = Math.max(0, Number(grp.main_active_skill || 1) - 1);
     const active = gems[mainIdx] || gems[0];
@@ -157,20 +153,37 @@ function renderActiveActSkillsHtml(specSkills, msLabel) {
     const supports = gems.filter((g, gi) => gi !== mainIdx && roadmapIsSupport(g, gi, mainIdx));
     const sets = Array.isArray(grp.sets) && grp.sets.length ? grp.sets : [1];
     const wsTag = sets.length < 3 ? `WS ${sets.join('+')}` : '';
-    const supText = supports.length
-      ? supports.map((s) => `${roadmapShortName(s)}${s.level ? ` L${s.level}` : ''}`).join(' · ')
-      : 'Unlinked';
+    const activeIconHtml = renderGemIconHtml(active, { isSupport: false, size: 'lg' });
+    const supChainHtml = supports.length
+      ? `<div class="active-skill-chain">${supports
+          .map(
+            (s) => `
+          <span class="active-sup-chip" title="${escapeHtml(`${roadmapShortName(s)}${s.level ? ` L${s.level}` : ''}`)}">
+            ${renderGemIconHtml(s, { isSupport: true, size: 'xs' })}
+            <span class="active-sup-name">${escapeHtml(roadmapShortName(s))}${s.level ? ` <span class="muted mono">L${s.level}</span>` : ''}</span>
+          </span>
+        `
+          )
+          .join('')}</div>`
+      : `<div class="active-skill-links muted small-code">Unlinked</div>`;
     return `
       <div class="active-skill-row">
-        <div class="active-skill-head">
-          <strong>${escapeHtml(activeName)}</strong>
-          <span class="inline-join">
-            ${active.level ? `<span class="badge badge-neutral">L${active.level}</span>` : ''}
-            ${wsTag ? `<span class="muted small-code mono">${escapeHtml(wsTag)}</span>` : ''}
-            ${grp.full_dps ? `<span class="badge badge-gold">Main</span>` : ''}
-          </span>
+        <div class="active-skill-main">
+          <div class="active-skill-icon-wrap">
+            ${activeIconHtml}
+            ${active.level ? `<span class="gem-lv-pill mono">L${active.level}</span>` : ''}
+          </div>
+          <div class="active-skill-body">
+            <div class="active-skill-head">
+              <strong>${escapeHtml(activeName)}</strong>
+              <span class="inline-join">
+                ${wsTag ? `<span class="muted small-code mono">${escapeHtml(wsTag)}</span>` : ''}
+                ${grp.full_dps ? `<span class="badge badge-gold">Main</span>` : ''}
+              </span>
+            </div>
+            ${supChainHtml}
+          </div>
         </div>
-        <div class="active-skill-links muted small-code">${escapeHtml(supText)}</div>
       </div>
     `;
   }).filter(Boolean).join('');
@@ -181,6 +194,37 @@ function renderActiveActSkillsHtml(specSkills, msLabel) {
       <div class="active-skills-grid">${cards}</div>
     </div>
   `;
+}
+
+function renderStepIconHtml(step) {
+  const k = String(step?.kind || '').toLowerCase();
+  const isSupStep =
+    k.includes('link') ||
+    k === 'support' ||
+    (k === 'swap' && String(step?.id || '').includes(':sup-swap:'));
+  const targetName =
+    k === 'swap' && String(step?.main || '').includes('→')
+      ? String(step.main).split('→').pop().trim()
+      : k.includes('link') && String(step?.main || '').includes('+')
+        ? String(step.main).split('+').pop().trim()
+        : step?.main;
+  const gemObj = { id: step?.gem_id || '', name: targetName };
+  return renderGemIconHtml(gemObj, { isSupport: isSupStep, attr: step?.attr, size: 'sm' });
+}
+
+function renderStepDetailHtml(step, detailId) {
+  if (!step?.detail) return '';
+  const sups = Array.isArray(step.supports) ? step.supports : [];
+  if (sups.length && String(step.detail).startsWith('Link:')) {
+    const chips = sups
+      .map(
+        (name, idx) =>
+          `${idx > 0 ? '<span class="roadmap-arrow" aria-hidden="true">→</span>' : ''}<span class="roadmap-sup-pill">${renderGemIconHtml({ name }, { isSupport: true, size: 'xs' })}<span>${idx + 1}. ${escapeHtml(name)}</span></span>`
+      )
+      .join('');
+    return `<div id="${detailId}" class="roadmap-step-detail roadmap-sup-chain"><span class="muted">Link:</span>${chips}</div>`;
+  }
+  return `<div id="${detailId}" class="roadmap-step-detail">${escapeHtml(step.detail)}</div>`;
 }
 
 export function renderSkillRoadmapHtml(
@@ -230,11 +274,11 @@ export function renderSkillRoadmapHtml(
   const rankItemsHtml = [
     ...nonParked.map(
       (r, i) =>
-        `<span class="roadmap-order-item">${i > 0 ? '<span class="roadmap-arrow" aria-hidden="true">→</span>' : ''}${roadmapAttrDot(r.attr)}<strong>${i + 1}. ${escapeHtml(r.name)}</strong></span>`
+        `<span class="roadmap-order-item">${i > 0 ? '<span class="roadmap-arrow" aria-hidden="true">→</span>' : ''}${renderGemIconHtml({ id: r.gem_id, name: r.name }, { isSupport: false, attr: r.attr, size: 'xs' })}<strong>${i + 1}. ${escapeHtml(r.name)}</strong></span>`
     ),
     ...parked.map(
       (r, i) =>
-        `<span class="roadmap-order-item muted">${nonParked.length > 0 || i > 0 ? '<span class="roadmap-arrow" aria-hidden="true">·</span>' : ''}${roadmapAttrDot(r.attr)}<span>${escapeHtml(r.name)} (${escapeHtml(r.note)})</span></span>`
+        `<span class="roadmap-order-item muted">${nonParked.length > 0 || i > 0 ? '<span class="roadmap-arrow" aria-hidden="true">·</span>' : ''}${renderGemIconHtml({ id: r.gem_id, name: r.name }, { isSupport: false, attr: r.attr, size: 'xs' })}<span>${escapeHtml(r.name)} (${escapeHtml(r.note)})</span></span>`
     ),
   ].join('');
 
@@ -282,12 +326,12 @@ export function renderSkillRoadmapHtml(
                 <label class="roadmap-step-label" for="${inputId}">
                   <span class="roadmap-step-left">
                     <span class="roadmap-kind ${roadmapKindClass(step.kind)}">${escapeHtml(step.kind)}</span>
-                    ${roadmapAttrDot(step.attr)}
+                    ${renderStepIconHtml(step)}
                     <span class="roadmap-step-main">${escapeHtml(step.main)}</span>
                   </span>
                   ${step.meta ? `<span class="roadmap-step-meta mono">${escapeHtml(step.meta)}</span>` : ''}
                 </label>
-                ${step.detail ? `<div id="${detailId}" class="roadmap-step-detail">${escapeHtml(step.detail)}</div>` : ''}
+                ${renderStepDetailHtml(step, detailId)}
               </div>
             </div>
           `;
