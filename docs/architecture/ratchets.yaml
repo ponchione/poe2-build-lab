@@ -15,23 +15,23 @@ file_lines:
   src/db/mod.rs: 456
   src/db/query.rs: 1432
   src/export/ggg_build.rs: 1061
-  src/guardrails/mod.rs: 513
+  src/guardrails/mod.rs: 508
   src/guardrails/pass1_coverage.rs: 540
   src/guardrails/pass2_config.rs: 737
   src/guardrails/pass3_starter_gear.rs: 900
   src/guardrails/pass4_survivability.rs: 574
   src/guardrails/pass5_resources.rs: 634
   src/mcp/tools.rs: 2150
-  src/optimizer/anoint.rs: 634
+  src/optimizer/anoint.rs: 629
   src/optimizer/attrs.rs: 977
-  src/optimizer/greedy.rs: 1627
+  src/optimizer/greedy.rs: 1626
   src/optimizer/sensitivity.rs: 485
-  src/optimizer/supports.rs: 933
+  src/optimizer/supports.rs: 932
   src/regress.rs: 1126
   src/synergy/radar.rs: 1136
   src/tree/graph.rs: 1107
   src/tree/legality.rs: 1994
-  src/tree/steiner.rs: 920
+  src/tree/steiner.rs: 919
   src/ui/api.rs: 1392
   web/core.js: 755
   web/tree-canvas.js: 987

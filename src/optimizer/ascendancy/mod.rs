@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::buildspec::BuildSpec;
 use crate::db::IndexDb;
-use crate::guardrails::{GuardrailProfile, MilestoneProfile, OutputKeyRegistry};
+use crate::guardrails::{
+    GuardrailProfile, MilestoneProfile, OutputKeyRegistry, apply_default_ranged_enemy_distance,
+};
 use crate::pob::PobSupervisor;
 use crate::tree::{AscendancyTreeInfo, PassiveGraph, SteinerOptions, solve_steiner_backbone};
 
@@ -46,6 +48,7 @@ pub fn resolve_ascendancy_stage(
     let started = Instant::now();
     let milestone_ctx = milestone.to_milestone_context();
     let asc_cap = u32::from(milestone.ascendancy_points.min(8));
+    apply_default_ranged_enemy_distance(spec, db)?;
 
     if spec.character.ascendancy.trim().is_empty() {
         return Ok(AscendancyStageReport {

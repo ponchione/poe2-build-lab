@@ -55,6 +55,11 @@ pub use pass5_resources::{
     primary_skill_group_for_ws, run_pass5_resources, run_pass5_resources_with_db,
 };
 pub use pass6_playability::{Pass6PlayabilityReport, SkillPlayabilityEntry, run_pass6_playability};
+pub use playability_caps::{
+    DEFAULT_RANGED_ENEMY_DISTANCE, apply_default_ranged_enemy_distance,
+    apply_default_ranged_enemy_distance_for_group, group_uses_ranged_projectile,
+    spec_uses_ranged_projectile_primary,
+};
 pub use profiles::{
     BenchmarkJewelTemplate, ConfigGuardrailSettings, GuardrailProfile, GuardrailsFile,
     MilestoneProfile, MilestonesFile, PlayabilityGuardrailSettings, ResourceGuardrailSettings,
@@ -236,7 +241,7 @@ pub fn audit_spec_with_eval_and_context(
         let m = spec.meta.milestone.trim();
         if m.is_empty() { "endgame" } else { m }
     };
-    let working_spec = if opts.milestone.is_some()
+    let mut working_spec = if opts.milestone.is_some()
         && let Some(orig_pos) = canonical_milestone_index(orig_milestone)
         && let Some(req_pos) = canonical_milestone_index(effective_milestone)
         && req_pos < orig_pos
@@ -308,18 +313,8 @@ pub fn audit_spec_with_eval_and_context(
         ));
     }
 
-    if effective_milestone != "endgame" && working_spec.character.level > milestone_profile.level {
-        all_findings.push(AuditFinding::error(
-            0,
-            "MILESTONE_LEVEL_EXCEEDED",
-            format!(
-                "character level {} exceeds milestone '{}' maximum level {}",
-                working_spec.character.level, effective_milestone, milestone_profile.level
-            ),
-        ));
-    }
     enforce_milestone_gem_and_support_caps(
-        &working_spec,
+        &mut working_spec,
         milestone_profile,
         db,
         &mut all_findings,

@@ -145,9 +145,7 @@ impl SteinerBackbone {
     }
 
     /// Materializes this backbone onto a clone of `base_spec`, producing a 100% legal Set-0
-    /// `BuildSpec` ready for Step 3 greedy fill (clears weapon-set splits, preserves existing
-    /// attribute/variant/jewel selections for kept nodes, assigns deterministic default attributes
-    /// to newly introduced generic attribute nodes, and drops jewels for unallocated sockets).
+    /// `BuildSpec` ready for Step 3 greedy fill.
     pub fn apply_to_spec(&self, base_spec: &BuildSpec, graph: &PassiveGraph) -> BuildSpec {
         let mut spec = base_spec.clone();
         self.apply_tree_onto(&mut spec.tree, &base_spec.tree, graph);
@@ -231,8 +229,9 @@ impl SteinerBackbone {
             .filter(|&(&sid, _)| {
                 alloc_set.contains(&sid) || graph.node(sid).is_some_and(|n| n.is_blighted)
             })
-            .map(|(&k, v)| (k, v.clone()))
+            .map(|(&sid, v)| (sid, v.clone()))
             .collect();
+        dst.allocation_order.retain(|nid| alloc_set.contains(nid));
     }
 }
 

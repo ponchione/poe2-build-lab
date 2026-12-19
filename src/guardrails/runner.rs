@@ -15,6 +15,7 @@ use super::db_cache::GuardrailDbCache;
 use super::milestone_staging::{canonical_milestone_index, has_sibling_milestone_override};
 use super::output_keys::OutputKeyRegistry;
 use super::pass1_coverage::Pass1CoverageReport;
+use super::playability_caps::{DEFAULT_RANGED_ENEMY_DISTANCE, apply_default_ranged_enemy_distance};
 use super::profiles::{GuardrailsFile, MilestoneProfile, MilestonesFile, StarterGearProfileFile};
 use super::types::{AuditFinding, is_item_equipped_or_socketed};
 use super::{
@@ -23,11 +24,31 @@ use super::{
 };
 
 pub(crate) fn enforce_milestone_gem_and_support_caps(
-    spec: &BuildSpec,
+    spec: &mut BuildSpec,
     milestone: &MilestoneProfile,
     db: &IndexDb,
     findings: &mut Vec<AuditFinding>,
 ) -> Result<()> {
+    if milestone.name != "endgame" && spec.character.level > milestone.level {
+        findings.push(AuditFinding::error(
+            0,
+            "MILESTONE_LEVEL_EXCEEDED",
+            format!(
+                "character level {} exceeds milestone '{}' maximum level {}",
+                spec.character.level, milestone.name, milestone.level
+            ),
+        ));
+    }
+    if apply_default_ranged_enemy_distance(spec, db)? {
+        findings.push(AuditFinding::info(
+            2,
+            "DEFAULT_RANGED_ENEMY_DISTANCE",
+            format!(
+                "defaulted unset config.enemyDistance = {DEFAULT_RANGED_ENEMY_DISTANCE} ({:.1}m) for ranged projectile evaluation",
+                DEFAULT_RANGED_ENEMY_DISTANCE as f64 / 10.0
+            ),
+        ));
+    }
     let cache = GuardrailDbCache::load_or_cached(db)?;
     let effective_max_gem_lvl = if milestone.name == "endgame" {
         milestone.max_gem_level.max(21)

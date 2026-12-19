@@ -8,7 +8,7 @@ use crate::guardrails::{
     BenchmarkJewelTemplate, StarterGearProfileFile, primary_skill_group_for_ws,
 };
 use crate::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, PobSupervisor};
-use crate::tree::{EngineTreeGrants, PassiveGraph, PassiveNode};
+use crate::tree::{EngineTreeGrants, PassiveGraph};
 
 use super::greedy::{BossViewContext, GreedyFillConfig, finite_delta};
 use super::greedy_frontier::find_nearest_unallocated_jewel_socket;
@@ -348,79 +348,4 @@ pub(crate) fn slot_benchmark_jewel(
         mod_ranges: BTreeMap::new(),
     });
     spec.tree.jewels.insert(socket_id, item_key);
-}
-
-pub(crate) fn reconcile_allocation_order(
-    graph: &PassiveGraph,
-    spec: &BuildSpec,
-    grants: &EngineTreeGrants,
-    initial_nodes: &BTreeSet<u32>,
-    preferred: &[u32],
-) -> Vec<u32> {
-    let ws_non_zero: BTreeSet<u32> = spec
-        .tree
-        .weapon_set_1
-        .iter()
-        .chain(&spec.tree.weapon_set_2)
-        .chain(&spec.tree.weapon_set_3)
-        .copied()
-        .collect();
-    let set0_main: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .copied()
-        .filter(|&nid| {
-            !ws_non_zero.contains(&nid)
-                && graph.node(nid).is_some_and(|n| {
-                    n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted
-                })
-        })
-        .collect();
-    let mut frontier: BTreeSet<u32> = BTreeSet::new();
-    if let Some(cls) = graph.class(&spec.character.class) {
-        frontier.insert(cls.start_node_id);
-    }
-    for &alt in &grants.alternate_class_start_nodes {
-        if graph.node(alt).is_some_and(PassiveNode::is_class_start) {
-            frontier.insert(alt);
-        }
-    }
-    let kept_initial: BTreeSet<u32> = initial_nodes
-        .iter()
-        .copied()
-        .filter(|id| set0_main.contains(id))
-        .collect();
-    let conn_initial =
-        super::greedy_fast::collect_connected_subset(graph, &frontier, &kept_initial);
-    frontier.extend(conn_initial);
-
-    let mut remaining: Vec<u32> = Vec::new();
-    let mut seen: BTreeSet<u32> = kept_initial;
-    for &id in preferred {
-        if set0_main.contains(&id) && seen.insert(id) {
-            remaining.push(id);
-        }
-    }
-    for &id in &set0_main {
-        if seen.insert(id) {
-            remaining.push(id);
-        }
-    }
-    let mut ordered = Vec::with_capacity(remaining.len());
-    while !remaining.is_empty() {
-        let picked = remaining.iter().position(|&nid| {
-            graph
-                .neighbors(nid)
-                .iter()
-                .any(|nbr| frontier.contains(nbr))
-        });
-        let idx = picked.unwrap_or(0);
-        let nid = remaining.remove(idx);
-        if picked.is_some() {
-            frontier.insert(nid);
-        }
-        ordered.push(nid);
-    }
-    ordered
 }

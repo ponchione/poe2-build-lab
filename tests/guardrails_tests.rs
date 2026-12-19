@@ -14,10 +14,12 @@ use poe2lab::buildspec::{
 };
 use poe2lab::eval::InputFormat;
 use poe2lab::guardrails::{
-    AuditOptions, AuditResources, GuardrailsFile, MilestonesFile, OutputKeyError,
-    StarterGearProfileFile, audit_spec_with_supervisor, generate_starter_build, roll_mod_line,
-    run_pass4_survivability, run_pass5_resources,
+    AuditOptions, AuditResources, DEFAULT_RANGED_ENEMY_DISTANCE, FindingSeverity, GuardrailsFile,
+    MilestonesFile, OutputKeyError, StarterGearProfileFile, audit_spec_with_supervisor,
+    generate_starter_build, roll_mod_line, run_pass4_survivability, run_pass5_resources,
+    spec_uses_ranged_projectile_primary,
 };
+use poe2lab::optimizer::{AscendancyMode, AscendancyStageOptions, resolve_ascendancy_stage};
 use poe2lab::pob::{DeltaNodeAdd, DeltaOverride, EvalOutput};
 use serde_json::Value as JsonValue;
 use tempfile::tempdir;
@@ -2938,4 +2940,221 @@ fn pass4_mom_recognizes_shared_mind_over_matter_and_cloak_of_defiance() {
     let p4 = run_pass4_survivability(&spec, floors, keys, &eval, graph, &db).unwrap();
     assert_eq!(p4.recovery.primary_pool, 3000.0);
     assert_eq!(p4.recovery.total_recovery_per_sec, 500.0);
+}
+
+#[test]
+fn ranged_projectile_default_enemy_distance_eliminates_melee_bias_without_sniper_buffs() {
+    let paths = workspace_paths();
+    let db = open_db();
+    let graph = shared_graph();
+    let keys = shared_keys();
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let balanced = guardrails.get("balanced").unwrap();
+
+    let warrior = clean_act6_warrior_baseline();
+    assert!(
+        !spec_uses_ranged_projectile_primary(&warrior, &db).unwrap(),
+        "melee warrior spec must not trigger ranged enemyDistance default"
+    );
+    let hybrid_path = paths
+        .root
+        .join("tests/fixtures/regress/duelist_maa_triset.toml");
+    let hybrid = BuildSpec::from_file(&hybrid_path).unwrap();
+    assert!(
+        !spec_uses_ranged_projectile_primary(&hybrid, &db).unwrap(),
+        "melee-boss hybrid spec must not trigger ranged enemyDistance default"
+    );
+
+    let stem_spec: BuildSpec = toml::from_str(
+        r#"
+[meta]
+slug = "test-ranged-enemy-distance"
+milestone = "act6"
+profile = "balanced"
+core_mechanics = ["gem:Metadata/Items/Gem/SkillGemPoisonBurstArrow"]
+
+[character]
+class = "Ranger"
+ascendancy = "Ranger1"
+level = 62
+main_socket_group = 1
+weapon_set = 1
+
+[tree]
+nodes = [50459, 13828, 1140, 15507, 48401, 61312, 21280, 28050, 63888, 35901, 27500, 11825]
+required = []
+
+[tree.attributes]
+dex = [1140, 15507, 48401, 61312, 21280, 28050, 63888, 35901, 27500, 11825]
+
+[[skills]]
+role = "boss"
+sets = [1]
+full_dps = true
+label = "Poisonburst Arrow"
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemPoisonBurstArrow", level = 14, quality = 0 },
+]
+
+[[items]]
+key = "bow"
+slot = "Weapon 1"
+raw = """
+Rarity: RARE
+Wind Piercer
+Zealot Bow
+Implicits: 0
+Adds 45 to 95 Physical Damage
+100% increased Physical Damage
++250 to Accuracy Rating
+"""
+
+[[items]]
+key = "quiver"
+slot = "Weapon 2"
+raw = """
+Rarity: RARE
+Test Quiver
+Volant Quiver
+Implicits: 0
++25 to Dexterity
++80 to maximum Life
+"""
+"#,
+    )
+    .expect("parse ranged stem spec");
+    assert!(
+        spec_uses_ranged_projectile_primary(&stem_spec, &db).unwrap(),
+        "Poisonburst Arrow Deadeye spec must be detected as ranged projectile"
+    );
+
+    let audit_opts = AuditOptions {
+        skip_starter_gear: true,
+        ..Default::default()
+    };
+    let stem_report = run_audit_in_test(&stem_spec, &audit_opts);
+    assert!(
+        stem_report.findings.iter().any(|f| {
+            f.code == "DEFAULT_RANGED_ENEMY_DISTANCE" && f.severity == FindingSeverity::Info
+        }),
+        "unset enemyDistance on ranged Bow spec must emit DEFAULT_RANGED_ENEMY_DISTANCE Info finding: {:?}",
+        stem_report.findings
+    );
+    let stem_dps = stem_report
+        .headline_metrics
+        .as_ref()
+        .expect("stem headline metrics")
+        .full_dps;
+    assert!(stem_dps > 0.0);
+
+    let mut close_spec = stem_spec.clone();
+    close_spec.tree.nodes.extend([47374, 18049, 5802]);
+    let close_report = run_audit_in_test(&close_spec, &audit_opts);
+    let close_dps = close_report
+        .headline_metrics
+        .as_ref()
+        .expect("close headline metrics")
+        .full_dps;
+    assert!(
+        (close_dps - stem_dps).abs() <= 1e-6,
+        "within-2m Stand and Deliver wheel must NOT activate under default ranged enemyDistance={DEFAULT_RANGED_ENEMY_DISTANCE}: close={close_dps} vs stem={stem_dps}"
+    );
+
+    let mut far_spec = stem_spec.clone();
+    far_spec.tree.nodes.extend([10648, 26400, 8904]);
+    let far_report = run_audit_in_test(&far_spec, &audit_opts);
+    let far_dps = far_report
+        .headline_metrics
+        .as_ref()
+        .expect("far headline metrics")
+        .full_dps;
+    assert!(
+        (far_dps - stem_dps).abs() <= 1e-6,
+        "further-than-6m Death from Afar wheel must NOT be fabricated ON under default ranged enemyDistance={DEFAULT_RANGED_ENEMY_DISTANCE}: far={far_dps} vs stem={stem_dps}"
+    );
+
+    let mut explicit_close = close_spec;
+    explicit_close
+        .config
+        .insert("enemyDistance".to_string(), SpecConfigValue::Int(20));
+    let explicit_report = run_audit_in_test(&explicit_close, &audit_opts);
+    assert!(
+        !explicit_report.has_finding_code("DEFAULT_RANGED_ENEMY_DISTANCE"),
+        "explicit enemyDistance must not be overridden"
+    );
+    let explicit_dps = explicit_report
+        .headline_metrics
+        .as_ref()
+        .expect("explicit headline metrics")
+        .full_dps;
+    assert!(
+        explicit_dps > stem_dps * 1.10,
+        "explicit enemyDistance=20 must honor Stand and Deliver wheel (explicit={explicit_dps} vs stem={stem_dps})"
+    );
+
+    let act2 = milestones.get("act2").unwrap();
+    let asc_opts = AscendancyStageOptions {
+        mode: AscendancyMode::Enumerate,
+        ..Default::default()
+    };
+    let mut asc_default_spec = stem_spec.clone();
+    asc_default_spec.meta.milestone = "act2".to_string();
+    asc_default_spec.character.level = 32;
+    asc_default_spec.tree.nodes = vec![50459];
+    asc_default_spec.tree.attributes = Default::default();
+    asc_default_spec.tree.required = vec![42416];
+
+    let mut asc_melee_override_spec = asc_default_spec.clone();
+    asc_melee_override_spec
+        .config
+        .insert("enemyDistance".to_string(), SpecConfigValue::Int(20));
+
+    let mut sup = shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let asc_default_report = resolve_ascendancy_stage(
+        graph,
+        &db,
+        &mut asc_default_spec,
+        act2,
+        balanced,
+        keys,
+        &mut sup,
+        &asc_opts,
+    )
+    .expect("resolve_ascendancy_stage with unset enemyDistance");
+    assert_eq!(
+        asc_default_spec.config.get("enemyDistance"),
+        Some(&SpecConfigValue::Int(DEFAULT_RANGED_ENEMY_DISTANCE)),
+        "resolve_ascendancy_stage must default ranged enemyDistance to {DEFAULT_RANGED_ENEMY_DISTANCE}"
+    );
+    assert_eq!(
+        asc_default_report.selected_variants.get(&42416),
+        Some(&59542),
+        "Deadeye Bow build with unset enemyDistance must choose Far Shot (59542) over Point Blank (41875): {:?}",
+        asc_default_report.selected_variants
+    );
+
+    let asc_melee_report = resolve_ascendancy_stage(
+        graph,
+        &db,
+        &mut asc_melee_override_spec,
+        act2,
+        balanced,
+        keys,
+        &mut sup,
+        &asc_opts,
+    )
+    .expect("resolve_ascendancy_stage with explicit enemyDistance=20");
+    assert_eq!(
+        asc_melee_override_spec.config.get("enemyDistance"),
+        Some(&SpecConfigValue::Int(20))
+    );
+    assert_eq!(
+        asc_melee_report.selected_variants.get(&42416),
+        Some(&41875),
+        "explicit enemyDistance=20 must still allow Point Blank (41875): {:?}",
+        asc_melee_report.selected_variants
+    );
 }

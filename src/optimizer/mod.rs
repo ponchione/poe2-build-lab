@@ -5,6 +5,7 @@ pub mod sensitivity;
 mod sensitivity_probes;
 pub mod supports;
 
+mod allocation_order;
 mod anoint_eval;
 mod ascendancy;
 mod attrs_delta;

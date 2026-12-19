@@ -8,7 +8,8 @@ use crate::config::WorkspacePaths;
 use crate::db::IndexDb;
 use crate::eval::UpstreamPins;
 use crate::guardrails::{
-    GuardrailsFile, MilestonesFile, OutputKeyRegistry, Pass1CoverageReport, StarterGearProfileFile,
+    DEFAULT_RANGED_ENEMY_DISTANCE, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
+    Pass1CoverageReport, StarterGearProfileFile, apply_default_ranged_enemy_distance,
 };
 use crate::pob::{HelloFrame, PobSupervisor};
 use crate::tree::weapon_set::optimize_weapon_set_split_with_db;
@@ -180,6 +181,12 @@ pub(super) fn run_tree_pipeline_stages(
     let mut working_spec = base_spec.clone();
     merge_extra_required(&mut working_spec, cfg.extra_required);
     let mut notes: Vec<String> = Vec::new();
+    if apply_default_ranged_enemy_distance(&mut working_spec, db)? && cfg.record_optimize_notes {
+        notes.push(format!(
+            "defaulted unset config.enemyDistance = {DEFAULT_RANGED_ENEMY_DISTANCE} ({:.1}m) for ranged projectile evaluation",
+            DEFAULT_RANGED_ENEMY_DISTANCE as f64 / 10.0
+        ));
+    }
 
     let t_pre = Instant::now();
     let (preflight_spec, preflight_backbone) = build_preflight_spec_for_pass1(
@@ -373,6 +380,7 @@ pub(super) fn run_tree_pipeline_stages(
 
     finalize_allocation_order(
         graph,
+        base_spec,
         &mut current_spec,
         Some(&backbone),
         greedy_res.as_ref(),

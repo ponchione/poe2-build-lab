@@ -1,9 +1,16 @@
 use anyhow::Result;
 
-use crate::buildspec::{BuildSpec, SkillGroup};
+use crate::buildspec::{BuildSpec, ConfigValue, SkillGroup};
 use crate::db::IndexDb;
 
 use super::db_cache::GuardrailDbCache;
+use super::pass5_resources::primary_skill_group_for_ws;
+
+/// Honest mid-range combat distance (5.5m = 55 PoB2 units) used when a ranged Projectile/Bow
+/// build leaves `config.enemyDistance` unset: outside `within 2m` and `Close Combat` (`<= 3.5m`)
+/// proximity bonuses, inside `further than 6m` sniper bonuses, and just beyond the 5.25m
+/// Point Blank / Far Shot crossover so ranged builds do not receive melee-range PoB bias.
+pub const DEFAULT_RANGED_ENEMY_DISTANCE: i64 = 55;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct GroupDbCapabilities {
@@ -13,6 +20,8 @@ pub(crate) struct GroupDbCapabilities {
     pub(crate) is_movement: bool,
     pub(crate) is_triggered_or_meta: bool,
     pub(crate) no_attack_or_cast_time: bool,
+    pub(crate) is_ranged_projectile: bool,
+    pub(crate) is_melee: bool,
 }
 
 impl GroupDbCapabilities {
@@ -23,6 +32,8 @@ impl GroupDbCapabilities {
         self.is_movement |= other.is_movement;
         self.is_triggered_or_meta |= other.is_triggered_or_meta;
         self.no_attack_or_cast_time |= other.no_attack_or_cast_time;
+        self.is_ranged_projectile |= other.is_ranged_projectile;
+        self.is_melee |= other.is_melee;
     }
 }
 
@@ -189,6 +200,122 @@ pub(crate) fn merge_active_capabilities(json: &serde_json::Value, caps: &mut Gro
     if json_str_list_contains(json, "skill_types", "NoAttackOrCastTime") && !is_warcry {
         caps.no_attack_or_cast_time = true;
     }
+
+    let is_melee = json_str_list_contains(json, "tags", "melee")
+        || json_str_list_contains(json, "skill_types", "Melee");
+    let is_minion = json_str_list_contains(json, "tags", "minion")
+        || json_str_list_contains(json, "skill_types", "CreatesMinion")
+        || json_str_list_contains(json, "skill_types", "Minion");
+    let ranged_only_weapons = json
+        .get("weapon_types")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            !arr.is_empty()
+                && arr.iter().all(|v| {
+                    v.as_str().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("Bow") || s.eq_ignore_ascii_case("Crossbow")
+                    })
+                })
+        });
+    let has_projectile = json_str_list_contains(json, "tags", "projectile")
+        || json_str_list_contains(json, "skill_types", "Projectile")
+        || json_str_list_contains(json, "skill_types", "Bow")
+        || json_str_list_contains(json, "skill_types", "CrossbowSkill")
+        || ranged_only_weapons;
+    if is_melee {
+        caps.is_melee = true;
+    }
+    if has_projectile
+        && !is_melee
+        && !is_minion
+        && !caps.is_persistent
+        && !caps.is_aura
+        && !caps.is_herald
+    {
+        caps.is_ranged_projectile = true;
+    }
+}
+
+/// Returns true when the skill group's primary active skills are ranged Bow/Crossbow/Projectile
+/// skills without Melee tags.
+pub fn group_uses_ranged_projectile(group: &SkillGroup, db: &IndexDb) -> Result<bool> {
+    let caps = inspect_group_db_capabilities(group, db)?;
+    Ok(caps.is_ranged_projectile && !caps.is_melee)
+}
+
+/// Returns true when the build's primary boss/full-DPS scoring skill group(s) are ranged
+/// Bow/Crossbow/Projectile skills without Melee skills.
+pub fn spec_uses_ranged_projectile_primary(spec: &BuildSpec, db: &IndexDb) -> Result<bool> {
+    let cache = GuardrailDbCache::load_or_cached(db)?;
+    let boss_groups: Vec<&SkillGroup> = spec
+        .skills
+        .iter()
+        .filter(|g| g.enabled && g.role.eq_ignore_ascii_case("boss"))
+        .collect();
+    let target_groups: Vec<&SkillGroup> = if !boss_groups.is_empty() {
+        boss_groups
+    } else {
+        let full_dps_groups: Vec<&SkillGroup> = spec
+            .skills
+            .iter()
+            .filter(|g| g.enabled && g.full_dps)
+            .collect();
+        if !full_dps_groups.is_empty() {
+            full_dps_groups
+        } else {
+            let ws = spec.character.weapon_set.clamp(1, 3);
+            let idx = primary_skill_group_for_ws(spec, ws);
+            spec.skills
+                .get(idx.saturating_sub(1))
+                .filter(|g| g.enabled)
+                .into_iter()
+                .collect()
+        }
+    };
+    let mut has_ranged = false;
+    let mut has_melee = false;
+    for group in target_groups {
+        let caps = inspect_group_caps_cached(group, &cache);
+        has_ranged |= caps.is_ranged_projectile;
+        has_melee |= caps.is_melee;
+    }
+    Ok(has_ranged && !has_melee)
+}
+
+/// Applies [`DEFAULT_RANGED_ENEMY_DISTANCE`] when `spec.config` leaves `enemyDistance` unset and
+/// the build's primary scoring skill is a ranged Bow/Crossbow/Projectile skill.
+pub fn apply_default_ranged_enemy_distance(spec: &mut BuildSpec, db: &IndexDb) -> Result<bool> {
+    if spec.config.contains_key("enemyDistance") {
+        return Ok(false);
+    }
+    if spec_uses_ranged_projectile_primary(spec, db)? {
+        spec.config.insert(
+            "enemyDistance".to_string(),
+            ConfigValue::Int(DEFAULT_RANGED_ENEMY_DISTANCE),
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Applies [`DEFAULT_RANGED_ENEMY_DISTANCE`] when `spec.config` leaves `enemyDistance` unset and
+/// `group` is a ranged Bow/Crossbow/Projectile skill group.
+pub fn apply_default_ranged_enemy_distance_for_group(
+    spec: &mut BuildSpec,
+    group: &SkillGroup,
+    db: &IndexDb,
+) -> Result<bool> {
+    if spec.config.contains_key("enemyDistance") {
+        return Ok(false);
+    }
+    if group_uses_ranged_projectile(group, db)? {
+        spec.config.insert(
+            "enemyDistance".to_string(),
+            ConfigValue::Int(DEFAULT_RANGED_ENEMY_DISTANCE),
+        );
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub(crate) fn parse_role_and_loop_secs(

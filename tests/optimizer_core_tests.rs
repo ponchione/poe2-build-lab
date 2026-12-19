@@ -6,12 +6,16 @@ use poe2lab::buildspec::{
     AttributeOverrides, BuildSpec, ClaimSource, ConfigValue, MilestoneContext, UptimeClaim,
     buildspec_to_xml,
 };
-use poe2lab::guardrails::{OutputKeyRegistry, primary_skill_group_for_ws, run_pass4_survivability};
+use poe2lab::guardrails::{
+    OutputKeyRegistry, derive_milestone_tree_only, primary_skill_group_for_ws,
+    run_pass4_survivability,
+};
 use poe2lab::optimizer::greedy::{ObjectiveOutputs, evaluate_outputs_objective};
 use poe2lab::optimizer::{
-    AttributeSolverConfig, CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics,
-    boss_scoring_spec, enumerate_candidate_bundles, greedy_fill, measure_clear_primary_none_dps,
-    score_candidate_bundles, solve_attributes, solve_attributes_joint,
+    AscendancyMode, AttributeSolverConfig, CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics,
+    SolveTreeOptions, boss_scoring_spec, enumerate_candidate_bundles, greedy_fill,
+    measure_clear_primary_none_dps, score_candidate_bundles, solve_attributes,
+    solve_attributes_joint, solve_tree_with_supervisor,
 };
 use poe2lab::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, EvalOutput, OutputScalar};
 use poe2lab::tree::{
@@ -2335,5 +2339,379 @@ Regenerate 2000 Life per second
             && sw_res.spec.tree.nodes.contains(&19044),
         "Stormweaver endgame caster search should escape local optimum to Mind Over Matter + Eldritch Battery + Arcane Intensity (dps={:.1})",
         sw_res.final_metrics.boss_full_dps
+    );
+}
+
+#[test]
+fn test_ranger_leveling_allocation_order_completes_early_notables_and_preserves_prefix() {
+    let paths = common::workspace_paths();
+    let db = common::open_db();
+    let graph = common::shared_graph();
+    let keys = common::shared_keys();
+    let milestones = common::shared_milestones();
+    let guardrails = common::shared_guardrails();
+    let starter_profiles = common::shared_starter_profiles();
+    let act1_profile = milestones.get("act1").unwrap();
+    let act6_profile = milestones.get("act6").unwrap();
+    let act6_ctx = act6_profile.to_milestone_context();
+    let balanced = guardrails.get("balanced").unwrap();
+
+    let base_toml = r#"
+[meta]
+slug = "test-deadeye-leveling-order"
+milestone = "act6"
+profile = "balanced"
+core_mechanics = ["gem:Metadata/Items/Gem/SkillGemPoisonBurstArrow"]
+
+[character]
+class = "Ranger"
+ascendancy = "Ranger1"
+level = 62
+main_socket_group = 1
+weapon_set = 1
+
+[tree]
+nodes = [50459]
+required = []
+
+[[skills]]
+role = "boss"
+sets = [1]
+full_dps = true
+label = "Poisonburst Arrow"
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemPoisonBurstArrow", level = 14, quality = 0 },
+]
+
+[[skills]]
+role = "maintenance_buff"
+sets = [1]
+full_dps = false
+label = "Attrition"
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemAttrition", level = 14, quality = 0 },
+]
+
+[[items]]
+key = "bow"
+slot = "Weapon 1"
+raw = """
+Rarity: RARE
+Wind Piercer
+Zealot Bow
+Implicits: 0
+Adds 45 to 95 Physical Damage
+100% increased Physical Damage
+15% increased Attack Speed
++250 to Accuracy Rating
+"""
+
+[[items]]
+key = "quiver"
+slot = "Weapon 2"
+raw = """
+Rarity: RARE
+Test Quiver
+Volant Quiver
+Implicits: 0
+Adds 12 to 24 Physical Damage to Attacks
++80 to maximum Life
++25 to Dexterity
+"""
+
+[[items]]
+key = "amulet"
+slot = "Amulet"
+raw = """
+Rarity: RARE
+Test Amulet
+Jade Amulet
+Implicits: 1
++15 to Dexterity
++90 to maximum Life
++40 to maximum Energy Shield
++25% to Fire Resistance
++25% to Cold Resistance
++25% to Lightning Resistance
+"""
+
+[[items]]
+key = "ring1"
+slot = "Ring 1"
+raw = """
+Rarity: RARE
+Test Ring One
+Ruby Ring
+Implicits: 1
++25% to Fire Resistance
++75 to maximum Life
++30% to Cold Resistance
++30% to Lightning Resistance
++20% to Chaos Resistance
+"""
+
+[[items]]
+key = "ring2"
+slot = "Ring 2"
+raw = """
+Rarity: RARE
+Test Ring Two
+Sapphire Ring
+Implicits: 1
++25% to Cold Resistance
++75 to maximum Life
++30% to Fire Resistance
++30% to Lightning Resistance
++20% to Chaos Resistance
+"""
+
+[[items]]
+key = "belt"
+slot = "Belt"
+raw = """
+Rarity: RARE
+Test Belt
+Rawhide Belt
+Implicits: 1
++30% increased Life Recovery from Flasks
++100 to maximum Life
++30% to Fire Resistance
++30% to Cold Resistance
++25% to Chaos Resistance
+"""
+
+[[items]]
+key = "body"
+slot = "Body Armour"
+raw = """
+Rarity: RARE
+Test Armour
+Scoundrel Jacket
+Implicits: 0
++140 to maximum Life
++180 to maximum Energy Shield
+100% increased Evasion and Energy Shield
++35% to Fire Resistance
++35% to Cold Resistance
++35% to Lightning Resistance
+"""
+
+[[items]]
+key = "helm"
+slot = "Helmet"
+raw = """
+Rarity: RARE
+Test Helm
+Feathered Tiara
+Implicits: 0
++100 to maximum Life
++150 to maximum Energy Shield
+100% increased Energy Shield
++30% to Lightning Resistance
+"""
+
+[[items]]
+key = "gloves"
+slot = "Gloves"
+raw = """
+Rarity: RARE
+Test Gloves
+Intricate Gloves
+Implicits: 0
++80 to maximum Life
++80 to maximum Energy Shield
++25% to Fire Resistance
++25% to Cold Resistance
+"""
+
+[[items]]
+key = "boots"
+slot = "Boots"
+raw = """
+Rarity: RARE
+Test Boots
+Threaded Shoes
+Implicits: 0
++80 to maximum Life
++80 to maximum Energy Shield
+25% increased Movement Speed
++25% to Lightning Resistance
+"""
+"#;
+    let base_spec: BuildSpec = toml::from_str(base_toml).expect("parse ranger base spec");
+
+    let mut sup = common::shared_supervisor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let solve_opts = SolveTreeOptions {
+        profile: Some("balanced".to_string()),
+        milestone: Some("act6".to_string()),
+        extra_required: vec![58397],
+        ascendancy_mode: AscendancyMode::FromSpec,
+        max_candidates_per_step: Some(45),
+        run_weapon_set_split: false,
+        ..Default::default()
+    };
+    let solved = solve_tree_with_supervisor(
+        &paths,
+        &mut sup,
+        graph,
+        &db,
+        keys,
+        milestones,
+        guardrails,
+        starter_profiles,
+        "<ranger-leveling-order>".to_string(),
+        poe2lab::eval::InputFormat::BuildSpecToml,
+        &base_spec,
+        &solve_opts,
+    )
+    .expect("solve_tree_with_supervisor for act6 Ranger");
+    assert!(
+        solved.tree_legality.legal,
+        "solved Ranger tree must be legal: {:?}",
+        solved.tree_legality.violations
+    );
+
+    let expected_main: BTreeSet<u32> = solved
+        .spec
+        .tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            graph
+                .node(nid)
+                .is_some_and(|n| !n.is_class_start() && n.ascendancy_id.is_none())
+        })
+        .collect();
+    let order = &solved.spec.tree.allocation_order;
+    let order_set: BTreeSet<u32> = order.iter().copied().collect();
+    assert_eq!(
+        order.len(),
+        order_set.len(),
+        "allocation_order must not repeat nodes"
+    );
+    assert_eq!(
+        order_set, expected_main,
+        "allocation_order must cover all Set-0 main nodes"
+    );
+
+    let mut prefix_spec = base_spec.clone();
+    prefix_spec.tree.variants = solved.spec.tree.variants.clone();
+    let mut prefix_nodes: BTreeSet<u32> = [50459].into_iter().collect();
+    for &nid in order {
+        prefix_nodes.insert(nid);
+        prefix_spec.tree.nodes = prefix_nodes.iter().copied().collect();
+        if graph.node(nid).is_some_and(|n| n.is_generic_attribute) {
+            prefix_spec.tree.attributes.dex.push(nid);
+        }
+        let (_, step_val) = validate_tree_inferred(graph, &prefix_spec, &act6_ctx, false);
+        assert!(
+            step_val.legal,
+            "solved allocation_order prefix adding {nid} became illegal: {:?}",
+            step_val.violations
+        );
+    }
+
+    let act1_staged = derive_milestone_tree_only(&solved.spec, None, act1_profile, graph, false, 0)
+        .expect("stage Act 1 tree from Act 6 solved spec");
+    let act1_notables = act1_staged
+        .spec
+        .tree
+        .nodes
+        .iter()
+        .filter(|&&nid| {
+            graph
+                .node(nid)
+                .is_some_and(|n| n.is_notable && n.ascendancy_id.is_none())
+        })
+        .count();
+    let act1_set: BTreeSet<u32> = act1_staged.spec.tree.nodes.iter().copied().collect();
+    let mut cur_attr_run = 0usize;
+    let mut max_attr_run = 0usize;
+    for &nid in order.iter().filter(|nid| act1_set.contains(nid)) {
+        if graph.node(nid).is_some_and(|n| n.is_generic_attribute) {
+            cur_attr_run += 1;
+            max_attr_run = max_attr_run.max(cur_attr_run);
+        } else {
+            cur_attr_run = 0;
+        }
+    }
+    let first_notable_idx = order
+        .iter()
+        .position(|&nid| graph.node(nid).is_some_and(|n| n.is_notable))
+        .expect("allocation_order must contain a notable");
+    assert!(
+        act1_notables >= 3,
+        "Act 1 staged prefix should allocate >=3 notables instead of front-loading bare travel (got {act1_notables}, max_attr_run={max_attr_run}, first_notable_idx={first_notable_idx})"
+    );
+    assert!(
+        max_attr_run <= 6,
+        "Act 1 staged prefix must not front-load a long consecutive Attribute highway (got run of {max_attr_run})"
+    );
+    assert!(
+        !act1_set.contains(&58397),
+        "distant pure-attribute highway notable Proficiency (58397) must be deferred past Act 1"
+    );
+    assert!(
+        first_notable_idx <= 6,
+        "first notable should appear early in leveling order (got index {first_notable_idx})"
+    );
+
+    let two_spoke_nodes = vec![50459, 56651, 35234, 6789, 4313, 28992, 13828, 49691];
+    let explicit_prefix = vec![13828, 49691, 56651, 35234, 6789, 4313, 28992];
+    let mut preserved_spec = base_spec.clone();
+    preserved_spec.tree.nodes = two_spoke_nodes.clone();
+    preserved_spec.tree.allocation_order = explicit_prefix.clone();
+
+    let small_fill_cfg = GreedyFillConfig {
+        seed: 0,
+        max_bundle_cost: 6,
+        max_candidates_per_step: Some(25),
+        max_main_points: Some(15),
+        ..Default::default()
+    };
+    let preserved_res = greedy_fill(
+        graph,
+        &preserved_spec,
+        act6_profile,
+        balanced,
+        starter_profiles,
+        keys,
+        &mut sup,
+        &small_fill_cfg,
+    )
+    .expect("greedy_fill with explicit pre-existing allocation_order");
+    assert_eq!(
+        &preserved_res.allocation_order[..explicit_prefix.len()],
+        explicit_prefix.as_slice(),
+        "greedy_fill must preserve valid pre-existing allocation_order prefix"
+    );
+    assert_eq!(
+        preserved_res.spec.tree.allocation_order, preserved_res.allocation_order,
+        "returned spec must carry reconciled allocation_order"
+    );
+
+    let mut empty_order_spec = base_spec;
+    empty_order_spec.tree.nodes = two_spoke_nodes;
+    empty_order_spec.tree.allocation_order.clear();
+    let cluster_res = greedy_fill(
+        graph,
+        &empty_order_spec,
+        act6_profile,
+        balanced,
+        starter_profiles,
+        keys,
+        &mut sup,
+        &small_fill_cfg,
+    )
+    .expect("greedy_fill with pre-allocated spokes and empty allocation_order");
+    assert_eq!(
+        &cluster_res.allocation_order[..5],
+        &[56651, 35234, 6789, 4313, 28992],
+        "empty allocation_order on pre-allocated spokes must complete Honed Instincts cluster before branching instead of interleaving BFS: {:?}",
+        &cluster_res.allocation_order[..7.min(cluster_res.allocation_order.len())]
     );
 }

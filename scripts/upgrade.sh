@@ -310,6 +310,193 @@ ls_remote_head() {
     awk 'NR == 1 && $1 ~ /^[0-9a-fA-F]{7,}$/ { print $1; exit }' <<<"$out"
 }
 
+can_auto_reconcile_vendor_lock() {
+    local root="$1"
+    local remote_sha="$2"
+    python3 - "$root" "$remote_sha" <<'PY'
+import hashlib, json, subprocess, sys, tomllib
+from pathlib import Path
+
+root = Path(sys.argv[1])
+remote_sha = sys.argv[2]
+local_bytes = (root / "vendor.lock").read_bytes()
+
+remote_proc = subprocess.run(
+    ["git", "-C", str(root), "show", f"{remote_sha}:vendor.lock"],
+    capture_output=True,
+)
+if remote_proc.returncode == 0 and remote_proc.stdout == local_bytes:
+    sys.exit(0)
+
+common = subprocess.run(
+    ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+    capture_output=True,
+    text=True,
+)
+verify_dir = Path(common.stdout.strip() if common.returncode == 0 and common.stdout.strip() else str(root / ".git")) / "poe2-verify"
+marker = verify_dir / "upstream-applied-lock.json"
+local_sha = hashlib.sha256(local_bytes).hexdigest()
+if marker.is_file():
+    try:
+        meta = json.loads(marker.read_text(encoding="utf-8"))
+        if meta.get("vendor_lock_sha256") == local_sha:
+            sys.exit(0)
+    except Exception:
+        pass
+
+head_proc = subprocess.run(
+    ["git", "-C", str(root), "show", "HEAD:vendor.lock"],
+    capture_output=True,
+)
+if head_proc.returncode != 0:
+    sys.exit(1)
+try:
+    head_lock = tomllib.loads(head_proc.stdout.decode("utf-8"))
+    local_lock = tomllib.loads(local_bytes.decode("utf-8"))
+except Exception:
+    sys.exit(1)
+
+if set(head_lock.keys()) != set(local_lock.keys()):
+    sys.exit(1)
+for sec in head_lock:
+    if sec not in ("pob2", "skilltree") and head_lock[sec] != local_lock[sec]:
+        sys.exit(1)
+
+vendor_map = {"pob2": root / "vendor" / "PathOfBuilding-PoE2", "skilltree": root / "vendor" / "poe2-skilltree-export"}
+for sec, repo_dir in vendor_map.items():
+    h = dict(head_lock.get(sec) or {})
+    l = dict(local_lock.get(sec) or {})
+    h_rev = h.pop("rev", "")
+    l_rev = l.pop("rev", "")
+    h.pop("tag", None)
+    l.pop("tag", None)
+    if h != l:
+        sys.exit(1)
+    if h_rev != l_rev:
+        if not (repo_dir / ".git").exists():
+            sys.exit(1)
+        has_head_rev = subprocess.run(
+            ["git", "-C", str(repo_dir), "cat-file", "-e", f"{h_rev}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if has_head_rev:
+            rc = subprocess.run(
+                ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", h_rev, l_rev],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            if rc != 0:
+                sys.exit(1)
+        else:
+            shallow = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "--is-shallow-repository"],
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            cur_head = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if shallow != "true" or cur_head != l_rev:
+                sys.exit(1)
+sys.exit(0)
+PY
+}
+
+reconcile_vendor_lock_after_pull() {
+    local root="$1"
+    local saved_lock="$2"
+    local remote_touched_lock="$3"
+    python3 - "$root" "$saved_lock" "$remote_touched_lock" <<'PY'
+import datetime, hashlib, json, re, subprocess, sys, tomllib
+from pathlib import Path
+
+root = Path(sys.argv[1])
+saved_path = Path(sys.argv[2])
+remote_touched = sys.argv[3] == "1"
+lock_path = root / "vendor.lock"
+
+common = subprocess.run(
+    ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+    capture_output=True,
+    text=True,
+)
+verify_dir = Path(common.stdout.strip() if common.returncode == 0 and common.stdout.strip() else str(root / ".git")) / "poe2-verify"
+marker = verify_dir / "upstream-applied-lock.json"
+
+saved_bytes = saved_path.read_bytes()
+pulled_bytes = lock_path.read_bytes()
+
+if not remote_touched:
+    lock_path.write_bytes(saved_bytes)
+    sys.exit(0)
+
+if pulled_bytes == saved_bytes:
+    marker.unlink(missing_ok=True)
+    sys.exit(0)
+
+pulled_text = pulled_bytes.decode("utf-8")
+pulled_lock = tomllib.loads(pulled_text)
+saved_lock = tomllib.loads(saved_bytes.decode("utf-8"))
+
+def replace_section_rev(text: str, section: str, new_rev: str) -> str:
+    lines = text.splitlines(keepends=True)
+    in_sec = False
+    out = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped == f"[{section}]":
+            in_sec = True
+        elif stripped.startswith("["):
+            in_sec = False
+        elif in_sec and re.match(r'^rev\s*=\s*"[^"]*"', stripped):
+            line = re.sub(r'^(\s*rev\s*=\s*")[^"]*(")', rf'\g<1>{new_rev}\g<2>', line)
+        out.append(line)
+    return "".join(out)
+
+vendor_map = {"pob2": root / "vendor" / "PathOfBuilding-PoE2", "skilltree": root / "vendor" / "poe2-skilltree-export"}
+merged_text = pulled_text
+kept_local = False
+for sec, repo_dir in vendor_map.items():
+    p_sec = pulled_lock.get(sec) or {}
+    s_sec = saved_lock.get(sec) or {}
+    p_rev = p_sec.get("rev", "")
+    s_rev = s_sec.get("rev", "")
+    if (
+        p_rev
+        and s_rev
+        and p_rev != s_rev
+        and p_sec.get("repo") == s_sec.get("repo")
+        and p_sec.get("branch") == s_sec.get("branch")
+        and (repo_dir / ".git").exists()
+    ):
+        rc = subprocess.run(
+            ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", p_rev, s_rev],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        if rc == 0:
+            merged_text = replace_section_rev(merged_text, sec, s_rev)
+            kept_local = True
+
+if kept_local and merged_text != pulled_text:
+    merged_bytes = merged_text.encode("utf-8")
+    lock_path.write_bytes(merged_bytes)
+    merged_lock = tomllib.loads(merged_text)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({
+        "vendor_lock_sha256": hashlib.sha256(merged_bytes).hexdigest(),
+        "pob2_rev": (merged_lock.get("pob2") or {}).get("rev", ""),
+        "skilltree_rev": (merged_lock.get("skilltree") or {}).get("rev", ""),
+        "applied_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }) + "\n", encoding="utf-8")
+else:
+    marker.unlink(missing_ok=True)
+PY
+}
+
 write_status() {
     local status_file="$1"
     [[ -n "$status_file" ]] || return 0
@@ -405,12 +592,17 @@ main() {
     local net_timeout="${POE2LAB_NET_TIMEOUT_SECS:-8}"
 
     if ((no_pull == 0)) && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        local branch upstream
+        local branch upstream staged_dirty unstaged_dirty vendor_lock_only=0
         branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
         upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+        staged_dirty="$(git diff --cached --name-only)"
+        unstaged_dirty="$(git diff --name-only)"
+        if [[ -z "$staged_dirty" && "$unstaged_dirty" == "vendor.lock" ]]; then
+            vendor_lock_only=1
+        fi
         if [[ -z "$branch" || -z "$upstream" ]]; then
             echo "==> repo: skipping git pull (no upstream tracking branch)"
-        elif ! git diff --quiet || ! git diff --cached --quiet; then
+        elif ((vendor_lock_only == 0)) && { [[ -n "$staged_dirty" ]] || [[ -n "$unstaged_dirty" ]]; }; then
             echo "==> repo: skipping git pull (local tracked modifications present)"
         else
             local fetch_rc=0
@@ -424,14 +616,32 @@ main() {
                 if [[ "$local_sha" == "$remote_sha" ]]; then
                     echo "==> repo: up to date (${local_sha:0:7})"
                 elif git merge-base --is-ancestor "$local_sha" "$remote_sha"; then
-                    if ((check_only)); then
+                    local remote_touched_lock=0 lock_conflict=0
+                    if ((vendor_lock_only)) && ! git diff --quiet "$local_sha" "$remote_sha" -- vendor.lock; then
+                        remote_touched_lock=1
+                        if ! can_auto_reconcile_vendor_lock "$root" "$remote_sha"; then
+                            lock_conflict=1
+                        fi
+                    fi
+                    if ((lock_conflict)); then
+                        echo "==> repo: skipping git pull (local vendor.lock conflicts with remote vendor.lock update)"
+                    elif ((check_only)); then
                         echo "==> repo: update available (${local_sha:0:7} -> ${remote_sha:0:7})"
                         stale_items+=("repo")
                     else
-                        local self_before self_after
+                        local self_before self_after saved_lock=""
                         self_before="$(file_sha256 "$root/scripts/upgrade.sh")"
+                        if ((vendor_lock_only)); then
+                            saved_lock="$(mktemp)"
+                            cp "$root/vendor.lock" "$saved_lock"
+                            git checkout -- vendor.lock
+                        fi
                         echo "==> repo: fast-forwarding ${branch} (${local_sha:0:7} -> ${remote_sha:0:7})..."
                         if git merge --ff-only --quiet "$remote_sha"; then
+                            if [[ -n "$saved_lock" ]]; then
+                                reconcile_vendor_lock_after_pull "$root" "$saved_lock" "$remote_touched_lock"
+                                rm -f "$saved_lock"
+                            fi
                             REPO_UPDATED=1
                             ANY_UPDATED=1
                             updated_items+=("repo")
@@ -440,6 +650,10 @@ main() {
                                 exec env POE2LAB_UPGRADE_REPO_UPDATED=1 "$root/scripts/upgrade.sh" --no-pull ${orig_args[@]+"${orig_args[@]}"}
                             fi
                         else
+                            if [[ -n "$saved_lock" ]]; then
+                                cp "$saved_lock" "$root/vendor.lock"
+                                rm -f "$saved_lock"
+                            fi
                             echo "==> repo: fast-forward merge failed; continuing with local checkout" >&2
                         fi
                     fi

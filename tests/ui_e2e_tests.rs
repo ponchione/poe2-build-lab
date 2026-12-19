@@ -2527,3 +2527,414 @@ done
         "unexpected launch args: {launched_args}"
     );
 }
+
+#[test]
+fn upgrade_script_reconciles_ui_applied_vendor_lock_without_blocking_repo_pulls() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let root_ws = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let remote_dir = tmp.path().join("remote.git");
+    let seed_dir = tmp.path().join("seed");
+    let repo_dir = tmp.path().join("repo");
+    let pob2_origin = tmp.path().join("pob2-origin");
+    let tree_origin = tmp.path().join("tree-origin");
+
+    let run_git = |cwd: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?} failed: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}:\nstdout={}\nstderr={}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let commit_file = |dir: &Path, file: &str, body: &str, msg: &str| -> String {
+        fs::write(dir.join(file), body).expect("write commit file");
+        run_git(dir, &["add", file]);
+        run_git(dir, &["commit", "-q", "-m", msg]);
+        run_git(dir, &["rev-parse", "HEAD"])
+    };
+
+    fs::create_dir_all(&pob2_origin).expect("mkdir pob2 origin");
+    run_git(&pob2_origin, &["init", "-q", "-b", "main"]);
+    let rev1 = commit_file(&pob2_origin, "ver.txt", "1\n", "pob2 r1");
+    let rev2 = commit_file(&pob2_origin, "ver.txt", "2\n", "pob2 r2");
+    let rev3 = commit_file(&pob2_origin, "ver.txt", "3\n", "pob2 r3");
+    let rev4 = commit_file(&pob2_origin, "ver.txt", "4\n", "pob2 r4");
+    let rev5 = commit_file(&pob2_origin, "ver.txt", "5\n", "pob2 r5");
+    let rev6 = commit_file(&pob2_origin, "ver.txt", "6\n", "pob2 r6");
+    let rev7 = commit_file(&pob2_origin, "ver.txt", "7\n", "pob2 r7");
+    let rev8 = commit_file(&pob2_origin, "ver.txt", "8\n", "pob2 r8");
+
+    fs::create_dir_all(&tree_origin).expect("mkdir tree origin");
+    run_git(&tree_origin, &["init", "-q", "-b", "main"]);
+    let tree_rev = commit_file(&tree_origin, "data.json", "{\"nodes\":{}}\n", "tree r1");
+
+    let luajit_rev = "2460b3ff93a1c955de3d62cfc825de7d68dc272e";
+    let luautf8_rev = "1bb70d45208d4033dcc75efee968be70534dd3ab";
+    let render_lock = |pob2_repo: &str, pob2_rev: &str| -> String {
+        format!(
+            "[pob2]\nrepo = \"{pob2_repo}\"\nbranch = \"main\"\nrev = \"{pob2_rev}\"\n\n\
+             [skilltree]\nrepo = \"file://{}\"\nbranch = \"main\"\nrev = \"{tree_rev}\"\n\n\
+             [luajit]\nrepo = \"https://example.invalid/luajit.git\"\nrev = \"{luajit_rev}\"\n\n\
+             [luautf8]\nrepo = \"https://example.invalid/luautf8.git\"\nrev = \"{luautf8_rev}\"\n",
+            tree_origin.display(),
+        )
+    };
+    let pob2_url = format!("file://{}", pob2_origin.display());
+
+    run_git(
+        tmp.path(),
+        &[
+            "init",
+            "--bare",
+            "-q",
+            "-b",
+            "main",
+            remote_dir.to_str().unwrap(),
+        ],
+    );
+    fs::create_dir_all(seed_dir.join("scripts")).expect("mkdir seed scripts");
+    fs::create_dir_all(seed_dir.join("lua")).expect("mkdir seed lua");
+    fs::create_dir_all(seed_dir.join("overlays")).expect("mkdir seed overlays");
+    fs::create_dir_all(seed_dir.join("src/db")).expect("mkdir seed src/db");
+    for script in ["upgrade.sh", "sync-upstream.sh"] {
+        fs::copy(
+            root_ws.join("scripts").join(script),
+            seed_dir.join("scripts").join(script),
+        )
+        .expect("copy script");
+    }
+    fs::write(
+        seed_dir.join("Cargo.toml"),
+        "[package]\nname = \"stub\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write stub Cargo.toml");
+    fs::write(
+        seed_dir.join("src/db/schema.rs"),
+        "pub const SCHEMA_VERSION: &str = \"2\";\n",
+    )
+    .expect("write stub schema.rs");
+    fs::write(seed_dir.join("lua/dump_gamedata.lua"), "return { v = 1 }\n")
+        .expect("write stub dump_gamedata.lua");
+    fs::write(seed_dir.join("overlays/patch_1_0.toml"), "version = 1\n")
+        .expect("write stub overlay");
+    fs::write(seed_dir.join("vendor.lock"), render_lock(&pob2_url, &rev1))
+        .expect("write seed vendor.lock");
+
+    run_git(&seed_dir, &["init", "-q", "-b", "main"]);
+    run_git(&seed_dir, &["add", "."]);
+    run_git(&seed_dir, &["commit", "-q", "-m", "seed"]);
+    run_git(
+        &seed_dir,
+        &["remote", "add", "origin", remote_dir.to_str().unwrap()],
+    );
+    run_git(&seed_dir, &["push", "-q", "-u", "origin", "main"]);
+
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            remote_dir.to_str().unwrap(),
+            repo_dir.to_str().unwrap(),
+        ],
+    );
+    let pob2_dir = repo_dir.join("vendor/PathOfBuilding-PoE2");
+    let tree_dir = repo_dir.join("vendor/poe2-skilltree-export");
+    fs::create_dir_all(repo_dir.join("vendor")).expect("mkdir vendor");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            pob2_origin.to_str().unwrap(),
+            pob2_dir.to_str().unwrap(),
+        ],
+    );
+    run_git(&pob2_dir, &["checkout", "-q", "--detach", &rev1]);
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            tree_origin.to_str().unwrap(),
+            tree_dir.to_str().unwrap(),
+        ],
+    );
+    run_git(&tree_dir, &["checkout", "-q", "--detach", &tree_rev]);
+
+    fs::create_dir_all(repo_dir.join(".runtime/bin")).expect("mkdir runtime bin");
+    fs::create_dir_all(repo_dir.join(".runtime/lib")).expect("mkdir runtime lib");
+    fs::write(
+        repo_dir.join(".runtime/bin/luajit"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    )
+    .expect("write stub luajit");
+    fs::set_permissions(
+        repo_dir.join(".runtime/bin/luajit"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod stub luajit");
+    fs::write(repo_dir.join(".runtime/lib/lua-utf8.so"), b"stub").expect("write stub luautf8");
+    fs::write(
+        repo_dir.join(".runtime/manifest.json"),
+        format!(
+            "{{\n  \"luajit_rev\": \"{luajit_rev}\",\n  \"luautf8_rev\": \"{luautf8_rev}\"\n}}\n"
+        ),
+    )
+    .expect("write runtime manifest");
+
+    let stub_bin = repo_dir.join("target/debug/poe2lab");
+    fs::create_dir_all(stub_bin.parent().unwrap()).expect("mkdir target/debug");
+    let stub_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+root=""
+while (($#)); do
+    case "$1" in
+        --root) root="$2"; shift 2 ;;
+        ingest)
+            python3 - "$root" <<'PY'
+import hashlib, sqlite3, sys, time, tomllib
+from pathlib import Path
+root = Path(sys.argv[1])
+lock = tomllib.loads((root / "vendor.lock").read_text(encoding="utf-8"))
+db_path = root / "data" / "poe2.db"
+db_path.parent.mkdir(parents=True, exist_ok=True)
+if db_path.exists():
+    db_path.unlink()
+conn = sqlite3.connect(db_path)
+conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+entries = [
+    ("schema_version", "2"),
+    ("pob2_rev", lock["pob2"]["rev"]),
+    ("skilltree_rev", lock["skilltree"]["rev"]),
+    ("luajit_rev", lock["luajit"]["rev"]),
+    ("luautf8_rev", lock["luautf8"]["rev"]),
+    ("overlay_sha256", hashlib.sha256((root / "overlays/patch_1_0.toml").read_bytes()).hexdigest()),
+    ("data_json_sha256", hashlib.sha256((root / "vendor/poe2-skilltree-export/data.json").read_bytes()).hexdigest()),
+    ("ingested_at", str(time.time_ns())),
+]
+conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", entries)
+conn.commit()
+conn.close()
+PY
+            echo '{"ok":true}'
+            exit 0
+            ;;
+        *) shift ;;
+    esac
+done
+"#;
+    fs::write(&stub_bin, stub_script).expect("write stub poe2lab");
+    fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).expect("chmod stub poe2lab");
+
+    let status_file = tmp.path().join("upgrade-status.env");
+    let run_upgrade = || -> (std::process::Output, BTreeMap<String, String>) {
+        let out = Command::new("bash")
+            .arg(repo_dir.join("scripts/upgrade.sh"))
+            .args(["--status-file", status_file.to_str().unwrap()])
+            .output()
+            .expect("run upgrade.sh");
+        assert!(
+            out.status.success(),
+            "upgrade.sh failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let st = fs::read_to_string(&status_file)
+            .expect("read status file")
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        (out, st)
+    };
+    let make_pins = |pob2_rev: &str| poe2lab::eval::UpstreamPins {
+        pob2_rev: pob2_rev.to_string(),
+        skilltree_rev: tree_rev.clone(),
+        luajit_rev: luajit_rev.to_string(),
+        luautf8_rev: luautf8_rev.to_string(),
+    };
+    let marker_path = repo_dir.join(".git/poe2-verify/upstream-applied-lock.json");
+
+    let (_, st0) = run_upgrade();
+    assert_eq!(st0.get("DB_UPDATED").map(String::as_str), Some("1"));
+
+    fs::write(repo_dir.join("vendor.lock"), render_lock(&pob2_url, &rev2))
+        .expect("simulate UI upstream apply to rev2");
+    run_git(&pob2_dir, &["checkout", "-q", "--detach", &rev2]);
+    poe2lab::ui::upstream::record_applied_vendor_lock(&repo_dir, &make_pins(&rev2));
+    assert!(
+        marker_path.exists(),
+        "record_applied_vendor_lock must write upstream-applied-lock.json when vendor.lock is dirty"
+    );
+
+    commit_file(
+        &seed_dir,
+        "lua/dump_gamedata.lua",
+        "return { v = 2 }\n",
+        "non-lock remote update 1",
+    );
+    run_git(&seed_dir, &["push", "-q", "origin", "main"]);
+
+    let (_, st1) = run_upgrade();
+    assert_eq!(
+        st1.get("REPO_UPDATED").map(String::as_str),
+        Some("1"),
+        "UI-applied dirty vendor.lock must not block pulling non-lock remote commits"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("lua/dump_gamedata.lua")).unwrap(),
+        "return { v = 2 }\n"
+    );
+    assert!(
+        fs::read_to_string(repo_dir.join("vendor.lock"))
+            .unwrap()
+            .contains(&rev2),
+        "local UI-applied vendor.lock bump must be preserved when remote did not touch vendor.lock"
+    );
+
+    fs::remove_file(&marker_path).expect("remove marker to simulate pre-fix dirty checkout");
+    commit_file(
+        &seed_dir,
+        "lua/dump_gamedata.lua",
+        "return { v = 3 }\n",
+        "non-lock remote update 2",
+    );
+    run_git(&seed_dir, &["push", "-q", "origin", "main"]);
+    let (_, st2) = run_upgrade();
+    assert_eq!(
+        st2.get("REPO_UPDATED").map(String::as_str),
+        Some("1"),
+        "already-dirty vendor.lock without marker must still pull non-lock commits"
+    );
+    assert!(
+        fs::read_to_string(repo_dir.join("vendor.lock"))
+            .unwrap()
+            .contains(&rev2)
+    );
+
+    poe2lab::ui::upstream::record_applied_vendor_lock(&repo_dir, &make_pins(&rev2));
+    commit_file(
+        &seed_dir,
+        "vendor.lock",
+        &render_lock(&pob2_url, &rev2),
+        "remote catches up to rev2",
+    );
+    run_git(&seed_dir, &["push", "-q", "origin", "main"]);
+    let (_, st3) = run_upgrade();
+    assert_eq!(st3.get("REPO_UPDATED").map(String::as_str), Some("1"));
+    assert_eq!(
+        run_git(&repo_dir, &["diff", "--name-only"]),
+        "",
+        "matching remote vendor.lock must leave working tree clean"
+    );
+    assert!(
+        !marker_path.exists(),
+        "marker must be cleared once remote matches local vendor.lock"
+    );
+
+    fs::write(repo_dir.join("vendor.lock"), render_lock(&pob2_url, &rev4))
+        .expect("simulate UI upstream apply ahead to rev4");
+    run_git(&pob2_dir, &["checkout", "-q", "--detach", &rev4]);
+    poe2lab::ui::upstream::record_applied_vendor_lock(&repo_dir, &make_pins(&rev4));
+    commit_file(
+        &seed_dir,
+        "vendor.lock",
+        &render_lock(&pob2_url, &rev3),
+        "remote bumps only to rev3",
+    );
+    run_git(&seed_dir, &["push", "-q", "origin", "main"]);
+    let (_, st4) = run_upgrade();
+    assert_eq!(st4.get("REPO_UPDATED").map(String::as_str), Some("1"));
+    assert!(
+        fs::read_to_string(repo_dir.join("vendor.lock"))
+            .unwrap()
+            .contains(&rev4),
+        "strictly newer UI-applied rev4 must be preserved over older remote rev3"
+    );
+    assert!(marker_path.exists());
+
+    commit_file(
+        &seed_dir,
+        "vendor.lock",
+        &render_lock(&pob2_url, &rev5),
+        "remote overtakes local to rev5",
+    );
+    run_git(&seed_dir, &["push", "-q", "origin", "main"]);
+    let (_, st5) = run_upgrade();
+    assert_eq!(st5.get("REPO_UPDATED").map(String::as_str), Some("1"));
+    assert_eq!(st5.get("VENDOR_UPDATED").map(String::as_str), Some("1"));
+    assert_eq!(run_git(&repo_dir, &["diff", "--name-only"]), "");
+    assert_eq!(run_git(&pob2_dir, &["rev-parse", "HEAD"]), rev5);
+    assert!(!marker_path.exists());
+
+    fs::remove_dir_all(&pob2_dir).expect("replace pob2 with shallow clone");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--depth",
+            "1",
+            "-q",
+            &pob2_url,
+            pob2_dir.to_str().unwrap(),
+        ],
+    );
+    run_git(&pob2_dir, &["fetch", "--depth", "1", "-q", "origin", &rev6]);
+    run_git(&pob2_dir, &["checkout", "-q", "--detach", &rev6]);
+    fs::write(repo_dir.join("vendor.lock"), render_lock(&pob2_url, &rev6))
+        .expect("simulate pre-fix dirty vendor.lock on shallow vendor clone");
+    commit_file(
+        &seed_dir,
+        "vendor.lock",
+        &render_lock(&pob2_url, &rev7),
+        "remote bumps to rev7",
+    );
+    run_git(&seed_dir, &["push", "-q", "origin", "main"]);
+    let (_, st_shallow) = run_upgrade();
+    assert_eq!(
+        st_shallow.get("REPO_UPDATED").map(String::as_str),
+        Some("1"),
+        "pre-fix dirty vendor.lock on shallow --depth 1 vendor clone must still reconcile"
+    );
+    assert_eq!(run_git(&repo_dir, &["diff", "--name-only"]), "");
+    assert_eq!(run_git(&pob2_dir, &["rev-parse", "HEAD"]), rev7);
+
+    let custom_lock = render_lock("https://custom.invalid/fork.git", &rev7);
+    fs::write(repo_dir.join("vendor.lock"), &custom_lock).expect("manual custom repo edit");
+    commit_file(
+        &seed_dir,
+        "vendor.lock",
+        &render_lock(&pob2_url, &rev8),
+        "remote bumps to rev8",
+    );
+    run_git(&seed_dir, &["push", "-q", "origin", "main"]);
+    let (out6, st6) = run_upgrade();
+    assert_eq!(st6.get("REPO_UPDATED").map(String::as_str), Some("0"));
+    assert!(
+        String::from_utf8_lossy(&out6.stdout)
+            .contains("local vendor.lock conflicts with remote vendor.lock update"),
+        "conflicting manual vendor.lock edit must refuse clobbering:\n{}",
+        String::from_utf8_lossy(&out6.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("vendor.lock")).unwrap(),
+        custom_lock
+    );
+}

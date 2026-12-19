@@ -8,10 +8,13 @@ use serde_json::Value as JsonValue;
 use crate::buildspec::{BuildSpec, SkillGroup, buildspec_to_xml};
 use crate::copilot::MetricDelta;
 use crate::db::{CoverageOverallStatus, IndexDb, matches_support_type_rules};
-use crate::guardrails::{MilestonesFile, OutputKeyRegistry};
+use crate::guardrails::{
+    MilestonesFile, OutputKeyRegistry, apply_default_ranged_enemy_distance_for_group,
+};
 use crate::pob::{DeltaRequestOptions, EvalRequestOptions, PobSupervisor};
 
 use super::db_cache::load_all_supports_cached;
+use super::helpers::resolve_milestone_name;
 use super::output_proj::SUPPORT_OUTPUT_KEYS;
 use super::supports_eval::{
     SupportEvalContext, SupportMetrics, evaluate_support_candidates_batched,
@@ -535,14 +538,11 @@ pub fn rank_supports(
         );
     }
 
-    let effective_milestone = opts
-        .milestone
-        .as_deref()
-        .or_else(|| {
-            let m = spec.meta.milestone.trim();
-            if m.is_empty() { None } else { Some(m) }
-        })
-        .unwrap_or(&milestones.default_milestone);
+    let effective_milestone = resolve_milestone_name(
+        opts.milestone.as_deref(),
+        spec,
+        &milestones.default_milestone,
+    );
     let milestone_profile = milestones.get(effective_milestone)?;
     let milestone_ctx = milestone_profile.to_milestone_context();
 
@@ -594,9 +594,7 @@ pub fn rank_supports(
                 skipped_existing_or_family_count += 1;
                 return false;
             }
-            if let Some(ref allowed) = filter_ids
-                && !allowed.contains(&c.gem_id)
-            {
+            if filter_ids.as_ref().is_some_and(|a| !a.contains(&c.gem_id)) {
                 return false;
             }
             if opts.exclude_conditional && c.conditional_padding {
@@ -615,6 +613,7 @@ pub fn rank_supports(
         .collect();
 
     let mut eval_spec = spec.clone();
+    apply_default_ranged_enemy_distance_for_group(&mut eval_spec, group, db)?;
     eval_spec.character.weapon_set = weapon_set;
     eval_spec.character.main_socket_group = opts.group_index as u32;
 

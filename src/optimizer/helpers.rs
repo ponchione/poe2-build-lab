@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,10 +17,11 @@ use crate::guardrails::{
 };
 use crate::pob::PobSupervisor;
 use crate::tree::{
-    EngineTreeGrants, PassiveGraph, PassiveNode, SteinerBackbone, SteinerOptions,
-    solve_steiner_backbone, validate_tree_inferred,
+    EngineTreeGrants, PassiveGraph, SteinerBackbone, SteinerOptions, solve_steiner_backbone,
+    validate_tree_inferred,
 };
 
+use super::allocation_order::build_leveling_allocation_order;
 use super::greedy::GreedyFillResult;
 use super::types::AscendancyMode;
 
@@ -247,122 +248,32 @@ pub(super) fn run_preflight_pass1_check(
 
 pub(super) fn finalize_allocation_order(
     graph: &PassiveGraph,
+    base_spec: &BuildSpec,
     spec: &mut BuildSpec,
     backbone: Option<&SteinerBackbone>,
     fill: Option<&GreedyFillResult>,
     strict_ws_pool: bool,
 ) {
     let grants = EngineTreeGrants::infer_from_tree_with_strict(graph, spec, strict_ws_pool);
-    let mut main_roots: BTreeSet<u32> = BTreeSet::new();
-    if let Some(cls) = graph.class(&spec.character.class) {
-        main_roots.insert(cls.start_node_id);
-    }
-    for &alt in &grants.alternate_class_start_nodes {
-        if graph.node(alt).is_some_and(PassiveNode::is_class_start) {
-            main_roots.insert(alt);
-        }
-    }
-    let ws_non_zero: BTreeSet<u32> = spec
-        .tree
-        .weapon_set_1
-        .iter()
-        .chain(spec.tree.weapon_set_2.iter())
-        .chain(spec.tree.weapon_set_3.iter())
-        .copied()
-        .collect();
-    let set0_main_nodes: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .copied()
-        .filter(|&nid| {
-            !ws_non_zero.contains(&nid)
-                && graph.node(nid).is_some_and(|n| {
-                    n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted
-                })
-        })
-        .collect();
-
-    if set0_main_nodes.is_empty() {
-        spec.tree.allocation_order.clear();
-        return;
-    }
-
-    let mut preferred: Vec<u32> = Vec::with_capacity(set0_main_nodes.len());
-    let mut pref_seen: BTreeSet<u32> = BTreeSet::new();
-
-    let bfs_order_from_roots = |subset: &BTreeSet<u32>| -> Vec<u32> {
-        let mut out = Vec::new();
-        let mut vis = BTreeSet::new();
-        let mut q: VecDeque<u32> = main_roots.iter().copied().collect();
-        while let Some(u) = q.pop_front() {
-            let mut nbrs = graph.neighbors(u).to_vec();
-            nbrs.sort_unstable();
-            for v in nbrs {
-                if subset.contains(&v) && vis.insert(v) {
-                    out.push(v);
-                    q.push_back(v);
-                }
-            }
-        }
-        out
-    };
-
-    if let Some(bb) = backbone {
-        let bb_subset: BTreeSet<u32> = bb
+    let base_nodes: BTreeSet<u32> = base_spec.tree.nodes.iter().copied().collect();
+    let pinned_initial: BTreeSet<u32> = match backbone {
+        Some(bb) => bb
             .main_nodes
             .iter()
             .copied()
-            .filter(|id| set0_main_nodes.contains(id))
-            .collect();
-        for id in bfs_order_from_roots(&bb_subset) {
-            if pref_seen.insert(id) {
-                preferred.push(id);
-            }
-        }
-    }
-    if let Some(f) = fill {
-        for &id in &f.allocation_order {
-            if set0_main_nodes.contains(&id) && pref_seen.insert(id) {
-                preferred.push(id);
-            }
-        }
-    }
-    for id in bfs_order_from_roots(&set0_main_nodes) {
-        if pref_seen.insert(id) {
-            preferred.push(id);
-        }
-    }
-    for &id in &set0_main_nodes {
-        if pref_seen.insert(id) {
-            preferred.push(id);
-        }
-    }
-
-    let mut frontier: BTreeSet<u32> = main_roots;
-    let mut remaining = preferred;
-    let mut ordered: Vec<u32> = Vec::with_capacity(set0_main_nodes.len());
-    while !remaining.is_empty() {
-        let mut picked_idx: Option<usize> = None;
-        for (idx, &nid) in remaining.iter().enumerate() {
-            if graph
-                .neighbors(nid)
-                .iter()
-                .any(|nbr| frontier.contains(nbr))
-            {
-                picked_idx = Some(idx);
-                break;
-            }
-        }
-        let idx = picked_idx.unwrap_or(0);
-        let nid = remaining.remove(idx);
-        if picked_idx.is_some() {
-            frontier.insert(nid);
-        }
-        ordered.push(nid);
-    }
-
-    spec.tree.allocation_order = ordered;
+            .filter(|id| base_nodes.contains(id))
+            .collect(),
+        None => base_nodes,
+    };
+    let hints: &[u32] = fill.map_or(&[], |f| f.allocation_order.as_slice());
+    spec.tree.allocation_order = build_leveling_allocation_order(
+        graph,
+        spec,
+        &grants,
+        &pinned_initial,
+        &base_spec.tree.allocation_order,
+        hints,
+    );
 }
 
 pub(super) fn open_index_db(paths: &WorkspacePaths) -> Result<IndexDb> {

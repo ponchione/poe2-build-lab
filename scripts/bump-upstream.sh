@@ -193,6 +193,26 @@ fi
 
 if ((apply_mode)); then
     cp "$worktree/vendor.lock" "$root/vendor.lock"
+    python3 - "$root" "$verify_dir/upstream-applied-lock.json" <<'PY'
+import datetime, hashlib, json, subprocess, sys, tomllib
+from pathlib import Path
+root = Path(sys.argv[1])
+marker = Path(sys.argv[2])
+lock_path = root / "vendor.lock"
+dirty = subprocess.run(["git", "-C", str(root), "diff", "--quiet", "--", "vendor.lock"]).returncode != 0
+if not dirty:
+    marker.unlink(missing_ok=True)
+else:
+    data = lock_path.read_bytes()
+    lock = tomllib.loads(data.decode("utf-8"))
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({
+        "vendor_lock_sha256": hashlib.sha256(data).hexdigest(),
+        "pob2_rev": (lock.get("pob2") or {}).get("rev", ""),
+        "skilltree_rev": (lock.get("skilltree") or {}).get("rev", ""),
+        "applied_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }) + "\n", encoding="utf-8")
+PY
     "$root/scripts/sync-upstream.sh"
     "$bin" --root "$root" ingest --json > /dev/null
     echo "applied updated vendor.lock and rebuilt data/poe2.db."

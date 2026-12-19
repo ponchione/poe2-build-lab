@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ use tracing::{debug, info, warn};
 
 use crate::character::current_utc_iso8601;
 use crate::eval::UpstreamPins;
+use crate::ingest::sha256_hex;
 
 use super::api::AppState;
 
@@ -48,6 +49,14 @@ impl UpstreamStatus {
             last_error: None,
         }
     }
+    fn refresh_update_available(&mut self) {
+        self.update_available = compute_update_available(
+            &self.current_pob2_rev,
+            self.remote_pob2_rev.as_deref(),
+            &self.current_skilltree_rev,
+            self.remote_skilltree_rev.as_deref(),
+        );
+    }
 }
 
 /// Thread-safe coordinator for non-blocking upstream commit checks and qualification runs.
@@ -62,27 +71,23 @@ impl UpstreamManager {
         }
     }
 
+    fn lock_status(&self) -> MutexGuard<'_, UpstreamStatus> {
+        self.status.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn status(&self) -> UpstreamStatus {
-        self.status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.lock_status().clone()
     }
 
     pub fn set_current_pins(&self, pins: &UpstreamPins) {
-        let mut guard = self.status.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.lock_status();
         guard.current_pob2_rev = pins.pob2_rev.clone();
         guard.current_skilltree_rev = pins.skilltree_rev.clone();
-        guard.update_available = compute_update_available(
-            &guard.current_pob2_rev,
-            guard.remote_pob2_rev.as_deref(),
-            &guard.current_skilltree_rev,
-            guard.remote_skilltree_rev.as_deref(),
-        );
+        guard.refresh_update_available();
     }
 
     fn try_begin(&self, apply: bool) -> (bool, UpstreamStatus) {
-        let mut guard = self.status.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.lock_status();
         if guard.checking || guard.applying {
             return (false, guard.clone());
         }
@@ -137,12 +142,7 @@ fn finish_startup_probe(
     remote_pob2: Option<String>,
     remote_skilltree: Option<String>,
 ) -> UpstreamStatus {
-    let mut guard = state
-        .companion
-        .upstream()
-        .status
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut guard = state.companion.upstream().lock_status();
     guard.checking = false;
     if remote_pob2.is_some() {
         guard.remote_pob2_rev = remote_pob2;
@@ -150,12 +150,7 @@ fn finish_startup_probe(
     if remote_skilltree.is_some() {
         guard.remote_skilltree_rev = remote_skilltree;
     }
-    guard.update_available = compute_update_available(
-        &guard.current_pob2_rev,
-        guard.remote_pob2_rev.as_deref(),
-        &guard.current_skilltree_rev,
-        guard.remote_skilltree_rev.as_deref(),
-    );
+    guard.refresh_update_available();
     guard.checked_at = Some(current_utc_iso8601());
     guard.clone()
 }
@@ -172,12 +167,7 @@ pub fn trigger_upstream_check(state: Arc<AppState>) -> UpstreamStatus {
         let run_res = run_bump_upstream_script(&state.paths.root, false);
         let report = read_upstream_report(&state.paths.root);
         let snap = {
-            let mut guard = state
-                .companion
-                .upstream()
-                .status
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut guard = state.companion.upstream().lock_status();
             guard.checking = false;
             guard.checked_at = Some(current_utc_iso8601());
             apply_report_metadata(&mut guard, report);
@@ -211,12 +201,7 @@ pub fn trigger_upstream_apply(state: Arc<AppState>) -> UpstreamStatus {
             .map(|()| state.reload_after_upstream_apply());
 
         let snap = {
-            let mut guard = state
-                .companion
-                .upstream()
-                .status
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut guard = state.companion.upstream().lock_status();
             guard.applying = false;
             guard.checked_at = Some(current_utc_iso8601());
             apply_report_metadata(&mut guard, report);
@@ -226,6 +211,7 @@ pub fn trigger_upstream_apply(state: Arc<AppState>) -> UpstreamStatus {
                     guard.last_error = Some(err);
                 }
                 (Ok(()), Some(Ok(new_pins))) => {
+                    record_applied_vendor_lock(&state.paths.root, &new_pins);
                     info!(target: "poe2lab::upstream", pob2_rev = %new_pins.pob2_rev, skilltree_rev = %new_pins.skilltree_rev, "upstream applied and hot-reloaded");
                     guard.current_pob2_rev = new_pins.pob2_rev.clone();
                     guard.current_skilltree_rev = new_pins.skilltree_rev.clone();
@@ -257,12 +243,7 @@ fn apply_report_metadata(status: &mut UpstreamStatus, report: Option<Value>) {
         }
     }
     status.qualification_report = report;
-    status.update_available = compute_update_available(
-        &status.current_pob2_rev,
-        status.remote_pob2_rev.as_deref(),
-        &status.current_skilltree_rev,
-        status.remote_skilltree_rev.as_deref(),
-    );
+    status.refresh_update_available();
 }
 
 fn extract_report_after(report: &Value, key: &str) -> Option<String> {
@@ -366,33 +347,64 @@ fn run_bump_upstream_script(root: &Path, apply: bool) -> Result<(), String> {
     ))
 }
 
-fn upstream_report_path(root: &Path) -> PathBuf {
-    let common_dir = Command::new("git")
-        .args([
-            "-C",
-            &root.display().to_string(),
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ])
+fn git_cmd(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args(args)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn verify_dir(root: &Path) -> PathBuf {
+    let common_dir = git_cmd(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .output()
+    .ok()
+    .filter(|o| o.status.success())
+    .and_then(|o| String::from_utf8(o.stdout).ok())
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .map(PathBuf::from);
     common_dir
         .unwrap_or_else(|| root.join(".git"))
         .join("poe2-verify")
-        .join("upstream-bump-report.json")
 }
 
 fn read_upstream_report(root: &Path) -> Option<Value> {
-    let raw = fs::read_to_string(upstream_report_path(root)).ok()?;
-    serde_json::from_str(&raw).ok()
+    serde_json::from_str(
+        &fs::read_to_string(verify_dir(root).join("upstream-bump-report.json")).ok()?,
+    )
+    .ok()
+}
+
+pub fn record_applied_vendor_lock(root: &Path, pins: &UpstreamPins) {
+    let marker = verify_dir(root).join("upstream-applied-lock.json");
+    let Ok(bytes) = fs::read(root.join("vendor.lock")) else {
+        return;
+    };
+    let is_dirty = git_cmd(root, &["diff", "--quiet", "--", "vendor.lock"])
+        .stdout(Stdio::null())
+        .status()
+        .ok()
+        .is_none_or(|st| !st.success());
+    if !is_dirty {
+        let _ = fs::remove_file(&marker);
+        return;
+    }
+    if let Some(parent) = marker.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = serde_json::json!({
+        "vendor_lock_sha256": sha256_hex(&bytes),
+        "pob2_rev": pins.pob2_rev,
+        "skilltree_rev": pins.skilltree_rev,
+        "applied_at": current_utc_iso8601(),
+    });
+    let _ = fs::write(&marker, format!("{payload}\n"));
 }
 
 #[cfg(test)]
@@ -409,21 +421,9 @@ mod tests {
         assert_eq!(parse_ls_remote_sha("not-a-sha refs/heads/dev"), None);
         assert_eq!(parse_ls_remote_sha(""), None);
 
-        assert!(!compute_update_available(
-            "aaaa1111",
-            Some("aaaa1111"),
-            "bbbb2222",
-            Some("bbbb2222")
-        ));
-        assert!(compute_update_available(
-            "aaaa1111",
-            Some("cccc3333"),
-            "bbbb2222",
-            Some("bbbb2222")
-        ));
-        assert!(!compute_update_available(
-            "aaaa1111", None, "bbbb2222", None
-        ));
+        assert!(!compute_update_available("a", Some("a"), "b", Some("b")));
+        assert!(compute_update_available("a", Some("c"), "b", Some("b")));
+        assert!(!compute_update_available("a", None, "b", None));
 
         let pins = UpstreamPins {
             pob2_rev: "aaaa1111".to_string(),

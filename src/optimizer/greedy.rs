@@ -18,6 +18,7 @@ use crate::pob::{
 };
 use crate::tree::{EngineTreeGrants, PassiveGraph, TreeValidationReport, validate_tree_inferred};
 
+use super::allocation_order::build_leveling_allocation_order;
 use super::greedy_fast::{
     BaseRawScalarSnapshot, InertTargetTracker, committed_bundle_invalidates_inert,
     is_strictly_inert_candidate, node_requires_tier_c_flush, order_bundle_nodes_bfs,
@@ -33,8 +34,8 @@ use super::greedy_search::{
     classify_candidate_tier, cmp_f64_with_eps,
 };
 use super::greedy_support::{
-    JewelProbeEnv, fallback_attribute_for_class_name, reconcile_allocation_order,
-    select_fixed_benchmark_jewel, slot_benchmark_jewel,
+    JewelProbeEnv, fallback_attribute_for_class_name, select_fixed_benchmark_jewel,
+    slot_benchmark_jewel,
 };
 pub(crate) use super::greedy_support::{
     assign_deficit_attributes, default_attribute_for_class, normalize_generic_attributes,
@@ -839,13 +840,15 @@ pub fn greedy_fill(
     if post_fill_cap.saturating_sub(initial_points_used) >= 16 {
         refine_tree_lns(&env, sup, &bench_jewel, &mut state)?;
     }
-    state.allocation_order = reconcile_allocation_order(
+    state.allocation_order = build_leveling_allocation_order(
         graph,
         &state.spec,
         &state.engine_grants,
         &initial_nodes,
+        &state.spec.tree.allocation_order,
         &state.allocation_order,
     );
+    state.spec.tree.allocation_order = state.allocation_order.clone();
 
     let final_xml = buildspec_to_xml(&state.spec, &milestone_ctx)
         .context("failed to render final greedy_fill BuildSpec to XML")?;
@@ -863,14 +866,10 @@ pub fn greedy_fill(
         }
     }
 
-    let final_metrics = if spec_matches_boss_scoring(&state.spec) {
-        if state.pending_adds.is_empty() {
-            state.base_metrics.clone()
-        } else {
-            eval_loaded_boss_view(sup, &state.spec, &boss_view_ctx)?.0
-        }
-    } else if state.pending_adds.is_empty() {
+    let final_metrics = if state.pending_adds.is_empty() {
         state.base_metrics.clone()
+    } else if spec_matches_boss_scoring(&state.spec) {
+        eval_loaded_boss_view(sup, &state.spec, &boss_view_ctx)?.0
     } else {
         load_and_eval_boss_view(
             sup,

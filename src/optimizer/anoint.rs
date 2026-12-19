@@ -6,13 +6,17 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::copilot::MetricDelta;
 use crate::db::{CoverageOverallStatus, IndexDb};
-use crate::guardrails::{MilestonesFile, OutputKeyRegistry, primary_skill_group_for_ws};
+use crate::guardrails::{
+    MilestonesFile, OutputKeyRegistry, apply_default_ranged_enemy_distance,
+    primary_skill_group_for_ws,
+};
 use crate::pob::{EvalRequestOptions, PobSupervisor};
 
 use super::anoint_eval::{
     AnointEvalContext, effective_combined_dps_from_eval, evaluate_anoint_candidates,
 };
 use super::db_cache::load_anointable_notables_cached;
+use super::helpers::resolve_milestone_name;
 use super::output_proj::ANOINT_DPS_ONLY_OUTPUT_KEYS;
 
 /// Ranking metric for amulet anoint proposals (§6.10 step 6).
@@ -170,14 +174,11 @@ pub fn propose_anoints(
     spec: &BuildSpec,
     opts: &AnointOptions,
 ) -> Result<AnointReport> {
-    let effective_milestone = opts
-        .milestone
-        .as_deref()
-        .or_else(|| {
-            let m = spec.meta.milestone.trim();
-            if m.is_empty() { None } else { Some(m) }
-        })
-        .unwrap_or(&milestones.default_milestone);
+    let effective_milestone = resolve_milestone_name(
+        opts.milestone.as_deref(),
+        spec,
+        &milestones.default_milestone,
+    );
     let milestone_profile = milestones.get(effective_milestone)?;
     let milestone_ctx = milestone_profile.to_milestone_context();
 
@@ -188,17 +189,15 @@ pub fn propose_anoints(
         .main_socket_group
         .unwrap_or_else(|| primary_skill_group_for_ws(spec, weapon_set));
 
-    let xml = buildspec_to_xml(spec, &milestone_ctx)
+    let mut eval_spec = spec.clone();
+    apply_default_ranged_enemy_distance(&mut eval_spec, db)?;
+    let xml = buildspec_to_xml(&eval_spec, &milestone_ctx)
         .context("failed to render BuildSpec XML for anoint proposal")?;
     let load_res = sup
         .ensure_loaded_xml(&xml)
         .context("failed to load BuildSpec into PoB2 worker for anoint proposal")?;
 
-    let mut tree_allocated: BTreeSet<u32> = BTreeSet::new();
-    tree_allocated.extend(spec.tree.nodes.iter().copied());
-    tree_allocated.extend(spec.tree.weapon_set_1.iter().copied());
-    tree_allocated.extend(spec.tree.weapon_set_2.iter().copied());
-    tree_allocated.extend(spec.tree.weapon_set_3.iter().copied());
+    let tree_allocated = crate::guardrails::types::collect_allocated_passives(spec, None);
 
     let all_anointables = load_anointable_notables_cached(db)?;
     let total_recipe_notables_in_db = all_anointables.len();
@@ -224,14 +223,11 @@ pub fn propose_anoints(
         })
         .map(|p| p.node_id)
         .collect();
-    for item in &spec.items {
-        if !item
-            .slot
+    for item in spec.items.iter().filter(|it| {
+        it.slot
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("Amulet"))
-        {
-            continue;
-        }
+    }) {
         for line in item.raw.lines() {
             if let Some(parsed) = parse_anoint_line(line)
                 && !parsed.disabled
@@ -254,14 +250,13 @@ pub fn propose_anoints(
         .candidate_node_ids
         .as_ref()
         .map(|ids| ids.iter().copied().collect());
-
-    let mut candidates: Vec<AnointCandidate> = Vec::new();
-    let mut skipped_allocated_count = 0usize;
-    let mut skipped_unverified_count = 0usize;
+    let (mut candidates, mut skipped_allocated_count, mut skipped_unverified_count) =
+        (Vec::new(), 0usize, 0usize);
 
     for cand in all_anointables.iter() {
-        if let Some(ref allowed) = filter_ids
-            && !allowed.contains(&cand.node_id)
+        if filter_ids
+            .as_ref()
+            .is_some_and(|a| !a.contains(&cand.node_id))
         {
             continue;
         }
@@ -320,7 +315,7 @@ pub fn propose_anoints(
                 .unwrap_or(0)
                 == 1;
             let tc_req = AnointTierCRequest {
-                base_spec: spec,
+                base_spec: &eval_spec,
                 milestone_ctx: &milestone_ctx,
                 weapon_set,
                 main_socket_group,
