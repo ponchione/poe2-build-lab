@@ -56,10 +56,14 @@ import {
   formatLootEvalNotification,
   formatPendingDeathToast,
   formatShareCodeBanner,
+  formatUpstreamUpdateToast,
   getCompanionIndicator,
   hasCompanionAlert,
+  renderShareBannerHtml,
+  renderUpstreamCardHtml,
   renderUpstreamQualificationHtml,
   summarizeUpstreamQualification,
+  upstreamUpdateKey,
 } from './companion_api.js';
 import {
   ATTRIBUTE_ICON_PATHS,
@@ -1074,6 +1078,16 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
   });
   assert.equal(getCompanionIndicator(state, 'open', 'live').label, 'Live');
   assert.equal(hasCompanionAlert(state), true);
+  assert.equal(
+    formatUpstreamUpdateToast(state.upstream),
+    'PoB2 upstream update available (PoB2 1111111→2222222)'
+  );
+  assert.equal(upstreamUpdateKey(state.upstream), '2222222bbbb|3333333cccc');
+  assert.equal(formatUpstreamUpdateToast({ update_available: false }), '');
+  const upCardHtml = renderUpstreamCardHtml(state.upstream, { activeSlug: 'sorc-varashta', isLive: true });
+  assert.ok(upCardHtml.includes('Update Available'));
+  assert.ok(upCardHtml.includes('Apply & Reload'));
+  assert.ok(renderShareBannerHtml({ source_app: 'PathOfBuilding', preview: { class: 'Witch', level: 10, passive_count: 8 } }).includes('Save Live Snapshot'));
 
   state = applyCompanionSseEvent(state, 'zone_entered', {
     timestamp: '2026/12/13 14:10:00',

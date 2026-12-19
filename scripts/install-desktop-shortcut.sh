@@ -11,7 +11,8 @@ usage() {
 Usage: scripts/install-desktop-shortcut.sh [--dry-run] [--repo <path>] [--distro <name>]
 
 Creates "PoE2 Build Lab.lnk" on the Windows user's Desktop via WSL2 powershell.exe
-so double-clicking launches scripts/play-companion.sh (`poe2lab ui --open --companion`).
+so double-clicking runs scripts/play-companion.sh (auto-update, rebuild if stale,
+and launch `poe2lab ui --open --companion`).
 EOF
 }
 

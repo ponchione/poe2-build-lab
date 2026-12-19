@@ -2,20 +2,13 @@
  * Live Companion header trigger, anchored control popover, share-code banner, and SSE workbench bridge.
  */
 
-import { escapeHtml, isPointerOutsideRect } from '../core.js';
+import { isPointerOutsideRect } from '../core.js';
 import {
-  applyCompanionSseEvent,
-  createCompanionClient,
-  createDefaultCompanionState,
-  formatAutoInstallSummary,
-  formatCompanionZone,
-  formatLootEvalNotification,
-  formatPendingDeathToast,
-  formatShareCodeBanner,
-  formatShortSha,
-  getCompanionIndicator,
-  hasCompanionAlert,
-  renderUpstreamQualificationHtml,
+  applyCompanionSseEvent, createCompanionClient, createDefaultCompanionState,
+  formatAutoInstallSummary, formatCompanionZone, formatLootEvalNotification,
+  formatPendingDeathToast, formatShareCodeBanner, formatUpstreamUpdateToast,
+  getCompanionIndicator, hasCompanionAlert, renderShareBannerHtml,
+  renderUpstreamCardHtml, upstreamUpdateKey,
 } from '../companion_api.js';
 
 function openCompanionDialog(dialog) {
@@ -223,12 +216,9 @@ export function mountCompanionControls({
     }
   });
 
-  upstreamCard?.addEventListener('click', async (e) => {
+  async function runUpstreamAction(isCheck) {
     const up = status.upstream || {};
     if (!companionClient || !isLive || up.checking || up.applying) return;
-    const isCheck = Boolean(e.target.closest('[data-upstream-check]'));
-    const isApply = Boolean(e.target.closest('[data-upstream-apply]'));
-    if (!isCheck && !isApply) return;
     try {
       const snap = isCheck ? await companionClient.checkUpstream() : await companionClient.applyUpstream();
       status = applyCompanionSseEvent(status, 'upstream_status', snap);
@@ -237,6 +227,12 @@ export function mountCompanionControls({
     } catch (err) {
       onToast?.(err.message || (isCheck ? 'Upstream check failed' : 'Upstream apply failed'), 'bad');
     }
+  }
+
+  upstreamCard?.addEventListener('click', (e) => {
+    const isCheck = Boolean(e.target.closest('[data-upstream-check]'));
+    const isApply = Boolean(e.target.closest('[data-upstream-apply]'));
+    if (isCheck || isApply) runUpstreamAction(isCheck);
   });
 
   function renderShareBanner() {
@@ -247,23 +243,14 @@ export function mountCompanionControls({
       if (lastBannerHtml) { shareBanner.innerHTML = ''; lastBannerHtml = ''; }
       return;
     }
-    const sourceBadge = pending.source_app ? `<span class="badge badge-neutral">${escapeHtml(pending.source_app)}</span>` : '';
-    const html = `<div class="companion-banner-copy"><span class="badge badge-gold">PoB2 Share Code</span><strong>${escapeHtml(formatShareCodeBanner(pending))}</strong>${sourceBadge}</div><div class="companion-banner-actions"><button type="button" class="btn btn-sm btn-gold" data-banner-save ${savingSnapshot ? 'disabled' : ''}>${savingSnapshot ? 'Saving...' : 'Save Live Snapshot'}</button><button type="button" class="btn btn-sm" data-banner-dismiss ${savingSnapshot ? 'disabled' : ''}>Dismiss</button></div>`;
+    const html = renderShareBannerHtml(pending, savingSnapshot);
     shareBanner.classList.remove('hidden');
     if (html !== lastBannerHtml) { shareBanner.innerHTML = html; lastBannerHtml = html; }
   }
 
   function renderUpstreamCard() {
     if (!upstreamCard) return;
-    const up = status.upstream || {};
-    const busy = Boolean(up.checking || up.applying);
-    const badgeHtml = up.applying ? `<span class="badge badge-warn">Applying...</span>`
-      : up.checking ? `<span class="badge badge-accent">Checking...</span>`
-        : up.update_available ? `<span class="badge badge-gold">Update Available</span>`
-          : `<span class="badge badge-good">Up to Date</span>`;
-    const pobLine = `PoB2 ${formatShortSha(up.current_pob2_rev)}${up.remote_pob2_rev ? ` → ${formatShortSha(up.remote_pob2_rev)}` : ''}`;
-    const treeLine = `Tree ${formatShortSha(up.current_skilltree_rev)}${up.remote_skilltree_rev ? ` → ${formatShortSha(up.remote_skilltree_rev)}` : ''}`;
-    const html = `<div class="card-header-row"><span class="companion-row-title">PoB2 Upstream Updates</span>${badgeHtml}</div><div class="companion-upstream-revs mono small-code"><span>${escapeHtml(pobLine)}</span><span>${escapeHtml(treeLine)}</span></div>${up.last_error ? `<div class="alert alert-bad">${escapeHtml(up.last_error)}</div>` : ''}${renderUpstreamQualificationHtml(up.qualification_report, getActiveSlug?.() || '')}<div class="companion-upstream-actions"><button type="button" class="btn btn-sm" data-upstream-check ${busy || !isLive ? 'disabled' : ''}>${up.checking ? 'Checking...' : 'Check Impact'}</button><button type="button" class="btn btn-sm ${up.update_available ? 'btn-gold' : 'btn-primary'}" data-upstream-apply ${busy || !isLive ? 'disabled' : ''}>${up.applying ? 'Applying...' : 'Apply & Reload'}</button></div>`;
+    const html = renderUpstreamCardHtml(status.upstream || {}, { activeSlug: getActiveSlug?.() || '', isLive });
     if (html !== lastUpstreamHtml) { upstreamCard.innerHTML = html; lastUpstreamHtml = html; }
   }
 
@@ -311,6 +298,7 @@ export function mountCompanionControls({
       return status;
     },
     setConnectionState(next) { connectionState = next; render(); },
+    applyUpstream: () => runUpstreamAction(false),
     render,
   };
 }
@@ -323,6 +311,7 @@ export function wireCompanionWorkbench({
   let subscription = null;
   let wasCheckingUpstream = false;
   let wasApplyingUpstream = false;
+  let promptedUpstreamKey = '';
 
   const controls = mountCompanionControls({
     triggerHost: headerPanel.getCompanionTriggerMount?.(),
@@ -349,6 +338,15 @@ export function wireCompanionWorkbench({
     } else if (slug) invalidateOverviewCache(slug);
   };
 
+  const maybePromptUpstreamUpdate = (up) => {
+    if (!up?.update_available || up.checking || up.applying || up.last_error) return;
+    if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return;
+    const key = upstreamUpdateKey(up);
+    if (!key || key === promptedUpstreamKey) return;
+    promptedUpstreamKey = key;
+    showToast(formatUpstreamUpdateToast(up), 'info', { label: 'Apply & Reload', onClick: () => controls.applyUpstream() });
+  };
+
   if (mode === 'live') {
     subscription = client.subscribe({
       onConnectionChange: (state) => controls.setConnectionState(state),
@@ -358,6 +356,7 @@ export function wireCompanionWorkbench({
           copilotPanel.setPendingDeath?.(payload?.pending_death || null);
           wasCheckingUpstream = Boolean(payload?.upstream?.checking);
           wasApplyingUpstream = Boolean(payload?.upstream?.applying);
+          maybePromptUpstreamUpdate(payload?.upstream);
         } else if (eventName === 'share_code_detected') {
           if (typeof document !== 'undefined' && typeof document.ariaNotify === 'function') document.ariaNotify(formatShareCodeBanner(payload));
         } else if (eventName === 'loot_eval') {
@@ -423,7 +422,7 @@ export function wireCompanionWorkbench({
             }
           } else if (wasCheckingUpstream && !checkingNow && payload?.qualification_report) {
             showToast(payload?.last_error ? `Upstream check error: ${payload.last_error}` : 'Upstream impact qualification ready', payload?.last_error ? 'bad' : 'info');
-          }
+          } else if (!checkingNow && !applyingNow) maybePromptUpstreamUpdate(payload);
           wasCheckingUpstream = checkingNow;
           wasApplyingUpstream = applyingNow;
         }

@@ -3,7 +3,7 @@ SHELL := /usr/bin/env bash
 
 BASE ?= HEAD
 
-.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck tighten-ratchets strip-comments doctor regress ingest bump-upstream fmt ui play install-desktop-shortcut watch
+.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck tighten-ratchets strip-comments doctor regress ingest bump-upstream upgrade fmt ui play install-desktop-shortcut watch
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -47,14 +47,17 @@ ingest: ## Rebuild data/poe2.db from pinned vendor/ and overlays/patch_1_0.toml
 bump-upstream: ## Qualify latest PoB2 dev and skilltree in an isolated worktree before bumping vendor.lock
 	@scripts/bump-upstream.sh
 
+upgrade: ## Pull repo, qualify & apply PoB2 upstream, sync vendor/runtime, build binary, and refresh poe2.db
+	@scripts/upgrade.sh --bump-upstream
+
 fmt: ## Format Rust source files with rustfmt
 	@cargo fmt
 
 ui: ## Launch local loopback workbench UI in browser
 	@cargo run -- ui --open
 
-play: ## Launch companion workbench UI with clipboard watcher, Client.txt tailer, and upstream check
-	@cargo run --quiet -- ui --open --companion
+play: ## Auto-update repo/vendor/runtime/binary/DB and launch companion workbench UI
+	@scripts/play-companion.sh
 
 install-desktop-shortcut: ## Create PoE2 Build Lab.lnk on Windows Desktop via WSL2 PowerShell
 	@scripts/install-desktop-shortcut.sh

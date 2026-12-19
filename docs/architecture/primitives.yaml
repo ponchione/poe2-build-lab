@@ -43,6 +43,7 @@ primitives:
       - "vendor.lock"
       - "scripts/sync-upstream.sh"
       - "scripts/setup-luajit.sh"
+      - "scripts/upgrade.sh"
     entrypoint: "src/config.rs"
     depends_on: []
     invariants:

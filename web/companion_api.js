@@ -138,6 +138,11 @@ export function formatShareCodeBanner(pending) {
   return `Detected PoB2 Share Code: Lv${level} ${classLabel} (${count} ${count === 1 ? 'passive' : 'passives'})`;
 }
 
+export function renderShareBannerHtml(pending, savingSnapshot = false) {
+  const sourceBadge = pending?.source_app ? `<span class="badge badge-neutral">${escapeHtml(pending.source_app)}</span>` : '';
+  return `<div class="companion-banner-copy"><span class="badge badge-gold">PoB2 Share Code</span><strong>${escapeHtml(formatShareCodeBanner(pending))}</strong>${sourceBadge}</div><div class="companion-banner-actions"><button type="button" class="btn btn-sm btn-gold" data-banner-save ${savingSnapshot ? 'disabled' : ''}>${savingSnapshot ? 'Saving...' : 'Save Live Snapshot'}</button><button type="button" class="btn btn-sm" data-banner-dismiss ${savingSnapshot ? 'disabled' : ''}>Dismiss</button></div>`;
+}
+
 export function formatLootEvalNotification(payload) {
   const rec = payload?.record || {};
   const badge = formatVerdictBadge(payload?.verdict || rec.verdict || 'sidegrade');
@@ -218,6 +223,27 @@ export function formatShortSha(sha) {
   return s ? s.slice(0, 7) : '—';
 }
 
+export function upstreamUpdateKey(upstream) {
+  if (!upstream?.update_available) return '';
+  return `${upstream.remote_pob2_rev || ''}|${upstream.remote_skilltree_rev || ''}`;
+}
+
+export function formatUpstreamUpdateToast(upstream) {
+  if (!upstream?.update_available) return '';
+  const parts = [];
+  const curPob = String(upstream.current_pob2_rev || '').toLowerCase();
+  const remPob = String(upstream.remote_pob2_rev || '').toLowerCase();
+  if (remPob && remPob !== curPob) {
+    parts.push(`PoB2 ${formatShortSha(upstream.current_pob2_rev)}→${formatShortSha(upstream.remote_pob2_rev)}`);
+  }
+  const curTree = String(upstream.current_skilltree_rev || '').toLowerCase();
+  const remTree = String(upstream.remote_skilltree_rev || '').toLowerCase();
+  if (remTree && remTree !== curTree) {
+    parts.push(`Tree ${formatShortSha(upstream.current_skilltree_rev)}→${formatShortSha(upstream.remote_skilltree_rev)}`);
+  }
+  return parts.length ? `PoB2 upstream update available (${parts.join(', ')})` : 'PoB2 upstream update available';
+}
+
 export function formatAutoInstallSummary(last) {
   if (last?.ok) {
     const count = (last.installed_paths || []).length;
@@ -244,6 +270,17 @@ export function renderUpstreamQualificationHtml(report, activeSlug = '') {
     })
     .join('');
   return `<div class="companion-qual-box"><div class="companion-qual-gates">${gate('Doctor', sum.doctorOk)}${gate('Ingest', sum.ingestOk)}${gate('Regress', sum.regressOk)}</div>${covHtml}${charsHtml}</div>`;
+}
+
+export function renderUpstreamCardHtml(up = {}, { activeSlug = '', isLive = true } = {}) {
+  const busy = Boolean(up.checking || up.applying);
+  const badgeHtml = up.applying ? `<span class="badge badge-warn">Applying...</span>`
+    : up.checking ? `<span class="badge badge-accent">Checking...</span>`
+      : up.update_available ? `<span class="badge badge-gold">Update Available</span>`
+        : `<span class="badge badge-good">Up to Date</span>`;
+  const pobLine = `PoB2 ${formatShortSha(up.current_pob2_rev)}${up.remote_pob2_rev ? ` → ${formatShortSha(up.remote_pob2_rev)}` : ''}`;
+  const treeLine = `Tree ${formatShortSha(up.current_skilltree_rev)}${up.remote_skilltree_rev ? ` → ${formatShortSha(up.remote_skilltree_rev)}` : ''}`;
+  return `<div class="card-header-row"><span class="companion-row-title">PoB2 Upstream Updates</span>${badgeHtml}</div><div class="companion-upstream-revs mono small-code"><span>${escapeHtml(pobLine)}</span><span>${escapeHtml(treeLine)}</span></div>${up.last_error ? `<div class="alert alert-bad">${escapeHtml(up.last_error)}</div>` : ''}${renderUpstreamQualificationHtml(up.qualification_report, activeSlug)}<div class="companion-upstream-actions"><button type="button" class="btn btn-sm" data-upstream-check ${busy || !isLive ? 'disabled' : ''}>${up.checking ? 'Checking...' : 'Check Impact'}</button><button type="button" class="btn btn-sm ${up.update_available ? 'btn-gold' : 'btn-primary'}" data-upstream-apply ${busy || !isLive ? 'disabled' : ''}>${up.applying ? 'Applying...' : 'Apply & Reload'}</button></div>`;
 }
 
 export function createCompanionClient({

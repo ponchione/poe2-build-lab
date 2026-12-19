@@ -2123,3 +2123,394 @@ fn companion_adopts_fresh_character_and_ignores_lower_level_stranger() {
         "an unmatched character must be surfaced, got {notice:?}"
     );
 }
+
+#[test]
+fn upgrade_and_launcher_scripts_auto_pull_detect_staleness_and_reuse_or_restart_companion() {
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let root_ws = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let remote_dir = tmp.path().join("remote.git");
+    let seed_dir = tmp.path().join("seed");
+    let repo_dir = tmp.path().join("repo");
+
+    let run_git = |cwd: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?} failed: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}:\nstdout={}\nstderr={}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let init_dummy_vendor = |dir: &Path, extra_file: Option<(&str, &str)>| -> String {
+        fs::create_dir_all(dir).expect("mkdir vendor");
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        if let Some((name, body)) = extra_file {
+            fs::write(dir.join(name), body).expect("write vendor file");
+        } else {
+            fs::write(dir.join("README.txt"), "stub\n").expect("write vendor readme");
+        }
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "init"]);
+        run_git(dir, &["rev-parse", "HEAD"])
+    };
+
+    run_git(
+        tmp.path(),
+        &[
+            "init",
+            "--bare",
+            "-q",
+            "-b",
+            "main",
+            remote_dir.to_str().unwrap(),
+        ],
+    );
+    fs::create_dir_all(seed_dir.join("scripts")).expect("mkdir seed scripts");
+    fs::create_dir_all(seed_dir.join("lua")).expect("mkdir seed lua");
+    fs::create_dir_all(seed_dir.join("overlays")).expect("mkdir seed overlays");
+    fs::create_dir_all(seed_dir.join("src/db")).expect("mkdir seed src/db");
+
+    fs::copy(
+        root_ws.join("scripts/upgrade.sh"),
+        seed_dir.join("scripts/upgrade.sh"),
+    )
+    .expect("copy upgrade.sh");
+    fs::copy(
+        root_ws.join("scripts/play-companion.sh"),
+        seed_dir.join("scripts/play-companion.sh"),
+    )
+    .expect("copy play-companion.sh");
+    fs::write(
+        seed_dir.join("Cargo.toml"),
+        "[package]\nname = \"stub\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write stub Cargo.toml");
+    fs::write(
+        seed_dir.join("src/db/schema.rs"),
+        "pub const SCHEMA_VERSION: &str = \"2\";\n",
+    )
+    .expect("write stub schema.rs");
+    fs::write(seed_dir.join("lua/dump_gamedata.lua"), "return { v = 1 }\n")
+        .expect("write stub dump_gamedata.lua");
+    fs::write(seed_dir.join("overlays/patch_1_0.toml"), "version = 1\n")
+        .expect("write stub overlay");
+
+    let pob2_dir = repo_dir.join("vendor/PathOfBuilding-PoE2");
+    let tree_dir = repo_dir.join("vendor/poe2-skilltree-export");
+    let pob2_rev = init_dummy_vendor(&pob2_dir, None);
+    let tree_rev = init_dummy_vendor(&tree_dir, Some(("data.json", "{\"nodes\":{}}\n")));
+    let luajit_rev = "2460b3ff93a1c955de3d62cfc825de7d68dc272e";
+    let luautf8_rev = "1bb70d45208d4033dcc75efee968be70534dd3ab";
+
+    let lock_body = format!(
+        "[pob2]\nrepo = \"file://{}\"\nbranch = \"main\"\nrev = \"{}\"\n\n\
+         [skilltree]\nrepo = \"file://{}\"\nbranch = \"main\"\nrev = \"{}\"\n\n\
+         [luajit]\nrepo = \"https://example.invalid/luajit.git\"\nrev = \"{}\"\n\n\
+         [luautf8]\nrepo = \"https://example.invalid/luautf8.git\"\nrev = \"{}\"\n",
+        pob2_dir.display(),
+        pob2_rev,
+        tree_dir.display(),
+        tree_rev,
+        luajit_rev,
+        luautf8_rev
+    );
+    fs::write(seed_dir.join("vendor.lock"), &lock_body).expect("write vendor.lock");
+
+    run_git(&seed_dir, &["init", "-q", "-b", "main"]);
+    run_git(&seed_dir, &["add", "."]);
+    run_git(&seed_dir, &["commit", "-q", "-m", "seed"]);
+    run_git(
+        &seed_dir,
+        &["remote", "add", "origin", remote_dir.to_str().unwrap()],
+    );
+    run_git(&seed_dir, &["push", "-q", "-u", "origin", "main"]);
+
+    let repo_vendor_backup = tmp.path().join("vendor_backup");
+    fs::rename(repo_dir.join("vendor"), &repo_vendor_backup).expect("stash dummy vendor");
+    fs::remove_dir_all(&repo_dir).expect("remove empty repo_dir before clone");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            remote_dir.to_str().unwrap(),
+            repo_dir.to_str().unwrap(),
+        ],
+    );
+    fs::rename(&repo_vendor_backup, repo_dir.join("vendor")).expect("restore dummy vendor");
+
+    fs::create_dir_all(repo_dir.join(".runtime/bin")).expect("mkdir runtime bin");
+    fs::create_dir_all(repo_dir.join(".runtime/lib")).expect("mkdir runtime lib");
+    fs::write(
+        repo_dir.join(".runtime/bin/luajit"),
+        "#!/usr/bin/env bash\nexit 0\n",
+    )
+    .expect("write stub luajit");
+    fs::set_permissions(
+        repo_dir.join(".runtime/bin/luajit"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod stub luajit");
+    fs::write(repo_dir.join(".runtime/lib/lua-utf8.so"), b"stub").expect("write stub luautf8");
+    fs::write(
+        repo_dir.join(".runtime/manifest.json"),
+        format!(
+            "{{\n  \"luajit_rev\": \"{luajit_rev}\",\n  \"luautf8_rev\": \"{luautf8_rev}\"\n}}\n"
+        ),
+    )
+    .expect("write runtime manifest");
+
+    let launch_marker = tmp.path().join("stub_ui_launch.txt");
+    let stub_bin = repo_dir.join("target/debug/poe2lab");
+    fs::create_dir_all(stub_bin.parent().unwrap()).expect("mkdir target/debug");
+    let stub_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+root=""
+while (($#)); do
+    case "$1" in
+        --root) root="$2"; shift 2 ;;
+        ingest)
+            python3 - "$root" <<'PY'
+import hashlib, sqlite3, sys, time, tomllib
+from pathlib import Path
+root = Path(sys.argv[1])
+lock = tomllib.loads((root / "vendor.lock").read_text(encoding="utf-8"))
+db_path = root / "data" / "poe2.db"
+db_path.parent.mkdir(parents=True, exist_ok=True)
+if db_path.exists():
+    db_path.unlink()
+conn = sqlite3.connect(db_path)
+conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+entries = [
+    ("schema_version", "2"),
+    ("pob2_rev", lock["pob2"]["rev"]),
+    ("skilltree_rev", lock["skilltree"]["rev"]),
+    ("luajit_rev", lock["luajit"]["rev"]),
+    ("luautf8_rev", lock["luautf8"]["rev"]),
+    ("overlay_sha256", hashlib.sha256((root / "overlays/patch_1_0.toml").read_bytes()).hexdigest()),
+    ("data_json_sha256", hashlib.sha256((root / "vendor/poe2-skilltree-export/data.json").read_bytes()).hexdigest()),
+    ("ingested_at", str(time.time_ns())),
+]
+conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", entries)
+conn.commit()
+conn.close()
+PY
+            echo '{{"ok":true}}'
+            exit 0
+            ;;
+        ui)
+            printf '%s\n' "$*" > "{}"
+            exit 0
+            ;;
+        *) shift ;;
+    esac
+done
+"#,
+        launch_marker.display()
+    );
+    fs::write(&stub_bin, stub_script).expect("write stub poe2lab");
+    fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).expect("chmod stub poe2lab");
+
+    let status_file = tmp.path().join("upgrade-status.env");
+    let parse_status = |path: &Path| -> BTreeMap<String, String> {
+        fs::read_to_string(path)
+            .expect("read status file")
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+
+    let check1 = Command::new("bash")
+        .arg(repo_dir.join("scripts/upgrade.sh"))
+        .arg("--check-only")
+        .output()
+        .expect("run upgrade --check-only");
+    assert_eq!(check1.status.code(), Some(2), "missing db must be stale");
+
+    let run1 = Command::new("bash")
+        .arg(repo_dir.join("scripts/upgrade.sh"))
+        .args(["--status-file", status_file.to_str().unwrap()])
+        .output()
+        .expect("run initial upgrade");
+    assert!(
+        run1.status.success(),
+        "initial upgrade failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run1.stdout),
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let st1 = parse_status(&status_file);
+    assert_eq!(st1.get("ANY_UPDATED").map(String::as_str), Some("1"));
+    assert_eq!(st1.get("DB_UPDATED").map(String::as_str), Some("1"));
+    assert_eq!(st1.get("REPO_UPDATED").map(String::as_str), Some("0"));
+
+    let check2 = Command::new("bash")
+        .arg(repo_dir.join("scripts/upgrade.sh"))
+        .arg("--check-only")
+        .output()
+        .expect("run clean check-only");
+    assert_eq!(
+        check2.status.code(),
+        Some(0),
+        "fresh checkout must pass --check-only:\n{}",
+        String::from_utf8_lossy(&check2.stdout)
+    );
+
+    fs::write(seed_dir.join("lua/dump_gamedata.lua"), "return { v = 2 }\n")
+        .expect("update dump_gamedata.lua in seed");
+    run_git(&seed_dir, &["add", "lua/dump_gamedata.lua"]);
+    run_git(&seed_dir, &["commit", "-q", "-m", "bump ingest script"]);
+    run_git(&seed_dir, &["push", "-q", "origin", "main"]);
+
+    let run2 = Command::new("bash")
+        .arg(repo_dir.join("scripts/upgrade.sh"))
+        .args(["--status-file", status_file.to_str().unwrap()])
+        .output()
+        .expect("run upgrade after remote push");
+    assert!(
+        run2.status.success(),
+        "upgrade after push failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run2.stdout),
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    let st2 = parse_status(&status_file);
+    assert_eq!(st2.get("REPO_UPDATED").map(String::as_str), Some("1"));
+    assert_eq!(st2.get("DB_UPDATED").map(String::as_str), Some("1"));
+
+    fs::write(repo_dir.join("overlays/patch_1_0.toml"), "version = 2\n")
+        .expect("dirty local overlay");
+    let run3 = Command::new("bash")
+        .arg(repo_dir.join("scripts/upgrade.sh"))
+        .args(["--status-file", status_file.to_str().unwrap()])
+        .output()
+        .expect("run upgrade with dirty overlay");
+    assert!(run3.status.success(), "dirty overlay upgrade must succeed");
+    assert!(
+        String::from_utf8_lossy(&run3.stdout).contains("skipping git pull"),
+        "dirty working tree must skip git pull cleanly"
+    );
+    let st3 = parse_status(&status_file);
+    assert_eq!(st3.get("DB_UPDATED").map(String::as_str), Some("1"));
+    run_git(&repo_dir, &["checkout", "--", "overlays/patch_1_0.toml"]);
+    let restore_run = Command::new("bash")
+        .arg(repo_dir.join("scripts/upgrade.sh"))
+        .output()
+        .expect("re-ingest after restoring overlay");
+    assert!(restore_run.status.success());
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock companion listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set mock listener nonblocking");
+    let mock_port = listener.local_addr().unwrap().port();
+    let shutdown_called = Arc::new(AtomicBool::new(false));
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let shutdown_flag = Arc::clone(&shutdown_called);
+    let stop_flag = Arc::clone(&stop_server);
+    let health_body =
+        format!("{{\"ok\":true,\"pob2_rev\":\"{pob2_rev}\",\"skilltree_rev\":\"{tree_rev}\"}}");
+    let server_thread = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.starts_with("GET /api/companion") {
+                        "{\"companion_mode\":true}".to_string()
+                    } else if first.starts_with("GET /api/health") {
+                        health_body.clone()
+                    } else if first.starts_with("POST /api/session/shutdown") {
+                        shutdown_flag.store(true, Ordering::Relaxed);
+                        stop_flag.store(true, Ordering::Relaxed);
+                        "{\"shutting_down\":true}".to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let play_reuse = Command::new("bash")
+        .arg(repo_dir.join("scripts/play-companion.sh"))
+        .args(["--no-open", "--port", &mock_port.to_string()])
+        .output()
+        .expect("run play-companion when already up to date");
+    assert!(
+        play_reuse.status.success(),
+        "play-companion reuse failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&play_reuse.stdout),
+        String::from_utf8_lossy(&play_reuse.stderr)
+    );
+    assert!(
+        !shutdown_called.load(Ordering::Relaxed),
+        "up-to-date running companion must be reused without shutdown"
+    );
+    assert!(
+        !launch_marker.exists(),
+        "up-to-date running companion must not spawn a second server"
+    );
+
+    fs::write(seed_dir.join("lua/dump_gamedata.lua"), "return { v = 3 }\n")
+        .expect("push update to trigger companion restart");
+    run_git(&seed_dir, &["add", "lua/dump_gamedata.lua"]);
+    run_git(&seed_dir, &["commit", "-q", "-m", "trigger restart"]);
+    run_git(&seed_dir, &["push", "-q", "origin", "main"]);
+
+    let play_restart = Command::new("bash")
+        .arg(repo_dir.join("scripts/play-companion.sh"))
+        .args(["--no-open", "--port", &mock_port.to_string()])
+        .output()
+        .expect("run play-companion with remote update");
+    stop_server.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+
+    assert!(
+        play_restart.status.success(),
+        "play-companion restart failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&play_restart.stdout),
+        String::from_utf8_lossy(&play_restart.stderr)
+    );
+    assert!(
+        shutdown_called.load(Ordering::Relaxed),
+        "updated checkout must gracefully shut down running companion before relaunching"
+    );
+    let launched_args = fs::read_to_string(&launch_marker).expect("stub poe2lab ui must launch");
+    assert!(
+        launched_args.contains("--companion")
+            && launched_args.contains(&format!("--port {mock_port}")),
+        "unexpected launch args: {launched_args}"
+    );
+}
