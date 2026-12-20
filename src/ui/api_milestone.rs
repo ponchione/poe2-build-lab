@@ -1,13 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::buildspec::schema::{CharacterOverride, TreeOverride};
 use crate::buildspec::{
-    BuildSpec, BuildSpecOverride, InputFormat, MilestoneContext, buildspec_to_xml,
-    encode_share_code, load_buildspec_input,
+    BuildSpec, InputFormat, MilestoneContext, buildspec_to_xml, encode_share_code,
+    load_buildspec_input,
 };
 use crate::character::{CharacterProfile, character_dir};
 use crate::config::WorkspacePaths;
@@ -16,30 +14,27 @@ use crate::export::{
     ExportOptions, ExportResources, resolve_milestones_to_stage, run_export_with_resources,
 };
 use crate::guardrails::{
-    MilestoneProfile, MilestoneVariantSource, canonical_milestone_index,
-    derive_milestone_tree_only, derive_milestone_variant_opt_index, has_sibling_milestone_override,
+    MilestoneVariantSource, canonical_milestone_index, derive_milestone_tree_only,
+    derive_milestone_variant_opt_index, has_sibling_milestone_override,
 };
 use crate::tree::PassiveGraph;
 
 use super::{
     ApiError, AppState, ExportRequest, ExportUiResponse, LoadedGameResources, StagedMilestoneView,
-    TreeSaveRequest, TreeStateAttributeChoices, resolve_char_profile_and_spec_path,
+    TreeSaveRequest, TreeStateAttributeChoices, resolve_planned_spec,
 };
 
 /// Canonical resolved BuildSpec and metadata for a UI workbench Act Split request.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedUiMilestoneSpec {
-    pub(crate) base_spec: BuildSpec,
     pub(crate) spec: BuildSpec,
     pub(crate) milestone: String,
     pub(crate) milestone_context: MilestoneContext,
-    pub(crate) source: MilestoneVariantSource,
     pub(crate) input_source: String,
     pub(crate) input_format: InputFormat,
-    pub(crate) is_target_milestone: bool,
 }
 
-/// Resolves the exact `BuildSpec` for `(spec_source, effective_milestone)` in the UI workbench.
+/// Resolves the exact `BuildSpec` for a `live` or `planned` spec file at `effective_milestone`.
 ///
 /// For `planned` specs, derives or merges the requested Act Split via
 /// [`derive_milestone_variant_opt_index`] whenever an override exists or the requested split is
@@ -70,11 +65,11 @@ pub(crate) fn resolve_ui_milestone_spec(
     };
     let is_target_milestone = effective_milestone.eq_ignore_ascii_case(orig_milestone);
 
-    let (mut final_spec, source) = if norm_source == "live" {
-        let mut live_spec = base_spec.clone();
+    let mut final_spec = if norm_source == "live" {
+        let mut live_spec = base_spec;
         live_spec.meta.milestone = effective_milestone.to_string();
         milestone_context.strip_milestone_env_config(&mut live_spec.config);
-        (live_spec, MilestoneVariantSource::TargetSpec)
+        live_spec
     } else {
         let has_override = has_sibling_milestone_override(spec_path, effective_milestone);
         let orig_pos = canonical_milestone_index(orig_milestone);
@@ -101,14 +96,14 @@ pub(crate) fn resolve_ui_milestone_spec(
             )
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
             milestone_context.strip_milestone_owned_config(&mut staged.spec.config);
-            (staged.spec, staged.source)
+            staged.spec
         } else {
-            let mut target_spec = base_spec.clone();
+            let mut target_spec = base_spec;
             target_spec.meta.milestone = effective_milestone.to_string();
             if !is_target_milestone {
                 milestone_context.strip_milestone_owned_config(&mut target_spec.config);
             }
-            (target_spec, MilestoneVariantSource::TargetSpec)
+            target_spec
         }
     };
     res.quest_catalog.apply_character_quest_overrides(
@@ -118,78 +113,12 @@ pub(crate) fn resolve_ui_milestone_spec(
         &profile.quest_choices,
     );
     Ok(ResolvedUiMilestoneSpec {
-        base_spec,
         spec: final_spec,
         milestone: effective_milestone.to_string(),
         milestone_context,
-        source,
         input_source: base_loaded.source,
         input_format: base_loaded.format,
-        is_target_milestone,
     })
-}
-
-/// Persists a validated passive tree edit to either `spec.toml` (when editing the build's base
-/// target milestone without a sibling override) or `spec.<milestone>.toml` (preserving any existing
-/// skill/item/config overrides for that Act Split without clobbering the base build).
-pub(crate) fn save_milestone_tree_spec(
-    spec_path: &Path,
-    effective_milestone: &str,
-    is_target_milestone: bool,
-    ms_profile: &MilestoneProfile,
-    candidate_spec: &BuildSpec,
-) -> Result<PathBuf, ApiError> {
-    let has_override = has_sibling_milestone_override(spec_path, effective_milestone);
-    if is_target_milestone && !has_override {
-        let toml_text = candidate_spec
-            .to_toml_string()
-            .context("failed to serialize updated BuildSpec")?;
-        fs::write(spec_path, toml_text)
-            .with_context(|| format!("failed to write {}", spec_path.display()))?;
-        return Ok(spec_path.to_path_buf());
-    }
-
-    let parent = spec_path
-        .parent()
-        .ok_or_else(|| ApiError::BadRequest("invalid spec path parent".to_string()))?;
-    let stem = spec_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("spec");
-    let override_path = parent.join(format!("{stem}.{effective_milestone}.toml"));
-
-    let mut ov = if override_path.is_file() {
-        BuildSpecOverride::from_file(&override_path)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
-    } else {
-        BuildSpecOverride::default()
-    };
-
-    let char_ov = ov.character.get_or_insert_with(CharacterOverride::default);
-    if char_ov.level.is_none() {
-        char_ov.level = Some(candidate_spec.character.level.min(ms_profile.level).max(1));
-    }
-
-    let t = &candidate_spec.tree;
-    ov.tree = Some(TreeOverride {
-        nodes: Some(t.nodes.clone()),
-        weapon_set_1: Some(t.weapon_set_1.clone()),
-        weapon_set_2: Some(t.weapon_set_2.clone()),
-        weapon_set_3: Some(t.weapon_set_3.clone()),
-        attributes: Some(t.attributes.clone()),
-        variants: Some(t.variants.clone()),
-        jewels: Some(t.jewels.clone()),
-        required: Some(t.required.clone()),
-        allocation_order: Some(t.allocation_order.clone()),
-        mastery_effects: Some(t.mastery_effects.clone()),
-    });
-
-    let toml_text =
-        toml::to_string_pretty(&ov).context("failed to serialize milestone BuildSpecOverride")?;
-    fs::write(&override_path, toml_text)
-        .with_context(|| format!("failed to write {}", override_path.display()))?;
-    Ok(override_path)
 }
 
 /// Resolves an optional milestone query parameter into an [`ActFilter`].
@@ -365,8 +294,7 @@ pub(super) fn export_sync(
     slug: &str,
     body: ExportRequest,
 ) -> Result<ExportUiResponse, ApiError> {
-    let (clean_slug, profile, spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
+    let (clean_slug, profile, spec_path) = resolve_planned_spec(&state.paths, slug)?;
     let out_dir = character_dir(&state.paths, &clean_slug)?.join("export");
     let opts = ExportOptions {
         out_dir: Some(out_dir),

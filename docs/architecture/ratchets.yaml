@@ -7,7 +7,7 @@ file_lines:
   src/buildspec/schema.rs: 992
   src/buildspec/xml.rs: 1467
   src/character/snapshot.rs: 817
-  src/character/store.rs: 909
+  src/character/store.rs: 816
   src/cli/optimize.rs: 941
   src/copilot/death_log.rs: 1432
   src/copilot/item_eval.rs: 1343
@@ -31,7 +31,7 @@ file_lines:
   src/tree/graph.rs: 1103
   src/tree/legality.rs: 1993
   src/tree/steiner.rs: 919
-  src/ui/api.rs: 1106
-  web/core.js: 755
-  web/tree-canvas.js: 868
+  src/ui/api.rs: 949
+  web/core.js: 745
+  web/tree-canvas.js: 853
 legacy_layer_edges: []

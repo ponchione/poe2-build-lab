@@ -22,7 +22,7 @@ use self::http_cache::{
 use super::api::{
     AppState, get_characters, get_health, get_overview, get_search, get_synergy, get_tree_geometry,
     patch_character, post_active_character, post_character, post_death_log, post_eval_preview,
-    post_export, post_item_eval, post_sensitivity, post_supports, post_tree_save,
+    post_export, post_item_eval, post_sensitivity, post_supports,
 };
 use super::companion::CompanionState;
 use super::companion_clipboard::post_clipboard_inspect;
@@ -87,7 +87,6 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/tree/geometry", get(get_tree_geometry))
         .route("/characters/{slug}/overview", get(get_overview))
         .route("/characters/{slug}/eval-preview", post(post_eval_preview))
-        .route("/characters/{slug}/tree/save", post(post_tree_save))
         .route("/characters/{slug}/live/init", post(post_live_init))
         .route("/characters/{slug}/live/equip", post(post_live_equip))
         .route("/characters/{slug}/live/tree", post(post_live_tree))

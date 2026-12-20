@@ -414,42 +414,33 @@ export function computeLivePlannedDiff(liveTreeDiff) {
 /**
  * Resolves the active tree sets for a selected leveling milestone slider position.
  */
-export function getMilestoneViewState(overview, scrubbedMilestone = null) {
+export function getMilestoneViewState(overview) {
   const treeState = overview?.tree_state || {};
-  const staged = Array.isArray(overview?.staged_milestones) ? overview.staged_milestones : [];
-  const baseMilestone = overview?.milestone || 'endgame';
-  const targetName = scrubbedMilestone || baseMilestone;
-  const stageEntry = staged.find((m) => m.milestone === targetName) || null;
-  const isScrubbed = Boolean(scrubbedMilestone && stageEntry && scrubbedMilestone !== baseMilestone);
-
-  const set0 = new Set((isScrubbed ? stageEntry.set0 : treeState.set0) || []);
-  const ws1 = new Set((isScrubbed ? stageEntry.weapon_set_1 || [] : treeState.weapon_set_1) || []);
-  const ws2 = new Set((isScrubbed ? stageEntry.weapon_set_2 || [] : treeState.weapon_set_2) || []);
-  const ws3 = new Set((isScrubbed ? stageEntry.weapon_set_3 || [] : treeState.weapon_set_3) || []);
-  const asc = new Set((isScrubbed ? stageEntry.ascendancy : treeState.ascendancy) || []);
+  const set0 = new Set(treeState.set0 || []);
+  const ws1 = new Set(treeState.weapon_set_1 || []);
+  const ws2 = new Set(treeState.weapon_set_2 || []);
+  const ws3 = new Set(treeState.weapon_set_3 || []);
+  const asc = new Set(treeState.ascendancy || []);
   const anointed = new Set(treeState.anointed || []);
 
   const attrLookup = new Map();
-  const attrs = (isScrubbed && stageEntry?.attributes) || treeState.attributes || {};
+  const attrs = treeState.attributes || {};
   for (const id of attrs.str || []) attrLookup.set(Number(id), 'str');
   for (const id of attrs.dex || []) attrLookup.set(Number(id), 'dex');
   for (const id of attrs.int || []) attrLookup.set(Number(id), 'int');
 
   const variants = new Map();
-  const rawVariants = (isScrubbed && stageEntry?.variants) || treeState.variants || {};
+  const rawVariants = treeState.variants || {};
   for (const [k, v] of Object.entries(rawVariants)) variants.set(Number(k), Number(v));
 
   const jewels = new Map();
   for (const [k, v] of Object.entries(treeState.jewels || {})) if (v) jewels.set(Number(k), String(v));
 
-  const pointCount =
-    stageEntry && isScrubbed
-      ? stageEntry.point_count
-      : set0.size + Math.max(ws1.size, ws2.size, ws3.size);
-
   return {
-    milestone: targetName, level: stageEntry?.level ?? overview?.character?.current_level ?? 92,
-    pointCount, isScrubbed, set0, ws1, ws2, ws3, ascendancy: asc, anointed, attrLookup, variants, jewels,
+    milestone: overview?.milestone || overview?.character?.current_milestone || 'endgame',
+    level: overview?.spec?.character?.level ?? overview?.character?.current_level ?? 1,
+    pointCount: set0.size + Math.max(ws1.size, ws2.size, ws3.size),
+    set0, ws1, ws2, ws3, ascendancy: asc, anointed, attrLookup, variants, jewels,
   };
 }
 
@@ -555,7 +546,7 @@ export function buildEvalPreviewRequest(pendingAdd, pendingRemove, milestone = n
   return body;
 }
 
-export function buildEffectiveTreePayload(treeState, pendingAdd, pendingRemove, milestone = null, specSource = null) {
+export function buildEffectiveTreePayload(treeState, pendingAdd, pendingRemove, milestone = null) {
   const set0 = new Set([...(treeState?.set0 || []), ...(treeState?.ascendancy || [])].map(Number));
   const ws1 = new Set((treeState?.weapon_set_1 || []).map(Number));
   const ws2 = new Set((treeState?.weapon_set_2 || []).map(Number));
@@ -597,7 +588,6 @@ export function buildEffectiveTreePayload(treeState, pendingAdd, pendingRemove, 
     variants,
   };
   if (milestone) payload.milestone = milestone;
-  if (specSource) payload.spec_source = specSource;
   return payload;
 }
 

@@ -1,9 +1,6 @@
 import { escapeHtml, parseRawItemHeader } from '../core.js';
 import { onGameAssetsReady } from '../game_assets.js';
-import {
-  MILESTONE_LABELS,
-  formatMilestoneSourceBadge,
-} from '../milestones.js';
+import { MILESTONE_LABELS } from '../milestones.js';
 import {
   loadSavedGearViewMode,
   renderGearCardsHtml,
@@ -74,7 +71,6 @@ export function mountSkillsGearPanel(container, {
   onEvalItem,
   onEquipLive,
   onOpenSlotDialog,
-  onStartLiveClick,
   onStartScanGear,
   onToggleLiveSkillStep,
   onUpdateLiveSkills,
@@ -135,14 +131,7 @@ export function mountSkillsGearPanel(container, {
       gearWeaponSet = 1;
     }
 
-    const isLiveView = currentOverview.spec_source === 'live';
-    const isLiveEditable = isLiveView && !isOffline;
-    const hasLiveSpec = Boolean(
-      currentOverview.skill_roadmap?.has_live_spec ||
-        currentOverview.tree_progression?.has_live_spec ||
-        currentOverview.live_tree_diff ||
-        isLiveView
-    );
+    const isLiveEditable = !isOffline;
     const showPaperdoll = items.length > 0 || isLiveEditable;
 
     const gearHtml = showPaperdoll
@@ -167,17 +156,16 @@ export function mountSkillsGearPanel(container, {
         </div>`
       : '';
 
-    const liveGearPromptHtml = !isOffline && !hasLiveSpec
-      ? `<div class="live-callout-banner"><span>No Live sheet yet — loot checks compare against Planned target gear.</span><button type="button" class="btn btn-xs btn-gold" data-action="start-live">Start Live Tracking</button></div>`
-      : isLiveEditable
-        ? `<div class="live-slot-hint muted small-code">Click any slot to paste/equip, test, or unequip — or use Scan Gear to Ctrl+C items straight from PoE 2.</div>`
-        : '';
+    const liveGearPromptHtml = isLiveEditable
+      ? `<div class="live-slot-hint muted small-code">Click any slot to paste/equip, test, or unequip — or use Scan Gear to Ctrl+C items straight from PoE 2.</div>`
+      : '';
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
     const drawerOpen = itemTesterOpen || loadingAction === 'item' || Boolean(itemEvalResult);
     const activeMs = currentOverview.milestone || 'endgame';
     const msLabel = MILESTONE_LABELS[activeMs] || activeMs;
-    const srcBadge = formatMilestoneSourceBadge(currentOverview.milestone_source, currentOverview.spec_source);
+    const liveMs = currentOverview.character?.current_milestone || activeMs;
+    const liveMsLabel = MILESTONE_LABELS[liveMs] || liveMs;
 
     container.innerHTML = `
       <div class="panel-stack">
@@ -186,23 +174,23 @@ export function mountSkillsGearPanel(container, {
         ${renderSkillRoadmapHtml(roadmap, {
           instanceId, overrides: roadmapOverrides, hideDone: hideCheckedSteps,
           showAllActs: showAllRoadmapActs, activeMilestone: activeMs, specSkills: currentOverview.spec?.skills,
-          selectedGroupIndex, selectedStatSet, selectedReplaceGemIndex, isOffline, isLiveView, loadingAction, supportsHas,
+          selectedGroupIndex, selectedStatSet, selectedReplaceGemIndex, isOffline, loadingAction, supportsHas,
           optionsOpen: optionalSkillsOpen, loadingOptionalGemId,
         })}
         ${renderSupportReportHtml(supportReport, currentOverview, {
           instanceId, supportTarget, isOffline, loadingAction,
         })}
         ${renderItemTesterDrawerHtml({
-          drawerOpen, isLiveView, msLabel, isOffline, disabledAttr, loadingAction,
-          itemDraftText, itemDraftSlot, itemEvalResult, hasLiveSpec,
+          drawerOpen, isOffline, disabledAttr, loadingAction,
+          itemDraftText, itemDraftSlot, itemEvalResult,
           jewelNodeIds: Object.keys(currentOverview.tree_state?.jewels || {}),
         })}
 
         <div class="card">
           <div class="card-header-row gear-head-row">
-            <div class="inline-join"><h2 class="card-title">Equipped Gear (${items.length})</h2><span class="badge badge-${srcBadge.tone}">${escapeHtml(msLabel)} · ${escapeHtml(srcBadge.label)}</span></div>
+            <div class="inline-join"><h2 class="card-title">Equipped Gear (${items.length})</h2><span class="badge badge-good" title="Equipped on your live character sheet (live.toml)">Live · ${escapeHtml(liveMsLabel)}</span></div>
             <div class="inline-join">
-              ${!isOffline && isLiveView ? `<button type="button" class="btn btn-sm btn-gold" data-action="scan-gear">Scan Gear</button>` : ''}
+              ${isLiveEditable ? `<button type="button" class="btn btn-sm btn-gold" data-action="scan-gear">Scan Gear</button>` : ''}
               ${wsToggleHtml}
               ${viewToggleHtml}
               <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${loadingAction === 'sensitivity' ? 'disabled' : ''}>
@@ -265,7 +253,7 @@ export function mountSkillsGearPanel(container, {
         const stepId = cb.dataset.roadmapCheck;
         if (!stepId) return;
         const checked = Boolean(cb.checked);
-        if (hasLiveSpec && !isOffline && onToggleLiveSkillStep) {
+        if (!isOffline && onToggleLiveSkillStep) {
           cb.disabled = true;
           actionError = null;
           try {
@@ -298,7 +286,6 @@ export function mountSkillsGearPanel(container, {
       items,
       jewelsByKey,
       onUpdateLiveSkills,
-      onStartLiveClick,
       onStartScanGear,
       onEquipLive,
       onOpenSlotDialog,
@@ -413,11 +400,11 @@ export function mountSkillsGearPanel(container, {
     update(overview) {
       const prevSlug = currentOverview?.character?.slug || null;
       const prevKey = currentOverview
-        ? `${prevSlug || ''}|${currentOverview.spec_source || ''}|${currentOverview.milestone || ''}`
+        ? `${prevSlug || ''}|${currentOverview.milestone || ''}`
         : '';
       const nextSlug = overview?.character?.slug || null;
       const nextKey = overview
-        ? `${nextSlug || ''}|${overview.spec_source || ''}|${overview.milestone || ''}`
+        ? `${nextSlug || ''}|${overview.milestone || ''}`
         : '';
       currentOverview = overview;
       if (prevKey !== nextKey) {

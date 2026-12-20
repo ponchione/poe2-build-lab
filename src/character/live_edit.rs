@@ -1,14 +1,15 @@
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{
     BuildSpec, CharacterSpec, MetaSpec, TreeSpec, lookup_ascendancy, lookup_ascendancy_by_name,
 };
 use crate::config::WorkspacePaths;
-use crate::guardrails::{MilestoneProfile, derive_milestone_tree_only};
+use crate::guardrails::MilestoneProfile;
+use crate::guardrails::milestone_staging::derive_tree_prefix_for_level;
 use crate::tree::{PassiveGraph, validate_tree_inferred};
 
 use super::live::LIVE_SPEC;
@@ -123,30 +124,21 @@ pub fn sync_live_spec_profile_fields(
     Ok(changed)
 }
 
-pub fn build_fresh_live_spec(
-    profile: &CharacterProfile,
-    planned_spec: Option<&BuildSpec>,
-    milestone: &str,
-) -> Result<BuildSpec> {
+/// A fresh live sheet: the class start node at the profile's level and act, with no ascendancy,
+/// gear, gems, or planned metadata until live data (Client.txt, Ctrl+C scans, PoB2 codes) fills it.
+pub fn build_fresh_live_spec(profile: &CharacterProfile, milestone: &str) -> Result<BuildSpec> {
     let class_info = resolve_playable_class(&profile.class)?;
-    let asc_info = resolve_ascendancy_for_class(class_info, profile.ascendancy.as_deref())?;
-    let level = profile.current_level.clamp(1, 100);
-    let mut meta = planned_spec
-        .map(|s| s.meta.clone())
-        .unwrap_or_else(|| MetaSpec {
-            slug: profile.slug.clone(),
-            ..Default::default()
-        });
-    meta.slug = profile.slug.clone();
-    meta.milestone = milestone.to_string();
-    meta.profile = profile.guardrail_profile.clone();
-
     Ok(BuildSpec {
-        meta,
+        meta: MetaSpec {
+            slug: profile.slug.clone(),
+            milestone: milestone.to_string(),
+            profile: profile.guardrail_profile.clone(),
+            ..Default::default()
+        },
         character: CharacterSpec {
             class: class_info.name.to_string(),
-            ascendancy: asc_info.map_or_else(String::new, |a| a.internal_id.to_string()),
-            level,
+            ascendancy: String::new(),
+            level: profile.current_level.clamp(1, 100),
             main_socket_group: 1,
             weapon_set: 1,
         },
@@ -157,12 +149,8 @@ pub fn build_fresh_live_spec(
         skills: Vec::new(),
         items: Vec::new(),
         runes: Default::default(),
-        starter_gear: planned_spec
-            .map(|s| s.starter_gear.clone())
-            .unwrap_or_default(),
-        objective: planned_spec
-            .map(|s| s.objective.clone())
-            .unwrap_or_default(),
+        starter_gear: Default::default(),
+        objective: Default::default(),
         answers: Vec::new(),
         config: Default::default(),
         custom_modifier_blocks: Vec::new(),
@@ -172,6 +160,8 @@ pub fn build_fresh_live_spec(
     })
 }
 
+/// Seeds a live sheet from the planned build's act split, for a character that follows the plan.
+/// The planned tree is cut to what the profile's level can legally hold.
 pub fn build_from_planned_live_spec(
     profile: &CharacterProfile,
     planned_milestone_spec: &BuildSpec,
@@ -192,24 +182,17 @@ pub fn build_from_planned_live_spec(
     }
 
     let ms_ctx = ms_profile.to_milestone_context();
-    let (_, validation) = validate_tree_inferred(graph, &spec, &ms_ctx, false);
-    if !validation.legal {
-        let mut clamped = ms_profile.clone();
-        clamped.level = level;
-        if level < ms_profile.level && level < 22 {
-            clamped.ascendancy_points = 0;
-        }
-        if spec.character.ascendancy.is_empty() {
-            clamped.ascendancy_points = 0;
-        }
-        let derived = derive_milestone_tree_only(&spec, None, &clamped, graph, false, 0)?;
-        spec.tree = derived.spec.tree;
+    if !validate_tree_inferred(graph, &spec, &ms_ctx, false).1.legal {
+        spec.tree = derive_tree_prefix_for_level(&spec, ms_profile, graph, level)?.tree;
         let (_, recheck) = validate_tree_inferred(graph, &spec, &ms_ctx, false);
-        if !recheck.legal && clamped.quest_weapon_set_points > 0 {
-            clamped.quest_weapon_set_points = 0;
-            clamped.ascendancy_points = 0;
-            let derived2 = derive_milestone_tree_only(&spec, None, &clamped, graph, false, 0)?;
-            spec.tree = derived2.spec.tree;
+        if !recheck.legal {
+            bail!(
+                "the planned tree cannot be cut to a legal level-{level} tree: {}",
+                recheck
+                    .violations
+                    .first()
+                    .map_or("unknown violation", |v| v.message.as_str())
+            );
         }
     }
     Ok(spec)
@@ -262,7 +245,7 @@ mod tests {
         fs::write(char_dir.join("spec.act1.toml"), "[character]\nlevel = 16\n")
             .expect("write spec.act1.toml");
 
-        let mut live_spec = build_fresh_live_spec(&profile, None, "act1").expect("fresh live");
+        let mut live_spec = build_fresh_live_spec(&profile, "act1").expect("fresh live");
         live_spec
             .config
             .insert("resistancePenalty".to_string(), ConfigValue::Int(-60));

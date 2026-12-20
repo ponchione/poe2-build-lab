@@ -9,22 +9,20 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use tracing::warn;
 
-use crate::buildspec::buildspec_to_xml;
 use crate::character::{
     CharacterProfile, CreateCharacterOptions, UpdateCharacterOptions, character_dir,
-    create_character, current_utc_iso8601, get_active_character, list_characters_report,
-    live_spec_path, load_character, save_character, set_active_character, store,
-    sync_live_spec_profile_fields, update_character, validate_slug,
+    create_character, get_active_character, list_characters_report, live_spec_file_path,
+    live_spec_path, load_character, set_active_character, store, sync_live_spec_profile_fields,
+    update_character, validate_slug,
 };
 use crate::config::WorkspacePaths;
 use crate::copilot::{
-    DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, DeathLogResources,
-    ItemEvalOptions, ItemEvalSession, ItemInputSource, QuestRewardCatalog, WorldAreaCatalog,
-    append_loot_eval, build_loot_eval_record, default_death_log_path, default_loot_evals_path,
-    evaluate_item_with_session, flag_level_requirement, normalize_raw_item_text, parse_area_mods,
-    record_death_with_resources,
+    ClientLogSession, DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport,
+    DeathLogResources, ItemEvalOptions, ItemEvalSession, ItemInputSource, QuestRewardCatalog,
+    WorldAreaCatalog, append_loot_eval, build_loot_eval_record, default_death_log_path,
+    default_loot_evals_path, evaluate_item_with_session, flag_level_requirement,
+    normalize_raw_item_text, parse_area_mods, record_death_with_resources,
 };
 use crate::db::{IndexDb, QueryOptions, QueryResponse, default_db_path, skilltree_data_path};
 use crate::eval::UpstreamPins;
@@ -35,9 +33,9 @@ use crate::guardrails::{
 use crate::ingest::pob2_tree_json_path;
 use crate::logging::LogStore;
 use crate::optimizer::{SensitivityServiceReport, SupportsServiceReport};
-use crate::pob::{PobSupervisor, WorkerError};
+use crate::pob::PobSupervisor;
 use crate::synergy::{SynergyOptions, SynergyReport, query_synergies_with_act_filter};
-use crate::tree::{PassiveGraph, validate_tree_inferred};
+use crate::tree::PassiveGraph;
 
 #[path = "api_cache.rs"]
 mod api_cache;
@@ -59,10 +57,10 @@ pub use self::api_types::*;
 
 use self::api_cache::{OverviewCache, PreviewBaselineCache};
 pub(crate) use self::api_milestone::{apply_tree_save_payload, resolve_ui_milestone_spec};
-use self::api_milestone::{export_sync, resolve_optional_act_filter, save_milestone_tree_spec};
+use self::api_milestone::{export_sync, resolve_optional_act_filter};
 use self::api_pool::{CopilotLogsCache, IndexDbPool, SynergyCacheKey, SynergyResponseCache};
 use self::api_preview::{eval_preview_sync, sensitivity_sync, supports_sync};
-use super::companion::{BuildAutoInstallEvent, CompanionState};
+use super::companion::CompanionState;
 use super::geometry::TreeGeometryCache;
 use super::hot_reload::HotReloadEvent;
 use super::server::http_cache::{TreeAssetsState, WebStaticCache, accepts_gzip, etag_matches};
@@ -185,6 +183,8 @@ pub struct AppState {
     synergy_cache: Arc<SynergyResponseCache>,
     copilot_logs_cache: Arc<CopilotLogsCache>,
     pub(crate) item_eval_session: Arc<Mutex<ItemEvalSession>>,
+    live_write: Arc<Mutex<()>>,
+    log_session: Mutex<ClientLogSession>,
 }
 
 impl AppState {
@@ -241,7 +241,25 @@ impl AppState {
             synergy_cache: Arc::new(SynergyResponseCache::new()),
             copilot_logs_cache: Arc::new(CopilotLogsCache::new()),
             item_eval_session: Arc::new(Mutex::new(item_eval_session)),
+            live_write: Arc::new(Mutex::new(())),
+            log_session: Mutex::default(),
         })
+    }
+
+    /// Serializes read-modify-write cycles of `live.toml` and live profile fields across the UI,
+    /// clipboard, and `Client.txt` threads, so a slow edit never overwrites a concurrent one.
+    pub(crate) fn lock_live_writes(&self) -> MutexGuard<'_, ()> {
+        self.live_write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The `Client.txt` session that decides which character owns log lines naming none (zone
+    /// entries, passive allocations); see [`ClientLogSession`].
+    pub(crate) fn log_session(&self) -> MutexGuard<'_, ClientLogSession> {
+        self.log_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn resources(&self) -> Arc<LoadedGameResources> {
@@ -583,8 +601,7 @@ pub async fn get_overview(
 ) -> Result<Json<OverviewResponse>, ApiError> {
     let state_cloned = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        let spec_src = query.spec.as_deref().unwrap_or("planned");
-        compute_overview_sync(&state_cloned, &slug, spec_src, query.milestone.as_deref())
+        compute_overview_sync(&state_cloned, &slug, query.milestone.as_deref())
     })
     .await
     .map_err(|e| ApiError::Internal(anyhow::anyhow!("overview worker task failed: {e}")))??;
@@ -600,18 +617,6 @@ pub async fn post_eval_preview(
     let resp = tokio::task::spawn_blocking(move || eval_preview_sync(&state_cloned, &slug, body))
         .await
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("eval-preview task failed: {e}")))??;
-    Ok(Json(resp))
-}
-
-pub async fn post_tree_save(
-    State(state): State<Arc<AppState>>,
-    AxumPath(slug): AxumPath<String>,
-    Json(body): Json<TreeSaveRequest>,
-) -> Result<Json<OverviewResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || save_tree_sync(&state_cloned, &slug, body))
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("tree/save task failed: {e}")))??;
     Ok(Json(resp))
 }
 
@@ -761,37 +766,52 @@ pub async fn get_synergy(
     Ok(Json(resp))
 }
 
-pub(crate) fn resolve_char_profile_and_spec_path(
+pub(crate) fn resolve_character(
     paths: &WorkspacePaths,
     slug: &str,
-    spec_source: &str,
-) -> Result<(String, CharacterProfile, PathBuf, String), ApiError> {
+) -> Result<(String, CharacterProfile), ApiError> {
     let clean_slug =
         validate_slug(slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let dir = character_dir(paths, &clean_slug)?;
-    if !dir.join("character.toml").is_file() {
+    if !character_dir(paths, &clean_slug)?
+        .join("character.toml")
+        .is_file()
+    {
         return Err(ApiError::NotFound(format!(
             "character '{clean_slug}' not found"
         )));
     }
     let profile = load_character(paths, &clean_slug)?;
-    let (norm_source, rel_file) = match spec_source.trim().to_ascii_lowercase().as_str() {
-        "" | "planned" => ("planned".to_string(), "spec.toml"),
-        "live" => ("live".to_string(), "live.toml"),
-        other => {
-            return Err(ApiError::BadRequest(format!(
-                "invalid spec source '{other}' (expected 'planned' or 'live')"
-            )));
-        }
-    };
-    let spec_path = dir.join(rel_file);
+    Ok((clean_slug, profile))
+}
+
+/// The character's planned build (`spec.toml`), used only for exports and planned overlays.
+pub(crate) fn resolve_planned_spec(
+    paths: &WorkspacePaths,
+    slug: &str,
+) -> Result<(String, CharacterProfile, PathBuf), ApiError> {
+    let (clean_slug, profile) = resolve_character(paths, slug)?;
+    let spec_path = character_dir(paths, &clean_slug)?.join("spec.toml");
     if !spec_path.is_file() {
         return Err(ApiError::NotFound(format!(
-            "{norm_source} spec '{}' not found for character '{clean_slug}'",
+            "planned spec '{}' not found for character '{clean_slug}'",
             spec_path.display()
         )));
     }
-    Ok((clean_slug, profile, spec_path, norm_source))
+    Ok((clean_slug, profile, spec_path))
+}
+
+/// The character's `live.toml`, started as a fresh sheet when missing so every live view and
+/// check reads live data.
+pub(crate) fn resolve_live_spec(
+    state: &AppState,
+    slug: &str,
+) -> Result<(String, CharacterProfile, PathBuf), ApiError> {
+    let (clean_slug, profile) = resolve_character(&state.paths, slug)?;
+    let _guard = (!live_spec_file_path(&state.paths, &clean_slug)?.is_file())
+        .then(|| state.builds_gate.begin_internal_write());
+    let live_path = live_spec_path(&state.paths, &profile)
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    Ok((clean_slug, profile, live_path))
 }
 
 pub(crate) fn lock_ready_supervisor(
@@ -816,136 +836,12 @@ pub(crate) fn api_error_message(err: &ApiError) -> String {
     }
 }
 
-fn save_tree_sync(
-    state: &AppState,
-    slug: &str,
-    body: TreeSaveRequest,
-) -> Result<OverviewResponse, ApiError> {
-    let should_auto_install = body.auto_install || state.companion.auto_install_build();
-    if body
-        .spec_source
-        .as_deref()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("live"))
-    {
-        return Err(ApiError::BadRequest(
-            "cannot save passive tree edits while viewing live.toml; switch to Planned spec"
-                .to_string(),
-        ));
-    }
-    let (clean_slug, mut profile, spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let effective_milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
-    let res = state.resources();
-    let ms_profile = res
-        .milestones
-        .get(&effective_milestone)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let milestone_ctx = ms_profile.to_milestone_context();
-
-    let resolved = resolve_ui_milestone_spec(
-        &state.paths,
-        &res,
-        &profile,
-        &spec_path,
-        "planned",
-        &effective_milestone,
-    )?;
-    let mut candidate_spec = resolved.spec;
-    apply_tree_save_payload(&mut candidate_spec, body)?;
-
-    let (_, validation) =
-        validate_tree_inferred(&res.graph, &candidate_spec, &milestone_ctx, false);
-    if !validation.legal {
-        let summary = validation
-            .violations
-            .first()
-            .map(|v| v.message.clone())
-            .unwrap_or_else(|| "Passive tree failed 8-rule legality check".to_string());
-        return Err(ApiError::TreeIllegal {
-            message: summary,
-            violations: validation.violations,
-        });
-    }
-
-    let xml = buildspec_to_xml(&candidate_spec, &milestone_ctx)
-        .context("failed to render XML for saved passive tree")?;
-    {
-        let mut sup = lock_ready_supervisor(state)?;
-        sup.ensure_loaded_xml(&xml).map_err(|e| match e {
-            WorkerError::AppliedStateMismatch { report, .. } => ApiError::BadRequest(format!(
-                "PoB2 engine rejected saved passive tree: {}",
-                report.mismatch_summary()
-            )),
-            other => ApiError::Internal(anyhow::anyhow!(
-                "PoB2 worker failed validating saved tree: {other}"
-            )),
-        })?;
-    }
-
-    {
-        let _guard = state.builds_gate.begin_internal_write();
-        save_milestone_tree_spec(
-            &spec_path,
-            &effective_milestone,
-            resolved.is_target_milestone,
-            ms_profile,
-            &candidate_spec,
-        )?;
-        profile.updated_at = current_utc_iso8601();
-        save_character(&state.paths, &profile)?;
-    }
-    state.invalidate_character_caches(&clean_slug);
-
-    if should_auto_install {
-        let auto_req = ExportRequest {
-            install: true,
-            create_dir: true,
-            install_dir: None,
-            milestone: None,
-        };
-        let event = match export_sync(state, &clean_slug, auto_req) {
-            Ok(exp) => BuildAutoInstallEvent {
-                slug: clean_slug.clone(),
-                ok: true,
-                installed_paths: exp.installed_paths,
-                error: None,
-            },
-            Err(err) => {
-                let msg = api_error_message(&err);
-                warn!(slug = %clean_slug, error = %msg, "auto-install .build after tree save failed");
-                BuildAutoInstallEvent {
-                    slug: clean_slug.clone(),
-                    ok: false,
-                    installed_paths: Vec::new(),
-                    error: Some(msg),
-                }
-            }
-        };
-        state.companion.record_auto_install(event);
-    }
-
-    compute_overview_sync(state, &clean_slug, "planned", Some(&effective_milestone))
-}
-
 fn item_eval_sync(
     state: &AppState,
     slug: &str,
     body: ItemEvalRequest,
 ) -> Result<ItemEvalUiResponse, ApiError> {
-    evaluate_and_record_item_sync(
-        state,
-        slug,
-        &body.raw_text,
-        body.slot.as_deref(),
-        body.milestone.as_deref(),
-        body.spec_source.as_deref(),
-    )
+    evaluate_and_record_item_sync(state, slug, &body.raw_text, body.slot.as_deref())
 }
 
 pub(crate) fn evaluate_and_record_item_sync(
@@ -953,37 +849,11 @@ pub(crate) fn evaluate_and_record_item_sync(
     slug: &str,
     raw_text: &str,
     slot: Option<&str>,
-    milestone_override: Option<&str>,
-    spec_source_override: Option<&str>,
 ) -> Result<ItemEvalUiResponse, ApiError> {
-    let (clean_slug, profile, planned_spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let effective_milestone = milestone_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
-    let use_planned = spec_source_override
-        .map(str::trim)
-        .is_some_and(|s| s.eq_ignore_ascii_case("planned"));
-
-    let (build_input, eval_level) = if use_planned {
-        let res = state.resources();
-        let resolved = resolve_ui_milestone_spec(
-            &state.paths,
-            &res,
-            &profile,
-            &planned_spec_path,
-            "planned",
-            &effective_milestone,
-        )?;
-        let xml = buildspec_to_xml(&resolved.spec, &resolved.milestone_context)
-            .context("failed to render Act Split XML for item-eval")?;
-        (xml, resolved.spec.character.level)
-    } else {
-        let target_path = live_spec_path(&state.paths, &profile)?;
-        (target_path.display().to_string(), profile.current_level)
-    };
+    let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
+    let build_input = live_path.display().to_string();
+    let eval_level = profile.current_level;
+    let effective_milestone = profile.current_milestone.clone();
 
     let normalized =
         normalize_raw_item_text(raw_text).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
@@ -1035,15 +905,8 @@ fn death_log_sync(
     slug: &str,
     body: DeathLogRequest,
 ) -> Result<DeathLogReport, ApiError> {
-    let (clean_slug, profile, planned_spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let effective_milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
+    let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
+    let effective_milestone = profile.current_milestone.clone();
     let damage_type = DeathDamageType::from_str(&body.damage_type)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     let kind = DeathDamageKind::from_str(&body.kind)
@@ -1054,27 +917,7 @@ fn death_log_sync(
         ));
     }
     let res = state.resources();
-    let use_planned = body
-        .spec_source
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| s.eq_ignore_ascii_case("planned"));
-    let build_input = if use_planned {
-        let resolved = resolve_ui_milestone_spec(
-            &state.paths,
-            &res,
-            &profile,
-            &planned_spec_path,
-            "planned",
-            &effective_milestone,
-        )?;
-        buildspec_to_xml(&resolved.spec, &resolved.milestone_context)
-            .context("failed to render Act Split XML for death-log")?
-    } else {
-        live_spec_path(&state.paths, &profile)?
-            .display()
-            .to_string()
-    };
+    let build_input = live_path.display().to_string();
     let opts = DeathLogOptions {
         build_input,
         damage_type,

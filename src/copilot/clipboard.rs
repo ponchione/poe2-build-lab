@@ -236,11 +236,11 @@ fn build_watcher_script_inner(foreground_gate: bool, loop_head: &str, loop_tail:
 Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern uint GetClipboardSequenceNumber(); [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);' -Name 'ClipGate' -Namespace 'Poe2Lab' | Out-Null; \
 $allow = @({allow_list}); \
 $gate = {gate}; \
-$lastSeq = $null; \
+$lastSeq = [Poe2Lab.ClipGate]::GetClipboardSequenceNumber(); \
 {loop_head} \
 try {{ \
 $seq = [Poe2Lab.ClipGate]::GetClipboardSequenceNumber(); \
-if ($null -eq $lastSeq -or $seq -eq 0 -or $seq -ne $lastSeq) {{ \
+if ($seq -eq 0 -or $seq -ne $lastSeq) {{ \
 $procName = ''; \
 $hwnd = [Poe2Lab.ClipGate]::GetForegroundWindow(); \
 if ($hwnd -ne [IntPtr]::Zero) {{ \

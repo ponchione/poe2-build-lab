@@ -1,6 +1,5 @@
 mod common;
 
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -665,13 +664,14 @@ fn character_from_plan_keeps_plan_level_and_milestone_apart_from_live_state() {
     );
 
     let live = resolve_live_spec_target(&paths, None, None).expect("resolve live target");
-    assert_eq!(live.input, spec_path.display().to_string());
+    assert_eq!(
+        live.input,
+        spec_path.with_file_name("live.toml").display().to_string(),
+        "live checks must never fall back to the planned spec.toml"
+    );
     assert_eq!(live.default_milestone.as_deref(), Some("act1"));
-    fs::write(
-        spec_path.with_file_name("live.toml"),
-        saved_plan.to_toml_string().unwrap(),
-    )
-    .expect("write live snapshot");
-    let live = resolve_live_spec_target(&paths, None, None).expect("resolve live snapshot");
-    assert!(live.input.ends_with("live.toml"));
+    let fresh_live = BuildSpec::from_file(Path::new(&live.input)).expect("load started live sheet");
+    assert_eq!(fresh_live.character.level, 1);
+    assert!(fresh_live.items.is_empty());
+    assert!(fresh_live.character.ascendancy.is_empty());
 }

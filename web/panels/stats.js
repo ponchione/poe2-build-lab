@@ -10,7 +10,7 @@ import {
   isInfiniteValue,
   resolveRovingIndex,
 } from '../core.js';
-import { MILESTONE_LABELS, formatMilestoneSourceBadge, getFallbackFloors } from '../milestones.js';
+import { MILESTONE_LABELS, getFallbackFloors } from '../milestones.js';
 
 let statsPanelInstanceSeq = 0;
 
@@ -361,8 +361,8 @@ export function mountStatsPanel(container) {
     const h = overview.eval?.headline || {};
     const audit = overview.audit || null;
     const profile = overview.character?.guardrail_profile || audit?.profile || 'balanced';
-    const milestone = overview.milestone || audit?.milestone || 'endgame';
-    const scopeKey = `${overview.character?.slug || ''}|${overview.spec_source || ''}|${milestone}`;
+    const milestone = audit?.milestone || overview.character?.current_milestone || 'endgame';
+    const scopeKey = `${overview.character?.slug || ''}|${milestone}`;
     if (scopeKey !== lastScopeKey) {
       activePassKey = null;
       lastScopeKey = scopeKey;
@@ -402,8 +402,7 @@ export function mountStatsPanel(container) {
 
     const msLabel = MILESTONE_LABELS[milestone] || milestone;
     const splitLevel = overview.spec?.character?.level || overview.character?.current_level || 1;
-    const srcBadge = formatMilestoneSourceBadge(overview.milestone_source, overview.spec_source);
-    const splitBannerHtml = `<div class="split-context-bar" data-stats-split-context><div class="inline-join"><strong>${escapeHtml(msLabel)}</strong><span class="muted mono">Lv ${formatInteger(splitLevel)}</span></div><div class="inline-join"><span class="badge badge-${srcBadge.tone}">${escapeHtml(srcBadge.label)}</span><span class="badge badge-neutral">${escapeHtml(profile)}</span></div></div>`;
+    const splitBannerHtml = `<div class="split-context-bar" data-stats-split-context><div class="inline-join"><strong>${escapeHtml(msLabel)}</strong><span class="muted mono">Lv ${formatInteger(splitLevel)}</span></div><div class="inline-join"><span class="badge badge-good" title="Evaluated from your live character sheet (live.toml)">Live</span><span class="badge badge-neutral">${escapeHtml(profile)}</span></div></div>`;
 
     container.innerHTML = `
       <div class="panel-stack">

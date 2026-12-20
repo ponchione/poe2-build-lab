@@ -7,6 +7,7 @@ pub mod companion_hud;
 mod companion_hud_events;
 mod companion_hud_format;
 mod companion_hud_level;
+mod companion_passives;
 pub mod companion_progress;
 pub mod companion_quests;
 pub mod companion_routes;
@@ -51,7 +52,7 @@ pub use companion_hud::{
     CompanionHudManager, HudTestRequest, HudTestResponse, build_death_hud_toast,
     build_level_up_hud_toast, build_loot_eval_hud_toast, build_zone_hud_toast,
 };
-pub use companion_progress::{advance_milestone_for_level, catch_up_character_from_recent_state};
+pub use companion_progress::catch_up_character_from_recent_state;
 pub use companion_quests::{UpdateCharacterQuestRequest, UpdateCharacterQuestResponse};
 pub use companion_routes::CompanionEventStream;
 pub use companion_runtime::{

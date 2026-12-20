@@ -7,13 +7,10 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::character::{
-    current_utc_iso8601, get_active_character, live_spec_file_path, load_character,
-};
+use crate::character::{current_utc_iso8601, get_active_character, load_character};
 use crate::copilot::{
     ClientLogEvent, ClientLogTailer, ClipboardPayload, CompanionClipboardConfig,
-    CompanionClipboardEvent, RECENT_STATE_TAIL_BYTES, discover_client_txt, read_recent_state,
-    run_companion_clipboard_loop,
+    CompanionClipboardEvent, discover_client_txt, run_companion_clipboard_loop,
 };
 
 use super::api::{AppState, api_error_message, evaluate_and_record_item_sync};
@@ -24,7 +21,9 @@ use super::companion_export::{
     attach_captured_death_screenshot, trigger_companion_live_build_hot_reload,
 };
 use super::companion_hud::{build_live_equip_hud_toast, build_loot_eval_hud_toast};
-use super::companion_progress::{catch_up_character_from_recent_state, handle_companion_level_up};
+use super::companion_progress::{
+    apply_owned_log_events, catch_up_character_from_recent_state, handle_companion_level_up,
+};
 use super::companion_quests::{emit_quest_zone_alert_for_area, handle_npc_dialogue_for_quests};
 use super::live_ops::equip_live_item_sync;
 use super::live_routes::LiveEquipRequest;
@@ -179,64 +178,61 @@ fn attach_client_log(
     };
 
     let path_str = found.display().to_string();
-    if let Ok(recent) = read_recent_state(&found, RECENT_STATE_TAIL_BYTES) {
-        for (name, class_name) in &recent.known_characters {
-            state.companion.remember_ign_class(name, class_name);
-        }
-        if let (Some(name), Some(class_name)) = (
-            recent.character_name.as_deref(),
-            recent.class_name.as_deref(),
-        ) {
-            state.companion.remember_ign_class(name, class_name);
-        }
-        if let (Some(area_id), Some(area_level)) = (recent.area_id.clone(), recent.area_level) {
-            let resolved = state.resources().world_areas.resolve(&area_id, area_level);
-            let zone = CompanionZone {
-                timestamp: recent
-                    .last_event_timestamp
-                    .clone()
-                    .unwrap_or_else(current_utc_iso8601),
-                area_id: resolved.area_id.clone(),
-                area_name: resolved.area_name.or_else(|| recent.area_name.clone()),
-                area_level: resolved.area_level,
-                inferred_milestone: resolved
-                    .inferred_milestone
-                    .or_else(|| recent.inferred_milestone.clone()),
-                act: resolved.act,
-                zone_tag: Some(resolved.zone_tag),
-                is_town: resolved.is_town,
-                loading_duration_ms: None,
-            };
-            let area_label = zone
-                .area_name
-                .clone()
-                .unwrap_or_else(|| zone.area_id.clone());
-            state.companion.set_current_zone(zone.clone());
-            emit_quest_zone_alert_for_area(state, &zone.area_id, &area_label, zone.act);
-        }
-        catch_up_character_from_recent_state(state, &recent);
-    }
-
-    match ClientLogTailer::open(&found) {
-        Ok(tailer) => {
-            info!(target: "poe2lab::companion", path = %path_str, "attached Client.txt tailer");
-            state
-                .companion
-                .set_client_log_attached(Some(path_str), true);
-            state
-                .companion
-                .broadcast_json("companion_state", &state.companion.status_snapshot());
-            Some(tailer)
-        }
+    let (tailer, recent) = match ClientLogTailer::open_with_recent_state(&found) {
+        Ok(opened) => opened,
         Err(err) => {
             warn!(path = %path_str, error = %err, "failed to open Client.txt tailer");
             state
                 .companion
                 .set_client_log_attached(Some(path_str), false);
             state.companion.set_last_error(Some(format!("{err:#}")));
-            None
+            return None;
         }
+    };
+    for (name, class_name) in &recent.known_characters {
+        state.companion.remember_ign_class(name, class_name);
     }
+    if let (Some(name), Some(class_name)) = (
+        recent.character_name.as_deref(),
+        recent.class_name.as_deref(),
+    ) {
+        state.companion.remember_ign_class(name, class_name);
+    }
+    if let (Some(area_id), Some(area_level)) = (recent.area_id.clone(), recent.area_level) {
+        let resolved = state.resources().world_areas.resolve(&area_id, area_level);
+        let zone = CompanionZone {
+            timestamp: recent
+                .last_event_timestamp
+                .clone()
+                .unwrap_or_else(current_utc_iso8601),
+            area_id: resolved.area_id.clone(),
+            area_name: resolved.area_name.or_else(|| recent.area_name.clone()),
+            area_level: resolved.area_level,
+            inferred_milestone: resolved
+                .inferred_milestone
+                .or_else(|| recent.inferred_milestone.clone()),
+            act: resolved.act,
+            zone_tag: Some(resolved.zone_tag),
+            is_town: resolved.is_town,
+            loading_duration_ms: None,
+        };
+        let area_label = zone
+            .area_name
+            .clone()
+            .unwrap_or_else(|| zone.area_id.clone());
+        state.companion.set_current_zone(zone.clone());
+        emit_quest_zone_alert_for_area(state, &zone.area_id, &area_label, zone.act);
+    }
+    catch_up_character_from_recent_state(state, &recent);
+
+    info!(target: "poe2lab::companion", path = %path_str, "attached Client.txt tailer");
+    state
+        .companion
+        .set_client_log_attached(Some(path_str), true);
+    state
+        .companion
+        .broadcast_json("companion_state", &state.companion.status_snapshot());
+    Some(tailer)
 }
 
 /// Process a classified foreground-gated Windows clipboard event against the active character.
@@ -289,7 +285,7 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                     }
                     return;
                 }
-                match evaluate_and_record_item_sync(state, &slug, &raw_text, None, None, None) {
+                match evaluate_and_record_item_sync(state, &slug, &raw_text, None) {
                     Ok(resp) => {
                         state.companion.clear_clipboard_warning();
                         info!(target: "poe2lab::companion", slug = %slug, item = %resp.record.item_name, verdict = ?resp.verdict, "evaluated clipboard item");
@@ -300,15 +296,12 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                                 &resp.record,
                                 &resp.report,
                             ));
-                        let has_live_spec =
-                            live_spec_file_path(&state.paths, &slug).is_ok_and(|p| p.is_file());
                         state.companion.broadcast_json(
                             "loot_eval",
                             &json!({
                                 "slug": slug,
                                 "verdict": resp.verdict,
                                 "record": resp.record,
-                                "has_live_spec": has_live_spec,
                             }),
                         );
                     }
@@ -357,6 +350,10 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
 
 /// Process a parsed `Client.txt` event, updating character progression/zone state and broadcasting SSE.
 pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
+    let owner = state.log_session().observe(&event);
+    if let Some(owner) = owner {
+        apply_owned_log_events(state, &owner, vec![event.clone()]);
+    }
     match event {
         ClientLogEvent::ZoneEntered {
             timestamp,
@@ -437,6 +434,14 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
             character_name,
         } => {
             handle_companion_player_slain(state, timestamp, character_name);
+        }
+        ClientLogEvent::PassiveAllocated {
+            string_id, name, ..
+        } => {
+            info!(target: "poe2lab::companion", string_id = %string_id, name = %name, "passive allocated");
+        }
+        ClientLogEvent::OtherPlayerSeen { character_name, .. } => {
+            debug!(target: "poe2lab::companion", character = %character_name, "other player seen");
         }
         ClientLogEvent::Connected { .. } => {}
     }

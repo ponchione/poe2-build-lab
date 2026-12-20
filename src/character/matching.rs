@@ -1,6 +1,7 @@
 use crate::buildspec::{ASCENDANCIES_1_0, lookup_ascendancy, lookup_ascendancy_by_name};
 
-use super::store::{CharacterProfile, CharacterSummary};
+use super::store::CharacterProfile;
+use super::summary::CharacterSummary;
 
 /// Match a live `Client.txt` game event to a non-archived character profile.
 ///

@@ -1,12 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result};
 
 use crate::config::WorkspacePaths;
 
-use super::store::{
-    CharacterProfile, DEFAULT_ACTIVE_SPEC, ResolvedSpecTarget, character_dir, resolve_spec_target,
-};
+use super::live_edit::{build_fresh_live_spec, live_spec_file_path, write_live_spec_atomic};
+use super::store::{CharacterProfile, ResolvedSpecTarget, resolve_spec_target};
 
 pub const LIVE_SPEC: &str = "live.toml";
 
@@ -22,15 +21,17 @@ pub fn is_live_spec_path(input: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case("live"))
 }
 
-/// Spec file that live co-pilot checks (item verdicts, death recaps) evaluate against: the last
-/// imported `live.toml` snapshot when one exists, otherwise the profile's `active_spec`.
+/// The character's `live.toml`, which every live check (overview, item verdicts, death recaps)
+/// evaluates against. A character without one gets a fresh sheet (class start node, profile level,
+/// no gear or gems) so live checks never silently fall back to the planned build.
 pub fn live_spec_path(paths: &WorkspacePaths, profile: &CharacterProfile) -> Result<PathBuf> {
-    let dir = character_dir(paths, &profile.slug)?;
-    [LIVE_SPEC, profile.active_spec.as_str(), DEFAULT_ACTIVE_SPEC]
-        .into_iter()
-        .map(|rel| dir.join(rel))
-        .find(|path| path.is_file())
-        .ok_or_else(|| anyhow!("character '{}' has no spec file", profile.slug))
+    let path = live_spec_file_path(paths, &profile.slug)?;
+    if path.is_file() {
+        return Ok(path);
+    }
+    let fresh = build_fresh_live_spec(profile, &profile.current_milestone)
+        .with_context(|| format!("failed to start a live sheet for '{}'", profile.slug))?;
+    write_live_spec_atomic(paths, &profile.slug, &fresh)
 }
 
 /// [`resolve_spec_target`] for live co-pilot commands: a character-resolved target points at

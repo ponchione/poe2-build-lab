@@ -37,8 +37,8 @@ mod waystone_rules_extra;
 pub mod world_areas;
 
 pub use client_log::{
-    CLIENT_TXT_ENV, ClientLogEvent, ClientLogRecentState, ClientLogTailer, DEFAULT_STEAM_VDF_PATH,
-    RECENT_STATE_TAIL_BYTES, discover_client_txt, discover_client_txt_with,
+    CLIENT_TXT_ENV, ClientLogEvent, ClientLogRecentState, ClientLogSession, ClientLogTailer,
+    DEFAULT_STEAM_VDF_PATH, RECENT_STATE_TAIL_BYTES, discover_client_txt, discover_client_txt_with,
     infer_milestone_from_area, parse_client_log_line, parse_steam_library_folders_vdf,
     read_recent_state,
 };

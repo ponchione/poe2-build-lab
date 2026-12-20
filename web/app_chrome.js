@@ -136,19 +136,19 @@ export function createWorkbenchDataCache(api) {
     return promise;
   }
 
-  function fetchOverviewOnce(slug, spec, milestone, guardrailProfile, { force = false } = {}) {
-    const key = `${slug}|${spec}|${milestone}|${guardrailProfile}`;
+  function fetchOverviewOnce(slug, milestone, guardrailProfile, { force = false } = {}) {
+    const key = `${slug}|${milestone}|${guardrailProfile}`;
     if (!force && overviewCache.has(key)) return Promise.resolve(overviewCache.get(key));
     if (!force && inflightOverview.has(key)) return inflightOverview.get(key);
-    const promise = api.getOverview(slug, { spec, milestone })
+    const promise = api.getOverview(slug, { milestone })
       .then((ov) => (ov && overviewCache.set(key, ov), ov))
       .finally(() => { if (inflightOverview.get(key) === promise) inflightOverview.delete(key); });
     inflightOverview.set(key, promise);
     return promise;
   }
 
-  function setOverviewCache(slug, spec, milestone, guardrailProfile, overview) {
-    if (overview) overviewCache.set(`${slug}|${spec}|${milestone}|${guardrailProfile}`, overview);
+  function setOverviewCache(slug, milestone, guardrailProfile, overview) {
+    if (overview) overviewCache.set(`${slug}|${milestone}|${guardrailProfile}`, overview);
   }
 
   function invalidateOverviewCache(slug) {

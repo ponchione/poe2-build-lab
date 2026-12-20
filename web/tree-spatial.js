@@ -343,7 +343,6 @@ export function buildDerivedAllocState(
   prepared,
   overview,
   {
-    scrubbedMilestone = null,
     showDiff = false,
     pendingAdd = null,
     pendingRemove = null,
@@ -354,7 +353,7 @@ export function buildDerivedAllocState(
     progTargetNodeId = null,
   } = {}
 ) {
-  let viewState = getMilestoneViewState(overview, scrubbedMilestone);
+  let viewState = getMilestoneViewState(overview);
   const isStepScrub =
     scrubStepIndex != null && Array.isArray(progressionSteps) && progressionSteps.length > 0;
   if (isStepScrub) {

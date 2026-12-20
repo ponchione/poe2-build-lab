@@ -4229,12 +4229,6 @@ dialog::backdrop {
   overscroll-behavior: contain;
 }
 
-.seg-btn.is-start-live {
-  color: var(--accent-gold);
-  border-color: color-mix(in oklab, var(--accent-gold) 45%, var(--border-control));
-  background: color-mix(in oklab, var(--accent-gold) 12%, var(--bg-input));
-}
-
 .build-profile-form {
   display: flex;
   flex-direction: column;
@@ -4305,20 +4299,6 @@ dialog::backdrop {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-}
-
-.live-callout-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 8px 10px;
-  margin-block-end: 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid color-mix(in oklab, var(--accent-gold) 45%, var(--border-subtle));
-  background: color-mix(in oklab, var(--accent-gold) 8%, var(--bg-input));
-  font-size: 12px;
 }
 
 .live-slot-hint {

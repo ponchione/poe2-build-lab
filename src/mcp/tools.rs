@@ -2071,7 +2071,7 @@ mod tests {
         )
         .expect("create char");
         let live_spec =
-            crate::character::build_fresh_live_spec(&profile, None, "act1").expect("fresh live");
+            crate::character::build_fresh_live_spec(&profile, "act1").expect("fresh live");
         let live_path =
             crate::character::write_live_spec_atomic(&temp_paths, &profile.slug, &live_spec)
                 .expect("write live");

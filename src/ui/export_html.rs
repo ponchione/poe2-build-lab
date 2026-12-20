@@ -309,13 +309,9 @@ pub fn export_standalone_html(
             )?;
             e.insert(geom);
         }
-        let ov = compute_overview_sync(
-            state,
-            &summary.slug,
-            "planned",
-            Some(&summary.current_milestone),
-        )
-        .map_err(|e| anyhow::anyhow!("failed to build overview for '{}': {:?}", summary.slug, e))?;
+        let ov = compute_overview_sync(state, &summary.slug, None).map_err(|e| {
+            anyhow::anyhow!("failed to build overview for '{}': {:?}", summary.slug, e)
+        })?;
         let mut by_ms = BTreeMap::new();
         let staged_names: Vec<String> = ov
             .staged_milestones
@@ -327,9 +323,7 @@ pub fn export_standalone_html(
             if by_ms.contains_key(&ms_name) {
                 continue;
             }
-            if let Ok(stage_ov) =
-                compute_overview_sync(state, &summary.slug, "planned", Some(&ms_name))
-            {
+            if let Ok(stage_ov) = compute_overview_sync(state, &summary.slug, Some(&ms_name)) {
                 by_ms.insert(ms_name, stage_ov);
             }
         }

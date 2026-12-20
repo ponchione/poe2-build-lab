@@ -32,30 +32,6 @@ pub fn infer_milestone_from_area(area_id: &str, area_level: u8) -> Option<&'stat
     if lower.starts_with("g6_") {
         return Some("act6");
     }
-    if lower.starts_with("map")
-        || lower.starts_with("endgame")
-        || lower.starts_with("atlas")
-        || lower.starts_with("conquerors_")
-        || lower.starts_with("expedition")
-        || lower.starts_with("delirium")
-        || lower.starts_with("abyss")
-        || lower.starts_with("incursion")
-    {
-        return Some(if area_level >= 75 {
-            "endgame"
-        } else {
-            "early-maps"
-        });
-    }
-    if lower.starts_with("sanctum_") {
-        return Some(if area_level >= 75 {
-            "endgame"
-        } else if area_level >= 65 {
-            "early-maps"
-        } else {
-            "act2"
-        });
-    }
     match area_level {
         75..=100 => Some("endgame"),
         65..=74 => Some("early-maps"),
@@ -70,21 +46,24 @@ pub fn infer_milestone_from_area(area_id: &str, area_level: u8) -> Option<&'stat
 }
 
 /// Parse a single PoE 2 v1.0 `Client.txt` line into a structured [`ClientLogEvent`], if recognized.
+///
+/// Game messages follow the `[... Client N]` prefix as `: <message>`. Speech is unprefixed
+/// `Speaker: text`, which NPCs and other players' local chat share, so [`ClientLogEvent::NpcDialogue`]
+/// consumers must match speakers against known NPCs.
 pub fn parse_client_log_line(line: &str) -> Option<ClientLogEvent> {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let trimmed = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
     let trimmed_ws = trimmed.trim();
-    if trimmed_ws == LOG_FILE_OPENING_MARKER
-        || (trimmed_ws.ends_with(LOG_FILE_OPENING_MARKER) && !trimmed_ws.contains("] : "))
-    {
+    let after_timestamp = trimmed_ws
+        .get(..19)
+        .filter(|ts| is_client_log_timestamp(ts.as_bytes()))
+        .and_then(|_| trimmed_ws.get(19..))
+        .map(str::trim);
+    if trimmed_ws == LOG_FILE_OPENING_MARKER || after_timestamp == Some(LOG_FILE_OPENING_MARKER) {
         return Some(ClientLogEvent::LogFileOpened);
     }
 
     let (timestamp, rest) = split_client_log_prefix(trimmed)?;
-
-    if rest.trim() == LOG_FILE_OPENING_MARKER {
-        return Some(ClientLogEvent::LogFileOpened);
-    }
 
     if let Some(gen_rest) = rest.strip_prefix("Generating level ") {
         let (lvl_str, after_area) = gen_rest.split_once(" area \"")?;
@@ -111,6 +90,18 @@ pub fn parse_client_log_line(line: &str) -> Option<ClientLogEvent> {
         return parse_loading_screen(timestamp, load_rest);
     }
 
+    if let Some(alloc_rest) = rest.strip_prefix("Successfully allocated passive skill id: ") {
+        let (string_id, name) = alloc_rest.split_once(", name: ")?;
+        let string_id = string_id.trim();
+        return (!string_id.is_empty() && !string_id.chars().any(char::is_whitespace)).then(|| {
+            ClientLogEvent::PassiveAllocated {
+                timestamp: timestamp.to_string(),
+                string_id: string_id.to_string(),
+                name: name.trim().to_string(),
+            }
+        });
+    }
+
     if let Some(conn_rest) = rest.strip_prefix("Connected to ") {
         let (host, timing) = conn_rest.split_once(" in ")?;
         let (host, timing) = (host.trim(), timing.trim());
@@ -123,7 +114,19 @@ pub fn parse_client_log_line(line: &str) -> Option<ClientLogEvent> {
         });
     }
 
-    let chat_body = rest.strip_prefix(": ")?;
+    let Some(chat_body) = rest.strip_prefix(": ") else {
+        return parse_npc_dialogue(timestamp, rest);
+    };
+    if let Some(character_name) = chat_body
+        .strip_suffix(" has joined the area.")
+        .or_else(|| chat_body.strip_suffix(" has left the area."))
+        .map(str::trim)
+    {
+        return is_valid_character_token(character_name).then(|| ClientLogEvent::OtherPlayerSeen {
+            timestamp: timestamp.to_string(),
+            character_name: character_name.to_string(),
+        });
+    }
     if let Some((who, lvl_raw)) = chat_body.rsplit_once(" is now level ") {
         let level = lvl_raw.trim().trim_end_matches('.').parse::<u8>().ok()?;
         let (name_raw, class_raw) = who.trim().strip_suffix(')')?.rsplit_once(" (")?;
@@ -149,8 +152,7 @@ pub fn parse_client_log_line(line: &str) -> Option<ClientLogEvent> {
             character_name: character_name.to_string(),
         });
     }
-
-    parse_npc_dialogue(timestamp, chat_body)
+    None
 }
 
 fn parse_loading_screen(timestamp: &str, after_open_paren: &str) -> Option<ClientLogEvent> {
@@ -176,8 +178,8 @@ fn parse_loading_screen(timestamp: &str, after_open_paren: &str) -> Option<Clien
     })
 }
 
-fn parse_npc_dialogue(timestamp: &str, chat_body: &str) -> Option<ClientLogEvent> {
-    let (speaker_raw, text_raw) = chat_body.split_once(": ")?;
+fn parse_npc_dialogue(timestamp: &str, line_body: &str) -> Option<ClientLogEvent> {
+    let (speaker_raw, text_raw) = line_body.split_once(": ")?;
     let speaker = speaker_raw.trim();
     let text = text_raw.trim();
     if speaker.is_empty() || text.is_empty() || speaker.len() > 64 {
@@ -192,13 +194,6 @@ fn parse_npc_dialogue(timestamp: &str, chat_body: &str) -> Option<ClientLogEvent
         || speaker.contains('[')
         || speaker.contains(']')
         || speaker.bytes().any(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let lower_text = text.to_ascii_lowercase();
-    if lower_text.ends_with("has been slain.")
-        || lower_text.ends_with("has committed suicide.")
-        || lower_text.contains(" is now level ")
     {
         return None;
     }

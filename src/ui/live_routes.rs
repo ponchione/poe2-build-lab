@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -7,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::character::{LiveInitMode, LiveSkillAction};
 
-use super::api::{ApiError, AppState, OverviewResponse, TreeSaveAttributes};
+use super::api::{ApiError, AppState, OverviewResponse, TreeSaveRequest};
 use super::live_ops::{
     equip_live_item_sync, init_live_spec_sync, save_live_tree_sync, update_live_skills_sync,
 };
@@ -36,7 +35,6 @@ pub struct LiveEquipResponse {
     pub item_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaced_item: Option<String>,
-    pub auto_initialized: bool,
     pub overview: OverviewResponse,
 }
 
@@ -55,13 +53,8 @@ pub struct LiveTreeToggle {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct LiveTreeRequest {
-    pub set0: Option<Vec<u32>>,
-    pub ascendancy: Option<Vec<u32>>,
-    pub weapon_set_1: Option<Vec<u32>>,
-    pub weapon_set_2: Option<Vec<u32>>,
-    pub weapon_set_3: Option<Vec<u32>>,
-    pub attributes: Option<TreeSaveAttributes>,
-    pub variants: Option<BTreeMap<String, u32>>,
+    #[serde(flatten)]
+    pub tree: TreeSaveRequest,
     pub toggle_node: Option<LiveTreeToggle>,
     pub milestone: Option<String>,
 }

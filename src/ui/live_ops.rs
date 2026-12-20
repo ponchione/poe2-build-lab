@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anyhow::Context;
 use serde_json::json;
 
@@ -6,23 +8,21 @@ use crate::character::{
     CharacterProfile, LiveInitMode, LiveSkillAction, LiveTreeToggleParams,
     apply_live_equip_mutation, apply_live_skill_action, apply_live_tree_toggle,
     apply_live_unequip_mutation, build_fresh_live_spec, build_from_planned_live_spec,
-    character_dir, current_utc_iso8601, load_character, load_live_spec, resolve_equip_slot,
-    save_character, validate_slug, write_live_spec_atomic,
+    character_dir, resolve_equip_slot, write_live_spec_atomic,
 };
 use crate::copilot::normalize_raw_item_text;
 use crate::pob::WorkerError;
 use crate::tree::validate_tree_inferred;
 
 use super::api::{
-    ApiError, AppState, OverviewResponse, TreeSaveRequest, apply_tree_save_payload,
-    compute_overview_sync, lock_ready_supervisor, resolve_char_profile_and_spec_path,
-    resolve_ui_milestone_spec,
+    ApiError, AppState, OverviewResponse, apply_tree_save_payload, compute_overview_sync,
+    lock_ready_supervisor, resolve_character, resolve_live_spec, resolve_ui_milestone_spec,
 };
 use super::live_routes::{
     LiveEquipRequest, LiveEquipResponse, LiveInitRequest, LiveSkillsRequest, LiveTreeRequest,
 };
 
-fn validate_live_xml_with_pob(
+pub(crate) fn validate_live_xml_with_pob(
     state: &AppState,
     spec: &BuildSpec,
     ms_ctx: &MilestoneContext,
@@ -43,19 +43,30 @@ fn validate_live_xml_with_pob(
     Ok(())
 }
 
-fn persist_live_spec(
+/// Writes `live.toml`; callers hold [`AppState::lock_live_writes`] from read to write.
+pub(crate) fn persist_live_spec(
     state: &AppState,
     slug: &str,
-    profile: &mut CharacterProfile,
     spec: &BuildSpec,
 ) -> Result<(), ApiError> {
     let _guard = state.builds_gate.begin_internal_write();
     write_live_spec_atomic(&state.paths, slug, spec)
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("{e:#}")))?;
-    profile.updated_at = current_utc_iso8601();
-    save_character(&state.paths, profile)
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("{e:#}")))?;
     Ok(())
+}
+
+fn load_live_edit_target(
+    state: &AppState,
+    slug: &str,
+) -> Result<(String, CharacterProfile, PathBuf, MilestoneContext), ApiError> {
+    let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
+    let ms_ctx = state
+        .resources()
+        .milestones
+        .get(&profile.current_milestone)
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
+        .to_milestone_context();
+    Ok((clean_slug, profile, live_path, ms_ctx))
 }
 
 pub(crate) fn init_live_spec_sync(
@@ -63,39 +74,20 @@ pub(crate) fn init_live_spec_sync(
     slug: &str,
     body: LiveInitRequest,
 ) -> Result<OverviewResponse, ApiError> {
-    let clean_slug =
-        validate_slug(slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let dir = character_dir(&state.paths, &clean_slug)?;
-    if !dir.join("character.toml").is_file() {
-        return Err(ApiError::NotFound(format!(
-            "character '{clean_slug}' not found"
-        )));
-    }
-    let mut profile = load_character(&state.paths, &clean_slug)?;
-    let effective_milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
+    let live_guard = state.lock_live_writes();
+    let (clean_slug, profile) = resolve_character(&state.paths, slug)?;
+    let live_milestone = profile.current_milestone.clone();
     let res = state.resources();
     let ms_profile = res
         .milestones
-        .get(&effective_milestone)
+        .get(&live_milestone)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     let ms_ctx = ms_profile.to_milestone_context();
-    let planned_path = dir.join("spec.toml");
+    let planned_path = character_dir(&state.paths, &clean_slug)?.join("spec.toml");
 
     let mut live_spec = match body.mode {
-        LiveInitMode::Fresh => {
-            let planned = planned_path
-                .is_file()
-                .then(|| BuildSpec::from_file(&planned_path).ok())
-                .flatten();
-            build_fresh_live_spec(&profile, planned.as_ref(), &effective_milestone)
-                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
-        }
+        LiveInitMode::Fresh => build_fresh_live_spec(&profile, &live_milestone)
+            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?,
         LiveInitMode::FromPlanned => {
             if !planned_path.is_file() {
                 return Err(ApiError::NotFound(format!(
@@ -109,7 +101,7 @@ pub(crate) fn init_live_spec_sync(
                 &profile,
                 &planned_path,
                 "planned",
-                &effective_milestone,
+                &live_milestone,
             )?;
             build_from_planned_live_spec(&profile, &resolved.spec, ms_profile, &res.graph)
                 .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
@@ -117,7 +109,8 @@ pub(crate) fn init_live_spec_sync(
     };
     ms_ctx.strip_milestone_env_config(&mut live_spec.config);
     validate_live_xml_with_pob(state, &live_spec, &ms_ctx, "initialized live spec")?;
-    persist_live_spec(state, &clean_slug, &mut profile, &live_spec)?;
+    persist_live_spec(state, &clean_slug, &live_spec)?;
+    drop(live_guard);
     state.invalidate_character_caches(&clean_slug);
     state.companion.broadcast_json(
         "live_updated",
@@ -126,10 +119,10 @@ pub(crate) fn init_live_spec_sync(
             "kind": "init",
             "mode": body.mode,
             "level": live_spec.character.level,
-            "milestone": effective_milestone,
+            "milestone": live_milestone,
         }),
     );
-    compute_overview_sync(state, &clean_slug, "live", Some(&effective_milestone))
+    compute_overview_sync(state, &clean_slug, body.milestone.as_deref())
 }
 
 pub(crate) fn equip_live_item_sync(
@@ -137,47 +130,10 @@ pub(crate) fn equip_live_item_sync(
     slug: &str,
     body: LiveEquipRequest,
 ) -> Result<LiveEquipResponse, ApiError> {
-    let clean_slug =
-        validate_slug(slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let dir = character_dir(&state.paths, &clean_slug)?;
-    if !dir.join("character.toml").is_file() {
-        return Err(ApiError::NotFound(format!(
-            "character '{clean_slug}' not found"
-        )));
-    }
-    let mut profile = load_character(&state.paths, &clean_slug)?;
-    let effective_milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
-    let res = state.resources();
-    let ms_profile = res
-        .milestones
-        .get(&effective_milestone)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let ms_ctx = ms_profile.to_milestone_context();
-
-    let (mut live_spec, auto_initialized) = match load_live_spec(&state.paths, &clean_slug)? {
-        Some(spec) => (spec, false),
-        None if body.unequip => {
-            return Err(ApiError::NotFound(format!(
-                "live spec not found for character '{clean_slug}'"
-            )));
-        }
-        None => {
-            let planned_path = dir.join("spec.toml");
-            let planned = planned_path
-                .is_file()
-                .then(|| BuildSpec::from_file(&planned_path).ok())
-                .flatten();
-            let fresh = build_fresh_live_spec(&profile, planned.as_ref(), &effective_milestone)
-                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-            (fresh, true)
-        }
-    };
+    let live_guard = state.lock_live_writes();
+    let (clean_slug, _, live_path, ms_ctx) = load_live_edit_target(state, slug)?;
+    let mut live_spec =
+        BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     ms_ctx.strip_milestone_env_config(&mut live_spec.config);
 
     let (resolved_slot, item_name, replaced_item) = if body.unequip {
@@ -211,14 +167,15 @@ pub(crate) fn equip_live_item_sync(
             sup.valid_slots(&normalized)
                 .map_err(|e| ApiError::BadRequest(format!("PoB2 failed to parse item: {e}")))?
         };
-        let slot = resolve_equip_slot(&live_spec, &valid_info, body.slot.as_deref())
+        let slot = resolve_equip_slot(&live_spec, &valid_info, body.slot.as_deref(), &normalized)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         let replaced = apply_live_equip_mutation(&mut live_spec, &normalized, &slot, &valid_info);
         validate_live_xml_with_pob(state, &live_spec, &ms_ctx, "live item equip")?;
         (slot, Some(valid_info.item_name), replaced)
     };
 
-    persist_live_spec(state, &clean_slug, &mut profile, &live_spec)?;
+    persist_live_spec(state, &clean_slug, &live_spec)?;
+    drop(live_guard);
     state.invalidate_character_caches(&clean_slug);
     state.companion.broadcast_json(
         "live_updated",
@@ -228,16 +185,14 @@ pub(crate) fn equip_live_item_sync(
             "slot": resolved_slot,
             "item_name": item_name,
             "replaced_item": replaced_item,
-            "auto_initialized": auto_initialized,
         }),
     );
-    let overview = compute_overview_sync(state, &clean_slug, "live", Some(&effective_milestone))?;
+    let overview = compute_overview_sync(state, &clean_slug, body.milestone.as_deref())?;
     Ok(LiveEquipResponse {
         slug: clean_slug,
         slot: resolved_slot,
         item_name,
         replaced_item,
-        auto_initialized,
         overview,
     })
 }
@@ -247,22 +202,9 @@ pub(crate) fn save_live_tree_sync(
     slug: &str,
     body: LiveTreeRequest,
 ) -> Result<OverviewResponse, ApiError> {
-    let (clean_slug, mut profile, live_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "live")?;
-    let effective_milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
+    let live_guard = state.lock_live_writes();
+    let (clean_slug, _, live_path, ms_ctx) = load_live_edit_target(state, slug)?;
     let res = state.resources();
-    let ms_profile = res
-        .milestones
-        .get(&effective_milestone)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let ms_ctx = ms_profile.to_milestone_context();
-
     let mut candidate_spec =
         BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     ms_ctx.strip_milestone_env_config(&mut candidate_spec.config);
@@ -287,19 +229,7 @@ pub(crate) fn save_live_tree_sync(
         )
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     } else {
-        let tree_req = TreeSaveRequest {
-            set0: body.set0.unwrap_or_default(),
-            ascendancy: body.ascendancy.unwrap_or_default(),
-            weapon_set_1: body.weapon_set_1.unwrap_or_default(),
-            weapon_set_2: body.weapon_set_2.unwrap_or_default(),
-            weapon_set_3: body.weapon_set_3.unwrap_or_default(),
-            attributes: body.attributes,
-            variants: body.variants.unwrap_or_default(),
-            milestone: Some(effective_milestone.clone()),
-            spec_source: Some("live".to_string()),
-            auto_install: false,
-        };
-        apply_tree_save_payload(&mut candidate_spec, tree_req)?;
+        apply_tree_save_payload(&mut candidate_spec, body.tree)?;
     }
 
     let (_, validation) = validate_tree_inferred(&res.graph, &candidate_spec, &ms_ctx, false);
@@ -316,13 +246,14 @@ pub(crate) fn save_live_tree_sync(
     }
 
     validate_live_xml_with_pob(state, &candidate_spec, &ms_ctx, "live passive tree")?;
-    persist_live_spec(state, &clean_slug, &mut profile, &candidate_spec)?;
+    persist_live_spec(state, &clean_slug, &candidate_spec)?;
+    drop(live_guard);
     state.invalidate_character_caches(&clean_slug);
     state.companion.broadcast_json(
         "live_updated",
         &json!({ "slug": clean_slug, "kind": "tree" }),
     );
-    compute_overview_sync(state, &clean_slug, "live", Some(&effective_milestone))
+    compute_overview_sync(state, &clean_slug, body.milestone.as_deref())
 }
 
 pub(crate) fn update_live_skills_sync(
@@ -330,15 +261,9 @@ pub(crate) fn update_live_skills_sync(
     slug: &str,
     body: LiveSkillsRequest,
 ) -> Result<OverviewResponse, ApiError> {
-    let (clean_slug, mut profile, live_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "live")?;
-    let effective_milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
+    let live_guard = state.lock_live_writes();
+    let (clean_slug, profile, live_path, ms_ctx) = load_live_edit_target(state, slug)?;
+    let live_milestone = profile.current_milestone.clone();
     let res = state.resources();
     let step_ms = match &body.action {
         LiveSkillAction::ApplyRoadmapStep {
@@ -349,18 +274,13 @@ pub(crate) fn update_live_skills_sync(
             .filter(|s| !s.is_empty())
             .or_else(|| step_id.trim().split(':').next())
             .filter(|m| res.milestones.get(m).is_ok())
-            .unwrap_or(effective_milestone.as_str()),
-        _ => effective_milestone.as_str(),
+            .unwrap_or(live_milestone.as_str()),
+        _ => live_milestone.as_str(),
     };
     let ms_profile = res
         .milestones
         .get(step_ms)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let env_ms_profile = res
-        .milestones
-        .get(&effective_milestone)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let ms_ctx = env_ms_profile.to_milestone_context();
 
     let planned_path = character_dir(&state.paths, &clean_slug)?.join("spec.toml");
     let planned_ms_spec = if planned_path.is_file() {
@@ -394,11 +314,12 @@ pub(crate) fn update_live_skills_sync(
     }
 
     validate_live_xml_with_pob(state, &candidate_spec, &ms_ctx, "live skill update")?;
-    persist_live_spec(state, &clean_slug, &mut profile, &candidate_spec)?;
+    persist_live_spec(state, &clean_slug, &candidate_spec)?;
+    drop(live_guard);
     state.invalidate_character_caches(&clean_slug);
     state.companion.broadcast_json(
         "live_updated",
         &json!({ "slug": clean_slug, "kind": "skills" }),
     );
-    compute_overview_sync(state, &clean_slug, "live", Some(&effective_milestone))
+    compute_overview_sync(state, &clean_slug, body.milestone.as_deref())
 }

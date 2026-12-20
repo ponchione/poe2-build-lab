@@ -108,18 +108,6 @@ export function formatMilestoneFilterSummary(milestone = 'endgame') {
   return `${label} · Lv ≤ ${meta.level} · Gems ≤ L${meta.maxGemLevel} · ${supPart} · ≤ ${meta.maxSupportGems} sup`;
 }
 
-export function formatMilestoneSourceBadge(milestoneSource, specSource = 'planned') {
-  if (specSource === 'live') return { label: 'Live Snapshot', tone: 'good' };
-  const src = String(milestoneSource || '').toLowerCase();
-  if (src === 'override_file' || src === 'overridefile' || (milestoneSource && typeof milestoneSource === 'object' && 'override_file' in milestoneSource)) {
-    return { label: 'Custom Split', tone: 'gold' };
-  }
-  if (src === 'derived_prefix' || src === 'derivedprefix') {
-    return { label: 'Derived Split', tone: 'info' };
-  }
-  return { label: 'Target Build', tone: 'neutral' };
-}
-
 function collectStagedNodes(stage) {
   const ids = new Set();
   if (!stage) return ids;
@@ -168,21 +156,3 @@ export function filterRecordsByMilestone(records, milestone, { includeAll = fals
   });
 }
 
-export function readSavedActSplit(slug, storage = globalThis.window?.localStorage) {
-  if (!slug || !storage) return null;
-  try {
-    const raw = storage.getItem(`poe2lab.actSplit.${slug}`);
-    return raw && MILESTONES_ORDER.includes(raw) ? raw : null;
-  } catch {
-    return null;
-  }
-}
-
-export function writeSavedActSplit(slug, milestone, storage = globalThis.window?.localStorage) {
-  if (!slug || !milestone || !storage) return;
-  const norm = normalizeMilestone(milestone, '');
-  if (!norm) return;
-  try {
-    storage.setItem(`poe2lab.actSplit.${slug}`, norm);
-  } catch {}
-}

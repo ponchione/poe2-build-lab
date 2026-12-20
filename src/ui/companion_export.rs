@@ -24,7 +24,7 @@ use crate::export::{
 };
 
 use super::api::{
-    ApiError, AppState, LoadedGameResources, api_error_message, resolve_char_profile_and_spec_path,
+    ApiError, AppState, LoadedGameResources, api_error_message, resolve_planned_spec,
     resolve_ui_milestone_spec,
 };
 use super::companion::BuildAutoInstallEvent;
@@ -60,8 +60,7 @@ fn export_filter_sync(
     slug: &str,
     body: ExportFilterRequest,
 ) -> Result<FilterExportReport, ApiError> {
-    let (clean_slug, profile, spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
+    let (clean_slug, profile, spec_path) = resolve_planned_spec(&state.paths, slug)?;
     let effective_ms = body
         .milestone
         .as_deref()
@@ -203,9 +202,7 @@ pub fn trigger_companion_live_build_hot_reload(
     if !state.companion.auto_install_build() {
         return;
     }
-    let Ok((clean_slug, _profile, spec_path, _)) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")
-    else {
+    let Ok((clean_slug, _profile, spec_path)) = resolve_planned_spec(&state.paths, slug) else {
         return;
     };
     let Ok(char_dir) = character_dir(&state.paths, &clean_slug) else {

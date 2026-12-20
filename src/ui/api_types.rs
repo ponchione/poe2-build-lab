@@ -9,7 +9,7 @@ use crate::copilot::{
     DeathLogEntry, ItemEvalReport, LootEvalRecord, LootEvalVerdict, QuestTrackerView,
 };
 use crate::export::ExportWarning;
-use crate::guardrails::{AuditReport, MilestoneVariantSource};
+use crate::guardrails::AuditReport;
 use crate::pob::OutputScalar;
 use crate::tree::TreeViolation;
 use crate::ui::skill_roadmap::SkillRoadmapView;
@@ -129,7 +129,6 @@ pub struct GeometryQuery {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct OverviewQuery {
-    pub spec: Option<String>,
     pub milestone: Option<String>,
 }
 
@@ -218,9 +217,7 @@ pub struct OverviewEvalBlock {
 #[derive(Debug, Clone, Serialize)]
 pub struct OverviewResponse {
     pub character: CharacterProfile,
-    pub spec_source: String,
     pub milestone: String,
-    pub milestone_source: MilestoneVariantSource,
     pub spec: BuildSpec,
     pub tree_state: OverviewTreeState,
     pub live_tree_diff: Option<LiveTreeDiffResponse>,
@@ -252,10 +249,6 @@ pub struct EvalPreviewRequest {
     pub add_nodes: Vec<PreviewAddNode>,
     #[serde(default)]
     pub remove_nodes: Vec<u32>,
-    #[serde(default)]
-    pub milestone: Option<String>,
-    #[serde(default)]
-    pub spec_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -293,7 +286,7 @@ pub struct TreeSaveAttributes {
     pub int: Vec<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct TreeSaveRequest {
     #[serde(default)]
     pub set0: Vec<u32>,
@@ -309,12 +302,6 @@ pub struct TreeSaveRequest {
     pub attributes: Option<TreeSaveAttributes>,
     #[serde(default)]
     pub variants: BTreeMap<String, u32>,
-    #[serde(default)]
-    pub milestone: Option<String>,
-    #[serde(default)]
-    pub spec_source: Option<String>,
-    #[serde(default)]
-    pub auto_install: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -322,10 +309,6 @@ pub struct ItemEvalRequest {
     pub raw_text: String,
     #[serde(default)]
     pub slot: Option<String>,
-    #[serde(default)]
-    pub milestone: Option<String>,
-    #[serde(default)]
-    pub spec_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -342,8 +325,6 @@ pub struct SupportsRequest {
     pub replace_gem_index: Option<usize>,
     pub stat_set: Option<u32>,
     pub top: Option<usize>,
-    pub milestone: Option<String>,
-    pub spec_source: Option<String>,
     pub gem_id: Option<String>,
     pub gem_level: Option<u32>,
 }
@@ -351,9 +332,7 @@ pub struct SupportsRequest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct SensitivityRequest {
-    pub milestone: Option<String>,
     pub weapon_set: Option<u8>,
-    pub spec_source: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -383,10 +362,6 @@ pub struct DeathLogRequest {
     pub area_mods: Vec<String>,
     #[serde(default)]
     pub notes: Option<String>,
-    #[serde(default)]
-    pub milestone: Option<String>,
-    #[serde(default)]
-    pub spec_source: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

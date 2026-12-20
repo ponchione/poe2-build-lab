@@ -160,14 +160,14 @@ export function createApiClient({
       return fallbackOv?.milestone ? [fallbackOv.milestone] : null;
     },
 
-    async getOverview(slug, { spec = 'planned', milestone = 'endgame' } = {}) {
+    async getOverview(slug, { milestone = null } = {}) {
       if (mode === 'offline') {
         const byMs = bootstrap?.overviews_by_milestone?.[slug];
         if (byMs && milestone && byMs[milestone]) return byMs[milestone];
         const byMap = bootstrap?.overviews;
         return byMap?.[slug] || bootstrap?.overview || byMap?.[bootstrap?.active_slug] || Object.values(byMap || {})[0] || null;
       }
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/overview${buildQuery({ spec, milestone })}`, {
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/overview${buildQuery({ milestone })}`, {
         method: 'GET',
       });
     },
@@ -178,14 +178,6 @@ export function createApiClient({
         method: 'POST',
         body,
         signal,
-      });
-    },
-
-    async saveTree(slug, body) {
-      requireWritable('Saving passive tree');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/tree/save`, {
-        method: 'POST',
-        body,
       });
     },
 

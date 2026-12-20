@@ -28,7 +28,6 @@ export function saveHotReloadViewState(viewState, storage = globalThis.window?.s
       JSON.stringify({
         activeTab: viewState.activeTab || 'stats',
         activeSlug: viewState.activeSlug || null,
-        specSource: viewState.specSource || 'planned',
         milestone: viewState.milestone || null,
         camera: viewState.camera || null,
         selectedNodeId: viewState.selectedNodeId ?? null,

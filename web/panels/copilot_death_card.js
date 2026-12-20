@@ -30,7 +30,6 @@ export function renderDeathCardHtml(
   {
     isOffline = false,
     hasUpdateCallback = false,
-    hasLiveSpec = null,
     updatingDeathId = null,
     expandedTagDeathId = null,
     editingDeathId = null,
@@ -50,7 +49,6 @@ export function renderDeathCardHtml(
   const provBadge = renderBaselineBadgeHtml({
     baselineSource: d.baseline_source,
     baselineLevel: d.baseline_level,
-    hasLiveSpec,
   });
 
   const taggerHtml = showTagger
@@ -136,7 +134,7 @@ export function renderDeathCardHtml(
 
 export function renderLootHistoryTableHtml(
   lootEvals,
-  { allLootCount = 0, msLabel = '', hasLiveSpec = null, isOffline = false, canEquip = false, equippingLootId = null } = {}
+  { allLootCount = 0, msLabel = '', isOffline = false, canEquip = false, equippingLootId = null } = {}
 ) {
   if (!lootEvals.length) {
     return allLootCount > 0
@@ -160,7 +158,6 @@ export function renderLootHistoryTableHtml(
               const provPill = renderBaselineBadgeHtml({
                 baselineSource: ev.baseline_source || ev.report?.baseline_source,
                 baselineLevel: ev.baseline_level ?? ev.report?.baseline_level,
-                hasLiveSpec,
               });
               const thumb = renderItemThumbHtml({ title: ev.item_name, baseName: ev.base_type || ev.item_name, slotKind: slotToSilhouetteKind(ev.slot), size: 'xs' });
               const canEquipRow = showEquipCol && Boolean(ev.raw_text);

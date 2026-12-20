@@ -20,7 +20,7 @@ use super::api_milestone::resolve_ui_milestone_spec;
 use super::api_pool::{file_sig, sibling_overrides_sig};
 use super::{
     ApiError, AppState, EvalPreviewDeltas, EvalPreviewRequest, EvalPreviewResponse,
-    SensitivityRequest, SupportsRequest, lock_ready_supervisor, resolve_char_profile_and_spec_path,
+    SensitivityRequest, SupportsRequest, lock_ready_supervisor, resolve_live_spec,
 };
 use crate::ui::server::http_cache::fnv1a_64;
 use crate::ui::skill_roadmap_index::load_or_cache_gem_meta_index;
@@ -41,16 +41,8 @@ pub(super) fn eval_preview_sync(
     slug: &str,
     body: EvalPreviewRequest,
 ) -> Result<EvalPreviewResponse, ApiError> {
-    let spec_src = body.spec_source.as_deref().unwrap_or("planned");
-    let (_, profile, spec_path, norm_source) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, spec_src)?;
-    let effective_milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
+    let (_, profile, spec_path) = resolve_live_spec(state, slug)?;
+    let effective_milestone = profile.current_milestone.clone();
     let res = state.resources();
     let ms_profile = res
         .milestones
@@ -74,7 +66,7 @@ pub(super) fn eval_preview_sync(
             &res,
             &profile,
             &spec_path,
-            &norm_source,
+            "live",
             &effective_milestone,
         )?;
         let (_, base_validation) =
@@ -287,25 +279,11 @@ pub(super) fn supports_sync(
     slug: &str,
     body: SupportsRequest,
 ) -> Result<SupportsServiceReport, ApiError> {
-    let spec_src = body.spec_source.as_deref().unwrap_or("planned");
-    let (_, profile, spec_path, norm_source) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, spec_src)?;
-    let milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
+    let (_, profile, spec_path) = resolve_live_spec(state, slug)?;
+    let milestone = profile.current_milestone.clone();
     let res = state.resources();
-    let resolved = resolve_ui_milestone_spec(
-        &state.paths,
-        &res,
-        &profile,
-        &spec_path,
-        &norm_source,
-        &milestone,
-    )?;
+    let resolved =
+        resolve_ui_milestone_spec(&state.paths, &res, &profile, &spec_path, "live", &milestone)?;
     let db = res.db_pool.checkout()?;
     let mut eval_spec = resolved.spec;
     let (group_index, replace_gem_index) = if let Some(raw_gem_id) = body
@@ -360,14 +338,9 @@ pub(super) fn supports_sync(
         (eval_spec.skills.len(), None)
     } else {
         if eval_spec.skills.is_empty() {
-            let src_file = if norm_source == "live" {
-                "live.toml"
-            } else {
-                "spec.toml"
-            };
-            return Err(ApiError::BadRequest(format!(
-                "character has no skill groups configured in {src_file}"
-            )));
+            return Err(ApiError::BadRequest(
+                "character has no skill groups in live.toml yet".to_string(),
+            ));
         }
         (body.group_index.unwrap_or(1), body.replace_gem_index)
     };
@@ -399,25 +372,11 @@ pub(super) fn sensitivity_sync(
     slug: &str,
     body: SensitivityRequest,
 ) -> Result<SensitivityServiceReport, ApiError> {
-    let spec_src = body.spec_source.as_deref().unwrap_or("planned");
-    let (_, profile, spec_path, norm_source) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, spec_src)?;
-    let milestone = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
+    let (_, profile, spec_path) = resolve_live_spec(state, slug)?;
+    let milestone = profile.current_milestone.clone();
     let res = state.resources();
-    let resolved = resolve_ui_milestone_spec(
-        &state.paths,
-        &res,
-        &profile,
-        &spec_path,
-        &norm_source,
-        &milestone,
-    )?;
+    let resolved =
+        resolve_ui_milestone_spec(&state.paths, &res, &profile, &spec_path, "live", &milestone)?;
     let opts = SensitivityOptions {
         milestone: Some(milestone),
         weapon_set: body.weapon_set,

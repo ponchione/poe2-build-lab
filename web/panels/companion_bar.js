@@ -334,6 +334,7 @@ export function wireCompanionWorkbench({
           showToast(formatLiveUpdatedToast(payload), 'good');
           try {
             appState.charactersResp = await api.listCharacters();
+            if (slug === appState.activeSlug && payload?.kind === 'milestone' && payload.milestone) appState.milestone = payload.milestone;
             if (!slug || slug === appState.activeSlug) await loadOverviewOnly({ preserveCamera: true, force: true });
             else syncAllPanels({ preserveCamera: true, updateSkillsPanel: false });
           } catch {}

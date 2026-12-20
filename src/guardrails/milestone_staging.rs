@@ -106,6 +106,27 @@ pub fn derive_milestone_variant_opt_index(
 
 /// Derive or load only the milestone passive tree and level (skipping skill/starter-gear
 /// derivation and database lookups) for lightweight staged tree views.
+/// Cut `spec`'s passive tree to a legal, connected prefix for a character at `level` under
+/// `milestone_profile`'s point grants, keeping its skills and items.
+pub fn derive_tree_prefix_for_level(
+    spec: &BuildSpec,
+    milestone_profile: &MilestoneProfile,
+    graph: &PassiveGraph,
+    level: u8,
+) -> Result<BuildSpec> {
+    build_derived_prefix_spec_with_options(
+        spec,
+        milestone_profile,
+        None,
+        None,
+        graph,
+        None,
+        None,
+        false,
+        DerivePrefixOptions::tree_only(Some(level)),
+    )
+}
+
 pub fn derive_milestone_tree_only(
     target_spec: &BuildSpec,
     base_spec_path: Option<&Path>,

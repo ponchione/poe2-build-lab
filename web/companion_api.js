@@ -160,7 +160,6 @@ export function formatLootEvalNotification(payload) {
   const prov = formatBaselineProvenance({
     baselineSource: rec.baseline_source || rec.report?.baseline_source,
     baselineLevel: rec.baseline_level ?? rec.report?.baseline_level,
-    hasLiveSpec: typeof payload?.has_live_spec === 'boolean' ? payload.has_live_spec : null,
   });
   if (prov) parts.push(prov.label);
   const warning = (rec.report?.warnings || [])[0];

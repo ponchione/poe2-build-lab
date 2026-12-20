@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
-use anyhow::Context;
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::buildspec::{BuildSpec, buildspec_to_xml};
-use crate::character::{get_active_character, live_spec_file_path, live_spec_path};
+use crate::buildspec::BuildSpec;
+use crate::character::get_active_character;
 use crate::copilot::{
     ClipboardInsight, ClipboardPayload, GemKind, build_gem_insight, build_socketable_insight,
     build_tablet_insight, build_uncut_gem_insight, build_waystone_insight,
@@ -18,7 +17,7 @@ use crate::copilot::{
 
 use super::api::{
     ApiError, AppState, ItemEvalUiResponse, api_error_message, evaluate_and_record_item_sync,
-    lock_ready_supervisor, resolve_char_profile_and_spec_path, resolve_ui_milestone_spec,
+    lock_ready_supervisor, resolve_live_spec, resolve_planned_spec, resolve_ui_milestone_spec,
 };
 use super::companion::CompanionState;
 use super::companion_hud::build_clipboard_insight_hud_toast;
@@ -37,10 +36,6 @@ pub struct ClipboardInspectRequest {
     pub raw_text: String,
     #[serde(default)]
     pub slot: Option<String>,
-    #[serde(default)]
-    pub milestone: Option<String>,
-    #[serde(default)]
-    pub spec_source: Option<String>,
 }
 
 /// Unified response payload for `POST /api/characters/{slug}/clipboard-inspect`.
@@ -57,45 +52,30 @@ pub fn evaluate_clipboard_insight_sync(
     state: &AppState,
     slug: &str,
     payload: ClipboardPayload,
-    milestone_override: Option<&str>,
-    spec_source_override: Option<&str>,
 ) -> Result<ClipboardInsight, ApiError> {
-    let (clean_slug, profile, planned_spec_path, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let effective_milestone = milestone_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
+    let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
+    let effective_milestone = profile.current_milestone.clone();
     let res = state.resources();
-    let resolved_planned = resolve_ui_milestone_spec(
-        &state.paths,
-        &res,
-        &profile,
-        &planned_spec_path,
-        "planned",
-        &effective_milestone,
-    )?;
-    let live_file = live_spec_file_path(&state.paths, &clean_slug).ok();
-    let live_spec = live_file
-        .as_deref()
-        .filter(|p| p.is_file())
-        .and_then(|p| BuildSpec::from_file(p).ok());
-
-    let use_planned = spec_source_override
-        .map(str::trim)
-        .is_some_and(|s| s.eq_ignore_ascii_case("planned"));
-    let (build_input, eval_ms) = if use_planned || live_spec.is_none() {
-        let xml = buildspec_to_xml(&resolved_planned.spec, &resolved_planned.milestone_context)
-            .context("failed to render planned Act Split XML for clipboard insight")?;
-        (xml, Some(effective_milestone.as_str()))
-    } else {
-        let target_path = live_spec_path(&state.paths, &profile)?;
-        (
-            target_path.display().to_string(),
-            Some(effective_milestone.as_str()),
-        )
+    let live =
+        BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let planned = match resolve_planned_spec(&state.paths, &clean_slug) {
+        Ok((_, _, planned_path)) => {
+            resolve_ui_milestone_spec(
+                &state.paths,
+                &res,
+                &profile,
+                &planned_path,
+                "planned",
+                &effective_milestone,
+            )?
+            .spec
+        }
+        Err(ApiError::NotFound(_)) => live.clone(),
+        Err(err) => return Err(err),
     };
+    let live_spec = Some(live);
+    let build_input = live_path.display().to_string();
+    let eval_ms = Some(effective_milestone.as_str());
 
     match payload {
         ClipboardPayload::PrecursorTablet(raw) => {
@@ -108,8 +88,7 @@ pub fn evaluate_clipboard_insight_sync(
         }
         ClipboardPayload::UncutGem(raw) => {
             let db = res.db_pool.checkout()?;
-            let report =
-                evaluate_uncut_gem_clipboard(&db, &resolved_planned.spec, live_spec.as_ref(), &raw);
+            let report = evaluate_uncut_gem_clipboard(&db, &planned, live_spec.as_ref(), &raw);
             Ok(build_uncut_gem_insight(
                 Some(clean_slug),
                 Some(effective_milestone),
@@ -124,7 +103,7 @@ pub fn evaluate_clipboard_insight_sync(
                 evaluate_cut_gem_clipboard(
                     &state.paths,
                     &db,
-                    &resolved_planned.spec,
+                    &planned,
                     live_spec.as_ref(),
                     &raw,
                     Some((&mut sup, &build_input, eval_ms)),
@@ -133,7 +112,7 @@ pub fn evaluate_clipboard_insight_sync(
                 evaluate_cut_gem_clipboard(
                     &state.paths,
                     &db,
-                    &resolved_planned.spec,
+                    &planned,
                     live_spec.as_ref(),
                     &raw,
                     None,
@@ -221,7 +200,7 @@ pub fn handle_companion_clipboard_insight(state: &AppState, payload: ClipboardPa
         }
     };
 
-    match evaluate_clipboard_insight_sync(state, &slug, payload, None, None) {
+    match evaluate_clipboard_insight_sync(state, &slug, payload) {
         Ok(insight) => {
             state.companion.clear_clipboard_warning();
             state.companion.set_last_error(None);
@@ -262,8 +241,6 @@ pub async fn post_clipboard_inspect(
                     &slug,
                     &item_text,
                     body.slot.as_deref(),
-                    body.milestone.as_deref(),
-                    body.spec_source.as_deref(),
                 )?;
                 Ok(ClipboardInspectResponse::Item {
                     item_eval: Box::new(eval),
@@ -278,8 +255,6 @@ pub async fn post_clipboard_inspect(
                     &state_cloned,
                     &slug,
                     payload,
-                    body.milestone.as_deref(),
-                    body.spec_source.as_deref(),
                 )?;
                 record_clipboard_insight(&state_cloned.companion, insight.clone());
                 Ok(ClipboardInspectResponse::Insight {

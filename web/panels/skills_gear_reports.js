@@ -13,7 +13,7 @@ import { slotToSilhouetteKind } from './gear_paperdoll.js';
 
 export function renderItemEvalResultHtml(
   itemEvalResult,
-  { itemDraftText = '', itemDraftSlot = '', hasLiveSpec = null, isOffline = false, equipping = false } = {}
+  { itemDraftText = '', itemDraftSlot = '', isOffline = false, equipping = false } = {}
 ) {
   if (!itemEvalResult) return '';
   if (itemEvalResult.result_kind === 'insight' && itemEvalResult.insight) {
@@ -25,7 +25,6 @@ export function renderItemEvalResultHtml(
   const provBadge = renderBaselineBadgeHtml({
     baselineSource: report.baseline_source,
     baselineLevel: report.baseline_level,
-    hasLiveSpec,
   });
   const sets = report.weapon_sets || [];
   const unparsed = report.unparsed_lines || [];
@@ -88,27 +87,23 @@ const ITEM_TESTER_BASE_SLOTS = [
 
 export function renderItemTesterDrawerHtml({
   drawerOpen,
-  isLiveView,
-  msLabel,
   isOffline,
   disabledAttr,
   loadingAction,
   itemDraftText,
   itemDraftSlot,
   itemEvalResult,
-  hasLiveSpec,
   jewelNodeIds = [],
 }) {
   const slotOptions = [
     ...ITEM_TESTER_BASE_SLOTS,
     ...jewelNodeIds.map((nid) => `Jewel ${nid}`),
   ];
-  const targetLabel = isLiveView ? 'Live' : msLabel;
   return `
     <details class="card drawer-card" data-item-tester-drawer${drawerOpen ? ' open' : ''}>
       <summary class="drawer-summary">
         <span class="card-title">Raw PoE 2 Item Tester (Ctrl+C)</span>
-        <span class="muted small-code">${itemEvalResult ? 'Result ready' : `Test vs ${escapeHtml(targetLabel)}`}</span>
+        <span class="muted small-code">${itemEvalResult ? 'Result ready' : 'Test vs Live'}</span>
       </summary>
       <div class="drawer-body">
         <form class="item-eval-form" data-item-eval-form>
@@ -122,14 +117,13 @@ export function renderItemTesterDrawerHtml({
               </select>
             </label>
             <button type="submit" class="btn btn-sm btn-gold" ${disabledAttr} ${loadingAction === 'item' ? 'disabled' : ''}>
-              ${loadingAction === 'item' ? 'Evaluating...' : `Evaluate vs ${escapeHtml(targetLabel)}`}
+              ${loadingAction === 'item' ? 'Evaluating...' : 'Evaluate vs Live'}
             </button>
           </div>
         </form>
         ${renderItemEvalResultHtml(itemEvalResult, {
           itemDraftText,
           itemDraftSlot,
-          hasLiveSpec,
           isOffline,
           equipping: loadingAction === 'equip',
         })}

@@ -133,6 +133,11 @@ fn infer_milestone_for_info(info: &WorldAreaInfo, effective_level: u8) -> Option
     let cat = info.zone_category();
     match cat {
         ZoneCategory::Hideout | ZoneCategory::Other => None,
+        ZoneCategory::Pinnacle | ZoneCategory::Map
+            if effective_level < 65 && milestone_for_campaign_act(info.act).is_some() =>
+        {
+            milestone_for_campaign_act(info.act)
+        }
         ZoneCategory::Pinnacle | ZoneCategory::Map => Some(if effective_level >= 75 {
             "endgame"
         } else {

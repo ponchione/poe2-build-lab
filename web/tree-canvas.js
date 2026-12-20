@@ -3,7 +3,7 @@ import {
   computeTreeBounds, escapeHtml, fitBoundsCamera,
   resolveRovingIndex, screenToWorld, zoomCameraAtPoint,
 } from './core.js';
-import { MILESTONE_LABELS, formatMilestoneSourceBadge } from './milestones.js';
+import { MILESTONE_LABELS } from './milestones.js';
 
 import {
   buildDerivedAllocState, filterPreparedTreeNodes, prepareTreeGeometry, querySpatialHitNode,
@@ -78,7 +78,7 @@ export function mountSkillTreeCanvas(container, {
     cam: { x: 0, y: 0, scale: 0.08, viewW: 800, viewH: 600 }, canvasRect: null, animTarget: null,
     showDiff: false, previewMode: false, pendingAdd: new Map(), pendingRemove: new Set(),
     previewEval: null, previewLoading: false, previewError: null, previewSeq: 0, previewAbort: null,
-    scrubbedMilestone: null, searchQuery: '', searchMatchedIds: new Set(), searchMatchedMeta: [],
+    searchQuery: '', searchMatchedIds: new Set(), searchMatchedMeta: [],
     searchDebounceId: null, hoveredNodeId: null, selectedNodeId: null,
     tooltipNodeId: null, tooltipAllocVersion: -1, tooltipPreviewMode: false, ttW: 310, ttH: 160,
     isDragging: false, dragMoved: false, dragStartX: 0, dragStartY: 0, camStartX: 0, camStartY: 0,
@@ -126,7 +126,7 @@ export function mountSkillTreeCanvas(container, {
     if (!state.derivedAlloc) {
       const po = state.progOverlay;
       state.derivedAlloc = buildDerivedAllocState(state.prepared, state.overview, {
-        scrubbedMilestone: state.scrubbedMilestone, showDiff: state.showDiff,
+        showDiff: state.showDiff,
         pendingAdd: state.pendingAdd, pendingRemove: state.pendingRemove,
         progressionStepById: po.stepByNodeId, progressionSteps: po.steps,
         scrubStepIndex: po.scrubStepIndex, showStepBadges: po.showBadges, progTargetNodeId: po.targetNodeId,
@@ -325,17 +325,12 @@ export function mountSkillTreeCanvas(container, {
       return;
     }
 
-    const activeMs = state.scrubbedMilestone || state.overview?.milestone || null;
-    const isTargetMilestone = !state.overview?.milestone_source || state.overview.milestone_source === 'target_spec';
     previewHud.innerHTML = buildPreviewHudHtml({
       pendingAddCount: state.pendingAdd.size,
       pendingRemoveCount: state.pendingRemove.size,
       previewEval: state.previewEval,
       previewLoading: state.previewLoading,
       previewError: state.previewError,
-      isLiveView: state.overview?.spec_source === 'live',
-      activeMilestone: activeMs,
-      isTargetMilestone,
     });
     previewHud.classList.remove('hidden');
 
@@ -364,11 +359,7 @@ export function mountSkillTreeCanvas(container, {
     state.previewError = null;
     renderPreviewHud();
     try {
-      const req = buildEvalPreviewRequest(
-        state.pendingAdd,
-        state.pendingRemove,
-        state.scrubbedMilestone || state.overview?.milestone
-      );
+      const req = buildEvalPreviewRequest(state.pendingAdd, state.pendingRemove, state.overview?.milestone);
       const res = await onPreviewEvaluate(req, controller ? { signal: controller.signal } : {});
       if (seq !== state.previewSeq) return;
       state.previewEval = res;
@@ -395,8 +386,7 @@ export function mountSkillTreeCanvas(container, {
         state.overview.tree_state,
         state.pendingAdd,
         state.pendingRemove,
-        state.scrubbedMilestone || state.overview?.milestone,
-        state.overview?.spec_source || 'planned'
+        state.overview?.milestone
       );
       await onTreeSave(payload);
       state.pendingAdd.clear();
@@ -502,12 +492,18 @@ export function mountSkillTreeCanvas(container, {
     const derived = getDerivedAlloc();
     const view = derived.viewState;
     const activeLabel = MILESTONE_LABELS[view.milestone] || view.milestone;
-    const stepPart = view.isStepScrub ? `Step ${view.scrubStepIndex} · ` : '';
-    const newPart = derived.newInActCount > 0 ? ` <span class="split-pill-new">(+${derived.newInActCount} new)</span>` : '';
-    const srcBadge = formatMilestoneSourceBadge(state.overview.milestone_source, state.overview.spec_source);
+    const liveMs = state.overview.character?.current_milestone || view.milestone;
+    const liveLabel = MILESTONE_LABELS[liveMs] || liveMs;
+    const mainText = view.isStepScrub
+      ? `Step ${view.scrubStepIndex} · ${activeLabel} · Lv ${view.level} · ${view.pointCount} pts`
+      : `${liveLabel} · Lv ${view.level} · ${view.pointCount} pts`;
+    const newPart = !view.isStepScrub && derived.newInActCount > 0 ? ` <span class="split-pill-new">(+${derived.newInActCount} new)</span>` : '';
+    const badgeHtml = view.isStepScrub
+      ? `<span class="badge badge-info" title="Previewing the planned passive order">Plan preview</span>`
+      : `<span class="badge badge-good" title="Your live passive tree (live.toml)">Live</span>${state.overview.live_tree_diff ? `<span class="badge badge-neutral" title="The diff overlay compares against this act of the plan">vs ${escapeHtml(activeLabel)} plan</span>` : ''}`;
     splitPillEl.innerHTML = `
-      <span class="split-pill-main">${escapeHtml(`${stepPart}${activeLabel} · Lv ${view.level} · ${view.pointCount} pts`)}${newPart}</span>
-      <span class="badge badge-${srcBadge.tone}">${escapeHtml(srcBadge.label)}</span>
+      <span class="split-pill-main">${escapeHtml(mainText)}${newPart}</span>
+      ${badgeHtml}
     `;
     splitPillEl.classList.remove('hidden');
   }
@@ -782,8 +778,6 @@ export function mountSkillTreeCanvas(container, {
         sceneRenderer.invalidate();
         if (nextGeom) spriteStore.ensureForGeometry(nextGeom);
       }
-      state.scrubbedMilestone = null;
-
       const hasDiff = Boolean(overview?.live_tree_diff);
       if (hasDiff) btnToggleDiff.removeAttribute('aria-disabled');
       else btnToggleDiff.setAttribute('aria-disabled', 'true');
@@ -807,15 +801,6 @@ export function mountSkillTreeCanvas(container, {
       if (state.searchQuery.trim() && geomChanged) updateSearch();
       renderSplitPill();
       renderPreviewHud();
-      scheduleDraw();
-    },
-
-    previewMilestone(milestone) {
-      if (!milestone || !state.overview) return;
-      if (state.pendingAdd.size > 0 || state.pendingRemove.size > 0) clearPreview();
-      state.scrubbedMilestone = milestone;
-      markAllocDirty();
-      renderSplitPill();
       scheduleDraw();
     },
 

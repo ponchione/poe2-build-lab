@@ -7,6 +7,7 @@ pub mod matching;
 pub mod snapshot;
 mod snapshot_diff;
 pub mod store;
+mod summary;
 mod validate;
 
 pub use live::{LIVE_SPEC, is_live_spec_path, live_spec_path, resolve_live_spec_target};
@@ -17,7 +18,8 @@ pub use live_edit::{
 };
 pub use live_gear::{
     LiveTreeToggleParams, apply_live_equip_mutation, apply_live_tree_toggle,
-    apply_live_unequip_mutation, parse_jewel_slot_node_id, resolve_equip_slot,
+    apply_live_unequip_mutation, apply_logged_passive_allocations, parse_jewel_slot_node_id,
+    resolve_equip_slot,
 };
 pub use live_skills::{LiveSkillAction, apply_live_skill_action};
 pub use matching::{
@@ -31,13 +33,13 @@ pub use snapshot::{
     list_snapshots, save_snapshot, save_snapshot_with_supervisor,
 };
 pub use store::{
-    ACTIVE_CHARACTER_ENV, CHARACTER_SCHEMA_VERSION, CharacterListReport, CharacterProfile,
-    CharacterShowReport, CharacterSummary, CharacterUseReport, CreateCharacterOptions,
-    DEFAULT_ACTIVE_SPEC, DEFAULT_GUARDRAIL_PROFILE, ResolvedSpecTarget, TargetResolutionSource,
-    UpdateCharacterOptions, active_character_file, archive_character, character_dir,
-    character_toml_path, create_character, current_utc_iso8601, get_active_character,
-    list_character_profiles, list_characters, list_characters_report, load_character,
-    resolve_ascendancy_for_class, resolve_character_slug, resolve_playable_class,
-    resolve_spec_target, save_character, set_active_character, show_character, update_character,
-    validate_active_spec_relpath, validate_slug,
+    ACTIVE_CHARACTER_ENV, CHARACTER_SCHEMA_VERSION, CharacterProfile, CharacterShowReport,
+    CharacterUseReport, CreateCharacterOptions, DEFAULT_ACTIVE_SPEC, DEFAULT_GUARDRAIL_PROFILE,
+    ResolvedSpecTarget, TargetResolutionSource, UpdateCharacterOptions, active_character_file,
+    archive_character, character_dir, character_toml_path, create_character, current_utc_iso8601,
+    get_active_character, list_character_profiles, load_character, resolve_ascendancy_for_class,
+    resolve_character_slug, resolve_playable_class, resolve_spec_target, save_character,
+    set_active_character, show_character, update_character, validate_active_spec_relpath,
+    validate_slug,
 };
+pub use summary::{CharacterListReport, CharacterSummary, list_characters, list_characters_report};

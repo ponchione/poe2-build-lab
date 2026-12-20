@@ -133,12 +133,6 @@ export function mountCopilotPanel(container, {
     const activeSlug = currentOverview.character?.slug || null;
     const activeMs = currentOverview.milestone || currentOverview.character?.current_milestone || 'endgame';
     const msLabel = MILESTONE_LABELS[activeMs] || activeMs;
-    const hasLiveSpec = Boolean(
-      currentOverview.skill_roadmap?.has_live_spec ||
-        currentOverview.tree_progression?.has_live_spec ||
-        currentOverview.live_tree_diff ||
-        currentOverview.spec_source === 'live'
-    );
     const allLootEvals = Array.isArray(currentOverview.loot_evals) ? currentOverview.loot_evals : [];
     const lootEvals = filterRecordsByMilestone(allLootEvals, activeMs, { includeAll: showAllLoot });
     const allDeaths = getAllDeaths(currentOverview);
@@ -147,7 +141,6 @@ export function mountCopilotPanel(container, {
     const lootHtml = renderLootHistoryTableHtml(lootEvals, {
       allLootCount: allLootEvals.length,
       msLabel,
-      hasLiveSpec,
       isOffline,
       canEquip: Boolean(onEquipLootRecord),
       equippingLootId,
@@ -157,7 +150,7 @@ export function mountCopilotPanel(container, {
       ? deaths
           .map((d) =>
             renderDeathCardHtml(d, {
-              isOffline, hasUpdateCallback: Boolean(onUpdateDeath), hasLiveSpec,
+              isOffline, hasUpdateCallback: Boolean(onUpdateDeath),
               updatingDeathId, expandedTagDeathId, editingDeathId, highlightedDeathId,
               screenshotUrl: d.screenshot_file ? getDeathScreenshotUrl?.(getDeathEntryKey(d)) : null,
             })

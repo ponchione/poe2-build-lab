@@ -1,7 +1,7 @@
 import { escapeHtml } from '../core.js';
 import { renderGemIconHtml } from '../game_assets.js';
 
-export function renderActiveActSkillsHtml(groups, msLabel, { isLiveEditable = false, loadingAction = null } = {}) {
+export function renderActiveActSkillsHtml(groups, { isLiveEditable = false, loadingAction = null } = {}) {
   const busy = loadingAction === 'live_skills';
   const cards = (groups || [])
     .map((grp) => {
@@ -83,9 +83,7 @@ export function renderActiveActSkillsHtml(groups, msLabel, { isLiveEditable = fa
     `
     : '';
 
-  const titleText = isLiveEditable
-    ? `Live Active Gems (${groups.length} ${groups.length === 1 ? 'group' : 'groups'})`
-    : `Active Setup in ${msLabel} (${groups.length} ${groups.length === 1 ? 'group' : 'groups'})`;
+  const titleText = `Live Active Gems (${groups.length} ${groups.length === 1 ? 'group' : 'groups'})`;
 
   return `
     <div class="active-skills-section" data-active-act-skills>
@@ -104,7 +102,6 @@ export function bindLiveSkillsAndGearControls(
     items,
     jewelsByKey,
     onUpdateLiveSkills,
-    onStartLiveClick,
     onStartScanGear,
     onEquipLive,
     onOpenSlotDialog,
@@ -164,7 +161,6 @@ export function bindLiveSkillsAndGearControls(
     else runLiveSkillAction({ action: 'add_group', gem_id: gemId });
   });
 
-  container.querySelector('[data-action="start-live"]')?.addEventListener('click', () => onStartLiveClick?.());
   container.querySelector('[data-action="scan-gear"]')?.addEventListener('click', () => onStartScanGear?.());
 
   container.querySelector('[data-action="equip-eval-item"]')?.addEventListener('click', async () => {

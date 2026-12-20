@@ -48,14 +48,11 @@ import {
   MILESTONE_SHORT_LABELS,
   filterRecordsByMilestone,
   formatMilestoneFilterSummary,
-  formatMilestoneSourceBadge,
   getFallbackFloors,
   getMilestoneMeta,
   getNodeFirstMilestoneMap,
   getPreviousMilestoneNodes,
-  readSavedActSplit,
   stepMilestone,
-  writeSavedActSplit,
 } from './milestones.js';
 
 import { ApiError, createApiClient, detectBootstrapMode } from './api.js';
@@ -206,9 +203,9 @@ function buildTestFixture() {
   };
   const overview = {
     character,
-    spec_source: 'planned',
     milestone: 'endgame',
     spec: {
+      character: { class: 'Witch', ascendancy: 'Witch2', level: 91 },
       items: [
         {
           slot: 'Weapon 1',
@@ -464,14 +461,8 @@ test('Live vs Planned diff, milestone scrubbing, allocation colors, and preview 
   assert.ok(diff.onlyInPlanned.has(57513));
   assert.ok(diff.onlyInLive.has(22419));
 
-  const act1View = getMilestoneViewState(testFixture.overview, 'act1');
-  assert.equal(act1View.isScrubbed, true);
-  assert.equal(act1View.level, 16);
-  assert.ok(act1View.set0.has(51184));
-  assert.ok(!act1View.set0.has(57513));
-
-  const endgameView = getMilestoneViewState(testFixture.overview, 'endgame');
-  assert.equal(endgameView.isScrubbed, false);
+  const endgameView = getMilestoneViewState(testFixture.overview);
+  assert.equal(endgameView.level, 91, 'the live tree shows the live sheet level, not the compared plan stage level');
   assert.ok(endgameView.set0.has(57513));
 
   const allocSet0 = resolveNodeAllocation(51184, endgameView, { classStartId: 54447 });
@@ -582,7 +573,7 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
   assert.equal(fetchCallsInOffline, 0);
 
   await assert.rejects(() => offlineApi.evalPreview('witch-bloodmage-sanguine', {}), (err) => err instanceof ApiError && err.code === 'OFFLINE_READ_ONLY');
-  await assert.rejects(() => offlineApi.saveTree('witch-bloodmage-sanguine', {}), (err) => err instanceof ApiError && err.code === 'OFFLINE_READ_ONLY');
+  await assert.rejects(() => offlineApi.saveLiveTree('witch-bloodmage-sanguine', {}), (err) => err instanceof ApiError && err.code === 'OFFLINE_READ_ONLY');
 
   const liveDet = detectBootstrapMode({ location: { search: '' } });
   assert.equal(liveDet.mode, 'live');
@@ -596,7 +587,7 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
         method: init.method || 'GET',
         body: init.body ? JSON.parse(init.body) : null,
       });
-      if (url.endsWith('/tree/save')) {
+      if (url.endsWith('/live/tree')) {
         return new Response(
           JSON.stringify({ violations: [{ rule: 1, code: 'DISCONNECTED_NODE', node_ids: [99], message: 'Disconnected' }] }),
           { status: 422, headers: { 'Content-Type': 'application/json' } }
@@ -612,7 +603,7 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
   await liveApi.setActiveCharacter('test-char');
   await liveApi.patchCharacter('test-char', { guardrail_profile: 'relaxed' });
   await liveApi.getTreeGeometry('Witch', 'Witch2');
-  await liveApi.getOverview('test-char', { spec: 'live', milestone: 'early-maps' });
+  await liveApi.getOverview('test-char', { milestone: 'early-maps' });
   await liveApi.evalPreview('test-char', { add_nodes: [{ id: 100, weapon_set: 0 }], remove_nodes: [], milestone: 'endgame' });
   await liveApi.evalItem('test-char', { raw_text: 'Rarity: RARE', slot: 'Wand' });
   await liveApi.rankSupports('test-char', { group_index: 1, top: 15 });
@@ -623,7 +614,7 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
   await liveApi.querySynergy({ mechanic: 'bleed', include_unverified: false, limit: 20 });
 
   await assert.rejects(
-    () => liveApi.saveTree('test-char', { set0: [99], weapon_set_1: [], weapon_set_2: [], weapon_set_3: [], attributes: { str: [], dex: [], int: [] }, variants: {} }),
+    () => liveApi.saveLiveTree('test-char', { set0: [99], weapon_set_1: [], weapon_set_2: [], weapon_set_3: [], attributes: { str: [], dex: [], int: [] }, variants: {} }),
     (err) => err instanceof ApiError && err.status === 422 && err.violations[0]?.code === 'DISCONNECTED_NODE'
   );
 
@@ -636,7 +627,7 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
       'POST /api/characters/active',
       'PATCH /api/characters/test-char',
       'GET /api/tree/geometry?class=Witch&ascendancy=Witch2',
-      'GET /api/characters/test-char/overview?spec=live&milestone=early-maps',
+      'GET /api/characters/test-char/overview?milestone=early-maps',
       'POST /api/characters/test-char/eval-preview',
       'POST /api/characters/test-char/item-eval',
       'POST /api/characters/test-char/supports',
@@ -645,7 +636,7 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
       'POST /api/characters/test-char/deaths',
       'GET /api/search?q=Bonestorm&kind=gem&limit=20',
       'GET /api/synergy?mechanic=bleed&include_unverified=false&limit=20',
-      'POST /api/characters/test-char/tree/save',
+      'POST /api/characters/test-char/live/tree',
     ]
   );
 });
@@ -1596,12 +1587,11 @@ test('PoE 2 v1.0 UI fidelity: CI immunity, cleaned variant search, variant edits
     { ...testFixture.overview.tree_state, variants: { 60301: 11 } },
     new Map([[70001, { id: 70001, weapon_set: 0, variant_effect_id: 99 }]]),
     new Set([60301]),
-    'endgame',
-    'planned'
+    'endgame'
   );
   assert.equal(payload.variants['60301'], undefined);
   assert.equal(payload.variants['70001'], 99);
-  assert.equal(payload.spec_source, 'planned');
+  assert.equal(payload.milestone, 'endgame');
 
   const mods = extractGearCardModLines(
     'Rarity: UNIQUE\nAstramentis\nStellar Amulet\nItem Level: 82\nCorrupted\n{enchant}Allocates Open Mind\n{implicit}+10 to all Attributes\n+85 to all Attributes'
@@ -1854,15 +1844,6 @@ test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, c
   assert.equal(getMilestoneMeta('endgame').allowLineage, true);
   assert.ok(formatMilestoneFilterSummary('act2').includes('Act 2'));
   assert.ok(formatMilestoneFilterSummary('act2').includes('Supports ≤ T2'));
-  assert.equal(formatMilestoneSourceBadge('derived_prefix', 'planned').label, 'Derived Split');
-  assert.equal(formatMilestoneSourceBadge({ override_file: 'spec.act1.toml' }, 'planned').label, 'Custom Split');
-  assert.equal(formatMilestoneSourceBadge('target_spec', 'live').label, 'Live Snapshot');
-
-  const mem = new Map();
-  const fakeStorage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)) };
-  writeSavedActSplit('witch-1', 'act3', fakeStorage);
-  assert.equal(readSavedActSplit('witch-1', fakeStorage), 'act3');
-  assert.equal(readSavedActSplit('missing', fakeStorage), null);
 
   const firstByNode = getNodeFirstMilestoneMap(testFixture.overview.staged_milestones);
   assert.equal(firstByNode.get(51184), 'act1');
@@ -1873,7 +1854,12 @@ test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, c
   assert.equal(prevAct2.has(60101), false);
 
   const prep = prepareTreeGeometry(testFixture.geometry);
-  const derivedAct2 = buildDerivedAllocState(prep, testFixture.overview, { scrubbedMilestone: 'act2' });
+  const liveAct2Overview = {
+    ...testFixture.overview,
+    milestone: 'act2',
+    tree_state: { ...testFixture.overview.tree_state, set0: [54447, 51184, 60101], weapon_set_1: [], weapon_set_2: [], ascendancy: [59822] },
+  };
+  const derivedAct2 = buildDerivedAllocState(prep, liveAct2Overview);
   assert.equal(derivedAct2.allocById.get(60101).isNewInAct, true);
   assert.equal(derivedAct2.allocById.get(57513).isFuturePlanned, true);
   assert.ok(derivedAct2.newInActCount >= 1);
@@ -1897,11 +1883,8 @@ test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, c
     previewEval: { legal: true, points_delta: 1, deltas: {} },
     previewLoading: false,
     previewError: null,
-    isLiveView: false,
-    activeMilestone: 'act1',
-    isTargetMilestone: false,
   });
-  assert.ok(splitSaveHud.includes('Save Act 1 Split'));
+  assert.ok(splitSaveHud.includes('Save to Live'));
 
   const makeMockBtn = (attrs = {}) => {
     const map = new Map(Object.entries(attrs));
@@ -2048,7 +2031,7 @@ test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, c
       ],
     }
   );
-  assert.ok(act1RoadmapHtml.includes('Active Setup in Act 1'));
+  assert.ok(act1RoadmapHtml.includes('Live Active Gems (1 group)'));
   assert.ok(act1RoadmapHtml.includes('Fire Attunement'));
   assert.ok(act1RoadmapHtml.includes('Rapid Attacks I'));
   assert.ok(!act1RoadmapHtml.includes('Fire Infusion'));
@@ -2360,7 +2343,7 @@ test('Hot reload controller swaps CSS in place, clears caches on boot_id change,
   };
   assert.equal(
     saveHotReloadViewState(
-      { activeTab: 'skills', activeSlug: 'sorc', specSource: 'planned', milestone: 'act2', camera: { x: 1, y: 2, scale: 0.5 }, selectedNodeId: 123 },
+      { activeTab: 'skills', activeSlug: 'sorc', milestone: 'act2', camera: { x: 1, y: 2, scale: 0.5 }, selectedNodeId: 123 },
       mockStorage
     ),
     true
@@ -2657,8 +2640,6 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
   const {
     formatBaselineProvenance,
     formatLiveUpdatedToast,
-    resolveInitialSpecSource,
-    writeSavedSpecSource,
   } = await import('./live_state.js');
   const { renderItemEvalResultHtml } = await import('./panels/skills_gear_reports.js');
   const { renderGearPaperdollHtml } = await import('./panels/gear_paperdoll.js');
@@ -2671,41 +2652,18 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
   assert.ok(COMPANION_SSE_EVENTS.includes('live_updated'));
   assert.equal(hasCompanionAlert({ last_error: 'Clipboard watcher warning' }), true);
 
-  const memStore = new Map();
-  const fakeStorage = {
-    getItem: (k) => (memStore.has(k) ? memStore.get(k) : null),
-    setItem: (k, v) => memStore.set(k, String(v)),
-  };
-  assert.equal(
-    resolveInitialSpecSource({ slug: 'ranger', hasLiveSpec: true, isOffline: false, storage: fakeStorage }),
-    'live'
-  );
-  assert.equal(
-    resolveInitialSpecSource({ slug: 'ranger', hasLiveSpec: false, isOffline: false, storage: fakeStorage }),
-    'planned'
-  );
-  assert.equal(
-    resolveInitialSpecSource({ slug: 'ranger', hasLiveSpec: true, isOffline: true, storage: fakeStorage }),
-    'planned'
-  );
-  writeSavedSpecSource('ranger', 'planned', fakeStorage);
-  assert.equal(
-    resolveInitialSpecSource({ slug: 'ranger', hasLiveSpec: true, isOffline: false, storage: fakeStorage }),
-    'planned'
-  );
-
-  const liveProv = formatBaselineProvenance({ baselineSource: 'live', baselineLevel: 9, hasLiveSpec: true });
+  const liveProv = formatBaselineProvenance({ baselineSource: 'live', baselineLevel: 9 });
   assert.equal(liveProv.tone, 'good');
   assert.equal(liveProv.label, 'vs Live Lv 9');
-  const fallbackProv = formatBaselineProvenance({ baselineSource: 'planned', baselineLevel: 16, hasLiveSpec: false });
-  assert.equal(fallbackProv.tone, 'warn');
-  assert.equal(fallbackProv.isPlannedFallback, true);
-  assert.ok(fallbackProv.label.includes('vs Planned Lv 16'));
-  assert.ok(formatLiveUpdatedToast({ kind: 'equip', item_name: 'Iron Ring', slot: 'Ring 1', auto_initialized: true }).includes('Ring 1'));
+  const plannedProv = formatBaselineProvenance({ baselineSource: 'planned', baselineLevel: 16 });
+  assert.equal(plannedProv.tone, 'info');
+  assert.equal(plannedProv.label, 'vs Planned Lv 16');
+  assert.equal(formatLiveUpdatedToast({ kind: 'equip', item_name: 'Iron Ring', slot: 'Ring 1' }), 'Equipped Iron Ring → Ring 1');
+  assert.equal(formatLiveUpdatedToast({ kind: 'milestone', milestone: 'act2' }), 'Live act → Act 2 (Client.txt zone)');
+  assert.equal(formatLiveUpdatedToast({ kind: 'passive', names: ['Blur'] }), 'Allocated Blur on live tree (Client.txt)');
 
   const lootToast = formatLootEvalNotification({
     verdict: 'downgrade',
-    has_live_spec: false,
     record: {
       item_name: 'Bronze Bow',
       dps_delta_pct: -12.4,
@@ -2727,9 +2685,6 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
     previewEval: { legal: true, points_delta: 1, deltas: { full_dps: 120, full_dps_pct: 5 } },
     previewLoading: false,
     previewError: null,
-    isLiveView: true,
-    activeMilestone: 'act1',
-    isTargetMilestone: false,
   });
   assert.ok(liveHudHtml.includes('Save to Live'));
   assert.ok(!liveHudHtml.includes('data-action="apply-preview" disabled'));
@@ -2745,7 +2700,7 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
         weapon_sets: [],
       },
     },
-    { itemDraftText: 'Item Class: Bows\nRarity: Rare\nTempest Bow', hasLiveSpec: false, isOffline: false }
+    { itemDraftText: 'Item Class: Bows\nRarity: Rare\nTempest Bow', isOffline: false }
   );
   assert.ok(evalCardHtml.includes('data-action="equip-eval-item"'));
   assert.ok(evalCardHtml.includes('vs Planned Lv 16'));
@@ -2768,7 +2723,7 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
       area_mods: ['Extra Cold'],
       notes: 'stood in slam',
     },
-    { hasUpdateCallback: true, hasLiveSpec: true, editingDeathId: 'd-auto-1' }
+    { hasUpdateCallback: true, editingDeathId: 'd-auto-1' }
   );
   assert.ok(deathCardHtml.includes('vs Live Lv 9'));
   assert.ok(deathCardHtml.includes('data-toggle-death-edit="d-auto-1"'));
@@ -2787,7 +2742,7 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
         baseline_level: 9,
       },
     ],
-    { allLootCount: 1, msLabel: 'Act 1', hasLiveSpec: true, canEquip: true }
+    { allLootCount: 1, msLabel: 'Act 1', canEquip: true }
   );
   assert.ok(lootTableHtml.includes('vs Live Lv 9'));
   assert.ok(lootTableHtml.includes('data-equip-loot-id="loot-0001"'));

@@ -3,13 +3,12 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
-use crate::character::store::{
-    list_characters_report, show_character_profile, update_character_loaded,
-};
+use crate::character::store::{show_character_profile, update_character_loaded};
 use crate::character::{
     CharacterListReport, CharacterProfile, CharacterShowReport, CharacterUseReport,
     CreateCharacterOptions, UpdateCharacterOptions, archive_character, create_character,
-    resolve_character_slug, set_active_character, show_character, update_character,
+    list_characters_report, resolve_character_slug, set_active_character, show_character,
+    update_character,
 };
 use crate::config::WorkspacePaths;
 

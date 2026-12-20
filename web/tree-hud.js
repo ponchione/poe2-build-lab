@@ -193,25 +193,13 @@ export function buildPreviewHudHtml({
   previewEval,
   previewLoading,
   previewError,
-  isLiveView,
-  activeMilestone = null,
-  isTargetMilestone = true,
 }) {
   const ev = previewEval;
   const d = ev?.deltas || {};
   const legalTone = ev ? (ev.legal ? 'good' : 'bad') : 'neutral';
   const legalText = previewLoading ? 'EVALUATING...' : ev ? (ev.legal ? 'LEGAL' : 'ILLEGAL') : 'PENDING';
-  const msLabel = activeMilestone ? MILESTONE_LABELS[activeMilestone] || activeMilestone : '';
-  const saveLabel = isLiveView
-    ? 'Save to Live'
-    : !isTargetMilestone && msLabel
-      ? `Save ${msLabel} Split`
-      : 'Apply & Save';
-  const saveTitle = isLiveView
-    ? 'Save updated live passive tree to live.toml (never modifies spec.toml)'
-    : !isTargetMilestone && activeMilestone
-      ? `Save edits to spec.${activeMilestone}.toml without overwriting spec.toml`
-      : 'Save updated passive tree to spec.toml';
+  const saveLabel = 'Save to Live';
+  const saveTitle = 'Save updated live passive tree to live.toml (never modifies spec.toml)';
   const violationsHtml =
     ev?.violations?.length
       ? `<ul class="preview-violations">${ev.violations.map((v) => `<li><code>${escapeHtml(v.code)}</code>: ${escapeHtml(v.message)}</li>`).join('')}</ul>`

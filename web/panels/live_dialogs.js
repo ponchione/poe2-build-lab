@@ -14,10 +14,6 @@ export function buildWorkbenchHeaderShellHtml() {
           <span class="header-char-portrait hidden" data-char-portrait aria-hidden="true"></span>
           <select class="select select-sm char-select" data-char-select aria-label="Active character profile" title="Active character profile"></select>
         </div>
-        <div class="segmented" role="group" aria-label="Spec source">
-          <button type="button" class="seg-btn active" data-spec-btn="planned" title="Inspect planned build specification (spec.toml)">Planned</button>
-          <button type="button" class="seg-btn" data-spec-btn="live" title="Inspect live character sheet (live.toml)">Live</button>
-        </div>
         <div class="act-split-slot" data-act-split-slot></div>
         <div class="segmented layout-segmented" role="group" aria-label="Workbench layout view">
           <button type="button" class="seg-btn" data-layout-btn="tree" aria-pressed="false" title="Tree focus — hide inspector (])">Tree</button>
@@ -56,6 +52,7 @@ export function buildWorkbenchHeaderShellHtml() {
         <button type="button" class="btn btn-sm" data-action="copy-pob2" title="Generate and copy PoB2 Share Code">Copy PoB2 Code</button>
         <button type="button" class="btn btn-sm btn-gold" data-action="install-build" title="Export & install .build files into Windows BuildPlanner">Install .build</button>
         <button type="button" class="btn btn-sm" data-action="export-filter" title="Generate a build-tailored PoE 2 .filter loot filter">Export .filter</button>
+        <button type="button" class="btn btn-sm" data-action="reset-live" title="Replace the live character sheet (live.toml): scan gear, start fresh, or seed from the plan">Reset Live Sheet…</button>
         <button type="button" class="btn btn-sm" data-action="open-new-char" title="Create new character profile">+ New Character</button>
       </div>
       <div class="build-menu-foot">
@@ -188,7 +185,7 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot } =
   host.innerHTML = `
     <dialog id="live-init-dialog" class="modal-dialog" closedby="any" aria-labelledby="live-init-title">
       <div class="modal-header">
-        <h2 id="live-init-title">Start Live Character Tracking</h2>
+        <h2 id="live-init-title">Reset Live Character Sheet</h2>
         <button type="button" class="btn-icon" data-close-live-init aria-label="Close">✕</button>
       </div>
       <div class="modal-form">
@@ -347,7 +344,7 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot } =
   return {
     openLiveInitDialog({ charName = 'Character', level = 1, milestone = 'act1' } = {}) {
       const msLabel = MILESTONE_LABELS[milestone] || milestone;
-      initSummary.textContent = `Create live.toml for ${charName} (Lv ${level}) so loot verdicts, death recaps, and progression track your real in-game character instead of planned target gear.`;
+      initSummary.textContent = `Replace the live sheet (live.toml) of ${charName} (Lv ${level}, ${msLabel}). Level, act, and passives allocated in game keep updating from Client.txt afterwards.`;
       initPlannedTitle.textContent = `Seed from Planned ${msLabel}`;
       initErr.classList.add('hidden');
       openNativeModalDialog(initDialog);

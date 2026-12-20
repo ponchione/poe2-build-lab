@@ -22,13 +22,7 @@ import {
   resetGameAssetsCache,
 } from './game_assets.js';
 import { createHotReloadController } from './hot_reload.js';
-import {
-  createLiveActionsController,
-  ensureLiveDialogsHost,
-  resolveInitialSpecSource,
-  writeSavedSpecSource,
-} from './live_state.js';
-import { readSavedActSplit, writeSavedActSplit } from './milestones.js';
+import { createLiveActionsController, ensureLiveDialogsHost } from './live_state.js';
 import { wireCompanionWorkbench } from './panels/companion_bar.js';
 import { mountCopilotPanel } from './panels/copilot.js';
 import { mountExplorerPanel } from './panels/explorer.js';
@@ -68,7 +62,7 @@ export async function bootstrapApp() {
 
   const appState = {
     booting: true, health: null, charactersResp: { active_slug: null, characters: [] },
-    activeSlug: null, specSource: 'planned', milestone: 'endgame', guardrailProfile: 'balanced',
+    activeSlug: null, milestone: null, guardrailProfile: 'balanced',
     geometry: null, overview: null, activeTab: 'stats', layoutMode: readSavedLayoutMode(mode, normalizeLayoutMode),
   };
 
@@ -147,8 +141,7 @@ export async function bootstrapApp() {
     mode,
     onToast: showToast,
     getViewState: () => ({
-      activeTab: appState.activeTab, activeSlug: appState.activeSlug,
-      specSource: appState.specSource, milestone: appState.milestone,
+      activeTab: appState.activeTab, activeSlug: appState.activeSlug, milestone: appState.milestone,
       camera: treeCanvas?.getCamera?.() || null, selectedNodeId: treeCanvas?.getSelectedNodeId?.() ?? null,
     }),
     onDataReload: async (payload) => {
@@ -188,17 +181,15 @@ export async function bootstrapApp() {
     liveDialogs?.openLiveInitDialog({
       charName: activeChar?.display_name || activeChar?.slug || 'Character',
       level: activeChar?.current_level || 1,
-      milestone: appState.milestone,
+      milestone: activeChar?.current_milestone || appState.milestone,
     });
   };
 
   const switchMilestone = async (milestone) => {
     if (!milestone || milestone === appState.milestone) return;
     appState.milestone = milestone;
-    if (!api.isOffline) writeSavedActSplit(appState.activeSlug, milestone);
     pushHeaderState(true);
     treeProgression?.clearScrub();
-    if (appState.specSource !== 'live') treeCanvas.previewMilestone?.(milestone);
     explorerPanel.setMilestone?.(milestone);
     await loadOverviewOnly({ preserveCamera: true });
   };
@@ -208,14 +199,7 @@ export async function bootstrapApp() {
     bootstrap,
     onSwitchCharacter: (slug) => liveActions.switchCharacter(slug),
     onCreateCharacter: (payload) => liveActions.createCharacter(payload),
-    onChangeSpecSource: async (spec) => {
-      if (spec && spec !== appState.specSource) {
-        appState.specSource = spec;
-        if (!api.isOffline) writeSavedSpecSource(appState.activeSlug, spec);
-        await loadOverviewOnly({ preserveCamera: true });
-      }
-    },
-    onStartLiveClick: openStartLiveDialog,
+    onResetLiveClick: openStartLiveDialog,
     onChangeMilestone: switchMilestone,
     onChangeGuardrail: (profile) => liveActions.changeGuardrail(profile),
     onChangeLayoutMode: (nextMode) => setLayoutMode(nextMode),
@@ -227,8 +211,8 @@ export async function bootstrapApp() {
   statsPanel = mountStatsPanel(document.getElementById('panel-stats'));
   skillsPanel = mountSkillsGearPanel(document.getElementById('panel-skills'), {
     isOffline: api.isOffline,
-    onRankSupports: (body) => (appState.activeSlug ? api.rankSupports(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...body }) : null),
-    onRunSensitivity: (body) => (appState.activeSlug ? api.runSensitivity(appState.activeSlug, { milestone: appState.milestone, spec_source: appState.specSource, ...(body || {}) }) : null),
+    onRankSupports: (body) => (appState.activeSlug ? api.rankSupports(appState.activeSlug, { milestone: appState.milestone, ...body }) : null),
+    onRunSensitivity: (body) => (appState.activeSlug ? api.runSensitivity(appState.activeSlug, { milestone: appState.milestone, ...(body || {}) }) : null),
     onEvalItem: async (body) => {
       const resp = await liveActions.inspectClipboardWithCache(body, {
         onCopilotDirty: () => { if (appState.activeTab === 'copilot') copilotPanel.update(appState.overview); else dirtyTabs.add('copilot'); },
@@ -238,7 +222,6 @@ export async function bootstrapApp() {
     },
     onEquipLive: (payload) => liveActions.equipLive(payload),
     onOpenSlotDialog: (ctx) => liveDialogs?.openSlotActionDialog(ctx),
-    onStartLiveClick: openStartLiveDialog,
     onStartScanGear: () => liveActions.startScanGear(),
     onToggleLiveSkillStep: (stepId, completed) => liveActions.toggleLiveSkillStep(stepId, completed),
     onUpdateLiveSkills: (action) => liveActions.updateLiveSkills(action),
@@ -271,7 +254,7 @@ export async function bootstrapApp() {
     treeAssets: bootstrap?.tree_assets || null,
     onToggleStepsDrawer: () => treeProgression?.toggleDrawer(),
     onNodeSelect: (id) => treeProgression?.selectNode(id),
-    onPreviewEvaluate: async (body, opts) => (appState.activeSlug ? api.evalPreview(appState.activeSlug, { spec_source: appState.specSource, ...body }, opts) : null),
+    onPreviewEvaluate: async (body, opts) => (appState.activeSlug ? api.evalPreview(appState.activeSlug, body, opts) : null),
     onTreeSave: (body) => liveActions.saveTreeEdits(body),
   });
   registerPortraitSpriteProvider((atlasName, frameKey) => treeCanvas.getSprite(atlasName, frameKey));
@@ -310,8 +293,7 @@ export async function bootstrapApp() {
   function pushHeaderState(milestoneLoading = false) {
     headerPanel.update({
       health: appState.health, charactersResp: appState.charactersResp, activeSlug: appState.activeSlug,
-      specSource: appState.specSource, milestone: appState.milestone, guardrailProfile: appState.guardrailProfile,
-      hasLiveSnapshot: Boolean(appState.overview?.live_tree_diff), layoutMode: appState.layoutMode,
+      milestone: appState.milestone, guardrailProfile: appState.guardrailProfile, layoutMode: appState.layoutMode,
       stagedMilestones: appState.overview?.staged_milestones || [],
       availableMilestones: api.getAvailableOfflineMilestones(appState.activeSlug), milestoneLoading,
     });
@@ -347,7 +329,7 @@ export async function bootstrapApp() {
     if (!appState.activeSlug) return;
     const seq = ++activeLoadSeq;
     try {
-      const overview = await fetchOverviewOnce(appState.activeSlug, appState.specSource, appState.milestone, appState.guardrailProfile, { force });
+      const overview = await fetchOverviewOnce(appState.activeSlug, appState.milestone, appState.guardrailProfile, { force });
       if (seq !== activeLoadSeq) return;
       appState.overview = overview;
       const cls = overview?.spec?.character?.class || overview?.character?.class || appState.geometry?.class;
@@ -364,7 +346,7 @@ export async function bootstrapApp() {
     }
   }
 
-  async function loadActiveCharacter({ preserveCamera = false, restoredSpecSource = null } = {}) {
+  async function loadActiveCharacter({ preserveCamera = false } = {}) {
     const seq = ++activeLoadSeq;
     const chars = appState.charactersResp?.characters || [];
     if (chars.length === 0) {
@@ -375,18 +357,12 @@ export async function bootstrapApp() {
     const activeChar = chars.find((c) => c.slug === appState.activeSlug) || chars[0];
     appState.activeSlug = activeChar.slug;
     if (!preserveCamera) {
-      appState.milestone = (!api.isOffline && readSavedActSplit(activeChar.slug)) || activeChar.current_milestone || 'endgame';
+      appState.milestone = activeChar.current_milestone || null;
     }
     appState.guardrailProfile = activeChar.guardrail_profile || 'balanced';
-    appState.specSource = resolveInitialSpecSource({
-      slug: activeChar.slug,
-      hasLiveSpec: Boolean(activeChar.has_live_spec),
-      isOffline: api.isOffline,
-      restoredSpecSource: restoredSpecSource || (preserveCamera ? appState.specSource : null),
-    });
     let overviewSettled = false;
     const [overview, geometry] = await Promise.all([
-      fetchOverviewOnce(appState.activeSlug, appState.specSource, appState.milestone, appState.guardrailProfile).then((ov) => ((overviewSettled = true), ov)),
+      fetchOverviewOnce(appState.activeSlug, appState.milestone, appState.guardrailProfile).then((ov) => ((overviewSettled = true), ov)),
       fetchGeometryOnce(activeChar.class, activeChar.ascendancy || '').then((geom) => {
         if (seq === activeLoadSeq && !overviewSettled && geom) { appState.geometry = geom; treeCanvas.setData({ geometry: geom, overview: null, preserveCamera: false }); }
         return geom;
@@ -414,15 +390,11 @@ export async function bootstrapApp() {
     appState.charactersResp = charactersResp || { active_slug: null, characters: [] };
     if (restoredView?.activeSlug && appState.charactersResp.characters?.some((c) => c.slug === restoredView.activeSlug)) {
       appState.activeSlug = restoredView.activeSlug;
-      if (restoredView.specSource) appState.specSource = restoredView.specSource;
       if (restoredView.milestone) appState.milestone = restoredView.milestone;
     } else {
       appState.activeSlug = appState.charactersResp.active_slug || appState.charactersResp.characters?.[0]?.slug || null;
     }
-    await loadActiveCharacter({
-      preserveCamera: Boolean(restoredView?.milestone),
-      restoredSpecSource: restoredView?.specSource || null,
-    });
+    await loadActiveCharacter({ preserveCamera: Boolean(restoredView?.milestone) });
     if (restoredView) {
       if (restoredView.activeTab) setWorkbenchTab(restoredView.activeTab);
       if (restoredView.camera) treeCanvas.setCamera(restoredView.camera);

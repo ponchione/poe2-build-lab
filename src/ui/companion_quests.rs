@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::sync::{Arc, OnceLock};
 
 use axum::Json;
@@ -8,12 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
 use crate::character::{
-    CharacterProfile, current_utc_iso8601, get_active_character, live_spec_file_path,
-    load_character, save_character,
+    CharacterProfile, current_utc_iso8601, get_active_character, load_character, save_character,
+    write_live_spec_atomic,
 };
 use crate::copilot::{QuestTrackerView, QuestZoneAlert};
 
-use super::api::{ApiError, AppState, resolve_char_profile_and_spec_path};
+use super::api::{ApiError, AppState, resolve_live_spec};
 use super::companion_hud::build_quest_zone_hud_toast;
 
 /// Request payload for `POST /api/characters/{slug}/quests`.
@@ -54,8 +53,7 @@ fn update_character_quest_sync(
     slug: &str,
     body: UpdateCharacterQuestRequest,
 ) -> Result<UpdateCharacterQuestResponse, ApiError> {
-    let (clean_slug, mut profile, _, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
+    let (clean_slug, mut profile, live_path) = resolve_live_spec(state, slug)?;
     let res = state.resources();
     let quest_id = body.quest_id.trim();
     let Some(entry) = res.quest_catalog.get(quest_id) else {
@@ -100,22 +98,16 @@ fn update_character_quest_sync(
         profile.updated_at = current_utc_iso8601();
         save_character(&state.paths, &profile)?;
 
-        let live_path = live_spec_file_path(&state.paths, &clean_slug)?;
-        if live_path.is_file()
-            && let Ok(mut live_spec) = BuildSpec::from_file(&live_path)
-            && res.quest_catalog.sync_live_spec_quest_reward(
-                &mut live_spec,
-                &entry.id,
-                claimed,
-                normalized_opt.as_deref(),
-            )
-        {
-            let toml_text = live_spec
-                .to_toml_string()
+        let mut live_spec =
+            BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        if res.quest_catalog.sync_live_spec_quest_reward(
+            &mut live_spec,
+            &entry.id,
+            claimed,
+            normalized_opt.as_deref(),
+        ) {
+            write_live_spec_atomic(&state.paths, &clean_slug, &live_spec)
                 .map_err(|e| ApiError::Internal(anyhow::anyhow!("{e:#}")))?;
-            fs::write(&live_path, toml_text).map_err(|e| {
-                ApiError::Internal(anyhow::anyhow!("failed writing live.toml: {e}"))
-            })?;
             updated_live_toml = true;
         }
     }

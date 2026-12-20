@@ -215,7 +215,7 @@ export function renderSkillRoadmapHtml(
     instanceId = 1, overrides = {}, hideDone = false, showAllActs = true,
     activeMilestone = null, specSkills = null, selectedGroupIndex = 1,
     selectedStatSet = null, selectedReplaceGemIndex = null, isOffline = false,
-    isLiveView = false, loadingAction = null, supportsHas = true,
+    loadingAction = null, supportsHas = true,
     optionsOpen = false, loadingOptionalGemId = null,
   } = {}
 ) {
@@ -255,10 +255,10 @@ export function renderSkillRoadmapHtml(
   const hideCheckId = `roadmap-hide-${instanceId}`;
   const allActsCheckId = `roadmap-all-acts-${instanceId}`;
   const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
-  const isLiveEditable = isLiveView && !isOffline;
+  const isLiveEditable = !isOffline;
   const activeSkillsHtml =
     !showAllActs || isLiveEditable
-      ? renderActiveActSkillsHtml(activeGroups, msLabel, { isLiveEditable, loadingAction })
+      ? renderActiveActSkillsHtml(activeGroups, { isLiveEditable, loadingAction })
       : '';
 
   const nonParked = rankOrder.filter((r) => !r.park);

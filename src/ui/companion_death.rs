@@ -7,7 +7,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::character::{
-    list_character_profiles, live_spec_path, match_profile_for_game_event, unbound_active_profile,
+    list_character_profiles, match_profile_for_game_event, unbound_active_profile,
 };
 use crate::copilot::{
     DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, DeathLogResources,
@@ -17,11 +17,11 @@ use crate::copilot::{
 
 use super::api::{
     ApiError, AppState, PatchDeathLogRequest, api_error_message, lock_ready_supervisor,
-    resolve_char_profile_and_spec_path,
+    resolve_live_spec,
 };
 use super::companion::{CompanionZone, PendingDeath};
 use super::companion_hud::build_death_hud_toast;
-use super::companion_progress::report_unmatched_character;
+use super::companion_progress::{active_profile_is_bound, report_unmatched_character};
 
 /// Format a human-readable death source label from the current `Client.txt` zone.
 pub fn format_companion_death_source(zone: Option<&CompanionZone>, character_name: &str) -> String {
@@ -53,9 +53,7 @@ pub fn auto_log_companion_death(
     timestamp: &str,
     zone: Option<&CompanionZone>,
 ) -> Result<DeathLogReport, ApiError> {
-    let (clean_slug, profile, _, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let target_spec_path = live_spec_path(&state.paths, &profile)?;
+    let (clean_slug, profile, target_spec_path) = resolve_live_spec(state, slug)?;
     let source = format_companion_death_source(zone, character_name);
     let mut note_parts = vec!["Auto-logged from Client.txt".to_string()];
     if !character_name.trim().is_empty() {
@@ -106,26 +104,30 @@ pub fn handle_companion_player_slain(state: &AppState, timestamp: String, charac
     let Ok((active_slug, chars)) = list_character_profiles(&state.paths, false) else {
         return;
     };
+    let other_player = state.log_session().is_other_player(&character_name);
     let known_class = state.companion.lookup_ign_class(&character_name);
     let matched = match_profile_for_game_event(
         active_slug.as_deref(),
         &chars,
         &character_name,
-        known_class.as_deref(),
+        known_class.as_deref().filter(|_| !other_player),
     )
     .or_else(|| {
-        known_class
-            .is_none()
+        (known_class.is_none() && !other_player)
             .then(|| unbound_active_profile(active_slug.as_deref(), &chars))
             .flatten()
     });
     let Some(matched) = matched else {
-        report_unmatched_character(
-            state,
-            format!(
-                "Client.txt death of {character_name} matches no character profile; activate its profile or bind it with `poe2lab char update <slug> --in-game-name {character_name}`"
-            ),
-        );
+        if other_player || active_profile_is_bound(active_slug.as_deref(), &chars) {
+            info!(target: "poe2lab::companion", character = %character_name, "ignored death of a character without a profile");
+        } else {
+            report_unmatched_character(
+                state,
+                format!(
+                    "Client.txt death of {character_name} matches no character profile; activate its profile or bind it with `poe2lab char update <slug> --in-game-name {character_name}`"
+                ),
+            );
+        }
         return;
     };
     let zone = state.companion.current_zone();
@@ -213,9 +215,7 @@ fn patch_death_log_sync(
     death_id: &str,
     body: PatchDeathLogRequest,
 ) -> Result<DeathLogReport, ApiError> {
-    let (clean_slug, profile, _, _) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, "planned")?;
-    let target_spec_path = live_spec_path(&state.paths, &profile)?;
+    let (clean_slug, _, target_spec_path) = resolve_live_spec(state, slug)?;
     let damage_type = body
         .damage_type
         .as_deref()

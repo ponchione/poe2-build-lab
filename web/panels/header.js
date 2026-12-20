@@ -45,8 +45,7 @@ export function mountHeaderPanel(
     bootstrap = null,
     onSwitchCharacter,
     onCreateCharacter,
-    onChangeSpecSource,
-    onStartLiveClick,
+    onResetLiveClick,
     onChangeMilestone,
     onChangeGuardrail,
     onExportBuild,
@@ -61,7 +60,6 @@ export function mountHeaderPanel(
   let lastPortraitKey = '';
   let lastCharOptionsHtml = '';
   let lastMetaClass = '';
-  let currentHasLiveSpec = false;
 
   container.innerHTML = buildWorkbenchHeaderShellHtml();
 
@@ -71,7 +69,6 @@ export function mountHeaderPanel(
   const charPortrait = container.querySelector('[data-char-portrait]');
   const charSelect = container.querySelector('[data-char-select]');
   const btnNewChar = container.querySelector('[data-action="open-new-char"]');
-  const specBtns = container.querySelectorAll('[data-spec-btn]');
   const layoutBtns = container.querySelectorAll('[data-layout-btn]');
   const actSplitSlot = container.querySelector('[data-act-split-slot]');
   const actSplitBar = mountActSplitBar(actSplitSlot, {
@@ -89,6 +86,7 @@ export function mountHeaderPanel(
   const btnCopyPob = container.querySelector('[data-action="copy-pob2"]');
   const btnInstallBuild = container.querySelector('[data-action="install-build"]');
   const btnExportFilter = container.querySelector('[data-action="export-filter"]');
+  const btnResetLive = container.querySelector('[data-action="reset-live"]');
   const liveZonePill = container.querySelector('[data-live-zone-pill]');
   const buildTrigger = container.querySelector('[data-action="build-menu-toggle"]');
   const buildPopover = container.querySelector('#build-menu-popover');
@@ -132,8 +130,8 @@ export function mountHeaderPanel(
     modeBadge.className = 'mode-badge mode-offline';
     modeBadge.title = 'Read-only Offline Snapshot bundle';
     for (const el of [
-      btnNewChar, btnCopyPob, btnInstallBuild, btnExportFilter, guardrailSelect,
-      levelInput, ascInput, ignInput, metaSaveBtn, ...specBtns,
+      btnNewChar, btnCopyPob, btnInstallBuild, btnExportFilter, btnResetLive, guardrailSelect,
+      levelInput, ascInput, ignInput, metaSaveBtn,
     ]) {
       if (el) { el.disabled = true; el.title = 'Disabled in Offline Snapshot mode'; }
     }
@@ -210,15 +208,10 @@ export function mountHeaderPanel(
     } catch {}
   });
 
-  specBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (isSyncing || isOffline || btn.disabled) return;
-      if (btn.dataset.specBtn === 'live' && !currentHasLiveSpec) {
-        onStartLiveClick?.();
-        return;
-      }
-      onChangeSpecSource?.(btn.dataset.specBtn);
-    });
+  btnResetLive?.addEventListener('click', () => {
+    if (isOffline) return;
+    hideBuildMenu();
+    onResetLiveClick?.();
   });
 
   layoutBtns.forEach((btn) => {
@@ -288,10 +281,8 @@ export function mountHeaderPanel(
       health,
       charactersResp,
       activeSlug,
-      specSource,
       milestone,
       guardrailProfile,
-      hasLiveSnapshot = false,
       layoutMode = 'split',
       stagedMilestones = [],
       availableMilestones = null,
@@ -351,31 +342,6 @@ export function mountHeaderPanel(
             });
           }
         }
-        const hasLiveSpec =
-          typeof activeChar?.has_live_spec === 'boolean' ? activeChar.has_live_spec : Boolean(hasLiveSnapshot);
-        currentHasLiveSpec = hasLiveSpec;
-        specBtns.forEach((btn) => {
-          const isLiveBtn = btn.dataset.specBtn === 'live';
-          const active = btn.dataset.specBtn === (specSource || 'planned');
-          btn.classList.toggle('active', active);
-          btn.setAttribute('aria-pressed', String(active));
-          btn.classList.toggle('is-start-live', !isOffline && isLiveBtn && !hasLiveSpec);
-          if (isOffline) {
-            btn.disabled = true;
-            btn.title = 'Disabled in Offline Snapshot mode';
-            if (isLiveBtn) btn.textContent = 'Live';
-          } else if (isLiveBtn && !hasLiveSpec) {
-            btn.disabled = false;
-            btn.textContent = 'Start Live';
-            btn.title = 'Initialize live.toml to track your real in-game gear, passives, and gems';
-          } else {
-            btn.disabled = false;
-            if (isLiveBtn) btn.textContent = 'Live';
-            btn.title = isLiveBtn
-              ? 'Inspect & edit live character sheet (live.toml)'
-              : 'Inspect planned build specification (spec.toml)';
-          }
-        });
         if (milestone) {
           actSplitBar?.update({
             milestone,

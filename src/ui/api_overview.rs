@@ -27,38 +27,40 @@ use super::api_pool::{
 use super::{
     ApiError, AppState, LiveTreeDiffResponse, LoadedGameResources, OverviewEvalBlock,
     OverviewResponse, OverviewTreeState, TreeStateAttributeChoices, lock_ready_supervisor,
-    resolve_char_profile_and_spec_path,
+    resolve_live_spec,
 };
 use crate::ui::skill_roadmap::{BuildOptionContext, build_skill_roadmap_sync};
 use crate::ui::tree_progression::{build_tree_progression_sync, resolve_set0_leveling_order};
 
+/// Builds the workbench overview for a character's live state (`live.toml`, evaluated at the
+/// character's own act) with the planned build as a comparison overlay at `compare_milestone`
+/// (default: the character's live act).
 pub fn compute_overview_sync(
     state: &AppState,
     slug: &str,
-    spec_source: &str,
-    milestone_override: Option<&str>,
+    compare_milestone: Option<&str>,
 ) -> Result<OverviewResponse, ApiError> {
-    let (clean_slug, profile, spec_path, norm_source) =
-        resolve_char_profile_and_spec_path(&state.paths, slug, spec_source)?;
-
-    let effective_milestone = milestone_override
+    let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
+    let live_milestone = profile.current_milestone.clone();
+    let effective_milestone = compare_milestone
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
+        .unwrap_or(&live_milestone)
         .to_string();
     let res = state.resources();
-    res.milestones
-        .get(&effective_milestone)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    for ms in [&live_milestone, &effective_milestone] {
+        res.milestones
+            .get(ms)
+            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    }
 
     let char_dir = character_dir(&state.paths, &clean_slug)?;
     let cache_key = OverviewCacheKey {
         slug: clean_slug.clone(),
-        spec_source: norm_source.clone(),
         effective_milestone: effective_milestone.clone(),
         guardrail_profile: profile.guardrail_profile.clone(),
         planned_spec_sig: file_sig(&char_dir.join("spec.toml")),
-        live_spec_sig: file_sig(&char_dir.join("live.toml")),
+        live_spec_sig: file_sig(&live_path),
         sibling_override_sig: sibling_overrides_sig(&char_dir),
         character_toml_sig: file_sig(&char_dir.join("character.toml")),
     };
@@ -71,9 +73,7 @@ pub fn compute_overview_sync(
             .build_tracker_view(&profile.quest_flags, &profile.quest_choices);
         return Ok(OverviewResponse {
             character: profile,
-            spec_source: norm_source,
             milestone: effective_milestone,
-            milestone_source: cached.milestone_source.clone(),
             spec: cached.spec.clone(),
             tree_state: cached.tree_state.clone(),
             live_tree_diff: cached.live_tree_diff.clone(),
@@ -92,9 +92,9 @@ pub fn compute_overview_sync(
         &state.paths,
         &res,
         &profile,
-        &spec_path,
-        &norm_source,
-        &effective_milestone,
+        &live_path,
+        "live",
+        &live_milestone,
     )?;
     let loaded = LoadedBuildSpec {
         source: resolved.input_source.clone(),
@@ -110,7 +110,7 @@ pub fn compute_overview_sync(
 
         let audit_opts = AuditOptions {
             profile: Some(profile.guardrail_profile.clone()),
-            milestone: Some(effective_milestone.clone()),
+            milestone: Some(live_milestone.clone()),
             ..AuditOptions::default()
         };
         let audit_ctx = AuditContext {
@@ -164,14 +164,14 @@ pub fn compute_overview_sync(
             (ev.outputs, ev.warnings, ev.coverage.passives)
         } else {
             let eval_opts = EvalOptions {
-                milestone: Some(effective_milestone.clone()),
+                milestone: Some(live_milestone.clone()),
                 weapon_set: Some(primary_ws),
                 main_socket_group: Some(primary_group),
             };
             let eval_report =
                 evaluate_loaded_with_supervisor(&mut sup, &loaded, &res.upstream, &eval_opts)
                     .with_context(|| {
-                        format!("failed to evaluate '{clean_slug}' for overview ({norm_source})")
+                        format!("failed to evaluate live sheet of '{clean_slug}' for overview")
                     })?;
             (
                 eval_report.outputs,
@@ -185,20 +185,17 @@ pub fn compute_overview_sync(
 
     let spec = loaded.spec;
     let planned_path = char_dir.join("spec.toml");
-    let stage_base_spec = if norm_source == "planned" {
-        resolved.base_spec.clone()
-    } else if planned_path.is_file() {
-        BuildSpec::from_file(&planned_path).unwrap_or_else(|_| resolved.base_spec.clone())
-    } else {
-        resolved.base_spec.clone()
-    };
-    let stage_path = if planned_path.is_file() {
-        &planned_path
-    } else {
-        spec_path.as_path()
+    let planned_spec = planned_path
+        .is_file()
+        .then(|| BuildSpec::from_file(&planned_path))
+        .transpose()
+        .with_context(|| format!("failed to parse {}", planned_path.display()))?;
+    let (stage_base_spec, stage_path) = match &planned_spec {
+        Some(plan) => (plan, planned_path.as_path()),
+        None => (&spec, live_path.as_path()),
     };
     let staged_milestones =
-        build_staged_milestones_sync(&res, &stage_base_spec, stage_path, &profile)?;
+        build_staged_milestones_sync(&res, stage_base_spec, stage_path, &profile)?;
     let option_ctx = BuildOptionContext::from_eval_outputs(&eval_outputs);
     let skill_roadmap = build_skill_roadmap_sync(
         &char_dir,
@@ -210,21 +207,17 @@ pub fn compute_overview_sync(
     )?;
     let tree_progression = build_tree_progression_sync(
         &char_dir,
-        &stage_base_spec,
+        stage_base_spec,
         &staged_milestones,
         &effective_milestone,
         spec.character.level,
         &res,
     )?;
     let tree_state = build_overview_tree_state(&res.graph, &spec, &eval_passive_cov);
-    let live_tree_diff = compute_live_tree_diff(
-        &char_dir,
-        &res,
-        &norm_source,
-        &effective_milestone,
-        &spec,
-        &stage_base_spec,
-    )?;
+    let live_tree_diff = planned_spec
+        .as_ref()
+        .map(|plan| compute_live_tree_diff(&res, &planned_path, &effective_milestone, &spec, plan))
+        .transpose()?;
 
     let headline = build_headline_stats(&eval_outputs);
     let eval = OverviewEvalBlock {
@@ -234,7 +227,6 @@ pub fn compute_overview_sync(
     };
 
     let core = Arc::new(CachedOverviewCore {
-        milestone_source: resolved.source,
         spec,
         tree_state,
         live_tree_diff,
@@ -254,9 +246,7 @@ pub fn compute_overview_sync(
 
     Ok(OverviewResponse {
         character: profile,
-        spec_source: norm_source,
         milestone: effective_milestone,
-        milestone_source: core.milestone_source.clone(),
         spec: core.spec.clone(),
         tree_state: core.tree_state.clone(),
         live_tree_diff: core.live_tree_diff.clone(),
@@ -407,36 +397,24 @@ fn build_overview_tree_state(
 }
 
 fn compute_live_tree_diff(
-    char_dir: &Path,
     res: &LoadedGameResources,
-    loaded_source: &str,
-    effective_milestone: &str,
-    loaded_spec: &BuildSpec,
+    planned_path: &Path,
+    compare_milestone: &str,
+    live_spec: &BuildSpec,
     planned_base_spec: &BuildSpec,
-) -> Result<Option<LiveTreeDiffResponse>> {
-    let planned_path = char_dir.join("spec.toml");
-    let live_path = char_dir.join("live.toml");
-    if !planned_path.is_file() || !live_path.is_file() {
-        return Ok(None);
-    }
-    let diff = if loaded_source == "planned" {
-        let live = BuildSpec::from_file(&live_path)
-            .with_context(|| format!("failed to parse {}", live_path.display()))?;
-        diff_passive_trees(&res.graph, &live, loaded_spec)
-    } else {
-        let ms_prof = res.milestones.get(effective_milestone)?;
-        let planned_stage = derive_milestone_tree_only(
-            planned_base_spec,
-            Some(&planned_path),
-            ms_prof,
-            &res.graph,
-            false,
-            0,
-        )?;
-        diff_passive_trees(&res.graph, loaded_spec, &planned_stage.spec)
-    };
-    Ok(Some(LiveTreeDiffResponse {
+) -> Result<LiveTreeDiffResponse> {
+    let ms_prof = res.milestones.get(compare_milestone)?;
+    let planned_stage = derive_milestone_tree_only(
+        planned_base_spec,
+        Some(planned_path),
+        ms_prof,
+        &res.graph,
+        false,
+        0,
+    )?;
+    let diff = diff_passive_trees(&res.graph, live_spec, &planned_stage.spec);
+    Ok(LiveTreeDiffResponse {
         only_in_planned: diff.added.into_iter().map(|n| n.id).collect(),
         only_in_live: diff.removed.into_iter().map(|n| n.id).collect(),
-    }))
+    })
 }

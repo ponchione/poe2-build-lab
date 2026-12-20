@@ -230,7 +230,6 @@ mod tests {
     use super::*;
     use crate::buildspec::BuildSpec;
     use crate::character::CharacterProfile;
-    use crate::guardrails::MilestoneVariantSource;
     use crate::ingest::{ItemArtEntry, SupportArtEntry};
     use crate::ui::api::{OverviewEvalBlock, OverviewTreeState};
     use crate::ui::skill_roadmap::SkillRoadmapView;
@@ -334,13 +333,12 @@ gems = [
                 notes: None,
                 quest_flags: BTreeMap::new(),
                 quest_choices: BTreeMap::new(),
+                passive_log_cursor: None,
                 archived: false,
                 created_at: String::new(),
                 updated_at: String::new(),
             },
-            spec_source: "planned".into(),
             milestone: "act1".into(),
-            milestone_source: MilestoneVariantSource::DerivedPrefix,
             spec,
             tree_state: OverviewTreeState::default(),
             live_tree_diff: None,

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use crate::buildspec::BuildSpec;
-use crate::guardrails::{AuditReport, MilestoneVariantSource};
+use crate::guardrails::AuditReport;
 use crate::pob::DeltaResult;
 
 use super::api_pool::FileSig;
@@ -34,7 +34,6 @@ pub(super) const EVAL_PREVIEW_OUTPUT_KEYS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct OverviewCacheKey {
     pub(super) slug: String,
-    pub(super) spec_source: String,
     pub(super) effective_milestone: String,
     pub(super) guardrail_profile: String,
     pub(super) planned_spec_sig: Option<FileSig>,
@@ -45,7 +44,6 @@ pub(super) struct OverviewCacheKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct CachedOverviewCore {
-    pub(super) milestone_source: MilestoneVariantSource,
     pub(super) spec: BuildSpec,
     pub(super) tree_state: OverviewTreeState,
     pub(super) live_tree_diff: Option<LiveTreeDiffResponse>,
@@ -79,7 +77,6 @@ impl OverviewCache {
         if let Ok(mut guard) = self.entries.write() {
             guard.retain(|existing, _| {
                 !(existing.slug == key.slug
-                    && existing.spec_source == key.spec_source
                     && existing.effective_milestone == key.effective_milestone
                     && existing.guardrail_profile == key.guardrail_profile)
             });
@@ -281,7 +278,6 @@ mod tests {
         )
         .unwrap();
         CachedOverviewCore {
-            milestone_source: MilestoneVariantSource::TargetSpec,
             spec,
             tree_state: OverviewTreeState::default(),
             live_tree_diff: None,
@@ -311,7 +307,6 @@ mod tests {
         let ov_cache = OverviewCache::new();
         let key_a = OverviewCacheKey {
             slug: "alpha".to_string(),
-            spec_source: "planned".to_string(),
             effective_milestone: "endgame".to_string(),
             guardrail_profile: "balanced".to_string(),
             planned_spec_sig: file_sig(&spec_path),

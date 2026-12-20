@@ -13,12 +13,13 @@ use poe2lab::character::{
     update_character,
 };
 use poe2lab::copilot::{
-    ClientLogEvent, ClientLogTailer, ClipboardFrame, ClipboardPayload, ItemEvalOptions,
-    ItemInputSource, LootEvalRecord, LootEvalVerdict, WatchDirReport, WatchOptions,
-    append_loot_eval, build_watcher_script, classify_clipboard_payload, classify_item_eval_verdict,
-    decode_clipboard_frame, discover_client_txt_with, evaluate_item_with_supervisor,
-    infer_milestone_from_area, is_allowed_clipboard_process, load_loot_evals,
-    parse_client_log_line, parse_steam_library_folders_vdf, run_watch_dir, run_watch_once,
+    ClientLogEvent, ClientLogSession, ClientLogTailer, ClipboardFrame, ClipboardPayload,
+    ItemEvalOptions, ItemInputSource, LootEvalRecord, LootEvalVerdict, WatchDirReport,
+    WatchOptions, append_loot_eval, build_watcher_script, classify_clipboard_payload,
+    classify_item_eval_verdict, decode_clipboard_frame, discover_client_txt_with,
+    evaluate_item_with_supervisor, infer_milestone_from_area, is_allowed_clipboard_process,
+    load_loot_evals, parse_client_log_line, parse_steam_library_folders_vdf, run_watch_dir,
+    run_watch_once,
 };
 use tempfile::tempdir;
 
@@ -133,11 +134,20 @@ fn watch_from_dir_deduplicates_skips_non_items_and_logs_jsonl() {
         &paths,
         CreateCharacterOptions {
             slug: "shadow-watch".to_string(),
+            current_level: Some(92),
+            current_milestone: Some("endgame".to_string()),
             from: Some(shadow_fixture.display().to_string()),
             ..Default::default()
         },
     )
     .expect("create shadow-watch");
+    fs::copy(
+        &shadow_fixture,
+        character_dir(&paths, "shadow-watch")
+            .unwrap()
+            .join("live.toml"),
+    )
+    .expect("wear the endgame gear on the live sheet");
 
     let drop_dir = _tmp.path().join("drops");
     fs::create_dir_all(&drop_dir).expect("create drop dir");
@@ -547,8 +557,8 @@ fn client_log_parser_and_milestone_inference_handle_real_poe2_1_0_lines() {
         Some("early-maps")
     );
     assert_eq!(
-        infer_milestone_from_area("EndgameHub", 64),
-        Some("early-maps")
+        infer_milestone_from_area("Conquerors_NobleCemetery", 8),
+        Some("act1")
     );
     assert_eq!(
         infer_milestone_from_area("MapCitadel", 74),
@@ -556,6 +566,47 @@ fn client_log_parser_and_milestone_inference_handle_real_poe2_1_0_lines() {
     );
     assert_eq!(infer_milestone_from_area("MapCitadel", 75), Some("endgame"));
     assert_eq!(infer_milestone_from_area("HideoutLimestone", 65), None);
+}
+
+#[test]
+fn client_log_session_attributes_unnamed_events_only_to_the_claimed_character() {
+    let line = |body: &str| {
+        parse_client_log_line(&format!(
+            "2026/12/19 17:33:40 117982187 f4ab5b1d [INFO Client 20628] {body}"
+        ))
+        .unwrap_or_else(|| panic!("unparsed: {body}"))
+    };
+    let login = line("Connected to wdc.login.pathofexile2.com in 0ms.");
+    let zone = line("Generating level 8 area \"Conquerors_NobleCemetery\" with seed 1");
+    let attribute = line("Successfully allocated passive skill id: dexterity25, name: Attribute");
+    let mut session = ClientLogSession::default();
+
+    assert_eq!(session.observe(&login), None);
+    assert_eq!(session.observe(&zone), None);
+    assert_eq!(session.observe(&attribute), None);
+    assert_eq!(
+        session.claim("Ptoelma"),
+        vec![zone.clone(), attribute.clone()],
+        "events before the first own level-up are held, in order, for that character"
+    );
+    assert_eq!(session.observe(&zone), Some("Ptoelma".to_string()));
+    assert!(session.claim("Ptoelma").is_empty());
+
+    session.observe(&line(": Bob has joined the area."));
+    assert!(session.is_other_player("bob"));
+    assert!(session.is_other_player("Ulydea"));
+    assert!(!session.is_other_player("ptoelma"));
+
+    assert_eq!(session.observe(&login), None);
+    assert!(
+        !session.is_other_player("Ulydea"),
+        "character select ends the session, so the next character can be the user's"
+    );
+    assert_eq!(session.observe(&attribute), None);
+    assert_eq!(session.claim("Ulydea"), vec![attribute.clone()]);
+    assert_eq!(session.observe(&ClientLogEvent::LogFileOpened), None);
+    assert!(!session.is_other_player("bob"));
+    assert_eq!(session.observe(&zone), None);
 }
 
 #[test]

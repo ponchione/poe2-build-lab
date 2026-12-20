@@ -1,41 +1,7 @@
 import { escapeHtml } from './core.js';
 import { MILESTONE_LABELS } from './milestones.js';
 
-const SPEC_SOURCE_STORAGE_PREFIX = 'poe2lab.specSource.';
-
-export function readSavedSpecSource(slug, storage = globalThis.window?.localStorage) {
-  if (!slug || !storage) return null;
-  try {
-    const val = String(storage.getItem(`${SPEC_SOURCE_STORAGE_PREFIX}${slug}`) || '').trim().toLowerCase();
-    return val === 'live' || val === 'planned' ? val : null;
-  } catch {
-    return null;
-  }
-}
-
-export function writeSavedSpecSource(slug, specSource, storage = globalThis.window?.localStorage) {
-  if (!slug || !storage) return;
-  const clean = specSource === 'live' ? 'live' : 'planned';
-  try {
-    storage.setItem(`${SPEC_SOURCE_STORAGE_PREFIX}${slug}`, clean);
-  } catch {}
-}
-
-export function resolveInitialSpecSource({
-  slug = '',
-  hasLiveSpec = false,
-  isOffline = false,
-  restoredSpecSource = null,
-  storage = globalThis.window?.localStorage,
-} = {}) {
-  if (isOffline || !hasLiveSpec) return 'planned';
-  if (restoredSpecSource === 'live' || restoredSpecSource === 'planned') return restoredSpecSource;
-  const saved = readSavedSpecSource(slug, storage);
-  if (saved === 'live' || saved === 'planned') return saved;
-  return 'live';
-}
-
-export function formatBaselineProvenance({ baselineSource = null, baselineLevel = null, hasLiveSpec = null } = {}) {
+export function formatBaselineProvenance({ baselineSource = null, baselineLevel = null } = {}) {
   const src = String(baselineSource || '').trim().toLowerCase();
   const lvl = baselineLevel != null && Number.isFinite(Number(baselineLevel)) && Number(baselineLevel) > 0
     ? Number(baselineLevel)
@@ -44,23 +10,13 @@ export function formatBaselineProvenance({ baselineSource = null, baselineLevel 
     return {
       label: lvl ? `vs Live Lv ${lvl}` : 'vs Live',
       tone: 'good',
-      isPlannedFallback: false,
       title: lvl ? `Evaluated against live.toml (Level ${lvl})` : 'Evaluated against live.toml',
     };
   }
   if (src === 'planned') {
-    if (hasLiveSpec === false) {
-      return {
-        label: lvl ? `⚠ vs Planned Lv ${lvl} (no Live)` : '⚠ vs Planned (no Live)',
-        tone: 'warn',
-        isPlannedFallback: true,
-        title: 'No live.toml exists yet — comparing against Planned target build gear. Start Live Tracking to compare against your equipped gear.',
-      };
-    }
     return {
       label: lvl ? `vs Planned Lv ${lvl}` : 'vs Planned',
       tone: 'info',
-      isPlannedFallback: false,
       title: lvl ? `Evaluated against Planned spec (Level ${lvl})` : 'Evaluated against Planned spec',
     };
   }
@@ -79,8 +35,7 @@ export function formatLiveUpdatedToast(payload) {
   if (kind === 'equip') {
     const item = payload.item_name || 'Item';
     const slot = payload.slot || 'slot';
-    const prefix = payload.auto_initialized ? 'Started Live & equipped' : 'Equipped';
-    return `${prefix} ${item} → ${slot}`;
+    return `Equipped ${item} → ${slot}`;
   }
   if (kind === 'unequip') {
     return `Unequipped ${payload.replaced_item || payload.slot || 'slot'}`;
@@ -88,6 +43,14 @@ export function formatLiveUpdatedToast(payload) {
   if (kind === 'init') {
     const modeLabel = payload.mode === 'from_planned' ? 'seeded from Planned' : 'fresh empty sheet';
     return `Live tracking active (${modeLabel}, Lv ${payload.level || '?'})`;
+  }
+  if (kind === 'milestone') {
+    const ms = payload.milestone || '';
+    return `Live act → ${MILESTONE_LABELS[ms] || ms || '?'} (Client.txt zone)`;
+  }
+  if (kind === 'passive') {
+    const names = Array.isArray(payload.names) ? payload.names.filter(Boolean) : [];
+    return names.length ? `Allocated ${names.join(', ')} on live tree (Client.txt)` : 'Allocated live passives (Client.txt)';
   }
   if (kind === 'tree') return 'Saved live passive tree (live.toml)';
   if (kind === 'skills') return 'Updated live skill gems (live.toml)';
@@ -106,19 +69,15 @@ export function createLiveActionsController({
   loadActiveCharacter,
   showToast,
 }) {
-  const commitLiveOverview = async (overview, { switchToLive = false } = {}) => {
+  const commitLiveOverview = async (overview) => {
     const slug = appState.activeSlug;
     if (!slug) return;
     dataCache.invalidateOverviewCache(slug);
     appState.charactersResp = await api.listCharacters();
-    if (switchToLive) {
-      appState.specSource = 'live';
-      if (!api.isOffline) writeSavedSpecSource(slug, 'live');
-    }
-    if (overview && appState.specSource === 'live') {
+    if (overview) {
       appState.overview = overview;
       const ms = overview.milestone || appState.milestone;
-      dataCache.setOverviewCache(slug, 'live', ms, appState.guardrailProfile, overview);
+      dataCache.setOverviewCache(slug, ms, appState.guardrailProfile, overview);
       syncAllPanels({ preserveCamera: true });
     } else {
       await loadOverviewOnly({ preserveCamera: true, force: true });
@@ -133,13 +92,13 @@ export function createLiveActionsController({
         mode,
         milestone: appState.milestone,
       });
-      await commitLiveOverview(overview, { switchToLive: true });
+      await commitLiveOverview(overview);
       if (scanGear) {
         await getCompanion()?.setClipboardMode?.('equip', { enableWatch: true });
         showToast('Live sheet created & Scan Gear armed — Ctrl+C equipped items in PoE 2', 'good');
       } else {
         showToast(
-          mode === 'from_planned' ? 'Seeded live.toml from Planned split' : 'Started fresh live.toml tracking',
+          mode === 'from_planned' ? 'Reset live sheet from the plan' : 'Reset live sheet to a fresh character',
           'good'
         );
       }
@@ -151,7 +110,7 @@ export function createLiveActionsController({
         milestone: appState.milestone,
         ...payload,
       });
-      await commitLiveOverview(res?.overview, { switchToLive: Boolean(res?.auto_initialized) });
+      await commitLiveOverview(res?.overview);
       showToast(
         payload.unequip
           ? `Unequipped ${res?.replaced_item || res?.slot || payload.slot}`
@@ -202,46 +161,21 @@ export function createLiveActionsController({
     },
     async startScanGear() {
       if (!appState.activeSlug || api.isOffline) return;
-      const chars = appState.charactersResp?.characters || [];
-      const activeChar = chars.find((c) => c.slug === appState.activeSlug);
-      if (activeChar && !activeChar.has_live_spec) {
-        await this.initLive({ mode: 'fresh', scanGear: true });
-        return;
-      }
       await getCompanion()?.setClipboardMode?.('equip', { enableWatch: true });
       showToast('Scan Gear armed — hover equipped items in PoE 2 and press Ctrl+C', 'good');
     },
     async saveTreeEdits(body) {
-      if (!appState.activeSlug) return;
+      if (!appState.activeSlug || api.isOffline) return;
       hotReload.markLocalMutation();
-      dataCache.invalidateOverviewCache(appState.activeSlug);
-      const isLive = appState.specSource === 'live';
-      appState.overview = isLive
-        ? await api.saveLiveTree(appState.activeSlug, { milestone: appState.milestone, ...body })
-        : await api.saveTree(appState.activeSlug, { milestone: appState.milestone, ...body });
-      const savedMs = appState.overview?.milestone || appState.milestone;
-      dataCache.setOverviewCache(appState.activeSlug, appState.specSource, savedMs, appState.guardrailProfile, appState.overview);
-      syncAllPanels({ preserveCamera: true });
-      const isOverride =
-        !isLive &&
-        appState.overview?.milestone_source &&
-        typeof appState.overview.milestone_source === 'object' &&
-        'override_file' in appState.overview.milestone_source;
-      showToast(
-        isLive
-          ? 'Saved updated live passive tree to live.toml'
-          : isOverride
-            ? `Saved ${MILESTONE_LABELS[savedMs] || savedMs} split tree (spec.${savedMs}.toml)`
-            : 'Saved updated passive tree to spec.toml',
-        'good'
-      );
+      const overview = await api.saveLiveTree(appState.activeSlug, { milestone: appState.milestone, ...body });
+      await commitLiveOverview(overview);
+      showToast('Saved updated live passive tree to live.toml', 'good');
     },
     async evalItemWithCache(body, { onCopilotDirty }) {
       if (!appState.activeSlug) return null;
       hotReload.markLocalMutation();
       const res = await api.evalItem(appState.activeSlug, {
         milestone: appState.milestone,
-        spec_source: appState.specSource,
         ...body,
       });
       if (res?.record && appState.overview) {
@@ -263,7 +197,6 @@ export function createLiveActionsController({
       hotReload.markLocalMutation();
       const res = await api.inspectClipboard(appState.activeSlug, {
         milestone: appState.milestone,
-        spec_source: appState.specSource,
         ...body,
       });
       if (res?.result_kind === 'item') {
@@ -335,7 +268,6 @@ export function createLiveActionsController({
       hotReload.markLocalMutation();
       const res = await api.logDeath(appState.activeSlug, {
         milestone: appState.milestone,
-        spec_source: appState.specSource,
         ...body,
       });
       if (!upsertOverviewDeath(res?.entry)) {
@@ -360,7 +292,6 @@ export function createLiveActionsController({
       dataCache.invalidateOverviewCache(nextSlug);
       appState.charactersResp = await api.listCharacters();
       appState.activeSlug = nextSlug;
-      appState.specSource = 'planned';
       await loadActiveCharacter({ preserveCamera: false });
       showToast(`Created profile ${nextSlug}`, 'good');
     },
