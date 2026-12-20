@@ -1,7 +1,7 @@
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use super::protocol::ToolDefinition;
-use super::tools::PROFILES;
+use super::tools::{JEWELS, PROFILES};
 
 pub(super) type Prop = (&'static str, JsonValue);
 
@@ -126,4 +126,80 @@ pub(super) fn p_sws() -> Prop {
         false,
         "Opt in to Rule 3 strict_ws_pool check.",
     )
+}
+
+pub(super) fn common_solver_props(extra: impl IntoIterator<Item = Prop>) -> Vec<Prop> {
+    let mut v = vec![
+        p_build("spec"),
+        p_char(),
+        p_prof(),
+        p_ms(),
+        p_int("seed", 0, Some(0), "Deterministic RNG seed."),
+        (
+            "exploration_noise",
+            json!({ "type": "number", "minimum": 0.0, "maximum": 0.25, "default": 0.0, "description": "Seeded exploration perturbation in [0.0, 0.25]." }),
+        ),
+        p_u32s("extra_required", "Additional required passive node IDs."),
+        p_u32s(
+            "blocked_nodes",
+            "Passive node IDs excluded from allocation.",
+        ),
+        p_bool(
+            "enumerate_ascendancy",
+            false,
+            "Enumerate legal ascendancy allocations.",
+        ),
+        p_bool(
+            "include_unverified_ascendancy",
+            false,
+            "Include partial/unparsed ascendancy nodes.",
+        ),
+        p_int(
+            "max_bundle_cost",
+            0,
+            Some(10),
+            "Max hop-cost per greedy path bundle.",
+        ),
+        p_int(
+            "max_candidates",
+            0,
+            None,
+            "Optional cap on greedy candidates scored per step.",
+        ),
+        p_int(
+            "max_main_points",
+            0,
+            None,
+            "Optional cap on WS0 main-tree passive points.",
+        ),
+        p_bool(
+            "allow_keystones",
+            true,
+            "Allow Keystones as greedy targets.",
+        ),
+        p_bool(
+            "fill_remaining_small_nodes",
+            true,
+            "Enable 1-hop small passive fallback.",
+        ),
+        p_enum(
+            "benchmark_jewel",
+            JEWELS,
+            None,
+            "Optional benchmark rare jewel base.",
+        ),
+        p_sws(),
+        p_to(),
+        p_bool(
+            "allow_unverified",
+            false,
+            "Allow running on engine_unverified builds.",
+        ),
+        p_str(
+            "out",
+            "Optional .toml/.json output path for the resulting BuildSpec.",
+        ),
+    ];
+    v.extend(extra);
+    v
 }

@@ -14,6 +14,7 @@ mod tree;
 mod ui;
 mod watch;
 mod waystone;
+mod what_if;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,6 +64,7 @@ impl Commands {
             Self::Node(_) => "node",
             Self::CheckTree(_) => "check-tree",
             Self::Audit(_) => "audit",
+            Self::WhatIf(_) => "what-if",
             Self::Export(_) => "export",
             Self::ItemEval(_) => "item-eval",
             Self::WaystoneEval(_) => "waystone-eval",
@@ -106,6 +108,8 @@ pub enum Commands {
     CheckTree(tree::CheckTreeArgs),
     /// Run the 6-pass Anti-PoB-Warrior guardrail audit (§6.6)
     Audit(audit::AuditArgs),
+    /// Test passive node adds/removes or explain every removable branch as PoB2 Tier A deltas in one call
+    WhatIf(what_if::WhatIfArgs),
     /// Export PoB2 share code and strict GGG .build v1 milestone files (with optional --install)
     Export(export::ExportArgs),
     /// Compare a dropped/clipboard item against a build via PoB2's item parser across active weapon sets (§6.8)
@@ -153,6 +157,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Node(args) => query::run_node(&paths, args, cli.json),
         Commands::CheckTree(args) => tree::run_check_tree(&paths, args, cli.json),
         Commands::Audit(args) => audit::run(&paths, args, cli.json),
+        Commands::WhatIf(args) => what_if::run(&paths, args, cli.json),
         Commands::Export(args) => export::run(&paths, args, cli.json),
         Commands::ItemEval(args) => copilot::run_item_eval(&paths, args, cli.json),
         Commands::WaystoneEval(args) => waystone::run(&paths, args, cli.json),

@@ -249,11 +249,11 @@ fn mcp_stdio_handshake_tools_list_and_error_handling() {
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
     assert_eq!(listed_names, TOOL_NAMES);
-    assert_eq!(listed_names.len(), 19);
+    assert_eq!(listed_names.len(), 20);
     assert_eq!(
         listed_names.iter().copied().collect::<BTreeSet<_>>().len(),
-        19,
-        "all 19 tool names must be unique"
+        20,
+        "all 20 tool names must be unique"
     );
 
     for tool in tools {
@@ -816,6 +816,18 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     strip_ephemeral_fields(&mut cli_sup, &["duration_ms"]);
     assert_eq!(mcp_sup, cli_sup, "MCP `supports` must match CLI `--json`");
 
+    let mut mcp_what_if = client.call_tool_json(
+        "what_if",
+        json!({ "spec": shadow_fixture, "patches": [{ "remove": [31950] }] }),
+    );
+    let mut cli_what_if = run_cli_json(&["what-if", &shadow_fixture, "--remove", "31950"], false);
+    strip_ephemeral_fields(&mut mcp_what_if, &["timings_ms"]);
+    strip_ephemeral_fields(&mut cli_what_if, &["timings_ms"]);
+    assert_eq!(
+        mcp_what_if, cli_what_if,
+        "MCP `what_if` must match CLI `--json`"
+    );
+
     let mcp_audit = client.call_tool_json("audit", json!({ "spec": shadow_fixture }));
     assert_eq!(
         mcp_audit["tree_legality"]["budget"]["strict_ws_pool"],
@@ -1319,4 +1331,111 @@ fn mcp_check_tree_honors_workspace_milestones_toml_and_strict_ws_pool_default() 
         ms_sc["budget"]["total_points_cap"], 118,
         "mcp::check_tree must honor customized profiles/milestones.toml endgame level=95 (cap=118): {ms_sc}"
     );
+}
+
+#[test]
+fn mcp_what_if_cascades_removals_and_flags_requirement_breaks() {
+    ensure_default_index_db();
+    let mut client = StdioMcpClient::spawn();
+    client.initialize("2025-06-18");
+
+    let shadow = fixture_str("regress/shadow_infiltrator_endgame.toml");
+    let report = client.call_tool_json(
+        "what_if",
+        json!({
+            "spec": shadow,
+            "patches": [
+                { "label": "drop int attribute", "remove": [31950] },
+                { "label": "drop leaf int attribute", "remove": [42736] }
+            ],
+            "explain": true
+        }),
+    );
+
+    assert_eq!(report["base"]["attrs"]["int"], json!([161, 157]));
+
+    let patch = &report["patches"][0];
+    assert_eq!(patch["legal"], json!(true));
+    assert_eq!(patch["cascade"], json!([1869, 14890, 21080, 27095, 48658]));
+    assert_eq!(patch["points"], json!(-2));
+    assert_eq!(patch["dps_pct"], json!(0.0));
+    assert_eq!(patch["ehp_pct"], json!(0.0));
+    assert_eq!(patch["attrs"]["int"], json!([156, 157]));
+    assert_eq!(
+        patch["warnings"],
+        json!(["You do not meet the Intelligence requirement of Fireball"])
+    );
+    assert_eq!(patch["breaks"], json!(true));
+    assert!(
+        patch["terms"]["resource"].as_f64().unwrap_or(0.0) > 0.0,
+        "expected positive terms.resource, got {patch}"
+    );
+
+    let leaf_patch = &report["patches"][1];
+    assert_eq!(leaf_patch["legal"], json!(true));
+    assert_eq!(leaf_patch["points"], json!(-1));
+    assert_eq!(leaf_patch["dps_pct"], json!(0.0));
+    assert_eq!(leaf_patch["ehp_pct"], json!(0.0));
+    assert_eq!(leaf_patch["attrs"]["int"], json!([156, 157]));
+    assert_eq!(
+        leaf_patch["warnings"],
+        json!(["You do not meet the Intelligence requirement of Fireball"])
+    );
+    assert_eq!(leaf_patch["breaks"], json!(true));
+    assert!(
+        leaf_patch["terms"]["resource"].as_f64().unwrap_or(0.0) > 0.0,
+        "expected positive terms.resource, got {leaf_patch}"
+    );
+
+    let branches = report["branches"].as_array().expect("branches array");
+    let target_set: BTreeSet<u64> = [42736].into_iter().collect();
+    let matching = branches
+        .iter()
+        .find(|row| {
+            row["remove"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_u64)
+                        .collect::<BTreeSet<_>>()
+                })
+                .as_ref()
+                == Some(&target_set)
+        })
+        .expect("branch removing {42736}");
+    assert_eq!(matching["attrs"], leaf_patch["attrs"]);
+    assert_eq!(matching["warnings"], leaf_patch["warnings"]);
+    assert_eq!(matching["dps_pct"], leaf_patch["dps_pct"]);
+    assert_eq!(matching["ehp_pct"], leaf_patch["ehp_pct"]);
+
+    let per_pts: Vec<f64> = branches
+        .iter()
+        .map(|row| row["per_pt"].as_f64().expect("branch per_pt"))
+        .collect();
+    for pair in per_pts.windows(2) {
+        assert!(
+            pair[0] <= pair[1],
+            "branches per_pt not non-decreasing: {} > {}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    let compact = client.call_tool_json(
+        "what_if",
+        json!({
+            "spec": shadow,
+            "patches": [{ "remove": [31950] }]
+        }),
+    );
+    let compact_len = serde_json::to_vec(&compact)
+        .expect("serialize compact")
+        .len();
+    assert!(
+        compact_len < 1500,
+        "expected compact structuredContent < 1500 B, got {compact_len}"
+    );
+
+    let status = client.close_and_wait();
+    assert!(status.success());
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -7,10 +7,11 @@ use crate::buildspec::{GemSpec, SkillGroup, buildspec_to_xml};
 use crate::character::validate::non_empty_trimmed;
 use crate::guardrails::primary_skill_group_for_ws;
 use crate::optimizer::{
-    SensitivityOptions, SensitivityServiceReport, ServiceInput, SupportRankOptions,
-    SupportsServiceReport, sensitivity_with_supervisor, supports_with_supervisor,
+    AttrChoice, NodeAdd, NodePatch, RemovalPolicy, SensitivityOptions, SensitivityServiceReport,
+    ServiceInput, SupportRankOptions, SupportsServiceReport, prepare_patch,
+    sensitivity_with_supervisor, supports_with_supervisor,
 };
-use crate::pob::{DeltaNodeAdd, DeltaOverride, DeltaRequestOptions};
+use crate::pob::{DeltaOverride, DeltaRequestOptions};
 use crate::tree::validate_tree_inferred;
 
 use super::api_cache::{
@@ -37,17 +38,6 @@ fn resolve_live_milestone_for_action(
     let resolved =
         resolve_ui_milestone_spec(&state.paths, &res, &profile, &spec_path, "live", &milestone)?;
     Ok((res, resolved, milestone))
-}
-
-fn normalize_pob2_attr_choice(raw: &str) -> Result<&'static str, ApiError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "str" | "strength" => Ok("Strength"),
-        "dex" | "dexterity" => Ok("Dexterity"),
-        "int" | "intelligence" => Ok("Intelligence"),
-        other => Err(ApiError::BadRequest(format!(
-            "invalid attribute choice '{other}' (expected str, dex, or int)"
-        ))),
-    }
 }
 
 pub(super) fn eval_preview_sync(
@@ -99,101 +89,56 @@ pub(super) fn eval_preview_sync(
         built
     };
     let base_spec = &cached_spec.base_spec;
-    let mut candidate_spec = (**base_spec).clone();
-
-    let mut remove_set: BTreeSet<u32> = body.remove_nodes.iter().copied().collect();
-    for add in &body.add_nodes {
-        if add.weapon_set > 3 {
-            return Err(ApiError::BadRequest(format!(
-                "invalid weapon_set {} for node {}",
-                add.weapon_set, add.id
-            )));
-        }
-        let was_allocated = candidate_spec.tree.nodes.contains(&add.id)
-            || candidate_spec.tree.weapon_set_1.contains(&add.id)
-            || candidate_spec.tree.weapon_set_2.contains(&add.id)
-            || candidate_spec.tree.weapon_set_3.contains(&add.id);
-        if was_allocated {
-            remove_set.insert(add.id);
-        }
-    }
-
-    for &nid in &remove_set {
-        candidate_spec.tree.nodes.retain(|&id| id != nid);
-        candidate_spec.tree.weapon_set_1.retain(|&id| id != nid);
-        candidate_spec.tree.weapon_set_2.retain(|&id| id != nid);
-        candidate_spec.tree.weapon_set_3.retain(|&id| id != nid);
-        candidate_spec.tree.attributes.str.retain(|&id| id != nid);
-        candidate_spec.tree.attributes.dex.retain(|&id| id != nid);
-        candidate_spec.tree.attributes.int.retain(|&id| id != nid);
-        candidate_spec.tree.attributes.other.remove(&nid);
-        candidate_spec.tree.variants.remove(&nid);
-    }
-
-    let mut delta_adds: Vec<DeltaNodeAdd> = Vec::with_capacity(body.add_nodes.len());
-    let mut edited_non_zero_ws: BTreeSet<u8> = BTreeSet::new();
-    for add in &body.add_nodes {
-        match add.weapon_set {
-            0 => candidate_spec.tree.nodes.push(add.id),
-            1 => {
-                candidate_spec.tree.weapon_set_1.push(add.id);
-                edited_non_zero_ws.insert(1);
-            }
-            2 => {
-                candidate_spec.tree.weapon_set_2.push(add.id);
-                edited_non_zero_ws.insert(2);
-            }
-            3 => {
-                candidate_spec.tree.weapon_set_3.push(add.id);
-                edited_non_zero_ws.insert(3);
-            }
-            _ => {}
-        }
-        let mut attr_opt: Option<String> = None;
-        if let Some(ref raw_attr) = add.attribute {
-            let pob_attr = normalize_pob2_attr_choice(raw_attr)?;
-            attr_opt = Some(pob_attr.to_string());
-            match pob_attr {
-                "Strength" => candidate_spec.tree.attributes.str.push(add.id),
-                "Dexterity" => candidate_spec.tree.attributes.dex.push(add.id),
-                "Intelligence" => candidate_spec.tree.attributes.int.push(add.id),
-                _ => {}
-            }
-        }
-        if let Some(effect_id) = add.variant_effect_id {
-            candidate_spec.tree.variants.insert(add.id, effect_id);
-        }
-        delta_adds.push(DeltaNodeAdd {
-            node_id: add.id,
-            alloc_mode: add.weapon_set,
-            attribute: attr_opt,
-            variant_effect_id: add.variant_effect_id,
-        });
-    }
-
-    let (_, cand_validation) =
-        validate_tree_inferred(&res.graph, &candidate_spec, &milestone_ctx, false);
-
-    let target_ws = if edited_non_zero_ws.len() == 1 {
-        *edited_non_zero_ws.iter().next().expect("single ws")
-    } else {
-        base_spec.character.weapon_set.clamp(1, 3)
+    let add = body
+        .add_nodes
+        .into_iter()
+        .map(|a| {
+            let attribute = a
+                .attribute
+                .as_deref()
+                .map(|raw| {
+                    AttrChoice::from_str(raw).map_err(|e| ApiError::BadRequest(e.to_string()))
+                })
+                .transpose()?;
+            Ok(NodeAdd {
+                id: a.id,
+                weapon_set: a.weapon_set,
+                attribute,
+                variant_effect_id: a.variant_effect_id,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let patch = NodePatch {
+        label: None,
+        add,
+        remove: body.remove_nodes,
     };
+    let prepared = prepare_patch(
+        &res.graph,
+        base_spec,
+        &milestone_ctx,
+        false,
+        RemovalPolicy::Reject,
+        &patch,
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    let target_ws = prepared.target_ws;
     let primary_group = primary_skill_group_for_ws(base_spec, target_ws);
 
     let base_points_used = cached_spec.base_points_used;
     let base_asc_points_used = cached_spec.base_asc_points_used;
     let mut points_delta =
-        cand_validation.budget.total_points_used as i64 - base_points_used as i64;
+        prepared.validation.budget.total_points_used as i64 - base_points_used as i64;
     if points_delta == 0 {
         points_delta =
-            cand_validation.budget.ascendancy_points_used as i64 - base_asc_points_used as i64;
+            prepared.validation.budget.ascendancy_points_used as i64 - base_asc_points_used as i64;
     }
 
-    if !cand_validation.legal {
+    if !prepared.validation.legal {
         return Ok(EvalPreviewResponse {
             legal: false,
-            violations: cand_validation.violations,
+            violations: prepared.validation.violations,
             points_delta,
             deltas: EvalPreviewDeltas::default(),
         });
@@ -208,23 +153,7 @@ pub(super) fn eval_preview_sync(
     };
     let cached_baseline = state.preview_cache.get(&baseline_key, &base_spec_sig);
 
-    let remove_list: Vec<u32> = remove_set.into_iter().collect();
-    let candidate_override = DeltaOverride {
-        add_nodes: if delta_adds.is_empty() {
-            None
-        } else {
-            Some(delta_adds)
-        },
-        remove_nodes: if remove_list.is_empty() {
-            None
-        } else {
-            Some(remove_list)
-        },
-        weapon_set: Some(target_ws),
-        main_socket_group: Some(primary_group),
-        use_full_dps: Some(true),
-        ..Default::default()
-    };
+    let candidate_override = prepared.delta;
     let delta_opts = DeltaRequestOptions {
         output_keys: Some(EVAL_PREVIEW_OUTPUT_KEYS),
         include_skill_dps: Some(false),

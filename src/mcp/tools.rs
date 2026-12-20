@@ -39,8 +39,8 @@ use crate::tree::{WeaponSetSplitOptions, check_tree};
 use super::context::ToolExecutionContext;
 use super::protocol::{CallToolResult, ToolDefinition};
 use super::schema::{
-    Prop, p_bool, p_build, p_char, p_db, p_enum, p_int, p_ms, p_prof, p_str, p_str1, p_strs, p_sws,
-    p_to, p_u32s, p_ws, tool_def,
+    common_solver_props, p_bool, p_build, p_char, p_db, p_enum, p_int, p_ms, p_prof, p_str, p_str1,
+    p_strs, p_sws, p_to, p_ws, tool_def,
 };
 use super::validation::{
     DispatchRes, exec_json, invalid_arg, parse_tool_args, resolve_mcp_target, validate_enum_opt,
@@ -48,7 +48,7 @@ use super::validation::{
     validate_slug, validate_slug_opt, validate_weapon_set_opt,
 };
 
-/// Canonical ordered list of all 19 MCP tools exposed by `poe2lab mcp` (M6.2 + F12 + M8).
+/// Canonical ordered list of all 20 MCP tools exposed by `poe2lab mcp` (M6.2 + F12 + M8).
 pub const TOOL_NAMES: &[&str] = &[
     "doctor",
     "query",
@@ -56,6 +56,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "eval",
     "check_tree",
     "audit",
+    "what_if",
     "export",
     "item_eval",
     "death_log",
@@ -81,7 +82,7 @@ pub enum ToolDispatchError {
 }
 
 pub(super) const PROFILES: &[&str] = &["balanced", "relaxed", "active"];
-const JEWELS: &[&str] = &["ruby", "emerald", "sapphire"];
+pub(super) const JEWELS: &[&str] = &["ruby", "emerald", "sapphire"];
 
 const fn def_u64<const N: u64>() -> u64 {
     N
@@ -399,82 +400,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
     cached_tool_definitions().to_vec()
 }
 
-fn common_solver_props(extra: impl IntoIterator<Item = Prop>) -> Vec<Prop> {
-    let mut v = vec![
-        p_build("spec"),
-        p_char(),
-        p_prof(),
-        p_ms(),
-        p_int("seed", 0, Some(0), "Deterministic RNG seed."),
-        (
-            "exploration_noise",
-            json!({ "type": "number", "minimum": 0.0, "maximum": 0.25, "default": 0.0, "description": "Seeded exploration perturbation in [0.0, 0.25]." }),
-        ),
-        p_u32s("extra_required", "Additional required passive node IDs."),
-        p_u32s(
-            "blocked_nodes",
-            "Passive node IDs excluded from allocation.",
-        ),
-        p_bool(
-            "enumerate_ascendancy",
-            false,
-            "Enumerate legal ascendancy allocations.",
-        ),
-        p_bool(
-            "include_unverified_ascendancy",
-            false,
-            "Include partial/unparsed ascendancy nodes.",
-        ),
-        p_int(
-            "max_bundle_cost",
-            0,
-            Some(10),
-            "Max hop-cost per greedy path bundle.",
-        ),
-        p_int(
-            "max_candidates",
-            0,
-            None,
-            "Optional cap on greedy candidates scored per step.",
-        ),
-        p_int(
-            "max_main_points",
-            0,
-            None,
-            "Optional cap on WS0 main-tree passive points.",
-        ),
-        p_bool(
-            "allow_keystones",
-            true,
-            "Allow Keystones as greedy targets.",
-        ),
-        p_bool(
-            "fill_remaining_small_nodes",
-            true,
-            "Enable 1-hop small passive fallback.",
-        ),
-        p_enum(
-            "benchmark_jewel",
-            JEWELS,
-            None,
-            "Optional benchmark rare jewel base.",
-        ),
-        p_sws(),
-        p_to(),
-        p_bool(
-            "allow_unverified",
-            false,
-            "Allow running on engine_unverified builds.",
-        ),
-        p_str(
-            "out",
-            "Optional .toml/.json output path for the resulting BuildSpec.",
-        ),
-    ];
-    v.extend(extra);
-    v
-}
-
 fn build_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool_def(
@@ -557,6 +482,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
             [p_build("spec"), p_char(), p_prof(), p_ms(), p_sws(), p_to()],
             &[],
         ),
+        super::what_if::tool_definition(),
         tool_def(
             "export",
             "Export a PoB2 share code and strict GGG .build v1 milestone files.",
@@ -1020,6 +946,7 @@ pub fn dispatch_tool(
             )?;
             exec_json(execute_audit(ctx, target, a))
         }
+        "what_if" => super::what_if::dispatch(ctx, args_value),
         "export" => {
             let a: ExportToolArgs = parse_tool_args(name, args_value)?;
             let target = resolve_mcp_target(

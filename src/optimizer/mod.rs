@@ -4,6 +4,9 @@ pub mod greedy;
 pub mod sensitivity;
 mod sensitivity_probes;
 pub mod supports;
+pub mod what_if;
+pub mod what_if_patch;
+mod what_if_score;
 
 mod allocation_order;
 mod anoint_eval;
@@ -83,4 +86,11 @@ pub use types::{
     ObjectiveComparison, OptimizeOptions, OptimizeReport, PipelineTimingsMs,
     SensitivityServiceReport, ServiceInput, SolveTreeOptions, SolveTreeReport, StageEvalEnv,
     SupportsServiceReport,
+};
+pub use what_if::{
+    WhatIfBase, WhatIfOptions, WhatIfReport, WhatIfRow, WhatIfTimings, run_what_if_service,
+    what_if_with_supervisor,
+};
+pub use what_if_patch::{
+    AttrChoice, NodeAdd, NodePatch, PreparedPatch, RemovalPolicy, prepare_patch,
 };

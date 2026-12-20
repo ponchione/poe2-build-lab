@@ -5,6 +5,7 @@ mod schema;
 pub mod server;
 pub mod tools;
 mod validation;
+mod what_if;
 
 pub use context::{McpSessionCache, ToolExecutionContext};
 pub use protocol::{
