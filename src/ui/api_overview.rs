@@ -17,6 +17,7 @@ use crate::pob::PassiveCoverage;
 use crate::pob::headline::HeadlineStats;
 use crate::tree::PassiveGraph;
 
+use super::super::live_attributes::unconfirmed_attributes;
 use super::super::live_spirit_gap::live_spirit_gap;
 use super::api_cache::{CachedOverviewCore, OverviewCacheKey};
 use super::api_milestone::{
@@ -48,6 +49,8 @@ fn assemble_overview_response(
         .quest_catalog
         .build_tracker_view(&profile.quest_flags, &profile.quest_choices);
     let spirit_gap = live_spirit_gap(res, &profile, &core.spec, &core.eval, &quest_tracker);
+    let unconfirmed = unconfirmed_attributes(&core.spec, &res.graph, &profile);
+    let tree_out_of_sync = state.companion.pending_tree_resync_for(clean_slug);
     Ok(OverviewResponse {
         character: profile,
         milestone,
@@ -63,6 +66,8 @@ fn assemble_overview_response(
         loot_evals,
         quest_tracker,
         live_spirit_gap: spirit_gap,
+        unconfirmed_attributes: unconfirmed,
+        live_tree_out_of_sync: tree_out_of_sync,
     })
 }
 

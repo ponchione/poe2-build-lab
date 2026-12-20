@@ -205,6 +205,22 @@ export function createApiClient({
       });
     },
 
+    async confirmLiveAttributes(slug, body = {}) {
+      requireWritable('Confirming live attribute picks');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/attributes`, {
+        method: 'POST',
+        body,
+      });
+    },
+
+    async resyncLiveTree(slug, body = {}) {
+      requireWritable('Resyncing live passive tree');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/tree-resync`, {
+        method: 'POST',
+        body,
+      });
+    },
+
     async updateLiveSkills(slug, body = {}) {
       requireWritable('Updating live skill gems');
       return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/skills`, {

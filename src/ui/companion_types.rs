@@ -6,7 +6,49 @@ use crate::copilot::{ClipboardInsight, Poe2DisplayConfigCheck, QuestZoneAlert, S
 
 const MAX_RECENT_INSIGHTS: usize = 20;
 
+use super::companion::CompanionState;
 use super::upstream::UpstreamStatus;
+
+impl CompanionState {
+    pub fn pending_tree_resync_for(&self, slug: &str) -> Option<PendingTreeResync> {
+        self.inner.lock().ok().and_then(|g| {
+            g.pending_tree_resync
+                .as_ref()
+                .filter(|p| p.slug == slug)
+                .cloned()
+        })
+    }
+
+    pub fn offer_tree_resync(
+        &self,
+        slug: &str,
+        timestamp: &str,
+        passives: Vec<PendingPassive>,
+    ) -> Option<PendingTreeResync> {
+        self.inner
+            .lock()
+            .ok()
+            .map(|mut g| g.offer_tree_resync(slug, timestamp, passives))
+    }
+
+    pub fn clear_tree_resync_for(&self, slug: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|mut g| g.clear_tree_resync_for(slug))
+    }
+
+    pub fn remove_placed_tree_resync_passives(
+        &self,
+        slug: &str,
+        placed_string_ids: &[String],
+    ) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|mut g| g.remove_placed_tree_resync_passives(slug, placed_string_ids))
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct CompanionInner {
@@ -20,6 +62,7 @@ pub(super) struct CompanionInner {
     pub(super) pending_share_code: Option<PendingShareCode>,
     pub(super) pending_death: Option<PendingDeath>,
     pub(super) pending_new_character: Option<PendingNewCharacter>,
+    pub(super) pending_tree_resync: Option<PendingTreeResync>,
     pub(super) dismissed_new_characters: HashSet<String>,
     pub(super) last_auto_install: Option<BuildAutoInstallEvent>,
     pub(super) last_auto_install_milestones: HashMap<String, String>,
@@ -84,6 +127,76 @@ impl CompanionInner {
             self.dismissed_new_characters
                 .insert(offer.character_name.trim().to_ascii_lowercase());
         }
+    }
+
+    pub(super) fn offer_tree_resync(
+        &mut self,
+        slug: &str,
+        timestamp: &str,
+        passives: Vec<PendingPassive>,
+    ) -> PendingTreeResync {
+        match self.pending_tree_resync.as_mut() {
+            Some(existing) if existing.slug == slug => {
+                existing.timestamp = timestamp.to_string();
+                for p in passives {
+                    if let Some(slot) = existing
+                        .passives
+                        .iter_mut()
+                        .find(|e| e.node_id == p.node_id)
+                    {
+                        *slot = p;
+                    } else {
+                        existing.passives.push(p);
+                    }
+                }
+                existing.clone()
+            }
+            _ => {
+                let next = PendingTreeResync {
+                    slug: slug.to_string(),
+                    timestamp: timestamp.to_string(),
+                    passives,
+                };
+                self.pending_tree_resync = Some(next.clone());
+                next
+            }
+        }
+    }
+
+    pub(super) fn clear_tree_resync_for(&mut self, slug: &str) -> bool {
+        if self
+            .pending_tree_resync
+            .as_ref()
+            .is_some_and(|p| p.slug == slug)
+        {
+            self.pending_tree_resync = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn remove_placed_tree_resync_passives(
+        &mut self,
+        slug: &str,
+        placed_string_ids: &[String],
+    ) -> bool {
+        let Some(existing) = self.pending_tree_resync.as_mut() else {
+            return false;
+        };
+        if existing.slug != slug {
+            return false;
+        }
+        let before = existing.passives.len();
+        existing.passives.retain(|p| {
+            !placed_string_ids
+                .iter()
+                .any(|sid| sid.eq_ignore_ascii_case(&p.string_id))
+        });
+        let changed = existing.passives.len() != before;
+        if existing.passives.is_empty() {
+            self.pending_tree_resync = None;
+        }
+        changed
     }
 
     pub(super) fn push_clipboard_insight(&mut self, insight: ClipboardInsight) {
@@ -174,6 +287,23 @@ pub struct PendingNewCharacter {
     pub class_name: String,
     pub level: u8,
     pub timestamp: String,
+}
+
+/// Passive allocations logged by `Client.txt` that did not fit on the live tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTreeResync {
+    pub slug: String,
+    pub timestamp: String,
+    pub passives: Vec<PendingPassive>,
+}
+
+/// Single logged passive allocation awaiting a Tree view refund fix or PoB2 code resync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPassive {
+    pub node_id: u32,
+    pub string_id: String,
+    pub name: String,
+    pub reason: String,
 }
 
 /// Result of an automatic `.build` export + WSL `BuildPlanner` install after tree save.

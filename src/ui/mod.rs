@@ -19,6 +19,7 @@ pub mod export_html;
 pub mod game_assets_offline;
 pub mod geometry;
 pub mod hot_reload;
+mod live_attributes;
 mod live_ops;
 pub mod live_routes;
 mod live_spirit_gap;
@@ -41,8 +42,8 @@ pub mod upstream;
 pub use api::{AppState, LoadedGameResources};
 pub use companion::{
     BuildAutoInstallEvent, ClipboardMode, CompanionSseEvent, CompanionState, CompanionStatus,
-    CompanionZone, PendingDeath, PendingShareCode, SnapshotClipboardRequest,
-    UpdateCompanionRequest,
+    CompanionZone, PendingDeath, PendingPassive, PendingShareCode, PendingTreeResync,
+    SnapshotClipboardRequest, UpdateCompanionRequest,
 };
 pub use companion_clipboard::{
     ClipboardInspectRequest, ClipboardInspectResponse, evaluate_clipboard_insight_sync,
@@ -71,8 +72,8 @@ pub use geometry::{
 };
 pub use hot_reload::{HotReloadEvent, prewarm_ui_caches};
 pub use live_routes::{
-    LiveEquipRequest, LiveEquipResponse, LiveInitRequest, LiveSkillsRequest, LiveTreeRequest,
-    LiveTreeToggle,
+    LiveAttributeChoice, LiveAttributesRequest, LiveEquipRequest, LiveEquipResponse,
+    LiveInitRequest, LiveSkillsRequest, LiveTreeRequest, LiveTreeResyncRequest, LiveTreeToggle,
 };
 pub use open_browser::open_in_browser;
 pub use server::{

@@ -37,7 +37,10 @@ use super::companion_routes::{
 };
 use super::diagnostics::{get_diagnostics, get_logs, http_logging_middleware, post_client_log};
 use super::hot_reload::start_hot_reload_watcher;
-use super::live_routes::{post_live_equip, post_live_init, post_live_skills, post_live_tree};
+use super::live_routes::{
+    post_live_attributes, post_live_equip, post_live_init, post_live_skills, post_live_tree,
+    post_live_tree_resync,
+};
 
 /// Handle to a running loopback `poe2lab ui` HTTP server (`127.0.0.1:<port>`).
 pub struct UiServerHandle {
@@ -92,6 +95,14 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/characters/{slug}/live/init", post(post_live_init))
         .route("/characters/{slug}/live/equip", post(post_live_equip))
         .route("/characters/{slug}/live/tree", post(post_live_tree))
+        .route(
+            "/characters/{slug}/live/attributes",
+            post(post_live_attributes),
+        )
+        .route(
+            "/characters/{slug}/live/tree-resync",
+            post(post_live_tree_resync),
+        )
         .route("/characters/{slug}/live/skills", post(post_live_skills))
         .route(
             "/characters/{slug}/snapshot-clipboard",

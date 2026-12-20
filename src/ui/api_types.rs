@@ -13,6 +13,7 @@ use crate::guardrails::AuditReport;
 use crate::pob::OutputScalar;
 use crate::pob::headline::HeadlineStats;
 use crate::tree::TreeViolation;
+use crate::ui::companion::PendingTreeResync;
 use crate::ui::skill_roadmap::SkillRoadmapView;
 use crate::ui::tree_progression::TreeProgressionView;
 
@@ -185,6 +186,14 @@ pub struct SpiritGroupCandidate {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct UnconfirmedAttribute {
+    pub node_id: u32,
+    pub string_id: String,
+    pub pool: String,
+    pub current: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct OverviewResponse {
     pub character: CharacterProfile,
     pub milestone: String,
@@ -201,6 +210,9 @@ pub struct OverviewResponse {
     pub quest_tracker: QuestTrackerView,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_spirit_gap: Option<LiveSpiritGap>,
+    pub unconfirmed_attributes: Vec<UnconfirmedAttribute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_tree_out_of_sync: Option<PendingTreeResync>,
 }
 
 #[derive(Debug, Default, Deserialize)]

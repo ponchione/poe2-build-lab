@@ -2,10 +2,12 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 
-use crate::buildspec::{BuildSpec, ItemSpec, MilestoneContext};
+use crate::buildspec::{BuildSpec, ItemSpec};
 use crate::copilot::display_name_from_header;
 use crate::pob::ValidSlotsResult;
-use crate::tree::{PassiveGraph, validate_tree_inferred};
+use crate::tree::PassiveGraph;
+
+use super::live_log_tree::find_planned_attr_choice;
 
 pub fn parse_jewel_slot_node_id(slot: &str) -> Option<u32> {
     let rest = slot.trim().strip_prefix("Jewel ")?;
@@ -319,100 +321,4 @@ fn clear_node_attr(spec: &mut BuildSpec, node_id: u32) {
     spec.tree.attributes.dex.retain(|&id| id != node_id);
     spec.tree.attributes.int.retain(|&id| id != node_id);
     spec.tree.attributes.other.remove(&node_id);
-}
-
-/// Allocates passives the player took in game, given by their `Client.txt` string ids, on the
-/// live sheet in log order. An allocation is kept only when the tree stays legal at the live
-/// level and act, so an event misattributed to this character is rejected instead of corrupting
-/// the tree, and an attribute node is kept only when the plan names its attribute, since the log
-/// does not. Returns the string ids applied (or already allocated) and a reason for each rejection.
-pub fn apply_logged_passive_allocations(
-    spec: &mut BuildSpec,
-    planned_spec: Option<&BuildSpec>,
-    graph: &PassiveGraph,
-    ms_ctx: &MilestoneContext,
-    string_ids: &[String],
-) -> (Vec<String>, Vec<String>) {
-    let (mut applied, mut rejected) = (Vec::new(), Vec::new());
-    for sid in string_ids {
-        let Some((&node_id, node)) = graph
-            .nodes()
-            .iter()
-            .find(|(_, n)| n.string_id.eq_ignore_ascii_case(sid))
-        else {
-            rejected.push(format!("{sid} (unknown passive id)"));
-            continue;
-        };
-        let t = &spec.tree;
-        if [&t.nodes, &t.weapon_set_1, &t.weapon_set_2, &t.weapon_set_3]
-            .iter()
-            .any(|set| set.contains(&node_id))
-        {
-            applied.push(sid.clone());
-            continue;
-        }
-        if node.is_generic_attribute
-            && !planned_spec.is_some_and(|p| find_planned_attr_choice(p, node_id).is_some())
-        {
-            rejected.push(format!(
-                "{} {sid} (Client.txt does not log the attribute picked)",
-                node.name
-            ));
-            continue;
-        }
-        let before = spec.clone();
-        if spec.character.ascendancy.is_empty()
-            && let Some(asc) = node
-                .ascendancy_id
-                .as_deref()
-                .and_then(|a| graph.ascendancy(a))
-            && asc.class_name.eq_ignore_ascii_case(&spec.character.class)
-        {
-            spec.character.ascendancy = asc.id.clone();
-        }
-        let pool = planned_spec.and_then(|p| {
-            [
-                (&p.tree.weapon_set_1, "ws1"),
-                (&p.tree.weapon_set_2, "ws2"),
-                (&p.tree.weapon_set_3, "ws3"),
-            ]
-            .into_iter()
-            .find(|(set, _)| set.contains(&node_id))
-            .map(|(_, pool)| pool)
-        });
-        let toggled = apply_live_tree_toggle(
-            spec,
-            planned_spec,
-            graph,
-            LiveTreeToggleParams {
-                node_id,
-                allocated: true,
-                pool,
-                attribute: None,
-                variant_effect_id: None,
-            },
-        );
-        if toggled.is_ok() && validate_tree_inferred(graph, spec, ms_ctx, false).1.legal {
-            applied.push(sid.clone());
-        } else {
-            *spec = before;
-            rejected.push(format!(
-                "{} {sid} (not connected or over the point budget)",
-                node.name
-            ));
-        }
-    }
-    (applied, rejected)
-}
-
-fn find_planned_attr_choice(planned: &BuildSpec, node_id: u32) -> Option<String> {
-    if planned.tree.attributes.str.contains(&node_id) {
-        Some("str".to_string())
-    } else if planned.tree.attributes.dex.contains(&node_id) {
-        Some("dex".to_string())
-    } else if planned.tree.attributes.int.contains(&node_id) {
-        Some("int".to_string())
-    } else {
-        None
-    }
 }

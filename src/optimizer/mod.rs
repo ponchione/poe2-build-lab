@@ -23,7 +23,7 @@ mod greedy_frontier;
 mod greedy_refine;
 mod greedy_report;
 mod greedy_search;
-mod greedy_support;
+pub(crate) mod greedy_support;
 mod helpers;
 mod item_affixes;
 mod item_affixes_match;

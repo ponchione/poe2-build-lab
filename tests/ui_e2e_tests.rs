@@ -2516,6 +2516,205 @@ fn companion_records_spirit_quest_from_achievement_and_closes_live_spirit_gap() 
     srv.shutdown();
 }
 
+#[test]
+fn companion_places_logged_attribute_picks_and_resyncs_after_refunds() {
+    let (_tempdir, paths) = create_temp_workspace();
+    let srv = TestUiServer::start(paths.clone());
+    let state = Arc::clone(&srv.state);
+    let slug = "attr-ranger";
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: slug.to_string(),
+            class: Some("Ranger".to_string()),
+            current_level: Some(15),
+            current_milestone: Some("act1".to_string()),
+            activate: true,
+            ..Default::default()
+        },
+    )
+    .expect("create ranger profile");
+
+    let init = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/init"),
+        Some(&json!({ "mode": "fresh", "milestone": "act1" })),
+    );
+    assert_eq!(init.status, 200, "body={}", init.text());
+
+    handle_client_log_event(
+        &state,
+        ClientLogEvent::LevelUp {
+            timestamp: "2026/12/19 09:27:00".to_string(),
+            character_name: "Ptoelma".to_string(),
+            class_name: "Ranger".to_string(),
+            level: 15,
+        },
+    );
+
+    let feed = |timestamp: &str, string_id: &str| {
+        handle_client_log_event(
+            &state,
+            ClientLogEvent::PassiveAllocated {
+                timestamp: timestamp.to_string(),
+                string_id: string_id.to_string(),
+                name: string_id.to_string(),
+            },
+        );
+    };
+
+    for (ts, sid) in [
+        ("2026/12/19 09:27:13", "projectiles15"),
+        ("2026/12/19 09:44:50", "projectiles22"),
+        ("2026/12/19 10:06:07", "projectiles8"),
+        ("2026/12/19 10:40:25", "projectiles14"),
+        ("2026/12/19 11:54:17", "ranger_huntress_notable2"),
+        ("2026/12/19 12:52:04", "projectiles16"),
+        ("2026/12/19 14:13:53", "evasion11"),
+        ("2026/12/19 14:56:22", "projectiles23"),
+        ("2026/12/19 17:33:40", "dexterity25"),
+        ("2026/12/19 17:59:38", "dexterity24_"),
+        ("2026/12/19 19:00:03", "dexterity23_"),
+        ("2026/12/19 19:00:08", "ranger_huntress_notable1"),
+        ("2026/12/19 19:00:12", "dexterity31"),
+        ("2026/12/19 19:16:08", "ranged1"),
+        ("2026/12/19 19:47:20", "ranged2"),
+        ("2026/12/19 20:00:38", "ranged4"),
+        ("2026/12/19 20:00:38", "ranged31"),
+        ("2026/12/19 20:14:22", "ranged3"),
+    ] {
+        feed(ts, sid);
+    }
+
+    let live_path = character_dir(&paths, slug).unwrap().join("live.toml");
+    let expected_nodes = [
+        50459u32, 56651, 35234, 6789, 4313, 28992, 22795, 13828, 42781, 1140, 15507, 48401, 35987,
+        10909, 33053, 4844, 58013, 50795, 17726,
+    ];
+    let live_after_18 = BuildSpec::from_file(&live_path).expect("load live.toml after 18");
+    let mut got_nodes = live_after_18.tree.nodes.clone();
+    got_nodes.sort_unstable();
+    let mut want_nodes = expected_nodes.to_vec();
+    want_nodes.sort_unstable();
+    assert_eq!(got_nodes, want_nodes, "expected all 18 passives plus start");
+    assert_eq!(
+        live_after_18.tree.attributes.dex,
+        vec![1140, 15507, 48401, 10909]
+    );
+
+    let ov1 = http_request(
+        srv.addr,
+        "GET",
+        &format!("/api/characters/{slug}/overview"),
+        None,
+    );
+    assert_eq!(ov1.status, 200, "body={}", ov1.text());
+    let ov1_json = ov1.json();
+    let unconf1 = ov1_json["unconfirmed_attributes"]
+        .as_array()
+        .expect("unconfirmed_attributes array");
+    assert_eq!(
+        unconf1
+            .iter()
+            .map(|e| (e["node_id"].as_u64(), e["current"].as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some(1140), Some("dex")),
+            (Some(15507), Some("dex")),
+            (Some(48401), Some("dex")),
+            (Some(10909), Some("dex")),
+        ]
+    );
+
+    let confirm = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/attributes"),
+        Some(&json!({ "choices": [{ "node_id": 1140, "attribute": "str" }] })),
+    );
+    assert_eq!(confirm.status, 200, "body={}", confirm.text());
+    let live_after_confirm = BuildSpec::from_file(&live_path).expect("load live.toml confirm");
+    assert_eq!(live_after_confirm.tree.attributes.str, vec![1140]);
+    let unconf2 = confirm.json()["unconfirmed_attributes"]
+        .as_array()
+        .expect("unconfirmed_attributes after confirm")
+        .clone();
+    assert_eq!(
+        unconf2
+            .iter()
+            .map(|e| e["node_id"].as_u64())
+            .collect::<Vec<_>>(),
+        vec![Some(15507), Some(48401), Some(10909)]
+    );
+
+    feed("2026/12/19 20:30:00", "dexterity25");
+    let live_after_retake = BuildSpec::from_file(&live_path).expect("load live.toml retake");
+    assert_eq!(live_after_retake.tree.nodes.len(), expected_nodes.len());
+    assert_eq!(live_after_retake.tree.attributes.str, vec![1140]);
+    let ov_retake = http_request(
+        srv.addr,
+        "GET",
+        &format!("/api/characters/{slug}/overview"),
+        None,
+    )
+    .json();
+    let unconf3 = ov_retake["unconfirmed_attributes"]
+        .as_array()
+        .expect("unconfirmed_attributes after retake");
+    assert_eq!(unconf3.len(), 4);
+    assert!(
+        unconf3
+            .iter()
+            .any(|e| e["node_id"] == json!(1140) && e["current"] == json!("str"))
+    );
+
+    feed("2026/12/19 20:31:00", "dexterity15");
+    let live_after_over = BuildSpec::from_file(&live_path).expect("load live.toml over budget");
+    assert!(!live_after_over.tree.nodes.contains(&16460));
+    let ov_over = http_request(
+        srv.addr,
+        "GET",
+        &format!("/api/characters/{slug}/overview"),
+        None,
+    )
+    .json();
+    assert_eq!(
+        ov_over["live_tree_out_of_sync"]["passives"][0]["node_id"],
+        json!(16460)
+    );
+    assert_eq!(
+        ov_over["live_tree_out_of_sync"]["passives"][0]["reason"],
+        json!("over_budget")
+    );
+
+    let fix = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/tree"),
+        Some(&json!({ "toggle_node": { "node_id": 42781, "allocated": false } })),
+    );
+    assert_eq!(fix.status, 200, "body={}", fix.text());
+    let live_after_fix = BuildSpec::from_file(&live_path).expect("load live.toml after fix");
+    assert!(live_after_fix.tree.nodes.contains(&16460));
+    assert!(!live_after_fix.tree.nodes.contains(&42781));
+    let fix_json = fix.json();
+    assert!(
+        fix_json.get("live_tree_out_of_sync").is_none(),
+        "live_tree_out_of_sync should clear after retry: {fix_json:?}"
+    );
+    assert!(
+        fix_json["unconfirmed_attributes"]
+            .as_array()
+            .expect("unconfirmed_attributes after fix")
+            .iter()
+            .any(|e| e["node_id"] == json!(16460))
+    );
+
+    drop(state);
+    srv.shutdown();
+}
+
 const STUB_LUAJIT_REV: &str = "2460b3ff93a1c955de3d62cfc825de7d68dc272e";
 const STUB_LUAUTF8_REV: &str = "1bb70d45208d4033dcc75efee968be70534dd3ab";
 

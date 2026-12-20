@@ -20,7 +20,7 @@ pub use super::companion_routes::{SnapshotClipboardRequest, UpdateCompanionReque
 use super::companion_types::CompanionInner;
 pub use super::companion_types::{
     BuildAutoInstallEvent, ClipboardMode, CompanionSseEvent, CompanionStatus, CompanionZone,
-    PendingDeath, PendingNewCharacter, PendingShareCode,
+    PendingDeath, PendingNewCharacter, PendingPassive, PendingShareCode, PendingTreeResync,
 };
 use super::hot_reload::generate_boot_id;
 use super::upstream::UpstreamManager;

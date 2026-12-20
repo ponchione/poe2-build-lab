@@ -2,8 +2,10 @@ pub(crate) mod jsonl;
 pub mod live;
 pub mod live_edit;
 pub mod live_gear;
+pub mod live_log_tree;
 pub mod live_skills;
 pub mod matching;
+pub mod profile;
 pub mod snapshot;
 mod snapshot_diff;
 pub mod store;
@@ -18,13 +20,20 @@ pub use live_edit::{
 };
 pub use live_gear::{
     LiveTreeToggleParams, apply_live_equip_mutation, apply_live_tree_toggle,
-    apply_live_unequip_mutation, apply_logged_passive_allocations, parse_jewel_slot_node_id,
-    resolve_equip_slot,
+    apply_live_unequip_mutation, parse_jewel_slot_node_id, resolve_equip_slot,
+};
+pub use live_log_tree::{
+    LoggedAllocation, LoggedAllocationOutcome, RejectReason, RejectedAllocation,
+    allocated_generic_attribute_nodes, apply_logged_passive_allocations, attr_display_label,
+    default_attr_short_for_class, node_attribute_choice, node_pool, normalize_confirmed_attributes,
+    parse_attr_short,
 };
 pub use live_skills::{LiveSkillAction, apply_live_skill_action};
 pub use matching::{
     match_character_for_game_event, match_profile_for_game_event, unbound_active_profile,
 };
+pub use profile::CharacterProfile;
+pub(crate) use snapshot::load_snapshot_buildspec;
 pub use snapshot::{
     DiffGemChange, DiffGemEntry, DiffMovedPassiveNode, DiffPassiveNode, GemDiffSummary,
     ItemSlotDiff, PassiveTreeDiff, SNAPSHOT_SCHEMA_VERSION, SaveSnapshotOptions,
@@ -33,10 +42,10 @@ pub use snapshot::{
     list_snapshots, save_snapshot, save_snapshot_with_supervisor,
 };
 pub use store::{
-    ACTIVE_CHARACTER_ENV, CHARACTER_SCHEMA_VERSION, CharacterProfile, CharacterShowReport,
-    CharacterUseReport, CreateCharacterOptions, DEFAULT_ACTIVE_SPEC, DEFAULT_GUARDRAIL_PROFILE,
-    ResolvedSpecTarget, TargetResolutionSource, UpdateCharacterOptions, active_character_file,
-    archive_character, character_dir, character_toml_path, create_character, get_active_character,
+    ACTIVE_CHARACTER_ENV, CHARACTER_SCHEMA_VERSION, CharacterShowReport, CharacterUseReport,
+    CreateCharacterOptions, DEFAULT_ACTIVE_SPEC, DEFAULT_GUARDRAIL_PROFILE, ResolvedSpecTarget,
+    TargetResolutionSource, UpdateCharacterOptions, active_character_file, archive_character,
+    character_dir, character_toml_path, create_character, get_active_character,
     list_character_profiles, load_character, resolve_ascendancy_for_class, resolve_character_slug,
     resolve_playable_class, resolve_spec_target, save_character, set_active_character,
     show_character, update_character, validate_active_spec_relpath, validate_slug,

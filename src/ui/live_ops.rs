@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::character::validate::non_empty_trimmed;
 use crate::character::{
-    CharacterProfile, LiveInitMode, LiveSkillAction, LiveTreeToggleParams,
+    CharacterProfile, LiveInitMode, LiveSkillAction, LiveTreeToggleParams, LoggedAllocation,
     apply_live_equip_mutation, apply_live_skill_action, apply_live_tree_toggle,
-    apply_live_unequip_mutation, build_fresh_live_spec, build_from_planned_live_spec,
-    character_dir, resolve_equip_slot, write_live_spec_atomic,
+    apply_live_unequip_mutation, apply_logged_passive_allocations, build_fresh_live_spec,
+    build_from_planned_live_spec, character_dir, resolve_equip_slot, write_live_spec_atomic,
 };
 use crate::copilot::normalize_raw_item_text;
 use crate::pob::WorkerError;
@@ -20,6 +20,7 @@ use super::api::{
     ApiError, AppState, OverviewResponse, apply_tree_save_payload, compute_overview_sync,
     lock_ready_supervisor, resolve_character, resolve_live_spec, resolve_ui_milestone_spec,
 };
+use super::live_attributes::update_confirmed_attributes;
 use super::live_routes::{
     LiveEquipRequest, LiveEquipResponse, LiveInitRequest, LiveSkillsRequest, LiveTreeRequest,
 };
@@ -65,7 +66,7 @@ fn load_optional_planned(dir: &Path) -> Option<BuildSpec> {
         .flatten()
 }
 
-fn finish_live_edit(
+pub(super) fn finish_live_edit(
     state: &AppState,
     live_guard: MutexGuard<'_, ()>,
     slug: &str,
@@ -82,7 +83,7 @@ fn finish_live_edit(
     compute_overview_sync(state, slug, compare_milestone)
 }
 
-fn load_live_edit_target(
+pub(super) fn load_live_edit_target(
     state: &AppState,
     slug: &str,
 ) -> Result<(String, CharacterProfile, PathBuf, MilestoneContext), ApiError> {
@@ -228,11 +229,23 @@ pub(crate) fn save_live_tree_sync(
         BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     ms_ctx.strip_milestone_env_config(&mut candidate_spec.config);
 
+    let dir = character_dir(&state.paths, &clean_slug)?;
+    let pending_retry = state.companion.pending_tree_resync_for(&clean_slug);
+    let planned = (body.toggle_node.is_some() || pending_retry.is_some())
+        .then(|| load_optional_planned(&dir))
+        .flatten();
+    let confirmed_toggle_node = body
+        .toggle_node
+        .as_ref()
+        .filter(|t| t.allocated && non_empty_trimmed(t.attribute.as_deref()).is_some())
+        .map(|t| t.node_id);
+    let full_tree_edit = body.toggle_node.is_none();
+    let removed_toggle = body.toggle_node.as_ref().is_some_and(|t| !t.allocated);
+
     if let Some(toggle) = body.toggle_node {
-        let dir = character_dir(&state.paths, &clean_slug)?;
         apply_live_tree_toggle(
             &mut candidate_spec,
-            load_optional_planned(&dir).as_ref(),
+            planned.as_ref(),
             &res.graph,
             LiveTreeToggleParams {
                 node_id: toggle.node_id,
@@ -246,6 +259,27 @@ pub(crate) fn save_live_tree_sync(
     } else {
         apply_tree_save_payload(&mut candidate_spec, body.tree)?;
     }
+
+    let (placed_retry_sids, retry_provisional) = if let Some(pending) = pending_retry {
+        let logged: Vec<LoggedAllocation> = pending
+            .passives
+            .iter()
+            .map(|p| LoggedAllocation {
+                string_id: p.string_id.clone(),
+                after_cursor: false,
+            })
+            .collect();
+        let outcome = apply_logged_passive_allocations(
+            &mut candidate_spec,
+            planned.as_ref(),
+            &res.graph,
+            &ms_ctx,
+            &logged,
+        );
+        (outcome.applied, outcome.provisional)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let (_, validation) = validate_tree_inferred(&res.graph, &candidate_spec, &ms_ctx, false);
     if !validation.legal {
@@ -261,6 +295,26 @@ pub(crate) fn save_live_tree_sync(
     }
 
     validate_live_xml_with_pob(state, &candidate_spec, &ms_ctx, "live passive tree")?;
+    if confirmed_toggle_node.is_some()
+        || !retry_provisional.is_empty()
+        || removed_toggle
+        || full_tree_edit
+    {
+        let add_ids: Vec<u32> = confirmed_toggle_node.into_iter().collect();
+        update_confirmed_attributes(
+            state,
+            &clean_slug,
+            &add_ids,
+            &retry_provisional,
+            &candidate_spec,
+            &res.graph,
+        )?;
+    }
+    if !placed_retry_sids.is_empty() {
+        state
+            .companion
+            .remove_placed_tree_resync_passives(&clean_slug, &placed_retry_sids);
+    }
     finish_live_edit(
         state,
         live_guard,

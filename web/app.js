@@ -30,8 +30,10 @@ import { wireCompanionWorkbench } from './panels/companion_bar.js';
 import { mountCopilotPanel } from './panels/copilot.js';
 import { mountExplorerPanel } from './panels/explorer.js';
 import { mountHeaderPanel, normalizeLayoutMode } from './panels/header.js';
+import { mountAttributePicksBanner } from './panels/live_attribute_picks.js';
 import { mountLiveDialogs } from './panels/live_dialogs.js';
 import { mountSpiritGapBanner } from './panels/live_spirit_gap.js';
+import { mountTreeResyncBanner } from './panels/live_tree_resync.js';
 import { mountSkillsGearPanel } from './panels/skills_gear.js';
 import { mountStatsPanel } from './panels/stats.js';
 import { createTreeProgressionController } from './panels/tree_progression.js';
@@ -290,6 +292,20 @@ export async function bootstrapApp() {
     onDisableGroup: (group_index) => liveActions.updateLiveSkills({ action: 'toggle_group', group_index, enabled: false }),
     onToast: showToast,
   });
+  const attrPicksBanner = mountAttributePicksBanner({
+    host: document.querySelector('[data-attr-picks-banner]'),
+    isOffline: api.isOffline,
+    onConfirm: (choices) => liveActions.confirmLiveAttributes(choices),
+    onFocusNode: (id) => treeCanvas.focusNode(id),
+    onToast: showToast,
+  });
+  const treeResyncBanner = mountTreeResyncBanner({
+    host: document.querySelector('[data-tree-resync-banner]'),
+    isOffline: api.isOffline,
+    onResync: () => liveActions.resyncLiveTree(),
+    onFocusNode: (id) => treeCanvas.focusNode(id),
+    onToast: showToast,
+  });
 
   setLayoutMode(appState.layoutMode, { persist: false });
   bindWorkbenchShortcuts({
@@ -330,6 +346,8 @@ export async function bootstrapApp() {
     treeProgression.update(appState.overview, appState.geometry, { renderPanel: appState.activeTab === 'progression', emit: false });
     treeCanvas.setData({ geometry: appState.geometry, overview: appState.overview, preserveCamera, progOverlay: treeProgression.getCanvasOverlay() });
     spiritGapBanner.render(appState.overview?.live_spirit_gap || null);
+    attrPicksBanner.render(appState.overview?.unconfirmed_attributes || []);
+    treeResyncBanner.render(appState.overview?.live_tree_out_of_sync || null);
     dirtyTabs.add('stats');
     if (appState.activeTab !== 'progression') dirtyTabs.add('progression');
     if (updateSkillsPanel) dirtyTabs.add('skills');

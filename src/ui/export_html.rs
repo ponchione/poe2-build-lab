@@ -53,6 +53,8 @@ const MODULE_ORDER: &[&str] = &[
     "panels/companion_hud_controls.js",
     "panels/companion_new_character.js",
     "panels/live_spirit_gap.js",
+    "panels/live_attribute_picks.js",
+    "panels/live_tree_resync.js",
     "panels/companion_view.js",
     "panels/companion_bar.js",
     "app_chrome.js",

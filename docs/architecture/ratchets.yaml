@@ -7,7 +7,7 @@ file_lines:
   src/buildspec/schema.rs: 748
   src/buildspec/xml.rs: 1354
   src/character/snapshot.rs: 767
-  src/character/store.rs: 813
+  src/character/store.rs: 762
   src/cli/optimize.rs: 802
   src/copilot/death_log.rs: 1103
   src/copilot/item_eval.rs: 1264

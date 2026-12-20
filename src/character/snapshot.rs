@@ -643,7 +643,7 @@ fn resolve_snapshot_input_text(opts: &SaveSnapshotOptions) -> Result<String> {
     }
 }
 
-fn load_snapshot_buildspec(
+pub(crate) fn load_snapshot_buildspec(
     input: &str,
     default_milestone: Option<&str>,
     paths: &WorkspacePaths,

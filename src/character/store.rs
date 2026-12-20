@@ -13,8 +13,9 @@ use crate::buildspec::{
 };
 use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::guardrails::has_sibling_milestone_override;
-use crate::synergy::radar::DEFAULT_LEAGUE;
 
+pub use super::profile::CharacterProfile;
+use super::profile::default_league;
 pub(crate) use super::validate::is_windows_reserved_device_name;
 use super::validate::{
     non_empty_trimmed, normalize_tags, playable_class_names_csv, validate_guardrail_profile,
@@ -28,43 +29,6 @@ pub const CHARACTER_SCHEMA_VERSION: u32 = 1;
 pub const ACTIVE_CHARACTER_ENV: &str = "POE2LAB_CHAR";
 pub const DEFAULT_ACTIVE_SPEC: &str = "spec.toml";
 pub const DEFAULT_GUARDRAIL_PROFILE: &str = "balanced";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CharacterProfile {
-    pub schema_version: u32,
-    pub slug: String,
-    pub display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub in_game_name: Option<String>,
-    pub class: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ascendancy: Option<String>,
-    #[serde(default = "default_league")]
-    pub league: String,
-    #[serde(default = "default_level_one")]
-    pub current_level: u8,
-    #[serde(default = "default_milestone_act1")]
-    pub current_milestone: String,
-    #[serde(default = "default_guardrail_profile")]
-    pub guardrail_profile: String,
-    #[serde(default = "default_active_spec")]
-    pub active_spec: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub quest_flags: BTreeMap<String, bool>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub quest_choices: BTreeMap<String, String>,
-    /// `Client.txt` timestamp of the last passive allocation applied to `live.toml`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub passive_log_cursor: Option<String>,
-    #[serde(default)]
-    pub archived: bool,
-    pub created_at: String,
-    pub updated_at: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterShowReport {
@@ -518,6 +482,7 @@ pub fn create_character(
         quest_flags: BTreeMap::new(),
         quest_choices: BTreeMap::new(),
         passive_log_cursor: None,
+        confirmed_attribute_nodes: Vec::new(),
         archived: false,
         created_at: now.clone(),
         updated_at: now,
@@ -795,19 +760,3 @@ pub fn show_character(
 }
 
 pub use super::jsonl::count_jsonl_records;
-
-fn default_league() -> String {
-    DEFAULT_LEAGUE.to_string()
-}
-fn default_level_one() -> u8 {
-    1
-}
-fn default_milestone_act1() -> String {
-    "act1".to_string()
-}
-fn default_guardrail_profile() -> String {
-    DEFAULT_GUARDRAIL_PROFILE.to_string()
-}
-fn default_active_spec() -> String {
-    DEFAULT_ACTIVE_SPEC.to_string()
-}

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::character::{LiveInitMode, LiveSkillAction};
 
 use super::api::{ApiError, AppState, OverviewResponse, TreeSaveRequest, run_blocking_json};
+use super::live_attributes::{confirm_live_attributes_sync, resync_live_tree_sync};
 use super::live_ops::{
     equip_live_item_sync, init_live_spec_sync, save_live_tree_sync, update_live_skills_sync,
 };
@@ -57,6 +58,27 @@ pub struct LiveTreeRequest {
     pub milestone: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LiveAttributeChoice {
+    pub node_id: u32,
+    pub attribute: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LiveAttributesRequest {
+    pub choices: Vec<LiveAttributeChoice>,
+    pub milestone: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LiveTreeResyncRequest {
+    pub code: Option<String>,
+    pub milestone: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct LiveSkillsRequest {
     #[serde(default)]
@@ -94,6 +116,28 @@ pub async fn post_live_tree(
 ) -> Result<Json<OverviewResponse>, ApiError> {
     run_blocking_json("live tree", move || {
         save_live_tree_sync(&state, &slug, body)
+    })
+    .await
+}
+
+pub async fn post_live_attributes(
+    State(state): State<Arc<AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<LiveAttributesRequest>,
+) -> Result<Json<OverviewResponse>, ApiError> {
+    run_blocking_json("live attributes", move || {
+        confirm_live_attributes_sync(&state, &slug, body)
+    })
+    .await
+}
+
+pub async fn post_live_tree_resync(
+    State(state): State<Arc<AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<LiveTreeResyncRequest>,
+) -> Result<Json<OverviewResponse>, ApiError> {
+    run_blocking_json("live tree resync", move || {
+        resync_live_tree_sync(&state, &slug, body)
     })
     .await
 }

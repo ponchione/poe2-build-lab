@@ -334,6 +334,7 @@ gems = [
                 quest_flags: BTreeMap::new(),
                 quest_choices: BTreeMap::new(),
                 passive_log_cursor: None,
+                confirmed_attribute_nodes: Vec::new(),
                 archived: false,
                 created_at: String::new(),
                 updated_at: String::new(),
@@ -351,6 +352,8 @@ gems = [
             loot_evals: Vec::new(),
             quest_tracker: Default::default(),
             live_spirit_gap: None,
+            unconfirmed_attributes: Vec::new(),
+            live_tree_out_of_sync: None,
         };
 
         let mut overviews = BTreeMap::new();

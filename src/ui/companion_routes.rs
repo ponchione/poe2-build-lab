@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -13,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
+use crate::buildspec::BuildSpec;
 use crate::character::validate::non_empty_trimmed;
 use crate::character::{SaveSnapshotOptions, SaveSnapshotReport, save_snapshot_with_supervisor};
 
@@ -20,6 +22,7 @@ use super::api::{
     ApiError, AppState, ensure_character_exists, lock_ready_supervisor, run_blocking_json,
 };
 use super::companion::{ClipboardMode, CompanionSseEvent, CompanionState, CompanionStatus};
+use super::live_attributes::replace_confirmed_attributes;
 use super::upstream::{UpstreamStatus, trigger_upstream_apply, trigger_upstream_check};
 
 /// Request payload for `POST /api/companion`.
@@ -214,12 +217,17 @@ pub async fn post_snapshot_clipboard(
             clipboard: false,
             note: body.note,
         };
-        let saved = {
+        let mut saved = {
             let mut sup = lock_ready_supervisor(&state)?;
             let _guard = state.builds_gate.begin_internal_write();
             save_snapshot_with_supervisor(&state.paths, &mut sup, &opts)
                 .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
         };
+        if let Ok(live) = BuildSpec::from_file(Path::new(&saved.live_spec_path)) {
+            saved.character =
+                replace_confirmed_attributes(&state, &clean_slug, &live, &state.resources().graph)?;
+        }
+        state.companion.clear_tree_resync_for(&clean_slug);
         state.companion.clear_pending_share_code();
         state.invalidate_character_caches(&clean_slug);
         state.companion.broadcast_json(

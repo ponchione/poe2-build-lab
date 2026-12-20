@@ -120,8 +120,15 @@ export function formatLiveUpdatedToast(payload) {
   }
   if (kind === 'passive') {
     const names = Array.isArray(payload.names) ? payload.names.filter(Boolean) : [];
-    return names.length ? `Allocated ${names.join(', ')} on live tree (Client.txt)` : 'Allocated live passives (Client.txt)';
+    if (names.length) return `Allocated ${names.join(', ')} on live tree (Client.txt)`;
+    if (payload.unconfirmed > 0) return 'Attribute passive needs confirmation';
+    return 'Allocated live passives (Client.txt)';
   }
+  if (kind === 'attributes') {
+    return `Confirmed ${payload.count ?? 0} attribute pick(s)`;
+  }
+  if (kind === 'tree_out_of_sync') return 'Live tree out of sync: see the banner';
+  if (kind === 'tree_resync') return 'Resynced live tree from PoB2 code';
   if (kind === 'quest') {
     const label = payload.label || payload.quest_id || 'Quest reward';
     return payload.stat ? `Recorded ${label} (${payload.stat}) from Client.txt` : `Recorded ${label} from Client.txt`;
@@ -244,6 +251,24 @@ export function createLiveActionsController({
       const overview = await api.saveLiveTree(appState.activeSlug, { milestone: appState.milestone, ...body });
       await commitLiveOverview(overview);
       showToast('Saved updated live passive tree to live.toml', 'good');
+    },
+    async confirmLiveAttributes(choices) {
+      if (!appState.activeSlug || api.isOffline) return;
+      hotReload.markLocalMutation();
+      const overview = await api.confirmLiveAttributes(appState.activeSlug, {
+        choices,
+        milestone: appState.milestone,
+      });
+      await commitLiveOverview(overview);
+      showToast(`Confirmed ${choices.length} attribute pick(s)`, 'good');
+    },
+    async resyncLiveTree(code = null) {
+      if (!appState.activeSlug || api.isOffline) return;
+      hotReload.markLocalMutation();
+      const body = code ? { code, milestone: appState.milestone } : { milestone: appState.milestone };
+      const overview = await api.resyncLiveTree(appState.activeSlug, body);
+      await commitLiveOverview(overview);
+      showToast('Resynced live tree from PoB2 code', 'good');
     },
     async inspectClipboardWithCache(body, { onCopilotDirty, onInsight } = {}) {
       if (!appState.activeSlug) return null;
