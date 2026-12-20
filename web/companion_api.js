@@ -26,7 +26,7 @@ export function createDefaultCompanionState() {
     hud_corner: 'top_right', hud_backend_available: false, poe2_display: null,
     client_txt_path: null, client_log_attached: false,
     current_zone: null, active_quest_zone: null,
-    pending_share_code: null, pending_death: null,
+    pending_share_code: null, pending_death: null, pending_new_character: null,
     last_auto_install: null, last_error: null, recent_insights: [],
     upstream: createDefaultUpstreamStatus(),
   };
@@ -101,7 +101,7 @@ export function hasCompanionAlert(status) {
   return Boolean(
     status.upstream?.update_available ||
       status.pending_share_code ||
-      status.pending_death ||
+      status.pending_death || status.pending_new_character ||
       status.last_error
   );
 }
@@ -323,6 +323,8 @@ export function createCompanionClient({
     async updateCompanion(body = {}) {
       return companionRequestJson('/api/companion', { method: 'POST', body });
     },
+
+    async trackNewCharacter(characterName) { return companionRequestJson('/api/companion/new-character', { method: 'POST', body: { character_name: characterName } }); },
 
     async testHud(body = {}) {
       return companionRequestJson('/api/companion/hud-test', { method: 'POST', body });

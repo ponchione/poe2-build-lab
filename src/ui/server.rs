@@ -29,6 +29,7 @@ use super::companion_clipboard::post_clipboard_inspect;
 use super::companion_death::patch_death_log;
 use super::companion_export::{get_death_screenshot, post_export_filter};
 use super::companion_hud::post_companion_hud_test;
+use super::companion_new_character::post_track_new_character;
 use super::companion_quests::post_character_quests;
 use super::companion_routes::{
     get_companion, get_events, get_upstream_status, post_companion, post_session_shutdown,
@@ -77,6 +78,7 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/events", get(get_events))
         .route("/companion", get(get_companion).post(post_companion))
         .route("/companion/hud-test", post(post_companion_hud_test))
+        .route("/companion/new-character", post(post_track_new_character))
         .route("/upstream/status", get(get_upstream_status))
         .route("/upstream/check", post(post_upstream_check))
         .route("/upstream/apply", post(post_upstream_apply))

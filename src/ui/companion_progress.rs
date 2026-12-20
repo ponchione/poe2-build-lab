@@ -13,6 +13,7 @@ use crate::guardrails::canonical_milestone_rank;
 
 use super::api::AppState;
 use super::companion_hud::build_level_up_hud_toast;
+use super::companion_new_character::offer_new_character;
 use super::companion_passives::apply_logged_allocations;
 
 fn broadcast_level_up(
@@ -66,8 +67,9 @@ pub(crate) fn active_profile_is_bound(
 
 /// Handle a `Client.txt` level-up. A profile already bound to the name follows the logged level
 /// and ascendancy. The active unbound profile binds the name only when the level is its own level
-/// or the next one, so another character never takes it over. Returns `true` when the line
-/// belongs to one of the user's profiles.
+/// or the next one, so another character never takes it over. A character no profile takes is
+/// offered for one-click tracking. Returns `true` when the line belongs to one of the user's
+/// profiles.
 pub fn handle_companion_level_up(
     state: &AppState,
     timestamp: String,
@@ -91,14 +93,7 @@ pub fn handle_companion_level_up(
         &character_name,
         Some(&class_name),
     ) else {
-        let message = format!(
-            "Client.txt character {character_name} ({class_name}, level {level}) matches no character profile; create one with `poe2lab char new <slug> --class <class> --activate`"
-        );
-        if active_profile_is_bound(active_slug.as_deref(), &chars) {
-            info!(target: "poe2lab::companion", character = %character_name, level, "ignored level-up of a character without a profile");
-        } else {
-            report_unmatched_character(state, message);
-        }
+        offer_new_character(state, &timestamp, &character_name, &class_name, level);
         return false;
     };
     let slug = profile.slug.clone();
@@ -114,6 +109,7 @@ pub fn handle_companion_level_up(
                 "Client.txt character {character_name} ({class_name}) is level {level}, but active profile '{slug}' is level {previous_level}, so it was not bound automatically; if it is this character, set its in-game name and level in the Build menu or run `poe2lab char update {slug} --in-game-name {character_name} --level {level}`"
             ),
         );
+        offer_new_character(state, &timestamp, &character_name, &class_name, level);
         return false;
     }
     let live_asc = detect_ascendancy_internal_id(&profile.class, &class_name);

@@ -7,6 +7,7 @@ pub mod companion_hud;
 mod companion_hud_events;
 mod companion_hud_format;
 mod companion_hud_level;
+mod companion_new_character;
 mod companion_passives;
 pub mod companion_progress;
 pub mod companion_quests;

@@ -12,12 +12,13 @@ import {
   bindCompanionOverlayFallbacks, buildCompanionBannersHtml, buildCompanionOverlayHtml,
   buildCompanionTriggerHtml, formatClipboardModeMeta,
 } from './companion_view.js';
+import { mountNewCharacterBanner } from './companion_new_character.js';
 import { createCompanionZoneCoordinator } from './companion_zone.js';
 import { formatClipboardInsightNotification } from './copilot_insights.js';
 
 export function mountCompanionControls({
   triggerHost, bannerHost, overlayHost, mode = 'live',
-  companionClient, getActiveSlug, onSnapshotSaved, onToast, onStopRequested,
+  companionClient, getActiveSlug, onSnapshotSaved, onToast, onStopRequested, onTrackNewCharacter,
 } = {}) {
   const isLive = mode === 'live';
   let status = createDefaultCompanionState(), connectionState = isLive ? 'connecting' : mode;
@@ -44,6 +45,10 @@ export function mountCompanionControls({
   const shutdownDialog = q('#companion-shutdown-dialog'), stoppedDialog = q('#companion-stopped-dialog');
   const toggleInputs = Array.from(overlayHost?.querySelectorAll('[data-comp-toggle]') || []);
   const hudControls = mountCompanionHudControls({ host: hudMount, isLive, companionClient, onStateChange: setState, onToast });
+  const newCharBanner = mountNewCharacterBanner({
+    host: bannerHost?.querySelector('[data-new-char-banner]'), onToast, onTrack: onTrackNewCharacter,
+    onDismiss: async () => { const next = await companionClient?.updateCompanion({ dismiss_pending_new_character: true }); if (next) setState(next); },
+  });
 
   applySwitchRoleFallback(toggleInputs);
 
@@ -225,6 +230,7 @@ export function mountCompanionControls({
     hudControls.update(status, { connectionState });
     renderUpstreamCard();
     renderShareBanner();
+    newCharBanner.render(isLive ? status.pending_new_character : null);
   }
 
   function setState(nextState) {
@@ -271,6 +277,15 @@ export function wireCompanionWorkbench({
     getActiveSlug: () => appState.activeSlug,
     onToast: showToast,
     onStopRequested: () => subscription?.close(),
+    onTrackNewCharacter: async (pending) => {
+      hotReload?.markLocalMutation?.();
+      const profile = await client.trackNewCharacter(pending.character_name);
+      invalidateOverviewCache(profile.slug);
+      appState.charactersResp = await api.listCharacters();
+      appState.activeSlug = profile.slug;
+      await loadActiveCharacter({ preserveCamera: false });
+      showToast(`Tracking ${pending.character_name} as profile ${profile.slug}`, 'good');
+    },
     onSnapshotSaved: async (slug) => {
       invalidateOverviewCache(slug);
       appState.charactersResp = await api.listCharacters();

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,8 @@ pub(super) struct CompanionInner {
     pub(super) active_quest_zone: Option<QuestZoneAlert>,
     pub(super) pending_share_code: Option<PendingShareCode>,
     pub(super) pending_death: Option<PendingDeath>,
+    pub(super) pending_new_character: Option<PendingNewCharacter>,
+    pub(super) dismissed_new_characters: HashSet<String>,
     pub(super) last_auto_install: Option<BuildAutoInstallEvent>,
     pub(super) last_auto_install_milestones: HashMap<String, String>,
     pub(super) last_error: Option<String>,
@@ -64,6 +66,24 @@ impl CompanionInner {
     pub(super) fn lookup_ign_class(&self, character_name: &str) -> Option<String> {
         let key = character_name.trim().to_ascii_lowercase();
         self.known_ign_classes.get(&key).cloned()
+    }
+
+    pub(super) fn offer_new_character(&mut self, offer: PendingNewCharacter) -> bool {
+        let key = offer.character_name.trim().to_ascii_lowercase();
+        if self.dismissed_new_characters.contains(&key)
+            || self.pending_new_character.as_ref() == Some(&offer)
+        {
+            return false;
+        }
+        self.pending_new_character = Some(offer);
+        true
+    }
+
+    pub(super) fn dismiss_pending_new_character(&mut self) {
+        if let Some(offer) = self.pending_new_character.take() {
+            self.dismissed_new_characters
+                .insert(offer.character_name.trim().to_ascii_lowercase());
+        }
     }
 
     pub(super) fn push_clipboard_insight(&mut self, insight: ClipboardInsight) {
@@ -147,6 +167,15 @@ pub struct PendingDeath {
     pub death_id: Option<String>,
 }
 
+/// Character leveling in `Client.txt` that no profile owns, offered for one-click tracking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingNewCharacter {
+    pub character_name: String,
+    pub class_name: String,
+    pub level: u8,
+    pub timestamp: String,
+}
+
 /// Result of an automatic `.build` export + WSL `BuildPlanner` install after tree save.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildAutoInstallEvent {
@@ -191,6 +220,8 @@ pub struct CompanionStatus {
     pub active_quest_zone: Option<QuestZoneAlert>,
     pub pending_share_code: Option<PendingShareCode>,
     pub pending_death: Option<PendingDeath>,
+    #[serde(default)]
+    pub pending_new_character: Option<PendingNewCharacter>,
     pub last_auto_install: Option<BuildAutoInstallEvent>,
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

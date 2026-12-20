@@ -2202,14 +2202,10 @@ fn audit_save_tree_sync_prunes_attributes_other_on_deallocate_and_reassign() {
 }
 
 #[test]
-fn companion_adopts_fresh_character_and_ignores_lower_level_stranger() {
+fn companion_adopts_fresh_character_and_offers_to_track_unknown_ones() {
     let (_tempdir, paths) = create_temp_workspace();
-    let state = AppState::initialize(
-        paths.clone(),
-        Duration::from_secs(30),
-        Duration::from_secs(30),
-    )
-    .expect("initialize UI AppState");
+    let srv = TestUiServer::start(paths.clone());
+    let state = Arc::clone(&srv.state);
     let new_witch = |slug: &str, level: u8| {
         create_character(
             &paths,
@@ -2295,6 +2291,76 @@ fn companion_adopts_fresh_character_and_ignores_lower_level_stranger() {
             .is_some_and(|m| m.contains("Newcomer") && m.contains("old-witch")),
         "an unmatched character must be surfaced, got {notice:?}"
     );
+    let offer = state.companion.status_snapshot().pending_new_character;
+    assert_eq!(
+        offer.as_ref().map(|o| (o.character_name.as_str(), o.level)),
+        Some(("Newcomer", 2))
+    );
+
+    let tracked = http_request(
+        srv.addr,
+        "POST",
+        "/api/companion/new-character",
+        Some(&json!({ "character_name": "newcomer" })),
+    );
+    assert_eq!(tracked.status, 201, "body={}", tracked.text());
+    let slug = tracked.json()["slug"].as_str().unwrap().to_string();
+    let profile = load_character(&paths, &slug).unwrap();
+    assert_eq!(
+        (
+            profile.in_game_name.as_deref(),
+            profile.class.as_str(),
+            profile.current_level
+        ),
+        (Some("Newcomer"), "Witch", 2)
+    );
+    let chars = http_request(srv.addr, "GET", "/api/characters", None).json();
+    assert_eq!(chars["active_slug"], slug.as_str());
+    assert!(
+        state
+            .companion
+            .status_snapshot()
+            .pending_new_character
+            .is_none()
+    );
+    level_up("Newcomer", 3);
+    assert_eq!(load_character(&paths, &slug).unwrap().current_level, 3);
+
+    handle_client_log_event(
+        &state,
+        ClientLogEvent::Connected {
+            timestamp: "2026/12/18 15:03:00".to_string(),
+            host: "wdc.login.pathofexile2.com".to_string(),
+        },
+    );
+    level_up("Alt", 7);
+    assert_eq!(
+        state
+            .companion
+            .status_snapshot()
+            .pending_new_character
+            .map(|o| o.character_name),
+        Some("Alt".to_string()),
+        "an unknown character must be offered even while the active profile is bound"
+    );
+    let dismissed = http_request(
+        srv.addr,
+        "POST",
+        "/api/companion",
+        Some(&json!({ "dismiss_pending_new_character": true })),
+    );
+    assert_eq!(dismissed.status, 200, "body={}", dismissed.text());
+    level_up("Alt", 8);
+    assert!(
+        state
+            .companion
+            .status_snapshot()
+            .pending_new_character
+            .is_none(),
+        "a dismissed name is not offered again"
+    );
+    drop(state);
+    srv.shutdown();
 }
 
 const STUB_LUAJIT_REV: &str = "2460b3ff93a1c955de3d62cfc825de7d68dc272e";

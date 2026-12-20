@@ -35,6 +35,7 @@ pub struct UpdateCompanionRequest {
     pub hud_corner: Option<String>,
     pub clear_pending_share_code: Option<bool>,
     pub clear_pending_death: Option<bool>,
+    pub dismiss_pending_new_character: Option<bool>,
 }
 
 /// Request payload for `POST /api/characters/{slug}/snapshot-clipboard`.

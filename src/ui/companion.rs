@@ -20,7 +20,7 @@ pub use super::companion_routes::{SnapshotClipboardRequest, UpdateCompanionReque
 use super::companion_types::CompanionInner;
 pub use super::companion_types::{
     BuildAutoInstallEvent, ClipboardMode, CompanionSseEvent, CompanionStatus, CompanionZone,
-    PendingDeath, PendingShareCode,
+    PendingDeath, PendingNewCharacter, PendingShareCode,
 };
 use super::hot_reload::generate_boot_id;
 use super::upstream::UpstreamManager;
@@ -216,6 +216,7 @@ impl CompanionState {
             active_quest_zone: guard.active_quest_zone.clone(),
             pending_share_code: guard.pending_share_code.clone(),
             pending_death: guard.pending_death.clone(),
+            pending_new_character: guard.pending_new_character.clone(),
             last_auto_install: guard.last_auto_install.clone(),
             last_error: guard.last_error.clone(),
             recent_insights: guard.recent_insights.clone(),
@@ -264,6 +265,9 @@ impl CompanionState {
             }
             if req.clear_pending_death == Some(true) {
                 guard.pending_death = None;
+            }
+            if req.dismiss_pending_new_character == Some(true) {
+                guard.dismiss_pending_new_character();
             }
         }
         let snap = self.status_snapshot();
