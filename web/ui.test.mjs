@@ -1851,7 +1851,8 @@ test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, pers
       rankCalls += 1;
       return {
         weapon_set: 1, milestone: 'act2', probes: [],
-        slots: [{ slot: 'Ring 1', base: 'Amethyst Ring', equipped: false, affixes: [{ rank: 1, lines: ['+39 to maximum Life'], dps_gain_pct: 0, ehp_gain_pct: 6.5, score: 6.5 }] }],
+        next_upgrades: [{ slot: 'Ring 1', base: 'Iron Ring', action: 'upgrade', lines: ['+39 to maximum Life'], replaces: [{ lines: ['+13 to maximum Life'], worth: 3.4 }], dps_gain_pct: 0, ehp_gain_pct: 4.2, score: 4.2 }],
+        slots: [{ slot: 'Ring 1', base: 'Amethyst Ring', equipped: true, open_prefixes: 1, open_suffixes: 2, affixes: [{ rank: 1, action: 'add', lines: ['+39 to maximum Life'], dps_gain_pct: 0, ehp_gain_pct: 6.5, score: 6.5 }] }],
       };
     },
   });
@@ -1862,7 +1863,7 @@ test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, pers
   livePanel.update(liveOverview);
   await settle();
   assert.equal(rankCalls, 1, 'an unchanged build is not re-ranked');
-  assert.ok(liveHost.innerHTML.includes('Rings') && liveHost.innerHTML.includes('+39 to maximum Life') && liveHost.innerHTML.includes('EHP +6.5%'));
+  assert.ok(liveHost.innerHTML.includes('Ring 1') && liveHost.innerHTML.includes('Next upgrades') && liveHost.innerHTML.includes('Upgrade') && liveHost.innerHTML.includes('replaces +13 to maximum Life') && liveHost.innerHTML.includes('+39 to maximum Life') && liveHost.innerHTML.includes('EHP +6.5%'));
   const spec = liveOverview.spec;
   livePanel.update({ ...liveOverview, spec: { ...spec, character: { ...spec.character, level: Number(spec.character.level) + 1 } } });
   await settle();

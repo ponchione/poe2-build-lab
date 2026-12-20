@@ -286,8 +286,10 @@ export function renderSupportReportHtml(
 
 const STAT_PRIORITY_SLOT_LABELS = {
   'Weapon 1': 'Main Hand', 'Weapon 2': 'Off Hand', 'Weapon 1 Swap': 'Main Hand', 'Weapon 2 Swap': 'Off Hand',
-  'Weapon 1 Set 3': 'Main Hand', 'Weapon 2 Set 3': 'Off Hand', 'Ring 1': 'Rings',
+  'Weapon 1 Set 3': 'Main Hand', 'Weapon 2 Set 3': 'Off Hand',
 };
+
+const STAT_PRIORITY_ACTION_LABELS = { add: 'Add', upgrade: 'Upgrade', swap: 'Swap' };
 
 function formatAffixGain(affix) {
   const parts = [];
@@ -296,13 +298,38 @@ function formatAffixGain(affix) {
   return parts.join(' · ');
 }
 
+function formatSlotSource(slot) {
+  if (slot.note === 'empty') return 'Empty';
+  if (slot.note === 'unique') return 'Unique';
+  if (slot.note === 'corrupted') return 'Corrupted';
+  if (slot.note) return slot.note;
+  if (!slot.equipped) return 'Empty · affixes any base rolls';
+  const p = slot.open_prefixes;
+  const s = slot.open_suffixes;
+  if (p == null || s == null) return slot.base || '';
+  if (p === 0 && s === 0) return `${slot.base} · full`;
+  return `${slot.base} · ${p} ${p === 1 ? 'prefix' : 'prefixes'}, ${s} ${s === 1 ? 'suffix' : 'suffixes'} open`;
+}
+
+function formatReplaces(replaces) {
+  if (!replaces?.length) return '';
+  return `replaces ${replaces.map((r) => (r.lines || []).join(' / ')).join(' or ')}`;
+}
+
+function renderAffixMetaHtml(affix) {
+  const action = STAT_PRIORITY_ACTION_LABELS[affix.action] || 'Add';
+  const replaces = formatReplaces(affix.replaces);
+  return `<div class="stat-priority-meta"><span class="badge badge-neutral">${escapeHtml(action)}</span>${replaces ? `<span class="muted">${escapeHtml(replaces)}</span>` : ''}</div>`;
+}
+
 function renderSlotPriorityHtml(slot) {
   const label = STAT_PRIORITY_SLOT_LABELS[slot.slot] || slot.slot;
-  const source = slot.note === 'empty' ? 'Empty' : slot.note || (slot.equipped ? slot.base : 'Empty · affixes any base rolls');
+  const source = formatSlotSource(slot);
+  const locked = slot.note === 'unique' || slot.note === 'corrupted';
   const affixes = (slot.affixes || []).slice(0, 5);
   const rows = affixes.length
-    ? affixes.map((a) => `<li><span class="stat-priority-line">${escapeHtml((a.lines || []).join(' / '))}</span><span class="mono tone-good">${escapeHtml(formatAffixGain(a))}</span></li>`).join('')
-    : `<li class="muted">${slot.note ? 'Equip an item to rank this slot' : 'No affix moves DPS or EHP here'}</li>`;
+    ? affixes.map((a) => `<li><span class="stat-priority-line">${escapeHtml((a.lines || []).join(' / '))}</span>${renderAffixMetaHtml(a)}<span class="mono tone-good">${escapeHtml(formatAffixGain(a))}</span></li>`).join('')
+    : `<li class="muted">${locked ? "Can't be modified. Compare a replacement with Test Item." : slot.note ? 'Equip an item to rank this slot' : 'No affix moves DPS or EHP here'}</li>`;
   return `<section class="stat-priority-slot" aria-label="${escapeHtml(label)} stat priority"><div class="stat-priority-head"><strong>${escapeHtml(label)}</strong><span class="muted">${escapeHtml(source || '')}</span></div><ol class="stat-priority-list">${rows}</ol></section>`;
 }
 
@@ -311,16 +338,27 @@ export function renderStatPriorityHtml(report, currentOverview, { loading = fals
     return loading ? `<div class="subcard muted" role="status">Ranking affixes for each slot with PoB2...</div>` : '';
   }
   const probes = report.probes || [];
+  const slots = report.slots || [];
+  const nextUpgrades = report.next_upgrades || [];
+  const emptySlots = slots.filter((s) => s.equipped === false && !s.note).map((s) => STAT_PRIORITY_SLOT_LABELS[s.slot] || s.slot);
+  const nextRows = nextUpgrades.length
+    ? nextUpgrades.map((u) => {
+        const label = STAT_PRIORITY_SLOT_LABELS[u.slot] || u.slot;
+        return `<li><span class="stat-priority-line"><strong>${escapeHtml(label)}</strong> ${escapeHtml((u.lines || []).join(' / '))}</span>${renderAffixMetaHtml(u)}<span class="mono tone-good">${escapeHtml(formatAffixGain(u))}</span></li>`;
+      }).join('')
+    : '<li class="muted">No single affix change gains 0.05% or more.</li>';
+  const nextSection = `<div class="stat-priority-next"><h4 class="subhead">Next upgrades</h4><ol class="stat-priority-list">${nextRows}</ol>${emptySlots.length ? `<p class="muted">Empty: ${escapeHtml(emptySlots.join(', '))}</p>` : ''}</div>`;
   const ms = report.milestone || currentOverview?.milestone || 'endgame';
   const level = currentOverview?.spec?.character?.level;
   return `
     <div class="subcard">
       <div class="card-header-row">
         <h3 class="subhead">Stat Priority (WS ${report.weapon_set} · ${escapeHtml(MILESTONE_LABELS[ms] || ms)})${loading ? ' <span class="badge badge-neutral">Updating</span>' : ''}</h3>
-        <span class="muted">Best roll each slot can get${level ? ` at Lv ${level}` : ''}, measured by PoB2. Movement speed and rarity aren't scored.</span>
+        <span class="muted">Best roll each slot can get${level ? ` at Lv ${level}` : ''}, measured by PoB2 against the item you wear. Movement speed, mana and rarity score 0, so check what a swap replaces.</span>
       </div>
       ${(currentOverview?.spec?.skills || []).some((g) => g.enabled !== false) ? '' : '<p class="muted">No skill on the live sheet yet, so slots are ranked by EHP only. Scan your gear or paste a PoB2 code to rank damage too.</p>'}
-      <div class="stat-priority-grid">${(report.slots || []).map(renderSlotPriorityHtml).join('')}</div>
+      ${nextSection}
+      <div class="stat-priority-grid">${slots.map(renderSlotPriorityHtml).join('')}</div>
       <details class="stat-priority-overall">
         <summary>Overall stat weights · Base DPS ${formatCompactNumber(report.baseline_full_dps)} · EHP ${formatCompactNumber(report.baseline_total_ehp)}</summary>
         <div class="table-wrap">

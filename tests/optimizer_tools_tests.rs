@@ -1458,6 +1458,136 @@ fn stat_priority_ranks_real_slot_affixes_on_equipped_items_and_empty_slots() {
 }
 
 #[test]
+fn stat_priority_measures_each_affix_against_the_equipped_item() {
+    let paths = common::workspace_paths();
+    common::ensure_default_index_db();
+    let keys = common::shared_keys();
+    let milestones = common::shared_milestones();
+    let mut sup = common::lock_supervisor();
+
+    let mut spec = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
+    spec.character.level = 20;
+    let helmet_raw = [
+        "Item Class: Helmets",
+        "Rarity: Rare",
+        "Test Crown",
+        "Shabby Hood",
+        "--------",
+        "Requires: Level 4",
+        "--------",
+        "Item Level: 20",
+        "--------",
+        "{ Prefix Modifier \"Hale\" (Tier: 10) \u{2014} Life }",
+        "+13(10-19) to maximum Life",
+        "{ Fractured Suffix Modifier \"of the Whelpling\" (Tier: 8) \u{2014} Elemental, Fire, Resistance }",
+        "+10(6-10)% to Fire Resistance",
+        "{ Suffix Modifier \"of the Seal\" (Tier: 8) \u{2014} Elemental, Cold, Resistance }",
+        "+8(6-10)% to Cold Resistance",
+        "{ Suffix Modifier \"of the Taskmaster\" (Tier: 2) \u{2014} Minion, Gem }",
+        "+1 to Level of all Minion Skills",
+    ]
+    .join("\n");
+    spec.items.retain(|it| it.slot.as_deref() != Some("Helmet"));
+    spec.items
+        .push(common::make_item("test-helm", Some("Helmet"), &helmet_raw));
+
+    let report = sensitivity_with_supervisor(
+        &paths,
+        &mut sup,
+        keys,
+        milestones,
+        ServiceInput {
+            source: "test".to_string(),
+            input_format: InputFormat::BuildSpecToml,
+            spec: &spec,
+        },
+        &SensitivityOptions::default(),
+    )
+    .expect("stat priority report");
+    let json = serde_json::to_value(&report).expect("serialize sensitivity report");
+    let slots = json["slots"].as_array().expect("slots array");
+    let helmet = slots
+        .iter()
+        .find(|s| s["slot"] == "Helmet")
+        .expect("helmet slot");
+
+    assert_eq!(helmet["equipped"].as_bool(), Some(true));
+    assert_eq!(
+        helmet["open_prefixes"].as_u64(),
+        Some(2),
+        "expected 2 open prefixes on Helmet, got {helmet}"
+    );
+    assert_eq!(
+        helmet["open_suffixes"].as_u64(),
+        Some(0),
+        "expected 0 open suffixes on Helmet, got {helmet}"
+    );
+
+    let affixes = helmet["affixes"].as_array().expect("helmet affixes");
+    let replaces_lines = |entry: &serde_json::Value| -> Vec<Vec<String>> {
+        entry["replaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                r["lines"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|l| l.as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .collect()
+    };
+
+    let life = affixes
+        .iter()
+        .find(|a| a["group"] == "IncreasedLife")
+        .expect("IncreasedLife entry on Helmet");
+    assert_eq!(life["action"].as_str(), Some("upgrade"), "life={life}");
+    assert_eq!(
+        replaces_lines(life),
+        vec![vec!["+13 to maximum Life".to_string()]]
+    );
+
+    let crit = affixes
+        .iter()
+        .find(|a| a["group"] == "CriticalStrikeChance")
+        .expect("CriticalStrikeChance entry on Helmet");
+    assert_eq!(crit["action"].as_str(), Some("swap"), "crit={crit}");
+    assert_eq!(
+        replaces_lines(crit),
+        vec![vec!["+1 to Level of all Minion Skills".to_string()]]
+    );
+
+    for entry in affixes {
+        assert_ne!(entry["group"].as_str(), Some("FireResistance"));
+        if entry["is_prefix"].as_bool() == Some(false) {
+            assert_ne!(entry["action"].as_str(), Some("add"), "entry={entry}");
+        } else {
+            assert_ne!(entry["action"].as_str(), Some("swap"), "entry={entry}");
+        }
+    }
+
+    assert!(
+        slots.iter().any(|s| s["slot"] == "Ring 2"),
+        "Ring 2 must be ranked"
+    );
+    let next_upgrades = json["next_upgrades"]
+        .as_array()
+        .expect("next_upgrades array");
+    assert!(next_upgrades.len() <= 5);
+    let mut seen_slots = BTreeSet::new();
+    for entry in next_upgrades {
+        let slot = entry["slot"].as_str().expect("next_upgrades slot");
+        assert!(seen_slots.insert(slot), "duplicate slot {slot}");
+    }
+    assert!(next_upgrades.windows(2).all(|w| {
+        w[0]["score"].as_f64().unwrap_or(0.0) >= w[1]["score"].as_f64().unwrap_or(0.0)
+    }));
+}
+
+#[test]
 fn sensitivity_report_is_exact_under_ingenuity_kalandras_touch_and_necromantic_talisman() {
     let graph = common::shared_graph();
     let keys = common::shared_keys();

@@ -9,6 +9,7 @@ use crate::guardrails::{MilestonesFile, OutputKeyRegistry};
 use crate::pob::PobSupervisor;
 
 use super::helpers::with_booted_supervisor;
+use super::item_affixes::next_upgrades;
 use super::sensitivity::{SensitivityOptions, run_sensitivity_report};
 use super::slot_priority::rank_slot_affixes;
 use super::supports::{SupportRankOptions, rank_supports};
@@ -94,12 +95,14 @@ pub fn sensitivity_with_supervisor(
     let report = run_sensitivity_report(sup, keys, milestones, input.spec, opts)?;
     let db = IndexDb::open_readonly(&default_db_path(paths))?;
     let slots = rank_slot_affixes(sup, &db, keys, milestones, input.spec, &report)?;
+    let next = next_upgrades(&slots);
     Ok(SensitivityServiceReport {
         input: input.source,
         input_format: input.input_format,
         upstream,
         worker,
         duration_ms: started.elapsed().as_millis() as u64,
+        next_upgrades: next,
         report,
         slots,
     })

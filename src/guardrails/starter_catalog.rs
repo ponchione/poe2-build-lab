@@ -26,6 +26,7 @@ pub(crate) struct DbBaseEntry {
 #[derive(Debug, Clone)]
 pub(crate) struct DbModEntry {
     pub(crate) id: String,
+    pub(crate) affix: Option<String>,
     pub(crate) is_prefix: bool,
     pub(crate) level: u32,
     pub(crate) weight_key: Vec<String>,
@@ -87,6 +88,8 @@ struct LeanBaseJson<'a> {
 struct LeanModJson<'a> {
     #[serde(default, borrow)]
     group: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    affix: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     mod_type: Option<Cow<'a, str>>,
     #[serde(default)]
@@ -281,6 +284,7 @@ fn load_full_coverage_item_mods_from_db(db: &IndexDb) -> Result<HashMap<String, 
 
         out.entry(group.into_owned()).or_default().push(DbModEntry {
             id,
+            affix: val.affix.map(Cow::into_owned),
             is_prefix,
             level,
             weight_key,

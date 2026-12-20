@@ -4394,6 +4394,10 @@
     & li > span { display: block; }
   }
 
+  .stat-priority-next { margin-block-end: 10px; }
+
+  .stat-priority-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-block: 2px; }
+
   .stat-priority-line { color: var(--text-primary); }
 
   .stat-priority-overall {

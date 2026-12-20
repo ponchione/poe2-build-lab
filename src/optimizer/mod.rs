@@ -25,6 +25,8 @@ mod greedy_report;
 mod greedy_search;
 mod greedy_support;
 mod helpers;
+mod item_affixes;
+mod item_affixes_match;
 mod objective;
 pub(crate) mod output_proj;
 mod pipeline;
@@ -81,7 +83,9 @@ pub use services::{
     run_sensitivity_service, run_supports_service, sensitivity_with_supervisor,
     supports_with_supervisor,
 };
-pub use slot_priority::{SlotAffixPriority, SlotStatPriority};
+pub use slot_priority::{
+    AffixAction, NextUpgrade, ReplacedAffix, SlotAffixPriority, SlotStatPriority,
+};
 pub use solve::{run_solve_tree, solve_tree_with_supervisor};
 pub use supports::{
     CompatibleSupportsScan, SupportCandidate, SupportEvaluation, SupportRankMetric,

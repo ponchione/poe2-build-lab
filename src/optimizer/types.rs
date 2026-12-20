@@ -22,7 +22,7 @@ use super::greedy::ObjectiveMetrics;
 use super::greedy_report::GreedyFillResult;
 use super::provenance::PickProvenance;
 use super::sensitivity::SensitivityReport;
-use super::slot_priority::SlotStatPriority;
+use super::slot_priority::{NextUpgrade, SlotStatPriority};
 use super::supports::SupportRankReport;
 
 /// Shared read-only graph, milestone, guardrail profile, and output-key registry for
@@ -387,6 +387,9 @@ pub struct SensitivityServiceReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<HelloFrame>,
     pub duration_ms: u64,
+    /// Top single-affix change per equipped, unlocked slot, ordered by score.
+    #[serde(default)]
+    pub next_upgrades: Vec<NextUpgrade>,
     #[serde(flatten)]
     pub report: SensitivityReport,
     /// Per-slot affixes to chase, ranked by PoB2 on the build's own items.
