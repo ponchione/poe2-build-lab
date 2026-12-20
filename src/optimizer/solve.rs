@@ -14,6 +14,7 @@ use super::helpers::{
 };
 use super::provenance::RunTool;
 use super::provenance_build::{ProvenanceInputs, build_pick_provenance, provenance_run};
+use super::run_status::{description_with_status, run_status_line};
 use super::stages::{TreeStagesConfig, TreeStagesOutcome, run_tree_pipeline_stages};
 use super::types::{SolveTreeOptions, SolveTreeReport};
 
@@ -28,7 +29,7 @@ pub fn solve_tree_with_supervisor(
     opts: &SolveTreeOptions,
 ) -> Result<SolveTreeReport> {
     let cfg = TreeStagesConfig::from_solve_options(opts);
-    let completed = match run_tree_pipeline_stages(sup, res, base_spec, &cfg)? {
+    let mut completed = match run_tree_pipeline_stages(sup, res, base_spec, &cfg)? {
         TreeStagesOutcome::Aborted(aborted) => {
             let aborted = *aborted;
             return Ok(SolveTreeReport {
@@ -86,6 +87,10 @@ pub fn solve_tree_with_supervisor(
         .context("final Tier C verification failed for solved tree")?;
 
     let run = provenance_run(RunTool::SolveTree, &source, &completed.header, &cfg, false);
+    completed.spec.meta.description = Some(description_with_status(
+        completed.spec.meta.description.as_deref(),
+        &run_status_line(&run),
+    ));
     let provenance = build_pick_provenance(ProvenanceInputs {
         graph: res.graph,
         run,

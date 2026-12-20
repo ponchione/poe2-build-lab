@@ -17,6 +17,7 @@ use super::helpers::{
 };
 use super::provenance::{AnointPick, RunAudit, RunTool};
 use super::provenance_build::{ProvenanceInputs, build_pick_provenance, provenance_run};
+use super::run_status::{description_with_status, run_status_line};
 use super::stages::{TreeStagesConfig, TreeStagesOutcome, run_tree_pipeline_stages};
 use super::types::{OptimizeOptions, OptimizeReport};
 
@@ -174,6 +175,10 @@ pub fn optimize_spec_with_supervisor(
     run.audit = Some(RunAudit::from_final(&audit_outcome));
     run.anoint = applied_anoint;
     current_spec = audit_outcome.spec;
+    current_spec.meta.description = Some(description_with_status(
+        current_spec.meta.description.as_deref(),
+        &run_status_line(&run),
+    ));
     let tree_legality = audit_outcome.final_audit.tree_legality.clone();
 
     let provenance = build_pick_provenance(ProvenanceInputs {

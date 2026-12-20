@@ -996,3 +996,66 @@ fn test_optimize_records_pick_provenance_and_flags_later_edits() {
     assert_eq!(req_view.why, "Required by the plan (tree.required)");
     assert!(req_view.tree_changed);
 }
+
+#[test]
+fn test_optimize_out_description_states_failed_run_and_replaces_old_status() {
+    let paths = common::workspace_paths();
+    let db = common::open_db();
+    let res = shared_audit_resources(&paths, &db);
+    let mut base = clean_act6_warrior_required_only_spec();
+    base.objective.clear_dps_floor = 1e9;
+    base.meta.description = Some(
+        "poe2lab optimize (act6 balanced, seed 1): PASS. FullDPS 1, TotalEHP 1, 46/85 points.\nWarrior mace and shield test plan"
+            .to_string(),
+    );
+    let mut sup = common::lock_supervisor();
+    let dir = tempdir().expect("tempdir");
+    let plan_path = dir.path().join("plan.toml");
+
+    let opts = OptimizeOptions {
+        seed: 20261212,
+        max_bundle_cost: 6,
+        max_candidates_per_step: Some(36),
+        max_main_points: Some(46),
+        anoint_options: AnointOptions {
+            top_n: 5,
+            verify_top_with_tier_c: true,
+            ..Default::default()
+        },
+        out_spec_path: Some(plan_path.clone()),
+        ..Default::default()
+    };
+
+    let report = optimize_spec_with_supervisor(
+        &mut sup,
+        res,
+        "m5-act6-warrior.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &base,
+        &opts,
+    )
+    .expect("optimize run");
+
+    assert!(!report.passed && report.audit_passed);
+
+    let written = BuildSpec::from_file(&plan_path).expect("load written plan.toml");
+    let desc = written
+        .meta
+        .description
+        .as_deref()
+        .expect("written description present");
+    let lines: Vec<&str> = desc.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2 lines, got: {desc:?}");
+    assert!(
+        lines[0].starts_with("poe2lab optimize (act6 balanced, seed 20261212): FAIL, clear DPS ")
+            && lines[0].contains("below floor 1000000000"),
+        "unexpected status line: {:?}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "Warrior mace and shield test plan");
+    assert!(
+        !desc.contains("PASS"),
+        "unexpected PASS in description: {desc:?}"
+    );
+    assert_eq!(report.spec.meta.description, written.meta.description);
+}

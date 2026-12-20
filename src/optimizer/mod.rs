@@ -34,6 +34,7 @@ mod provenance;
 mod provenance_build;
 mod provenance_read;
 mod provenance_why;
+mod run_status;
 mod services;
 mod slot_priority;
 mod solve;
