@@ -1164,7 +1164,7 @@ end
 
 local function snapshot_node_ws_conditions(node, alloc_mode)
 	if not node_has_ws_conditions(node) then
-		return alloc_mode ~= 0 and false or nil
+		if alloc_mode ~= 0 then return false else return nil end
 	end
 	local snap, mod_list = {}, node.modList
 	for i = 1, #mod_list do

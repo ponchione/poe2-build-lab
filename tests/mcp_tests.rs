@@ -1643,6 +1643,49 @@ fn mcp_what_if_cascades_removals_and_flags_requirement_breaks() {
 }
 
 #[test]
+fn mcp_what_if_weapon_set_move_leaves_loaded_build_unchanged() {
+    ensure_default_index_db();
+    let mut client = StdioMcpClient::spawn();
+    client.initialize("2025-06-18");
+
+    let shadow = fixture_str("regress/shadow_infiltrator_endgame.toml");
+    let baseline = client.call_tool_json(
+        "what_if",
+        json!({
+            "spec": shadow,
+            "patches": [
+                { "remove": [62984] },
+                { "remove": [49220] }
+            ]
+        }),
+    );
+    let moved = client.call_tool_json(
+        "what_if",
+        json!({
+            "spec": shadow,
+            "patches": [
+                { "add": [{ "id": 62984, "weapon_set": 2 }] },
+                { "remove": [49220] }
+            ]
+        }),
+    );
+    assert_eq!(moved["patches"][1], baseline["patches"][1]);
+
+    let after = client.call_tool_json(
+        "what_if",
+        json!({
+            "spec": shadow,
+            "patches": [{ "remove": [62984] }]
+        }),
+    );
+    assert_eq!(after["base"], baseline["base"]);
+    assert_eq!(after["patches"][0], baseline["patches"][0]);
+
+    let status = client.close_and_wait();
+    assert!(status.success());
+}
+
+#[test]
 fn mcp_eval_and_audit_default_to_headline() {
     ensure_default_index_db();
     let mut client = StdioMcpClient::spawn();
