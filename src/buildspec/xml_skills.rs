@@ -5,7 +5,10 @@ use quick_xml::events::BytesStart;
 
 use super::BuildSpecError;
 use super::schema::{GemSpec, SkillGroup};
-use super::xml_attrs::{ParsedItemXml, ParsedSpecXml, for_each_attr};
+use super::xml_attrs::{
+    ParsedItemXml, ParsedSpecXml, for_each_attr, parse_attr_pair, parse_u32_pair,
+    parse_u32_str_pair,
+};
 
 pub(crate) fn parse_skill_attrs(
     e: &BytesStart<'_>,
@@ -146,14 +149,14 @@ pub(crate) fn apply_stat_set_attrs(
     reader: &Reader<&[u8]>,
     out: &mut BTreeMap<String, u32>,
 ) -> Result<(), BuildSpecError> {
-    let mut ge = None;
-    let mut idx = None;
-    for_each_attr(e, reader, |k, v| match k {
-        "grantedEffect" if !v.is_empty() => ge = Some(v.into_owned()),
-        "index" => idx = v.parse::<u32>().ok(),
-        _ => {}
-    })?;
-    if let (Some(g), Some(i)) = (ge, idx) {
+    if let Some((g, i)) = parse_attr_pair(
+        e,
+        reader,
+        "grantedEffect",
+        |v| (!v.is_empty()).then(|| v.into_owned()),
+        "index",
+        |v| v.parse::<u32>().ok(),
+    )? {
         out.insert(g, i);
     }
     Ok(())
@@ -165,14 +168,7 @@ pub(crate) fn apply_minion_skill_map_attrs(
     granted_effect: &str,
     out: &mut BTreeMap<String, BTreeMap<u32, u32>>,
 ) -> Result<(), BuildSpecError> {
-    let mut skill_idx = None;
-    let mut stat_idx = None;
-    for_each_attr(e, reader, |k, v| match k {
-        "skillIndex" => skill_idx = v.parse::<u32>().ok(),
-        "statSetIndex" => stat_idx = v.parse::<u32>().ok(),
-        _ => {}
-    })?;
-    if let (Some(sk), Some(st)) = (skill_idx, stat_idx) {
+    if let Some((sk, st)) = parse_u32_pair(e, reader, "skillIndex", "statSetIndex")? {
         out.entry(granted_effect.to_string())
             .or_default()
             .insert(sk, st);
@@ -185,14 +181,7 @@ pub(crate) fn apply_attribute_other_attrs(
     reader: &Reader<&[u8]>,
     spec: &mut ParsedSpecXml,
 ) -> Result<(), BuildSpecError> {
-    let mut node_id = None;
-    let mut dn = None;
-    for_each_attr(e, reader, |k, v| match k {
-        "id" => node_id = v.parse::<u32>().ok(),
-        "dn" if !v.is_empty() => dn = Some(v.into_owned()),
-        _ => {}
-    })?;
-    if let (Some(n), Some(name)) = (node_id, dn) {
+    if let Some((n, name)) = parse_u32_str_pair(e, reader, "id", "dn")? {
         spec.other_attrs.insert(n, name);
     }
     Ok(())
@@ -203,14 +192,7 @@ pub(crate) fn apply_item_mod_range_attrs(
     reader: &Reader<&[u8]>,
     item: &mut ParsedItemXml,
 ) -> Result<(), BuildSpecError> {
-    let mut mod_id = None;
-    let mut range = None;
-    for_each_attr(e, reader, |k, v| match k {
-        "id" => mod_id = v.parse::<u32>().ok(),
-        "range" if !v.is_empty() => range = Some(v.into_owned()),
-        _ => {}
-    })?;
-    if let (Some(id), Some(r)) = (mod_id, range) {
+    if let Some((id, r)) = parse_u32_str_pair(e, reader, "id", "range")? {
         item.mod_ranges.insert(id, r);
     }
     Ok(())

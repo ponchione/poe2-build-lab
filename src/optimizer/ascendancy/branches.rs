@@ -2,12 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::tree::{AscendancyTreeInfo, PassiveGraph, PassiveNode};
 
-use super::ascendancy_point_cost;
-
 pub(super) fn is_duelist_weapon_mastery(graph: &PassiveGraph, nid: u32) -> bool {
-    graph.node(nid).is_some_and(|n| {
-        n.ascendancy_id.as_deref() == Some("Duelist1") && n.name.starts_with("Weapon Mastery:")
-    })
+    graph
+        .node(nid)
+        .is_some_and(PassiveNode::is_duelist_weapon_mastery)
 }
 
 pub(super) fn max_duelist_weapon_masteries(graph: &PassiveGraph, nodes: &BTreeSet<u32>) -> usize {
@@ -134,7 +132,7 @@ pub(super) fn enumerate_next_ascendancy_branches_impl(
             continue;
         }
         path.sort_unstable();
-        if ascendancy_point_cost(graph, &path) > remaining {
+        if graph.paid_ascendancy_node_count(path.iter().copied()) > remaining {
             continue;
         }
 

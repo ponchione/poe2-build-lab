@@ -4,13 +4,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::buildspec::{BuildSpec, buildspec_to_xml};
 use crate::config::WorkspacePaths;
-use crate::db::IndexDb;
 use crate::eval::InputFormat;
-use crate::guardrails::{
-    GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
-};
+use crate::guardrails::AuditResources;
 use crate::pob::PobSupervisor;
-use crate::tree::{PassiveGraph, validate_tree_inferred};
+use crate::tree::validate_tree_inferred;
 
 use super::helpers::{
     OptimizerWorkspace, validate_exploration_noise, with_booted_supervisor,
@@ -21,34 +18,16 @@ use super::types::{SolveTreeOptions, SolveTreeReport};
 
 /// Runs the tree-solver pipeline (Ascendancy -> Steiner backbone -> Greedy fill -> Attributes
 /// -> optional Weapon-Set Split) using an existing [`PobSupervisor`].
-#[allow(clippy::too_many_arguments)]
 pub fn solve_tree_with_supervisor(
-    paths: &WorkspacePaths,
     sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    db: &IndexDb,
-    keys: &OutputKeyRegistry,
-    milestones: &MilestonesFile,
-    guardrails: &GuardrailsFile,
-    starter_profiles: &StarterGearProfileFile,
+    res: AuditResources<'_>,
     source: String,
     input_format: InputFormat,
     base_spec: &BuildSpec,
     opts: &SolveTreeOptions,
 ) -> Result<SolveTreeReport> {
     let cfg = TreeStagesConfig::from_solve_options(opts);
-    let completed = match run_tree_pipeline_stages(
-        paths,
-        sup,
-        graph,
-        db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
-        base_spec,
-        &cfg,
-    )? {
+    let completed = match run_tree_pipeline_stages(sup, res, base_spec, &cfg)? {
         TreeStagesOutcome::Aborted(aborted) => {
             let aborted = *aborted;
             return Ok(SolveTreeReport {
@@ -77,11 +56,16 @@ pub fn solve_tree_with_supervisor(
         TreeStagesOutcome::Completed(c) => *c,
     };
 
-    let milestone_ctx = milestones
+    let milestone_ctx = res
+        .milestones
         .get(&completed.header.effective_milestone)?
         .to_milestone_context();
-    let (_, tree_legality) =
-        validate_tree_inferred(graph, &completed.spec, &milestone_ctx, opts.strict_ws_pool);
+    let (_, tree_legality) = validate_tree_inferred(
+        res.graph,
+        &completed.spec,
+        &milestone_ctx,
+        opts.strict_ws_pool,
+    );
     if !tree_legality.legal {
         let codes: Vec<&str> = tree_legality
             .violations
@@ -144,15 +128,9 @@ pub fn run_solve_tree(
         || OptimizerWorkspace::load(paths, input, opts.milestone.as_deref()),
         |sup, ws| {
             solve_tree_with_supervisor(
-                paths,
                 sup,
-                &ws.graph,
-                &ws.db,
-                &ws.keys,
-                &ws.milestones,
-                &ws.guardrails,
-                &ws.starter_profiles,
-                ws.source,
+                ws.audit_resources(paths),
+                ws.source.clone(),
                 ws.input_format,
                 &ws.spec,
                 opts,

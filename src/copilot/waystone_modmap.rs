@@ -49,6 +49,19 @@ impl ModMapCatalog {
         let mut current_affix: Option<String> = None;
         let mut current_templates: Vec<String> = Vec::new();
 
+        let flush = |entries: &mut Vec<ModMapEntry>,
+                     affix: &mut Option<String>,
+                     templates: &mut Vec<String>| {
+            if let Some(name) = affix.take()
+                && !templates.is_empty()
+            {
+                entries.push(ModMapEntry {
+                    affix_name: name,
+                    tooltip_templates: std::mem::take(templates),
+                });
+            }
+        };
+
         for raw_line in lua.lines() {
             let trimmed = raw_line.trim();
             if !in_affix_data {
@@ -58,35 +71,20 @@ impl ModMapCatalog {
                 continue;
             }
             if trimmed == "}," && raw_line.starts_with("\t}") {
-                if let Some(name) = current_affix.take()
-                    && !current_templates.is_empty()
-                {
-                    entries.push(ModMapEntry {
-                        affix_name: name,
-                        tooltip_templates: std::mem::take(&mut current_templates),
-                    });
-                }
+                flush(&mut entries, &mut current_affix, &mut current_templates);
                 break;
             }
             if raw_line.starts_with("\t\t[\"")
                 && let Some(end_quote) = raw_line[4..].find("\"]")
             {
-                if let Some(name) = current_affix.take()
-                    && !current_templates.is_empty()
-                {
-                    entries.push(ModMapEntry {
-                        affix_name: name,
-                        tooltip_templates: std::mem::take(&mut current_templates),
-                    });
-                }
-                let affix_name = raw_line[4..4 + end_quote].to_string();
-                let comment_hint = raw_line
+                flush(&mut entries, &mut current_affix, &mut current_templates);
+                current_affix = Some(raw_line[4..4 + end_quote].to_string());
+                current_templates.clear();
+                if let Some(hint) = raw_line
                     .split_once("-- ")
                     .map(|(_, c)| c.trim().to_string())
-                    .filter(|c| !c.is_empty());
-                current_affix = Some(affix_name);
-                current_templates.clear();
-                if let Some(hint) = comment_hint {
+                    .filter(|c| !c.is_empty())
+                {
                     current_templates.push(hint);
                 }
                 continue;
@@ -97,27 +95,14 @@ impl ModMapCatalog {
                 && let Some(brace_end) = trimmed.rfind('}')
                 && brace_end > brace_start
             {
-                let inner = &trimmed[brace_start + 1..brace_end];
-                for quoted in extract_lua_quoted_strings(inner) {
-                    current_templates.push(quoted);
-                }
+                current_templates.extend(extract_lua_quoted_strings(
+                    &trimmed[brace_start + 1..brace_end],
+                ));
             }
         }
 
-        if let Some(name) = current_affix
-            && !current_templates.is_empty()
-        {
-            entries.push(ModMapEntry {
-                affix_name: name,
-                tooltip_templates: current_templates,
-            });
-        }
-
+        flush(&mut entries, &mut current_affix, &mut current_templates);
         Self { entries }
-    }
-
-    pub fn entries(&self) -> &[ModMapEntry] {
-        &self.entries
     }
 
     /// Match a normalized Waystone modifier line against loaded `ModMap.lua` affix templates.

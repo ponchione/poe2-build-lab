@@ -1,20 +1,12 @@
+import { ZONE_TAG_BADGES } from '../companion_api.js';
 import { MILESTONE_LABELS } from '../milestones.js';
 import { formatQuestZoneToast } from './copilot_quests.js';
-
-export const LIVE_ZONE_TAG_LABELS = Object.freeze({
-  pinnacle: 'Pinnacle',
-  trial_sekhemas: 'Sekhemas',
-  trial_chaos: 'Chaos',
-  conqueror: 'Conqueror',
-  map: 'Map',
-  hideout: 'Hideout',
-});
 
 export function formatLiveZonePill(zone) {
   if (!zone) return null;
   const label = String(zone.area_name || zone.area_id || '').trim();
   if (!label) return null;
-  const tag = LIVE_ZONE_TAG_LABELS[String(zone.zone_tag || '').toLowerCase()] || '';
+  const tag = ZONE_TAG_BADGES[String(zone.zone_tag || '').toLowerCase()] || '';
   const levelPart = zone.area_level != null && Number(zone.area_level) > 0 ? `Lv ${zone.area_level}` : '';
   const parts = [label];
   if (levelPart) parts.push(levelPart);

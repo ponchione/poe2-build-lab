@@ -2,14 +2,11 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use poe2lab::db::{
     CoverageOverallStatus, ENTITY_FLAG_ASCENDANCY_START, IndexDb, SCHEMA_INDEXES_SQL,
-    SCHEMA_TABLES_SQL, SCHEMA_VERSION, default_db_path, summarize_coverage,
+    SCHEMA_TABLES_SQL, SCHEMA_VERSION, summarize_coverage,
 };
-use poe2lab::ingest::{IngestOptions, run_ingest};
 use poe2lab::synergy::radar::{
     DEFAULT_LEAGUE, ExchangeOverviewPayload, RadarOptions, RadarReport, RadarStatus,
     parse_exchange_overviews, run_radar,
@@ -18,47 +15,11 @@ use poe2lab::synergy::{
     SynergyEntity, SynergyOptions, SynergyReport, SynergyRole, query_synergies,
     saved_mechanic_queries,
 };
-use tempfile::{TempDir, tempdir};
-
-struct TestDbHandle {
-    _temp_dir: Option<TempDir>,
-    db_path: PathBuf,
-}
-
-static TEST_DB: OnceLock<TestDbHandle> = OnceLock::new();
-
-fn ensure_index_db_path() -> &'static Path {
-    TEST_DB
-        .get_or_init(|| {
-            let paths = common::workspace_paths();
-            let existing = default_db_path(&paths);
-            if existing.exists() {
-                return TestDbHandle {
-                    _temp_dir: None,
-                    db_path: existing,
-                };
-            }
-            let dir = tempdir().expect("create temp dir for synergy test db");
-            let db_path = dir.path().join("poe2_synergy_test.db");
-            run_ingest(
-                &paths,
-                &IngestOptions {
-                    db_path: Some(db_path.clone()),
-                    overlay_path: None,
-                },
-            )
-            .expect("ingest poe2.db for synergy tests");
-            TestDbHandle {
-                _temp_dir: Some(dir),
-                db_path,
-            }
-        })
-        .db_path
-        .as_path()
-}
+use tempfile::tempdir;
 
 fn open_db() -> IndexDb {
-    IndexDb::open_readonly(ensure_index_db_path()).expect("open poe2.db readonly")
+    common::ensure_default_index_db();
+    common::open_db()
 }
 
 /// Verifies that `entity` resolves cleanly in `data/poe2.db` with exact `(kind, id, scope)`,
@@ -279,15 +240,10 @@ fn assert_report_invariants(db: &IndexDb, context: &str, report: &SynergyReport)
     }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Exhaustive index-resolution & full-coverage invariants across all queries
-// ---------------------------------------------------------------------------
-
 #[test]
 fn synergy_all_saved_queries_resolve_every_entity_and_enforce_coverage() {
     let db = open_db();
 
-    // Multi-mechanic default overview (strictly full coverage).
     let overview_full = query_synergies(
         &db,
         &SynergyOptions {
@@ -308,7 +264,6 @@ fn synergy_all_saved_queries_resolve_every_entity_and_enforce_coverage() {
         "default mode must transparently report filtered unverified entities"
     );
 
-    // Multi-mechanic overview with `--include-unverified`.
     let overview_all = query_synergies(
         &db,
         &SynergyOptions {
@@ -321,7 +276,6 @@ fn synergy_all_saved_queries_resolve_every_entity_and_enforce_coverage() {
     assert_report_invariants(&db, "overview(unverified)", &overview_all);
     assert!(!overview_all.pairs.is_empty());
 
-    // Exhaustively test every single saved mechanic query under both coverage modes.
     for saved in saved_mechanic_queries() {
         let rep_full = query_synergies(
             &db,
@@ -348,7 +302,6 @@ fn synergy_all_saved_queries_resolve_every_entity_and_enforce_coverage() {
         assert_report_invariants(&db, &format!("saved:{}(all)", saved.id), &rep_all);
     }
 
-    // Free-form custom mechanic terms (outside the saved table) must also resolve cleanly.
     for custom in ["grenade", "lightning", "life flask", "chill"] {
         let rep = query_synergies(
             &db,
@@ -385,16 +338,10 @@ fn synergy_all_saved_queries_resolve_every_entity_and_enforce_coverage() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 2. Coverage filter behavior & real PoE 2 v1.0 synergy ground-truth checks
-// ---------------------------------------------------------------------------
-
 #[test]
 fn synergy_coverage_filtering_surfaces_unverified_transparently() {
     let db = open_db();
 
-    // Shadow 1.0 Stealth/Ambush mechanics currently have low PoB2 coverage (§2.5), making them
-    // an ideal ground-truth verification of default coverage filtering vs `--include-unverified`.
     let stealth_default = query_synergies(
         &db,
         &SynergyOptions {
@@ -438,7 +385,6 @@ fn synergy_coverage_filtering_surfaces_unverified_transparently() {
 fn synergy_real_poe2_mechanics_and_determinism() {
     let db = open_db();
 
-    // Armour Break: genuine verified enablers & payoffs from PoE 2 1.0.
     let ab1 = query_synergies(
         &db,
         &SynergyOptions {
@@ -485,8 +431,6 @@ fn synergy_real_poe2_mechanics_and_determinism() {
             .collect::<Vec<_>>()
     );
 
-    // Freeze: self-mitigation passives like Chillproof must NOT appear, and The Three Dragons
-    // should show its Lightning-to-Freeze enabler line rather than its "instead of Freeze" Cold line.
     let freeze = query_synergies(
         &db,
         &SynergyOptions {
@@ -519,7 +463,6 @@ fn synergy_real_poe2_mechanics_and_determinism() {
         td_pair.enabler.matched_lines
     );
 
-    // Bleed: genuine verified pairs (e.g. Rake/Bone Blast/Edyrn's Tusks with Admixture/Bloodlust/Crimson Assault).
     let bleed = query_synergies(
         &db,
         &SynergyOptions {
@@ -544,13 +487,9 @@ fn synergy_real_poe2_mechanics_and_determinism() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 3. CLI `--json` parity for `poe2lab synergy`
-// ---------------------------------------------------------------------------
-
 #[test]
 fn cli_synergy_json_matches_library_output() {
-    let db_path = ensure_index_db_path();
+    let db_path = common::ensure_default_index_db();
     let db = open_db();
     let expected = query_synergies(
         &db,
@@ -593,14 +532,10 @@ fn cli_synergy_json_matches_library_output() {
     assert_eq!(cli_report.filtered_unverified, expected.filtered_unverified);
 }
 
-// ---------------------------------------------------------------------------
-// 4. Radar offline mode, snapshot parsing, and clean graceful degradation
-// ---------------------------------------------------------------------------
-
 #[test]
 fn radar_offline_degrades_cleanly_and_cross_references_local_db() {
     let paths = common::workspace_paths();
-    let db_path = ensure_index_db_path();
+    let db_path = common::ensure_default_index_db();
     let db = open_db();
 
     let report = run_radar(
@@ -644,7 +579,6 @@ fn radar_offline_degrades_cleanly_and_cross_references_local_db() {
         report.local_matches.unique_matches
     );
 
-    // Every local match must resolve cleanly in data/poe2.db.
     for m in report
         .local_matches
         .skill_matches
@@ -662,7 +596,6 @@ fn radar_offline_degrades_cleanly_and_cross_references_local_db() {
         );
     }
 
-    // Verify CLI `poe2lab radar --offline --json` exits 0 and emits matching structured JSON.
     let cli_out = common::poe2lab_cmd()
         .args([
             "radar",
@@ -692,7 +625,7 @@ fn radar_offline_degrades_cleanly_and_cross_references_local_db() {
 #[test]
 fn radar_snapshot_parses_verified_poe_ninja_poe2_payloads_offline() {
     let paths = common::workspace_paths();
-    let db_path = ensure_index_db_path();
+    let db_path = common::ensure_default_index_db();
     let dir = tempdir().expect("tempdir");
     let snap_path = dir.path().join("poe_ninja_snapshot.json");
 
@@ -796,7 +729,6 @@ fn radar_snapshot_parses_verified_poe_ninja_poe2_payloads_offline() {
     assert_eq!(econ.matched_items[0].name, "Ahn's Citadel");
     assert_eq!(econ.matched_items[0].primary_value, 2.68);
 
-    // Unpopulated league degrades cleanly with a warning instead of failing.
     let missing_league = run_radar(
         &paths,
         &RadarOptions {
@@ -823,11 +755,9 @@ fn radar_snapshot_parses_verified_poe_ninja_poe2_payloads_offline() {
 #[test]
 fn radar_live_unreachable_endpoint_degrades_gracefully() {
     let paths = common::workspace_paths();
-    let db_path = ensure_index_db_path();
+    let db_path = common::ensure_default_index_db();
     let dir = tempdir().expect("tempdir");
 
-    // Point to an unroutable/closed local port to verify clean HTTP error degradation without
-    // making any external network call in tests.
     let report = run_radar(
         &paths,
         &RadarOptions {
@@ -856,15 +786,10 @@ fn radar_live_unreachable_endpoint_degrades_gracefully() {
     assert!(report.local_matches.db_available);
 }
 
-// ---------------------------------------------------------------------------
-// 5. F5 regressions: H9, H10, M8, L1
-// ---------------------------------------------------------------------------
-
 #[test]
 fn synergy_h9_blocks_anti_synergy_direct_supports_and_tightens_matchers() {
     let db = open_db();
 
-    // Anti-synergy direct support links must never get `direct_support_compatible == Some(true)`.
     let cases = [
         ("bleed", false, "Rake", "Bloodlust"),
         ("armour-break", true, "Armour Breaker", "Exploit Weakness"),
@@ -894,7 +819,6 @@ fn synergy_h9_blocks_anti_synergy_direct_supports_and_tightens_matchers() {
         }
     }
 
-    // Frenzy Charge: Spear Throw, Glacial Lance, and Spiral Volley are Payoffs (not Enablers).
     let frenzy = query_synergies(
         &db,
         &SynergyOptions {
@@ -925,7 +849,6 @@ fn synergy_h9_blocks_anti_synergy_direct_supports_and_tightens_matchers() {
         "expected Combat Frenzy -> Spiral Volley pair"
     );
 
-    // Charm: Oasis ("Cannot use Charms") must be completely excluded from `charm`.
     for unv in [false, true] {
         let charm = query_synergies(
             &db,
@@ -947,7 +870,6 @@ fn synergy_h9_blocks_anti_synergy_direct_supports_and_tightens_matchers() {
         );
     }
 
-    // Block: Saffell's Frame ("Cannot Block") must be excluded from `block`.
     let block = query_synergies(
         &db,
         &SynergyOptions {
@@ -965,7 +887,6 @@ fn synergy_h9_blocks_anti_synergy_direct_supports_and_tightens_matchers() {
         "Saffell's Frame ('Cannot Block') must be excluded from block"
     );
 
-    // Freeze: Biting Frost I & Frost Darts must not be Freeze enablers.
     let freeze = query_synergies(
         &db,
         &SynergyOptions {
@@ -982,7 +903,6 @@ fn synergy_h9_blocks_anti_synergy_direct_supports_and_tightens_matchers() {
         );
     }
 
-    // Stun: Boneshatter, Wing Blast, Pin, and Kaltenhalt must not be Stun enablers.
     let stun = query_synergies(
         &db,
         &SynergyOptions {
@@ -1011,7 +931,6 @@ fn synergy_h9_blocks_anti_synergy_direct_supports_and_tightens_matchers() {
 fn synergy_h9_verified_first_ranking_and_gem_family_dedup() {
     let db = open_db();
 
-    // Multi-mechanic overview under `--include-unverified` must put verified pairs first.
     let overview_unv = query_synergies(
         &db,
         &SynergyOptions {
@@ -1051,7 +970,6 @@ fn synergy_h9_verified_first_ranking_and_gem_family_dedup() {
         }
     }
 
-    // Single-mechanic `--include-unverified` also preserves verified-first ordering.
     for mech in ["bleed", "armour-break", "poison", "freeze", "ignite"] {
         let rep = query_synergies(
             &db,
@@ -1076,7 +994,6 @@ fn synergy_h9_verified_first_ranking_and_gem_family_dedup() {
         }
     }
 
-    // Tiered `gem_family` supports must be deduplicated per partner (`Barbs I/II/III`, `Concoct I/II`).
     let thorns = query_synergies(
         &db,
         &SynergyOptions {
@@ -1118,8 +1035,6 @@ fn synergy_h9_verified_first_ranking_and_gem_family_dedup() {
 
 #[test]
 fn synergy_h10_extracts_overlay_body_and_raw_lines() {
-    // 1. Direct DB test: an overlay unique storing only `raw` + `body` (without pre-synthesized
-    //    `explicit_lines`) MUST still be extracted and paired by `query_synergies`.
     let dir = tempdir().expect("tempdir");
     let raw_db_path = dir.path().join("raw_overlay_test.db");
     {
@@ -1218,9 +1133,8 @@ fn synergy_h10_extracts_overlay_body_and_raw_lines() {
 #[test]
 fn radar_l1_sorts_local_hits_by_relevance_and_guards_cross_currency_rates() {
     let paths = common::workspace_paths();
-    let db_path = ensure_index_db_path();
+    let db_path = common::ensure_default_index_db();
 
-    // Exact support/ascendancy names must not be truncated away behind unrelated gem body hits.
     for (query, expected_kind, expected_name) in [
         ("Bloodlust", "support", "Bloodlust"),
         ("Infiltrator", "ascendancy", "Infiltrator"),
@@ -1267,8 +1181,6 @@ fn radar_l1_sorts_local_hits_by_relevance_and_guards_cross_currency_rates() {
         "Bloodlust"
     );
 
-    // Cross-currency exchange rate guard: Currency is divine-denominated, while UniqueArmour is
-    // chaos-denominated; EconomySnapshot must keep divine primary and never overwrite divine rates.
     let currency: ExchangeOverviewPayload = serde_json::from_str(
         r#"{
             "core": {
@@ -1332,7 +1244,7 @@ fn radar_live_http_500_degrades_and_queries_all_unique_categories() {
     use std::thread;
 
     let paths = common::workspace_paths();
-    let db_path = ensure_index_db_path();
+    let db_path = common::ensure_default_index_db();
     let dir = tempdir().expect("tempdir");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP listener");
@@ -1340,7 +1252,6 @@ fn radar_live_http_500_degrades_and_queries_all_unique_categories() {
     let requested_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&requested_paths);
 
-    // 1 build-index-state + Currency + LineageSupportGems + UncutGems + 5 Unique* categories = 9 requests.
     let expected_requests = 9usize;
     let handle = thread::spawn(move || {
         for _ in 0..expected_requests {

@@ -1,4 +1,5 @@
 local worker_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local pob2_common = dofile(worker_dir .. "pob2_common.lua")
 local worker_delta = dofile(worker_dir .. "pob2_worker_delta.lua")
 
 local M = {}
@@ -6,28 +7,14 @@ local M = {}
 local SPEC_TREE_CFG = { source = "Tree" }
 
 local COST_WARNING_POOLS = {
-	{ "Life", "LifeCostWarningList" },
-	{ "Mana", "ManaCostWarningList" },
-	{ "Runic Ward", "WardCostWarningList" },
-	{ "Rage", "RageCostWarningList" },
-	{ "Energy Shield", "ESCostWarningList" },
+	{ "Life", "LifeCostWarningList" }, { "Mana", "ManaCostWarningList" }, { "Runic Ward", "WardCostWarningList" },
+	{ "Rage", "RageCostWarningList" }, { "Energy Shield", "ESCostWarningList" },
 }
 
 local PCT_COST_WARNING_POOLS = {
 	{ "Unreserved life", "LifePercentCostPercentCostWarningList" },
 	{ "Unreserved Mana", "ManaPercentCostPercentCostWarningList" },
 }
-
-local function make_dummy_image_handle()
-	return {
-		Load = function() return false end,
-		Unload = function() end,
-		IsValid = function() return false end,
-		IsLoading = function() return false end,
-		SetLoadingPriority = function() end,
-		ImageSize = function() return 1, 1 end,
-	}
-end
 
 local function spec_has_class_start_distance_jewel(spec)
 	if not spec or not spec.jewels or not spec.build or not spec.build.itemsTab then
@@ -59,7 +46,7 @@ local function filter_warn_stats(stat_list)
 end
 
 local function insert_if_new(lines, seen, v)
-	if v and not seen[v] then
+	if type(v) == "string" and not seen[v] then
 		seen[v] = true
 		lines[#lines + 1] = v
 	end
@@ -69,12 +56,21 @@ local function sort_skill_dps(a, b)
 	return ((a.dps or 0) * (a.count or 1)) > ((b.dps or 0) * (b.count or 1))
 end
 
-local function collect_actor_stat_warnings(warnings_lines, seen, warn_stats, actor)
+function M.ensure_warn_stats(build_obj)
+	if not build_obj._worker_warn_stats or build_obj._worker_warn_stats_src ~= build_obj.displayStats then
+		build_obj._worker_warn_stats_src = build_obj.displayStats
+		build_obj._worker_warn_stats = filter_warn_stats(build_obj.displayStats)
+		build_obj._worker_minion_warn_stats = filter_warn_stats(build_obj.minionDisplayStats)
+	end
+	return build_obj._worker_warn_stats, build_obj._worker_minion_warn_stats
+end
+
+function M.collect_actor_stat_warnings(warnings_lines, seen, warn_stats, actor, sort_dps)
 	if not actor or not actor.output then return end
 	local skill_flags = actor.mainSkill and actor.mainSkill.activeEffect and actor.mainSkill.activeEffect.statSet
 		and actor.mainSkill.activeEffect.statSet.skillFlags or {}
 	local out = actor.output
-	if type(out.SkillDPS) == "table" and #out.SkillDPS > 1 then
+	if sort_dps and type(out.SkillDPS) == "table" and #out.SkillDPS > 1 then
 		table.sort(out.SkillDPS, sort_skill_dps)
 	end
 	for i = 1, #warn_stats do
@@ -112,22 +108,12 @@ function M.install_headless_refresh_stat_list(build_obj)
 	if not build_obj or build_obj._worker_refresh_patched then return end
 	build_obj.RefreshStatList = function(self)
 		local lines, seen = {}, {}
-		if self.controls and self.controls.warnings then
-			self.controls.warnings.lines = lines
-		end
-		if not self._worker_warn_stats or self._worker_warn_stats_src ~= self.displayStats then
-			self._worker_warn_stats_src = self.displayStats
-			self._worker_warn_stats = filter_warn_stats(self.displayStats)
-			self._worker_minion_warn_stats = filter_warn_stats(self.minionDisplayStats)
-		end
+		if self.controls and self.controls.warnings then self.controls.warnings.lines = lines end
+		local player_ws, minion_ws = M.ensure_warn_stats(self)
 		local main_env = self.calcsTab and self.calcsTab.mainEnv
 		if main_env then
-			if main_env.minion then
-				collect_actor_stat_warnings(lines, seen, self._worker_minion_warn_stats, main_env.minion)
-			end
-			if main_env.player then
-				collect_actor_stat_warnings(lines, seen, self._worker_warn_stats, main_env.player)
-			end
+			if main_env.minion then M.collect_actor_stat_warnings(lines, seen, minion_ws, main_env.minion, true) end
+			if main_env.player then M.collect_actor_stat_warnings(lines, seen, player_ws, main_env.player, true) end
 		end
 		if self.InsertItemWarnings then self:InsertItemWarnings() end
 		if self.EstimatePlayerProgress then self:EstimatePlayerProgress() end
@@ -135,21 +121,21 @@ function M.install_headless_refresh_stat_list(build_obj)
 	build_obj._worker_refresh_patched = true
 end
 
+local function define_stub_class(name, methods, ctor)
+	if not (common and common.classes) or common.classes[name] then return end
+	local cls = newClass(name)
+	cls[name] = ctor or function(self) return self end
+	local noop = function() end
+	for _, m in ipairs(methods or {}) do cls[m] = noop end
+end
+
 function M.install_boot_hooks()
 	local orig_load_module = _G.LoadModule
 	if type(orig_load_module) ~= "function" then return end
 
-	local buy_similar_stub = {
-		openPopup = function() end,
-		Init = function() end,
-		BuildQuery = function() end,
-	}
-	local empty_sections = {}
-	local empty_table = {}
-	local cached_display_stats = nil
-	local passive_tree_view_stub_installed = false
-	local poe_api_stub_installed = false
-	local breakdown_stub_installed = false
+	local noop = function() end
+	local buy_similar_stub = { openPopup = noop, Init = noop, BuildQuery = noop }
+	local empty_sections, empty_table, cached_display_stats = {}, {}, nil
 
 	_G.LoadModule = function(name, ...)
 		if name == "Classes/CompareBuySimilar" then
@@ -162,51 +148,20 @@ function M.install_boot_hooks()
 			_G.buildSites = { websiteList = {} }
 			return _G.buildSites
 		elseif name == "Modules/BuildDisplayStats" then
-			if not cached_display_stats then
-				cached_display_stats = orig_load_module(name, ...)
-			end
+			cached_display_stats = cached_display_stats or orig_load_module(name, ...)
 			return cached_display_stats
 		elseif name == "Classes/CalcBreakdownControl" then
-			if not breakdown_stub_installed and common and common.classes and not common.classes["CalcBreakdownControl"] then
-				local cls = newClass("CalcBreakdownControl")
-				function cls:CalcBreakdownControl() return self end
-				function cls:SetBreakdownData() end
-				breakdown_stub_installed = true
-			end
+			define_stub_class("CalcBreakdownControl", { "SetBreakdownData" })
 			return
 		elseif name == "Classes/PassiveTreeView" then
-			if not passive_tree_view_stub_installed and common and common.classes and not common.classes["PassiveTreeView"] then
-				local cls = newClass("PassiveTreeView")
-				function cls:PassiveTreeView()
-					self.zoomLevel = 3
-					self.zoom = 1
-					self.zoomX = 0
-					self.zoomY = 0
-					self.searchStr = ""
-					self.searchStrCached = ""
-					self.searchStrResults = {}
-					self.showStatDifferences = true
-					return self
-				end
-				function cls:Load() end
-				function cls:Save() end
-				function cls:Draw() end
-				function cls:Zoom() end
-				function cls:Focus() end
-				function cls:AddNodeName() end
-				function cls:AddNodeTooltip() end
-				passive_tree_view_stub_installed = true
-			end
+			define_stub_class("PassiveTreeView", { "Load", "Save", "Draw", "Zoom", "Focus", "AddNodeName", "AddNodeTooltip" }, function(self)
+				self.zoomLevel, self.zoom, self.zoomX, self.zoomY = 3, 1, 0, 0
+				self.searchStr, self.searchStrCached, self.searchStrResults, self.showStatDifferences = "", "", {}, true
+				return self
+			end)
 			return
 		elseif name == "Classes/PoEAPI" then
-			if not poe_api_stub_installed and common and common.classes and not common.classes["PoEAPI"] then
-				local cls = newClass("PoEAPI")
-				function cls:PoEAPI() return self end
-				function cls:ValidateAuth() end
-				function cls:ResetDetails() end
-				function cls:UpdateMain() end
-				poe_api_stub_installed = true
-			end
+			define_stub_class("PoEAPI", { "ValidateAuth", "ResetDetails", "UpdateMain" })
 			return
 		end
 
@@ -215,15 +170,7 @@ function M.install_boot_hooks()
 		if name == "Classes/PassiveTree" and common and common.classes and common.classes["PassiveTree"] then
 			local pt = common.classes["PassiveTree"]
 			if not pt._worker_headless_patched then
-				local dummy = make_dummy_image_handle()
-				pt.LoadImage = function(self, imgName, data_tbl)
-					if type(data_tbl) == "table" then
-						data_tbl.handle = dummy
-						data_tbl.width = 1
-						data_tbl.height = 1
-					end
-				end
-				pt.BuildConnector = function() return {} end
+				pob2_common.patch_passive_tree_images(pt, true)
 				if type(pt.PassiveTree) == "function" then
 					local orig_ctor = pt.PassiveTree
 					pt.PassiveTree = function(self, ...)
@@ -243,9 +190,7 @@ function M.install_boot_hooks()
 			if not ps._worker_headless_patched and type(ps.BuildNodePathsToRootNodes) == "function" then
 				local orig_paths = ps.BuildNodePathsToRootNodes
 				ps.BuildNodePathsToRootNodes = function(self, roots)
-					if spec_has_class_start_distance_jewel(self) then
-						return orig_paths(self, roots)
-					end
+					if spec_has_class_start_distance_jewel(self) then return orig_paths(self, roots) end
 				end
 				ps._worker_headless_patched = true
 			end
@@ -407,7 +352,5 @@ function M.init_delta_env(calcs, build, override, entry, state_cache, boss_key)
 	return worker_delta.init_delta_env(calcs, build, override, entry, state_cache, boss_key, M.preserve_accelerated_item_mods)
 end
 
-M.node_affects_items_or_skills = worker_delta.node_affects_items_or_skills
 M.get_or_parse_item = worker_delta.get_or_parse_item
-M.ITEM_FAST_ACCELERATE = worker_delta.ITEM_FAST_ACCELERATE
 return M

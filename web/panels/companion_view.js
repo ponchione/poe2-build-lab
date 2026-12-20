@@ -1,4 +1,5 @@
-import { escapeHtml } from '../core.js';
+import { bindPopoverFallbacks } from '../live_state.js';
+import { attachNativeModalBehavior, openNativeModalDialog } from './live_dialogs.js';
 
 export function buildCompanionTriggerHtml(isLive) {
   return `<button type="button" id="companion-trigger-btn" class="btn btn-sm companion-trigger" popovertarget="companion-popover" data-action="companion-toggle" ${isLive ? '' : 'disabled'} title="${isLive ? 'Live Companion status, watcher & upstream updates' : 'Live Companion controls require poe2lab ui'}"><span class="status-dot" data-companion-dot aria-hidden="true"></span><span>Companion</span><span class="badge badge-gold hidden" data-companion-scan-pill>SCAN</span><span class="companion-alert-dot hidden" data-companion-alert-dot aria-hidden="true"></span></button>`;
@@ -78,52 +79,11 @@ export function formatClipboardModeMeta(mode, watchEnabled) {
   return 'Evaluate copied drops against your active build';
 }
 
-export function patchOverviewDeaths(ov, entry, deathId) {
-  if (!ov || !entry || !deathId) return;
-  const raw = ov.deaths;
-  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.entries) ? raw.entries : [];
-  const exists = list.some((d) => (d.id || d.timestamp_utc) === deathId);
-  const next = exists ? list.map((d) => ((d.id || d.timestamp_utc) === deathId ? entry : d)) : [entry, ...list];
-  if (Array.isArray(raw?.entries)) ov.deaths.entries = next;
-  else ov.deaths = next;
-}
-
-export function patchOverviewLootEvals(ov, record) {
-  if (!ov || !record) return;
-  const prev = Array.isArray(ov.loot_evals) ? ov.loot_evals : [];
-  ov.loot_evals = [record, ...prev.filter((r) => r.id !== record.id)];
-}
-
-export function bindCompanionOverlayFallbacks({ popoverEl, triggerBtn, stopBtn, shutdownDialog, isLive, isPointerOutsideRectFn }) {
-  const supportsNativePopover = typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
-  const hidePopoverPanel = ({ restoreFocus = false } = {}) => {
-    if (!popoverEl) return;
-    if (supportsNativePopover && typeof popoverEl.hidePopover === 'function') { try { popoverEl.hidePopover(); } catch {} }
-    else popoverEl.classList.remove('is-open');
-    if (restoreFocus) triggerBtn?.focus();
-  };
-  if (popoverEl && !supportsNativePopover && triggerBtn) {
-    triggerBtn.addEventListener('click', () => { if (isLive) popoverEl.classList.toggle('is-open'); });
-    document.addEventListener('pointerdown', (e) => {
-      if (popoverEl.classList.contains('is-open') && !popoverEl.contains(e.target) && !triggerBtn.contains(e.target)) hidePopoverPanel();
-    });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && popoverEl.classList.contains('is-open')) hidePopoverPanel({ restoreFocus: true });
-    });
-  }
-  const openDialog = (dialog) => {
-    if (!dialog || dialog.open) return;
-    if (typeof dialog.showModal === 'function') dialog.showModal();
-    else dialog.setAttribute('open', '');
-  };
+export function bindCompanionOverlayFallbacks({ popoverEl, triggerBtn, stopBtn, shutdownDialog, isLive }) {
+  const hidePopoverPanel = bindPopoverFallbacks(popoverEl, triggerBtn, { canOpen: () => isLive });
   if (stopBtn && shutdownDialog && typeof HTMLButtonElement !== 'undefined' && !('commandForElement' in HTMLButtonElement.prototype)) {
-    stopBtn.addEventListener('click', () => { hidePopoverPanel(); openDialog(shutdownDialog); });
+    stopBtn.addEventListener('click', () => { hidePopoverPanel(); openNativeModalDialog(shutdownDialog); });
   } else stopBtn?.addEventListener('click', () => hidePopoverPanel());
-  if (shutdownDialog && typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-    let pressedOut = false;
-    const isOut = (e) => isPointerOutsideRectFn(shutdownDialog.getBoundingClientRect(), e.clientX, e.clientY);
-    shutdownDialog.addEventListener('pointerdown', (e) => { pressedOut = isOut(e); });
-    shutdownDialog.addEventListener('pointerup', (e) => { if (pressedOut && isOut(e)) shutdownDialog.close(); pressedOut = false; });
-  }
-  return { hidePopoverPanel, openDialog };
+  attachNativeModalBehavior(shutdownDialog, { resetReturnValue: false });
+  return { hidePopoverPanel, openDialog: openNativeModalDialog };
 }

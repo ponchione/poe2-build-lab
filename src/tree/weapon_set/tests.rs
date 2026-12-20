@@ -7,11 +7,32 @@ use crate::tree::{EngineTreeGrants, PassiveGraph, PointBudgetSummary};
 
 use super::branches::enumerate_set0_leaf_branches;
 use super::budget::{non_free_node_count, projected_total_points_after_plan};
-use super::expansion::{
-    enumerate_all_ws_expansion_bundles, enumerate_ws_expansion_bundles,
-    order_expansion_bundles_for_ws,
-};
-use super::types::CandidateMovePlan;
+use super::expansion::{enumerate_all_ws_expansion_bundles, order_expansion_bundles_for_ws};
+use super::types::{CandidateMovePlan, WsExpansionBundle};
+
+fn enumerate_ws_expansion_bundles(
+    graph: &PassiveGraph,
+    spec: &BuildSpec,
+    grants: &EngineTreeGrants,
+    target_ws: u8,
+    excluded_set0: &BTreeSet<u32>,
+    max_bundle_size: usize,
+    max_candidates: usize,
+) -> Vec<WsExpansionBundle> {
+    if max_candidates == 0 {
+        return Vec::new();
+    }
+    let mut bundles = enumerate_all_ws_expansion_bundles(
+        graph,
+        spec,
+        grants,
+        target_ws,
+        excluded_set0,
+        max_bundle_size,
+    );
+    bundles.truncate(max_candidates);
+    bundles
+}
 
 #[test]
 fn expansion_bundle_ordering_deprioritizes_rejected_targets_without_dropping_them() {

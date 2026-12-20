@@ -8,6 +8,7 @@ use crate::pob::{
     DeltaOverride, DeltaRequestOptions, DeltaResult, OutputScalar, PartialModLine, PobSupervisor,
 };
 
+use super::helpers::resolve_milestone_name;
 use super::output_proj::SENSITIVITY_OUTPUT_KEYS;
 
 /// Broad category for a sensitivity probe modifier.
@@ -20,7 +21,7 @@ pub enum ProbeCategory {
 }
 
 /// Primary sort order for [`SensitivityReport::probes`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum SensitivitySortBy {
     /// Combined relative impact: `max(0, dps_gain_pct) + max(0, ehp_gain_pct)` (default).
@@ -172,50 +173,38 @@ pub fn run_sensitivity_report(
         bail!("sensitivity report requires at least one probe");
     }
 
-    let effective_milestone = opts
-        .milestone
-        .as_deref()
-        .or_else(|| {
-            let m = spec.meta.milestone.trim();
-            if m.is_empty() { None } else { Some(m) }
-        })
-        .unwrap_or(&milestones.default_milestone);
-    let milestone_profile = milestones.get(effective_milestone)?;
-    let milestone_ctx = milestone_profile.to_milestone_context();
-
+    let effective_milestone = resolve_milestone_name(
+        opts.milestone.as_deref(),
+        spec,
+        &milestones.default_milestone,
+    );
+    let milestone_ctx = milestones.get(effective_milestone)?.to_milestone_context();
     let weapon_set = opts
         .weapon_set
         .unwrap_or_else(|| spec.character.weapon_set.clamp(1, 3));
     let main_socket_group = opts
         .main_socket_group
         .unwrap_or_else(|| primary_skill_group_for_ws(spec, weapon_set));
-    let has_full_dps_groups = spec.skills.iter().any(|g| g.enabled && g.full_dps);
-    let use_full_dps = opts.use_full_dps && has_full_dps_groups;
+    let use_full_dps = opts.use_full_dps && spec.skills.iter().any(|g| g.enabled && g.full_dps);
 
     let xml = buildspec_to_xml(spec, &milestone_ctx)
         .context("failed to render BuildSpec XML for sensitivity report")?;
     sup.ensure_loaded_xml(&xml)
         .context("failed to load BuildSpec into PoB2 worker for sensitivity report")?;
 
-    let mut overrides: Vec<DeltaOverride> = Vec::with_capacity(probes.len() + 1);
-    overrides.push(DeltaOverride {
+    let base_ov = DeltaOverride {
         weapon_set: Some(weapon_set),
         main_socket_group: Some(main_socket_group),
         use_full_dps: Some(use_full_dps),
         skip_ehp: Some(false),
         ..Default::default()
-    });
-
-    for probe in &probes {
-        overrides.push(DeltaOverride {
-            weapon_set: Some(weapon_set),
-            main_socket_group: Some(main_socket_group),
-            use_full_dps: Some(use_full_dps),
-            skip_ehp: Some(false),
-            extra_mods: Some(vec![probe.mod_line.trim().to_string()]),
-            ..Default::default()
-        });
-    }
+    };
+    let mut overrides = Vec::with_capacity(probes.len() + 1);
+    overrides.push(base_ov.clone());
+    overrides.extend(probes.iter().map(|p| DeltaOverride {
+        extra_mods: Some(vec![p.mod_line.trim().to_string()]),
+        ..base_ov.clone()
+    }));
 
     let delta_opts = DeltaRequestOptions {
         output_keys: Some(SENSITIVITY_OUTPUT_KEYS),
@@ -234,47 +223,22 @@ pub fn run_sensitivity_report(
         );
     }
 
-    let base_res = &results[0];
-    let base_snap = SensitivityMetrics::from_delta(keys, base_res)?;
-
-    let mut evaluated: Vec<ProbeSensitivityResult> = Vec::with_capacity(probes.len());
+    let base_snap = SensitivityMetrics::from_delta(keys, &results[0])?;
+    let mut evaluated = Vec::with_capacity(probes.len());
     for (probe, res) in probes.into_iter().zip(results[1..].iter()) {
         let cand_snap = SensitivityMetrics::from_delta(keys, res)?;
-
-        let probe_unparsed_lines: Vec<String> = res
+        let (probe_unparsed_lines, probe_partial_lines) = res
             .extra_mods_coverage
             .as_ref()
-            .map(|c| c.unparsed_lines.clone())
-            .unwrap_or_default();
-        let probe_partial_lines: Vec<PartialModLine> = res
-            .extra_mods_coverage
-            .as_ref()
-            .map(|c| c.partial_lines.clone())
+            .map(|c| (c.unparsed_lines.clone(), c.partial_lines.clone()))
             .unwrap_or_default();
         let probe_parsed_cleanly =
             probe_unparsed_lines.is_empty() && probe_partial_lines.is_empty();
 
         let full_dps = MetricDelta::compute(base_snap.full_dps, cand_snap.full_dps);
         let combined_dps = MetricDelta::compute(base_snap.combined_dps, cand_snap.combined_dps);
-        let total_dps = MetricDelta::compute(base_snap.total_dps, cand_snap.total_dps);
-        let total_dot_dps = MetricDelta::compute(base_snap.total_dot_dps, cand_snap.total_dot_dps);
-
         let total_ehp = MetricDelta::compute(base_snap.total_ehp, cand_snap.total_ehp);
-        let life = MetricDelta::compute(base_snap.life, cand_snap.life);
-        let energy_shield = MetricDelta::compute(base_snap.energy_shield, cand_snap.energy_shield);
-        let armour = MetricDelta::compute(base_snap.armour, cand_snap.armour);
-        let evasion = MetricDelta::compute(base_snap.evasion, cand_snap.evasion);
-
         let phys_max_hit = MetricDelta::compute(base_snap.phys_max_hit, cand_snap.phys_max_hit);
-        let fire_max_hit = MetricDelta::compute(base_snap.fire_max_hit, cand_snap.fire_max_hit);
-        let cold_max_hit = MetricDelta::compute(base_snap.cold_max_hit, cand_snap.cold_max_hit);
-        let lightning_max_hit =
-            MetricDelta::compute(base_snap.lightning_max_hit, cand_snap.lightning_max_hit);
-        let chaos_max_hit = MetricDelta::compute(base_snap.chaos_max_hit, cand_snap.chaos_max_hit);
-
-        let spirit = MetricDelta::compute(base_snap.spirit, cand_snap.spirit);
-        let mana = MetricDelta::compute(base_snap.mana, cand_snap.mana);
-
         let primary_dps = if use_full_dps && full_dps.base.abs() > 1e-9 {
             &full_dps
         } else {
@@ -284,7 +248,6 @@ pub fn run_sensitivity_report(
         let dps_gain_pct = primary_dps.pct.unwrap_or(0.0);
         let ehp_gain_pct = total_ehp.pct.unwrap_or(0.0);
         let phys_max_hit_gain_pct = phys_max_hit.pct.unwrap_or(0.0);
-
         let denom = if probe.unit_magnitude.abs() > 1e-9 {
             probe.unit_magnitude
         } else {
@@ -292,7 +255,6 @@ pub fn run_sensitivity_report(
         };
         let dps_per_unit = finite_or_zero(primary_dps.delta / denom);
         let ehp_per_unit = finite_or_zero(total_ehp.delta / denom);
-        let composite_weight = dps_gain_pct.max(0.0) + ehp_gain_pct.max(0.0);
 
         evaluated.push(ProbeSensitivityResult {
             rank: 0,
@@ -306,73 +268,49 @@ pub fn run_sensitivity_report(
             probe_partial_lines,
             full_dps,
             combined_dps,
-            total_dps,
-            total_dot_dps,
+            total_dps: MetricDelta::compute(base_snap.total_dps, cand_snap.total_dps),
+            total_dot_dps: MetricDelta::compute(base_snap.total_dot_dps, cand_snap.total_dot_dps),
             total_ehp,
-            life,
-            energy_shield,
-            armour,
-            evasion,
+            life: MetricDelta::compute(base_snap.life, cand_snap.life),
+            energy_shield: MetricDelta::compute(base_snap.energy_shield, cand_snap.energy_shield),
+            armour: MetricDelta::compute(base_snap.armour, cand_snap.armour),
+            evasion: MetricDelta::compute(base_snap.evasion, cand_snap.evasion),
             phys_max_hit,
-            fire_max_hit,
-            cold_max_hit,
-            lightning_max_hit,
-            chaos_max_hit,
-            spirit,
-            mana,
+            fire_max_hit: MetricDelta::compute(base_snap.fire_max_hit, cand_snap.fire_max_hit),
+            cold_max_hit: MetricDelta::compute(base_snap.cold_max_hit, cand_snap.cold_max_hit),
+            lightning_max_hit: MetricDelta::compute(
+                base_snap.lightning_max_hit,
+                cand_snap.lightning_max_hit,
+            ),
+            chaos_max_hit: MetricDelta::compute(base_snap.chaos_max_hit, cand_snap.chaos_max_hit),
+            spirit: MetricDelta::compute(base_snap.spirit, cand_snap.spirit),
+            mana: MetricDelta::compute(base_snap.mana, cand_snap.mana),
             dps_gain_pct: round_metric(dps_gain_pct),
             ehp_gain_pct: round_metric(ehp_gain_pct),
             phys_max_hit_gain_pct: round_metric(phys_max_hit_gain_pct),
             dps_per_unit: round_metric(dps_per_unit),
             ehp_per_unit: round_metric(ehp_per_unit),
-            composite_weight: round_metric(composite_weight),
+            composite_weight: round_metric(dps_gain_pct.max(0.0) + ehp_gain_pct.max(0.0)),
         });
     }
 
     let all_probes_parsed_cleanly = evaluated.iter().all(|p| p.probe_parsed_cleanly);
-
-    let mut offence_candidates: Vec<&ProbeSensitivityResult> =
-        evaluated.iter().filter(|p| p.dps_gain_pct > 1e-6).collect();
-    offence_candidates.sort_by(|a, b| {
-        b.dps_gain_pct
-            .total_cmp(&a.dps_gain_pct)
-            .then_with(|| a.probe_id.cmp(&b.probe_id))
-    });
-    let top_offence_weights: Vec<RankedStatWeight> = offence_candidates
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| RankedStatWeight {
-            rank: i + 1,
-            probe_id: p.probe_id.clone(),
-            label: p.label.clone(),
-            mod_line: p.mod_line.clone(),
-            gain_pct: p.dps_gain_pct,
-            per_unit: p.dps_per_unit,
-        })
-        .collect();
-
-    let mut defence_candidates: Vec<&ProbeSensitivityResult> = evaluated
-        .iter()
-        .filter(|p| p.ehp_gain_pct > 1e-6 || p.phys_max_hit_gain_pct > 1e-6)
-        .collect();
-    defence_candidates.sort_by(|a, b| {
-        b.ehp_gain_pct
-            .total_cmp(&a.ehp_gain_pct)
-            .then_with(|| b.phys_max_hit_gain_pct.total_cmp(&a.phys_max_hit_gain_pct))
-            .then_with(|| a.probe_id.cmp(&b.probe_id))
-    });
-    let top_defence_weights: Vec<RankedStatWeight> = defence_candidates
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| RankedStatWeight {
-            rank: i + 1,
-            probe_id: p.probe_id.clone(),
-            label: p.label.clone(),
-            mod_line: p.mod_line.clone(),
-            gain_pct: p.ehp_gain_pct,
-            per_unit: p.ehp_per_unit,
-        })
-        .collect();
+    let top_offence_weights = rank_weights(
+        &evaluated,
+        |p| p.dps_gain_pct > 1e-6,
+        |a, b| b.dps_gain_pct.total_cmp(&a.dps_gain_pct),
+        |p| (p.dps_gain_pct, p.dps_per_unit),
+    );
+    let top_defence_weights = rank_weights(
+        &evaluated,
+        |p| p.ehp_gain_pct > 1e-6 || p.phys_max_hit_gain_pct > 1e-6,
+        |a, b| {
+            b.ehp_gain_pct
+                .total_cmp(&a.ehp_gain_pct)
+                .then_with(|| b.phys_max_hit_gain_pct.total_cmp(&a.phys_max_hit_gain_pct))
+        },
+        |p| (p.ehp_gain_pct, p.ehp_per_unit),
+    );
 
     evaluated.sort_by(|a, b| {
         let primary = match opts.sort_by {
@@ -410,6 +348,30 @@ pub fn run_sensitivity_report(
     })
 }
 
+fn rank_weights(
+    evaluated: &[ProbeSensitivityResult],
+    keep: impl Fn(&ProbeSensitivityResult) -> bool,
+    cmp: impl Fn(&ProbeSensitivityResult, &ProbeSensitivityResult) -> std::cmp::Ordering,
+    vals: impl Fn(&ProbeSensitivityResult) -> (f64, f64),
+) -> Vec<RankedStatWeight> {
+    let mut list: Vec<&ProbeSensitivityResult> = evaluated.iter().filter(|p| keep(p)).collect();
+    list.sort_by(|a, b| cmp(a, b).then_with(|| a.probe_id.cmp(&b.probe_id)));
+    list.into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let (gain_pct, per_unit) = vals(p);
+            RankedStatWeight {
+                rank: i + 1,
+                probe_id: p.probe_id.clone(),
+                label: p.label.clone(),
+                mod_line: p.mod_line.clone(),
+                gain_pct,
+                per_unit,
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SensitivityMetrics {
     full_dps: f64,
@@ -432,9 +394,10 @@ struct SensitivityMetrics {
 
 impl SensitivityMetrics {
     fn from_delta(keys: &OutputKeyRegistry, res: &DeltaResult) -> Result<Self> {
-        let player_combined = keys.optional_delta_f64(res, "CombinedDPS")?.unwrap_or(0.0);
-        let player_total = keys.optional_delta_f64(res, "TotalDPS")?.unwrap_or(0.0);
-        let player_dot = keys.optional_delta_f64(res, "TotalDotDPS")?.unwrap_or(0.0);
+        let req = |k| keys.require_delta_f64(res, k);
+        let opt = |k| Ok::<_, anyhow::Error>(keys.optional_delta_f64(res, k)?.unwrap_or(0.0));
+        let (player_combined, player_total, player_dot) =
+            (opt("CombinedDPS")?, opt("TotalDPS")?, opt("TotalDotDPS")?);
         let (combined_dps, total_dps, total_dot_dps) = if player_combined.abs() <= 1e-9
             && player_total.abs() <= 1e-9
             && player_dot.abs() <= 1e-9
@@ -446,28 +409,27 @@ impl SensitivityMetrics {
             };
             let mt = mget("TotalDPS")?.unwrap_or(0.0);
             let md = mget("TotalDotDPS")?.unwrap_or(0.0);
-            let mc = mget("CombinedDPS")?.unwrap_or(mt + md);
-            (mc, mt, md)
+            (mget("CombinedDPS")?.unwrap_or(mt + md), mt, md)
         } else {
             (player_combined, player_total, player_dot)
         };
         Ok(Self {
-            full_dps: keys.optional_delta_f64(res, "FullDPS")?.unwrap_or(0.0),
+            full_dps: opt("FullDPS")?,
             combined_dps,
             total_dps,
             total_dot_dps,
-            total_ehp: keys.require_delta_f64(res, "TotalEHP")?,
-            life: keys.require_delta_f64(res, "Life")?,
-            energy_shield: keys.require_delta_f64(res, "EnergyShield")?,
-            armour: keys.require_delta_f64(res, "Armour")?,
-            evasion: keys.require_delta_f64(res, "Evasion")?,
-            phys_max_hit: keys.require_delta_f64(res, "PhysicalMaximumHitTaken")?,
-            fire_max_hit: keys.require_delta_f64(res, "FireMaximumHitTaken")?,
-            cold_max_hit: keys.require_delta_f64(res, "ColdMaximumHitTaken")?,
-            lightning_max_hit: keys.require_delta_f64(res, "LightningMaximumHitTaken")?,
-            chaos_max_hit: keys.require_delta_f64(res, "ChaosMaximumHitTaken")?,
-            spirit: keys.require_delta_f64(res, "Spirit")?,
-            mana: keys.require_delta_f64(res, "Mana")?,
+            total_ehp: req("TotalEHP")?,
+            life: req("Life")?,
+            energy_shield: req("EnergyShield")?,
+            armour: req("Armour")?,
+            evasion: req("Evasion")?,
+            phys_max_hit: req("PhysicalMaximumHitTaken")?,
+            fire_max_hit: req("FireMaximumHitTaken")?,
+            cold_max_hit: req("ColdMaximumHitTaken")?,
+            lightning_max_hit: req("LightningMaximumHitTaken")?,
+            chaos_max_hit: req("ChaosMaximumHitTaken")?,
+            spirit: req("Spirit")?,
+            mana: req("Mana")?,
         })
     }
 }

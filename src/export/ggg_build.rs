@@ -49,24 +49,15 @@ impl BuildPassiveEntry {
     }
 
     pub fn weapon_set(&self) -> u8 {
-        match self {
-            Self::Id(_) => 0,
-            Self::Object(obj) => obj.weapon_set.unwrap_or(0),
-        }
+        self.as_object().and_then(|o| o.weapon_set).unwrap_or(0)
     }
 
     pub fn additional_text(&self) -> Option<&str> {
-        match self {
-            Self::Id(_) => None,
-            Self::Object(obj) => obj.additional_text.as_deref(),
-        }
+        self.as_object().and_then(|o| o.additional_text.as_deref())
     }
 
     pub fn level_interval(&self) -> Option<[u8; 2]> {
-        match self {
-            Self::Id(_) => None,
-            Self::Object(obj) => obj.level_interval,
-        }
+        self.as_object().and_then(|o| o.level_interval)
     }
 
     pub fn as_object(&self) -> Option<&BuildPassive> {
@@ -348,6 +339,38 @@ fn trim_non_empty(opt: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+struct WarningSink<'a> {
+    out: Vec<ExportWarning>,
+    milestone: Option<&'a str>,
+}
+
+impl<'a> WarningSink<'a> {
+    fn new(milestone: Option<&'a str>) -> Self {
+        Self {
+            out: Vec::new(),
+            milestone,
+        }
+    }
+
+    fn push(
+        &mut self,
+        code: ExportWarningCode,
+        entity_id: Option<String>,
+        entity_name: Option<String>,
+        dropped: bool,
+        message: String,
+    ) {
+        self.out.push(ExportWarning {
+            code,
+            milestone: self.milestone.map(ToOwned::to_owned),
+            entity_id,
+            entity_name,
+            dropped,
+            message,
+        });
+    }
+}
+
 /// Build and validate a strict GGG `.build` v1 [`Build`] document without formatting JSON.
 pub fn build_ggg_build(
     spec: &BuildSpec,
@@ -355,8 +378,7 @@ pub fn build_ggg_build(
     index: &ExportIndex,
     opts: &SerializeBuildOptions,
 ) -> Result<(Build, Vec<ExportWarning>)> {
-    let mut warnings = Vec::new();
-    let milestone_label = opts.milestone_label.clone();
+    let mut warnings = WarningSink::new(opts.milestone_label.as_deref());
 
     let name = trim_non_empty(opts.name.as_deref())
         .or_else(|| trim_non_empty(Some(spec.meta.slug.as_str())))
@@ -365,26 +387,20 @@ pub fn build_ggg_build(
     let description = trim_non_empty(spec.meta.description.as_deref());
     let link = trim_non_empty(opts.link.as_deref());
 
-    let ascendancy = if spec.character.ascendancy.trim().is_empty() {
-        None
-    } else {
-        let asc_id = spec.character.ascendancy.trim();
-        if index.ascendancies.contains_key(asc_id) {
-            Some(asc_id.to_string())
+    let ascendancy = trim_non_empty(Some(spec.character.ascendancy.as_str())).and_then(|asc_id| {
+        if index.ascendancies.contains_key(&asc_id) {
+            Some(asc_id)
         } else {
-            warnings.push(ExportWarning {
-                code: ExportWarningCode::UnknownAscendancyId,
-                milestone: milestone_label.clone(),
-                entity_id: Some(asc_id.to_string()),
-                entity_name: None,
-                dropped: true,
-                message: format!(
-                    "ascendancy `{asc_id}` was not found in data/poe2.db; omitted `ascendancy` field from .build"
-                ),
-            });
+            warnings.push(
+                ExportWarningCode::UnknownAscendancyId,
+                Some(asc_id.clone()),
+                None,
+                true,
+                format!("ascendancy `{asc_id}` was not found in data/poe2.db; omitted `ascendancy` field from .build"),
+            );
             None
         }
-    };
+    });
 
     let items_by_key: HashMap<&str, &ItemSpec> =
         spec.items.iter().map(|it| (it.key.as_str(), it)).collect();
@@ -413,7 +429,7 @@ pub fn build_ggg_build(
     };
 
     validate_ggg_build(&build)?;
-    Ok((build, warnings))
+    Ok((build, warnings.out))
 }
 
 /// Serialize a [`BuildSpec`] directly into a strict GGG `.build` v1 document (§2.6, §6.7).
@@ -441,19 +457,17 @@ fn build_passives(
     valid_ascendancy: Option<&str>,
     items_by_key: &HashMap<&str, &ItemSpec>,
     opts: &SerializeBuildOptions,
-    warnings: &mut Vec<ExportWarning>,
+    warnings: &mut WarningSink<'_>,
 ) -> Vec<BuildPassiveEntry> {
-    let milestone_label = opts.milestone_label.clone();
-
     let mut attr_choice_by_node: HashMap<u32, &'static str> = HashMap::new();
-    for &nid in &spec.tree.attributes.str {
-        attr_choice_by_node.insert(nid, "Strength");
-    }
-    for &nid in &spec.tree.attributes.dex {
-        attr_choice_by_node.insert(nid, "Dexterity");
-    }
-    for &nid in &spec.tree.attributes.int {
-        attr_choice_by_node.insert(nid, "Intelligence");
+    for (label, list) in [
+        ("Strength", &spec.tree.attributes.str),
+        ("Dexterity", &spec.tree.attributes.dex),
+        ("Intelligence", &spec.tree.attributes.int),
+    ] {
+        for &nid in list {
+            attr_choice_by_node.insert(nid, label);
+        }
     }
 
     let mut alloc_ws: BTreeMap<u32, u8> = BTreeMap::new();
@@ -494,54 +508,44 @@ fn build_passives(
             continue;
         }
         if let Some(rec) = index.passives.get(&nid) {
-            warnings.push(ExportWarning {
-                code: ExportWarningCode::WeaponSet3Passive,
-                milestone: milestone_label.clone(),
-                entity_id: Some(rec.string_id.clone()),
-                entity_name: Some(rec.name.clone()),
-                dropped: true,
-                message: format!(
+            warnings.push(
+                ExportWarningCode::WeaponSet3Passive,
+                Some(rec.string_id.clone()),
+                Some(rec.name.clone()),
+                true,
+                format!(
                     "passive node {nid} (`{}`, '{}') is allocated in Weapon Set 3, which GGG .build v1 (`weapon_set` 0..=2) cannot represent; omitted from .build",
                     rec.string_id, rec.name
                 ),
-            });
+            );
         } else {
-            warnings.push(ExportWarning {
-                code: ExportWarningCode::UnknownPassiveId,
-                milestone: milestone_label.clone(),
-                entity_id: Some(nid.to_string()),
-                entity_name: None,
-                dropped: true,
-                message: format!(
-                    "Weapon Set 3 passive node {nid} was not found in data/poe2.db; omitted from .build"
-                ),
-            });
-            warnings.push(ExportWarning {
-                code: ExportWarningCode::WeaponSet3Passive,
-                milestone: milestone_label.clone(),
-                entity_id: Some(nid.to_string()),
-                entity_name: None,
-                dropped: true,
-                message: format!(
-                    "passive node {nid} is allocated in Weapon Set 3, which GGG .build v1 (`weapon_set` 0..=2) cannot represent; omitted from .build"
-                ),
-            });
+            warnings.push(
+                ExportWarningCode::UnknownPassiveId,
+                Some(nid.to_string()),
+                None,
+                true,
+                format!("Weapon Set 3 passive node {nid} was not found in data/poe2.db; omitted from .build"),
+            );
+            warnings.push(
+                ExportWarningCode::WeaponSet3Passive,
+                Some(nid.to_string()),
+                None,
+                true,
+                format!("passive node {nid} is allocated in Weapon Set 3, which GGG .build v1 (`weapon_set` 0..=2) cannot represent; omitted from .build"),
+            );
         }
     }
 
     let mut out: Vec<BuildPassive> = Vec::with_capacity(alloc_ws.len());
     for (nid, ws) in alloc_ws {
         let Some(rec) = index.passives.get(&nid) else {
-            warnings.push(ExportWarning {
-                code: ExportWarningCode::UnknownPassiveId,
-                milestone: milestone_label.clone(),
-                entity_id: Some(nid.to_string()),
-                entity_name: None,
-                dropped: true,
-                message: format!(
-                    "passive node {nid} was not found in data/poe2.db; omitted from .build"
-                ),
-            });
+            warnings.push(
+                ExportWarningCode::UnknownPassiveId,
+                Some(nid.to_string()),
+                None,
+                true,
+                format!("passive node {nid} was not found in data/poe2.db; omitted from .build"),
+            );
             continue;
         };
 
@@ -553,7 +557,7 @@ fn build_passives(
 
         if let Some(&effect_id) = spec.tree.variants.get(&nid) {
             let resolved =
-                graph.resolve_node(nid, Some(spec.character.class.as_str()), valid_ascendancy);
+                graph.resolve_node_ref(nid, Some(spec.character.class.as_str()), valid_ascendancy);
             if let Some(eff) = resolved.as_ref().and_then(|n| n.variant_effect(effect_id)) {
                 let mut lines = vec![format!("Variant: <b>{{{}}}", strip_braces(&eff.name))];
                 for st in &eff.clean_stats {
@@ -566,17 +570,16 @@ fn build_passives(
                 }
                 note_parts.push(lines.join("\n"));
             } else {
-                warnings.push(ExportWarning {
-                    code: ExportWarningCode::UnknownVariantEffect,
-                    milestone: milestone_label.clone(),
-                    entity_id: Some(format!("{nid}:{effect_id}")),
-                    entity_name: Some(rec.name.clone()),
-                    dropped: false,
-                    message: format!(
+                warnings.push(
+                    ExportWarningCode::UnknownVariantEffect,
+                    Some(format!("{nid}:{effect_id}")),
+                    Some(rec.name.clone()),
+                    false,
+                    format!(
                         "variant effect {effect_id} on passive node {nid} (`{}`) was not found in skilltree data",
                         rec.string_id
                     ),
-                });
+                );
                 note_parts.push(format!("Variant: <b>{{Effect {effect_id}}}"));
             }
         }
@@ -586,31 +589,24 @@ fn build_passives(
                 let jewel_text = format_item_additional_text(item, &[]);
                 note_parts.push(format!("<b>{{Jewel:}}\n{jewel_text}"));
             } else {
-                warnings.push(ExportWarning {
-                    code: ExportWarningCode::UnknownJewelItem,
-                    milestone: milestone_label.clone(),
-                    entity_id: Some(item_key.clone()),
-                    entity_name: Some(rec.name.clone()),
-                    dropped: false,
-                    message: format!(
+                warnings.push(
+                    ExportWarningCode::UnknownJewelItem,
+                    Some(item_key.clone()),
+                    Some(rec.name.clone()),
+                    false,
+                    format!(
                         "jewel socket {nid} (`{}`) references item key `{item_key}` which is missing from BuildSpec.items",
                         rec.string_id
                     ),
-                });
+                );
             }
         }
-
-        let additional_text = if note_parts.is_empty() {
-            None
-        } else {
-            Some(note_parts.join("\n"))
-        };
 
         out.push(BuildPassive {
             id: rec.string_id.clone(),
             level_interval: opts.level_interval,
             weapon_set: Some(ws),
-            additional_text,
+            additional_text: (!note_parts.is_empty()).then(|| note_parts.join("\n")),
         });
     }
 
@@ -625,20 +621,15 @@ fn build_skills(
     spec: &BuildSpec,
     index: &ExportIndex,
     opts: &SerializeBuildOptions,
-    warnings: &mut Vec<ExportWarning>,
+    warnings: &mut WarningSink<'_>,
 ) -> Vec<BuildSkillEntry> {
-    let milestone_label = opts.milestone_label.clone();
     let mut out = Vec::new();
 
     for (group_idx, group) in spec.skills.iter().enumerate() {
         if !group.enabled || group.gems.is_empty() {
             continue;
         }
-        let group_label = group
-            .label
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
+        let group_label = trim_non_empty(group.label.as_deref())
             .unwrap_or_else(|| format!("group #{}", group_idx + 1));
 
         let mut active_candidates: Vec<Option<(&GemSpec, &GemDbRecord)>> = Vec::new();
@@ -667,17 +658,16 @@ fn build_skills(
                 {
                     continue;
                 }
-                warnings.push(ExportWarning {
-                    code: ExportWarningCode::UnknownGemId,
-                    milestone: milestone_label.clone(),
-                    entity_id: Some(gem.id.clone()),
-                    entity_name: None,
-                    dropped: true,
-                    message: format!(
+                warnings.push(
+                    ExportWarningCode::UnknownGemId,
+                    Some(gem.id.clone()),
+                    None,
+                    true,
+                    format!(
                         "gem `{}` in skill group '{group_label}' was not found in data/poe2.db; omitted from .build",
                         gem.id
                     ),
-                });
+                );
                 if !looks_like_support_gem_spec(gem) {
                     active_candidates.push(None);
                     unknown_active_present = true;
@@ -687,17 +677,16 @@ fn build_skills(
 
             if rec.is_support {
                 if rec.is_meta {
-                    warnings.push(ExportWarning {
-                        code: ExportWarningCode::MetaGemUnsupported,
-                        milestone: milestone_label.clone(),
-                        entity_id: Some(rec.id.clone()),
-                        entity_name: Some(rec.name.clone()),
-                        dropped: true,
-                        message: format!(
+                    warnings.push(
+                        ExportWarningCode::MetaGemUnsupported,
+                        Some(rec.id.clone()),
+                        Some(rec.name.clone()),
+                        true,
+                        format!(
                             "Meta support gem `{}` ('{}') in skill group '{group_label}' is not supported by GGG .build v1; omitted",
                             rec.id, rec.name
                         ),
-                    });
+                    );
                     continue;
                 }
                 support_candidates.push((gem, rec));
@@ -720,82 +709,75 @@ fn build_skills(
         let Some((primary_gem, primary_rec)) = selected_slot else {
             if unknown_active_present {
                 for (_, sibling_rec) in active_candidates.iter().flatten() {
-                    warnings.push(ExportWarning {
-                        code: ExportWarningCode::UnknownGemId,
-                        milestone: milestone_label.clone(),
-                        entity_id: Some(sibling_rec.id.clone()),
-                        entity_name: Some(sibling_rec.name.clone()),
-                        dropped: true,
-                        message: format!(
+                    warnings.push(
+                        ExportWarningCode::UnknownGemId,
+                        Some(sibling_rec.id.clone()),
+                        Some(sibling_rec.name.clone()),
+                        true,
+                        format!(
                             "sibling active gem `{}` ('{}') in skill group '{group_label}' was dropped because primary active gem slot (main_active_skill={}) is unknown",
                             sibling_rec.id, sibling_rec.name, group.main_active_skill
                         ),
-                    });
+                    );
                 }
             }
             continue;
         };
 
-        for &(_gem, rec) in active_candidates.iter().flatten() {
+        for &(_, rec) in active_candidates.iter().flatten() {
             if rec.is_meta {
-                warnings.push(ExportWarning {
-                    code: ExportWarningCode::MetaGemUnsupported,
-                    milestone: milestone_label.clone(),
-                    entity_id: Some(rec.id.clone()),
-                    entity_name: Some(rec.name.clone()),
-                    dropped: true,
-                    message: format!(
+                warnings.push(
+                    ExportWarningCode::MetaGemUnsupported,
+                    Some(rec.id.clone()),
+                    Some(rec.name.clone()),
+                    true,
+                    format!(
                         "Meta gem `{}` ('{}') in skill group '{group_label}' is not supported by GGG .build v1; omitted from .build",
                         rec.id, rec.name
                     ),
-                });
+                );
             }
         }
 
         if primary_rec.is_meta {
-            for &(_gem, sibling_rec) in active_candidates.iter().flatten() {
+            for &(_, sibling_rec) in active_candidates.iter().flatten() {
                 if !sibling_rec.is_meta {
-                    warnings.push(ExportWarning {
-                        code: ExportWarningCode::MetaGemUnsupported,
-                        milestone: milestone_label.clone(),
-                        entity_id: Some(sibling_rec.id.clone()),
-                        entity_name: Some(sibling_rec.name.clone()),
-                        dropped: true,
-                        message: format!(
+                    warnings.push(
+                        ExportWarningCode::MetaGemUnsupported,
+                        Some(sibling_rec.id.clone()),
+                        Some(sibling_rec.name.clone()),
+                        true,
+                        format!(
                             "sibling active gem `{}` ('{}') in Meta skill group '{group_label}' (primary `{}` '{}') was dropped because GGG .build v1 does not support Meta-gem groups",
                             sibling_rec.id, sibling_rec.name, primary_rec.id, primary_rec.name
                         ),
-                    });
+                    );
                 }
             }
             continue;
         }
 
-        let active_text = format_gem_additional_text(primary_gem, false);
-
-        let mut supports: Vec<BuildSupportEntry> = Vec::with_capacity(support_candidates.len());
-        for (sup_gem, sup_rec) in support_candidates {
-            let sup_text = format_gem_additional_text(sup_gem, true);
-            if sup_text.is_some() || opts.level_interval.is_some() {
-                supports.push(BuildSupportEntry::Object(BuildSupport {
-                    id: sup_rec.id.clone(),
-                    level_interval: opts.level_interval,
-                    additional_text: sup_text,
-                }));
-            } else {
-                supports.push(BuildSupportEntry::Id(sup_rec.id.clone()));
-            }
-        }
+        let supports: Vec<BuildSupportEntry> = support_candidates
+            .into_iter()
+            .map(|(sup_gem, sup_rec)| {
+                let sup_text = format_gem_additional_text(sup_gem, true);
+                if sup_text.is_some() || opts.level_interval.is_some() {
+                    BuildSupportEntry::Object(BuildSupport {
+                        id: sup_rec.id.clone(),
+                        level_interval: opts.level_interval,
+                        additional_text: sup_text,
+                    })
+                } else {
+                    BuildSupportEntry::Id(sup_rec.id.clone())
+                }
+            })
+            .collect();
 
         out.push(BuildSkillEntry::Object(BuildSkill {
             id: primary_rec.id.clone(),
             level_interval: opts.level_interval,
-            additional_text: active_text,
-            support_skills: if supports.is_empty() {
-                None
-            } else {
-                Some(supports)
-            },
+            additional_text: format_gem_additional_text(primary_gem, false),
+            support_skills: (!supports.is_empty()).then_some(supports),
         }));
     }
 
@@ -828,10 +810,8 @@ fn build_inventory_slots(
     spec: &BuildSpec,
     index: &ExportIndex,
     opts: &SerializeBuildOptions,
-    warnings: &mut Vec<ExportWarning>,
+    warnings: &mut WarningSink<'_>,
 ) -> Vec<BuildInventorySlot> {
-    let milestone_label = opts.milestone_label.clone();
-
     let socketed_jewel_keys: HashSet<&str> =
         spec.tree.jewels.values().map(String::as_str).collect();
 
@@ -883,33 +863,32 @@ fn build_inventory_slots(
         };
 
         let Some(mapping) = index.resolve_inventory_slot(slot_name) else {
-            if parse_charm_slot_index(slot_name).is_some()
+            let (code, msg) = if parse_charm_slot_index(slot_name).is_some()
                 || slot_name.to_ascii_lowercase().contains("charm")
             {
-                warnings.push(ExportWarning {
-                    code: ExportWarningCode::CharmBeyondMappedSlots,
-                    milestone: milestone_label.clone(),
-                    entity_id: Some(slot_name.to_string()),
-                    entity_name: Some(item.key.clone()),
-                    dropped: true,
-                    message: format!(
+                (
+                    ExportWarningCode::CharmBeyondMappedSlots,
+                    format!(
                         "charm item '{}' in slot '{slot_name}' exceeds PoB2/GGG mapped charm slots (Charm 1..3 in Data/InventorySlots.lua); omitted from .build",
                         item.key
                     ),
-                });
+                )
             } else {
-                warnings.push(ExportWarning {
-                    code: ExportWarningCode::UnknownInventorySlot,
-                    milestone: milestone_label.clone(),
-                    entity_id: Some(slot_name.to_string()),
-                    entity_name: Some(item.key.clone()),
-                    dropped: true,
-                    message: format!(
+                (
+                    ExportWarningCode::UnknownInventorySlot,
+                    format!(
                         "inventory slot '{slot_name}' for item '{}' was not found in Data/InventorySlots.lua (data/poe2.db); omitted from .build",
                         item.key
                     ),
-                });
-            }
+                )
+            };
+            warnings.push(
+                code,
+                Some(slot_name.to_string()),
+                Some(item.key.clone()),
+                true,
+                msg,
+            );
             continue;
         };
 
@@ -921,17 +900,16 @@ fn build_inventory_slots(
             if let Some(ref u) = uname
                 && !index.has_unique(u)
             {
-                warnings.push(ExportWarning {
-                    code: ExportWarningCode::UnknownUniqueItem,
-                    milestone: milestone_label.clone(),
-                    entity_id: Some(u.clone()),
-                    entity_name: Some(item.key.clone()),
-                    dropped: false,
-                    message: format!(
+                warnings.push(
+                    ExportWarningCode::UnknownUniqueItem,
+                    Some(u.clone()),
+                    Some(item.key.clone()),
+                    false,
+                    format!(
                         "unique item '{u}' (slot '{slot_name}', key '{}') was not found in data/poe2.db",
                         item.key
                     ),
-                });
+                );
             }
             uname
         } else {
@@ -941,17 +919,16 @@ fn build_inventory_slots(
         if let Some(ref base) = parsed.base_name
             && index.resolve_base(&parsed.rarity, base).is_none()
         {
-            warnings.push(ExportWarning {
-                code: ExportWarningCode::UnknownItemBase,
-                milestone: milestone_label.clone(),
-                entity_id: Some(base.clone()),
-                entity_name: Some(item.key.clone()),
-                dropped: false,
-                message: format!(
+            warnings.push(
+                ExportWarningCode::UnknownItemBase,
+                Some(base.clone()),
+                Some(item.key.clone()),
+                false,
+                format!(
                     "item base '{base}' (slot '{slot_name}', key '{}') was not found in data/poe2.db",
                     item.key
                 ),
-            });
+            );
         }
 
         let slot_lower = slot_name.to_ascii_lowercase();
@@ -978,12 +955,8 @@ fn build_inventory_slots(
     }
 
     out.sort_by(|a, b| {
-        a.inventory_id
-            .cmp(&b.inventory_id)
-            .then_with(|| a.slot_x.cmp(&b.slot_x))
-            .then_with(|| a.slot_y.cmp(&b.slot_y))
+        (&a.inventory_id, a.slot_x, a.slot_y).cmp(&(&b.inventory_id, b.slot_x, b.slot_y))
     });
-
     out
 }
 

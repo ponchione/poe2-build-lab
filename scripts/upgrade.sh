@@ -60,441 +60,226 @@ file_sha256() {
     fi
 }
 
-check_binary_and_stamp() {
-    local root="$1"
-    local bin="$2"
-    local stamp="$3"
-    local mode="$4"
-    python3 - "$root" "$bin" "$stamp" "$mode" <<'PY'
-import hashlib
-import json
-import os
-import sys
+upgrade_py() {
+    python3 - "$@" <<'PY'
+import datetime, hashlib, json, os, re, sqlite3, subprocess, sys, tomllib
 from pathlib import Path
 
-root = Path(sys.argv[1])
-bin_path = Path(sys.argv[2])
-stamp_path = Path(sys.argv[3])
-mode = sys.argv[4]
-
-
-def collect_rust_inputs() -> list[Path]:
-    paths: list[Path] = []
-    for name in ("Cargo.toml", "Cargo.lock", "build.rs"):
-        p = root / name
-        if p.is_file():
-            paths.append(p)
-    cargo_cfg = root / ".cargo"
-    if cargo_cfg.is_dir():
-        paths.extend(sorted(p for p in cargo_cfg.rglob("*") if p.is_file()))
-    src_dir = root / "src"
-    if src_dir.is_dir():
-        paths.extend(sorted(p for p in src_dir.rglob("*") if p.is_file()))
-    return paths
+cmd, root = sys.argv[1], Path(sys.argv[2])
+VENDOR_MAP = {"pob2": root / "vendor" / "PathOfBuilding-PoE2", "skilltree": root / "vendor" / "poe2-skilltree-export"}
 
 
 def compute_hash(paths: list[Path]) -> str:
     h = hashlib.sha256()
     for p in paths:
-        rel = p.relative_to(root).as_posix()
-        h.update(rel.encode("utf-8"))
+        h.update(p.relative_to(root).as_posix().encode("utf-8"))
         h.update(b"\0")
         h.update(p.read_bytes())
         h.update(b"\0")
     return h.hexdigest()
 
 
-def bin_sig() -> str:
-    st = bin_path.stat()
-    return f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+def write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
 
 
-inputs = collect_rust_inputs()
-src_hash = compute_hash(inputs)
+def read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except Exception:
+        return {}
 
-if mode == "write":
-    if bin_path.is_file():
-        stamp_path.parent.mkdir(parents=True, exist_ok=True)
-        stamp_path.write_text(
-            json.dumps({"src_hash": src_hash, "bin_sig": bin_sig()}) + "\n",
-            encoding="utf-8",
-        )
+
+def verify_marker() -> Path:
+    common = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True)
+    base = common.stdout.strip() if common.returncode == 0 and common.stdout.strip() else str(root / ".git")
+    return Path(base) / "poe2-verify" / "upstream-applied-lock.json"
+
+
+def git_rc(repo: Path, *args: str) -> int:
+    return subprocess.run(["git", "-C", str(repo), *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+
+
+def git_out(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True).stdout.strip()
+
+
+if cmd == "bin":
+    bin_path, stamp_path, mode = Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]
+    inputs = [root / n for n in ("Cargo.toml", "Cargo.lock", "build.rs") if (root / n).is_file()]
+    for d in (root / ".cargo", root / "src"):
+        if d.is_dir():
+            inputs.extend(sorted(p for p in d.rglob("*") if p.is_file()))
+    src_hash = compute_hash(inputs)
+    bin_sig = lambda: (lambda st: f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}")(bin_path.stat())
+    if mode == "write":
+        if bin_path.is_file():
+            write_json(stamp_path, {"src_hash": src_hash, "bin_sig": bin_sig()})
+        sys.exit(0)
+    if not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+        print("missing binary"); sys.exit(2)
+    bin_mtime = bin_path.stat().st_mtime_ns
+    for p in inputs:
+        if p.stat().st_mtime_ns > bin_mtime:
+            print(f"source newer than binary ({p.relative_to(root).as_posix()})"); sys.exit(2)
+    sig = bin_sig()
+    prev = read_json(stamp_path)
+    if prev.get("bin_sig") == sig and prev.get("src_hash") != src_hash:
+        print("source hash changed"); sys.exit(2)
+    if mode == "check-refresh":
+        write_json(stamp_path, {"src_hash": src_hash, "bin_sig": sig})
     sys.exit(0)
 
-if not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
-    print("missing binary")
-    sys.exit(2)
-
-bin_mtime = bin_path.stat().st_mtime_ns
-for p in inputs:
-    if p.stat().st_mtime_ns > bin_mtime:
-        print(f"source newer than binary ({p.relative_to(root).as_posix()})")
-        sys.exit(2)
-
-sig = bin_sig()
-if stamp_path.is_file():
-    try:
-        prev = json.loads(stamp_path.read_text(encoding="utf-8"))
-    except Exception:
-        prev = {}
-    if prev.get("bin_sig") == sig and prev.get("src_hash") != src_hash:
-        print("source hash changed")
-        sys.exit(2)
-
-if mode == "check-refresh":
-    stamp_path.parent.mkdir(parents=True, exist_ok=True)
-    stamp_path.write_text(
-        json.dumps({"src_hash": src_hash, "bin_sig": sig}) + "\n",
-        encoding="utf-8",
-    )
-sys.exit(0)
-PY
-}
-
-check_db_and_stamp() {
-    local root="$1"
-    local stamp="$2"
-    local mode="$3"
-    python3 - "$root" "$stamp" "$mode" <<'PY'
-import hashlib
-import json
-import re
-import sqlite3
-import sys
-import tomllib
-from pathlib import Path
-
-root = Path(sys.argv[1])
-stamp_path = Path(sys.argv[2])
-mode = sys.argv[3]
-db_path = root / "data" / "poe2.db"
-
-
-def collect_ingest_code() -> list[Path]:
-    paths: list[Path] = []
-    lua_dir = root / "lua"
-    if lua_dir.is_dir():
-        paths.extend(sorted(lua_dir.glob("dump_gamedata*.lua")))
-    ingest_dir = root / "src" / "ingest"
-    if ingest_dir.is_dir():
-        paths.extend(sorted(p for p in ingest_dir.rglob("*.rs") if p.is_file()))
+elif cmd == "db":
+    stamp_path, mode, db_path = Path(sys.argv[3]), sys.argv[4], root / "data" / "poe2.db"
+    code_paths: list[Path] = []
+    if (root / "lua").is_dir():
+        code_paths.extend(sorted((root / "lua").glob("dump_gamedata*.lua")))
+        if (root / "lua" / "pob2_common.lua").is_file():
+            code_paths.append(root / "lua" / "pob2_common.lua")
+    if (root / "src" / "ingest").is_dir():
+        code_paths.extend(sorted(p for p in (root / "src" / "ingest").rglob("*.rs") if p.is_file()))
     schema_rs = root / "src" / "db" / "schema.rs"
     if schema_rs.is_file():
-        paths.append(schema_rs)
-    return paths
+        code_paths.append(schema_rs)
+    code_hash = compute_hash(code_paths)
 
+    def read_db_meta() -> dict[str, str] | None:
+        if not db_path.is_file():
+            return None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            rows = conn.execute("SELECT key, value FROM meta").fetchall()
+            conn.close()
+            return {str(k): str(v) for k, v in rows}
+        except Exception:
+            return None
 
-def compute_code_hash(paths: list[Path]) -> str:
-    h = hashlib.sha256()
-    for p in paths:
-        rel = p.relative_to(root).as_posix()
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        h.update(p.read_bytes())
-        h.update(b"\0")
-    return h.hexdigest()
-
-
-def expected_schema_version() -> str | None:
-    schema_rs = root / "src" / "db" / "schema.rs"
-    if not schema_rs.is_file():
-        return None
-    m = re.search(r'pub\s+const\s+SCHEMA_VERSION\s*:\s*&str\s*=\s*"([^"]+)"', schema_rs.read_text(encoding="utf-8"))
-    return m.group(1) if m else None
-
-
-def read_db_meta() -> dict[str, str] | None:
-    if not db_path.is_file():
-        return None
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        rows = conn.execute("SELECT key, value FROM meta").fetchall()
-        conn.close()
-        return {str(k): str(v) for k, v in rows}
-    except Exception:
-        return None
-
-
-def file_sha(path: Path) -> str | None:
-    if not path.is_file():
-        return None
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-code_paths = collect_ingest_code()
-code_hash = compute_code_hash(code_paths)
-
-if mode == "write":
     meta = read_db_meta()
-    if meta is not None:
-        stamp_path.parent.mkdir(parents=True, exist_ok=True)
-        stamp_path.write_text(
-            json.dumps({"code_hash": code_hash, "ingested_at": meta.get("ingested_at", "")}) + "\n",
-            encoding="utf-8",
-        )
+    if mode == "write":
+        if meta is not None:
+            write_json(stamp_path, {"code_hash": code_hash, "ingested_at": meta.get("ingested_at", "")})
+        sys.exit(0)
+    if not db_path.is_file():
+        print("missing data/poe2.db"); sys.exit(2)
+    if meta is None:
+        print("unreadable data/poe2.db"); sys.exit(2)
+    lock_path = root / "vendor.lock"
+    if not lock_path.is_file():
+        print("missing vendor.lock"); sys.exit(2)
+    lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    if schema_rs.is_file():
+        m = re.search(r'pub\s+const\s+SCHEMA_VERSION\s*:\s*&str\s*=\s*"([^"]+)"', schema_rs.read_text(encoding="utf-8"))
+        if m and meta.get("schema_version") != m.group(1):
+            print(f"schema_version mismatch ({meta.get('schema_version')} != {m.group(1)})"); sys.exit(2)
+    for mk, sec in (("pob2_rev", "pob2"), ("skilltree_rev", "skilltree"), ("luajit_rev", "luajit"), ("luautf8_rev", "luautf8")):
+        exp = (lock.get(sec) or {}).get("rev")
+        if exp and meta.get(mk) != exp:
+            print(f"{mk} mismatch"); sys.exit(2)
+    for rel, mk, msg in (
+        (root / "overlays" / "patch_1_0.toml", "overlay_sha256", "overlay changed"),
+        (root / "vendor" / "poe2-skilltree-export" / "data.json", "data_json_sha256", "skilltree data.json changed"),
+    ):
+        if rel.is_file() and meta.get(mk) != hashlib.sha256(rel.read_bytes()).hexdigest():
+            print(msg); sys.exit(2)
+    db_mtime = db_path.stat().st_mtime_ns
+    for p in code_paths:
+        if p.stat().st_mtime_ns > db_mtime:
+            print(f"ingest code newer than poe2.db ({p.relative_to(root).as_posix()})"); sys.exit(2)
+    ingested_at = meta.get("ingested_at", "")
+    prev = read_json(stamp_path)
+    if prev.get("ingested_at") == ingested_at and prev.get("code_hash") != code_hash:
+        print("ingest code hash changed"); sys.exit(2)
+    if mode == "check-refresh":
+        write_json(stamp_path, {"code_hash": code_hash, "ingested_at": ingested_at})
     sys.exit(0)
 
-if not db_path.is_file():
-    print("missing data/poe2.db")
-    sys.exit(2)
-
-meta = read_db_meta()
-if meta is None:
-    print("unreadable data/poe2.db")
-    sys.exit(2)
-
-lock_path = root / "vendor.lock"
-if not lock_path.is_file():
-    print("missing vendor.lock")
-    sys.exit(2)
-
-lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-exp_schema = expected_schema_version()
-if exp_schema and meta.get("schema_version") != exp_schema:
-    print(f"schema_version mismatch ({meta.get('schema_version')} != {exp_schema})")
-    sys.exit(2)
-
-for meta_key, lock_section in (
-    ("pob2_rev", "pob2"),
-    ("skilltree_rev", "skilltree"),
-    ("luajit_rev", "luajit"),
-    ("luautf8_rev", "luautf8"),
-):
-    expected_rev = (lock.get(lock_section) or {}).get("rev")
-    if expected_rev and meta.get(meta_key) != expected_rev:
-        print(f"{meta_key} mismatch")
-        sys.exit(2)
-
-overlay_sha = file_sha(root / "overlays" / "patch_1_0.toml")
-if overlay_sha and meta.get("overlay_sha256") != overlay_sha:
-    print("overlay changed")
-    sys.exit(2)
-
-data_json_sha = file_sha(root / "vendor" / "poe2-skilltree-export" / "data.json")
-if data_json_sha and meta.get("data_json_sha256") != data_json_sha:
-    print("skilltree data.json changed")
-    sys.exit(2)
-
-db_mtime = db_path.stat().st_mtime_ns
-for p in code_paths:
-    if p.stat().st_mtime_ns > db_mtime:
-        print(f"ingest code newer than poe2.db ({p.relative_to(root).as_posix()})")
-        sys.exit(2)
-
-ingested_at = meta.get("ingested_at", "")
-if stamp_path.is_file():
+elif cmd == "can-reconcile":
+    remote_sha = sys.argv[3]
+    local_bytes = (root / "vendor.lock").read_bytes()
+    remote_proc = subprocess.run(["git", "-C", str(root), "show", f"{remote_sha}:vendor.lock"], capture_output=True)
+    if remote_proc.returncode == 0 and remote_proc.stdout == local_bytes:
+        sys.exit(0)
+    if read_json(verify_marker()).get("vendor_lock_sha256") == hashlib.sha256(local_bytes).hexdigest():
+        sys.exit(0)
+    head_proc = subprocess.run(["git", "-C", str(root), "show", "HEAD:vendor.lock"], capture_output=True)
+    if head_proc.returncode != 0:
+        sys.exit(1)
     try:
-        prev = json.loads(stamp_path.read_text(encoding="utf-8"))
+        head_lock = tomllib.loads(head_proc.stdout.decode("utf-8"))
+        local_lock = tomllib.loads(local_bytes.decode("utf-8"))
     except Exception:
-        prev = {}
-    if prev.get("ingested_at") == ingested_at and prev.get("code_hash") != code_hash:
-        print("ingest code hash changed")
-        sys.exit(2)
+        sys.exit(1)
+    if set(head_lock) != set(local_lock) or any(head_lock[s] != local_lock[s] for s in head_lock if s not in VENDOR_MAP):
+        sys.exit(1)
+    for sec, repo_dir in VENDOR_MAP.items():
+        h, l = dict(head_lock.get(sec) or {}), dict(local_lock.get(sec) or {})
+        h_rev, l_rev = h.pop("rev", ""), l.pop("rev", "")
+        h.pop("tag", None); l.pop("tag", None)
+        if h != l:
+            sys.exit(1)
+        if h_rev != l_rev:
+            if not (repo_dir / ".git").exists():
+                sys.exit(1)
+            if git_rc(repo_dir, "cat-file", "-e", f"{h_rev}^{{commit}}") == 0:
+                if git_rc(repo_dir, "merge-base", "--is-ancestor", h_rev, l_rev) != 0:
+                    sys.exit(1)
+            elif git_out(repo_dir, "rev-parse", "--is-shallow-repository") != "true" or git_out(repo_dir, "rev-parse", "HEAD") != l_rev:
+                sys.exit(1)
+    sys.exit(0)
 
-if mode == "check-refresh":
-    stamp_path.parent.mkdir(parents=True, exist_ok=True)
-    stamp_path.write_text(
-        json.dumps({"code_hash": code_hash, "ingested_at": ingested_at}) + "\n",
-        encoding="utf-8",
-    )
-sys.exit(0)
+elif cmd == "reconcile":
+    saved_path, remote_touched, lock_path, marker = Path(sys.argv[3]), sys.argv[4] == "1", root / "vendor.lock", verify_marker()
+    saved_bytes, pulled_bytes = saved_path.read_bytes(), lock_path.read_bytes()
+    if not remote_touched:
+        lock_path.write_bytes(saved_bytes); sys.exit(0)
+    if pulled_bytes == saved_bytes:
+        marker.unlink(missing_ok=True); sys.exit(0)
+    pulled_text = pulled_bytes.decode("utf-8")
+    pulled_lock, saved_lock = tomllib.loads(pulled_text), tomllib.loads(saved_bytes.decode("utf-8"))
+
+    def replace_section_rev(text: str, section: str, new_rev: str) -> str:
+        in_sec, out = False, []
+        for line in text.splitlines(keepends=True):
+            s = line.strip()
+            if s == f"[{section}]": in_sec = True
+            elif s.startswith("["): in_sec = False
+            elif in_sec and re.match(r'^rev\s*=\s*"[^"]*"', s):
+                line = re.sub(r'^(\s*rev\s*=\s*")[^"]*(")', rf'\g<1>{new_rev}\g<2>', line)
+            out.append(line)
+        return "".join(out)
+
+    merged_text, kept_local = pulled_text, False
+    for sec, repo_dir in VENDOR_MAP.items():
+        p_sec, s_sec = pulled_lock.get(sec) or {}, saved_lock.get(sec) or {}
+        p_rev, s_rev = p_sec.get("rev", ""), s_sec.get("rev", "")
+        if (
+            p_rev and s_rev and p_rev != s_rev
+            and p_sec.get("repo") == s_sec.get("repo") and p_sec.get("branch") == s_sec.get("branch")
+            and (repo_dir / ".git").exists() and git_rc(repo_dir, "merge-base", "--is-ancestor", p_rev, s_rev) == 0
+        ):
+            merged_text = replace_section_rev(merged_text, sec, s_rev)
+            kept_local = True
+    if kept_local and merged_text != pulled_text:
+        merged_bytes = merged_text.encode("utf-8")
+        lock_path.write_bytes(merged_bytes)
+        merged_lock = tomllib.loads(merged_text)
+        write_json(marker, {
+            "vendor_lock_sha256": hashlib.sha256(merged_bytes).hexdigest(),
+            "pob2_rev": (merged_lock.get("pob2") or {}).get("rev", ""),
+            "skilltree_rev": (merged_lock.get("skilltree") or {}).get("rev", ""),
+            "applied_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+    else:
+        marker.unlink(missing_ok=True)
 PY
 }
 
 ls_remote_head() {
-    local repo="$1"
-    local branch="$2"
-    local timeout_secs="${POE2LAB_NET_TIMEOUT_SECS:-8}"
     local out
-    out="$(run_with_timeout "$timeout_secs" env GIT_TERMINAL_PROMPT=0 git ls-remote "$repo" "refs/heads/${branch}" 2>/dev/null || true)"
+    out="$(run_with_timeout "${POE2LAB_NET_TIMEOUT_SECS:-8}" env GIT_TERMINAL_PROMPT=0 git ls-remote "$1" "refs/heads/$2" 2>/dev/null || true)"
     awk 'NR == 1 && $1 ~ /^[0-9a-fA-F]{7,}$/ { print $1; exit }' <<<"$out"
-}
-
-can_auto_reconcile_vendor_lock() {
-    local root="$1"
-    local remote_sha="$2"
-    python3 - "$root" "$remote_sha" <<'PY'
-import hashlib, json, subprocess, sys, tomllib
-from pathlib import Path
-
-root = Path(sys.argv[1])
-remote_sha = sys.argv[2]
-local_bytes = (root / "vendor.lock").read_bytes()
-
-remote_proc = subprocess.run(
-    ["git", "-C", str(root), "show", f"{remote_sha}:vendor.lock"],
-    capture_output=True,
-)
-if remote_proc.returncode == 0 and remote_proc.stdout == local_bytes:
-    sys.exit(0)
-
-common = subprocess.run(
-    ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-    capture_output=True,
-    text=True,
-)
-verify_dir = Path(common.stdout.strip() if common.returncode == 0 and common.stdout.strip() else str(root / ".git")) / "poe2-verify"
-marker = verify_dir / "upstream-applied-lock.json"
-local_sha = hashlib.sha256(local_bytes).hexdigest()
-if marker.is_file():
-    try:
-        meta = json.loads(marker.read_text(encoding="utf-8"))
-        if meta.get("vendor_lock_sha256") == local_sha:
-            sys.exit(0)
-    except Exception:
-        pass
-
-head_proc = subprocess.run(
-    ["git", "-C", str(root), "show", "HEAD:vendor.lock"],
-    capture_output=True,
-)
-if head_proc.returncode != 0:
-    sys.exit(1)
-try:
-    head_lock = tomllib.loads(head_proc.stdout.decode("utf-8"))
-    local_lock = tomllib.loads(local_bytes.decode("utf-8"))
-except Exception:
-    sys.exit(1)
-
-if set(head_lock.keys()) != set(local_lock.keys()):
-    sys.exit(1)
-for sec in head_lock:
-    if sec not in ("pob2", "skilltree") and head_lock[sec] != local_lock[sec]:
-        sys.exit(1)
-
-vendor_map = {"pob2": root / "vendor" / "PathOfBuilding-PoE2", "skilltree": root / "vendor" / "poe2-skilltree-export"}
-for sec, repo_dir in vendor_map.items():
-    h = dict(head_lock.get(sec) or {})
-    l = dict(local_lock.get(sec) or {})
-    h_rev = h.pop("rev", "")
-    l_rev = l.pop("rev", "")
-    h.pop("tag", None)
-    l.pop("tag", None)
-    if h != l:
-        sys.exit(1)
-    if h_rev != l_rev:
-        if not (repo_dir / ".git").exists():
-            sys.exit(1)
-        has_head_rev = subprocess.run(
-            ["git", "-C", str(repo_dir), "cat-file", "-e", f"{h_rev}^{{commit}}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode == 0
-        if has_head_rev:
-            rc = subprocess.run(
-                ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", h_rev, l_rev],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ).returncode
-            if rc != 0:
-                sys.exit(1)
-        else:
-            shallow = subprocess.run(
-                ["git", "-C", str(repo_dir), "rev-parse", "--is-shallow-repository"],
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
-            cur_head = subprocess.run(
-                ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
-            if shallow != "true" or cur_head != l_rev:
-                sys.exit(1)
-sys.exit(0)
-PY
-}
-
-reconcile_vendor_lock_after_pull() {
-    local root="$1"
-    local saved_lock="$2"
-    local remote_touched_lock="$3"
-    python3 - "$root" "$saved_lock" "$remote_touched_lock" <<'PY'
-import datetime, hashlib, json, re, subprocess, sys, tomllib
-from pathlib import Path
-
-root = Path(sys.argv[1])
-saved_path = Path(sys.argv[2])
-remote_touched = sys.argv[3] == "1"
-lock_path = root / "vendor.lock"
-
-common = subprocess.run(
-    ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-    capture_output=True,
-    text=True,
-)
-verify_dir = Path(common.stdout.strip() if common.returncode == 0 and common.stdout.strip() else str(root / ".git")) / "poe2-verify"
-marker = verify_dir / "upstream-applied-lock.json"
-
-saved_bytes = saved_path.read_bytes()
-pulled_bytes = lock_path.read_bytes()
-
-if not remote_touched:
-    lock_path.write_bytes(saved_bytes)
-    sys.exit(0)
-
-if pulled_bytes == saved_bytes:
-    marker.unlink(missing_ok=True)
-    sys.exit(0)
-
-pulled_text = pulled_bytes.decode("utf-8")
-pulled_lock = tomllib.loads(pulled_text)
-saved_lock = tomllib.loads(saved_bytes.decode("utf-8"))
-
-def replace_section_rev(text: str, section: str, new_rev: str) -> str:
-    lines = text.splitlines(keepends=True)
-    in_sec = False
-    out = []
-    for line in lines:
-        stripped = line.strip()
-        if stripped == f"[{section}]":
-            in_sec = True
-        elif stripped.startswith("["):
-            in_sec = False
-        elif in_sec and re.match(r'^rev\s*=\s*"[^"]*"', stripped):
-            line = re.sub(r'^(\s*rev\s*=\s*")[^"]*(")', rf'\g<1>{new_rev}\g<2>', line)
-        out.append(line)
-    return "".join(out)
-
-vendor_map = {"pob2": root / "vendor" / "PathOfBuilding-PoE2", "skilltree": root / "vendor" / "poe2-skilltree-export"}
-merged_text = pulled_text
-kept_local = False
-for sec, repo_dir in vendor_map.items():
-    p_sec = pulled_lock.get(sec) or {}
-    s_sec = saved_lock.get(sec) or {}
-    p_rev = p_sec.get("rev", "")
-    s_rev = s_sec.get("rev", "")
-    if (
-        p_rev
-        and s_rev
-        and p_rev != s_rev
-        and p_sec.get("repo") == s_sec.get("repo")
-        and p_sec.get("branch") == s_sec.get("branch")
-        and (repo_dir / ".git").exists()
-    ):
-        rc = subprocess.run(
-            ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", p_rev, s_rev],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        if rc == 0:
-            merged_text = replace_section_rev(merged_text, sec, s_rev)
-            kept_local = True
-
-if kept_local and merged_text != pulled_text:
-    merged_bytes = merged_text.encode("utf-8")
-    lock_path.write_bytes(merged_bytes)
-    merged_lock = tomllib.loads(merged_text)
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(json.dumps({
-        "vendor_lock_sha256": hashlib.sha256(merged_bytes).hexdigest(),
-        "pob2_rev": (merged_lock.get("pob2") or {}).get("rev", ""),
-        "skilltree_rev": (merged_lock.get("skilltree") or {}).get("rev", ""),
-        "applied_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }) + "\n", encoding="utf-8")
-else:
-    marker.unlink(missing_ok=True)
-PY
 }
 
 write_status() {
@@ -531,43 +316,14 @@ main() {
 
     while (($#)); do
         case "$1" in
-            --bump-upstream)
-                bump_upstream=1
-                shift
-                ;;
-            --no-pull)
-                no_pull=1
-                shift
-                ;;
-            --release)
-                profile="release"
-                shift
-                ;;
-            --force-ingest)
-                force_ingest=1
-                shift
-                ;;
-            --check-only)
-                check_only=1
-                shift
-                ;;
-            --status-file)
-                if (($# < 2)); then
-                    echo "missing value for --status-file" >&2
-                    exit 1
-                fi
-                status_file="$2"
-                shift 2
-                ;;
-            -h|--help)
-                usage
-                exit 0
-                ;;
-            *)
-                echo "unknown argument: $1" >&2
-                usage >&2
-                exit 1
-                ;;
+            --bump-upstream) bump_upstream=1; shift ;;
+            --no-pull) no_pull=1; shift ;;
+            --release) profile="release"; shift ;;
+            --force-ingest) force_ingest=1; shift ;;
+            --check-only) check_only=1; shift ;;
+            --status-file) (($# < 2)) && { echo "missing value for --status-file" >&2; exit 1; }; status_file="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "unknown argument: $1" >&2; usage >&2; exit 1 ;;
         esac
     done
 
@@ -619,7 +375,7 @@ main() {
                     local remote_touched_lock=0 lock_conflict=0
                     if ((vendor_lock_only)) && ! git diff --quiet "$local_sha" "$remote_sha" -- vendor.lock; then
                         remote_touched_lock=1
-                        if ! can_auto_reconcile_vendor_lock "$root" "$remote_sha"; then
+                        if ! upgrade_py can-reconcile "$root" "$remote_sha"; then
                             lock_conflict=1
                         fi
                     fi
@@ -639,7 +395,7 @@ main() {
                         echo "==> repo: fast-forwarding ${branch} (${local_sha:0:7} -> ${remote_sha:0:7})..."
                         if git merge --ff-only --quiet "$remote_sha"; then
                             if [[ -n "$saved_lock" ]]; then
-                                reconcile_vendor_lock_after_pull "$root" "$saved_lock" "$remote_touched_lock"
+                                upgrade_py reconcile "$root" "$saved_lock" "$remote_touched_lock"
                                 rm -f "$saved_lock"
                             fi
                             REPO_UPDATED=1
@@ -725,13 +481,13 @@ main() {
     local build_stamp="$root/target/${profile}/.upgrade-build.stamp"
     local bin_reason="" bin_rc=0
     if ((check_only)); then
-        bin_reason="$(check_binary_and_stamp "$root" "$BIN_PATH" "$build_stamp" check 2>&1)" || bin_rc=$?
+        bin_reason="$(upgrade_py bin "$root" "$BIN_PATH" "$build_stamp" check 2>&1)" || bin_rc=$?
         if ((bin_rc != 0)); then
             echo "==> binary: stale (${bin_reason})"
             stale_items+=("binary")
         fi
     else
-        bin_reason="$(check_binary_and_stamp "$root" "$BIN_PATH" "$build_stamp" check-refresh 2>&1)" || bin_rc=$?
+        bin_reason="$(upgrade_py bin "$root" "$BIN_PATH" "$build_stamp" check-refresh 2>&1)" || bin_rc=$?
         if ((bin_rc != 0)); then
             local before_sig after_sig
             before_sig="$(file_sig "$BIN_PATH")"
@@ -742,7 +498,7 @@ main() {
                 cargo build --bin poe2lab
             fi
             after_sig="$(file_sig "$BIN_PATH")"
-            check_binary_and_stamp "$root" "$BIN_PATH" "$build_stamp" write
+            upgrade_py bin "$root" "$BIN_PATH" "$build_stamp" write
             if [[ "$before_sig" != "$after_sig" ]]; then
                 BINARY_UPDATED=1
                 ANY_UPDATED=1
@@ -778,7 +534,7 @@ main() {
                 DB_UPDATED=1
                 ANY_UPDATED=1
                 updated_items+=("upstream")
-                check_db_and_stamp "$root" "$root/data/.upgrade-ingest.stamp" write
+                upgrade_py db "$root" "$root/data/.upgrade-ingest.stamp" write
             fi
         else
             echo "==> upstream: PoB2 (${POB2_REV:0:7}) and skilltree (${SKILLTREE_REV:0:7}) already at latest"
@@ -791,9 +547,9 @@ main() {
         db_reason="forced"
         db_rc=2
     elif ((check_only)); then
-        db_reason="$(check_db_and_stamp "$root" "$db_stamp" check 2>&1)" || db_rc=$?
+        db_reason="$(upgrade_py db "$root" "$db_stamp" check 2>&1)" || db_rc=$?
     else
-        db_reason="$(check_db_and_stamp "$root" "$db_stamp" check-refresh 2>&1)" || db_rc=$?
+        db_reason="$(upgrade_py db "$root" "$db_stamp" check-refresh 2>&1)" || db_rc=$?
     fi
 
     if ((db_rc != 0)); then
@@ -803,7 +559,7 @@ main() {
         else
             echo "==> db: rebuilding data/poe2.db (${db_reason})..."
             "$BIN_PATH" --root "$root" ingest --json >/dev/null
-            check_db_and_stamp "$root" "$db_stamp" write
+            upgrade_py db "$root" "$db_stamp" write
             DB_UPDATED=1
             ANY_UPDATED=1
             updated_items+=("db")

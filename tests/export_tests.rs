@@ -3,7 +3,6 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use poe2lab::buildspec::{
@@ -13,11 +12,11 @@ use poe2lab::buildspec::{
 use poe2lab::config::WorkspacePaths;
 use poe2lab::export::{
     Build, BuildPassiveEntry, ExportIndex, ExportOptions, ExportReport, ExportWarningCode,
-    InstallError, InstallPathSource, MilestoneVariantSource, SerializeBuildOptions, StagingMode,
-    derive_milestone_variant, format_item_additional_text, load_config_build_planner_dir,
-    normalize_install_path, pure_windows_to_wsl_path, resolve_milestones_to_stage, run_export,
-    run_export_with_legality, sanitize_filename_component, sanitize_note_preserving_markup,
-    serialize_ggg_build, strip_braces, validate_ggg_build_json,
+    InstallError, InstallPathSource, MilestoneStageContext, MilestoneVariantSource,
+    SerializeBuildOptions, StagingMode, derive_milestone_variant, format_item_additional_text,
+    load_config_build_planner_dir, normalize_install_path, pure_windows_to_wsl_path,
+    resolve_milestones_to_stage, run_export, run_export_with_legality, sanitize_filename_component,
+    sanitize_note_preserving_markup, serialize_ggg_build, strip_braces, validate_ggg_build_json,
 };
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -146,21 +145,14 @@ fn assert_valid_poe2_markup_braces(text: &str) {
     assert_eq!(depth, 0, "unclosed `{{` in markup:\n{text}");
 }
 
-// ---------------------------------------------------------------------------
-// 1. Strict §2.6 Schema Validation & Markup Tests
-// ---------------------------------------------------------------------------
-
 #[test]
 fn strict_ggg_schema_rejects_unknown_fields_and_invalid_ranges() {
-    // Reject unknown root field.
     let bad_root = r#"{"name": "Test", "extra_field": 123}"#;
     assert!(validate_ggg_build_json(bad_root).is_err());
 
-    // Reject unknown BuildPassive field.
     let bad_passive = r#"{"name": "Test", "passives": [{"id": "six704", "bogus": true}]}"#;
     assert!(validate_ggg_build_json(bad_passive).is_err());
 
-    // Reject unknown BuildSkill / BuildSupport / BuildInventorySlot fields.
     let bad_skill = r#"{"name": "Test", "skills": [{"id": "g", "group_role": "boss"}]}"#;
     assert!(validate_ggg_build_json(bad_skill).is_err());
 
@@ -172,11 +164,9 @@ fn strict_ggg_schema_rejects_unknown_fields_and_invalid_ranges() {
         r#"{"name": "Test", "inventory_slots": [{"inventory_id": "Weapon1", "slot": "Weapon 1"}]}"#;
     assert!(validate_ggg_build_json(bad_slot).is_err());
 
-    // Reject weapon_set > 2.
     let bad_ws = r#"{"name": "Test", "passives": [{"id": "projectiles21_", "weapon_set": 3}]}"#;
     assert!(validate_ggg_build_json(bad_ws).is_err());
 
-    // Reject inverted or >100 level_interval.
     let bad_interval =
         r#"{"name": "Test", "passives": [{"id": "six704", "level_interval": [50, 20]}]}"#;
     assert!(validate_ggg_build_json(bad_interval).is_err());
@@ -242,7 +232,6 @@ Implicits: 1
     let passive_by_id: BTreeMap<&str, &BuildPassiveEntry> =
         passives.iter().map(|p| (p.id(), p)).collect();
 
-    // Generic attribute choices (4203=Str, 11604=Dex, 31950=Int) written into additional_text.
     let str_id = index.passives[&4203].string_id.as_str();
     let dex_id = index.passives[&11604].string_id.as_str();
     let int_id = index.passives[&31950].string_id.as_str();
@@ -268,7 +257,6 @@ Implicits: 1
         "expected Intelligence note on node 31950 ({int_id})"
     );
 
-    // Variant choice on node 42151 (The Grand Heist -> effect 15108).
     let variant_id = index.passives[&42151].string_id.as_str();
     let variant_text = passive_by_id[variant_id]
         .additional_text()
@@ -276,7 +264,6 @@ Implicits: 1
     assert!(variant_text.contains("Variant: <b>{"));
     assert_valid_poe2_markup_braces(variant_text);
 
-    // Jewel socket recommendation on node 32671 (jewel-sapphire-1).
     let socket_id = index.passives[&32671].string_id.as_str();
     let socket_text = passive_by_id[socket_id]
         .additional_text()
@@ -287,7 +274,6 @@ Implicits: 1
     assert!(socket_text.contains("14% increased Spell Damage"));
     assert_valid_poe2_markup_braces(socket_text);
 
-    // Wand item note & mod lines: markup tags valid, zero stray braces, PoB2 internal tags stripped.
     let slots = serialized
         .build
         .inventory_slots
@@ -305,7 +291,6 @@ Implicits: 1
     assert!(!w1_text.contains("{range:"));
     assert_valid_poe2_markup_braces(w1_text);
 
-    // Every single passive and inventory_slot additional_text has valid balanced markup braces.
     for p in passives {
         if let Some(txt) = p.additional_text() {
             assert_valid_poe2_markup_braces(txt);
@@ -317,7 +302,6 @@ Implicits: 1
         }
     }
 
-    // Gem note had stray braces stripped.
     let skill0 = serialized.build.skills.as_ref().expect("skills")[0]
         .as_object()
         .expect("skill0 object");
@@ -394,14 +378,12 @@ fn structured_warnings_fire_for_meta_gems_ws3_extra_charms_and_unknown_ids() {
     )
     .expect("serialization should succeed with structured warnings rather than crashing");
 
-    // Emitted `.build` must still validate strictly under §2.6 (no weapon_set=3, no unknown fields).
     validate_ggg_build_json(&serialized.json).expect("output remains strictly valid §2.6");
     let json_val: JsonValue = serde_json::from_str(&serialized.json).expect("parse json");
     assert_strict_ggg_v1_json_keys(&json_val);
 
     let codes: Vec<ExportWarningCode> = serialized.warnings.iter().map(|w| w.code).collect();
 
-    // 5 Weapon Set 3 passive warnings from duelist_maa_triset.
     let ws3_warnings: BTreeSet<&str> = serialized
         .warnings
         .iter()
@@ -422,7 +404,6 @@ fn structured_warnings_fire_for_meta_gems_ws3_extra_charms_and_unknown_ids() {
         ])
     );
 
-    // Meta gem warning fired & Meta skill omitted from `.build`.
     assert!(codes.contains(&ExportWarningCode::MetaGemUnsupported));
     let skill_ids: Vec<&str> = serialized
         .build
@@ -437,7 +418,6 @@ fn structured_warnings_fire_for_meta_gems_ws3_extra_charms_and_unknown_ids() {
         "Meta gem must not be emitted into .build skills"
     );
 
-    // Unknown gem ID warning fired & bogus gem omitted from supports; pob_id normalized to gameId.
     assert!(codes.contains(&ExportWarningCode::UnknownGemId));
     for s in serialized.build.skills.as_ref().expect("skills") {
         assert!(
@@ -452,13 +432,10 @@ fn structured_warnings_fire_for_meta_gems_ws3_extra_charms_and_unknown_ids() {
         "pob_id must resolve to canonical GGG gameId"
     );
 
-    // Unknown passive node ID warning fired & omitted.
     assert!(codes.contains(&ExportWarningCode::UnknownPassiveId));
 
-    // Charm 4 warning fired & omitted.
     assert!(codes.contains(&ExportWarningCode::CharmBeyondMappedSlots));
 
-    // Unknown inventory slot, unknown unique, and unknown item base warnings fired.
     assert!(codes.contains(&ExportWarningCode::UnknownInventorySlot));
     assert!(codes.contains(&ExportWarningCode::UnknownUniqueItem));
     assert!(codes.contains(&ExportWarningCode::UnknownItemBase));
@@ -622,21 +599,7 @@ io.stdout:write(dkjson.encode(results), "\n")
     )
     .expect("serialize PROBE_XML_PATHS");
 
-    let lua_cpath = format!("{}/?.so;;", paths.luautf8_lib_dir().display());
-    let output = Command::new(paths.luajit_bin())
-        .arg("-e")
-        .arg(lua_code)
-        .current_dir(paths.pob2_src_dir())
-        .env("PROBE_XML_PATHS", xml_paths_json)
-        .env(
-            "LUA_PATH",
-            "../runtime/lua/?.lua;../runtime/lua/?/init.lua;;",
-        )
-        .env("LUA_CPATH", lua_cpath)
-        .env_remove("REGENERATE_MOD_CACHE")
-        .env_remove("CI")
-        .output()
-        .expect("spawn luajit BuildExportPoE2 probe");
+    let output = common::run_luajit_probe(paths, lua_code, &[("PROBE_XML_PATHS", &xml_paths_json)]);
 
     assert!(
         output.status.success(),
@@ -894,9 +857,7 @@ fn share_code_round_trip_and_milestone_prefixes_verify_cleanly_in_pob2_worker() 
     let balanced = guardrails.get("balanced").expect("balanced profile");
     let tmp = tempdir().expect("tempdir");
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     for (fixture_rel, active_sets, expected_milestone_count) in [
         (
@@ -1016,19 +977,17 @@ fn share_code_round_trip_and_milestone_prefixes_verify_cleanly_in_pob2_worker() 
             resolve_milestones_to_stage(milestones, &spec.meta.milestone, None).expect("ms list");
         for (idx, ms_name) in ms_list.iter().enumerate() {
             let ms_prof = milestones.get(ms_name).expect("ms prof");
-            let stage = derive_milestone_variant(
-                &spec,
-                Some(&fpath),
+            let stage_ctx = MilestoneStageContext::full(
                 ms_prof,
                 balanced,
                 starter,
                 graph,
-                index,
+                Some(index),
                 &db,
                 true,
-                idx,
-            )
-            .expect("derive milestone");
+            );
+            let stage = derive_milestone_variant(&spec, Some(&fpath), &stage_ctx, idx)
+                .expect("derive milestone");
             assert!(
                 stage.tree_validation.legal,
                 "{fixture_rel} derived '{ms_name}' must be legal: {:?}",
@@ -1219,7 +1178,6 @@ fn cli_export_subcommand_json_and_install_flags_work() {
     let install_dir = tmp.path().join("cli_install_dir");
     let fixture = common::fixture_path("regress/duelist_maa_triset.toml");
 
-    // 1. Plain export with --out and --json.
     let output = common::poe2lab_cmd()
         .args([
             "export",
@@ -1247,7 +1205,6 @@ fn cli_export_subcommand_json_and_install_flags_work() {
             .any(|w| w.code == ExportWarningCode::WeaponSet3Passive)
     );
 
-    // 2. CLI `--install` without `--create` into missing directory fails cleanly.
     let fail_install = common::poe2lab_cmd()
         .args([
             "export",
@@ -1263,7 +1220,6 @@ fn cli_export_subcommand_json_and_install_flags_work() {
     assert!(!fail_install.status.success());
     assert!(!install_dir.exists());
 
-    // 3. CLI `--install --create` succeeds and populates `install_dir`.
     let ok_install = common::poe2lab_cmd()
         .args([
             "export",
@@ -1329,7 +1285,6 @@ fn cli_export_subcommand_json_and_install_flags_work() {
             .is_file()
     );
 
-    // 5. Pretty (non-JSON) CLI output also accepts a PoB2 share code directly.
     let share_out = tmp.path().join("share_cli_out");
     let pretty_out = common::poe2lab_cmd()
         .args([
@@ -1351,10 +1306,6 @@ fn cli_export_subcommand_json_and_install_flags_work() {
     assert!(stdout_str.contains("poe2lab export:"));
     assert!(stdout_str.contains("share_code:"));
 }
-
-// ---------------------------------------------------------------------------
-// 8. F11 Audit Regression Tests (H23, M15, M16, L3/L4)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn f11_h23_rejects_illegal_target_and_staged_trees_and_never_installs_illegal() {
@@ -1515,7 +1466,6 @@ fn f11_h23_rejects_illegal_target_and_staged_trees_and_never_installs_illegal() 
 
 #[test]
 fn f11_h23_slug_dotdot_and_windows_reserved_names_containment() {
-    // Direct unit checks on `sanitize_filename_component`.
     for dangerous in [".", "..", "...", "../evil", "../../etc/passwd", "   ", "\0"] {
         let s = sanitize_filename_component(dangerous);
         assert!(!s.is_empty());
@@ -1668,11 +1618,11 @@ fn f11_m15_allocation_order_prefix_fidelity_and_bfs_fallback() {
     }
     assert!(branch_a.len() >= 19, "expected >=19 nodes along branch A");
 
+    let act1_ctx =
+        MilestoneStageContext::full(act1, balanced, starter, graph, Some(index), &db, false);
     spec.tree.allocation_order = branch_a.clone();
-    let ordered_stage = derive_milestone_variant(
-        &spec, None, act1, balanced, starter, graph, index, &db, false, 0,
-    )
-    .expect("derive act1 with allocation_order");
+    let ordered_stage = derive_milestone_variant(&spec, None, &act1_ctx, 0)
+        .expect("derive act1 with allocation_order");
     assert!(ordered_stage.tree_validation.legal);
     let ordered_paid: Vec<u32> = ordered_stage
         .spec
@@ -1692,10 +1642,8 @@ fn f11_m15_allocation_order_prefix_fidelity_and_bfs_fallback() {
     assert!(!ordered_stage.spec.tree.nodes.contains(&branch_b_root));
 
     spec.tree.allocation_order = branch_a[..6].to_vec();
-    let partial_stage = derive_milestone_variant(
-        &spec, None, act1, balanced, starter, graph, index, &db, false, 0,
-    )
-    .expect("derive act1 with partial allocation_order");
+    let partial_stage = derive_milestone_variant(&spec, None, &act1_ctx, 0)
+        .expect("derive act1 with partial allocation_order");
     assert!(partial_stage.tree_validation.legal);
     let partial_paid: Vec<u32> = partial_stage
         .spec
@@ -1717,10 +1665,8 @@ fn f11_m15_allocation_order_prefix_fidelity_and_bfs_fallback() {
     );
 
     spec.tree.allocation_order.clear();
-    let bfs_stage = derive_milestone_variant(
-        &spec, None, act1, balanced, starter, graph, index, &db, false, 0,
-    )
-    .expect("derive act1 with empty allocation_order");
+    let bfs_stage = derive_milestone_variant(&spec, None, &act1_ctx, 0)
+        .expect("derive act1 with empty allocation_order");
     assert!(bfs_stage.tree_validation.legal);
     assert!(bfs_stage.spec.tree.nodes.contains(&branch_b_root));
 }
@@ -1827,7 +1773,6 @@ Item Level: 10
     )
     .expect("serialize clipboard items");
 
-    // Longest word-bounded match: Magic flask & Magic ring resolve cleanly; `Bogus Ringing Bell` fails.
     let unknown_bases: Vec<&str> = ser
         .warnings
         .iter()
@@ -1858,7 +1803,6 @@ Item Level: 10
             .expect("slot additional_text")
     };
 
-    // Helmet: no header metadata leaked into mods.
     let helm_txt = find_text("Helm1", 0);
     for forbidden in [
         "Item Class:",
@@ -1877,7 +1821,6 @@ Item Level: 10
     assert!(helm_txt.contains("<rgb(136, 136, 255)>{+32 to Intelligence}"));
     assert_valid_poe2_markup_braces(helm_txt);
 
-    // Rare ring: `(implicit)` moves to italic implicit without `(implicit)` suffix, headers omitted.
     let ring1_txt = find_text("Ring1", 0);
     assert!(!ring1_txt.contains("(implicit)"));
     assert!(!ring1_txt.contains("Requires:"));
@@ -1886,7 +1829,6 @@ Item Level: 10
     assert!(ring1_txt.contains("<rgb(136, 136, 255)>{16% increased Cast Speed}"));
     assert_valid_poe2_markup_braces(ring1_txt);
 
-    // Amulet: `(enchant)` + `(implicit)` both italic, `Requirements:` + `Level: 30` omitted.
     let amulet_txt = find_text("Amulet1", 0);
     assert!(!amulet_txt.contains("Requirements:"));
     assert!(!amulet_txt.contains("Level: 30"));
@@ -1896,7 +1838,6 @@ Item Level: 10
     assert!(amulet_txt.contains("<rgb(136, 136, 255)>{+85 to maximum Life}"));
     assert_valid_poe2_markup_braces(amulet_txt);
 
-    // Magic flask: flask recovery/charge headers & multi-line Requirements omitted, explicit mods kept.
     let flask1_txt = find_text("Flask1", 0);
     for forbidden in [
         "Recovers 2061",
@@ -1916,13 +1857,11 @@ Item Level: 10
     assert!(flask1_txt.contains("<rgb(136, 136, 255)>{Gains 0.25 Charges per Second}"));
     assert_valid_poe2_markup_braces(flask1_txt);
 
-    // Real mod `Consumes Frenzy Charges on use` must NOT be filtered as flask metadata.
     let flask2_txt = find_text("Flask1", 1);
     assert!(!flask2_txt.contains("Recovers 1500"));
     assert!(flask2_txt.contains("<rgb(136, 136, 255)>{Consumes Frenzy Charges on use}"));
     assert_valid_poe2_markup_braces(flask2_txt);
 
-    // Superior Normal base should also resolve without UnknownItemBase.
     assert!(
         index
             .resolve_base("NORMAL", "Superior Ultimate Life Flask")
@@ -2297,7 +2236,6 @@ fn f11_l4_meta_gem_sibling_warning_main_active_skill_and_note_markup_preservatio
     )
     .expect("serialize L4");
 
-    // Sibling Fireball dropped by Meta group got an explicit MetaGemUnsupported dropped=true warning!
     assert!(
         ser.warnings.iter().any(|w| {
             w.code == ExportWarningCode::MetaGemUnsupported
@@ -2315,8 +2253,6 @@ fn f11_l4_meta_gem_sibling_warning_main_active_skill_and_note_markup_preservatio
         "expected explicit MetaGemUnsupported warning for dropped sibling Fireball in CoC Meta Group"
     );
 
-    // Unknown active gem did NOT shift `main_active_skill = 2` (Arc selected, not Fireball)
-    // and primary-unknown group did NOT silently promote Ice Nova.
     let skills = ser.build.skills.as_ref().expect("skills");
     assert_eq!(skills.len(), 1);
     let arc_skill = skills[0].as_object().expect("arc skill object");
@@ -2336,7 +2272,6 @@ fn f11_l4_meta_gem_sibling_warning_main_active_skill_and_note_markup_preservatio
         "expected explicit warning when sibling IceNova is dropped because primary active gem was unknown"
     );
 
-    // Item note preserved valid markup tags while stripping stray braces.
     let w1_text = ser
         .build
         .inventory_slots
@@ -2352,7 +2287,6 @@ fn f11_l4_meta_gem_sibling_warning_main_active_skill_and_note_markup_preservatio
     );
     assert_valid_poe2_markup_braces(w1_text);
 
-    // Direct helper check on nested + unbalanced markup.
     assert_eq!(
         sanitize_note_preserving_markup("<b>{<i>{Nested} ok} {stray} <u>{unclosed"),
         "<b>{<i>{Nested} ok} stray <u>unclosed"

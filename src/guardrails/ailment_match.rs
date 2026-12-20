@@ -2,9 +2,11 @@ use anyhow::Result;
 
 use crate::buildspec::BuildSpec;
 use crate::db::IndexDb;
+use crate::ingest::clean_skilltree_stat_text;
 
 use super::types::{
-    parse_raw_item_header, resolve_gem_or_skill_candidate_ids, strip_canonical_entity_prefix,
+    find_enabled_matching_gems, parse_raw_item_header, resolve_gem_or_skill_candidate_ids,
+    strip_canonical_entity_prefix,
 };
 
 pub(crate) fn verify_enabled_gem_with_ailment(
@@ -18,30 +20,21 @@ pub(crate) fn verify_enabled_gem_with_ailment(
         return Ok(false);
     }
 
-    let candidate_ids = resolve_gem_or_skill_candidate_ids(db, norm_ref, true)?;
-
-    let mut matched_ids: Vec<(String, bool)> = Vec::new();
-    for group in &spec.skills {
-        if !group.enabled {
-            continue;
-        }
-        for gem in &group.gems {
-            if !gem.enabled {
-                continue;
-            }
+    let candidate_ids = resolve_gem_or_skill_candidate_ids(db, norm_ref)?;
+    let matched_ids: Vec<(String, bool)> = find_enabled_matching_gems(spec, &candidate_ids, None)
+        .into_iter()
+        .filter_map(|gem| {
             if !gem.id.is_empty()
                 && candidate_ids
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(&gem.id))
             {
-                matched_ids.push((gem.id.clone(), false));
-            } else if let Some(sid) = gem.skill_id.as_deref()
-                && candidate_ids.iter().any(|c| c.eq_ignore_ascii_case(sid))
-            {
-                matched_ids.push((sid.to_string(), true));
+                Some((gem.id.clone(), false))
+            } else {
+                gem.skill_id.as_ref().map(|sid| (sid.clone(), true))
             }
-        }
-    }
+        })
+        .collect();
     if matched_ids.is_empty() {
         return Ok(false);
     }
@@ -89,69 +82,38 @@ pub(crate) fn verify_enabled_gem_with_ailment(
     Ok(false)
 }
 
+fn push_non_empty_parts(raw: &str, sep: &[char], out: &mut Vec<String>) {
+    out.extend(
+        raw.split(sep)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+    );
+}
+
 fn collect_gem_or_skill_texts(json: &serde_json::Value, out: &mut Vec<String>) {
     if let Some(desc) = json.get("description").and_then(serde_json::Value::as_str) {
-        for sentence in desc.split(['.', '\n']) {
-            let s = sentence.trim();
-            if !s.is_empty() {
-                out.push(s.to_string());
-            }
-        }
+        push_non_empty_parts(desc, &['.', '\n'], out);
     }
     if let Some(add) = json
         .get("additional_descriptions")
         .and_then(serde_json::Value::as_array)
     {
-        for entry in add {
-            if let Some(desc) = entry.as_str() {
-                for sentence in desc.split(['.', '\n']) {
-                    let s = sentence.trim();
-                    if !s.is_empty() {
-                        out.push(s.to_string());
-                    }
-                }
-            }
+        for desc in add.iter().filter_map(serde_json::Value::as_str) {
+            push_non_empty_parts(desc, &['.', '\n'], out);
         }
     }
     if let Some(cov) = json
         .get("coverage_lines")
         .and_then(serde_json::Value::as_array)
     {
-        for entry in cov {
-            if let Some(line) = entry.get("line").and_then(serde_json::Value::as_str) {
-                for part in line.lines() {
-                    let s = part.trim();
-                    if !s.is_empty() {
-                        out.push(s.to_string());
-                    }
-                }
-            }
+        for line in cov
+            .iter()
+            .filter_map(|e| e.get("line").and_then(serde_json::Value::as_str))
+        {
+            push_non_empty_parts(line, &['\n', '\r'], out);
         }
     }
-}
-
-/// Strip `[Tag|Display]` skilltree markup down to clean text for keyword matching.
-pub(crate) fn clean_stat_for_match(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        if let Some(close) = after.find(']') {
-            let inner = &after[..close];
-            if let Some((_, display)) = inner.split_once('|') {
-                out.push_str(display);
-            } else {
-                out.push_str(inner);
-            }
-            rest = &after[close + 1..];
-        } else {
-            out.push('[');
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 fn is_elemental_ailment(ail: &str) -> bool {
@@ -198,7 +160,7 @@ pub(crate) fn line_has_ailment_threshold(text: &str, ail: &str) -> bool {
 }
 
 pub(crate) fn line_mitigates_ailment(line: &str, ail: &str) -> bool {
-    let lower = clean_stat_for_match(line).to_ascii_lowercase();
+    let lower = clean_skilltree_stat_text(line).to_ascii_lowercase();
     if line_has_ailment_threshold(&lower, ail) {
         return true;
     }

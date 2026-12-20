@@ -147,12 +147,8 @@ pub fn read_poe2_display_config_file(path: &Path) -> Poe2DisplayConfigCheck {
         Err(err) => Poe2DisplayConfigCheck {
             found: true,
             config_path: Some(path_str),
-            display_mode: Poe2DisplayMode::Unknown,
-            fullscreen: None,
-            borderless_windowed_fullscreen: None,
-            overlay_compatible: true,
-            warning: None,
             error: Some(format!("failed to read {POE2_CONFIG_FILENAME}: {err}")),
+            ..Poe2DisplayConfigCheck::not_found()
         },
     }
 }
@@ -231,16 +227,13 @@ pub fn discover_poe2_display_config_from_roots(
 
 /// Read-only auto-discovery of `poe2_production_Config.ini` on WSL2 hosts without blocking on PowerShell.
 pub fn discover_poe2_display_config() -> Poe2DisplayConfigCheck {
-    if let Ok(raw) = env::var(POE2_CONFIG_INI_ENV) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let path = windows_to_wsl_path(trimmed).unwrap_or_else(|| PathBuf::from(trimmed));
-            return read_poe2_display_config_file(&path);
-        }
-    }
     let env_profile = env::var("USERPROFILE").ok();
     let initial = discover_poe2_display_config_from_roots(env_profile.as_deref(), None);
-    if initial.found {
+    if initial.found
+        || env::var(POE2_CONFIG_INI_ENV)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    {
         return initial;
     }
     if let Ok(out) = Command::new("cmd.exe")

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::guardrails::pass5_resources::{SustainResource, spec_has_claimed_resource_sustain};
 use crate::guardrails::{
-    BenchmarkJewelTemplate, GuardrailProfile, MilestoneProfile, OutputKeyRegistry,
-    StarterGearProfileFile, SurvivabilityFloors, primary_skill_group_for_ws,
+    BenchmarkJewelTemplate, GuardrailProfile, OutputKeyRegistry, StarterGearProfileFile,
+    SurvivabilityFloors, primary_skill_group_for_ws,
 };
 use crate::pob::{
     AttributeChoice, DeltaNodeAdd, DeltaOverride, DeltaResult, EvalOutput, OutputScalar,
@@ -41,15 +41,14 @@ pub(crate) use super::greedy_support::{
     assign_deficit_attributes, default_attribute_for_class, normalize_generic_attributes,
     set_generic_attribute_choice,
 };
+use super::helpers::validate_exploration_noise;
 pub(crate) use super::objective::{ObjectiveFlags, SCORE_EPS, evaluate_outputs_objective_fast};
-pub use super::objective::{
-    ObjectiveMetrics, ObjectiveOutputs, evaluate_delta_objective, evaluate_eval_objective,
-    evaluate_outputs_objective,
-};
+pub use super::objective::{ObjectiveMetrics, ObjectiveOutputs, evaluate_outputs_objective};
 use super::output_proj::{
     clear_dps_delta_opts, clear_dps_eval_opts, objective_delta_opts, objective_eval_opts,
     validate_objective_keys,
 };
+use super::types::{BundleScoreEnv, StageEvalEnv};
 
 pub(crate) fn extract_minion_dps(
     keys: &OutputKeyRegistry,
@@ -395,39 +394,52 @@ fn bundle_add_nodes_and_attrs(
     (add_nodes, chosen_attrs)
 }
 
+fn benchmark_rep_item(
+    socket_id: Option<u32>,
+    benchmark_jewel: Option<&BenchmarkJewelTemplate>,
+) -> (Option<String>, Option<String>) {
+    match (socket_id, benchmark_jewel) {
+        (Some(id), Some(jewel)) => (
+            Some(format!("Jewel {id}")),
+            Some(jewel.raw.trim().to_string()),
+        ),
+        _ => (None, None),
+    }
+}
+
 /// Scores a slice of candidate [`PathBundle`]s against the currently loaded boss-scoring build
 /// state in `sup` using batched Tier A `delta` calls.
 ///
 /// Whenever a bundle has `benchmark_socket_id = Some(socket_id)`, the Tier A override jointly
 /// passes `add_nodes` AND `rep_slot_name = "Jewel <socket_id>"` / `rep_item_raw = benchmark.raw`
 /// so empty jewel sockets (including Jewel-behind-Notable sockets) receive full credit (§6.10).
-#[allow(clippy::too_many_arguments)]
 pub fn score_candidate_bundles(
     sup: &mut PobSupervisor,
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    base_metrics: &ObjectiveMetrics,
+    env: &BundleScoreEnv<'_>,
     bundles: &[PathBundle],
-    benchmark_jewel: Option<&BenchmarkJewelTemplate>,
-    clear_scaling_ratio: Option<f64>,
-    need_clear_delta: bool,
 ) -> Result<(Vec<ScoredBundle>, usize)> {
-    score_candidate_bundles_with_context(
-        sup,
-        spec,
-        profile,
-        floors,
-        keys,
-        base_metrics,
-        bundles,
-        benchmark_jewel,
-        clear_scaling_ratio,
-        need_clear_delta,
-        None,
-        None,
-    )
+    validate_objective_keys(env.keys)?;
+    let has_claimed_mana = spec_has_claimed_mana_sustain(env.spec, env.profile);
+    let has_claimed_life = spec_has_claimed_life_sustain(env.spec, env.profile);
+    let req = BundleScoreRequest {
+        spec: env.spec,
+        profile: env.profile,
+        floors: env.floors,
+        keys: env.keys,
+        base_metrics: env.base_metrics,
+        benchmark_jewel: env.benchmark_jewel,
+        clear_scaling_ratio: env.clear_scaling_ratio,
+        need_clear_delta: env.need_clear_delta,
+        graph: None,
+        milestone_ctx: None,
+        pending_adds: &[],
+        include_minion: true,
+        has_claimed_mana,
+        has_claimed_life,
+        base_raw: None,
+    };
+    let (scored, _, evals) = score_candidate_bundles_internal(sup, &req, bundles, None)?;
+    Ok((scored, evals))
 }
 
 struct BundleScoreRequest<'a> {
@@ -490,48 +502,6 @@ pub(crate) struct GreedyLoopState {
     pub(crate) pending_adds: Vec<DeltaNodeAdd>,
 }
 
-/// Context-aware Tier A candidate scorer that passes deficit-targeted attributes on generic
-/// attribute travel nodes (H19) and evaluates `clear_primary` with true `enemyIsBoss = "None"`
-/// (M13, H18) when `milestone_ctx` is provided.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn score_candidate_bundles_with_context(
-    sup: &mut PobSupervisor,
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    base_metrics: &ObjectiveMetrics,
-    bundles: &[PathBundle],
-    benchmark_jewel: Option<&BenchmarkJewelTemplate>,
-    clear_scaling_ratio: Option<f64>,
-    need_clear_delta: bool,
-    graph: Option<&PassiveGraph>,
-    milestone_ctx: Option<&MilestoneContext>,
-) -> Result<(Vec<ScoredBundle>, usize)> {
-    validate_objective_keys(keys)?;
-    let has_claimed_mana = spec_has_claimed_mana_sustain(spec, profile);
-    let has_claimed_life = spec_has_claimed_life_sustain(spec, profile);
-    let req = BundleScoreRequest {
-        spec,
-        profile,
-        floors,
-        keys,
-        base_metrics,
-        benchmark_jewel,
-        clear_scaling_ratio,
-        need_clear_delta,
-        graph,
-        milestone_ctx,
-        pending_adds: &[],
-        include_minion: true,
-        has_claimed_mana,
-        has_claimed_life,
-        base_raw: None,
-    };
-    let (scored, _, evals) = score_candidate_bundles_internal(sup, &req, bundles, None)?;
-    Ok((scored, evals))
-}
-
 fn score_candidate_bundles_internal(
     sup: &mut PobSupervisor,
     req: &BundleScoreRequest<'_>,
@@ -571,14 +541,8 @@ fn score_candidate_bundles_internal(
             merged
         };
 
-        let (rep_slot_name, rep_item_raw) = match (bundle.benchmark_socket_id, req.benchmark_jewel)
-        {
-            (Some(socket_id), Some(jewel)) => (
-                Some(format!("Jewel {socket_id}")),
-                Some(jewel.raw.trim().to_string()),
-            ),
-            _ => (None, None),
-        };
+        let (rep_slot_name, rep_item_raw) =
+            benchmark_rep_item(bundle.benchmark_socket_id, req.benchmark_jewel);
 
         let should_eval_clear = clear_info.is_some()
             && req.spec.objective.clear_dps_floor > 0.0
@@ -661,11 +625,7 @@ fn score_candidate_bundles_internal(
             req.profile,
             req.floors,
             req.keys,
-            ObjectiveOutputs {
-                outputs: &main_res.outputs,
-                non_finite: &main_res.non_finite_outputs,
-                minion_outputs: main_res.minion_outputs.as_ref(),
-            },
+            ObjectiveOutputs::from_delta(main_res),
             ObjectiveFlags {
                 clear_primary_dps_none: clear_dps_none,
                 has_claimed_mana_sustain: req.has_claimed_mana,
@@ -732,23 +692,16 @@ fn score_candidate_bundles_internal(
 ///   to `clear_primary` meeting `objective.clear_dps_floor` with `enemyIsBoss = "None"`.
 /// - Deterministic tie-breaking on node ID; re-verifies final incumbent via Tier C `load_xml` and
 ///   §6.4 `validate_tree`.
-#[allow(clippy::too_many_arguments)]
 pub fn greedy_fill(
-    graph: &PassiveGraph,
+    stage: &StageEvalEnv<'_>,
     spec: &BuildSpec,
-    milestone: &MilestoneProfile,
-    guardrail_profile: &GuardrailProfile,
     starter_profiles: &StarterGearProfileFile,
-    keys: &OutputKeyRegistry,
     sup: &mut PobSupervisor,
     config: &GreedyFillConfig,
 ) -> Result<GreedyFillResult> {
-    if !config.exploration_noise.is_finite() || !(0.0..=0.25).contains(&config.exploration_noise) {
-        bail!(
-            "invalid exploration_noise {}: must be a finite value in 0.0..=0.25",
-            config.exploration_noise
-        );
-    }
+    let (graph, milestone, guardrail_profile, keys) =
+        (stage.graph, stage.milestone, stage.profile, stage.keys);
+    validate_exploration_noise(config.exploration_noise)?;
     validate_objective_keys(keys)?;
     let milestone_ctx = milestone.to_milestone_context();
     let floors = guardrail_profile.survivability_for_milestone(&milestone.name)?;
@@ -759,14 +712,9 @@ pub fn greedy_fill(
     let (engine_grants, initial_validation) =
         validate_tree_inferred(graph, &current_spec, &milestone_ctx, config.strict_ws_pool);
     if !initial_validation.legal {
-        let msgs: Vec<String> = initial_validation
-            .violations
-            .iter()
-            .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
-            .collect();
         bail!(
             "greedy_fill precondition failed: starting tree is illegal: {}",
-            msgs.join("; ")
+            format_tree_violations(&initial_validation)
         );
     }
 
@@ -1214,16 +1162,10 @@ pub(crate) fn run_greedy_fill_loop(
         state.engine_grants = new_grants;
         state.validation = new_validation;
         if !state.validation.legal {
-            let msgs: Vec<String> = state
-                .validation
-                .violations
-                .iter()
-                .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
-                .collect();
             bail!(
                 "internal invariant violated: committing bundle target {} produced illegal tree: {}",
                 winner.bundle.target_node_id,
-                msgs.join("; ")
+                format_tree_violations(&state.validation)
             );
         }
 
@@ -1440,13 +1382,8 @@ fn eval_single_bundle_clear_none(
             add_nodes.push(DeltaNodeAdd::global(nid));
         }
     }
-    let (rep_slot_name, rep_item_raw) = match (bundle.benchmark_socket_id, ctx.bench_jewel) {
-        (Some(socket_id), Some(jewel)) => (
-            Some(format!("Jewel {socket_id}")),
-            Some(jewel.raw.trim().to_string()),
-        ),
-        _ => (None, None),
-    };
+    let (rep_slot_name, rep_item_raw) =
+        benchmark_rep_item(bundle.benchmark_socket_id, ctx.bench_jewel);
 
     let need_none = !ctx.milestone_ctx.enemy_is_boss.eq_ignore_ascii_case("None");
     let results = sup
@@ -1475,6 +1412,15 @@ fn eval_single_bundle_clear_none(
     Ok(Some(delta_combined_or_minion_dps(ctx.keys, first)?))
 }
 
+pub(crate) fn format_tree_violations(report: &TreeValidationReport) -> String {
+    report
+        .violations
+        .iter()
+        .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 pub(crate) struct BossViewContext<'a> {
     pub(crate) milestone_ctx: &'a MilestoneContext,
     pub(crate) profile: &'a GuardrailProfile,
@@ -1499,7 +1445,7 @@ pub(crate) fn load_and_eval_boss_view(
     eval_loaded_boss_view(sup, &boss_spec, ctx)
 }
 
-fn eval_loaded_boss_view(
+pub(super) fn eval_loaded_boss_view(
     sup: &mut PobSupervisor,
     boss_spec: &BuildSpec,
     ctx: &BossViewContext<'_>,
@@ -1535,11 +1481,7 @@ fn eval_loaded_boss_view(
         ctx.profile,
         ctx.floors,
         ctx.keys,
-        ObjectiveOutputs {
-            outputs: &eval_out.outputs,
-            non_finite: &eval_out.non_finite_outputs,
-            minion_outputs: eval_out.minion_outputs.as_ref(),
-        },
+        ObjectiveOutputs::from_eval(&eval_out),
         ObjectiveFlags {
             clear_primary_dps_none: clear_none_dps,
             has_claimed_mana_sustain: ctx.has_claimed_mana,

@@ -11,7 +11,8 @@ use crate::db::VALID_ENTITY_KINDS;
 
 use super::overlay_enrich::{derive_overlay_body, enrich_overlay_payload};
 use super::skilltree_schema::compute_entity_mat_cols_from_json;
-use super::types::{IngestTally, OverlaySummary};
+use super::tables::TableInserter;
+use super::types::OverlaySummary;
 use super::util::sha256_hex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,12 +203,19 @@ pub(super) fn is_iso_date(s: &str) -> bool {
     day <= max_day
 }
 
+fn push_unique_trimmed(list: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !list.iter().any(|existing| existing == trimmed) {
+        list.push(trimmed.to_string());
+    }
+}
+
 pub(super) fn apply_overlay(
     conn: &Connection,
     overlay: &OverlayFile,
     overlay_path: &str,
     overlay_sha256: &str,
-    tally: &mut IngestTally,
+    inserter: &mut TableInserter<'_, '_>,
 ) -> Result<OverlaySummary> {
     let upstream_matches: Vec<bool> = {
         let mut exists_stmt = conn.prepare(
@@ -227,18 +235,6 @@ pub(super) fn apply_overlay(
         }
         out
     };
-
-    let mut ent_stmt = conn.prepare(
-        "INSERT INTO entities \
-         (kind, id, name, scope, json, rank_tier, flags, pob_id, full_name, ascendancy_id, cov_full, cov_partial, cov_none) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-    )?;
-    let mut cov_stmt = conn.prepare(
-        "INSERT INTO coverage (kind, id, scope, line, status) VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
-    let mut fts_stmt = conn.prepare(
-        "INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?;
 
     let mut applied = 0usize;
     let mut superseded = 0usize;
@@ -260,84 +256,48 @@ pub(super) fn apply_overlay(
         enrich_overlay_payload(ent, &mut payload_json);
         let payload_str = serde_json::to_string(&payload_json)?;
 
-        let (mut cf, mut cp, mut cn) = (0i64, 0i64, 0i64);
-        for cov in &ent.coverage {
-            cov_stmt.execute(params![
-                &ent.kind,
-                &ent.id,
-                &ent.scope,
-                &cov.line,
-                &cov.status
-            ])?;
-            tally.record_coverage(&ent.kind, &cov.status);
-            match cov.status.as_str() {
-                "full" => cf += 1,
-                "partial" => cp += 1,
-                "none" => cn += 1,
-                _ => {}
-            }
-        }
-
-        let mat = compute_entity_mat_cols_from_json(&ent.kind, &ent.id, payload_json.as_object());
-        ent_stmt.execute(params![
+        let cov = inserter.record_coverage(
             &ent.kind,
             &ent.id,
-            &ent.name,
             &ent.scope,
-            &payload_str,
-            mat.rank_tier,
-            mat.flags,
-            mat.pob_id,
-            mat.full_name,
-            mat.ascendancy_id,
-            cf,
-            cp,
-            cn
-        ])?;
-        tally.record_entity(&ent.kind);
+            ent.coverage
+                .iter()
+                .map(|c| (c.line.as_str(), c.status.as_str())),
+        )?;
+        let mat = compute_entity_mat_cols_from_json(&ent.kind, &ent.id, payload_json.as_object());
 
         let mut tags: Vec<String> = Vec::new();
         for t in &ent.tags {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() && !tags.iter().any(|existing| existing == trimmed) {
-                tags.push(trimmed.to_string());
-            }
+            push_unique_trimmed(&mut tags, t);
         }
         if let Some(obj) = payload_json.as_object() {
             for key in ["category", "item_type", "base_name", "league"] {
                 if let Some(v) = obj.get(key).and_then(JsonValue::as_str) {
-                    let trimmed = v.trim();
-                    if !trimmed.is_empty() && !tags.iter().any(|existing| existing == trimmed) {
-                        tags.push(trimmed.to_string());
-                    }
+                    push_unique_trimmed(&mut tags, v);
                 }
             }
         }
-        if !tags.iter().any(|existing| existing == "overlay") {
-            tags.push("overlay".to_string());
-        }
+        push_unique_trimmed(&mut tags, "overlay");
         let tags_str = tags.join(" ");
 
         let mut body_parts: Vec<String> = Vec::new();
         if let Some(ref b) = ent.body {
             for line in b.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() && !body_parts.iter().any(|e| e == trimmed) {
-                    body_parts.push(trimmed.to_string());
-                }
+                push_unique_trimmed(&mut body_parts, line);
             }
         }
         for line in derive_overlay_body(&payload_json).lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !body_parts.iter().any(|e| e == trimmed) {
-                body_parts.push(trimmed.to_string());
-            }
+            push_unique_trimmed(&mut body_parts, line);
         }
         let body_str = body_parts.join("\n");
-        fts_stmt.execute(params![
-            &ent.kind, &ent.id, &ent.scope, &ent.name, &tags_str, &body_str
-        ])?;
-        tally.record_fts();
+        inserter.record_entity_and_fts(
+            (&ent.kind, &ent.id, &ent.scope),
+            (&ent.name, &ent.name),
+            mat,
+            &payload_str,
+            &cov,
+            (&tags_str, &body_str),
+        )?;
         applied += 1;
     }
 

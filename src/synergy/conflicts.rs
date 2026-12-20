@@ -51,27 +51,9 @@ impl UniqueEquipSlot {
     }
 
     fn is_weapon(self) -> bool {
-        matches!(
-            self,
-            Self::Spear
-                | Self::Wand
-                | Self::Trap
-                | Self::OneHandMace
-                | Self::OneHandAxe
-                | Self::OneHandSword
-                | Self::Dagger
-                | Self::Claw
-                | Self::Flail
-                | Self::Sceptre
-                | Self::Bow
-                | Self::Crossbow
-                | Self::Staff
-                | Self::Talisman
-                | Self::TwoHandMace
-                | Self::TwoHandAxe
-                | Self::TwoHandSword
-                | Self::Quarterstaff
-        )
+        self.is_two_handed()
+            || self.is_dual_wieldable_same_type()
+            || matches!(self, Self::Spear | Self::Wand)
     }
 
     fn is_dual_wieldable_same_type(self) -> bool {
@@ -148,24 +130,19 @@ fn is_base_passive_overridden_by(
     other: &CandidateRecord,
     passive_overrides: &PassiveOverrideMap,
 ) -> bool {
-    if other.entity.kind != "passive" || !other.entity.scope.is_empty() {
-        return false;
-    }
-    if let Some(cls) = constrained.entity.class_name.as_deref()
-        && passive_overrides
-            .get(cls)
-            .is_some_and(|ov| ov.contains(&other.entity.id))
-    {
-        return true;
-    }
-    if let Some(asc) = constrained.entity.ascendancy_id.as_deref()
-        && passive_overrides
-            .get(asc)
-            .is_some_and(|ov| ov.contains(&other.entity.id))
-    {
-        return true;
-    }
-    false
+    other.entity.kind == "passive"
+        && other.entity.scope.is_empty()
+        && [
+            constrained.entity.class_name.as_deref(),
+            constrained.entity.ascendancy_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|key| {
+            passive_overrides
+                .get(key)
+                .is_some_and(|ov| ov.contains(&other.entity.id))
+        })
 }
 
 pub(super) fn derive_unique_slot(
@@ -217,30 +194,17 @@ pub(super) fn derive_unique_slot(
 }
 
 fn unique_slots_conflict(a: UniqueEquipSlot, b: UniqueEquipSlot) -> bool {
+    let asym_conflict = |x: UniqueEquipSlot, y: UniqueEquipSlot| {
+        (x.is_two_handed() && y.is_weapon())
+            || (x.is_two_handed()
+                && y.is_off_hand()
+                && !(x == UniqueEquipSlot::Bow && y == UniqueEquipSlot::Quiver))
+            || (x == UniqueEquipSlot::Quiver && y.is_weapon() && y != UniqueEquipSlot::Bow)
+    };
     if a == b {
         return !a.is_dual_wieldable_same_type();
     }
-    if a.is_off_hand() && b.is_off_hand() {
-        return true;
-    }
-    if a.is_two_handed() && b.is_weapon() || b.is_two_handed() && a.is_weapon() {
-        return true;
-    }
-    if (a.is_two_handed()
-        && b.is_off_hand()
-        && !(a == UniqueEquipSlot::Bow && b == UniqueEquipSlot::Quiver))
-        || (b.is_two_handed()
-            && a.is_off_hand()
-            && !(b == UniqueEquipSlot::Bow && a == UniqueEquipSlot::Quiver))
-    {
-        return true;
-    }
-    if (a == UniqueEquipSlot::Quiver && b.is_weapon() && b != UniqueEquipSlot::Bow)
-        || (b == UniqueEquipSlot::Quiver && a.is_weapon() && a != UniqueEquipSlot::Bow)
-    {
-        return true;
-    }
-    false
+    (a.is_off_hand() && b.is_off_hand()) || asym_conflict(a, b) || asym_conflict(b, a)
 }
 
 #[cfg(test)]

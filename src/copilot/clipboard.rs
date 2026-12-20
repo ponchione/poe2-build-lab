@@ -12,6 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use super::clipboard_filter::{
     ALLOWED_CLIPBOARD_PROCESSES, ClipboardPayload, classify_clipboard_payload,
 };
+use super::hud_script::encode_hud_script_utf16le;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardFrame {
@@ -65,7 +66,6 @@ pub struct ClipboardPoller {
     watcher: Option<ClipboardWatcher>,
     use_persistent: bool,
     foreground_gate: bool,
-    interval_ms: u64,
     interval: Duration,
 }
 
@@ -76,20 +76,19 @@ impl ClipboardPoller {
 
     pub fn with_foreground_gate(interval_ms: u64, foreground_gate: bool) -> Self {
         let clamped = interval_ms.max(50);
-        let watcher = ClipboardWatcher::spawn(clamped, foreground_gate).ok();
+        let watcher = ClipboardWatcher::spawn(foreground_gate).ok();
         let use_persistent = watcher.is_some();
         Self {
             watcher,
             use_persistent,
             foreground_gate,
-            interval_ms: clamped,
             interval: Duration::from_millis(clamped),
         }
     }
 
-    pub fn next_event(&mut self) -> (ClipboardPollEvent, bool) {
+    pub fn next_event(&mut self) -> ClipboardPollEvent {
         if self.watcher.is_none() && self.use_persistent {
-            match ClipboardWatcher::spawn(self.interval_ms, self.foreground_gate) {
+            match ClipboardWatcher::spawn(self.foreground_gate) {
                 Ok(w) => self.watcher = Some(w),
                 Err(_) => self.use_persistent = false,
             }
@@ -98,44 +97,36 @@ impl ClipboardPoller {
         if let Some(active) = self.watcher.as_mut() {
             match active.next_frame() {
                 Ok(ClipboardFrame::Text { source_app, text }) => {
-                    (ClipboardPollEvent::Text { source_app, text }, false)
+                    ClipboardPollEvent::Text { source_app, text }
                 }
-                Ok(ClipboardFrame::IgnoredApp(app)) => (ClipboardPollEvent::IgnoredApp(app), false),
+                Ok(ClipboardFrame::IgnoredApp(app)) => ClipboardPollEvent::IgnoredApp(app),
                 Ok(ClipboardFrame::Empty | ClipboardFrame::Unchanged) => {
-                    (ClipboardPollEvent::NoChange, false)
+                    ClipboardPollEvent::NoChange
                 }
-                Ok(ClipboardFrame::Error(msg)) => (ClipboardPollEvent::Warning(msg), false),
+                Ok(ClipboardFrame::Error(msg)) => ClipboardPollEvent::Warning(msg),
                 Err(err) => {
                     self.watcher = None;
-                    (ClipboardPollEvent::Warning(format!("{err:#}")), false)
+                    ClipboardPollEvent::Warning(format!("{err:#}"))
                 }
             }
         } else if self.foreground_gate {
-            (
-                ClipboardPollEvent::Warning(
-                    "foreground-gated clipboard watcher is unavailable; refusing ungated clipboard read"
-                        .to_string(),
-                ),
-                false,
+            ClipboardPollEvent::Warning(
+                "foreground-gated clipboard watcher is unavailable; refusing ungated clipboard read"
+                    .to_string(),
             )
         } else {
             match read_windows_clipboard_raw() {
-                Ok(text) => (
-                    ClipboardPollEvent::Text {
-                        source_app: None,
-                        text,
-                    },
-                    false,
-                ),
-                Err(err) => (ClipboardPollEvent::Warning(format!("{err:#}")), false),
+                Ok(text) => ClipboardPollEvent::Text {
+                    source_app: None,
+                    text,
+                },
+                Err(err) => ClipboardPollEvent::Warning(format!("{err:#}")),
             }
         }
     }
 
-    pub fn sleep_if_needed(&self, slept_by_watcher: bool) {
-        if !slept_by_watcher {
-            thread::sleep(self.interval);
-        }
+    pub fn sleep(&self) {
+        thread::sleep(self.interval);
     }
 }
 
@@ -161,7 +152,7 @@ pub fn run_companion_clipboard_loop<F>(
         let active = poller.get_or_insert_with(|| {
             ClipboardPoller::with_foreground_gate(config.interval_ms, config.foreground_gate)
         });
-        let (event, slept_by_watcher) = active.next_event();
+        let event = active.next_event();
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -186,8 +177,8 @@ pub fn run_companion_clipboard_loop<F>(
             ClipboardPollEvent::Warning(msg) => on_event(CompanionClipboardEvent::Warning(msg)),
         }
 
-        if !slept_by_watcher && !stop.load(Ordering::Relaxed) {
-            active.sleep_if_needed(false);
+        if !stop.load(Ordering::Relaxed) {
+            active.sleep();
         }
     }
 }
@@ -337,14 +328,6 @@ pub fn decode_clipboard_frame(line: &str) -> Result<ClipboardFrame> {
     bail!("unexpected clipboard watcher frame: {trimmed:?}")
 }
 
-fn encode_powershell_utf16le(script: &str) -> String {
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for unit in script.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    BASE64_STD.encode(bytes)
-}
-
 pub(crate) struct ClipboardWatcher {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -354,8 +337,8 @@ pub(crate) struct ClipboardWatcher {
 }
 
 impl ClipboardWatcher {
-    pub(crate) fn spawn(_interval_ms: u64, foreground_gate: bool) -> Result<Self> {
-        let encoded = encode_powershell_utf16le(&build_interactive_watcher_script(foreground_gate));
+    pub(crate) fn spawn(foreground_gate: bool) -> Result<Self> {
+        let encoded = encode_hud_script_utf16le(&build_interactive_watcher_script(foreground_gate));
         let mut child = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-NoLogo", "-EncodedCommand", &encoded])
             .stdin(Stdio::piped())

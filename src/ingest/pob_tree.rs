@@ -295,32 +295,20 @@ pub(super) fn reconcile_skilltree_export(skilltree: &mut SkilltreeExport, pob: &
             {
                 obj.insert("ascendancyId".to_string(), json!(aid));
             }
-            if pnode.is_ascendancy_start {
-                obj.insert("isAscendancyStart".to_string(), json!(true));
-            }
-            if pnode.is_notable {
-                obj.insert("isNotable".to_string(), json!(true));
-            }
-            if pnode.is_keystone {
-                obj.insert("isKeystone".to_string(), json!(true));
-            }
-            if pnode.is_jewel_socket {
-                obj.insert("isJewelSocket".to_string(), json!(true));
-            }
-            if pnode.is_only_image {
-                obj.insert("isMastery".to_string(), json!(true));
-            }
-            if pnode.is_attribute {
-                obj.insert("isGenericAttribute".to_string(), json!(true));
-            }
-            if pnode.is_free_allocate {
-                obj.insert("isFree".to_string(), json!(true));
-            }
-            if pnode.is_multiple_choice {
-                obj.insert("isMultipleChoice".to_string(), json!(true));
-            }
-            if pnode.is_multiple_choice_option {
-                obj.insert("isMultipleChoiceOption".to_string(), json!(true));
+            for (flag, key) in [
+                (pnode.is_ascendancy_start, "isAscendancyStart"),
+                (pnode.is_notable, "isNotable"),
+                (pnode.is_keystone, "isKeystone"),
+                (pnode.is_jewel_socket, "isJewelSocket"),
+                (pnode.is_only_image, "isMastery"),
+                (pnode.is_attribute, "isGenericAttribute"),
+                (pnode.is_free_allocate, "isFree"),
+                (pnode.is_multiple_choice, "isMultipleChoice"),
+                (pnode.is_multiple_choice_option, "isMultipleChoiceOption"),
+            ] {
+                if flag {
+                    obj.insert(key.to_string(), json!(true));
+                }
             }
             if let Some(&pid) = mc_parents.get(&nid) {
                 obj.insert("multipleChoiceParent".to_string(), json!(pid));

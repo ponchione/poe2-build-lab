@@ -416,20 +416,23 @@ def check_allow_attributes(ratchets: dict) -> list[str]:
     return []
 
 
+def read_at_rev(rel: str, rev: str | None) -> str | None:
+    if rev:
+        rc, text = git_opt("show", f"{rev}:{rel}")
+        return text if rc == 0 else None
+    p = ROOT / rel
+    return p.read_text(encoding="utf-8") if p.is_file() else None
+
+
 def check_ratchet_monotonicity(base: str, head: str | None) -> list[str]:
     rel_ratchets = "docs/architecture/ratchets.yaml"
-    rc_old, old_raw = git_opt("show", f"{base}:{rel_ratchets}")
-    if rc_old != 0:
+    old_raw = read_at_rev(rel_ratchets, base)
+    if old_raw is None:
         return []
     old = yaml.safe_load(old_raw) or {}
-    if head:
-        rc_new, new_raw = git_opt("show", f"{head}:{rel_ratchets}")
-        if rc_new != 0:
-            return ["ratchet regression: docs/architecture/ratchets.yaml cannot be deleted"]
-    else:
-        if not RATCHETS_FILE.is_file():
-            return ["ratchet regression: docs/architecture/ratchets.yaml cannot be deleted"]
-        new_raw = RATCHETS_FILE.read_text(encoding="utf-8")
+    new_raw = read_at_rev(rel_ratchets, head)
+    if new_raw is None:
+        return ["ratchet regression: docs/architecture/ratchets.yaml cannot be deleted"]
     new = yaml.safe_load(new_raw) or {}
     errors: list[str] = []
     old_max = int(old.get("max_lines", 450))
@@ -790,18 +793,10 @@ def check_test_integrity(base: str, head: str | None) -> list[str]:
         if code == "D":
             errors.append(f"test-integrity: deleted test file {rel} (set POE2LAB_ALLOW_TEST_REMOVAL=1 to override)")
             continue
-        rc_old, old_text = git_opt("show", f"{base}:{rel}")
-        if rc_old != 0:
+        old_text = read_at_rev(rel, base)
+        new_text = read_at_rev(rel, head)
+        if old_text is None or new_text is None:
             continue
-        if head:
-            rc_new, new_text = git_opt("show", f"{head}:{rel}")
-            if rc_new != 0:
-                continue
-        else:
-            p = ROOT / rel
-            if not p.is_file():
-                continue
-            new_text = p.read_text(encoding="utf-8")
         old_tests, old_skips = count_tests(rel, old_text)
         new_tests, new_skips = count_tests(rel, new_text)
         if new_tests < old_tests:

@@ -37,251 +37,73 @@ pub struct AscendancyInfo {
     pub start_node_id: u32,
 }
 
+const fn cls(name: &'static str, integer_id: u32, start_node_id: u32) -> ClassInfo {
+    ClassInfo {
+        name,
+        integer_id,
+        start_node_id,
+    }
+}
+
+const fn asc(
+    class_name: &'static str,
+    internal_id: &'static str,
+    display_name: &'static str,
+    ascend_class_id: u32,
+    start_node_id: u32,
+) -> AscendancyInfo {
+    AscendancyInfo {
+        class_name,
+        internal_id,
+        display_name,
+        ascend_class_id,
+        start_node_id,
+    }
+}
+
 /// All playable PoE 2 v1.0 classes from `TreeData/1_0/tree.lua`.
 pub const CLASSES_1_0: &[ClassInfo] = &[
-    ClassInfo {
-        name: "Witch",
-        integer_id: 1,
-        start_node_id: 54447,
-    },
-    ClassInfo {
-        name: "Ranger",
-        integer_id: 2,
-        start_node_id: 50459,
-    },
-    ClassInfo {
-        name: "Duelist",
-        integer_id: 3,
-        start_node_id: 50986,
-    },
-    ClassInfo {
-        name: "Shadow",
-        integer_id: 4,
-        start_node_id: 44683,
-    },
-    ClassInfo {
-        name: "Warrior",
-        integer_id: 6,
-        start_node_id: 47175,
-    },
-    ClassInfo {
-        name: "Sorceress",
-        integer_id: 7,
-        start_node_id: 54447,
-    },
-    ClassInfo {
-        name: "Huntress",
-        integer_id: 8,
-        start_node_id: 50459,
-    },
-    ClassInfo {
-        name: "Mercenary",
-        integer_id: 9,
-        start_node_id: 50986,
-    },
-    ClassInfo {
-        name: "Monk",
-        integer_id: 10,
-        start_node_id: 44683,
-    },
-    ClassInfo {
-        name: "Druid",
-        integer_id: 11,
-        start_node_id: 61525,
-    },
+    cls("Witch", 1, 54447),
+    cls("Ranger", 2, 50459),
+    cls("Duelist", 3, 50986),
+    cls("Shadow", 4, 44683),
+    cls("Warrior", 6, 47175),
+    cls("Sorceress", 7, 54447),
+    cls("Huntress", 8, 50459),
+    cls("Mercenary", 9, 50986),
+    cls("Monk", 10, 44683),
+    cls("Druid", 11, 61525),
 ];
 
 /// All 27 named PoE 2 v1.0 ascendancies from `TreeData/1_0/tree.lua`.
 pub const ASCENDANCIES_1_0: &[AscendancyInfo] = &[
-    AscendancyInfo {
-        class_name: "Witch",
-        internal_id: "Witch1",
-        display_name: "Infernalist",
-        ascend_class_id: 1,
-        start_node_id: 32699,
-    },
-    AscendancyInfo {
-        class_name: "Witch",
-        internal_id: "Witch2",
-        display_name: "Blood Mage",
-        ascend_class_id: 2,
-        start_node_id: 59822,
-    },
-    AscendancyInfo {
-        class_name: "Witch",
-        internal_id: "Witch3",
-        display_name: "Lich",
-        ascend_class_id: 3,
-        start_node_id: 23710,
-    },
-    AscendancyInfo {
-        class_name: "Witch",
-        internal_id: "Witch3b",
-        display_name: "Abyssal Lich",
-        ascend_class_id: 4,
-        start_node_id: 23710,
-    },
-    AscendancyInfo {
-        class_name: "Ranger",
-        internal_id: "Ranger1",
-        display_name: "Deadeye",
-        ascend_class_id: 1,
-        start_node_id: 46990,
-    },
-    AscendancyInfo {
-        class_name: "Ranger",
-        internal_id: "Ranger3",
-        display_name: "Pathfinder",
-        ascend_class_id: 2,
-        start_node_id: 1583,
-    },
-    AscendancyInfo {
-        class_name: "Duelist",
-        internal_id: "Duelist1",
-        display_name: "Master at Arms",
-        ascend_class_id: 1,
-        start_node_id: 62386,
-    },
-    AscendancyInfo {
-        class_name: "Duelist",
-        internal_id: "Duelist2",
-        display_name: "Knight",
-        ascend_class_id: 2,
-        start_node_id: 39383,
-    },
-    AscendancyInfo {
-        class_name: "Shadow",
-        internal_id: "Shadow1",
-        display_name: "Assassin",
-        ascend_class_id: 1,
-        start_node_id: 5162,
-    },
-    AscendancyInfo {
-        class_name: "Shadow",
-        internal_id: "Shadow2",
-        display_name: "Infiltrator",
-        ascend_class_id: 2,
-        start_node_id: 45406,
-    },
-    AscendancyInfo {
-        class_name: "Warrior",
-        internal_id: "Warrior1",
-        display_name: "Titan",
-        ascend_class_id: 1,
-        start_node_id: 32534,
-    },
-    AscendancyInfo {
-        class_name: "Warrior",
-        internal_id: "Warrior2",
-        display_name: "Warbringer",
-        ascend_class_id: 2,
-        start_node_id: 33812,
-    },
-    AscendancyInfo {
-        class_name: "Warrior",
-        internal_id: "Warrior3",
-        display_name: "Smith of Kitava",
-        ascend_class_id: 3,
-        start_node_id: 5852,
-    },
-    AscendancyInfo {
-        class_name: "Sorceress",
-        internal_id: "Sorceress1",
-        display_name: "Stormweaver",
-        ascend_class_id: 1,
-        start_node_id: 40721,
-    },
-    AscendancyInfo {
-        class_name: "Sorceress",
-        internal_id: "Sorceress2",
-        display_name: "Chronomancer",
-        ascend_class_id: 2,
-        start_node_id: 22147,
-    },
-    AscendancyInfo {
-        class_name: "Sorceress",
-        internal_id: "Sorceress3",
-        display_name: "Disciple of Varashta",
-        ascend_class_id: 3,
-        start_node_id: 8305,
-    },
-    AscendancyInfo {
-        class_name: "Huntress",
-        internal_id: "Huntress1",
-        display_name: "Amazon",
-        ascend_class_id: 1,
-        start_node_id: 41736,
-    },
-    AscendancyInfo {
-        class_name: "Huntress",
-        internal_id: "Huntress2",
-        display_name: "Spirit Walker",
-        ascend_class_id: 2,
-        start_node_id: 63493,
-    },
-    AscendancyInfo {
-        class_name: "Huntress",
-        internal_id: "Huntress3",
-        display_name: "Ritualist",
-        ascend_class_id: 3,
-        start_node_id: 36365,
-    },
-    AscendancyInfo {
-        class_name: "Mercenary",
-        internal_id: "Mercenary1",
-        display_name: "Tactician",
-        ascend_class_id: 1,
-        start_node_id: 36252,
-    },
-    AscendancyInfo {
-        class_name: "Mercenary",
-        internal_id: "Mercenary2",
-        display_name: "Witchhunter",
-        ascend_class_id: 2,
-        start_node_id: 7120,
-    },
-    AscendancyInfo {
-        class_name: "Mercenary",
-        internal_id: "Mercenary3",
-        display_name: "Gemling Legionnaire",
-        ascend_class_id: 3,
-        start_node_id: 55536,
-    },
-    AscendancyInfo {
-        class_name: "Monk",
-        internal_id: "Monk1",
-        display_name: "Martial Artist",
-        ascend_class_id: 1,
-        start_node_id: 11495,
-    },
-    AscendancyInfo {
-        class_name: "Monk",
-        internal_id: "Monk2",
-        display_name: "Invoker",
-        ascend_class_id: 2,
-        start_node_id: 9994,
-    },
-    AscendancyInfo {
-        class_name: "Monk",
-        internal_id: "Monk3",
-        display_name: "Acolyte of Chayula",
-        ascend_class_id: 3,
-        start_node_id: 74,
-    },
-    AscendancyInfo {
-        class_name: "Druid",
-        internal_id: "Druid1",
-        display_name: "Oracle",
-        ascend_class_id: 1,
-        start_node_id: 42761,
-    },
-    AscendancyInfo {
-        class_name: "Druid",
-        internal_id: "Druid2",
-        display_name: "Shaman",
-        ascend_class_id: 2,
-        start_node_id: 35535,
-    },
+    asc("Witch", "Witch1", "Infernalist", 1, 32699),
+    asc("Witch", "Witch2", "Blood Mage", 2, 59822),
+    asc("Witch", "Witch3", "Lich", 3, 23710),
+    asc("Witch", "Witch3b", "Abyssal Lich", 4, 23710),
+    asc("Ranger", "Ranger1", "Deadeye", 1, 46990),
+    asc("Ranger", "Ranger3", "Pathfinder", 2, 1583),
+    asc("Duelist", "Duelist1", "Master at Arms", 1, 62386),
+    asc("Duelist", "Duelist2", "Knight", 2, 39383),
+    asc("Shadow", "Shadow1", "Assassin", 1, 5162),
+    asc("Shadow", "Shadow2", "Infiltrator", 2, 45406),
+    asc("Warrior", "Warrior1", "Titan", 1, 32534),
+    asc("Warrior", "Warrior2", "Warbringer", 2, 33812),
+    asc("Warrior", "Warrior3", "Smith of Kitava", 3, 5852),
+    asc("Sorceress", "Sorceress1", "Stormweaver", 1, 40721),
+    asc("Sorceress", "Sorceress2", "Chronomancer", 2, 22147),
+    asc("Sorceress", "Sorceress3", "Disciple of Varashta", 3, 8305),
+    asc("Huntress", "Huntress1", "Amazon", 1, 41736),
+    asc("Huntress", "Huntress2", "Spirit Walker", 2, 63493),
+    asc("Huntress", "Huntress3", "Ritualist", 3, 36365),
+    asc("Mercenary", "Mercenary1", "Tactician", 1, 36252),
+    asc("Mercenary", "Mercenary2", "Witchhunter", 2, 7120),
+    asc("Mercenary", "Mercenary3", "Gemling Legionnaire", 3, 55536),
+    asc("Monk", "Monk1", "Martial Artist", 1, 11495),
+    asc("Monk", "Monk2", "Invoker", 2, 9994),
+    asc("Monk", "Monk3", "Acolyte of Chayula", 3, 74),
+    asc("Druid", "Druid1", "Oracle", 1, 42761),
+    asc("Druid", "Druid2", "Shaman", 2, 35535),
 ];
 
 pub fn lookup_class(name: &str) -> Option<&'static ClassInfo> {
@@ -415,53 +237,38 @@ pub struct CharacterSpec {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct TreeSpec {
     /// Weapon-set-0 node IDs; class start and ascendancy start are implied.
-    #[serde(default)]
     pub nodes: Vec<u32>,
-    #[serde(default)]
     pub weapon_set_1: Vec<u32>,
-    #[serde(default)]
     pub weapon_set_2: Vec<u32>,
-    #[serde(default)]
     pub weapon_set_3: Vec<u32>,
-    #[serde(default)]
     pub attributes: AttributeOverrides,
     /// Variant node ID -> selected `effectId`.
-    #[serde(default, with = "u32_map_serde")]
+    #[serde(with = "u32_map_serde")]
     pub variants: BTreeMap<u32, u32>,
     /// Jewel socket node ID -> item `key` in `BuildSpec.items`.
-    #[serde(default, with = "u32_map_serde")]
+    #[serde(with = "u32_map_serde")]
     pub jewels: BTreeMap<u32, String>,
     /// Optimizer backbone nodes (`docs/SPEC.md` §6.10).
-    #[serde(default)]
     pub required: Vec<u32>,
     /// Solver allocation order for milestone prefix staging (`docs/SPEC.md` §6.3, §6.10, M15).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allocation_order: Vec<u32>,
     /// Optional legacy mastery selections (`masteryNodeId -> effectId`).
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        with = "u32_map_serde"
-    )]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", with = "u32_map_serde")]
     pub mastery_effects: BTreeMap<u32, u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct AttributeOverrides {
-    #[serde(default)]
     pub str: Vec<u32>,
-    #[serde(default)]
     pub dex: Vec<u32>,
-    #[serde(default)]
     pub int: Vec<u32>,
     /// Alternate attribute node choices (e.g. Pathfinder `Traveller's Wisdom` `<other id="..." dn="..."/>`).
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        with = "u32_map_serde"
-    )]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", with = "u32_map_serde")]
     pub other: BTreeMap<u32, String>,
 }
 
@@ -708,34 +515,21 @@ pub enum ConfigValue {
 /// Any `Some(...)` field replaces the corresponding field in the base `BuildSpec`, while `None`
 /// retains the base value.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct BuildSpecOverride {
-    #[serde(default)]
     pub meta: Option<MetaOverride>,
-    #[serde(default)]
     pub character: Option<CharacterOverride>,
-    #[serde(default)]
     pub tree: Option<TreeOverride>,
-    #[serde(default)]
     pub skills: Option<Vec<SkillGroup>>,
-    #[serde(default)]
     pub items: Option<Vec<ItemSpec>>,
-    #[serde(default)]
     pub runes: Option<BTreeMap<String, String>>,
-    #[serde(default)]
     pub starter_gear: Option<StarterGearSpec>,
-    #[serde(default)]
     pub objective: Option<ObjectiveSpec>,
-    #[serde(default)]
     pub answers: Option<Vec<AilmentAnswer>>,
-    #[serde(default)]
     pub config: Option<BTreeMap<String, ConfigValue>>,
-    #[serde(default)]
     pub custom_modifier_blocks: Option<Vec<CustomModifierBlock>>,
-    #[serde(default)]
     pub spectres: Option<Vec<String>>,
-    #[serde(default)]
     pub beast_companions: Option<Vec<String>>,
-    #[serde(default)]
     pub uptime_claims: Option<Vec<UptimeClaim>>,
 }
 
@@ -842,77 +636,39 @@ impl BuildSpec {
     /// merge incoming keys when non-empty and clear the base map when explicitly empty (`{}`).
     pub fn apply_override(&mut self, ov: BuildSpecOverride) {
         if let Some(meta) = ov.meta {
-            if let Some(slug) = meta.slug {
-                self.meta.slug = slug;
-            }
-            if let Some(milestone) = meta.milestone {
-                self.meta.milestone = milestone;
-            }
-            if let Some(profile) = meta.profile {
-                self.meta.profile = profile;
-            }
-            if let Some(core_mechanics) = meta.core_mechanics {
-                self.meta.core_mechanics = core_mechanics;
-            }
-            if let Some(author) = meta.author {
-                self.meta.author = Some(author);
-            }
-            if let Some(description) = meta.description {
-                self.meta.description = Some(description);
-            }
+            assign_opt(&mut self.meta.slug, meta.slug);
+            assign_opt(&mut self.meta.milestone, meta.milestone);
+            assign_opt(&mut self.meta.profile, meta.profile);
+            assign_opt(&mut self.meta.core_mechanics, meta.core_mechanics);
+            assign_some(&mut self.meta.author, meta.author);
+            assign_some(&mut self.meta.description, meta.description);
         }
         if let Some(ch) = ov.character {
-            if let Some(class) = ch.class {
-                self.character.class = class;
-            }
-            if let Some(ascendancy) = ch.ascendancy {
-                self.character.ascendancy = ascendancy;
-            }
-            if let Some(level) = ch.level {
-                self.character.level = level;
-            }
-            if let Some(main_socket_group) = ch.main_socket_group {
-                self.character.main_socket_group = main_socket_group;
-            }
-            if let Some(weapon_set) = ch.weapon_set {
-                self.character.weapon_set = weapon_set;
-            }
+            assign_opt(&mut self.character.class, ch.class);
+            assign_opt(&mut self.character.ascendancy, ch.ascendancy);
+            assign_opt(&mut self.character.level, ch.level);
+            assign_opt(&mut self.character.main_socket_group, ch.main_socket_group);
+            assign_opt(&mut self.character.weapon_set, ch.weapon_set);
         }
         if let Some(tree) = ov.tree {
-            if let Some(nodes) = tree.nodes {
-                self.tree.nodes = nodes;
-            }
-            if let Some(ws1) = tree.weapon_set_1 {
-                self.tree.weapon_set_1 = ws1;
-            }
-            if let Some(ws2) = tree.weapon_set_2 {
-                self.tree.weapon_set_2 = ws2;
-            }
+            assign_opt(&mut self.tree.nodes, tree.nodes);
+            assign_opt(&mut self.tree.weapon_set_1, tree.weapon_set_1);
+            assign_opt(&mut self.tree.weapon_set_2, tree.weapon_set_2);
             assign_opt(&mut self.tree.weapon_set_3, tree.weapon_set_3);
             assign_opt(&mut self.tree.attributes, tree.attributes);
-            if let Some(v) = tree.variants {
-                merge_override_map(&mut self.tree.variants, v);
-            }
-            if let Some(j) = tree.jewels {
-                merge_override_map(&mut self.tree.jewels, j);
-            }
+            merge_opt_map(&mut self.tree.variants, tree.variants);
+            merge_opt_map(&mut self.tree.jewels, tree.jewels);
             assign_opt(&mut self.tree.required, tree.required);
             assign_opt(&mut self.tree.allocation_order, tree.allocation_order);
-            if let Some(m) = tree.mastery_effects {
-                merge_override_map(&mut self.tree.mastery_effects, m);
-            }
+            merge_opt_map(&mut self.tree.mastery_effects, tree.mastery_effects);
         }
         assign_opt(&mut self.skills, ov.skills);
         assign_opt(&mut self.items, ov.items);
-        if let Some(runes) = ov.runes {
-            merge_override_map(&mut self.runes, runes);
-        }
+        merge_opt_map(&mut self.runes, ov.runes);
         assign_opt(&mut self.starter_gear, ov.starter_gear);
         assign_opt(&mut self.objective, ov.objective);
         assign_opt(&mut self.answers, ov.answers);
-        if let Some(config) = ov.config {
-            merge_override_map(&mut self.config, config);
-        }
+        merge_opt_map(&mut self.config, ov.config);
         assign_opt(&mut self.custom_modifier_blocks, ov.custom_modifier_blocks);
         assign_opt(&mut self.spectres, ov.spectres);
         assign_opt(&mut self.beast_companions, ov.beast_companions);
@@ -926,15 +682,23 @@ fn assign_opt<T>(dst: &mut T, src: Option<T>) {
     }
 }
 
+fn assign_some<T>(dst: &mut Option<T>, src: Option<T>) {
+    if src.is_some() {
+        *dst = src;
+    }
+}
+
+fn merge_opt_map<K: Ord, V>(target: &mut BTreeMap<K, V>, incoming: Option<BTreeMap<K, V>>) {
+    if let Some(map) = incoming {
+        if map.is_empty() {
+            target.clear();
+        } else {
+            target.extend(map);
+        }
+    }
+}
+
 impl BuildSpecOverride {
-    pub fn from_toml_str(input: &str) -> Result<Self, BuildSpecError> {
-        toml::from_str(input).map_err(|e| BuildSpecError::TomlParse(e.to_string()))
-    }
-
-    pub fn from_json_str(input: &str) -> Result<Self, BuildSpecError> {
-        serde_json::from_str(input).map_err(|e| BuildSpecError::JsonParse(e.to_string()))
-    }
-
     pub fn from_file(path: &Path) -> Result<Self, BuildSpecError> {
         load_toml_or_json(path)
     }
@@ -952,14 +716,6 @@ fn load_toml_or_json<T: DeserializeOwned>(path: &Path) -> Result<T, BuildSpecErr
         Some("toml") => parse_toml(),
         Some("json") => parse_json(),
         _ => parse_toml().or_else(|_| parse_json()),
-    }
-}
-
-fn merge_override_map<K: Ord, V>(target: &mut BTreeMap<K, V>, incoming: BTreeMap<K, V>) {
-    if incoming.is_empty() {
-        target.clear();
-    } else {
-        target.extend(incoming);
     }
 }
 

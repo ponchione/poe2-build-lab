@@ -1,4 +1,4 @@
-use crate::buildspec::ItemSpec;
+use crate::buildspec::{ItemSpec, strip_prefix_ascii_ci};
 
 use super::ggg_build::{sanitize_note_preserving_markup, strip_braces};
 
@@ -10,12 +10,6 @@ pub(crate) struct ParsedItemText {
     pub(crate) base_name: Option<String>,
     pub(crate) implicits: Vec<String>,
     pub(crate) explicits: Vec<String>,
-}
-
-fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len()
-        && s.is_char_boundary(prefix.len())
-        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 fn is_known_pob_mod_tag(tag_lower: &str) -> bool {
@@ -306,11 +300,11 @@ pub(crate) fn parse_item_text(raw: &str) -> ParsedItemText {
         if line.is_empty() {
             continue;
         }
-        if starts_with_ascii_ci(line, "rarity:") {
-            rarity = line["rarity:".len()..].trim().to_ascii_uppercase();
+        if let Some(rest) = strip_prefix_ascii_ci(line, "rarity:") {
+            rarity = rest.trim().to_ascii_uppercase();
             continue;
         }
-        if starts_with_ascii_ci(line, "item class:") {
+        if strip_prefix_ascii_ci(line, "item class:").is_some() {
             continue;
         }
         if line.eq_ignore_ascii_case("unidentified") {

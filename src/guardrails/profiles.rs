@@ -91,15 +91,25 @@ impl MilestoneProfile {
     }
 }
 
+macro_rules! impl_profile_loaders {
+    ($ty:ty, $path_fn:ident) => {
+        impl $ty {
+            pub fn load_from_path(path: &Path) -> Result<Self> {
+                load_toml_file(path)
+            }
+
+            pub fn load_from_workspace(paths: &WorkspacePaths) -> Result<Self> {
+                Self::load_from_path(&$path_fn(paths))
+            }
+        }
+    };
+}
+
+impl_profile_loaders!(MilestonesFile, milestones_profile_path);
+impl_profile_loaders!(GuardrailsFile, guardrails_profile_path);
+impl_profile_loaders!(StarterGearProfileFile, starter_gear_profile_path);
+
 impl MilestonesFile {
-    pub fn load_from_path(path: &Path) -> Result<Self> {
-        load_toml_file(path)
-    }
-
-    pub fn load_from_workspace(paths: &WorkspacePaths) -> Result<Self> {
-        Self::load_from_path(&milestones_profile_path(paths))
-    }
-
     pub fn get(&self, name: &str) -> Result<&MilestoneProfile> {
         lookup_profile_entry(&self.milestones, name, "unknown milestone")
     }
@@ -110,31 +120,25 @@ impl MilestonesFile {
         let mut pts_by_act: BTreeMap<u8, u8> = BTreeMap::new();
         let mut quest_passive_count = 0usize;
         {
-            let mut stmt = db
-                .connection()
-                .prepare("SELECT json FROM entities WHERE kind = 'quest_reward'")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut stmt = db.connection().prepare(
+                "SELECT COALESCE(CAST(json_extract(json, '$.act') AS INTEGER), 0), \
+                        COALESCE(CAST(json_extract(json, '$.quest_points') AS INTEGER), 0), \
+                        json_extract(json, '$.passive_node_id') IS NOT NULL \
+                 FROM entities WHERE kind = 'quest_reward'",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u8,
+                    r.get::<_, i64>(1)? as u8,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?;
             for row in rows {
-                let raw = row?;
-                let val: serde_json::Value = serde_json::from_str(&raw)?;
-                let act = val
-                    .get("act")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as u8;
-                let pts = val
-                    .get("quest_points")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as u8;
+                let (act, pts, has_passive) = row?;
                 if pts > 0 {
                     *pts_by_act.entry(act).or_insert(0) += pts;
                 }
-                if val
-                    .get("passive_node_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .is_some()
-                {
-                    quest_passive_count += 1;
-                }
+                quest_passive_count += usize::from(has_passive);
             }
         }
         if pts_by_act.is_empty() {
@@ -258,14 +262,6 @@ pub struct SurvivabilityFloors {
 }
 
 impl GuardrailsFile {
-    pub fn load_from_path(path: &Path) -> Result<Self> {
-        load_toml_file(path)
-    }
-
-    pub fn load_from_workspace(paths: &WorkspacePaths) -> Result<Self> {
-        Self::load_from_path(&guardrails_profile_path(paths))
-    }
-
     pub fn get(&self, name: &str) -> Result<&GuardrailProfile> {
         lookup_profile_entry(&self.profiles, name, "unknown guardrail profile")
     }
@@ -309,14 +305,6 @@ pub struct BenchmarkJewelTemplate {
 }
 
 impl StarterGearProfileFile {
-    pub fn load_from_path(path: &Path) -> Result<Self> {
-        load_toml_file(path)
-    }
-
-    pub fn load_from_workspace(paths: &WorkspacePaths) -> Result<Self> {
-        Self::load_from_path(&starter_gear_profile_path(paths))
-    }
-
     pub fn for_milestone(&self, milestone: &str) -> Result<&StarterGearMilestoneTemplate> {
         lookup_profile_entry(
             &self.milestones,

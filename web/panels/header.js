@@ -1,5 +1,6 @@
 import { CLASSES_1_0, escapeHtml, formatAscendancyName } from '../core.js';
 import { loadClassPortraitDataUrl } from '../game_assets.js';
+import { bindPopoverFallbacks } from '../live_state.js';
 import { MILESTONE_LABELS } from '../milestones.js';
 import { mountActSplitBar } from './act_bar.js';
 import { formatLiveZonePill } from './companion_zone.js';
@@ -100,29 +101,7 @@ export function mountHeaderPanel(
   const exportModal = container.querySelector('[data-export-modal]');
   const exportBody = container.querySelector('[data-export-body]');
 
-  const supportsNativePopover =
-    typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
-  const hideBuildMenu = ({ restoreFocus = false } = {}) => {
-    if (!buildPopover) return;
-    if (supportsNativePopover && typeof buildPopover.hidePopover === 'function') {
-      try { buildPopover.hidePopover(); } catch {}
-    } else {
-      buildPopover.classList.remove('is-open');
-    }
-    if (restoreFocus) buildTrigger?.focus();
-  };
-
-  if (buildPopover && !supportsNativePopover && buildTrigger) {
-    buildTrigger.addEventListener('click', () => buildPopover.classList.toggle('is-open'));
-    document.addEventListener('pointerdown', (e) => {
-      if (buildPopover.classList.contains('is-open') && !buildPopover.contains(e.target) && !buildTrigger.contains(e.target)) {
-        hideBuildMenu();
-      }
-    });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && buildPopover.classList.contains('is-open')) hideBuildMenu({ restoreFocus: true });
-    });
-  }
+  const hideBuildMenu = bindPopoverFallbacks(buildPopover, buildTrigger);
   buildCloseBtn?.addEventListener('click', () => hideBuildMenu({ restoreFocus: true }));
 
   if (mode === 'offline') {

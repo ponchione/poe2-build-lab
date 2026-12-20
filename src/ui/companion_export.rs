@@ -1,45 +1,39 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
 use serde_json::json;
 use tracing::{info, warn};
 
 use crate::buildspec::BuildSpec;
-use crate::character::{character_dir, validate_slug};
+use crate::character::character_dir;
 use crate::copilot::{
     CapturedDeathScreenshot, DeathLogResources, UpdateDeathEntryPatch, default_death_log_path,
     read_death_entries, resolve_safe_death_screenshot_path, update_death_entry_with_resources,
     validate_death_id_filename, validate_png_bytes,
 };
 use crate::export::{
-    ExportOptions, ExportResources, FilterExportOptions, FilterExportReport, LiveBuildNotes,
+    ExportOptions, FilterExportOptions, FilterExportReport, LiveBuildNotes,
     run_export_with_resources, run_filter_export_with_db,
 };
 
+use super::api::api_milestone::make_export_resources;
 use super::api::{
-    ApiError, AppState, LoadedGameResources, api_error_message, resolve_planned_spec,
-    resolve_ui_milestone_spec,
+    ApiError, AppState, ExportRequest, LoadedGameResources, api_error_message,
+    ensure_character_exists, resolve_effective_milestone, resolve_planned_spec,
+    resolve_ui_milestone_spec, run_blocking, run_blocking_json,
 };
 use super::companion::BuildAutoInstallEvent;
 use super::skill_roadmap::build_skill_roadmap_sync;
 use super::tree_progression::resolve_set0_leveling_order;
 
 /// Request payload for `POST /api/characters/{slug}/export-filter`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ExportFilterRequest {
-    pub install: bool,
-    pub create_dir: bool,
-    pub install_dir: Option<PathBuf>,
-    pub milestone: Option<String>,
-}
+pub type ExportFilterRequest = ExportRequest;
 
 /// `POST /api/characters/{slug}/export-filter` — Generate (and optionally install) a build-tailored `.filter`.
 pub async fn post_export_filter(
@@ -47,12 +41,10 @@ pub async fn post_export_filter(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<ExportFilterRequest>,
 ) -> Result<Json<FilterExportReport>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let report =
-        tokio::task::spawn_blocking(move || export_filter_sync(&state_cloned, &slug, body))
-            .await
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("export-filter task failed: {e}")))??;
-    Ok(Json(report))
+    run_blocking_json("export-filter", move || {
+        export_filter_sync(&state, &slug, body)
+    })
+    .await
 }
 
 fn export_filter_sync(
@@ -61,13 +53,7 @@ fn export_filter_sync(
     body: ExportFilterRequest,
 ) -> Result<FilterExportReport, ApiError> {
     let (clean_slug, profile, spec_path) = resolve_planned_spec(&state.paths, slug)?;
-    let effective_ms = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&profile.current_milestone)
-        .to_string();
+    let effective_ms = resolve_effective_milestone(body.milestone.as_deref(), &profile);
     let res = state.resources();
     let resolved = resolve_ui_milestone_spec(
         &state.paths,
@@ -104,27 +90,18 @@ pub async fn get_death_screenshot(
     State(state): State<Arc<AppState>>,
     AxumPath((slug, death_id)): AxumPath<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let png_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
-        let clean_slug =
-            validate_slug(slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let png_bytes = run_blocking("screenshot serve", move || {
+        let (clean_slug, _) = ensure_character_exists(&state.paths, &slug)?;
         let clean_id = validate_death_id_filename(&death_id)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        let dir = character_dir(&state_cloned.paths, &clean_slug)?;
-        if !dir.join("character.toml").is_file() {
-            return Err(ApiError::NotFound(format!(
-                "character '{clean_slug}' not found"
-            )));
-        }
-        let path = resolve_safe_death_screenshot_path(&state_cloned.paths, &clean_slug, &clean_id)
+        let path = resolve_safe_death_screenshot_path(&state.paths, &clean_slug, &clean_id)
             .map_err(|e| ApiError::NotFound(format!("{e:#}")))?;
         let bytes = fs::read(&path)
             .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed reading screenshot: {e}")))?;
         validate_png_bytes(&bytes).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         Ok(bytes)
     })
-    .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("screenshot serve task failed: {e}")))??;
+    .await?;
 
     Ok((
         StatusCode::OK,
@@ -224,14 +201,7 @@ pub fn trigger_companion_live_build_hot_reload(
         ..Default::default()
     };
     let event = match res.db_pool.checkout().and_then(|db| {
-        let resources = ExportResources {
-            db: &db,
-            index: &res.export_index,
-            graph: &res.graph,
-            milestones: &res.milestones,
-            guardrails: &res.guardrails,
-            starter_profile: &res.starter_profiles,
-        };
+        let resources = make_export_resources(&res, &db);
         run_export_with_resources(
             &state.paths,
             &spec_path.display().to_string(),

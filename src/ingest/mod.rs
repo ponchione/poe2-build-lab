@@ -129,7 +129,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
     });
 
     let (overlay_file, overlay_sha256) = overlay_res?;
-    let (dump, lua_dump_ms) = lua_res?;
+    let (mut dump, lua_dump_ms) = lua_res?;
     let (data_json_sha256, skilltree, skilltree_parse_ms) = tree_res?;
 
     let sqlite_start = Instant::now();
@@ -179,7 +179,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
             }
         }
 
-        let mods_by_category = {
+        let (passive_counts, playable_classes, ascendancy_count, mods_by_category, overlay_summary) = {
             let mut inserter = TableInserter::new(&tx, &mut tally)?;
             inserter.insert_gems(&dump.gems)?;
             inserter.insert_skills(&dump.skills)?;
@@ -189,20 +189,24 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
             inserter.insert_quest_rewards(&dump.quest_rewards)?;
             inserter.insert_config_options(&dump.config_options)?;
             inserter.insert_inventory_slots(&dump.inventory_slots)?;
-            inserter.insert_world_areas(&dump.world_areas)?;
-            mods_by_category
+            inserter.insert_world_areas(&mut dump.world_areas)?;
+            let (passive_counts, playable_classes, ascendancy_count) =
+                insert_skilltree(&tx, skilltree, &dump.tree, &mut inserter)?;
+            let overlay_summary = apply_overlay(
+                &tx,
+                &overlay_file,
+                &rel_overlay,
+                &overlay_sha256,
+                &mut inserter,
+            )?;
+            (
+                passive_counts,
+                playable_classes,
+                ascendancy_count,
+                mods_by_category,
+                overlay_summary,
+            )
         };
-
-        let (passive_counts, playable_classes, ascendancy_count) =
-            insert_skilltree(&tx, skilltree, &dump.tree, &mut tally)?;
-
-        let overlay_summary = apply_overlay(
-            &tx,
-            &overlay_file,
-            &rel_overlay,
-            &overlay_sha256,
-            &mut tally,
-        )?;
 
         tx.commit()?;
         (
@@ -240,17 +244,7 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
     let sqlite_build_ms = sqlite_start.elapsed().as_millis() as u64;
     let total_ms = total_start.elapsed().as_millis() as u64;
 
-    let gems_count = entities_by_kind.get("gem").copied().unwrap_or(0);
-    let supports_count = entities_by_kind.get("support").copied().unwrap_or(0);
-    let skills_count = entities_by_kind.get("skill").copied().unwrap_or(0);
-    let uniques_count = entities_by_kind.get("unique").copied().unwrap_or(0);
-    let bases_count = entities_by_kind.get("base").copied().unwrap_or(0);
-    let mods_count = entities_by_kind.get("mod").copied().unwrap_or(0);
-    let quest_rewards_count = entities_by_kind.get("quest_reward").copied().unwrap_or(0);
-    let config_options_count = entities_by_kind.get("config_option").copied().unwrap_or(0);
-    let inventory_slots_count = entities_by_kind.get("inventory_slot").copied().unwrap_or(0);
-    let world_areas_count = entities_by_kind.get("world_area").copied().unwrap_or(0);
-
+    let kind_count = |k: &str| entities_by_kind.get(k).copied().unwrap_or(0);
     Ok(IngestReport {
         db_path: db_path.display().to_string(),
         schema_version: SCHEMA_VERSION.to_string(),
@@ -275,22 +269,22 @@ pub fn run_ingest(paths: &WorkspacePaths, options: &IngestOptions) -> Result<Ing
         overlay: overlay_summary,
         counts: IngestCounts {
             entities_total,
+            gems: kind_count("gem"),
+            supports: kind_count("support"),
+            skills: kind_count("skill"),
+            uniques: kind_count("unique"),
+            bases: kind_count("base"),
+            mods: kind_count("mod"),
+            quest_rewards: kind_count("quest_reward"),
+            config_options: kind_count("config_option"),
+            inventory_slots: kind_count("inventory_slot"),
+            world_areas: kind_count("world_area"),
             entities_by_kind,
             passives: passive_counts,
             passive_edges,
             playable_classes,
             ascendancies: ascendancy_count,
-            gems: gems_count,
-            supports: supports_count,
-            skills: skills_count,
-            uniques: uniques_count,
-            bases: bases_count,
-            mods: mods_count,
             mods_by_category,
-            quest_rewards: quest_rewards_count,
-            config_options: config_options_count,
-            inventory_slots: inventory_slots_count,
-            world_areas: world_areas_count,
             coverage_total,
             coverage_by_status,
             coverage_by_kind,

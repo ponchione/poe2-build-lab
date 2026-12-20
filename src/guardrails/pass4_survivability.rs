@@ -190,182 +190,24 @@ pub fn run_pass4_survivability(
     db: &IndexDb,
 ) -> Result<Pass4SurvivabilityReport> {
     let mut findings: Vec<AuditFinding> = Vec::new();
-    let req = |k| keys.require_f64(eval, k);
-    let opt = |k| -> Result<f64> { Ok(keys.optional_f64(eval, k)?.unwrap_or(0.0)) };
+    let req = |k: &str| keys.require_f64(eval, k);
+    let opt = |k: &str| -> Result<f64> { Ok(keys.optional_f64(eval, k)?.unwrap_or(0.0)) };
 
-    let phys_max_hit = req("PhysicalMaximumHitTaken")?;
-    let fire_max_hit = req("FireMaximumHitTaken")?;
-    let cold_max_hit = req("ColdMaximumHitTaken")?;
-    let light_max_hit = req("LightningMaximumHitTaken")?;
-    let chaos_max_hit = req("ChaosMaximumHitTaken")?;
-
-    let phys_enemy_dmg = req("PhysicalEnemyDamage")?;
-    let fire_enemy_dmg = req("FireEnemyDamage")?;
-    let cold_enemy_dmg = req("ColdEnemyDamage")?;
-    let light_enemy_dmg = req("LightningEnemyDamage")?;
-    let chaos_enemy_dmg = req("ChaosEnemyDamage")?;
-
-    let fire_res = req("FireResist")?;
-    let cold_res = req("ColdResist")?;
-    let light_res = req("LightningResist")?;
-    let chaos_res = req("ChaosResist")?;
-
-    let fire_overcap = req("FireResistOverCap")?;
-    let cold_overcap = req("ColdResistOverCap")?;
-    let light_overcap = req("LightningResistOverCap")?;
-    let chaos_overcap = req("ChaosResistOverCap")?;
-
-    let missing_fire = req("MissingFireResist")?;
-    let missing_cold = req("MissingColdResist")?;
-    let missing_light = req("MissingLightningResist")?;
-    let missing_chaos = req("MissingChaosResist")?;
-
-    let total_ehp = req("TotalEHP")?;
-    let life = req("Life")?;
-    let energy_shield = req("EnergyShield")?;
-    let armour = req("Armour")?;
-    let evasion = req("Evasion")?;
-
-    let life_regen_recovery = req("LifeRegenRecovery")?;
-    let es_regen_recovery = req("EnergyShieldRegenRecovery")?;
-    let es_recharge = opt("EnergyShieldRecharge")?;
-    let life_recharge = opt("LifeRecharge")?;
-    let life_leech_rate = opt("LifeLeechRateTotal")?;
-    let es_leech_rate = opt("EnergyShieldLeechRateTotal")?;
-    let life_flask_recovery = opt("LifeFlaskRecovery")?;
-    let life_recoup_avg = opt("LifeRecoupRecoveryAvg")?;
-    let es_recoup_avg = opt("EnergyShieldRecoupRecoveryAvg")?;
-    let life_on_hit = opt("LifeOnHitRate")?;
-    let es_on_hit = opt("EnergyShieldOnHitRate")?;
-    let ward = opt("Ward")?;
-    let ward_regen = opt("WardRegenRecovery")?;
-    let has_mom = keys
-        .optional_f64(eval, "sharedMindOverMatter")?
-        .map_or_else(|| has_mind_over_matter_spec(spec), |v| v > 0.0);
-    let mom_mana = if has_mom { opt("Mana")? } else { 0.0 };
-    let mom_recovery = if has_mom {
-        (opt("ManaRegenRecovery")? + opt("ManaLeechRateTotal")? + opt("ManaOnHitRate")?).max(0.0)
-    } else {
-        0.0
-    };
-
-    let charm_limit = keys
-        .optional_f64(eval, "CharmLimit")?
-        .map(|v| v.clamp(0.0, 3.0).floor() as usize);
-    let stun_avoid = req("StunAvoidChance")?;
-    let stun_threshold = req("StunThreshold")?;
-    let ailment_threshold = req("AilmentThreshold")?;
-    let freeze_avoid = req("FreezeAvoidChance")?;
-    let bleed_avoid = req("BleedAvoidChance")?;
-    let poison_avoid = req("PoisonAvoidChance")?;
-    let shock_avoid = opt("ShockAvoidChance")?;
-    let ignite_avoid = opt("IgniteAvoidChance")?;
-    let chill_avoid = opt("ChillAvoidChance")?;
-    let curse_avoid = opt("CurseAvoidChance")?;
-
-    let chaos_inoculation = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
-
-    let resists = vec![
-        build_resist_check("Fire", fire_res, missing_fire, fire_overcap, false),
-        build_resist_check("Cold", cold_res, missing_cold, cold_overcap, false),
-        build_resist_check("Lightning", light_res, missing_light, light_overcap, false),
-        build_resist_check(
-            "Chaos",
-            chaos_res,
-            missing_chaos,
-            chaos_overcap,
-            chaos_inoculation,
-        ),
-    ];
-
-    for rc in &resists[..3] {
-        if floors.elem_capped {
-            if !rc.capped {
-                findings.push(AuditFinding::error(
-                    4,
-                    "UNCAPPED_ELEMENTAL_RESIST",
-                    format!(
-                        "{} Resistance is {:.0}% (missing {:.0}% to engine cap {:.0}%)",
-                        rc.damage_type, rc.resist, rc.missing_resist, rc.cap
-                    ),
-                ));
-            }
-        } else if rc.resist + 1e-6 < floors.elem_resist_min {
-            findings.push(AuditFinding::error(
-                4,
-                "BELOW_ELEMENTAL_RESIST_FLOOR",
-                format!(
-                    "{} Resistance is {:.0}%, below milestone floor {:.0}%",
-                    rc.damage_type, rc.resist, floors.elem_resist_min
-                ),
-            ));
-        }
-
-        if floors.elem_overcap_min > 0.0 && rc.overcap + 1e-6 < floors.elem_overcap_min {
-            findings.push(AuditFinding::error(
-                4,
-                "BELOW_ELEMENTAL_OVERCAP_FLOOR",
-                format!(
-                    "{} Resistance overcap is +{:.0}%, below required +{:.0}%",
-                    rc.damage_type, rc.overcap, floors.elem_overcap_min
-                ),
-            ));
-        }
-    }
-
-    let chaos_rc = &resists[3];
-    if floors.chaos_capped_or_ci {
-        if !chaos_inoculation && !chaos_rc.capped {
-            findings.push(AuditFinding::error(
-                4,
-                "UNCAPPED_CHAOS_RESIST",
-                format!(
-                    "Chaos Resistance is {:.0}% (missing {:.0}% to engine cap {:.0}%) without Chaos Inoculation",
-                    chaos_rc.resist, chaos_rc.missing_resist, chaos_rc.cap
-                ),
-            ));
-        }
-    } else if !chaos_inoculation && chaos_rc.resist + 1e-6 < floors.chaos_resist_min {
-        findings.push(AuditFinding::error(
-            4,
-            "BELOW_CHAOS_RESIST_FLOOR",
-            format!(
-                "Chaos Resistance is {:.0}%, below milestone floor {:.0}%",
-                chaos_rc.resist, floors.chaos_resist_min
-            ),
-        ));
-    }
-
-    let max_hits = vec![
-        build_max_hit_check(
-            "Physical",
-            phys_max_hit,
-            phys_enemy_dmg,
-            floors.phys_max_hit,
-        ),
-        build_max_hit_check("Fire", fire_max_hit, fire_enemy_dmg, floors.elem_max_hit),
-        build_max_hit_check("Cold", cold_max_hit, cold_enemy_dmg, floors.elem_max_hit),
-        build_max_hit_check(
-            "Lightning",
-            light_max_hit,
-            light_enemy_dmg,
-            floors.elem_max_hit,
-        ),
-        build_max_hit_check(
-            "Chaos",
-            chaos_max_hit,
-            chaos_enemy_dmg,
-            floors.chaos_max_hit,
-        ),
-    ];
-
-    for mh in &max_hits {
+    let mut max_hits = Vec::with_capacity(5);
+    for (dmg, floor, code) in [
+        ("Physical", floors.phys_max_hit, "BELOW_PHYS_MAX_HIT_FLOOR"),
+        ("Fire", floors.elem_max_hit, "BELOW_ELEM_MAX_HIT_FLOOR"),
+        ("Cold", floors.elem_max_hit, "BELOW_ELEM_MAX_HIT_FLOOR"),
+        ("Lightning", floors.elem_max_hit, "BELOW_ELEM_MAX_HIT_FLOOR"),
+        ("Chaos", floors.chaos_max_hit, "BELOW_CHAOS_MAX_HIT_FLOOR"),
+    ] {
+        let mh = build_max_hit_check(
+            dmg,
+            req(&format!("{dmg}MaximumHitTaken"))?,
+            req(&format!("{dmg}EnemyDamage"))?,
+            floor,
+        );
         if !mh.passed {
-            let code = match mh.damage_type.as_str() {
-                "Physical" => "BELOW_PHYS_MAX_HIT_FLOOR",
-                "Chaos" => "BELOW_CHAOS_MAX_HIT_FLOOR",
-                _ => "BELOW_ELEM_MAX_HIT_FLOOR",
-            };
             findings.push(AuditFinding::error(
                 4,
                 code,
@@ -379,7 +221,68 @@ pub fn run_pass4_survivability(
                 ),
             ));
         }
+        max_hits.push(mh);
     }
+
+    let (total_ehp, life, energy_shield, armour, evasion) = (
+        req("TotalEHP")?,
+        req("Life")?,
+        req("EnergyShield")?,
+        req("Armour")?,
+        req("Evasion")?,
+    );
+    let (life_regen_recovery, es_regen_recovery) =
+        (req("LifeRegenRecovery")?, req("EnergyShieldRegenRecovery")?);
+    let (es_recharge, life_recharge, life_leech_rate, es_leech_rate, life_flask_recovery) = (
+        opt("EnergyShieldRecharge")?,
+        opt("LifeRecharge")?,
+        opt("LifeLeechRateTotal")?,
+        opt("EnergyShieldLeechRateTotal")?,
+        opt("LifeFlaskRecovery")?,
+    );
+    let (life_recoup_avg, es_recoup_avg, life_on_hit, es_on_hit, ward, ward_regen) = (
+        opt("LifeRecoupRecoveryAvg")?,
+        opt("EnergyShieldRecoupRecoveryAvg")?,
+        opt("LifeOnHitRate")?,
+        opt("EnergyShieldOnHitRate")?,
+        opt("Ward")?,
+        opt("WardRegenRecovery")?,
+    );
+    let has_mom = keys
+        .optional_f64(eval, "sharedMindOverMatter")?
+        .map_or_else(|| has_mind_over_matter_spec(spec), |v| v > 0.0);
+    let (mom_mana, mom_recovery) = if has_mom {
+        (
+            opt("Mana")?,
+            (opt("ManaRegenRecovery")? + opt("ManaLeechRateTotal")? + opt("ManaOnHitRate")?)
+                .max(0.0),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+
+    let (chaos_res, missing_chaos) = (req("ChaosResist")?, req("MissingChaosResist")?);
+    let chaos_max_hit = max_hits[4].max_hit;
+    let chaos_inoculation = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
+
+    let mut resists = Vec::with_capacity(4);
+    for dmg in ["Fire", "Cold", "Lightning"] {
+        resists.push(build_resist_check(
+            dmg,
+            req(&format!("{dmg}Resist"))?,
+            req(&format!("Missing{dmg}Resist"))?,
+            req(&format!("{dmg}ResistOverCap"))?,
+            false,
+        ));
+    }
+    resists.push(build_resist_check(
+        "Chaos",
+        chaos_res,
+        missing_chaos,
+        req("ChaosResistOverCap")?,
+        chaos_inoculation,
+    ));
+    check_resist_floors(4, None, &resists, chaos_inoculation, floors, &mut findings);
 
     let extra_pool = ward.max(0.0) + mom_mana.max(0.0);
     let extra_recovery = if chaos_inoculation {
@@ -413,46 +316,31 @@ pub fn run_pass4_survivability(
         findings.push(AuditFinding::error(
             4,
             "NEGATIVE_NET_REGEN",
-            format!(
-                "net Life regeneration is negative ({life_regen_recovery:.1}/s; ES={es_regen_recovery:.1}/s) — Life degen cannot be masked by ES regen"
-            ),
+            format!("net Life regeneration is negative ({life_regen_recovery:.1}/s; ES={es_regen_recovery:.1}/s) — Life degen cannot be masked by ES regen"),
         ));
     }
     if rec.has_es_degen {
         findings.push(AuditFinding::error(
             4,
             "NEGATIVE_NET_REGEN",
-            format!(
-                "net Energy Shield regeneration is negative ({es_regen_recovery:.1}/s; Life={life_regen_recovery:.1}/s)"
-            ),
+            format!("net Energy Shield regeneration is negative ({es_regen_recovery:.1}/s; Life={life_regen_recovery:.1}/s)"),
         ));
     }
-
     if !rec.has_recovery_plan {
         findings.push(AuditFinding::error(
             4,
             "MISSING_RECOVERY_PLAN",
-            format!(
-                "build has no continuous positive Life/ES regeneration, leech, or usable Life Flask recovery plan (delayed es_recharge={:.1}/s, life_recharge={life_recharge:.1}/s excluded)",
-                rec.es_recharge_val
-            ),
+            format!("build has no continuous positive Life/ES regeneration, leech, or usable Life Flask recovery plan (delayed es_recharge={:.1}/s, life_recharge={life_recharge:.1}/s excluded)", rec.es_recharge_val),
         ));
     }
-
     if rec.missing_recovery_floor {
         findings.push(AuditFinding::error(
             4,
             "BELOW_RECOVERY_FLOOR",
             format!(
                 "continuous recovery is {:.1}/s ({:.1}% of {:.0} pool), below floor {:.1}%/s (regen={:.1}, leech={:.1}; delayed es_recharge={:.1}, life_recharge={:.1} excluded)",
-                rec.total_recovery_per_sec,
-                rec.recovery_pct_of_pool,
-                rec.primary_pool,
-                floors.min_recovery_pct_of_pool,
-                rec.net_regen,
-                rec.leech_total,
-                rec.es_recharge_val,
-                life_recharge
+                rec.total_recovery_per_sec, rec.recovery_pct_of_pool, rec.primary_pool,
+                floors.min_recovery_pct_of_pool, rec.net_regen, rec.leech_total, rec.es_recharge_val, life_recharge
             ),
         ));
     }
@@ -478,20 +366,22 @@ pub fn run_pass4_survivability(
         chaos_inoculation,
         life,
         energy_shield,
-        charm_limit,
-        stun_avoid,
-        stun_threshold,
-        ailment_threshold,
-        freeze_avoid,
-        bleed_avoid,
-        poison_avoid,
-        shock_avoid,
-        ignite_avoid,
-        chill_avoid,
-        curse_avoid,
+        charm_limit: keys
+            .optional_f64(eval, "CharmLimit")?
+            .map(|v| v.clamp(0.0, 3.0).floor() as usize),
+        stun_avoid: req("StunAvoidChance")?,
+        stun_threshold: req("StunThreshold")?,
+        ailment_threshold: req("AilmentThreshold")?,
+        freeze_avoid: req("FreezeAvoidChance")?,
+        bleed_avoid: req("BleedAvoidChance")?,
+        poison_avoid: req("PoisonAvoidChance")?,
+        shock_avoid: opt("ShockAvoidChance")?,
+        ignite_avoid: opt("IgniteAvoidChance")?,
+        chill_avoid: opt("ChillAvoidChance")?,
+        curse_avoid: opt("CurseAvoidChance")?,
     };
 
-    let mut ailment_answers: Vec<AilmentAnswerCheck> = Vec::new();
+    let mut ailment_answers = Vec::new();
     for req_ailment in &floors.required_ailments {
         let check = verify_ailment_answer(req_ailment, spec, &engine_ailment_ctx, graph, db)?;
         if !check.answered {
@@ -516,7 +406,6 @@ pub fn run_pass4_survivability(
     let passed = findings
         .iter()
         .all(|f| f.severity != FindingSeverity::Error);
-
     Ok(Pass4SurvivabilityReport {
         passed,
         total_ehp,
@@ -531,7 +420,99 @@ pub fn run_pass4_survivability(
     })
 }
 
-fn build_resist_check(
+pub(crate) fn check_resist_floors(
+    pass: u8,
+    swap_ws: Option<u8>,
+    resists: &[ResistCheck],
+    chaos_inoculation: bool,
+    floors: &SurvivabilityFloors,
+    findings: &mut Vec<AuditFinding>,
+) -> bool {
+    let before = findings.len();
+    let (prefix, verb) = match swap_ws {
+        Some(ws) => (format!("Weapon Set {ws}: "), "drops to"),
+        None => (String::new(), "is"),
+    };
+    let code_for = |normal: &'static str| {
+        if swap_ws.is_some() {
+            "SWAP_RESIST_FLOOR_FAILED"
+        } else {
+            normal
+        }
+    };
+
+    let check_one = |rc: &ResistCheck,
+                     require_cap: bool,
+                     min_floor: f64,
+                     uncapped_code: &'static str,
+                     floor_code: &'static str,
+                     tail: &str|
+     -> Option<AuditFinding> {
+        if require_cap {
+            (!rc.capped).then(|| {
+                AuditFinding::error(
+                    pass,
+                    code_for(uncapped_code),
+                    format!(
+                        "{prefix}{} Resistance {verb} {:.0}% (missing {:.0}% to engine cap {:.0}%){tail}",
+                        rc.damage_type, rc.resist, rc.missing_resist, rc.cap
+                    ),
+                )
+            })
+        } else {
+            (rc.resist + 1e-6 < min_floor).then(|| {
+                AuditFinding::error(
+                    pass,
+                    code_for(floor_code),
+                    format!(
+                        "{prefix}{} Resistance {verb} {:.0}%, below milestone floor {:.0}%",
+                        rc.damage_type, rc.resist, min_floor
+                    ),
+                )
+            })
+        }
+    };
+
+    for rc in &resists[..3] {
+        findings.extend(check_one(
+            rc,
+            floors.elem_capped,
+            floors.elem_resist_min,
+            "UNCAPPED_ELEMENTAL_RESIST",
+            "BELOW_ELEMENTAL_RESIST_FLOOR",
+            "",
+        ));
+        if floors.elem_overcap_min > 0.0 && rc.overcap + 1e-6 < floors.elem_overcap_min {
+            findings.push(AuditFinding::error(
+                pass,
+                code_for("BELOW_ELEMENTAL_OVERCAP_FLOOR"),
+                format!(
+                    "{prefix}{} Resistance overcap {verb} +{:.0}%, below required +{:.0}%",
+                    rc.damage_type, rc.overcap, floors.elem_overcap_min
+                ),
+            ));
+        }
+    }
+
+    if !chaos_inoculation {
+        let tail = if swap_ws.is_some() {
+            ""
+        } else {
+            " without Chaos Inoculation"
+        };
+        findings.extend(check_one(
+            &resists[3],
+            floors.chaos_capped_or_ci,
+            floors.chaos_resist_min,
+            "UNCAPPED_CHAOS_RESIST",
+            "BELOW_CHAOS_RESIST_FLOOR",
+            tail,
+        ));
+    }
+    findings.len() == before
+}
+
+pub(crate) fn build_resist_check(
     damage_type: &str,
     resist: f64,
     missing_resist: f64,

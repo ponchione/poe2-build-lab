@@ -103,76 +103,86 @@ pub(super) struct PendingMappings {
     pub runes: BTreeMap<String, String>,
 }
 
+fn resolve_item_art(
+    src: BTreeMap<String, (String, u8, u8)>,
+    resolved: &BTreeMap<String, String>,
+) -> BTreeMap<String, ItemArtEntry> {
+    src.into_iter()
+        .filter_map(|(k, (dds, w, h))| {
+            resolved.get(&dds).map(|icon| {
+                (
+                    k,
+                    ItemArtEntry {
+                        icon: icon.clone(),
+                        w,
+                        h,
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+fn resolve_str_art(
+    src: BTreeMap<String, String>,
+    resolved: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    src.into_iter()
+        .filter_map(|(k, dds)| resolved.get(&dds).map(|icon| (k, icon.clone())))
+        .collect()
+}
+
 pub(super) fn finalize_manifest(
     pending: PendingMappings,
     resolved: &BTreeMap<String, String>,
     generated_at: String,
     source_dir: String,
 ) -> GameAssetsManifest {
-    let mut manifest = GameAssetsManifest {
+    GameAssetsManifest {
         version: GAME_ASSETS_MANIFEST_VERSION,
         generated_at,
         source_dir,
-        ..Default::default()
-    };
-    for (k, (dds, w, h)) in pending.bases {
-        if let Some(icon) = resolved.get(&dds) {
-            manifest.bases.insert(
-                k,
-                ItemArtEntry {
-                    icon: icon.clone(),
-                    w,
-                    h,
-                },
-            );
+        bases: resolve_item_art(pending.bases, resolved),
+        base_ids: resolve_item_art(pending.base_ids, resolved),
+        uniques: resolve_item_art(pending.uniques, resolved),
+        skills: resolve_str_art(pending.skills, resolved),
+        supports: pending
+            .supports
+            .into_iter()
+            .filter_map(|(k, (dds, lineage))| {
+                resolved.get(&dds).map(|icon| {
+                    (
+                        k,
+                        SupportArtEntry {
+                            icon: icon.clone(),
+                            lineage,
+                        },
+                    )
+                })
+            })
+            .collect(),
+        runes: resolve_str_art(pending.runes, resolved),
+    }
+}
+
+fn backfill_aliases<V: Clone>(
+    map: &mut BTreeMap<String, V>,
+    aliases: [String; 6],
+    seed: Option<V>,
+) {
+    let found = seed.or_else(|| {
+        aliases
+            .iter()
+            .filter(|k| !k.is_empty())
+            .find_map(|k| map.get(k).cloned())
+    });
+    if let Some(val) = found {
+        for alias in aliases {
+            if !alias.is_empty() {
+                map.entry(alias).or_insert_with(|| val.clone());
+            }
         }
     }
-    for (k, (dds, w, h)) in pending.base_ids {
-        if let Some(icon) = resolved.get(&dds) {
-            manifest.base_ids.insert(
-                k,
-                ItemArtEntry {
-                    icon: icon.clone(),
-                    w,
-                    h,
-                },
-            );
-        }
-    }
-    for (k, (dds, w, h)) in pending.uniques {
-        if let Some(icon) = resolved.get(&dds) {
-            manifest.uniques.insert(
-                k,
-                ItemArtEntry {
-                    icon: icon.clone(),
-                    w,
-                    h,
-                },
-            );
-        }
-    }
-    for (k, dds) in pending.skills {
-        if let Some(icon) = resolved.get(&dds) {
-            manifest.skills.insert(k, icon.clone());
-        }
-    }
-    for (k, (dds, lineage)) in pending.supports {
-        if let Some(icon) = resolved.get(&dds) {
-            manifest.supports.insert(
-                k,
-                SupportArtEntry {
-                    icon: icon.clone(),
-                    lineage,
-                },
-            );
-        }
-    }
-    for (k, dds) in pending.runes {
-        if let Some(icon) = resolved.get(&dds) {
-            manifest.runes.insert(k, icon.clone());
-        }
-    }
-    manifest
 }
 
 pub(super) fn bridge_poe2_db_aliases(paths: &WorkspacePaths, pending: &mut PendingMappings) {
@@ -222,35 +232,11 @@ pub(super) fn bridge_poe2_db_aliases(paths: &WorkspacePaths, pending: &mut Pendi
             String::new()
         };
 
+        let aliases = [id_k, alt_gem_id, pob_k, ge_k, name_k, base_k];
         if kind == "support" {
-            let found = [&id_k, &alt_gem_id, &pob_k, &ge_k, &name_k, &base_k]
-                .into_iter()
-                .filter(|k| !k.is_empty())
-                .find_map(|k| pending.supports.get(k).cloned());
-            if let Some(entry) = found {
-                for alias in [id_k, alt_gem_id, pob_k, ge_k, name_k, base_k] {
-                    if !alias.is_empty() {
-                        pending
-                            .supports
-                            .entry(alias)
-                            .or_insert_with(|| entry.clone());
-                    }
-                }
-            }
+            backfill_aliases(&mut pending.supports, aliases, None);
         } else {
-            let found = direct_icon.or_else(|| {
-                [&id_k, &alt_gem_id, &pob_k, &ge_k, &name_k, &base_k]
-                    .into_iter()
-                    .filter(|k| !k.is_empty())
-                    .find_map(|k| pending.skills.get(k).cloned())
-            });
-            if let Some(dds) = found {
-                for alias in [id_k, alt_gem_id, pob_k, ge_k, name_k, base_k] {
-                    if !alias.is_empty() {
-                        pending.skills.entry(alias).or_insert_with(|| dds.clone());
-                    }
-                }
-            }
+            backfill_aliases(&mut pending.skills, aliases, direct_icon);
         }
     }
 }

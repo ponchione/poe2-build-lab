@@ -12,18 +12,9 @@ POB_SRC_DIR="${ROOT_DIR}/vendor/PathOfBuilding-PoE2/src"
 FORCE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --force)
-      FORCE=1
-      shift
-      ;;
-    -h|--help)
-      echo "Usage: ./scripts/setup-luajit.sh [--force]"
-      exit 0
-      ;;
-    *)
-      echo "Unknown argument: $1" >&2
-      exit 1
-      ;;
+    --force) FORCE=1; shift ;;
+    -h|--help) echo "Usage: ./scripts/setup-luajit.sh [--force]"; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
 

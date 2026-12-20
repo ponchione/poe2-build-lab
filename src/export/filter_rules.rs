@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 
 use crate::db::IndexDb;
 
@@ -14,34 +13,6 @@ pub(super) struct DbBaseRow {
     pub(super) hidden: bool,
 }
 
-#[derive(Debug, Deserialize)]
-struct RawBaseJson {
-    #[serde(default)]
-    name: String,
-    #[serde(rename = "type", default)]
-    item_type: String,
-    #[serde(default)]
-    sub_type: Option<String>,
-    #[serde(default)]
-    hidden: bool,
-    #[serde(default)]
-    req: Option<RawBaseReq>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawBaseReq {
-    #[serde(default)]
-    level: Option<u8>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawUniqueJson {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    base_name: Option<String>,
-}
-
 pub(super) struct DbFilterCatalog {
     pub(super) bases: Vec<DbBaseRow>,
     pub(super) by_name_lower: HashMap<String, usize>,
@@ -51,45 +22,45 @@ pub(super) struct DbFilterCatalog {
 pub(super) fn load_db_bases_and_uniques(db: &IndexDb) -> Result<DbFilterCatalog> {
     let mut bases = Vec::new();
     let mut by_name_lower = HashMap::new();
-    {
-        let mut stmt = db
-            .connection()
-            .prepare("SELECT json FROM entities WHERE kind = 'base'")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            let raw = row?;
-            let Ok(parsed) = serde_json::from_str::<RawBaseJson>(&raw) else {
-                continue;
-            };
-            if parsed.name.trim().is_empty() || parsed.item_type.trim().is_empty() {
+    let mut unique_to_base = HashMap::new();
+    let mut stmt = db.connection().prepare(
+        "SELECT kind, \
+                COALESCE(json_extract(json, '$.name'), ''), \
+                COALESCE(json_extract(json, '$.type'), ''), \
+                json_extract(json, '$.sub_type'), \
+                COALESCE(json_extract(json, '$.req.level'), 1), \
+                COALESCE(json_extract(json, '$.hidden'), 0), \
+                json_extract(json, '$.base_name') \
+         FROM entities WHERE kind IN ('base', 'unique')",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    for row in rows {
+        let (kind, name, item_type, sub_type, req_lvl, hidden, base_name) = row?;
+        if kind == "base" {
+            if name.trim().is_empty() || item_type.trim().is_empty() {
                 continue;
             }
             let idx = bases.len();
-            by_name_lower.insert(parsed.name.trim().to_ascii_lowercase(), idx);
+            by_name_lower.insert(name.trim().to_ascii_lowercase(), idx);
             bases.push(DbBaseRow {
-                name: parsed.name,
-                item_type: parsed.item_type,
-                sub_type: parsed.sub_type,
-                req_level: parsed.req.and_then(|r| r.level).unwrap_or(1),
-                hidden: parsed.hidden,
+                name,
+                item_type,
+                sub_type,
+                req_level: req_lvl.clamp(0, u8::MAX as i64) as u8,
+                hidden: hidden != 0,
             });
-        }
-    }
-
-    let mut unique_to_base = HashMap::new();
-    {
-        let mut stmt = db
-            .connection()
-            .prepare("SELECT json FROM entities WHERE kind = 'unique'")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            let raw = row?;
-            let Ok(parsed) = serde_json::from_str::<RawUniqueJson>(&raw) else {
-                continue;
-            };
-            if let Some(base) = parsed.base_name.filter(|s| !s.trim().is_empty()) {
-                unique_to_base.insert(parsed.name.trim().to_ascii_lowercase(), base);
-            }
+        } else if let Some(base) = base_name.filter(|s| !s.trim().is_empty()) {
+            unique_to_base.insert(name.trim().to_ascii_lowercase(), base);
         }
     }
 
@@ -109,32 +80,6 @@ pub(super) fn is_droppable_upgrade_base(row: &DbBaseRow) -> bool {
         && !lower.starts_with("golden ")
         && !row.item_type.eq_ignore_ascii_case("Fishing Rod")
         && !row.item_type.eq_ignore_ascii_case("Prospero's Coin")
-}
-
-pub(super) fn is_weapon_or_offhand_type(item_type: &str) -> bool {
-    matches!(
-        item_type,
-        "Bow"
-            | "Crossbow"
-            | "Claw"
-            | "Dagger"
-            | "Flail"
-            | "Focus"
-            | "One Hand Axe"
-            | "One Hand Mace"
-            | "One Hand Sword"
-            | "Quiver"
-            | "Sceptre"
-            | "Shield"
-            | "Spear"
-            | "Staff"
-            | "Talisman"
-            | "Trap"
-            | "Two Hand Axe"
-            | "Two Hand Mace"
-            | "Two Hand Sword"
-            | "Wand"
-    )
 }
 
 pub(super) fn is_armour_type(item_type: &str) -> bool {

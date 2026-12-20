@@ -5,19 +5,32 @@ use std::fs;
 
 use common::{
     load_fixture_spec, open_db, shared_graph, shared_guardrails, shared_keys, shared_milestones,
-    shared_starter_profiles, shared_supervisor, workspace_paths,
+    shared_starter_profiles, workspace_paths,
 };
 use poe2lab::buildspec::{
     BuildSpec, ClaimSource, ConfigValue as SpecConfigValue, GemSpec, ItemSpec, SkillGroup,
     UptimeClaim,
 };
 use poe2lab::db::{IndexDb, default_db_path};
-use poe2lab::guardrails::{FindingSeverity, generate_starter_build, run_pass3_starter_gear};
+use poe2lab::guardrails::{
+    FindingSeverity, Pass3Env, generate_starter_build, run_pass3_starter_gear,
+};
 use serde_json::Value as JsonValue;
 use tempfile::tempdir;
 
 fn load_shadow_fixture() -> BuildSpec {
     load_fixture_spec("regress/shadow_infiltrator_endgame.toml")
+}
+
+fn pass3_env<'a>(milestone: &'a str, db: &'a IndexDb) -> Pass3Env<'a> {
+    Pass3Env {
+        milestone: shared_milestones().get(milestone).unwrap(),
+        profile: shared_guardrails().get("balanced").unwrap(),
+        starter_profiles: shared_starter_profiles(),
+        keys: shared_keys(),
+        graph: shared_graph(),
+        db,
+    }
 }
 
 fn load_mod_types_map(db: &IndexDb) -> BTreeMap<String, String> {
@@ -82,10 +95,6 @@ fn has_unparsed_base_implicit(db: &IndexDb, base_name: &str) -> bool {
         })
 }
 
-// ============================================================================
-// C9: Quarterstaff (Warstaff) -> weapon_attack + clean base selection
-// ============================================================================
-
 #[test]
 fn c9_quarterstaff_warstaff_routes_to_weapon_attack_and_picks_clean_base() {
     let db = open_db();
@@ -93,15 +102,12 @@ fn c9_quarterstaff_warstaff_routes_to_weapon_attack_and_picks_clean_base() {
     let guardrails = shared_guardrails();
     let starter = shared_starter_profiles();
 
-    // Use defensive priorities so weapon crafting depends on fallback_category_for_base!
     let mut spec = load_shadow_fixture();
     spec.meta.milestone = "early-maps".to_string();
     spec.starter_gear.priorities = vec![
         "maximum life".to_string(),
         "elemental resistances".to_string(),
     ];
-    // Replace Weapon 1 with an unparsed Warstaff (Smooth Quarterstaff, req_level 49)
-    // and Weapon 1 Swap with an over-level unparsed Warstaff (Dreaming Quarterstaff, req_level 78 > 75).
     spec.items.retain(|it| {
         !matches!(
             it.slot.as_deref(),
@@ -139,7 +145,6 @@ Implicits: 1
         build_enabler: false,
         mod_ranges: Default::default(),
     });
-    // Use Ice Strike (Quarterstaff melee attack) so PoB2 computes real attack DPS.
     spec.tree.weapon_set_1.clear();
     spec.tree.weapon_set_2.clear();
     spec.skills = vec![SkillGroup {
@@ -212,21 +217,9 @@ Implicits: 1
         );
     }
 
-    // Live PoB2 verification via run_pass3_starter_gear.
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let report = run_pass3_starter_gear(
-        &spec,
-        milestones.get("early-maps").unwrap(),
-        guardrails.get("balanced").unwrap(),
-        starter,
-        shared_keys(),
-        shared_graph(),
-        &db,
-        &mut sup,
-    )
-    .expect("run_pass3_starter_gear on Quarterstaff");
+    let mut sup = common::lock_supervisor();
+    let report = run_pass3_starter_gear(&spec, &pass3_env("early-maps", &db), &mut sup)
+        .expect("run_pass3_starter_gear on Quarterstaff");
 
     assert!(
         !report
@@ -244,10 +237,6 @@ Implicits: 1
         metrics.full_dps
     );
 }
-
-// ============================================================================
-// C9: Spear fallback picks highest req_level <= item_level (never Lv1 Hardwood)
-// ============================================================================
 
 #[test]
 fn c9_spear_fallback_picks_highest_req_level_and_preserves_in_level_spears() {
@@ -288,8 +277,6 @@ fn c9_spear_fallback_picks_highest_req_level_and_preserves_in_level_spears() {
         }],
     }];
 
-    // 1. Over-level Akoyan Spear (lvl 78) across early-maps (75), act6 (62), act3 (40):
-    // must select highest req_level <= item_level instead of Lv1 Hardwood Spear.
     let w1 = spec
         .items
         .iter_mut()
@@ -335,7 +322,6 @@ Strikes are Ancestrally Boosted, no more than once every 6 seconds
         );
     }
 
-    // 2. In-level Striking Spear (lvl 58 <= 75, +20 to Spirit) must NOT be downgraded or swapped.
     let w1 = spec
         .items
         .iter_mut()
@@ -368,27 +354,15 @@ Grants Skill: Spear Throw
         "in-level Striking Spear (+20 Spirit) must be preserved without downgrading"
     );
 
-    // 3. Live PoB2 calculation with Guardian Spear at early-maps.
     let w1 = spec
         .items
         .iter_mut()
         .find(|it| it.slot.as_deref() == Some("Weapon 1"))
         .unwrap();
     w1.raw = "Rarity: RARE\nStorm Pike\nAkoyan Spear\nImplicits: 0\n".to_string();
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let report = run_pass3_starter_gear(
-        &spec,
-        milestones.get("early-maps").unwrap(),
-        guardrails.get("balanced").unwrap(),
-        starter,
-        shared_keys(),
-        shared_graph(),
-        &db,
-        &mut sup,
-    )
-    .expect("run_pass3_starter_gear on Spear");
+    let mut sup = common::lock_supervisor();
+    let report = run_pass3_starter_gear(&spec, &pass3_env("early-maps", &db), &mut sup)
+        .expect("run_pass3_starter_gear on Spear");
     assert!(
         !report
             .findings
@@ -404,10 +378,6 @@ Grants Skill: Spear Throw
         metrics
     );
 }
-
-// ============================================================================
-// C9: Sceptre -> weapon_sceptre (Spirit, Minion/Aura, Attributes)
-// ============================================================================
 
 #[test]
 fn c9_sceptre_routes_to_weapon_sceptre_with_spirit_minion_aura_and_attributes() {
@@ -501,7 +471,6 @@ Grants Skill: Level 18 Skeletal Warrior Minion
         g_sceptre.mod_ids
     );
 
-    // Also verify `"attributes"` + `"spirit"` priorities work on Sceptre.
     let mut spec_attr = spec.clone();
     spec_attr.starter_gear.priorities = vec![
         "spirit".to_string(),
@@ -538,21 +507,9 @@ Grants Skill: Level 18 Skeletal Warrior Minion
         g_sceptre_attr.mod_ids
     );
 
-    // Live PoB2 check: Spirit reflects Sceptre base (100) * (1 + increased Spirit) + quest Spirit (100).
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let report = run_pass3_starter_gear(
-        &spec,
-        milestones.get("early-maps").unwrap(),
-        guardrails.get("balanced").unwrap(),
-        starter,
-        shared_keys(),
-        shared_graph(),
-        &db,
-        &mut sup,
-    )
-    .expect("run_pass3_starter_gear on Sceptre");
+    let mut sup = common::lock_supervisor();
+    let report = run_pass3_starter_gear(&spec, &pass3_env("early-maps", &db), &mut sup)
+        .expect("run_pass3_starter_gear on Sceptre");
     assert!(
         !report
             .findings
@@ -573,10 +530,6 @@ Grants Skill: Level 18 Skeletal Warrior Minion
     );
 }
 
-// ============================================================================
-// M11: Focus prefix/suffix slot filtering before sort (no 4-prefix Focus)
-// ============================================================================
-
 #[test]
 fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
     let paths = workspace_paths();
@@ -585,7 +538,6 @@ fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
     let guardrails = shared_guardrails();
     let starter = shared_starter_profiles();
 
-    // 1. Real DB check at endgame (max_prefixes=3, max_suffixes=3) with spell+ES priorities.
     let mut spec = load_shadow_fixture();
     spec.starter_gear.priorities = vec![
         "maximum energy shield".to_string(),
@@ -625,14 +577,6 @@ fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
         );
     }
 
-    // 2. Mixed-type GlobalIncreaseSpellSkillGemLevel regression test:
-    // Copy poe2.db to a tempdir and make both Suffix (`GlobalSpellGemsLevel1/2`) and higher-level
-    // Prefix (`GlobalSpellGemsLevelFociPrefix1`, level 60) spawnable on `focus`.
-    // Because `GlobalSpellGemsLevel1` sorts before `GlobalSpellGemsLevelFociPrefix1` by id:
-    // - Before the fix, when 3 Prefixes were already filled, checking `eligible[0]` (Suffix)
-    //   before sorting allowed sorting to pick the level-60 Prefix -> 4 Prefixes!
-    // - When 2 Suffixes are already filled at early-maps (max_suffixes=2), checking `eligible[0]`
-    //   (Suffix) skipped the group even though the Prefix tier fits!
     let dir = tempdir().unwrap();
     let temp_db_path = dir.path().join("poe2_mixed_focus.db");
     fs::copy(default_db_path(&paths), &temp_db_path).unwrap();
@@ -662,8 +606,6 @@ fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
 
     let rw_mod_types = load_mod_types_map(&rw_db);
 
-    // 2A. 3 Prefixes filled (`LocalEnergyShield`, `LocalEnergyShieldPercent`, `FocusMoreSpellDamage`)
-    // before `GlobalIncreaseSpellSkillGemLevel` at endgame: must select Suffix tier, NEVER 4th Prefix!
     let mut spec_3p = load_shadow_fixture();
     spec_3p.meta.milestone = "endgame".to_string();
     spec_3p.starter_gear.priorities = vec![
@@ -708,8 +650,6 @@ fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
         focus_3p.mod_ids
     );
 
-    // 2B. 2 Suffixes filled (`elemental resistances` first) at early-maps (max_prefixes=2, max_suffixes=2):
-    // must filter out Suffix tiers and select `GlobalSpellGemsLevelFociPrefix1`!
     let mut spec_2s = load_shadow_fixture();
     spec_2s.meta.milestone = "early-maps".to_string();
     spec_2s.starter_gear.priorities = vec![
@@ -759,10 +699,6 @@ fn m11_focus_filters_by_prefix_suffix_before_sort_preventing_four_prefixes() {
     );
 }
 
-// ============================================================================
-// M11: Fixed-1-Charm Belts must NEVER be rewritten to 2/3 Charm Slots
-// ============================================================================
-
 #[test]
 fn m11_fixed_one_charm_belts_keep_single_charm_slot_while_ranged_belts_scale() {
     let db = open_db();
@@ -770,7 +706,6 @@ fn m11_fixed_one_charm_belts_keep_single_charm_slot_while_ranged_belts_scale() {
     let guardrails = shared_guardrails();
     let starter = shared_starter_profiles();
 
-    // Fixed-1-charm clean belts: Invoking Belt, Sinew Belt, Forking Belt (all req_level 32).
     for fixed_belt in ["Invoking Belt", "Sinew Belt", "Forking Belt"] {
         let mut spec = load_shadow_fixture();
         let belt = spec
@@ -810,7 +745,6 @@ fn m11_fixed_one_charm_belts_keep_single_charm_slot_while_ranged_belts_scale() {
         }
     }
 
-    // Ranged `(1-3) Charm Slot` belt (`Heavy Belt`) still scales with milestone `max_charms`.
     let spec_ranged = load_shadow_fixture();
     for (mname, expected_line) in [
         ("act1", "Has 1 Charm Slot"),
@@ -839,10 +773,6 @@ fn m11_fixed_one_charm_belts_keep_single_charm_slot_while_ranged_belts_scale() {
     }
 }
 
-// ============================================================================
-// H16: Non-enabler Unique Charms normalized to NORMAL & dropped claim config vars stripped
-// ============================================================================
-
 #[test]
 fn h16_normalizes_non_enabler_unique_charms_and_strips_dropped_claim_config_vars() {
     let db = open_db();
@@ -851,7 +781,7 @@ fn h16_normalizes_non_enabler_unique_charms_and_strips_dropped_claim_config_vars
     let starter = shared_starter_profiles();
 
     let mut spec = load_shadow_fixture();
-    spec.meta.milestone = "early-maps".to_string(); // max_charms = 2
+    spec.meta.milestone = "early-maps".to_string();
 
     let helm = spec.items.iter_mut().find(|i| i.key == "helm").unwrap();
     helm.build_enabler = true;
@@ -866,7 +796,6 @@ Gain 12% of maximum Life as Extra maximum Energy Shield
 "#
     .to_string();
 
-    // Non-enabler Unique Charms in Charm 1 & Charm 2, plus a 3rd Charm exceeding max_charms=2.
     let c1 = spec.items.iter_mut().find(|i| i.key == "charm-1").unwrap();
     c1.active = true;
     c1.variant = Some(1);
@@ -905,7 +834,6 @@ Defend with 200% of Armour during effect
         mod_ranges: Default::default(),
     });
 
-    // Unique Flask in Flask 1 (should normalize to NORMAL with active=false).
     let f1 = spec
         .items
         .iter_mut()
@@ -921,7 +849,6 @@ Excess Life Recovery added as Guard for 10 seconds
 "#
     .to_string();
 
-    // Claims + config vars backed by replaced items/jewels/charms/flasks vs kept gem/enabler.
     spec.uptime_claims = vec![
         UptimeClaim {
             var: "conditionEnemyShocked".to_string(),
@@ -1000,7 +927,6 @@ Excess Life Recovery added as Guard for 10 seconds
     )
     .expect("generate starter build with unique charms & config claims");
 
-    // 1. Non-enabler Unique Charms normalized to Rarity: NORMAL, active=false, variant=None.
     let gen_c1 = generated
         .starter_spec
         .items
@@ -1048,7 +974,6 @@ Excess Life Recovery added as Guard for 10 seconds
         "charm-3 beyond early-maps max_charms=2 must be omitted"
     );
 
-    // 2. Non-enabler Unique Flask normalized to Rarity: NORMAL, active=false.
     let gen_f1 = generated
         .starter_spec
         .items
@@ -1063,7 +988,6 @@ Excess Life Recovery added as Guard for 10 seconds
     assert!(!gen_f1.raw.contains("Olroth's Resolve"));
     assert!(!gen_f1.active);
 
-    // 3. Dropped claims & their config vars removed; gem & build_enabler claims/vars kept.
     let remaining_vars: BTreeSet<&str> = generated
         .starter_spec
         .uptime_claims
@@ -1100,7 +1024,6 @@ Excess Life Recovery added as Guard for 10 seconds
         );
     }
 
-    // 4. Live PoB2 check: starter DPS with stripped ring-1 Shock claim equals clean baseline without it.
     let mut clean_baseline = spec.clone();
     clean_baseline
         .uptime_claims
@@ -1109,31 +1032,10 @@ Excess Life Recovery added as Guard for 10 seconds
         .config
         .retain(|k, _| k == "conditionEnemyChilled" || k == "conditionEnemyExitedPresenceRecently");
 
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let rep_leaked = run_pass3_starter_gear(
-        &spec,
-        milestones.get("early-maps").unwrap(),
-        guardrails.get("balanced").unwrap(),
-        starter,
-        shared_keys(),
-        shared_graph(),
-        &db,
-        &mut sup,
-    )
-    .unwrap();
-    let rep_clean = run_pass3_starter_gear(
-        &clean_baseline,
-        milestones.get("early-maps").unwrap(),
-        guardrails.get("balanced").unwrap(),
-        starter,
-        shared_keys(),
-        shared_graph(),
-        &db,
-        &mut sup,
-    )
-    .unwrap();
+    let mut sup = common::lock_supervisor();
+    let env = pass3_env("early-maps", &db);
+    let rep_leaked = run_pass3_starter_gear(&spec, &env, &mut sup).unwrap();
+    let rep_clean = run_pass3_starter_gear(&clean_baseline, &env, &mut sup).unwrap();
 
     let metrics_leaked = rep_leaked.metrics.unwrap_or_else(|| {
         panic!(
@@ -1155,20 +1057,10 @@ Excess Life Recovery added as Guard for 10 seconds
     );
 }
 
-// ============================================================================
-// H16: Runtime UNPARSED_BUILD_ENABLER_UNIQUE rejection ("Title, Base")
-// ============================================================================
-
 #[test]
 fn h16_runtime_unparsed_build_enabler_unique_rejects_title_base_coverage_name() {
     let db = open_db();
-    let milestones = shared_milestones();
-    let guardrails = shared_guardrails();
-    let starter = shared_starter_profiles();
 
-    // Alpha's Howl passes DB `verify_build_enabler_unique` (full coverage in poe2.db),
-    // but PoB2 reports `ic.name = "Alpha's Howl, Plumed Cap"` at runtime. Injecting an
-    // unparsed explicit line must trigger Error `UNPARSED_BUILD_ENABLER_UNIQUE` (not just a warning).
     let mut spec = load_shadow_fixture();
     let helm = spec.items.iter_mut().find(|i| i.key == "helm").unwrap();
     helm.build_enabler = true;
@@ -1184,20 +1076,9 @@ Nearby enemies explode into celebratory confetti dealing 999% damage
 "#
     .to_string();
 
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let report = run_pass3_starter_gear(
-        &spec,
-        milestones.get("endgame").unwrap(),
-        guardrails.get("balanced").unwrap(),
-        starter,
-        shared_keys(),
-        shared_graph(),
-        &db,
-        &mut sup,
-    )
-    .expect("run_pass3_starter_gear with runtime-unparsed build_enabler");
+    let mut sup = common::lock_supervisor();
+    let report = run_pass3_starter_gear(&spec, &pass3_env("endgame", &db), &mut sup)
+        .expect("run_pass3_starter_gear with runtime-unparsed build_enabler");
 
     assert!(
         !report.passed,

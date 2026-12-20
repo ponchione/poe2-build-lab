@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
+use super::emit;
 use crate::character::store::{show_character_profile, update_character_loaded};
 use crate::character::{
     CharacterListReport, CharacterProfile, CharacterShowReport, CharacterUseReport,
@@ -196,19 +197,11 @@ pub fn run(paths: &WorkspacePaths, args: CharArgs, json_output: bool) -> Result<
                 },
             )?;
             let show = show_character_profile(paths, profile)?;
-            if json_output {
-                println!("{}", serde_json::to_string_pretty(&show)?);
-            } else {
-                print_show_pretty(&show, "created");
-            }
+            emit(&show, json_output, |r| print_show_pretty(r, "created"))?;
         }
         CharSubcommand::List(list_args) => {
             let report = list_characters_report(paths, list_args.include_archived)?;
-            if json_output {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_list_pretty(&report);
-            }
+            emit(&report, json_output, print_list_pretty)?;
         }
         CharSubcommand::Use(use_args) => {
             let profile = set_active_character(paths, &use_args.slug)?;
@@ -216,54 +209,34 @@ pub fn run(paths: &WorkspacePaths, args: CharArgs, json_output: bool) -> Result<
                 active_slug: profile.slug.clone(),
                 character: profile,
             };
-            if json_output {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_profile_line("active character set:", &report.character, true);
-            }
+            emit(&report, json_output, |r| {
+                print_profile_line("active character set:", &r.character, true);
+            })?;
         }
         CharSubcommand::Show(show_args) => {
             let report = show_character(paths, show_args.slug.as_deref())?;
-            if json_output {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_show_pretty(&report, "show");
-            }
+            emit(&report, json_output, |r| print_show_pretty(r, "show"))?;
         }
         CharSubcommand::Update(upd_args) => {
-            let in_game_name = if upd_args.clear_in_game_name {
-                Some(None)
-            } else {
-                upd_args.in_game_name.map(Some)
-            };
-            let ascendancy = if upd_args.clear_ascendancy {
-                Some(None)
-            } else {
-                upd_args.ascendancy.map(Some)
+            let opt_clear = |clear: bool, val: Option<String>| {
+                if clear { Some(None) } else { val.map(Some) }
             };
             let tags = if upd_args.clear_tags {
                 Some(Vec::new())
-            } else if upd_args.tags.is_empty() {
-                None
             } else {
-                Some(upd_args.tags)
-            };
-            let notes = if upd_args.clear_notes {
-                Some(None)
-            } else {
-                upd_args.notes.map(Some)
+                (!upd_args.tags.is_empty()).then_some(upd_args.tags)
             };
             let opts = UpdateCharacterOptions {
                 display_name: upd_args.display_name,
-                in_game_name,
-                ascendancy,
+                in_game_name: opt_clear(upd_args.clear_in_game_name, upd_args.in_game_name),
+                ascendancy: opt_clear(upd_args.clear_ascendancy, upd_args.ascendancy),
                 league: upd_args.league,
                 current_level: upd_args.level,
                 current_milestone: upd_args.milestone,
                 guardrail_profile: upd_args.profile,
                 active_spec: upd_args.active_spec,
                 tags,
-                notes,
+                notes: opt_clear(upd_args.clear_notes, upd_args.notes),
             };
             let profile = match upd_args.slug {
                 Some(s) => update_character(paths, &s, opts)?,
@@ -273,25 +246,17 @@ pub fn run(paths: &WorkspacePaths, args: CharArgs, json_output: bool) -> Result<
                 }
             };
             let report = show_character_profile(paths, profile)?;
-            if json_output {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_show_pretty(&report, "updated");
-            }
+            emit(&report, json_output, |r| print_show_pretty(r, "updated"))?;
         }
         CharSubcommand::Archive(arch_args) => {
             let profile = archive_character(paths, &arch_args.slug, !arch_args.unarchive)?;
             let report = show_character_profile(paths, profile)?;
-            if json_output {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+            let verb = if arch_args.unarchive {
+                "unarchived"
             } else {
-                let verb = if arch_args.unarchive {
-                    "unarchived"
-                } else {
-                    "archived"
-                };
-                print_show_pretty(&report, verb);
-            }
+                "archived"
+            };
+            emit(&report, json_output, |r| print_show_pretty(r, verb))?;
         }
     }
 

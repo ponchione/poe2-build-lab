@@ -3,32 +3,23 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Args;
 
+use super::{SpecTargetArgs, StrictWsPoolArgs, emit_status};
 use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::tree::{CheckTreeCliReport, PassiveGraph, check_tree};
 
 #[derive(Debug, Args)]
 pub struct CheckTreeArgs {
-    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
-    pub spec: Option<String>,
-
-    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
-    #[arg(long = "char")]
-    pub char_slug: Option<String>,
+    #[command(flatten)]
+    pub target: SpecTargetArgs,
 
     /// Milestone checkpoint context (act1..act6, early-maps, endgame).
     /// Defaults to spec.meta.milestone (or endgame for raw XML / share codes).
     #[arg(long)]
     pub milestone: Option<String>,
 
-    /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
-    #[arg(long, conflicts_with = "no_strict_ws_pool")]
-    pub strict_ws_pool: bool,
-
-    /// Disable §6.4 Rule 3 strict_ws_pool check (default; kept for backwards compatibility)
-    #[arg(long, conflicts_with = "strict_ws_pool")]
-    pub no_strict_ws_pool: bool,
+    #[command(flatten)]
+    pub strict_ws: StrictWsPoolArgs,
 }
 
 pub fn run_check_tree(
@@ -36,30 +27,26 @@ pub fn run_check_tree(
     args: CheckTreeArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
+    let target = resolve_spec_target(
+        paths,
+        args.target.spec.as_deref(),
+        args.target.char_slug.as_deref(),
+    )?;
     let milestone = args.milestone.or(target.default_milestone);
     let graph = PassiveGraph::load_from_workspace(paths)?;
-    let strict_ws_pool = args.strict_ws_pool && !args.no_strict_ws_pool;
     let cli_report = check_tree(
         paths,
         &graph,
         &target.input,
         milestone.as_deref(),
-        strict_ws_pool,
+        args.strict_ws.enabled(),
     )?;
-    let legal = cli_report.report.legal;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&cli_report)?);
-    } else {
-        print_check_tree_pretty(&cli_report);
-    }
-
-    if legal {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::FAILURE)
-    }
+    emit_status(
+        &cli_report,
+        json_output,
+        cli_report.report.legal,
+        print_check_tree_pretty,
+    )
 }
 
 fn print_check_tree_pretty(cli: &CheckTreeCliReport) {

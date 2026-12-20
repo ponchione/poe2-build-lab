@@ -114,15 +114,18 @@ pub(crate) fn enforce_milestone_gem_and_support_caps(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct AuditHeader {
+    pub(crate) source: String,
+    pub(crate) input_format: InputFormat,
+    pub(crate) profile: String,
+    pub(crate) milestone: String,
+    pub(crate) upstream: UpstreamPins,
+    pub(crate) worker: Option<HelloFrame>,
+}
+
 pub(crate) fn build_early_exit_audit(
+    header: AuditHeader,
     engine_unverified: bool,
-    source: String,
-    input_format: InputFormat,
-    profile: String,
-    milestone: String,
-    upstream: UpstreamPins,
-    worker: Option<HelloFrame>,
     tree_legality: TreeValidationReport,
     pass1_coverage: Option<Pass1CoverageReport>,
     findings: Vec<AuditFinding>,
@@ -131,12 +134,12 @@ pub(crate) fn build_early_exit_audit(
         report: AuditReport {
             passed: false,
             engine_unverified,
-            input: source,
-            input_format,
-            profile,
-            milestone,
-            upstream,
-            worker,
+            input: header.source,
+            input_format: header.input_format,
+            profile: header.profile,
+            milestone: header.milestone,
+            upstream: header.upstream,
+            worker: header.worker,
             tree_legality,
             headline_metrics: None,
             burst_metrics: None,

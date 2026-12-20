@@ -100,32 +100,37 @@ pub(crate) fn attr_non_empty_string(
     Ok(found)
 }
 
-pub(crate) fn attr_u32(
+pub(crate) fn attr_parse<T: std::str::FromStr>(
     e: &BytesStart<'_>,
     reader: &Reader<&[u8]>,
     target: &str,
-) -> Result<Option<u32>, BuildSpecError> {
+) -> Result<Option<T>, BuildSpecError> {
     let mut found = None;
     for_each_attr(e, reader, |k, v| {
         if k == target {
-            found = v.parse::<u32>().ok();
+            found = v.parse::<T>().ok();
         }
     })?;
     Ok(found)
 }
 
-pub(crate) fn attr_usize(
+pub(crate) fn parse_attr_pair<A, B>(
     e: &BytesStart<'_>,
     reader: &Reader<&[u8]>,
-    target: &str,
-) -> Result<Option<usize>, BuildSpecError> {
-    let mut found = None;
+    key_a: &str,
+    mut parse_a: impl FnMut(Cow<'_, str>) -> Option<A>,
+    key_b: &str,
+    mut parse_b: impl FnMut(Cow<'_, str>) -> Option<B>,
+) -> Result<Option<(A, B)>, BuildSpecError> {
+    let (mut a, mut b) = (None, None);
     for_each_attr(e, reader, |k, v| {
-        if k == target {
-            found = v.parse::<usize>().ok();
+        if k == key_a {
+            a = parse_a(v);
+        } else if k == key_b {
+            b = parse_b(v);
         }
     })?;
-    Ok(found)
+    Ok(a.zip(b))
 }
 
 pub(crate) fn apply_build_attrs(
@@ -192,20 +197,45 @@ pub(crate) fn apply_weapon_set_tag(
     })
 }
 
+pub(crate) fn parse_u32_pair(
+    e: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+    key_a: &str,
+    key_b: &str,
+) -> Result<Option<(u32, u32)>, BuildSpecError> {
+    parse_attr_pair(
+        e,
+        reader,
+        key_a,
+        |v| v.parse().ok(),
+        key_b,
+        |v| v.parse().ok(),
+    )
+}
+
+pub(crate) fn parse_u32_str_pair(
+    e: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+    key_a: &str,
+    key_b: &str,
+) -> Result<Option<(u32, String)>, BuildSpecError> {
+    parse_attr_pair(
+        e,
+        reader,
+        key_a,
+        |v| v.parse().ok(),
+        key_b,
+        |v| (!v.is_empty()).then(|| v.into_owned()),
+    )
+}
+
 pub(crate) fn apply_socket_attrs(
     e: &BytesStart<'_>,
     reader: &Reader<&[u8]>,
     spec: &mut ParsedSpecXml,
 ) -> Result<(), BuildSpecError> {
-    let mut node_id = None;
-    let mut item_id = None;
-    for_each_attr(e, reader, |k, v| match k {
-        "nodeId" => node_id = v.parse::<u32>().ok(),
-        "itemId" => item_id = v.parse::<u32>().ok(),
-        _ => {}
-    })?;
-    if let (Some(n), Some(i)) = (node_id, item_id) {
-        spec.sockets.push((n, i));
+    if let Some(pair) = parse_u32_pair(e, reader, "nodeId", "itemId")? {
+        spec.sockets.push(pair);
     }
     Ok(())
 }
@@ -228,14 +258,7 @@ pub(crate) fn apply_variant_override_attrs(
     reader: &Reader<&[u8]>,
     spec: &mut ParsedSpecXml,
 ) -> Result<(), BuildSpecError> {
-    let mut node_id = None;
-    let mut effect_id = None;
-    for_each_attr(e, reader, |k, v| match k {
-        "nodeId" => node_id = v.parse::<u32>().ok(),
-        "effectId" => effect_id = v.parse::<u32>().ok(),
-        _ => {}
-    })?;
-    if let (Some(n), Some(eff)) = (node_id, effect_id) {
+    if let Some((n, eff)) = parse_u32_pair(e, reader, "nodeId", "effectId")? {
         spec.variants.insert(n, eff);
     }
     Ok(())
@@ -348,14 +371,14 @@ pub(crate) fn apply_rune_slot_attrs(
     reader: &Reader<&[u8]>,
     runes: &mut BTreeMap<String, String>,
 ) -> Result<(), BuildSpecError> {
-    let mut slot = None;
-    let mut rune = None;
-    for_each_attr(e, reader, |k, v| match k {
-        "slotName" if !v.is_empty() => slot = Some(v.into_owned()),
-        "runeName" if !v.is_empty() && v != "None" => rune = Some(v.into_owned()),
-        _ => {}
-    })?;
-    if let (Some(s), Some(r)) = (slot, rune) {
+    if let Some((s, r)) = parse_attr_pair(
+        e,
+        reader,
+        "slotName",
+        |v| (!v.is_empty()).then(|| v.into_owned()),
+        "runeName",
+        |v| (!v.is_empty() && v != "None").then(|| v.into_owned()),
+    )? {
         runes.insert(s, r);
     }
     Ok(())

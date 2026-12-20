@@ -1,5 +1,75 @@
-import { escapeHtml } from './core.js';
+import { escapeHtml, resolveRovingIndex } from './core.js';
 import { MILESTONE_LABELS } from './milestones.js';
+
+export function supportsCssHas() {
+  return Boolean(
+    typeof globalThis.CSS !== 'undefined' && typeof globalThis.CSS.supports === 'function'
+      ? globalThis.CSS.supports('selector(:has(*))')
+      : true
+  );
+}
+
+export function applySwitchRoleFallback(inputs) {
+  if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
+    inputs.forEach((input) => input.setAttribute('role', 'switch'));
+  }
+}
+
+export function bindRovingFocus(root, getItems, { setTabIndex = false, onSelect = null, skipWhenNative = true } = {}) {
+  if (!root || (skipWhenNative && typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype)) {
+    return;
+  }
+  root.addEventListener('keydown', (e) => {
+    const items = getItems();
+    const idx = items.indexOf(document.activeElement);
+    if (idx < 0) return;
+    const rtl = typeof getComputedStyle === 'function' && getComputedStyle(root).direction === 'rtl';
+    const next = resolveRovingIndex(idx, items.length, e.key, { rtl, wrap: true });
+    if (next < 0) return;
+    e.preventDefault();
+    if (setTabIndex) items.forEach((el, i) => { el.tabIndex = i === next ? 0 : -1; });
+    if (onSelect) onSelect(items[next], next);
+    else items[next]?.focus?.();
+  });
+}
+
+export function bindPopoverFallbacks(popoverEl, triggerEl, { canOpen = () => true } = {}) {
+  const supportsNative = typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
+  const hide = ({ restoreFocus = false } = {}) => {
+    if (!popoverEl) return;
+    if (supportsNative && typeof popoverEl.hidePopover === 'function') { try { popoverEl.hidePopover(); } catch {} }
+    else popoverEl.classList.remove('is-open');
+    if (restoreFocus) triggerEl?.focus();
+  };
+  if (popoverEl && !supportsNative && triggerEl) {
+    triggerEl.addEventListener('click', () => { if (canOpen()) popoverEl.classList.toggle('is-open'); });
+    document.addEventListener('pointerdown', (e) => {
+      if (popoverEl.classList.contains('is-open') && !popoverEl.contains(e.target) && !triggerEl.contains(e.target)) hide();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && popoverEl.classList.contains('is-open')) hide({ restoreFocus: true });
+    });
+  }
+  return hide;
+}
+
+export function upsertDeathInOverview(overview, entry, targetId = null) {
+  if (!entry || !overview) return false;
+  const key = targetId || entry.id || entry.timestamp_utc;
+  const raw = overview.deaths;
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.entries) ? raw.entries : [];
+  const exists = key && list.some((d) => (d.id || d.timestamp_utc) === key);
+  const next = exists ? list.map((d) => ((d.id || d.timestamp_utc) === key ? entry : d)) : [entry, ...list];
+  if (Array.isArray(raw?.entries)) overview.deaths.entries = next;
+  else overview.deaths = next;
+  return true;
+}
+
+export function patchOverviewLootEvals(ov, record) {
+  if (!ov || !record) return;
+  const prev = Array.isArray(ov.loot_evals) ? ov.loot_evals : [];
+  ov.loot_evals = [record, ...prev.filter((r) => r.id !== record.id)];
+}
 
 export function formatBaselineProvenance({ baselineSource = null, baselineLevel = null } = {}) {
   const src = String(baselineSource || '').trim().toLowerCase();
@@ -171,27 +241,6 @@ export function createLiveActionsController({
       await commitLiveOverview(overview);
       showToast('Saved updated live passive tree to live.toml', 'good');
     },
-    async evalItemWithCache(body, { onCopilotDirty }) {
-      if (!appState.activeSlug) return null;
-      hotReload.markLocalMutation();
-      const res = await api.evalItem(appState.activeSlug, {
-        milestone: appState.milestone,
-        ...body,
-      });
-      if (res?.record && appState.overview) {
-        const prependLoot = (ov) => {
-          const prev = Array.isArray(ov.loot_evals) ? ov.loot_evals : [];
-          ov.loot_evals = [res.record, ...prev.filter((r) => r.id !== res.record.id)];
-        };
-        dataCache.patchOverviewCacheForSlug(appState.activeSlug, prependLoot);
-        prependLoot(appState.overview);
-        onCopilotDirty?.();
-        return res;
-      }
-      dataCache.invalidateOverviewCache(appState.activeSlug);
-      await loadOverviewOnly({ preserveCamera: true, updateSkillsPanel: false, force: true });
-      return res;
-    },
     async inspectClipboardWithCache(body, { onCopilotDirty, onInsight } = {}) {
       if (!appState.activeSlug) return null;
       hotReload.markLocalMutation();
@@ -202,12 +251,8 @@ export function createLiveActionsController({
       if (res?.result_kind === 'item') {
         const evalRes = res.item_eval;
         if (evalRes?.record && appState.overview) {
-          const prependLoot = (ov) => {
-            const prev = Array.isArray(ov.loot_evals) ? ov.loot_evals : [];
-            ov.loot_evals = [evalRes.record, ...prev.filter((r) => r.id !== evalRes.record.id)];
-          };
-          dataCache.patchOverviewCacheForSlug(appState.activeSlug, prependLoot);
-          prependLoot(appState.overview);
+          dataCache.patchOverviewCacheForSlug(appState.activeSlug, (ov) => patchOverviewLootEvals(ov, evalRes.record));
+          patchOverviewLootEvals(appState.overview, evalRes.record);
           onCopilotDirty?.();
         } else {
           dataCache.invalidateOverviewCache(appState.activeSlug);

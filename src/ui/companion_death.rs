@@ -6,18 +6,19 @@ use axum::extract::{Path as AxumPath, State};
 use serde_json::json;
 use tracing::{info, warn};
 
+use crate::character::validate::non_empty_trimmed;
 use crate::character::{
     list_character_profiles, match_profile_for_game_event, unbound_active_profile,
 };
 use crate::copilot::{
-    DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, DeathLogResources,
-    UpdateDeathEntryPatch, default_death_log_path, parse_area_mods,
-    record_auto_death_with_resources, update_death_entry_with_resources,
+    DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, UpdateDeathEntryPatch,
+    default_death_log_path, parse_area_mods, record_auto_death_with_resources,
+    update_death_entry_with_resources,
 };
 
 use super::api::{
-    ApiError, AppState, PatchDeathLogRequest, api_error_message, lock_ready_supervisor,
-    resolve_live_spec,
+    ApiError, AppState, PatchDeathLogRequest, api_error_message, death_log_resources,
+    lock_ready_supervisor, resolve_live_spec, run_blocking_json,
 };
 use super::companion::{CompanionZone, PendingDeath};
 use super::companion_hud::build_death_hud_toast;
@@ -26,21 +27,14 @@ use super::companion_progress::{active_profile_is_bound, report_unmatched_charac
 /// Format a human-readable death source label from the current `Client.txt` zone.
 pub fn format_companion_death_source(zone: Option<&CompanionZone>, character_name: &str) -> String {
     if let Some(z) = zone {
-        let label = z
-            .area_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(z.area_id.as_str());
+        let label = non_empty_trimmed(z.area_name.as_deref()).unwrap_or(z.area_id.as_str());
         if !label.is_empty() {
             return format!("{label} (Lv {})", z.area_level);
         }
     }
-    let clean_name = character_name.trim();
-    if clean_name.is_empty() {
-        "Slain in zone".to_string()
-    } else {
-        format!("Slain ({clean_name})")
+    match non_empty_trimmed(Some(character_name)) {
+        Some(name) => format!("Slain ({name})"),
+        None => "Slain in zone".to_string(),
     }
 }
 
@@ -82,20 +76,12 @@ pub fn auto_log_companion_death(
     };
 
     let res = state.resources();
-    let report = {
-        let db = res.db_pool.checkout()?;
-        let resources = DeathLogResources {
-            graph: Some(&res.graph),
-            db: Some(&db),
-            keys: Some(&res.keys),
-            guardrails: Some(&res.guardrails),
-        };
-        let mut sup = lock_ready_supervisor(state)?;
-        let _guard = state.builds_gate.begin_internal_write();
-        record_auto_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
-    };
-    Ok(report)
+    let db = res.db_pool.checkout()?;
+    let resources = death_log_resources(&res, &db);
+    let mut sup = lock_ready_supervisor(state)?;
+    let _guard = state.builds_gate.begin_internal_write();
+    record_auto_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
 }
 
 /// Handle a `Client.txt` `PlayerSlain` event: match character, auto-log to `deaths.jsonl`,
@@ -200,13 +186,10 @@ pub async fn patch_death_log(
     AxumPath((slug, death_id)): AxumPath<(String, String)>,
     Json(body): Json<PatchDeathLogRequest>,
 ) -> Result<Json<DeathLogReport>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let report = tokio::task::spawn_blocking(move || {
-        patch_death_log_sync(&state_cloned, &slug, &death_id, body)
+    run_blocking_json("patch death", move || {
+        patch_death_log_sync(&state, &slug, &death_id, body)
     })
     .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("patch death task failed: {e}")))??;
-    Ok(Json(report))
 }
 
 fn patch_death_log_sync(
@@ -233,10 +216,9 @@ fn patch_death_log_sync(
         kind,
         source: body.source,
         area_mods: body.area_mods.map(|raw| parse_area_mods(&raw)),
-        notes: body.notes.map(|n| {
-            let trimmed = n.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }),
+        notes: body
+            .notes
+            .map(|n| non_empty_trimmed(Some(&n)).map(ToOwned::to_owned)),
         screenshot_file: None,
     };
 
@@ -244,12 +226,7 @@ fn patch_death_log_sync(
     let res = state.resources();
     let updated = {
         let db = res.db_pool.checkout()?;
-        let resources = DeathLogResources {
-            graph: Some(&res.graph),
-            db: Some(&db),
-            keys: Some(&res.keys),
-            guardrails: Some(&res.guardrails),
-        };
+        let resources = death_log_resources(&res, &db);
         let mut sup = lock_ready_supervisor(state)?;
         let _guard = state.builds_gate.begin_internal_write();
         update_death_entry_with_resources(

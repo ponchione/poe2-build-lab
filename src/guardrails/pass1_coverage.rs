@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
 use crate::db::IndexDb;
-use crate::pob::{CoverageReport, GemCoverage, ItemCoverage, PassiveCoverage};
+use crate::pob::{CoverageReport, GemCoverage, ItemCoverage, PartialModLine, PassiveCoverage};
 use crate::tree::PassiveGraph;
 
 use super::db_cache::GuardrailDbCache;
 use super::types::{
-    AuditFinding, collect_allocated_passives, is_item_equipped_or_socketed, item_matches_header,
-    jewel_slots_for_item_key, parse_charm_slot_index, parse_raw_item_header, resolve_ascendancy_id,
+    AuditFinding, collect_allocated_passives, find_enabled_matching_gems,
+    is_item_equipped_or_socketed, item_matches_header, jewel_slots_for_item_key,
+    parse_charm_slot_index, parse_raw_item_header, passive_matches_target, resolve_ascendancy_id,
     resolve_gem_or_skill_candidate_ids,
 };
 
@@ -26,24 +27,38 @@ pub struct CoreMechanicCheck {
     pub issues: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl CoreMechanicCheck {
+    fn new(
+        declared: &str,
+        kind: &str,
+        target: &str,
+        present_in_build: bool,
+        issues: Vec<String>,
+    ) -> Self {
+        Self {
+            declared: declared.to_string(),
+            kind: kind.to_string(),
+            target: target.to_string(),
+            present_in_build,
+            fully_parsed: present_in_build && issues.is_empty(),
+            issues,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Pass1CoverageReport {
     pub passed: bool,
     pub engine_unverified: bool,
     pub total_passives: usize,
     pub total_items: usize,
     pub total_gems: usize,
-    #[serde(default)]
     pub passive_issues: Vec<PassiveCoverage>,
-    #[serde(default)]
     pub item_issues: Vec<ItemCoverage>,
-    #[serde(default)]
     pub gem_issues: Vec<GemCoverage>,
-    #[serde(default)]
     pub core_mechanics: Vec<CoreMechanicCheck>,
-    #[serde(default)]
     pub engine_limits_hit: Vec<String>,
-    #[serde(default)]
     pub findings: Vec<AuditFinding>,
 }
 
@@ -61,77 +76,49 @@ pub fn run_pass1_coverage(
     graph: &PassiveGraph,
     db: &IndexDb,
 ) -> Result<Pass1CoverageReport> {
-    let mut findings: Vec<AuditFinding> = Vec::new();
-    let mut core_checks: Vec<CoreMechanicCheck> = Vec::new();
-    let mut engine_limits_hit: Vec<String> = Vec::new();
+    let mut findings = Vec::new();
+    let mut core_checks = Vec::new();
+    let mut engine_limits_hit = Vec::new();
     let mut engine_unverified = false;
-
     let allocated_passives = collect_allocated_passives(spec, Some(graph));
 
-    for entry in &spec.meta.core_mechanics {
-        let trimmed = entry.trim();
+    let check_passive = |declared: &str, target: &str| {
+        check_core_passive(
+            declared,
+            target,
+            spec,
+            &allocated_passives,
+            coverage,
+            graph,
+            db,
+        )
+    };
+    for raw in &spec.meta.core_mechanics {
+        let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
         let (kind, target) = split_core_mechanic(trimmed);
         let check = match kind.as_str() {
-            "passive" => check_core_passive(
-                trimmed,
-                &target,
-                spec,
-                &allocated_passives,
-                coverage,
-                graph,
-                db,
-            )?,
+            "passive" => check_passive(trimmed, &target)?,
             "gem" | "support" => check_core_gem(trimmed, &kind, &target, spec, coverage, db)?,
             "item" | "unique" => check_core_item(trimmed, &kind, &target, spec, coverage),
+            _ if target.parse::<u32>().is_ok() => check_passive(trimmed, &target)?,
             _ => {
-                if target.parse::<u32>().is_ok() {
-                    check_core_passive(
-                        trimmed,
-                        &target,
-                        spec,
-                        &allocated_passives,
-                        coverage,
-                        graph,
-                        db,
-                    )?
+                let mut found = check_passive(trimmed, &target)?;
+                if !found.present_in_build {
+                    found = check_core_gem(trimmed, "gem", &target, spec, coverage, db)?;
+                }
+                if !found.present_in_build {
+                    found = check_core_item(trimmed, "item", &target, spec, coverage);
+                }
+                if found.present_in_build {
+                    found
                 } else {
-                    let passive_chk = check_core_passive(
-                        trimmed,
-                        &target,
-                        spec,
-                        &allocated_passives,
-                        coverage,
-                        graph,
-                        db,
-                    )?;
-                    if passive_chk.present_in_build {
-                        passive_chk
-                    } else {
-                        let gem_chk = check_core_gem(trimmed, "gem", &target, spec, coverage, db)?;
-                        if gem_chk.present_in_build {
-                            gem_chk
-                        } else {
-                            let item_chk =
-                                check_core_item(trimmed, "item", &target, spec, coverage);
-                            if item_chk.present_in_build {
-                                item_chk
-                            } else {
-                                CoreMechanicCheck {
-                                    declared: trimmed.to_string(),
-                                    kind: "auto".to_string(),
-                                    target: target.clone(),
-                                    present_in_build: false,
-                                    fully_parsed: false,
-                                    issues: vec![format!(
-                                        "core_mechanics entry '{target}' was not found active/allocated in the build"
-                                    )],
-                                }
-                            }
-                        }
-                    }
+                    let msg = format!(
+                        "core_mechanics entry '{target}' was not found active/allocated in the build"
+                    );
+                    CoreMechanicCheck::new(trimmed, "auto", &target, false, vec![msg])
                 }
             }
         };
@@ -161,35 +148,37 @@ pub fn run_pass1_coverage(
         core_checks.push(check);
     }
 
-    if let Some(msg) = check_charm_limit_violation(spec) {
+    let mut push_err = |code: &str, msg: String| {
         engine_unverified = true;
+        findings.push(AuditFinding::error(1, code, msg));
+    };
+    if let Some(msg) = check_charm_limit_violation(spec) {
         engine_limits_hit.push(msg.clone());
-        findings.push(AuditFinding::error(1, "ENGINE_LIMIT_CHARMS_OVER_3", msg));
+        push_err("ENGINE_LIMIT_CHARMS_OVER_3", msg);
     }
 
     let db_cache = GuardrailDbCache::load_or_cached(db)?;
-    for item in &spec.items {
-        if !is_item_equipped_or_socketed(spec, item) {
-            continue;
-        }
+    for item in spec
+        .items
+        .iter()
+        .filter(|it| is_item_equipped_or_socketed(spec, it))
+    {
         let (rarity, title, base) = parse_raw_item_header(&item.raw);
-        let is_timeless_base = base
+        let is_timeless = base
             .as_deref()
-            .is_some_and(|b| b.eq_ignore_ascii_case("Timeless Jewel"));
-        let is_timeless_unique = !is_timeless_base
-            && (rarity == "UNIQUE" || rarity == "RELIC" || rarity.is_empty())
-            && title
-                .as_deref()
-                .is_some_and(|t| db_cache.is_timeless_unique(t));
-        if is_timeless_base || is_timeless_unique {
-            engine_unverified = true;
+            .is_some_and(|b| b.eq_ignore_ascii_case("Timeless Jewel"))
+            || (matches!(rarity.as_str(), "UNIQUE" | "RELIC" | "")
+                && title
+                    .as_deref()
+                    .is_some_and(|t| db_cache.is_timeless_unique(t)));
+        if is_timeless {
             let label = title.or(base).unwrap_or_else(|| item.key.clone());
             let msg = format!(
                 "item '{}' ({label}) is a Timeless Jewel, which cannot be verified headless (§8 Q13)",
                 item.key
             );
             engine_limits_hit.push(msg.clone());
-            findings.push(AuditFinding::error(1, "ENGINE_LIMIT_TIMELESS_JEWEL", msg));
+            push_err("ENGINE_LIMIT_TIMELESS_JEWEL", msg);
         }
     }
 
@@ -229,27 +218,25 @@ pub fn run_pass1_coverage(
 /// rather than aborting with an unstructured `APPLIED_STATE_MISMATCH`.
 pub(crate) fn check_charm_limit_violation(spec: &BuildSpec) -> Option<String> {
     let mut equipped_charm_count = 0usize;
-    let mut over_slot_charms: Vec<String> = Vec::new();
+    let mut over_slot_charms = Vec::new();
     for item in &spec.items {
-        if let Some(slot) = item.slot.as_deref() {
-            if let Some(idx) = parse_charm_slot_index(slot) {
-                equipped_charm_count += 1;
-                if idx > 3 {
-                    over_slot_charms.push(format!("{} ({})", item.key, slot));
-                }
-            } else if slot.trim().to_ascii_lowercase().contains("charm") {
-                equipped_charm_count += 1;
+        let Some(slot) = item.slot.as_deref() else {
+            continue;
+        };
+        if let Some(idx) = parse_charm_slot_index(slot) {
+            equipped_charm_count += 1;
+            if idx > 3 {
+                over_slot_charms.push(format!("{} ({slot})", item.key));
             }
+        } else if slot.to_ascii_lowercase().contains("charm") {
+            equipped_charm_count += 1;
         }
     }
-    if equipped_charm_count > 3 || !over_slot_charms.is_empty() {
-        Some(format!(
-            "build equips {equipped_charm_count} charms (over-3 slots: {:?}); PoB2 caps charms at 3 (§2.4)",
-            over_slot_charms
-        ))
-    } else {
-        None
-    }
+    (equipped_charm_count > 3 || !over_slot_charms.is_empty()).then(|| {
+        format!(
+            "build equips {equipped_charm_count} charms (over-3 slots: {over_slot_charms:?}); PoB2 caps charms at 3 (§2.4)"
+        )
+    })
 }
 
 fn split_core_mechanic(raw: &str) -> (String, String) {
@@ -284,24 +271,10 @@ fn check_core_passive(
         matched_ids.insert(nid);
     } else {
         for &nid in allocated_passives {
-            let resolved_match =
-                graph
-                    .resolve_node_ref(nid, cls_opt, asc_opt)
-                    .is_some_and(|node| {
-                        node.name.eq_ignore_ascii_case(target)
-                            || node.string_id.eq_ignore_ascii_case(target)
-                            || spec
-                                .tree
-                                .variants
-                                .get(&nid)
-                                .and_then(|&eff_id| node.variant_effect(eff_id))
-                                .is_some_and(|eff| eff.name.eq_ignore_ascii_case(target))
-                    });
-            let runtime_match = coverage
-                .passives
-                .iter()
-                .any(|p| p.node_id == nid && p.name.eq_ignore_ascii_case(target));
-            if resolved_match || runtime_match {
+            if graph
+                .resolve_node_ref(nid, cls_opt, asc_opt)
+                .is_some_and(|node| passive_matches_target(node, spec, nid, target))
+            {
                 matched_ids.insert(nid);
             }
         }
@@ -327,22 +300,12 @@ fn check_core_passive(
     let mut issues = Vec::new();
     for nid in &matched_ids {
         if let Some(pc) = coverage.passives.iter().find(|p| p.node_id == *nid) {
-            for line in &pc.unparsed_lines {
-                issues.push(format!(
-                    "passive {} ('{}') unparsed: {line}",
-                    pc.node_id, pc.name
-                ));
-            }
-            for pl in &pc.partial_lines {
-                issues.push(format!(
-                    "passive {} ('{}') partial: '{}' (extra: '{}')",
-                    pc.node_id, pc.name, pl.line, pl.extra
-                ));
-            }
+            let label = format!("passive {} ('{}')", pc.node_id, pc.name);
+            push_coverage_line_issues(&mut issues, &label, &pc.unparsed_lines, &pc.partial_lines);
             if issues.is_empty() && (pc.unknown || pc.extra) {
                 issues.push(format!(
-                    "passive {} ('{}') flagged unknown={} extra={}",
-                    pc.node_id, pc.name, pc.unknown, pc.extra
+                    "{label} flagged unknown={} extra={}",
+                    pc.unknown, pc.extra
                 ));
             }
         }
@@ -352,14 +315,13 @@ fn check_core_passive(
         issues.push(format!("passive '{target}' is not allocated in the build"));
     }
 
-    Ok(CoreMechanicCheck {
-        declared: declared.to_string(),
-        kind: "passive".to_string(),
-        target: target.to_string(),
+    Ok(CoreMechanicCheck::new(
+        declared,
+        "passive",
+        target,
         present_in_build,
-        fully_parsed: present_in_build && issues.is_empty(),
         issues,
-    })
+    ))
 }
 
 fn check_core_gem(
@@ -370,52 +332,24 @@ fn check_core_gem(
     coverage: &CoverageReport,
     db: &IndexDb,
 ) -> Result<CoreMechanicCheck> {
-    let candidate_ids = resolve_gem_or_skill_candidate_ids(db, target, true)?;
-
-    let mut present_in_build = false;
-    for group in &spec.skills {
-        if !group.enabled {
-            continue;
-        }
-        for gem in &group.gems {
-            if !gem.enabled {
-                continue;
-            }
-            let id_hit = !gem.id.is_empty()
-                && candidate_ids
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&gem.id));
-            let skill_id_hit = gem
-                .skill_id
-                .as_deref()
-                .is_some_and(|sid| candidate_ids.iter().any(|c| c.eq_ignore_ascii_case(sid)));
-            let name_spec_hit = gem
-                .name_spec
-                .as_deref()
-                .is_some_and(|ns| ns.eq_ignore_ascii_case(target));
-            if id_hit || skill_id_hit || name_spec_hit {
-                present_in_build = true;
-            }
-        }
-    }
+    let candidate_ids = resolve_gem_or_skill_candidate_ids(db, target)?;
+    let mut present_in_build =
+        !find_enabled_matching_gems(spec, &candidate_ids, Some(target)).is_empty();
 
     let mut issues = Vec::new();
+    let has_ci = |s: &str| candidate_ids.iter().any(|c| c.eq_ignore_ascii_case(s));
     for gc in &coverage.gems {
-        let id_match = gc
-            .gem_id
-            .as_deref()
-            .is_some_and(|gid| candidate_ids.iter().any(|c| c.eq_ignore_ascii_case(gid)));
-        let skill_match = candidate_ids
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(&gc.skill_id));
-        let name_match = gc.name.eq_ignore_ascii_case(target);
-        if id_match || skill_match || name_match {
+        if gc.gem_id.as_deref().is_some_and(has_ci)
+            || has_ci(&gc.skill_id)
+            || gc.name.eq_ignore_ascii_case(target)
+        {
             present_in_build = true;
             for ul in &gc.unsupported_lines {
-                let clean = ul.line.replace('\n', " ");
                 issues.push(format!(
                     "gem '{}' unsupported stat line: '{}' (stat={:?})",
-                    gc.name, clean, ul.stat
+                    gc.name,
+                    ul.line.replace('\n', " "),
+                    ul.stat
                 ));
             }
         }
@@ -424,21 +358,13 @@ fn check_core_gem(
         issues.push(format!("gem '{target}' is not active in the build"));
     }
 
-    Ok(CoreMechanicCheck {
-        declared: declared.to_string(),
-        kind: kind.to_string(),
-        target: target.to_string(),
+    Ok(CoreMechanicCheck::new(
+        declared,
+        kind,
+        target,
         present_in_build,
-        fully_parsed: present_in_build && issues.is_empty(),
         issues,
-    })
-}
-
-struct MatchedCoreItem {
-    item_id: u32,
-    slot: Option<String>,
-    title: Option<String>,
-    jewel_slots: Vec<String>,
+    ))
 }
 
 fn check_core_item(
@@ -448,55 +374,50 @@ fn check_core_item(
     spec: &BuildSpec,
     coverage: &CoverageReport,
 ) -> CoreMechanicCheck {
-    let mut matched_items: Vec<MatchedCoreItem> = Vec::new();
-    for (idx, item) in spec.items.iter().enumerate() {
-        let jewel_slots = jewel_slots_for_item_key(spec, &item.key);
-        let is_equipped_or_socketed =
-            item.slot.as_deref().is_some_and(|s| !s.is_empty()) || !jewel_slots.is_empty();
-        if !is_equipped_or_socketed {
-            continue;
-        }
-        let (_rarity, title, base) = parse_raw_item_header(&item.raw);
-        if item_matches_header(item, title.as_deref(), base.as_deref(), target) {
-            matched_items.push(MatchedCoreItem {
-                item_id: (idx + 1) as u32,
-                slot: item.slot.clone(),
+    let matched_items: Vec<_> = spec
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let jewel_slots = jewel_slots_for_item_key(spec, &item.key);
+            if item.slot.as_deref().is_none_or(str::is_empty) && jewel_slots.is_empty() {
+                return None;
+            }
+            let (_, title, base) = parse_raw_item_header(&item.raw);
+            item_matches_header(item, title.as_deref(), base.as_deref(), target).then_some((
+                (idx + 1) as u32,
+                item.slot.clone(),
                 title,
                 jewel_slots,
-            });
-        }
-    }
+            ))
+        })
+        .collect();
 
     let present_in_build = !matched_items.is_empty();
     let mut issues = Vec::new();
     for ic in &coverage.items {
-        let matches = matched_items.iter().any(|m| {
-            ic.item_id == Some(m.item_id)
-                || m.slot
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&ic.slot))
-                || m.jewel_slots
-                    .iter()
-                    .any(|js| js.eq_ignore_ascii_case(&ic.slot))
-                || ic.name.eq_ignore_ascii_case(target)
-                || m.title.as_deref().is_some_and(|t| {
-                    ic.name.eq_ignore_ascii_case(t)
-                        || ic
-                            .name
-                            .to_ascii_lowercase()
-                            .starts_with(&format!("{}, ", t.to_ascii_lowercase()))
-                })
-        });
+        let matches = matched_items
+            .iter()
+            .any(|(item_id, slot, title, jewel_slots)| {
+                ic.item_id == Some(*item_id)
+                    || slot
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&ic.slot))
+                    || jewel_slots
+                        .iter()
+                        .any(|js| js.eq_ignore_ascii_case(&ic.slot))
+                    || ic.name.eq_ignore_ascii_case(target)
+                    || title.as_deref().is_some_and(|t| {
+                        ic.name.eq_ignore_ascii_case(t)
+                            || ic
+                                .name
+                                .to_ascii_lowercase()
+                                .starts_with(&format!("{}, ", t.to_ascii_lowercase()))
+                    })
+            });
         if matches {
-            for line in &ic.unparsed_lines {
-                issues.push(format!("item '{}' [{}] unparsed: {line}", ic.name, ic.slot));
-            }
-            for pl in &ic.partial_lines {
-                issues.push(format!(
-                    "item '{}' [{}] partial: '{}' (extra: '{}')",
-                    ic.name, ic.slot, pl.line, pl.extra
-                ));
-            }
+            let label = format!("item '{}' [{}]", ic.name, ic.slot);
+            push_coverage_line_issues(&mut issues, &label, &ic.unparsed_lines, &ic.partial_lines);
         }
     }
     if !present_in_build {
@@ -504,13 +425,19 @@ fn check_core_item(
             "item '{target}' is not equipped/socketed in the build"
         ));
     }
+    CoreMechanicCheck::new(declared, kind, target, present_in_build, issues)
+}
 
-    CoreMechanicCheck {
-        declared: declared.to_string(),
-        kind: kind.to_string(),
-        target: target.to_string(),
-        present_in_build,
-        fully_parsed: present_in_build && issues.is_empty(),
-        issues,
-    }
+fn push_coverage_line_issues(
+    issues: &mut Vec<String>,
+    label: &str,
+    unparsed: &[String],
+    partial: &[PartialModLine],
+) {
+    issues.extend(unparsed.iter().map(|l| format!("{label} unparsed: {l}")));
+    issues.extend(
+        partial
+            .iter()
+            .map(|p| format!("{label} partial: '{}' (extra: '{}')", p.line, p.extra)),
+    );
 }

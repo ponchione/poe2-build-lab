@@ -4,18 +4,16 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use crate::buildspec::BuildSpec;
-use crate::config::WorkspacePaths;
-use crate::db::IndexDb;
 use crate::eval::UpstreamPins;
 use crate::guardrails::{
-    DEFAULT_RANGED_ENEMY_DISTANCE, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
-    Pass1CoverageReport, StarterGearProfileFile, apply_default_ranged_enemy_distance,
+    AuditResources, DEFAULT_RANGED_ENEMY_DISTANCE, Pass1CoverageReport,
+    apply_default_ranged_enemy_distance,
 };
 use crate::pob::{HelloFrame, PobSupervisor};
-use crate::tree::weapon_set::optimize_weapon_set_split_with_db;
 use crate::tree::{
-    PassiveGraph, SteinerBackbone, SteinerOptions, TreeValidationReport, WeaponSetSplitOptions,
-    WeaponSetSplitReport, solve_steiner_backbone, validate_tree_inferred,
+    SteinerBackbone, SteinerOptions, TreeValidationReport, WeaponSetSplitOptions,
+    WeaponSetSplitReport, WeaponSetSplitResources, optimize_weapon_set_split,
+    solve_steiner_backbone, validate_tree_inferred,
 };
 
 use super::ascendancy::resolve_ascendancy_stage;
@@ -28,7 +26,7 @@ use super::helpers::{
 };
 use super::types::{
     AscendancyMode, AscendancyStageOptions, AscendancyStageReport, OptimizeOptions,
-    PipelineTimingsMs, SolveTreeOptions,
+    PipelineTimingsMs, SolveTreeOptions, StageEvalEnv,
 };
 
 pub(super) struct TreeStagesConfig<'a> {
@@ -143,16 +141,9 @@ pub(super) enum TreeStagesOutcome {
     Completed(Box<TreeStagesCompleted>),
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_tree_pipeline_stages(
-    paths: &WorkspacePaths,
     sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    db: &IndexDb,
-    keys: &OutputKeyRegistry,
-    milestones: &MilestonesFile,
-    guardrails: &GuardrailsFile,
-    starter_profiles: &StarterGearProfileFile,
+    res: AuditResources<'_>,
     base_spec: &BuildSpec,
     cfg: &TreeStagesConfig<'_>,
 ) -> Result<TreeStagesOutcome> {
@@ -163,25 +154,26 @@ pub(super) fn run_tree_pipeline_stages(
         timings.worker_boot_ms = b.boot_ms;
     }
 
-    let lock = paths.load_vendor_lock()?;
+    let lock = res.paths.load_vendor_lock()?;
     let upstream = UpstreamPins::from_lock(&lock);
     let worker_hello = sup.boot_info().map(|b| b.hello.clone());
 
-    milestones.verify_against_db(db)?;
+    res.milestones.verify_against_db(res.db)?;
 
     let effective_milestone =
-        resolve_milestone_name(cfg.milestone, base_spec, &milestones.default_milestone);
-    let milestone_profile = milestones.get(effective_milestone)?;
+        resolve_milestone_name(cfg.milestone, base_spec, &res.milestones.default_milestone);
+    let milestone_profile = res.milestones.get(effective_milestone)?;
     let milestone_ctx = milestone_profile.to_milestone_context();
 
     let effective_profile_name =
-        resolve_profile_name(cfg.profile, base_spec, &guardrails.default_profile);
-    let guardrail_profile = guardrails.get(effective_profile_name)?;
+        resolve_profile_name(cfg.profile, base_spec, &res.guardrails.default_profile);
+    let guardrail_profile = res.guardrails.get(effective_profile_name)?;
 
     let mut working_spec = base_spec.clone();
     merge_extra_required(&mut working_spec, cfg.extra_required);
     let mut notes: Vec<String> = Vec::new();
-    if apply_default_ranged_enemy_distance(&mut working_spec, db)? && cfg.record_optimize_notes {
+    if apply_default_ranged_enemy_distance(&mut working_spec, res.db)? && cfg.record_optimize_notes
+    {
         notes.push(format!(
             "defaulted unset config.enemyDistance = {DEFAULT_RANGED_ENEMY_DISTANCE} ({:.1}m) for ranged projectile evaluation",
             DEFAULT_RANGED_ENEMY_DISTANCE as f64 / 10.0
@@ -190,7 +182,7 @@ pub(super) fn run_tree_pipeline_stages(
 
     let t_pre = Instant::now();
     let (preflight_spec, preflight_backbone) = build_preflight_spec_for_pass1(
-        graph,
+        res.graph,
         &working_spec,
         &milestone_ctx,
         cfg.ascendancy_mode,
@@ -199,12 +191,16 @@ pub(super) fn run_tree_pipeline_stages(
     )
     .context("Stage 0 preflight backbone preparation failed")?;
     let preflight_pass1 =
-        run_preflight_pass1_check(sup, graph, db, &preflight_spec, &milestone_ctx)?;
+        run_preflight_pass1_check(sup, res.graph, res.db, &preflight_spec, &milestone_ctx)?;
     timings.preflight_ms = t_pre.elapsed().as_millis() as u64;
 
     if cfg.run_greedy_and_beyond && preflight_pass1.engine_unverified && !cfg.allow_unverified {
-        let (_, tree_legality) =
-            validate_tree_inferred(graph, &preflight_spec, &milestone_ctx, cfg.strict_ws_pool);
+        let (_, tree_legality) = validate_tree_inferred(
+            res.graph,
+            &preflight_spec,
+            &milestone_ctx,
+            cfg.strict_ws_pool,
+        );
         timings.total_ms = total_started.elapsed().as_millis() as u64;
         let aborted_reason = format_unverified_abort_reason(&preflight_pass1);
         return Ok(TreeStagesOutcome::Aborted(Box::new(TreeStagesAborted {
@@ -230,6 +226,13 @@ pub(super) fn run_tree_pipeline_stages(
         );
     }
 
+    let stage_env = StageEvalEnv {
+        graph: res.graph,
+        milestone: milestone_profile,
+        profile: guardrail_profile,
+        keys: res.keys,
+    };
+
     let asc_opts = AscendancyStageOptions {
         mode: cfg.ascendancy_mode,
         include_unverified_nodes: cfg.include_unverified_ascendancy,
@@ -237,16 +240,8 @@ pub(super) fn run_tree_pipeline_stages(
         strict_ws_pool: cfg.strict_ws_pool,
         ..Default::default()
     };
-    let ascendancy = resolve_ascendancy_stage(
-        graph,
-        db,
-        &mut working_spec,
-        milestone_profile,
-        guardrail_profile,
-        keys,
-        sup,
-        &asc_opts,
-    )?;
+    let ascendancy =
+        resolve_ascendancy_stage(&stage_env, res.db, &mut working_spec, sup, &asc_opts)?;
     timings.ascendancy_ms = ascendancy.duration_ms;
 
     let t_steiner = Instant::now();
@@ -262,10 +257,10 @@ pub(super) fn run_tree_pipeline_stages(
             enforce_budget: true,
             ..Default::default()
         };
-        solve_steiner_backbone(graph, &working_spec, &milestone_ctx, &steiner_opts)
+        solve_steiner_backbone(res.graph, &working_spec, &milestone_ctx, &steiner_opts)
             .context("Stage 2 KMB Steiner backbone failed")?
     };
-    let backbone_spec = backbone.apply_to_spec(&working_spec, graph);
+    let backbone_spec = backbone.apply_to_spec(&working_spec, res.graph);
     timings.steiner_backbone_ms = t_steiner.elapsed().as_millis() as u64;
     if cfg.record_optimize_notes && !backbone.omitted_jewel_sockets.is_empty() {
         notes.push(format!(
@@ -294,12 +289,9 @@ pub(super) fn run_tree_pipeline_stages(
             blocked_nodes: cfg.blocked_nodes.clone(),
         };
         let fill = greedy_fill(
-            graph,
+            &stage_env,
             &current_spec,
-            milestone_profile,
-            guardrail_profile,
-            starter_profiles,
-            keys,
+            res.starter_profiles,
             sup,
             &greedy_cfg,
         )
@@ -315,11 +307,11 @@ pub(super) fn run_tree_pipeline_stages(
         if cfg.run_attributes {
             let t_attr = Instant::now();
             let solved_attrs = solve_attributes(
-                graph,
+                res.graph,
                 &current_spec,
                 milestone_profile,
                 guardrail_profile,
-                keys,
+                res.keys,
                 sup,
                 &attr_cfg,
             )
@@ -335,23 +327,14 @@ pub(super) fn run_tree_pipeline_stages(
             ws_opts.profile = Some(effective_profile_name.to_string());
             ws_opts.milestone = Some(effective_milestone.to_string());
             ws_opts.strict_ws_pool = cfg.strict_ws_pool;
-            let split = optimize_weapon_set_split_with_db(
-                paths,
-                sup,
-                graph,
-                Some(db),
-                keys,
-                milestones,
-                guardrails,
-                &current_spec,
-                &ws_opts,
-            )
-            .context("Stage 5 weapon-set split failed")?;
+            let ws_resources = WeaponSetSplitResources::from_audit(res);
+            let split = optimize_weapon_set_split(sup, &ws_resources, &current_spec, &ws_opts)
+                .context("Stage 5 weapon-set split failed")?;
             let added_generic_attr = split.applied
                 && split.moves.iter().any(|m| {
                     m.added_nodes
                         .iter()
-                        .any(|&nid| graph.node(nid).is_some_and(|n| n.is_generic_attribute))
+                        .any(|&nid| res.graph.node(nid).is_some_and(|n| n.is_generic_attribute))
                 });
             current_spec = split.spec.clone();
             ws_res = Some(split);
@@ -360,11 +343,11 @@ pub(super) fn run_tree_pipeline_stages(
             if added_generic_attr && cfg.run_attributes {
                 let t_attr2 = Instant::now();
                 let solved_attrs = solve_attributes(
-                    graph,
+                    res.graph,
                     &current_spec,
                     milestone_profile,
                     guardrail_profile,
-                    keys,
+                    res.keys,
                     sup,
                     &attr_cfg,
                 )
@@ -379,7 +362,7 @@ pub(super) fn run_tree_pipeline_stages(
     }
 
     finalize_allocation_order(
-        graph,
+        res.graph,
         base_spec,
         &mut current_spec,
         Some(&backbone),

@@ -3,13 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 
-use crate::buildspec::{AttributeOverrides, BuildSpec, buildspec_to_xml};
+use crate::buildspec::{AttributeOverrides, BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::guardrails::{
     GuardrailProfile, MilestoneProfile, OutputKeyRegistry, SurvivabilityFloors,
     active_weapon_sets_for_spec, primary_skill_group_for_ws,
 };
 use crate::pob::{AttributeChoice, EvalOutput, PobSupervisor};
-use crate::tree::{PassiveGraph, TreeValidationReport, validate_tree_inferred};
+use crate::tree::{PassiveGraph, validate_tree_inferred};
 
 use super::attrs_delta::{
     AttrDeltaContext, AttrDeltaParams, eval_attr_trials_batched, fast_forward_phase1_symmetric,
@@ -25,11 +25,12 @@ pub use super::attrs_types::{
 };
 use super::greedy::{
     ObjectiveFlags, ObjectiveOutputs, boss_scoring_spec, evaluate_outputs_objective_fast,
-    find_clear_primary_group, measure_clear_primary_none_dps_opt, normalize_generic_attributes,
-    spec_has_claimed_life_sustain, spec_has_claimed_mana_sustain,
+    find_clear_primary_group, format_tree_violations, measure_clear_primary_none_dps_opt,
+    normalize_generic_attributes, spec_has_claimed_life_sustain, spec_has_claimed_mana_sustain,
 };
 use super::greedy_fast::spec_has_potential_radius_jewel;
 use super::output_proj::{objective_eval_opts, validate_objective_keys};
+use super::types::StageEvalEnv;
 
 /// Assigns Strength / Dexterity / Intelligence on every allocated `isGenericAttribute` passive
 /// node using the PoB2 engine (`MutateOp::SetAttributeChoice`) to:
@@ -300,17 +301,15 @@ pub fn solve_attributes(
 
 /// Reconciles generic attribute travel nodes to eliminate starter-gear deficits while ensuring
 /// `target_spec` never loses attribute requirements or gains requirement warnings (M14).
-#[allow(clippy::too_many_arguments)]
 pub fn solve_attributes_joint(
-    graph: &PassiveGraph,
+    stage: &StageEvalEnv<'_>,
     target_spec: &BuildSpec,
     starter_spec: &BuildSpec,
-    milestone: &MilestoneProfile,
-    guardrail_profile: &GuardrailProfile,
-    keys: &OutputKeyRegistry,
     sup: &mut PobSupervisor,
     config: &AttributeSolverConfig,
 ) -> Result<JointAttributeSolveResult> {
+    let (graph, milestone, guardrail_profile, keys) =
+        (stage.graph, stage.milestone, stage.profile, stage.keys);
     validate_objective_keys(keys)?;
     let milestone_ctx = milestone.to_milestone_context();
     let floors = guardrail_profile.survivability_for_milestone(&milestone.name)?;
@@ -325,24 +324,25 @@ pub fn solve_attributes_joint(
     let used_ws_target = active_weapon_sets_for_spec(&working_target);
     let has_claimed_mana_target = spec_has_claimed_mana_sustain(&working_target, guardrail_profile);
     let has_claimed_life_target = spec_has_claimed_life_sustain(&working_target, guardrail_profile);
-
-    let target_before = {
-        let target_boss = boss_scoring_spec(&working_target);
-        let xml = buildspec_to_xml(&target_boss, &milestone_ctx)
-            .context("failed to render target XML for joint attribute check")?;
-        sup.ensure_loaded_xml(&xml)
-            .context("failed to load target XML for joint attribute check")?;
-        let ctx = AttrEvalCtx {
-            boss_spec: &target_boss,
-            used_ws: &used_ws_target,
-            profile: guardrail_profile,
-            floors,
-            keys,
-            has_claimed_mana: has_claimed_mana_target,
-            has_claimed_life: has_claimed_life_target,
+    let eval_target_deficits =
+        |sup: &mut PobSupervisor, spec: &BuildSpec| -> Result<AttributeDeficitSnapshot> {
+            let boss = boss_scoring_spec(spec);
+            let xml = buildspec_to_xml(&boss, &milestone_ctx)
+                .context("failed to render target XML for joint attribute check")?;
+            sup.ensure_loaded_xml(&xml)
+                .context("failed to load target XML for joint attribute check")?;
+            let ctx = AttrEvalCtx {
+                boss_spec: &boss,
+                used_ws: &used_ws_target,
+                profile: guardrail_profile,
+                floors,
+                keys,
+                has_claimed_mana: has_claimed_mana_target,
+                has_claimed_life: has_claimed_life_target,
+            };
+            Ok(evaluate_current_state_with_exact_clear(sup, &ctx, None)?.deficits)
         };
-        evaluate_current_state_with_exact_clear(sup, &ctx, None)?.deficits
-    };
+    let target_before = eval_target_deficits(sup, &working_target)?;
 
     let used_ws_starter = active_weapon_sets_for_spec(&working_starter);
     let has_claimed_mana_starter =
@@ -366,17 +366,8 @@ pub fn solve_attributes_joint(
     let mut starter_state = evaluate_current_state_with_exact_clear(sup, &starter_eval_ctx, None)?;
     let starter_before = starter_state.deficits.clone();
 
-    if starter_before.all_requirements_met {
-        return Ok(rejected_joint_result(
-            working_target,
-            starter_before.clone(),
-            starter_before,
-            target_before,
-        ));
-    }
-
     let generic_nodes = collect_allocated_generic_nodes(graph, &working_starter);
-    if generic_nodes.is_empty() {
+    if starter_before.all_requirements_met || generic_nodes.is_empty() {
         return Ok(rejected_joint_result(
             working_target,
             starter_before.clone(),
@@ -447,21 +438,7 @@ pub fn solve_attributes_joint(
         ));
     }
 
-    let target_after = {
-        let target_boss = boss_scoring_spec(&candidate_target);
-        let xml = buildspec_to_xml(&target_boss, &milestone_ctx)?;
-        sup.ensure_loaded_xml(&xml)?;
-        let ctx = AttrEvalCtx {
-            boss_spec: &target_boss,
-            used_ws: &used_ws_target,
-            profile: guardrail_profile,
-            floors,
-            keys,
-            has_claimed_mana: has_claimed_mana_target,
-            has_claimed_life: has_claimed_life_target,
-        };
-        evaluate_current_state_with_exact_clear(sup, &ctx, None)?.deficits
-    };
+    let target_after = eval_target_deficits(sup, &candidate_target)?;
 
     let starter_improved = starter_state.deficits.total_deficit + ATTR_EPS
         < starter_before.total_deficit
@@ -504,15 +481,6 @@ fn rejected_joint_result(
         target_after: target_before.clone(),
         target_before,
     }
-}
-
-fn format_tree_violations(report: &TreeValidationReport) -> String {
-    report
-        .violations
-        .iter()
-        .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 fn assignments_to_overrides(
@@ -812,7 +780,7 @@ struct AttrEvalCtx<'a> {
 fn evaluate_initial_attr_state(
     sup: &mut PobSupervisor,
     ctx: &AttrEvalCtx<'_>,
-    milestone_ctx: &crate::buildspec::MilestoneContext,
+    milestone_ctx: &MilestoneContext,
 ) -> Result<(EvalSnapshot, Option<f64>, bool)> {
     let ws_evals = eval_weapon_sets(sup, ctx.boss_spec, ctx.used_ws)?;
     let primary_ws = if ws_evals.contains_key(&ctx.boss_spec.character.weapon_set) {
@@ -951,11 +919,7 @@ fn build_eval_snapshot(
         ctx.profile,
         ctx.floors,
         ctx.keys,
-        ObjectiveOutputs {
-            outputs: &primary_eval.outputs,
-            non_finite: &primary_eval.non_finite_outputs,
-            minion_outputs: primary_eval.minion_outputs.as_ref(),
-        },
+        ObjectiveOutputs::from_eval(primary_eval),
         ObjectiveFlags {
             clear_primary_dps_none: clear_none_dps,
             has_claimed_mana_sustain: ctx.has_claimed_mana,

@@ -82,12 +82,11 @@ if [[ "${POE2LAB_NO_CACHE:-}" != 1 ]] && clean_at_head; then
     find "$records" -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} +
 fi
 
+head_args=()
+[[ -n "$head" ]] && head_args=(--head "$head")
+
 echo "==> comments" >&2
-if [[ -n "$head" ]]; then
-    scripts/strip-comments.py check "$base" --head "$head"
-else
-    scripts/strip-comments.py check "$base"
-fi
+scripts/strip-comments.py check "$base" "${head_args[@]}"
 if grep -Eq '^scripts/strip-comments(\.py|-fixtures/)' <<< "$changed" || ((all_mode)); then
     for input in scripts/strip-comments-fixtures/sample.*; do
         [[ "$input" == *.expected.* ]] && continue
@@ -96,11 +95,7 @@ if grep -Eq '^scripts/strip-comments(\.py|-fixtures/)' <<< "$changed" || ((all_m
 fi
 
 echo "==> archcheck" >&2
-if [[ -n "$head" ]]; then
-    scripts/archcheck.py --base "$base" --head "$head"
-else
-    scripts/archcheck.py --base "$base"
-fi
+scripts/archcheck.py --base "$base" "${head_args[@]}"
 if grep -Eq '^scripts/archcheck(_test)?\.py$' <<< "$changed" || ((all_mode)); then
     scripts/archcheck_test.py
 fi
@@ -115,24 +110,12 @@ for repo in vendor/PathOfBuilding-PoE2 vendor/poe2-skilltree-export; do
 done
 
 step_rust_lint() {
-    local rs_files=()
-    local f fmt_tmp
+    local rs_files=() f
     while IFS= read -r f; do
         [[ "$f" == *.rs && -f "$f" ]] && rs_files+=("$f")
     done <<< "$changed"
     if ((${#rs_files[@]})); then
-        for f in "${rs_files[@]}"; do
-            fmt_tmp="$(mktemp)"
-            if ! rustfmt --edition 2024 --emit stdout --config-path rustfmt.toml < "$f" > "$fmt_tmp"; then
-                rm -f "$fmt_tmp"
-                return 1
-            fi
-            if ! diff -u --label "$f" --label "$f (rustfmt)" "$f" "$fmt_tmp"; then
-                rm -f "$fmt_tmp"
-                return 1
-            fi
-            rm -f "$fmt_tmp"
-        done
+        rustfmt --edition 2024 --check --config-path rustfmt.toml "${rs_files[@]}"
     fi
     cargo clippy --all-targets -- -D warnings
     cargo clippy --features radar-live --all-targets -- -D warnings

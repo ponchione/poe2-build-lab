@@ -5,10 +5,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
 use crate::eval::{InputFormat, UpstreamPins};
-use crate::guardrails::{AuditReport, Pass1CoverageReport};
+use crate::guardrails::{
+    AuditReport, BenchmarkJewelTemplate, GuardrailProfile, MilestoneProfile, OutputKeyRegistry,
+    Pass1CoverageReport, SurvivabilityFloors,
+};
 use crate::pob::HelloFrame;
 use crate::tree::{
-    SteinerBackbone, TreeValidationReport, WeaponSetSplitOptions, WeaponSetSplitReport,
+    PassiveGraph, SteinerBackbone, TreeValidationReport, WeaponSetSplitOptions,
+    WeaponSetSplitReport,
 };
 
 use super::anoint::{AnointOptions, AnointReport};
@@ -16,6 +20,38 @@ use super::attrs::AttributeSolverResult;
 use super::greedy::{GreedyFillResult, ObjectiveMetrics};
 use super::sensitivity::SensitivityReport;
 use super::supports::SupportRankReport;
+
+/// Shared read-only graph, milestone, guardrail profile, and output-key registry for
+/// single-stage optimizer entry points (`resolve_ascendancy_stage`, `greedy_fill`,
+/// `solve_attributes_joint`).
+#[derive(Clone, Copy)]
+pub struct StageEvalEnv<'a> {
+    pub graph: &'a PassiveGraph,
+    pub milestone: &'a MilestoneProfile,
+    pub profile: &'a GuardrailProfile,
+    pub keys: &'a OutputKeyRegistry,
+}
+
+/// Source metadata and parsed `BuildSpec` shared by supervisor-backed optimizer services.
+#[derive(Clone)]
+pub struct ServiceInput<'a> {
+    pub source: String,
+    pub input_format: InputFormat,
+    pub spec: &'a BuildSpec,
+}
+
+/// Inputs for Tier A candidate bundle scoring (`score_candidate_bundles`).
+#[derive(Clone, Copy)]
+pub struct BundleScoreEnv<'a> {
+    pub spec: &'a BuildSpec,
+    pub profile: &'a GuardrailProfile,
+    pub floors: &'a SurvivabilityFloors,
+    pub keys: &'a OutputKeyRegistry,
+    pub base_metrics: &'a ObjectiveMetrics,
+    pub benchmark_jewel: Option<&'a BenchmarkJewelTemplate>,
+    pub clear_scaling_ratio: Option<f64>,
+    pub need_clear_delta: bool,
+}
 
 /// Per-stage wall-clock timings (milliseconds) for the M5 tree-solver / optimizer pipeline.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

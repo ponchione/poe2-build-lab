@@ -8,6 +8,7 @@ use crate::db::{
 };
 
 use super::overlay::{apply_overlay, is_iso_date};
+use super::tables::TableInserter;
 use super::{OverlayEntity, OverlayFile, clean_skilltree_stat_text, sha256_hex};
 
 #[test]
@@ -210,14 +211,15 @@ status = "none"
     overlay.validate().expect("valid");
 
     let mut tally = super::types::IngestTally::default();
+    let mut inserter = TableInserter::new(db.connection(), &mut tally).expect("inserter");
     let summary = apply_overlay(
         db.connection(),
         &overlay,
         "test.toml",
         "deadbeef",
-        &mut tally,
+        &mut inserter,
     )
-    .expect("apply overlay");
+    .expect("apply");
     assert_eq!(summary.total_entries, 2);
     assert_eq!(summary.applied, 1);
     assert_eq!(summary.superseded, 1);
@@ -367,12 +369,13 @@ hidden = true"#,
     overlay.validate().expect("valid");
 
     let mut tally = super::types::IngestTally::default();
+    let mut inserter = TableInserter::new(db.connection(), &mut tally).expect("inserter");
     apply_overlay(
         db.connection(),
         &overlay,
         "test.toml",
         "deadbeef",
-        &mut tally,
+        &mut inserter,
     )
     .expect("apply overlay");
 

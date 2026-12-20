@@ -75,6 +75,14 @@ pub fn discover_client_txt(explicit: Option<&Path>) -> Option<PathBuf> {
     )
 }
 
+fn find_client_txt_in_vdf(vdf_path: &Path) -> Option<PathBuf> {
+    let vdf_content = fs::read_to_string(vdf_path).ok()?;
+    parse_steam_library_folders_vdf(&vdf_content)
+        .into_iter()
+        .map(|lib_root| lib_root.join(POE2_STEAM_CLIENT_REL))
+        .find(|p| p.is_file())
+}
+
 /// Deterministic, filesystem-injectable version of [`discover_client_txt`] for offline testing.
 pub fn discover_client_txt_with(
     explicit: Option<&Path>,
@@ -89,12 +97,7 @@ pub fn discover_client_txt_with(
         let env_path = PathBuf::from(raw_env);
         return env_path.is_file().then_some(env_path);
     }
-    if let Ok(vdf_content) = fs::read_to_string(vdf_path)
-        && let Some(found) = parse_steam_library_folders_vdf(&vdf_content)
-            .into_iter()
-            .map(|lib_root| lib_root.join(POE2_STEAM_CLIENT_REL))
-            .find(|p| p.is_file())
-    {
+    if let Some(found) = find_client_txt_in_vdf(vdf_path) {
         return Some(found);
     }
     for drive in 'c'..='z' {
@@ -102,17 +105,13 @@ pub fn discover_client_txt_with(
         if !drive_root.is_dir() {
             continue;
         }
-        for rel_vdf in FALLBACK_STEAM_VDFS {
-            let cand_vdf = drive_root.join(rel_vdf);
-            if cand_vdf != vdf_path
-                && let Ok(vdf_content) = fs::read_to_string(&cand_vdf)
-                && let Some(found) = parse_steam_library_folders_vdf(&vdf_content)
-                    .into_iter()
-                    .map(|lib_root| lib_root.join(POE2_STEAM_CLIENT_REL))
-                    .find(|p| p.is_file())
-            {
-                return Some(found);
-            }
+        if let Some(found) = FALLBACK_STEAM_VDFS
+            .iter()
+            .map(|rel| drive_root.join(rel))
+            .filter(|cand| cand != vdf_path)
+            .find_map(|cand| find_client_txt_in_vdf(&cand))
+        {
+            return Some(found);
         }
         if let Some(found) = FALLBACK_DRIVE_PATHS
             .iter()

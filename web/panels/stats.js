@@ -386,12 +386,10 @@ export function mountStatsPanel(container) {
         ];
     const resistList = pass4?.resists?.length
       ? pass4.resists
-      : [
-          { damage_type: 'fire', resist: h.fire_res, cap: 75, overcap: Math.max(0, (h.fire_res || 0) - 75), capped: h.fire_res >= 75 },
-          { damage_type: 'cold', resist: h.cold_res, cap: 75, overcap: Math.max(0, (h.cold_res || 0) - 75), capped: h.cold_res >= 75 },
-          { damage_type: 'lightning', resist: h.lightning_res, cap: 75, overcap: Math.max(0, (h.lightning_res || 0) - 75), capped: h.lightning_res >= 75 },
-          { damage_type: 'chaos', resist: h.chaos_res, cap: 75, overcap: Math.max(0, (h.chaos_res || 0) - 75), capped: h.chaos_res >= 75 },
-        ];
+      : ['fire', 'cold', 'lightning', 'chaos'].map((dt) => {
+          const val = h[`${dt}_res`];
+          return { damage_type: dt, resist: val, cap: 75, overcap: Math.max(0, (val || 0) - 75), capped: val >= 75 };
+        });
 
     const engineUnverifiedBanner = audit?.engine_unverified
       ? `<div class="alert alert-bad"><strong>ENGINE UNVERIFIED:</strong> Core mechanics hit unparsed/unsupported PoB2 lines or engine limits. Do not rely on rankings for this build.</div>`

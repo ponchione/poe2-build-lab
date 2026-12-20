@@ -1,46 +1,20 @@
+local script_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local pob2_common = dofile(script_dir .. "pob2_common.lua")
+
 local M = {}
 
-local OBJECT_MT = { __jsontype = "object" }
-local ARRAY_MT = { __jsontype = "array" }
 local RAW_JSON_MT = {}
+local t_concat, m_huge = table.concat, math.huge
 
-local s_find, s_gsub, s_byte, s_format, t_concat, m_huge =
-	string.find, string.gsub, string.byte, string.format, table.concat, math.huge
-
-local JSON_ESCAPE_MAP = {
-	['"'] = '\\"',
-	['\\'] = '\\\\',
-	['\b'] = '\\b',
-	['\f'] = '\\f',
-	['\n'] = '\\n',
-	['\r'] = '\\r',
-	['\t'] = '\\t',
-}
-
-local function json_escape_char(c)
-	return JSON_ESCAPE_MAP[c] or s_format("\\u%04x", s_byte(c))
-end
-
-function M.json_object(t)
-	return setmetatable(t or {}, OBJECT_MT)
-end
-
-function M.json_array(t)
-	return setmetatable(t or {}, ARRAY_MT)
-end
+M.json_object = pob2_common.json_object
+M.json_array = pob2_common.json_array
+M.encode_json_string = pob2_common.encode_json_string
 
 function M.json_raw(s)
 	return setmetatable({ s }, RAW_JSON_MT)
 end
 
-function M.encode_json_string(s)
-	if not s_find(s, '[%z\1-\31"\\\127]') then return '"' .. s .. '"' end
-	return '"' .. s_gsub(s, '[%z\1-\31"\\\127]', json_escape_char) .. '"'
-end
-
-local JSON_KEY_COLON_CACHE = {}
-local JSON_COMMA_KEY_COLON_CACHE = {}
-local JSON_KEY_CACHE_SIZE = 0
+local JSON_KEY_COLON_CACHE, JSON_COMMA_KEY_COLON_CACHE, JSON_KEY_CACHE_SIZE = {}, {}, 0
 
 function M.get_json_key_colon(k, with_comma)
 	local cache = with_comma and JSON_COMMA_KEY_COLON_CACHE or JSON_KEY_COLON_CACHE
@@ -101,8 +75,7 @@ encode_json_value = function(v, buf, idx)
 	for k, val in pairs(v) do
 		local kt = type(k)
 		if (kt == "string" or kt == "number") and val ~= nil then
-			local ks = kt == "string" and k or tostring(k)
-			buf[idx + 1] = M.get_json_key_colon(ks, not first)
+			buf[idx + 1] = M.get_json_key_colon(kt == "string" and k or tostring(k), not first)
 			first = false
 			idx = encode_json_value(val, buf, idx + 1)
 		end
@@ -120,39 +93,28 @@ function M.fast_json_encode(val)
 	return out
 end
 
-local SCALAR_OUT_BUF = { "{" }
-local SCALAR_NF_BUF = { "{" }
+local SCALAR_OUT_BUF, SCALAR_NF_BUF = { "{" }, { "{" }
 
 local function encode_scalar_entry(k, v, out_buf, out_idx, nf_buf, nf_idx)
-	local vt = type(v)
+	local vt, encoded = type(v), nil
 	if vt == "number" then
-		if v ~= v then
+		local nf = (v ~= v and '"nan"') or (v >= m_huge and '"inf"') or (v <= -m_huge and '"-inf"') or nil
+		if nf then
 			nf_buf[nf_idx + 1] = M.get_json_key_colon(k, nf_idx > 1)
-			nf_buf[nf_idx + 2] = '"nan"'
+			nf_buf[nf_idx + 2] = nf
 			return out_idx, nf_idx + 2
-		elseif v >= m_huge then
-			nf_buf[nf_idx + 1] = M.get_json_key_colon(k, nf_idx > 1)
-			nf_buf[nf_idx + 2] = '"inf"'
-			return out_idx, nf_idx + 2
-		elseif v <= -m_huge then
-			nf_buf[nf_idx + 1] = M.get_json_key_colon(k, nf_idx > 1)
-			nf_buf[nf_idx + 2] = '"-inf"'
-			return out_idx, nf_idx + 2
-		else
-			out_buf[out_idx + 1] = M.get_json_key_colon(k, out_idx > 1)
-			out_buf[out_idx + 2] = tostring(v)
-			return out_idx + 2, nf_idx
 		end
+		encoded = tostring(v)
 	elseif vt == "boolean" then
-		out_buf[out_idx + 1] = M.get_json_key_colon(k, out_idx > 1)
-		out_buf[out_idx + 2] = v and "true" or "false"
-		return out_idx + 2, nf_idx
+		encoded = v and "true" or "false"
 	elseif vt == "string" then
-		out_buf[out_idx + 1] = M.get_json_key_colon(k, out_idx > 1)
-		out_buf[out_idx + 2] = M.encode_json_string(v)
-		return out_idx + 2, nf_idx
+		encoded = M.encode_json_string(v)
+	else
+		return out_idx, nf_idx
 	end
-	return out_idx, nf_idx
+	out_buf[out_idx + 1] = M.get_json_key_colon(k, out_idx > 1)
+	out_buf[out_idx + 2] = encoded
+	return out_idx + 2, nf_idx
 end
 
 function M.encode_scalar_map_pair(tbl, filter_keys)
@@ -163,13 +125,10 @@ function M.encode_scalar_map_pair(tbl, filter_keys)
 		for i = 1, #filter_keys do
 			local k = filter_keys[i]
 			local v = tbl[k]
-			if v == nil then
-				local prefix = prefixes[i]
-				if prefix and type(tbl[prefix]) == "table" then v = tbl[prefix][subs[i]] end
+			if v == nil and prefixes[i] and type(tbl[prefixes[i]]) == "table" then
+				v = tbl[prefixes[i]][subs[i]]
 			end
-			if v ~= nil then
-				out_idx, nf_idx = encode_scalar_entry(k, v, out_buf, out_idx, nf_buf, nf_idx)
-			end
+			if v ~= nil then out_idx, nf_idx = encode_scalar_entry(k, v, out_buf, out_idx, nf_buf, nf_idx) end
 		end
 	else
 		for k, v in pairs(tbl) do
@@ -178,8 +137,7 @@ function M.encode_scalar_map_pair(tbl, filter_keys)
 			end
 		end
 	end
-	out_buf[out_idx + 1] = "}"
-	nf_buf[nf_idx + 1] = "}"
+	out_buf[out_idx + 1], nf_buf[nf_idx + 1] = "}", "}"
 	return M.json_raw(t_concat(out_buf, "", 1, out_idx + 1)), M.json_raw(t_concat(nf_buf, "", 1, nf_idx + 1))
 end
 
@@ -193,14 +151,10 @@ function M.normalize_output_keys(raw_keys)
 			local idx = #out + 1
 			out[idx] = k
 			local prefix, sub = k:match("^(MainHand|OffHand)%.(.+)$")
-			if prefix then
-				prefixes[idx] = prefix
-				subs[idx] = sub
-			end
+			if prefix then prefixes[idx], subs[idx] = prefix, sub end
 		end
 	end
-	out.prefixes = prefixes
-	out.subs = subs
+	out.prefixes, out.subs = prefixes, subs
 	return out
 end
 

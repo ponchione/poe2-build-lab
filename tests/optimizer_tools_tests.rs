@@ -11,7 +11,7 @@ use poe2lab::optimizer::{
     load_anointable_notables, propose_anoints, rank_supports, run_sensitivity_report,
 };
 use poe2lab::tree::{
-    EngineTreeGrants, WeaponSetSplitOptions, enumerate_set0_leaf_branches,
+    EngineTreeGrants, WeaponSetSplitOptions, WeaponSetSplitResources, enumerate_set0_leaf_branches,
     optimize_weapon_set_split, validate_tree,
 };
 
@@ -43,7 +43,6 @@ fn anoint_db_loads_all_recipe_notables_and_excludes_non_notables() {
         );
     }
 
-    // Blighted anoint-only notable (Kaom's Blessing, 3663) must be present.
     let kaoms = anointables
         .iter()
         .find(|c| c.node_id == 3663)
@@ -51,7 +50,6 @@ fn anoint_db_loads_all_recipe_notables_and_excludes_non_notables() {
     assert!(kaoms.is_blighted);
     assert_eq!(kaoms.name, "Kaom's Blessing");
 
-    // Non-notables carrying recipes (Zarokh's Gift socket 11184, small passive 57617) must be excluded.
     assert!(
         anointables.iter().all(|c| c.node_id != 11184),
         "Zarokh's Gift (jewel socket) must not be proposed as an anointable notable"
@@ -61,7 +59,6 @@ fn anoint_db_loads_all_recipe_notables_and_excludes_non_notables() {
         "small passive 57617 must not be proposed as an anointable notable"
     );
 
-    // Full-coverage count matches §2.5 / poe2.db ground truth.
     let full_count = anointables
         .iter()
         .filter(|c| c.coverage_status == CoverageOverallStatus::Full)
@@ -125,16 +122,12 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
         .iter()
         .map(|s| s.gem_id.as_str())
         .collect();
-    // Elemental Focus and Considered Casting can support Fireball and are not yet socketed in group 1.
     assert!(fb_ids.contains("Metadata/Items/Gems/SupportGemElementalFocus"));
     assert!(fb_ids.contains("Metadata/Items/Gem/SupportGemConsideredCasting"));
-    // Already-socketed Controlled Destruction must be skipped.
     assert!(!fb_ids.contains("Metadata/Items/Gems/SupportGemControlledDestruction"));
-    // Melee/Bow/Curse-only supports must be rejected.
     assert!(!fb_ids.contains("Metadata/Items/Gems/SupportGemHeavySwing"));
     assert!(!fb_ids.contains("Metadata/Items/Gem/SupportGemAlignment"));
     assert!(!fb_ids.contains("Metadata/Items/Gem/SupportGemAbidingHex"));
-    // Conditional supports should be flagged via index.
     assert!(
         fb_scan
             .compatible
@@ -153,10 +146,8 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
         .collect();
     assert!(!cyc_ids.contains("Metadata/Items/Gems/SupportGemControlledDestruction"));
     assert!(!cyc_ids.contains("Metadata/Items/Gem/SupportGemConsideredCasting"));
-    assert!(!cyc_ids.contains("Metadata/Items/Gems/SupportGemHeavySwing")); // already socketed
+    assert!(!cyc_ids.contains("Metadata/Items/Gems/SupportGemHeavySwing"));
 
-    // H18 (Minion skills): Skeletal Sniper uses `minion_skill_types` (`Attack`, `Projectile`, ...)
-    // for Rapid Attacks I & Multishot I, while excluding `ignore_minion_types` supports like Close Combat I.
     let sniper_group = SkillGroup {
         role: "boss".to_string(),
         enabled: true,
@@ -208,8 +199,6 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
         Some(&minion_only_attack)
     ));
 
-    // H18 (Multi-active Meta groups): [Cast on Critical, Fireball] evaluates each active effect
-    // separately (and applies CoC's internal Triggered tag to Fireball, not MetaCastOnCritPlayer).
     let coc_fb_group = SkillGroup {
         role: "boss".to_string(),
         enabled: true,
@@ -261,7 +250,6 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
     );
     assert!(!coc_ids.contains("Metadata/Items/Gems/SupportGemHeavySwing"));
 
-    // H18 (`cannot_be_supported`): Abyssal Apparition yields zero compatible supports.
     let un_sup_group = SkillGroup {
         role: "clear_primary".to_string(),
         enabled: true,
@@ -284,7 +272,6 @@ fn support_type_expression_and_compatibility_match_pob2_rules() {
 
 #[test]
 fn anoint_item_text_utf8_and_tag_handling() {
-    // 1. Non-ASCII item lines spanning byte index 10 must never panic.
     let utf8_raw = "\
 Rarity: RARE
 aaaaaaaaaéxx Amulet
@@ -300,8 +287,6 @@ Implicits: 2
     assert!(updated_utf8.contains("{enchant}Allocates Stormcharged\n"));
     assert!(!updated_utf8.contains("Mórrigan"));
 
-    // 2. Replace PoB2 `{enchant}`, `{crafted}`, `{implicit}`, and clipboard `(enchant)`/`(implicit)`
-    //    in-place while preserving `Implicits: N`.
     for existing_line in [
         "{enchant}Allocates Stormcharged",
         "{crafted}Allocates Stormcharged",
@@ -324,7 +309,6 @@ Implicits: 2
         );
     }
 
-    // 3. Adding a new anoint when none exists increments `Implicits: N` and places `{enchant}` inside.
     let clean_raw = "\
 Rarity: RARE
 Dusk Pendant
@@ -339,7 +323,6 @@ Implicits: 1
         "Rarity: RARE\nDusk Pendant\nSolar Amulet\nImplicits: 2\n{enchant}Allocates Stormcharged\n+15 to Spirit\n+85 to maximum Life\n"
     );
 
-    // 4. Removing duplicate anoint lines decrements `Implicits: N` accurately.
     let dup_raw = "\
 Rarity: RARE
 Dusk Pendant
@@ -356,7 +339,6 @@ Allocates Dimensional Weakspot (enchant)
         "Rarity: RARE\nDusk Pendant\nSolar Amulet\nImplicits: 2\n{enchant}Allocates Raw Power\n+15 to Spirit\n+85 to maximum Life\n"
     );
 
-    // 5. Pure clipboard item without `Implicits:` header replaces `(enchant)` in-place cleanly.
     let clip_raw = "\
 Item Class: Amulets
 Rarity: RARE
@@ -441,9 +423,7 @@ fn weapon_set_split_respects_legality_pass5_swap_safety_and_is_deterministic() {
     let guardrails = common::shared_guardrails();
     let balanced = guardrails.get("balanced").expect("balanced profile");
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let raw_shadow = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
     let mut shadow = raw_shadow.clone();
@@ -462,13 +442,17 @@ fn weapon_set_split_respects_legality_pass5_swap_safety_and_is_deterministic() {
         ..Default::default()
     };
 
-    let blocked_rep = optimize_weapon_set_split(
-        &paths,
-        &mut sup,
+    let ws_res = WeaponSetSplitResources {
+        paths: &paths,
         graph,
+        db: None,
         keys,
         milestones,
         guardrails,
+    };
+    let blocked_rep = optimize_weapon_set_split(
+        &mut sup,
+        &ws_res,
         &raw_shadow,
         &WeaponSetSplitOptions {
             max_rounds: 1,
@@ -481,10 +465,8 @@ fn weapon_set_split_respects_legality_pass5_swap_safety_and_is_deterministic() {
         "weapon-set split must not accept moves when WS2 attribute floor is unmet"
     );
 
-    let report1 = optimize_weapon_set_split(
-        &paths, &mut sup, graph, keys, milestones, guardrails, &shadow, &opts,
-    )
-    .expect("weapon-set split run 1");
+    let report1 = optimize_weapon_set_split(&mut sup, &ws_res, &shadow, &opts)
+        .expect("weapon-set split run 1");
 
     assert!(report1.tier_c_verified);
     assert!(
@@ -555,10 +537,8 @@ fn weapon_set_split_respects_legality_pass5_swap_safety_and_is_deterministic() {
         );
     }
 
-    let report2 = optimize_weapon_set_split(
-        &paths, &mut sup, graph, keys, milestones, guardrails, &shadow, &opts,
-    )
-    .expect("weapon-set split run 2");
+    let report2 = optimize_weapon_set_split(&mut sup, &ws_res, &shadow, &opts)
+        .expect("weapon-set split run 2");
     assert_eq!(report1.spec.tree, report2.spec.tree);
     assert_eq!(report1.moves, report2.moves);
     assert_eq!(report1.final_ws_dps, report2.final_ws_dps);
@@ -581,12 +561,8 @@ fn weapon_set_split_respects_legality_pass5_swap_safety_and_is_deterministic() {
         + 1) as u8;
     tight.character.level = tight_level;
     let tight_rep = optimize_weapon_set_split(
-        &paths,
         &mut sup,
-        graph,
-        keys,
-        milestones,
-        guardrails,
+        &ws_res,
         &tight,
         &WeaponSetSplitOptions {
             strict_ws_pool: false,
@@ -650,10 +626,8 @@ fn weapon_set_split_respects_legality_pass5_swap_safety_and_is_deterministic() {
     for g in &mut single_ws.skills {
         g.sets = vec![1];
     }
-    let single_rep = optimize_weapon_set_split(
-        &paths, &mut sup, graph, keys, milestones, guardrails, &single_ws, &opts,
-    )
-    .expect("single-WS split");
+    let single_rep =
+        optimize_weapon_set_split(&mut sup, &ws_res, &single_ws, &opts).expect("single-WS split");
     assert!(!single_rep.applied);
     assert!(single_rep.moves.is_empty());
     assert_eq!(single_rep.spec.tree, single_ws.tree);
@@ -698,17 +672,19 @@ fn weapon_set_split_pages_past_starved_window_and_rolls_back_unrefilled_dual_spl
     let start_total = tight_leg.budget.total_points_used;
     assert_eq!(start_total, tight_leg.budget.total_points_cap);
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
-    let no_expand_rep = optimize_weapon_set_split(
-        &paths,
-        &mut sup,
+    let ws_res = WeaponSetSplitResources {
+        paths: &paths,
         graph,
+        db: None,
         keys,
         milestones,
         guardrails,
+    };
+    let no_expand_rep = optimize_weapon_set_split(
+        &mut sup,
+        &ws_res,
         &tight,
         &WeaponSetSplitOptions {
             allow_ws_expansion: false,
@@ -727,12 +703,8 @@ fn weapon_set_split_pages_past_starved_window_and_rolls_back_unrefilled_dual_spl
     );
 
     let unrefillable_rep = optimize_weapon_set_split(
-        &paths,
         &mut sup,
-        graph,
-        keys,
-        milestones,
-        guardrails,
+        &ws_res,
         &tight,
         &WeaponSetSplitOptions {
             allow_ws_expansion: true,
@@ -762,12 +734,8 @@ fn weapon_set_split_pages_past_starved_window_and_rolls_back_unrefilled_dual_spl
     );
 
     let paged_rep = optimize_weapon_set_split(
-        &paths,
         &mut sup,
-        graph,
-        keys,
-        milestones,
-        guardrails,
+        &ws_res,
         &tight,
         &WeaponSetSplitOptions {
             allow_ws_expansion: true,
@@ -800,9 +768,7 @@ fn anoint_proposer_ranks_unallocated_notables_with_valid_recipes_and_tier_c_pari
     let milestones = common::shared_milestones();
     let shadow = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let opts = AnointOptions {
         top_n: 10,
@@ -901,9 +867,7 @@ fn anoint_proposer_handles_utf8_enchant_and_clipboard_anoints_without_double_ano
     let milestones = common::shared_milestones();
     let shadow = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let subset_ids = vec![2344, 38535, 51184];
     let base_opts = AnointOptions {
@@ -1027,9 +991,7 @@ fn support_ranker_ranks_legal_supports_via_tier_b_with_resource_and_conditional_
     let milestones = common::shared_milestones();
     let shadow = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let fb_scan =
         compatible_supports_for_group(&db, &shadow.skills[0], None, true).expect("scan Fireball");
@@ -1285,9 +1247,7 @@ fn support_ranker_ranks_minion_skills_using_minion_outputs() {
     minion_spec.character.weapon_set = 1;
     minion_spec.character.main_socket_group = 1;
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let opts = SupportRankOptions {
         group_index: 1,
@@ -1347,9 +1307,7 @@ fn sensitivity_report_produces_reproducible_weights_with_clean_probe_parsing() {
     let shadow = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
     let duelist = common::load_fixture_spec("regress/duelist_maa_triset.toml");
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
     let opts = SensitivityOptions::default();
 
     let rep1 = run_sensitivity_report(&mut sup, keys, milestones, &shadow, &opts)
@@ -1497,9 +1455,7 @@ Mirrored
         ..Default::default()
     };
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let mut ing_spec = shadow.clone();
     ing_spec
@@ -1676,9 +1632,7 @@ Adds 4 to 8 Physical Damage
     )
     .expect("parse Act 1 Poisonburst Arrow test spec");
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let arrow_opts = SupportRankOptions {
         milestone: Some("act1".to_string()),

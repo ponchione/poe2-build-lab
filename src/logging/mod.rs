@@ -60,6 +60,17 @@ struct JsonFieldVisitor {
     fields: BTreeMap<String, serde_json::Value>,
 }
 
+impl JsonFieldVisitor {
+    fn record_text(&mut self, field: &Field, text: String) {
+        if field.name() == "message" {
+            self.message = Some(text);
+        } else {
+            self.fields
+                .insert(field.name().to_string(), serde_json::Value::String(text));
+        }
+    }
+}
+
 impl Visit for JsonFieldVisitor {
     fn record_i64(&mut self, field: &Field, value: i64) {
         self.fields.insert(field.name().to_string(), value.into());
@@ -81,14 +92,7 @@ impl Visit for JsonFieldVisitor {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_string());
-        } else {
-            self.fields.insert(
-                field.name().to_string(),
-                serde_json::Value::String(value.to_string()),
-            );
-        }
+        self.record_text(field, value.to_string());
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
@@ -99,15 +103,7 @@ impl Visit for JsonFieldVisitor {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        let rendered = format!("{value:?}");
-        if field.name() == "message" {
-            self.message = Some(rendered);
-        } else {
-            self.fields.insert(
-                field.name().to_string(),
-                serde_json::Value::String(rendered),
-            );
-        }
+        self.record_text(field, format!("{value:?}"));
     }
 }
 
@@ -138,8 +134,13 @@ pub fn init_logging(
 ) -> Arc<LogStore> {
     let log_file = resolve_default_log_path(workspace_root, explicit_log_file);
     let store = Arc::new(LogStore::new(command, log_file));
-    let file_filter = build_file_filter();
-    let stderr_filter = build_stderr_filter(command);
+    let file_filter = build_env_filter(&[LOG_FILTER_ENV, "RUST_LOG"], DEFAULT_FILE_FILTER);
+    let stderr_default = if matches!(command, "ui" | "watch" | "mcp") {
+        DEFAULT_DAEMON_STDERR_FILTER
+    } else {
+        DEFAULT_CLI_STDERR_FILTER
+    };
+    let stderr_filter = build_env_filter(&["RUST_LOG"], stderr_default);
 
     let registry = tracing_subscriber::registry()
         .with(JsonlRingLayer::new(Arc::clone(&store)).with_filter(file_filter))
@@ -164,10 +165,6 @@ pub fn is_subscriber_initialized() -> bool {
 
 pub fn global_store() -> Option<Arc<LogStore>> {
     GLOBAL_STORE.get().cloned()
-}
-
-pub fn active_log_file() -> Option<String> {
-    GLOBAL_STORE.get().and_then(|s| s.log_file_string())
 }
 
 fn install_panic_hook() {
@@ -196,8 +193,8 @@ fn install_panic_hook() {
     }));
 }
 
-fn build_file_filter() -> EnvFilter {
-    for key in [LOG_FILTER_ENV, "RUST_LOG"] {
+fn build_env_filter(env_keys: &[&str], fallback: &str) -> EnvFilter {
+    for key in env_keys {
         if let Ok(raw) = std::env::var(key)
             && !raw.trim().is_empty()
             && let Ok(filter) = EnvFilter::try_new(raw.trim())
@@ -205,22 +202,7 @@ fn build_file_filter() -> EnvFilter {
             return filter;
         }
     }
-    EnvFilter::new(DEFAULT_FILE_FILTER)
-}
-
-fn build_stderr_filter(command: &str) -> EnvFilter {
-    if let Ok(raw) = std::env::var("RUST_LOG")
-        && !raw.trim().is_empty()
-        && let Ok(filter) = EnvFilter::try_new(raw.trim())
-    {
-        return filter;
-    }
-    let spec = if matches!(command, "ui" | "watch" | "mcp") {
-        DEFAULT_DAEMON_STDERR_FILTER
-    } else {
-        DEFAULT_CLI_STDERR_FILTER
-    };
-    EnvFilter::new(spec)
+    EnvFilter::new(fallback)
 }
 
 fn normalize_opt_log_path(raw: &str) -> Option<PathBuf> {

@@ -14,11 +14,10 @@ use crate::tree::{
 
 use super::super::finalize::compare_objective_with_tiebreak;
 use super::super::greedy::{
-    self, ObjectiveMetrics, boss_scoring_spec, measure_clear_primary_none_dps_opt,
+    self, BossViewContext, ObjectiveMetrics, ObjectiveOutputs, boss_scoring_spec,
+    eval_loaded_boss_view,
 };
-use super::super::output_proj::{
-    objective_delta_opts, objective_eval_opts, validate_objective_keys,
-};
+use super::super::output_proj::{objective_delta_opts, validate_objective_keys};
 use super::{AscCandidate, apply_ascendancy_candidate_to_spec};
 
 pub(super) struct AscScoringContext<'a> {
@@ -328,17 +327,12 @@ fn score_batch_on_loaded_base<'a>(
         } else {
             None
         };
-        let res = &main_results[idx];
         let metrics = greedy::evaluate_outputs_objective_fast(
             boss_base,
             ctx.guardrail_profile,
             ctx.floors,
             ctx.keys,
-            greedy::ObjectiveOutputs {
-                outputs: &res.outputs,
-                non_finite: &res.non_finite_outputs,
-                minion_outputs: res.minion_outputs.as_ref(),
-            },
+            ObjectiveOutputs::from_delta(&main_results[idx]),
             greedy::ObjectiveFlags {
                 clear_primary_dps_none: clear_est,
                 has_claimed_mana_sustain: ctx.has_claimed_mana,
@@ -360,7 +354,14 @@ fn score_tier_c_individuals<'a>(
     best_cand: &mut Option<(&'a AscCandidate, ObjectiveMetrics)>,
 ) -> Result<usize> {
     let mut evaluated = 0usize;
-    let eval_opts = objective_eval_opts(false, true);
+    let boss_ctx = BossViewContext {
+        milestone_ctx: ctx.milestone_ctx,
+        profile: ctx.guardrail_profile,
+        floors: ctx.floors,
+        keys: ctx.keys,
+        has_claimed_mana: ctx.has_claimed_mana,
+        has_claimed_life,
+    };
     for cand in tier_c_cands {
         let mut trial = ctx.base_backbone_spec.clone();
         apply_ascendancy_candidate_to_spec(ctx.graph, ctx.asc_info, &mut trial, cand);
@@ -370,39 +371,7 @@ fn score_tier_c_individuals<'a>(
             continue;
         }
         evaluated += 1;
-        let primary_ws = boss_trial.character.weapon_set.clamp(1, 3);
-        let primary_group = primary_skill_group_for_ws(&boss_trial, primary_ws);
-        let eval_out = sup.eval_with_options(Some(primary_ws), Some(primary_group), &eval_opts)?;
-        let clear_none = if boss_trial.objective.clear_dps_floor > 0.0 {
-            measure_clear_primary_none_dps_opt(
-                sup,
-                &boss_trial,
-                ctx.milestone_ctx,
-                ctx.keys,
-                false,
-                Some(&eval_out),
-            )?
-            .map(|(n, _)| n)
-        } else {
-            None
-        };
-        let metrics = greedy::evaluate_outputs_objective_fast(
-            &boss_trial,
-            ctx.guardrail_profile,
-            ctx.floors,
-            ctx.keys,
-            greedy::ObjectiveOutputs {
-                outputs: &eval_out.outputs,
-                non_finite: &eval_out.non_finite_outputs,
-                minion_outputs: eval_out.minion_outputs.as_ref(),
-            },
-            greedy::ObjectiveFlags {
-                clear_primary_dps_none: clear_none,
-                has_claimed_mana_sustain: ctx.has_claimed_mana,
-                has_claimed_life_sustain: has_claimed_life,
-                keys_validated: true,
-            },
-        )?;
+        let metrics = eval_loaded_boss_view(sup, &boss_trial, &boss_ctx)?.0;
         update_best_asc_candidate(best_cand, cand, metrics);
     }
     Ok(evaluated)

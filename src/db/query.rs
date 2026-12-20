@@ -138,6 +138,51 @@ const STATLESS_MASTERY_PASSIVE_SQL: &str = "(e.kind = 'passive' AND (e.flags & 8
 
 const ENTITY_RANK_BOOST_SQL: &str = "CASE e.rank_tier WHEN 0 THEN 6.0 WHEN 1 THEN 2.0 ELSE 0.0 END";
 
+fn push_kind_scope_filter(
+    sql: &mut String,
+    bind: &mut Vec<rusqlite::types::Value>,
+    table_prefix: &str,
+    kind: Option<&str>,
+    scope: Option<&str>,
+) {
+    if let Some(k) = kind {
+        sql.push_str(&format!(" AND {table_prefix}kind = ?{}", bind.len() + 1));
+        bind.push(rusqlite::types::Value::Text(k.to_string()));
+    }
+    if let Some(sc) = scope {
+        sql.push_str(&format!(
+            " AND LOWER({table_prefix}scope) = LOWER(?{})",
+            bind.len() + 1
+        ));
+        bind.push(rusqlite::types::Value::Text(sc.to_string()));
+    }
+}
+
+fn resolve_ascendancy_class(obj: &JsonMap<String, JsonValue>) -> Option<&str> {
+    json_str(obj, "ascendancy_class")
+        .or_else(|| json_str(obj, "ascendancyId").and_then(|_| json_str(obj, "scope_class")))
+}
+
+fn push_pending_hit(
+    raw: (String, String, String, String, String),
+    score: f64,
+    act_filter: Option<&ActFilter>,
+    base_levels: Option<&HashMap<String, u8>>,
+    seen: &mut BTreeSet<(String, String, String)>,
+    pending_hits: &mut Vec<(String, String, String, String, f64, JsonValue)>,
+) -> Result<()> {
+    let (ekind, eid, ename, escope, json_str) = raw;
+    let json_val: JsonValue = serde_json::from_str(&json_str)
+        .with_context(|| format!("invalid JSON payload for {ekind}:{eid}:{escope}"))?;
+    if act_filter.is_some_and(|af| !af.allows_entity(&ekind, &json_val, base_levels)) {
+        return Ok(());
+    }
+    if seen.insert((ekind.clone(), eid.clone(), escope.clone())) {
+        pending_hits.push((ekind, eid, ename, escope, score, json_val));
+    }
+    Ok(())
+}
+
 fn query_mentions_mastery(text: &str) -> bool {
     text.to_ascii_lowercase().contains("mastery")
 }
@@ -196,14 +241,7 @@ impl IndexDb {
             );
             let mut bind: Vec<rusqlite::types::Value> =
                 vec![rusqlite::types::Value::Text(query_trimmed.to_string())];
-            if let Some(ref k) = kind {
-                sql.push_str(&format!(" AND kind = ?{}", bind.len() + 1));
-                bind.push(rusqlite::types::Value::Text(k.clone()));
-            }
-            if let Some(ref sc) = scope {
-                sql.push_str(&format!(" AND LOWER(scope) = LOWER(?{})", bind.len() + 1));
-                bind.push(rusqlite::types::Value::Text(sc.clone()));
-            }
+            push_kind_scope_filter(&mut sql, &mut bind, "", kind.as_deref(), scope.as_deref());
             let exact_limit = if act_filter.is_some() {
                 opts.limit.saturating_mul(4).max(40)
             } else {
@@ -216,31 +254,19 @@ impl IndexDb {
             bind.push(rusqlite::types::Value::Integer(exact_limit as i64));
 
             let mut stmt = self.connection().prepare_cached(&sql)?;
-            let rows = stmt.query_map(params_from_iter(bind), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?;
-
+            let rows = stmt.query_map(params_from_iter(bind), super::read_raw_entity_row)?;
             for row in rows {
                 if pending_hits.len() >= opts.limit {
                     break;
                 }
-                let (ekind, eid, ename, escope, json_str) = row?;
-                let json_val: JsonValue = serde_json::from_str(&json_str)
-                    .with_context(|| format!("invalid JSON payload for {ekind}:{eid}:{escope}"))?;
-                if act_filter
-                    .is_some_and(|af| !af.allows_entity(&ekind, &json_val, base_levels.as_ref()))
-                {
-                    continue;
-                }
-                if seen.insert((ekind.clone(), eid.clone(), escope.clone())) {
-                    pending_hits.push((ekind, eid, ename, escope, 1000.0, json_val));
-                }
+                push_pending_hit(
+                    row?,
+                    1000.0,
+                    act_filter,
+                    base_levels.as_ref(),
+                    &mut seen,
+                    &mut pending_hits,
+                )?;
             }
         }
 
@@ -266,17 +292,13 @@ impl IndexDb {
             );
             let mut bind: Vec<rusqlite::types::Value> =
                 vec![rusqlite::types::Value::Text(fts_expr.clone())];
-            if let Some(ref k) = kind {
-                sql.push_str(&format!(" AND search_fts.kind = ?{}", bind.len() + 1));
-                bind.push(rusqlite::types::Value::Text(k.clone()));
-            }
-            if let Some(ref sc) = scope {
-                sql.push_str(&format!(
-                    " AND LOWER(search_fts.scope) = LOWER(?{})",
-                    bind.len() + 1
-                ));
-                bind.push(rusqlite::types::Value::Text(sc.clone()));
-            }
+            push_kind_scope_filter(
+                &mut sql,
+                &mut bind,
+                "search_fts.",
+                kind.as_deref(),
+                scope.as_deref(),
+            );
             if !mentions_mastery {
                 sql.push_str(" AND NOT ");
                 sql.push_str(STATLESS_MASTERY_PASSIVE_SQL);
@@ -302,31 +324,22 @@ impl IndexDb {
 
             let mut stmt = self.connection().prepare_cached(&sql)?;
             let rows = stmt.query_map(params_from_iter(bind), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, f64>(5)?,
-                ))
+                let raw = super::read_raw_entity_row(r)?;
+                Ok((raw, r.get::<_, f64>(5)?))
             })?;
-
             for row in rows {
                 if pending_hits.len() >= opts.limit {
                     break;
                 }
-                let (ekind, eid, ename, escope, json_str, score) = row?;
-                let json_val: JsonValue = serde_json::from_str(&json_str)
-                    .with_context(|| format!("invalid JSON payload for {ekind}:{eid}:{escope}"))?;
-                if act_filter
-                    .is_some_and(|af| !af.allows_entity(&ekind, &json_val, base_levels.as_ref()))
-                {
-                    continue;
-                }
-                if seen.insert((ekind.clone(), eid.clone(), escope.clone())) {
-                    pending_hits.push((ekind, eid, ename, escope, score, json_val));
-                }
+                let (raw, score) = row?;
+                push_pending_hit(
+                    raw,
+                    score,
+                    act_filter,
+                    base_levels.as_ref(),
+                    &mut seen,
+                    &mut pending_hits,
+                )?;
             }
         }
 
@@ -392,15 +405,7 @@ impl IndexDb {
             }
             sql.push_str(" ORDER BY rowid");
             let mut stmt = self.connection().prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(bind), |r| {
-                Ok(CoverageRow {
-                    kind: r.get(0)?,
-                    id: r.get(1)?,
-                    scope: r.get(2)?,
-                    line: r.get(3)?,
-                    status: r.get(4)?,
-                })
-            })?;
+            let rows = stmt.query_map(params_from_iter(bind), super::map_coverage_row)?;
             for row in rows {
                 let cov = row?;
                 let key = (cov.kind.clone(), cov.id.clone(), cov.scope.clone());
@@ -443,32 +448,14 @@ impl IndexDb {
             sql.push(')');
 
             let mut stmt = self.connection().prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(bind), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?;
+            let rows = stmt.query_map(params_from_iter(bind), super::read_raw_entity_row)?;
             for row in rows {
-                let (kind, id, name, scope, json_str) = row?;
-                let Ok(nid) = id.parse::<u32>() else {
+                let raw = row?;
+                let Ok(nid) = raw.1.parse::<u32>() else {
                     continue;
                 };
-                let json: JsonValue = serde_json::from_str(&json_str)
-                    .with_context(|| format!("invalid JSON payload for {kind}:{id}:{scope}"))?;
-                out.insert(
-                    (nid, scope.clone()),
-                    EntityRow {
-                        kind,
-                        id,
-                        name,
-                        scope,
-                        json,
-                    },
-                );
+                let entity = super::decode_entity_row(raw)?;
+                out.insert((nid, entity.scope.clone()), entity);
             }
         }
         Ok(out)
@@ -635,16 +622,7 @@ impl IndexDb {
 
         let unlock_constraint = self.extract_unlock_constraint(eff_obj)?;
 
-        let anoint_recipe = eff_obj
-            .get("recipe")
-            .and_then(JsonValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(JsonValue::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let anoint_recipe = json_str_vec(eff_obj, "recipe");
 
         let variants = self.extract_variants(&id_str, eff_obj)?;
 
@@ -674,16 +652,7 @@ impl IndexDb {
         let flags = extract_node_flags(eff_obj);
         let passive_kind = classify_passive_kind(eff_obj).to_string();
         let stats = extract_passive_clean_stats(eff_obj);
-        let raw_stats = eff_obj
-            .get("stats")
-            .and_then(JsonValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(JsonValue::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let raw_stats = json_str_vec(eff_obj, "stats");
 
         let ggg_id = json_str(eff_obj, "id")
             .or_else(|| json_str(base_obj, "id"))
@@ -703,15 +672,7 @@ impl IndexDb {
             available_overrides,
             ascendancy_id: json_str(eff_obj, "ascendancyId").map(ToString::to_string),
             ascendancy_name: json_str(eff_obj, "ascendancy_name").map(ToString::to_string),
-            ascendancy_class: json_str(eff_obj, "ascendancy_class")
-                .or_else(|| {
-                    if json_str(eff_obj, "ascendancyId").is_some() {
-                        json_str(eff_obj, "scope_class")
-                    } else {
-                        None
-                    }
-                })
-                .map(ToString::to_string),
+            ascendancy_class: resolve_ascendancy_class(eff_obj).map(ToString::to_string),
             flags,
             stats,
             raw_stats,
@@ -762,26 +723,8 @@ impl IndexDb {
              WHERE kind = 'passive' AND name = ?1 COLLATE NOCASE",
         )?;
         let mut raw_matches: Vec<EntityRow> = stmt
-            .query_map(params![name_query], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?
-            .map(|res| {
-                let (kind, id, name, scope, json_str) = res?;
-                let json: JsonValue = serde_json::from_str(&json_str)?;
-                Ok(EntityRow {
-                    kind,
-                    id,
-                    name,
-                    scope,
-                    json,
-                })
-            })
+            .query_map(params![name_query], super::read_raw_entity_row)?
+            .map(|res| super::decode_entity_row(res?))
             .collect::<Result<Vec<_>>>()?;
 
         if raw_matches.is_empty() {
@@ -789,26 +732,11 @@ impl IndexDb {
             let mut scan = self.connection().prepare_cached(
                 "SELECT kind, id, name, scope, json FROM entities WHERE kind = 'passive'",
             )?;
-            let rows = scan.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?;
+            let rows = scan.query_map([], super::read_raw_entity_row)?;
             for row in rows {
-                let (kind, id, name, scope, json_str) = row?;
-                if fold_diacritics_lower(&name) == folded {
-                    let json: JsonValue = serde_json::from_str(&json_str)?;
-                    raw_matches.push(EntityRow {
-                        kind,
-                        id,
-                        name,
-                        scope,
-                        json,
-                    });
+                let raw = row?;
+                if fold_diacritics_lower(&raw.2) == folded {
+                    raw_matches.push(super::decode_entity_row(raw)?);
                 }
             }
         }
@@ -906,45 +834,37 @@ impl IndexDb {
                 }
             }
         } else {
-            let mut base_matches: Vec<(u32, EntityRow)> = Vec::new();
-            let mut override_matches: Vec<(u32, EntityRow)> = Vec::new();
+            let mut base_matches = Vec::new();
+            let mut override_matches = Vec::new();
             for row in raw_matches {
-                let Ok(nid) = row.id.parse::<u32>() else {
-                    continue;
-                };
-                if row.scope.is_empty() {
-                    base_matches.push((nid, row));
-                } else {
-                    override_matches.push((nid, row));
+                if let Ok(nid) = row.id.parse::<u32>() {
+                    if row.scope.is_empty() {
+                        base_matches.push((nid, row));
+                    } else {
+                        override_matches.push((nid, row));
+                    }
                 }
             }
-
-            if !base_matches.is_empty() {
-                base_matches.sort_by(|a, b| {
-                    passive_priority(&a.1.json)
-                        .cmp(&passive_priority(&b.1.json))
-                        .then_with(|| a.0.cmp(&b.0))
-                });
-                let (nid, row) = base_matches.remove(0);
-                let others = base_matches
-                    .into_iter()
-                    .map(|(onid, orow)| entity_to_match_ref(onid, orow))
-                    .collect();
-                return Ok((nid, row.clone(), row, others));
-            }
-
-            if !override_matches.is_empty() {
-                override_matches.sort_by(|a, b| {
+            let (mut chosen, is_override) = if !base_matches.is_empty() {
+                (base_matches, false)
+            } else {
+                (override_matches, true)
+            };
+            if !chosen.is_empty() {
+                chosen.sort_by(|a, b| {
                     passive_priority(&a.1.json)
                         .cmp(&passive_priority(&b.1.json))
                         .then_with(|| a.1.scope.cmp(&b.1.scope))
                         .then_with(|| a.0.cmp(&b.0))
                 });
-                let (nid, eff) = override_matches.remove(0);
-                let base = self
-                    .get_entity("passive", &eff.id, "")?
-                    .unwrap_or_else(|| eff.clone());
-                let others = override_matches
+                let (nid, eff) = chosen.remove(0);
+                let base = if is_override {
+                    self.get_entity("passive", &eff.id, "")?
+                        .unwrap_or_else(|| eff.clone())
+                } else {
+                    eff.clone()
+                };
+                let others = chosen
                     .into_iter()
                     .map(|(onid, orow)| entity_to_match_ref(onid, orow))
                     .collect();
@@ -1127,15 +1047,7 @@ impl IndexDb {
                  WHERE kind = 'passive' AND id = ?1 AND scope >= 'variant:' AND scope < 'variant;' \
                  ORDER BY rowid",
             )?;
-            let rows = stmt.query_map(params![id_str], |r| {
-                Ok(CoverageRow {
-                    kind: r.get(0)?,
-                    id: r.get(1)?,
-                    scope: r.get(2)?,
-                    line: r.get(3)?,
-                    status: r.get(4)?,
-                })
-            })?;
+            let rows = stmt.query_map(params![id_str], super::map_coverage_row)?;
             for row in rows {
                 let cov = row?;
                 cov_by_scope.entry(cov.scope.clone()).or_default().push(cov);
@@ -1340,15 +1252,7 @@ fn passive_class_compat_rank(
 ) -> u8 {
     let obj = effective.json.as_object();
     let node_asc = obj.and_then(|o| json_str(o, "ascendancyId"));
-    let node_asc_cls = obj.and_then(|o| {
-        json_str(o, "ascendancy_class").or_else(|| {
-            if json_str(o, "ascendancyId").is_some() {
-                json_str(o, "scope_class")
-            } else {
-                None
-            }
-        })
-    });
+    let node_asc_cls = obj.and_then(resolve_ascendancy_class);
 
     if let Some(req_asc) = class_scope.ascendancy_id.as_deref() {
         if effective.scope.eq_ignore_ascii_case(req_asc)

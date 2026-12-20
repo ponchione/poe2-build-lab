@@ -46,9 +46,7 @@ Requires: Level 10
 ";
 
     let (helm_rep, body_rep, weak_rep) = {
-        let mut sup = common::shared_supervisor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sup = common::lock_supervisor();
         let helm_rep = evaluate_item_with_supervisor(
             &paths,
             &mut sup,
@@ -92,7 +90,6 @@ Requires: Level 10
         LootEvalVerdict::Downgrade
     );
 
-    // 4. Synthetic trade-off ring (+cast speed, loses life/resists) or unmodified copy -> Sidegrade
     let mut trade_rep = helm_rep.clone();
     trade_rep.weapon_sets[0].dps.full_dps.delta = 500.0;
     trade_rep.weapon_sets[0].dps.full_dps.pct = Some(5.0);
@@ -103,7 +100,6 @@ Requires: Level 10
         LootEvalVerdict::Sidegrade
     );
 
-    // 5. Attribute deficit triggers Warning even if DPS increased
     let mut attr_fail_rep = helm_rep.clone();
     attr_fail_rep.weapon_sets[0]
         .attributes
@@ -116,7 +112,6 @@ Requires: Level 10
         LootEvalVerdict::Warning
     );
 
-    // 6. Spirit deficit triggers Warning
     let mut spirit_fail_rep = helm_rep;
     spirit_fail_rep.weapon_sets[0].spirit.spirit_deficit_after = true;
     assert_eq!(
@@ -170,13 +165,11 @@ Requires: Level 10
 ";
 
     fs::write(drop_dir.join("01_helmet_upgrade.txt"), &helm).unwrap();
-    // Exact duplicate (with CRLF) must be deduplicated cleanly.
     fs::write(
         drop_dir.join("02_helmet_duplicate.txt"),
         helm.replace('\n', "\r\n"),
     )
     .unwrap();
-    // Non-item text must be skipped without error.
     fs::write(
         drop_dir.join("03_random_notes.txt"),
         "Not an item\njust player notes",
@@ -185,7 +178,6 @@ Requires: Level 10
     fs::write(drop_dir.join("04_body_unparsed.txt"), &body).unwrap();
     fs::write(drop_dir.join("05_helmet_downgrade.txt"), downgrade_helm).unwrap();
 
-    // 1. Direct library `run_watch_dir`
     let report = run_watch_dir(
         &paths,
         &drop_dir,
@@ -222,7 +214,6 @@ Requires: Level 10
     assert_eq!(loaded[1].verdict, LootEvalVerdict::Warning);
     assert_eq!(loaded[2].verdict, LootEvalVerdict::Downgrade);
 
-    // 2. Verify `run_watch_once` with non-item vs valid item + `append_loot_eval`
     let skipped = run_watch_once(
         &paths,
         &WatchOptions::default(),
@@ -248,7 +239,6 @@ Requires: Level 10
     assert_eq!(once_rec.verdict, LootEvalVerdict::Upgrade);
     assert_eq!(load_loot_evals(&paths, "shadow-watch").unwrap().len(), 4);
 
-    // 3. Direct `append_loot_eval` round-trip
     let mut manual_rec: LootEvalRecord = once_rec.clone();
     manual_rec.id = "loot-manual".to_string();
     let log_path = append_loot_eval(&paths, "shadow-watch", &manual_rec).expect("append_loot_eval");
@@ -260,7 +250,6 @@ Requires: Level 10
     );
     assert_eq!(load_loot_evals(&paths, "shadow-watch").unwrap().len(), 5);
 
-    // 4. CLI `poe2lab watch --char shadow-watch --from-dir <dir> --json`
     let out = common::poe2lab_cmd()
         .args([
             "--root",
@@ -965,14 +954,8 @@ fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
     assert!(validate_png_bytes(b"not a png").is_err());
     assert!(validate_png_bytes(b"\x89PNG\r\n\x1a\ntruncated").is_err());
 
-    let mut minimal_png = Vec::new();
-    minimal_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    minimal_png.extend_from_slice(&[
-        0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77,
-        0x53, 0xDE,
-    ]);
-    minimal_png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
-    assert!(validate_png_bytes(&minimal_png).is_ok());
+    let minimal_png = common::MINIMAL_PNG;
+    assert!(validate_png_bytes(minimal_png).is_ok());
 
     let (_tmp, paths) = common::create_temp_workspace();
     create_character(
@@ -994,7 +977,7 @@ fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
 
     let shots_dir = paths.root.join("fake_poe2_screenshots");
     fs::create_dir_all(&shots_dir).expect("mkdir shots_dir");
-    fs::write(shots_dir.join("screenshot-0001.png"), &minimal_png).expect("pre-existing shot");
+    fs::write(shots_dir.join("screenshot-0001.png"), minimal_png).expect("pre-existing shot");
 
     let mut watcher = DeathScreenshotWatcher::new();
     watcher.arm(
@@ -1019,7 +1002,7 @@ fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
             .is_none()
     );
 
-    fs::write(shots_dir.join("screenshot-0003.png"), &minimal_png).expect("new f8 screenshot");
+    fs::write(shots_dir.join("screenshot-0003.png"), minimal_png).expect("new f8 screenshot");
     let captured = watcher
         .poll_capture(&paths)
         .expect("poll capture")

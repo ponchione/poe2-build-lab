@@ -179,22 +179,11 @@ pub(super) fn verify_and_accept_round_candidate(
         }
 
         worker_dirty = true;
-        let tier_c_res = evaluate_tier_c_weapon_sets(
-            sup,
-            env.graph,
-            env.keys,
-            env.profile,
-            env.floors,
-            env.db,
-            &applied.trial_spec,
-            env.milestone_ctx,
-            env.active_sets,
-        );
         let Ok(TierCWeaponSetEval {
             snapshots: new_snaps,
             pass5: new_pass5,
             pass4_passed: new_pass4_passed,
-        }) = tier_c_res
+        }) = evaluate_tier_c_weapon_sets(sup, env, &applied.trial_spec)
         else {
             if let Some(ek) = expand_key {
                 tried_tier_c_expand_rejects.push(ek);
@@ -202,19 +191,16 @@ pub(super) fn verify_and_accept_round_candidate(
             continue;
         };
 
-        let swap_check = check_pass5_snapshots(
+        let swap_ok = check_pass5_snapshots(
             &new_snaps,
             &state.snapshots,
-            env.has_claimed_mana_sustain,
-            env.has_claimed_life_sustain,
+            env,
             applied.trial_spec.tree.nodes.contains(&45918),
-            env.profile,
-            env.floors,
         );
         let pass4_regressed = env.active_sets.iter().any(|ws| {
             state.pass4_passed.get(ws) == Some(&true) && new_pass4_passed.get(ws) == Some(&false)
         });
-        if !swap_check.safe || (state.pass5.passed && !new_pass5.passed) || pass4_regressed {
+        if !swap_ok || (state.pass5.passed && !new_pass5.passed) || pass4_regressed {
             if let Some(ek) = expand_key {
                 tried_tier_c_expand_rejects.push(ek);
             }

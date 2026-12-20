@@ -143,9 +143,8 @@ pub(crate) mod u32_map_opt_serde {
 /// so both TOML and JSON round-trip `MinionSkillIndexLookup` tables cleanly.
 pub(crate) mod nested_u32_map_serde {
     use std::collections::BTreeMap;
-    use std::fmt;
 
-    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde::de::Deserializer;
     use serde::ser::{SerializeMap, Serializer};
     use serde::{Deserialize, Serialize};
 
@@ -181,27 +180,9 @@ pub(crate) mod nested_u32_map_serde {
     where
         D: Deserializer<'de>,
     {
-        struct OuterVisitor;
-
-        impl<'de> Visitor<'de> for OuterVisitor {
-            type Value = BTreeMap<String, BTreeMap<u32, u32>>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a map of grantedEffect names to u32->u32 maps")
-            }
-
-            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut out = BTreeMap::new();
-                while let Some((k, v)) = access.next_entry::<String, InnerMap>()? {
-                    out.insert(k, v.0);
-                }
-                Ok(out)
-            }
-        }
-
-        deserializer.deserialize_map(OuterVisitor)
+        Ok(BTreeMap::<String, InnerMap>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(k, v)| (k, v.0))
+            .collect())
     }
 }

@@ -7,21 +7,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
 use crate::character::{
-    CharacterProfile, current_utc_iso8601, get_active_character, load_character, save_character,
-    write_live_spec_atomic,
+    CharacterProfile, get_active_character, load_character, save_character, write_live_spec_atomic,
 };
+use crate::config::utc_now_iso8601;
 use crate::copilot::{QuestTrackerView, QuestZoneAlert};
 
-use super::api::{ApiError, AppState, resolve_live_spec};
+use super::api::{ApiError, AppState, resolve_live_spec, run_blocking_json};
 use super::companion_hud::build_quest_zone_hud_toast;
 
 /// Request payload for `POST /api/characters/{slug}/quests`.
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct UpdateCharacterQuestRequest {
     pub quest_id: String,
-    #[serde(default)]
     pub claimed: Option<bool>,
-    #[serde(default)]
     pub option: Option<String>,
 }
 
@@ -39,13 +38,10 @@ pub async fn post_character_quests(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<UpdateCharacterQuestRequest>,
 ) -> Result<Json<UpdateCharacterQuestResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || {
-        update_character_quest_sync(&state_cloned, &slug, body)
+    run_blocking_json("quest update", move || {
+        update_character_quest_sync(&state, &slug, body)
     })
     .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("quest update task failed: {e}")))??;
-    Ok(Json(resp))
 }
 
 fn update_character_quest_sync(
@@ -95,7 +91,7 @@ fn update_character_quest_sync(
     let mut updated_live_toml = false;
     {
         let _guard = state.builds_gate.begin_internal_write();
-        profile.updated_at = current_utc_iso8601();
+        profile.updated_at = utc_now_iso8601();
         save_character(&state.paths, &profile)?;
 
         let mut live_spec =
@@ -160,6 +156,14 @@ fn refresh_active_quest_zone_after_update(
         .broadcast_json("companion_state", &state.companion.status_snapshot());
 }
 
+fn emit_quest_zone_alert(state: &AppState, alert: QuestZoneAlert) {
+    state.companion.set_active_quest_zone(Some(alert.clone()));
+    state
+        .companion
+        .dispatch_hud_toast(build_quest_zone_hud_toast(&alert));
+    state.companion.broadcast_json("quest_zone", &alert);
+}
+
 /// Emit SSE `quest_zone` alert if entering `area_id` has unclaimed permanent quest rewards.
 pub fn emit_quest_zone_alert_for_area(
     state: &AppState,
@@ -190,19 +194,17 @@ pub fn emit_quest_zone_alert_for_area(
         state.companion.set_active_quest_zone(None);
         return;
     }
-    let alert = QuestZoneAlert {
-        slug: active_slug,
-        area_id: area_id.to_string(),
-        area_name: area_name.to_string(),
-        act: act.unwrap_or_else(|| unclaimed[0].entry.act),
-        rewards: unclaimed,
-        dialogue_hint: None,
-    };
-    state.companion.set_active_quest_zone(Some(alert.clone()));
-    state
-        .companion
-        .dispatch_hud_toast(build_quest_zone_hud_toast(&alert));
-    state.companion.broadcast_json("quest_zone", &alert);
+    emit_quest_zone_alert(
+        state,
+        QuestZoneAlert {
+            slug: active_slug,
+            area_id: area_id.to_string(),
+            area_name: area_name.to_string(),
+            act: act.unwrap_or_else(|| unclaimed[0].entry.act),
+            rewards: unclaimed,
+            dialogue_hint: None,
+        },
+    );
 }
 
 /// Passively surface a spoken boss/NPC dialogue hint when in an unclaimed reward zone.
@@ -234,17 +236,15 @@ pub fn handle_npc_dialogue_for_quests(state: &AppState, speaker: &str) {
     if unclaimed.is_empty() {
         return;
     }
-    let alert = QuestZoneAlert {
-        slug: active_slug,
-        area_id: zone.area_id.clone(),
-        area_name: zone.area_name.unwrap_or(zone.area_id),
-        act: zone.act.unwrap_or_else(|| unclaimed[0].entry.act),
-        rewards: unclaimed,
-        dialogue_hint: Some(hint),
-    };
-    state.companion.set_active_quest_zone(Some(alert.clone()));
-    state
-        .companion
-        .dispatch_hud_toast(build_quest_zone_hud_toast(&alert));
-    state.companion.broadcast_json("quest_zone", &alert);
+    emit_quest_zone_alert(
+        state,
+        QuestZoneAlert {
+            slug: active_slug,
+            area_id: zone.area_id.clone(),
+            area_name: zone.area_name.unwrap_or(zone.area_id),
+            act: zone.act.unwrap_or_else(|| unclaimed[0].entry.act),
+            rewards: unclaimed,
+            dialogue_hint: Some(hint),
+        },
+    );
 }

@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::Args;
 
+use super::{BuildTargetArgs, WorkerTimeoutArgs, emit, short_rev};
 use crate::character::resolve_live_spec_target;
 use crate::config::WorkspacePaths;
 use crate::copilot::{
@@ -18,14 +18,8 @@ use crate::pob::PobSupervisor;
 
 #[derive(Debug, Args)]
 pub struct ItemEvalArgs {
-    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
-    #[arg(long)]
-    pub build: Option<String>,
-
-    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
-    #[arg(long = "char")]
-    pub char_slug: Option<String>,
+    #[command(flatten)]
+    pub target: BuildTargetArgs,
 
     /// Path to a file containing raw PoE 2 / PoB2 item text (or `-` for stdin).
     /// When omitted without `--clipboard`, reads item text from stdin.
@@ -44,25 +38,14 @@ pub struct ItemEvalArgs {
     #[arg(long)]
     pub milestone: Option<String>,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 30)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 #[derive(Debug, Args)]
 pub struct DeathLogArgs {
-    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
-    #[arg(long)]
-    pub build: Option<String>,
-
-    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
-    #[arg(long = "char")]
-    pub char_slug: Option<String>,
+    #[command(flatten)]
+    pub target: BuildTargetArgs,
 
     /// Fatal damage type (physical, fire, cold, lightning, chaos, elemental, bleed, poison, ignite, freeze, stun, mixed, unknown)
     #[arg(long)]
@@ -108,13 +91,8 @@ pub struct DeathLogArgs {
     #[arg(long)]
     pub no_eval: bool,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 30)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 pub fn run_item_eval(
@@ -122,9 +100,12 @@ pub fn run_item_eval(
     args: ItemEvalArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_live_spec_target(paths, args.build.as_deref(), args.char_slug.as_deref())?;
-    let boot_timeout = Duration::from_secs(args.boot_timeout_secs);
-    let request_timeout = Duration::from_secs(args.request_timeout_secs);
+    let target = resolve_live_spec_target(
+        paths,
+        args.target.build.as_deref(),
+        args.target.char_slug.as_deref(),
+    )?;
+    let (boot_timeout, request_timeout) = args.timeouts.durations();
     let opts = ItemEvalOptions {
         slot: args.slot,
         milestone: args.milestone.or(target.default_milestone),
@@ -180,12 +161,7 @@ pub fn run_item_eval(
         flag_level_requirement(&mut report, profile.current_level);
     }
 
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_item_eval_pretty(&report);
-    }
-
+    emit(&report, json_output, print_item_eval_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -194,7 +170,12 @@ pub fn run_death_log(
     args: DeathLogArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_live_spec_target(paths, args.build.as_deref(), args.char_slug.as_deref())?;
+    let target = resolve_live_spec_target(
+        paths,
+        args.target.build.as_deref(),
+        args.target.char_slug.as_deref(),
+    )?;
+    let (boot_timeout, request_timeout) = args.timeouts.durations();
     let damage_type = DeathDamageType::from_str(&args.damage_type)?;
     let kind = DeathDamageKind::from_str(&args.kind)?;
 
@@ -213,19 +194,8 @@ pub fn run_death_log(
         no_eval: args.no_eval,
     };
 
-    let report = record_death(
-        paths,
-        &opts,
-        Duration::from_secs(args.boot_timeout_secs),
-        Duration::from_secs(args.request_timeout_secs),
-    )?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_death_log_pretty(&report);
-    }
-
+    let report = record_death(paths, &opts, boot_timeout, request_timeout)?;
+    emit(&report, json_output, print_death_log_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -239,8 +209,8 @@ fn print_item_eval_pretty(r: &ItemEvalReport) {
     );
     println!(
         "  upstream:   pob2={} skilltree={} (tree={}, pob2={})",
-        &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
-        &r.upstream.skilltree_rev[..r.upstream.skilltree_rev.len().min(12)],
+        short_rev(&r.upstream.pob2_rev),
+        short_rev(&r.upstream.skilltree_rev),
         r.worker.tree_version,
         r.worker.pob2_version
     );

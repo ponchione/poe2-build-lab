@@ -27,7 +27,7 @@ pub use steiner::{
 };
 pub use weapon_set::{
     LeafBranchCandidate, WeaponSetMoveKind, WeaponSetSplitMove, WeaponSetSplitOptions,
-    WeaponSetSplitReport, WsExpansionBundle, enumerate_set0_leaf_branches,
+    WeaponSetSplitReport, WeaponSetSplitResources, WsExpansionBundle, enumerate_set0_leaf_branches,
     optimize_weapon_set_split,
 };
 
@@ -353,28 +353,11 @@ pub(crate) mod raw_tree {
     pub(crate) fn extract_allocate_from_keystone_radius(clean_stats: &[String]) -> Option<usize> {
         const PREFIX: &str = "non-keystone passive skills in ";
         const SUFFIX: &str = " radius of allocated keystone passive skills can be allocated without being connected to your tree";
-        for entry in clean_stats {
-            for raw_line in entry.lines() {
-                let line = raw_line.trim();
-                if line.len() <= PREFIX.len() + SUFFIX.len()
-                    || !line.as_bytes()[0].eq_ignore_ascii_case(&b'n')
-                {
-                    continue;
-                }
-                let suffix_start = line.len() - SUFFIX.len();
-                if line.is_char_boundary(PREFIX.len())
-                    && line.is_char_boundary(suffix_start)
-                    && line[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-                    && line[suffix_start..].eq_ignore_ascii_case(SUFFIX)
-                    && let Some(idx) = super::PassiveGraph::jewel_radius_index_for_label(
-                        &line[PREFIX.len()..suffix_start],
-                    )
-                {
-                    return Some(idx);
-                }
-            }
-        }
-        None
+        clean_stats.iter().flat_map(|e| e.lines()).find_map(|line| {
+            let rest = crate::buildspec::strip_prefix_ascii_ci(line.trim(), PREFIX)?;
+            let label = crate::buildspec::strip_suffix_ascii_ci(rest, SUFFIX)?;
+            super::PassiveGraph::jewel_radius_index_for_label(label)
+        })
     }
 
     pub(crate) fn extract_alternate_class_starts(clean_stats: &[String]) -> Vec<String> {
@@ -382,42 +365,22 @@ pub(crate) mod raw_tree {
         const P2: &str = "can allocate passives from the ";
         const SUF: &str = "'s starting point";
         let mut out = Vec::new();
-        for entry in clean_stats {
-            for raw_line in entry.lines() {
-                let line = raw_line.trim();
-                if line.len() <= P2.len() + SUF.len()
-                    || !line.as_bytes()[0].eq_ignore_ascii_case(&b'c')
-                {
-                    continue;
-                }
-                let suffix_start = line.len() - SUF.len();
-                if !line.is_char_boundary(suffix_start)
-                    || !line[suffix_start..].eq_ignore_ascii_case(SUF)
-                {
-                    continue;
-                }
-                let prefix_len = if line.len() > P1.len() + SUF.len()
-                    && line.is_char_boundary(P1.len())
-                    && line[..P1.len()].eq_ignore_ascii_case(P1)
-                {
-                    P1.len()
-                } else if line.is_char_boundary(P2.len())
-                    && line[..P2.len()].eq_ignore_ascii_case(P2)
-                {
-                    P2.len()
-                } else {
-                    continue;
-                };
-                let class_raw = &line[prefix_len..suffix_start];
-                if !class_raw.is_empty() {
-                    let class_lower = class_raw.to_ascii_lowercase();
-                    let mut chars = class_lower.chars();
-                    if let Some(first) = chars.next() {
-                        let cap = first.to_uppercase().to_string() + chars.as_str();
-                        if !out.contains(&cap) {
-                            out.push(cap);
-                        }
-                    }
+        for line in clean_stats.iter().flat_map(|e| e.lines()).map(str::trim) {
+            let Some(body) = crate::buildspec::strip_suffix_ascii_ci(line, SUF) else {
+                continue;
+            };
+            let Some(class_raw) = crate::buildspec::strip_prefix_ascii_ci(body, P1)
+                .or_else(|| crate::buildspec::strip_prefix_ascii_ci(body, P2))
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let lower = class_raw.to_ascii_lowercase();
+            let mut chars = lower.chars();
+            if let Some(first) = chars.next() {
+                let cap = first.to_uppercase().to_string() + chars.as_str();
+                if !out.contains(&cap) {
+                    out.push(cap);
                 }
             }
         }

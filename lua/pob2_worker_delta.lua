@@ -36,7 +36,7 @@ local function compute_node_affects_items_or_skills(node)
 	return false
 end
 
-function M.node_affects_items_or_skills(node, state_cache)
+local function node_affects_items_or_skills(node, state_cache)
 	if not node then return true end
 	if state_cache then
 		local cached = state_cache.node_sensitive_cache[node]
@@ -236,14 +236,9 @@ local function can_use_item_accelerated_delta(override, entry, tier, state_cache
 		local sg = entry.swap_gem
 		if sg and type(sg.gem_id) == "string" and sg.gem_id:find("EnergyBlade", 1, true) then return false end
 	end
-	if override.addNodes then
-		for node in pairs(override.addNodes) do
-			if type(node) == "table" and M.node_affects_items_or_skills(node, state_cache) then return false end
-		end
-	end
-	if override.removeNodes then
-		for node in pairs(override.removeNodes) do
-			if type(node) == "table" and M.node_affects_items_or_skills(node, state_cache) then return false end
+	for _, node_set in ipairs({ override.addNodes, override.removeNodes }) do
+		for node in pairs(node_set or {}) do
+			if type(node) == "table" and node_affects_items_or_skills(node, state_cache) then return false end
 		end
 	end
 	return true
@@ -395,6 +390,4 @@ function M.get_or_parse_item(cache, raw_text)
 	return item
 end
 
-M.ITEM_FAST_ACCELERATE = ITEM_FAST_ACCELERATE
-M.SWAP_GEM_FAST_ACCELERATE = SWAP_GEM_FAST_ACCELERATE
 return M

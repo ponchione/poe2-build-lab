@@ -118,7 +118,7 @@ export function getCompanionIndicator(status, connectionState = 'connecting', mo
   return { dotClass: 'status-idle', label: 'Idle', tone: 'neutral' };
 }
 
-const ZONE_TAG_BADGES = Object.freeze({
+export const ZONE_TAG_BADGES = Object.freeze({
   pinnacle: 'Pinnacle', trial_sekhemas: 'Sekhemas', trial_chaos: 'Chaos',
   conqueror: 'Conqueror', map: 'Map', hideout: 'Hideout',
 });

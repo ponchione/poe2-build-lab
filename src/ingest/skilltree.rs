@@ -11,7 +11,8 @@ use super::skilltree_schema::{
     LuaNodeCoverage, LuaTreeDump, SkilltreeExport, build_passive_tags, compute_passive_mat_cols,
     extract_clean_stats, is_json_true, tally_passive_flags,
 };
-use super::types::{IngestTally, PassiveCounts};
+use super::tables::{EntityMatCols, TableInserter};
+use super::types::PassiveCounts;
 use super::util::clean_skilltree_stat_text;
 
 pub(super) struct BasePassiveIndex<'a> {
@@ -60,7 +61,7 @@ pub(super) fn insert_skilltree(
     conn: &Connection,
     mut skilltree: SkilltreeExport,
     lua_tree: &LuaTreeDump,
-    tally: &mut IngestTally,
+    inserter: &mut TableInserter<'_, '_>,
 ) -> Result<(PassiveCounts, usize, usize)> {
     let mut counts = PassiveCounts::default();
 
@@ -87,7 +88,7 @@ pub(super) fn insert_skilltree(
     }
 
     let real_nodes = collect_real_nodes(std::mem::take(&mut skilltree.nodes), &mut counts)?;
-    insert_passive_edges(conn, &real_nodes, tally)?;
+    insert_passive_edges(conn, &real_nodes, inserter)?;
 
     let mut index = BasePassiveIndex {
         real_nodes,
@@ -100,15 +101,14 @@ pub(super) fn insert_skilltree(
     };
 
     insert_base_passives(
-        conn,
         lua_tree,
         &override_target_ids,
         &mut index,
         &mut counts,
-        tally,
+        inserter,
     )?;
     let (playable_classes, ascendancy_count) =
-        insert_overrides_and_ascendancies(conn, &skilltree, lua_tree, &index, &mut counts, tally)?;
+        insert_overrides_and_ascendancies(&skilltree, lua_tree, &index, &mut counts, inserter)?;
 
     Ok((counts, playable_classes, ascendancy_count))
 }
@@ -142,7 +142,7 @@ fn collect_real_nodes(
 fn insert_passive_edges(
     conn: &Connection,
     real_nodes: &BTreeMap<u32, JsonMap<String, JsonValue>>,
-    tally: &mut IngestTally,
+    inserter: &mut TableInserter<'_, '_>,
 ) -> Result<()> {
     let mut edges: BTreeSet<(u32, u32)> = BTreeSet::new();
     for (&u, obj) in real_nodes {
@@ -174,30 +174,17 @@ fn insert_passive_edges(
     for (a, b) in &edges {
         edge_stmt.execute(params![*a, *b])?;
     }
-    tally.passive_edges += edges.len();
+    inserter.record_passive_edges(edges.len());
     Ok(())
 }
 
 fn insert_base_passives(
-    conn: &Connection,
     lua_tree: &LuaTreeDump,
     override_target_ids: &HashSet<u32>,
     index: &mut BasePassiveIndex<'_>,
     counts: &mut PassiveCounts,
-    tally: &mut IngestTally,
+    inserter: &mut TableInserter<'_, '_>,
 ) -> Result<()> {
-    let mut ent_stmt = conn.prepare(
-        "INSERT INTO entities \
-         (kind, id, name, scope, json, rank_tier, flags, pob_id, full_name, ascendancy_id, cov_full, cov_partial, cov_none) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-    )?;
-    let mut cov_stmt = conn.prepare(
-        "INSERT INTO coverage (kind, id, scope, line, status) VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
-    let mut fts_stmt = conn.prepare(
-        "INSERT INTO search_fts (kind, id, scope, name, tags, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?;
-
     for (&skill_id, base_obj) in &mut index.real_nodes {
         tally_passive_flags(base_obj, counts);
 
@@ -264,17 +251,15 @@ fn insert_base_passives(
             if node_cov.contain_jewel_socket {
                 enriched.insert("contain_jewel_socket".to_string(), json!(true));
             }
-            let mut summary = CoverageStatusCounts::default();
-            for line in &node_cov.lines {
-                cov_stmt.execute(params!["passive", &id_str, "", &line.line, &line.status])?;
-                tally.record_coverage("passive", &line.status);
-                match line.status.as_str() {
-                    "full" => summary.full += 1,
-                    "partial" => summary.partial += 1,
-                    "none" => summary.none += 1,
-                    _ => {}
-                }
-            }
+            let summary = inserter.record_coverage(
+                "passive",
+                &id_str,
+                "",
+                node_cov
+                    .lines
+                    .iter()
+                    .map(|l| (l.line.as_str(), l.status.as_str())),
+            )?;
             cov_counts = summary.clone();
             let mut asc_summary = summary.clone();
             asc_summary += &granted_skill_cov(&index.gem_cov_by_effect, node_cov)?;
@@ -301,17 +286,15 @@ fn insert_base_passives(
                 if !vcov.name.is_empty() {
                     variant_body_lines.push(vcov.name.clone());
                 }
-                for line in &vcov.lines {
-                    cov_stmt.execute(params![
-                        "passive",
-                        &id_str,
-                        &vscope,
-                        &line.line,
-                        &line.status
-                    ])?;
-                    tally.record_coverage("passive", &line.status);
-                    variant_body_lines.push(line.line.clone());
-                }
+                inserter.record_coverage(
+                    "passive",
+                    &id_str,
+                    &vscope,
+                    vcov.lines
+                        .iter()
+                        .map(|l| (l.line.as_str(), l.status.as_str())),
+                )?;
+                variant_body_lines.extend(vcov.lines.iter().map(|l| l.line.clone()));
             }
         }
 
@@ -350,29 +333,24 @@ fn insert_base_passives(
         let (rank_tier, flags) = compute_passive_mat_cols(enriched, &clean_stats);
         let ggg_id = enriched.get("id").and_then(JsonValue::as_str).unwrap_or("");
         let payload = serde_json::to_string(enriched)?;
-        ent_stmt.execute(params![
-            "passive",
-            &id_str,
-            &name,
-            "",
-            &payload,
-            rank_tier,
-            flags,
-            ggg_id,
-            "",
-            asc_id.as_deref().unwrap_or(""),
-            cov_counts.full as i64,
-            cov_counts.partial as i64,
-            cov_counts.none as i64
-        ])?;
-        tally.record_entity("passive");
-
         let tags_str = build_passive_tags(enriched, asc_id.as_deref(), &index.asc_id_to_meta, None);
         let mut body_lines = clean_stats;
         body_lines.extend(variant_body_lines);
         let body_str = body_lines.join("\n");
-        fts_stmt.execute(params!["passive", &id_str, "", &name, &tags_str, &body_str])?;
-        tally.record_fts();
+        inserter.record_entity_and_fts(
+            ("passive", &id_str, ""),
+            (&name, &name),
+            EntityMatCols {
+                rank_tier,
+                flags,
+                pob_id: ggg_id,
+                full_name: "",
+                ascendancy_id: asc_id.as_deref().unwrap_or(""),
+            },
+            &payload,
+            &cov_counts,
+            (&tags_str, &body_str),
+        )?;
     }
 
     Ok(())

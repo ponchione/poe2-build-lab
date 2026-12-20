@@ -1,37 +1,33 @@
 version: 1
 max_lines: 450
-allow_attributes: 26
+allow_attributes: 0
 file_lines:
-  lua/dump_gamedata.lua: 1217
-  lua/pob2_worker.lua: 2409
-  src/buildspec/schema.rs: 992
-  src/buildspec/xml.rs: 1467
-  src/character/snapshot.rs: 817
-  src/character/store.rs: 816
-  src/cli/optimize.rs: 941
-  src/copilot/death_log.rs: 1432
-  src/copilot/item_eval.rs: 1343
-  src/copilot/watch.rs: 452
-  src/db/query.rs: 1398
-  src/export/ggg_build.rs: 1061
-  src/guardrails/mod.rs: 508
-  src/guardrails/pass1_coverage.rs: 516
-  src/guardrails/pass2_config.rs: 679
-  src/guardrails/pass3_starter_gear.rs: 895
-  src/guardrails/pass4_survivability.rs: 574
-  src/guardrails/pass5_resources.rs: 634
-  src/mcp/tools.rs: 2087
-  src/optimizer/anoint.rs: 629
-  src/optimizer/attrs.rs: 977
-  src/optimizer/greedy.rs: 1626
-  src/optimizer/sensitivity.rs: 485
+  lua/dump_gamedata.lua: 1047
+  lua/pob2_worker.lua: 2146
+  src/buildspec/schema.rs: 748
+  src/buildspec/xml.rs: 1354
+  src/character/snapshot.rs: 767
+  src/character/store.rs: 813
+  src/cli/optimize.rs: 802
+  src/copilot/death_log.rs: 1103
+  src/copilot/item_eval.rs: 1264
+  src/db/query.rs: 1302
+  src/export/ggg_build.rs: 1034
+  src/guardrails/mod.rs: 495
+  src/guardrails/pass2_config.rs: 644
+  src/guardrails/pass3_starter_gear.rs: 877
+  src/guardrails/pass4_survivability.rs: 555
+  src/guardrails/pass5_resources.rs: 557
+  src/mcp/tools.rs: 1675
+  src/optimizer/attrs.rs: 941
+  src/optimizer/greedy.rs: 1568
   src/optimizer/supports.rs: 797
-  src/regress.rs: 1126
-  src/synergy/radar.rs: 1136
-  src/tree/graph.rs: 1103
-  src/tree/legality.rs: 1993
-  src/tree/steiner.rs: 919
-  src/ui/api.rs: 949
-  web/core.js: 745
-  web/tree-canvas.js: 853
+  src/regress.rs: 1082
+  src/synergy/radar.rs: 1069
+  src/tree/graph.rs: 1072
+  src/tree/legality.rs: 1986
+  src/tree/steiner.rs: 859
+  src/ui/api.rs: 858
+  web/core.js: 579
+  web/tree-canvas.js: 845
 legacy_layer_edges: []

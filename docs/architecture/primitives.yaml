@@ -40,6 +40,7 @@ primitives:
     paths:
       - "src/config.rs"
       - "src/logging/**"
+      - "lua/pob2_common.lua"
       - "vendor.lock"
       - "scripts/sync-upstream.sh"
       - "scripts/setup-luajit.sh"

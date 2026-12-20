@@ -18,34 +18,34 @@ pub struct QuestVariantOption {
     pub stats: Vec<String>,
 }
 
+fn de_u8_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u8, D::Error> {
+    Ok(Option::<u8>::deserialize(d)?.unwrap_or(0))
+}
+
 /// Ground-truth campaign permanent quest reward entry joined with `WorldAreas.lua` IDs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QuestRewardEntry {
     pub id: String,
     pub index: usize,
+    #[serde(deserialize_with = "de_u8_or_null")]
     pub act: u8,
     pub description: String,
     pub area: String,
-    #[serde(default)]
     pub area_ids: Vec<String>,
     pub info: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stat: Option<String>,
-    #[serde(default)]
     pub options: Vec<String>,
-    #[serde(default)]
     pub variant_options: Vec<QuestVariantOption>,
-    #[serde(default)]
     pub quest_points: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub area_level: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub passive_node_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub passive_string_id: Option<String>,
-    #[serde(default)]
     pub is_overlay_hint: bool,
-    #[serde(default)]
     pub upstream_drift: bool,
 }
 
@@ -125,26 +125,6 @@ pub struct QuestZoneAlert {
     pub dialogue_hint: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct RawQuestRewardJson {
-    id: String,
-    index: usize,
-    act: Option<u8>,
-    description: String,
-    area: String,
-    area_ids: Vec<String>,
-    info: String,
-    stat: Option<String>,
-    options: Vec<String>,
-    variant_options: Vec<QuestVariantOption>,
-    quest_points: u8,
-    area_level: Option<u8>,
-    passive_node_id: Option<u32>,
-    passive_string_id: Option<String>,
-    is_overlay_hint: bool,
-}
-
 /// In-memory catalog of all campaign quest rewards joined against [`WorldAreaCatalog`].
 #[derive(Debug, Clone, Default)]
 pub struct QuestRewardCatalog {
@@ -162,43 +142,24 @@ impl QuestRewardCatalog {
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut entries = Vec::new();
         for row in rows {
-            let raw = row?;
-            let Ok(parsed) = serde_json::from_str::<RawQuestRewardJson>(&raw) else {
+            let Ok(mut entry) = serde_json::from_str::<QuestRewardEntry>(&row?) else {
                 continue;
             };
-            if parsed.id.trim().is_empty() {
+            if entry.id.trim().is_empty() {
                 continue;
             }
-            let act = parsed.act.unwrap_or(0);
-            let mut area_ids: Vec<String> = parsed
+            entry.area_ids = entry
                 .area_ids
                 .into_iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            if area_ids.is_empty() && act > 0 {
-                area_ids = world_areas.find_ids_by_act_and_name(act, &parsed.area);
+            if entry.area_ids.is_empty() && entry.act > 0 {
+                entry.area_ids = world_areas.find_ids_by_act_and_name(entry.act, &entry.area);
             }
-            let upstream_drift =
-                !parsed.is_overlay_hint && parsed.quest_points == 0 && area_ids.is_empty();
-            entries.push(QuestRewardEntry {
-                id: parsed.id,
-                index: parsed.index,
-                act,
-                description: parsed.description,
-                area: parsed.area,
-                area_ids,
-                info: parsed.info,
-                stat: parsed.stat,
-                options: parsed.options,
-                variant_options: parsed.variant_options,
-                quest_points: parsed.quest_points,
-                area_level: parsed.area_level,
-                passive_node_id: parsed.passive_node_id,
-                passive_string_id: parsed.passive_string_id,
-                is_overlay_hint: parsed.is_overlay_hint,
-                upstream_drift,
-            });
+            entry.upstream_drift =
+                !entry.is_overlay_hint && entry.quest_points == 0 && entry.area_ids.is_empty();
+            entries.push(entry);
         }
         entries.sort_by_key(|e| (e.act, e.is_overlay_hint, e.index, e.id.clone()));
 
@@ -218,10 +179,6 @@ impl QuestRewardCatalog {
             by_id,
             by_area_id_lower,
         })
-    }
-
-    pub fn entries(&self) -> &[QuestRewardEntry] {
-        &self.entries
     }
 
     pub fn get(&self, quest_id: &str) -> Option<&QuestRewardEntry> {

@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Args;
 
+use super::{emit, short_rev};
 use crate::config::WorkspacePaths;
 use crate::ingest::{
     ExtractAssetsOptions, ExtractAssetsReport, IngestOptions, IngestReport, extract_game_assets,
@@ -39,11 +40,7 @@ pub fn run_extract_assets(
         },
     )?;
 
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_extract_assets_pretty(&report);
-    }
+    emit(&report, json_output, print_extract_assets_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -90,12 +87,7 @@ pub fn run(paths: &WorkspacePaths, args: IngestArgs, json_output: bool) -> Resul
         },
     )?;
 
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_ingest_pretty(&report);
-    }
-
+    emit(&report, json_output, print_ingest_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -111,8 +103,8 @@ fn print_ingest_pretty(r: &IngestReport) {
     );
     println!(
         "  upstream:   pob2={} skilltree={} (tree={}, pob2={})",
-        &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
-        &r.upstream.skilltree_rev[..r.upstream.skilltree_rev.len().min(12)],
+        short_rev(&r.upstream.pob2_rev),
+        short_rev(&r.upstream.skilltree_rev),
         r.upstream.tree_version,
         r.upstream.pob2_version,
     );
@@ -160,7 +152,7 @@ fn print_ingest_pretty(r: &IngestReport) {
     println!(
         "  overlay:    {} (sha256={}, applied={}/{}, superseded={})",
         r.overlay.path,
-        &r.overlay.sha256[..r.overlay.sha256.len().min(12)],
+        short_rev(&r.overlay.sha256),
         r.overlay.applied,
         r.overlay.total_entries,
         r.overlay.superseded,

@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::Result;
-use clap::{Args, ValueEnum};
+use clap::Args;
 
+use super::{SpecTargetArgs, StrictWsPoolArgs, WorkerTimeoutArgs60, emit, emit_status, short_rev};
 use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::copilot::MetricDelta;
@@ -17,62 +17,6 @@ use crate::optimizer::{
     run_sensitivity_service, run_solve_tree, run_supports_service,
 };
 use crate::tree::WeaponSetSplitOptions;
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum CliAnointMetric {
-    FullDps,
-    CombinedDps,
-    TotalEhp,
-    Balanced,
-}
-
-impl From<CliAnointMetric> for AnointMetric {
-    fn from(value: CliAnointMetric) -> Self {
-        match value {
-            CliAnointMetric::FullDps => Self::FullDps,
-            CliAnointMetric::CombinedDps => Self::CombinedDps,
-            CliAnointMetric::TotalEhp => Self::TotalEhp,
-            CliAnointMetric::Balanced => Self::Balanced,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-#[allow(clippy::enum_variant_names)]
-pub enum CliSupportMetric {
-    CombinedDps,
-    FullDps,
-    TotalDps,
-    TotalDotDps,
-}
-
-impl From<CliSupportMetric> for SupportRankMetric {
-    fn from(value: CliSupportMetric) -> Self {
-        match value {
-            CliSupportMetric::CombinedDps => Self::CombinedDps,
-            CliSupportMetric::FullDps => Self::FullDps,
-            CliSupportMetric::TotalDps => Self::TotalDps,
-            CliSupportMetric::TotalDotDps => Self::TotalDotDps,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum CliSensitivitySort {
-    Combined,
-    Offence,
-    Defence,
-}
-
-impl From<CliSensitivitySort> for SensitivitySortBy {
-    fn from(value: CliSensitivitySort) -> Self {
-        match value {
-            CliSensitivitySort::Combined => Self::Combined,
-            CliSensitivitySort::Offence => Self::Offence,
-            CliSensitivitySort::Defence => Self::Defence,
-        }
-    }
-}
 
 fn parse_exploration_noise(s: &str) -> std::result::Result<f64, String> {
     let v: f64 = s
@@ -89,13 +33,8 @@ fn parse_exploration_noise(s: &str) -> std::result::Result<f64, String> {
 
 #[derive(Debug, Args)]
 pub struct CommonTreeOptArgs {
-    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
-    pub spec: Option<String>,
-
-    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
-    #[arg(long = "char")]
-    pub char_slug: Option<String>,
+    #[command(flatten)]
+    pub target: SpecTargetArgs,
 
     /// Guardrail profile (balanced, relaxed, active). Defaults to spec.meta.profile or balanced.
     #[arg(long, value_parser = ["balanced", "relaxed", "active"])]
@@ -153,38 +92,22 @@ pub struct CommonTreeOptArgs {
     #[arg(long, value_parser = ["ruby", "emerald", "sapphire"])]
     pub benchmark_jewel: Option<String>,
 
-    /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
-    #[arg(long, conflicts_with = "no_strict_ws_pool")]
-    pub strict_ws_pool: bool,
-
-    /// Disable §6.4 Rule 3 strict_ws_pool check (default; kept for backwards compatibility)
-    #[arg(long, conflicts_with = "strict_ws_pool")]
-    pub no_strict_ws_pool: bool,
+    #[command(flatten)]
+    pub strict_ws: StrictWsPoolArgs,
 
     /// Allow optimizing builds flagged engine_unverified by Pass 1 (exploratory override)
     #[arg(long)]
     pub allow_unverified: bool,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 60)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs60,
 }
 
-impl CommonTreeOptArgs {
-    fn strict_ws_pool(&self) -> bool {
-        self.strict_ws_pool && !self.no_strict_ws_pool
-    }
-
-    fn ascendancy_mode(&self) -> AscendancyMode {
-        if self.enumerate_ascendancy {
-            AscendancyMode::Enumerate
-        } else {
-            AscendancyMode::FromSpec
-        }
+fn ascendancy_mode(enumerate: bool) -> AscendancyMode {
+    if enumerate {
+        AscendancyMode::Enumerate
+    } else {
+        AscendancyMode::FromSpec
     }
 }
 
@@ -232,8 +155,8 @@ pub struct OptimizeArgs {
     pub skip_anoint: bool,
 
     /// Ranking metric for Stage 6 amulet anoint proposal
-    #[arg(long, value_enum, default_value_t = CliAnointMetric::FullDps)]
-    pub anoint_metric: CliAnointMetric,
+    #[arg(long, value_enum, default_value_t = AnointMetric::FullDps)]
+    pub anoint_metric: AnointMetric,
 
     /// Number of top anoint recommendations to return
     #[arg(long, default_value_t = 10)]
@@ -254,13 +177,8 @@ pub struct OptimizeArgs {
 
 #[derive(Debug, Args)]
 pub struct SupportsArgs {
-    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
-    pub spec: Option<String>,
-
-    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
-    #[arg(long = "char")]
-    pub char_slug: Option<String>,
+    #[command(flatten)]
+    pub target: SpecTargetArgs,
 
     /// 1-based socket group index in spec.skills to rank supports for
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
@@ -283,8 +201,8 @@ pub struct SupportsArgs {
     pub weapon_set: Option<u8>,
 
     /// Primary DPS metric used to rank candidate supports
-    #[arg(long, value_enum, default_value_t = CliSupportMetric::CombinedDps)]
-    pub metric: CliSupportMetric,
+    #[arg(long, value_enum, default_value_t = SupportRankMetric::CombinedDps)]
+    pub metric: SupportRankMetric,
 
     /// Maximum number of ranked supports returned (0 = return all evaluated)
     #[arg(long, default_value_t = 25)]
@@ -314,24 +232,14 @@ pub struct SupportsArgs {
     #[arg(long, default_value_t = 0)]
     pub quality: u32,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 60)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs60,
 }
 
 #[derive(Debug, Args)]
 pub struct SensitivityArgs {
-    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
-    pub spec: Option<String>,
-
-    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
-    #[arg(long = "char")]
-    pub char_slug: Option<String>,
+    #[command(flatten)]
+    pub target: SpecTargetArgs,
 
     /// Milestone checkpoint context (act1..act6, early-maps, endgame)
     #[arg(long)]
@@ -346,20 +254,15 @@ pub struct SensitivityArgs {
     pub group: Option<u32>,
 
     /// Primary sort order for sensitivity probes
-    #[arg(long, value_enum, default_value_t = CliSensitivitySort::Combined)]
-    pub sort: CliSensitivitySort,
+    #[arg(long, value_enum, default_value_t = SensitivitySortBy::Combined)]
+    pub sort: SensitivitySortBy,
 
     /// Score against CombinedDPS instead of build-wide FullDPS
     #[arg(long)]
     pub no_full_dps: bool,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 60)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs60,
 }
 
 pub fn run_solve_tree_cli(
@@ -368,9 +271,12 @@ pub fn run_solve_tree_cli(
     json_output: bool,
 ) -> Result<ExitCode> {
     let c = args.common;
-    let target = resolve_spec_target(paths, c.spec.as_deref(), c.char_slug.as_deref())?;
-    let ascendancy_mode = c.ascendancy_mode();
-    let strict_ws_pool = c.strict_ws_pool();
+    let target = resolve_spec_target(
+        paths,
+        c.target.spec.as_deref(),
+        c.target.char_slug.as_deref(),
+    )?;
+    let (boot_timeout, request_timeout) = c.timeouts.durations();
     let opts = SolveTreeOptions {
         profile: c.profile.or(target.default_profile),
         milestone: c.milestone.or(target.default_milestone),
@@ -378,7 +284,7 @@ pub fn run_solve_tree_cli(
         exploration_noise: c.exploration_noise,
         extra_required: c.extra_required,
         blocked_nodes: c.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
-        ascendancy_mode,
+        ascendancy_mode: ascendancy_mode(c.enumerate_ascendancy),
         include_unverified_ascendancy: c.include_unverified_ascendancy,
         backbone_only: args.backbone_only,
         max_bundle_cost: c.max_bundle_cost,
@@ -390,30 +296,18 @@ pub fn run_solve_tree_cli(
         skip_attributes: args.skip_attributes,
         run_weapon_set_split: args.weapon_set_split,
         weapon_set_split_options: WeaponSetSplitOptions::default(),
-        strict_ws_pool,
+        strict_ws_pool: c.strict_ws.enabled(),
         allow_unverified: c.allow_unverified,
         out_spec_path: args.out,
     };
 
-    let report = run_solve_tree(
-        paths,
-        &target.input,
-        &opts,
-        Duration::from_secs(c.boot_timeout_secs),
-        Duration::from_secs(c.request_timeout_secs),
-    )?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_solve_tree_pretty(&report);
-    }
-
-    if report.solved && report.tree_legality.legal {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::FAILURE)
-    }
+    let report = run_solve_tree(paths, &target.input, &opts, boot_timeout, request_timeout)?;
+    emit_status(
+        &report,
+        json_output,
+        report.solved && report.tree_legality.legal,
+        print_solve_tree_pretty,
+    )
 }
 
 pub fn run_optimize_cli(
@@ -422,22 +316,13 @@ pub fn run_optimize_cli(
     json_output: bool,
 ) -> Result<ExitCode> {
     let c = args.common;
-    let target = resolve_spec_target(paths, c.spec.as_deref(), c.char_slug.as_deref())?;
-    let ascendancy_mode = c.ascendancy_mode();
-    let strict_ws_pool = c.strict_ws_pool();
-    let ws_opts = WeaponSetSplitOptions {
-        max_rounds: args.ws_max_rounds,
-        max_branch_size: args.ws_max_branch_size,
-        strict_ws_pool,
-        ..Default::default()
-    };
-    let anoint_opts = AnointOptions {
-        metric: args.anoint_metric.into(),
-        top_n: args.anoint_top,
-        include_unverified_coverage: args.include_unverified_anoints,
-        ..Default::default()
-    };
-
+    let target = resolve_spec_target(
+        paths,
+        c.target.spec.as_deref(),
+        c.target.char_slug.as_deref(),
+    )?;
+    let (boot_timeout, request_timeout) = c.timeouts.durations();
+    let strict_ws_pool = c.strict_ws.enabled();
     let opts = OptimizeOptions {
         profile: c.profile.or(target.default_profile),
         milestone: c.milestone.or(target.default_milestone),
@@ -445,7 +330,7 @@ pub fn run_optimize_cli(
         exploration_noise: c.exploration_noise,
         extra_required: c.extra_required,
         blocked_nodes: c.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
-        ascendancy_mode,
+        ascendancy_mode: ascendancy_mode(c.enumerate_ascendancy),
         include_unverified_ascendancy: c.include_unverified_ascendancy,
         max_bundle_cost: c.max_bundle_cost,
         max_candidates_per_step: c.max_candidates,
@@ -454,34 +339,27 @@ pub fn run_optimize_cli(
         fill_remaining_small_nodes: !c.no_small_fill,
         benchmark_jewel: c.benchmark_jewel,
         skip_weapon_set_split: args.skip_weapon_set_split,
-        weapon_set_split_options: ws_opts,
+        weapon_set_split_options: WeaponSetSplitOptions {
+            max_rounds: args.ws_max_rounds,
+            max_branch_size: args.ws_max_branch_size,
+            strict_ws_pool,
+            ..Default::default()
+        },
         skip_anoint: args.skip_anoint,
-        anoint_options: anoint_opts,
+        anoint_options: AnointOptions {
+            metric: args.anoint_metric,
+            top_n: args.anoint_top,
+            include_unverified_coverage: args.include_unverified_anoints,
+            ..Default::default()
+        },
         apply_top_anoint: args.apply_anoint,
         strict_ws_pool,
         allow_unverified: c.allow_unverified,
         out_spec_path: args.out,
     };
 
-    let report = run_optimize(
-        paths,
-        &target.input,
-        &opts,
-        Duration::from_secs(c.boot_timeout_secs),
-        Duration::from_secs(c.request_timeout_secs),
-    )?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_optimize_pretty(&report);
-    }
-
-    if report.passed {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::FAILURE)
-    }
+    let report = run_optimize(paths, &target.input, &opts, boot_timeout, request_timeout)?;
+    emit_status(&report, json_output, report.passed, print_optimize_pretty)
 }
 
 pub fn run_supports_cli(
@@ -489,14 +367,19 @@ pub fn run_supports_cli(
     args: SupportsArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
+    let target = resolve_spec_target(
+        paths,
+        args.target.spec.as_deref(),
+        args.target.char_slug.as_deref(),
+    )?;
+    let (boot_timeout, request_timeout) = args.timeouts.durations();
     let opts = SupportRankOptions {
         milestone: args.milestone.or(target.default_milestone),
         group_index: args.group as usize,
         replace_gem_index: args.replace_gem.map(|v| v as usize),
         stat_set: args.stat_set,
         weapon_set: args.weapon_set,
-        metric: args.metric.into(),
+        metric: args.metric,
         top_n: args.top,
         candidate_support_ids: (!args.candidate_supports.is_empty())
             .then_some(args.candidate_supports),
@@ -507,20 +390,8 @@ pub fn run_supports_cli(
         quality: args.quality,
     };
 
-    let report = run_supports_service(
-        paths,
-        &target.input,
-        &opts,
-        Duration::from_secs(args.boot_timeout_secs),
-        Duration::from_secs(args.request_timeout_secs),
-    )?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_supports_pretty(&report);
-    }
-
+    let report = run_supports_service(paths, &target.input, &opts, boot_timeout, request_timeout)?;
+    emit(&report, json_output, print_supports_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -529,35 +400,25 @@ pub fn run_sensitivity_cli(
     args: SensitivityArgs,
     json_output: bool,
 ) -> Result<ExitCode> {
-    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
+    let target = resolve_spec_target(
+        paths,
+        args.target.spec.as_deref(),
+        args.target.char_slug.as_deref(),
+    )?;
+    let (boot_timeout, request_timeout) = args.timeouts.durations();
     let opts = SensitivityOptions {
         milestone: args.milestone.or(target.default_milestone),
         weapon_set: args.weapon_set,
         main_socket_group: args.group.map(|v| v as usize),
         use_full_dps: !args.no_full_dps,
-        sort_by: args.sort.into(),
+        sort_by: args.sort,
         probes: None,
     };
 
-    let report = run_sensitivity_service(
-        paths,
-        &target.input,
-        &opts,
-        Duration::from_secs(args.boot_timeout_secs),
-        Duration::from_secs(args.request_timeout_secs),
-    )?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_sensitivity_pretty(&report);
-    }
-
+    let report =
+        run_sensitivity_service(paths, &target.input, &opts, boot_timeout, request_timeout)?;
+    emit(&report, json_output, print_sensitivity_pretty)?;
     Ok(ExitCode::SUCCESS)
-}
-
-fn short_rev(s: &str) -> &str {
-    &s[..s.len().min(12)]
 }
 
 fn print_solve_tree_pretty(r: &SolveTreeReport) {
@@ -677,8 +538,8 @@ fn print_optimize_pretty(r: &OptimizeReport) {
     println!("  input:      {} ({})", r.input, r.input_format.as_str());
     println!(
         "  upstream:   pob2={} skilltree={}",
-        &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
-        &r.upstream.skilltree_rev[..r.upstream.skilltree_rev.len().min(12)]
+        short_rev(&r.upstream.pob2_rev),
+        short_rev(&r.upstream.skilltree_rev)
     );
     if let Some(reason) = &r.aborted_reason {
         println!("  ABORTED:    {reason}");

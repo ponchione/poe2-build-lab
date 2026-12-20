@@ -176,12 +176,6 @@ fn collect_candidates(
     (target_order, candidate_set)
 }
 
-fn is_duelist_weapon_mastery(node: &PassiveNode) -> bool {
-    node.is_free
-        && node.ascendancy_id.as_deref() == Some("Duelist1")
-        && node.name.starts_with("Weapon Mastery:")
-}
-
 /// Select a legal, connected prefix of target ascendancy nodes using BFS from `asc_start`.
 pub(crate) fn select_ascendancy_prefix(
     graph: &PassiveGraph,
@@ -215,14 +209,14 @@ pub(crate) fn select_ascendancy_prefix(
         &target_order,
         &mut asc_state,
         |node, &(wm, extra_ws)| {
-            !is_duelist_weapon_mastery(node) || wm < if extra_ws { 3 } else { 2 }
+            !node.is_duelist_weapon_mastery() || wm < if extra_ws { 3 } else { 2 }
         },
         |chosen, node, (wm, extra_ws)| {
-            if is_duelist_weapon_mastery(node) {
+            if node.is_duelist_weapon_mastery() {
                 *wm += 1;
             }
             if graph
-                .resolve_node(chosen, Some(class_name), Some(asc_id))
+                .resolve_node_ref(chosen, Some(class_name), Some(asc_id))
                 .is_some_and(|r| r.grants_additional_weapon_set)
             {
                 *extra_ws = true;

@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::Args;
 
+use super::{WorkerTimeoutArgs, emit_status, short_rev};
 use crate::config::WorkspacePaths;
 use crate::regress::{BaselineStatus, DiffKind, RegressOptions, RegressReport, run_regress};
 
@@ -18,35 +18,20 @@ pub struct RegressArgs {
     #[arg(long)]
     pub fixtures_dir: Option<PathBuf>,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 30)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 pub fn run(paths: &WorkspacePaths, args: RegressArgs, json_output: bool) -> Result<ExitCode> {
+    let (boot_timeout, request_timeout) = args.timeouts.durations();
     let opts = RegressOptions {
         fixtures_dir: args.fixtures_dir,
         update_baseline: args.update_baseline,
-        boot_timeout: Duration::from_secs(args.boot_timeout_secs),
-        request_timeout: Duration::from_secs(args.request_timeout_secs),
+        boot_timeout,
+        request_timeout,
     };
     let report = run_regress(paths, &opts)?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_regress_pretty(&report);
-    }
-
-    if report.ok {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::FAILURE)
-    }
+    emit_status(&report, json_output, report.ok, print_regress_pretty)
 }
 
 fn print_regress_pretty(r: &RegressReport) {
@@ -55,8 +40,8 @@ fn print_regress_pretty(r: &RegressReport) {
         "poe2lab regress: {badge} ({}/{} passed, pob2={}, skilltree={})",
         r.passed_fixtures,
         r.total_fixtures,
-        &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
-        &r.upstream.skilltree_rev[..r.upstream.skilltree_rev.len().min(12)]
+        short_rev(&r.upstream.pob2_rev),
+        short_rev(&r.upstream.skilltree_rev)
     );
     println!("  fixtures:   {}", r.fixtures_dir);
 

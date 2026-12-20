@@ -12,17 +12,25 @@ impl IntBuf {
         Self { buf: [0u8; 24] }
     }
 
-    pub(crate) fn fmt_u64(&mut self, mut n: u64) -> &str {
+    fn fmt_mag(&mut self, mut mag: u64, neg: bool) -> &str {
         let mut pos = self.buf.len();
         loop {
             pos -= 1;
-            self.buf[pos] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
+            self.buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+            if mag == 0 {
                 break;
             }
         }
+        if neg {
+            pos -= 1;
+            self.buf[pos] = b'-';
+        }
         std::str::from_utf8(&self.buf[pos..]).expect("ascii digits")
+    }
+
+    pub(crate) fn fmt_u64(&mut self, n: u64) -> &str {
+        self.fmt_mag(n, false)
     }
 
     pub(crate) fn fmt_u8(&mut self, n: u8) -> &str {
@@ -38,22 +46,7 @@ impl IntBuf {
     }
 
     pub(crate) fn fmt_i64(&mut self, n: i64) -> &str {
-        let neg = n < 0;
-        let mut mag = n.unsigned_abs();
-        let mut pos = self.buf.len();
-        loop {
-            pos -= 1;
-            self.buf[pos] = b'0' + (mag % 10) as u8;
-            mag /= 10;
-            if mag == 0 {
-                break;
-            }
-        }
-        if neg {
-            pos -= 1;
-            self.buf[pos] = b'-';
-        }
-        std::str::from_utf8(&self.buf[pos..]).expect("ascii digits")
+        self.fmt_mag(n.unsigned_abs(), n < 0)
     }
 
     pub(crate) fn fmt_i32(&mut self, n: i32) -> &str {
@@ -200,20 +193,12 @@ pub(crate) fn normalize_custom_mod_text_into(raw: &str, out: &mut String, wrap_n
     if wrap_newlines {
         out.push('\n');
     }
-    let bytes = trimmed.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            out.push_str(&trimmed[start..i]);
+    for (idx, part) in trimmed.split("\r\n").enumerate() {
+        if idx > 0 {
             out.push('\n');
-            i += 2;
-            start = i;
-        } else {
-            i += 1;
         }
+        out.push_str(part);
     }
-    out.push_str(&trimmed[start..]);
     if wrap_newlines {
         out.push('\n');
     }

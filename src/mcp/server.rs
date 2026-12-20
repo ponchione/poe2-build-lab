@@ -2,6 +2,7 @@ use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 use serde_json::{Value as JsonValue, json};
 use tracing::{debug, info, warn};
 
@@ -62,57 +63,51 @@ enum OutboundResponse {
 }
 
 impl OutboundResponse {
+    fn err(id: JsonValue, code: i64, msg: impl Into<String>, data: Option<JsonValue>) -> Self {
+        Self::Json(JsonRpcResponse::error(id, code, msg, data))
+    }
+
     fn write_to_buf(&self, buf: &mut Vec<u8>) -> serde_json::Result<()> {
+        fn write_ok<T: Serialize>(
+            buf: &mut Vec<u8>,
+            id: &JsonValue,
+            result: T,
+        ) -> serde_json::Result<()> {
+            serde_json::to_writer(
+                buf,
+                &JsonRpcResponseRef {
+                    jsonrpc: JSONRPC_VERSION,
+                    id,
+                    result: Some(result),
+                    error: None,
+                },
+            )
+        }
         match self {
             Self::Json(resp) => serde_json::to_writer(buf, resp),
-            Self::Initialize { id, result } => serde_json::to_writer(
-                buf,
-                &JsonRpcResponseRef {
-                    jsonrpc: JSONRPC_VERSION,
-                    id,
-                    result: Some(result),
-                    error: None,
-                },
-            ),
-            Self::ListTools { id, tools } => serde_json::to_writer(
-                buf,
-                &JsonRpcResponseRef {
-                    jsonrpc: JSONRPC_VERSION,
-                    id,
-                    result: Some(ListToolsResultRef { tools }),
-                    error: None,
-                },
-            ),
-            Self::CallTool { id, result } => serde_json::to_writer(
-                buf,
-                &JsonRpcResponseRef {
-                    jsonrpc: JSONRPC_VERSION,
-                    id,
-                    result: Some(result),
-                    error: None,
-                },
-            ),
+            Self::Initialize { id, result } => write_ok(buf, id, result),
+            Self::ListTools { id, tools } => write_ok(buf, id, ListToolsResultRef { tools }),
+            Self::CallTool { id, result } => write_ok(buf, id, result),
         }
     }
 
     fn into_json_rpc_response(self) -> JsonRpcResponse {
+        fn ok_resp<T: Serialize>(id: JsonValue, result: T) -> JsonRpcResponse {
+            JsonRpcResponse::success(
+                id,
+                serde_json::to_value(result).expect("MCP response serializes cleanly"),
+            )
+        }
         match self {
             Self::Json(resp) => resp,
-            Self::Initialize { id, result } => JsonRpcResponse::success(
+            Self::Initialize { id, result } => ok_resp(id, result),
+            Self::ListTools { id, tools } => ok_resp(
                 id,
-                serde_json::to_value(result).expect("InitializeResult serializes cleanly"),
-            ),
-            Self::ListTools { id, tools } => JsonRpcResponse::success(
-                id,
-                serde_json::to_value(ListToolsResult {
+                ListToolsResult {
                     tools: tools.to_vec(),
-                })
-                .expect("ListToolsResult serializes cleanly"),
+                },
             ),
-            Self::CallTool { id, result } => JsonRpcResponse::success(
-                id,
-                serde_json::to_value(result).expect("CallToolResult serializes cleanly"),
-            ),
+            Self::CallTool { id, result } => ok_resp(id, result),
         }
     }
 }
@@ -257,12 +252,12 @@ impl McpServer {
             }
             "tools/list" => self.handle_tools_list(id, msg.params),
             "tools/call" => self.handle_tools_call(id, msg.params),
-            other => OutboundResponse::Json(JsonRpcResponse::error(
+            other => OutboundResponse::err(
                 id,
                 ERR_METHOD_NOT_FOUND,
                 format!("method not found: '{other}'"),
                 None,
-            )),
+            ),
         };
         Some(response)
     }
@@ -278,12 +273,12 @@ impl McpServer {
         let parsed: InitializeParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(err) => {
-                return OutboundResponse::Json(JsonRpcResponse::error(
+                return OutboundResponse::err(
                     id,
                     ERR_INVALID_PARAMS,
                     format!("invalid initialize params: {err}"),
                     None,
-                ));
+                );
             }
         };
 
@@ -309,12 +304,12 @@ impl McpServer {
 
     fn handle_tools_list(&self, id: JsonValue, params: JsonValue) -> OutboundResponse {
         if !(params.is_object() || params.is_null()) {
-            return OutboundResponse::Json(JsonRpcResponse::error(
+            return OutboundResponse::err(
                 id,
                 ERR_INVALID_PARAMS,
                 "invalid params for 'tools/list': expected object or omitted",
                 None,
-            ));
+            );
         }
 
         OutboundResponse::ListTools {
@@ -327,12 +322,12 @@ impl McpServer {
         let call: CallToolParams = match serde_json::from_value(params) {
             Ok(p) => p,
             Err(err) => {
-                return OutboundResponse::Json(JsonRpcResponse::error(
+                return OutboundResponse::err(
                     id,
                     ERR_INVALID_PARAMS,
                     format!("invalid params for 'tools/call': {err}"),
                     None,
-                ));
+                );
             }
         };
 
@@ -351,16 +346,16 @@ impl McpServer {
             }
             Err(ToolDispatchError::UnknownTool(name)) => {
                 warn!(target: "poe2lab::mcp", tool = %name, "MCP unknown tool requested");
-                OutboundResponse::Json(JsonRpcResponse::error(
+                OutboundResponse::err(
                     id,
                     ERR_INVALID_PARAMS,
                     format!("unknown tool: '{name}'"),
                     Some(json!({ "tool": name })),
-                ))
+                )
             }
             Err(ToolDispatchError::InvalidArguments(msg)) => {
                 warn!(target: "poe2lab::mcp", tool = %call.name, error = %msg, "MCP invalid tool arguments");
-                OutboundResponse::Json(JsonRpcResponse::error(id, ERR_INVALID_PARAMS, msg, None))
+                OutboundResponse::err(id, ERR_INVALID_PARAMS, msg, None)
             }
             Err(ToolDispatchError::ExecutionFailed(err)) => {
                 warn!(target: "poe2lab::mcp", tool = %call.name, elapsed_ms = started.elapsed().as_millis() as u64, error = %err, "MCP tool execution failed");

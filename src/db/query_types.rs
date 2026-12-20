@@ -52,6 +52,20 @@ impl std::ops::AddAssign<&CoverageStatusCounts> for CoverageStatusCounts {
     }
 }
 
+impl CoverageStatusCounts {
+    pub fn overall_status(&self) -> CoverageOverallStatus {
+        if self.total() == 0 {
+            CoverageOverallStatus::NoLines
+        } else if self.partial == 0 && self.none == 0 {
+            CoverageOverallStatus::Full
+        } else if self.full == 0 && self.partial == 0 {
+            CoverageOverallStatus::None
+        } else {
+            CoverageOverallStatus::Partial
+        }
+    }
+}
+
 /// Computes overall coverage status and per-status counts from coverage rows.
 pub fn summarize_coverage(rows: &[CoverageRow]) -> (CoverageOverallStatus, CoverageStatusCounts) {
     let mut counts = CoverageStatusCounts::default();
@@ -63,16 +77,7 @@ pub fn summarize_coverage(rows: &[CoverageRow]) -> (CoverageOverallStatus, Cover
             _ => {}
         }
     }
-    let status = if counts.total() == 0 {
-        CoverageOverallStatus::NoLines
-    } else if counts.partial == 0 && counts.none == 0 {
-        CoverageOverallStatus::Full
-    } else if counts.full == 0 && counts.partial == 0 {
-        CoverageOverallStatus::None
-    } else {
-        CoverageOverallStatus::Partial
-    };
-    (status, counts)
+    (counts.overall_status(), counts)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

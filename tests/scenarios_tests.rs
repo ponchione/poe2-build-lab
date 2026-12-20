@@ -1,6 +1,6 @@
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -8,12 +8,12 @@ use std::str::FromStr;
 use common::{
     assert_close, clean_act6_warrior_baseline, fixture_path, make_gem, make_group, make_item,
     open_db, shared_graph, shared_guardrails, shared_keys, shared_milestones,
-    shared_starter_profiles, shared_supervisor, workspace_paths,
+    shared_starter_profiles, workspace_paths,
 };
 use poe2lab::buildspec::{
     AttributeOverrides, BuildSpec, CharacterSpec, ClaimSource, ConfigValue, CustomModifierBlock,
-    GemSpec, InputFormat, ItemSpec, MetaSpec, MilestoneContext, ObjectiveSpec, SkillGroup,
-    StarterGearSpec, TreeSpec, UptimeClaim, buildspec_to_xml, decode_share_code, encode_share_code,
+    GemSpec, ItemSpec, MetaSpec, MilestoneContext, ObjectiveSpec, SkillGroup, StarterGearSpec,
+    TreeSpec, UptimeClaim, buildspec_to_xml, decode_share_code, encode_share_code,
     xml_to_buildspec,
 };
 use poe2lab::copilot::{
@@ -25,99 +25,32 @@ use poe2lab::copilot::{
 use poe2lab::db::{CoverageOverallStatus, summarize_coverage};
 use poe2lab::guardrails::types::detect_staged_channel_dps_from_eval;
 use poe2lab::guardrails::{
-    AuditOptions, AuditResources, active_weapon_sets_for_spec, audit_spec_with_supervisor,
-    primary_skill_group_for_ws, run_pass4_survivability, run_pass5_resources_with_db,
-    run_pass6_playability,
+    AuditOptions, active_weapon_sets_for_spec, primary_skill_group_for_ws, run_pass4_survivability,
+    run_pass5_resources_with_db, run_pass6_playability,
 };
 use poe2lab::optimizer::greedy::{ObjectiveOutputs, evaluate_outputs_objective};
 use poe2lab::optimizer::{
-    AnointMetric, AnointOptions, GreedyFillConfig, SupportRankMetric, SupportRankOptions,
-    apply_anoint_line_to_item_raw, compatible_supports_for_group, greedy_fill, propose_anoints,
-    rank_supports,
+    AnointMetric, AnointOptions, GreedyFillConfig, StageEvalEnv, SupportRankMetric,
+    SupportRankOptions, apply_anoint_line_to_item_raw, compatible_supports_for_group, greedy_fill,
+    propose_anoints, rank_supports,
 };
 use poe2lab::pob::{DeltaNodeAdd, DeltaOverride, EvalOutput, OutputScalar, PobSupervisor};
 use poe2lab::regress::{parse_embedded_player_stats, verify_player_stat_parity};
 use poe2lab::tree::{
-    EngineTreeGrants, PassiveGraph, SteinerOptions, WeaponSetSplitOptions,
+    EngineTreeGrants, PassiveGraph, SteinerOptions, WeaponSetSplitOptions, WeaponSetSplitResources,
     optimize_weapon_set_split, solve_steiner_backbone, validate_tree,
 };
 use tempfile::tempdir;
 
+use common::sync_tree_attributes;
+
 fn connect_shortest_path(graph: &PassiveGraph, start: u32, target: u32) -> Vec<u32> {
-    let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut seen: BTreeSet<u32> = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    seen.insert(start);
-    queue.push_back(start);
-
-    while let Some(cur) = queue.pop_front() {
-        if cur == target {
-            let mut path = vec![target];
-            let mut node = target;
-            while let Some(&prev) = parent.get(&node) {
-                path.push(prev);
-                node = prev;
-                if node == start {
-                    break;
-                }
-            }
-            path.reverse();
-            path.retain(|&id| !graph.node(id).is_some_and(|n| n.is_start_node()));
-            return path;
-        }
-        for &nxt in graph.neighbors(cur) {
-            if !seen.insert(nxt) {
-                continue;
-            }
-            let Some(meta) = graph.node(nxt) else {
-                continue;
-            };
-            if nxt != target && (meta.is_start_node() || meta.ascendancy_id.is_some()) {
-                continue;
-            }
-            parent.insert(nxt, cur);
-            queue.push_back(nxt);
-        }
-    }
-    panic!("no passive path found from {start} to {target}");
-}
-
-fn sync_tree_attributes(graph: &PassiveGraph, spec: &mut BuildSpec) {
-    let alloc: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .chain(&spec.tree.weapon_set_1)
-        .chain(&spec.tree.weapon_set_2)
-        .chain(&spec.tree.weapon_set_3)
-        .copied()
-        .collect();
-    spec.tree.attributes.str.retain(|id| alloc.contains(id));
-    spec.tree.attributes.dex.retain(|id| alloc.contains(id));
-    spec.tree.attributes.int.retain(|id| alloc.contains(id));
-    spec.tree.variants.retain(|id, _| alloc.contains(id));
-
-    let chosen: BTreeSet<u32> = spec
-        .tree
-        .attributes
-        .str
-        .iter()
-        .chain(&spec.tree.attributes.dex)
-        .chain(&spec.tree.attributes.int)
-        .copied()
-        .collect();
-    for id in alloc {
-        if !chosen.contains(&id) && graph.node(id).is_some_and(|n| n.is_generic_attribute) {
-            if spec.character.class.eq_ignore_ascii_case("Warrior") {
-                spec.tree.attributes.str.push(id);
-            } else {
-                spec.tree.attributes.int.push(id);
-            }
-        }
-    }
-    spec.tree.attributes.str.sort_unstable();
-    spec.tree.attributes.dex.sort_unstable();
-    spec.tree.attributes.int.sort_unstable();
+    let mut path = common::bfs_node_path(graph, start, target, true, |nxt, meta| {
+        nxt == target || (!meta.is_start_node() && meta.ascendancy_id.is_none())
+    })
+    .unwrap_or_else(|| panic!("no passive path found from {start} to {target}"));
+    path.retain(|&id| !graph.node(id).is_some_and(|n| n.is_start_node()));
+    path
 }
 
 fn find_non_attribute_frontier_node(graph: &PassiveGraph, spec: &BuildSpec) -> u32 {
@@ -553,33 +486,7 @@ Notable Passive Skills in Radius also grant +16 to maximum Life
     spec
 }
 
-fn audit_with_shared_supervisor(
-    spec: &BuildSpec,
-    opts: &AuditOptions,
-) -> poe2lab::guardrails::AuditReport {
-    let paths = workspace_paths();
-    let db = open_db();
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    audit_spec_with_supervisor(
-        &mut sup,
-        AuditResources {
-            paths: &paths,
-            graph: shared_graph(),
-            db: &db,
-            keys: shared_keys(),
-            milestones: shared_milestones(),
-            guardrails: shared_guardrails(),
-            starter_profiles: shared_starter_profiles(),
-        },
-        spec.meta.slug.clone(),
-        InputFormat::BuildSpecToml,
-        spec,
-        opts,
-    )
-    .expect("audit_spec_with_supervisor")
-}
+use common::audit_spec as audit_with_shared_supervisor;
 
 fn verify_tier_a_add_node_matches_tier_c(
     sup: &mut PobSupervisor,
@@ -674,9 +581,7 @@ fn scenario_matrix_tier_a_equals_tier_c_across_all_eight_archetypes() {
     let graph = shared_graph();
     let db = open_db();
     let keys = shared_keys();
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let ci_spec = build_witch_ci_spec(graph, true);
     let ci_frontier = find_non_attribute_frontier_node(graph, &ci_spec);
@@ -1024,9 +929,7 @@ Notable Passive Skills in Radius also grant +90 to maximum Life";
 #[test]
 fn scenario_matrix_xml_round_trip_identity_across_all_eight_archetypes() {
     let graph = shared_graph();
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let duelist_triset = BuildSpec::from_file(&fixture_path("regress/duelist_maa_triset.toml"))
         .expect("load duelist triset fixture");
@@ -1236,18 +1139,19 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
     let endgame_profile = milestones.get("endgame").expect("endgame profile");
     let endgame_ctx = endgame_profile.to_milestone_context();
 
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
+    let stage_env = StageEvalEnv {
+        graph,
+        milestone: endgame_profile,
+        profile: balanced,
+        keys,
+    };
     let ci_seed = build_witch_ci_spec(graph, true);
     let ci_fill = greedy_fill(
-        graph,
+        &stage_env,
         &ci_seed,
-        endgame_profile,
-        balanced,
         starter_profiles,
-        keys,
         &mut sup,
         &GreedyFillConfig {
             seed: 7,
@@ -1296,12 +1200,9 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
 
     let ey_seed = build_shadow_eternal_youth_spec(graph);
     let ey_fill = greedy_fill(
-        graph,
+        &stage_env,
         &ey_seed,
-        endgame_profile,
-        balanced,
         starter_profiles,
-        keys,
         &mut sup,
         &GreedyFillConfig {
             seed: 11,
@@ -1331,13 +1232,17 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
 
     let duelist = BuildSpec::from_file(&fixture_path("regress/duelist_maa_triset.toml"))
         .expect("load duelist triset");
-    let ws_split = optimize_weapon_set_split(
-        &paths,
-        &mut sup,
+    let ws_res = WeaponSetSplitResources {
+        paths: &paths,
         graph,
+        db: None,
         keys,
         milestones,
         guardrails,
+    };
+    let ws_split = optimize_weapon_set_split(
+        &mut sup,
+        &ws_res,
         &duelist,
         &WeaponSetSplitOptions {
             max_rounds: 2,
@@ -1778,9 +1683,7 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
         .to_milestone_context();
     let ci_spec = build_witch_ci_spec(graph, false);
     let base_ci_eval = {
-        let mut sup = shared_supervisor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sup = common::lock_supervisor();
         let xml = buildspec_to_xml(&ci_spec, &endgame_ctx).expect("render CI XML");
         sup.load_xml(&xml).expect("load CI XML");
         sup.eval(Some(1), Some(1)).expect("eval CI")
@@ -1908,9 +1811,7 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
     assert!(r_p5_sa.has_finding_code("UNMET_ATTRIBUTE_REQUIREMENT"));
 
     let mut pass5_mana_eval = {
-        let mut sup = shared_supervisor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sup = common::lock_supervisor();
         let act6_ctx = milestones.get("act6").expect("act6").to_milestone_context();
         let xml = buildspec_to_xml(&clean_act6_warrior_baseline(), &act6_ctx)
             .expect("render act6 baseline XML");
@@ -2048,9 +1949,7 @@ fn real_gameplay_items_fixture_bin_sweep() {
     let spec_path = fixture_path("regress/shadow_infiltrator_endgame.toml");
     let base_spec = BuildSpec::from_file(&spec_path).expect("load shadow spec");
     let ctx = MilestoneContext::for_milestone(&base_spec.meta.milestone).expect("milestone ctx");
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let mut saw_unparsed_fixture = false;
     let mut tier_c_checked = 0usize;
@@ -2323,9 +2222,7 @@ fn real_gameplay_deaths_fixture_bin_sweep() {
     let dir = tempdir().expect("tempdir for deaths sweep");
     let log_file = dir.path().join("deaths.jsonl");
 
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
     let mut expected_damage_types: BTreeMap<String, usize> = BTreeMap::new();
     let mut expected_kinds: BTreeMap<String, usize> = BTreeMap::new();
 

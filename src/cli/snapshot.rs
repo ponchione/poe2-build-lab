@@ -1,9 +1,9 @@
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
+use super::{WorkerTimeoutArgs, emit};
 use crate::character::{
     SaveSnapshotOptions, SaveSnapshotReport, SnapshotDiffOptions, SnapshotDiffReport,
     SnapshotListReport, diff_snapshots, list_snapshots, save_snapshot,
@@ -45,13 +45,8 @@ pub struct SnapshotSaveArgs {
     #[arg(long)]
     pub note: Option<String>,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 30)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 #[derive(Debug, Args)]
@@ -79,18 +74,14 @@ pub struct SnapshotDiffArgs {
     #[arg(long)]
     pub milestone: Option<String>,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 30)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 pub fn run(paths: &WorkspacePaths, args: SnapshotArgs, json_output: bool) -> Result<ExitCode> {
     match args.command {
         SnapshotSubcommand::Save(save_args) => {
+            let (boot_timeout, request_timeout) = save_args.timeouts.durations();
             let report = save_snapshot(
                 paths,
                 &SaveSnapshotOptions {
@@ -100,24 +91,17 @@ pub fn run(paths: &WorkspacePaths, args: SnapshotArgs, json_output: bool) -> Res
                     clipboard: save_args.clipboard,
                     note: save_args.note,
                 },
-                Duration::from_secs(save_args.boot_timeout_secs),
-                Duration::from_secs(save_args.request_timeout_secs),
+                boot_timeout,
+                request_timeout,
             )?;
-            if json_output {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_save_pretty(&report);
-            }
+            emit(&report, json_output, print_save_pretty)?;
         }
         SnapshotSubcommand::List(list_args) => {
             let report = list_snapshots(paths, list_args.char_slug.as_deref())?;
-            if json_output {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_list_pretty(&report);
-            }
+            emit(&report, json_output, print_list_pretty)?;
         }
         SnapshotSubcommand::Diff(diff_args) => {
+            let (boot_timeout, request_timeout) = diff_args.timeouts.durations();
             let report = diff_snapshots(
                 paths,
                 &SnapshotDiffOptions {
@@ -126,14 +110,10 @@ pub fn run(paths: &WorkspacePaths, args: SnapshotArgs, json_output: bool) -> Res
                     to: diff_args.to,
                     milestone: diff_args.milestone,
                 },
-                Duration::from_secs(diff_args.boot_timeout_secs),
-                Duration::from_secs(diff_args.request_timeout_secs),
+                boot_timeout,
+                request_timeout,
             )?;
-            if json_output {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_diff_pretty(&report);
-            }
+            emit(&report, json_output, print_diff_pretty)?;
         }
     }
 

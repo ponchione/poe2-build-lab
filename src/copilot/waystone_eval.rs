@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{BuildSpec, buildspec_to_xml, load_buildspec_input};
+use crate::buildspec::{BuildSpec, load_buildspec_input};
 use crate::config::WorkspacePaths;
 use crate::guardrails::{active_weapon_sets_for_spec, primary_skill_group_for_ws};
 use crate::pob::{EvalOutput, EvalRequestOptions, PobSupervisor};
@@ -374,11 +374,7 @@ pub fn evaluate_waystone_with_supervisor(
     raw_text: &str,
 ) -> Result<WaystoneEvalReport> {
     let loaded = load_buildspec_input(build_input, milestone, Some(paths))?;
-    let xml = match loaded.raw_xml {
-        Some(ref raw) if milestone.is_none() => raw.clone(),
-        _ => buildspec_to_xml(&loaded.spec, &loaded.milestone_context)
-            .context("failed to render PoB2 XML for waystone evaluation")?,
-    };
+    let (_, xml) = loaded.render_xml(milestone)?;
     sup.ensure_loaded_xml(&xml)
         .context("failed to load build into PoB2 worker for waystone evaluation")?;
     let ws = active_weapon_sets_for_spec(&loaded.spec)

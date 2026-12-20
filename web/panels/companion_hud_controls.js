@@ -1,4 +1,5 @@
 import { escapeHtml } from '../core.js';
+import { applySwitchRoleFallback } from '../live_state.js';
 
 export const COMPANION_HUD_CORNER_OPTIONS = Object.freeze([
   { value: 'top_right', label: 'Top Right' },
@@ -172,9 +173,7 @@ export function mountCompanionHudControls({
   const testBtn = host.querySelector('[data-hud-test]');
   const warnMount = host.querySelector('[data-hud-display-warn]');
 
-  if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
-    hudInputs.forEach((input) => input.setAttribute('role', 'switch'));
-  }
+  applySwitchRoleFallback(hudInputs);
 
   const syncDom = (status, connectionState = 'open') => {
     currentStatus = status;
@@ -222,40 +221,40 @@ export function mountCompanionHudControls({
     }
   };
 
-  hudInputs.forEach((input) => {
-    input.addEventListener('change', async () => {
-      if (!isLive || !companionClient || busy) return;
-      const field = input.dataset.hudToggle;
-      busy = true;
-      syncDom(currentStatus);
-      try {
-        const next = await companionClient.updateCompanion({ [field]: Boolean(input.checked) });
-        if (next) onStateChange?.(next);
-      } catch (err) {
-        input.checked = Boolean(currentStatus?.[field]);
-        onToast?.(err.message || `Failed to update ${field}`, 'bad');
-      } finally {
-        busy = false;
-        syncDom(currentStatus);
-      }
-    });
-  });
-
-  cornerSelect?.addEventListener('change', async () => {
+  async function updateCompanionField(payload, onRevert, errMsg) {
     if (!isLive || !companionClient || busy) return;
-    const corner = normalizeCompanionHudCorner(cornerSelect.value);
     busy = true;
     syncDom(currentStatus);
     try {
-      const next = await companionClient.updateCompanion({ hud_corner: corner });
+      const next = await companionClient.updateCompanion(payload);
       if (next) onStateChange?.(next);
     } catch (err) {
-      cornerSelect.value = normalizeCompanionHudCorner(currentStatus?.hud_corner);
-      onToast?.(err.message || 'Failed to update HUD corner', 'bad');
+      onRevert();
+      onToast?.(err.message || errMsg, 'bad');
     } finally {
       busy = false;
       syncDom(currentStatus);
     }
+  }
+
+  hudInputs.forEach((input) => {
+    input.addEventListener('change', () => {
+      const field = input.dataset.hudToggle;
+      updateCompanionField(
+        { [field]: Boolean(input.checked) },
+        () => { input.checked = Boolean(currentStatus?.[field]); },
+        `Failed to update ${field}`
+      );
+    });
+  });
+
+  cornerSelect?.addEventListener('change', () => {
+    const corner = normalizeCompanionHudCorner(cornerSelect.value);
+    updateCompanionField(
+      { hud_corner: corner },
+      () => { cornerSelect.value = normalizeCompanionHudCorner(currentStatus?.hud_corner); },
+      'Failed to update HUD corner'
+    );
   });
 
   testBtn?.addEventListener('click', async () => {

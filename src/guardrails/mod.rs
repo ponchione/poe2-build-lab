@@ -33,9 +33,9 @@ use crate::pob::{EvalOutput, EvalRequestOptions, HelloFrame, PobSupervisor};
 use crate::tree::{PassiveGraph, TreeValidationReport, validate_tree_inferred};
 
 pub use milestone_staging::{
-    CANONICAL_MILESTONES, MilestoneVariantSource, StagedMilestoneSpec, canonical_milestone_index,
-    canonical_milestone_rank, derive_milestone_tree_only, derive_milestone_variant,
-    derive_milestone_variant_opt_index, has_sibling_milestone_override,
+    CANONICAL_MILESTONES, MilestoneStageContext, MilestoneVariantSource, StagedMilestoneSpec,
+    canonical_milestone_index, canonical_milestone_rank, derive_milestone_tree_only,
+    derive_milestone_variant, has_sibling_milestone_override,
 };
 pub use output_keys::{OutputKeyError, OutputKeyRegistry, output_keys_fixture_path};
 pub use pass1_coverage::{CoreMechanicCheck, Pass1CoverageReport, run_pass1_coverage};
@@ -43,8 +43,8 @@ pub use pass2_config::{
     ClaimEvaluation, ConditionalEntityReview, Pass2Analysis, Pass2ConfigReport, run_pass2_config,
 };
 pub use pass3_starter_gear::{
-    GeneratedStarterBuild, GeneratedStarterItem, Pass3StarterGearReport, generate_starter_build,
-    roll_mod_line, run_pass3_starter_gear,
+    GeneratedStarterBuild, GeneratedStarterItem, Pass3Env, Pass3StarterGearReport,
+    generate_starter_build, roll_mod_line, run_pass3_starter_gear,
 };
 pub use pass4_survivability::{
     AilmentAnswerCheck, MaxHitCheck, Pass4SurvivabilityReport, RecoverySummary, ResistCheck,
@@ -76,7 +76,7 @@ use playability_caps::{
     inspect_all_group_capabilities, non_persistent_maintenance_group_indices_from_caps,
 };
 use runner::{
-    build_charm_limit_pass1, build_early_exit_audit, collect_maintenance_durations,
+    AuditHeader, build_charm_limit_pass1, build_early_exit_audit, collect_maintenance_durations,
     enforce_milestone_gem_and_support_caps,
 };
 use types::resolve_primary_ws;
@@ -173,16 +173,6 @@ impl AuditReport {
     }
 }
 
-/// Loads a `BuildSpec` from a file path (`.toml`, `.json`, `.xml`), inline XML, or PoB2 share code
-/// by delegating to the canonical loader [`crate::buildspec::load_buildspec_input`].
-pub fn load_buildspec_input(
-    input: &str,
-    milestone: Option<&str>,
-) -> Result<(String, InputFormat, BuildSpec)> {
-    let loaded = crate::buildspec::load_buildspec_input(input, milestone, None)?;
-    Ok((loaded.source, loaded.format, loaded.spec))
-}
-
 /// Runs the full §6.6 guardrail audit on a `BuildSpec` using an already-running [`PobSupervisor`],
 /// returning both the [`AuditReport`] and captured primary headline evaluation /
 /// Pass 3 starter spec before worker state changes.
@@ -195,73 +185,61 @@ pub fn audit_spec_with_eval_and_context(
     opts: &AuditOptions,
     ctx: AuditContext<'_>,
 ) -> Result<AuditWithEval> {
-    let AuditResources {
-        paths,
-        graph,
-        db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
-    } = res;
     let upstream = match ctx.upstream {
         Some(u) => u.clone(),
-        None => UpstreamPins::from_lock(&paths.load_vendor_lock()?),
+        None => UpstreamPins::from_lock(&res.paths.load_vendor_lock()?),
     };
-
     if !ctx.skip_milestone_db_verify {
-        milestones.verify_against_db(db)?;
+        res.milestones.verify_against_db(res.db)?;
     }
 
+    fn non_empty(s: &str) -> Option<&str> {
+        let t = s.trim();
+        (!t.is_empty()).then_some(t)
+    }
     let effective_milestone = opts
         .milestone
         .as_deref()
-        .or_else(|| {
-            let m = spec.meta.milestone.trim();
-            if m.is_empty() { None } else { Some(m) }
-        })
-        .unwrap_or(&milestones.default_milestone);
-    let milestone_profile = milestones.get(effective_milestone)?;
+        .or_else(|| non_empty(&spec.meta.milestone))
+        .unwrap_or(&res.milestones.default_milestone);
+    let milestone_profile = res.milestones.get(effective_milestone)?;
     let milestone_ctx = milestone_profile.to_milestone_context();
 
     let effective_profile_name = opts
         .profile
         .as_deref()
-        .or_else(|| {
-            let p = spec.meta.profile.trim();
-            if p.is_empty() { None } else { Some(p) }
-        })
-        .unwrap_or(&guardrails.default_profile);
-    let guardrail_profile = guardrails.get(effective_profile_name)?;
+        .or_else(|| non_empty(&spec.meta.profile))
+        .unwrap_or(&res.guardrails.default_profile);
+    let guardrail_profile = res.guardrails.get(effective_profile_name)?;
 
-    let worker_hello = sup.boot_info().map(|b| b.hello.clone());
+    let header = AuditHeader {
+        source: source.clone(),
+        input_format,
+        profile: effective_profile_name.to_string(),
+        milestone: effective_milestone.to_string(),
+        upstream,
+        worker: sup.boot_info().map(|b| b.hello.clone()),
+    };
     let mut all_findings: Vec<AuditFinding> = Vec::new();
 
-    let orig_milestone = {
-        let m = spec.meta.milestone.trim();
-        if m.is_empty() { "endgame" } else { m }
-    };
+    let orig_milestone = non_empty(&spec.meta.milestone).unwrap_or("endgame");
     let mut working_spec = if opts.milestone.is_some()
         && let Some(orig_pos) = canonical_milestone_index(orig_milestone)
         && let Some(req_pos) = canonical_milestone_index(effective_milestone)
         && req_pos < orig_pos
     {
-        let base_path = {
-            let p = Path::new(&source);
-            p.is_file().then_some(p)
-        };
-        let mut staged = derive_milestone_variant_opt_index(
-            spec,
-            base_path,
+        let p = Path::new(&source);
+        let stage_ctx = MilestoneStageContext::full(
             milestone_profile,
             guardrail_profile,
-            starter_profiles,
-            graph,
+            res.starter_profiles,
+            res.graph,
             ctx.export_index,
-            db,
+            res.db,
             opts.strict_ws_pool,
-            req_pos,
-        )?;
+        );
+        let mut staged =
+            derive_milestone_variant(spec, p.is_file().then_some(p), &stage_ctx, req_pos)?;
         milestone_ctx.strip_milestone_owned_config(&mut staged.spec.config);
         staged.spec
     } else {
@@ -273,24 +251,23 @@ pub fn audit_spec_with_eval_and_context(
         cloned
     };
 
-    let (_, tree_legality) =
-        validate_tree_inferred(graph, &working_spec, &milestone_ctx, opts.strict_ws_pool);
+    let (_, tree_legality) = validate_tree_inferred(
+        res.graph,
+        &working_spec,
+        &milestone_ctx,
+        opts.strict_ws_pool,
+    );
     if !tree_legality.legal {
-        for v in &tree_legality.violations {
-            all_findings.push(AuditFinding::error(
+        all_findings.extend(tree_legality.violations.iter().map(|v| {
+            AuditFinding::error(
                 0,
                 v.code.as_str(),
                 format!("[Tree Rule {}] {}", v.rule, v.message),
-            ));
-        }
+            )
+        }));
         return Ok(build_early_exit_audit(
+            header,
             false,
-            source,
-            input_format,
-            effective_profile_name.to_string(),
-            effective_milestone.to_string(),
-            upstream,
-            worker_hello,
             tree_legality,
             None,
             all_findings,
@@ -300,13 +277,8 @@ pub fn audit_spec_with_eval_and_context(
     if let Some(msg) = pass1_coverage::check_charm_limit_violation(&working_spec) {
         let pass1 = build_charm_limit_pass1(&working_spec, msg, &mut all_findings);
         return Ok(build_early_exit_audit(
+            header,
             true,
-            source,
-            input_format,
-            effective_profile_name.to_string(),
-            effective_milestone.to_string(),
-            upstream,
-            worker_hello,
             tree_legality,
             Some(pass1),
             all_findings,
@@ -316,7 +288,7 @@ pub fn audit_spec_with_eval_and_context(
     enforce_milestone_gem_and_support_caps(
         &mut working_spec,
         milestone_profile,
-        db,
+        res.db,
         &mut all_findings,
     )?;
 
@@ -339,7 +311,12 @@ pub fn audit_spec_with_eval_and_context(
         }
     }
 
-    let pass1 = run_pass1_coverage(&working_spec, &full_load.applied_state.coverage, graph, db)?;
+    let pass1 = run_pass1_coverage(
+        &working_spec,
+        &full_load.applied_state.coverage,
+        res.graph,
+        res.db,
+    )?;
     let engine_unverified = pass1.engine_unverified;
     all_findings.extend(pass1.findings.clone());
 
@@ -348,8 +325,8 @@ pub fn audit_spec_with_eval_and_context(
         milestone_profile,
         guardrail_profile,
         &full_load.applied_state,
-        graph,
-        db,
+        res.graph,
+        res.db,
     )?;
 
     let no_cov_eval_opts = EvalRequestOptions {
@@ -365,7 +342,7 @@ pub fn audit_spec_with_eval_and_context(
             let burst_eval = sup
                 .eval_with_options(Some(primary_ws), Some(primary_group), &no_cov_eval_opts)
                 .context("failed to evaluate burst metrics in PoB2")?;
-            let burst_summary = EvalMetricsSummary::extract(keys, &burst_eval)
+            let burst_summary = EvalMetricsSummary::extract(res.keys, &burst_eval)
                 .map_err(|e| anyhow::anyhow!("burst output key check failed: {e}"))?;
             pass2_analysis.report.burst_metrics = Some(burst_summary.clone());
 
@@ -381,9 +358,8 @@ pub fn audit_spec_with_eval_and_context(
 
     all_findings.extend(pass2_analysis.report.findings.clone());
 
-    let used_ws = active_weapon_sets_for_spec(&headline_spec);
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
-    for &ws in &used_ws {
+    for ws in active_weapon_sets_for_spec(&headline_spec) {
         let group_idx = primary_skill_group_for_ws(&headline_spec, ws);
         let eval_out = sup
             .eval_with_options(Some(ws), Some(group_idx), &no_cov_eval_opts)
@@ -395,10 +371,10 @@ pub fn audit_spec_with_eval_and_context(
     let mut primary_eval = ws_evals[&primary_ws].clone();
     primary_eval.coverage.passives = active_load.applied_state.coverage.passives;
 
-    let headline_metrics = EvalMetricsSummary::extract(keys, &primary_eval)
+    let headline_metrics = EvalMetricsSummary::extract(res.keys, &primary_eval)
         .map_err(|e| anyhow::anyhow!("headline output key check failed: {e}"))?;
 
-    if keys.optional_f64(&primary_eval, "TotalDPS")?.is_none()
+    if res.keys.optional_f64(&primary_eval, "TotalDPS")?.is_none()
         && headline_metrics.combined_dps.abs() <= 1e-9
         && headline_metrics.full_dps.abs() <= 1e-9
     {
@@ -412,7 +388,7 @@ pub fn audit_spec_with_eval_and_context(
         ));
     }
 
-    let group_caps = inspect_all_group_capabilities(&headline_spec, db)?;
+    let group_caps = inspect_all_group_capabilities(&headline_spec, res.db)?;
     let maint_groups =
         non_persistent_maintenance_group_indices_from_caps(&headline_spec, &group_caps);
     let maint_durations = collect_maintenance_durations(
@@ -420,35 +396,46 @@ pub fn audit_spec_with_eval_and_context(
         &maint_groups,
         primary_ws,
         &ws_evals,
-        keys,
+        res.keys,
         sup,
     )?;
 
     let floors = guardrail_profile.survivability_for_milestone(effective_milestone)?;
-    let pass4 = run_pass4_survivability(&headline_spec, floors, keys, &primary_eval, graph, db)?;
-    let pass5 =
-        run_pass5_resources_with_db(&headline_spec, guardrail_profile, keys, &ws_evals, Some(db))?;
+    let pass4 = run_pass4_survivability(
+        &headline_spec,
+        floors,
+        res.keys,
+        &primary_eval,
+        res.graph,
+        res.db,
+    )?;
+    let pass5 = run_pass5_resources_with_db(
+        &headline_spec,
+        guardrail_profile,
+        res.keys,
+        &ws_evals,
+        Some(res.db),
+    )?;
     let pass6 = run_pass6_playability_with_durations(
         &headline_spec,
         guardrail_profile,
         &maint_durations,
         Some(&group_caps),
-        db,
+        res.db,
     )?;
 
     let (pass3, starter_spec) = if opts.skip_starter_gear {
         (None, None)
     } else {
-        let (p3, s_spec) = run_pass3_starter_gear_with_spec(
-            &headline_spec,
-            milestone_profile,
-            guardrail_profile,
-            starter_profiles,
-            keys,
-            graph,
-            db,
-            sup,
-        )?;
+        let p3_env = Pass3Env {
+            milestone: milestone_profile,
+            profile: guardrail_profile,
+            starter_profiles: res.starter_profiles,
+            keys: res.keys,
+            graph: res.graph,
+            db: res.db,
+        };
+        let (p3, s_spec) = run_pass3_starter_gear_with_spec(&headline_spec, &p3_env, sup)?;
         (Some(p3), Some(s_spec))
     };
 
@@ -458,21 +445,21 @@ pub fn audit_spec_with_eval_and_context(
     let has_staged_channel_warn = all_findings
         .iter()
         .any(|f| f.code == "STAGED_CHANNEL_DPS_INFLATED");
-    for f in &pass4.findings {
-        if has_staged_channel_warn && f.code == "STAGED_CHANNEL_DPS_INFLATED" {
-            continue;
-        }
-        all_findings.push(f.clone());
-    }
+    all_findings.extend(
+        pass4
+            .findings
+            .iter()
+            .filter(|f| !(has_staged_channel_warn && f.code == "STAGED_CHANNEL_DPS_INFLATED"))
+            .cloned(),
+    );
     all_findings.extend(pass5.findings.clone());
     all_findings.extend(pass6.findings.clone());
 
-    let pass3_ok = pass3.as_ref().is_none_or(|p| p.passed);
     let passed = tree_legality.legal
         && !engine_unverified
         && pass1.passed
         && pass2_analysis.report.passed
-        && pass3_ok
+        && pass3.as_ref().is_none_or(|p| p.passed)
         && pass4.passed
         && pass5.passed
         && pass6.passed
@@ -484,12 +471,12 @@ pub fn audit_spec_with_eval_and_context(
         report: AuditReport {
             passed,
             engine_unverified,
-            input: source,
-            input_format,
-            profile: effective_profile_name.to_string(),
-            milestone: effective_milestone.to_string(),
-            upstream,
-            worker: worker_hello,
+            input: header.source,
+            input_format: header.input_format,
+            profile: header.profile,
+            milestone: header.milestone,
+            upstream: header.upstream,
+            worker: header.worker,
             tree_legality,
             headline_metrics: Some(headline_metrics),
             burst_metrics,

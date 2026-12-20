@@ -24,11 +24,6 @@ const MAX_QUEUED_HUD_MESSAGES: usize = 8;
 const MAX_CONSECUTIVE_SPAWN_FAILURES: u32 = 3;
 const SHUTDOWN_GRACE_MS: u64 = 250;
 
-/// Check whether `powershell.exe` is discoverable on `PATH` without spawning a child process.
-pub fn is_powershell_available() -> bool {
-    is_program_on_path("powershell.exe")
-}
-
 fn is_program_on_path(program: &str) -> bool {
     if program.contains('/') || program.contains('\\') {
         return Path::new(program).is_file();

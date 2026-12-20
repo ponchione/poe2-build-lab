@@ -98,10 +98,16 @@ impl CompanionState {
         self.client_log_enabled.load(Ordering::Relaxed)
     }
 
+    fn with_inner<R>(&self, f: impl FnOnce(&CompanionInner) -> R) -> Option<R> {
+        self.inner.lock().ok().map(|g| f(&g))
+    }
+
+    fn with_inner_mut<R>(&self, f: impl FnOnce(&mut CompanionInner) -> R) -> Option<R> {
+        self.inner.lock().ok().map(|mut g| f(&mut g))
+    }
+
     pub fn clipboard_mode(&self) -> ClipboardMode {
-        self.inner
-            .lock()
-            .map(|guard| guard.clipboard_mode)
+        self.with_inner(|g| g.clipboard_mode)
             .unwrap_or(ClipboardMode::Evaluate)
     }
 
@@ -266,24 +272,18 @@ impl CompanionState {
     }
 
     pub fn set_client_log_attached(&self, path: Option<String>, attached: bool) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.set_client_log_attached(path, attached);
-        }
+        self.with_inner_mut(|g| g.set_client_log_attached(path, attached));
     }
 
     pub fn log_client_txt_missing_once(&self, explicit_path: Option<&str>) {
-        if self
-            .inner
-            .lock()
-            .is_ok_and(|mut g| g.mark_client_log_missing_once())
-        {
+        if self.with_inner_mut(|g| g.mark_client_log_missing_once()) == Some(true) {
             warn!(target: "poe2lab::companion", explicit_path = explicit_path.unwrap_or(""), "Client.txt not found; polling for discovery");
         }
     }
 
     pub fn log_clipboard_warning(&self, msg: &str) {
-        if let Ok(mut guard) = self.inner.lock() {
-            if guard.note_clipboard_warning(msg) {
+        if let Some(first) = self.with_inner_mut(|g| g.note_clipboard_warning(msg)) {
+            if first {
                 warn!(target: "poe2lab::companion", warning = %msg, "clipboard watcher warning");
             } else {
                 debug!(target: "poe2lab::companion", warning = %msg, "clipboard watcher warning");
@@ -292,32 +292,26 @@ impl CompanionState {
     }
 
     pub fn clear_clipboard_warning(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.last_clipboard_warning = None;
-        }
+        self.with_inner_mut(|g| g.last_clipboard_warning = None);
     }
 
     pub fn set_current_zone(&self, zone: CompanionZone) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.current_zone = Some(zone);
-        }
+        self.with_inner_mut(|g| g.current_zone = Some(zone));
     }
 
     pub fn clear_current_zone(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.current_zone = None;
-            guard.active_quest_zone = None;
-        }
+        self.with_inner_mut(|g| {
+            g.current_zone = None;
+            g.active_quest_zone = None;
+        });
     }
 
     pub fn set_active_quest_zone(&self, alert: Option<QuestZoneAlert>) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.active_quest_zone = alert;
-        }
+        self.with_inner_mut(|g| g.active_quest_zone = alert);
     }
 
     pub fn update_current_zone_name(&self, area_name: String) -> Option<CompanionZone> {
-        self.inner.lock().ok()?.update_zone_name(area_name)
+        self.with_inner_mut(|g| g.update_zone_name(area_name))?
     }
 
     pub fn update_current_zone_loading(
@@ -325,24 +319,21 @@ impl CompanionState {
         area_name: String,
         duration_ms: u64,
     ) -> Option<CompanionZone> {
-        self.inner
-            .lock()
-            .ok()?
-            .update_zone_loading(area_name, duration_ms)
+        self.with_inner_mut(|g| g.update_zone_loading(area_name, duration_ms))?
     }
 
     pub fn should_auto_install_milestone(&self, slug: &str, milestone: &str) -> bool {
-        self.inner.lock().ok().is_some_and(|g| {
+        self.with_inner(|g| {
             g.last_auto_install_milestones.get(slug).map(String::as_str) != Some(milestone)
         })
+        .unwrap_or(false)
     }
 
     pub fn note_auto_install_milestone(&self, slug: &str, milestone: &str) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard
-                .last_auto_install_milestones
+        self.with_inner_mut(|g| {
+            g.last_auto_install_milestones
                 .insert(slug.to_string(), milestone.to_string());
-        }
+        });
     }
 
     pub fn arm_death_screenshot_watch(
@@ -375,67 +366,45 @@ impl CompanionState {
     }
 
     pub fn current_zone(&self) -> Option<CompanionZone> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|guard| guard.current_zone.clone())
+        self.with_inner(|g| g.current_zone.clone())?
     }
 
     pub fn set_pending_share_code(&self, pending: PendingShareCode) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.pending_share_code = Some(pending);
-        }
+        self.with_inner_mut(|g| g.pending_share_code = Some(pending));
     }
 
     pub fn pending_share_code(&self) -> Option<PendingShareCode> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|guard| guard.pending_share_code.clone())
+        self.with_inner(|g| g.pending_share_code.clone())?
     }
 
     pub fn clear_pending_share_code(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.pending_share_code = None;
-        }
+        self.with_inner_mut(|g| g.pending_share_code = None);
     }
 
     pub fn set_pending_death(&self, pending: PendingDeath) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.pending_death = Some(pending);
-        }
+        self.with_inner_mut(|g| g.pending_death = Some(pending));
     }
 
     pub fn clear_pending_death_if_matches(&self, death_id: &str) -> bool {
-        self.inner
-            .lock()
-            .is_ok_and(|mut g| g.clear_pending_death_if_matches(death_id))
+        self.with_inner_mut(|g| g.clear_pending_death_if_matches(death_id))
+            .unwrap_or(false)
     }
 
     pub fn record_auto_install(&self, event: BuildAutoInstallEvent) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.last_auto_install = Some(event.clone());
-        }
+        self.with_inner_mut(|g| g.last_auto_install = Some(event.clone()));
         self.broadcast_json("build_auto_installed", &event);
     }
 
     pub fn set_last_error(&self, err: Option<String>) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.last_error = err;
-        }
+        self.with_inner_mut(|g| g.last_error = err);
     }
 
     pub fn remember_ign_class(&self, character_name: &str, class_name: &str) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.remember_ign_class(character_name, class_name);
-        }
+        self.with_inner_mut(|g| g.remember_ign_class(character_name, class_name));
     }
 
     pub fn lookup_ign_class(&self, character_name: &str) -> Option<String> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|g| g.lookup_ign_class(character_name))
+        self.with_inner(|g| g.lookup_ign_class(character_name))?
     }
 
     pub fn broadcast_json<T: Serialize>(&self, event_name: &str, payload: &T) {
@@ -445,5 +414,25 @@ impl CompanionState {
                 data,
             });
         }
+    }
+
+    pub(crate) fn broadcast_hot_reload(
+        &self,
+        kind: &str,
+        slug: Option<String>,
+        paths: Vec<String>,
+    ) -> u64 {
+        let rev = self.bump_asset_rev();
+        self.broadcast_json(
+            "hot_reload",
+            &super::hot_reload::HotReloadEvent {
+                kind: kind.to_string(),
+                rev,
+                boot_id: self.boot_id.clone(),
+                slug,
+                paths,
+            },
+        );
+        rev
     }
 }

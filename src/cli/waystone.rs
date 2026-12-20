@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::Args;
 
+use super::{BuildTargetArgs, WorkerTimeoutArgs, emit};
 use crate::character::resolve_live_spec_target;
 use crate::config::WorkspacePaths;
 use crate::copilot::{
@@ -15,14 +15,8 @@ use crate::pob::PobSupervisor;
 
 #[derive(Debug, Args)]
 pub struct WaystoneEvalArgs {
-    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
-    #[arg(long)]
-    pub build: Option<String>,
-
-    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
-    #[arg(long = "char")]
-    pub char_slug: Option<String>,
+    #[command(flatten)]
+    pub target: BuildTargetArgs,
 
     /// Path to a file containing raw PoE 2 Waystone text (or `-` for stdin).
     /// When omitted without `--clipboard`, reads Waystone text from stdin.
@@ -37,17 +31,17 @@ pub struct WaystoneEvalArgs {
     #[arg(long)]
     pub milestone: Option<String>,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 30)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 pub fn run(paths: &WorkspacePaths, args: WaystoneEvalArgs, json_output: bool) -> Result<ExitCode> {
-    let target = resolve_live_spec_target(paths, args.build.as_deref(), args.char_slug.as_deref())?;
+    let target = resolve_live_spec_target(
+        paths,
+        args.target.build.as_deref(),
+        args.target.char_slug.as_deref(),
+    )?;
+    let (boot_timeout, request_timeout) = args.timeouts.durations();
     let milestone = args.milestone.or(target.default_milestone);
     let raw_text = if args.clipboard {
         read_item_from_clipboard()?.0
@@ -57,11 +51,7 @@ pub fn run(paths: &WorkspacePaths, args: WaystoneEvalArgs, json_output: bool) ->
         read_item_from_stdin()?.0
     };
 
-    let mut sup = PobSupervisor::new(
-        paths.clone(),
-        Duration::from_secs(args.boot_timeout_secs),
-        Duration::from_secs(args.request_timeout_secs),
-    )?;
+    let mut sup = PobSupervisor::new(paths.clone(), boot_timeout, request_timeout)?;
     let report = evaluate_waystone_with_supervisor(
         paths,
         &mut sup,
@@ -70,13 +60,7 @@ pub fn run(paths: &WorkspacePaths, args: WaystoneEvalArgs, json_output: bool) ->
         &raw_text,
     );
     let _ = sup.shutdown();
-    let report = report?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_waystone_pretty(&report);
-    }
+    emit(&report?, json_output, print_waystone_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 

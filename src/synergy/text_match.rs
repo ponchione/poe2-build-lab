@@ -34,8 +34,6 @@ pub(super) fn is_enemy_damage_taken_line(lower: &str) -> bool {
             "reduced damage",
             "take no ",
             "take fire damage",
-            "when you take",
-            "damage you take",
         ],
     ) {
         return false;
@@ -52,7 +50,6 @@ pub(super) fn is_enemy_damage_taken_line(lower: &str) -> bool {
                 "targets",
                 "causing them to take",
                 "making it take",
-                "parried enemies take",
             ],
         )
 }
@@ -214,16 +211,8 @@ pub(super) fn is_self_mitigation_line(lower: &str) -> bool {
             "while you are ignited",
             "while you are bleeding",
             "while you are poisoned",
-            "reduced duration of bleeding on you",
-            "reduced duration of ignite on you",
-            "reduced duration of shock on you",
-            "reduced duration of poison on you",
-            "reduced effect of chill on you",
-            "reduced effect of curses on you",
-            "reduced effect of shock on you",
             "reduced critical damage bonus",
             "extra damage from critical hits",
-            "hits against you",
             "minions from supported skills cannot be damaged",
         ],
     )

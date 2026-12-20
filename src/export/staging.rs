@@ -9,7 +9,8 @@ use crate::tree::{PassiveGraph, TreeValidationReport};
 
 pub use crate::buildspec::milestone_display_label;
 pub use crate::guardrails::{
-    CANONICAL_MILESTONES, MilestoneVariantSource, StagedMilestoneSpec, derive_milestone_variant,
+    CANONICAL_MILESTONES, MilestoneStageContext, MilestoneVariantSource, StagedMilestoneSpec,
+    derive_milestone_variant,
 };
 
 use super::ggg_build::{
@@ -301,6 +302,13 @@ struct UnifiedSkillTimeline {
     supports: BTreeMap<(String, usize), UnifiedSupportTimeline>,
 }
 
+fn next_occ(map: &mut HashMap<String, usize>, key: &str) -> usize {
+    let c = map.entry(key.to_string()).or_insert(0);
+    let cur = *c;
+    *c += 1;
+    cur
+}
+
 fn build_unified_skills(
     per_stage: &[(usize, Build, Vec<ExportWarning>)],
     intervals: &[[u8; 2]],
@@ -311,15 +319,10 @@ fn build_unified_skills(
         let Some(skills) = &stage_build.skills else {
             continue;
         };
-        let mut skill_occ: HashMap<String, usize> = HashMap::new();
+        let mut skill_occ = HashMap::new();
         for (group_pos, entry) in skills.iter().enumerate() {
             let sid = entry.id().to_string();
-            let occ = {
-                let c = skill_occ.entry(sid.clone()).or_insert(0);
-                let cur = *c;
-                *c += 1;
-                cur
-            };
+            let occ = next_occ(&mut skill_occ, &sid);
             let skill_text = entry.as_object().and_then(|s| s.additional_text.clone());
             let tl = timelines
                 .entry((sid, occ))
@@ -332,15 +335,10 @@ fn build_unified_skills(
                 tl.appearances.push((*stage_idx, skill_text));
             }
             if let Some(sups) = entry.as_object().and_then(|s| s.support_skills.as_deref()) {
-                let mut sup_occ_map: HashMap<String, usize> = HashMap::new();
+                let mut sup_occ_map = HashMap::new();
                 for (sup_pos, sup) in sups.iter().enumerate() {
                     let sup_id = sup.id().to_string();
-                    let sup_occ = {
-                        let c = sup_occ_map.entry(sup_id.clone()).or_insert(0);
-                        let cur = *c;
-                        *c += 1;
-                        cur
-                    };
+                    let sup_occ = next_occ(&mut sup_occ_map, &sup_id);
                     let stl = tl.supports.entry((sup_id, sup_occ)).or_insert_with(|| {
                         UnifiedSupportTimeline {
                             first_seen: (*stage_idx, sup_pos),
@@ -421,30 +419,16 @@ fn collect_deduplicated_stage_warnings(
     per_stage: &[(usize, Build, Vec<ExportWarning>)],
     final_warnings: &[ExportWarning],
 ) -> Vec<ExportWarning> {
-    let mut all_warnings: Vec<ExportWarning> = Vec::new();
+    let mut all_warnings = Vec::new();
     let mut seen = BTreeSet::new();
-
-    let mut push_unique = |w: &ExportWarning| {
-        let key = (
-            w.code,
-            w.entity_id.clone(),
-            w.entity_name.clone(),
-            w.dropped,
-            w.message.clone(),
-        );
+    let earlier = per_stage[..per_stage.len().saturating_sub(1)]
+        .iter()
+        .flat_map(|(_, _, ws)| ws.iter());
+    for w in final_warnings.iter().chain(earlier) {
+        let key = (w.code, &w.entity_id, &w.entity_name, w.dropped, &w.message);
         if seen.insert(key) {
             all_warnings.push(w.clone());
         }
-    };
-
-    for w in final_warnings {
-        push_unique(w);
     }
-    for (_, _, warnings) in &per_stage[..per_stage.len().saturating_sub(1)] {
-        for w in warnings {
-            push_unique(w);
-        }
-    }
-
     all_warnings
 }

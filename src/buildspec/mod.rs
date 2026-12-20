@@ -32,6 +32,19 @@ pub use xml::{
     XmlRenderOptions, buildspec_to_xml, buildspec_to_xml_with_options, xml_to_buildspec,
 };
 
+pub fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|h| h.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+pub fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    s.get(start..)
+        .filter(|t| t.eq_ignore_ascii_case(suffix))
+        .map(|_| &s[..start])
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputFormat {
@@ -65,6 +78,26 @@ pub struct LoadedBuildSpec {
     pub milestone_context: MilestoneContext,
     /// Original XML payload when the input was a PoB2 XML document or decoded share code.
     pub raw_xml: Option<String>,
+}
+
+impl LoadedBuildSpec {
+    /// Return `(resolved_milestone, xml)` using `raw_xml` verbatim when the input was XML/share
+    /// code and no milestone override was given, otherwise rendering via [`buildspec_to_xml`].
+    pub fn render_xml(&self, milestone_override: Option<&str>) -> Result<(Option<String>, String)> {
+        if matches!(self.format, InputFormat::Pob2Xml | InputFormat::ShareCode)
+            && milestone_override.is_none()
+            && let Some(raw) = &self.raw_xml
+        {
+            return Ok((None, raw.clone()));
+        }
+        let xml = buildspec_to_xml(&self.spec, &self.milestone_context).with_context(|| {
+            format!(
+                "failed to render milestone `{}` PoB2 XML for {}",
+                self.milestone, self.source
+            )
+        })?;
+        Ok((Some(self.milestone.clone()), xml))
+    }
 }
 
 /// Canonical build-input loader shared across `eval`, `check-tree`, `audit`, `item-eval`, and

@@ -48,25 +48,22 @@ pub(super) fn pair_mechanic_candidates(
 
     const MAX_SIDE_CANDIDATES: usize = 60;
     const MAX_UNVERIFIED_SIDE: usize = 30;
+    let unverified_cap = if include_unverified {
+        MAX_UNVERIFIED_SIDE
+    } else {
+        0
+    };
     let paired_enablers = select_side_candidates(
         candidates,
         &enabler_indices,
         MAX_SIDE_CANDIDATES,
-        if include_unverified {
-            MAX_UNVERIFIED_SIDE
-        } else {
-            0
-        },
+        unverified_cap,
     );
     let paired_payoffs = select_side_candidates(
         candidates,
         &payoff_indices,
         MAX_SIDE_CANDIDATES,
-        if include_unverified {
-            MAX_UNVERIFIED_SIDE
-        } else {
-            0
-        },
+        unverified_cap,
     );
 
     let mut raw_pairs: Vec<ScoredPair> = Vec::new();
@@ -135,23 +132,20 @@ pub(super) fn pair_mechanic_candidates(
         .map(|s| materialize_synergy_pair(mechanic_id, candidates, s))
         .collect();
 
-    let enablers: Vec<SynergyEntity> = enabler_indices
-        .iter()
-        .take(side_return_limit)
-        .map(|&i| candidates[i].entity.clone())
-        .collect();
-    let payoffs: Vec<SynergyEntity> = payoff_indices
-        .iter()
-        .take(side_return_limit)
-        .map(|&i| candidates[i].entity.clone())
-        .collect();
+    let take_side = |indices: &[usize]| -> Vec<SynergyEntity> {
+        indices
+            .iter()
+            .take(side_return_limit)
+            .map(|&i| candidates[i].entity.clone())
+            .collect()
+    };
 
     PairedMechanicResult {
         enabler_count: enabler_indices.len(),
         payoff_count: payoff_indices.len(),
         pairs_found,
-        enablers,
-        payoffs,
+        enablers: take_side(&enabler_indices),
+        payoffs: take_side(&payoff_indices),
         pairs,
     }
 }
@@ -265,35 +259,23 @@ fn materialize_synergy_pair(
         rationale_parts.push(format!("shared mechanics: {}", preview.join(", ")));
     }
 
-    let coverage_warning = if s.verified {
-        None
-    } else {
-        let mut sides = Vec::new();
-        if en.entity.coverage_status != CoverageOverallStatus::Full {
-            sides.push(format!(
-                "enabler '{}' ({}, f={}/p={}/n={})",
-                en.entity.name,
-                en.entity.coverage_status.as_str(),
-                en.entity.coverage_counts.full,
-                en.entity.coverage_counts.partial,
-                en.entity.coverage_counts.none
-            ));
-        }
-        if py.entity.coverage_status != CoverageOverallStatus::Full {
-            sides.push(format!(
-                "payoff '{}' ({}, f={}/p={}/n={})",
-                py.entity.name,
-                py.entity.coverage_status.as_str(),
-                py.entity.coverage_counts.full,
-                py.entity.coverage_counts.partial,
-                py.entity.coverage_counts.none
-            ));
-        }
-        Some(format!(
-            "unverified PoB2 coverage on {}",
-            sides.join(" and ")
-        ))
-    };
+    let coverage_warning = (!s.verified).then(|| {
+        let sides: Vec<String> = [("enabler", &en.entity), ("payoff", &py.entity)]
+            .into_iter()
+            .filter(|(_, e)| e.coverage_status != CoverageOverallStatus::Full)
+            .map(|(role, e)| {
+                format!(
+                    "{role} '{}' ({}, f={}/p={}/n={})",
+                    e.name,
+                    e.coverage_status.as_str(),
+                    e.coverage_counts.full,
+                    e.coverage_counts.partial,
+                    e.coverage_counts.none
+                )
+            })
+            .collect();
+        format!("unverified PoB2 coverage on {}", sides.join(" and "))
+    });
 
     SynergyPair {
         rank: 0,

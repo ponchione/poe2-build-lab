@@ -7,9 +7,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
 
+use crate::character::validate::non_empty_trimmed;
 use crate::character::{
     CharacterProfile, CreateCharacterOptions, UpdateCharacterOptions, character_dir,
     create_character, get_active_character, list_characters_report, live_spec_file_path,
@@ -44,7 +45,7 @@ pub(crate) mod api_milestone;
 #[path = "api_overview.rs"]
 mod api_overview;
 #[path = "api_pool.rs"]
-mod api_pool;
+pub(crate) mod api_pool;
 #[path = "api_preview.rs"]
 mod api_preview;
 #[path = "api_types.rs"]
@@ -58,12 +59,14 @@ pub use self::api_types::*;
 use self::api_cache::{OverviewCache, PreviewBaselineCache};
 pub(crate) use self::api_milestone::{apply_tree_save_payload, resolve_ui_milestone_spec};
 use self::api_milestone::{export_sync, resolve_optional_act_filter};
-use self::api_pool::{CopilotLogsCache, IndexDbPool, SynergyCacheKey, SynergyResponseCache};
+use self::api_pool::{
+    CopilotLogsCache, IndexDbPool, SynergyCacheKey, SynergyResponseCache, new_copilot_logs_cache,
+    new_synergy_cache,
+};
 use self::api_preview::{eval_preview_sync, sensitivity_sync, supports_sync};
 use super::companion::CompanionState;
 use super::geometry::TreeGeometryCache;
-use super::hot_reload::HotReloadEvent;
-use super::server::http_cache::{TreeAssetsState, WebStaticCache, accepts_gzip, etag_matches};
+use super::server::http_cache::{TreeAssetsState, WebStaticCache, build_cached_response};
 use super::tree_assets::{RawSkilltreeExport, TreeVisualCatalog};
 
 /// Reloadable game data and static index bundle swapped atomically on upstream apply.
@@ -238,8 +241,8 @@ impl AppState {
             resources: Arc::new(RwLock::new(Arc::new(resources))),
             overview_cache: Arc::new(OverviewCache::new()),
             preview_cache: Arc::new(PreviewBaselineCache::new()),
-            synergy_cache: Arc::new(SynergyResponseCache::new()),
-            copilot_logs_cache: Arc::new(CopilotLogsCache::new()),
+            synergy_cache: Arc::new(new_synergy_cache()),
+            copilot_logs_cache: Arc::new(new_copilot_logs_cache()),
             item_eval_session: Arc::new(Mutex::new(item_eval_session)),
             live_write: Arc::new(Mutex::new(())),
             log_session: Mutex::default(),
@@ -296,29 +299,22 @@ impl AppState {
         self.web_cache.clear();
     }
 
-    pub(crate) fn reload_static_resources(&self) -> Result<()> {
-        let fresh = LoadedGameResources::load(&self.paths)?;
+    pub(crate) fn reload_static_resources(&self) -> Result<Arc<LoadedGameResources>> {
+        let fresh = Arc::new(LoadedGameResources::load(&self.paths)?);
         let mut guard = self
             .resources
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Arc::new(fresh);
-        Ok(())
+        *guard = Arc::clone(&fresh);
+        Ok(fresh)
     }
 
     /// Hot-reload `data/poe2.db`, passive tree graph/geometry, profiles, caches, and `PobSupervisor`
     /// after `scripts/bump-upstream.sh --apply` updates pinned upstream commits.
     pub fn reload_after_upstream_apply(&self) -> Result<UpstreamPins> {
-        let fresh = LoadedGameResources::load(&self.paths)?;
+        let fresh = self.reload_static_resources()?;
         let new_pins = fresh.upstream.clone();
         let new_keys = (*fresh.keys).clone();
-        {
-            let mut guard = self
-                .resources
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = Arc::new(fresh);
-        }
         self.clear_asset_and_query_caches();
         if let Ok(mut session) = self.item_eval_session.lock() {
             let mut fresh_session = ItemEvalSession::new();
@@ -339,68 +335,103 @@ impl AppState {
         };
         let _ = old_sup.shutdown();
         self.companion.upstream().set_current_pins(&new_pins);
-        let rev = self.companion.bump_asset_rev();
-        self.companion.broadcast_json(
-            "hot_reload",
-            &HotReloadEvent {
-                kind: "assets".to_string(),
-                rev,
-                boot_id: self.companion.boot_id().to_string(),
-                slug: None,
-                paths: vec!["upstream".to_string()],
-            },
-        );
+        self.companion
+            .broadcast_hot_reload("assets", None, vec!["upstream".to_string()]);
         Ok(new_pins)
+    }
+}
+
+pub(crate) async fn run_blocking<T, F>(label: &'static str, f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ApiError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("{label} task failed: {e}")))?
+}
+
+pub(crate) async fn run_blocking_json<T, F>(label: &'static str, f: F) -> Result<Json<T>, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ApiError> + Send + 'static,
+{
+    run_blocking(label, f).await.map(Json)
+}
+
+pub(crate) fn ensure_character_exists(
+    paths: &WorkspacePaths,
+    slug: &str,
+) -> Result<(String, PathBuf), ApiError> {
+    let clean = validate_slug(slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let dir = character_dir(paths, &clean)?;
+    if !dir.join("character.toml").is_file() {
+        return Err(ApiError::NotFound(format!("character '{clean}' not found")));
+    }
+    Ok((clean, dir))
+}
+
+pub(crate) fn resolve_effective_milestone(
+    override_ms: Option<&str>,
+    profile: &CharacterProfile,
+) -> String {
+    non_empty_trimmed(override_ms)
+        .unwrap_or(&profile.current_milestone)
+        .to_string()
+}
+
+pub(crate) fn death_log_resources<'a>(
+    res: &'a LoadedGameResources,
+    db: &'a IndexDb,
+) -> DeathLogResources<'a> {
+    DeathLogResources {
+        graph: Some(&res.graph),
+        db: Some(db),
+        keys: Some(&res.keys),
+        guardrails: Some(&res.guardrails),
     }
 }
 
 pub async fn get_health(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<HealthResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || -> Result<HealthResponse, ApiError> {
-        let active_character = get_active_character(&state_cloned.paths)?;
-        let res = state_cloned.resources();
+    run_blocking_json("health", move || {
+        let active_character = get_active_character(&state.paths)?;
+        let res = state.resources();
         Ok(HealthResponse {
             ok: true,
             pob2_rev: res.upstream.pob2_rev.clone(),
             skilltree_rev: res.upstream.skilltree_rev.clone(),
             active_character,
             server_version: env!("CARGO_PKG_VERSION").to_string(),
-            boot_id: state_cloned.companion.boot_id().to_string(),
-            asset_rev: state_cloned.companion.asset_rev(),
+            boot_id: state.companion.boot_id().to_string(),
+            asset_rev: state.companion.asset_rev(),
         })
     })
     .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("health task failed: {e}")))??;
-    Ok(Json(resp))
 }
 
 pub async fn get_characters(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<CharactersListResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || -> Result<CharactersListResponse, ApiError> {
-        let report = list_characters_report(&state_cloned.paths, false)?;
+    run_blocking_json("characters", move || {
+        let report = list_characters_report(&state.paths, false)?;
         Ok(CharactersListResponse {
             active_slug: report.active_slug,
             characters: report.characters,
         })
     })
     .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("characters task failed: {e}")))??;
-    Ok(Json(resp))
 }
 
 pub async fn post_character(
     State(state): State<Arc<AppState>>,
     Json(body): Json<CreateCharacterRequest>,
 ) -> Result<(StatusCode, Json<CharacterProfile>), ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let created = tokio::task::spawn_blocking(move || -> Result<CharacterProfile, ApiError> {
+    let created = run_blocking("create character", move || {
         let clean_slug =
             validate_slug(body.slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        if character_dir(&state_cloned.paths, &clean_slug)?.exists() {
+        if character_dir(&state.paths, &clean_slug)?.exists() {
             return Err(ApiError::Conflict(format!(
                 "character '{clean_slug}' already exists"
             )));
@@ -419,14 +450,13 @@ pub async fn post_character(
             notes: body.notes,
             activate: body.activate,
         };
-        let _guard = state_cloned.builds_gate.begin_internal_write();
-        let created = create_character(&state_cloned.paths, opts)
+        let _guard = state.builds_gate.begin_internal_write();
+        let created = create_character(&state.paths, opts)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        state_cloned.overview_cache.invalidate_slug(&created.slug);
+        state.overview_cache.invalidate_slug(&created.slug);
         Ok(created)
     })
-    .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("create character task failed: {e}")))??;
+    .await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -434,18 +464,10 @@ pub async fn post_active_character(
     State(state): State<Arc<AppState>>,
     Json(body): Json<SetActiveRequest>,
 ) -> Result<Json<SetActiveResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || -> Result<SetActiveResponse, ApiError> {
-        let slug =
-            validate_slug(body.slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        if !character_dir(&state_cloned.paths, &slug)?
-            .join("character.toml")
-            .is_file()
-        {
-            return Err(ApiError::NotFound(format!("character '{slug}' not found")));
-        }
-        let _guard = state_cloned.builds_gate.begin_internal_write();
-        let profile = set_active_character(&state_cloned.paths, &slug)
+    run_blocking_json("set active character", move || {
+        let (slug, _) = ensure_character_exists(&state.paths, &body.slug)?;
+        let _guard = state.builds_gate.begin_internal_write();
+        let profile = set_active_character(&state.paths, &slug)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         Ok(SetActiveResponse {
             active_slug: slug,
@@ -453,8 +475,6 @@ pub async fn post_active_character(
         })
     })
     .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("set active character task failed: {e}")))??;
-    Ok(Json(resp))
 }
 
 pub async fn patch_character(
@@ -462,23 +482,9 @@ pub async fn patch_character(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<PatchCharacterRequest>,
 ) -> Result<Json<CharacterProfile>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let updated = tokio::task::spawn_blocking(move || -> Result<CharacterProfile, ApiError> {
-        let clean_slug =
-            validate_slug(slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        if !character_dir(&state_cloned.paths, &clean_slug)?
-            .join("character.toml")
-            .is_file()
-        {
-            return Err(ApiError::NotFound(format!(
-                "character '{clean_slug}' not found"
-            )));
-        }
-
-        let non_empty = |raw: String| {
-            let t = raw.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        };
+    run_blocking_json("patch character", move || {
+        let (clean_slug, _) = ensure_character_exists(&state.paths, &slug)?;
+        let non_empty = |raw: String| non_empty_trimmed(Some(&raw)).map(ToOwned::to_owned);
         let sync_level = body.current_level;
         let sync_asc_flag = body.ascendancy.is_some();
         let sync_ms = body.current_milestone.clone();
@@ -494,23 +500,21 @@ pub async fn patch_character(
             tags: body.tags,
             notes: body.notes.map(non_empty),
         };
-        let _guard = state_cloned.builds_gate.begin_internal_write();
-        let updated = update_character(&state_cloned.paths, &clean_slug, opts)
+        let _guard = state.builds_gate.begin_internal_write();
+        let updated = update_character(&state.paths, &clean_slug, opts)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         let asc_arg = sync_asc_flag.then_some(updated.ascendancy.as_deref());
         let _ = sync_live_spec_profile_fields(
-            &state_cloned.paths,
+            &state.paths,
             &clean_slug,
             sync_level,
             asc_arg,
             sync_ms.as_deref(),
         );
-        state_cloned.invalidate_character_caches(&clean_slug);
+        state.invalidate_character_caches(&clean_slug);
         Ok(updated)
     })
     .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("patch character task failed: {e}")))??;
-    Ok(Json(updated))
 }
 
 pub async fn get_tree_geometry(
@@ -518,12 +522,7 @@ pub async fn get_tree_geometry(
     Query(query): Query<GeometryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let explicit_class = query
-        .class
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let explicit_class = non_empty_trimmed(query.class.as_deref()).map(ToOwned::to_owned);
     let fast_hit = if let Some(ref cls) = explicit_class {
         let res = state.resources();
         res.geometry_cache
@@ -536,62 +535,36 @@ pub async fn get_tree_geometry(
     let (raw_bytes, gz_bytes, etag) = if let Some(hit) = fast_hit {
         hit
     } else {
-        let state_cloned = Arc::clone(&state);
-        tokio::task::spawn_blocking(move || {
+        run_blocking("geometry", move || {
             let (class_name, asc_opt) = match explicit_class {
                 Some(cls) => (cls, query.ascendancy),
                 None => {
-                    if let Some(active) = get_active_character(&state_cloned.paths)? {
-                        let prof = load_character(&state_cloned.paths, &active)?;
+                    if let Some(active) = get_active_character(&state.paths)? {
+                        let prof = load_character(&state.paths, &active)?;
                         (prof.class, query.ascendancy.or(prof.ascendancy))
                     } else {
                         ("Witch".to_string(), query.ascendancy)
                     }
                 }
             };
-
-            let res = state_cloned.resources();
+            let res = state.resources();
             let (_, raw, gz, etag) = res
                 .geometry_cache
                 .get_or_build_encoded(&res.graph, &class_name, asc_opt.as_deref())
                 .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-            Ok::<_, ApiError>((raw, gz, etag))
+            Ok((raw, gz, etag))
         })
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("geometry task failed: {e}")))??
+        .await?
     };
 
-    let cache_ctrl = HeaderValue::from_static("no-cache");
-    let vary = HeaderValue::from_static("Accept-Encoding");
-    let etag_val = HeaderValue::from_str(&etag).ok();
-
-    if etag_matches(&headers, &etag) {
-        let mut res = StatusCode::NOT_MODIFIED.into_response();
-        res.headers_mut().insert(header::CACHE_CONTROL, cache_ctrl);
-        res.headers_mut().insert(header::VARY, vary);
-        if let Some(v) = etag_val {
-            res.headers_mut().insert(header::ETAG, v);
-        }
-        return Ok(res);
-    }
-
-    let use_gzip = accepts_gzip(&headers);
-    let body = if use_gzip { gz_bytes } else { raw_bytes };
-    let mut res = (StatusCode::OK, body).into_response();
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    res.headers_mut().insert(header::CACHE_CONTROL, cache_ctrl);
-    res.headers_mut().insert(header::VARY, vary);
-    if let Some(v) = etag_val {
-        res.headers_mut().insert(header::ETAG, v);
-    }
-    if use_gzip {
-        res.headers_mut()
-            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
-    Ok(res)
+    Ok(build_cached_response(
+        &headers,
+        &raw_bytes,
+        Some(&gz_bytes),
+        "application/json",
+        &etag,
+        HeaderValue::from_static("no-cache"),
+    ))
 }
 
 pub async fn get_overview(
@@ -599,13 +572,10 @@ pub async fn get_overview(
     AxumPath(slug): AxumPath<String>,
     Query(query): Query<OverviewQuery>,
 ) -> Result<Json<OverviewResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || {
-        compute_overview_sync(&state_cloned, &slug, query.milestone.as_deref())
+    run_blocking_json("overview worker", move || {
+        compute_overview_sync(&state, &slug, query.milestone.as_deref())
     })
     .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("overview worker task failed: {e}")))??;
-    Ok(Json(resp))
 }
 
 pub async fn post_eval_preview(
@@ -613,11 +583,10 @@ pub async fn post_eval_preview(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<EvalPreviewRequest>,
 ) -> Result<Json<EvalPreviewResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || eval_preview_sync(&state_cloned, &slug, body))
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("eval-preview task failed: {e}")))??;
-    Ok(Json(resp))
+    run_blocking_json("eval-preview", move || {
+        eval_preview_sync(&state, &slug, body)
+    })
+    .await
 }
 
 pub async fn post_item_eval(
@@ -625,11 +594,10 @@ pub async fn post_item_eval(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<ItemEvalRequest>,
 ) -> Result<Json<ItemEvalUiResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || item_eval_sync(&state_cloned, &slug, body))
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("item-eval task failed: {e}")))??;
-    Ok(Json(resp))
+    run_blocking_json("item-eval", move || {
+        evaluate_and_record_item_sync(&state, &slug, &body.raw_text, body.slot.as_deref())
+    })
+    .await
 }
 
 pub async fn post_supports(
@@ -637,11 +605,7 @@ pub async fn post_supports(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<SupportsRequest>,
 ) -> Result<Json<SupportsServiceReport>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || supports_sync(&state_cloned, &slug, body))
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("supports task failed: {e}")))??;
-    Ok(Json(resp))
+    run_blocking_json("supports", move || supports_sync(&state, &slug, body)).await
 }
 
 pub async fn post_sensitivity(
@@ -649,11 +613,7 @@ pub async fn post_sensitivity(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<SensitivityRequest>,
 ) -> Result<Json<SensitivityServiceReport>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || sensitivity_sync(&state_cloned, &slug, body))
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("sensitivity task failed: {e}")))??;
-    Ok(Json(resp))
+    run_blocking_json("sensitivity", move || sensitivity_sync(&state, &slug, body)).await
 }
 
 pub async fn post_export(
@@ -661,11 +621,7 @@ pub async fn post_export(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<ExportRequest>,
 ) -> Result<Json<ExportUiResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || export_sync(&state_cloned, &slug, body))
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("export task failed: {e}")))??;
-    Ok(Json(resp))
+    run_blocking_json("export", move || export_sync(&state, &slug, body)).await
 }
 
 pub async fn post_death_log(
@@ -673,11 +629,7 @@ pub async fn post_death_log(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<DeathLogRequest>,
 ) -> Result<Json<DeathLogReport>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || death_log_sync(&state_cloned, &slug, body))
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("deaths task failed: {e}")))??;
-    Ok(Json(resp))
+    run_blocking_json("deaths", move || death_log_sync(&state, &slug, body)).await
 }
 
 pub async fn get_search(
@@ -690,17 +642,12 @@ pub async fn get_search(
             "query param `q` must not be empty".to_string(),
         ));
     }
-    let kind = query
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let kind = non_empty_trimmed(query.kind.as_deref()).map(ToOwned::to_owned);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let res = state.resources();
     let act_filter = resolve_optional_act_filter(&res, query.milestone.as_deref())?;
     let pool = Arc::clone(&res.db_pool);
-    let resp = tokio::task::spawn_blocking(move || {
+    run_blocking_json("search", move || {
         let db = pool.checkout()?;
         db.query_with_act_filter(
             &q_trimmed,
@@ -711,31 +658,19 @@ pub async fn get_search(
             },
             act_filter.as_ref(),
         )
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
     })
     .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("search task failed: {e}")))?
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    Ok(Json(resp))
 }
 
 pub async fn get_synergy(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SynergyQuery>,
 ) -> Result<Json<SynergyReport>, ApiError> {
-    let mechanic = query
-        .mechanic
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let mechanic = non_empty_trimmed(query.mechanic.as_deref()).map(ToOwned::to_owned);
     let include_unverified = query.include_unverified.unwrap_or(false);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let milestone_norm = query
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let milestone_norm = non_empty_trimmed(query.milestone.as_deref()).map(ToOwned::to_owned);
     let cache_key = SynergyCacheKey {
         mechanic: mechanic.clone(),
         include_unverified,
@@ -753,13 +688,12 @@ pub async fn get_synergy(
     let res = state.resources();
     let act_filter = resolve_optional_act_filter(&res, milestone_norm.as_deref())?;
     let pool = Arc::clone(&res.db_pool);
-    let resp = tokio::task::spawn_blocking(move || {
+    let resp = run_blocking("synergy", move || {
         let db = pool.checkout()?;
         query_synergies_with_act_filter(&db, &opts, act_filter.as_ref())
+            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
     })
-    .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("synergy task failed: {e}")))?
-    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    .await?;
     state
         .synergy_cache
         .insert(cache_key, Arc::new(resp.clone()));
@@ -770,16 +704,7 @@ pub(crate) fn resolve_character(
     paths: &WorkspacePaths,
     slug: &str,
 ) -> Result<(String, CharacterProfile), ApiError> {
-    let clean_slug =
-        validate_slug(slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    if !character_dir(paths, &clean_slug)?
-        .join("character.toml")
-        .is_file()
-    {
-        return Err(ApiError::NotFound(format!(
-            "character '{clean_slug}' not found"
-        )));
-    }
+    let (clean_slug, _) = ensure_character_exists(paths, slug)?;
     let profile = load_character(paths, &clean_slug)?;
     Ok((clean_slug, profile))
 }
@@ -836,14 +761,6 @@ pub(crate) fn api_error_message(err: &ApiError) -> String {
     }
 }
 
-fn item_eval_sync(
-    state: &AppState,
-    slug: &str,
-    body: ItemEvalRequest,
-) -> Result<ItemEvalUiResponse, ApiError> {
-    evaluate_and_record_item_sync(state, slug, &body.raw_text, body.slot.as_deref())
-}
-
 pub(crate) fn evaluate_and_record_item_sync(
     state: &AppState,
     slug: &str,
@@ -858,10 +775,7 @@ pub(crate) fn evaluate_and_record_item_sync(
     let normalized =
         normalize_raw_item_text(raw_text).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     let opts = ItemEvalOptions {
-        slot: slot
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+        slot: non_empty_trimmed(slot).map(ToOwned::to_owned),
         milestone: Some(effective_milestone),
     };
 
@@ -934,12 +848,7 @@ fn death_log_sync(
     };
     let report = {
         let db = res.db_pool.checkout()?;
-        let resources = DeathLogResources {
-            graph: Some(&res.graph),
-            db: Some(&db),
-            keys: Some(&res.keys),
-            guardrails: Some(&res.guardrails),
-        };
+        let resources = death_log_resources(&res, &db);
         let mut sup = lock_ready_supervisor(state)?;
         let _guard = state.builds_gate.begin_internal_write();
         record_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)

@@ -4,9 +4,9 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Args;
 
+use super::{emit, resolve_act_filter};
 use crate::config::WorkspacePaths;
 use crate::db::{NodeInspection, QueryOptions, QueryResponse};
-use crate::guardrails::MilestonesFile;
 
 #[derive(Debug, Args)]
 pub struct QueryArgs {
@@ -52,16 +52,7 @@ pub struct NodeArgs {
 
 pub fn run_query(paths: &WorkspacePaths, args: QueryArgs, json_output: bool) -> Result<ExitCode> {
     let db = super::open_index_db(paths, args.db)?;
-    let act_filter = args
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|m| {
-            let milestones = MilestonesFile::load_from_workspace(paths)?;
-            Ok::<_, anyhow::Error>(milestones.get(m)?.to_act_filter())
-        })
-        .transpose()?;
+    let act_filter = resolve_act_filter(paths, args.milestone.as_deref())?;
     let query_text = args.text.join(" ");
     let response = db.query_with_act_filter(
         &query_text,
@@ -72,13 +63,7 @@ pub fn run_query(paths: &WorkspacePaths, args: QueryArgs, json_output: bool) -> 
         },
         act_filter.as_ref(),
     )?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&response)?);
-    } else {
-        print_query_pretty(&response);
-    }
-
+    emit(&response, json_output, print_query_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -86,13 +71,7 @@ pub fn run_node(paths: &WorkspacePaths, args: NodeArgs, json_output: bool) -> Re
     let db = super::open_index_db(paths, args.db)?;
     let target = args.id_or_name.join(" ");
     let inspection = db.inspect_node(&target, args.class.as_deref())?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&inspection)?);
-    } else {
-        print_node_pretty(&inspection);
-    }
-
+    emit(&inspection, json_output, print_node_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 

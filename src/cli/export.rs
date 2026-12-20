@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Args;
 
+use super::{SpecTargetArgs, StrictWsPoolArgs, emit, short_rev};
 use crate::character::{character_dir, resolve_spec_target};
 use crate::config::WorkspacePaths;
 use crate::export::{
@@ -13,13 +14,8 @@ use crate::export::{
 
 #[derive(Debug, Args)]
 pub struct ExportArgs {
-    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
-    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
-    pub spec: Option<String>,
-
-    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
-    #[arg(long = "char")]
-    pub char_slug: Option<String>,
+    #[command(flatten)]
+    pub target: SpecTargetArgs,
 
     /// Override output directory (defaults to builds/<slug>/export/)
     #[arg(long)]
@@ -49,13 +45,8 @@ pub struct ExportArgs {
     #[arg(long)]
     pub link: Option<String>,
 
-    /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
-    #[arg(long, conflicts_with = "no_strict_ws_pool")]
-    pub strict_ws_pool: bool,
-
-    /// Disable §6.4 Rule 3 strict_ws_pool check (default; kept for backwards compatibility)
-    #[arg(long, conflicts_with = "strict_ws_pool")]
-    pub no_strict_ws_pool: bool,
+    #[command(flatten)]
+    pub strict_ws: StrictWsPoolArgs,
 
     /// Allow writing local export files for builds with illegal passive trees (never allowed with --install)
     #[arg(long)]
@@ -67,11 +58,16 @@ pub struct ExportArgs {
 }
 
 pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Result<ExitCode> {
-    let target = resolve_spec_target(paths, args.spec.as_deref(), args.char_slug.as_deref())?;
-    let default_out = match target.slug.as_deref() {
-        Some(slug) => Some(character_dir(paths, slug)?.join("export")),
-        None => None,
-    };
+    let target = resolve_spec_target(
+        paths,
+        args.target.spec.as_deref(),
+        args.target.char_slug.as_deref(),
+    )?;
+    let default_out = target
+        .slug
+        .as_deref()
+        .map(|slug| Ok::<_, anyhow::Error>(character_dir(paths, slug)?.join("export")))
+        .transpose()?;
     if args.filter {
         let fopts = FilterExportOptions {
             out_dir: args.out.or(default_out),
@@ -86,20 +82,12 @@ pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Resul
             install_dir: args.install_dir,
         };
         let report = run_filter_export(paths, &target.input, target.slug.as_deref(), &fopts)?;
-        if json_output {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            print_filter_pretty(&report);
-        }
+        emit(&report, json_output, print_filter_pretty)?;
         return Ok(ExitCode::SUCCESS);
     }
     let opts = ExportOptions {
         out_dir: args.out.or(default_out),
-        milestones: if args.milestones.is_empty() {
-            None
-        } else {
-            Some(args.milestones)
-        },
+        milestones: (!args.milestones.is_empty()).then_some(args.milestones),
         staging_mode: if args.unified_level_interval {
             StagingMode::UnifiedLevelInterval
         } else {
@@ -109,18 +97,12 @@ pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Resul
         create: args.create,
         install_dir: args.install_dir,
         link: args.link,
-        strict_ws_pool: args.strict_ws_pool && !args.no_strict_ws_pool,
+        strict_ws_pool: args.strict_ws.enabled(),
         live_notes: None,
     };
 
     let report = run_export_with_legality(paths, &target.input, &opts, args.allow_illegal)?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_export_pretty(&report);
-    }
-
+    emit(&report, json_output, print_export_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -132,8 +114,8 @@ fn print_export_pretty(r: &ExportReport) {
     println!("  input:      {} ({})", r.input, r.input_format.as_str());
     println!(
         "  upstream:   pob2={} skilltree={}",
-        &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
-        &r.upstream.skilltree_rev[..r.upstream.skilltree_rev.len().min(12)]
+        short_rev(&r.upstream.pob2_rev),
+        short_rev(&r.upstream.skilltree_rev)
     );
     println!("  out_dir:    {}", r.out_dir);
     println!(

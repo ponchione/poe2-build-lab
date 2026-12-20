@@ -146,7 +146,29 @@ fn content_type_for_path(path: &str) -> &'static str {
     }
 }
 
-fn build_cached_response(
+fn insert_bounded_bytes<V: Clone>(
+    cache: &RwLock<(usize, HashMap<String, V>)>,
+    max_bytes: usize,
+    key: String,
+    built: V,
+    entry_bytes: usize,
+    approx_bytes: impl Fn(&V) -> usize,
+) {
+    if entry_bytes <= max_bytes
+        && let Ok(mut guard) = cache.write()
+    {
+        if guard.0.saturating_add(entry_bytes) > max_bytes {
+            guard.0 = 0;
+            guard.1.clear();
+        }
+        if let Some(prev) = guard.1.insert(key, built) {
+            guard.0 = guard.0.saturating_sub(approx_bytes(&prev));
+        }
+        guard.0 = guard.0.saturating_add(entry_bytes);
+    }
+}
+
+pub(crate) fn build_cached_response(
     headers: &HeaderMap,
     raw: &Bytes,
     gzip: Option<&Bytes>,
@@ -242,18 +264,14 @@ pub(crate) async fn serve_tree_asset(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
             let entry_bytes = built.approx_bytes();
-            if entry_bytes <= MAX_TREE_ASSETS_CACHE_BYTES
-                && let Ok(mut guard) = assets.cache.write()
-            {
-                if guard.0.saturating_add(entry_bytes) > MAX_TREE_ASSETS_CACHE_BYTES {
-                    guard.0 = 0;
-                    guard.1.clear();
-                }
-                if let Some(prev) = guard.1.insert(key, built.clone()) {
-                    guard.0 = guard.0.saturating_sub(prev.approx_bytes());
-                }
-                guard.0 = guard.0.saturating_add(entry_bytes);
-            }
+            insert_bounded_bytes(
+                &assets.cache,
+                MAX_TREE_ASSETS_CACHE_BYTES,
+                key,
+                built.clone(),
+                entry_bytes,
+                CachedTreeAsset::approx_bytes,
+            );
             built
         }
     };
@@ -360,18 +378,14 @@ pub(crate) async fn serve_web_static(
                 gzip,
             };
             let entry_bytes = built.approx_bytes();
-            if entry_bytes <= MAX_WEB_STATIC_CACHE_BYTES
-                && let Ok(mut guard) = web_cache.cache.write()
-            {
-                if guard.0.saturating_add(entry_bytes) > MAX_WEB_STATIC_CACHE_BYTES {
-                    guard.0 = 0;
-                    guard.1.clear();
-                }
-                if let Some(prev) = guard.1.insert(key, built.clone()) {
-                    guard.0 = guard.0.saturating_sub(prev.approx_bytes());
-                }
-                guard.0 = guard.0.saturating_add(entry_bytes);
-            }
+            insert_bounded_bytes(
+                &web_cache.cache,
+                MAX_WEB_STATIC_CACHE_BYTES,
+                key,
+                built.clone(),
+                entry_bytes,
+                CachedWebFile::approx_bytes,
+            );
             built
         }
     };

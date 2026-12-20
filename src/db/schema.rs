@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 /// File-identity stamp for a read-only SQLite database, used to key process-wide caches without
@@ -8,6 +9,45 @@ pub struct DbCacheKey {
     pub path: String,
     pub file_len: u64,
     pub mtime_nanos: u128,
+}
+
+type DbCacheEntry<T> = Option<(DbCacheKey, Arc<T>)>;
+
+/// Process-wide cache slot keyed by [`DbCacheKey`] for read-only [`super::IndexDb`] tables.
+pub struct ReadonlyDbCache<T>(OnceLock<Mutex<DbCacheEntry<T>>>);
+
+impl<T> ReadonlyDbCache<T> {
+    pub const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub fn get_or_load(
+        &self,
+        db: &super::IndexDb,
+        load: impl FnOnce(&super::IndexDb) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Arc<T>> {
+        let Some(key) = db.readonly_cache_key() else {
+            return Ok(Arc::new(load(db)?));
+        };
+        let lock = self.0.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = lock.lock()
+            && let Some((cached_key, val)) = guard.as_ref()
+            && cached_key == key
+        {
+            return Ok(Arc::clone(val));
+        }
+        let val = Arc::new(load(db)?);
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some((key.clone(), Arc::clone(&val)));
+        }
+        Ok(val)
+    }
+}
+
+impl<T> Default for ReadonlyDbCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub(super) fn validate_schema_version(

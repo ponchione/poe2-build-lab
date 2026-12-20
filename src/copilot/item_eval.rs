@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, InputFormat};
 use crate::character::is_live_spec_path;
+use crate::character::live_gear::{is_slot_occupied, parse_jewel_slot_node_id};
+use crate::character::snapshot::boot_supervisor_with;
 use crate::config::WorkspacePaths;
 use crate::eval::UpstreamPins;
 use crate::guardrails::json_f64;
@@ -69,44 +71,38 @@ pub struct MetricDelta {
 
 impl MetricDelta {
     pub fn compute(base: f64, candidate: f64) -> Self {
-        let (delta, pct) = if base.is_infinite() && candidate.is_infinite() {
-            if base.is_sign_positive() == candidate.is_sign_positive() {
+        let (delta, pct) = match (base.is_infinite(), candidate.is_infinite()) {
+            (true, true) if base.is_sign_positive() == candidate.is_sign_positive() => {
                 (0.0, Some(0.0))
-            } else if candidate.is_sign_positive() {
-                (f64::INFINITY, None)
-            } else {
-                (f64::NEG_INFINITY, None)
             }
-        } else if base.is_infinite() {
-            (
-                if base.is_sign_positive() {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                },
-                None,
-            )
-        } else if candidate.is_infinite() {
-            (
+            (_, true) => (
                 if candidate.is_sign_positive() {
                     f64::INFINITY
                 } else {
                     f64::NEG_INFINITY
                 },
                 None,
-            )
-        } else {
-            let diff = candidate - base;
-            let pct = if base.abs() > 1e-9 {
-                Some((diff / base.abs()) * 100.0)
-            } else if diff.abs() <= 1e-9 {
-                Some(0.0)
-            } else {
-                None
-            };
-            (diff, pct)
+            ),
+            (true, false) => (
+                if base.is_sign_positive() {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                },
+                None,
+            ),
+            (false, false) => {
+                let diff = candidate - base;
+                let pct = if base.abs() > 1e-9 {
+                    Some((diff / base.abs()) * 100.0)
+                } else if diff.abs() <= 1e-9 {
+                    Some(0.0)
+                } else {
+                    None
+                };
+                (diff, pct)
+            }
         };
-
         Self {
             base,
             candidate,
@@ -114,6 +110,58 @@ impl MetricDelta {
             pct,
         }
     }
+}
+
+pub(crate) fn baseline_source_label(path: &str) -> String {
+    if is_live_spec_path(path) {
+        "live".to_string()
+    } else {
+        "planned".to_string()
+    }
+}
+
+pub(crate) fn build_metric_delta_groups(
+    mut md_dps: impl FnMut(&str) -> Result<MetricDelta>,
+    mut md: impl FnMut(&str) -> Result<MetricDelta>,
+) -> Result<(DpsDeltas, MaxHitDeltas, ResistDeltas, SpiritDeltas)> {
+    let dps = DpsDeltas {
+        full_dps: md_dps("FullDPS")?,
+        combined_dps: md_dps("CombinedDPS")?,
+        total_dps: md_dps("TotalDPS")?,
+        total_dot_dps: md_dps("TotalDotDPS")?,
+    };
+    let max_hits = MaxHitDeltas {
+        total_ehp: md("TotalEHP")?,
+        life: md("Life")?,
+        energy_shield: md("EnergyShield")?,
+        armour: md("Armour")?,
+        evasion: md("Evasion")?,
+        physical: md("PhysicalMaximumHitTaken")?,
+        fire: md("FireMaximumHitTaken")?,
+        cold: md("ColdMaximumHitTaken")?,
+        lightning: md("LightningMaximumHitTaken")?,
+        chaos: md("ChaosMaximumHitTaken")?,
+    };
+    let resists = ResistDeltas {
+        fire: md("FireResist")?,
+        cold: md("ColdResist")?,
+        lightning: md("LightningResist")?,
+        chaos: md("ChaosResist")?,
+        fire_overcap: md("FireResistOverCap")?,
+        cold_overcap: md("ColdResistOverCap")?,
+        lightning_overcap: md("LightningResistOverCap")?,
+        chaos_overcap: md("ChaosResistOverCap")?,
+    };
+    let spirit_unreserved = md("SpiritUnreserved")?;
+    let spirit_deficit_after = spirit_unreserved.candidate < -1e-6;
+    let spirit = SpiritDeltas {
+        spirit: md("Spirit")?,
+        spirit_unreserved,
+        mana: md("Mana")?,
+        mana_unreserved: md("ManaUnreserved")?,
+        spirit_deficit_after,
+    };
+    Ok((dps, max_hits, resists, spirit))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -375,7 +423,7 @@ pub fn evaluate_item_with_session(
             let is_empty_non_radius_tree_jewel = valid_info.item_type == "Jewel"
                 && !valid_info.has_radius
                 && !occupied
-                && parse_jewel_socket_node_id(&slot_name).is_some();
+                && parse_jewel_slot_node_id(&slot_name).is_some();
 
             let candidate_override_idx = if is_empty_non_radius_tree_jewel
                 && let Some(&reused_idx) = empty_non_radius_jewel_override.get(&ws_index)
@@ -521,11 +569,7 @@ pub fn evaluate_item_with_session(
     let base_name =
         (!valid_info.base_name.trim().is_empty()).then(|| valid_info.base_name.trim().to_string());
 
-    let baseline_source = Some(if is_live_spec_path(&cached.source) {
-        "live".to_string()
-    } else {
-        "planned".to_string()
-    });
+    let baseline_source = Some(baseline_source_label(&cached.source));
     let baseline_level = Some(cached.spec.character.level);
     let mut report = ItemEvalReport {
         build_input: cached.source.clone(),
@@ -592,37 +636,23 @@ pub fn evaluate_item(
     boot_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<ItemEvalReport> {
-    let (sup_res, session_res) = std::thread::scope(|s| {
-        let sup_handle =
-            s.spawn(|| PobSupervisor::new(paths.clone(), boot_timeout, request_timeout));
-        let mut session = ItemEvalSession::new();
-        let meta_res = session.ensure_metadata(paths).map(|()| session);
-        let sup_res = sup_handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("PoB2 supervisor boot thread panicked"))
-            .and_then(|r| r.map_err(anyhow::Error::from));
-        (sup_res, meta_res)
-    });
-    match (sup_res, session_res) {
-        (Ok(mut sup), Ok(mut session)) => {
-            let res = evaluate_item_with_session(
-                paths,
-                &mut sup,
-                &mut session,
-                build_input,
-                raw_item,
-                item_source,
-                opts,
-            );
-            let _ = sup.shutdown();
-            res
-        }
-        (Ok(sup), Err(err)) => {
-            let _ = sup.shutdown();
-            Err(err)
-        }
-        (Err(err), _) => Err(err),
-    }
+    let (mut sup, mut session) =
+        boot_supervisor_with(paths, boot_timeout, request_timeout, || {
+            let mut session = ItemEvalSession::new();
+            session.ensure_metadata(paths)?;
+            Ok(session)
+        })?;
+    let res = evaluate_item_with_session(
+        paths,
+        &mut sup,
+        &mut session,
+        build_input,
+        raw_item,
+        item_source,
+        opts,
+    );
+    let _ = sup.shutdown();
+    res
 }
 
 #[derive(Clone, Copy)]
@@ -708,36 +738,7 @@ fn build_weapon_set_delta(
         Ok(MetricDelta::compute(b, c))
     };
 
-    let dps = DpsDeltas {
-        full_dps: md_dps("FullDPS")?,
-        combined_dps: md_dps("CombinedDPS")?,
-        total_dps: md_dps("TotalDPS")?,
-        total_dot_dps: md_dps("TotalDotDPS")?,
-    };
-
-    let max_hits = MaxHitDeltas {
-        total_ehp: md("TotalEHP")?,
-        life: md("Life")?,
-        energy_shield: md("EnergyShield")?,
-        armour: md("Armour")?,
-        evasion: md("Evasion")?,
-        physical: md("PhysicalMaximumHitTaken")?,
-        fire: md("FireMaximumHitTaken")?,
-        cold: md("ColdMaximumHitTaken")?,
-        lightning: md("LightningMaximumHitTaken")?,
-        chaos: md("ChaosMaximumHitTaken")?,
-    };
-
-    let resists = ResistDeltas {
-        fire: md("FireResist")?,
-        cold: md("ColdResist")?,
-        lightning: md("LightningResist")?,
-        chaos: md("ChaosResist")?,
-        fire_overcap: md("FireResistOverCap")?,
-        cold_overcap: md("ColdResistOverCap")?,
-        lightning_overcap: md("LightningResistOverCap")?,
-        chaos_overcap: md("ChaosResistOverCap")?,
-    };
+    let (dps, max_hits, resists, spirit) = build_metric_delta_groups(&md_dps, &md)?;
 
     let str_val = md("Str")?;
     let dex_val = md("Dex")?;
@@ -776,20 +777,6 @@ fn build_weapon_set_delta(
         requirements_met_before,
         requirements_met_after,
         deficits_after,
-    };
-
-    let spirit_total = md("Spirit")?;
-    let spirit_unreserved = md("SpiritUnreserved")?;
-    let mana = md("Mana")?;
-    let mana_unreserved = md("ManaUnreserved")?;
-    let spirit_deficit_after = spirit_unreserved.candidate < -1e-6;
-
-    let spirit = SpiritDeltas {
-        spirit: spirit_total,
-        spirit_unreserved,
-        mana,
-        mana_unreserved,
-        spirit_deficit_after,
     };
 
     Ok(WeaponSetItemDelta {
@@ -890,7 +877,7 @@ fn parse_weapon_slot(slot: &str) -> Option<(u8, u8)> {
     }
 }
 
-fn slot_weapon_set(slot: &str) -> Option<u8> {
+pub(crate) fn slot_weapon_set(slot: &str) -> Option<u8> {
     parse_weapon_slot(slot).map(|(_, ws)| ws)
 }
 
@@ -904,19 +891,6 @@ fn is_flask_slot(slot: &str) -> bool {
 
 fn charm_slot_index(slot: &str) -> Option<usize> {
     slot.strip_prefix("Charm ")?.trim().parse::<usize>().ok()
-}
-
-fn parse_jewel_socket_node_id(slot: &str) -> Option<u32> {
-    slot.strip_prefix("Jewel ")?.trim().parse::<u32>().ok()
-}
-
-fn is_slot_occupied(spec: &BuildSpec, slot_name: &str) -> bool {
-    if let Some(node_id) = parse_jewel_socket_node_id(slot_name) {
-        return spec.tree.jewels.contains_key(&node_id);
-    }
-    spec.items
-        .iter()
-        .any(|it| it.slot.as_deref() == Some(slot_name))
 }
 
 fn is_slot_active(spec: &BuildSpec, slot_name: &str) -> bool {
@@ -1131,37 +1105,18 @@ fn build_slot_plan(
         ));
     }
 
+    let mut slots = valid_info.valid_slots.clone();
     if valid_info.item_type == "Jewel" {
-        let mut jewel_slots = valid_info.valid_slots.clone();
-        jewel_slots.sort_by(|a, b| {
-            let ka = (
-                is_slot_occupied(spec, a),
-                parse_jewel_socket_node_id(a).is_none(),
-                parse_jewel_socket_node_id(a).unwrap_or(u32::MAX),
-                a.as_str(),
-            );
-            let kb = (
-                is_slot_occupied(spec, b),
-                parse_jewel_socket_node_id(b).is_none(),
-                parse_jewel_socket_node_id(b).unwrap_or(u32::MAX),
-                b.as_str(),
-            );
-            ka.cmp(&kb)
-        });
-        let primary = SlotTarget::Fixed(jewel_slots.remove(0));
-        let alternates = jewel_slots.into_iter().map(SlotTarget::Fixed).collect();
-        return Ok((
-            SlotPlan {
-                primary,
-                alternates,
-                resolution,
-            },
-            warnings,
-        ));
-    }
-
-    if valid_info.item_type == "Charm" {
-        let mut charm_slots = valid_info.valid_slots.clone();
+        let key = |s: &str| {
+            let nid = parse_jewel_slot_node_id(s);
+            (
+                is_slot_occupied(spec, s),
+                nid.is_none(),
+                nid.unwrap_or(u32::MAX),
+            )
+        };
+        slots.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.cmp(b)));
+    } else if valid_info.item_type == "Charm" {
         let active_charm_count = if valid_info.active_charm_count > 0 {
             valid_info.active_charm_count as usize
         } else {
@@ -1170,50 +1125,16 @@ fn build_slot_plan(
                 .filter(|it| it.slot.as_deref().is_some_and(is_charm_slot) && it.active)
                 .count()
         };
-        charm_slots.sort_by(|a, b| {
-            let ka = (
-                if active_charm_count == 0 {
-                    false
-                } else {
-                    !is_slot_active(spec, a)
-                },
-                if active_charm_count == 0 {
-                    is_slot_occupied(spec, a)
-                } else {
-                    !is_slot_occupied(spec, a)
-                },
-                charm_slot_index(a).unwrap_or(usize::MAX),
-                a.as_str(),
-            );
-            let kb = (
-                if active_charm_count == 0 {
-                    false
-                } else {
-                    !is_slot_active(spec, b)
-                },
-                if active_charm_count == 0 {
-                    is_slot_occupied(spec, b)
-                } else {
-                    !is_slot_occupied(spec, b)
-                },
-                charm_slot_index(b).unwrap_or(usize::MAX),
-                b.as_str(),
-            );
-            ka.cmp(&kb)
-        });
-        let primary = SlotTarget::Fixed(charm_slots.remove(0));
-        let alternates = charm_slots.into_iter().map(SlotTarget::Fixed).collect();
-        return Ok((
-            SlotPlan {
-                primary,
-                alternates,
-                resolution,
-            },
-            warnings,
-        ));
+        let key = |s: &str| {
+            let occ = is_slot_occupied(spec, s);
+            (
+                active_charm_count > 0 && !is_slot_active(spec, s),
+                if active_charm_count == 0 { occ } else { !occ },
+                charm_slot_index(s).unwrap_or(usize::MAX),
+            )
+        };
+        slots.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.cmp(b)));
     }
-
-    let mut slots = valid_info.valid_slots.clone();
     let primary = SlotTarget::Fixed(slots.remove(0));
     let alternates = slots.into_iter().map(SlotTarget::Fixed).collect();
     Ok((
@@ -1295,7 +1216,7 @@ fn detect_weapon_slot_warnings(
 }
 
 fn equipped_item_label_for_slot(spec: &BuildSpec, slot_name: &str) -> Option<String> {
-    let item = if let Some(node_id) = parse_jewel_socket_node_id(slot_name) {
+    let item = if let Some(node_id) = parse_jewel_slot_node_id(slot_name) {
         let key = spec.tree.jewels.get(&node_id)?;
         spec.items.iter().find(|it| &it.key == key)?
     } else {

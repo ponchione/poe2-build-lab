@@ -1,79 +1,15 @@
 use anyhow::Result;
 
-use crate::guardrails::pass4_survivability::{
-    RecoveryInputs, compute_continuous_recovery_with_extras,
-};
 use crate::guardrails::types::is_chaos_inoculation;
 use crate::guardrails::{OutputKeyRegistry, SurvivabilityFloors};
 use crate::optimizer::greedy::{delta_combined_or_minion_dps, eval_combined_or_minion_dps};
+use crate::optimizer::output_proj::{
+    Pass4DeficitInputs, compute_pass4_deficits, objective_delta_opts,
+};
 use crate::pob::{DeltaRequestOptions, DeltaResult, EvalOutput, OutputScalar};
 
-pub(super) const WS_SNAPSHOT_OUTPUT_KEYS: &[&str] = &[
-    "CombinedDPS",
-    "TotalDPS",
-    "TotalDotDPS",
-    "AverageDamage",
-    "TotalEHP",
-    "PhysicalMaximumHitTaken",
-    "FireMaximumHitTaken",
-    "ColdMaximumHitTaken",
-    "LightningMaximumHitTaken",
-    "ChaosMaximumHitTaken",
-    "FireResist",
-    "ColdResist",
-    "LightningResist",
-    "ChaosResist",
-    "FireResistOverCap",
-    "ColdResistOverCap",
-    "LightningResistOverCap",
-    "MissingFireResist",
-    "MissingColdResist",
-    "MissingLightningResist",
-    "MissingChaosResist",
-    "Life",
-    "EnergyShield",
-    "LifeRegenRecovery",
-    "EnergyShieldRegenRecovery",
-    "EnergyShieldRecharge",
-    "LifeLeechRateTotal",
-    "EnergyShieldLeechRateTotal",
-    "LifeRecoupRecoveryAvg",
-    "EnergyShieldRecoupRecoveryAvg",
-    "LifeOnHitRate",
-    "EnergyShieldOnHitRate",
-    "ManaOnHitRate",
-    "LifeFlaskRecovery",
-    "Ward",
-    "WardRegenRecovery",
-    "SpiritUnreserved",
-    "Mana",
-    "ManaUnreserved",
-    "Str",
-    "Dex",
-    "Int",
-    "ReqStr",
-    "ReqStrString",
-    "ReqDex",
-    "ReqDexString",
-    "ReqInt",
-    "ReqIntString",
-    "ManaPerSecondCost",
-    "ManaRegenRecovery",
-    "ManaLeechRateTotal",
-    "LifePerSecondCost",
-    "ESPerSecondCost",
-    "WardPerSecondCost",
-    "EternalLifeWarning",
-    "sharedMindOverMatter",
-];
-
 pub(super) fn ws_delta_options() -> DeltaRequestOptions<'static> {
-    DeltaRequestOptions {
-        output_keys: Some(WS_SNAPSHOT_OUTPUT_KEYS),
-        include_skill_dps: Some(false),
-        include_minion_outputs: Some(true),
-        include_requirement_warnings: Some(false),
-    }
+    objective_delta_opts(true, false)
 }
 
 /// Compact verified metric snapshot for one weapon set (from either `EvalOutput` or `DeltaResult`).
@@ -286,107 +222,54 @@ impl WsSnapshot {
         floors: &SurvivabilityFloors,
         has_mom: bool,
     ) -> (f64, f64, f64) {
-        let ci = self.is_ci();
-        let mut resist_deficit = 0.0;
-        for (res, missing, overcap) in [
-            (self.fire_res, self.missing_fire, self.fire_overcap),
-            (self.cold_res, self.missing_cold, self.cold_overcap),
-            (self.light_res, self.missing_light, self.light_overcap),
-        ] {
-            if floors.elem_capped {
-                if missing > 1e-6 {
-                    resist_deficit += missing / 75.0;
-                }
-            } else if res + 1e-6 < floors.elem_resist_min {
-                resist_deficit += (floors.elem_resist_min - res) / 75.0;
-            }
-            if floors.elem_overcap_min > 0.0 && overcap + 1e-6 < floors.elem_overcap_min {
-                resist_deficit += (floors.elem_overcap_min - overcap) / 75.0;
-            }
-        }
-        if !ci {
-            if floors.chaos_capped_or_ci {
-                if self.missing_chaos > 1e-6 {
-                    resist_deficit += self.missing_chaos / 75.0;
-                }
-            } else if self.chaos_res + 1e-6 < floors.chaos_resist_min {
-                resist_deficit += (floors.chaos_resist_min - self.chaos_res) / 75.0;
-            }
-        }
-
-        let mut max_hit_deficit = 0.0;
-        if floors.phys_max_hit > 0.0 && self.phys_max_hit + 1e-6 < floors.phys_max_hit {
-            max_hit_deficit += (floors.phys_max_hit - self.phys_max_hit) / floors.phys_max_hit;
-        }
-        for elem_mh in [self.fire_max_hit, self.cold_max_hit, self.light_max_hit] {
-            if floors.elem_max_hit > 0.0 && elem_mh + 1e-6 < floors.elem_max_hit {
-                max_hit_deficit += (floors.elem_max_hit - elem_mh) / floors.elem_max_hit;
-            }
-        }
-        if !ci
-            && !self.chaos_max_hit.is_infinite()
-            && floors.chaos_max_hit > 0.0
-            && self.chaos_max_hit + 1e-6 < floors.chaos_max_hit
-        {
-            max_hit_deficit += (floors.chaos_max_hit - self.chaos_max_hit) / floors.chaos_max_hit;
-        }
-
         let effective_mom = self.shared_mom.map_or(has_mom, |v| v > 0.0);
-        let mom_mana = if effective_mom {
-            self.mana.max(0.0)
-        } else {
-            0.0
-        };
-        let mom_rec = if effective_mom {
-            self.mana_recovery().max(0.0)
-        } else {
-            0.0
-        };
-        let extra_pool = self.ward.max(0.0) + mom_mana;
-        let extra_recovery = if ci {
-            0.0
-        } else {
-            self.life_recoup_avg.max(0.0) + self.life_on_hit.max(0.0)
-        } + if self.energy_shield > 0.0 {
-            self.es_recoup_avg.max(0.0) + self.es_on_hit.max(0.0)
-        } else {
-            0.0
-        } + if self.ward > 0.0 {
-            self.ward_regen.max(0.0)
-        } else {
-            0.0
-        } + mom_rec;
-        let rec = compute_continuous_recovery_with_extras(
-            floors,
-            &RecoveryInputs {
-                chaos_inoculation: ci,
+        compute_pass4_deficits(
+            &Pass4DeficitInputs {
+                ci: self.is_ci(),
+                fire_res: self.fire_res,
+                cold_res: self.cold_res,
+                light_res: self.light_res,
+                chaos_res: self.chaos_res,
+                fire_overcap: self.fire_overcap,
+                cold_overcap: self.cold_overcap,
+                light_overcap: self.light_overcap,
+                missing_fire: self.missing_fire,
+                missing_cold: self.missing_cold,
+                missing_light: self.missing_light,
+                missing_chaos: self.missing_chaos,
+                phys_max_hit: self.phys_max_hit,
+                fire_max_hit: self.fire_max_hit,
+                cold_max_hit: self.cold_max_hit,
+                light_max_hit: self.light_max_hit,
+                chaos_max_hit: self.chaos_max_hit,
                 life: self.life,
                 energy_shield: self.energy_shield,
-                life_regen_recovery: self.life_regen_recovery,
-                es_regen_recovery: self.es_regen_recovery,
+                life_regen: self.life_regen_recovery,
+                es_regen: self.es_regen_recovery,
                 es_recharge: self.es_recharge,
-                life_leech_rate: self.life_leech_rate,
-                es_leech_rate: self.es_leech_rate,
-                life_flask_recovery: self.life_flask_recovery,
-                extra_pool,
-                extra_recovery,
+                life_leech: self.life_leech_rate,
+                es_leech: self.es_leech_rate,
+                life_recoup: self.life_recoup_avg,
+                es_recoup: self.es_recoup_avg,
+                life_on_hit: self.life_on_hit,
+                es_on_hit: self.es_on_hit,
+                life_flask: self.life_flask_recovery,
+                ward: self.ward,
+                ward_regen: self.ward_regen,
+                mom_mana: if effective_mom {
+                    self.mana.max(0.0)
+                } else {
+                    0.0
+                },
+                mom_recovery: if effective_mom {
+                    self.mana_recovery().max(0.0)
+                } else {
+                    0.0
+                },
             },
-        );
-        let mut recovery_deficit = 0.0;
-        if rec.has_life_degen {
-            recovery_deficit += (-self.life_regen_recovery) / rec.primary_pool.max(100.0);
-        }
-        if rec.has_es_degen {
-            recovery_deficit += (-self.es_regen_recovery) / rec.primary_pool.max(100.0);
-        }
-        if !rec.has_recovery_plan {
-            recovery_deficit += 1.0;
-        }
-        if rec.missing_recovery_floor {
-            recovery_deficit += (floors.min_recovery_pct_of_pool - rec.recovery_pct_of_pool)
-                / floors.min_recovery_pct_of_pool;
-        }
-        (resist_deficit, max_hit_deficit, recovery_deficit)
+            floors,
+            false,
+        )
     }
 }
 

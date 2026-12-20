@@ -3,17 +3,14 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
-use crate::db::IndexDb;
 use crate::guardrails::{
-    GuardrailProfile, OutputKeyRegistry, Pass4SurvivabilityReport, Pass5ResourcesReport,
-    SurvivabilityFloors, primary_skill_group_for_ws, run_pass4_survivability,
-    run_pass5_resources_with_db,
+    Pass4SurvivabilityReport, Pass5ResourcesReport, primary_skill_group_for_ws,
+    run_pass4_survivability, run_pass5_resources_with_db,
 };
 use crate::pob::{EvalOutput, EvalRequestOptions, PobSupervisor};
-use crate::tree::PassiveGraph;
 
 use super::snapshot::WsSnapshot;
-use super::types::SwapCheckResult;
+use super::types::SplitEnv;
 
 const WS_TIER_C_OUTPUT_KEYS: &[&str] = &[
     "CombinedDPS",
@@ -112,19 +109,12 @@ pub(super) fn reload_spec_into_supervisor(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_tier_c_weapon_sets(
     sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    keys: &OutputKeyRegistry,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    db: Option<&IndexDb>,
+    env: &SplitEnv<'_>,
     spec: &BuildSpec,
-    milestone_ctx: &MilestoneContext,
-    active_sets: &[u8],
 ) -> Result<TierCWeaponSetEval> {
-    let xml = buildspec_to_xml(spec, milestone_ctx)
+    let xml = buildspec_to_xml(spec, env.milestone_ctx)
         .context("failed to render BuildSpec XML for weapon-set evaluation")?;
     let load_ack = sup
         .ensure_loaded_xml(&xml)
@@ -149,22 +139,23 @@ pub(super) fn evaluate_tier_c_weapon_sets(
     let mut ws_evals: BTreeMap<u8, EvalOutput> = BTreeMap::new();
     let mut snapshots: BTreeMap<u8, WsSnapshot> = BTreeMap::new();
     let mut pass4_passed: BTreeMap<u8, bool> = BTreeMap::new();
-    for &ws in active_sets {
+    for &ws in env.active_sets {
         let group_idx = primary_skill_group_for_ws(spec, ws);
         let eval_out = sup
             .eval_with_options(Some(ws), Some(group_idx), &eval_opts)
             .with_context(|| format!("PoB2 eval failed on weapon set {ws}"))?;
-        let snap = WsSnapshot::from_eval(keys, &eval_out)?;
-        if let Some(index_db) = db {
-            let pass4: Pass4SurvivabilityReport =
-                run_pass4_survivability(spec, floors, keys, &eval_out, graph, index_db)?;
+        let snap = WsSnapshot::from_eval(env.keys, &eval_out)?;
+        if let Some(index_db) = env.db {
+            let pass4: Pass4SurvivabilityReport = run_pass4_survivability(
+                spec, env.floors, env.keys, &eval_out, env.graph, index_db,
+            )?;
             pass4_passed.insert(ws, pass4.passed);
         }
         ws_evals.insert(ws, eval_out);
         snapshots.insert(ws, snap);
     }
 
-    let pass5 = run_pass5_resources_with_db(spec, profile, keys, &ws_evals, db)?;
+    let pass5 = run_pass5_resources_with_db(spec, env.profile, env.keys, &ws_evals, env.db)?;
     Ok(TierCWeaponSetEval {
         snapshots,
         pass5,
@@ -193,86 +184,63 @@ pub(super) fn identify_combat_weapon_sets(spec: &BuildSpec, active_sets: &[u8]) 
 pub(super) fn check_pass5_snapshots(
     candidate: &BTreeMap<u8, WsSnapshot>,
     baseline: &BTreeMap<u8, WsSnapshot>,
-    has_claimed_mana_sustain: bool,
-    has_claimed_life_sustain: bool,
+    env: &SplitEnv<'_>,
     has_mom: bool,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-) -> SwapCheckResult {
-    let cfg = &profile.resources;
+) -> bool {
+    let cfg = &env.profile.resources;
 
     for (&ws, snap) in candidate {
-        if cfg.require_spirit_non_negative && snap.spirit_unreserved < -1e-6 {
-            return SwapCheckResult { safe: false };
-        }
-        if cfg.require_mana_non_negative && snap.mana_unreserved < -1e-6 {
-            return SwapCheckResult { safe: false };
-        }
-        if cfg.require_attributes_met
-            && (snap.str_val + 1e-6 < snap.req_str
-                || snap.dex_val + 1e-6 < snap.req_dex
-                || snap.int_val + 1e-6 < snap.req_int)
+        if (cfg.require_spirit_non_negative && snap.spirit_unreserved < -1e-6)
+            || (cfg.require_mana_non_negative && snap.mana_unreserved < -1e-6)
+            || (cfg.require_attributes_met
+                && (snap.str_val + 1e-6 < snap.req_str
+                    || snap.dex_val + 1e-6 < snap.req_dex
+                    || snap.int_val + 1e-6 < snap.req_int))
         {
-            return SwapCheckResult { safe: false };
+            return false;
         }
         if cfg.require_mana_sustain {
-            let base_covered = baseline
-                .get(&ws)
-                .is_none_or(|b| b.mana_sustain_covered(has_claimed_mana_sustain));
-            let cand_covered = snap.mana_sustain_covered(has_claimed_mana_sustain);
-            if base_covered && !cand_covered {
-                return SwapCheckResult { safe: false };
-            }
-            if !base_covered
-                && let Some(b) = baseline.get(&ws)
-                && snap.mana_deficit() > b.mana_deficit() + 1e-3
+            let base = baseline.get(&ws);
+            let base_covered =
+                base.is_none_or(|b| b.mana_sustain_covered(env.has_claimed_mana_sustain));
+            if (base_covered && !snap.mana_sustain_covered(env.has_claimed_mana_sustain))
+                || (!base_covered
+                    && base.is_some_and(|b| snap.mana_deficit() > b.mana_deficit() + 1e-3))
             {
-                return SwapCheckResult { safe: false };
+                return false;
             }
-
-            let base_life_covered = baseline
-                .get(&ws)
-                .is_none_or(|b| b.life_sustain_covered(has_claimed_life_sustain));
-            let cand_life_covered = snap.life_sustain_covered(has_claimed_life_sustain);
-            if base_life_covered && !cand_life_covered {
-                return SwapCheckResult { safe: false };
-            }
-            if !base_life_covered
-                && let Some(b) = baseline.get(&ws)
-                && snap.life_cost_deficit() > b.life_cost_deficit() + 1e-3
+            let base_life_covered =
+                base.is_none_or(|b| b.life_sustain_covered(env.has_claimed_life_sustain));
+            if (base_life_covered && !snap.life_sustain_covered(env.has_claimed_life_sustain))
+                || (!base_life_covered
+                    && base
+                        .is_some_and(|b| snap.life_cost_deficit() > b.life_cost_deficit() + 1e-3))
+                || (base.is_none_or(WsSnapshot::es_and_ward_cost_covered)
+                    && !snap.es_and_ward_cost_covered())
             {
-                return SwapCheckResult { safe: false };
-            }
-            if baseline
-                .get(&ws)
-                .is_none_or(WsSnapshot::es_and_ward_cost_covered)
-                && !snap.es_and_ward_cost_covered()
-            {
-                return SwapCheckResult { safe: false };
+                return false;
             }
         }
 
-        let (cand_res_def, cand_mh_def, cand_rec_def) = snap.pass4_deficits(floors, has_mom);
+        let (cand_res_def, cand_mh_def, cand_rec_def) = snap.pass4_deficits(env.floors, has_mom);
         let cand_barrier = cand_res_def + cand_mh_def + cand_rec_def;
         let (base_res_def, base_mh_def, base_rec_def) = baseline
             .get(&ws)
-            .map_or((0.0, 0.0, 0.0), |b| b.pass4_deficits(floors, has_mom));
+            .map_or((0.0, 0.0, 0.0), |b| b.pass4_deficits(env.floors, has_mom));
         let base_barrier = base_res_def + base_mh_def + base_rec_def;
         if (base_barrier <= 1e-6 && cand_barrier > 1e-6)
             || cand_res_def > base_res_def + 1e-6
             || cand_mh_def > base_mh_def + 1e-6
             || cand_rec_def > base_rec_def + 1e-6
         {
-            return SwapCheckResult { safe: false };
+            return false;
         }
     }
 
     let (ehp_drop_pct, phys_drop_pct, elem_drop_pct) = compute_swap_drops(candidate);
-    let safe = ehp_drop_pct <= cfg.max_swap_ehp_drop_pct + 1e-6
+    ehp_drop_pct <= cfg.max_swap_ehp_drop_pct + 1e-6
         && phys_drop_pct <= cfg.max_swap_phys_max_hit_drop_pct + 1e-6
-        && elem_drop_pct <= cfg.max_swap_phys_max_hit_drop_pct + 1e-6;
-
-    SwapCheckResult { safe }
+        && elem_drop_pct <= cfg.max_swap_phys_max_hit_drop_pct + 1e-6
 }
 
 fn compute_swap_drops(snaps: &BTreeMap<u8, WsSnapshot>) -> (f64, f64, f64) {

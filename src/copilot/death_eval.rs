@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use tracing::warn;
 
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml, load_buildspec_input};
+use crate::character::validate::non_empty_trimmed;
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::guardrails::{
@@ -164,10 +165,7 @@ pub fn prepare_death_log_with_resources(
     let effective_profile = opts
         .profile
         .as_deref()
-        .or_else(|| {
-            let p = spec.meta.profile.trim();
-            if p.is_empty() { None } else { Some(p) }
-        })
+        .or_else(|| non_empty_trimmed(Some(&spec.meta.profile)))
         .or_else(|| cached_audit.as_ref().map(|(r, _)| r.profile.as_str()))
         .unwrap_or(&guardrails.default_profile)
         .to_string();
@@ -196,16 +194,9 @@ pub fn prepare_death_log_with_resources(
 }
 
 fn resolve_death_slug(opts: &DeathLogOptions, spec: &BuildSpec) -> Result<String> {
-    let raw_slug = opts
-        .slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let raw_slug = non_empty_trimmed(opts.slug.as_deref())
+        .or_else(|| non_empty_trimmed(Some(&spec.meta.slug)))
         .map(ToOwned::to_owned)
-        .or_else(|| {
-            let s = spec.meta.slug.trim();
-            (!s.is_empty()).then(|| s.to_string())
-        })
         .or_else(|| {
             let path = Path::new(opts.build_input.trim());
             path.is_file()

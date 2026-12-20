@@ -6,36 +6,10 @@ use crate::buildspec::BuildSpec;
 use crate::pob::{AttributeChoice, DeltaOverride, DeltaResult, PobSupervisor};
 use crate::tree::{EngineTreeGrants, PassiveGraph};
 
-use super::branches::collect_main_roots;
 use super::budget::ws_bundle_add_nodes_and_attrs;
 use super::eval::{check_pass5_snapshots, combat_dps_gain_pct, no_combat_set_regressed};
 use super::snapshot::{WsSnapshot, ws_delta_options};
 use super::types::{CandidateMovePlan, SplitEnv, WsExpansionBundle};
-
-#[cfg(test)]
-pub(super) fn enumerate_ws_expansion_bundles(
-    graph: &PassiveGraph,
-    spec: &BuildSpec,
-    grants: &EngineTreeGrants,
-    target_ws: u8,
-    excluded_set0: &BTreeSet<u32>,
-    max_bundle_size: usize,
-    max_candidates: usize,
-) -> Vec<WsExpansionBundle> {
-    if max_candidates == 0 {
-        return Vec::new();
-    }
-    let mut bundles = enumerate_all_ws_expansion_bundles(
-        graph,
-        spec,
-        grants,
-        target_ws,
-        excluded_set0,
-        max_bundle_size,
-    );
-    bundles.truncate(max_candidates);
-    bundles
-}
 
 pub(super) fn enumerate_all_ws_expansion_bundles(
     graph: &PassiveGraph,
@@ -60,7 +34,10 @@ pub(super) fn enumerate_all_ws_expansion_bundles(
         Some(spec.character.ascendancy.as_str())
     };
 
-    let main_roots = collect_main_roots(graph, class_info.start_node_id, grants);
+    let main_roots = graph.main_roots(
+        class_info.start_node_id,
+        &grants.alternate_class_start_nodes,
+    );
 
     let set0_active: BTreeSet<u32> = spec
         .tree
@@ -290,17 +267,14 @@ where
         let no_ws_dps_gain = cand_snap.combined_dps <= req.base_ws_snap.combined_dps + 1e-9;
         let mut next_snaps = req.base_snapshots_for_check.clone();
         next_snaps.insert(req.target_ws, cand_snap);
-        let swap_check = check_pass5_snapshots(
+        let swap_ok = check_pass5_snapshots(
             &next_snaps,
             req.current_snapshots,
-            env.has_claimed_mana_sustain,
-            env.has_claimed_life_sustain,
+            env,
             crate::guardrails::types::has_mind_over_matter_spec(req.spec),
-            env.profile,
-            env.floors,
         );
         let gain_pct = combat_dps_gain_pct(req.current_snapshots, &next_snaps, env.combat_sets);
-        if swap_check.safe
+        if swap_ok
             && gain_pct >= env.opts.min_dps_gain_pct
             && no_combat_set_regressed(req.current_snapshots, &next_snaps, env.combat_sets, 0.5)
         {

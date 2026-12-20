@@ -15,7 +15,6 @@ pub const ERR_PARSE_ERROR: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub const ERR_INVALID_PARAMS: i64 = -32602;
-pub const ERR_INTERNAL_ERROR: i64 = -32603;
 
 /// Parsed inbound JSON-RPC 2.0 message distinguishing requests (with `id`) from notifications (no `id`).
 #[derive(Debug, Clone)]
@@ -28,6 +27,8 @@ pub struct JsonRpcMessage {
 
 impl JsonRpcMessage {
     pub fn parse_line(line: &str) -> Result<Self, Box<JsonRpcResponse>> {
+        let inv =
+            |id, msg: &str| Box::new(JsonRpcResponse::error(id, ERR_INVALID_REQUEST, msg, None));
         let value: JsonValue = serde_json::from_str(line).map_err(|err| {
             Box::new(JsonRpcResponse::error(
                 JsonValue::Null,
@@ -38,45 +39,34 @@ impl JsonRpcMessage {
         })?;
 
         let JsonValue::Object(mut obj) = value else {
-            return Err(Box::new(JsonRpcResponse::error(
+            return Err(inv(
                 JsonValue::Null,
-                ERR_INVALID_REQUEST,
                 "invalid request: JSON-RPC message must be a JSON object",
-                None,
-            )));
+            ));
         };
 
         let id = obj.remove("id");
         if let Some(ref id_val) = id
             && !(id_val.is_string() || id_val.is_number() || id_val.is_null())
         {
-            return Err(Box::new(JsonRpcResponse::error(
+            return Err(inv(
                 JsonValue::Null,
-                ERR_INVALID_REQUEST,
                 "invalid request: 'id' must be a string, number, or null",
-                None,
-            )));
+            ));
         }
 
-        match obj.get("jsonrpc").and_then(JsonValue::as_str) {
-            Some(JSONRPC_VERSION) => {}
-            _ => {
-                return Err(Box::new(JsonRpcResponse::error(
-                    id.unwrap_or(JsonValue::Null),
-                    ERR_INVALID_REQUEST,
-                    "invalid request: 'jsonrpc' must be \"2.0\"",
-                    None,
-                )));
-            }
+        if obj.get("jsonrpc").and_then(JsonValue::as_str) != Some(JSONRPC_VERSION) {
+            return Err(inv(
+                id.unwrap_or(JsonValue::Null),
+                "invalid request: 'jsonrpc' must be \"2.0\"",
+            ));
         }
 
         let Some(JsonValue::String(method)) = obj.remove("method") else {
-            return Err(Box::new(JsonRpcResponse::error(
+            return Err(inv(
                 id.unwrap_or(JsonValue::Null),
-                ERR_INVALID_REQUEST,
                 "invalid request: 'method' must be a string",
-                None,
-            )));
+            ));
         };
 
         let params = obj

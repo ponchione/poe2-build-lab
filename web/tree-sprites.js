@@ -326,11 +326,9 @@ export function createTreeSpriteStore({
       return true;
     }
 
-    const visualState = alloc.allocated ? 'alloc' : canAllocate || isHovered ? 'path' : 'unalloc';
-    const frameSprite = getSprite('frame', resolveNodeFrameKey(node, visualState));
-    const iconPath = resolveNodeIconPath(node, alloc);
-    const iconSprite = iconPath ? getSkillSprite(node, iconPath, alloc.allocated || isHovered) : null;
-    if (!frameSprite && !iconSprite) return false;
+    const resolved = resolveNodeSprites(node, alloc, { isHovered, canAllocate });
+    if (!resolved) return false;
+    const { frameSprite, iconSprite, jewelSprite } = resolved;
 
     const dimmedOracle = node.is_oracle && activeAscendancy !== 'Druid1' && !alloc.allocated;
     if (dimmedOracle) ctx.globalAlpha = 0.42;
@@ -342,10 +340,7 @@ export function createTreeSpriteStore({
         drawCircularClippedSprite(ctx, iconSprite, sx, sy, iconR);
       }
     }
-    if (node.kind === 'jewel' && alloc.allocated && alloc.socketedJewelKey) {
-      const jewelSprite = getSprite('jewel', node.ascendancy_id ? 'jewel:JewelSocketActivePrismaticAlt' : 'jewel:JewelSocketActivePrismatic');
-      if (jewelSprite) drawAtlasRect(ctx, jewelSprite, sx, sy, frameR * 0.72, frameR * 0.72);
-    }
+    if (jewelSprite) drawAtlasRect(ctx, jewelSprite, sx, sy, frameR * 0.72, frameR * 0.72);
     if (frameSprite) drawAtlasRect(ctx, frameSprite, sx, sy, frameR, frameR);
     if (alloc.allocated && (alloc.set === 1 || alloc.set === 2 || alloc.set === 3)) {
       strokeCircleRing(ctx, sx, sy, frameR * 0.94, alloc.color, Math.max(2.2, frameR * 0.16));

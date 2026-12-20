@@ -284,14 +284,14 @@ pub(crate) fn order_bundle_nodes_bfs(
                 .is_some_and(|n| n.ascendancy_id.is_none() && !n.is_start_node() && !n.is_blighted)
         })
         .collect();
-    let mut roots: BTreeSet<u32> = BTreeSet::new();
+    let mut roots: BTreeSet<u32> = engine_grants
+        .alternate_class_start_nodes
+        .iter()
+        .copied()
+        .filter(|&alt| graph.node(alt).is_some_and(PassiveNode::is_class_start))
+        .collect();
     if let Some(cls) = graph.class(&spec.character.class) {
         roots.insert(cls.start_node_id);
-    }
-    for &alt in &engine_grants.alternate_class_start_nodes {
-        if graph.node(alt).is_some_and(PassiveNode::is_class_start) {
-            roots.insert(alt);
-        }
     }
     let mut visited: BTreeSet<u32> = collect_connected_subset(graph, &roots, &alloc_main);
     visited.extend(roots.iter().copied());

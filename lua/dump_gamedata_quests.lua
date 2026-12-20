@@ -1,101 +1,25 @@
 local M = {}
 
 local QUEST_PASSIVE_META = {
-	QuestFlagRewardPassiveCroneDropUsed = {
-		act = 1,
-		area_ids = { "G1_2" },
-		info = "Beira (Head of the Winter Wolf)",
-	},
-	QuestFlagRewardPassiveSpiritDraught1Used = {
-		act = 1,
-		area_ids = { "G1_12" },
-		info = "King in the Mists (Gembloom Skull)",
-	},
-	QuestFlagRewardPassiveManorGargoyleUsed = {
-		act = 1,
-		area_ids = { "G1_15" },
-		info = "Candlemass (Candlemass' Essence)",
-	},
-	QuestFlagRewardPassiveMedallion = {
-		act = 2,
-		area_ids = { "G2_6" },
-		info = "Medallion (Clan Relics)",
-	},
-	QuestFlagRewardPassiveLogbookQuestRune2Used_ = {
-		act = 2,
-		area_ids = { "ExpeditionSubArea_Kalguur_Act2" },
-		info = "Vorana's Boon",
-	},
-	QuestFlagRewardPassiveKinarhaShrineActivated = {
-		act = 2,
-		area_ids = { "G2_9_2" },
-		info = "Sisters of Garukhan Shrine",
-	},
-	QuestFlagRewardPassiveSnakeLadyPotion_ = {
-		act = 3,
-		area_ids = { "G3_4" },
-		info = "Venom Draught",
-	},
-	QuestFlagRewardPassiveLogbookQuestRune3Used = {
-		act = 3,
-		area_ids = { "ExpeditionSubArea_Kalguur_Act3" },
-		info = "Uhtred's Boon",
-	},
-	QuestFlagRewardPassiveSoulCoreConsumableUsed = {
-		act = 3,
-		area_ids = { "G3_6_1" },
-		info = "Blackjaw (The Flame Core)",
-	},
-	QuestFlagRewardPassiveSpiritDraught2Used = {
-		act = 3,
-		area_ids = { "G3_7" },
-		info = "Ignagduk (Gemrot Skull)",
-	},
-	QuestFlagRewardPassiveGemcrustSkullUsed = {
-		act = 3,
-		area_ids = { "Conquerors_Picts_Village", "Conquerors_Picts_Village2" },
-		info = "Lythara (Gemcrust Skull)",
-	},
-	QuestFlagRewardPassiveNavaliCorpseActivated = {
-		act = 4,
-		area_ids = { "G4_4_1" },
-		info = "Silent Hall (Eye of Hinekora)",
-	},
-	QuestFlagRewardPassiveJusticeScaleActive = {
-		act = 4,
-		area_ids = { "G4_5_1" },
-		info = "Goddess of Justice",
-	},
-	QuestFlagRewardPassiveTattoo1_ = {
-		act = 4,
-		area_ids = { "G4_4_2" },
-		info = "Tawhoa's Test (Tattoo of Tawhoa)",
-	},
-	QuestFlagRewardPassiveTattoo2 = {
-		act = 4,
-		area_ids = { "G4_4_2" },
-		info = "Tasalio's Test (Tattoo of Tasalio)",
-	},
-	QuestFlagRewardPassiveTattoo3 = {
-		act = 4,
-		area_ids = { "G4_4_2" },
-		info = "Ngamahu's Test (Tattoo of Ngamahu)",
-	},
-	QuestFlagRewardPassiveAct4Totem = {
-		act = 4,
-		area_ids = { "G4_11_1a", "G4_11_1b", "G4_11_2" },
-		info = "Karui Totem (Karui Lesson)",
-	},
-	QuestFlagRewardPassiveLogbookQuestRune4Used__ = {
-		act = 4,
-		area_ids = { "ExpeditionSubArea_Kalguur_Act4" },
-		info = "Medved's Boon",
-	},
-	["QuestFlagRewardPassiveWaterWheelVial-TitansHeadUsed"] = {
-		act = 5,
-		area_ids = { "G5_3_1" },
-		info = "Mysterious Vial",
-	},
+	QuestFlagRewardPassiveCroneDropUsed = { act = 1, area_ids = { "G1_2" }, info = "Beira (Head of the Winter Wolf)" },
+	QuestFlagRewardPassiveSpiritDraught1Used = { act = 1, area_ids = { "G1_12" }, info = "King in the Mists (Gembloom Skull)" },
+	QuestFlagRewardPassiveManorGargoyleUsed = { act = 1, area_ids = { "G1_15" }, info = "Candlemass (Candlemass' Essence)" },
+	QuestFlagRewardPassiveMedallion = { act = 2, area_ids = { "G2_6" }, info = "Medallion (Clan Relics)" },
+	QuestFlagRewardPassiveLogbookQuestRune2Used_ = { act = 2, area_ids = { "ExpeditionSubArea_Kalguur_Act2" }, info = "Vorana's Boon" },
+	QuestFlagRewardPassiveKinarhaShrineActivated = { act = 2, area_ids = { "G2_9_2" }, info = "Sisters of Garukhan Shrine" },
+	QuestFlagRewardPassiveSnakeLadyPotion_ = { act = 3, area_ids = { "G3_4" }, info = "Venom Draught" },
+	QuestFlagRewardPassiveLogbookQuestRune3Used = { act = 3, area_ids = { "ExpeditionSubArea_Kalguur_Act3" }, info = "Uhtred's Boon" },
+	QuestFlagRewardPassiveSoulCoreConsumableUsed = { act = 3, area_ids = { "G3_6_1" }, info = "Blackjaw (The Flame Core)" },
+	QuestFlagRewardPassiveSpiritDraught2Used = { act = 3, area_ids = { "G3_7" }, info = "Ignagduk (Gemrot Skull)" },
+	QuestFlagRewardPassiveGemcrustSkullUsed = { act = 3, area_ids = { "Conquerors_Picts_Village", "Conquerors_Picts_Village2" }, info = "Lythara (Gemcrust Skull)" },
+	QuestFlagRewardPassiveNavaliCorpseActivated = { act = 4, area_ids = { "G4_4_1" }, info = "Silent Hall (Eye of Hinekora)" },
+	QuestFlagRewardPassiveJusticeScaleActive = { act = 4, area_ids = { "G4_5_1" }, info = "Goddess of Justice" },
+	QuestFlagRewardPassiveTattoo1_ = { act = 4, area_ids = { "G4_4_2" }, info = "Tawhoa's Test (Tattoo of Tawhoa)" },
+	QuestFlagRewardPassiveTattoo2 = { act = 4, area_ids = { "G4_4_2" }, info = "Tasalio's Test (Tattoo of Tasalio)" },
+	QuestFlagRewardPassiveTattoo3 = { act = 4, area_ids = { "G4_4_2" }, info = "Ngamahu's Test (Tattoo of Ngamahu)" },
+	QuestFlagRewardPassiveAct4Totem = { act = 4, area_ids = { "G4_11_1a", "G4_11_1b", "G4_11_2" }, info = "Karui Totem (Karui Lesson)" },
+	QuestFlagRewardPassiveLogbookQuestRune4Used__ = { act = 4, area_ids = { "ExpeditionSubArea_Kalguur_Act4" }, info = "Medved's Boon" },
+	["QuestFlagRewardPassiveWaterWheelVial-TitansHeadUsed"] = { act = 5, area_ids = { "G5_3_1" }, info = "Mysterious Vial" },
 }
 
 local function load_build_acts()
@@ -211,52 +135,32 @@ function M.dump_quest_rewards(tree, world_areas, check_mod_line_coverage, strip_
 		local node = item.node
 		local node_name = tostring(node.dn or node.name or item.node_id)
 		local cov_lines = json_array()
-		local function add_cov(line)
-			local stripped = strip_pob_colors(tostring(line)):gsub("^%s+", ""):gsub("%s+$", "")
-			if stripped ~= "" then
-				local cov = check_mod_line_coverage(stripped, false)
-				if cov then
-					cov_lines[#cov_lines + 1] = cov
+		local function collect_clean_stats(raw_lines, dst)
+			for _, line in ipairs(raw_lines or {}) do
+				local clean = strip_pob_colors(tostring(line)):gsub("^%s+", ""):gsub("%s+$", "")
+				if clean ~= "" then
+					dst[#dst + 1] = clean
+					local cov = check_mod_line_coverage(clean, false)
+					if cov then cov_lines[#cov_lines + 1] = cov end
 				end
 			end
+			return dst
 		end
 
-		local options_arr = json_array()
-		local variant_options_arr = json_array()
-		local stat_str = nil
-
+		local options_arr, variant_options_arr, stat_str = json_array(), json_array(), nil
 		if node.isMultipleChoiceVariant and type(node.options) == "table" and #node.options > 0 then
 			for _, opt in ipairs(node.options) do
 				local opt_name = tostring(opt.name or opt.dn or "")
-				local opt_stats = json_array()
-				for _, line in ipairs(opt.sd or opt.stats or {}) do
-					local clean = strip_pob_colors(tostring(line)):gsub("^%s+", ""):gsub("%s+$", "")
-					if clean ~= "" then
-						opt_stats[#opt_stats + 1] = clean
-						add_cov(clean)
-					end
-				end
+				local opt_stats = collect_clean_stats(opt.sd or opt.stats, json_array())
 				local label = format_variant_option_label(node_name, opt_name, opt_stats)
 				options_arr[#options_arr + 1] = label
 				variant_options_arr[#variant_options_arr + 1] = {
-					effect_id = opt.effectId,
-					name = opt_name,
-					label = label,
-					stats = opt_stats,
+					effect_id = opt.effectId, name = opt_name, label = label, stats = opt_stats,
 				}
 			end
 		else
-			local lines = {}
-			for _, line in ipairs(node.sd or node.stats or {}) do
-				local clean = strip_pob_colors(tostring(line)):gsub("^%s+", ""):gsub("%s+$", "")
-				if clean ~= "" then
-					lines[#lines + 1] = clean
-					add_cov(clean)
-				end
-			end
-			if #lines > 0 then
-				stat_str = table.concat(lines, "\n")
-			end
+			local lines = collect_clean_stats(node.sd or node.stats, {})
+			if #lines > 0 then stat_str = table.concat(lines, "\n") end
 		end
 
 		local area_ids_out = json_array()

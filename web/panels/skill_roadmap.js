@@ -1,4 +1,4 @@
-import { escapeHtml } from '../core.js';
+import { escapeHtml, readJsonObject, writeJsonObject } from '../core.js';
 import { renderGemIconHtml } from '../game_assets.js';
 import { MILESTONE_LABELS, getMilestoneMeta } from '../milestones.js';
 import { renderActiveActSkillsHtml } from './live_skills_controls.js';
@@ -37,22 +37,11 @@ function roadmapKindClass(kind) {
 }
 
 export function loadSavedRoadmapChecks(slug, storage = globalThis.window?.localStorage) {
-  if (!slug || !storage) return {};
-  try {
-    const raw = storage.getItem(`${ROADMAP_STORAGE_PREFIX}${slug}`);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
+  return slug ? readJsonObject(`${ROADMAP_STORAGE_PREFIX}${slug}`, storage) : {};
 }
 
 export function saveRoadmapChecks(slug, overrides, storage = globalThis.window?.localStorage) {
-  if (!slug || !storage) return;
-  try {
-    storage.setItem(`${ROADMAP_STORAGE_PREFIX}${slug}`, JSON.stringify(overrides || {}));
-  } catch {}
+  if (slug) writeJsonObject(`${ROADMAP_STORAGE_PREFIX}${slug}`, overrides, storage);
 }
 
 export function isRoadmapStepChecked(step, overrides = {}, hasLiveSpec = false) {
@@ -364,7 +353,7 @@ export function renderSkillRoadmapHtml(
 
   return `
     <div class="card roadmap-card">
-      <div class="card-header-row roadmap-head">
+      <div class="card-header-row">
         <div class="inline-join">
           <h2 class="card-title">Skill Gem Roadmap</h2>
           ${levelTag ? `<span class="muted small-code mono">${escapeHtml(levelTag)}</span>` : ''}

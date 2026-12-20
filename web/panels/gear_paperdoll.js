@@ -1,4 +1,4 @@
-import { escapeHtml, parseRawItemHeader } from '../core.js';
+import { escapeHtml, parseRawItemHeader, readStorage, writeStorage } from '../core.js';
 import {
   renderItemThumbHtml,
   renderSlotSilhouetteSvg,
@@ -19,18 +19,11 @@ const TWO_HAND_NO_OFFHAND_CLASSES = [
 ];
 
 export function loadSavedGearViewMode(storage = globalThis.window?.localStorage) {
-  try {
-    const saved = storage?.getItem?.(GEAR_VIEW_STORAGE_KEY);
-    return saved === 'cards' ? 'cards' : 'paperdoll';
-  } catch {
-    return 'paperdoll';
-  }
+  return readStorage(GEAR_VIEW_STORAGE_KEY, storage) === 'cards' ? 'cards' : 'paperdoll';
 }
 
 export function saveGearViewMode(mode, storage = globalThis.window?.localStorage) {
-  try {
-    storage?.setItem?.(GEAR_VIEW_STORAGE_KEY, mode === 'cards' ? 'cards' : 'paperdoll');
-  } catch {}
+  writeStorage(GEAR_VIEW_STORAGE_KEY, mode === 'cards' ? 'cards' : 'paperdoll', storage);
 }
 
 export function isTwoHandBlockingOffhand(raw) {

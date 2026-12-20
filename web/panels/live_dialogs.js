@@ -148,11 +148,11 @@ export async function closeNativeModalDialog(dialog) {
   else dialog.removeAttribute('open');
 }
 
-export function attachNativeModalBehavior(dialog) {
+export function attachNativeModalBehavior(dialog, { resetReturnValue = true } = {}) {
   if (!dialog) return;
   dialog.addEventListener('close', () => {
     dialog.removeAttribute('data-closing');
-    dialog.returnValue = '';
+    if (resetReturnValue) dialog.returnValue = '';
   });
   dialog.addEventListener('cancel', (e) => {
     if (!supportsNativeTopLayerExit()) {
@@ -296,24 +296,28 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot } =
     onTestSlot?.({ slot, rawText });
   });
 
-  slotUnequipBtn?.addEventListener('click', async () => {
+  async function runSlotAction(payload, fallbackErr) {
     if (busy || !activeSlotCtx || !onEquipLive) return;
     busy = true;
     slotErr.classList.add('hidden');
     slotUnequipBtn.disabled = true;
     slotSubmitBtn.disabled = true;
     try {
-      await onEquipLive({ slot: activeSlotCtx.slot, unequip: true });
+      await onEquipLive(payload);
       await closeNativeModalDialog(slotDialog);
     } catch (err) {
-      slotErr.textContent = err?.message || 'Failed to unequip slot';
+      slotErr.textContent = err?.message || fallbackErr;
       slotErr.classList.remove('hidden');
     } finally {
       busy = false;
       slotUnequipBtn.disabled = false;
       slotSubmitBtn.disabled = false;
     }
-  });
+  }
+
+  slotUnequipBtn?.addEventListener('click', () =>
+    runSlotAction({ slot: activeSlotCtx?.slot, unequip: true }, 'Failed to unequip slot')
+  );
 
   slotForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -324,21 +328,7 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot } =
       slotErr.classList.remove('hidden');
       return;
     }
-    busy = true;
-    slotErr.classList.add('hidden');
-    slotSubmitBtn.disabled = true;
-    slotUnequipBtn.disabled = true;
-    try {
-      await onEquipLive({ raw_text: rawText, slot: activeSlotCtx.slot, unequip: false });
-      await closeNativeModalDialog(slotDialog);
-    } catch (err) {
-      slotErr.textContent = err?.message || 'Failed to equip item to live character';
-      slotErr.classList.remove('hidden');
-    } finally {
-      busy = false;
-      slotSubmitBtn.disabled = false;
-      slotUnequipBtn.disabled = false;
-    }
+    await runSlotAction({ raw_text: rawText, slot: activeSlotCtx.slot, unequip: false }, 'Failed to equip item to live character');
   });
 
   return {

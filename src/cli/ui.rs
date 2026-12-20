@@ -9,6 +9,7 @@ use clap::Args;
 use serde_json::json;
 use tracing::{info, warn};
 
+use super::{WorkerTimeoutArgs, emit};
 use crate::character::{get_active_character, set_active_character};
 use crate::config::WorkspacePaths;
 use crate::ui::{
@@ -46,35 +47,27 @@ pub struct UiArgs {
     #[arg(long = "export-html")]
     pub export_html: Option<PathBuf>,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 30)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 pub fn run(paths: &WorkspacePaths, args: UiArgs, json_output: bool) -> Result<ExitCode> {
-    let boot_timeout = Duration::from_secs(args.boot_timeout_secs.max(1));
-    let request_timeout = Duration::from_secs(args.request_timeout_secs.max(1));
+    let boot_timeout = Duration::from_secs(args.timeouts.boot_timeout_secs.max(1));
+    let request_timeout = Duration::from_secs(args.timeouts.request_timeout_secs.max(1));
 
     if let Some(export_path) = args.export_html {
         let state = AppState::initialize(paths.clone(), boot_timeout, request_timeout)?;
         let report = export_standalone_html(&state, &export_path, args.char_slug.as_deref())?;
         shutdown_state(state);
-
-        if json_output {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
+        emit(&report, json_output, |r| {
             println!(
                 "Exported offline UI snapshot: {} ({} bytes, {} character(s), active={})",
-                report.output_path,
-                report.bytes,
-                report.characters_embedded,
-                report.active_slug.as_deref().unwrap_or("none")
+                r.output_path,
+                r.bytes,
+                r.characters_embedded,
+                r.active_slug.as_deref().unwrap_or("none")
             );
-        }
+        })?;
         return Ok(ExitCode::SUCCESS);
     }
 

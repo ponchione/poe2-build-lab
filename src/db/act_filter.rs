@@ -19,32 +19,64 @@ struct LeanBaseReq {
     level: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LeanActFilterJson<'a> {
-    #[serde(default)]
     tier: Option<f64>,
-    #[serde(default)]
     is_lineage: Option<bool>,
-    #[serde(default)]
     legacy: Option<bool>,
-    #[serde(default)]
     hidden: Option<bool>,
-    #[serde(default)]
     level_1: Option<LeanLevelReq>,
-    #[serde(default)]
     req: Option<LeanBaseReq>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     raw: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(borrow)]
     base_name: Option<Cow<'a, str>>,
-    #[serde(default)]
     level: Option<u64>,
-    #[serde(default)]
     act: Option<u64>,
-    #[serde(default, borrow, rename = "ascendancyId")]
+    #[serde(borrow, rename = "ascendancyId")]
     ascendancy_id: Option<Cow<'a, str>>,
-    #[serde(default, borrow, rename = "ascendancyName")]
+    #[serde(borrow, rename = "ascendancyName")]
     ascendancy_name: Option<Cow<'a, str>>,
+}
+
+impl<'a> LeanActFilterJson<'a> {
+    fn from_value(json: &'a JsonValue) -> Self {
+        Self {
+            tier: json.get("tier").and_then(JsonValue::as_f64),
+            is_lineage: json.get("is_lineage").and_then(JsonValue::as_bool),
+            legacy: json.get("legacy").and_then(JsonValue::as_bool),
+            hidden: json.get("hidden").and_then(JsonValue::as_bool),
+            level_1: json
+                .pointer("/level_1/levelRequirement")
+                .and_then(JsonValue::as_u64)
+                .map(|level_requirement| LeanLevelReq {
+                    level_requirement: Some(level_requirement),
+                }),
+            req: json
+                .pointer("/req/level")
+                .and_then(JsonValue::as_u64)
+                .map(|level| LeanBaseReq { level: Some(level) }),
+            raw: json
+                .get("raw")
+                .and_then(JsonValue::as_str)
+                .map(Cow::Borrowed),
+            base_name: json
+                .get("base_name")
+                .and_then(JsonValue::as_str)
+                .map(Cow::Borrowed),
+            level: json.get("level").and_then(JsonValue::as_u64),
+            act: json.get("act").and_then(JsonValue::as_u64),
+            ascendancy_id: json
+                .get("ascendancyId")
+                .and_then(JsonValue::as_str)
+                .map(Cow::Borrowed),
+            ascendancy_name: json
+                .get("ascendancyName")
+                .and_then(JsonValue::as_str)
+                .map(Cow::Borrowed),
+        }
+    }
 }
 
 /// Act-level availability bounds derived from a canonical milestone profile.
@@ -78,6 +110,22 @@ impl ActFilter {
         }
     }
 
+    fn fast_path(&self, kind: &str) -> Option<bool> {
+        if kind == "ascendancy" {
+            return Some(self.allow_ascendancy);
+        }
+        if kind == "passive" && self.allow_ascendancy {
+            return Some(true);
+        }
+        if !matches!(
+            kind,
+            "gem" | "support" | "base" | "unique" | "mod" | "quest_reward" | "passive"
+        ) {
+            return Some(true);
+        }
+        None
+    }
+
     /// Returns true if an indexed entity row `(kind, json)` is available by this act split.
     pub fn allows_entity(
         &self,
@@ -85,17 +133,9 @@ impl ActFilter {
         json: &JsonValue,
         base_levels: Option<&HashMap<String, u8>>,
     ) -> bool {
-        match kind {
-            "gem" => self.allows_gem(json),
-            "support" => self.allows_support(json),
-            "base" => self.allows_base(json),
-            "unique" => self.allows_unique(json, base_levels),
-            "mod" => self.allows_mod(json),
-            "quest_reward" => self.allows_quest_reward(json),
-            "ascendancy" => self.allow_ascendancy,
-            "passive" => self.allows_passive(json),
-            _ => true,
-        }
+        self.fast_path(kind).unwrap_or_else(|| {
+            self.allows_lean(kind, &LeanActFilterJson::from_value(json), base_levels)
+        })
     }
 
     /// Parses raw JSON via a lean borrowed projection only for entity kinds that require inspection.
@@ -105,28 +145,31 @@ impl ActFilter {
         json_str: &str,
         base_levels: Option<&HashMap<String, u8>>,
     ) -> bool {
-        if kind == "ascendancy" {
-            return self.allow_ascendancy;
-        }
-        if kind == "passive" && self.allow_ascendancy {
-            return true;
-        }
-        if !matches!(
-            kind,
-            "gem" | "support" | "base" | "unique" | "mod" | "quest_reward" | "passive"
-        ) {
-            return true;
+        if let Some(res) = self.fast_path(kind) {
+            return res;
         }
         let Ok(val) = serde_json::from_str::<LeanActFilterJson<'_>>(json_str) else {
             return true;
         };
+        self.allows_lean(kind, &val, base_levels)
+    }
+
+    fn allows_lean(
+        &self,
+        kind: &str,
+        val: &LeanActFilterJson<'_>,
+        base_levels: Option<&HashMap<String, u8>>,
+    ) -> bool {
         match kind {
             "gem" => {
                 let tier = val.tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
                 if tier > 0 && tier > self.max_gem_level {
                     return false;
                 }
-                val.level_1.and_then(|l| l.level_requirement).unwrap_or(0)
+                val.level_1
+                    .as_ref()
+                    .and_then(|l| l.level_requirement)
+                    .unwrap_or(0)
                     <= u64::from(self.max_level)
             }
             "support" => {
@@ -136,10 +179,15 @@ impl ActFilter {
                 {
                     return false;
                 }
-                val.level_1.and_then(|l| l.level_requirement).unwrap_or(0)
+                val.level_1
+                    .as_ref()
+                    .and_then(|l| l.level_requirement)
+                    .unwrap_or(0)
                     <= u64::from(self.max_level)
             }
-            "base" => val.req.and_then(|r| r.level).unwrap_or(0) <= u64::from(self.max_level),
+            "base" => {
+                val.req.as_ref().and_then(|r| r.level).unwrap_or(0) <= u64::from(self.max_level)
+            }
             "unique" => {
                 let raw_lvl = val
                     .raw
@@ -162,111 +210,16 @@ impl ActFilter {
                 q_act == 0 || q_act <= u64::from(self.act)
             }
             "passive" => {
-                let has_asc_id = val
-                    .ascendancy_id
+                val.ascendancy_id
                     .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
-                let has_asc_name = val
-                    .ascendancy_name
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
-                !has_asc_id && !has_asc_name
+                    .is_none_or(|s| s.trim().is_empty())
+                    && val
+                        .ascendancy_name
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
             }
             _ => true,
         }
-    }
-
-    fn allows_gem(&self, json: &JsonValue) -> bool {
-        let tier = json
-            .get("tier")
-            .and_then(JsonValue::as_f64)
-            .map(|t| t.round().max(0.0) as u32)
-            .unwrap_or(0);
-        if tier > 0 && tier > self.max_gem_level {
-            return false;
-        }
-        let req_lvl = json
-            .pointer("/level_1/levelRequirement")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
-        req_lvl <= u64::from(self.max_level)
-    }
-
-    fn allows_support(&self, json: &JsonValue) -> bool {
-        let is_legacy = json
-            .get("legacy")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let is_hidden = json
-            .get("hidden")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        if is_legacy || is_hidden {
-            return false;
-        }
-        let is_lineage = json
-            .get("is_lineage")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let tier = json.get("tier").and_then(JsonValue::as_f64);
-        if !self.allows_support_tier(tier, is_lineage) {
-            return false;
-        }
-        let req_lvl = json
-            .pointer("/level_1/levelRequirement")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
-        req_lvl <= u64::from(self.max_level)
-    }
-
-    fn allows_base(&self, json: &JsonValue) -> bool {
-        let req_lvl = json
-            .pointer("/req/level")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
-        req_lvl <= u64::from(self.max_level)
-    }
-
-    fn allows_unique(&self, json: &JsonValue, base_levels: Option<&HashMap<String, u8>>) -> bool {
-        let raw_lvl = json
-            .get("raw")
-            .and_then(JsonValue::as_str)
-            .and_then(parse_raw_level_requirement)
-            .unwrap_or(0);
-        let base_lvl = base_levels
-            .and_then(|map| {
-                json.get("base_name")
-                    .and_then(JsonValue::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .and_then(|k| map.get(&k).copied())
-            })
-            .unwrap_or(0);
-        raw_lvl.max(base_lvl) <= self.max_level
-    }
-
-    fn allows_mod(&self, json: &JsonValue) -> bool {
-        let lvl = json.get("level").and_then(JsonValue::as_u64).unwrap_or(0);
-        lvl <= u64::from(self.max_level)
-    }
-
-    fn allows_quest_reward(&self, json: &JsonValue) -> bool {
-        let q_act = json.get("act").and_then(JsonValue::as_u64).unwrap_or(0);
-        q_act == 0 || q_act <= u64::from(self.act)
-    }
-
-    fn allows_passive(&self, json: &JsonValue) -> bool {
-        if self.allow_ascendancy {
-            return true;
-        }
-        let has_asc_id = json
-            .get("ascendancyId")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_asc_name = json
-            .get("ascendancyName")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        !has_asc_id && !has_asc_name
     }
 }
 

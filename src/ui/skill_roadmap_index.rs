@@ -1,25 +1,24 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::db::{DbCacheKey, IndexDb, SkillStatSetInfo};
+use crate::character::validate::non_empty_trimmed;
+use crate::db::{IndexDb, ReadonlyDbCache, SkillStatSetInfo};
 
 use super::skill_roadmap_meta::GemMeta;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LeanGrantedEffect {
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     is_support: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LeanStatSet {
-    #[serde(default)]
     label: Option<String>,
-    #[serde(default)]
     granted_effect_id: Option<String>,
 }
 
@@ -30,38 +29,30 @@ enum GemFamilyField {
     List(Vec<String>),
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LeanGemLevel1 {
-    #[serde(rename = "spiritReservationFlat", default)]
+    #[serde(rename = "spiritReservationFlat")]
     spirit_reservation_flat: Option<f64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LeanGemMetaJson {
-    #[serde(default)]
     is_support: bool,
-    #[serde(default)]
     is_lineage: bool,
-    #[serde(default)]
     color: u64,
-    #[serde(default)]
     tier: Option<f64>,
-    #[serde(default)]
     level_1: Option<LeanGemLevel1>,
-    #[serde(default)]
     tag_string: Option<String>,
-    #[serde(default)]
     gem_type: Option<String>,
-    #[serde(default)]
     gem_family: Option<GemFamilyField>,
-    #[serde(default)]
     granted_effect_id: Option<String>,
-    #[serde(default)]
-    granted_effects: Option<Vec<LeanGrantedEffect>>,
-    #[serde(default)]
-    stat_sets: Option<Vec<LeanStatSet>>,
+    granted_effects: Vec<LeanGrantedEffect>,
+    stat_sets: Vec<LeanStatSet>,
 }
 
+#[derive(Default)]
 pub(crate) struct GemMetaDbIndex {
     rows: Vec<GemMeta>,
     by_id: HashMap<String, usize>,
@@ -73,28 +64,14 @@ pub(crate) struct GemMetaDbIndex {
 
 impl GemMetaDbIndex {
     fn load(db: &IndexDb) -> Self {
-        let mut rows = Vec::new();
-        let mut by_id = HashMap::new();
-        let mut by_pob_id = HashMap::new();
-        let mut by_id_lower = HashMap::new();
-        let mut by_pob_id_lower = HashMap::new();
-        let mut by_name_lower = HashMap::new();
-
+        let mut idx_data = Self::default();
         let Ok(mut stmt) = db.connection().prepare_cached(
             "SELECT id, pob_id, kind, name, json FROM entities \
              WHERE kind IN ('gem', 'support', 'skill') AND scope = '' \
              ORDER BY CASE kind WHEN 'gem' THEN 0 WHEN 'support' THEN 1 ELSE 2 END, id",
         ) else {
-            return Self {
-                rows,
-                by_id,
-                by_pob_id,
-                by_id_lower,
-                by_pob_id_lower,
-                by_name_lower,
-            };
+            return idx_data;
         };
-
         let Ok(iter) = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -104,49 +81,40 @@ impl GemMetaDbIndex {
                 r.get::<_, String>(4)?,
             ))
         }) else {
-            return Self {
-                rows,
-                by_id,
-                by_pob_id,
-                by_id_lower,
-                by_pob_id_lower,
-                by_name_lower,
-            };
+            return idx_data;
         };
 
-        for item in iter.flatten() {
-            let (db_id, pob_id, kind, name, raw_json) = item;
-            let parsed = serde_json::from_str::<LeanGemMetaJson>(&raw_json).ok();
-            let is_support = kind == "support" || parsed.as_ref().is_some_and(|p| p.is_support);
-            let is_lineage = parsed.as_ref().is_some_and(|p| p.is_lineage);
-            let attr = match parsed.as_ref().map_or(0, |p| p.color) {
+        for (db_id, pob_id, kind, name, raw_json) in iter.flatten() {
+            let parsed = serde_json::from_str::<LeanGemMetaJson>(&raw_json).unwrap_or_default();
+            let is_support = kind == "support" || parsed.is_support;
+            let attr = match parsed.color {
                 1 => "str",
                 2 => "dex",
                 3 => "int",
                 _ => "neutral",
             }
             .to_string();
-            let raw_tier = parsed.as_ref().and_then(|p| p.tier);
+            let raw_tier = parsed.tier;
             let tier = raw_tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
             let (primary_ge_id, stat_sets) = if is_support {
                 (None, Vec::new())
             } else {
-                extract_lean_stat_sets(&db_id, parsed.as_ref())
+                extract_lean_stat_sets(&db_id, &parsed)
             };
             let spirit_cost = parsed
+                .level_1
                 .as_ref()
-                .and_then(|p| p.level_1.as_ref())
                 .and_then(|l| l.spirit_reservation_flat)
                 .map(|v| v.round().max(0.0) as u32)
                 .unwrap_or(0);
             let tag_str = parsed
-                .as_ref()
-                .and_then(|p| p.tag_string.as_deref())
+                .tag_string
+                .as_deref()
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let gem_type = parsed
-                .as_ref()
-                .and_then(|p| p.gem_type.as_deref())
+                .gem_type
+                .as_deref()
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let is_spirit = spirit_cost > 0
@@ -155,33 +123,37 @@ impl GemMetaDbIndex {
                         || tag_str.contains("herald")
                         || (gem_type == "buff" && tag_str.contains("aura"))));
             let gem_family = parsed
-                .and_then(|p| p.gem_family)
+                .gem_family
                 .and_then(|f| match f {
                     GemFamilyField::Single(s) => Some(s),
                     GemFamilyField::List(mut v) => v.drain(..).next(),
                 })
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .and_then(|s| non_empty_trimmed(Some(&s)).map(ToOwned::to_owned));
 
-            let idx = rows.len();
-            let id_lower = db_id.to_ascii_lowercase();
-            by_id.entry(db_id.clone()).or_insert(idx);
-            by_id_lower.entry(id_lower).or_insert(idx);
+            let idx = idx_data.rows.len();
+            idx_data.by_id.entry(db_id.clone()).or_insert(idx);
+            idx_data
+                .by_id_lower
+                .entry(db_id.to_ascii_lowercase())
+                .or_insert(idx);
             if !pob_id.is_empty() {
-                let pob_lower = pob_id.to_ascii_lowercase();
-                by_pob_id.entry(pob_id).or_insert(idx);
-                by_pob_id_lower.entry(pob_lower).or_insert(idx);
+                idx_data
+                    .by_pob_id_lower
+                    .entry(pob_id.to_ascii_lowercase())
+                    .or_insert(idx);
+                idx_data.by_pob_id.entry(pob_id).or_insert(idx);
             }
             if !name.is_empty() {
-                by_name_lower
+                idx_data
+                    .by_name_lower
                     .entry(name.to_ascii_lowercase())
                     .or_insert(idx);
             }
-            rows.push(GemMeta {
+            idx_data.rows.push(GemMeta {
                 canonical_id: db_id,
                 name,
                 is_support,
-                is_lineage,
+                is_lineage: parsed.is_lineage,
                 attr,
                 tier,
                 raw_tier,
@@ -192,15 +164,7 @@ impl GemMetaDbIndex {
                 stat_sets,
             });
         }
-
-        Self {
-            rows,
-            by_id,
-            by_pob_id,
-            by_id_lower,
-            by_pob_id_lower,
-            by_name_lower,
-        }
+        idx_data
     }
 
     pub(crate) fn lookup(&self, key: &str) -> Option<&GemMeta> {
@@ -222,81 +186,44 @@ impl GemMetaDbIndex {
 }
 
 pub(crate) fn load_or_cache_gem_meta_index(db: &IndexDb) -> Arc<GemMetaDbIndex> {
-    type CachedGemIndex = (DbCacheKey, Arc<GemMetaDbIndex>);
-    static CACHE: OnceLock<Mutex<Option<CachedGemIndex>>> = OnceLock::new();
-    let Some(key) = db.readonly_cache_key() else {
-        return Arc::new(GemMetaDbIndex::load(db));
-    };
-    let slot = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = slot.lock()
-        && let Some((cached_key, cached)) = guard.as_ref()
-        && cached_key == key
-    {
-        return Arc::clone(cached);
-    }
-    let fresh = Arc::new(GemMetaDbIndex::load(db));
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some((key.clone(), Arc::clone(&fresh)));
-    }
-    fresh
+    static CACHE: ReadonlyDbCache<GemMetaDbIndex> = ReadonlyDbCache::new();
+    CACHE
+        .get_or_load(db, |db| Ok(GemMetaDbIndex::load(db)))
+        .expect("infallible gem meta load")
 }
 
 fn extract_lean_stat_sets(
     entity_id: &str,
-    parsed: Option<&LeanGemMetaJson>,
+    p: &LeanGemMetaJson,
 ) -> (Option<String>, Vec<SkillStatSetInfo>) {
-    let Some(p) = parsed else {
-        return (None, Vec::new());
-    };
-    let primary_ge_id = p
-        .granted_effect_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let primary_ge_id = non_empty_trimmed(p.granted_effect_id.as_deref())
         .map(ToOwned::to_owned)
         .or_else(|| {
-            p.granted_effects.as_ref().and_then(|arr| {
-                arr.iter().find_map(|ge| {
-                    (!ge.is_support)
-                        .then(|| {
-                            ge.id
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(ToOwned::to_owned)
-                        })
-                        .flatten()
-                })
+            p.granted_effects.iter().find_map(|ge| {
+                (!ge.is_support)
+                    .then(|| non_empty_trimmed(ge.id.as_deref()).map(ToOwned::to_owned))
+                    .flatten()
             })
         })
         .or_else(|| {
-            let trimmed = entity_id.trim();
-            (!trimmed.is_empty() && !trimmed.starts_with("Metadata/")).then(|| trimmed.to_string())
+            non_empty_trimmed(Some(entity_id))
+                .filter(|s| !s.starts_with("Metadata/"))
+                .map(ToOwned::to_owned)
         });
 
     let mut sets = Vec::new();
-    if let Some(arr) = p.stat_sets.as_ref() {
-        for ss in arr {
-            if let Some(ref target_ge) = primary_ge_id
-                && let Some(ss_ge) = ss
-                    .granted_effect_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                && ss_ge != target_ge
-            {
-                continue;
-            }
-            let idx = (sets.len() + 1) as u32;
-            let label = ss
-                .label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("Stat Set {idx}"));
-            sets.push(SkillStatSetInfo { index: idx, label });
+    for ss in &p.stat_sets {
+        if let Some(ref target_ge) = primary_ge_id
+            && non_empty_trimmed(ss.granted_effect_id.as_deref())
+                .is_some_and(|ss_ge| ss_ge != target_ge)
+        {
+            continue;
         }
+        let idx = (sets.len() + 1) as u32;
+        let label = non_empty_trimmed(ss.label.as_deref())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Stat Set {idx}"));
+        sets.push(SkillStatSetInfo { index: idx, label });
     }
     (primary_ge_id, sets)
 }

@@ -197,138 +197,150 @@ pub struct RadarReport {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct RadarSnapshotBundle {
-    #[serde(default)]
     build_index_state: Option<BuildIndexStatePayload>,
-    #[serde(default)]
     exchange_overviews: BTreeMap<String, ExchangeOverviewPayload>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct BuildIndexStatePayload {
-    #[serde(default)]
     league_builds: Vec<LeagueBuildEntry>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct LeagueBuildEntry {
-    #[serde(default)]
     league_name: String,
-    #[serde(default)]
     league_url: String,
-    #[serde(default)]
     total: u64,
-    #[serde(default)]
     hardcore: bool,
-    #[serde(default)]
     frozen: bool,
-    #[serde(default)]
     statistics: Vec<LeagueClassStatistic>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct LeagueClassStatistic {
-    #[serde(default)]
     class: String,
-    #[serde(default)]
     percentage: f64,
-    #[serde(default)]
     trend: f64,
 }
 
 /// JSON payload from `GET /poe2/api/economy/exchange/current/overview?league=...&type=...`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ExchangeOverviewPayload {
-    #[serde(default)]
     pub core: ExchangeCore,
-    #[serde(default)]
     pub lines: Vec<ExchangeRawLine>,
-    #[serde(default)]
     pub items: Vec<ExchangeRawItem>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ExchangeCore {
-    #[serde(default)]
     pub primary: String,
-    #[serde(default)]
     pub secondary: String,
-    #[serde(default)]
     pub rates: BTreeMap<String, f64>,
-    #[serde(default)]
     pub items: Vec<ExchangeRawItem>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ExchangeRawLine {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub primary_value: f64,
-    #[serde(default)]
     pub volume_primary_value: Option<f64>,
-    #[serde(default)]
     pub sparkline: Option<ExchangeSparkline>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ExchangeSparkline {
-    #[serde(default)]
     pub total_change: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ExchangeRawItem {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub category: String,
+}
+
+struct RadarQueryCtx {
+    live_feature_enabled: bool,
+    league: String,
+    skill_query: Option<String>,
+    unique_query: Option<String>,
+    local_matches: LocalIndexLookup,
+    api_shape_notes: Vec<String>,
+}
+
+impl RadarQueryCtx {
+    fn into_report(
+        self,
+        status: RadarStatus,
+        build_ladder: Option<LadderSnapshot>,
+        economy: Option<EconomySnapshot>,
+        warnings: Vec<String>,
+    ) -> RadarReport {
+        RadarReport {
+            status,
+            live_feature_enabled: self.live_feature_enabled,
+            league: self.league,
+            skill_query: self.skill_query,
+            unique_query: self.unique_query,
+            local_matches: self.local_matches,
+            build_ladder,
+            economy,
+            api_shape_notes: self.api_shape_notes,
+            warnings,
+        }
+    }
+}
+
+struct RadarPayloads<'a> {
+    build_state: Option<&'a BuildIndexStatePayload>,
+    exchange_overviews: &'a BTreeMap<String, ExchangeOverviewPayload>,
+    ladder_source: &'a str,
+    economy_source: &'a str,
 }
 
 /// Runs `poe2lab radar`, cross-referencing `data/poe2.db` and (when enabled & reachable)
 /// querying `poe.ninja`'s PoE 2 v1.0 endpoints with clean offline/degraded fallback (§6.11, Q11).
 pub fn run_radar(paths: &WorkspacePaths, opts: &RadarOptions) -> Result<RadarReport> {
+    let trim_opt = |opt: &Option<String>| {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
     let league = if opts.league.trim().is_empty() {
         DEFAULT_LEAGUE.to_string()
     } else {
         opts.league.trim().to_string()
     };
-    let skill_query = opts
-        .skill
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let unique_query = opts
-        .unique
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-
+    let skill_query = trim_opt(&opts.skill);
+    let unique_query = trim_opt(&opts.unique);
     let local_matches = lookup_local_index(
         paths,
         opts.db_path.as_deref(),
         skill_query.as_deref(),
         unique_query.as_deref(),
     );
-
-    let api_shape_notes = vec![
-        "Q11 PoE 2 poe.ninja endpoints: /poe2/api/data/build-index-state (league totals & class/ascendancy popularity) and /poe2/api/economy/exchange/current/overview (Currency Exchange pricing).".to_string(),
-        "Per-skill character search on poe.ninja is closed/undocumented for third-party APIs; stash-tab unique equipment pricing is currently unpopulated on PoE 2 exchange.".to_string(),
-    ];
-
-    let live_feature_enabled = cfg!(feature = "radar-live");
+    let ctx = RadarQueryCtx {
+        live_feature_enabled: cfg!(feature = "radar-live"),
+        league,
+        skill_query,
+        unique_query,
+        local_matches,
+        api_shape_notes: vec![
+            "Q11 PoE 2 poe.ninja endpoints: /poe2/api/data/build-index-state (league totals & class/ascendancy popularity) and /poe2/api/economy/exchange/current/overview (Currency Exchange pricing).".to_string(),
+            "Per-skill character search on poe.ninja is closed/undocumented for third-party APIs; stash-tab unique equipment pricing is currently unpopulated on PoE 2 exchange.".to_string(),
+        ],
+    };
 
     if let Some(snapshot_path) = opts.snapshot.as_deref() {
         let raw = fs::read_to_string(snapshot_path).with_context(|| {
@@ -342,113 +354,71 @@ pub fn run_radar(paths: &WorkspacePaths, opts: &RadarOptions) -> Result<RadarRep
         })?;
         return Ok(assemble_from_payloads(
             RadarStatus::Snapshot,
-            live_feature_enabled,
-            league,
-            skill_query,
-            unique_query,
-            local_matches,
-            bundle.build_index_state.as_ref(),
-            &bundle.exchange_overviews,
-            "snapshot",
-            "snapshot",
-            api_shape_notes,
+            ctx,
+            RadarPayloads {
+                build_state: bundle.build_index_state.as_ref(),
+                exchange_overviews: &bundle.exchange_overviews,
+                ladder_source: "snapshot",
+                economy_source: "snapshot",
+            },
             Vec::new(),
         ));
     }
 
-    if opts.offline || !live_feature_enabled {
-        let mut warnings = Vec::new();
-        if opts.offline {
-            warnings.push(
-                "Offline mode requested (--offline); skipped live poe.ninja HTTP queries."
-                    .to_string(),
-            );
+    if opts.offline || !ctx.live_feature_enabled {
+        let warning = if opts.offline {
+            "Offline mode requested (--offline); skipped live poe.ninja HTTP queries."
         } else {
-            warnings.push(
-                "Built without optional 'radar-live' feature (reqwest); running in clean offline mode. Rebuild with `--features radar-live` to query live poe.ninja endpoints."
-                    .to_string(),
-            );
-        }
-        return Ok(RadarReport {
-            status: RadarStatus::Offline,
-            live_feature_enabled,
-            league,
-            skill_query,
-            unique_query,
-            local_matches,
-            build_ladder: None,
-            economy: None,
-            api_shape_notes,
-            warnings,
-        });
+            "Built without optional 'radar-live' feature (reqwest); running in clean offline mode. Rebuild with `--features radar-live` to query live poe.ninja endpoints."
+        };
+        return Ok(ctx.into_report(RadarStatus::Offline, None, None, vec![warning.to_string()]));
     }
 
     #[cfg(feature = "radar-live")]
     {
-        Ok(fetch_live_or_degraded(
-            paths,
-            opts,
-            league,
-            skill_query,
-            unique_query,
-            local_matches,
-            api_shape_notes,
-        ))
+        Ok(fetch_live_or_degraded(paths, opts, ctx))
     }
 
     #[cfg(not(feature = "radar-live"))]
     unreachable!("handled by !live_feature_enabled branch above")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_from_payloads(
     base_status: RadarStatus,
-    live_feature_enabled: bool,
-    league: String,
-    skill_query: Option<String>,
-    unique_query: Option<String>,
-    local_matches: LocalIndexLookup,
-    build_state: Option<&BuildIndexStatePayload>,
-    exchange_overviews: &BTreeMap<String, ExchangeOverviewPayload>,
-    ladder_source: &str,
-    economy_source: &str,
-    api_shape_notes: Vec<String>,
+    ctx: RadarQueryCtx,
+    payloads: RadarPayloads<'_>,
     mut warnings: Vec<String>,
 ) -> RadarReport {
-    let build_ladder = match build_state {
-        Some(payload) => {
-            match parse_build_index_state(payload, &league, skill_query.as_deref(), ladder_source) {
-                Some(ladder) => Some(ladder),
-                None => {
-                    warnings.push(format!(
-                    "League '{}' not found in poe.ninja build-index-state (available leagues may differ or not yet be indexed).",
-                    league
-                ));
-                    None
-                }
-            }
+    let build_ladder = payloads.build_state.and_then(|payload| {
+        let parsed = parse_build_index_state(
+            payload,
+            &ctx.league,
+            ctx.skill_query.as_deref(),
+            payloads.ladder_source,
+        );
+        if parsed.is_none() {
+            warnings.push(format!(
+                "League '{}' not found in poe.ninja build-index-state (available leagues may differ or not yet be indexed).",
+                ctx.league
+            ));
         }
-        None => None,
-    };
+        parsed
+    });
 
-    let economy = if !exchange_overviews.is_empty() {
-        Some(parse_exchange_overviews(
-            exchange_overviews,
-            skill_query.as_deref(),
-            unique_query.as_deref(),
-            economy_source,
-        ))
-    } else {
-        None
-    };
+    let economy = (!payloads.exchange_overviews.is_empty()).then(|| {
+        parse_exchange_overviews(
+            payloads.exchange_overviews,
+            ctx.skill_query.as_deref(),
+            ctx.unique_query.as_deref(),
+            payloads.economy_source,
+        )
+    });
 
-    if let Some(ref econ) = economy
-        && unique_query.is_some()
+    if let (Some(econ), Some(uq)) = (&economy, ctx.unique_query.as_deref())
         && econ.matched_items.is_empty()
     {
         warnings.push(format!(
-            "No live poe.ninja Currency Exchange pricing matched '{}'; PoE 2 unique equipment pricing is currently {}.",
-            unique_query.as_deref().unwrap_or(""),
+            "No live poe.ninja Currency Exchange pricing matched '{uq}'; PoE 2 unique equipment pricing is currently {}.",
             econ.unique_pricing_status
         ));
     }
@@ -464,18 +434,7 @@ fn assemble_from_payloads(
         base_status
     };
 
-    RadarReport {
-        status,
-        live_feature_enabled,
-        league,
-        skill_query,
-        unique_query,
-        local_matches,
-        build_ladder,
-        economy,
-        api_shape_notes,
-        warnings,
-    }
+    ctx.into_report(status, build_ladder, economy, warnings)
 }
 
 fn parse_build_index_state(
@@ -600,21 +559,19 @@ pub fn parse_exchange_overviews(
             payload.core.primary.as_str()
         };
 
+        let convert = |target_cur: &str, rate: Option<f64>, val: f64| {
+            if prim.eq_ignore_ascii_case(target_cur) {
+                Some(round_2(val))
+            } else {
+                rate.map(|r| round_2(val * r))
+            }
+        };
+
         for line in &payload.lines {
             let (name, item_cat) = item_meta
                 .get(line.id.as_str())
                 .copied()
                 .unwrap_or((line.id.as_str(), cat.as_str()));
-            let exalted_value = if prim.eq_ignore_ascii_case("exalted") {
-                Some(round_2(line.primary_value))
-            } else {
-                ex_rate.map(|r| round_2(line.primary_value * r))
-            };
-            let chaos_value = if prim.eq_ignore_ascii_case("chaos") {
-                Some(round_2(line.primary_value))
-            } else {
-                ch_rate.map(|r| round_2(line.primary_value * r))
-            };
             all_lines.push(ExchangePriceLine {
                 id: line.id.clone(),
                 name: name.to_string(),
@@ -625,8 +582,8 @@ pub fn parse_exchange_overviews(
                 },
                 primary_value: round_4(line.primary_value),
                 primary_currency: prim.to_string(),
-                exalted_value,
-                chaos_value,
+                exalted_value: convert("exalted", ex_rate, line.primary_value),
+                chaos_value: convert("chaos", ch_rate, line.primary_value),
                 volume_primary_value: line.volume_primary_value.map(round_2),
                 change_pct: line
                     .sparkline
@@ -776,7 +733,15 @@ fn query_local_matches(
             ));
         }
     }
-    sort_and_truncate_local_matches(&mut ranked_hits, max_results);
+    ranked_hits.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| {
+                (&a.2.name, &a.2.kind, &a.2.id, &a.2.scope)
+                    .cmp(&(&b.2.name, &b.2.kind, &b.2.id, &b.2.scope))
+            })
+    });
+    ranked_hits.truncate(max_results);
     ranked_hits.into_iter().map(|(_, _, m)| m).collect()
 }
 
@@ -793,21 +758,6 @@ fn local_match_relevance_tier(query: &str, name: &str, id: &str) -> u8 {
     } else {
         3
     }
-}
-
-fn sort_and_truncate_local_matches(
-    ranked_hits: &mut Vec<(u8, f64, LocalEntityMatch)>,
-    limit: usize,
-) {
-    ranked_hits.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| b.1.total_cmp(&a.1))
-            .then_with(|| a.2.name.cmp(&b.2.name))
-            .then_with(|| a.2.kind.cmp(&b.2.kind))
-            .then_with(|| a.2.id.cmp(&b.2.id))
-            .then_with(|| a.2.scope.cmp(&b.2.scope))
-    });
-    ranked_hits.truncate(limit);
 }
 
 #[cfg(feature = "radar-live")]
@@ -833,11 +783,7 @@ fn write_cache_best_effort(path: &Path, body: &str) {
 fn fetch_live_or_degraded(
     paths: &WorkspacePaths,
     opts: &RadarOptions,
-    league: String,
-    skill_query: Option<String>,
-    unique_query: Option<String>,
-    local_matches: LocalIndexLookup,
-    api_shape_notes: Vec<String>,
+    ctx: RadarQueryCtx,
 ) -> RadarReport {
     let base_url = opts
         .base_url
@@ -857,27 +803,19 @@ fn fetch_live_or_degraded(
     {
         Ok(c) => c,
         Err(err) => {
-            return RadarReport {
-                status: RadarStatus::Degraded,
-                live_feature_enabled: true,
-                league,
-                skill_query,
-                unique_query,
-                local_matches,
-                build_ladder: None,
-                economy: None,
-                api_shape_notes,
-                warnings: vec![format!(
+            return ctx.into_report(
+                RadarStatus::Degraded,
+                None,
+                None,
+                vec![format!(
                     "Failed to initialize HTTP client for poe.ninja radar: {err}"
                 )],
-            };
+            );
         }
     };
 
-    let mut warnings: Vec<String> = Vec::new();
-    let mut used_live = false;
-    let mut used_cache = false;
-    let mut any_fetch_failed = false;
+    let mut warnings = Vec::new();
+    let (mut used_live, mut used_cache, mut any_fetch_failed) = (false, false, false);
 
     let ladder_url = format!("{base_url}/poe2/api/data/build-index-state");
     let ladder_cache = cache_dir.join("build-index-state.json");
@@ -902,11 +840,10 @@ fn fetch_live_or_degraded(
         };
 
     let mut categories: Vec<&str> = vec!["Currency"];
-    if skill_query.is_some() || unique_query.is_some() {
-        categories.push("LineageSupportGems");
-        categories.push("UncutGems");
+    if ctx.skill_query.is_some() || ctx.unique_query.is_some() {
+        categories.extend(["LineageSupportGems", "UncutGems"]);
     }
-    if unique_query.is_some() {
+    if ctx.unique_query.is_some() {
         categories.extend([
             "UniqueArmour",
             "UniqueWeapon",
@@ -916,13 +853,12 @@ fn fetch_live_or_degraded(
         ]);
     }
 
-    let mut exchange_overviews: BTreeMap<String, ExchangeOverviewPayload> = BTreeMap::new();
-    let mut econ_from_live = false;
-    let mut econ_from_cache = false;
-    let slug = sanitize_cache_key(&league);
+    let mut exchange_overviews = BTreeMap::new();
+    let (mut econ_from_live, mut econ_from_cache) = (false, false);
+    let slug = sanitize_cache_key(&ctx.league);
+    let encoded_league = url_encode_query_component(&ctx.league);
 
     for cat in categories {
-        let encoded_league = url_encode_query_component(&league);
         let url = format!(
             "{base_url}/poe2/api/economy/exchange/current/overview?league={encoded_league}&type={cat}"
         );
@@ -972,16 +908,13 @@ fn fetch_live_or_degraded(
 
     assemble_from_payloads(
         base_status,
-        true,
-        league,
-        skill_query,
-        unique_query,
-        local_matches,
-        build_state.as_ref(),
-        &exchange_overviews,
-        ladder_source,
-        economy_source,
-        api_shape_notes,
+        ctx,
+        RadarPayloads {
+            build_state: build_state.as_ref(),
+            exchange_overviews: &exchange_overviews,
+            ladder_source,
+            economy_source,
+        },
         warnings,
     )
 }

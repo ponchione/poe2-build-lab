@@ -44,13 +44,26 @@ file_sha256() {
 }
 
 pause_on_failure() {
-    local rc="$1"
-    local log_file="$2"
-    local app_log_file="$3"
     echo ""
-    echo "poe2lab exited with status $rc (launch log: $log_file, app log: $app_log_file)."
-    if [[ -t 0 ]]; then
-        read -r -p "Press Enter to close..."
+    echo "poe2lab exited with status $1 (launch log: $2, app log: $3)."
+    [[ -t 0 ]] && read -r -p "Press Enter to close..."
+}
+
+run_logged_or_pause() {
+    local tee_mode="$1" log_file="$2" app_log_file="$3"
+    shift 3
+    local rc=0
+    set +e
+    if [[ "$tee_mode" == "append" ]]; then
+        "$@" 2>&1 | tee -a "$log_file"
+    else
+        "$@" 2>&1 | tee "$log_file"
+    fi
+    rc="${PIPESTATUS[0]}"
+    set -e
+    if ((rc != 0)); then
+        pause_on_failure "$rc" "$log_file" "$app_log_file"
+        exit "$rc"
     fi
 }
 
@@ -117,47 +130,15 @@ main() {
 
     while (($#)); do
         case "$1" in
-            --bump-upstream)
-                bump_upstream=1
-                shift
-                ;;
-            --no-update)
-                no_update=1
-                shift
-                ;;
-            --no-pull)
-                no_pull=1
-                shift
-                ;;
-            --release)
-                profile="release"
-                shift
-                ;;
-            --restart)
-                force_restart=1
-                shift
-                ;;
-            --no-open)
-                open_browser=0
-                shift
-                ;;
-            --port)
-                if (($# < 2)); then
-                    echo "missing value for --port" >&2
-                    exit 1
-                fi
-                port="$2"
-                shift 2
-                ;;
-            -h|--help)
-                usage
-                exit 0
-                ;;
-            *)
-                echo "unknown argument: $1" >&2
-                usage >&2
-                exit 1
-                ;;
+            --bump-upstream) bump_upstream=1; shift ;;
+            --no-update) no_update=1; shift ;;
+            --no-pull) no_pull=1; shift ;;
+            --release) profile="release"; shift ;;
+            --restart) force_restart=1; shift ;;
+            --no-open) open_browser=0; shift ;;
+            --port) (($# < 2)) && { echo "missing value for --port" >&2; exit 1; }; port="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "unknown argument: $1" >&2; usage >&2; exit 1 ;;
         esac
     done
 
@@ -183,15 +164,7 @@ main() {
         ((bump_upstream)) && upgrade_args+=(--bump-upstream)
         [[ "$profile" == "release" ]] && upgrade_args+=(--release)
 
-        set +e
-        "$root/scripts/upgrade.sh" "${upgrade_args[@]}" 2>&1 | tee "$log_file"
-        upgrade_rc="${PIPESTATUS[0]}"
-        set -e
-
-        if ((upgrade_rc != 0)); then
-            pause_on_failure "$upgrade_rc" "$log_file" "$app_log_file"
-            exit "$upgrade_rc"
-        fi
+        run_logged_or_pause replace "$log_file" "$app_log_file" "$root/scripts/upgrade.sh" "${upgrade_args[@]}"
 
         local k v
         while IFS='=' read -r k v; do
@@ -215,19 +188,9 @@ main() {
         fi
         if [[ ! -x "$bin" ]]; then
             echo "Building poe2lab binary..." | tee -a "$log_file"
-            local build_rc=0
-            set +e
-            if [[ "$profile" == "release" ]]; then
-                cargo build --release --bin poe2lab 2>&1 | tee -a "$log_file"
-            else
-                cargo build --bin poe2lab 2>&1 | tee -a "$log_file"
-            fi
-            build_rc="${PIPESTATUS[0]}"
-            set -e
-            if ((build_rc != 0)); then
-                pause_on_failure "$build_rc" "$log_file" "$app_log_file"
-                exit "$build_rc"
-            fi
+            local cargo_args=(build --bin poe2lab)
+            [[ "$profile" == "release" ]] && cargo_args=(build --release --bin poe2lab)
+            run_logged_or_pause append "$log_file" "$app_log_file" cargo "${cargo_args[@]}"
             any_updated=1
         fi
         pob2_rev="$(read_lock "$root/vendor.lock" pob2 rev)"

@@ -113,45 +113,27 @@ fn domain_terms_bitmask_preserves_sorted_order_and_intersection() {
 #[test]
 fn role_cues_bitmask_gating_and_scored_pair_selection_parity() {
     use super::ranking::select_diverse_scored;
-    use super::role_cues::{score_enabler_line, score_payoff_line};
+    use super::role_cues::{CueAcc, score_enabler_line, score_payoff_line};
     use super::types::ScoredPair;
 
-    let mut pmask = 0u16;
-    let mut pscore = 0.0;
-    let mut preasons = Vec::new();
-    score_payoff_line(
-        "consumes freeze to explode",
-        &mut pmask,
-        &mut pscore,
-        &mut preasons,
-    );
-    let first_score = pscore;
-    score_payoff_line(
-        "consuming freeze causes detonation",
-        &mut pmask,
-        &mut pscore,
-        &mut preasons,
-    );
-    assert_eq!(pscore, first_score);
-    assert_eq!(preasons.len(), 2);
+    let mut payoff = CueAcc::default();
+    score_payoff_line("consumes freeze to explode", &mut payoff);
+    let first_score = payoff.score;
+    score_payoff_line("consuming freeze causes detonation", &mut payoff);
+    assert_eq!(payoff.score, first_score);
+    assert_eq!(payoff.reasons.len(), 2);
 
-    let mut emask = 0u16;
-    let mut escore = 0.0;
-    let mut ereasons = Vec::new();
+    let mut enabler = CueAcc::default();
     score_enabler_line(
         "cannot inflict freeze, grants a frenzy charge",
-        &mut emask,
-        &mut escore,
-        &mut ereasons,
+        &mut enabler,
     );
-    assert_eq!(escore, 0.0);
+    assert_eq!(enabler.score, 0.0);
     score_enabler_line(
         "hits inflict freeze and 50% more freeze buildup",
-        &mut emask,
-        &mut escore,
-        &mut ereasons,
+        &mut enabler,
     );
-    assert!((escore - 7.2).abs() < 1e-9);
+    assert!((enabler.score - 7.2).abs() < 1e-9);
 
     let scored = vec![
         ScoredPair {

@@ -32,30 +32,20 @@ pub struct CharactersListResponse {
     pub characters: Vec<CharacterSummary>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct CreateCharacterRequest {
     pub slug: String,
-    #[serde(default)]
     pub display_name: Option<String>,
-    #[serde(default)]
     pub class: Option<String>,
-    #[serde(default)]
     pub ascendancy: Option<String>,
-    #[serde(default)]
     pub league: Option<String>,
-    #[serde(default)]
     pub current_level: Option<u8>,
-    #[serde(default)]
     pub current_milestone: Option<String>,
-    #[serde(default)]
     pub guardrail_profile: Option<String>,
-    #[serde(default)]
     pub from: Option<String>,
-    #[serde(default)]
     pub tags: Vec<String>,
-    #[serde(default)]
     pub notes: Option<String>,
-    #[serde(default)]
     pub activate: bool,
 }
 
@@ -70,59 +60,43 @@ pub struct SetActiveResponse {
     pub character: CharacterProfile,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct PatchCharacterRequest {
-    #[serde(default)]
     pub display_name: Option<String>,
-    #[serde(default)]
     pub in_game_name: Option<String>,
-    #[serde(default)]
     pub ascendancy: Option<String>,
-    #[serde(default)]
     pub league: Option<String>,
-    #[serde(default)]
     pub current_level: Option<u8>,
-    #[serde(default)]
     pub current_milestone: Option<String>,
-    #[serde(default)]
     pub guardrail_profile: Option<String>,
-    #[serde(default)]
     pub active_spec: Option<String>,
-    #[serde(default)]
     pub tags: Option<Vec<String>>,
-    #[serde(default)]
     pub notes: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct SearchQuery {
-    #[serde(default)]
     pub q: String,
-    #[serde(default)]
     pub kind: Option<String>,
-    #[serde(default)]
     pub limit: Option<usize>,
-    #[serde(default)]
     pub milestone: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct SynergyQuery {
-    #[serde(default)]
     pub mechanic: Option<String>,
-    #[serde(default)]
     pub include_unverified: Option<bool>,
-    #[serde(default)]
     pub limit: Option<usize>,
-    #[serde(default)]
     pub milestone: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct GeometryQuery {
-    #[serde(default)]
     pub class: Option<String>,
-    #[serde(default)]
     pub ascendancy: Option<String>,
 }
 
@@ -132,12 +106,15 @@ pub struct OverviewQuery {
     pub milestone: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TreeStateAttributeChoices {
     pub str: Vec<u32>,
     pub dex: Vec<u32>,
     pub int: Vec<u32>,
 }
+
+pub type TreeSaveAttributes = TreeStateAttributeChoices;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct OverviewTreeState {
@@ -149,7 +126,6 @@ pub struct OverviewTreeState {
     pub anointed: Vec<u32>,
     pub attributes: TreeStateAttributeChoices,
     pub variants: BTreeMap<String, u32>,
-    #[serde(default)]
     pub jewels: BTreeMap<String, String>,
     pub allocation_order: Vec<u32>,
 }
@@ -164,16 +140,13 @@ pub struct LiveTreeDiffResponse {
 pub struct StagedMilestoneView {
     pub milestone: String,
     pub level: u8,
-    #[serde(default)]
     pub has_override: bool,
     pub set0: Vec<u32>,
     pub weapon_set_1: Vec<u32>,
     pub weapon_set_2: Vec<u32>,
     pub weapon_set_3: Vec<u32>,
     pub ascendancy: Vec<u32>,
-    #[serde(default)]
     pub attributes: TreeStateAttributeChoices,
-    #[serde(default)]
     pub variants: BTreeMap<String, u32>,
     pub point_count: usize,
 }
@@ -228,26 +201,22 @@ pub struct OverviewResponse {
     pub audit: Option<AuditReport>,
     pub deaths: Vec<DeathLogEntry>,
     pub loot_evals: Vec<LootEvalRecord>,
-    #[serde(default)]
     pub quest_tracker: QuestTrackerView,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct PreviewAddNode {
     pub id: u32,
-    #[serde(default)]
     pub weapon_set: u8,
-    #[serde(default)]
     pub attribute: Option<String>,
-    #[serde(default)]
     pub variant_effect_id: Option<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct EvalPreviewRequest {
-    #[serde(default)]
     pub add_nodes: Vec<PreviewAddNode>,
-    #[serde(default)]
     pub remove_nodes: Vec<u32>,
 }
 
@@ -276,38 +245,22 @@ pub struct EvalPreviewResponse {
     pub deltas: EvalPreviewDeltas,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct TreeSaveAttributes {
-    #[serde(default)]
-    pub str: Vec<u32>,
-    #[serde(default)]
-    pub dex: Vec<u32>,
-    #[serde(default)]
-    pub int: Vec<u32>,
-}
-
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct TreeSaveRequest {
-    #[serde(default)]
     pub set0: Vec<u32>,
-    #[serde(default)]
     pub weapon_set_1: Vec<u32>,
-    #[serde(default)]
     pub weapon_set_2: Vec<u32>,
-    #[serde(default)]
     pub weapon_set_3: Vec<u32>,
-    #[serde(default)]
     pub ascendancy: Vec<u32>,
-    #[serde(default)]
     pub attributes: Option<TreeSaveAttributes>,
-    #[serde(default)]
     pub variants: BTreeMap<String, u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct ItemEvalRequest {
     pub raw_text: String,
-    #[serde(default)]
     pub slot: Option<String>,
 }
 
@@ -364,17 +317,13 @@ pub struct DeathLogRequest {
     pub notes: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct PatchDeathLogRequest {
-    #[serde(default)]
     pub damage_type: Option<String>,
-    #[serde(default)]
     pub kind: Option<String>,
-    #[serde(default)]
     pub source: Option<String>,
-    #[serde(default)]
     pub area_mods: Option<Vec<String>>,
-    #[serde(default)]
     pub notes: Option<String>,
 }
 

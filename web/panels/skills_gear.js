@@ -1,5 +1,6 @@
 import { escapeHtml, parseRawItemHeader } from '../core.js';
 import { onGameAssetsReady } from '../game_assets.js';
+import { supportsCssHas } from '../live_state.js';
 import { MILESTONE_LABELS } from '../milestones.js';
 import {
   loadSavedGearViewMode,
@@ -76,11 +77,7 @@ export function mountSkillsGearPanel(container, {
   onUpdateLiveSkills,
 } = {}) {
   const instanceId = ++skillsPanelInstanceSeq;
-  const supportsHas = Boolean(
-    typeof globalThis.CSS !== 'undefined' && typeof globalThis.CSS.supports === 'function'
-      ? globalThis.CSS.supports('selector(:has(*))')
-      : true
-  );
+  const supportsHas = supportsCssHas();
 
   let currentOverview = null, supportReport = null, supportTarget = null, sensitivityReport = null, itemEvalResult = null;
   let loadingAction = null, loadingOptionalGemId = null, actionError = null, selectedGroupIndex = 1, selectedStatSet = null;
@@ -323,22 +320,30 @@ export function mountSkillsGearPanel(container, {
       selectedReplaceGemIndex = next > 0 ? next : null;
     });
 
-    const runSupportRankRequest = async (req, targetMeta) => {
-      if (isOffline || !onRankSupports) return;
-      loadingAction = 'supports';
-      loadingOptionalGemId = targetMeta?.optional ? targetMeta.gem_id : null;
+    const runPanelAction = async (actionName, fn, fallbackMsg, optGemId = null) => {
+      loadingAction = actionName;
+      loadingOptionalGemId = optGemId;
       actionError = null;
       render();
       try {
-        supportTarget = targetMeta;
-        supportReport = await onRankSupports(req);
+        await fn();
       } catch (err) {
-        actionError = err.message || 'Support ranking failed';
+        actionError = err.message || fallbackMsg;
       } finally {
         loadingAction = null;
         loadingOptionalGemId = null;
         render();
       }
+    };
+
+    const runSupportRankRequest = (req, targetMeta) => {
+      if (isOffline || !onRankSupports) return;
+      return runPanelAction(
+        'supports',
+        async () => { supportTarget = targetMeta; supportReport = await onRankSupports(req); },
+        'Support ranking failed',
+        targetMeta?.optional ? targetMeta.gem_id : null
+      );
     };
 
     wireSupportRankControls(container, {
@@ -351,19 +356,9 @@ export function mountSkillsGearPanel(container, {
       runSupportRankRequest,
     });
 
-    container.querySelector('[data-action="run-sensitivity"]')?.addEventListener('click', async () => {
+    container.querySelector('[data-action="run-sensitivity"]')?.addEventListener('click', () => {
       if (isOffline || !onRunSensitivity) return;
-      loadingAction = 'sensitivity';
-      actionError = null;
-      render();
-      try {
-        sensitivityReport = await onRunSensitivity();
-      } catch (err) {
-        actionError = err.message || 'Sensitivity probe failed';
-      } finally {
-        loadingAction = null;
-        render();
-      }
+      runPanelAction('sensitivity', async () => { sensitivityReport = await onRunSensitivity(); }, 'Sensitivity probe failed');
     });
 
     const itemForm = container.querySelector('[data-item-eval-form]');
@@ -379,20 +374,11 @@ export function mountSkillsGearPanel(container, {
         render();
         return;
       }
-      loadingAction = 'item';
-      actionError = null;
-      render();
-      try {
-        itemEvalResult = await onEvalItem({
-          raw_text: itemDraftText,
-          slot: itemDraftSlot || undefined,
-        });
-      } catch (err) {
-        actionError = err.message || 'Item evaluation failed';
-      } finally {
-        loadingAction = null;
-        render();
-      }
+      await runPanelAction(
+        'item',
+        async () => { itemEvalResult = await onEvalItem({ raw_text: itemDraftText, slot: itemDraftSlot || undefined }); },
+        'Item evaluation failed'
+      );
     });
   }
 

@@ -7,15 +7,16 @@ use crate::buildspec::{
     BuildSpec, InputFormat, MilestoneContext, buildspec_to_xml, encode_share_code,
     load_buildspec_input,
 };
+use crate::character::validate::non_empty_trimmed;
 use crate::character::{CharacterProfile, character_dir};
 use crate::config::WorkspacePaths;
-use crate::db::ActFilter;
+use crate::db::{ActFilter, IndexDb};
 use crate::export::{
     ExportOptions, ExportResources, resolve_milestones_to_stage, run_export_with_resources,
 };
 use crate::guardrails::{
-    MilestoneVariantSource, canonical_milestone_index, derive_milestone_tree_only,
-    derive_milestone_variant_opt_index, has_sibling_milestone_override,
+    MilestoneStageContext, MilestoneVariantSource, canonical_milestone_index,
+    derive_milestone_tree_only, derive_milestone_variant, has_sibling_milestone_override,
 };
 use crate::tree::PassiveGraph;
 
@@ -37,7 +38,7 @@ pub(crate) struct ResolvedUiMilestoneSpec {
 /// Resolves the exact `BuildSpec` for a `live` or `planned` spec file at `effective_milestone`.
 ///
 /// For `planned` specs, derives or merges the requested Act Split via
-/// [`derive_milestone_variant_opt_index`] whenever an override exists or the requested split is
+/// [`derive_milestone_variant`] whenever an override exists or the requested split is
 /// earlier than `spec.toml`'s target milestone, so tree, skills, gear, eval, and audit stay 100%
 /// aligned. For `live` specs, preserves the captured live character snapshot while applying the
 /// requested milestone context.
@@ -82,9 +83,7 @@ pub(crate) fn resolve_ui_milestone_spec(
                 .get(&profile.guardrail_profile)
                 .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
             let db = res.db_pool.checkout()?;
-            let mut staged = derive_milestone_variant_opt_index(
-                &base_spec,
-                Some(spec_path),
+            let stage_ctx = MilestoneStageContext::full(
                 ms_profile,
                 guardrail_profile,
                 &res.starter_profiles,
@@ -92,6 +91,11 @@ pub(crate) fn resolve_ui_milestone_spec(
                 Some(&res.export_index),
                 &db,
                 false,
+            );
+            let mut staged = derive_milestone_variant(
+                &base_spec,
+                Some(spec_path),
+                &stage_ctx,
                 req_pos.unwrap_or(0),
             )
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
@@ -126,9 +130,7 @@ pub(crate) fn resolve_optional_act_filter(
     res: &LoadedGameResources,
     milestone: Option<&str>,
 ) -> Result<Option<ActFilter>, ApiError> {
-    milestone
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    non_empty_trimmed(milestone)
         .map(|m| {
             res.milestones
                 .get(m)
@@ -289,6 +291,20 @@ pub(crate) fn build_staged_milestones_sync(
     Ok(staged)
 }
 
+pub(crate) fn make_export_resources<'a>(
+    res: &'a LoadedGameResources,
+    db: &'a IndexDb,
+) -> ExportResources<'a> {
+    ExportResources {
+        db,
+        index: &res.export_index,
+        graph: &res.graph,
+        milestones: &res.milestones,
+        guardrails: &res.guardrails,
+        starter_profile: &res.starter_profiles,
+    }
+}
+
 pub(super) fn export_sync(
     state: &AppState,
     slug: &str,
@@ -305,14 +321,7 @@ pub(super) fn export_sync(
     };
     let res = state.resources();
     let db = res.db_pool.checkout()?;
-    let resources = ExportResources {
-        db: &db,
-        index: &res.export_index,
-        graph: &res.graph,
-        milestones: &res.milestones,
-        guardrails: &res.guardrails,
-        starter_profile: &res.starter_profiles,
-    };
+    let resources = make_export_resources(&res, &db);
     let report = run_export_with_resources(
         &state.paths,
         &spec_path.display().to_string(),
@@ -322,12 +331,7 @@ pub(super) fn export_sync(
     )
     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
 
-    let share_code = if let Some(ms) = body
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let share_code = if let Some(ms) = non_empty_trimmed(body.milestone.as_deref()) {
         let resolved =
             resolve_ui_milestone_spec(&state.paths, &res, &profile, &spec_path, "planned", ms)?;
         encode_milestone_share_code(&resolved.spec, &resolved.milestone_context)

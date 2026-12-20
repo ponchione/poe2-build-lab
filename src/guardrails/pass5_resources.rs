@@ -8,6 +8,7 @@ use crate::db::IndexDb;
 use crate::pob::{EvalOutput, OutputScalar};
 
 use super::output_keys::OutputKeyRegistry;
+use super::pass4_survivability::{build_resist_check, check_resist_floors};
 pub(crate) use super::pass5_sustain::{SustainResource, spec_has_claimed_resource_sustain};
 use super::profiles::GuardrailProfile;
 use super::types::{AuditFinding, FindingSeverity, is_chaos_inoculation, resolve_primary_ws};
@@ -77,44 +78,40 @@ pub struct Pass5ResourcesReport {
 /// Determines every weapon set (`1..=3`) actively used by `spec` (via `character.weapon_set`,
 /// weapon-set passives, weapon-set item slots, or weapon-set-bound enabled skills).
 pub fn active_weapon_sets_for_spec(spec: &BuildSpec) -> Vec<u8> {
-    let mut sets: BTreeSet<u8> = BTreeSet::new();
-    sets.insert(spec.character.weapon_set.clamp(1, 3));
-
-    if !spec.tree.weapon_set_1.is_empty()
-        || spec
+    let mut sets = BTreeSet::from([spec.character.weapon_set.clamp(1, 3)]);
+    for (ws, nodes, slots, check_dedicated_skill) in [
+        (
+            1u8,
+            &spec.tree.weapon_set_1,
+            &["Weapon 1", "Weapon 2"][..],
+            false,
+        ),
+        (
+            2,
+            &spec.tree.weapon_set_2,
+            &["Weapon 1 Swap", "Weapon 2 Swap"][..],
+            true,
+        ),
+        (
+            3,
+            &spec.tree.weapon_set_3,
+            &["Weapon 1 Set 3", "Weapon 2 Set 3"][..],
+            true,
+        ),
+    ] {
+        let has_item = spec
             .items
             .iter()
-            .any(|it| matches!(it.slot.as_deref(), Some("Weapon 1" | "Weapon 2")))
-    {
-        sets.insert(1);
+            .any(|it| it.slot.as_deref().is_some_and(|s| slots.contains(&s)));
+        let has_skill = check_dedicated_skill
+            && spec
+                .skills
+                .iter()
+                .any(|g| g.enabled && g.sets.contains(&ws) && !g.sets.contains(&1));
+        if !nodes.is_empty() || has_item || has_skill {
+            sets.insert(ws);
+        }
     }
-
-    let has_ws2_items = spec
-        .items
-        .iter()
-        .any(|it| matches!(it.slot.as_deref(), Some("Weapon 1 Swap" | "Weapon 2 Swap")));
-    let has_ws2_dedicated_skill = spec
-        .skills
-        .iter()
-        .any(|g| g.enabled && g.sets.contains(&2) && !g.sets.contains(&1));
-    if !spec.tree.weapon_set_2.is_empty() || has_ws2_items || has_ws2_dedicated_skill {
-        sets.insert(2);
-    }
-
-    let has_ws3_items = spec.items.iter().any(|it| {
-        matches!(
-            it.slot.as_deref(),
-            Some("Weapon 1 Set 3" | "Weapon 2 Set 3")
-        )
-    });
-    let has_ws3_dedicated_skill = spec
-        .skills
-        .iter()
-        .any(|g| g.enabled && g.sets.contains(&3) && !g.sets.contains(&1));
-    if !spec.tree.weapon_set_3.is_empty() || has_ws3_items || has_ws3_dedicated_skill {
-        sets.insert(3);
-    }
-
     sets.into_iter().collect()
 }
 
@@ -205,146 +202,135 @@ pub fn run_pass5_resources_with_db(
 
     for (&ws, eval) in ws_evals {
         weapon_sets_checked.push(ws);
+        let req = |k| keys.require_f64(eval, k);
+        let opt = |k| -> Result<f64> { Ok(keys.optional_f64(eval, k)?.unwrap_or(0.0)) };
 
-        let spirit = keys.require_f64(eval, "Spirit")?;
-        let spirit_unreserved = keys.require_f64(eval, "SpiritUnreserved")?;
-        let mana = keys.require_f64(eval, "Mana")?;
-        let mana_unreserved = keys.require_f64(eval, "ManaUnreserved")?;
-
-        let str_val = keys.require_f64(eval, "Str")?;
-        let dex_val = keys.require_f64(eval, "Dex")?;
-        let int_val = keys.require_f64(eval, "Int")?;
+        let (spirit, spirit_unreserved, mana, mana_unreserved) = (
+            req("Spirit")?,
+            req("SpiritUnreserved")?,
+            req("Mana")?,
+            req("ManaUnreserved")?,
+        );
+        let (str_val, dex_val, int_val) = (req("Str")?, req("Dex")?, req("Int")?);
         let req_str = keys.require_f64_with_fallback(eval, "ReqStr", "ReqStrString")?;
         let req_dex = keys.require_f64_with_fallback(eval, "ReqDex", "ReqDexString")?;
         let req_int = keys.require_f64_with_fallback(eval, "ReqInt", "ReqIntString")?;
 
-        let mana_per_second_cost = keys.optional_f64(eval, "ManaPerSecondCost")?.unwrap_or(0.0);
-        let mana_regen_recovery = keys.require_f64(eval, "ManaRegenRecovery")?;
-        let mana_leech_rate = keys
-            .optional_f64(eval, "ManaLeechRateTotal")?
-            .unwrap_or(0.0);
-        let mana_on_hit_rate = keys.optional_f64(eval, "ManaOnHitRate")?.unwrap_or(0.0);
-        let life_per_second_cost = keys.optional_f64(eval, "LifePerSecondCost")?.unwrap_or(0.0);
-        let life_regen_recovery = keys.require_f64(eval, "LifeRegenRecovery")?;
-        let life_leech_rate = keys
-            .optional_f64(eval, "LifeLeechRateTotal")?
-            .unwrap_or(0.0);
-        let life_on_hit_rate = keys.optional_f64(eval, "LifeOnHitRate")?.unwrap_or(0.0);
-        let life = keys.require_f64(eval, "Life")?;
+        let (mana_per_second_cost, mana_regen_recovery, mana_leech_rate, mana_on_hit_rate) = (
+            opt("ManaPerSecondCost")?,
+            req("ManaRegenRecovery")?,
+            opt("ManaLeechRateTotal")?,
+            opt("ManaOnHitRate")?,
+        );
+        let (life_per_second_cost, life_regen_recovery, life_leech_rate, life_on_hit_rate) = (
+            opt("LifePerSecondCost")?,
+            req("LifeRegenRecovery")?,
+            opt("LifeLeechRateTotal")?,
+            opt("LifeOnHitRate")?,
+        );
+        let life = req("Life")?;
         let life_unreserved = keys.optional_f64(eval, "LifeUnreserved")?.unwrap_or(life);
-        let energy_shield = keys.optional_f64(eval, "EnergyShield")?.unwrap_or(0.0);
-        let es_per_second_cost = keys.optional_f64(eval, "ESPerSecondCost")?.unwrap_or(0.0);
-        let es_regen_recovery = keys
-            .optional_f64(eval, "EnergyShieldRegenRecovery")?
-            .unwrap_or(0.0);
-        let es_leech_rate = keys
-            .optional_f64(eval, "EnergyShieldLeechRateTotal")?
-            .unwrap_or(0.0);
-        let es_on_hit_rate = keys
-            .optional_f64(eval, "EnergyShieldOnHitRate")?
-            .unwrap_or(0.0);
-        let ward = keys.optional_f64(eval, "Ward")?.unwrap_or(0.0);
-        let ward_per_second_cost = keys.optional_f64(eval, "WardPerSecondCost")?.unwrap_or(0.0);
-        let ward_regen = keys.optional_f64(eval, "WardRegenRecovery")?.unwrap_or(0.0);
+        let (energy_shield, es_per_second_cost, es_regen_recovery, es_leech_rate, es_on_hit_rate) = (
+            opt("EnergyShield")?,
+            opt("ESPerSecondCost")?,
+            opt("EnergyShieldRegenRecovery")?,
+            opt("EnergyShieldLeechRateTotal")?,
+            opt("EnergyShieldOnHitRate")?,
+        );
+        let (ward, ward_per_second_cost, ward_regen) = (
+            opt("Ward")?,
+            opt("WardPerSecondCost")?,
+            opt("WardRegenRecovery")?,
+        );
         let unreserved_nightguard = keys.optional_f64(eval, "UnreservedNightguard")?;
         let eternal_life_warning = matches!(
             eval.outputs.get("EternalLifeWarning"),
             Some(OutputScalar::Bool(true))
         );
-        let total_ehp = keys.require_f64(eval, "TotalEHP")?;
-        let phys_max_hit = keys.require_f64(eval, "PhysicalMaximumHitTaken")?;
-        let fire_max_hit = keys.require_f64(eval, "FireMaximumHitTaken")?;
-        let cold_max_hit = keys.require_f64(eval, "ColdMaximumHitTaken")?;
-        let light_max_hit = keys.require_f64(eval, "LightningMaximumHitTaken")?;
-        let chaos_max_hit = keys.require_f64(eval, "ChaosMaximumHitTaken")?;
-        let fire_res = keys.require_f64(eval, "FireResist")?;
-        let cold_res = keys.require_f64(eval, "ColdResist")?;
-        let light_res = keys.require_f64(eval, "LightningResist")?;
-        let chaos_res = keys.require_f64(eval, "ChaosResist")?;
-        let fire_overcap = keys.require_f64(eval, "FireResistOverCap")?;
-        let cold_overcap = keys.require_f64(eval, "ColdResistOverCap")?;
-        let light_overcap = keys.require_f64(eval, "LightningResistOverCap")?;
-        let missing_fire = keys.require_f64(eval, "MissingFireResist")?;
-        let missing_cold = keys.require_f64(eval, "MissingColdResist")?;
-        let missing_light = keys.require_f64(eval, "MissingLightningResist")?;
-        let missing_chaos = keys.require_f64(eval, "MissingChaosResist")?;
-        let worst_elem_max_hit = fire_max_hit.min(cold_max_hit).min(light_max_hit);
+        let (total_ehp, phys_max_hit) = (req("TotalEHP")?, req("PhysicalMaximumHitTaken")?);
+        let worst_elem_max_hit = req("FireMaximumHitTaken")?
+            .min(req("ColdMaximumHitTaken")?)
+            .min(req("LightningMaximumHitTaken")?);
+        let chaos_max_hit = req("ChaosMaximumHitTaken")?;
+        let (fire_res, cold_res, light_res, chaos_res) = (
+            req("FireResist")?,
+            req("ColdResist")?,
+            req("LightningResist")?,
+            req("ChaosResist")?,
+        );
+        let (fire_overcap, cold_overcap, light_overcap) = (
+            req("FireResistOverCap")?,
+            req("ColdResistOverCap")?,
+            req("LightningResistOverCap")?,
+        );
+        let (missing_fire, missing_cold, missing_light, missing_chaos) = (
+            req("MissingFireResist")?,
+            req("MissingColdResist")?,
+            req("MissingLightningResist")?,
+            req("MissingChaosResist")?,
+        );
 
         let mut ws_ok = true;
+        let mut fail = |code: &str, msg: String| {
+            ws_ok = false;
+            findings.push(AuditFinding::error(5, code, msg));
+        };
 
         if res_cfg.require_spirit_non_negative && spirit_unreserved < -1e-6 {
-            ws_ok = false;
-            findings.push(AuditFinding::error(
-                5,
+            fail(
                 "NEGATIVE_SPIRIT",
                 format!(
                     "Weapon Set {ws}: SpiritUnreserved is {spirit_unreserved:.0} (total Spirit={spirit:.0}); reservations exceed Spirit budget"
                 ),
-            ));
+            );
         }
-
         if res_cfg.require_mana_non_negative && mana_unreserved < -1e-6 {
-            ws_ok = false;
-            findings.push(AuditFinding::error(
-                5,
+            fail(
                 "NEGATIVE_MANA",
                 format!(
                     "Weapon Set {ws}: ManaUnreserved is {mana_unreserved:.0} (total Mana={mana:.0}); reservations exceed Mana pool"
                 ),
-            ));
+            );
         }
 
+        const REQ_NEEDLES: &[&str] = &[
+            "do not meet",
+            "strength requirement",
+            "dexterity requirement",
+            "intelligence requirement",
+            "attribute requirement",
+        ];
         let req_warnings: Vec<String> = eval
             .warnings
             .iter()
             .filter(|w| {
                 let l = w.to_ascii_lowercase();
-                l.contains("do not meet")
-                    || l.contains("strength requirement")
-                    || l.contains("dexterity requirement")
-                    || l.contains("intelligence requirement")
-                    || l.contains("attribute requirement")
+                REQ_NEEDLES.iter().any(|n| l.contains(n))
             })
             .cloned()
             .collect();
 
         if res_cfg.require_attributes_met {
-            if str_val + 1e-6 < req_str {
-                ws_ok = false;
-                findings.push(AuditFinding::error(
-                    5,
-                    "UNMET_ATTRIBUTE_REQUIREMENT",
-                    format!("Weapon Set {ws}: Strength {str_val:.0} is below ReqStr {req_str:.0}"),
-                ));
-            }
-            if dex_val + 1e-6 < req_dex {
-                ws_ok = false;
-                findings.push(AuditFinding::error(
-                    5,
-                    "UNMET_ATTRIBUTE_REQUIREMENT",
-                    format!("Weapon Set {ws}: Dexterity {dex_val:.0} is below ReqDex {req_dex:.0}"),
-                ));
-            }
-            if int_val + 1e-6 < req_int {
-                ws_ok = false;
-                findings.push(AuditFinding::error(
-                    5,
-                    "UNMET_ATTRIBUTE_REQUIREMENT",
-                    format!(
-                        "Weapon Set {ws}: Intelligence {int_val:.0} is below ReqInt {req_int:.0}"
-                    ),
-                ));
+            for (name, val, req_lbl, need) in [
+                ("Strength", str_val, "ReqStr", req_str),
+                ("Dexterity", dex_val, "ReqDex", req_dex),
+                ("Intelligence", int_val, "ReqInt", req_int),
+            ] {
+                if val + 1e-6 < need {
+                    fail(
+                        "UNMET_ATTRIBUTE_REQUIREMENT",
+                        format!("Weapon Set {ws}: {name} {val:.0} is below {req_lbl} {need:.0}"),
+                    );
+                }
             }
             if !req_warnings.is_empty() {
-                ws_ok = false;
-                findings.push(AuditFinding::error(
-                    5,
+                fail(
                     "POB_REQUIREMENT_WARNING",
                     format!(
                         "Weapon Set {ws}: PoB2 reported requirement warning(s): {}",
                         req_warnings.join("; ")
                     ),
-                ));
+                );
             }
         }
 
@@ -352,72 +338,63 @@ pub fn run_pass5_resources_with_db(
         let mana_sustain_covered = mana_per_second_cost <= 1e-6
             || mana_recovery + 1e-6 >= mana_per_second_cost
             || has_claimed_mana_sustain;
-
         if res_cfg.require_mana_sustain && !mana_sustain_covered {
-            ws_ok = false;
-            findings.push(AuditFinding::error(
-                5,
+            fail(
                 "INSUFFICIENT_MANA_SUSTAIN",
                 format!(
                     "Weapon Set {ws}: ManaPerSecondCost is {mana_per_second_cost:.1}/s, exceeding ManaRegenRecovery+Leech+OnHit ({mana_recovery:.1}/s) with no claimed mana sustain source"
                 ),
-            ));
+            );
         }
 
         let chaos_inoculation = is_chaos_inoculation(life, chaos_max_hit, chaos_res, missing_chaos);
         if !chaos_inoculation && life > 1.0 + 1e-6 && life_unreserved <= 1e-6 {
-            ws_ok = false;
-            findings.push(AuditFinding::error(
-                5,
+            fail(
                 "NEGATIVE_LIFE",
                 format!(
                     "Weapon Set {ws}: LifeUnreserved is {life_unreserved:.0} (total Life={life:.0}); reservations leave no unreserved Life"
                 ),
-            ));
+            );
         }
         if let Some(ng) = unreserved_nightguard
             && ng < -1e-6
         {
-            ws_ok = false;
-            findings.push(AuditFinding::error(
-                5,
+            fail(
                 "NEGATIVE_NIGHTGUARD",
-                format!("Weapon Set {ws}: UnreservedNightguard is {ng:.0}; Nightguard reservations exceed budget"),
-            ));
+                format!(
+                    "Weapon Set {ws}: UnreservedNightguard is {ng:.0}; Nightguard reservations exceed budget"
+                ),
+            );
         }
         if eternal_life_warning {
-            ws_ok = false;
-            findings.push(AuditFinding::error(
-                5,
+            fail(
                 "ETERNAL_LIFE_COST_WARNING",
-                format!("Weapon Set {ws}: Eternal Life prevents paying Life cost while Energy Shield is present"),
-            ));
+                format!(
+                    "Weapon Set {ws}: Eternal Life prevents paying Life cost while Energy Shield is present"
+                ),
+            );
         }
         if res_cfg.require_mana_sustain && es_per_second_cost > 1e-6 {
             let es_rec = es_regen_recovery + es_leech_rate + es_on_hit_rate.max(0.0);
             if energy_shield <= 1e-6 || es_rec + 1e-6 < es_per_second_cost {
-                ws_ok = false;
-                findings.push(AuditFinding::error(
-                    5,
+                fail(
                     "INSUFFICIENT_ES_COST_SUSTAIN",
                     format!(
                         "Weapon Set {ws}: ESPerSecondCost is {es_per_second_cost:.1}/s, exceeding Energy Shield recovery ({es_rec:.1}/s, ES={energy_shield:.0})"
                     ),
-                ));
+                );
             }
         }
         if res_cfg.require_mana_sustain
             && ward_per_second_cost > 1e-6
             && (ward <= 1e-6 || ward_regen + 1e-6 < ward_per_second_cost)
         {
-            ws_ok = false;
-            findings.push(AuditFinding::error(
-                5,
+            fail(
                 "INSUFFICIENT_WARD_COST_SUSTAIN",
                 format!(
                     "Weapon Set {ws}: WardPerSecondCost is {ward_per_second_cost:.1}/s, exceeding Runic Ward recovery ({ward_regen:.1}/s, Ward={ward:.0})"
                 ),
-            ));
+            );
         }
 
         let life_recovery = life_regen_recovery + life_leech_rate + life_on_hit_rate.max(0.0);
@@ -426,94 +403,40 @@ pub fn run_pass5_resources_with_db(
             && (life_per_second_cost <= 1e-6
                 || life_recovery + 1e-6 >= life_per_second_cost
                 || has_claimed_life_sustain);
-
         if ci_life_cost_fatal {
-            ws_ok = false;
-            findings.push(AuditFinding::error(
-                5,
+            fail(
                 "CI_LIFE_COST_FATAL",
                 format!(
                     "Weapon Set {ws}: Chaos Inoculation (Life={life:.0}) cannot pay LifePerSecondCost ({life_per_second_cost:.1}/s)"
                 ),
-            ));
+            );
         } else if res_cfg.require_mana_sustain && !life_sustain_covered {
-            ws_ok = false;
-            findings.push(AuditFinding::error(
-                5,
+            fail(
                 "INSUFFICIENT_LIFE_COST_SUSTAIN",
                 format!(
                     "Weapon Set {ws}: LifePerSecondCost is {life_per_second_cost:.1}/s, exceeding LifeRegenRecovery+Leech ({life_recovery:.1}/s) with no claimed life sustain source"
                 ),
-            ));
+            );
         }
+        drop(fail);
 
         if ws != primary_ws
             && let Some(floors) = milestone_floors
         {
-            for (dmg, res, missing, overcap) in [
-                ("Fire", fire_res, missing_fire, fire_overcap),
-                ("Cold", cold_res, missing_cold, cold_overcap),
-                ("Lightning", light_res, missing_light, light_overcap),
-            ] {
-                if floors.elem_capped {
-                    if missing > 1e-6 {
-                        ws_ok = false;
-                        findings.push(AuditFinding::error(
-                            5,
-                            "SWAP_RESIST_FLOOR_FAILED",
-                            format!(
-                                "Weapon Set {ws}: {dmg} Resistance drops to {res:.0}% (missing {missing:.0}% to engine cap {:.0}%)",
-                                res + missing
-                            ),
-                        ));
-                    }
-                } else if res + 1e-6 < floors.elem_resist_min {
-                    ws_ok = false;
-                    findings.push(AuditFinding::error(
-                        5,
-                        "SWAP_RESIST_FLOOR_FAILED",
-                        format!(
-                            "Weapon Set {ws}: {dmg} Resistance drops to {res:.0}%, below milestone floor {:.0}%",
-                            floors.elem_resist_min
-                        ),
-                    ));
-                }
-                if floors.elem_overcap_min > 0.0 && overcap + 1e-6 < floors.elem_overcap_min {
-                    ws_ok = false;
-                    findings.push(AuditFinding::error(
-                        5,
-                        "SWAP_RESIST_FLOOR_FAILED",
-                        format!(
-                            "Weapon Set {ws}: {dmg} Resistance overcap drops to +{overcap:.0}%, below required +{:.0}%",
-                            floors.elem_overcap_min
-                        ),
-                    ));
-                }
-            }
-
-            if floors.chaos_capped_or_ci {
-                if !chaos_inoculation && missing_chaos > 1e-6 {
-                    ws_ok = false;
-                    findings.push(AuditFinding::error(
-                        5,
-                        "SWAP_RESIST_FLOOR_FAILED",
-                        format!(
-                            "Weapon Set {ws}: Chaos Resistance drops to {chaos_res:.0}% (missing {missing_chaos:.0}% to engine cap {:.0}%)",
-                            chaos_res + missing_chaos
-                        ),
-                    ));
-                }
-            } else if !chaos_inoculation && chaos_res + 1e-6 < floors.chaos_resist_min {
-                ws_ok = false;
-                findings.push(AuditFinding::error(
-                    5,
-                    "SWAP_RESIST_FLOOR_FAILED",
-                    format!(
-                        "Weapon Set {ws}: Chaos Resistance drops to {chaos_res:.0}%, below milestone floor {:.0}%",
-                        floors.chaos_resist_min
-                    ),
-                ));
-            }
+            let ws_resists = [
+                build_resist_check("Fire", fire_res, missing_fire, fire_overcap, false),
+                build_resist_check("Cold", cold_res, missing_cold, cold_overcap, false),
+                build_resist_check("Lightning", light_res, missing_light, light_overcap, false),
+                build_resist_check("Chaos", chaos_res, missing_chaos, 0.0, chaos_inoculation),
+            ];
+            ws_ok &= check_resist_floors(
+                5,
+                Some(ws),
+                &ws_resists,
+                chaos_inoculation,
+                floors,
+                &mut findings,
+            );
         }
 
         ws_reports.push(WeaponSetResourceReport {

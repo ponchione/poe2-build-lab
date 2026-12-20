@@ -12,7 +12,7 @@ pub fn parse_jewel_slot_node_id(slot: &str) -> Option<u32> {
     rest.trim().parse::<u32>().ok()
 }
 
-fn is_slot_occupied(spec: &BuildSpec, slot: &str) -> bool {
+pub(crate) fn is_slot_occupied(spec: &BuildSpec, slot: &str) -> bool {
     if let Some(node_id) = parse_jewel_slot_node_id(slot) {
         return spec.tree.jewels.contains_key(&node_id);
     }
@@ -128,19 +128,34 @@ fn make_unique_item_key(spec: &BuildSpec, slot: &str) -> String {
     format!("{base}_{}", spec.items.len() + 1)
 }
 
+fn item_display_or_key(it: &ItemSpec) -> String {
+    let name = display_name_from_header(&it.raw);
+    if name.trim().is_empty() {
+        it.key.clone()
+    } else {
+        name
+    }
+}
+
+fn live_item(key: String, slot: Option<String>, raw: &str, active: bool) -> ItemSpec {
+    ItemSpec {
+        key,
+        slot,
+        raw: raw.to_string(),
+        active,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+        mod_ranges: Default::default(),
+    }
+}
+
 fn remove_slot_item_inner(spec: &mut BuildSpec, slot: &str) -> Option<String> {
     if let Some(node_id) = parse_jewel_slot_node_id(slot) {
         let key = spec.tree.jewels.remove(&node_id)?;
-        let pos = spec.items.iter().position(|it| it.key == key);
-        return pos.map(|idx| {
-            let removed = spec.items.remove(idx);
-            let name = display_name_from_header(&removed.raw);
-            if name.trim().is_empty() {
-                removed.key
-            } else {
-                name
-            }
-        });
+        let idx = spec.items.iter().position(|it| it.key == key)?;
+        return Some(item_display_or_key(&spec.items.remove(idx)));
     }
     spec.runes.retain(|k, _| !k.eq_ignore_ascii_case(slot));
     let mut removed_name = None;
@@ -150,12 +165,7 @@ fn remove_slot_item_inner(spec: &mut BuildSpec, slot: &str) -> Option<String> {
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case(slot));
         if matches && removed_name.is_none() {
-            let name = display_name_from_header(&it.raw);
-            removed_name = Some(if name.trim().is_empty() {
-                it.key.clone()
-            } else {
-                name
-            });
+            removed_name = Some(item_display_or_key(it));
         }
         !matches
     });
@@ -182,17 +192,8 @@ pub fn apply_live_equip_mutation(
 
     let key = make_unique_item_key(spec, slot);
     if let Some(node_id) = parse_jewel_slot_node_id(slot) {
-        spec.items.push(ItemSpec {
-            key: key.clone(),
-            slot: None,
-            raw: raw_item.to_string(),
-            active: false,
-            note: None,
-            variant: None,
-            variant_alts: Vec::new(),
-            build_enabler: false,
-            mod_ranges: Default::default(),
-        });
+        spec.items
+            .push(live_item(key.clone(), None, raw_item, false));
         spec.tree.jewels.insert(node_id, key);
         return replaced;
     }
@@ -212,17 +213,8 @@ pub fn apply_live_equip_mutation(
     let active = lower.starts_with("flask ")
         || (lower.starts_with("charm ")
             && active_charms < usize::from(valid_info.charm_limit.max(1)));
-    spec.items.push(ItemSpec {
-        key,
-        slot: Some(slot.to_string()),
-        raw: raw_item.to_string(),
-        active,
-        note: None,
-        variant: None,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-        mod_ranges: Default::default(),
-    });
+    spec.items
+        .push(live_item(key, Some(slot.to_string()), raw_item, active));
     replaced
 }
 

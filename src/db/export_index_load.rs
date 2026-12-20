@@ -18,95 +18,6 @@ struct LeanInventorySlot<'a> {
     slot_x: Option<u64>,
 }
 
-struct CommonExportTables {
-    ascendancies: HashMap<String, String>,
-    inventory_slots: HashMap<String, InventorySlotMapping>,
-    inventory_slots_lower: HashMap<String, InventorySlotMapping>,
-    renamed_bases_lower: HashMap<String, String>,
-}
-
-fn load_common_tables(db: &IndexDb) -> Result<CommonExportTables> {
-    let conn = db.connection();
-    let mut ascendancies = HashMap::with_capacity(48);
-    {
-        let mut stmt =
-            conn.prepare_cached("SELECT id, name FROM entities WHERE kind = 'ascendancy'")?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (id, name) = row?;
-            ascendancies.insert(id, name);
-        }
-    }
-    let mut inventory_slots = HashMap::with_capacity(32);
-    let mut inventory_slots_lower = HashMap::with_capacity(32);
-    {
-        let mut stmt =
-            conn.prepare_cached("SELECT id, json FROM entities WHERE kind = 'inventory_slot'")?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (slot_name, json_str) = row?;
-            let slot: LeanInventorySlot<'_> = serde_json::from_str(&json_str)
-                .with_context(|| format!("invalid JSON for inventory_slot:{slot_name}"))?;
-            let inventory_id = slot.id.map(Cow::into_owned).unwrap_or_default();
-            if !inventory_id.is_empty() {
-                let mapping = InventorySlotMapping {
-                    inventory_id,
-                    slot_x: slot.slot_x.unwrap_or(0) as u32,
-                };
-                inventory_slots_lower.insert(slot_name.to_ascii_lowercase(), mapping.clone());
-                inventory_slots.insert(slot_name, mapping);
-            }
-        }
-    }
-    let mut renamed_bases_lower = HashMap::new();
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'renamed_bases_json'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(json_str) = raw
-        && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&json_str)
-    {
-        for (old_name, new_name) in map {
-            renamed_bases_lower.insert(
-                old_name.trim().to_ascii_lowercase(),
-                new_name.trim().to_ascii_lowercase(),
-            );
-        }
-    }
-    Ok(CommonExportTables {
-        ascendancies,
-        inventory_slots,
-        inventory_slots_lower,
-        renamed_bases_lower,
-    })
-}
-
-fn push_gem_row(
-    gems_by_id: &mut HashMap<String, GemDbRecord>,
-    pob_id_to_game_id: &mut HashMap<String, String>,
-    kind: String,
-    id: String,
-    name: String,
-    pob_id: String,
-    flags: i64,
-) {
-    let is_support = kind == "support";
-    let is_meta = (flags & ENTITY_FLAG_META_GEM) != 0;
-    if !pob_id.is_empty() && pob_id != id {
-        pob_id_to_game_id.insert(pob_id, id.clone());
-    }
-    gems_by_id.insert(
-        id.clone(),
-        GemDbRecord {
-            id,
-            name,
-            is_support,
-            is_meta,
-        },
-    );
-}
-
 fn insert_unique_key(set: &mut HashSet<String>, raw: &str) {
     let lower = raw.to_ascii_lowercase();
     let folded = fold_diacritics_lower(raw);
@@ -120,12 +31,52 @@ impl ExportIndex {
     /// Load all entity lookup tables required for staging and `.build` export from `data/poe2.db`.
     pub fn load(db: &IndexDb) -> Result<Self> {
         let conn = db.connection();
-        let CommonExportTables {
-            ascendancies,
-            inventory_slots,
-            inventory_slots_lower,
-            renamed_bases_lower,
-        } = load_common_tables(db)?;
+        let ascendancies: HashMap<String, String> = conn
+            .prepare_cached("SELECT id, name FROM entities WHERE kind = 'ascendancy'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let mut inventory_slots = HashMap::with_capacity(32);
+        let mut inventory_slots_lower = HashMap::with_capacity(32);
+        {
+            let mut stmt =
+                conn.prepare_cached("SELECT id, json FROM entities WHERE kind = 'inventory_slot'")?;
+            for row in
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (slot_name, json_str) = row?;
+                let slot: LeanInventorySlot<'_> = serde_json::from_str(&json_str)
+                    .with_context(|| format!("invalid JSON for inventory_slot:{slot_name}"))?;
+                let inventory_id = slot.id.map(Cow::into_owned).unwrap_or_default();
+                if !inventory_id.is_empty() {
+                    let mapping = InventorySlotMapping {
+                        inventory_id,
+                        slot_x: slot.slot_x.unwrap_or(0) as u32,
+                    };
+                    inventory_slots_lower.insert(slot_name.to_ascii_lowercase(), mapping.clone());
+                    inventory_slots.insert(slot_name, mapping);
+                }
+            }
+        }
+
+        let mut renamed_bases_lower = HashMap::new();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'renamed_bases_json'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(json_str) = raw
+            && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&json_str)
+        {
+            for (old_name, new_name) in map {
+                renamed_bases_lower.insert(
+                    old_name.trim().to_ascii_lowercase(),
+                    new_name.trim().to_ascii_lowercase(),
+                );
+            }
+        }
 
         let mut passives = HashMap::with_capacity(5600);
         {
@@ -164,14 +115,19 @@ impl ExportIndex {
                 ))
             })? {
                 let (kind, id, name, pob_id, flags) = row?;
-                push_gem_row(
-                    &mut gems_by_id,
-                    &mut pob_id_to_game_id,
-                    kind,
-                    id,
-                    name,
-                    pob_id,
-                    flags,
+                let is_support = kind == "support";
+                let is_meta = (flags & ENTITY_FLAG_META_GEM) != 0;
+                if !pob_id.is_empty() && pob_id != id {
+                    pob_id_to_game_id.insert(pob_id, id.clone());
+                }
+                gems_by_id.insert(
+                    id.clone(),
+                    GemDbRecord {
+                        id,
+                        name,
+                        is_support,
+                        is_meta,
+                    },
                 );
             }
         }

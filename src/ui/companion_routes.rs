@@ -13,44 +13,35 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
-use crate::character::{
-    SaveSnapshotOptions, SaveSnapshotReport, character_dir, save_snapshot_with_supervisor,
-    validate_slug,
-};
+use crate::character::validate::non_empty_trimmed;
+use crate::character::{SaveSnapshotOptions, SaveSnapshotReport, save_snapshot_with_supervisor};
 
-use super::api::{ApiError, AppState, lock_ready_supervisor};
+use super::api::{
+    ApiError, AppState, ensure_character_exists, lock_ready_supervisor, run_blocking_json,
+};
 use super::companion::{ClipboardMode, CompanionSseEvent, CompanionState, CompanionStatus};
 use super::upstream::{UpstreamStatus, trigger_upstream_apply, trigger_upstream_check};
 
 /// Request payload for `POST /api/companion`.
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct UpdateCompanionRequest {
-    #[serde(default)]
     pub watch_enabled: Option<bool>,
-    #[serde(default)]
     pub clipboard_mode: Option<ClipboardMode>,
-    #[serde(default)]
     pub auto_install_build: Option<bool>,
-    #[serde(default)]
     pub client_log_enabled: Option<bool>,
-    #[serde(default)]
     pub hud_overlay_enabled: Option<bool>,
-    #[serde(default)]
     pub audio_cues_enabled: Option<bool>,
-    #[serde(default)]
     pub hud_corner: Option<String>,
-    #[serde(default)]
     pub clear_pending_share_code: Option<bool>,
-    #[serde(default)]
     pub clear_pending_death: Option<bool>,
 }
 
 /// Request payload for `POST /api/characters/{slug}/snapshot-clipboard`.
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct SnapshotClipboardRequest {
-    #[serde(default)]
     pub code: Option<String>,
-    #[serde(default)]
     pub note: Option<String>,
 }
 
@@ -84,15 +75,18 @@ pub struct CompanionEventStream {
     state: StreamPollState,
 }
 
+fn companion_state_event(companion: &CompanionState) -> Event {
+    let data =
+        serde_json::to_string(&companion.status_snapshot()).unwrap_or_else(|_| "{}".to_string());
+    Event::default().event("companion_state").data(data)
+}
+
 impl CompanionEventStream {
     pub fn subscribe(companion: &Arc<CompanionState>) -> Self {
         let rx = companion.subscribe_events();
         let shutdown = companion.subscribe_shutdown();
-        let initial_data = serde_json::to_string(&companion.status_snapshot())
-            .unwrap_or_else(|_| "{}".to_string());
-        let initial = Event::default().event("companion_state").data(initial_data);
         Self {
-            initial: Some(initial),
+            initial: Some(companion_state_event(companion)),
             companion: Arc::clone(companion),
             state: StreamPollState::Idle { rx, shutdown },
         }
@@ -137,10 +131,11 @@ impl Stream for CompanionEventStream {
                                         return Some((ev, rx, shutdown));
                                     }
                                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                                        let data = serde_json::to_string(&companion.status_snapshot())
-                                            .unwrap_or_else(|_| "{}".to_string());
-                                        let ev = Event::default().event("companion_state").data(data);
-                                        return Some((ev, rx, shutdown));
+                                        return Some((
+                                            companion_state_event(&companion),
+                                            rx,
+                                            shutdown,
+                                        ));
                                     }
                                     Err(broadcast::error::RecvError::Closed) => {
                                         return None;
@@ -201,32 +196,16 @@ pub async fn post_snapshot_clipboard(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<SnapshotClipboardRequest>,
 ) -> Result<Json<SaveSnapshotReport>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let report = tokio::task::spawn_blocking(move || -> Result<SaveSnapshotReport, ApiError> {
-        let clean_slug =
-            validate_slug(slug.trim()).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        if !character_dir(&state_cloned.paths, &clean_slug)?
-            .join("character.toml")
-            .is_file()
-        {
-            return Err(ApiError::NotFound(format!(
-                "character '{clean_slug}' not found"
-            )));
-        }
-
-        let resolved_code = body
-            .code
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    run_blocking_json("snapshot-clipboard", move || {
+        let (clean_slug, _) = ensure_character_exists(&state.paths, &slug)?;
+        let resolved_code = non_empty_trimmed(body.code.as_deref())
             .map(ToOwned::to_owned)
-            .or_else(|| state_cloned.companion.pending_share_code().map(|p| p.code))
+            .or_else(|| state.companion.pending_share_code().map(|p| p.code))
             .ok_or_else(|| {
                 ApiError::BadRequest(
                     "no PoB2 share code provided and no pending share code detected".to_string(),
                 )
             })?;
-
         let opts = SaveSnapshotOptions {
             char_slug: Some(clean_slug.clone()),
             from: None,
@@ -234,32 +213,24 @@ pub async fn post_snapshot_clipboard(
             clipboard: false,
             note: body.note,
         };
-
         let saved = {
-            let mut sup = lock_ready_supervisor(&state_cloned)?;
-            let _guard = state_cloned.builds_gate.begin_internal_write();
-            save_snapshot_with_supervisor(&state_cloned.paths, &mut sup, &opts)
+            let mut sup = lock_ready_supervisor(&state)?;
+            let _guard = state.builds_gate.begin_internal_write();
+            save_snapshot_with_supervisor(&state.paths, &mut sup, &opts)
                 .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
         };
-
-        state_cloned.companion.clear_pending_share_code();
-        state_cloned.invalidate_character_caches(&clean_slug);
-        state_cloned.companion.broadcast_json(
+        state.companion.clear_pending_share_code();
+        state.invalidate_character_caches(&clean_slug);
+        state.companion.broadcast_json(
             "live_updated",
-            &json!({
-                "slug": clean_slug,
-                "kind": "snapshot",
-            }),
+            &json!({ "slug": clean_slug, "kind": "snapshot" }),
         );
-        state_cloned
+        state
             .companion
-            .broadcast_json("companion_state", &state_cloned.companion.status_snapshot());
+            .broadcast_json("companion_state", &state.companion.status_snapshot());
         Ok(saved)
     })
     .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("snapshot-clipboard task failed: {e}")))??;
-
-    Ok(Json(report))
 }
 
 /// `GET /api/upstream/status` — Current upstream PoB2/skilltree check and qualification status.

@@ -12,12 +12,12 @@ mod text_match;
 mod types;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use anyhow::Result;
 
 use crate::db::{
-    ActFilter, DbCacheKey, IndexDb, build_fts5_match_expr, load_base_level_requirements,
+    ActFilter, IndexDb, ReadonlyDbCache, build_fts5_match_expr, load_base_level_requirements,
 };
 
 use evaluate::{
@@ -25,7 +25,7 @@ use evaluate::{
     preload_coverage_counts, preload_passive_overrides,
 };
 use queries::{SAVED_MECHANIC_QUERIES, normalize_mechanic_key};
-use ranking::{compare_pairs, select_cross_mechanic_pairs, summarize_excluded};
+use ranking::{compare_pairs, entity_sort_key, select_cross_mechanic_pairs, summarize_excluded};
 use text_match::extract_custom_match_terms;
 use types::PassiveOverrideMap;
 
@@ -40,37 +40,25 @@ pub fn query_synergies(db: &IndexDb, opts: &SynergyOptions) -> Result<SynergyRep
     query_synergies_with_act_filter(db, opts, None)
 }
 
-/// Runs synergy queries optionally gated to entities available by `act_filter`.
 struct SynergyDbMeta {
     has_materialized: bool,
     passive_overrides: PassiveOverrideMap,
     base_levels: HashMap<String, u8>,
 }
 
+static SYNERGY_DB_META: ReadonlyDbCache<SynergyDbMeta> = ReadonlyDbCache::new();
+
 fn load_synergy_db_meta(db: &IndexDb) -> Result<Arc<SynergyDbMeta>> {
-    type CachedSynergyMeta = (DbCacheKey, Arc<SynergyDbMeta>);
-    static CACHE: OnceLock<Mutex<Option<CachedSynergyMeta>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Some(key) = db.readonly_cache_key()
-        && let Ok(guard) = cache.lock()
-        && let Some((ck, cv)) = guard.as_ref()
-        && ck == key
-    {
-        return Ok(Arc::clone(cv));
-    }
-    let meta = Arc::new(SynergyDbMeta {
-        has_materialized: db_has_materialized_columns(db),
-        passive_overrides: preload_passive_overrides(db)?,
-        base_levels: load_base_level_requirements(db)?,
-    });
-    if let Some(key) = db.readonly_cache_key()
-        && let Ok(mut guard) = cache.lock()
-    {
-        *guard = Some((key.clone(), Arc::clone(&meta)));
-    }
-    Ok(meta)
+    SYNERGY_DB_META.get_or_load(db, |db| {
+        Ok(SynergyDbMeta {
+            has_materialized: db_has_materialized_columns(db),
+            passive_overrides: preload_passive_overrides(db)?,
+            base_levels: load_base_level_requirements(db)?,
+        })
+    })
 }
 
+/// Runs synergy queries optionally gated to entities available by `act_filter`.
 pub fn query_synergies_with_act_filter(
     db: &IndexDb,
     opts: &SynergyOptions,
@@ -88,7 +76,17 @@ pub fn query_synergies_with_act_filter(
     let milestone = act_filter.map(|af| af.milestone.clone());
     let mut extract_cache = EntityExtractCache::new();
 
-    if let Some(raw_term) = opts
+    let (
+        mechanic_query,
+        resolved_saved_query,
+        fts_expr,
+        total_pairs_found,
+        filtered_unverified,
+        mechanics,
+        enablers,
+        payoffs,
+        mut pairs,
+    ) = if let Some(raw_term) = opts
         .mechanic
         .as_deref()
         .map(str::trim)
@@ -100,11 +98,7 @@ pub fn query_synergies_with_act_filter(
                     saved.id.to_string(),
                     saved.label.to_string(),
                     saved.fts_expr.to_string(),
-                    saved
-                        .match_terms
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect::<Vec<_>>(),
+                    saved.match_terms.iter().map(|s| (*s).to_string()).collect(),
                     saved.defensive_mechanic,
                     Some(saved.id.to_string()),
                 )
@@ -154,33 +148,17 @@ pub fn query_synergies_with_act_filter(
                 base_levels,
             },
         )?;
-
-        let total_pairs_found = eval.breakdown.pairs_found;
-        let mut pairs = eval.pairs;
-        for (idx, p) in pairs.iter_mut().enumerate() {
-            p.rank = idx + 1;
-        }
-        let verified_returned = pairs.iter().filter(|p| p.verified).count();
-        let unverified_returned = pairs.len() - verified_returned;
-
-        Ok(SynergyReport {
-            mechanic_query: Some(raw_term.to_string()),
-            resolved_saved_query: saved_id,
-            fts_expr: Some(fts_expr),
-            milestone,
-            include_unverified: opts.include_unverified,
-            limit: opts.limit,
-            total_pairs_found,
-            total_returned: pairs.len(),
-            verified_returned,
-            unverified_returned,
-            filtered_unverified: eval.filtered_unverified,
-            mechanics: vec![eval.breakdown],
-            enablers: eval.enablers,
-            payoffs: eval.payoffs,
-            pairs,
-            available_saved_mechanics,
-        })
+        (
+            Some(raw_term.to_string()),
+            saved_id,
+            Some(fts_expr),
+            eval.breakdown.pairs_found,
+            eval.filtered_unverified,
+            vec![eval.breakdown],
+            eval.enablers,
+            eval.payoffs,
+            eval.pairs,
+        )
     } else {
         let coverage_map = if has_materialized {
             None
@@ -189,9 +167,8 @@ pub fn query_synergies_with_act_filter(
         };
         let per_mech_cap = (opts.limit.max(10) / 3).clamp(3, 8);
         let mut mechanics = Vec::with_capacity(SAVED_MECHANIC_QUERIES.len());
-        let mut all_pairs: Vec<SynergyPair> = Vec::new();
-        let mut excluded_seen: BTreeMap<(String, String, String), ExcludedEntityRef> =
-            BTreeMap::new();
+        let mut all_pairs = Vec::new();
+        let mut excluded_seen = BTreeMap::new();
 
         for saved in SAVED_MECHANIC_QUERIES {
             let terms: Vec<String> = saved.match_terms.iter().map(|s| (*s).to_string()).collect();
@@ -227,20 +204,10 @@ pub fn query_synergies_with_act_filter(
 
         all_pairs.sort_by(compare_pairs);
         let keep_flags: Vec<bool> = {
-            let mut seen_pair_entities: HashSet<(&str, &str, &str, &str, &str, &str)> =
-                HashSet::with_capacity(all_pairs.len());
+            let mut seen = HashSet::with_capacity(all_pairs.len());
             all_pairs
                 .iter()
-                .map(|pair| {
-                    seen_pair_entities.insert((
-                        pair.enabler.kind.as_str(),
-                        pair.enabler.id.as_str(),
-                        pair.enabler.scope.as_str(),
-                        pair.payoff.kind.as_str(),
-                        pair.payoff.id.as_str(),
-                        pair.payoff.scope.as_str(),
-                    ))
-                })
+                .map(|p| seen.insert((entity_sort_key(&p.enabler), entity_sort_key(&p.payoff))))
                 .collect()
         };
         let deduped_pairs: Vec<SynergyPair> = all_pairs
@@ -248,13 +215,7 @@ pub fn query_synergies_with_act_filter(
             .zip(keep_flags)
             .filter_map(|(pair, keep)| keep.then_some(pair))
             .collect();
-
         let total_pairs_found = deduped_pairs.len();
-        let mut pairs = select_cross_mechanic_pairs(deduped_pairs, opts.limit);
-        for (idx, p) in pairs.iter_mut().enumerate() {
-            p.rank = idx + 1;
-        }
-
         mechanics.sort_by(|a, b| {
             b.pairs_found
                 .cmp(&a.pairs_found)
@@ -262,29 +223,43 @@ pub fn query_synergies_with_act_filter(
                 .then_with(|| a.mechanic.cmp(&b.mechanic))
         });
 
-        let filtered_unverified = summarize_excluded(excluded_seen.into_values().collect());
-        let verified_returned = pairs.iter().filter(|p| p.verified).count();
-        let unverified_returned = pairs.len() - verified_returned;
-
-        Ok(SynergyReport {
-            mechanic_query: None,
-            resolved_saved_query: None,
-            fts_expr: None,
-            milestone,
-            include_unverified: opts.include_unverified,
-            limit: opts.limit,
+        (
+            None,
+            None,
+            None,
             total_pairs_found,
-            total_returned: pairs.len(),
-            verified_returned,
-            unverified_returned,
-            filtered_unverified,
+            summarize_excluded(excluded_seen.into_values().collect()),
             mechanics,
-            enablers: Vec::new(),
-            payoffs: Vec::new(),
-            pairs,
-            available_saved_mechanics,
-        })
+            Vec::new(),
+            Vec::new(),
+            select_cross_mechanic_pairs(deduped_pairs, opts.limit),
+        )
+    };
+
+    for (idx, p) in pairs.iter_mut().enumerate() {
+        p.rank = idx + 1;
     }
+    let verified_returned = pairs.iter().filter(|p| p.verified).count();
+    let unverified_returned = pairs.len() - verified_returned;
+
+    Ok(SynergyReport {
+        mechanic_query,
+        resolved_saved_query,
+        fts_expr,
+        milestone,
+        include_unverified: opts.include_unverified,
+        limit: opts.limit,
+        total_pairs_found,
+        total_returned: pairs.len(),
+        verified_returned,
+        unverified_returned,
+        filtered_unverified,
+        mechanics,
+        enablers,
+        payoffs,
+        pairs,
+        available_saved_mechanics,
+    })
 }
 
 #[cfg(test)]

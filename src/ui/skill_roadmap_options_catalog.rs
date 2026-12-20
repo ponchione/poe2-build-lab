@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::db::{DbCacheKey, IndexDb};
+use crate::db::{IndexDb, ReadonlyDbCache};
 
 #[derive(Deserialize)]
 struct LeanLevel1 {
@@ -290,23 +290,10 @@ fn normalize_item_class(raw: &str) -> &str {
 }
 
 pub(crate) fn load_or_cache_optional_catalog(db: &IndexDb) -> Arc<OptionalGemCatalog> {
-    type CachedCatalog = (DbCacheKey, Arc<OptionalGemCatalog>);
-    static CACHE: OnceLock<Mutex<Option<CachedCatalog>>> = OnceLock::new();
-    let Some(key) = db.readonly_cache_key() else {
-        return Arc::new(OptionalGemCatalog::load(db));
-    };
-    let slot = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = slot.lock()
-        && let Some((cached_key, cached)) = guard.as_ref()
-        && cached_key == key
-    {
-        return Arc::clone(cached);
-    }
-    let fresh = Arc::new(OptionalGemCatalog::load(db));
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some((key.clone(), Arc::clone(&fresh)));
-    }
-    fresh
+    static CACHE: ReadonlyDbCache<OptionalGemCatalog> = ReadonlyDbCache::new();
+    CACHE
+        .get_or_load(db, |db| Ok(OptionalGemCatalog::load(db)))
+        .expect("infallible optional catalog load")
 }
 
 pub(crate) fn prewarm_optional_catalog(db: &IndexDb) {

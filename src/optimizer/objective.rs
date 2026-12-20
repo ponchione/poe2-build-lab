@@ -4,15 +4,12 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
-use crate::guardrails::pass4_survivability::{
-    RecoveryInputs, compute_continuous_recovery_with_extras,
-};
 use crate::guardrails::{GuardrailProfile, OutputKeyRegistry, SurvivabilityFloors};
 use crate::pob::protocol::lookup_output_f64;
-use crate::pob::{DeltaResult, EvalOutput, OutputScalar};
+use crate::pob::{EvalOutput, OutputScalar};
 
 use super::greedy::spec_has_claimed_life_sustain;
-use super::output_proj::validate_objective_keys;
+use super::output_proj::{Pass4DeficitInputs, compute_pass4_deficits, validate_objective_keys};
 
 use crate::guardrails::types::{has_mind_over_matter_spec, is_chaos_inoculation};
 
@@ -211,93 +208,45 @@ pub(crate) fn evaluate_outputs_objective_fast(
         (0.0, 0.0)
     };
 
-    let mut resist_deficit = 0.0;
-    for (res, missing, overcap) in [
-        (fire_res, missing_fire, fire_overcap),
-        (cold_res, missing_cold, cold_overcap),
-        (light_res, missing_light, light_overcap),
-    ] {
-        if floors.elem_capped {
-            if missing > 1e-6 {
-                resist_deficit += missing / 75.0;
-            }
-        } else if res + 1e-6 < floors.elem_resist_min {
-            resist_deficit += (floors.elem_resist_min - res) / 75.0;
-        }
-        if floors.elem_overcap_min > 0.0 && overcap + 1e-6 < floors.elem_overcap_min {
-            resist_deficit += (floors.elem_overcap_min - overcap) / 75.0;
-        }
-    }
-    if !ci {
-        if floors.chaos_capped_or_ci {
-            if missing_chaos > 1e-6 {
-                resist_deficit += missing_chaos / 75.0;
-            }
-        } else if chaos_res + 1e-6 < floors.chaos_resist_min {
-            resist_deficit += (floors.chaos_resist_min - chaos_res) / 75.0;
-        }
-    }
-
-    let mut max_hit_deficit = 0.0;
-    if floors.phys_max_hit > 0.0 && phys_max_hit + 1e-6 < floors.phys_max_hit {
-        max_hit_deficit += (floors.phys_max_hit - phys_max_hit) / floors.phys_max_hit;
-    }
-    for elem_mh in [fire_max_hit, cold_max_hit, light_max_hit] {
-        if floors.elem_max_hit > 0.0 && elem_mh + 1e-6 < floors.elem_max_hit {
-            max_hit_deficit += (floors.elem_max_hit - elem_mh) / floors.elem_max_hit;
-        }
-    }
-    if !ci
-        && !chaos_max_hit.is_infinite()
-        && floors.chaos_max_hit > 0.0
-        && chaos_max_hit + 1e-6 < floors.chaos_max_hit
-    {
-        max_hit_deficit += (floors.chaos_max_hit - chaos_max_hit) / floors.chaos_max_hit;
-    }
-
-    let extra_pool = ward.max(0.0) + mom_mana;
-    let non_ci_rec = if ci {
-        0.0
-    } else {
-        opt("LifeRecoupRecoveryAvg").max(0.0) + life_on_hit.max(0.0)
-    };
-    let es_extra = if energy_shield > 0.0 {
-        opt("EnergyShieldRecoupRecoveryAvg").max(0.0) + es_on_hit.max(0.0)
-    } else {
-        0.0
-    };
-    let ward_extra = if ward > 0.0 { ward_regen.max(0.0) } else { 0.0 };
-    let extra_recovery = non_ci_rec + es_extra + ward_extra + mom_recovery;
-    let rec = compute_continuous_recovery_with_extras(
-        floors,
-        &RecoveryInputs {
-            chaos_inoculation: ci,
+    let (resist_deficit, max_hit_deficit, recovery_deficit) = compute_pass4_deficits(
+        &Pass4DeficitInputs {
+            ci,
+            fire_res,
+            cold_res,
+            light_res,
+            chaos_res,
+            fire_overcap,
+            cold_overcap,
+            light_overcap,
+            missing_fire,
+            missing_cold,
+            missing_light,
+            missing_chaos,
+            phys_max_hit,
+            fire_max_hit,
+            cold_max_hit,
+            light_max_hit,
+            chaos_max_hit,
             life,
             energy_shield,
-            life_regen_recovery: life_regen,
-            es_regen_recovery: es_regen,
+            life_regen,
+            es_regen,
             es_recharge: opt("EnergyShieldRecharge"),
-            life_leech_rate: life_leech,
-            es_leech_rate: es_leech,
-            life_flask_recovery: opt("LifeFlaskRecovery"),
-            extra_pool,
-            extra_recovery,
+            life_leech,
+            es_leech,
+            life_recoup: opt("LifeRecoupRecoveryAvg"),
+            es_recoup: opt("EnergyShieldRecoupRecoveryAvg"),
+            life_on_hit,
+            es_on_hit,
+            life_flask: opt("LifeFlaskRecovery"),
+            ward,
+            ward_regen,
+            mom_mana,
+            mom_recovery,
         },
+        floors,
+        true,
     );
-    let mut recovery_deficit = 0.0;
-    if rec.has_life_degen {
-        recovery_deficit += (-life_regen) / rec.primary_pool.max(100.0);
-    }
-    if rec.has_es_degen {
-        recovery_deficit += (-es_regen) / rec.primary_pool.max(100.0);
-    }
-    if rec.missing_recovery_floor {
-        recovery_deficit += (floors.min_recovery_pct_of_pool - rec.recovery_pct_of_pool)
-            / floors.min_recovery_pct_of_pool;
-    }
-    if !rec.has_recovery_plan {
-        recovery_deficit += if rec.missing_recovery_floor { 0.5 } else { 1.0 };
-    }
 
     let res_cfg = &profile.resources;
     let mut resource_deficit = 0.0;
@@ -398,50 +347,20 @@ pub(crate) fn evaluate_outputs_objective_fast(
     })
 }
 
-pub fn evaluate_eval_objective(
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    eval: &EvalOutput,
-    clear_primary_dps_none: Option<f64>,
-    has_claimed_mana_sustain: bool,
-) -> Result<ObjectiveMetrics> {
-    evaluate_outputs_objective(
-        spec,
-        profile,
-        floors,
-        keys,
-        ObjectiveOutputs {
+impl<'a> ObjectiveOutputs<'a> {
+    pub(crate) fn from_eval(eval: &'a EvalOutput) -> Self {
+        Self {
             outputs: &eval.outputs,
             non_finite: &eval.non_finite_outputs,
             minion_outputs: eval.minion_outputs.as_ref(),
-        },
-        clear_primary_dps_none,
-        has_claimed_mana_sustain,
-    )
-}
+        }
+    }
 
-pub fn evaluate_delta_objective(
-    spec: &BuildSpec,
-    profile: &GuardrailProfile,
-    floors: &SurvivabilityFloors,
-    keys: &OutputKeyRegistry,
-    delta: &DeltaResult,
-    clear_primary_dps_none: Option<f64>,
-    has_claimed_mana_sustain: bool,
-) -> Result<ObjectiveMetrics> {
-    evaluate_outputs_objective(
-        spec,
-        profile,
-        floors,
-        keys,
-        ObjectiveOutputs {
+    pub(crate) fn from_delta(delta: &'a crate::pob::DeltaResult) -> Self {
+        Self {
             outputs: &delta.outputs,
             non_finite: &delta.non_finite_outputs,
             minion_outputs: delta.minion_outputs.as_ref(),
-        },
-        clear_primary_dps_none,
-        has_claimed_mana_sustain,
-    )
+        }
+    }
 }

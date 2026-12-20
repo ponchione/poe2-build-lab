@@ -109,28 +109,19 @@ export function renderQuestChecklistHtml(
       .filter(Boolean)
   );
 
+  const isInCurrentZone = (e) =>
+    Boolean(
+      matchingZoneIds.has(e.id) ||
+        (currentAreaId && Array.isArray(e.area_ids) && e.area_ids.some((id) => String(id).toLowerCase() === currentAreaId))
+    );
+
   const visibleEntries = entries.filter((item) => {
     const e = item?.entry;
     if (!e) return false;
-    if (showAllActs || !currentActNum) return true;
-    const inCurrentZone =
-      matchingZoneIds.has(e.id) ||
-      (currentAreaId &&
-        Array.isArray(e.area_ids) &&
-        e.area_ids.some((id) => String(id).toLowerCase() === currentAreaId));
-    return e.act === currentActNum || inCurrentZone;
+    return showAllActs || !currentActNum || e.act === currentActNum || isInCurrentZone(e);
   });
 
-  const inZoneCount = entries.filter((item) => {
-    const e = item?.entry;
-    if (!e || item.claimed) return false;
-    return (
-      matchingZoneIds.has(e.id) ||
-      (currentAreaId &&
-        Array.isArray(e.area_ids) &&
-        e.area_ids.some((id) => String(id).toLowerCase() === currentAreaId))
-    );
-  }).length;
+  const inZoneCount = entries.filter((item) => item?.entry && !item.claimed && isInCurrentZone(item.entry)).length;
 
   const claimedCount = Number(questTracker?.claimed_count || 0);
   const totalCount = Number(questTracker?.total_count || entries.length);
@@ -140,12 +131,7 @@ export function renderQuestChecklistHtml(
   const rowsHtml = visibleEntries
     .map((item) => {
       const e = item.entry;
-      const inZone =
-        !item.claimed &&
-        (matchingZoneIds.has(e.id) ||
-          (currentAreaId &&
-            Array.isArray(e.area_ids) &&
-            e.area_ids.some((id) => String(id).toLowerCase() === currentAreaId)));
+      const inZone = !item.claimed && isInCurrentZone(e);
       const busy = updatingQuestId === e.id;
       const disabledAttr = isOffline || busy ? 'disabled' : '';
       const opts = Array.isArray(e.options) ? e.options : [];

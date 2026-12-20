@@ -42,15 +42,6 @@ impl DeltaNodeAdd {
             variant_effect_id: None,
         }
     }
-
-    pub fn with_variant(node_id: u32, alloc_mode: u8, variant_effect_id: u32) -> Self {
-        Self {
-            node_id,
-            alloc_mode,
-            attribute: None,
-            variant_effect_id: Some(variant_effect_id),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

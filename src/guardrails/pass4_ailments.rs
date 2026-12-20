@@ -2,13 +2,15 @@ use anyhow::Result;
 
 use crate::buildspec::{AilmentAnswer, BuildSpec, ItemSpec};
 use crate::db::IndexDb;
+use crate::ingest::clean_skilltree_stat_text;
 use crate::tree::PassiveGraph;
 use crate::tree::item_effects::{item_charm_slot_effect, parse_charm_slot_mod_line};
 
 use super::ailment_match::{
-    clean_stat_for_match, collect_item_stat_lines, line_has_ailment_threshold,
-    line_mitigates_ailment, load_item_db_lines, verify_enabled_gem_with_ailment,
+    collect_item_stat_lines, line_has_ailment_threshold, line_mitigates_ailment,
+    load_item_db_lines, verify_enabled_gem_with_ailment,
 };
+use super::db_cache::item_allocates_passive_name;
 use super::pass4_survivability::AilmentAnswerCheck;
 use super::types::{
     collect_allocated_passives, is_item_equipped_or_socketed, parse_charm_slot_index,
@@ -219,7 +221,7 @@ fn verify_single_declared_answer(
                     )));
                 };
                 if item_lines_match(item, db, |l| {
-                    line_has_ailment_threshold(&clean_stat_for_match(l), ail)
+                    line_has_ailment_threshold(&clean_skilltree_stat_text(l), ail)
                 })? {
                     return Ok(Ok((
                         format!("threshold:item:{}", item.key),
@@ -233,7 +235,7 @@ fn verify_single_declared_answer(
             }
             if let Some(id_ref) = ans.id.as_deref() {
                 if verify_allocated_passive_with_predicate(spec, id_ref, graph, db, |line| {
-                    line_has_ailment_threshold(&clean_stat_for_match(line), ail)
+                    line_has_ailment_threshold(&clean_skilltree_stat_text(line), ail)
                 })? {
                     return Ok(Ok((
                         format!("threshold:passive:{id_ref}"),
@@ -425,12 +427,7 @@ where
         }
     }
 
-    let alloc_phrase = format!("allocates {}", norm_ref.to_ascii_lowercase());
-    let anointed = spec.items.iter().any(|it| {
-        is_item_equipped_or_socketed(spec, it)
-            && it.raw.to_ascii_lowercase().contains(&alloc_phrase)
-    });
-    Ok(anointed
+    Ok(item_allocates_passive_name(spec, norm_ref)
         && graph.nodes().values().any(|node| {
             (node.is_notable || node.is_blighted)
                 && node.name.eq_ignore_ascii_case(norm_ref)

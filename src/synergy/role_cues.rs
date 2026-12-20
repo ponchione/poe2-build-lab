@@ -23,6 +23,31 @@ const ENABLER_WEAPON_SET: u16 = 1 << 7;
 const ENABLER_NEEDS_NEGATE: u16 = ENABLER_INFLICTS | ENABLER_BUILDUP | ENABLER_GENERATES;
 const ENABLER_ALL: u16 = (1 << 8) - 1;
 
+#[derive(Default)]
+pub(super) struct CueAcc {
+    pub(super) mask: u16,
+    pub(super) score: f64,
+    pub(super) reasons: Vec<String>,
+}
+
+impl CueAcc {
+    pub(super) fn add(&mut self, bit: u16, pts: f64, reason: &str) {
+        self.mask |= bit;
+        self.reasons.push(reason.to_string());
+        self.score += pts;
+    }
+
+    pub(super) fn add_tag(&mut self, pts: f64, reason: &str) {
+        if push_unique_reason(&mut self.reasons, reason) {
+            self.score += pts;
+        }
+    }
+
+    fn needs(&self, bit: u16) -> bool {
+        (self.mask & bit) == 0
+    }
+}
+
 pub(super) fn push_unique_reason(dst: &mut Vec<String>, reason: &str) -> bool {
     if dst.iter().any(|existing| existing == reason) {
         false
@@ -32,16 +57,11 @@ pub(super) fn push_unique_reason(dst: &mut Vec<String>, reason: &str) -> bool {
     }
 }
 
-pub(super) fn score_payoff_line(
-    lower: &str,
-    payoff_mask: &mut u16,
-    payoff_score: &mut f64,
-    payoff_reasons: &mut Vec<String>,
-) {
-    if *payoff_mask == PAYOFF_ALL {
+pub(super) fn score_payoff_line(lower: &str, acc: &mut CueAcc) {
+    if acc.mask == PAYOFF_ALL {
         return;
     }
-    if (*payoff_mask & PAYOFF_CONSUMES) == 0
+    if acc.needs(PAYOFF_CONSUMES)
         && contains_any(
             lower,
             &[
@@ -62,23 +82,15 @@ pub(super) fn score_payoff_line(
             ],
         )
     {
-        *payoff_mask |= PAYOFF_CONSUMES;
-        payoff_reasons.push("consumes mechanic".to_string());
-        *payoff_score += 4.5;
+        acc.add(PAYOFF_CONSUMES, 4.5, "consumes mechanic");
     }
-    if (*payoff_mask & PAYOFF_AGGRAVATES) == 0 && lower.contains("aggravat") {
-        *payoff_mask |= PAYOFF_AGGRAVATES;
-        payoff_reasons.push("aggravates ailment".to_string());
-        *payoff_score += 4.0;
+    if acc.needs(PAYOFF_AGGRAVATES) && lower.contains("aggravat") {
+        acc.add(PAYOFF_AGGRAVATES, 4.0, "aggravates ailment");
     }
-    if (*payoff_mask & PAYOFF_DETONATES) == 0
-        && contains_any(lower, &["detonat", "explod", "explosion"])
-    {
-        *payoff_mask |= PAYOFF_DETONATES;
-        payoff_reasons.push("triggers detonation/explosion".to_string());
-        *payoff_score += 3.5;
+    if acc.needs(PAYOFF_DETONATES) && contains_any(lower, &["detonat", "explod", "explosion"]) {
+        acc.add(PAYOFF_DETONATES, 3.5, "triggers detonation/explosion");
     }
-    if (*payoff_mask & PAYOFF_SCALES_TARGET) == 0
+    if acc.needs(PAYOFF_SCALES_TARGET)
         && contains_any(
             lower,
             &[
@@ -101,8 +113,6 @@ pub(super) fn score_payoff_line(
                 "enemies with fully broken armour",
                 "enemies with broken armour",
                 "targets with broken armour",
-                "on hitting a bleeding",
-                "on hitting a parried",
                 "hitting a parried",
                 "hitting a bleeding",
                 "hitting a frozen",
@@ -133,11 +143,13 @@ pub(super) fn score_payoff_line(
             ],
         )
     {
-        *payoff_mask |= PAYOFF_SCALES_TARGET;
-        payoff_reasons.push("scales/triggers against affected targets".to_string());
-        *payoff_score += 4.0;
+        acc.add(
+            PAYOFF_SCALES_TARGET,
+            4.0,
+            "scales/triggers against affected targets",
+        );
     }
-    if (*payoff_mask & PAYOFF_TRIGGERS_EVENT) == 0
+    if acc.needs(PAYOFF_TRIGGERS_EVENT)
         && contains_any(
             lower,
             &[
@@ -161,11 +173,13 @@ pub(super) fn score_payoff_line(
             ],
         )
     {
-        *payoff_mask |= PAYOFF_TRIGGERS_EVENT;
-        payoff_reasons.push("triggers payoff on mechanic event".to_string());
-        *payoff_score += 3.8;
+        acc.add(
+            PAYOFF_TRIGGERS_EVENT,
+            3.8,
+            "triggers payoff on mechanic event",
+        );
     }
-    if (*payoff_mask & PAYOFF_SCALES_STACK) == 0
+    if acc.needs(PAYOFF_SCALES_STACK)
         && contains_any(
             lower,
             &[
@@ -187,11 +201,9 @@ pub(super) fn score_payoff_line(
             ],
         )
     {
-        *payoff_mask |= PAYOFF_SCALES_STACK;
-        payoff_reasons.push("scales per stack/charge/entity".to_string());
-        *payoff_score += 3.6;
+        acc.add(PAYOFF_SCALES_STACK, 3.6, "scales per stack/charge/entity");
     }
-    if (*payoff_mask & PAYOFF_AMPLIFIES) == 0
+    if acc.needs(PAYOFF_AMPLIFIES)
         && (contains_any(
             lower,
             &[
@@ -213,27 +225,24 @@ pub(super) fn score_payoff_line(
             ],
         ) || is_enemy_damage_taken_line(lower))
     {
-        *payoff_mask |= PAYOFF_AMPLIFIES;
-        payoff_reasons.push("amplifies mechanic payoff/damage taken".to_string());
-        *payoff_score += 2.6;
+        acc.add(
+            PAYOFF_AMPLIFIES,
+            2.6,
+            "amplifies mechanic payoff/damage taken",
+        );
     }
 }
 
-pub(super) fn score_enabler_line(
-    lower: &str,
-    enabler_mask: &mut u16,
-    enabler_score: &mut f64,
-    enabler_reasons: &mut Vec<String>,
-) {
-    if *enabler_mask == ENABLER_ALL {
+pub(super) fn score_enabler_line(lower: &str, acc: &mut CueAcc) {
+    if acc.mask == ENABLER_ALL {
         return;
     }
-    let negates_inflict = if (*enabler_mask & ENABLER_NEEDS_NEGATE) != ENABLER_NEEDS_NEGATE {
+    let negates_inflict = if (acc.mask & ENABLER_NEEDS_NEGATE) != ENABLER_NEEDS_NEGATE {
         line_negates_inflict_or_buildup(lower)
     } else {
         true
     };
-    if (*enabler_mask & ENABLER_INFLICTS) == 0
+    if acc.needs(ENABLER_INFLICTS)
         && !negates_inflict
         && contains_any(
             lower,
@@ -270,11 +279,9 @@ pub(super) fn score_enabler_line(
             ],
         )
     {
-        *enabler_mask |= ENABLER_INFLICTS;
-        enabler_reasons.push("inflicts/contributes to mechanic".to_string());
-        *enabler_score += 3.8;
+        acc.add(ENABLER_INFLICTS, 3.8, "inflicts/contributes to mechanic");
     }
-    if (*enabler_mask & ENABLER_BUILDUP) == 0
+    if acc.needs(ENABLER_BUILDUP)
         && !negates_inflict
         && !line_negates_buildup_extra(lower)
         && (contains_word_exact(lower, "buildup")
@@ -296,11 +303,9 @@ pub(super) fn score_enabler_line(
                 ],
             ))
     {
-        *enabler_mask |= ENABLER_BUILDUP;
-        enabler_reasons.push("builds up / increases chance".to_string());
-        *enabler_score += 3.4;
+        acc.add(ENABLER_BUILDUP, 3.4, "builds up / increases chance");
     }
-    if (*enabler_mask & ENABLER_ARMOUR_BREAK) == 0
+    if acc.needs(ENABLER_ARMOUR_BREAK)
         && lower.contains("break")
         && contains_any(
             lower,
@@ -319,16 +324,13 @@ pub(super) fn score_enabler_line(
             &[
                 "preventing it from breaking armour",
                 "preventing them from breaking armour",
-                "cannot break armour",
                 "cannot break ",
             ],
         )
     {
-        *enabler_mask |= ENABLER_ARMOUR_BREAK;
-        enabler_reasons.push("breaks enemy armour".to_string());
-        *enabler_score += 3.8;
+        acc.add(ENABLER_ARMOUR_BREAK, 3.8, "breaks enemy armour");
     }
-    if (*enabler_mask & ENABLER_GENERATES) == 0
+    if acc.needs(ENABLER_GENERATES)
         && !negates_inflict
         && contains_any(
             lower,
@@ -386,40 +388,28 @@ pub(super) fn score_enabler_line(
             ],
         )
     {
-        *enabler_mask |= ENABLER_GENERATES;
-        enabler_reasons.push("generates resource/status/entity".to_string());
-        *enabler_score += 4.0;
+        acc.add(ENABLER_GENERATES, 4.0, "generates resource/status/entity");
     }
-    if (*enabler_mask & ENABLER_CRIT) == 0
+    if acc.needs(ENABLER_CRIT)
         && contains_any(
             lower,
             &["increased critical hit chance", "base critical hit chance"],
         )
         && !lower.contains("cannot deal critical")
     {
-        *enabler_mask |= ENABLER_CRIT;
-        enabler_reasons.push("enables critical hits".to_string());
-        *enabler_score += 3.0;
+        acc.add(ENABLER_CRIT, 3.0, "enables critical hits");
     }
-    if (*enabler_mask & ENABLER_PRESENCE) == 0
+    if acc.needs(ENABLER_PRESENCE)
         && contains_any(lower, &["presence radius", "presence area of effect"])
     {
-        *enabler_mask |= ENABLER_PRESENCE;
-        enabler_reasons.push("expands presence coverage".to_string());
-        *enabler_score += 3.0;
+        acc.add(ENABLER_PRESENCE, 3.0, "expands presence coverage");
     }
-    if (*enabler_mask & ENABLER_CHARM) == 0
+    if acc.needs(ENABLER_CHARM)
         && contains_any(lower, &["charm charges", "charm slots", "additional charm"])
     {
-        *enabler_mask |= ENABLER_CHARM;
-        enabler_reasons.push("enables charm uptime/capacity".to_string());
-        *enabler_score += 3.0;
+        acc.add(ENABLER_CHARM, 3.0, "enables charm uptime/capacity");
     }
-    if (*enabler_mask & ENABLER_WEAPON_SET) == 0
-        && contains_any(lower, &["weapon set", "weapon swap speed"])
-    {
-        *enabler_mask |= ENABLER_WEAPON_SET;
-        enabler_reasons.push("enables weapon-set interaction".to_string());
-        *enabler_score += 2.5;
+    if acc.needs(ENABLER_WEAPON_SET) && contains_any(lower, &["weapon set", "weapon swap speed"]) {
+        acc.add(ENABLER_WEAPON_SET, 2.5, "enables weapon-set interaction");
     }
 }

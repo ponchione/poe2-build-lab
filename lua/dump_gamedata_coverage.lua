@@ -1,3 +1,6 @@
+local script_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local pob2_common = dofile(script_dir .. "pob2_common.lua")
+
 local M = {}
 
 function M.make_stat_describer_inspector(describe_stats, skill_stat_map)
@@ -196,38 +199,17 @@ function M.make_mod_coverage_checker()
 	end
 
 	local function check_mod_line_coverage(line, allow_range_memo)
-		if type(line) ~= "string" or line == "" then
-			return nil
-		end
+		if type(line) ~= "string" or line == "" then return nil end
 		local clean = strip_mod_tags(line)
 		local has_range = clean:find("(", 1, true) ~= nil
-		if allow_range_memo and has_range then
-			local key = build_range_memo_key(clean)
-			local hit = mod_template_memo[key]
-			if hit then
-				return { line = line, status = hit.status, extra = hit.extra }
-			end
-			local ranged = itemLib and itemLib.applyRange and itemLib.applyRange(clean, 0.5) or clean
-			local status, extra_str = parse_ranged_line(ranged)
-			if status ~= "full" and should_retry_upper_range(clean, ranged) then
-				local ranged_hi = itemLib.applyRange(clean, 1)
-				if ranged_hi ~= ranged then
-					local st2, ex2 = parse_ranged_line(ranged_hi)
-					if st2 == "full" or (status == "none" and st2 == "partial") then
-						status, extra_str = st2, ex2
-					end
-				end
-			end
-			local entry = { status = status, extra = extra_str }
-			mod_template_memo[key] = entry
-			mod_ranged_memo[ranged] = entry
-			return { line = line, status = status, extra = extra_str }
+		local memo_key = (allow_range_memo and has_range) and build_range_memo_key(clean) or nil
+		if memo_key then
+			local hit = mod_template_memo[memo_key]
+			if hit then return { line = line, status = hit.status, extra = hit.extra } end
 		end
 		local ranged = (has_range and itemLib and itemLib.applyRange) and itemLib.applyRange(clean, 0.5) or clean
-		local exact_hit = mod_ranged_memo[ranged]
-		if exact_hit then
-			return { line = line, status = exact_hit.status, extra = exact_hit.extra }
-		end
+		local exact_hit = not memo_key and mod_ranged_memo[ranged] or nil
+		if exact_hit then return { line = line, status = exact_hit.status, extra = exact_hit.extra } end
 		local status, extra_str = parse_ranged_line(ranged)
 		if status ~= "full" and has_range and should_retry_upper_range(clean, ranged) then
 			local ranged_hi = itemLib.applyRange(clean, 1)
@@ -238,7 +220,9 @@ function M.make_mod_coverage_checker()
 				end
 			end
 		end
-		mod_ranged_memo[ranged] = { status = status, extra = extra_str }
+		local entry = { status = status, extra = extra_str }
+		if memo_key then mod_template_memo[memo_key] = entry end
+		mod_ranged_memo[ranged] = entry
 		return { line = line, status = status, extra = extra_str }
 	end
 
@@ -280,59 +264,25 @@ function M.make_mod_coverage_checker()
 end
 
 function M.extract_node_mod_coverage(node, array_mt)
-	local lines = setmetatable({}, array_mt)
-	local granted_skill_ids = setmetatable({}, array_mt)
-	local inspected_mods = false
-	local any_none = false
-	local any_partial = false
-	if node and node.sd and node.mods then
-		inspected_mods = true
-		local i, n = 1, #node.sd
-		while i <= n do
-			local m = node.mods[i]
-			if m and m.isVariantName then break end
-			if m and not m.combined then
-				local line_parts = { tostring(node.sd[i]) }
-				local j = i + 1
-				while j <= n and node.mods[j] and node.mods[j].combined do
-					line_parts[#line_parts + 1] = tostring(node.sd[j])
-					j = j + 1
-				end
-				local full_line = table.concat(line_parts, " ")
-				local status
-				local extra = nil
-				if not m.list or (m.extra and #m.list == 0) then
-					status = "none"
-					any_none = true
-					if m.extra then
-						extra = tostring(m.extra)
-					end
-				elseif m.extra then
-					status = "partial"
-					any_partial = true
-					extra = tostring(m.extra)
-				else
-					status = "full"
-				end
-				lines[#lines + 1] = {
-					line = full_line,
-					status = status,
-					extra = extra,
-				}
-				for _, parsed in ipairs(m.list or {}) do
-					if parsed.name == "ExtraSkill" and type(parsed.value) == "table" and parsed.value.skillId then
-						granted_skill_ids[#granted_skill_ids + 1] = tostring(parsed.value.skillId)
-					end
-				end
-			end
-			i = i + 1
+	local lines, granted_skill_ids = setmetatable({}, array_mt), setmetatable({}, array_mt)
+	local any_none, any_partial = false, false
+	local inspected_mods = pob2_common.iter_node_mod_lines(node, function(full_line, m)
+		local status, extra = "full", nil
+		if not m.list or (m.extra and #m.list == 0) then
+			status, any_none, extra = "none", true, m.extra and tostring(m.extra) or nil
+		elseif m.extra then
+			status, any_partial, extra = "partial", true, tostring(m.extra)
 		end
-	end
-	local has_unknown = any_none or (not inspected_mods and not not (node and rawget(node, "unknown")))
-	local has_extra = any_partial or (not inspected_mods and not not (node and rawget(node, "extra")))
+		lines[#lines + 1] = { line = full_line, status = status, extra = extra }
+		for _, parsed in ipairs(m.list or {}) do
+			if parsed.name == "ExtraSkill" and type(parsed.value) == "table" and parsed.value.skillId then
+				granted_skill_ids[#granted_skill_ids + 1] = tostring(parsed.value.skillId)
+			end
+		end
+	end)
 	return {
-		unknown = has_unknown,
-		extra = has_extra,
+		unknown = any_none or (not inspected_mods and not not (node and rawget(node, "unknown"))),
+		extra = any_partial or (not inspected_mods and not not (node and rawget(node, "extra"))),
 		no_radius = not not (node and rawget(node, "noRadius")),
 		contain_jewel_socket = not not (node and rawget(node, "containJewelSocket")),
 		lines = lines,

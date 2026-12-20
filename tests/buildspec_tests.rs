@@ -225,7 +225,6 @@ fn parses_shadow_toml_and_duelist_json_specs() {
         Some("jewel-sapphire-1")
     );
     assert_eq!(shadow.skills.len(), 2);
-    // Support gem without explicit level/quality defaults to level 1, quality 0.
     assert_eq!(shadow.skills[0].gems[1].level, 1);
     assert_eq!(shadow.skills[0].gems[1].quality, 0);
     assert!(shadow.skills[0].gems[1].enabled);
@@ -237,7 +236,6 @@ fn parses_shadow_toml_and_duelist_json_specs() {
     assert_eq!(shadow.answers.len(), 1);
     assert_eq!(shadow.uptime_claims.len(), 2);
 
-    // TOML -> JSON -> BuildSpec round-trip preserves everything including u32 map keys.
     let shadow_json = shadow.to_json_string().expect("serialize shadow JSON");
     let shadow_from_json = BuildSpec::from_json_str(&shadow_json).expect("parse shadow JSON");
     assert_eq!(shadow, shadow_from_json);
@@ -258,7 +256,6 @@ fn parses_shadow_toml_and_duelist_json_specs() {
         Some("Desert Rune")
     );
 
-    // JSON -> TOML -> BuildSpec round-trip.
     let duelist_toml = duelist.to_toml_string().expect("serialize duelist TOML");
     let duelist_from_toml = BuildSpec::from_toml_str(&duelist_toml).expect("parse duelist TOML");
     assert_eq!(duelist, duelist_from_toml);
@@ -343,7 +340,6 @@ fn xml_writer_produces_valid_pob2_structure_and_required_attributes() {
     assert!(xml.contains(r#"level="92""#));
     assert!(xml.contains(r#"characterLevelAutoMode="false""#));
 
-    // <Spec> carries treeVersion, classInternalId, ascendancyInternalId, and nodes including weapon set & starts.
     assert!(xml.contains(r#"treeVersion="1_0""#));
     assert!(xml.contains(r#"classInternalId="4""#));
     assert!(xml.contains(r#"ascendancyInternalId="Shadow2""#));
@@ -351,16 +347,13 @@ fn xml_writer_produces_valid_pob2_structure_and_required_attributes() {
     assert!(!xml.contains("<WeaponSet2"));
     assert!(!xml.contains("<WeaponSet3"));
 
-    // Jewel socket maps nodeId 38296 -> itemId 3 (third item in SHADOW_TOML).
     assert!(xml.contains(r#"<Socket nodeId="38296" itemId="3"/>"#));
 
-    // Overrides always include strNodes, dexNodes, intNodes plus VariantOverride.
     assert!(xml.contains(r#"<VariantOverride nodeId="42151" effectId="15108"/>"#));
     assert!(xml.contains(
         r#"<AttributeOverride strNodes="44343,55276" dexNodes="13411,29479,34136" intNodes="14658,26598,32701,50469"/>"#
     ));
 
-    // Skills and Gems use gemId, weapon-set flags, and includeInFullDPS.
     assert!(xml.contains(r#"set1="true" set2="false" set3="false" includeInFullDPS="true""#));
     assert!(xml.contains(r#"set1="false" set2="true" set3="false" includeInFullDPS="false""#));
     assert!(xml.contains(
@@ -370,12 +363,10 @@ fn xml_writer_produces_valid_pob2_structure_and_required_attributes() {
         r#"<Gem gemId="Metadata/Items/Gems/SupportGemScattershot" level="1" quality="0" enabled="true" count="1"/>"#
     ));
 
-    // Items and ItemSet slots.
     assert!(xml.contains(r#"<Slot name="Ring 1" itemId="1"/>"#));
     assert!(
         xml.contains(r#"<Slot name="Charm 1" itemId="2" active="true" note="Freeze answer"/>"#)
     );
-    // Passive jewel should NOT appear as an ItemSet <Slot>.
     let item_set_start = xml.find("<ItemSet ").expect("XML contains <ItemSet");
     let item_set_end = xml[item_set_start..]
         .find("</ItemSet>")
@@ -387,19 +378,16 @@ fn xml_writer_produces_valid_pob2_structure_and_required_attributes() {
         "passive jewel itemId=\"3\" must NOT appear as an ItemSet <Slot>; ItemSet was:\n{item_set_xml}"
     );
 
-    // Config carries milestone defaults, explicit config, and uptime claims.
     assert!(xml.contains(r#"<Input name="resistancePenalty" number="-60"/>"#));
     assert!(xml.contains(r#"<Input name="enemyIsBoss" string="Pinnacle"/>"#));
     assert!(xml.contains(r#"<Input name="conditionEnemyShocked" boolean="true"/>"#));
     assert!(xml.contains(r#"<Input name="multiplierWitheredStackCount" number="5"/>"#));
 
-    // PoB2's runtime/lua/xml.lua only decodes lt/gt/amp/apos/quot — ensure no numeric entities like &#10;.
     assert!(
         !xml.contains("&#"),
         "PoB2 runtime/lua/xml.lua cannot decode numeric entities; XML was:\n{xml}"
     );
 
-    // Rendering with apply_uptime_claims=false omits claim inputs while preserving milestone & spec.config.
     let xml_no_claims = buildspec_to_xml_with_options(
         &shadow,
         &ctx,
@@ -415,7 +403,6 @@ fn xml_writer_produces_valid_pob2_structure_and_required_attributes() {
 
 #[test]
 fn round_trip_buildspec_to_xml_to_buildspec_preserves_shadow_and_duelist() {
-    // 1. Shadow with weapon sets, attributes, variant override, jewel socket, skills, items, config.
     let shadow = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse Shadow");
     let ctx_endgame = MilestoneContext::for_milestone("endgame").expect("endgame");
     let shadow_xml = buildspec_to_xml(&shadow, &ctx_endgame).expect("shadow to XML");
@@ -439,7 +426,6 @@ fn round_trip_buildspec_to_xml_to_buildspec_preserves_shadow_and_duelist() {
     assert_eq!(shadow_parsed.tree.attributes.int, expected_int);
     assert_eq!(shadow_parsed.tree.variants, shadow.tree.variants);
 
-    // Jewel socket maps 38296 -> key whose item raw matches the original jewel item.
     let jewel_key = shadow_parsed
         .tree
         .jewels
@@ -453,7 +439,6 @@ fn round_trip_buildspec_to_xml_to_buildspec_preserves_shadow_and_duelist() {
     assert_eq!(parsed_jewel.slot, None);
     assert!(parsed_jewel.raw.contains("Dread Eye\nSapphire"));
 
-    // Skills (excluding non-XML `role`).
     assert_eq!(shadow_parsed.skills.len(), shadow.skills.len());
     for (orig, rt) in shadow.skills.iter().zip(shadow_parsed.skills.iter()) {
         assert_eq!(rt.enabled, orig.enabled);
@@ -463,7 +448,6 @@ fn round_trip_buildspec_to_xml_to_buildspec_preserves_shadow_and_duelist() {
         assert_eq!(rt.gems, orig.gems);
     }
 
-    // Items by slot & metadata.
     assert_eq!(shadow_parsed.items.len(), 3);
     assert_eq!(shadow_parsed.items[0].slot.as_deref(), Some("Ring 1"));
     assert!(shadow_parsed.items[0].raw.contains("+65 to maximum Life"));
@@ -474,7 +458,6 @@ fn round_trip_buildspec_to_xml_to_buildspec_preserves_shadow_and_duelist() {
         Some("Freeze answer")
     );
 
-    // Config contains milestone defaults + explicit config + uptime claims.
     assert_eq!(
         shadow_parsed.config.get("resistancePenalty"),
         Some(&ConfigValue::Int(-60))
@@ -496,12 +479,10 @@ fn round_trip_buildspec_to_xml_to_buildspec_preserves_shadow_and_duelist() {
         Some(&ConfigValue::Int(20))
     );
 
-    // Second round-trip is literal structural identity!
     let shadow_xml_2 = buildspec_to_xml(&shadow_parsed, &ctx_endgame).expect("second render");
     let shadow_parsed_2 = xml_to_buildspec(&shadow_xml_2).expect("second parse");
     assert_eq!(shadow_parsed, shadow_parsed_2);
 
-    // 2. Duelist with all 3 weapon sets, runes, and item variant.
     let duelist = BuildSpec::from_json_str(DUELIST_JSON).expect("parse Duelist");
     let ctx_early = MilestoneContext::for_milestone("early-maps").expect("early-maps");
     let duelist_xml = buildspec_to_xml(&duelist, &ctx_early).expect("duelist to XML");
@@ -534,8 +515,6 @@ fn round_trip_buildspec_to_xml_to_buildspec_preserves_shadow_and_duelist() {
 
 #[test]
 fn parses_pob2_savedb_style_xml_with_extra_sections_and_active_sets() {
-    // Mirrors actual `build:SaveDB()` output with PlayerStat, Placeholder, ModRange,
-    // empty Slot itemId="0", removed Skill, indented Item body, and active* selectors.
     let savedb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <PathOfBuilding2>
 	<Build ascendClassName="Assassin" characterLevelAutoMode="false" className="Shadow" level="85" mainSocketGroup="1" targetVersion="0_1" viewMode="TREE">
@@ -606,11 +585,8 @@ Implicits: 0
     assert_eq!(parsed.character.class, "Shadow");
     assert_eq!(parsed.character.ascendancy, "Shadow1");
     assert_eq!(parsed.character.level, 85);
-    // Start nodes 44683 (Shadow) and 5162 (Shadow1) are stripped; 18970 moves to weapon_set_1.
     assert_eq!(parsed.tree.nodes, vec![52980]);
     assert_eq!(parsed.tree.weapon_set_1, vec![18970]);
-    // Removed skill group and unmodified auto-generated `source` group are skipped,
-    // while customized `source` groups (with supports / FullDPS) are preserved.
     assert_eq!(parsed.skills.len(), 2);
     assert_eq!(
         parsed.skills[0].gems[0].id,
@@ -620,20 +596,17 @@ Implicits: 0
     assert_eq!(parsed.skills[1].source.as_deref(), Some("Tree:50000"));
     assert_eq!(parsed.skills[1].gems.len(), 2);
     assert!(parsed.skills[1].full_dps);
-    // Item text is trimmed and empty slots ignored.
     assert_eq!(parsed.items.len(), 1);
     assert_eq!(parsed.items[0].slot.as_deref(), Some("Ring 1"));
     assert_eq!(
         parsed.items[0].raw,
         "Rarity: RARE\nTest Ring\nIron Ring\nLevelReq: 0\nImplicits: 0\n+50 to maximum Life"
     );
-    // Only non-"None" runes kept.
     assert_eq!(parsed.runes.len(), 1);
     assert_eq!(
         parsed.runes.get("Body Armour Rune #1").map(String::as_str),
         Some("Iron Rune")
     );
-    // Active config set 2 selected and Placeholders ignored.
     assert_eq!(
         parsed.config,
         BTreeMap::from([
@@ -657,14 +630,12 @@ fn share_code_round_trip_is_byte_identical_and_matches_pob2_format() {
 
         let code = encode_share_code(&xml).expect("encode share code");
         assert!(!code.is_empty());
-        // Must use URL-safe alphabet matching ImportTab.lua:136 (+ -> -, / -> _).
         assert!(!code.contains('+'));
         assert!(!code.contains('/'));
         assert!(
             code.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '='))
         );
-        // Zlib header byte 0x78 encodes to base64 prefix 'e' (eJ / eN / eF).
         assert!(
             code.starts_with('e'),
             "expected zlib base64 prefix, got: {}",
@@ -677,7 +648,6 @@ fn share_code_round_trip_is_byte_identical_and_matches_pob2_format() {
             "XML -> share_code -> XML must be byte-identical"
         );
 
-        // Also accept wrapped whitespace, unpadded URL-safe, and standard (+/) base64.
         let wrapped = format!("  {}\n{}\t ", &code[..16], &code[16..]);
         assert_eq!(decode_share_code(&wrapped).expect("wrapped"), xml);
 
@@ -707,7 +677,6 @@ fn share_code_rejects_corrupt_inputs() {
         decode_share_code("eJx==="),
         Err(BuildSpecError::ShareCodeDecode(_))
     ));
-    // Valid base64, invalid zlib payload.
     assert!(matches!(
         decode_share_code("SGVsbG8gd29ybGQ="),
         Err(BuildSpecError::ShareCodeDecode(_))
@@ -718,7 +687,6 @@ fn share_code_rejects_corrupt_inputs() {
 fn validation_catches_invalid_specs_and_xml() {
     let ctx = MilestoneContext::endgame();
 
-    // Level out of range.
     let mut bad = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse");
     bad.character.level = 0;
     assert!(matches!(
@@ -731,7 +699,6 @@ fn validation_catches_invalid_specs_and_xml() {
         Err(BuildSpecError::InvalidLevel { level: 101 })
     ));
 
-    // Unknown class.
     let mut bad = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse");
     bad.character.class = "Paladin".to_string();
     assert!(matches!(
@@ -739,7 +706,6 @@ fn validation_catches_invalid_specs_and_xml() {
         Err(BuildSpecError::UnknownClass { .. })
     ));
 
-    // Class / ascendancy mismatch.
     let mut bad = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse");
     bad.character.ascendancy = "Duelist1".to_string();
     assert!(matches!(
@@ -747,7 +713,6 @@ fn validation_catches_invalid_specs_and_xml() {
         Err(BuildSpecError::AscendancyClassMismatch { .. })
     ));
 
-    // Conflicting node weapon set.
     let mut bad = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse");
     bad.tree.weapon_set_2.push(18970);
     assert!(matches!(
@@ -759,7 +724,6 @@ fn validation_catches_invalid_specs_and_xml() {
         })
     ));
 
-    // Conflicting attribute override.
     let mut bad = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse");
     bad.tree.attributes.dex.push(44343);
     assert!(matches!(
@@ -767,7 +731,6 @@ fn validation_catches_invalid_specs_and_xml() {
         Err(BuildSpecError::ConflictingAttributeOverride { node_id: 44343, .. })
     ));
 
-    // Unknown jewel item key.
     let mut bad = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse");
     bad.tree.jewels.insert(38296, "does-not-exist".to_string());
     assert!(matches!(
@@ -775,7 +738,6 @@ fn validation_catches_invalid_specs_and_xml() {
         Err(BuildSpecError::UnknownJewelItemKey { node_id: 38296, .. })
     ));
 
-    // Duplicate item key.
     let mut bad = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse");
     let dup = bad.items[0].clone();
     bad.items.push(dup);
@@ -784,7 +746,6 @@ fn validation_catches_invalid_specs_and_xml() {
         Err(BuildSpecError::DuplicateItemKey { .. })
     ));
 
-    // Empty gem id (never write gem by name alone).
     let mut bad = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse");
     bad.skills[0].gems[0].id.clear();
     assert!(matches!(
@@ -792,7 +753,6 @@ fn validation_catches_invalid_specs_and_xml() {
         Err(BuildSpecError::EmptyGemId)
     ));
 
-    // Invalid skill weapon set.
     let mut bad = BuildSpec::from_toml_str(SHADOW_TOML).expect("parse");
     bad.skills[0].sets = vec![4];
     assert!(matches!(
@@ -852,50 +812,26 @@ fn validation_catches_invalid_specs_and_xml() {
 
 #[test]
 fn c2_skill_id_only_granted_skill_round_trips_without_emitting_gem_id() {
-    let wand_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-	<Build level="78" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
-	<Tree activeSpec="1">
-		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683" masteryEffects="">
-			<Sockets/>
-			<Overrides>
-				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
-			</Overrides>
-		</Spec>
-	</Tree>
-	<Skills activeSkillSet="1">
-		<SkillSet id="1">
-			<Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true" mainActiveSkill="1" mainActiveSkillCalcs="1" slot="Weapon 1" source="Item:5:Gloom Spire, Withered Wand">
-				<Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true" enableGlobal1="true" enableGlobal2="true" count="1"/>
-				<Gem gemId="Metadata/Items/Gems/SupportGemArcaneTempo" level="1" quality="0" enabled="true" count="1"/>
-			</Skill>
-		</SkillSet>
-	</Skills>
-	<Items activeItemSet="1" weaponSet="1">
-		<Item id="5">
-Rarity: RARE
-Gloom Spire
-Withered Wand
-Implicits: 1
-Grants Skill: Level 18 Chaos Bolt
-+25% increased Spell Damage
-		</Item>
-		<ItemSet id="1" title="Default" weaponSet="1">
-			<Slot name="Weapon 1" itemId="5"/>
-		</ItemSet>
-	</Items>
-	<Config activeConfigSet="1">
-		<ConfigSet id="1" title="Default"/>
-	</Config>
-</PathOfBuilding2>
-"#;
+    let wand_xml = common::PobXmlBuilder::shadow("44683")
+        .level(78)
+        .skill(
+            "set1=\"true\" set2=\"false\" set3=\"false\" mainActiveSkill=\"1\" mainActiveSkillCalcs=\"1\" slot=\"Weapon 1\" source=\"Item:5:Gloom Spire, Withered Wand\"",
+            "<Gem skillId=\"WeaponGrantedChaosboltPlayer\" level=\"18\" quality=\"0\" enabled=\"true\" enableGlobal1=\"true\" enableGlobal2=\"true\" count=\"1\"/>\
+             <Gem gemId=\"Metadata/Items/Gems/SupportGemArcaneTempo\" level=\"1\" quality=\"0\" enabled=\"true\" count=\"1\"/>",
+        )
+        .item(
+            5,
+            "",
+            "Rarity: RARE\nGloom Spire\nWithered Wand\nImplicits: 1\nGrants Skill: Level 18 Chaos Bolt\n+25% increased Spell Damage",
+        )
+        .slot("Weapon 1", 5, "")
+        .build();
 
-    let parsed = xml_to_buildspec(wand_xml).expect("parse wand XML");
+    let parsed = xml_to_buildspec(&wand_xml).expect("parse wand XML");
     assert_eq!(parsed.skills.len(), 1);
     let grp = &parsed.skills[0];
     assert!(grp.full_dps);
     assert_eq!(grp.slot.as_deref(), Some("Weapon 1"));
-    // Sparse desktop item id 5 remaps to 1-based index 1 matching buildspec_to_xml.
     assert_eq!(
         grp.source.as_deref(),
         Some("Item:1:Gloom Spire, Withered Wand")
@@ -912,7 +848,6 @@ Grants Skill: Level 18 Chaos Bolt
     assert_eq!(grp.gems[1].id, "Metadata/Items/Gems/SupportGemArcaneTempo");
     assert_eq!(grp.gems[1].skill_id, None);
 
-    // TOML & JSON round-trip preserves skill_id cleanly without requiring id.
     let toml_s = parsed.to_toml_string().expect("serialize TOML");
     let from_toml = BuildSpec::from_toml_str(&toml_s).expect("parse TOML");
     assert_eq!(from_toml, parsed);
@@ -921,7 +856,6 @@ Grants Skill: Level 18 Chaos Bolt
     let from_json = BuildSpec::from_json_str(&json_s).expect("parse JSON");
     assert_eq!(from_json, parsed);
 
-    // Rendering back to XML MUST emit `skillId="..."` WITHOUT `gemId="..."` on the granted skill.
     let ctx = MilestoneContext::for_milestone("early-maps").expect("early-maps");
     let rendered = buildspec_to_xml(&parsed, &ctx).expect("render XML");
     let chaos_gem_line = rendered
@@ -938,11 +872,9 @@ Grants Skill: Level 18 Chaos Bolt
     );
     assert!(rendered.contains(r#"gemId="Metadata/Items/Gems/SupportGemArcaneTempo""#));
 
-    // Re-parsing rendered XML is structural identity.
     let reparsed = xml_to_buildspec(&rendered).expect("reparse rendered XML");
     assert_eq!(reparsed.skills, parsed.skills);
 
-    // Validation still rejects a gem with NEITHER id NOR skill_id.
     let mut bad = parsed.clone();
     bad.skills[0].gems[0].skill_id = None;
     assert!(matches!(
@@ -1012,7 +944,6 @@ fn h5_round_trips_custom_modifier_blocks_stat_set_corrupted_enable_global_and_mi
 
     let parsed = xml_to_buildspec(rich_xml).expect("parse rich XML");
 
-    // <Spectre> & <BeastCompanion>
     assert_eq!(
         parsed.spectres,
         vec!["Metadata/Monsters/LeagueAbyss/Lightless/Cocoon3Spectre"]
@@ -1022,7 +953,6 @@ fn h5_round_trips_custom_modifier_blocks_stat_set_corrupted_enable_global_and_mi
         vec!["Metadata/Monsters/EtchedBeetles/SmallEtchedBeetleArmoured"]
     );
 
-    // <CustomModifierBlock> (empty default skipped, enabled + disabled non-empty preserved)
     assert_eq!(parsed.custom_modifier_blocks.len(), 2);
     assert_eq!(parsed.custom_modifier_blocks[0].title, "Custom Life");
     assert!(parsed.custom_modifier_blocks[0].enabled);
@@ -1038,7 +968,6 @@ fn h5_round_trips_custom_modifier_blocks_stat_set_corrupted_enable_global_and_mi
         "+9999 to maximum Life"
     );
 
-    // Gem 0: corrupted, corruptLevel, enableGlobal1/2, StatSetIndex, StatSetCalcsIndex, mine/calcs
     let fb = &parsed.skills[0].gems[0];
     assert!(fb.corrupted);
     assert_eq!(fb.corrupt_level, 1);
@@ -1053,7 +982,6 @@ fn h5_round_trips_custom_modifier_blocks_stat_set_corrupted_enable_global_and_mi
     assert_eq!(fb.stat_set.get("FireballPlayer"), Some(&2));
     assert_eq!(fb.stat_set_calcs.get("FireballPlayer"), Some(&2));
 
-    // Gem 1: Spectre nameSpec, corruptLevel=-1, skillMinion*, MinionSkillIndexLookup*
     let sp = &parsed.skills[1].gems[0];
     assert_eq!(
         sp.name_spec.as_deref(),
@@ -1081,7 +1009,6 @@ fn h5_round_trips_custom_modifier_blocks_stat_set_corrupted_enable_global_and_mi
         Some(&2)
     );
 
-    // TOML + JSON round-trip (including nested u32 maps!).
     let toml_s = parsed.to_toml_string().expect("serialize rich TOML");
     let from_toml = BuildSpec::from_toml_str(&toml_s).expect("parse rich TOML");
     assert_eq!(from_toml, parsed);
@@ -1090,7 +1017,6 @@ fn h5_round_trips_custom_modifier_blocks_stat_set_corrupted_enable_global_and_mi
     let from_json = BuildSpec::from_json_str(&json_s).expect("parse rich JSON");
     assert_eq!(from_json, parsed);
 
-    // XML -> BuildSpec -> XML -> BuildSpec identity.
     let ctx = MilestoneContext::endgame();
     let rendered = buildspec_to_xml(&parsed, &ctx).expect("render rich XML");
     assert!(
@@ -1206,7 +1132,6 @@ fn m2_and_m15_override_merges_maps_prefers_stem_and_preserves_allocation_order()
         .insert("conditionEnemyShocked".to_string(), ConfigValue::Bool(true));
     fs::write(&base_path, base.to_toml_string().expect("serialize base")).expect("write base");
 
-    // Stale spec.act3.toml should lose to <stem>.act3.toml.
     fs::write(
         &fallback_override,
         r#"
@@ -1238,17 +1163,14 @@ deliriousPercentage = 40
     let merged =
         BuildSpec::load_with_milestone(&base_path, Some("act3")).expect("load with stem override");
 
-    // Picked my_shadow.act3.toml (level 40), NOT spec.act3.toml (level 99).
     assert_eq!(merged.character.level, 40);
     assert_eq!(merged.meta.milestone, "act3");
 
-    // Preserved allocation_order when omitted from override.
     assert_eq!(
         merged.tree.allocation_order,
         vec![52980, 44343, 55276, 18970]
     );
 
-    // Non-empty maps MERGED keys instead of clobbering unmentioned keys from base.
     assert_eq!(merged.tree.variants.get(&10001), Some(&20001));
     assert_eq!(merged.tree.variants.get(&42151), Some(&99999));
     assert_eq!(
@@ -1407,7 +1329,6 @@ ascendancy_points = 8
         Some(&ConfigValue::Bool(true))
     );
 
-    // 3. Loading XML WITHOUT milestone override preserves raw_xml and does NOT strip spec.config.
     let loaded_raw = load_buildspec_input(&xml_path.display().to_string(), None, Some(&custom_ws))
         .expect("load raw xml");
     assert!(loaded_raw.raw_xml.is_some());
@@ -1458,45 +1379,24 @@ fn audit_data_fidelity_round_trips_variant_alts_mod_ranges_and_json_inf() {
 
 #[test]
 fn duplicated_item_granted_skill_source_remaps_by_slot_name_across_round_trip() {
-    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="80" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="55342" dexNodes="" intNodes=""/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true" slot="Weapon 1" source="Item:5:Withered Wand">
-        <Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true"/>
-        <Gem gemId="Metadata/Items/Gems/SupportGemControlledDestruction" level="1" quality="0" enabled="true"/>
-      </Skill>
-      <Skill enabled="true" set1="false" set2="true" set3="false" includeInFullDPS="true" slot="Weapon 1 Swap" source="Item:5:Withered Wand">
-        <Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true"/>
-        <Gem gemId="Metadata/Items/Gems/SupportGemScattershot" level="1" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <Item id="5">
-Rarity: NORMAL
-Withered Wand
-    </Item>
-    <ItemSet id="1" title="Default" weaponSet="1">
-      <Slot name="Weapon 1" itemId="5"/>
-      <Slot name="Weapon 1 Swap" itemId="5"/>
-    </ItemSet>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#;
-    let parsed = xml_to_buildspec(xml).expect("parse duplicated-item xml");
+    let xml = common::PobXmlBuilder::shadow("44683,10364,55342")
+        .level(80)
+        .attrs("55342", "", "")
+        .skill(
+            "set1=\"true\" set2=\"false\" set3=\"false\" slot=\"Weapon 1\" source=\"Item:5:Withered Wand\"",
+            "<Gem skillId=\"WeaponGrantedChaosboltPlayer\" level=\"18\" quality=\"0\" enabled=\"true\"/>\
+             <Gem gemId=\"Metadata/Items/Gems/SupportGemControlledDestruction\" level=\"1\" quality=\"0\" enabled=\"true\"/>",
+        )
+        .skill(
+            "set1=\"false\" set2=\"true\" set3=\"false\" slot=\"Weapon 1 Swap\" source=\"Item:5:Withered Wand\"",
+            "<Gem skillId=\"WeaponGrantedChaosboltPlayer\" level=\"18\" quality=\"0\" enabled=\"true\"/>\
+             <Gem gemId=\"Metadata/Items/Gems/SupportGemScattershot\" level=\"1\" quality=\"0\" enabled=\"true\"/>",
+        )
+        .item(5, "", "Rarity: NORMAL\nWithered Wand")
+        .slot("Weapon 1", 5, "")
+        .slot("Weapon 1 Swap", 5, "")
+        .build();
+    let parsed = xml_to_buildspec(&xml).expect("parse duplicated-item xml");
     assert_eq!(parsed.items.len(), 2);
     assert_eq!(parsed.items[0].slot.as_deref(), Some("Weapon 1"));
     assert_eq!(parsed.items[1].slot.as_deref(), Some("Weapon 1 Swap"));

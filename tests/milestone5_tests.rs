@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use poe2lab::buildspec::{BuildSpec, buildspec_to_xml};
 use poe2lab::eval::InputFormat;
-use poe2lab::guardrails::primary_skill_group_for_ws;
+use poe2lab::guardrails::{AuditResources, primary_skill_group_for_ws};
 use poe2lab::optimizer::{
     AnointOptions, AscendancyMode, OptimizeOptions, SolveTreeOptions, boss_scoring_spec,
     optimize_spec_with_supervisor, run_optimize, run_solve_tree, solve_tree_with_supervisor,
@@ -14,8 +14,22 @@ use poe2lab::optimizer::{
 use poe2lab::tree::{
     EngineTreeGrants, PassiveGraph, ViolationCode, WeaponSetSplitOptions, validate_tree,
 };
-use serde_json::Value as JsonValue;
 use tempfile::tempdir;
+
+fn shared_audit_resources<'a>(
+    paths: &'a poe2lab::config::WorkspacePaths,
+    db: &'a poe2lab::db::IndexDb,
+) -> AuditResources<'a> {
+    AuditResources {
+        paths,
+        graph: common::shared_graph(),
+        db,
+        keys: common::shared_keys(),
+        milestones: common::shared_milestones(),
+        guardrails: common::shared_guardrails(),
+        starter_profiles: common::shared_starter_profiles(),
+    }
+}
 
 fn clean_act6_warrior_required_only_spec() -> BuildSpec {
     let mut spec = common::clean_act6_warrior_baseline();
@@ -35,13 +49,10 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
     let db = common::open_db();
     let keys = common::shared_keys();
     let milestones = common::shared_milestones();
-    let guardrails = common::shared_guardrails();
-    let starter_profiles = common::shared_starter_profiles();
+    let res = shared_audit_resources(&paths, &db);
 
     let base_spec = clean_act6_warrior_required_only_spec();
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let opts = OptimizeOptions {
         seed: 20261212,
@@ -57,14 +68,8 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
     };
 
     let run1 = optimize_spec_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "m5-act6-warrior.toml".to_string(),
         InputFormat::BuildSpecToml,
         &base_spec,
@@ -73,14 +78,8 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
     .expect("optimize run 1");
 
     let run2 = optimize_spec_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "m5-act6-warrior.toml".to_string(),
         InputFormat::BuildSpecToml,
         &base_spec,
@@ -88,7 +87,6 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
     )
     .expect("optimize run 2");
 
-    // 1. Seeded reproducibility (§7 Milestone 5): identical tree, objective, and anoint rankings.
     assert_eq!(run1.spec.tree, run2.spec.tree);
     assert_eq!(run1.objective, run2.objective);
     assert_eq!(
@@ -96,7 +94,6 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
         run2.anoint.as_ref().map(|a| &a.recommendations)
     );
 
-    // 2. Tree is strictly legal and contains every required node from spec.tree.required.
     assert!(
         run1.tree_legality.legal,
         "optimized tree must be legal: {:?}",
@@ -109,7 +106,6 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
         );
     }
 
-    // 3. Passes FULL Tier C audit in BOTH starter gear (Pass 3) and target gear (Passes 1,2,4,5,6)!
     assert!(
         !run1.engine_unverified,
         "clean Warrior spec must not be engine_unverified"
@@ -137,7 +133,6 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
         "optimized tree must beat raw Steiner backbone"
     );
 
-    // 4. Anoint proposal produced valid 3-emotion recipes & passed Tier C Amulet verification.
     let anoint = run1.anoint.as_ref().expect("Stage 6 anoint report present");
     assert_eq!(anoint.recommendations.len(), 5);
     assert!(anoint.recommendations[0].full_dps.delta > 0.0);
@@ -152,7 +147,6 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
         tc_anoint.note
     );
 
-    // 5. Beats backbone-only tree at EQUAL points (§7 Milestone 5)!
     let act6_ctx = milestones
         .get("act6")
         .expect("act6 milestone")
@@ -200,27 +194,15 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
 #[test]
 fn test_optimize_refuses_engine_unverified_by_default() {
     let paths = common::workspace_paths();
-    let graph = common::shared_graph();
     let db = common::open_db();
-    let keys = common::shared_keys();
-    let milestones = common::shared_milestones();
-    let guardrails = common::shared_guardrails();
-    let starter_profiles = common::shared_starter_profiles();
+    let res = shared_audit_resources(&paths, &db);
 
     let shadow = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let report = optimize_spec_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "shadow_infiltrator_endgame.toml".to_string(),
         InputFormat::BuildSpecToml,
         &shadow,
@@ -241,19 +223,13 @@ fn test_optimize_refuses_engine_unverified_by_default() {
 #[test]
 fn test_ascendancy_enumeration_selects_legal_verified_allocation() {
     let paths = common::workspace_paths();
-    let graph = common::shared_graph();
     let db = common::open_db();
-    let keys = common::shared_keys();
-    let milestones = common::shared_milestones();
-    let guardrails = common::shared_guardrails();
-    let starter_profiles = common::shared_starter_profiles();
+    let res = shared_audit_resources(&paths, &db);
 
     let mut warrior = clean_act6_warrior_required_only_spec();
     warrior.character.ascendancy = "Warrior1".to_string();
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
     let opts = SolveTreeOptions {
         seed: 11,
         ascendancy_mode: AscendancyMode::Enumerate,
@@ -264,14 +240,8 @@ fn test_ascendancy_enumeration_selects_legal_verified_allocation() {
     };
 
     let rep = solve_tree_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "warrior_titan_act6.toml".to_string(),
         InputFormat::BuildSpecToml,
         &warrior,
@@ -311,10 +281,9 @@ fn test_cli_solve_tree_optimize_supports_and_sensitivity_json_contracts() {
 
     let root = common::workspace_paths().root;
 
-    let solve_out = common::poe2lab_cmd()
-        .current_dir(&root)
-        .args([
-            "--json",
+    let solve_json = common::run_cli_json(
+        &root,
+        &[
             "solve-tree",
             spec_path.to_str().unwrap(),
             "--seed",
@@ -322,16 +291,8 @@ fn test_cli_solve_tree_optimize_supports_and_sensitivity_json_contracts() {
             "--backbone-only",
             "--out",
             solved_out.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run poe2lab solve-tree");
-    assert!(
-        solve_out.status.success(),
-        "solve-tree failed: stderr={}",
-        String::from_utf8_lossy(&solve_out.stderr)
+        ],
     );
-    let solve_json: JsonValue =
-        serde_json::from_slice(&solve_out.stdout).expect("parse solve-tree JSON");
     assert_eq!(solve_json["solved"], true);
     assert_eq!(solve_json["seed"], 7);
     assert_eq!(solve_json["tree_legality"]["legal"], true);
@@ -342,10 +303,9 @@ fn test_cli_solve_tree_optimize_supports_and_sensitivity_json_contracts() {
     assert!(written_spec.tree.nodes.contains(&32416));
 
     let shadow_path = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let sup_out = common::poe2lab_cmd()
-        .current_dir(&root)
-        .args([
-            "--json",
+    let sup_json = common::run_cli_json(
+        &root,
+        &[
             "supports",
             shadow_path.to_str().unwrap(),
             "--group",
@@ -354,15 +314,8 @@ fn test_cli_solve_tree_optimize_supports_and_sensitivity_json_contracts() {
             "Metadata/Items/Gems/SupportGemElementalFocus",
             "--support",
             "Metadata/Items/Gem/SupportGemConsideredCasting",
-        ])
-        .output()
-        .expect("run poe2lab supports");
-    assert!(
-        sup_out.status.success(),
-        "supports failed: stderr={}",
-        String::from_utf8_lossy(&sup_out.stderr)
+        ],
     );
-    let sup_json: JsonValue = serde_json::from_slice(&sup_out.stdout).expect("parse supports JSON");
     assert_eq!(sup_json["group_index"], 1);
     assert_eq!(sup_json["rankings"].as_array().map(Vec::len), Some(2));
     assert!(
@@ -377,27 +330,15 @@ fn test_cli_solve_tree_optimize_supports_and_sensitivity_json_contracts() {
 #[test]
 fn test_solve_tree_backbone_only_and_dual_ws_optimize_pipeline() {
     let paths = common::workspace_paths();
-    let graph = common::shared_graph();
     let db = common::open_db();
-    let keys = common::shared_keys();
-    let milestones = common::shared_milestones();
-    let guardrails = common::shared_guardrails();
-    let starter_profiles = common::shared_starter_profiles();
+    let res = shared_audit_resources(&paths, &db);
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let warrior = clean_act6_warrior_required_only_spec();
     let bb_rep = solve_tree_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "warrior_req_only.toml".to_string(),
         InputFormat::BuildSpecToml,
         &warrior,
@@ -419,14 +360,8 @@ fn test_solve_tree_backbone_only_and_dual_ws_optimize_pipeline() {
         wand2.raw.push_str("+24 to Intelligence\n");
     }
     let dual_rep = optimize_spec_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "shadow_infiltrator_endgame.toml".to_string(),
         InputFormat::BuildSpecToml,
         &shadow,
@@ -559,10 +494,6 @@ fn test_f10_c13_duelist1_ascendancy_enumeration_and_rule5b() {
     let paths = common::workspace_paths();
     let graph = common::shared_graph();
     let db = common::open_db();
-    let keys = common::shared_keys();
-    let milestones = common::shared_milestones();
-    let guardrails = common::shared_guardrails();
-    let starter_profiles = common::shared_starter_profiles();
 
     let mut duelist = common::load_fixture_spec("regress/duelist_maa_triset.toml");
     duelist.meta.milestone = "endgame".to_string();
@@ -592,19 +523,12 @@ fn test_f10_c13_duelist1_ascendancy_enumeration_and_rule5b() {
         .dex
         .retain(|id| duelist.tree.nodes.contains(id));
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
+    let res = shared_audit_resources(&paths, &db);
     let rep_full = solve_tree_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "duelist_maa_triset.toml".to_string(),
         InputFormat::BuildSpecToml,
         &duelist,
@@ -663,14 +587,8 @@ fn test_f10_c13_duelist1_ascendancy_enumeration_and_rule5b() {
     let mut duelist_req50042 = duelist;
     duelist_req50042.tree.required = vec![11753, 50042];
     let rep_verified = solve_tree_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "duelist_maa_triset.toml".to_string(),
         InputFormat::BuildSpecToml,
         &duelist_req50042,
@@ -692,14 +610,9 @@ fn test_f10_h14_lv92_full_115pt_1ws_2ws_and_witchhunter_weapon_master_and_m15_al
     let paths = common::workspace_paths();
     let graph = common::shared_graph();
     let db = common::open_db();
-    let keys = common::shared_keys();
-    let milestones = common::shared_milestones();
-    let guardrails = common::shared_guardrails();
-    let starter_profiles = common::shared_starter_profiles();
+    let res = shared_audit_resources(&paths, &db);
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
     let tmp = tempdir().expect("tempdir");
 
     let mut lv92_1ws = clean_act6_warrior_required_only_spec();
@@ -707,14 +620,8 @@ fn test_f10_h14_lv92_full_115pt_1ws_2ws_and_witchhunter_weapon_master_and_m15_al
     lv92_1ws.character.level = 92;
     let out_1ws = tmp.path().join("lv92_1ws_solved.toml");
     let rep_1ws = solve_tree_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "lv92_1ws.toml".to_string(),
         InputFormat::BuildSpecToml,
         &lv92_1ws,
@@ -753,14 +660,8 @@ fn test_f10_h14_lv92_full_115pt_1ws_2ws_and_witchhunter_weapon_master_and_m15_al
     lv92_2ws.tree.required = vec![34300, 42151];
 
     let rep_2ws = solve_tree_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "lv92_2ws.toml".to_string(),
         InputFormat::BuildSpecToml,
         &lv92_2ws,
@@ -810,14 +711,8 @@ fn test_f10_h14_lv92_full_115pt_1ws_2ws_and_witchhunter_weapon_master_and_m15_al
     }
 
     let rep_wh = solve_tree_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "witchhunter_wm.toml".to_string(),
         InputFormat::BuildSpecToml,
         &wh,
@@ -848,12 +743,8 @@ fn test_f10_h14_lv92_full_115pt_1ws_2ws_and_witchhunter_weapon_master_and_m15_al
 #[test]
 fn test_f10_h20_pre_stage1_engine_unverified_refusal() {
     let paths = common::workspace_paths();
-    let graph = common::shared_graph();
     let db = common::open_db();
-    let keys = common::shared_keys();
-    let milestones = common::shared_milestones();
-    let guardrails = common::shared_guardrails();
-    let starter_profiles = common::shared_starter_profiles();
+    let res = shared_audit_resources(&paths, &db);
 
     let mut shadow = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
     shadow.tree.nodes.clear();
@@ -861,19 +752,11 @@ fn test_f10_h20_pre_stage1_engine_unverified_refusal() {
     shadow.tree.weapon_set_2.clear();
     shadow.tree.required = vec![34300, 42151];
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let solve_rep = solve_tree_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        res,
         "shadow_unverified.toml".to_string(),
         InputFormat::BuildSpecToml,
         &shadow,

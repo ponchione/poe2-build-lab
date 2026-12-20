@@ -13,8 +13,8 @@ struct RawCutBranch {
     has_required: bool,
 }
 
-/// Precomputed Set 0 cut-branches and dense connectivity tables shared across all target weapon
-/// sets within a single weapon-set optimization round.
+/// Precomputed Set 0 cut-branches and dense connectivity tables shared across weapon-set
+/// split optimization and greedy Set-0 branch removal.
 pub(super) struct Set0CutBranchCache<'a> {
     graph: &'a PassiveGraph,
     main_root_indices: Vec<u16>,
@@ -34,18 +34,37 @@ impl<'a> Set0CutBranchCache<'a> {
         max_branch_size: usize,
         protect_required: bool,
     ) -> Option<Self> {
+        Self::build_inner(graph, spec, grants, max_branch_size, protect_required, None)
+    }
+
+    fn build_inner(
+        graph: &'a PassiveGraph,
+        spec: &BuildSpec,
+        grants: &EngineTreeGrants,
+        max_branch_size: usize,
+        protect_required: bool,
+        removal_protected: Option<&BTreeSet<u32>>,
+    ) -> Option<Self> {
         if max_branch_size == 0 {
             return None;
         }
         let class_info = graph.class(&spec.character.class)?;
         let asc_opt =
             (!spec.character.ascendancy.is_empty()).then_some(spec.character.ascendancy.as_str());
-        let main_roots = collect_main_roots(graph, class_info.start_node_id, grants);
+        let main_roots = graph.main_roots(
+            class_info.start_node_id,
+            &grants.alternate_class_start_nodes,
+        );
         let dense_len = graph.dense_len();
         let main_root_indices: Vec<u16> = main_roots
             .iter()
             .filter_map(|&nid| graph.node_idx(nid))
             .collect();
+
+        let ws1: BTreeSet<u32> = spec.tree.weapon_set_1.iter().copied().collect();
+        let ws2: BTreeSet<u32> = spec.tree.weapon_set_2.iter().copied().collect();
+        let ws3: BTreeSet<u32> = spec.tree.weapon_set_3.iter().copied().collect();
+        let is_removal = removal_protected.is_some();
 
         let set0_main: BTreeSet<u32> = spec
             .tree
@@ -53,14 +72,17 @@ impl<'a> Set0CutBranchCache<'a> {
             .iter()
             .copied()
             .filter(|&nid| {
-                graph
-                    .node(nid)
-                    .is_some_and(|n| n.ascendancy_id.is_none() && !n.is_start_node())
+                (!is_removal || (!ws1.contains(&nid) && !ws2.contains(&nid) && !ws3.contains(&nid)))
+                    && graph.node(nid).is_some_and(|n| {
+                        n.ascendancy_id.is_none()
+                            && !n.is_start_node()
+                            && (!is_removal || !n.is_blighted)
+                    })
             })
             .collect();
 
         let mut set0_main_mask = vec![false; dense_len];
-        let mut set0_main_pairs: Vec<(u32, u16)> = Vec::with_capacity(set0_main.len());
+        let mut set0_main_pairs = Vec::with_capacity(set0_main.len());
         for &nid in &set0_main {
             if let Some(idx) = graph.node_idx(nid) {
                 set0_main_mask[idx as usize] = true;
@@ -68,20 +90,14 @@ impl<'a> Set0CutBranchCache<'a> {
             }
         }
 
-        let ws_sets: [BTreeSet<u32>; 4] = [
-            set0_main,
-            spec.tree.weapon_set_1.iter().copied().collect(),
-            spec.tree.weapon_set_2.iter().copied().collect(),
-            spec.tree.weapon_set_3.iter().copied().collect(),
-        ];
-
-        let mut ws_masks: [Vec<bool>; 4] = [
+        let ws_sets = [set0_main, ws1, ws2, ws3];
+        let mut ws_masks = [
             Vec::new(),
             vec![false; dense_len],
             vec![false; dense_len],
             vec![false; dense_len],
         ];
-        let mut ws_indices: [Vec<u16>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut ws_indices: [Vec<u16>; 4] = Default::default();
         for k in 1..=3 {
             for &nid in &ws_sets[k] {
                 if let Some(idx) = graph.node_idx(nid) {
@@ -91,27 +107,19 @@ impl<'a> Set0CutBranchCache<'a> {
             }
         }
 
-        let required_set: BTreeSet<u32> = if protect_required {
-            spec.tree.required.iter().copied().collect()
-        } else {
-            BTreeSet::new()
-        };
-
         let mut external_dependents: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        let all_alloc = spec
+        let mut seen_alloc = BTreeSet::new();
+        for &nid in spec
             .tree
             .nodes
             .iter()
             .chain(spec.tree.weapon_set_1.iter())
             .chain(spec.tree.weapon_set_2.iter())
             .chain(spec.tree.weapon_set_3.iter())
-            .copied();
-        let mut seen_alloc: BTreeSet<u32> = BTreeSet::new();
-        for nid in all_alloc {
-            if !seen_alloc.insert(nid) {
-                continue;
-            }
-            if let Some(node) = graph.node(nid) {
+        {
+            if seen_alloc.insert(nid)
+                && let Some(node) = graph.node(nid)
+            {
                 for &req in &node.unlock_constraint_nodes {
                     external_dependents.entry(req).or_default().push(nid);
                 }
@@ -129,7 +137,7 @@ impl<'a> Set0CutBranchCache<'a> {
 
         let mut stamps = vec![0u32; dense_len];
         let mut cur_stamp = 1u32;
-        let mut queue: VecDeque<u16> = VecDeque::with_capacity(set0_main_pairs.len() + 8);
+        let mut queue = VecDeque::with_capacity(set0_main_pairs.len() + 8);
         dense_bfs_reachable(
             graph,
             &main_root_indices,
@@ -139,8 +147,8 @@ impl<'a> Set0CutBranchCache<'a> {
             |idx| set0_main_mask[idx as usize],
         );
         let mut connected_set0_mask = vec![false; dense_len];
-        let mut connected_set0_pairs: Vec<(u32, u16)> = Vec::with_capacity(set0_main_pairs.len());
-        let mut unconnected_set0_pairs: Vec<(u32, u16)> = Vec::new();
+        let mut connected_set0_pairs = Vec::with_capacity(set0_main_pairs.len());
+        let mut unconnected_set0_pairs = Vec::new();
         for &(nid, idx) in &set0_main_pairs {
             if stamps[idx as usize] == cur_stamp {
                 connected_set0_mask[idx as usize] = true;
@@ -149,8 +157,8 @@ impl<'a> Set0CutBranchCache<'a> {
                 unconnected_set0_pairs.push((nid, idx));
             }
         }
-        let mut connected_ws_indices: [Vec<u16>; 4] =
-            [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+
+        let mut connected_ws_indices: [Vec<u16>; 4] = Default::default();
         for k in 1..=3 {
             if ws_indices[k].is_empty() {
                 continue;
@@ -171,17 +179,38 @@ impl<'a> Set0CutBranchCache<'a> {
                 .filter(|&idx| stamps[idx as usize] == cur_stamp)
                 .collect();
         }
+
+        let required_set: BTreeSet<u32> = if protect_required && !is_removal {
+            spec.tree.required.iter().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
+        let is_blocked = |nid: u32| match removal_protected {
+            Some(prot) => prot.contains(&nid),
+            None => graph.node(nid).is_none_or(|n| n.is_global_only()),
+        };
+        let resolve_notables = |ids: &[u32]| {
+            if is_removal {
+                Vec::new()
+            } else {
+                ids.iter()
+                    .filter_map(|&nid| {
+                        graph
+                            .resolve_node_ref(nid, Some(&class_info.name), asc_opt)
+                            .filter(|r| r.is_notable)
+                            .map(|r| r.name.clone())
+                    })
+                    .collect()
+            }
+        };
+
         let mut seen_branches: BTreeSet<Vec<u32>> = BTreeSet::new();
-        let mut branches: Vec<RawCutBranch> = Vec::new();
+        let mut branches = Vec::new();
 
         for &(root_u, root_idx) in &connected_set0_pairs {
-            let Some(u_node) = graph.node(root_u) else {
-                continue;
-            };
-            if u_node.is_global_only() {
+            if is_blocked(root_u) {
                 continue;
             }
-
             cur_stamp += 1;
             dense_bfs_reachable(
                 graph,
@@ -192,75 +221,40 @@ impl<'a> Set0CutBranchCache<'a> {
                 |idx| idx != root_idx && connected_set0_mask[idx as usize],
             );
 
-            let mut branch_ids: Vec<u32> = Vec::new();
-            let mut branch_indices: Vec<u16> = Vec::new();
-            let mut has_global = false;
-            let mut has_required = false;
-            let mut too_large = false;
+            let (mut branch_ids, mut branch_indices) = (Vec::new(), Vec::new());
+            let (mut bad, mut has_required) = (false, false);
             for &(nid, idx) in &connected_set0_pairs {
                 if stamps[idx as usize] != cur_stamp {
-                    if branch_ids.len() >= max_branch_size {
-                        too_large = true;
+                    if branch_ids.len() >= max_branch_size || is_blocked(nid) {
+                        bad = true;
                         break;
                     }
-                    let Some(node) = graph.node(nid) else {
-                        has_global = true;
-                        break;
-                    };
-                    if node.is_global_only() {
-                        has_global = true;
-                        break;
-                    }
-                    if required_set.contains(&nid) {
-                        has_required = true;
-                    }
+                    has_required |= required_set.contains(&nid);
                     branch_ids.push(nid);
                     branch_indices.push(idx);
                 }
             }
-            if too_large || has_global || branch_ids.is_empty() {
-                continue;
+            if !bad && !branch_ids.is_empty() && seen_branches.insert(branch_ids.clone()) {
+                branches.push(RawCutBranch {
+                    root_node_id: root_u,
+                    notable_names: resolve_notables(&branch_ids),
+                    node_ids: branch_ids,
+                    node_indices: branch_indices,
+                    has_required,
+                });
             }
-            if !seen_branches.insert(branch_ids.clone()) {
-                continue;
-            }
-
-            let notable_names: Vec<String> = branch_ids
-                .iter()
-                .filter_map(|&nid| {
-                    let resolved = graph.resolve_node_ref(nid, Some(&class_info.name), asc_opt)?;
-                    resolved.is_notable.then(|| resolved.name.clone())
-                })
-                .collect();
-
-            branches.push(RawCutBranch {
-                root_node_id: root_u,
-                node_ids: branch_ids,
-                node_indices: branch_indices,
-                notable_names,
-                has_required,
-            });
         }
         for &(nid, idx) in &unconnected_set0_pairs {
-            if graph.node(nid).is_none_or(|n| n.is_global_only()) {
-                continue;
-            }
             let branch_ids = vec![nid];
-            if !seen_branches.insert(branch_ids.clone()) {
-                continue;
+            if !is_blocked(nid) && seen_branches.insert(branch_ids.clone()) {
+                branches.push(RawCutBranch {
+                    root_node_id: nid,
+                    notable_names: resolve_notables(&branch_ids),
+                    node_ids: branch_ids,
+                    node_indices: vec![idx],
+                    has_required: required_set.contains(&nid),
+                });
             }
-            let notable_names = graph
-                .resolve_node_ref(nid, Some(&class_info.name), asc_opt)
-                .filter(|r| r.is_notable)
-                .map(|r| vec![r.name.clone()])
-                .unwrap_or_default();
-            branches.push(RawCutBranch {
-                root_node_id: nid,
-                node_ids: branch_ids,
-                node_indices: vec![idx],
-                notable_names,
-                has_required: required_set.contains(&nid),
-            });
         }
 
         Some(Self {
@@ -275,56 +269,41 @@ impl<'a> Set0CutBranchCache<'a> {
         })
     }
 
-    pub(super) fn enumerate_for_ws(
+    fn filter_valid_branches(
         &self,
-        grants: &EngineTreeGrants,
-        target_ws: u8,
+        skip_ws: Option<usize>,
         max_branch_size: usize,
         protect_required: bool,
-    ) -> Vec<LeafBranchCandidate> {
-        if max_branch_size == 0 || !(1..=3).contains(&target_ws) {
-            return Vec::new();
-        }
-        if target_ws == 3 && !grants.additional_weapon_set {
-            return Vec::new();
-        }
-
+    ) -> Vec<&RawCutBranch> {
         let dense_len = self.graph.dense_len();
         let mut stamps = vec![0u32; dense_len];
         let mut cur_stamp = 0u32;
         let mut branch_mask = vec![false; dense_len];
-        let mut queue: VecDeque<u16> = VecDeque::with_capacity(256);
-
-        let mut out: Vec<LeafBranchCandidate> = Vec::new();
-        let target_set = &self.ws_sets[target_ws as usize];
+        let mut queue = VecDeque::with_capacity(256);
+        let target_set = skip_ws.map(|k| &self.ws_sets[k]);
+        let mut out = Vec::new();
 
         for raw in &self.branches {
             if raw.node_ids.len() > max_branch_size || (protect_required && raw.has_required) {
                 continue;
             }
-
-            let mut valid = true;
             for &idx in &raw.node_indices {
                 branch_mask[idx as usize] = true;
             }
-            for &nid in &raw.node_ids {
-                if let Some(deps) = self.external_dependents.get(&nid)
-                    && deps.iter().any(|dep| {
+            let mut valid = !raw.node_ids.iter().any(|nid| {
+                self.external_dependents.get(nid).is_some_and(|deps| {
+                    deps.iter().any(|dep| {
                         let in_branch = self
                             .graph
                             .node_idx(*dep)
                             .is_some_and(|i| branch_mask[i as usize]);
-                        !in_branch && !target_set.contains(dep)
+                        !in_branch && !target_set.is_some_and(|s| s.contains(dep))
                     })
-                {
-                    valid = false;
-                    break;
-                }
-            }
-
+                })
+            });
             if valid {
                 for k in 1..=3 {
-                    if k == target_ws as usize || self.connected_ws_indices[k].is_empty() {
+                    if Some(k) == skip_ws || self.connected_ws_indices[k].is_empty() {
                         continue;
                     }
                     cur_stamp += 1;
@@ -349,21 +328,38 @@ impl<'a> Set0CutBranchCache<'a> {
                     }
                 }
             }
-
             for &idx in &raw.node_indices {
                 branch_mask[idx as usize] = false;
             }
-            if !valid {
-                continue;
+            if valid {
+                out.push(raw);
             }
+        }
+        out
+    }
 
-            out.push(LeafBranchCandidate {
+    pub(super) fn enumerate_for_ws(
+        &self,
+        grants: &EngineTreeGrants,
+        target_ws: u8,
+        max_branch_size: usize,
+        protect_required: bool,
+    ) -> Vec<LeafBranchCandidate> {
+        if max_branch_size == 0
+            || !(1..=3).contains(&target_ws)
+            || (target_ws == 3 && !grants.additional_weapon_set)
+        {
+            return Vec::new();
+        }
+        let mut out: Vec<LeafBranchCandidate> = self
+            .filter_valid_branches(Some(target_ws as usize), max_branch_size, protect_required)
+            .into_iter()
+            .map(|raw| LeafBranchCandidate {
                 root_node_id: raw.root_node_id,
                 node_ids: raw.node_ids.clone(),
                 notable_names: raw.notable_names.clone(),
-            });
-        }
-
+            })
+            .collect();
         out.sort_by(|a, b| {
             a.node_ids
                 .len()
@@ -384,36 +380,46 @@ pub fn enumerate_set0_leaf_branches(
     max_branch_size: usize,
     protect_required: bool,
 ) -> Vec<LeafBranchCandidate> {
-    if max_branch_size == 0 || !(1..=3).contains(&target_ws) {
+    if max_branch_size == 0
+        || !(1..=3).contains(&target_ws)
+        || (target_ws == 3 && !grants.additional_weapon_set)
+    {
         return Vec::new();
     }
-    if target_ws == 3 && !grants.additional_weapon_set {
-        return Vec::new();
-    }
-    let Some(cache) =
-        Set0CutBranchCache::build(graph, spec, grants, max_branch_size, protect_required)
-    else {
-        return Vec::new();
-    };
-    cache.enumerate_for_ws(grants, target_ws, max_branch_size, protect_required)
+    Set0CutBranchCache::build(graph, spec, grants, max_branch_size, protect_required)
+        .map(|cache| cache.enumerate_for_ws(grants, target_ws, max_branch_size, protect_required))
+        .unwrap_or_default()
 }
 
-pub(super) fn collect_main_roots(
+/// Enumerates Set 0 cut-branches removable without violating connectivity, weapon-set
+/// dependencies, unlock/variant constraints, or `protected_nodes`.
+pub(crate) fn enumerate_removable_set0_branches(
     graph: &PassiveGraph,
-    class_start_id: u32,
+    spec: &BuildSpec,
     grants: &EngineTreeGrants,
-) -> Vec<u32> {
-    let mut roots = vec![class_start_id];
-    for &alt in &grants.alternate_class_start_nodes {
-        if graph
-            .node(alt)
-            .is_some_and(crate::tree::PassiveNode::is_class_start)
-            && !roots.contains(&alt)
-        {
-            roots.push(alt);
-        }
-    }
-    roots
+    protected_nodes: &BTreeSet<u32>,
+    max_branch_size: usize,
+) -> Vec<(u32, Vec<u32>, u32)> {
+    let Some(cache) = Set0CutBranchCache::build_inner(
+        graph,
+        spec,
+        grants,
+        max_branch_size,
+        false,
+        Some(protected_nodes),
+    ) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u32, Vec<u32>, u32)> = cache
+        .filter_valid_branches(None, max_branch_size, false)
+        .into_iter()
+        .filter_map(|raw| {
+            let point_cost = graph.paid_main_node_count(raw.node_ids.iter().copied());
+            (point_cost > 0).then(|| (raw.root_node_id, raw.node_ids.clone(), point_cost))
+        })
+        .collect();
+    out.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(&b.1)));
+    out
 }
 
 fn dense_bfs_reachable<F>(

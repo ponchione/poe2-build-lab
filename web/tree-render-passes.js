@@ -121,7 +121,7 @@ function appendPreparedEdge(ctx, pe, camX, camY, scale, halfW, halfH) {
   }
 }
 
-function resolveActiveEdgeColor(aFrom, aTo) {
+export function resolveActiveEdgeColor(aFrom, aTo) {
   if (aFrom.diffState === 'removed_live' || aTo.diffState === 'removed_live') return NODE_COLORS.diffRespec;
   if (aFrom.diffState === 'added_planned' || aTo.diffState === 'added_planned') return NODE_COLORS.diffAdd;
   if (aFrom.previewState === 'preview_add' || aTo.previewState === 'preview_add') return NODE_COLORS.previewAdd;
@@ -147,10 +147,6 @@ export function strokePreparedEdgeList(ctx, list, camX, camY, scale, halfW, half
     ctx.lineWidth = width;
     ctx.stroke();
   }
-}
-
-export function resolveFallbackEdgeColor(aFrom, aTo) {
-  return resolveActiveEdgeColor(aFrom, aTo);
 }
 
 function buildWorldEdgePath(list) {

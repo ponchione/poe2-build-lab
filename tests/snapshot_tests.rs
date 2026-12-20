@@ -14,27 +14,9 @@ use poe2lab::character::{
 };
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
 use poe2lab::mcp::{McpServer, McpServerConfig};
-use serde_json::{Value as JsonValue, json};
+use serde_json::json;
 
-fn run_cli_json(root: &Path, args: &[&str]) -> JsonValue {
-    let out = common::poe2lab_cmd()
-        .arg("--root")
-        .arg(root)
-        .arg("--json")
-        .args(args)
-        .env_remove("POE2LAB_CHAR")
-        .output()
-        .expect("run poe2lab CLI");
-    assert!(
-        out.status.success(),
-        "poe2lab {:?} failed ({}):\nstdout:\n{}\nstderr:\n{}",
-        args,
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).expect("parse CLI JSON")
-}
+use common::run_cli_json;
 
 #[test]
 fn snapshot_save_list_immutability_and_share_code_import() {
@@ -49,11 +31,8 @@ fn snapshot_save_list_immutability_and_share_code_import() {
     )
     .expect("create Lv1 Shadow");
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
-    // 1. Save snapshot #1 from a Level 92 PoB2 XML fixture -> updates current_level to 92.
     let xml_fixture = common::fixture_path("regress/shadow_infiltrator_savedb.xml");
     let snap1 = save_snapshot_with_supervisor(
         &paths,
@@ -75,8 +54,6 @@ fn snapshot_save_list_immutability_and_share_code_import() {
     assert!(Path::new(&snap1.live_spec_path).is_file());
     let snap1_bytes_before = fs::read(&snap1.entry.path).expect("read snap1");
 
-    // 2. Save snapshot #2 from a lower-level share code -> must NOT reduce current_level below 92,
-    //    and snap-0001 must remain immutable.
     let loaded = load_buildspec_input(
         &common::fixture_path("regress/shadow_infiltrator_endgame.toml")
             .display()
@@ -121,7 +98,6 @@ fn snapshot_save_list_immutability_and_share_code_import() {
     assert_eq!(list_rep.snapshots[0].id, "snap-0001");
     assert_eq!(list_rep.snapshots[1].id, "snap-0002");
 
-    // 3. Reject cross-class snapshot.
     let duelist_fixture = common::fixture_path("regress/duelist_maa_triset.toml");
     let err = save_snapshot_with_supervisor(
         &paths,
@@ -142,7 +118,6 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
     let shadow_fixture = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
     let graph = common::shared_graph();
 
-    // 1. Create character whose `planned` (`spec.toml`) is the reference Lv92 Shadow.
     create_character(
         &paths,
         CreateCharacterOptions {
@@ -153,14 +128,11 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
     )
     .expect("create shadow-diff");
 
-    // 2. Construct an earlier `live` snapshot with known passive, gem, and gear diffs:
-    //    - Remove leaf WS1 node 48658 and leaf Set 0 node 630 (Wait: verify removal stays connected in tree!)
     let planned_path = character_dir(&paths, "shadow-diff")
         .unwrap()
         .join("spec.toml");
     let mut live_spec = BuildSpec::from_file(&planned_path).expect("read planned spec");
 
-    // Remove a leaf WS1 node (`48658`) from live so `planned` shows `+48658` added.
     let removed_ws1_node = 48658u32;
     assert!(live_spec.tree.weapon_set_1.contains(&removed_ws1_node));
     live_spec
@@ -168,8 +140,6 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
         .weapon_set_1
         .retain(|&id| id != removed_ws1_node);
 
-    // Lower Fireball gem level (20 -> 18) and remove SupportGemControlledDestruction in Group 1,
-    // plus add a temporary Herald/leveling group in `live` so `planned` shows it removed.
     live_spec.skills[0].gems[0].level = 18;
     live_spec.skills[0]
         .gems
@@ -191,7 +161,6 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
         }],
     });
 
-    // Replace Helmet item in `live` with a weaker rare helmet so Helmet shows as `Changed`.
     let helm_item = live_spec
         .items
         .iter_mut()
@@ -202,7 +171,6 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
     let live_input_path = _tmp.path().join("live_input.toml");
     fs::write(&live_input_path, live_spec.to_toml_string().unwrap()).expect("write live_input");
 
-    // Save snapshot via CLI (`snapshot save --json`).
     let saved_json = run_cli_json(
         &paths.root,
         &[
@@ -218,14 +186,11 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
     );
     let snap_id = saved_json["entry"]["id"].as_str().unwrap().to_string();
 
-    // 3. Run `diff_snapshots` (`live` -> `planned`) via library, CLI, and MCP and compare against direct PoB2 evals!
     let live_path = character_dir(&paths, "shadow-diff")
         .unwrap()
         .join("live.toml");
     let (eval_live, eval_planned, diff_lib) = {
-        let mut sup = common::shared_supervisor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sup = common::lock_supervisor();
         let eval_live = evaluate_with_supervisor(
             &paths,
             &mut sup,
@@ -255,7 +220,6 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
         (eval_live, eval_planned, diff_lib)
     };
 
-    // Exact PoB2 DPS, EHP, Max Hit, Spirit, Mana parity
     let expected_full_dps_delta =
         eval_planned.get_f64("FullDPS").unwrap() - eval_live.get_f64("FullDPS").unwrap();
     assert!(
@@ -279,18 +243,16 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
         "TotalEHP delta mismatch"
     );
 
-    // Passive diff with resolved PassiveGraph name
     assert_eq!(diff_lib.passives.added.len(), 1);
     assert_eq!(diff_lib.passives.added[0].id, removed_ws1_node);
     let expected_node_name = graph
-        .resolve_node(removed_ws1_node, Some("Shadow"), Some("Shadow2"))
+        .resolve_node_ref(removed_ws1_node, Some("Shadow"), Some("Shadow2"))
         .expect("node in graph")
         .name
         .clone();
     assert_eq!(diff_lib.passives.added[0].name, expected_node_name);
     assert_eq!(diff_lib.passives.added[0].alloc_mode, 1);
 
-    // Gem diffs: ControlledDestruction added in planned, Clarity removed in planned, Fireball 18->20 changed
     assert!(
         diff_lib
             .gems
@@ -315,7 +277,6 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
                 && g.to_level == 20)
     );
 
-    // Slot diffs: Helmet changed
     assert!(
         diff_lib
             .item_slots
@@ -323,7 +284,6 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
             .any(|s| s.slot == "Helmet" && s.kind == SlotDiffKind::Changed)
     );
 
-    // CLI `snapshot list` & `snapshot diff` by snapshot ID
     let list_cli = run_cli_json(&paths.root, &["snapshot", "list"]);
     assert_eq!(list_cli["snapshots"].as_array().unwrap().len(), 1);
 
@@ -334,7 +294,6 @@ fn snapshot_diff_parity_passives_gems_and_slots() {
     .expect("parse CLI snapshot diff");
     assert!((diff_cli.dps.full_dps.delta - diff_lib.dps.full_dps.delta).abs() < 1e-3);
 
-    // MCP `snapshot_diff` parity
     let mut server = McpServer::new(
         paths.clone(),
         McpServerConfig {

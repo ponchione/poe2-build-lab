@@ -2,12 +2,21 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HelloFrame {
     pub event: String,
     pub tree_version: String,
     pub luajit_version: String,
     pub pob2_version: String,
+}
+
+impl HelloFrame {
+    pub(crate) fn empty_hello() -> Self {
+        Self {
+            event: "hello".to_string(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,13 +48,7 @@ impl OutputScalar {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum ConfigValue {
-    Bool(bool),
-    Number(f64),
-    String(String),
-}
+pub type ConfigValue = OutputScalar;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedPassive {
@@ -210,57 +213,53 @@ impl AppliedStateReport {
 
     pub fn mismatch_summary(&self) -> String {
         let mut parts = Vec::new();
-        if !self.identity_mismatches.is_empty() {
-            parts.push(format!("identity: {}", self.identity_mismatches.join("; ")));
+        for (label, items) in [
+            ("identity", &self.identity_mismatches),
+            ("attribute_overrides", &self.attribute_override_mismatches),
+            ("variant_overrides", &self.variant_override_mismatches),
+            ("skills", &self.skill_mismatches),
+            ("config", &self.config_mismatches),
+            ("runes", &self.rune_mismatches),
+        ] {
+            if !items.is_empty() {
+                parts.push(format!("{label}: {}", items.join("; ")));
+            }
         }
-        if !self.dropped_passives.is_empty() {
-            parts.push(format!("dropped_passives={:?}", self.dropped_passives));
-        }
-        if !self.weapon_set_mismatches.is_empty() {
-            parts.push(format!(
-                "weapon_set_mismatches={:?}",
-                self.weapon_set_mismatches
-            ));
-        }
-        if !self.illegal_weapon_set_nodes.is_empty() {
-            parts.push(format!(
-                "illegal_weapon_set_nodes={:?}",
-                self.illegal_weapon_set_nodes
-            ));
-        }
-        if !self.unassigned_attribute_nodes.is_empty() {
-            parts.push(format!(
-                "unassigned_attribute_nodes={:?}",
-                self.unassigned_attribute_nodes
-            ));
-        }
-        if !self.attribute_override_mismatches.is_empty() {
-            parts.push(format!(
-                "attribute_overrides: {}",
-                self.attribute_override_mismatches.join("; ")
-            ));
-        }
-        if !self.variant_override_mismatches.is_empty() {
-            parts.push(format!(
-                "variant_overrides: {}",
-                self.variant_override_mismatches.join("; ")
-            ));
-        }
-        if !self.unresolved_gems.is_empty() {
-            parts.push(format!("unresolved_gems={:?}", self.unresolved_gems));
-        }
-        if !self.skill_mismatches.is_empty() {
-            parts.push(format!("skills: {}", self.skill_mismatches.join("; ")));
-        }
-        if !self.unequipped_items.is_empty() {
-            parts.push(format!("unequipped_items={:?}", self.unequipped_items));
-        }
-        if !self.config_mismatches.is_empty() {
-            parts.push(format!("config: {}", self.config_mismatches.join("; ")));
-        }
-        if !self.rune_mismatches.is_empty() {
-            parts.push(format!("runes: {}", self.rune_mismatches.join("; ")));
-        }
+        let mut push_dbg = |label: &str, items: &dyn std::fmt::Debug, empty: bool| {
+            if !empty {
+                parts.push(format!("{label}={items:?}"));
+            }
+        };
+        push_dbg(
+            "dropped_passives",
+            &self.dropped_passives,
+            self.dropped_passives.is_empty(),
+        );
+        push_dbg(
+            "weapon_set_mismatches",
+            &self.weapon_set_mismatches,
+            self.weapon_set_mismatches.is_empty(),
+        );
+        push_dbg(
+            "illegal_weapon_set_nodes",
+            &self.illegal_weapon_set_nodes,
+            self.illegal_weapon_set_nodes.is_empty(),
+        );
+        push_dbg(
+            "unassigned_attribute_nodes",
+            &self.unassigned_attribute_nodes,
+            self.unassigned_attribute_nodes.is_empty(),
+        );
+        push_dbg(
+            "unresolved_gems",
+            &self.unresolved_gems,
+            self.unresolved_gems.is_empty(),
+        );
+        push_dbg(
+            "unequipped_items",
+            &self.unequipped_items,
+            self.unequipped_items.is_empty(),
+        );
         if parts.is_empty() {
             "none".to_string()
         } else {

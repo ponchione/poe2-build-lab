@@ -4,13 +4,14 @@ use anyhow::{Result, bail};
 
 use crate::buildspec::{BuildSpec, QUEST_REWARD_PASSIVE_ACTS};
 use crate::db::{ExportIndex, IndexDb};
-use crate::tree::{EngineTreeGrants, PassiveGraph};
+use crate::tree::EngineTreeGrants;
 
 use super::db_cache::GuardrailDbCache;
+use super::generate_starter_build;
+use super::milestone_staging::MilestoneStageContext;
 use super::milestone_tree::{
     select_ascendancy_prefix, select_main_set0_prefix, select_weapon_set_prefix,
 };
-use super::{GuardrailProfile, MilestoneProfile, StarterGearProfileFile, generate_starter_build};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivePrefixOptions {
@@ -41,18 +42,20 @@ impl DerivePrefixOptions {
 }
 
 /// Derive a legal, connected prefix [`BuildSpec`] for an earlier milestone.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_derived_prefix_spec_with_options(
     target_spec: &BuildSpec,
-    milestone: &MilestoneProfile,
-    guardrail_profile: Option<&GuardrailProfile>,
-    starter_profiles: Option<&StarterGearProfileFile>,
-    graph: &PassiveGraph,
-    index: Option<&ExportIndex>,
-    db: Option<&IndexDb>,
-    strict_ws_pool: bool,
+    ctx: &MilestoneStageContext<'_>,
     opts: DerivePrefixOptions,
 ) -> Result<BuildSpec> {
+    let MilestoneStageContext {
+        milestone,
+        guardrail: guardrail_profile,
+        starter_profiles,
+        graph,
+        index,
+        db,
+        strict_ws_pool,
+    } = *ctx;
     let mut derived = target_spec.clone();
     derived.meta.milestone = milestone.name.clone();
     derived.character.level = opts
@@ -119,12 +122,10 @@ pub(crate) fn build_derived_prefix_spec_with_options(
             total_cap
         };
 
-        let mut main_roots = vec![class_info.start_node_id];
-        for &alt in &grants.alternate_class_start_nodes {
-            if !main_roots.contains(&alt) {
-                main_roots.push(alt);
-            }
-        }
+        let main_roots = graph.main_roots(
+            class_info.start_node_id,
+            &grants.alternate_class_start_nodes,
+        );
 
         let asc_ids = asc_info.map(|a| (a.id.as_str(), a.base_ascendancy_id.as_str()));
         let (kept_set0, allocated_set0, set0_used) = select_main_set0_prefix(
@@ -200,49 +201,30 @@ pub(crate) fn build_derived_prefix_spec_with_options(
             .copied()
             .collect();
 
-        derived.tree.nodes = combined_set0;
-        derived.tree.weapon_set_1 = kept_ws1;
-        derived.tree.weapon_set_2 = kept_ws2;
-        derived.tree.weapon_set_3 = kept_ws3;
-        derived
-            .tree
-            .attributes
-            .str
-            .retain(|nid| all_allocated.contains(nid));
-        derived
-            .tree
-            .attributes
-            .dex
-            .retain(|nid| all_allocated.contains(nid));
-        derived
-            .tree
-            .attributes
-            .int
-            .retain(|nid| all_allocated.contains(nid));
-        derived
-            .tree
-            .attributes
+        let t = &mut derived.tree;
+        t.nodes = combined_set0;
+        t.weapon_set_1 = kept_ws1;
+        t.weapon_set_2 = kept_ws2;
+        t.weapon_set_3 = kept_ws3;
+        for vec in [
+            &mut t.attributes.str,
+            &mut t.attributes.dex,
+            &mut t.attributes.int,
+            &mut t.required,
+        ] {
+            vec.retain(|nid| all_allocated.contains(nid));
+        }
+        t.attributes
             .other
             .retain(|nid, _| all_allocated.contains(nid));
-        derived
-            .tree
-            .variants
+        t.variants.retain(|nid, _| all_allocated.contains(nid));
+        t.mastery_effects
             .retain(|nid, _| all_allocated.contains(nid));
-        derived.tree.jewels.retain(|nid, _| {
+        t.jewels.retain(|nid, _| {
             all_allocated.contains(nid) || graph.node(*nid).is_some_and(|n| n.is_blighted)
         });
-        derived
-            .tree
-            .required
-            .retain(|nid| all_allocated.contains(nid));
-        derived
-            .tree
-            .allocation_order
+        t.allocation_order
             .retain(|nid| allocated_set0.contains(nid));
-        derived
-            .tree
-            .mastery_effects
-            .retain(|nid, _| all_allocated.contains(nid));
 
         if derived.character.weapon_set == 3 && !grants.additional_weapon_set {
             derived.character.weapon_set = 1;

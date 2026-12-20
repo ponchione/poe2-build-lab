@@ -1,4 +1,5 @@
 use crate::buildspec::milestone_display_label;
+use crate::character::validate::non_empty_trimmed;
 use crate::copilot::{
     DEFAULT_HUD_DURATION_MS, DeathLogEntry, FloorRelevance, HudChime, HudToastKind,
     HudToastMessage, HudTone, ImplicatedFloor, ItemEvalReport, LootEvalRecord, LootEvalVerdict,
@@ -21,24 +22,14 @@ fn fmt_signed_pct(val: f64) -> String {
 }
 
 fn baseline_label_for_report(report: &ItemEvalReport) -> String {
-    let source = report
-        .baseline_source
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if report.build_input.trim_end().ends_with("live.toml") {
-                "live"
-            } else {
-                "planned"
-            }
-        });
-    match report
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let source = non_empty_trimmed(report.baseline_source.as_deref()).unwrap_or_else(|| {
+        if report.build_input.trim_end().ends_with("live.toml") {
+            "live"
+        } else {
+            "planned"
+        }
+    });
+    match non_empty_trimmed(report.milestone.as_deref()) {
         Some(ms) => format!("{source} · {ms}"),
         None => source.to_string(),
     }
@@ -242,45 +233,41 @@ pub fn build_death_hud_toast(
     }
 }
 
-fn is_town_or_hideout(area_id: &str, area_name: Option<&str>) -> bool {
+fn area_matches_any(area_id: &str, area_name: Option<&str>, needles: &[&str]) -> bool {
     let id_l = area_id.trim().to_ascii_lowercase();
     let name_l = area_name.unwrap_or("").trim().to_ascii_lowercase();
-    [
-        "hideout",
-        "town",
-        "encampment",
-        "caravan",
-        "refuge",
-        "login",
-        "characterselect",
-        "worldmap",
-    ]
-    .iter()
-    .any(|tok| id_l.contains(tok) || name_l.contains(tok))
+    needles
+        .iter()
+        .any(|tok| id_l.contains(tok) || name_l.contains(tok))
 }
 
-fn is_notable_area(area_id: &str, area_name: Option<&str>) -> bool {
-    let id_l = area_id.trim().to_ascii_lowercase();
-    let name_l = area_name.unwrap_or("").trim().to_ascii_lowercase();
-    [
-        "map",
-        "boss",
-        "trial",
-        "sanctum",
-        "pinnacle",
-        "citadel",
-        "sekhema",
-        "chaos",
-        "manor",
-        "endgame",
-        "atlas",
-        "dreadnought",
-        "vaalfactory",
-        "ziggurat",
-    ]
-    .iter()
-    .any(|tok| id_l.contains(tok) || name_l.contains(tok))
-}
+const TOWN_AREA_TOKENS: &[&str] = &[
+    "hideout",
+    "town",
+    "encampment",
+    "caravan",
+    "refuge",
+    "login",
+    "characterselect",
+    "worldmap",
+];
+
+const NOTABLE_AREA_TOKENS: &[&str] = &[
+    "map",
+    "boss",
+    "trial",
+    "sanctum",
+    "pinnacle",
+    "citadel",
+    "sekhema",
+    "chaos",
+    "manor",
+    "endgame",
+    "atlas",
+    "dreadnought",
+    "vaalfactory",
+    "ziggurat",
+];
 
 /// Build an optional subtle zone banner when crossing milestones or entering notable zones.
 pub fn build_zone_hud_toast(
@@ -289,21 +276,22 @@ pub fn build_zone_hud_toast(
     allow_same_area_refresh: bool,
 ) -> Option<HudToastMessage> {
     let milestone = zone.inferred_milestone.as_deref()?;
-    if zone.is_town || is_town_or_hideout(&zone.area_id, zone.area_name.as_deref()) {
+    if zone.is_town || area_matches_any(&zone.area_id, zone.area_name.as_deref(), TOWN_AREA_TOKENS)
+    {
         return None;
     }
     let prev_milestone = prev.and_then(|z| z.inferred_milestone.as_deref());
     let milestone_changed = prev_milestone != Some(milestone);
     let level_advanced = prev.is_some_and(|z| zone.area_level > z.area_level);
-    let notable = is_notable_area(&zone.area_id, zone.area_name.as_deref());
+    let notable = area_matches_any(
+        &zone.area_id,
+        zone.area_name.as_deref(),
+        NOTABLE_AREA_TOKENS,
+    );
     if !milestone_changed && !level_advanced && !notable && !allow_same_area_refresh {
         return None;
     }
-    let title = zone
-        .area_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let title = non_empty_trimmed(zone.area_name.as_deref())
         .unwrap_or(zone.area_id.as_str())
         .to_string();
     let ms_label = milestone_display_label(milestone);

@@ -59,33 +59,24 @@ pub fn parse_share_code_preview_xml(xml: &str) -> Option<ShareCodePreview> {
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => {
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let is_start = matches!(ev, Event::Start(_));
+                let (Event::Start(ref e) | Event::Empty(ref e)) = ev else {
+                    unreachable!()
+                };
                 let name = e.name();
                 let tag = name.as_ref();
                 if !saw_root {
-                    if tag != b"PathOfBuilding2" {
+                    if !is_start || tag != b"PathOfBuilding2" {
                         return None;
                     }
                     saw_root = true;
                 } else if tag == b"Build" && !saw_build {
                     saw_build = true;
                     extract_build_attrs(e, &mut class, &mut ascendancy, &mut level);
-                } else if tag == b"Tree" {
+                } else if is_start && tag == b"Tree" {
                     in_tree = true;
                     active_spec_idx = extract_active_spec_index(e).unwrap_or(1);
-                } else if in_tree && tag == b"Spec" {
-                    spec_counts.push(extract_spec_node_count(e));
-                }
-            }
-            Ok(Event::Empty(ref e)) => {
-                let name = e.name();
-                let tag = name.as_ref();
-                if !saw_root {
-                    return None;
-                }
-                if tag == b"Build" && !saw_build {
-                    saw_build = true;
-                    extract_build_attrs(e, &mut class, &mut ascendancy, &mut level);
                 } else if in_tree && tag == b"Spec" {
                     spec_counts.push(extract_spec_node_count(e));
                 }

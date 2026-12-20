@@ -1,56 +1,19 @@
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::process::Command;
 
 use poe2lab::buildspec::{
-    AttributeOverrides, BuildSpec, CharacterSpec, ItemSpec, MetaSpec, MilestoneContext,
-    ObjectiveSpec, StarterGearSpec, TreeSpec, buildspec_to_xml,
+    AttributeOverrides, BuildSpec, ItemSpec, MilestoneContext, buildspec_to_xml,
 };
 use poe2lab::config::WorkspacePaths;
 use poe2lab::tree::{
     CheckTreeCliReport, EngineTreeGrants, PassiveGraph, ViolationCode, check_tree, validate_tree,
 };
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
 use tempfile::tempdir;
 
-fn empty_spec(class: &str, ascendancy: &str, level: u8, milestone: &str) -> BuildSpec {
-    BuildSpec {
-        meta: MetaSpec {
-            slug: format!(
-                "test-{}-{}",
-                class.to_ascii_lowercase(),
-                ascendancy.to_ascii_lowercase()
-            ),
-            milestone: milestone.to_string(),
-            profile: "balanced".to_string(),
-            core_mechanics: Vec::new(),
-            author: None,
-            description: None,
-        },
-        character: CharacterSpec {
-            class: class.to_string(),
-            ascendancy: ascendancy.to_string(),
-            level,
-            main_socket_group: 1,
-            weapon_set: 1,
-        },
-        tree: TreeSpec::default(),
-        skills: Vec::new(),
-        items: Vec::new(),
-        runes: BTreeMap::new(),
-        starter_gear: StarterGearSpec::default(),
-        objective: ObjectiveSpec::default(),
-        answers: Vec::new(),
-        config: BTreeMap::new(),
-        custom_modifier_blocks: Vec::new(),
-        spectres: Vec::new(),
-        beast_companions: Vec::new(),
-        uptime_claims: Vec::new(),
-    }
-}
+use common::empty_spec;
 
 /// Deterministic 64-bit SplitMix64 PRNG (zero external dependencies) for seeded fuzz tests.
 #[derive(Debug, Clone)]
@@ -83,90 +46,20 @@ fn shortest_main_path(
     target: u32,
     allow_gated: bool,
 ) -> Option<Vec<u32>> {
-    let mut visited: BTreeSet<u32> = BTreeSet::new();
-    let mut prev: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut queue: VecDeque<u32> = VecDeque::new();
-    visited.insert(class_start);
-    queue.push_back(class_start);
-
-    while let Some(curr) = queue.pop_front() {
-        if curr == target {
-            let mut path = Vec::new();
-            let mut cur = target;
-            while cur != class_start {
-                path.push(cur);
-                cur = prev[&cur];
-            }
-            path.reverse();
-            return Some(path);
-        }
-        for &nbr in graph.neighbors(curr) {
-            if visited.contains(&nbr) {
-                continue;
-            }
-            let Some(n) = graph.node(nbr) else {
-                continue;
-            };
-            if n.is_unallocatable()
-                || n.is_blighted
-                || n.is_start_node()
-                || n.ascendancy_id.is_some()
-            {
-                continue;
-            }
-            if !allow_gated
-                && (!n.unlock_constraint_nodes.is_empty() || n.variant_requirement.is_some())
-            {
-                continue;
-            }
-            visited.insert(nbr);
-            prev.insert(nbr, curr);
-            queue.push_back(nbr);
-        }
-    }
-    None
+    common::bfs_node_path(graph, class_start, target, false, |_, n| {
+        !(n.is_unallocatable() || n.is_blighted || n.is_start_node() || n.ascendancy_id.is_some())
+            && (allow_gated
+                || (n.unlock_constraint_nodes.is_empty() && n.variant_requirement.is_none()))
+    })
 }
 
 /// Shortest path inside an ascendancy subgraph from `asc_start` to `target`.
 fn shortest_asc_path(graph: &PassiveGraph, asc_id: &str, target: u32) -> Option<Vec<u32>> {
     let asc = graph.ascendancy(asc_id)?;
-    let mut visited: BTreeSet<u32> = BTreeSet::new();
-    let mut prev: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut queue: VecDeque<u32> = VecDeque::new();
-    visited.insert(asc.start_node_id);
-    queue.push_back(asc.start_node_id);
-
-    while let Some(curr) = queue.pop_front() {
-        if curr == target {
-            let mut path = Vec::new();
-            let mut cur = target;
-            while cur != asc.start_node_id {
-                path.push(cur);
-                cur = prev[&cur];
-            }
-            path.reverse();
-            return Some(path);
-        }
-        for &nbr in graph.neighbors(curr) {
-            if visited.contains(&nbr) {
-                continue;
-            }
-            let Some(n) = graph.node(nbr) else {
-                continue;
-            };
-            if n.is_unallocatable()
-                || n.is_blighted
-                || n.is_ascendancy_start
-                || !graph.node_belongs_to_ascendancy(n, asc)
-            {
-                continue;
-            }
-            visited.insert(nbr);
-            prev.insert(nbr, curr);
-            queue.push_back(nbr);
-        }
-    }
-    None
+    common::bfs_node_path(graph, asc.start_node_id, target, false, |_, n| {
+        !(n.is_unallocatable() || n.is_blighted || n.is_ascendancy_start)
+            && graph.node_belongs_to_ascendancy(n, asc)
+    })
 }
 
 /// Assign deterministic attributes (rotating Str/Dex/Int) to every allocated generic attribute node.
@@ -202,10 +95,6 @@ fn assign_missing_variants(graph: &PassiveGraph, spec: &mut BuildSpec) {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// 1. Exact Graph Invariant against Live PoB2 `spec.nodes` & `spec.nodes[*].linked`
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct PobGraphDump {
@@ -251,7 +140,6 @@ fn m3_1_graph_invariant_exact_match_with_pob2_spec_linked() {
     );
     assert_eq!(stats.blank_placeholders, 4);
 
-    // Marauder and Templar excluded from playable classes; unnamed ascendancies excluded.
     assert!(graph.class("Marauder").is_none());
     assert!(graph.class("Templar").is_none());
     assert!(graph.ascendancy("Shadow3").is_none());
@@ -260,7 +148,6 @@ fn m3_1_graph_invariant_exact_match_with_pob2_spec_linked() {
     assert!(graph.ascendancy("Druid3").is_none());
     assert!(graph.ascendancy("Witch3b").is_some());
 
-    // Self-loop 35653 and all mastery edges are absent; all 23 blighted nodes have 0 edges.
     assert!(
         !graph.neighbors(35653).contains(&35653),
         "self-loop on node 35653 must be dropped"
@@ -280,7 +167,6 @@ fn m3_1_graph_invariant_exact_match_with_pob2_spec_linked() {
         }
     }
 
-    // Boot unmodified PoB2 HeadlessWrapper via pinned LuaJIT and extract exact spec.nodes & linked.
     let lua_probe = r#"
 local orig_print = print
 print = function() end
@@ -317,20 +203,7 @@ local dkjson = require("dkjson")
 print(dkjson.encode({ nodes = nodes, edges = edges, only_image_count = only_image }))
 "#;
 
-    let lua_cpath = format!("{}/?.so;;", paths.luautf8_lib_dir().display());
-    let out = Command::new(paths.luajit_bin())
-        .arg("-e")
-        .arg(lua_probe)
-        .current_dir(paths.pob2_src_dir())
-        .env(
-            "LUA_PATH",
-            "../runtime/lua/?.lua;../runtime/lua/?/init.lua;;",
-        )
-        .env("LUA_CPATH", lua_cpath)
-        .env_remove("REGENERATE_MOD_CACHE")
-        .env_remove("CI")
-        .output()
-        .expect("run LuaJIT probe against PoB2");
+    let out = common::run_luajit_probe(&paths, lua_probe, &[]);
     assert!(
         out.status.success(),
         "LuaJIT PoB2 graph probe failed: stderr={}",
@@ -362,7 +235,6 @@ print(dkjson.encode({ nodes = nodes, edges = edges, only_image_count = only_imag
 fn m3_1_override_pairs_replace_content_without_changing_edges() {
     let graph = common::shared_graph();
 
-    // Shadow has 35 overrides, Duelist 30, Witch 23 + Witch3b 13.
     assert_eq!(graph.class("Shadow").unwrap().override_pairs.len(), 35);
     assert_eq!(graph.class("Duelist").unwrap().override_pairs.len(), 30);
     assert_eq!(graph.class("Witch").unwrap().override_pairs.len(), 23);
@@ -371,7 +243,6 @@ fn m3_1_override_pairs_replace_content_without_changing_edges() {
         13
     );
 
-    // Apply class then ascendancy overridePairs on Witch + Witch3b (Abyssal Lich).
     let abyssal = graph
         .apply_overrides("Witch", Some("Witch3b"))
         .expect("apply Witch + Witch3b overrides");
@@ -381,35 +252,27 @@ fn m3_1_override_pairs_replace_content_without_changing_edges() {
         graph.edges(),
         "overridePairs must never change graph edges"
     );
-    // Class override on Witch start path (4739 Spell Damage -> Spell and Minion Damage).
     assert_eq!(graph.node(4739).unwrap().name, "Spell Damage");
     assert_eq!(abyssal.node(4739).unwrap().name, "Spell and Minion Damage");
     assert_eq!(abyssal.neighbors(4739), graph.neighbors(4739));
-    // Ascendancy override on Witch3b (23352 Rupture the Soul -> Rupture the Flesh).
     assert_eq!(graph.node(23352).unwrap().name, "Rupture the Soul");
     assert_eq!(abyssal.node(23352).unwrap().name, "Rupture the Flesh");
     assert_eq!(abyssal.neighbors(23352), graph.neighbors(23352));
 
-    // Duelist class override (59915 Projectile Damage -> Attack Damage).
     let duelist_resolved = graph
-        .resolve_node(59915, Some("Duelist"), Some("Duelist1"))
+        .resolve_node_ref(59915, Some("Duelist"), Some("Duelist1"))
         .expect("resolve 59915 for Duelist");
     assert_eq!(graph.node(59915).unwrap().name, "Projectile Damage");
     assert_eq!(duelist_resolved.name, "Attack Damage");
 
-    // Sparse override delta preserves `is_notable` when override omits it (Mercenary 44836).
     let merc_notable = graph
-        .resolve_node(44836, Some("Mercenary"), None)
+        .resolve_node_ref(44836, Some("Mercenary"), None)
         .expect("resolve 44836 for Mercenary");
     assert!(
         merc_notable.is_notable,
         "sparse skillOverride omitting isNotable must retain base notable flag"
     );
 }
-
-// ---------------------------------------------------------------------------
-// 2. Shadow & 3-Weapon-Set Duelist Fixture Tests + CLI `poe2lab check-tree`
-// ---------------------------------------------------------------------------
 
 #[test]
 fn m3_1_shadow_and_triset_duelist_fixtures_pass_validator_and_cli() {
@@ -449,7 +312,6 @@ fn m3_1_shadow_and_triset_duelist_fixtures_pass_validator_and_cli() {
             .any(|v| v.code == ViolationCode::GlobalNodeInWeaponSet && v.node_ids == vec![34570])
     );
 
-    // 2. Duelist (Master at Arms, 3 weapon sets via Manifold Master 50042 + Passive Points 34463)
     let duelist_toml = common::fixture_path("regress/duelist_maa_triset.toml");
     let duelist_spec = BuildSpec::from_file(&duelist_toml).expect("load duelist fixture");
     let duelist_ms = MilestoneContext::for_milestone(&duelist_spec.meta.milestone).unwrap();
@@ -480,48 +342,22 @@ fn m3_1_shadow_and_triset_duelist_fixtures_pass_validator_and_cli() {
     assert_eq!(duelist_report.budget.ascendancy_points_used, 4);
     assert_eq!(duelist_report.budget.weapon_set_cap, 30);
 
-    // 3. CLI `poe2lab check-tree <spec> [--milestone M] --json` on both fixtures.
     for (path, expected_ws3) in [(&shadow_toml, 0u64), (&duelist_toml, 5u64)] {
-        let out = common::poe2lab_cmd()
-            .args([
-                "--root",
-                paths.root.to_str().unwrap(),
-                "--json",
-                "check-tree",
-                path.to_str().unwrap(),
-            ])
-            .output()
-            .expect("run poe2lab check-tree");
-        assert!(
-            out.status.success(),
-            "check-tree should exit 0 on legal fixture {}; stderr={}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let parsed: JsonValue = serde_json::from_slice(&out.stdout).expect("parse check-tree JSON");
+        let parsed = common::run_cli_json(&paths.root, &["check-tree", path.to_str().unwrap()]);
         assert_eq!(parsed["legal"], true);
         assert_eq!(parsed["violations"].as_array().unwrap().len(), 0);
         assert_eq!(parsed["budget"]["weapon_set_3_used"], expected_ws3);
     }
 
-    // 4. CLI with `--milestone act1` on the endgame Shadow fixture must fail with ASCENDANCY_POINTS_OVERSPENT.
-    let out_act1 = common::poe2lab_cmd()
-        .args([
-            "--root",
-            paths.root.to_str().unwrap(),
-            "--json",
+    let act1_json = common::run_cli_json_failing(
+        &paths.root,
+        &[
             "check-tree",
             shadow_toml.to_str().unwrap(),
             "--milestone",
             "act1",
-        ])
-        .output()
-        .expect("run check-tree --milestone act1");
-    assert!(
-        !out_act1.status.success(),
-        "endgame Shadow tree should fail Act 1 milestone checks"
+        ],
     );
-    let act1_json: JsonValue = serde_json::from_slice(&out_act1.stdout).expect("parse act1 JSON");
     assert_eq!(act1_json["legal"], false);
     assert_eq!(act1_json["milestone"], "act1");
     let codes: Vec<&str> = act1_json["violations"]
@@ -536,10 +372,6 @@ fn m3_1_shadow_and_triset_duelist_fixtures_pass_validator_and_cli() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 3. Planted Fault Rejection Tests (All 8 Rules + Structural Pre-Checks)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn m3_1_planted_faults_rejected_with_specific_codes() {
     let paths = common::workspace_paths();
@@ -550,10 +382,8 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
     let base_shadow = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
     let base_duelist = common::load_fixture_spec("regress/duelist_maa_triset.toml");
 
-    // --- Rule 1a: Disconnected main-tree node ---
     {
         let mut spec = base_shadow.clone();
-        // Pick a distant main-tree node (Warrior start neighbor 3936) not connected to Shadow tree.
         spec.tree.nodes.push(3936);
         let grants = EngineTreeGrants::infer_from_tree(graph, &spec);
         let rep = validate_tree(graph, &spec, &endgame, &grants);
@@ -567,10 +397,8 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Rule 1b: Disconnected ascendancy node ---
     {
         let mut spec = empty_spec("Duelist", "Duelist1", 80, "endgame");
-        // Manifold Master 50042 requires 34463 to connect to Duelist1 start 62386.
         spec.tree.nodes.push(50042);
         let grants = EngineTreeGrants::infer_from_tree(graph, &spec);
         assert!(
@@ -588,10 +416,8 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Rule 1c: Wrong weapon-set path (Set 2 node behind Set 1 node) ---
     {
         let mut spec = empty_spec("Shadow", "Shadow2", 80, "endgame");
-        // 44683 (Shadow start) -> 10364 (WS1) -> neighbor of 10364 in WS2 (not adjacent to start).
         let ws1_node = 10364u32;
         let ws2_node = graph
             .neighbors(ws1_node)
@@ -620,7 +446,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Rule 1d: Wrong weapon-set path (Set 0 node behind Set 1 node) ---
     {
         let mut spec = empty_spec("Shadow", "Shadow2", 80, "endgame");
         let ws1_node = 10364u32;
@@ -651,9 +476,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Rule 2: Global nodes (Keystone, Jewel Socket, Ascendancy) placed in Weapon Set ---
     {
-        // 2a. Jewel socket 32671 moved from Set 0 to WS1 in Shadow fixture.
         let mut spec = base_shadow.clone();
         spec.tree.nodes.retain(|&id| id != 32671);
         spec.tree.weapon_set_1.push(32671);
@@ -668,7 +491,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep.violations
         );
 
-        // 2b. Keystone in WS1.
         let ks_id = graph
             .nodes()
             .values()
@@ -698,7 +520,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_ks.violations
         );
 
-        // 2c. Ascendancy node in WS2.
         let mut asc_ws_spec = empty_spec("Shadow", "Shadow2", 80, "endgame");
         asc_ws_spec.tree.weapon_set_2.push(30803);
         let rep_asc = validate_tree(graph, &asc_ws_spec, &endgame, &EngineTreeGrants::default());
@@ -712,9 +533,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Rule 3: Point budget overspend (total, per-weapon-set, and strict_ws_pool toggle) ---
     {
-        // 3a. Total passive point overspend: level 50 Shadow (cap = 49 + 24 = 73) with 90 points used.
         let mut spec = base_shadow.clone();
         spec.character.level = 50;
         let grants = EngineTreeGrants::infer_from_tree(graph, &spec);
@@ -726,9 +545,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep.violations
         );
 
-        // 3b. Per-weapon-set cap overspend: Act 1 (Q = 4, C = 0 -> ws_cap = 4) with 5 WS1 nodes.
         let mut ws_over = empty_spec("Shadow", "", 30, "act1");
-        // Build a legal 5-node WS1 chain from Shadow start 44683.
         let mut cur = 44683u32;
         let mut used = BTreeSet::from([cur]);
         for _ in 0..5 {
@@ -759,9 +576,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_ws.violations
         );
 
-        // 3c. `strict_ws_pool` toggle: Shadow at level 80 (level-1 = 79, Q = 24 -> total_cap = 103,
-        //     strict_main_cap = 79) with m = 86, w1 = 4, w2 = 4 -> total = 90 <= 103,
-        //     but m = 86 > 79 fails ONLY when strict_ws_pool = true!
         let mut strict_spec = base_shadow.clone();
         strict_spec.character.level = 80;
         let grants_strict =
@@ -788,13 +602,10 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Rule 4: Weapon Set 3 without AdditionalWeaponSet grant ---
     {
         let mut spec = base_shadow.clone();
-        // Move a valid WS2 leaf into WS3 on a Shadow (no Manifold Master).
         let moved = spec.tree.weapon_set_2.pop().unwrap();
         spec.tree.weapon_set_3.push(moved);
-        // Make sure moved node is directly connected to Set 0 so Rule 1 doesn't mask Rule 4.
         spec.tree.weapon_set_3.clear();
         let adj_ws3 = graph.neighbors(44683).iter().copied().find(|&n| {
             !spec.tree.nodes.contains(&n)
@@ -804,7 +615,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
                     .node(n)
                     .is_some_and(|nd| !nd.is_global_only() && !nd.is_unallocatable())
         });
-        // Even if both Shadow start neighbors (10364, 52980) are in Set 0, move one WS1 node directly connected to Set 0.
         let ws3_candidate = adj_ws3.unwrap_or_else(|| spec.tree.weapon_set_1.remove(0));
         spec.tree.weapon_set_3.push(ws3_candidate);
         let grants = EngineTreeGrants::infer_from_tree(graph, &spec);
@@ -820,12 +630,8 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Rule 5: Ascendancy point budget, isFree / MCO zero-cost, and Weapon Mastery cap ---
     {
-        // 5a. Overspend ascendancy points (>8) on Duelist1.
         let mut over_asc = base_duelist.clone();
-        // base_duelist has 4 asc nodes (34463, 42459, 45394, 50042). Add 5 more paid nodes = 9 > 8:
-        // 30726 (variant), 1276, 57008 (variant), 27144, 34566 -> 9 paid ascendancy points.
         over_asc
             .tree
             .nodes
@@ -840,10 +646,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep.violations
         );
 
-        // 5b. 8 paid ascendancy nodes + 3 free Weapon Masteries + 1 free MultipleChoiceOption -> LEGAL!
         let mut free_and_mco = base_duelist.clone();
-        // 4 existing + 30726 + 27144 + 34566 + 1276 = 8 paid asc points.
-        // Plus 3 free Weapon Masteries (8478, 13437, 18262) + 1 free MCO (37 Maraketh Artefacts).
         free_and_mco
             .tree
             .nodes
@@ -860,9 +663,8 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         assert_eq!(rep_ok.budget.free_nodes_allocated, 12);
         assert_eq!(rep_ok.budget.multiple_choice_options_allocated, 1);
 
-        // 5c. 4 free Weapon Masteries exceeds Master at Arms stat-text limit of 3 (1 per Weapon Set).
         let mut too_many_wm = free_and_mco.clone();
-        too_many_wm.tree.nodes.push(18378); // 4th Weapon Mastery
+        too_many_wm.tree.nodes.push(18378);
         let grants = EngineTreeGrants::infer_from_tree(graph, &too_many_wm);
         let rep_wm = validate_tree(graph, &too_many_wm, &endgame, &grants);
         assert!(!rep_wm.legal);
@@ -873,9 +675,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Rule 6: unlockConstraint gates & variantRequirement gates ---
     {
-        // 6a. Oracle-gated non-mastery node (requires Druid1 node 5571) allocated on a Shadow.
         let (oracle_gated_id, path_to_gated) = graph
             .nodes()
             .values()
@@ -899,7 +699,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep.violations
         );
 
-        // 6a-ii. Same Oracle-gated node on a Druid/Oracle WITH 5571 allocated is LEGAL!
         let druid_start = graph.class("Druid").unwrap().start_node_id;
         let druid_path_to_gated = shortest_main_path(graph, druid_start, oracle_gated_id, true)
             .expect("path from Druid start to Oracle-gated node");
@@ -917,7 +716,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_oracle_ok.violations
         );
 
-        // 6a-iii. Huntress2 (Spirit Walker) Sacred Unity (28254): isFree=true AND unlockConstraint=[41401, 62743, 46070].
         let mut sw_missing = empty_spec("Huntress", "Huntress2", 80, "endgame");
         sw_missing.tree.nodes.push(28254);
         let rep_sw_bad = validate_tree(graph, &sw_missing, &endgame, &EngineTreeGrants::default());
@@ -930,13 +728,12 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_sw_bad.violations
         );
 
-        // 6b. Non-Oracle multi-node gate: 22247 (Vial of Tainted Blood) requires BOTH 8827 and 6475.
         let path_to_6475 =
             shortest_main_path(graph, 50986, 6475, false).expect("path from Duelist to 6475");
         let mut partial_gate = empty_spec("Duelist", "", 95, "endgame");
         partial_gate.tree.nodes = path_to_6475;
         partial_gate.tree.nodes.retain(|&id| id != 8827);
-        partial_gate.tree.nodes.push(22247); // connected via 6475, missing 8827!
+        partial_gate.tree.nodes.push(22247);
         assign_all_generic_attributes(graph, &mut partial_gate);
         let rep_pg = validate_tree(
             graph,
@@ -953,7 +750,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_pg.violations
         );
 
-        // Adding 8827 satisfies the gate!
         partial_gate.tree.nodes.push(8827);
         assign_all_generic_attributes(graph, &mut partial_gate);
         let rep_pg_ok = validate_tree(
@@ -968,10 +764,9 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_pg_ok.violations
         );
 
-        // 6c. Variant requirement gate: Duelist1 52449 (Forged in Pain) requires 635 with effect 19007 (Redblade).
         let mut var_gate = empty_spec("Duelist", "Duelist1", 80, "endgame");
         var_gate.tree.nodes.extend([42459, 635, 52449]);
-        var_gate.tree.variants.insert(635, 19993); // Wrong Warband (Mutewind instead of Redblade)!
+        var_gate.tree.variants.insert(635, 19993);
         let rep_vg = validate_tree(graph, &var_gate, &endgame, &EngineTreeGrants::default());
         assert!(!rep_vg.legal);
         assert!(
@@ -981,7 +776,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             "expected VARIANT_REQUIREMENT_UNMET for 52449 under Mutewind, got {:?}",
             rep_vg.violations
         );
-        // Switching 635 to 19007 (Redblade) makes it legal!
         var_gate.tree.variants.insert(635, 19007);
         let rep_vg_ok = validate_tree(graph, &var_gate, &endgame, &EngineTreeGrants::default());
         assert!(
@@ -991,9 +785,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Rule 7: Choices (generic attribute, variant, multiple-choice parent) ---
     {
-        // 7a. Unassigned generic attribute node (drop 4203 from Shadow fixture).
         let mut spec = base_shadow.clone();
         spec.tree.attributes.str.retain(|&id| id != 4203);
         let grants = EngineTreeGrants::infer_from_tree(graph, &spec);
@@ -1007,7 +799,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep.violations
         );
 
-        // 7b. Conflicting attribute choice (4203 in both str and dex).
         let mut conflict_attr = base_shadow.clone();
         conflict_attr.tree.attributes.dex.push(4203);
         let rep_ca = validate_tree(
@@ -1025,7 +816,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_ca.violations
         );
 
-        // 7c. Missing variant choice (remove 42151 from tree.variants).
         let mut miss_var = base_shadow.clone();
         miss_var.tree.variants.remove(&42151);
         let rep_mv = validate_tree(
@@ -1043,7 +833,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_mv.violations
         );
 
-        // 7d. Invalid variant effect ID on 42151.
         let mut bad_var = base_shadow.clone();
         bad_var.tree.variants.insert(42151, 999_999);
         let rep_bv = validate_tree(
@@ -1061,7 +850,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_bv.violations
         );
 
-        // 7e. Multiple-choice parent 34566 with TWO options (37 and 1718) allocated.
         let mut two_mco = empty_spec("Duelist", "Duelist1", 80, "endgame");
         two_mco
             .tree
@@ -1081,10 +869,9 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Rule 8: Item-granted (`isBlighted`) nodes never appear in tree.nodes ---
     {
         let mut blighted_notable = base_shadow.clone();
-        blighted_notable.tree.nodes.push(3663); // Kaom's Blessing (isBlighted notable)
+        blighted_notable.tree.nodes.push(3663);
         let rep_bn = validate_tree(
             graph,
             &blighted_notable,
@@ -1101,7 +888,7 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
 
         let mut blighted_socket = base_shadow.clone();
-        blighted_socket.tree.nodes.push(11184); // Zarokh's Gift (isBlighted socket)
+        blighted_socket.tree.nodes.push(11184);
         let rep_bs = validate_tree(
             graph,
             &blighted_socket,
@@ -1118,7 +905,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         );
     }
 
-    // --- Structural pre-checks: unplayable class, mastery, Warband blank placeholder, CLI error exit ---
     {
         let marauder = empty_spec("Marauder", "", 50, "endgame");
         let rep_m = validate_tree(graph, &marauder, &endgame, &EngineTreeGrants::default());
@@ -1142,7 +928,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         assert!(!rep_mas.legal);
         assert!(rep_mas.has_code(ViolationCode::UnallocatableNode));
 
-        // Blank Warband placeholder 65349 (which PoB2 always deallocates).
         let mut blank_spec = empty_spec("Duelist", "Duelist1", 80, "endgame");
         blank_spec.tree.nodes.extend([42459, 635, 65349]);
         blank_spec.tree.variants.insert(635, 19007);
@@ -1157,28 +942,16 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
             rep_bl.violations
         );
 
-        // Verify CLI reports structured JSON violations and exits non-zero on a planted-fault TOML.
         let tmp = tempdir().expect("tempdir");
         let bad_path = tmp.path().join("faulty.toml");
         let mut bad_spec = base_shadow.clone();
-        bad_spec.tree.nodes.push(3936); // disconnected
-        bad_spec.tree.nodes.push(3663); // blighted
-        bad_spec.tree.attributes.str.retain(|&id| id != 4203); // unassigned attribute
+        bad_spec.tree.nodes.push(3936);
+        bad_spec.tree.nodes.push(3663);
+        bad_spec.tree.attributes.str.retain(|&id| id != 4203);
         fs::write(&bad_path, bad_spec.to_toml_string().unwrap()).expect("write faulty.toml");
 
-        let cli_out = common::poe2lab_cmd()
-            .args([
-                "--root",
-                paths.root.to_str().unwrap(),
-                "--json",
-                "check-tree",
-                bad_path.to_str().unwrap(),
-            ])
-            .output()
-            .expect("run check-tree on faulty.toml");
-        assert!(!cli_out.status.success());
-        let json: JsonValue =
-            serde_json::from_slice(&cli_out.stdout).expect("parse faulty check-tree JSON");
+        let json =
+            common::run_cli_json_failing(&paths.root, &["check-tree", bad_path.to_str().unwrap()]);
         assert_eq!(json["legal"], false);
         let codes: BTreeSet<&str> = json["violations"]
             .as_array()
@@ -1191,10 +964,6 @@ fn m3_1_planted_faults_rejected_with_specific_codes() {
         assert!(codes.contains("UNASSIGNED_ATTRIBUTE_NODE"));
     }
 }
-
-// ---------------------------------------------------------------------------
-// 4. Seeded Random Legal Tree Fuzz Test against Live `pob2_worker`
-// ---------------------------------------------------------------------------
 
 struct FuzzScenario {
     class: &'static str,
@@ -1233,18 +1002,14 @@ fn generate_random_legal_tree(
     let mut asc_paid_count = 0usize;
     let mut weapon_mastery_count = 0usize;
 
-    // 1. Grow ascendancy tree first so any ExtraPoints, C, AdditionalWeaponSet, Oracle 5571,
-    //    or Path Seeker AlternateClassStart are known before main-tree generation.
     if let Some(asc) = asc_info {
         let mut asc_alloc: BTreeSet<u32> = BTreeSet::new();
         asc_alloc.insert(asc.start_node_id);
 
-        // Apply any forced variant selections first (e.g. Path Seeker or Lessons in War).
         for &(nid, eff_id) in scenario.force_variants {
             spec.tree.variants.insert(nid, eff_id);
         }
 
-        // Allocate shortest paths to any forced ascendancy nodes (e.g. 50042, 5571, 16433).
         for &forced in scenario.force_asc_nodes {
             let path = shortest_asc_path(graph, &asc.id, forced)
                 .unwrap_or_else(|| panic!("no asc path to {forced} in {}", asc.id));
@@ -1271,7 +1036,6 @@ fn generate_random_legal_tree(
             }
         }
 
-        // Grow random connected ascendancy nodes up to `scenario.target_asc_paid`.
         let max_attempts = 40;
         for _ in 0..max_attempts {
             let mut frontier: Vec<u32> = Vec::new();
@@ -1290,7 +1054,6 @@ fn generate_random_legal_tree(
                     {
                         continue;
                     }
-                    // Respect unlockConstraint & variantRequirement gates.
                     if !node
                         .unlock_constraint_nodes
                         .iter()
@@ -1304,7 +1067,6 @@ fn generate_random_legal_tree(
                     {
                         continue;
                     }
-                    // Respect multiple-choice parent ≤1 option limit.
                     if node.is_multiple_choice_option
                         && let Some(parent_id) = node.multiple_choice_parent
                     {
@@ -1319,7 +1081,6 @@ fn generate_random_legal_tree(
                             continue;
                         }
                     }
-                    // Respect Master at Arms Weapon Mastery cap (≤3).
                     if node.is_free
                         && node.ascendancy_id.as_deref() == Some("Duelist1")
                         && node.name.starts_with("Weapon Mastery:")
@@ -1365,7 +1126,6 @@ fn generate_random_legal_tree(
         }
     }
 
-    // Infer grants earned from ascendancy before growing the main tree.
     let milestone = MilestoneContext::for_milestone(scenario.milestone).unwrap();
     let asc_grants = EngineTreeGrants::infer_from_tree(graph, &spec);
 
@@ -1383,7 +1143,6 @@ fn generate_random_legal_tree(
         .min(strict_main_cap)
         .min(total_cap.saturating_sub(max_ws_budget));
 
-    // 2. Grow connected main-tree Set 0 nodes from class start (+ any AlternateClassStart).
     let mut main_roots: Vec<u32> = vec![class_info.start_node_id];
     main_roots.extend(asc_grants.alternate_class_start_nodes.iter().copied());
     let mut set0_region: BTreeSet<u32> = main_roots.iter().copied().collect();
@@ -1437,7 +1196,6 @@ fn generate_random_legal_tree(
         set0_count += 1;
     }
 
-    // 3. Grow disjoint Weapon Set branches (WS1, WS2, and WS3 when AdditionalWeaponSet is active).
     let num_sets: u8 = if asc_grants.additional_weapon_set {
         3
     } else {
@@ -1465,7 +1223,6 @@ fn generate_random_legal_tree(
                     let Some(node) = graph.node(v) else {
                         continue;
                     };
-                    // Rule 2: no global nodes (keystones, jewel sockets, ascendancy, starts) in WS1..3.
                     if node.is_global_only() || node.is_unallocatable() || node.is_blighted {
                         continue;
                     }
@@ -1501,8 +1258,6 @@ fn generate_random_legal_tree(
         }
     }
 
-    // If balanced weapon sets requested, trim all active weapon sets to equal length so PoB2
-    // does not even emit the informational "You have N Weapon set K passives available" line.
     if scenario.balance_weapon_sets && max_ws_budget > 0 {
         let min_len = (0..(num_sets as usize))
             .map(|i| ws_lists[i].len())
@@ -1521,7 +1276,6 @@ fn generate_random_legal_tree(
     spec.tree.weapon_set_2.sort_unstable();
     spec.tree.weapon_set_3.sort_unstable();
 
-    // 4. Assign every allocated generic attribute node (Rule 7).
     assign_all_generic_attributes(graph, &mut spec);
     spec
 }
@@ -1532,7 +1286,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
     let mut rng = SplitMix64::new(0x00C0_FFEE_2026_1212);
 
     let scenarios: &[FuzzScenario] = &[
-        // Shadow / Assassin (endgame, balanced WS1/WS2)
         FuzzScenario {
             class: "Shadow",
             ascendancy: "Shadow1",
@@ -1545,7 +1298,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[],
             target_asc_paid: 8,
         },
-        // Shadow / Infiltrator (early-maps, balanced WS1/WS2)
         FuzzScenario {
             class: "Shadow",
             ascendancy: "Shadow2",
@@ -1558,7 +1310,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[],
             target_asc_paid: 6,
         },
-        // Duelist / Master at Arms with 3 weapon sets (Manifold Master 50042 + Lessons in War Redblade)
         FuzzScenario {
             class: "Duelist",
             ascendancy: "Duelist1",
@@ -1571,7 +1322,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[(635, 19007)],
             target_asc_paid: 8,
         },
-        // Duelist / Master at Arms with Traditions of Combat (multiple choice) + 3 sets + free Weapon Masteries
         FuzzScenario {
             class: "Duelist",
             ascendancy: "Duelist1",
@@ -1584,7 +1334,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[],
             target_asc_paid: 8,
         },
-        // Duelist / Knight (act6)
         FuzzScenario {
             class: "Duelist",
             ascendancy: "Duelist2",
@@ -1597,7 +1346,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[],
             target_asc_paid: 4,
         },
-        // Witch / Abyssal Lich (Witch3b overridePairs ascendancy)
         FuzzScenario {
             class: "Witch",
             ascendancy: "Witch3b",
@@ -1610,7 +1358,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[],
             target_asc_paid: 8,
         },
-        // Druid / Oracle with 5571 (The Unseen Path) unlocking Oracle-gated nodes
         FuzzScenario {
             class: "Druid",
             ascendancy: "Druid1",
@@ -1635,7 +1382,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[],
             target_asc_paid: 8,
         },
-        // Warrior / Smith of Kitava (free node 9988)
         FuzzScenario {
             class: "Warrior",
             ascendancy: "Warrior3",
@@ -1648,7 +1394,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[],
             target_asc_paid: 8,
         },
-        // Mercenary / Witchhunter (Weapon Master 8272: C = 100, H14 Set 0 + WS1/WS2 legal!)
         FuzzScenario {
             class: "Mercenary",
             ascendancy: "Mercenary2",
@@ -1661,7 +1406,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[],
             target_asc_paid: 8,
         },
-        // Act 1 low-level unascended Sorceress (Q = 4, asc_cap = 0)
         FuzzScenario {
             class: "Sorceress",
             ascendancy: "",
@@ -1674,7 +1418,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
             force_variants: &[],
             target_asc_paid: 0,
         },
-        // Unbalanced WS1/WS2 Monk (Acolyte of Chayula) — tests zero overspend warnings & zero drops
         FuzzScenario {
             class: "Monk",
             ascendancy: "Monk3",
@@ -1689,11 +1432,10 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
         },
     ];
 
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let mut total_tested = 0usize;
     for (s_idx, scenario) in scenarios.iter().enumerate() {
-        // Run 2 independent seeds per scenario (24 diverse randomized trees total).
         for trial in 0..2 {
             let spec = generate_random_legal_tree(graph, scenario, &mut rng);
             let milestone = MilestoneContext::for_milestone(scenario.milestone).unwrap();
@@ -1742,7 +1484,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
                 applied.variant_override_mismatches
             );
 
-            // Check zero point overspend warnings (and strictly zero warnings on balanced trees).
             let overspend_warnings: Vec<&String> = applied
                 .warnings
                 .iter()
@@ -1765,8 +1506,6 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
                 );
             }
 
-            // Cross-check statically inferred ExtraPoints and PassivePointsToWeaponSetPoints
-            // against live PoB2 mainOutput on every generated tree!
             let eval = sup.eval(None, None).expect("eval loaded fuzz tree");
             let pob_extra = eval.get_f64("ExtraPoints").unwrap_or(0.0).round() as u32;
             let pob_conv = eval
@@ -1794,16 +1533,12 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
 
     assert_eq!(total_tested, scenarios.len() * 2);
 
-    // Extra verification: Pathfinder with Path Seeker (16433 = 12795 Path of the Sorceress)
-    // allocating a branch connected ONLY to Sorceress start (54447) — proves AlternateClassStart
-    // passes both `validate_tree` and live `pob2_worker` with 0 dropped nodes and E = 4 (+ any small point nodes).
     {
         let milestone = MilestoneContext::for_milestone("endgame").unwrap();
         let mut pf = empty_spec("Ranger", "Ranger3", 92, "endgame");
         let asc_path = shortest_asc_path(graph, "Ranger3", 16433).expect("asc path to 16433");
         pf.tree.nodes.extend(asc_path);
         pf.tree.nodes.push(12795);
-        // Add 3 nodes starting directly from Sorceress start 54447 (NOT connected to Ranger start 50459!).
         let sorc_start = graph.class("Sorceress").unwrap().start_node_id;
         let mut cur = sorc_start;
         let mut seen = BTreeSet::from([sorc_start]);
@@ -1857,22 +1592,10 @@ fn m3_1_seeded_random_legal_trees_load_cleanly_in_pob2_worker() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 5. Audit F4 Regression Tests (H12, H13, H14, M10, L2, L3) + Live PoB2 Cross-Checks
-// ---------------------------------------------------------------------------
-
 fn make_item(key: &str, slot: Option<&str>, raw: &str, variant: Option<u32>) -> ItemSpec {
-    ItemSpec {
-        key: key.to_string(),
-        slot: slot.map(ToString::to_string),
-        raw: raw.to_string(),
-        active: false,
-        note: None,
-        variant,
-        variant_alts: Vec::new(),
-        build_enabler: false,
-        mod_ranges: Default::default(),
-    }
+    let mut item = common::make_item(key, slot, raw);
+    item.variant = variant;
+    item
 }
 
 const RARE_RUBY_RAW: &str = "\
@@ -1957,11 +1680,8 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
     let graph = common::shared_graph();
     let endgame = MilestoneContext::for_milestone("endgame").unwrap();
 
-    // 1. Default strict_ws_pool must be false.
     assert!(!EngineTreeGrants::default().strict_ws_pool);
 
-    // 2. Lv92 Witchhunter (Mercenary2) with Weapon Master (8272, C=100) allocating Set-0
-    //    main-tree nodes including a Keystone AND a Jewel Socket + WS1/WS2 branches.
     let merc_start = graph.class("Mercenary").unwrap().start_node_id;
     let asc_path = shortest_asc_path(graph, "Mercenary2", 8272).expect("asc path to 8272");
     let (ks_id, ks_path) = graph
@@ -1990,7 +1710,6 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
     set0_set.extend(sock_path);
     wh.tree.nodes = set0_set.iter().copied().collect();
 
-    // Grow 10 balanced WS1 and 10 WS2 nodes off Set 0.
     let mut all_alloc = set0_set.clone();
     all_alloc.insert(merc_start);
     let mut ws1_region = all_alloc.clone();
@@ -2048,7 +1767,6 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
         "converted C=100 must never be subtracted from strict_main_set0_cap"
     );
 
-    // Even under opt-in strict_ws_pool=true, Set-0 cap stays level-1+E (91), NOT 0!
     let grants_strict = EngineTreeGrants::infer_from_tree_with_strict(graph, &wh, true);
     let rep_strict = validate_tree(graph, &wh, &endgame, &grants_strict);
     assert!(
@@ -2063,55 +1781,20 @@ fn f4_h14_strict_ws_pool_default_false_witchhunter_weapon_master_and_cli_flags()
     let lv80_path = tmp.path().join("shadow_lv80.toml");
     fs::write(&lv80_path, lv80_shadow.to_toml_string().unwrap()).expect("write lv80 spec");
 
-    let out_default = common::poe2lab_cmd()
-        .args([
-            "--root",
-            paths.root.to_str().unwrap(),
-            "--json",
-            "check-tree",
-            lv80_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run default check-tree");
-    assert!(
-        out_default.status.success(),
-        "default check-tree should accept m=86 at lv80 (strict_ws_pool=false); stdout={} stderr={}",
-        String::from_utf8_lossy(&out_default.stdout),
-        String::from_utf8_lossy(&out_default.stderr)
-    );
-    let json_def: JsonValue = serde_json::from_slice(&out_default.stdout).unwrap();
+    let lv80_str = lv80_path.to_str().unwrap();
+    let json_def = common::run_cli_json(&paths.root, &["check-tree", lv80_str]);
     assert_eq!(json_def["legal"], true);
     assert_eq!(json_def["budget"]["strict_ws_pool"], false);
 
-    let out_no_strict = common::poe2lab_cmd()
-        .args([
-            "--root",
-            paths.root.to_str().unwrap(),
-            "--json",
-            "check-tree",
-            lv80_path.to_str().unwrap(),
-            "--no-strict-ws-pool",
-        ])
-        .output()
-        .expect("run check-tree --no-strict-ws-pool");
-    assert!(out_no_strict.status.success());
-    let json_no_strict: JsonValue = serde_json::from_slice(&out_no_strict.stdout).unwrap();
+    let json_no_strict = common::run_cli_json(
+        &paths.root,
+        &["check-tree", lv80_str, "--no-strict-ws-pool"],
+    );
     assert_eq!(json_no_strict["legal"], true);
     assert_eq!(json_no_strict["budget"]["strict_ws_pool"], false);
 
-    let out_strict = common::poe2lab_cmd()
-        .args([
-            "--root",
-            paths.root.to_str().unwrap(),
-            "--json",
-            "check-tree",
-            lv80_path.to_str().unwrap(),
-            "--strict-ws-pool",
-        ])
-        .output()
-        .expect("run check-tree --strict-ws-pool");
-    assert!(!out_strict.status.success());
-    let json_strict: JsonValue = serde_json::from_slice(&out_strict.stdout).unwrap();
+    let json_strict =
+        common::run_cli_json_failing(&paths.root, &["check-tree", lv80_str, "--strict-ws-pool"]);
     assert_eq!(json_strict["legal"], false);
     assert_eq!(json_strict["budget"]["strict_ws_pool"], true);
     let codes: Vec<&str> = json_strict["violations"]
@@ -2191,20 +1874,7 @@ local dkjson = require("dkjson")
 print(dkjson.encode(out))
 "#;
 
-    let lua_cpath = format!("{}/?.so;;", paths.luautf8_lib_dir().display());
-    let out = Command::new(paths.luajit_bin())
-        .arg("-e")
-        .arg(lua_probe)
-        .current_dir(paths.pob2_src_dir())
-        .env(
-            "LUA_PATH",
-            "../runtime/lua/?.lua;../runtime/lua/?/init.lua;;",
-        )
-        .env("LUA_CPATH", lua_cpath)
-        .env_remove("REGENERATE_MOD_CACHE")
-        .env_remove("CI")
-        .output()
-        .expect("run LuaJIT radius parity probe");
+    let out = common::run_luajit_probe(&paths, lua_probe, &[]);
     assert!(
         out.status.success(),
         "LuaJIT radius probe failed: {}",
@@ -2256,18 +1926,17 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
     let graph = common::shared_graph();
     let endgame = MilestoneContext::for_milestone("endgame").unwrap();
 
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let shadow_start = graph.class("Shadow").unwrap().start_node_id;
     let warrior_start = graph.start_node_for_class_name("Warrior").unwrap();
     let path_to_32671 =
         shortest_main_path(graph, shadow_start, 32671, false).expect("Shadow path to socket 32671");
 
-    // --- 1. Split Personality (Warrior) in connected socket 32671 unlocks Warrior start neighbor 3936 ---
     {
         let mut sp = empty_spec("Shadow", "Shadow2", 92, "endgame");
         sp.tree.nodes = path_to_32671.clone();
-        sp.tree.nodes.push(3936); // Warrior start neighbor (not connected to Shadow!)
+        sp.tree.nodes.push(3936);
         sp.tree.jewels.insert(32671, "split-p".to_string());
         sp.items.push(make_item(
             "split-p",
@@ -2295,7 +1964,6 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
             .expect("load Split Personality XML in live PoB2");
         assert!(loaded.applied_state.dropped_passives.is_empty());
 
-        // Also test variant via XML `item.variant = Some(6)` without `Selected Variant:` line.
         let mut sp_attr_var = sp.clone();
         sp_attr_var.items[0].raw = SPLIT_PERSONALITY_WARRIOR_RAW
             .lines()
@@ -2311,10 +1979,9 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
         );
         assert!(validate_tree(graph, &sp_attr_var, &endgame, &grants_attr).legal);
 
-        // Negative: Split Personality in a disconnected socket must NOT unlock Warrior start 47175.
         let mut sp_disconn = empty_spec("Shadow", "Shadow2", 92, "endgame");
-        sp_disconn.tree.nodes.push(32671); // disconnected jewel socket!
-        sp_disconn.tree.nodes.push(3936); // Warrior start neighbor
+        sp_disconn.tree.nodes.push(32671);
+        sp_disconn.tree.nodes.push(3936);
         sp_disconn.tree.jewels.insert(32671, "split-p".to_string());
         sp_disconn.items.push(make_item(
             "split-p",
@@ -2333,7 +2000,6 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
         assert!(!rep_disconn.legal);
         assert!(rep_disconn.has_code(ViolationCode::DisconnectedNode));
 
-        // Negative: allocating a Sorceress-start neighbor with Warrior Split Personality must fail.
         let sorc_start = graph.class("Sorceress").unwrap().start_node_id;
         let sorc_nbr = graph
             .neighbors(sorc_start)
@@ -2356,7 +2022,6 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
         assert!(rep_wrong.has_code(ViolationCode::DisconnectedNode));
     }
 
-    // --- 2. Oracle Entwined Realities (32905) + Blood Magic (51749) -> Flamekeeper (52669) & Tawhoa's Overgrowth (23557) ---
     {
         let druid_start = graph.class("Druid").unwrap().start_node_id;
         let bm_path = shortest_main_path(graph, druid_start, 51749, false)
@@ -2367,8 +2032,8 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
         let mut oracle = empty_spec("Druid", "Druid1", 92, "endgame");
         oracle.tree.nodes.extend(er_path.iter().copied());
         oracle.tree.nodes.extend(bm_path.iter().copied());
-        oracle.tree.nodes.push(52669); // Flamekeeper (in Medium radius of Blood Magic)
-        oracle.tree.weapon_set_1.push(23557); // Tawhoa's Overgrowth (Medium-only, allocated in WS1!)
+        oracle.tree.nodes.push(52669);
+        oracle.tree.weapon_set_1.push(23557);
         assign_all_generic_attributes(graph, &mut oracle);
 
         let grants = EngineTreeGrants::infer_from_tree(graph, &oracle);
@@ -2386,7 +2051,6 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
             .expect("load Oracle Entwined Realities XML in live PoB2");
         assert!(loaded.applied_state.dropped_passives.is_empty());
 
-        // Negative 2a: Without Blood Magic allocated, Entwined Realities must NOT unlock 52669.
         let mut oracle_no_bm = empty_spec("Druid", "Druid1", 92, "endgame");
         oracle_no_bm.tree.nodes.extend(er_path);
         oracle_no_bm.tree.nodes.push(52669);
@@ -2399,7 +2063,6 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
         assert!(!rep_no_bm.legal);
         assert!(rep_no_bm.has_code(ViolationCode::DisconnectedNode));
 
-        // Negative 2b: Cannot path out of a radius-allocated node to a node outside Medium radius.
         let bm_medium: BTreeSet<u32> = graph
             .nodes_in_keystone_radius(51749, 2)
             .into_iter()
@@ -2464,11 +2127,10 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
         );
     }
 
-    // --- 3. From Nothing (Blood Magic, Small radius) ---
     {
         let mut fn_spec = empty_spec("Shadow", "Shadow2", 92, "endgame");
         fn_spec.tree.nodes = path_to_32671.clone();
-        fn_spec.tree.nodes.push(52669); // Flamekeeper is in Small radius of Blood Magic (Blood Magic unallocated!)
+        fn_spec.tree.nodes.push(52669);
         fn_spec.tree.jewels.insert(32671, "fn-bm".to_string());
         fn_spec
             .items
@@ -2489,7 +2151,6 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
             .expect("load From Nothing XML in live PoB2");
         assert!(loaded.applied_state.dropped_passives.is_empty());
 
-        // Negative: 23557 (Tawhoa's Overgrowth) is in Medium radius of Blood Magic, NOT Small!
         let mut fn_too_far = fn_spec.clone();
         fn_too_far.tree.nodes.push(23557);
         assign_all_generic_attributes(graph, &mut fn_too_far);
@@ -2510,11 +2171,10 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
         );
     }
 
-    // --- 4. Controlled Metamorphosis (Medium Ring) in socket 32671 ---
     {
         let mut cm_spec = empty_spec("Shadow", "Shadow2", 92, "endgame");
         cm_spec.tree.nodes = path_to_32671.clone();
-        cm_spec.tree.nodes.push(48658); // Shattering (in Medium Ring of socket 32671)
+        cm_spec.tree.nodes.push(48658);
         cm_spec.tree.jewels.insert(32671, "cm-med".to_string());
         cm_spec.items.push(make_item(
             "cm-med",
@@ -2539,7 +2199,6 @@ fn f4_h12_split_personality_and_radius_allocation_live_pob2_crosscheck() {
             .expect("load Controlled Metamorphosis XML in live PoB2");
         assert!(loaded.applied_state.dropped_passives.is_empty());
 
-        // Negative: neighbor 27095 (Freeze Buildup) is outside Medium Ring -> DISCONNECTED_NODE.
         let mut cm_out = cm_spec.clone();
         cm_out.tree.nodes.push(27095);
         assign_all_generic_attributes(graph, &mut cm_out);
@@ -2566,11 +2225,10 @@ fn f4_h13_ws_aware_unlock_constraint_sinister_sockets_and_item_key_live_pob2() {
     let graph = common::shared_graph();
     let endgame = MilestoneContext::for_milestone("endgame").unwrap();
 
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let shadow_start = graph.class("Shadow").unwrap().start_node_id;
 
-    // --- 1. WS-aware Rule 6 unlockConstraint: The Hollowkeeper (42078, requires 59657 & 49356) ---
     {
         let path_59657 =
             shortest_main_path(graph, shadow_start, 59657, false).expect("path to 59657");
@@ -2582,7 +2240,6 @@ fn f4_h13_ws_aware_unlock_constraint_sinister_sockets_and_item_key_live_pob2() {
         base_set0.remove(&49356);
         base_set0.remove(&42078);
 
-        // 1a. Illegal: 42078 in WS0 while required prereq 49356 is ONLY in WS1!
         let mut hk_ws0_bad = empty_spec("Shadow", "Shadow2", 92, "endgame");
         hk_ws0_bad.tree.nodes = base_set0.iter().copied().collect();
         hk_ws0_bad.tree.nodes.push(42078);
@@ -2603,7 +2260,6 @@ fn f4_h13_ws_aware_unlock_constraint_sinister_sockets_and_item_key_live_pob2() {
             rep_bad0.violations
         );
 
-        // 1b. Illegal: 42078 in WS2 while required prereq 49356 is ONLY in WS1!
         let mut hk_ws2_bad = empty_spec("Shadow", "Shadow2", 92, "endgame");
         hk_ws2_bad.tree.nodes = base_set0.iter().copied().collect();
         hk_ws2_bad.tree.weapon_set_1.push(49356);
@@ -2624,7 +2280,6 @@ fn f4_h13_ws_aware_unlock_constraint_sinister_sockets_and_item_key_live_pob2() {
             rep_bad2.violations
         );
 
-        // 1c. Legal: 59657 in WS0, BOTH 49356 and 42078 in WS1 -> legal & loads cleanly in PoB2!
         let mut hk_ws1_ok = empty_spec("Shadow", "Shadow2", 92, "endgame");
         hk_ws1_ok.tree.nodes = base_set0.iter().copied().collect();
         hk_ws1_ok.tree.weapon_set_1.extend([49356, 42078]);
@@ -2647,11 +2302,9 @@ fn f4_h13_ws_aware_unlock_constraint_sinister_sockets_and_item_key_live_pob2() {
         assert!(loaded.applied_state.dropped_passives.is_empty());
     }
 
-    // --- 2. Rule 8 isBlighted Sinister Jewel Sockets (Voices & Zarokh's Gift) + item_key check ---
     let path_to_32671 =
         shortest_main_path(graph, shadow_start, 32671, false).expect("Shadow path to 32671");
 
-    // 2a. Illegal: socketing jewels into ungranted Sinister sockets (3367, 11184, 39087) with no Voices/Zarokh's Gift.
     {
         let mut ungranted = empty_spec("Shadow", "Shadow2", 92, "endgame");
         ungranted.tree.nodes = path_to_32671.clone();
@@ -2681,7 +2334,6 @@ fn f4_h13_ws_aware_unlock_constraint_sinister_sockets_and_item_key_live_pob2() {
         }
     }
 
-    // 2b. Legal: Voices (Selected Variant: 1 = 2 Sinister Sockets -> 62152, 26178) + rare jewels!
     {
         let mut voices_ok = empty_spec("Shadow", "Shadow2", 92, "endgame");
         voices_ok.tree.nodes = path_to_32671.clone();
@@ -2714,7 +2366,6 @@ fn f4_h13_ws_aware_unlock_constraint_sinister_sockets_and_item_key_live_pob2() {
         let loaded = sup.load_xml(&xml).expect("load Voices XML in live PoB2");
         assert!(loaded.applied_state.dropped_passives.is_empty());
 
-        // 2c. Illegal: socketing 3rd Sinister socket (23960) when Voices only grants 2!
         let mut voices_3rd = voices_ok.clone();
         voices_3rd.tree.jewels.insert(23960, "sin-3".to_string());
         voices_3rd
@@ -2735,7 +2386,6 @@ fn f4_h13_ws_aware_unlock_constraint_sinister_sockets_and_item_key_live_pob2() {
             rep_3rd.violations
         );
 
-        // 2d. Illegal: socketing a UNIQUE jewel inside granted Sinister socket 62152.
         let mut voices_unique_sin = voices_ok.clone();
         voices_unique_sin.items[1].raw = SPLIT_PERSONALITY_WARRIOR_RAW.to_string();
         let rep_uniq = validate_tree(
@@ -2754,7 +2404,6 @@ fn f4_h13_ws_aware_unlock_constraint_sinister_sockets_and_item_key_live_pob2() {
         );
     }
 
-    // 2e. Legal: Equipped Amulet with `{enchant}Allocates Zarokh's Gift` grants 11184 (live PoB2 cross-check).
     {
         let mut zg = empty_spec("Shadow", "Shadow2", 92, "endgame");
         zg.tree.nodes.push(10364);
@@ -2787,7 +2436,6 @@ fn f4_h13_ws_aware_unlock_constraint_sinister_sockets_and_item_key_live_pob2() {
         assert!(loaded.applied_state.dropped_passives.is_empty());
     }
 
-    // 2f. Illegal: tree.jewels referencing an item_key absent from spec.items.
     {
         let mut missing_key = empty_spec("Shadow", "Shadow2", 92, "endgame");
         missing_key.tree.nodes = path_to_32671;
@@ -2821,11 +2469,9 @@ fn f4_l2_m10_l3_overridden_violation_names_tightened_grants_and_custom_milestone
     let graph = common::shared_graph();
     let endgame = MilestoneContext::for_milestone("endgame").unwrap();
 
-    // --- 1. L2: Violation messages resolve class & ascendancy overridePairs names ---
     {
-        // Duelist class override: 56910 base="Battle-hardened" -> override="Untouchable".
         let mut duelist = empty_spec("Duelist", "Duelist1", 92, "endgame");
-        duelist.tree.attributes.str.push(56910); // InvalidAttributeChoice on non-attribute notable
+        duelist.tree.attributes.str.push(56910);
         let rep = validate_tree(graph, &duelist, &endgame, &EngineTreeGrants::default());
         let v = rep
             .violations
@@ -2845,9 +2491,8 @@ fn f4_l2_m10_l3_overridden_violation_names_tightened_grants_and_custom_milestone
             v.message
         );
 
-        // Witch3b (Abyssal Lich) ascendancy override: 23352 base="Rupture the Soul" -> "Rupture the Flesh".
         let mut abyssal = empty_spec("Witch", "Witch3b", 92, "endgame");
-        abyssal.tree.weapon_set_1.push(23352); // GlobalNodeInWeaponSet
+        abyssal.tree.weapon_set_1.push(23352);
         let rep_ab = validate_tree(graph, &abyssal, &endgame, &EngineTreeGrants::default());
         let v_ab = rep_ab
             .violations
@@ -2866,9 +2511,7 @@ fn f4_l2_m10_l3_overridden_violation_names_tightened_grants_and_custom_milestone
         );
     }
 
-    // --- 2. L2: Tightened grant inference ignores illegal WS and unmet unlockConstraint nodes ---
     {
-        // Manifold Master (50042) illegally placed in WS1 must NOT grant AdditionalWeaponSet or C=6.
         let mut bad_ws_asc = empty_spec("Duelist", "Duelist1", 92, "endgame");
         bad_ws_asc.tree.nodes.push(34463);
         bad_ws_asc.tree.weapon_set_1.push(50042);
@@ -2876,12 +2519,10 @@ fn f4_l2_m10_l3_overridden_violation_names_tightened_grants_and_custom_milestone
         assert!(!grants_bad_asc.additional_weapon_set);
         assert_eq!(grants_bad_asc.passive_points_to_weapon_set_points, 0);
 
-        // Split Personality in a socket placed behind a WS1 node (violating WS0 pathing) must NOT unlock Warrior start.
         let shadow_start = graph.class("Shadow").unwrap().start_node_id;
         let path_to_32671 =
             shortest_main_path(graph, shadow_start, 32671, false).expect("Shadow path to 32671");
         let mut bad_ws_sp = empty_spec("Shadow", "Shadow2", 92, "endgame");
-        // Put the first hop in WS1 and the rest (including socket 32671) in Set 0 -> illegal WS0 path!
         bad_ws_sp.tree.weapon_set_1.push(path_to_32671[0]);
         bad_ws_sp.tree.nodes.extend(&path_to_32671[1..]);
         bad_ws_sp.tree.jewels.insert(32671, "sp".to_string());

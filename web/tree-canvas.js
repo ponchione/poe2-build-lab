@@ -1,8 +1,9 @@
 import {
   buildEffectiveTreePayload, buildEvalPreviewRequest,
   computeTreeBounds, escapeHtml, fitBoundsCamera,
-  resolveRovingIndex, screenToWorld, zoomCameraAtPoint,
+  screenToWorld, zoomCameraAtPoint,
 } from './core.js';
+import { bindRovingFocus } from './live_state.js';
 import { MILESTONE_LABELS } from './milestones.js';
 
 import {
@@ -58,18 +59,9 @@ export function mountSkillTreeCanvas(container, {
     const toolbarItems = Array.from(toolbarEl.querySelectorAll('button'));
     toolbarItems.forEach((b, i) => { b.tabIndex = i === 0 ? 0 : -1; });
     toolbarEl.addEventListener('focusin', (e) => {
-      if (!toolbarItems.includes(e.target)) return;
-      toolbarItems.forEach((b) => { b.tabIndex = b === e.target ? 0 : -1; });
+      if (toolbarItems.includes(e.target)) toolbarItems.forEach((b) => { b.tabIndex = b === e.target ? 0 : -1; });
     });
-    toolbarEl.addEventListener('keydown', (e) => {
-      const idx = toolbarItems.indexOf(document.activeElement);
-      if (idx < 0) return;
-      const rtl = getComputedStyle(toolbarEl).direction === 'rtl';
-      const next = resolveRovingIndex(idx, toolbarItems.length, e.key, { rtl, wrap: true });
-      if (next < 0) return;
-      e.preventDefault();
-      toolbarItems[next].focus();
-    });
+    bindRovingFocus(toolbarEl, () => toolbarItems);
   }
 
   const state = {
@@ -758,19 +750,23 @@ export function mountSkillTreeCanvas(container, {
     togglePreviewMode();
   });
 
+  function normalizeProgOverlay(overlay = {}) {
+    return {
+      stepByNodeId: overlay.stepByNodeId || null,
+      steps: overlay.steps || null,
+      scrubStepIndex: overlay.scrubStepIndex ?? null,
+      showBadges: Boolean(overlay.showBadges),
+      targetNodeId: overlay.targetNodeId ?? null,
+    };
+  }
+
   return {
     setData({ geometry, overview, preserveCamera = false, progOverlay = null } = {}) {
       const nextGeom = geometry || null;
       const geomChanged = nextGeom !== state.geometry;
       state.geometry = nextGeom;
       state.overview = overview || null;
-      if (progOverlay) {
-        state.progOverlay = {
-          stepByNodeId: progOverlay.stepByNodeId || null, steps: progOverlay.steps || null,
-          scrubStepIndex: progOverlay.scrubStepIndex ?? null, showBadges: Boolean(progOverlay.showBadges),
-          targetNodeId: progOverlay.targetNodeId ?? null,
-        };
-      }
+      if (progOverlay) state.progOverlay = normalizeProgOverlay(progOverlay);
       if (geomChanged) {
         state.prepared = prepareTreeGeometry(nextGeom);
         state.nodeById = state.prepared ? state.prepared.nodeById : new Map();
@@ -813,11 +809,7 @@ export function mountSkillTreeCanvas(container, {
     },
 
     setProgressionOverlay(overlay = {}) {
-      state.progOverlay = {
-        stepByNodeId: overlay.stepByNodeId || null, steps: overlay.steps || null,
-        scrubStepIndex: overlay.scrubStepIndex ?? null, showBadges: Boolean(overlay.showBadges),
-        targetNodeId: overlay.targetNodeId ?? null,
-      };
+      state.progOverlay = normalizeProgOverlay(overlay);
       markAllocDirty();
       renderSplitPill();
       scheduleDraw();

@@ -27,31 +27,27 @@ pub struct AuditFinding {
 }
 
 impl AuditFinding {
+    fn new(
+        pass: u8,
+        severity: FindingSeverity,
+        code: impl Into<String>,
+        msg: impl Into<String>,
+    ) -> Self {
+        Self {
+            pass,
+            severity,
+            code: code.into(),
+            message: msg.into(),
+        }
+    }
     pub fn error(pass: u8, code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            pass,
-            severity: FindingSeverity::Error,
-            code: code.into(),
-            message: message.into(),
-        }
+        Self::new(pass, FindingSeverity::Error, code, message)
     }
-
     pub fn warning(pass: u8, code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            pass,
-            severity: FindingSeverity::Warning,
-            code: code.into(),
-            message: message.into(),
-        }
+        Self::new(pass, FindingSeverity::Warning, code, message)
     }
-
     pub fn info(pass: u8, code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            pass,
-            severity: FindingSeverity::Info,
-            code: code.into(),
-            message: message.into(),
-        }
+        Self::new(pass, FindingSeverity::Info, code, message)
     }
 }
 
@@ -84,24 +80,22 @@ impl EvalMetricsSummary {
     ) -> std::result::Result<Self, OutputKeyError> {
         let effective_channel_dps =
             detect_staged_channel_dps_from_eval(eval).map(|diag| diag.effective_channel_dps);
-        let mut full_dps = keys.require_f64(eval, "FullDPS")?;
-        let mut combined_dps = keys.require_f64(eval, "CombinedDPS")?;
-        let mut total_dps = keys.optional_f64(eval, "TotalDPS")?.unwrap_or(0.0);
-        let mut total_dot_dps = keys.optional_f64(eval, "TotalDotDPS")?.unwrap_or(0.0);
+        let req = |k| keys.require_f64(eval, k);
+        let opt = |k| keys.optional_f64(eval, k).map(|v| v.unwrap_or(0.0));
+        let (mut full_dps, mut combined_dps, mut total_dps, mut total_dot_dps) = (
+            req("FullDPS")?,
+            req("CombinedDPS")?,
+            opt("TotalDPS")?,
+            opt("TotalDotDPS")?,
+        );
         if full_dps <= 1e-9
             && combined_dps <= 1e-9
             && total_dps <= 1e-9
             && let Some(mo) = eval.minion_outputs.as_ref()
         {
-            let m_comb = mo
-                .get("CombinedDPS")
-                .and_then(|s| s.as_f64())
-                .unwrap_or(0.0);
-            let m_tot = mo.get("TotalDPS").and_then(|s| s.as_f64()).unwrap_or(0.0);
-            let m_dot = mo
-                .get("TotalDotDPS")
-                .and_then(|s| s.as_f64())
-                .unwrap_or(0.0);
+            let mget = |k| mo.get(k).and_then(|s| s.as_f64()).unwrap_or(0.0);
+            let (m_comb, m_tot, m_dot) =
+                (mget("CombinedDPS"), mget("TotalDPS"), mget("TotalDotDPS"));
             if m_comb > 0.0 || m_tot > 0.0 {
                 combined_dps = m_comb.max(m_tot);
                 total_dps = m_tot.max(m_comb);
@@ -115,16 +109,16 @@ impl EvalMetricsSummary {
             total_dps,
             total_dot_dps,
             effective_channel_dps,
-            total_ehp: keys.require_f64(eval, "TotalEHP")?,
-            life: keys.require_f64(eval, "Life")?,
-            energy_shield: keys.require_f64(eval, "EnergyShield")?,
-            phys_max_hit: keys.require_f64(eval, "PhysicalMaximumHitTaken")?,
-            fire_max_hit: keys.require_f64(eval, "FireMaximumHitTaken")?,
-            cold_max_hit: keys.require_f64(eval, "ColdMaximumHitTaken")?,
-            lightning_max_hit: keys.require_f64(eval, "LightningMaximumHitTaken")?,
-            chaos_max_hit: keys.require_f64(eval, "ChaosMaximumHitTaken")?,
-            spirit_unreserved: keys.require_f64(eval, "SpiritUnreserved")?,
-            mana_unreserved: keys.require_f64(eval, "ManaUnreserved")?,
+            total_ehp: req("TotalEHP")?,
+            life: req("Life")?,
+            energy_shield: req("EnergyShield")?,
+            phys_max_hit: req("PhysicalMaximumHitTaken")?,
+            fire_max_hit: req("FireMaximumHitTaken")?,
+            cold_max_hit: req("ColdMaximumHitTaken")?,
+            lightning_max_hit: req("LightningMaximumHitTaken")?,
+            chaos_max_hit: req("ChaosMaximumHitTaken")?,
+            spirit_unreserved: req("SpiritUnreserved")?,
+            mana_unreserved: req("ManaUnreserved")?,
         })
     }
 }
@@ -166,38 +160,18 @@ pub fn detect_staged_channel_dps_inflation(
     total_dps: Option<f64>,
     full_dps: Option<f64>,
 ) -> Option<StagedChannelDpsDiagnostic> {
-    let channel_time = channel_time?;
-    let speed = speed?;
-    let average_damage = average_damage?;
-    if !channel_time.is_finite()
-        || !speed.is_finite()
-        || !average_damage.is_finite()
-        || channel_time <= 0.0
-        || speed <= 0.0
-        || average_damage <= 0.0
+    let pos = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0);
+    let (channel_time, speed, average_damage) =
+        (pos(channel_time)?, pos(speed)?, pos(average_damage)?);
+    let effective_channel_dps = average_damage / channel_time;
+    if channel_time <= 1.5 / speed
+        || !effective_channel_dps.is_finite()
+        || effective_channel_dps <= 0.0
     {
         return None;
     }
-
-    let stage_time = 1.0 / speed;
-    if channel_time <= stage_time * 1.5 {
-        return None;
-    }
-
-    let effective_channel_dps = average_damage / channel_time;
-    if !effective_channel_dps.is_finite() || effective_channel_dps <= 0.0 {
-        return None;
-    }
-
-    let raw_total = total_dps.filter(|v| v.is_finite() && *v > 0.0);
-    let raw_full = full_dps.filter(|v| v.is_finite() && *v > 0.0);
-    let raw_reported_dps = raw_total.or(raw_full)?;
-
-    if raw_reported_dps <= effective_channel_dps * 1.5 {
-        return None;
-    }
-
-    Some(StagedChannelDpsDiagnostic {
+    let raw_reported_dps = pos(total_dps).or_else(|| pos(full_dps))?;
+    (raw_reported_dps > effective_channel_dps * 1.5).then_some(StagedChannelDpsDiagnostic {
         channel_time,
         stage_speed: speed,
         average_damage,
@@ -229,21 +203,13 @@ pub(crate) fn strip_canonical_entity_prefix<'a>(kind: &str, raw_id: &'a str) -> 
     let Some((prefix, rest)) = trimmed.split_once(':') else {
         return trimmed;
     };
-    let kind_norm = kind.trim().to_ascii_lowercase();
-    let prefix_norm = prefix.trim().to_ascii_lowercase();
-
-    let allowed_prefixes: &[&str] = match kind_norm.as_str() {
-        "passive" | "node" | "keystone" | "notable" | "ascendancy" => {
-            &["passive", "node", "keystone", "notable", "ascendancy"]
-        }
-        "gem" | "support" | "skill" => &["gem", "support", "skill"],
-        "item" | "unique" | "flask" | "charm" | "jewel" => {
-            &["item", "unique", "flask", "charm", "jewel"]
-        }
-        _ => &[],
+    let family = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+        "passive" | "node" | "keystone" | "notable" | "ascendancy" => Some(0u8),
+        "gem" | "support" | "skill" => Some(1),
+        "item" | "unique" | "flask" | "charm" | "jewel" => Some(2),
+        _ => None,
     };
-
-    if allowed_prefixes.iter().any(|p| *p == prefix_norm) {
+    if family(kind).is_some() && family(kind) == family(prefix) {
         rest.trim()
     } else {
         trimmed
@@ -265,41 +231,38 @@ pub(crate) fn is_chaos_inoculation(
 
 /// Extract `(rarity, title, base_name)` from PoB2 raw item text.
 pub fn parse_raw_item_header(raw: &str) -> (String, Option<String>, Option<String>) {
-    let mut lines = raw
+    const STOP: &[&str] = &[
+        "Quality:",
+        "LevelReq:",
+        "Implicits:",
+        "Sockets:",
+        "Item Level:",
+        "Unique ID:",
+    ];
+    let mut rarity = String::new();
+    let mut names = Vec::with_capacity(2);
+    for line in raw
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("Item Class:"));
-    let mut rarity = String::new();
-    let mut name_lines: Vec<String> = Vec::new();
-    for line in &mut lines {
+        .filter(|l| !l.is_empty() && !l.starts_with("Item Class:"))
+    {
         if let Some(rest) = line.strip_prefix("Rarity:") {
             rarity = rest.trim().to_ascii_uppercase();
             continue;
         }
-        if line == "--------"
-            || line.starts_with("Quality:")
-            || line.starts_with("LevelReq:")
-            || line.starts_with("Implicits:")
-            || line.starts_with("Sockets:")
-            || line.starts_with("Item Level:")
-            || line.starts_with("Unique ID:")
-        {
+        if line == "--------" || STOP.iter().any(|p| line.starts_with(p)) {
             break;
         }
-        name_lines.push(line.to_string());
-        if name_lines.len() >= 2 {
+        names.push(line.to_string());
+        if names.len() >= 2 {
             break;
         }
     }
-
-    match name_lines.len() {
-        0 => (rarity, None, None),
-        1 => (rarity, None, Some(name_lines[0].clone())),
-        _ => (
-            rarity,
-            Some(name_lines[0].clone()),
-            Some(name_lines[1].clone()),
-        ),
+    let mut it = names.into_iter();
+    match (it.next(), it.next()) {
+        (None, _) => (rarity, None, None),
+        (Some(b), None) => (rarity, None, Some(b)),
+        (Some(t), Some(b)) => (rarity, Some(t), Some(b)),
     }
 }
 
@@ -393,48 +356,77 @@ pub(crate) fn item_matches_target(item: &ItemSpec, target: &str) -> bool {
 pub(crate) fn resolve_gem_or_skill_candidate_ids(
     db: &IndexDb,
     target: &str,
-    include_skills: bool,
 ) -> Result<BTreeSet<String>> {
-    let mut ids: BTreeSet<String> = BTreeSet::new();
-    ids.insert(target.to_string());
-    let sql = if include_skills {
-        "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND name = ?1 COLLATE NOCASE"
-    } else {
-        "SELECT id FROM entities WHERE kind IN ('gem', 'support') AND name = ?1 COLLATE NOCASE"
-    };
-    let mut stmt = db.connection().prepare_cached(sql)?;
-    let rows = stmt.query_map([target], |r| r.get::<_, String>(0))?;
-    for row in rows {
+    let mut ids = BTreeSet::from([target.to_string()]);
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT id FROM entities WHERE kind IN ('gem', 'support', 'skill') AND name = ?1 COLLATE NOCASE",
+    )?;
+    for row in stmt.query_map([target], |r| r.get::<_, String>(0))? {
         ids.insert(row?);
     }
     Ok(ids)
 }
 
+pub(crate) fn find_enabled_matching_gems<'a>(
+    spec: &'a BuildSpec,
+    candidate_ids: &BTreeSet<String>,
+    target: Option<&str>,
+) -> Vec<&'a crate::buildspec::GemSpec> {
+    let has_ci = |s: &str| candidate_ids.iter().any(|c| c.eq_ignore_ascii_case(s));
+    spec.skills
+        .iter()
+        .filter(|g| g.enabled)
+        .flat_map(|g| g.gems.iter())
+        .filter(|gem| {
+            gem.enabled
+                && ((!gem.id.is_empty() && has_ci(&gem.id))
+                    || gem.skill_id.as_deref().is_some_and(has_ci)
+                    || target.is_some_and(|t| {
+                        gem.name_spec
+                            .as_deref()
+                            .is_some_and(|ns| ns.eq_ignore_ascii_case(t))
+                    }))
+        })
+        .collect()
+}
+
+pub(crate) fn passive_matches_target(
+    node: &crate::tree::PassiveNode,
+    spec: &BuildSpec,
+    nid: u32,
+    target: &str,
+) -> bool {
+    node.name.eq_ignore_ascii_case(target)
+        || node.string_id.eq_ignore_ascii_case(target)
+        || spec
+            .tree
+            .variants
+            .get(&nid)
+            .and_then(|&eff_id| node.variant_effect(eff_id))
+            .is_some_and(|eff| eff.name.eq_ignore_ascii_case(target))
+}
+
 pub(crate) fn has_mind_over_matter_spec(spec: &BuildSpec) -> bool {
-    let nodes = [
-        &spec.tree.nodes,
-        &spec.tree.weapon_set_1,
-        &spec.tree.weapon_set_2,
-        &spec.tree.weapon_set_3,
-    ];
-    if nodes.into_iter().any(|v| v.contains(&45918)) {
+    let t = &spec.tree;
+    if [&t.nodes, &t.weapon_set_1, &t.weapon_set_2, &t.weapon_set_3]
+        .into_iter()
+        .any(|v| v.contains(&45918))
+    {
         return true;
     }
-    spec.items.iter().any(|it| {
-        let mut found = false;
-        if is_item_equipped_or_socketed(spec, it) {
+    spec.items
+        .iter()
+        .filter(|it| is_item_equipped_or_socketed(spec, it))
+        .any(|it| {
+            let mut found = false;
             crate::tree::item_effects::for_each_active_item_mod(it, |lower| {
-                if lower == "mind over matter"
+                found = lower == "mind over matter"
                     || lower.ends_with("damage is taken from mana before life")
-                    || lower.ends_with("damage taken from mana before life")
-                {
-                    found = true;
-                }
+                    || lower.ends_with("damage taken from mana before life");
                 !found
             });
-        }
-        found
-    })
+            found
+        })
 }
 
 pub(crate) fn resolve_primary_ws<T>(spec: &BuildSpec, ws_evals: &BTreeMap<u8, T>) -> u8 {

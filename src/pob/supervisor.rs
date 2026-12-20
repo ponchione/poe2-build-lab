@@ -179,12 +179,6 @@ impl PobSupervisor {
         self.load_xml_inner(xml, true).map(|r| (*r).clone())
     }
 
-    /// Loads a build XML without computing full gem/item coverage (still checking all
-    /// `APPLIED_STATE_MISMATCH` invariants).
-    pub fn load_xml_fast(&mut self, xml: &str) -> Result<Arc<LoadResult>, WorkerError> {
-        self.load_xml_inner(xml, false)
-    }
-
     fn load_xml_inner(
         &mut self,
         xml: &str,
@@ -266,15 +260,9 @@ impl PobSupervisor {
         main_socket_group: Option<usize>,
         opts: &EvalRequestOptions<'_>,
     ) -> Result<EvalOutput, WorkerError> {
-        let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
-        self.ensure_worker()?;
-        let timeout = self.request_timeout;
-        let res = self
-            .worker
-            .as_mut()
-            .expect("worker ensured")
-            .eval_with_options(state_id, weapon_set, main_socket_group, opts, timeout);
-        self.handle_non_mutating_result("eval", res)
+        self.run_loaded_op("eval", |w, state_id, timeout| {
+            w.eval_with_options(state_id, weapon_set, main_socket_group, opts, timeout)
+        })
     }
 
     /// Evaluates an ordered batch of Tier A calculator overrides against the currently loaded
@@ -289,16 +277,10 @@ impl PobSupervisor {
         overrides: &[DeltaOverride],
         opts: &DeltaRequestOptions<'_>,
     ) -> Result<Vec<DeltaResult>, WorkerError> {
-        let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
-        self.ensure_worker()?;
-        let timeout = self.request_timeout;
-        let res = self
-            .worker
-            .as_mut()
-            .expect("worker ensured")
-            .delta_with_options(state_id, overrides, opts, timeout);
-        self.handle_non_mutating_result("delta", res)
-            .map(|batch| batch.results)
+        self.run_loaded_op("delta", |w, state_id, timeout| {
+            w.delta_with_options(state_id, overrides, opts, timeout)
+        })
+        .map(|batch| batch.results)
     }
 
     /// Applies a Tier B in-place mutation (`move_node_weapon_set`, `set_attribute_choice`,
@@ -339,30 +321,18 @@ impl PobSupervisor {
 
     /// Serializes the currently loaded build via `build:SaveDB("poe2lab")`.
     pub fn save_xml(&mut self) -> Result<String, WorkerError> {
-        let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
-        self.ensure_worker()?;
-        let timeout = self.request_timeout;
-        let res = self
-            .worker
-            .as_mut()
-            .expect("worker ensured")
-            .save_xml(state_id, timeout);
-        self.handle_non_mutating_result("save_xml", res)
-            .map(|saved| saved.xml)
+        self.run_loaded_op("save_xml", |w, state_id, timeout| {
+            w.save_xml(state_id, timeout)
+        })
+        .map(|saved| saved.xml)
     }
 
     /// Queries PoB2's `build.itemsTab:IsItemValidForSlot` to determine which active equipment /
     /// weapon / jewel / flask / charm slots can accept `item_raw` in the currently loaded build.
     pub fn valid_slots(&mut self, item_raw: &str) -> Result<ValidSlotsResult, WorkerError> {
-        let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
-        self.ensure_worker()?;
-        let timeout = self.request_timeout;
-        let res = self
-            .worker
-            .as_mut()
-            .expect("worker ensured")
-            .valid_slots(state_id, item_raw, timeout);
-        self.handle_non_mutating_result("valid_slots", res)
+        self.run_loaded_op("valid_slots", |w, state_id, timeout| {
+            w.valid_slots(state_id, item_raw, timeout)
+        })
     }
 
     /// Triggers a deterministic worker fault (Lua error, Inflate guard, or busy-wait timeout)
@@ -412,6 +382,22 @@ impl PobSupervisor {
         let worker = PobWorker::spawn(&self.paths, self.boot_timeout)?;
         self.worker = Some(worker);
         Ok(())
+    }
+
+    fn run_loaded_op<T>(
+        &mut self,
+        op_name: &str,
+        f: impl FnOnce(&mut PobWorker, u64, Duration) -> Result<T, WorkerError>,
+    ) -> Result<T, WorkerError> {
+        let state_id = self.current_state_id.ok_or(WorkerError::NoBuildLoaded)?;
+        self.ensure_worker()?;
+        let timeout = self.request_timeout;
+        let res = f(
+            self.worker.as_mut().expect("worker ensured"),
+            state_id,
+            timeout,
+        );
+        self.handle_non_mutating_result(op_name, res)
     }
 
     fn handle_non_mutating_result<T>(

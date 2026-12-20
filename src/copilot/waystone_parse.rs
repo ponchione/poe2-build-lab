@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::clipboard_filter::starts_with_ascii_ci;
+use super::clipboard_filter::{is_section_separator, starts_with_ascii_ci, strip_prefix_ascii_ci};
 use super::waystone_modmap::is_numeric_range_token;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,7 +182,7 @@ pub fn parse_waystone_text(raw: &str) -> ParsedWaystone {
         if line.is_empty() {
             continue;
         }
-        if line.len() >= 8 && line.bytes().all(|b| b == b'-') {
+        if is_section_separator(line) {
             if !current.is_empty() {
                 sections.push(std::mem::take(&mut current));
             }
@@ -201,8 +201,7 @@ pub fn parse_waystone_text(raw: &str) -> ParsedWaystone {
             if starts_with_ascii_ci(line, "item class:") {
                 continue;
             }
-            if starts_with_ascii_ci(line, "rarity:") {
-                let v = line["rarity:".len()..].trim();
+            if let Some(v) = strip_prefix_ascii_ci(line, "rarity:") {
                 if !v.is_empty() {
                     rarity = v.to_string();
                 }

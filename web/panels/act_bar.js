@@ -2,7 +2,8 @@
  * Global Act Split toolbar rendered in the workbench header.
  */
 
-import { escapeHtml, resolveRovingIndex } from '../core.js';
+import { escapeHtml } from '../core.js';
+import { bindRovingFocus } from '../live_state.js';
 import {
   MILESTONES_ORDER,
   MILESTONE_LABELS,
@@ -49,24 +50,12 @@ export function mountActSplitBar(container, { mode = 'live', onSelectMilestone }
       focusTarget ||
       splitBtns.find((b) => b.dataset.actBtn === activeMilestone) ||
       splitBtns[0];
-    for (const btn of focusableBtns) {
-      btn.tabIndex = btn === preferred ? 0 : -1;
-    }
+    for (const btn of focusableBtns) btn.tabIndex = btn === preferred ? 0 : -1;
   }
 
-  if (!hasNativeFocusgroup && toolbar) {
-    toolbar.addEventListener('keydown', (e) => {
-      const idx = focusableBtns.indexOf(document.activeElement);
-      if (idx < 0) return;
-      const rtl = typeof getComputedStyle === 'function' && getComputedStyle(toolbar).direction === 'rtl';
-      const nextIdx = resolveRovingIndex(idx, focusableBtns.length, e.key, { rtl, wrap: true });
-      if (nextIdx < 0) return;
-      e.preventDefault();
-      const target = focusableBtns[nextIdx];
-      syncFallbackTabIndices(target);
-      target?.focus();
-    });
-  }
+  bindRovingFocus(toolbar, () => focusableBtns, {
+    onSelect: (target) => { syncFallbackTabIndices(target); target?.focus(); },
+  });
 
   function triggerSelect(ms) {
     if (isSyncing || !ms || ms === activeMilestone) return;

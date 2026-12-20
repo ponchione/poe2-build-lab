@@ -1,7 +1,9 @@
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
-use crate::buildspec::{BuildSpec, ItemSpec};
+use crate::buildspec::{
+    BuildSpec, ItemSpec, strip_prefix_ascii_ci as strip_ascii_prefix,
+    strip_suffix_ascii_ci as strip_ascii_suffix,
+};
 
 use super::graph::PassiveGraph;
 
@@ -57,13 +59,8 @@ impl ItemVariantSelection {
 }
 
 pub(crate) fn parse_item_variant_selection(item: &ItemSpec) -> ItemVariantSelection {
-    const ALT_PREFIXES: &[&str] = &[
-        "Selected Alt Variant:",
-        "Selected Alt Variant Two:",
-        "Selected Alt Variant Three:",
-        "Selected Alt Variant Four:",
-        "Selected Alt Variant Five:",
-    ];
+    const ALT_PREFIXES: &str = "Selected Alt Variant:|Selected Alt Variant Two:\
+        |Selected Alt Variant Three:|Selected Alt Variant Four:|Selected Alt Variant Five:";
     let (mut variant_count, mut version_count) = (0u32, 0u32);
     let (mut explicit_variant, mut explicit_version) = (None, None);
     let mut variant_alts = item.variant_alts.clone();
@@ -77,7 +74,7 @@ pub(crate) fn parse_item_variant_selection(item: &ItemSpec) -> ItemVariantSelect
         } else if let Some(val) = strip_ascii_prefix(line, "Selected Version:") {
             explicit_version = val.trim().parse().ok().or(explicit_version);
         } else if let Some(val) = ALT_PREFIXES
-            .iter()
+            .split('|')
             .find_map(|p| strip_ascii_prefix(line, p))
             && let Ok(alt_id) = val.trim().parse::<u32>()
             && alt_id > 0
@@ -98,8 +95,7 @@ pub(crate) fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects 
     let mut out = ParsedItemTreeEffects::default();
     let (mut seen_rarity, mut single_line_rarity, mut variable_radius, mut has_radius_header) =
         (false, false, false, false);
-    let mut header_radius_index = None;
-    let mut base_line = String::new();
+    let (mut header_radius_index, mut base_line) = (None, String::new());
     for line in item.raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(val) = strip_ascii_prefix(line, "Rarity:") {
             seen_rarity = true;
@@ -145,7 +141,7 @@ pub(crate) fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects 
     .to_ascii_lowercase();
     out.is_jewel_base = ["emerald", "ruby", "sapphire", "diamond", "jewel"]
         .iter()
-        .any(|kw| bl.contains(kw));
+        .any(|k| bl.contains(k));
     out.is_non_basic_jewel =
         has_radius_header || bl.contains("time-lost") || bl.contains("timeless");
     let mut mod_radius_index = None;
@@ -174,7 +170,7 @@ pub(crate) fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects 
             if let Some(count) = rest
                 .strip_suffix(" sinister jewel sockets")
                 .or_else(|| rest.strip_suffix(" sinister jewel socket"))
-                .and_then(|s| s.trim().parse::<usize>().ok())
+                .and_then(|s| s.trim().parse().ok())
             {
                 out.voices_sinister_sockets = out.voices_sinister_sockets.max(count);
             } else if !rest.is_empty() {
@@ -192,71 +188,53 @@ pub(crate) fn parse_item_tree_effects(item: &ItemSpec) -> ParsedItemTreeEffects 
 }
 
 fn parse_ring_radius_line(lower: &str) -> Option<usize> {
-    let (only, rest) = match lower.strip_prefix("only ") {
-        Some(r) => (true, r),
-        None => (false, lower),
-    };
-    let ring = rest
+    let only = lower.starts_with("only ");
+    let ring = lower
+        .strip_prefix("only ")
+        .unwrap_or(lower)
         .strip_prefix("affects passives in ")?
         .strip_suffix(" ring")?;
-    match (only, ring) {
-        (true, "very small") => Some(5),
-        (_, "small") => Some(6),
-        (true, "medium-small") => Some(7),
-        (_, "medium") => Some(8),
-        (true, "medium-large") => Some(9),
-        (_, "large") => Some(10),
-        (_, "very large") => Some(11),
-        (_, "massive") => Some(12),
-        _ => None,
-    }
+    Some(match (only, ring) {
+        (true, "very small") => 5,
+        (_, "small") => 6,
+        (true, "medium-small") => 7,
+        (_, "medium") => 8,
+        (true, "medium-large") => 9,
+        (_, "large") => 10,
+        (_, "very large") => 11,
+        (_, "massive") => 12,
+        _ => return None,
+    })
 }
-
-fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    s.get(..prefix.len())
-        .filter(|h| h.eq_ignore_ascii_case(prefix))
-        .map(|_| &s[prefix.len()..])
-}
-
-fn strip_ascii_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    let start = s.len().checked_sub(suffix.len())?;
-    s.get(start..)
-        .filter(|t| t.eq_ignore_ascii_case(suffix))
-        .map(|_| &s[..start])
-}
-
-const ITEM_HEADER_KEYS: &str = "Rarity|Variant|Version|Selected Variant|Selected Version|\
-Selected Base Variant|Selected Variant Group|Selected Alt Variant|Selected Alt Variant Two|\
-Selected Alt Variant Three|Selected Alt Variant Four|Selected Alt Variant Five|Base Variant|\
-Limited to|Radius|Charm Slots|Unique ID|Base Type Id|Item Level|Quality|Sockets|Implicits|\
-League|Source";
-const ITEM_FLAG_LINES: &[&str] = &["Corrupted", "Twice Corrupted", "Mirrored", "Sanctified"];
-const DECORATOR_SUFFIXES: &str =
-    " (enchant)| (implicit)| (crafted)| (fractured)| (desecrated)| (mutated)| (rune)";
 
 fn is_item_header_line(line: &str) -> bool {
+    const KEYS: &str = "Rarity|Variant|Version|Selected Variant|Selected Version|\
+        Selected Base Variant|Selected Variant Group|Selected Alt Variant|Selected Alt Variant Two|\
+        Selected Alt Variant Three|Selected Alt Variant Four|Selected Alt Variant Five|\
+        Base Variant|Limited to|Radius|Charm Slots|Unique ID|Base Type Id|Item Level|Quality|\
+        Sockets|Implicits|League|Source";
     if let Some((key, _)) = line.split_once(':') {
-        return ITEM_HEADER_KEYS
-            .split('|')
-            .any(|k| key.eq_ignore_ascii_case(k));
+        return KEYS.split('|').any(|k| key.eq_ignore_ascii_case(k));
     }
     strip_ascii_prefix(line, "Requires").is_some()
-        || ITEM_FLAG_LINES.iter().any(|s| line.eq_ignore_ascii_case(s))
+        || ["Corrupted", "Twice Corrupted", "Mirrored", "Sanctified"]
+            .iter()
+            .any(|s| line.eq_ignore_ascii_case(s))
 }
 
 fn csv_u32_active(spec: &str, pred: impl Fn(u32) -> bool) -> bool {
     let mut ids = spec
         .split(',')
-        .filter_map(|t| t.trim().parse::<u32>().ok())
+        .filter_map(|t| t.trim().parse().ok())
         .peekable();
     ids.peek().is_none() || ids.any(pred)
 }
 
-fn strip_item_mod_decorators(line: &str) -> Cow<'_, str> {
-    if !line.contains('{') {
-        return Cow::Borrowed(strip_decorator_suffixes(line.trim()));
-    }
-    let (mut out, mut depth) = (String::with_capacity(line.len()), 0usize);
+fn strip_item_mod_decorators(line: &str) -> String {
+    const SUFFIXES: &str =
+        " (enchant)| (implicit)| (crafted)| (fractured)| (desecrated)| (mutated)| (rune)";
+    let mut out = String::with_capacity(line.len());
+    let mut depth = 0usize;
     for ch in line.chars() {
         match ch {
             '{' => depth += 1,
@@ -265,18 +243,13 @@ fn strip_item_mod_decorators(line: &str) -> Cow<'_, str> {
             _ => {}
         }
     }
-    Cow::Owned(strip_decorator_suffixes(out.trim()).to_string())
-}
-
-fn strip_decorator_suffixes(mut s: &str) -> &str {
+    let mut s = out.trim();
     while s.ends_with(')')
-        && let Some(p) = DECORATOR_SUFFIXES
-            .split('|')
-            .find_map(|f| strip_ascii_suffix(s, f))
+        && let Some(p) = SUFFIXES.split('|').find_map(|f| strip_ascii_suffix(s, f))
     {
         s = p.trim_end();
     }
-    s
+    s.to_ascii_lowercase()
 }
 
 pub(crate) fn for_each_active_item_mod(item: &ItemSpec, mut f: impl FnMut(&str) -> bool) {
@@ -289,7 +262,7 @@ pub(crate) fn for_each_active_item_mod(item: &ItemSpec, mut f: impl FnMut(&str) 
         {
             continue;
         }
-        let lower = strip_item_mod_decorators(line).trim().to_ascii_lowercase();
+        let lower = strip_item_mod_decorators(line);
         if !lower.is_empty() && !f(&lower) {
             break;
         }
@@ -312,9 +285,12 @@ pub(crate) fn item_charm_slot_effect(item: &ItemSpec) -> Option<usize> {
     let header_slots = item
         .raw
         .lines()
-        .map(str::trim)
-        .filter_map(|line| strip_ascii_prefix(line, "Charm Slots:"))
-        .filter_map(|val| val.trim().parse::<usize>().ok())
+        .filter_map(|l| {
+            strip_ascii_prefix(l.trim(), "Charm Slots:")?
+                .trim()
+                .parse()
+                .ok()
+        })
         .next_back();
     let (mut disabled, mut mod_slots) = (false, 0usize);
     for_each_active_item_mod(item, |lower| {
@@ -322,9 +298,7 @@ pub(crate) fn item_charm_slot_effect(item: &ItemSpec) -> Option<usize> {
             disabled = true;
             return false;
         }
-        if let Some(n) = parse_charm_slot_mod_line(lower) {
-            mod_slots = mod_slots.saturating_add(n);
-        }
+        mod_slots = mod_slots.saturating_add(parse_charm_slot_mod_line(lower).unwrap_or(0));
         true
     });
     (!disabled).then_some(if mod_slots > 0 {
@@ -334,32 +308,36 @@ pub(crate) fn item_charm_slot_effect(item: &ItemSpec) -> Option<usize> {
     })
 }
 
-pub(crate) fn collect_radius_allocatable_set0_nodes(
+pub(crate) fn collect_radius_allocatable_nodes(
     graph: &PassiveGraph,
     spec: &BuildSpec,
-    alloc_main_set0: &BTreeSet<u32>,
-    all_allocated_and_roots: &BTreeSet<u32>,
+    class_asc: Option<(Option<&str>, Option<&str>)>,
+    keystone_set: &BTreeSet<u32>,
+    socket_active_set: &BTreeSet<u32>,
+    entwined_source_ids: impl IntoIterator<Item = u32>,
+    default_from_nothing_radius: Option<usize>,
 ) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
-    let mut entwined_radii: Vec<usize> = Vec::new();
-    for &nid in all_allocated_and_roots {
-        if let Some(node) = graph.node(nid)
-            && let Some(r_idx) = node.allocate_from_keystone_radius_index
-            && !entwined_radii.contains(&r_idx)
+    let entwined_radii: BTreeSet<usize> = entwined_source_ids
+        .into_iter()
+        .filter_map(|nid| match class_asc {
+            Some((cls, asc)) => graph.resolve_node_ref(nid, cls, asc),
+            None => graph.node(nid),
+        })
+        .filter_map(|n| n.allocate_from_keystone_radius_index)
+        .collect();
+    for &nid in keystone_set {
+        if graph
+            .node(nid)
+            .is_some_and(|n| n.is_keystone && !n.is_blighted)
         {
-            entwined_radii.push(r_idx);
-        }
-    }
-    if !entwined_radii.is_empty() {
-        for &nid in alloc_main_set0 {
-            if graph.node(nid).is_some_and(|n| n.is_keystone) {
-                for &r_idx in &entwined_radii {
-                    for &cand in &graph.nodes_in_keystone_radius(nid, r_idx) {
-                        if graph.node(cand).is_some_and(|n| !n.is_keystone) {
-                            out.insert(cand);
-                        }
-                    }
-                }
+            for &r_idx in &entwined_radii {
+                out.extend(
+                    graph
+                        .nodes_in_keystone_radius(nid, r_idx)
+                        .into_iter()
+                        .filter(|&c| graph.node(c).is_some_and(|n| !n.is_keystone)),
+                );
             }
         }
     }
@@ -367,10 +345,11 @@ pub(crate) fn collect_radius_allocatable_set0_nodes(
         let items_by_key: HashMap<&str, &ItemSpec> =
             spec.items.iter().map(|it| (it.key.as_str(), it)).collect();
         for (&socket_id, item_key) in &spec.tree.jewels {
-            if !all_allocated_and_roots.contains(&socket_id) {
-                continue;
-            }
-            let Some(&item) = items_by_key.get(item_key.as_str()) else {
+            let Some(&item) = socket_active_set
+                .contains(&socket_id)
+                .then(|| items_by_key.get(item_key.as_str()))
+                .flatten()
+            else {
                 continue;
             };
             let parsed = parse_item_tree_effects(item);
@@ -379,17 +358,35 @@ pub(crate) fn collect_radius_allocatable_set0_nodes(
             {
                 out.extend(graph.nodes_in_socket_radius(socket_id, r_idx));
             }
-            if !parsed.from_nothing_keystones.is_empty() {
-                let r_idx = parsed.radius_index.unwrap_or(1);
-                for ks_name in &parsed.from_nothing_keystones {
-                    if let Some(ks_node) = graph.keystone_by_name(ks_name) {
-                        out.extend(graph.nodes_in_keystone_radius(ks_node.skill_id, r_idx));
-                    }
+            if let Some(r_idx) = parsed.radius_index.or(default_from_nothing_radius) {
+                for ks_node in parsed
+                    .from_nothing_keystones
+                    .iter()
+                    .filter_map(|name| graph.keystone_by_name(name))
+                {
+                    out.extend(graph.nodes_in_keystone_radius(ks_node.skill_id, r_idx));
                 }
             }
         }
     }
     out
+}
+
+pub(crate) fn collect_radius_allocatable_set0_nodes(
+    graph: &PassiveGraph,
+    spec: &BuildSpec,
+    alloc_main_set0: &BTreeSet<u32>,
+    all_allocated_and_roots: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    collect_radius_allocatable_nodes(
+        graph,
+        spec,
+        None,
+        alloc_main_set0,
+        all_allocated_and_roots,
+        all_allocated_and_roots.iter().copied(),
+        Some(1),
+    )
 }
 
 #[cfg(test)]
@@ -423,26 +420,29 @@ mod tests {
             mod_ranges: Default::default(),
         }];
         let fn_alloc: BTreeSet<u32> = [32671].into_iter().collect();
-        let fn_nodes =
-            collect_radius_allocatable_set0_nodes(&graph, &fn_spec, &fn_alloc, &fn_alloc);
         let expected_fn: BTreeSet<u32> = graph
             .nodes_in_keystone_radius(51749, 1)
             .into_iter()
             .collect();
         assert!(!expected_fn.is_empty());
-        assert_eq!(fn_nodes, expected_fn);
+        assert_eq!(
+            collect_radius_allocatable_set0_nodes(&graph, &fn_spec, &fn_alloc, &fn_alloc),
+            expected_fn
+        );
 
         let mut er_spec = base_spec;
         er_spec.tree.jewels.clear();
         let er_set0: BTreeSet<u32> = [51749].into_iter().collect();
         let er_all: BTreeSet<u32> = [32905, 51749].into_iter().collect();
-        let er_nodes = collect_radius_allocatable_set0_nodes(&graph, &er_spec, &er_set0, &er_all);
         let expected_er: BTreeSet<u32> = graph
             .nodes_in_keystone_radius(51749, 2)
             .into_iter()
             .filter(|id| graph.node(*id).is_some_and(|n| !n.is_keystone))
             .collect();
         assert!(!expected_er.is_empty());
-        assert_eq!(er_nodes, expected_er);
+        assert_eq!(
+            collect_radius_allocatable_set0_nodes(&graph, &er_spec, &er_set0, &er_all),
+            expected_er
+        );
     }
 }

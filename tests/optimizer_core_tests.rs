@@ -7,21 +7,21 @@ use poe2lab::buildspec::{
     buildspec_to_xml,
 };
 use poe2lab::guardrails::{
-    OutputKeyRegistry, derive_milestone_tree_only, primary_skill_group_for_ws,
+    AuditResources, OutputKeyRegistry, derive_milestone_tree_only, primary_skill_group_for_ws,
     run_pass4_survivability,
 };
 use poe2lab::optimizer::greedy::{ObjectiveOutputs, evaluate_outputs_objective};
 use poe2lab::optimizer::{
-    AscendancyMode, AttributeSolverConfig, CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics,
-    SolveTreeOptions, boss_scoring_spec, enumerate_candidate_bundles, greedy_fill,
-    measure_clear_primary_none_dps, score_candidate_bundles, solve_attributes,
-    solve_attributes_joint, solve_tree_with_supervisor,
+    AscendancyMode, AttributeSolverConfig, BundleScoreEnv, CandidateTargetKind, GreedyFillConfig,
+    ObjectiveMetrics, SolveTreeOptions, StageEvalEnv, boss_scoring_spec,
+    enumerate_candidate_bundles, greedy_fill, measure_clear_primary_none_dps,
+    score_candidate_bundles, solve_attributes, solve_attributes_joint, solve_tree_with_supervisor,
 };
 use poe2lab::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, EvalOutput, OutputScalar};
 use poe2lab::tree::{
     EngineTreeGrants, PassiveGraph, SteinerError, SteinerOptions, WeaponSetSplitOptions,
-    enumerate_set0_leaf_branches, optimize_weapon_set_split, solve_kmb_steiner_subgraph,
-    solve_steiner_backbone, validate_tree, validate_tree_inferred,
+    WeaponSetSplitResources, enumerate_set0_leaf_branches, optimize_weapon_set_split,
+    solve_kmb_steiner_subgraph, solve_steiner_backbone, validate_tree, validate_tree_inferred,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -78,7 +78,6 @@ fn test_kmb_steiner_shadow_and_duelist_backbones_are_minimal_and_legal() {
     let shadow_backbone =
         solve_steiner_backbone(graph, &shadow, &endgame, &opts).expect("Shadow Steiner backbone");
 
-    // Every required terminal must be present.
     let shadow_alloc: BTreeSet<u32> = shadow_backbone.all_set0_nodes().into_iter().collect();
     for req in [32671u32, 12611, 13724, 42151] {
         assert!(
@@ -87,7 +86,6 @@ fn test_kmb_steiner_shadow_and_duelist_backbones_are_minimal_and_legal() {
         );
     }
 
-    // Must never allocate any foreign class start node.
     for &nid in &shadow_backbone.main_nodes {
         let node = graph.node(nid).expect("node exists");
         assert!(
@@ -96,16 +94,12 @@ fn test_kmb_steiner_shadow_and_duelist_backbones_are_minimal_and_legal() {
         );
     }
 
-    // Must strictly beat naive union of independent shortest paths from Shadow start 44683
-    // (12 + 13 + 17 = 42 separate hops -> shared Steiner trunk must be far smaller).
     assert!(
         shadow_backbone.main_point_cost < 38,
         "expected shared KMB Steiner trunk < 38 points, got {}",
         shadow_backbone.main_point_cost
     );
 
-    // Must be strictly minimal: deleting any single non-terminal main node disconnects at least
-    // one required main terminal from Shadow start 44683.
     let shadow_start = graph.class("Shadow").unwrap().start_node_id;
     let main_set: BTreeSet<u32> = shadow_backbone.main_nodes.iter().copied().collect();
     let req_main: BTreeSet<u32> = shadow_backbone
@@ -119,7 +113,6 @@ fn test_kmb_steiner_shadow_and_duelist_backbones_are_minimal_and_legal() {
         }
         let mut without = main_set.clone();
         without.remove(&nid);
-        // BFS from shadow_start restricted to `without`
         let mut vis = BTreeSet::new();
         let mut q = VecDeque::new();
         vis.insert(shadow_start);
@@ -163,9 +156,7 @@ fn test_kmb_steiner_shadow_and_duelist_backbones_are_minimal_and_legal() {
         "Duelist backbone should preserve Manifold Master (50042) AdditionalWeaponSet grant"
     );
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
     let shadow_xml = buildspec_to_xml(&shadow_spec, &endgame).expect("render shadow XML");
     let shadow_load = sup
         .load_xml(&shadow_xml)
@@ -210,9 +201,7 @@ fn test_kmb_steiner_unlock_constraints_blocked_mask_and_seeded_fuzz() {
     );
 
     {
-        let mut sup = common::shared_supervisor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sup = common::lock_supervisor();
         let uc_xml = buildspec_to_xml(&uc_spec, &endgame).expect("render uc XML");
         let uc_load = sup
             .load_xml(&uc_xml)
@@ -390,9 +379,7 @@ fn test_benchmark_jewel_socket_tier_a_matches_tier_c_and_is_selected_by_greedy()
         .benchmark_jewel_for_base("sapphire")
         .expect("benchmark sapphire in profiles/starter_gear.toml");
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
     let boss_spec = boss_scoring_spec(&backbone_spec);
     let boss_xml = buildspec_to_xml(&boss_spec, &endgame_ctx).unwrap();
     sup.load_xml(&boss_xml).expect("load boss view");
@@ -412,15 +399,17 @@ fn test_benchmark_jewel_socket_tier_a_matches_tier_c_and_is_selected_by_greedy()
     );
     let dummy_base = score_candidate_bundles(
         &mut sup,
-        &boss_spec,
-        balanced,
-        floors,
-        keys,
-        &base_metrics,
+        &BundleScoreEnv {
+            spec: &boss_spec,
+            profile: balanced,
+            floors,
+            keys,
+            base_metrics: &base_metrics,
+            benchmark_jewel: None,
+            clear_scaling_ratio: None,
+            need_clear_delta: false,
+        },
         std::slice::from_ref(socket_bundle),
-        None,
-        None,
-        false,
     )
     .unwrap()
     .0;
@@ -435,15 +424,17 @@ fn test_benchmark_jewel_socket_tier_a_matches_tier_c_and_is_selected_by_greedy()
 
     let with_bench = score_candidate_bundles(
         &mut sup,
-        &boss_spec,
-        balanced,
-        floors,
-        keys,
-        &dummy_base[0].metrics,
+        &BundleScoreEnv {
+            spec: &boss_spec,
+            profile: balanced,
+            floors,
+            keys,
+            base_metrics: &dummy_base[0].metrics,
+            benchmark_jewel: Some(sapphire),
+            clear_scaling_ratio: None,
+            need_clear_delta: false,
+        },
         std::slice::from_ref(socket_bundle),
-        Some(sapphire),
-        None,
-        false,
     )
     .unwrap()
     .0;
@@ -508,13 +499,16 @@ fn test_benchmark_jewel_socket_tier_a_matches_tier_c_and_is_selected_by_greedy()
         max_main_points: Some(backbone.main_point_cost + 14),
         ..Default::default()
     };
-    let fill_res = greedy_fill(
+    let stage_env = StageEvalEnv {
         graph,
-        &backbone_spec,
-        endgame_profile,
-        balanced,
-        starter_profiles,
+        milestone: endgame_profile,
+        profile: balanced,
         keys,
+    };
+    let fill_res = greedy_fill(
+        &stage_env,
+        &backbone_spec,
+        starter_profiles,
         &mut sup,
         &fill_cfg,
     )
@@ -573,32 +567,18 @@ fn test_greedy_fill_seeded_determinism_legality_and_beats_backbone_at_equal_poin
         ..Default::default()
     };
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let run1 = greedy_fill(
+    let mut sup = common::lock_supervisor();
+    let stage_env = StageEvalEnv {
         graph,
-        &backbone_spec,
-        endgame_profile,
-        balanced,
-        starter_profiles,
+        milestone: endgame_profile,
+        profile: balanced,
         keys,
-        &mut sup,
-        &cfg,
-    )
-    .expect("greedy_fill run 1");
+    };
+    let run1 = greedy_fill(&stage_env, &backbone_spec, starter_profiles, &mut sup, &cfg)
+        .expect("greedy_fill run 1");
 
-    let run2 = greedy_fill(
-        graph,
-        &backbone_spec,
-        endgame_profile,
-        balanced,
-        starter_profiles,
-        keys,
-        &mut sup,
-        &cfg,
-    )
-    .expect("greedy_fill run 2");
+    let run2 = greedy_fill(&stage_env, &backbone_spec, starter_profiles, &mut sup, &cfg)
+        .expect("greedy_fill run 2");
 
     assert_eq!(run1.spec.tree.nodes, run2.spec.tree.nodes);
     assert_eq!(run1.allocation_order, run2.allocation_order);
@@ -614,23 +594,17 @@ fn test_greedy_fill_seeded_determinism_legality_and_beats_backbone_at_equal_poin
         ..Default::default()
     };
     let noisy1 = greedy_fill(
-        graph,
+        &stage_env,
         &backbone_spec,
-        endgame_profile,
-        balanced,
         starter_profiles,
-        keys,
         &mut sup,
         &noisy_cfg,
     )
     .expect("seeded noisy greedy_fill run 1");
     let noisy2 = greedy_fill(
-        graph,
+        &stage_env,
         &backbone_spec,
-        endgame_profile,
-        balanced,
         starter_profiles,
-        keys,
         &mut sup,
         &noisy_cfg,
     )
@@ -655,12 +629,9 @@ fn test_greedy_fill_seeded_determinism_legality_and_beats_backbone_at_equal_poin
     let equal_pt_baseline =
         common::expand_backbone_bfs_to_points(graph, &backbone_spec, run1.final_points_used);
     let eq_res = greedy_fill(
-        graph,
+        &stage_env,
         &equal_pt_baseline,
-        endgame_profile,
-        balanced,
         starter_profiles,
-        keys,
         &mut sup,
         &GreedyFillConfig {
             max_main_points: Some(0),
@@ -704,9 +675,7 @@ fn test_attribute_solver_eliminates_deficits_and_maximizes_surplus_gain() {
     let guardrails = common::shared_guardrails();
     let balanced = guardrails.get("balanced").unwrap();
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let mut shadow = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
     let all_shadow_generic: Vec<u32> = shadow
@@ -954,9 +923,7 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
         other: Default::default(),
     };
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let boss_attr = boss_scoring_spec(&attr_backbone_spec);
     sup.load_xml(&buildspec_to_xml(&boss_attr, &endgame_ctx).unwrap())
@@ -997,15 +964,17 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
 
     let (scored_h19, _) = score_candidate_bundles(
         &mut sup,
-        &boss_attr,
-        balanced,
-        floors,
-        keys,
-        &base_metrics,
+        &BundleScoreEnv {
+            spec: &boss_attr,
+            profile: balanced,
+            floors,
+            keys,
+            base_metrics: &base_metrics,
+            benchmark_jewel: None,
+            clear_scaling_ratio: None,
+            need_clear_delta: false,
+        },
         std::slice::from_ref(attr_bundle),
-        None,
-        None,
-        false,
     )
     .expect("score generic attribute bundle");
     assert_eq!(scored_h19.len(), 1);
@@ -1066,15 +1035,17 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
     let df_base_metrics = objective_metrics_from_eval(keys, &df_ev, 0.0, 0.0);
     let (chunk0_scored, _) = score_candidate_bundles(
         &mut sup,
-        &df_boss,
-        balanced,
-        floors,
-        keys,
-        &df_base_metrics,
+        &BundleScoreEnv {
+            spec: &df_boss,
+            profile: balanced,
+            floors,
+            keys,
+            base_metrics: &df_base_metrics,
+            benchmark_jewel: None,
+            clear_scaling_ratio: None,
+            need_clear_delta: false,
+        },
         std::slice::from_ref(&shortest_cands[0]),
-        None,
-        None,
-        false,
     )
     .unwrap();
     assert_eq!(
@@ -1087,13 +1058,16 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
         chunk0_scored[0].barrier_reduction_per_point
     );
 
-    let df_fill = greedy_fill(
+    let stage_env = StageEvalEnv {
         graph,
-        &df_spec,
-        endgame_profile,
-        balanced,
-        starter_profiles,
+        milestone: endgame_profile,
+        profile: balanced,
         keys,
+    };
+    let df_fill = greedy_fill(
+        &stage_env,
+        &df_spec,
+        starter_profiles,
         &mut sup,
         &GreedyFillConfig {
             seed: 5,
@@ -1153,12 +1127,9 @@ fn test_f10_h19_generic_attribute_travel_scoring_and_h20_dead_frontier_and_h18_m
     minion_spec.tree.nodes = vec![44871, 56216, 9485];
 
     let minion_fill = greedy_fill(
-        graph,
+        &stage_env,
         &minion_spec,
-        endgame_profile,
-        balanced,
         starter_profiles,
-        keys,
         &mut sup,
         &GreedyFillConfig {
             seed: 9,
@@ -1191,9 +1162,7 @@ fn test_f10_c12_stage5_resist_cap_preservation_3ws_dualsplit_and_joint_attrs() {
     let endgame_profile = milestones.get("endgame").unwrap();
     let endgame_ctx = endgame_profile.to_milestone_context();
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let mut resist_spec = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
     if let Some(wand2) = resist_spec.items.iter_mut().find(|it| it.key == "wand-ws2") {
@@ -1297,13 +1266,17 @@ fn test_f10_c12_stage5_resist_cap_preservation_3ws_dualsplit_and_joint_attrs() {
         );
     }
 
-    let ws_c12 = optimize_weapon_set_split(
-        &paths,
-        &mut sup,
+    let ws_res = WeaponSetSplitResources {
+        paths: &paths,
         graph,
+        db: None,
         keys,
         milestones,
         guardrails,
+    };
+    let ws_c12 = optimize_weapon_set_split(
+        &mut sup,
+        &ws_res,
         &resist_spec,
         &WeaponSetSplitOptions {
             max_rounds: 3,
@@ -1337,12 +1310,8 @@ fn test_f10_c12_stage5_resist_cap_preservation_3ws_dualsplit_and_joint_attrs() {
 
     let duelist = common::load_fixture_spec("regress/duelist_maa_triset.toml");
     let duelist_ws = optimize_weapon_set_split(
-        &paths,
         &mut sup,
-        graph,
-        keys,
-        milestones,
-        guardrails,
+        &ws_res,
         &duelist,
         &WeaponSetSplitOptions {
             max_rounds: 2,
@@ -1389,12 +1358,14 @@ fn test_f10_c12_stage5_resist_cap_preservation_3ws_dualsplit_and_joint_attrs() {
         q.raw = q.raw.replace("+22 to Dexterity\n", "");
     }
     let joint_res = solve_attributes_joint(
-        graph,
+        &StageEvalEnv {
+            graph,
+            milestone: early_maps,
+            profile: balanced,
+            keys,
+        },
         &joint_target,
         &joint_starter,
-        early_maps,
-        balanced,
-        keys,
         &mut sup,
         &AttributeSolverConfig::default(),
     )
@@ -1424,9 +1395,7 @@ fn test_m7_bug1_and_bug2_objective_matches_pass4_recovery_and_ci_life_cost() {
     let mut spec = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
     spec.objective.clear_dps_floor = 0.0;
     let base_eval = {
-        let mut sup = common::shared_supervisor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sup = common::lock_supervisor();
         sup.load_xml(&buildspec_to_xml(&spec, &endgame_ctx).unwrap())
             .unwrap();
         sup.eval(Some(1), Some(1)).unwrap()
@@ -1737,16 +1706,16 @@ fn test_m7_bug1_greedy_fill_rejects_life_cost_nodes_on_ci_build() {
         sacrificial.nodes
     );
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
     let fill_res = greedy_fill(
-        graph,
+        &StageEvalEnv {
+            graph,
+            milestone: endgame_profile,
+            profile: balanced,
+            keys,
+        },
         &bb_spec,
-        endgame_profile,
-        balanced,
         starter_profiles,
-        keys,
         &mut sup,
         &GreedyFillConfig {
             seed: 1,
@@ -2079,9 +2048,7 @@ fn test_oracle_entwined_realities_radius_nodes_stay_legal_during_fill() {
         );
     }
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
     let fill_cfg = GreedyFillConfig {
         seed: 0,
         max_bundle_cost: 10,
@@ -2090,12 +2057,14 @@ fn test_oracle_entwined_realities_radius_nodes_stay_legal_during_fill() {
         ..Default::default()
     };
     let fill_res = greedy_fill(
-        graph,
+        &StageEvalEnv {
+            graph,
+            milestone: endgame_profile,
+            profile: balanced,
+            keys,
+        },
         &backbone_spec,
-        endgame_profile,
-        balanced,
         starter_profiles,
-        keys,
         &mut sup,
         &fill_cfg,
     )
@@ -2232,9 +2201,7 @@ Regenerate 2000 Life per second
         .expect("Lich backbone")
         .apply_to_spec(&li_base, graph);
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
     let cfg = GreedyFillConfig {
         seed: 0,
         max_bundle_cost: 10,
@@ -2242,28 +2209,16 @@ Regenerate 2000 Life per second
         max_main_points: Some(75),
         ..Default::default()
     };
-    let sw_res = greedy_fill(
+    let stage_env = StageEvalEnv {
         graph,
-        &sw_bb,
-        endgame_profile,
-        balanced,
-        starter_profiles,
+        milestone: endgame_profile,
+        profile: balanced,
         keys,
-        &mut sup,
-        &cfg,
-    )
-    .expect("Stormweaver endgame greedy_fill");
-    let li_res = greedy_fill(
-        graph,
-        &li_bb,
-        endgame_profile,
-        balanced,
-        starter_profiles,
-        keys,
-        &mut sup,
-        &cfg,
-    )
-    .expect("Lich endgame greedy_fill");
+    };
+    let sw_res = greedy_fill(&stage_env, &sw_bb, starter_profiles, &mut sup, &cfg)
+        .expect("Stormweaver endgame greedy_fill");
+    let li_res = greedy_fill(&stage_env, &li_bb, starter_profiles, &mut sup, &cfg)
+        .expect("Lich endgame greedy_fill");
 
     assert!(sw_res.tree_validation.legal);
     assert!(sw_res.final_metrics.feasible);
@@ -2540,9 +2495,7 @@ Implicits: 0
 "#;
     let base_spec: BuildSpec = toml::from_str(base_toml).expect("parse ranger base spec");
 
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     let solve_opts = SolveTreeOptions {
         profile: Some("balanced".to_string()),
@@ -2554,14 +2507,16 @@ Implicits: 0
         ..Default::default()
     };
     let solved = solve_tree_with_supervisor(
-        &paths,
         &mut sup,
-        graph,
-        &db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
+        AuditResources {
+            paths: &paths,
+            graph,
+            db: &db,
+            keys,
+            milestones,
+            guardrails,
+            starter_profiles,
+        },
         "<ranger-leveling-order>".to_string(),
         poe2lab::eval::InputFormat::BuildSpecToml,
         &base_spec,
@@ -2673,13 +2628,16 @@ Implicits: 0
         max_main_points: Some(15),
         ..Default::default()
     };
-    let preserved_res = greedy_fill(
+    let act6_stage = StageEvalEnv {
         graph,
-        &preserved_spec,
-        act6_profile,
-        balanced,
-        starter_profiles,
+        milestone: act6_profile,
+        profile: balanced,
         keys,
+    };
+    let preserved_res = greedy_fill(
+        &act6_stage,
+        &preserved_spec,
+        starter_profiles,
         &mut sup,
         &small_fill_cfg,
     )
@@ -2698,12 +2656,9 @@ Implicits: 0
     empty_order_spec.tree.nodes = two_spoke_nodes;
     empty_order_spec.tree.allocation_order.clear();
     let cluster_res = greedy_fill(
-        graph,
+        &act6_stage,
         &empty_order_spec,
-        act6_profile,
-        balanced,
         starter_profiles,
-        keys,
         &mut sup,
         &small_fill_cfg,
     )

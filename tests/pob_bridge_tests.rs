@@ -62,74 +62,47 @@ fn shadow_fixture_xml(
         .map(|b| format!(r#"<Input name="enemyIsBoss" string="{b}"/>"#))
         .unwrap_or_default();
 
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="90" targetVersion="0_1" className="Shadow" ascendClassName="{asc_name}" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="{asc_id}" nodes="{nodes}">
-      {weapon_set_xml}
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="55342" dexNodes="44343" intNodes=""/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>
-        <Gem gemId="Metadata/Items/Gems/SupportGemControlledDestruction" level="1" quality="0" enabled="true"/>
-        {q8_gem}
-      </Skill>
-      <Skill enabled="true" set1="false" set2="true" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" level="20" quality="0" enabled="true"/>
-        <Gem gemId="Metadata/Items/Gems/SupportGemControlledDestruction" level="1" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <Item id="1">
-Rarity: RARE
-Test Band
-Ruby Ring
-Implicits: 1
-+25% to Fire Resistance
-+50 to maximum Life{extra_ring_mod}
-    </Item>
-    <Item id="2">
-Rarity: UNIQUE
-Melting Maelstrom
-Ultimate Mana Flask
-Effect is not removed when Unreserved Mana is Filled
-200% increased Duration
-    </Item>
-    <Item id="3">
-Rarity: NORMAL
-Ruby Charm
-    </Item>
-    <Item id="4">
-Rarity: NORMAL
-Rawhide Belt
-Implicits: 2
-Has 1 Charm Slot
-30% increased Life Recovery from Flasks
-    </Item>
-    <ItemSet id="1" title="Default" weaponSet="1">
-      <Slot name="Ring 1" itemId="1"/>
-      <Slot name="Belt" itemId="4"/>
-      <Slot name="Flask 2" itemId="2" active="false"/>
-      <Slot name="Charm 1" itemId="3" active="{charm_active}"/>
-    </ItemSet>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default">
-      {boss_input}
-    </ConfigSet>
-  </Config>
-</PathOfBuilding2>
-"#
-    )
+    common::PobXmlBuilder::shadow(&nodes)
+        .ascend(asc_name, asc_id)
+        .spec_extra(weapon_set_xml)
+        .attrs("55342", "44343", "")
+        .skill(
+            "set1=\"true\" set2=\"false\" set3=\"false\"",
+            &format!(
+                "<Gem gemId=\"Metadata/Items/Gem/SkillGemFireball\" level=\"20\" quality=\"0\" enabled=\"true\"/>\
+                 <Gem gemId=\"Metadata/Items/Gems/SupportGemControlledDestruction\" level=\"1\" quality=\"0\" enabled=\"true\"/>\
+                 {q8_gem}"
+            ),
+        )
+        .skill(
+            "set1=\"false\" set2=\"true\" set3=\"false\"",
+            "<Gem gemId=\"Metadata/Items/Gems/SkillGemIceNova\" level=\"20\" quality=\"0\" enabled=\"true\"/>\
+             <Gem gemId=\"Metadata/Items/Gems/SupportGemControlledDestruction\" level=\"1\" quality=\"0\" enabled=\"true\"/>",
+        )
+        .item(
+            1,
+            "",
+            &format!(
+                "Rarity: RARE\nTest Band\nRuby Ring\nImplicits: 1\n+25% to Fire Resistance\n+50 to maximum Life{extra_ring_mod}"
+            ),
+        )
+        .item(
+            2,
+            "",
+            "Rarity: UNIQUE\nMelting Maelstrom\nUltimate Mana Flask\nEffect is not removed when Unreserved Mana is Filled\n200% increased Duration",
+        )
+        .item(3, "", "Rarity: NORMAL\nRuby Charm")
+        .item(
+            4,
+            "",
+            "Rarity: NORMAL\nRawhide Belt\nImplicits: 2\nHas 1 Charm Slot\n30% increased Life Recovery from Flasks",
+        )
+        .slot("Ring 1", 1, "")
+        .slot("Belt", 4, "")
+        .slot("Flask 2", 2, " active=\"false\"")
+        .slot("Charm 1", 3, &format!(" active=\"{charm_active}\""))
+        .config(&boss_input)
+        .build()
 }
 
 fn assert_close(label: &str, actual: f64, expected: f64) {
@@ -143,7 +116,7 @@ fn assert_close(label: &str, actual: f64, expected: f64) {
 
 #[test]
 fn load_eval_save_xml_and_runtime_coverage() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let xml = shadow_fixture_xml(
         "",
@@ -184,7 +157,6 @@ fn load_eval_save_xml_and_runtime_coverage() {
         Some(&ConfigValue::String("Boss".to_string()))
     );
 
-    // Passive coverage (§2.5): Assassin node 10414 is unknown, node 12799 has partial/extra.
     let cov = &loaded.applied_state.coverage;
     let p_10414 = cov
         .passives
@@ -202,7 +174,6 @@ fn load_eval_save_xml_and_runtime_coverage() {
     assert!(p_12799.extra);
     assert!(!p_12799.partial_lines.is_empty());
 
-    // Item coverage (§2.5): Ring 1 has our intentionally unparsed mod line.
     let ring_cov = cov
         .items
         .iter()
@@ -217,7 +188,6 @@ fn load_eval_save_xml_and_runtime_coverage() {
         ring_cov.unparsed_lines
     );
 
-    // Q8 gem/support runtime coverage: Persistent Ground II has unmapped stat lines.
     let gem_cov = cov
         .gems
         .iter()
@@ -272,7 +242,7 @@ fn load_eval_save_xml_and_runtime_coverage() {
 
 #[test]
 fn tier_a_delta_matches_tier_c_load_including_weapon_sets_and_rep_item() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&base_xml).expect("load base build");
@@ -287,7 +257,6 @@ fn tier_a_delta_matches_tier_c_load_including_weapon_sets_and_rep_item() {
     let base_life = base_ws1.get_f64("Life").expect("Life");
     let base_dps_g1 = base_ws1.get_f64("TotalDPS").expect("TotalDPS group 1");
 
-    // Replacement ring with higher Life, higher Fire Resist, and one unparsed line.
     let upgrade_ring_raw = "\
 Rarity: RARE
 Upgrade Band
@@ -297,14 +266,6 @@ Implicits: 1
 +110 to maximum Life
 +42 to Nonexistent Quantum Stat";
 
-    // Build an ordered batch of Tier A overrides:
-    // 0: add node 18970 (Evasion & ES) in Weapon Set 2, evaluated on WS 1 (should NOT change ES/Evasion!)
-    // 1: add node 18970 (Evasion & ES) in Weapon Set 2, evaluated on WS 2 (SHOULD change ES/Evasion!)
-    // 2: remove node 52980 (+8 Evasion, +5 ES)
-    // 3: replace Ring 1 with upgrade_ring_raw
-    // 4: toggle Charm 1 (Ruby Charm: +25% Fire Resist)
-    // 5: toggle Flask 1 (Ultimate Life Flask)
-    // 6: switch main_socket_group to 2 (Ice Nova)
     let overrides = vec![
         DeltaOverride {
             add_nodes: Some(vec![DeltaNodeAdd::new(18970, 2)]),
@@ -342,7 +303,6 @@ Implicits: 1
     let forward = sup.delta(&overrides).expect("forward delta batch");
     assert_eq!(forward.len(), overrides.len());
 
-    // Reverse order must produce identical results (order independence + clean allocMode restore).
     let rev_overrides: Vec<DeltaOverride> = overrides.iter().cloned().rev().collect();
     let backward = sup.delta(&rev_overrides).expect("backward delta batch");
     assert_eq!(backward.len(), overrides.len());
@@ -363,7 +323,6 @@ Implicits: 1
         }
     }
 
-    // Verify WS2 add_nodes affected WS2 and left WS1 untouched.
     assert_close(
         "ws2_add_on_ws1_es",
         forward[0].get_f64("EnergyShield").unwrap(),
@@ -380,11 +339,9 @@ Implicits: 1
         "adding node 18970 in WS2 must increase ES or Evasion on WS2"
     );
 
-    // Verify remove_nodes lowered ES/Evasion.
     assert!(forward[2].get_f64("EnergyShield").unwrap() < base_es_ws1);
     assert!(forward[2].get_f64("Evasion").unwrap() < base_ev_ws1);
 
-    // Verify repItem increased Life and FireResist and surfaced unparsed mod line.
     assert!(
         forward[3].get_f64("Life").unwrap() > base_life,
         "upgraded ring must increase Life"
@@ -405,30 +362,24 @@ Implicits: 1
             .any(|l| l.contains("Nonexistent Quantum Stat"))
     );
 
-    // Verify toggle_charm increased FireResist by +25%.
     assert_close(
         "toggle_charm_fire_res",
         forward[4].get_f64("FireResist").unwrap(),
         base_fire_res + 25.0,
     );
 
-    // Verify toggle_flask turned on Mana Flask recovery (Melting Maelstrom).
     assert!(
         forward[5].get_f64("ManaRecovery").unwrap_or(0.0)
             > base_ws1.get_f64("ManaRecovery").unwrap_or(0.0),
         "toggling Mana Flask must increase ManaRecovery"
     );
 
-    // Verify main_socket_group=2 evaluated Ice Nova instead of Fireball.
     let dps_g2 = forward[6].get_f64("TotalDPS").unwrap();
     assert!(
         (dps_g2 - base_dps_g1).abs() > 1e-3,
         "group 2 DPS should differ from group 1"
     );
 
-    // --- Tier A vs Tier C parity checks ---
-
-    // 1. Tier C load with node 18970 in WeaponSet2 must equal Tier A delta forward[0] (WS1) and forward[1] (WS2).
     let tier_c_ws2_xml = shadow_fixture_xml(
         "18970",
         r#"<WeaponSet2 nodes="18970"/>"#,
@@ -464,7 +415,6 @@ Implicits: 1
         );
     }
 
-    // 2. Tier C load with upgraded Ring 1 must equal Tier A delta forward[3].
     let tier_c_ring_xml = base_xml.replace(
         "+25% to Fire Resistance\n+50 to maximum Life",
         "+30% to Fire Resistance\n+110 to maximum Life\n+42 to Nonexistent Quantum Stat",
@@ -487,7 +437,6 @@ Implicits: 1
         );
     }
 
-    // 3. Tier C load with Charm 1 active must equal Tier A delta forward[4].
     let tier_c_charm_xml = shadow_fixture_xml("", "", false, false, None, true, None);
     sup.load_xml(&tier_c_charm_xml).expect("Tier C charm load");
     let tier_c_charm_eval = sup.eval(Some(1), None).expect("Tier C charm eval");
@@ -502,7 +451,7 @@ Implicits: 1
 
 #[test]
 fn tier_b_mutate_supports_all_operations() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     let init = sup.load_xml(&base_xml).expect("load base build");
@@ -511,7 +460,6 @@ fn tier_b_mutate_supports_all_operations() {
     let init_int = init_eval.get_f64("Int").expect("Int");
     let init_dps = init_eval.get_f64("TotalDPS").expect("TotalDPS");
 
-    // 1. move_node_weapon_set: move leaf node 42857 from Set 0 to Weapon Set 2.
     let m1 = sup
         .mutate(MutateOp::MoveNodeWeaponSet {
             node_id: 42857,
@@ -527,7 +475,6 @@ fn tier_b_mutate_supports_all_operations() {
         .expect("node 42857 kept");
     assert_eq!(moved.alloc_mode, 2);
 
-    // 2. set_attribute_choice: switch node 55342 from Strength to Intelligence.
     let m2 = sup
         .mutate(MutateOp::SetAttributeChoice {
             node_id: 55342,
@@ -554,8 +501,6 @@ fn tier_b_mutate_supports_all_operations() {
         init_int + 5.0,
     );
 
-    // 3. swap_gem: swap support gem 2 in group 1 from Controlled Destruction to Elemental Focus,
-    //    then append a 3rd gem and remove it.
     let m3 = sup
         .mutate(MutateOp::SwapGem {
             group_index: 1,
@@ -576,7 +521,6 @@ fn tier_b_mutate_supports_all_operations() {
         "swapping Controlled Destruction -> Elemental Focus should change Fireball DPS ({init_dps} vs {swapped_dps})"
     );
 
-    // Remove support gem 2 -> DPS should drop.
     let m3_rm = sup
         .mutate(MutateOp::SwapGem {
             group_index: 1,
@@ -599,8 +543,6 @@ fn tier_b_mutate_supports_all_operations() {
         "removing support gem must reduce DPS"
     );
 
-    // 4. set_config: enemyIsBoss defaults to "Pinnacle" in PoB2 1.0 (ConfigOptions.lua:2014).
-    //    Switching to "None" lowers enemy resistances -> higher DPS, then reset restores default.
     let m4 = sup
         .mutate(MutateOp::SetConfig {
             name: "enemyIsBoss".to_string(),
@@ -706,7 +648,6 @@ fn forced_lua_error_inflate_and_timeout_poison_restart_and_recover() {
 fn mutate_error_and_mismatch_recovery_and_state_id_checks() {
     let paths = common::workspace_paths();
 
-    // 1. Supervisor rejects eval/delta/mutate/save_xml before any build is loaded.
     let mut sup = PobSupervisor::with_defaults(paths.clone()).expect("spawn supervisor");
     assert!(matches!(
         sup.eval(None, None),
@@ -719,8 +660,6 @@ fn mutate_error_and_mismatch_recovery_and_state_id_checks() {
     let loaded = sup.load_xml(&base_xml).expect("load base build");
     let base_life = sup.eval(None, None).unwrap().get_f64("Life").unwrap();
 
-    // 2. Mutating node 10364 (parent of Set 0 nodes 42857 and 55342) to WS1 breaks connectivity
-    //    for its Set 0 children, causing PoB2 to drop them -> AppliedStateMismatch + clean reload.
     let err = sup
         .mutate(MutateOp::MoveNodeWeaponSet {
             node_id: 10364,
@@ -804,66 +743,29 @@ fn mutate_error_and_mismatch_recovery_and_state_id_checks() {
 
 #[test]
 fn regression_c1_eval_and_delta_weapon_set_full_dps_matches_native_ws2() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let build_xml = |active_ws: u8| {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="90" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="55342" dexNodes="" intNodes=""/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="true" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="{active_ws}">
-    <Item id="1">
-Rarity: RARE
-Weak Wand
-Withered Wand
-Implicits: 1
-Grants Skill: Level 10 Chaos Bolt
-10% increased Spell Damage
-    </Item>
-    <Item id="2">
-Rarity: RARE
-Strong Wand
-Withered Wand
-Implicits: 1
-Grants Skill: Level 10 Chaos Bolt
-200% increased Spell Damage
-    </Item>
-    <ItemSet id="1" title="Default" weaponSet="{active_ws}">
-      <Slot name="Weapon 1" itemId="1"/>
-      <Slot name="Weapon 1 Swap" itemId="2"/>
-    </ItemSet>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#
-        )
+        common::PobXmlBuilder::shadow("44683,10364,55342")
+            .attrs("55342", "", "")
+            .weapon_set(active_ws)
+            .skill(
+                r#"set1="true" set2="true" set3="false""#,
+                r#"<Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>"#,
+            )
+            .item(1, "", "Rarity: RARE\nWeak Wand\nWithered Wand\nImplicits: 1\nGrants Skill: Level 10 Chaos Bolt\n10% increased Spell Damage")
+            .item(2, "", "Rarity: RARE\nStrong Wand\nWithered Wand\nImplicits: 1\nGrants Skill: Level 10 Chaos Bolt\n200% increased Spell Damage")
+            .slot("Weapon 1", 1, "")
+            .slot("Weapon 1 Swap", 2, "")
+            .build()
     };
 
-    // Ground truth: native load with weaponSet="2".
     sup.load_xml(&build_xml(2)).expect("load native WS2");
     let native_ws2 = sup.eval(None, None).expect("eval native WS2");
     let expected_ws2_total = native_ws2.get_f64("TotalDPS").expect("native WS2 TotalDPS");
     let expected_ws2_full = native_ws2.get_f64("FullDPS").expect("native WS2 FullDPS");
     assert!(expected_ws2_full > 0.0);
 
-    // Load with active weaponSet="1" and verify WS1 differs significantly from WS2.
     sup.load_xml(&build_xml(1)).expect("load WS1");
     let native_ws1 = sup.eval(None, None).expect("eval native WS1");
     let expected_ws1_full = native_ws1.get_f64("FullDPS").expect("native WS1 FullDPS");
@@ -872,7 +774,6 @@ Grants Skill: Level 10 Chaos Bolt
         "WS2 FullDPS ({expected_ws2_full}) should be >2x WS1 FullDPS ({expected_ws1_full})"
     );
 
-    // C1: eval(weapon_set=Some(2)) must compute FullDPS on WS2 (not WS1!).
     let override_eval_ws2 = sup.eval(Some(2), None).expect("eval override WS2");
     assert_eq!(override_eval_ws2.weapon_set, 2);
     assert_close(
@@ -886,7 +787,6 @@ Grants Skill: Level 10 Chaos Bolt
         expected_ws2_full,
     );
 
-    // C1: delta(weapon_set=Some(2)) must also compute FullDPS on WS2.
     let delta_ws2 = sup
         .delta(&[DeltaOverride {
             weapon_set: Some(2),
@@ -899,7 +799,6 @@ Grants Skill: Level 10 Chaos Bolt
         expected_ws2_full,
     );
 
-    // Base activeItemSet.weaponSet must be restored cleanly so WS1 eval still matches WS1.
     let restored_ws1 = sup.eval(Some(1), None).expect("eval restored WS1");
     assert_close(
         "c1_restored_ws1_full_dps",
@@ -910,7 +809,7 @@ Grants Skill: Level 10 Chaos Bolt
 
 #[test]
 fn regression_c2_worker_verifies_skill_groups_and_skill_id_only_granted_skills() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let wand_xml = |primary_gem_tag: &str, include_support: bool| {
         let support_tag = if include_support {
@@ -918,48 +817,18 @@ fn regression_c2_worker_verifies_skill_groups_and_skill_id_only_granted_skills()
         } else {
             ""
         };
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="80" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="55342" dexNodes="" intNodes=""/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true" slot="Weapon 1" source="Item:1:Chaos Wand, Withered Wand">
-        {primary_gem_tag}
-        {support_tag}
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <Item id="1">
-Rarity: RARE
-Chaos Wand
-Withered Wand
-Implicits: 1
-Grants Skill: Level 18 Chaos Bolt
-+20 to Intelligence
-    </Item>
-    <ItemSet id="1" title="Default" weaponSet="1">
-      <Slot name="Weapon 1" itemId="1"/>
-    </ItemSet>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#
-        )
+        common::PobXmlBuilder::shadow("44683,10364,55342")
+            .level(80)
+            .attrs("55342", "", "")
+            .skill(
+                r#"set1="true" set2="false" set3="false" slot="Weapon 1" source="Item:1:Chaos Wand, Withered Wand""#,
+                &format!("{primary_gem_tag}{support_tag}"),
+            )
+            .item(1, "", "Rarity: RARE\nChaos Wand\nWithered Wand\nImplicits: 1\nGrants Skill: Level 18 Chaos Bolt\n+20 to Intelligence")
+            .slot("Weapon 1", 1, "")
+            .build()
     };
 
-    // 1. Valid skillId-only granted skill (no gemId) linked with Rapid Casting I survives CalcSetup.
     let bare_xml = wand_xml(
         r#"<Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true"/>"#,
         false,
@@ -988,8 +857,6 @@ Grants Skill: Level 18 Chaos Bolt
         linked_eval.get_f64("Speed").unwrap()
     );
 
-    // 2. Broken C2 XML conflating skillId into gemId causes CalcSetup to delete the group and
-    //    drop supports + includeInFullDPS — collect_applied_state MUST catch this!
     let broken_c2_xml = wand_xml(
         r#"<Gem gemId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true"/>"#,
         true,
@@ -1015,7 +882,7 @@ Grants Skill: Level 18 Chaos Bolt
 #[test]
 fn regression_c3_delta_time_lost_radius_jewel_cache_isolation() {
     let paths = common::workspace_paths();
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let duelist_xml = fs::read_to_string(
         paths
@@ -1072,13 +939,12 @@ Notable Passive Skills in Radius also grant +100 to maximum Life";
         life_b1 > life_a,
         "Jewel B ({life_b1}) must grant more Life than Jewel A ({life_a})"
     );
-    // Previously B1 != B2 by ~921 Life due to stale GlobalCache.cachedData.CALCULATOR.radiusJewelData!
     assert_close("c3_time_lost_b1_equals_b2", life_b1, life_b2);
 }
 
 #[test]
 fn regression_c4_delta_validation_error_does_not_leak_alloc_mode() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
     let restarts_before = sup.restart_count();
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
@@ -1142,7 +1008,6 @@ fn regression_c5_supervisor_mutate_survives_poison_recovery_and_rejected_load() 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&base_xml).expect("load base build");
 
-    // Apply three committed Tier B mutations.
     sup.mutate(MutateOp::MoveNodeWeaponSet {
         node_id: 42857,
         weapon_set: 2,
@@ -1165,7 +1030,6 @@ fn regression_c5_supervisor_mutate_survives_poison_recovery_and_rejected_load() 
     let expected_dps = eval_before.get_f64("TotalDPS").unwrap();
     let pid_before = sup.worker_pid().expect("pid before");
 
-    // 1. Force a Lua error -> supervisor kills worker, spawns fresh PID, reloads base + replays mutations.
     let err = sup
         .trigger_debug_fault(DebugFaultKind::LuaError {
             message: Some("c5 forced crash".to_string()),
@@ -1208,7 +1072,6 @@ fn regression_c5_supervisor_mutate_survives_poison_recovery_and_rejected_load() 
         "committed attribute choice was lost on restart:\n{xml_after}"
     );
 
-    // 2. A rejected load_xml (AppliedStateMismatch) must also restore base + committed mutations.
     let bad_xml = shadow_fixture_xml("26725", "", false, false, None, false, None);
     let err = sup
         .load_xml(&bad_xml)
@@ -1232,39 +1095,21 @@ fn regression_c5_supervisor_mutate_survives_poison_recovery_and_rejected_load() 
 
 #[test]
 fn regression_c6_and_h8_worker_multi_effect_gem_and_passive_coverage() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
-    // 1. C6 (worker): Blade of Night has unsupported lines in additionalGrantedEffectId1
-    //    (EngulfedInDarknessPlayer) — collect_gem_coverage MUST iterate grantedEffectList.
-    let blade_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="80" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,52980,44343,55276,13411,5702,24647,43691,31288">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="5702,24647" dexNodes="44343,13411" intNodes="55276,43691"/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gems/SkillGemBladeOfNight" level="20" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <ItemSet id="1" title="Default" weaponSet="1"/>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#;
+    let blade_xml = common::PobXmlBuilder::shadow(
+        "44683,52980,44343,55276,13411,5702,24647,43691,31288",
+    )
+    .level(80)
+    .attrs("5702,24647", "44343,13411", "55276,43691")
+    .skill(
+        r#"set1="true" set2="false" set3="false""#,
+        r#"<Gem gemId="Metadata/Items/Gems/SkillGemBladeOfNight" level="20" quality="0" enabled="true"/>"#,
+    )
+    .build();
 
     let loaded = sup
-        .load_xml(blade_xml)
+        .load_xml(&blade_xml)
         .expect("load Blade of Night + node 31288");
     let blade_cov = loaded
         .applied_state
@@ -1280,8 +1125,6 @@ fn regression_c6_and_h8_worker_multi_effect_gem_and_passive_coverage() {
         "Blade of Night unsupported_lines should be non-empty"
     );
 
-    // 2. H8 (worker): node 31288 (Impale Magnitude) has a zero-mod m.extra line (#m.list == 0).
-    //    Must be classified as unparsed_lines (unknown=true, extra=false), NOT partial_lines!
     let p_31288 = loaded
         .applied_state
         .coverage
@@ -1307,36 +1150,18 @@ fn regression_c6_and_h8_worker_multi_effect_gem_and_passive_coverage() {
         p_31288.partial_lines
     );
 
-    // 3. H8 (worker): Witch class-overridden node 64046 (Entropy) is 100% parsed, while its
-    //    base node (Principal Infusion) had unknown=true & extra=true. No stale flags may leak!
-    let witch_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="60" targetVersion="0_1" className="Witch" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="1" ascendancyInternalId="" nodes="54447,4739,22419,18407,47555,51184,22314,45522,64046">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="" dexNodes="" intNodes="22419,18407,47555"/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="10" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <ItemSet id="1" title="Default" weaponSet="1"/>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#;
+    let witch_xml = common::PobXmlBuilder::witch(
+        "54447,4739,22419,18407,47555,51184,22314,45522,64046",
+    )
+    .level(60)
+    .attrs("", "", "22419,18407,47555")
+    .skill(
+        r#"set1="true" set2="false" set3="false""#,
+        r#"<Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="10" quality="0" enabled="true"/>"#,
+    )
+    .build();
 
-    let loaded_witch = sup.load_xml(witch_xml).expect("load Witch Entropy build");
+    let loaded_witch = sup.load_xml(&witch_xml).expect("load Witch Entropy build");
     let leaked_64046 = loaded_witch
         .applied_state
         .coverage
@@ -1351,9 +1176,8 @@ fn regression_c6_and_h8_worker_multi_effect_gem_and_passive_coverage() {
 
 #[test]
 fn regression_h1_mutate_set_config_updates_controls_for_boss_presets() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
-    // 1. Fresh XML load with enemyIsBoss="Uber" + presetBossSkills="Atziri Flameblast"
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     let fresh_uber_xml = base_xml.replace(
         r#"<ConfigSet id="1" title="Default">"#,
@@ -1375,7 +1199,6 @@ fn regression_h1_mutate_set_config_updates_controls_for_boss_presets() {
         .get_f64("FireMaximumHitTaken")
         .expect("fresh FireMaximumHitTaken");
 
-    // 2. Load default XML, then set enemyIsBoss="Uber" and presetBossSkills="Atziri Flameblast" via mutate.
     sup.load_xml(&base_xml).expect("load base XML");
     sup.mutate(MutateOp::SetConfig {
         name: "enemyIsBoss".to_string(),
@@ -1389,7 +1212,6 @@ fn regression_h1_mutate_set_config_updates_controls_for_boss_presets() {
     .expect("mutate presetBossSkills=Atziri Flameblast");
 
     let mutated_eval = sup.eval(None, None).expect("eval mutated Uber");
-    // Previously FireEnemyDamage was 2x too low because UpdateControls() wasn't called before BuildModList().
     assert_close(
         "h1_fire_enemy_damage",
         mutated_eval.get_f64("FireEnemyDamage").unwrap(),
@@ -1404,55 +1226,22 @@ fn regression_h1_mutate_set_config_updates_controls_for_boss_presets() {
 
 #[test]
 fn regression_h2_eval_derives_warnings_from_overridden_weapon_set() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
-    // WS1 equips Molten Hammer (str req 163, unmet on Shadow); WS2 equips Dueling Wand (int req 108, unmet on Shadow).
-    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="80" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="55342" dexNodes="" intNodes=""/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="true" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="1" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <Item id="1">
-Rarity: RARE
-Heavy Hammer
-Molten Hammer
-Implicits: 0
-+10 to maximum Life
-    </Item>
-    <Item id="2">
-Rarity: RARE
-Brainy Wand
-Dueling Wand
-Implicits: 1
-Grants Skill: Level 18 Spellslinger
-+10 to maximum Mana
-    </Item>
-    <ItemSet id="1" title="Default" weaponSet="1">
-      <Slot name="Weapon 1" itemId="1"/>
-      <Slot name="Weapon 1 Swap" itemId="2"/>
-    </ItemSet>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#;
+    let xml = common::PobXmlBuilder::shadow("44683,10364,55342")
+        .level(80)
+        .attrs("55342", "", "")
+        .skill(
+            r#"set1="true" set2="true" set3="false""#,
+            r#"<Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="1" quality="0" enabled="true"/>"#,
+        )
+        .item(1, "", "Rarity: RARE\nHeavy Hammer\nMolten Hammer\nImplicits: 0\n+10 to maximum Life")
+        .item(2, "", "Rarity: RARE\nBrainy Wand\nDueling Wand\nImplicits: 1\nGrants Skill: Level 18 Spellslinger\n+10 to maximum Mana")
+        .slot("Weapon 1", 1, "")
+        .slot("Weapon 1 Swap", 2, "")
+        .build();
 
-    sup.load_xml(xml).expect("load WS1/WS2 req-warning build");
+    sup.load_xml(&xml).expect("load WS1/WS2 req-warning build");
 
     let eval_ws1 = sup.eval(Some(1), None).expect("eval WS1");
     assert!(
@@ -1493,12 +1282,11 @@ Grants Skill: Level 18 Spellslinger
 
 #[test]
 fn regression_h3_applied_state_mismatch_closes_all_7_blind_spots() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
     let restarts_before = sup.restart_count();
     let good_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&good_xml).expect("load baseline");
 
-    // 1. Illegal WS3 passive on Shadow without AdditionalWeaponSet.
     let ws3_xml = shadow_fixture_xml(
         "",
         r#"<WeaponSet3 nodes="42857"/>"#,
@@ -1521,7 +1309,6 @@ fn regression_h3_applied_state_mismatch_closes_all_7_blind_spots() {
         other => panic!("expected AppliedStateMismatch for H3.1, got {other:?}"),
     }
 
-    // 2. Ring 1 Jewel Socket 1 on a plain Ruby Ring (jewelSocketCount = 0).
     let ring_socket_xml = good_xml
         .replace(
             r#"<ItemSet id="1" title="Default" weaponSet="1">"#,
@@ -1548,52 +1335,21 @@ fn regression_h3_applied_state_mismatch_closes_all_7_blind_spots() {
         other => panic!("expected AppliedStateMismatch for H3.2, got {other:?}"),
     }
 
-    // 3. Duplicate Limited to: 1 unique jewel (The Adorned) in two allocated sockets.
-    let dup_jewel_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="90" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342,17248,53960,8975,61196,56045,11604,29408,31888,34300,32671,52980,44343,55276,13411,34136,29479,50469,32701,26598,144,61246,64213,12611,31683">
-      <Sockets>
-        <Socket nodeId="32671" itemId="1"/>
-        <Socket nodeId="31683" itemId="2"/>
-      </Sockets>
-      <Overrides>
-        <AttributeOverride strNodes="55342,17248,53960,8975,61196" dexNodes="56045,11604,44343,55276,13411" intNodes="34136,29479,50469,32701,26598"/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <Item id="1">
-Rarity: UNIQUE
-The Adorned
-Diamond
-Limited to: 1
-50% increased Effect of Jewel Socket Passive Skills containing Corrupted Magic Jewels
-    </Item>
-    <Item id="2">
-Rarity: UNIQUE
-The Adorned
-Diamond
-Limited to: 1
-50% increased Effect of Jewel Socket Passive Skills containing Corrupted Magic Jewels
-    </Item>
-    <ItemSet id="1" title="Default" weaponSet="1"/>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#;
+    let adorned = "Rarity: UNIQUE\nThe Adorned\nDiamond\nLimited to: 1\n50% increased Effect of Jewel Socket Passive Skills containing Corrupted Magic Jewels";
+    let dup_jewel_xml = common::PobXmlBuilder::shadow(
+        "44683,10364,55342,17248,53960,8975,61196,56045,11604,29408,31888,34300,32671,52980,44343,55276,13411,34136,29479,50469,32701,26598,144,61246,64213,12611,31683",
+    )
+    .sockets(r#"<Socket nodeId="32671" itemId="1"/><Socket nodeId="31683" itemId="2"/>"#)
+    .attrs("55342,17248,53960,8975,61196", "56045,11604,44343,55276,13411", "34136,29479,50469,32701,26598")
+    .skill(
+        r#"set1="true" set2="false" set3="false""#,
+        r#"<Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>"#,
+    )
+    .item(1, "", adorned)
+    .item(2, "", adorned)
+    .build();
     match sup
-        .load_xml(dup_jewel_xml)
+        .load_xml(&dup_jewel_xml)
         .expect_err("H3.3 duplicate Limited to: 1 unique jewel must fail")
     {
         WorkerError::AppliedStateMismatch { report, .. } => {
@@ -1609,47 +1365,20 @@ Limited to: 1
         other => panic!("expected AppliedStateMismatch for H3.3, got {other:?}"),
     }
 
-    // 4. ReconcileSocketGroupWeaponSets silently flipping set1/set2:
-    //    Lightning Arrow requires Bow; WS1 has Bow, WS2 has Wand, group asks set1=false set2=true.
-    let reconcile_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="80" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="55342" dexNodes="" intNodes=""/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="false" set2="true" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gems/SkillGemLightningArrow" level="10" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <Item id="1">
-Rarity: NORMAL
-Runeforged Recurve Bow
-    </Item>
-    <Item id="2">
-Rarity: NORMAL
-Withered Wand
-    </Item>
-    <ItemSet id="1" title="Default" weaponSet="1">
-      <Slot name="Weapon 1" itemId="1"/>
-      <Slot name="Weapon 1 Swap" itemId="2"/>
-    </ItemSet>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#;
+    let reconcile_xml = common::PobXmlBuilder::shadow("44683,10364,55342")
+        .level(80)
+        .attrs("55342", "", "")
+        .skill(
+            r#"set1="false" set2="true" set3="false""#,
+            r#"<Gem gemId="Metadata/Items/Gems/SkillGemLightningArrow" level="10" quality="0" enabled="true"/>"#,
+        )
+        .item(1, "", "Rarity: NORMAL\nRuneforged Recurve Bow")
+        .item(2, "", "Rarity: NORMAL\nWithered Wand")
+        .slot("Weapon 1", 1, "")
+        .slot("Weapon 1 Swap", 2, "")
+        .build();
     match sup
-        .load_xml(reconcile_xml)
+        .load_xml(&reconcile_xml)
         .expect_err("H3.4 ReconcileSocketGroupWeaponSets flip must fail")
     {
         WorkerError::AppliedStateMismatch { report, .. } => {
@@ -1665,7 +1394,6 @@ Withered Wand
         other => panic!("expected AppliedStateMismatch for H3.4, got {other:?}"),
     }
 
-    // 5. Bogus gemId alongside valid nameSpec="Fireball" (previously silently resolved by nameSpec).
     let bogus_gemid_xml = good_xml.replace(
         r#"gemId="Metadata/Items/Gem/SkillGemFireball""#,
         r#"gemId="Metadata/Items/Gem/SkillGemTotallyBogus999" nameSpec="Fireball""#,
@@ -1688,7 +1416,6 @@ Withered Wand
         other => panic!("expected AppliedStateMismatch for H3.5, got {other:?}"),
     }
 
-    // 6a. Typo <Config> key.
     let typo_cfg_xml = good_xml.replace(
         r#"<ConfigSet id="1" title="Default">"#,
         "<ConfigSet id=\"1\" title=\"Default\">\n      <Input name=\"conditonEnemyShocked\" boolean=\"true\"/>",
@@ -1710,7 +1437,6 @@ Withered Wand
         other => panic!("expected AppliedStateMismatch for H3.6a, got {other:?}"),
     }
 
-    // 6b. Illegal <RuneSlot> (unknown slotName and unknown runeName).
     let bad_rune_slot_xml = good_xml.replace(
         r#"<Slot name="Ring 1" itemId="1"/>"#,
         "<Slot name=\"Ring 1\" itemId=\"1\"/>\n      <RuneSlot slotName=\"Bogus Rune #1\" runeName=\"Desert Rune\"/>",
@@ -1753,7 +1479,6 @@ Withered Wand
         other => panic!("expected AppliedStateMismatch for H3.6b(name), got {other:?}"),
     }
 
-    // 7. Clamped support gem level (level="20" on support gem clamped to 1).
     let clamped_support_xml = good_xml.replace(
         r#"<Gem gemId="Metadata/Items/Gems/SupportGemControlledDestruction" level="1""#,
         r#"<Gem gemId="Metadata/Items/Gems/SupportGemControlledDestruction" level="20""#,
@@ -1784,7 +1509,7 @@ Withered Wand
 
 #[test]
 fn regression_h4_delta_invalid_slot_non_poisoning_and_toggle_replaced_charm() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
     let restarts_before = sup.restart_count();
 
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
@@ -1814,8 +1539,6 @@ fn regression_h4_delta_invalid_slot_non_poisoning_and_toggle_replaced_charm() {
     );
     assert_eq!(sup.worker_pid().expect("pid after"), pid_before);
 
-    // 2. Replacing inactive Charm 1 (Ruby Charm) with Sapphire Charm + toggle_charm="Charm 1"
-    //    must activate the NEW Sapphire Charm (+25% ColdRes), NOT the old Ruby Charm!
     let results = sup
         .delta(&[
             DeltaOverride {
@@ -1824,7 +1547,6 @@ fn regression_h4_delta_invalid_slot_non_poisoning_and_toggle_replaced_charm() {
                 toggle_charm: Some("Charm 1".to_string()),
                 ..Default::default()
             },
-            // Also works when replacing an EMPTY charm slot (Charm 2) + toggle_charm="Charm 2".
             DeltaOverride {
                 rep_slot_name: Some("Charm 2".to_string()),
                 rep_item_raw: Some("Rarity: NORMAL\nTopaz Charm".to_string()),
@@ -1859,8 +1581,6 @@ fn regression_h7_and_m1_mutate_guards() {
     let base_xml = shadow_fixture_xml("", "", false, false, None, false, None);
     sup.load_xml(&base_xml).expect("load base build");
 
-    // 1. H7: Swapping lvl 1 support at gem_index=2 -> Fireball with level=None must assign
-    //    Fireball's naturalMaxLevel (20), NOT reuse the support's stale level=1!
     sup.mutate(MutateOp::SwapGem {
         group_index: 1,
         gem_index: 2,
@@ -1881,7 +1601,6 @@ fn regression_h7_and_m1_mutate_guards() {
         "H7: Fireball should default to naturalMaxLevel=20:\n{saved_after_swap}"
     );
 
-    // 2. H7: Bogus display name gem_id="Fireball" must be rejected strictly (never resolved by nameSpec).
     let err = sup
         .mutate(MutateOp::SwapGem {
             group_index: 1,
@@ -1898,43 +1617,17 @@ fn regression_h7_and_m1_mutate_guards() {
         "expected Poisoned(INVALID_MUTATION), got {err:?}"
     );
 
-    // 3. H7: Swapping gem_index=1 on a sourced group (Default Attack / Item) must be rejected.
-    let wand_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="80" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="55342" dexNodes="" intNodes=""/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true" slot="Weapon 1" source="Item:1:Chaos Wand, Withered Wand">
-        <Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <Item id="1">
-Rarity: RARE
-Chaos Wand
-Withered Wand
-Implicits: 1
-Grants Skill: Level 18 Chaos Bolt
-    </Item>
-    <ItemSet id="1" title="Default" weaponSet="1">
-      <Slot name="Weapon 1" itemId="1"/>
-    </ItemSet>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#;
-    sup.load_xml(wand_xml).expect("load wand granted skill");
+    let wand_xml = common::PobXmlBuilder::shadow("44683,10364,55342")
+        .level(80)
+        .attrs("55342", "", "")
+        .skill(
+            r#"set1="true" set2="false" set3="false" slot="Weapon 1" source="Item:1:Chaos Wand, Withered Wand""#,
+            r#"<Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true"/>"#,
+        )
+        .item(1, "", "Rarity: RARE\nChaos Wand\nWithered Wand\nImplicits: 1\nGrants Skill: Level 18 Chaos Bolt")
+        .slot("Weapon 1", 1, "")
+        .build();
+    sup.load_xml(&wand_xml).expect("load wand granted skill");
     let err = sup
         .mutate(MutateOp::SwapGem {
             group_index: 1,
@@ -1951,7 +1644,6 @@ Grants Skill: Level 18 Chaos Bolt
         "expected sourced group INVALID_MUTATION, got {err:?}"
     );
 
-    // 4. M1: MoveNodeWeaponSet on ClassStart (44683) must be rejected.
     let err = sup
         .mutate(MutateOp::MoveNodeWeaponSet {
             node_id: 44683,
@@ -1963,7 +1655,6 @@ Grants Skill: Level 18 Chaos Bolt
         "expected start node INVALID_MUTATION, got {err:?}"
     );
 
-    // 5. M1: SetAttributeChoice on unallocated attribute node 4203 must be rejected and never leak.
     let err = sup
         .mutate(MutateOp::SetAttributeChoice {
             node_id: 4203,
@@ -1985,75 +1676,31 @@ Grants Skill: Level 18 Chaos Bolt
 
 #[test]
 fn regression_h19_h21_and_valid_slots_seam_contracts() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
     let restarts_before = sup.restart_count();
 
-    // Build with Ingenuity (+60% bonuses from Equipped Rings via Pre 0.2.0 variant / 30% each),
-    // Bow on WS1, Wand on WS2, and an allocated jewel socket 32671.
-    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="90" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342,17248,53960,8975,61196,56045,11604,29408,31888,34300,32671">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="55342,17248,53960" dexNodes="8975,61196" intNodes="56045,11604"/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="true" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <Item id="1">
-Rarity: NORMAL
-Runeforged Recurve Bow
-    </Item>
-    <Item id="2">
-Rarity: NORMAL
-Withered Wand
-    </Item>
-    <Item id="3">
-Rarity: UNIQUE
-Ingenuity
-Utility Belt
-Implicits: 2
-Has 2 Charm Slots
-20% of Flask Recovery applied Instantly
-30% increased bonuses gained from left Equipped Ring
-30% increased bonuses gained from right Equipped Ring
-    </Item>
-    <Item id="4">
-Rarity: RARE
-Test Ring
-Ruby Ring
-Implicits: 1
-+25% to Fire Resistance
-+50 to maximum Life
-    </Item>
-    <ItemSet id="1" title="Default" weaponSet="1">
-      <Slot name="Weapon 1" itemId="1"/>
-      <Slot name="Weapon 1 Swap" itemId="2"/>
-      <Slot name="Belt" itemId="3"/>
-      <Slot name="Ring 1" itemId="4"/>
-    </ItemSet>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#;
-    sup.load_xml(xml).expect("load seam-contract fixture");
+    let xml = common::PobXmlBuilder::shadow(
+        "44683,10364,55342,17248,53960,8975,61196,56045,11604,29408,31888,34300,32671",
+    )
+    .attrs("55342,17248,53960", "8975,61196", "56045,11604")
+    .skill(
+        r#"set1="true" set2="true" set3="false""#,
+        r#"<Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>"#,
+    )
+    .item(1, "", "Rarity: NORMAL\nRuneforged Recurve Bow")
+    .item(2, "", "Rarity: NORMAL\nWithered Wand")
+    .item(3, "", "Rarity: UNIQUE\nIngenuity\nUtility Belt\nImplicits: 2\nHas 2 Charm Slots\n20% of Flask Recovery applied Instantly\n30% increased bonuses gained from left Equipped Ring\n30% increased bonuses gained from right Equipped Ring")
+    .item(4, "", "Rarity: RARE\nTest Ring\nRuby Ring\nImplicits: 1\n+25% to Fire Resistance\n+50 to maximum Life")
+    .slot("Weapon 1", 1, "")
+    .slot("Weapon 1 Swap", 2, "")
+    .slot("Belt", 3, "")
+    .slot("Ring 1", 4, "")
+    .build();
+    sup.load_xml(&xml).expect("load seam-contract fixture");
     let base_eval = sup.eval(None, None).expect("base eval");
     let base_int = base_eval.get_f64("Int").unwrap();
     let base_armour = base_eval.get_f64("Armour").unwrap();
 
-    // 1. H19: DeltaNodeAdd with optional `attribute` gives +5 Int for unallocated attribute node 4203,
-    //    whereas without `attribute` it gives +0.
     let h19 = sup
         .delta(&[
             DeltaOverride {
@@ -2077,8 +1724,6 @@ Implicits: 1
         base_int + 5.0,
     );
 
-    // 2. H21: DeltaOverride.extra_mods applies exact global +100 Armour (immune to Ingenuity ring scaling!)
-    //    and reports unparsed extra_mods lines via extra_mods_coverage.
     let h21 = sup
         .delta(&[
             DeltaOverride {
@@ -2107,7 +1752,6 @@ Implicits: 1
             .any(|l| l.contains("Nonexistent Global Probe Stat"))
     );
 
-    // Confirm extra_mods and H19 restored cleanly with zero bleed into base state.
     let post_eval = sup.eval(None, None).expect("post-delta base eval");
     assert_close(
         "post_delta_int_clean",
@@ -2120,8 +1764,6 @@ Implicits: 1
         base_armour,
     );
 
-    // 3. F6 seam contract: `valid_slots` RPC via build.itemsTab:IsItemValidForSlot.
-    // Focus: valid on WS2 (Weapon 1 Swap = Wand -> Weapon 2 Swap), NOT on WS1 (Weapon 1 = Bow).
     let focus_slots = sup
         .valid_slots("Rarity: NORMAL\nRuneforged Antler Focus")
         .expect("valid_slots Focus");
@@ -2139,7 +1781,6 @@ Implicits: 1
         focus_slots.valid_slots
     );
 
-    // Sceptre: valid in Weapon 1, Weapon 1 Swap, AND Weapon 2 Swap (offhand with Wand), NOT Weapon 2 (Bow).
     let sceptre_slots = sup
         .valid_slots("Rarity: NORMAL\nRattling Sceptre")
         .expect("valid_slots Sceptre");
@@ -2157,13 +1798,11 @@ Implicits: 1
     );
     assert!(!sceptre_slots.valid_slots.contains(&"Weapon 2".to_string()));
 
-    // Jewel: returns allocated socket Jewel 32671, NOT unallocated sockets or Ring 1 Jewel Socket 1.
     let jewel_slots = sup
         .valid_slots("Rarity: RARE\nTest Jewel\nRuby\nImplicits: 0\n+10 to Strength")
         .expect("valid_slots Ruby Jewel");
     assert_eq!(jewel_slots.valid_slots, vec!["Jewel 32671".to_string()]);
 
-    // Charm: returns Charm 1..3.
     let charm_slots = sup
         .valid_slots("Rarity: NORMAL\nSapphire Charm")
         .expect("valid_slots Charm");
@@ -2202,7 +1841,6 @@ fn regression_l3_shared_wsl_build_planner_helpers() {
     assert_eq!(pure_windows_to_wsl_path("1:\\not-a-drive"), None);
     assert_eq!(pure_windows_to_wsl_path("/mnt/c/already/posix"), None);
 
-    // Candidate selector prefers `exists` > `poe2_parent_exists` > first valid `wsl_path`.
     let c_none = WslBuildPlannerCandidate {
         label: "MyDocuments".to_string(),
         windows_path: r"C:\Users\u\Documents\My Games\Path of Exile 2\BuildPlanner".to_string(),
@@ -2250,7 +1888,7 @@ fn regression_l3_shared_wsl_build_planner_helpers() {
 
 #[test]
 fn regression_spirit_and_charm_limit_tier_a_equals_tier_c_across_full_dps() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let build_xml = |extra_node: Option<&str>, belt_charm_slots: Option<u8>| {
         let base_nodes = "44683,10364,55342,42857,52980,44343,55276,13411,34136,29479,24825,16460,6772,60505,28050,63888,35901,27500,42658,63566,43044,7526,46213,14354,55625";
@@ -2581,35 +2219,17 @@ Topaz Charm
 
 #[test]
 fn regression_hollow_palm_no_leak_and_necromantic_talisman_delta_parity() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
-    let unarmed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="80" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342,42857,52980,44343">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="55342" dexNodes="44343" intNodes=""/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gems/SkillGemIceStrike" level="20" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <ItemSet id="1" title="Default" weaponSet="1"/>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#;
-    sup.load_xml(unarmed_xml).expect("load unarmed fixture");
+    let unarmed_xml = common::PobXmlBuilder::shadow("44683,10364,55342,42857,52980,44343")
+        .level(80)
+        .attrs("55342", "44343", "")
+        .skill(
+            r#"set1="true" set2="false" set3="false""#,
+            r#"<Gem gemId="Metadata/Items/Gems/SkillGemIceStrike" level="20" quality="0" enabled="true"/>"#,
+        )
+        .build();
+    sup.load_xml(&unarmed_xml).expect("load unarmed fixture");
     let hp_sequence = sup
         .delta(&[
             DeltaOverride {
@@ -2655,45 +2275,16 @@ fn regression_hollow_palm_no_leak_and_necromantic_talisman_delta_parity() {
         if with_archon_node {
             nodes.push_str(",28092");
         }
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="80" targetVersion="0_1" className="Witch" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="1" ascendancyInternalId="" nodes="{nodes}">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="" dexNodes="" intNodes="22419,18407,47555,39886,56935,57710,8616,46819,14543,49512,15885,11679,61042,44344"/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gems/SkillGemSkeletalSniper" level="20" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <Item id="1">
-Rarity: RARE
-Necro Talisman Test
-Jade Amulet
-Implicits: 1
-+15 to Dexterity
-+100 to maximum Life
-+30% to Fire Resistance
-    </Item>
-    <ItemSet id="1" title="Default" weaponSet="1">
-      <Slot name="Amulet" itemId="1"/>
-    </ItemSet>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#
-        )
+        common::PobXmlBuilder::witch(&nodes)
+            .level(80)
+            .attrs("", "", "22419,18407,47555,39886,56935,57710,8616,46819,14543,49512,15885,11679,61042,44344")
+            .skill(
+                r#"set1="true" set2="false" set3="false""#,
+                r#"<Gem gemId="Metadata/Items/Gems/SkillGemSkeletalSniper" level="20" quality="0" enabled="true"/>"#,
+            )
+            .item(1, "", "Rarity: RARE\nNecro Talisman Test\nJade Amulet\nImplicits: 1\n+15 to Dexterity\n+100 to maximum Life\n+30% to Fire Resistance")
+            .slot("Amulet", 1, "")
+            .build()
     };
 
     sup.load_xml(&witch_xml(false, false))
@@ -2783,46 +2374,29 @@ Implicits: 1
 
 #[test]
 fn regression_full_dps_skill_dps_schema_matches_upstream_calcs() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let build_xml = |fireball_count: u32| {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="85" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,55342,42857,52980,44343">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="55342" dexNodes="44343" intNodes=""/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gems/SkillGemContagion" level="20" quality="0" enabled="true"/>
-      </Skill>
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true" groupCount="{fireball_count}">
-        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>
-      </Skill>
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gems/SkillGemEssenceDrain" level="20" quality="0" enabled="true"/>
-      </Skill>
-      <Skill enabled="true" set1="false" set2="true" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" level="20" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <ItemSet id="1" title="Default" weaponSet="1"/>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default"/>
-  </Config>
-</PathOfBuilding2>
-"#
-        )
+        common::PobXmlBuilder::shadow("44683,10364,55342,42857,52980,44343")
+            .level(85)
+            .attrs("55342", "44343", "")
+            .skill(
+                r#"set1="true" set2="false" set3="false""#,
+                r#"<Gem gemId="Metadata/Items/Gems/SkillGemContagion" level="20" quality="0" enabled="true"/>"#,
+            )
+            .skill(
+                &format!(r#"set1="true" set2="false" set3="false" groupCount="{fireball_count}""#),
+                r#"<Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>"#,
+            )
+            .skill(
+                r#"set1="true" set2="false" set3="false""#,
+                r#"<Gem gemId="Metadata/Items/Gems/SkillGemEssenceDrain" level="20" quality="0" enabled="true"/>"#,
+            )
+            .skill(
+                r#"set1="false" set2="true" set3="false""#,
+                r#"<Gem gemId="Metadata/Items/Gems/SkillGemIceNova" level="20" quality="0" enabled="true"/>"#,
+            )
+            .build()
     };
 
     sup.load_xml(&build_xml(1)).expect("load count=1 build");
@@ -2911,41 +2485,22 @@ fn regression_full_dps_skill_dps_schema_matches_upstream_calcs() {
 
 #[test]
 fn regression_notable_replace_delta_does_not_undercount_on_second_full_dps_skill() {
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
-    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-  <Build level="85" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" characterLevelAutoMode="false"/>
-  <Tree activeSpec="1">
-    <Spec treeVersion="1_0" classInternalId="4" ascendancyInternalId="" nodes="44683,10364,42857,7576,33866,49220">
-      <Sockets/>
-      <Overrides>
-        <AttributeOverride strNodes="" dexNodes="" intNodes=""/>
-      </Overrides>
-    </Spec>
-  </Tree>
-  <Skills activeSkillSet="1">
-    <SkillSet id="1" title="Default">
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>
-      </Skill>
-      <Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true">
-        <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" level="20" quality="0" enabled="true"/>
-      </Skill>
-    </SkillSet>
-  </Skills>
-  <Items activeItemSet="1" weaponSet="1">
-    <ItemSet id="1" title="Default" weaponSet="1"/>
-  </Items>
-  <Config activeConfigSet="1">
-    <ConfigSet id="1" title="Default">
-      <CustomModifierBlock enabled="true" title="Notable Scale">50% increased Spell Damage per Allocated Notable Passive Skill</CustomModifierBlock>
-    </ConfigSet>
-  </Config>
-</PathOfBuilding2>
-"#;
+    let xml = common::PobXmlBuilder::shadow("44683,10364,42857,7576,33866,49220")
+        .level(85)
+        .skill(
+            r#"set1="true" set2="false" set3="false""#,
+            r#"<Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="20" quality="0" enabled="true"/>"#,
+        )
+        .skill(
+            r#"set1="true" set2="false" set3="false""#,
+            r#"<Gem gemId="Metadata/Items/Gems/SkillGemIceNova" level="20" quality="0" enabled="true"/>"#,
+        )
+        .config(r#"<CustomModifierBlock enabled="true" title="Notable Scale">50% increased Spell Damage per Allocated Notable Passive Skill</CustomModifierBlock>"#)
+        .build();
 
-    sup.load_xml(xml).expect("load notable replace fixture");
+    sup.load_xml(&xml).expect("load notable replace fixture");
     let base_eval = sup.eval(None, None).expect("base eval");
     let base_ice_nova = base_eval
         .skill_dps
@@ -2998,9 +2553,7 @@ fn regression_notable_replace_delta_does_not_undercount_on_second_full_dps_skill
 
 #[test]
 fn regression_adopted_default_attack_group_matches_without_shifting_following_skills() {
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
     let spec = common::clean_act6_warrior_baseline();
     let ctx = poe2lab::buildspec::MilestoneContext::for_milestone("act6").expect("act6 milestone");
     let xml = poe2lab::buildspec::buildspec_to_xml(&spec, &ctx).expect("render warrior xml");

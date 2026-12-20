@@ -1,50 +1,9 @@
-local stdout = io.stdout
-local stderr = io.stderr
-local stdin = io.stdin
-stderr:setvbuf("line")
-
-_G.print = function(...)
-	local n = select("#", ...)
-	if n == 0 then
-		stderr:write("\n")
-		return
-	end
-	if n == 1 then
-		stderr:write(tostring((...)), "\n")
-		return
-	end
-	local parts = {}
-	for i = 1, n do
-		parts[i] = tostring((select(i, ...)))
-	end
-	stderr:write(table.concat(parts, "\t"), "\n")
-end
-
-dofile("_SimpleGraphic.def.lua")
-
-function GetVirtualScreenSize()
-	return 1920, 1080
-end
-
-__callbackTable__ = {}
-
-function runCallback(name, ...)
-	if __callbackTable__[name] then
-		return __callbackTable__[name](...)
-	elseif __mainObject__ and __mainObject__[name] then
-		return __mainObject__[name](__mainObject__, ...)
-	end
-end
-
-local orig_require = require
-function require(name)
-	if name == "lcurl.safe" then
-		return
-	end
-	return orig_require(name)
-end
-
+local stdout, stderr, stdin = io.stdout, io.stderr, io.stdin
 local worker_dir = (arg and arg[0] and arg[0]:match("^(.*[/\\])")) or ""
+local pob2_common = dofile(worker_dir .. "pob2_common.lua")
+pob2_common.install_stderr_print(stderr, false)
+pob2_common.bootstrap_pob2_env()
+
 local worker_json = dofile(worker_dir .. "pob2_worker_json.lua")
 local worker_fast = dofile(worker_dir .. "pob2_worker_fast.lua")
 local worker_fulldps = dofile(worker_dir .. "pob2_worker_fulldps.lua")
@@ -54,12 +13,7 @@ dofile("Launch.lua")
 worker_fast.install_boot_hooks()
 __mainObject__.continuousIntegrationMode = os.getenv("CI")
 runCallback("OnInit")
-
-if __mainObject__ and __mainObject__.promptMsg then
-	stderr:write("[pob2_worker] PoB2 startup promptMsg: ", tostring(__mainObject__.promptMsg), "\n")
-	stderr:flush()
-	os.exit(2)
-end
+pob2_common.check_startup_prompt(stderr, "pob2_worker")
 
 local unique_db_buckets = nil
 local unique_db_resolving = false
@@ -189,42 +143,19 @@ local function ensure_calcs_tab_patched()
 	calcs_tab_patched = true
 end
 
-_G.Inflate = function() error("Inflate is disabled in headless pob2_worker", 2) end
-_G.Deflate = function() error("Deflate is disabled in headless pob2_worker", 2) end
+pob2_common.disable_zlib("headless pob2_worker")
 
 local dkjson = require("dkjson")
 local json_object, json_array, json_raw = worker_json.json_object, worker_json.json_array, worker_json.json_raw
 local fast_json_encode, encode_scalar_map_pair, normalize_output_keys =
 	worker_json.fast_json_encode, worker_json.encode_scalar_map_pair, worker_json.normalize_output_keys
+local sorted_keys, sorted_numeric_keys, pob2_version_string =
+	pob2_common.sorted_keys, pob2_common.sorted_numeric_keys, pob2_common.pob2_version_string
 local s_find, s_format, t_concat, m_huge = string.find, string.format, table.concat, math.huge
-
-local function compare_keys(a, b)
-	return type(a) == type(b) and (a < b) or (tostring(a) < tostring(b))
-end
-
-local function sorted_keys(tbl)
-	local keys = {}
-	for k in pairs(tbl) do keys[#keys + 1] = k end
-	table.sort(keys, compare_keys)
-	return keys
-end
-
-local function sorted_numeric_keys(tbl)
-	local keys = {}
-	for k in pairs(tbl) do keys[#keys + 1] = k end
-	table.sort(keys)
-	return keys
-end
 
 local function send_frame(tbl)
 	stdout:write(fast_json_encode(tbl), "\n")
 	stdout:flush()
-end
-
-local function pob2_version_string()
-	local num = (launch and launch.versionNumber) or "?"
-	local branch = launch and launch.versionBranch
-	return (branch and branch ~= "") and (tostring(num) .. " " .. tostring(branch)) or tostring(num)
 end
 
 local RPC_ERROR_MT = {}
@@ -280,7 +211,7 @@ local function rebuild_and_refresh()
 	check_pob_errors()
 end
 
-local ITEM_MOD_LINE_LISTS = { "buffModLines", "enchantModLines", "runeModLines", "classRequirementModLines", "implicitModLines", "explicitModLines" }
+local ITEM_MOD_LINE_LISTS = pob2_common.ITEM_MOD_LINE_LISTS
 
 local function inspect_item_coverage(item, slot_name)
 	if not item then return nil end
@@ -312,29 +243,16 @@ local function collect_passive_coverage(alloc_node_ids)
 		local node = build.spec.allocNodes[node_id]
 		if node then
 			total = total + 1
-			local unparsed, partial, inspected_mods = json_array(), json_array(), false
-			if node.sd and node.mods then
-				inspected_mods = true
-				local n = #node.sd
-				for i = 1, n do
-					local me = node.mods[i]
-					if me and me.isVariantName then break end
-					if me and not me.combined and (not me.list or me.extra) then
-						local line_parts = { tostring(node.sd[i]) }
-						local j = i + 1
-						while j <= n and node.mods[j] and node.mods[j].combined do
-							line_parts[#line_parts + 1] = tostring(node.sd[j])
-							j = j + 1
-						end
-						local full_line = t_concat(line_parts, " ")
-						if not me.list or #me.list == 0 then
-							unparsed[#unparsed + 1] = full_line
-						else
-							partial[#partial + 1] = { line = full_line, extra = tostring(me.extra) }
-						end
+			local unparsed, partial = json_array(), json_array()
+			local inspected_mods = pob2_common.iter_node_mod_lines(node, function(full_line, me)
+				if not me.list or me.extra then
+					if not me.list or #me.list == 0 then
+						unparsed[#unparsed + 1] = full_line
+					else
+						partial[#partial + 1] = { line = full_line, extra = tostring(me.extra) }
 					end
 				end
-			end
+			end)
 			local has_unknown = #unparsed > 0 or (not inspected_mods and not not rawget(node, "unknown"))
 			local has_extra = #partial > 0 or (not inspected_mods and not not rawget(node, "extra"))
 			if has_unknown or has_extra then
@@ -378,20 +296,7 @@ end
 local function inspect_single_gem_coverage(group_index, gem_index, gem_instance, describe_stats, skill_stat_map, include_alt_quality)
 	if not gem_instance or gem_instance.enabled == false then return false, nil end
 	local primary_granted = gem_instance.grantedEffect or (gem_instance.gemData and gem_instance.gemData.grantedEffect)
-	local effects, seen_effects = {}, {}
-	local function add_effect(eff)
-		if eff and eff.statSets then
-			local key = eff.id or eff
-			if not seen_effects[key] then
-				seen_effects[key] = true
-				effects[#effects + 1] = eff
-			end
-		end
-	end
-	if gem_instance.gemData and type(gem_instance.gemData.grantedEffectList) == "table" then
-		for _, eff in ipairs(gem_instance.gemData.grantedEffectList) do add_effect(eff) end
-	end
-	add_effect(primary_granted)
+	local effects = pob2_common.collect_unique_effects(gem_instance.gemData and gem_instance.gemData.grantedEffectList, primary_granted, true)
 	if #effects == 0 then return false, nil end
 
 	local header_effect = primary_granted or effects[1]
@@ -535,6 +440,18 @@ local function non_empty_attr(v)
 	return (type(v) == "string" and v ~= "" and v ~= "nil") and v or nil
 end
 
+local function find_active_xml_set(parent, set_tag, active_attr)
+	local active_id = tonumber((parent.attrib or {})[active_attr]) or 1
+	local first_set, chosen_set = nil, nil
+	for _, sub in ipairs(parent) do
+		if type(sub) == "table" and sub.elem == set_tag then
+			first_set = first_set or sub
+			if tonumber((sub.attrib or {}).id) == active_id then chosen_set = sub end
+		end
+	end
+	return chosen_set or first_set
+end
+
 local function extract_requested_from_xml(xml_text)
 	local db_xml, err_msg = common.xml.ParseXML(xml_text)
 	if err_msg then rpc_error("LOAD_ERROR", "XML parse error: " .. tostring(err_msg)) end
@@ -545,7 +462,7 @@ local function extract_requested_from_xml(xml_text)
 	local root = db_xml[1]
 	local req = {
 		char_level_auto = false, nodes = {}, weapon_sets = {}, attr_overrides = {}, variant_overrides = {},
-		sockets = {}, item_ids = {}, slots = {}, rune_slots = {}, skill_gems = {}, skill_groups = {}, config_inputs = {},
+		sockets = {}, item_ids = {}, slots = {}, rune_slots = {}, skill_groups = {}, config_inputs = {},
 	}
 	local active_spec_elem, items_elem, skills_elem, config_elem = nil, nil, nil, nil
 	for _, child in ipairs(root) do
@@ -625,119 +542,70 @@ local function extract_requested_from_xml(xml_text)
 
 	if items_elem then
 		local items_attrib = items_elem.attrib or {}
-		local active_set_id = tonumber(items_attrib.activeItemSet) or 1
-		local active_item_set_elem, first_item_set_elem, legacy_slots = nil, nil, {}
 		for _, sub in ipairs(items_elem) do
-			if type(sub) == "table" then
-				if sub.elem == "Item" then
-					local iid = tonumber((sub.attrib or {}).id)
-					if iid then req.item_ids[#req.item_ids + 1] = iid end
-				elseif sub.elem == "Slot" then
-					local name, iid = (sub.attrib or {}).name, tonumber((sub.attrib or {}).itemId)
-					if name and iid and iid > 0 then legacy_slots[#legacy_slots + 1] = { slot = name, item_id = iid } end
-				elseif sub.elem == "ItemSet" then
-					if not first_item_set_elem then first_item_set_elem = sub end
-					if tonumber((sub.attrib or {}).id) == active_set_id then active_item_set_elem = sub end
-				end
+			if type(sub) == "table" and sub.elem == "Item" then
+				local iid = tonumber((sub.attrib or {}).id)
+				if iid then req.item_ids[#req.item_ids + 1] = iid end
 			end
 		end
-		local chosen_set = active_item_set_elem or first_item_set_elem
-		if chosen_set then
-			local cs_attrib = chosen_set.attrib or {}
-			req.active_weapon_set = tonumber(cs_attrib.weaponSet)
-				or (cs_attrib.useSecondWeaponSet == "true" and 2 or nil)
-				or tonumber(items_attrib.weaponSet)
-			for _, sub in ipairs(chosen_set) do
-				if type(sub) == "table" and sub.elem == "Slot" then
-					local name, iid = (sub.attrib or {}).name, tonumber((sub.attrib or {}).itemId)
-					if name and iid and iid > 0 then req.slots[#req.slots + 1] = { slot = name, item_id = iid } end
-				elseif type(sub) == "table" and sub.elem == "RuneSlot" then
-					local ra = sub.attrib or {}
-					req.rune_slots[#req.rune_slots + 1] = { slot_name = tostring(ra.slotName or ""), rune_name = tostring(ra.runeName or "None") }
-				end
+		local chosen_set = find_active_xml_set(items_elem, "ItemSet", "activeItemSet")
+		local cs_attrib = chosen_set and (chosen_set.attrib or {}) or items_attrib
+		req.active_weapon_set = tonumber(cs_attrib.weaponSet)
+			or (cs_attrib.useSecondWeaponSet == "true" and 2 or nil)
+			or tonumber(items_attrib.weaponSet)
+		for _, sub in ipairs(chosen_set or items_elem) do
+			if type(sub) == "table" and sub.elem == "Slot" then
+				local name, iid = (sub.attrib or {}).name, tonumber((sub.attrib or {}).itemId)
+				if name and iid and iid > 0 then req.slots[#req.slots + 1] = { slot = name, item_id = iid } end
+			elseif chosen_set and type(sub) == "table" and sub.elem == "RuneSlot" then
+				local ra = sub.attrib or {}
+				req.rune_slots[#req.rune_slots + 1] = { slot_name = tostring(ra.slotName or ""), rune_name = tostring(ra.runeName or "None") }
 			end
-		else
-			req.active_weapon_set = tonumber(items_attrib.weaponSet) or (items_attrib.useSecondWeaponSet == "true" and 2 or nil)
-			req.slots = legacy_slots
 		end
 	end
 
 	if skills_elem then
-		local active_skill_set_id = tonumber((skills_elem.attrib or {}).activeSkillSet) or 1
-		local skill_elems, chosen_set, first_set = {}, nil, nil
-		for _, sub in ipairs(skills_elem) do
-			if type(sub) == "table" then
-				if sub.elem == "SkillSet" then
-					if not first_set then first_set = sub end
-					if tonumber((sub.attrib or {}).id) == active_skill_set_id then chosen_set = sub end
-				elseif sub.elem == "Skill" then
-					skill_elems[#skill_elems + 1] = sub
-				end
-			end
-		end
-		if chosen_set or first_set then
-			skill_elems = {}
-			for _, sub in ipairs(chosen_set or first_set) do
-				if type(sub) == "table" and sub.elem == "Skill" then skill_elems[#skill_elems + 1] = sub end
-			end
-		end
+		local skill_src = find_active_xml_set(skills_elem, "SkillSet", "activeSkillSet") or skills_elem
 		local g_idx = 0
-		for _, skill_node in ipairs(skill_elems) do
-			local sa = skill_node.attrib or {}
-			if sa.removed ~= "true" then
-				g_idx = g_idx + 1
-				local gems, gem_idx = {}, 0
-				req.skill_gems[g_idx] = gems
-				for _, gem_node in ipairs(skill_node) do
-					if type(gem_node) == "table" and gem_node.elem == "Gem" then
-						gem_idx = gem_idx + 1
-						local ga = gem_node.attrib or {}
-						gems[gem_idx] = {
-							gem_id = non_empty_attr(ga.gemId), skill_id = non_empty_attr(ga.skillId),
-							variant_id = non_empty_attr(ga.variantId), name_spec = non_empty_attr(ga.nameSpec),
-							level = tonumber(ga.level),
-						}
+		for _, skill_node in ipairs(skill_src) do
+			if type(skill_node) == "table" and skill_node.elem == "Skill" then
+				local sa = skill_node.attrib or {}
+				if sa.removed ~= "true" then
+					g_idx = g_idx + 1
+					local gems, gem_idx = {}, 0
+					for _, gem_node in ipairs(skill_node) do
+						if type(gem_node) == "table" and gem_node.elem == "Gem" then
+							gem_idx = gem_idx + 1
+							local ga = gem_node.attrib or {}
+							gems[gem_idx] = {
+								gem_id = non_empty_attr(ga.gemId), skill_id = non_empty_attr(ga.skillId),
+								variant_id = non_empty_attr(ga.variantId), name_spec = non_empty_attr(ga.nameSpec),
+								level = tonumber(ga.level),
+							}
+						end
 					end
+					req.skill_groups[g_idx] = {
+						enabled = (sa.active == "true" or sa.enabled == "true"),
+						include_in_full_dps = (sa.includeInFullDPS == "true"),
+						source = non_empty_attr(sa.source), slot = non_empty_attr(sa.slot), label = non_empty_attr(sa.label),
+						set1 = (sa.set1 ~= nil and sa.set1 ~= "nil") and (sa.set1 == "true") or nil,
+						set2 = (sa.set2 ~= nil and sa.set2 ~= "nil") and (sa.set2 == "true") or nil,
+						set3 = (sa.set3 ~= nil and sa.set3 ~= "nil") and (sa.set3 == "true") or nil,
+						gems = gems,
+					}
 				end
-				req.skill_groups[g_idx] = {
-					enabled = (sa.active == "true" or sa.enabled == "true"),
-					include_in_full_dps = (sa.includeInFullDPS == "true"),
-					source = non_empty_attr(sa.source), slot = non_empty_attr(sa.slot), label = non_empty_attr(sa.label),
-					set1 = (sa.set1 ~= nil and sa.set1 ~= "nil") and (sa.set1 == "true") or nil,
-					set2 = (sa.set2 ~= nil and sa.set2 ~= "nil") and (sa.set2 == "true") or nil,
-					set3 = (sa.set3 ~= nil and sa.set3 ~= "nil") and (sa.set3 == "true") or nil,
-					gems = gems,
-				}
 			end
 		end
 	end
 
 	if config_elem then
-		local active_cfg_id = tonumber((config_elem.attrib or {}).activeConfigSet) or 1
-		local chosen_set, first_set, direct_elems = nil, nil, {}
-		for _, sub in ipairs(config_elem) do
-			if type(sub) == "table" then
-				if sub.elem == "ConfigSet" then
-					if not first_set then first_set = sub end
-					if tonumber((sub.attrib or {}).id) == active_cfg_id then chosen_set = sub end
-				elseif sub.elem == "Input" or sub.elem == "Placeholder" then
-					direct_elems[#direct_elems + 1] = sub
+		local cfg_src = find_active_xml_set(config_elem, "ConfigSet", "activeConfigSet") or config_elem
+		for _, cfg_node in ipairs(cfg_src) do
+			if type(cfg_node) == "table" and (cfg_node.elem == "Input" or cfg_node.elem == "Placeholder") then
+				local ia = cfg_node.attrib or {}
+				if ia.name and ia.name ~= "" then
+					req.config_inputs[#req.config_inputs + 1] = { name = tostring(ia.name), is_placeholder = (cfg_node.elem == "Placeholder") }
 				end
-			end
-		end
-		local src_elems = direct_elems
-		if chosen_set or first_set then
-			src_elems = {}
-			for _, sub in ipairs(chosen_set or first_set) do
-				if type(sub) == "table" and (sub.elem == "Input" or sub.elem == "Placeholder") then
-					src_elems[#src_elems + 1] = sub
-				end
-			end
-		end
-		for _, cfg_node in ipairs(src_elems) do
-			local ia = cfg_node.attrib or {}
-			if ia.name and ia.name ~= "" then
-				req.config_inputs[#req.config_inputs + 1] = { name = tostring(ia.name), is_placeholder = (cfg_node.elem == "Placeholder") }
 			end
 		end
 	end
@@ -753,28 +621,12 @@ local function collect_warnings()
 	return warnings
 end
 
-local COST_WARNING_POOLS = {
-	{ "Life", "LifeCostWarningList" }, { "Mana", "ManaCostWarningList" }, { "Runic Ward", "WardCostWarningList" },
-	{ "Rage", "RageCostWarningList" }, { "Energy Shield", "ESCostWarningList" },
-}
-local PCT_COST_WARNING_POOLS = {
-	{ "Unreserved life", "LifePercentCostPercentCostWarningList" },
-	{ "Unreserved Mana", "ManaPercentCostPercentCostWarningList" },
-}
 local REQ_WARNING_STATS = { ReqStr = true, ReqDex = true, ReqInt = true }
 
 local function collect_requirement_warnings(output)
 	local warnings = json_array()
 	if not output or not build or not build.displayStats then return warnings end
-	local warn_stats = delta_state_cache and delta_state_cache.req_warn_stats
-	if not warn_stats then
-		warn_stats = {}
-		for i = 1, #build.displayStats do
-			local sd = build.displayStats[i]
-			if sd and sd.warnFunc and sd.stat then warn_stats[#warn_stats + 1] = sd end
-		end
-		if delta_state_cache then delta_state_cache.req_warn_stats = warn_stats end
-	end
+	local warn_stats = worker_fast.ensure_warn_stats(build)
 	for i = 1, #warn_stats do
 		local sd = warn_stats[i]
 		local sv = output[sd.stat]
@@ -804,40 +656,9 @@ local function collect_warnings_for_env(env)
 			warnings[#warnings + 1] = msg
 		end
 	end
-
-	local function collect_actor_warnings(stat_list, actor)
-		if not actor or not actor.output then return end
-		local skill_flags = actor.mainSkill and actor.mainSkill.activeEffect and actor.mainSkill.activeEffect.statSet
-			and actor.mainSkill.activeEffect.statSet.skillFlags or {}
-		for _, sd in ipairs(stat_list or {}) do
-			if (not sd.flag or skill_flags[sd.flag]) and sd.stat and sd.warnFunc then
-				local sv = actor.output[sd.stat]
-				if sv and sd.childStat then sv = sv[sd.childStat] end
-				if sv and (not sd.condFunc or sd.condFunc(sv, actor.output)) then
-					add_warning(sd.warnFunc(sv, actor.output))
-				end
-			end
-		end
-		for _, pair in ipairs(COST_WARNING_POOLS) do
-			local list = actor.output[pair[2]]
-			if list and #list > 0 then
-				local label = (actor.output.EnergyShieldProtectsMana and pair[1] == "Mana") and "Energy Shield and Mana" or pair[1]
-				add_warning("You do not have enough " .. label .. " to use: " .. t_concat(list, ", "))
-			end
-		end
-		for _, pair in ipairs(PCT_COST_WARNING_POOLS) do
-			local list = actor.output[pair[2]]
-			if list and #list > 0 then
-				add_warning("You do not have enough " .. pair[1] .. "% to use: " .. t_concat(list, ", "))
-			end
-		end
-		if actor.output.EternalLifeWarning then
-			add_warning("You cannot pay Life costs of skills while You have Energy Shield and have Eternal Life allocated")
-		end
-	end
-
-	if env.minion then collect_actor_warnings(build.minionDisplayStats, env.minion) end
-	collect_actor_warnings(build.displayStats, env.player)
+	local player_ws, minion_ws = worker_fast.ensure_warn_stats(build)
+	if env.minion then worker_fast.collect_actor_stat_warnings(warnings, seen, minion_ws, env.minion, false) end
+	worker_fast.collect_actor_stat_warnings(warnings, seen, player_ws, env.player, false)
 
 	local iw = env.itemWarnings or {}
 	for _, w in ipairs(iw.jewelLimitWarning or {}) do add_warning("You are exceeding jewel limit with the jewel " .. tostring(w)) end
@@ -1040,116 +861,79 @@ local function collect_applied_state(requested, coverage_kind, coverage_op, skip
 		end
 	end
 
+	local function is_gem_unresolved(inst)
+		return (inst.gemData == nil and inst.grantedEffect == nil) or (inst.errMsg ~= nil)
+	end
+	local function check_gem_id_match(group_index, gem_index, inst, req_gem_id, req_variant_id, req_skill_id, req_name_spec, label)
+		local name = (inst.nameSpec ~= "" and inst.nameSpec) or req_name_spec or ""
+		if req_gem_id then
+			local resolved_game_id = inst.gemData and inst.gemData.gameId
+			local resolved_id = inst.gemData and inst.gemData.id
+			if not inst.gemData or (resolved_game_id ~= req_gem_id and resolved_id ~= req_gem_id) then
+				add_unresolved(group_index, gem_index, name, req_gem_id, inst.skillId or req_skill_id,
+					s_format("%s gemId '%s' did not match resolved gem (%s)",
+						label, tostring(req_gem_id), tostring(resolved_game_id or resolved_id or inst.skillId or "nil")))
+			elseif req_variant_id and inst.gemData.variantId ~= req_variant_id then
+				add_unresolved(group_index, gem_index, name, req_gem_id, inst.skillId or req_skill_id,
+					s_format("requested variantId '%s' did not match resolved variantId '%s'",
+						tostring(req_variant_id), tostring(inst.gemData.variantId)))
+			end
+		elseif req_skill_id and inst.skillId ~= req_skill_id then
+			add_unresolved(group_index, gem_index, name, nil, req_skill_id,
+				s_format("requested skillId '%s' did not match applied skillId '%s'", tostring(req_skill_id), tostring(inst.skillId)))
+		end
+	end
+
 	local applied_groups = (build.skillsTab and build.skillsTab.socketGroupList) or {}
 
 	if requested and requested.skill_groups and #requested.skill_groups > 0 then
 		local matched_group_indices = {}
-
 		for req_g_idx, req_group in ipairs(requested.skill_groups) do
 			local app_idx, app_group = worker_slots.find_matching_applied_group(req_group, applied_groups, matched_group_indices)
 			if not app_group then
 				skill_mismatches[#skill_mismatches + 1] = s_format(
 					"requested skill group #%d (source=%s, slot=%s, gems=%d) did not survive CalcSetup",
-					req_g_idx, tostring(req_group.source or ""), tostring(req_group.slot or ""), #req_group.gems
-				)
+					req_g_idx, tostring(req_group.source or ""), tostring(req_group.slot or ""), #req_group.gems)
 			else
 				matched_group_indices[app_idx] = true
-
-				local app_enabled = (app_group.enabled ~= false)
+				local app_enabled, app_full_dps = (app_group.enabled ~= false), (app_group.includeInFullDPS == true)
 				if app_enabled ~= req_group.enabled then
 					skill_mismatches[#skill_mismatches + 1] = s_format(
-						"skill group #%d enabled mismatch: requested %s, applied %s",
-						req_g_idx, tostring(req_group.enabled), tostring(app_enabled)
-					)
+						"skill group #%d enabled mismatch: requested %s, applied %s", req_g_idx, tostring(req_group.enabled), tostring(app_enabled))
 				end
-
-				local app_full_dps = (app_group.includeInFullDPS == true)
 				if app_full_dps ~= req_group.include_in_full_dps then
 					skill_mismatches[#skill_mismatches + 1] = s_format(
-						"skill group #%d includeInFullDPS mismatch: requested %s, applied %s",
-						req_g_idx, tostring(req_group.include_in_full_dps), tostring(app_full_dps)
-					)
+						"skill group #%d includeInFullDPS mismatch: requested %s, applied %s", req_g_idx, tostring(req_group.include_in_full_dps), tostring(app_full_dps))
 				end
-
 				for ws = 1, 3 do
 					local key = "set" .. ws
-					if req_group[key] ~= nil then
-						local app_ws = (app_group[key] ~= false)
-						if app_ws ~= req_group[key] then
-							skill_mismatches[#skill_mismatches + 1] = s_format(
-								"skill group #%d %s mismatch: requested %s, applied %s",
-								req_g_idx, key, tostring(req_group[key]), tostring(app_ws)
-							)
-						end
+					if req_group[key] ~= nil and (app_group[key] ~= false) ~= req_group[key] then
+						skill_mismatches[#skill_mismatches + 1] = s_format(
+							"skill group #%d %s mismatch: requested %s, applied %s", req_g_idx, key, tostring(req_group[key]), tostring(app_group[key] ~= false))
 					end
 				end
-
 				local app_gems = app_group.gemList or {}
 				if #app_gems ~= #req_group.gems then
 					skill_mismatches[#skill_mismatches + 1] = s_format(
-						"skill group #%d gem count mismatch: requested %d, applied %d",
-						req_g_idx, #req_group.gems, #app_gems
-					)
+						"skill group #%d gem count mismatch: requested %d, applied %d", req_g_idx, #req_group.gems, #app_gems)
 				end
-
 				for gem_idx, req_gem in ipairs(req_group.gems) do
 					local app_gem = app_gems[gem_idx]
 					if not app_gem then
 						skill_mismatches[#skill_mismatches + 1] = s_format(
 							"skill group #%d gem #%d (%s) was dropped during CalcSetup",
-							req_g_idx, gem_idx, tostring(req_gem.gem_id or req_gem.skill_id or req_gem.name_spec or "unknown")
-						)
+							req_g_idx, gem_idx, tostring(req_gem.gem_id or req_gem.skill_id or req_gem.name_spec or "unknown"))
 					else
-						local is_unresolved = (app_gem.gemData == nil and app_gem.grantedEffect == nil)
-							or (app_gem.errMsg ~= nil)
-						if is_unresolved then
-							add_unresolved(
-								app_idx, gem_idx,
-								(app_gem.nameSpec ~= "" and app_gem.nameSpec) or req_gem.name_spec or "",
-								app_gem.gemId or req_gem.gem_id, app_gem.skillId or req_gem.skill_id, app_gem.errMsg
-							)
-						elseif req_gem.gem_id then
-							local resolved_game_id = app_gem.gemData and app_gem.gemData.gameId
-							local resolved_id = app_gem.gemData and app_gem.gemData.id
-							if not app_gem.gemData
-								or (resolved_game_id ~= req_gem.gem_id and resolved_id ~= req_gem.gem_id)
-							then
-								add_unresolved(
-									app_idx, gem_idx,
-									(app_gem.nameSpec ~= "" and app_gem.nameSpec) or req_gem.name_spec or "",
-									req_gem.gem_id, app_gem.skillId or req_gem.skill_id,
-									s_format("requested gemId '%s' did not match resolved gem (%s)",
-										tostring(req_gem.gem_id), tostring(resolved_game_id or resolved_id or app_gem.skillId or "nil"))
-								)
-							elseif req_gem.variant_id and app_gem.gemData.variantId ~= req_gem.variant_id then
-								add_unresolved(
-									app_idx, gem_idx,
-									(app_gem.nameSpec ~= "" and app_gem.nameSpec) or req_gem.name_spec or "",
-									req_gem.gem_id, app_gem.skillId or req_gem.skill_id,
-									s_format("requested variantId '%s' did not match resolved variantId '%s'",
-										tostring(req_gem.variant_id), tostring(app_gem.gemData.variantId))
-								)
-							end
-						elseif req_gem.skill_id then
-							if app_gem.skillId ~= req_gem.skill_id then
-								add_unresolved(
-									app_idx, gem_idx,
-									(app_gem.nameSpec ~= "" and app_gem.nameSpec) or req_gem.name_spec or "",
-									nil, req_gem.skill_id,
-									s_format("requested skillId '%s' did not match applied skillId '%s'",
-										tostring(req_gem.skill_id), tostring(app_gem.skillId))
-								)
-							end
+						if is_gem_unresolved(app_gem) then
+							add_unresolved(app_idx, gem_idx, (app_gem.nameSpec ~= "" and app_gem.nameSpec) or req_gem.name_spec or "",
+								app_gem.gemId or req_gem.gem_id, app_gem.skillId or req_gem.skill_id, app_gem.errMsg)
+						else
+							check_gem_id_match(app_idx, gem_idx, app_gem, req_gem.gem_id, req_gem.variant_id, req_gem.skill_id, req_gem.name_spec, "requested")
 						end
-
-						if req_gem.level ~= nil and not app_gem.fromItem and not app_gem.fromTree then
-							if app_gem.level ~= req_gem.level then
-								skill_mismatches[#skill_mismatches + 1] = s_format(
-									"skill group #%d gem #%d ('%s') level clamped: requested %d, applied %s",
-									req_g_idx, gem_idx, tostring(app_gem.nameSpec or req_gem.gem_id or req_gem.skill_id or ""),
-									req_gem.level, tostring(app_gem.level)
-								)
-							end
+						if req_gem.level ~= nil and not app_gem.fromItem and not app_gem.fromTree and app_gem.level ~= req_gem.level then
+							skill_mismatches[#skill_mismatches + 1] = s_format(
+								"skill group #%d gem #%d ('%s') level clamped: requested %d, applied %s",
+								req_g_idx, gem_idx, tostring(app_gem.nameSpec or req_gem.gem_id or req_gem.skill_id or ""), req_gem.level, tostring(app_gem.level))
 						end
 					end
 				end
@@ -1163,37 +947,22 @@ local function collect_applied_state(requested, coverage_kind, coverage_op, skip
 		local inst = grp and grp.gemList and grp.gemList[mg.gem_index]
 		if not inst then
 			skill_mismatches[#skill_mismatches + 1] = s_format(
-				"mutated gem at group #%d index #%d missing after rebuild", mg.group_index, mg.gem_index
-			)
+				"mutated gem at group #%d index #%d missing after rebuild", mg.group_index, mg.gem_index)
 		else
-			if mg.gem_id then
-				local resolved_game_id = inst.gemData and inst.gemData.gameId
-				local resolved_id = inst.gemData and inst.gemData.id
-				if not inst.gemData or (resolved_game_id ~= mg.gem_id and resolved_id ~= mg.gem_id) then
-					add_unresolved(
-						mg.group_index, mg.gem_index, inst.nameSpec or "", mg.gem_id, inst.skillId,
-						s_format("mutated gemId '%s' did not survive rebuild (applied=%s)",
-							tostring(mg.gem_id), tostring(resolved_game_id or resolved_id or inst.skillId or "nil"))
-					)
-				end
-			end
+			check_gem_id_match(mg.group_index, mg.gem_index, inst, mg.gem_id, nil, nil, "", "mutated")
 			if mg.level ~= nil and not inst.fromItem and not inst.fromTree and inst.level ~= mg.level then
 				skill_mismatches[#skill_mismatches + 1] = s_format(
 					"mutated gem #%d.%d ('%s') level clamped: requested %d, applied %s",
-					mg.group_index, mg.gem_index, tostring(inst.nameSpec or mg.gem_id or ""),
-					mg.level, tostring(inst.level)
-				)
+					mg.group_index, mg.gem_index, tostring(inst.nameSpec or mg.gem_id or ""), mg.level, tostring(inst.level))
 			end
 		end
 	end
 
 	for group_index, socket_group in ipairs(applied_groups) do
-		local req_group = requested and requested.skill_gems and requested.skill_gems[group_index]
+		local req_gems = requested and requested.skill_groups and requested.skill_groups[group_index] and requested.skill_groups[group_index].gems
 		for gem_index, gem_instance in ipairs(socket_group.gemList or {}) do
-			local is_unresolved = (gem_instance.gemData == nil and gem_instance.grantedEffect == nil)
-				or (gem_instance.errMsg ~= nil)
-			if is_unresolved then
-				local req_gem = req_group and req_group[gem_index]
+			if is_gem_unresolved(gem_instance) then
+				local req_gem = req_gems and req_gems[gem_index]
 				add_unresolved(
 					group_index, gem_index,
 					(gem_instance.nameSpec ~= "" and gem_instance.nameSpec) or (req_gem and req_gem.name_spec) or "",
@@ -1645,19 +1414,60 @@ local function run_overridden_eval(calcs, override, include_warnings)
 	return res_or_err
 end
 
-handlers.eval = function(params)
-	require_loaded_state(params)
-	local weapon_set = params.weapon_set
+local function validate_ws_and_group(weapon_set, main_socket_group, err_code, prefix)
 	if weapon_set ~= nil and (type(weapon_set) ~= "number" or (weapon_set ~= 1 and weapon_set ~= 2 and weapon_set ~= 3)) then
-		rpc_error("INVALID_REQUEST", "weapon_set must be 1, 2, or 3")
+		rpc_error(err_code, s_format("%sweapon_set must be 1, 2, or 3 (got %s)", prefix, tostring(weapon_set)))
 	end
-	local main_socket_group = params.main_socket_group
 	if main_socket_group ~= nil then
 		local group_count = #(build.skillsTab.socketGroupList or {})
 		if type(main_socket_group) ~= "number" or main_socket_group < 1 or (group_count > 0 and main_socket_group > group_count) then
-			rpc_error("INVALID_REQUEST", s_format("main_socket_group %s out of range (1..%d)", tostring(main_socket_group), group_count))
+			rpc_error(err_code, s_format("%smain_socket_group %s out of range (1..%d)", prefix, tostring(main_socket_group), group_count))
 		end
 	end
+end
+
+local function resolve_attribute_option(nid, attr_choice, extra_add_ids, err_code, prefix)
+	local tree_node = build.spec.tree.nodes[nid]
+	if not tree_node or not tree_node.isAttribute then
+		rpc_error(err_code, s_format("%snode %d is not a generic attribute node", prefix, nid))
+	end
+	local attr_index = build.spec:GetAttributeIndexForNodeId(nid, attr_choice)
+	local option = attr_index ~= 0 and tree_node.options and tree_node.options[attr_index] or nil
+	if not option then
+		rpc_error(err_code, s_format("%sattribute '%s' is not valid for node %d", prefix, attr_choice, nid))
+	end
+	if not is_option_unlocked(option, build.spec.allocNodes, extra_add_ids) then
+		rpc_error(err_code, s_format("%sattribute '%s' is locked for node %d", prefix, attr_choice, nid))
+	end
+	return attr_index, option
+end
+
+local function validate_swap_gem_target(sg, orig_count_override, err_code, prefix)
+	if type(sg) ~= "table" or type(sg.group_index) ~= "number" or type(sg.gem_index) ~= "number" then
+		rpc_error(err_code, prefix .. "swap_gem requires numeric group_index and gem_index")
+	end
+	local group = build.skillsTab and build.skillsTab.socketGroupList and build.skillsTab.socketGroupList[sg.group_index]
+	if not group then
+		rpc_error(err_code, s_format("%ssocket group %d does not exist", prefix, sg.group_index))
+	end
+	if group.source ~= nil and sg.gem_index == 1 then
+		rpc_error(err_code, s_format("%scannot modify granted skill at gem_index 1 of sourced group %d (source=%s)", prefix, sg.group_index, tostring(group.source)))
+	end
+	if group.noSupports and sg.gem_index > 1 then
+		rpc_error(err_code, s_format("%ssocket group %d does not accept support gems", prefix, sg.group_index))
+	end
+	local orig_count = orig_count_override or #group.gemList
+	local max_idx = (sg.gem_id == nil) and orig_count or (orig_count + 1)
+	if sg.gem_index < 1 or sg.gem_index > max_idx then
+		rpc_error(err_code, s_format("%sgem_index %d out of range (1..%d)", prefix, sg.gem_index, max_idx))
+	end
+	return group
+end
+
+handlers.eval = function(params)
+	require_loaded_state(params)
+	local weapon_set, main_socket_group = params.weapon_set, params.main_socket_group
+	validate_ws_and_group(weapon_set, main_socket_group, "INVALID_REQUEST", "")
 
 	local include_coverage = (params.include_coverage ~= false)
 	local include_warnings = (params.include_warnings ~= false)
@@ -1749,13 +1559,18 @@ handlers.delta = function(params)
 	local base_boss = (delta_state_cache and delta_state_cache.base_boss) or "None"
 	local batch_boss_state, batch_swap_state = nil, nil
 
+	local function reset_group_from_swap_state(st)
+		local grp = st.group
+		for i = #grp.gemList, 1, -1 do grp.gemList[i] = nil end
+		for i = 1, #st.prev_gems do grp.gemList[i] = st.prev_gems[i] end
+		grp.displayLabel, grp.usingSkillSet = st.prev_label, st.prev_using_set
+		grp.set1, grp.set2, grp.set3 = st.prev_set1, st.prev_set2, st.prev_set3
+	end
+
 	local function restore_batch_swap()
 		if not batch_swap_state then return end
 		local grp = batch_swap_state.group
-		for i = #grp.gemList, 1, -1 do grp.gemList[i] = nil end
-		for i = 1, #batch_swap_state.prev_gems do grp.gemList[i] = batch_swap_state.prev_gems[i] end
-		grp.displayLabel, grp.usingSkillSet = batch_swap_state.prev_label, batch_swap_state.prev_using_set
-		grp.set1, grp.set2, grp.set3 = batch_swap_state.prev_set1, batch_swap_state.prev_set2, batch_swap_state.prev_set3
+		reset_group_from_swap_state(batch_swap_state)
 		batch_swap_state = nil
 		build.skillsTab:ProcessSocketGroup(grp)
 	end
@@ -1828,18 +1643,7 @@ handlers.delta = function(params)
 							if sid ~= nil then add_id_set[sid] = true end
 						end
 					end
-					local tree_node = build.spec.tree.nodes[nid]
-					if not tree_node or not tree_node.isAttribute then
-						rpc_error("INVALID_OVERRIDE", s_format("override #%d: node %d is not a generic attribute node", idx, nid))
-					end
-					local attr_index = build.spec:GetAttributeIndexForNodeId(nid, attr_choice)
-					if attr_index == 0 or not tree_node.options or not tree_node.options[attr_index] then
-						rpc_error("INVALID_OVERRIDE", s_format("override #%d: attribute '%s' is not valid for node %d", idx, attr_choice, nid))
-					end
-					local option = tree_node.options[attr_index]
-					if not is_option_unlocked(option, build.spec.allocNodes, add_id_set) then
-						rpc_error("INVALID_OVERRIDE", s_format("override #%d: attribute '%s' is locked for node %d", idx, attr_choice, nid))
-					end
+					local _, option = resolve_attribute_option(nid, attr_choice, add_id_set, "INVALID_OVERRIDE", s_format("override #%d: ", idx))
 					target_node = option
 				end
 				if not build.spec.allocNodes[nid] or (remove_id_set and remove_id_set[nid]) then
@@ -1877,18 +1681,9 @@ handlers.delta = function(params)
 
 		if entry.toggle_flask ~= nil then override.toggleFlask = resolve_toggle_item("flask", entry.toggle_flask, override, items_tab, idx) end
 		if entry.toggle_charm ~= nil then override.toggleCharm = resolve_toggle_item("charm", entry.toggle_charm, override, items_tab, idx) end
-		if entry.weapon_set ~= nil then
-			local ws = entry.weapon_set
-			if ws ~= 1 and ws ~= 2 and ws ~= 3 then rpc_error("INVALID_OVERRIDE", s_format("override #%d: invalid weapon_set %s", idx, tostring(ws))) end
-			override.weaponSet = ws
-		end
-		if entry.main_socket_group ~= nil then
-			local msg, gc = entry.main_socket_group, #(build.skillsTab.socketGroupList or {})
-			if type(msg) ~= "number" or msg < 1 or (gc > 0 and msg > gc) then
-				rpc_error("INVALID_OVERRIDE", s_format("override #%d: main_socket_group %s out of range", idx, tostring(msg)))
-			end
-			override.mainSocketGroup = msg
-		end
+		validate_ws_and_group(entry.weapon_set, entry.main_socket_group, "INVALID_OVERRIDE", s_format("override #%d: ", idx))
+		if entry.weapon_set ~= nil then override.weaponSet = entry.weapon_set end
+		if entry.main_socket_group ~= nil then override.mainSocketGroup = entry.main_socket_group end
 		if entry.enemy_is_boss ~= nil then
 			if type(entry.enemy_is_boss) ~= "string" or entry.enemy_is_boss == "" then
 				rpc_error("INVALID_OVERRIDE", s_format("override #%d: enemy_is_boss must be a non-empty string", idx))
@@ -1901,23 +1696,10 @@ handlers.delta = function(params)
 		end
 		if entry.swap_gem ~= nil then
 			local sg = entry.swap_gem
-			if type(sg) ~= "table" or type(sg.group_index) ~= "number" or type(sg.gem_index) ~= "number" then
-				rpc_error("INVALID_OVERRIDE", s_format("override #%d: swap_gem requires numeric group_index and gem_index", idx))
-			end
-			local group = build.skillsTab and build.skillsTab.socketGroupList and build.skillsTab.socketGroupList[sg.group_index]
-			if not group then rpc_error("INVALID_OVERRIDE", s_format("override #%d: socket group %d does not exist", idx, sg.group_index)) end
-			if group.source ~= nil and sg.gem_index == 1 then rpc_error("INVALID_OVERRIDE", s_format("override #%d: cannot modify granted skill at gem_index 1", idx)) end
-			if group.noSupports and sg.gem_index > 1 then rpc_error("INVALID_OVERRIDE", s_format("override #%d: socket group %d does not accept support gems", idx, sg.group_index)) end
-			local orig_gem_count = (batch_swap_state and batch_swap_state.group_index == sg.group_index) and #batch_swap_state.prev_gems or #group.gemList
+			local orig_count = (batch_swap_state and type(sg) == "table" and batch_swap_state.group_index == sg.group_index) and #batch_swap_state.prev_gems or nil
+			local group = validate_swap_gem_target(sg, orig_count, "INVALID_OVERRIDE", s_format("override #%d: ", idx))
 			local gem_inst = nil
-			if sg.gem_id == nil then
-				if sg.gem_index < 1 or sg.gem_index > orig_gem_count then
-					rpc_error("INVALID_OVERRIDE", s_format("override #%d: gem_index %d out of range for removal", idx, sg.gem_index))
-				end
-			else
-				if sg.gem_index < 1 or sg.gem_index > orig_gem_count + 1 then
-					rpc_error("INVALID_OVERRIDE", s_format("override #%d: gem_index %d out of range", idx, sg.gem_index))
-				end
+			if sg.gem_id ~= nil then
 				local gem_data, granted_only = resolve_gem_or_skill(tostring(sg.gem_id), sg.variant_id)
 				if not gem_data and not granted_only then
 					rpc_error("INVALID_OVERRIDE", s_format("override #%d: unknown gem_id '%s'", idx, tostring(sg.gem_id)))
@@ -2029,10 +1811,7 @@ handlers.delta = function(params)
 					prev_using_set = grp.usingSkillSet, prev_set1 = grp.set1, prev_set2 = grp.set2, prev_set3 = grp.set3,
 				}
 			else
-				for i = #grp.gemList, 1, -1 do grp.gemList[i] = nil end
-				for i = 1, #batch_swap_state.prev_gems do grp.gemList[i] = batch_swap_state.prev_gems[i] end
-				grp.displayLabel, grp.usingSkillSet = batch_swap_state.prev_label, batch_swap_state.prev_using_set
-				grp.set1, grp.set2, grp.set3 = batch_swap_state.prev_set1, batch_swap_state.prev_set2, batch_swap_state.prev_set3
+				reset_group_from_swap_state(batch_swap_state)
 			end
 			if pending_swap_gem.gem_inst == nil then table.remove(grp.gemList, pending_swap_gem.gem_index)
 			else grp.gemList[pending_swap_gem.gem_index] = pending_swap_gem.gem_inst end
@@ -2115,13 +1894,7 @@ handlers.delta = function(params)
 end
 
 local function snapshot_current_tree_expectation()
-	local req = {
-		nodes = {},
-		weapon_sets = {},
-		attr_overrides = {},
-		variant_overrides = {},
-		skill_gems = {},
-	}
+	local req = { nodes = {}, weapon_sets = {}, attr_overrides = {}, variant_overrides = {} }
 	for node_id, node in pairs(build.spec.allocNodes) do
 		if not (node.isGrantedPassive and node.isFreeAllocate) then
 			req.nodes[node_id] = true
@@ -2184,60 +1957,24 @@ handlers.mutate = function(params)
 		build.spec:BuildAllDependsAndPaths()
 		rebuild_and_refresh()
 	elseif kind == "set_attribute_choice" then
-		local node_id = op.node_id
-		local attr = op.attribute
+		local node_id, attr = op.node_id, op.attribute
 		if type(node_id) ~= "number" or type(attr) ~= "string" then
 			rpc_error("INVALID_MUTATION", "set_attribute_choice requires numeric node_id and string attribute")
 		end
 		if not build.spec.allocNodes[node_id] then
 			rpc_error("INVALID_MUTATION", s_format("passive node %d is not allocated", node_id))
 		end
-		local tree_node = build.spec.tree.nodes[node_id]
-		if not tree_node or not tree_node.isAttribute then
-			rpc_error("INVALID_MUTATION", s_format("node %d is not a generic attribute node", node_id))
-		end
-		local attr_index = build.spec:GetAttributeIndexForNodeId(node_id, attr)
-		if attr_index == 0 or not tree_node.options or not tree_node.options[attr_index] then
-			rpc_error("INVALID_MUTATION", s_format("attribute '%s' is not valid for node %d", attr, node_id))
-		end
-		if not is_option_unlocked(tree_node.options[attr_index], build.spec.allocNodes, nil) then
-			rpc_error("INVALID_MUTATION", s_format("attribute '%s' is locked for node %d", attr, node_id))
-		end
+		local attr_index = resolve_attribute_option(node_id, attr, nil, "INVALID_MUTATION", "")
 		build.spec:SwitchAttributeNode(node_id, attr_index)
 		expected.attr_overrides[node_id] = attr
 		build.spec:BuildAllDependsAndPaths()
 		rebuild_and_refresh()
 	elseif kind == "swap_gem" then
-		local group_index = op.group_index
-		local gem_index = op.gem_index
-		if type(group_index) ~= "number" or type(gem_index) ~= "number" then
-			rpc_error("INVALID_MUTATION", "swap_gem requires numeric group_index and gem_index (1-based)")
-		end
-		local group = build.skillsTab.socketGroupList[group_index]
-		if not group then
-			rpc_error("INVALID_MUTATION", s_format("socket group %d does not exist", group_index))
-		end
-		if group.source ~= nil and gem_index == 1 then
-			rpc_error(
-				"INVALID_MUTATION",
-				s_format("cannot modify or remove granted skill at gem_index 1 of sourced group %d (source=%s)", group_index, tostring(group.source))
-			)
-		end
-		if group.noSupports and gem_index > 1 then
-			rpc_error(
-				"INVALID_MUTATION",
-				s_format("socket group %d (source=%s) does not accept support gems", group_index, tostring(group.source))
-			)
-		end
+		local group = validate_swap_gem_target(op, nil, "INVALID_MUTATION", "")
+		local group_index, gem_index = op.group_index, op.gem_index
 		if op.gem_id == nil then
-			if gem_index < 1 or gem_index > #group.gemList then
-				rpc_error("INVALID_MUTATION", s_format("gem_index %d out of range for removal (1..%d)", gem_index, #group.gemList))
-			end
 			table.remove(group.gemList, gem_index)
 		else
-			if gem_index < 1 or gem_index > #group.gemList + 1 then
-				rpc_error("INVALID_MUTATION", s_format("gem_index %d out of range (1..%d)", gem_index, #group.gemList + 1))
-			end
 			local gem_id = tostring(op.gem_id)
 			local gem_data = resolve_gem_data(gem_id, op.variant_id)
 			if not gem_data then

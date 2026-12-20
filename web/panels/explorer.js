@@ -1,5 +1,6 @@
-import { cleanStatText, escapeHtml, formatVerdictBadge, resolveRovingIndex } from '../core.js';
+import { cleanStatText, escapeHtml, formatVerdictBadge } from '../core.js';
 import { onGameAssetsReady, resolveEntityIcon } from '../game_assets.js';
+import { bindRovingFocus } from '../live_state.js';
 import { MILESTONE_LABELS, formatMilestoneFilterSummary, normalizeMilestone } from '../milestones.js';
 
 const ENTITY_KINDS = ['', 'gem', 'support', 'unique', 'passive', 'ascendancy', 'mod', 'base'];
@@ -224,18 +225,7 @@ export function mountExplorerPanel(container, {
         render();
       });
     });
-    if (expTablist && !('focusGroup' in HTMLElement.prototype)) {
-      expTablist.addEventListener('keydown', (e) => {
-        const idx = expTabBtns.indexOf(document.activeElement);
-        if (idx < 0) return;
-        const rtl = getComputedStyle(expTablist).direction === 'rtl';
-        const next = resolveRovingIndex(idx, expTabBtns.length, e.key, { rtl, wrap: true });
-        if (next < 0) return;
-        e.preventDefault();
-        expTabBtns.forEach((b, i) => { b.tabIndex = i === next ? 0 : -1; });
-        expTabBtns[next].focus();
-      });
-    }
+    bindRovingFocus(expTablist, () => expTabBtns, { setTabIndex: true });
 
     const actToggle = container.querySelector('[data-exp-act-toggle]');
     actToggle?.addEventListener('change', () => {
@@ -282,45 +272,39 @@ export function mountExplorerPanel(container, {
     });
   }
 
-  async function runSearchQuery() {
-    if (isOffline || !onSearch || !searchQuery) { render(); return; }
+  async function runGuardedQuery(fetchFn, onResult, fallbackErr) {
     const seq = ++querySeq;
     loading = true;
     errorMsg = null;
     render();
     try {
-      const resp = await onSearch({ q: searchQuery, kind: searchKind, limit: 20, milestone: filterByAct ? activeMilestone : '' });
+      const resp = await fetchFn();
       if (seq !== querySeq) return;
-      searchResp = resp;
+      onResult(resp);
     } catch (err) {
       if (seq !== querySeq) return;
-      errorMsg = err.message || 'Search failed';
+      errorMsg = err.message || fallbackErr;
     } finally {
       if (seq === querySeq) { loading = false; render(); }
     }
   }
 
-  async function runSynergyQuery() {
+  function runSearchQuery() {
+    if (isOffline || !onSearch || !searchQuery) { render(); return; }
+    return runGuardedQuery(
+      () => onSearch({ q: searchQuery, kind: searchKind, limit: 20, milestone: filterByAct ? activeMilestone : '' }),
+      (resp) => { searchResp = resp; },
+      'Search failed'
+    );
+  }
+
+  function runSynergyQuery() {
     if (isOffline || !onSynergy || !synergyTerm) { render(); return; }
-    const seq = ++querySeq;
-    loading = true;
-    errorMsg = null;
-    render();
-    try {
-      const resp = await onSynergy({
-        mechanic: synergyTerm,
-        include_unverified: includeUnverified,
-        limit: 20,
-        milestone: filterByAct ? activeMilestone : '',
-      });
-      if (seq !== querySeq) return;
-      synergyResp = resp;
-    } catch (err) {
-      if (seq !== querySeq) return;
-      errorMsg = err.message || 'Synergy query failed';
-    } finally {
-      if (seq === querySeq) { loading = false; render(); }
-    }
+    return runGuardedQuery(
+      () => onSynergy({ mechanic: synergyTerm, include_unverified: includeUnverified, limit: 20, milestone: filterByAct ? activeMilestone : '' }),
+      (resp) => { synergyResp = resp; },
+      'Synergy query failed'
+    );
   }
 
   function refreshActiveQuery() {

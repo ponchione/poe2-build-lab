@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tracing::{info, warn};
 
 use crate::buildspec::BuildSpec;
@@ -16,8 +16,9 @@ use crate::copilot::{
 };
 
 use super::api::{
-    ApiError, AppState, ItemEvalUiResponse, api_error_message, evaluate_and_record_item_sync,
-    lock_ready_supervisor, resolve_live_spec, resolve_planned_spec, resolve_ui_milestone_spec,
+    ApiError, AppState, ItemEvalRequest, ItemEvalUiResponse, api_error_message,
+    evaluate_and_record_item_sync, lock_ready_supervisor, resolve_live_spec, resolve_planned_spec,
+    resolve_ui_milestone_spec, run_blocking_json,
 };
 use super::companion::CompanionState;
 use super::companion_hud::build_clipboard_insight_hud_toast;
@@ -31,12 +32,7 @@ pub fn record_clipboard_insight(companion: &CompanionState, insight: ClipboardIn
 }
 
 /// Request payload for `POST /api/characters/{slug}/clipboard-inspect`.
-#[derive(Debug, Deserialize)]
-pub struct ClipboardInspectRequest {
-    pub raw_text: String,
-    #[serde(default)]
-    pub slot: Option<String>,
-}
+pub type ClipboardInspectRequest = ItemEvalRequest;
 
 /// Unified response payload for `POST /api/characters/{slug}/clipboard-inspect`.
 #[derive(Debug, Clone, Serialize)]
@@ -97,27 +93,20 @@ pub fn evaluate_clipboard_insight_sync(
         }
         ClipboardPayload::Gem(raw) => {
             let db = res.db_pool.checkout()?;
-            let parsed_preview = parse_cut_gem_text(&raw);
-            let report = if parsed_preview.gem_kind == GemKind::Support {
-                let mut sup = lock_ready_supervisor(state)?;
-                evaluate_cut_gem_clipboard(
-                    &state.paths,
-                    &db,
-                    &planned,
-                    live_spec.as_ref(),
-                    &raw,
-                    Some((&mut sup, &build_input, eval_ms)),
-                )
-            } else {
-                evaluate_cut_gem_clipboard(
-                    &state.paths,
-                    &db,
-                    &planned,
-                    live_spec.as_ref(),
-                    &raw,
-                    None,
-                )
-            };
+            let mut sup_guard = (parse_cut_gem_text(&raw).gem_kind == GemKind::Support)
+                .then(|| lock_ready_supervisor(state))
+                .transpose()?;
+            let sup_ctx = sup_guard
+                .as_deref_mut()
+                .map(|sup| (sup, build_input.as_str(), eval_ms));
+            let report = evaluate_cut_gem_clipboard(
+                &state.paths,
+                &db,
+                &planned,
+                live_spec.as_ref(),
+                &raw,
+                sup_ctx,
+            );
             Ok(build_gem_insight(
                 Some(clean_slug),
                 Some(effective_milestone),
@@ -171,20 +160,23 @@ pub fn evaluate_clipboard_insight_sync(
     }
 }
 
+fn publish_companion_insight(state: &AppState, insight: ClipboardInsight) {
+    state.companion.clear_clipboard_warning();
+    state.companion.set_last_error(None);
+    state
+        .companion
+        .dispatch_hud_toast(build_clipboard_insight_hud_toast(&insight));
+    record_clipboard_insight(&state.companion, insight);
+}
+
 /// Process a non-gear PoE 2 clipboard payload captured by the live Companion watcher, updating
 /// recent insights and broadcasting SSE `clipboard_insight` without polluting `last_error`.
 pub fn handle_companion_clipboard_insight(state: &AppState, payload: ClipboardPayload) {
     if let ClipboardPayload::PrecursorTablet(raw) = payload {
         let slug = get_active_character(&state.paths).ok().flatten();
-        let report = parse_precursor_tablet(&raw);
-        let insight = build_tablet_insight(slug, None, report);
-        state.companion.clear_clipboard_warning();
-        state.companion.set_last_error(None);
+        let insight = build_tablet_insight(slug, None, parse_precursor_tablet(&raw));
         info!(target: "poe2lab::companion", kind = "precursor_tablet", headline = %insight.headline, "summarized clipboard tablet");
-        state
-            .companion
-            .dispatch_hud_toast(build_clipboard_insight_hud_toast(&insight));
-        record_clipboard_insight(&state.companion, insight);
+        publish_companion_insight(state, insight);
         return;
     }
 
@@ -202,8 +194,6 @@ pub fn handle_companion_clipboard_insight(state: &AppState, payload: ClipboardPa
 
     match evaluate_clipboard_insight_sync(state, &slug, payload) {
         Ok(insight) => {
-            state.companion.clear_clipboard_warning();
-            state.companion.set_last_error(None);
             info!(
                 target: "poe2lab::companion",
                 slug = %slug,
@@ -212,10 +202,7 @@ pub fn handle_companion_clipboard_insight(state: &AppState, payload: ClipboardPa
                 headline = %insight.headline,
                 "evaluated clipboard insight"
             );
-            state
-                .companion
-                .dispatch_hud_toast(build_clipboard_insight_hud_toast(&insight));
-            record_clipboard_insight(&state.companion, insight);
+            publish_companion_insight(state, insight);
         }
         Err(err) => {
             let msg = api_error_message(&err);
@@ -231,13 +218,11 @@ pub async fn post_clipboard_inspect(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<ClipboardInspectRequest>,
 ) -> Result<Json<ClipboardInspectResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || -> Result<ClipboardInspectResponse, ApiError> {
-        let payload = classify_clipboard_payload(None, &body.raw_text);
-        match payload {
+    run_blocking_json("clipboard-inspect", move || {
+        match classify_clipboard_payload(None, &body.raw_text) {
             ClipboardPayload::Poe2Item(item_text) => {
                 let eval = evaluate_and_record_item_sync(
-                    &state_cloned,
+                    &state,
                     &slug,
                     &item_text,
                     body.slot.as_deref(),
@@ -246,17 +231,17 @@ pub async fn post_clipboard_inspect(
                     item_eval: Box::new(eval),
                 })
             }
-            ClipboardPayload::Waystone(_)
+            payload @ (ClipboardPayload::Waystone(_)
             | ClipboardPayload::PrecursorTablet(_)
             | ClipboardPayload::Gem(_)
             | ClipboardPayload::UncutGem(_)
-            | ClipboardPayload::Socketable(_) => {
+            | ClipboardPayload::Socketable(_)) => {
                 let insight = evaluate_clipboard_insight_sync(
-                    &state_cloned,
+                    &state,
                     &slug,
                     payload,
                 )?;
-                record_clipboard_insight(&state_cloned.companion, insight.clone());
+                record_clipboard_insight(&state.companion, insight.clone());
                 Ok(ClipboardInspectResponse::Insight {
                     insight: Box::new(insight),
                 })
@@ -272,7 +257,4 @@ pub async fn post_clipboard_inspect(
         }
     })
     .await
-    .map_err(|e| ApiError::Internal(anyhow::anyhow!("clipboard-inspect task failed: {e}")))??;
-
-    Ok(Json(resp))
 }

@@ -1,4 +1,5 @@
-import { escapeHtml } from './core.js';
+import { escapeHtml, readStorage, writeStorage } from './core.js';
+import { bindRovingFocus } from './live_state.js';
 
 export function renderLoadingOverlay(emptyMount, message = 'Loading passive skill tree and PoB2 evaluation...') {
   if (!emptyMount) return;
@@ -33,29 +34,11 @@ export function createToastDisplay(toastMount) {
 }
 
 export function readSavedLayoutMode(mode, normalizeLayoutModeFn) {
-  if (mode === 'offline') return 'split';
-  try {
-    return normalizeLayoutModeFn(window.localStorage?.getItem('poe2lab.layoutMode'));
-  } catch {
-    return 'split';
-  }
+  return mode === 'offline' ? 'split' : normalizeLayoutModeFn(readStorage('poe2lab.layoutMode'));
 }
 
 export function writeSavedLayoutMode(mode, value) {
-  if (mode === 'offline') return;
-  try { window.localStorage?.setItem('poe2lab.layoutMode', value); } catch {}
-}
-
-export function upsertDeathInOverview(overview, entry, targetId = null) {
-  if (!entry || !overview) return false;
-  const key = targetId || entry.id || entry.timestamp_utc;
-  const raw = overview.deaths;
-  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.entries) ? raw.entries : [];
-  const exists = key && list.some((d) => (d.id || d.timestamp_utc) === key);
-  const next = exists ? list.map((d) => ((d.id || d.timestamp_utc) === key ? entry : d)) : [entry, ...list];
-  if (Array.isArray(raw?.entries)) overview.deaths.entries = next;
-  else overview.deaths = next;
-  return true;
+  if (mode !== 'offline') writeStorage('poe2lab.layoutMode', value);
 }
 
 export function scheduleIdleTask(fn) {
@@ -93,7 +76,7 @@ export function applyWorkbenchLayoutDom({ workspaceGrid, toggleDockBtn, layoutMo
   }
 }
 
-export function bindWorkbenchTabList({ tablistEl, tabBtns, inspectorBody, getActiveTab, onSelectTab, resolveRovingIndexFn }) {
+export function bindWorkbenchTabList({ tablistEl, tabBtns, inspectorBody, getActiveTab, onSelectTab }) {
   tabBtns.forEach((btn) => btn.addEventListener('click', () => onSelectTab(btn.dataset.workbenchTab)));
   if (tablistEl) {
     if ('focusGroup' in HTMLElement.prototype) {
@@ -102,14 +85,8 @@ export function bindWorkbenchTabList({ tablistEl, tabBtns, inspectorBody, getAct
         if (tabName && tabName !== getActiveTab()) onSelectTab(tabName);
       });
     } else {
-      tablistEl.addEventListener('keydown', (e) => {
-        const idx = tabBtns.indexOf(document.activeElement);
-        if (idx < 0) return;
-        const rtl = getComputedStyle(tablistEl).direction === 'rtl';
-        const next = resolveRovingIndexFn(idx, tabBtns.length, e.key, { rtl, wrap: true });
-        if (next < 0) return;
-        e.preventDefault();
-        onSelectTab(tabBtns[next].dataset.workbenchTab, { moveFocus: true });
+      bindRovingFocus(tablistEl, () => tabBtns, {
+        onSelect: (btn) => onSelectTab(btn.dataset.workbenchTab, { moveFocus: true }),
       });
     }
   }

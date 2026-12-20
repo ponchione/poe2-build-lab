@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::buildspec::{
-    BuildSpec, CharacterSpec, MetaSpec, ObjectiveSpec, StarterGearSpec, TreeSpec,
-    load_buildspec_input, lookup_class,
+    AscendancyInfo, BuildSpec, CharacterSpec, ClassInfo, MetaSpec, ObjectiveSpec, StarterGearSpec,
+    TreeSpec, load_buildspec_input, lookup_class,
 };
 use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::guardrails::has_sibling_milestone_override;
@@ -184,11 +184,6 @@ pub fn active_character_file(paths: &WorkspacePaths) -> PathBuf {
     paths.builds_dir().join(".active")
 }
 
-/// Return the current UTC timestamp formatted as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
-pub fn current_utc_iso8601() -> String {
-    utc_now_iso8601()
-}
-
 fn read_active_slug_raw(paths: &WorkspacePaths) -> Result<Option<String>> {
     let active_path = active_character_file(paths);
     if !active_path.is_file() {
@@ -232,7 +227,13 @@ pub fn get_active_character(paths: &WorkspacePaths) -> Result<Option<String>> {
     Ok(get_active_character_profile(paths)?.map(|(slug, _)| slug))
 }
 
-fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
     static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
@@ -244,12 +245,46 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
     })
 }
 
+pub(crate) fn build_minimal_spec(
+    meta: MetaSpec,
+    class_info: &ClassInfo,
+    asc_info: Option<&AscendancyInfo>,
+    level: u8,
+    starter_gear: StarterGearSpec,
+    objective: ObjectiveSpec,
+) -> BuildSpec {
+    BuildSpec {
+        meta,
+        character: CharacterSpec {
+            class: class_info.name.to_string(),
+            ascendancy: asc_info.map_or_else(String::new, |a| a.internal_id.to_string()),
+            level,
+            main_socket_group: 1,
+            weapon_set: 1,
+        },
+        tree: TreeSpec {
+            nodes: vec![class_info.start_node_id],
+            ..Default::default()
+        },
+        skills: Vec::new(),
+        items: Vec::new(),
+        runes: BTreeMap::new(),
+        starter_gear,
+        objective,
+        answers: Vec::new(),
+        config: BTreeMap::new(),
+        custom_modifier_blocks: Vec::new(),
+        spectres: Vec::new(),
+        beast_companions: Vec::new(),
+        uptime_claims: Vec::new(),
+    }
+}
+
 fn write_active_character_file(paths: &WorkspacePaths, clean_slug: &str) -> Result<()> {
-    let builds_dir = paths.builds_dir();
-    fs::create_dir_all(&builds_dir)
-        .with_context(|| format!("failed to create {}", builds_dir.display()))?;
-    let active_path = active_character_file(paths);
-    write_file_atomic(&active_path, &format!("{clean_slug}\n"))
+    write_file_atomic(
+        &active_character_file(paths),
+        format!("{clean_slug}\n").as_bytes(),
+    )
 }
 
 /// Set the active character in `builds/.active` after verifying the character exists and is not
@@ -266,6 +301,12 @@ pub fn set_active_character(paths: &WorkspacePaths, slug: &str) -> Result<Charac
     Ok(profile)
 }
 
+fn env_character_slug_raw() -> Option<String> {
+    std::env::var(ACTIVE_CHARACTER_ENV)
+        .ok()
+        .and_then(|v| non_empty_trimmed(Some(&v)).map(ToOwned::to_owned))
+}
+
 /// Resolve a character slug via precedence: explicit `char_override` > `POE2LAB_CHAR` >
 /// `builds/.active`. Rejects archived characters.
 pub fn resolve_character_slug(
@@ -277,13 +318,8 @@ pub fn resolve_character_slug(
             validate_slug(explicit_char.trim())?,
             TargetResolutionSource::CharFlag,
         )
-    } else if let Ok(env_val) = std::env::var(ACTIVE_CHARACTER_ENV)
-        && !env_val.trim().is_empty()
-    {
-        (
-            validate_slug(env_val.trim())?,
-            TargetResolutionSource::EnvVar,
-        )
+    } else if let Some(env_val) = env_character_slug_raw() {
+        (validate_slug(&env_val)?, TargetResolutionSource::EnvVar)
     } else if let Some((active, profile)) = get_active_character_profile(paths)? {
         return Ok((active, TargetResolutionSource::ActiveFile, profile));
     } else {
@@ -326,11 +362,7 @@ pub fn resolve_spec_target(
         });
     }
 
-    let (slug, source, profile) = if char_override.is_none()
-        && std::env::var(ACTIVE_CHARACTER_ENV)
-            .ok()
-            .is_none_or(|v| v.trim().is_empty())
-    {
+    let (slug, source, profile) = if char_override.is_none() && env_character_slug_raw().is_none() {
         match get_active_character_profile(paths) {
             Ok(Some((slug, profile))) => (slug, TargetResolutionSource::ActiveFile, profile),
             _ => bail!(
@@ -374,7 +406,7 @@ pub fn create_character(
         bail!("character '{slug}' already exists at {}", dir.display());
     }
 
-    let now = current_utc_iso8601();
+    let now = utc_now_iso8601();
     let display_name = non_empty_trimmed(opts.display_name.as_deref())
         .map_or_else(|| slug.clone(), ToOwned::to_owned);
     let league =
@@ -382,81 +414,75 @@ pub fn create_character(
     let notes = non_empty_trimmed(opts.notes.as_deref()).map(ToOwned::to_owned);
     let tags = normalize_tags(&opts.tags);
 
-    let (class_info, asc_info, level, milestone, guardrail_profile, spec) = if let Some(
-        from_input,
-    ) =
-        opts.from.as_deref()
-    {
-        let loaded = load_buildspec_input(from_input, None, Some(paths))
-            .with_context(|| format!("failed to import initial build from '{from_input}'"))?;
-        let mut spec = loaded.spec;
-        let class_info = lookup_class(spec.character.class.trim()).ok_or_else(|| {
+    let imported = opts
+        .from
+        .as_deref()
+        .map(|from_input| {
+            load_buildspec_input(from_input, None, Some(paths))
+                .with_context(|| format!("failed to import initial build from '{from_input}'"))
+        })
+        .transpose()?;
+    let class_info = if let Some(loaded) = &imported {
+        let cls = lookup_class(loaded.spec.character.class.trim()).ok_or_else(|| {
             anyhow::anyhow!(
                 "imported build has unknown PoE 2 v1.0 class '{}' (supported: {})",
-                spec.character.class,
+                loaded.spec.character.class,
                 playable_class_names_csv()
             )
         })?;
         if let Some(explicit_class) = non_empty_trimmed(opts.class.as_deref()) {
             let requested_cls = resolve_playable_class(explicit_class)?;
-            if requested_cls.name != class_info.name {
+            if requested_cls.name != cls.name {
                 bail!(
                     "--class '{}' conflicts with imported build class '{}'",
                     requested_cls.name,
-                    class_info.name
+                    cls.name
                 );
             }
         }
-        let asc_raw = opts
-            .ascendancy
-            .as_deref()
-            .or_else(|| non_empty_trimmed(Some(&spec.character.ascendancy)));
-        let asc_info = resolve_ascendancy_for_class(class_info, asc_raw)?;
-        let level = opts.current_level.unwrap_or(spec.character.level);
-        validate_level(level)?;
-        let milestone = validate_milestone_name(
-            paths,
-            non_empty_trimmed(opts.current_milestone.as_deref()).unwrap_or(&loaded.milestone),
-        )?;
-        let profile_raw = non_empty_trimmed(opts.guardrail_profile.as_deref())
-            .or_else(|| non_empty_trimmed(Some(&spec.meta.profile)))
-            .unwrap_or(DEFAULT_GUARDRAIL_PROFILE);
-        let guardrail_profile = validate_guardrail_profile(paths, profile_raw)?;
-        spec.meta.slug = slug.clone();
-        spec.meta.profile = guardrail_profile.clone();
-        spec.character.class = class_info.name.to_string();
-        spec.character.ascendancy =
-            asc_info.map_or_else(String::new, |a| a.internal_id.to_string());
-        (
-            class_info,
-            asc_info,
-            level,
-            milestone,
-            guardrail_profile,
-            spec,
-        )
+        cls
     } else {
         let class_raw = non_empty_trimmed(opts.class.as_deref()).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "--class is required when creating a character without --from (playable 1.0 classes: {})",
-                    playable_class_names_csv()
-                )
-            })?;
-        let class_info = resolve_playable_class(class_raw)?;
-        let asc_info = resolve_ascendancy_for_class(class_info, opts.ascendancy.as_deref())?;
-        let level = opts.current_level.unwrap_or(1);
-        validate_level(level)?;
-        let milestone = validate_milestone_name(
-            paths,
-            non_empty_trimmed(opts.current_milestone.as_deref()).unwrap_or("act1"),
-        )?;
-        let guardrail_profile = validate_guardrail_profile(
-            paths,
-            non_empty_trimmed(opts.guardrail_profile.as_deref())
-                .unwrap_or(DEFAULT_GUARDRAIL_PROFILE),
-        )?;
-        let spec = BuildSpec {
-            meta: MetaSpec {
+            anyhow::anyhow!(
+                "--class is required when creating a character without --from (playable 1.0 classes: {})",
+                playable_class_names_csv()
+            )
+        })?;
+        resolve_playable_class(class_raw)?
+    };
+    let asc_raw = opts.ascendancy.as_deref().or_else(|| {
+        imported
+            .as_ref()
+            .and_then(|l| non_empty_trimmed(Some(&l.spec.character.ascendancy)))
+    });
+    let asc_info = resolve_ascendancy_for_class(class_info, asc_raw)?;
+    let level = opts
+        .current_level
+        .unwrap_or_else(|| imported.as_ref().map_or(1, |l| l.spec.character.level));
+    validate_level(level)?;
+    let milestone = validate_milestone_name(
+        paths,
+        non_empty_trimmed(opts.current_milestone.as_deref())
+            .unwrap_or_else(|| imported.as_ref().map_or("act1", |l| l.milestone.as_str())),
+    )?;
+    let profile_raw = non_empty_trimmed(opts.guardrail_profile.as_deref())
+        .or_else(|| {
+            imported
+                .as_ref()
+                .and_then(|l| non_empty_trimmed(Some(&l.spec.meta.profile)))
+        })
+        .unwrap_or(DEFAULT_GUARDRAIL_PROFILE);
+    let guardrail_profile = validate_guardrail_profile(paths, profile_raw)?;
+    let spec = if let Some(mut loaded) = imported {
+        loaded.spec.meta.slug = slug.clone();
+        loaded.spec.meta.profile = guardrail_profile.clone();
+        loaded.spec.character.class = class_info.name.to_string();
+        loaded.spec.character.ascendancy =
+            asc_info.map_or_else(String::new, |a| a.internal_id.to_string());
+        loaded.spec
+    } else {
+        build_minimal_spec(
+            MetaSpec {
                 slug: slug.clone(),
                 milestone: milestone.clone(),
                 profile: guardrail_profile.clone(),
@@ -467,36 +493,11 @@ pub fn create_character(
                     display_name, class_info.name
                 )),
             },
-            character: CharacterSpec {
-                class: class_info.name.to_string(),
-                ascendancy: asc_info.map_or_else(String::new, |a| a.internal_id.to_string()),
-                level,
-                main_socket_group: 1,
-                weapon_set: 1,
-            },
-            tree: TreeSpec {
-                nodes: vec![class_info.start_node_id],
-                ..Default::default()
-            },
-            skills: Vec::new(),
-            items: Vec::new(),
-            runes: BTreeMap::new(),
-            starter_gear: StarterGearSpec::default(),
-            objective: ObjectiveSpec::default(),
-            answers: Vec::new(),
-            config: BTreeMap::new(),
-            custom_modifier_blocks: Vec::new(),
-            spectres: Vec::new(),
-            beast_companions: Vec::new(),
-            uptime_claims: Vec::new(),
-        };
-        (
             class_info,
             asc_info,
             level,
-            milestone,
-            guardrail_profile,
-            spec,
+            StarterGearSpec::default(),
+            ObjectiveSpec::default(),
         )
     };
 
@@ -580,12 +581,10 @@ pub fn load_character(paths: &WorkspacePaths, slug: &str) -> Result<CharacterPro
 /// Save `builds/<slug>/character.toml`.
 pub fn save_character(paths: &WorkspacePaths, profile: &CharacterProfile) -> Result<()> {
     let clean = validate_slug(&profile.slug)?;
-    let dir = character_dir(paths, &clean)?;
-    fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
-    let path = dir.join("character.toml");
+    let path = character_dir(paths, &clean)?.join("character.toml");
     let toml_text = toml::to_string_pretty(profile)
         .with_context(|| format!("failed to serialize character '{clean}' to TOML"))?;
-    write_file_atomic(&path, &toml_text)
+    write_file_atomic(&path, toml_text.as_bytes())
 }
 
 /// Update fields on an existing character workspace in `builds/<slug>/character.toml`.
@@ -653,7 +652,7 @@ pub(crate) fn update_character_loaded(
         profile.notes = non_empty_trimmed(notes_opt.as_deref()).map(ToOwned::to_owned);
     }
 
-    profile.updated_at = current_utc_iso8601();
+    profile.updated_at = utc_now_iso8601();
     save_character(paths, &profile)?;
     Ok(profile)
 }
@@ -668,7 +667,7 @@ pub fn archive_character(
     let clean = validate_slug(slug)?;
     let mut profile = load_character(paths, &clean)?;
     profile.archived = archived;
-    profile.updated_at = current_utc_iso8601();
+    profile.updated_at = utc_now_iso8601();
     save_character(paths, &profile)?;
 
     if archived {
@@ -777,9 +776,7 @@ pub fn show_character(
 ) -> Result<CharacterShowReport> {
     let explicit_slug = match slug_opt {
         Some(s) => Some(validate_slug(s.trim())?),
-        None => std::env::var(ACTIVE_CHARACTER_ENV)
-            .ok()
-            .and_then(|v| non_empty_trimmed(Some(&v)).map(ToOwned::to_owned))
+        None => env_character_slug_raw()
             .map(|s| validate_slug(&s))
             .transpose()?,
     };

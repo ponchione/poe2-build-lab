@@ -6,7 +6,7 @@ use crate::buildspec::BuildSpec;
 use crate::guardrails::AuditReport;
 use crate::pob::DeltaResult;
 
-use super::api_pool::FileSig;
+use super::api_pool::{BoundedMapCache, FileSig};
 use super::{
     EvalPreviewDeltas, LiveTreeDiffResponse, OverviewEvalBlock, OverviewTreeState,
     StagedMilestoneView,
@@ -202,29 +202,24 @@ pub(super) struct CachedPreviewSpec {
 
 /// Thread-safe cache for Tier A eval-preview baselines so hover/click previews send 1 delta.
 pub(super) struct PreviewBaselineCache {
-    entries: RwLock<HashMap<PreviewBaselineKey, CachedPreviewBaseline>>,
-    specs: RwLock<HashMap<PreviewSpecKey, CachedPreviewSpec>>,
+    entries: BoundedMapCache<PreviewBaselineKey, CachedPreviewBaseline>,
+    specs: BoundedMapCache<PreviewSpecKey, CachedPreviewSpec>,
 }
 
 impl PreviewBaselineCache {
     pub(super) fn new() -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
-            specs: RwLock::new(HashMap::new()),
+            entries: BoundedMapCache::new(MAX_PREVIEW_CACHE_ENTRIES),
+            specs: BoundedMapCache::new(MAX_PREVIEW_CACHE_ENTRIES),
         }
     }
 
     pub(super) fn get_spec(&self, key: &PreviewSpecKey) -> Option<CachedPreviewSpec> {
-        self.specs.read().ok().and_then(|g| g.get(key).cloned())
+        self.specs.get(key)
     }
 
     pub(super) fn insert_spec(&self, key: PreviewSpecKey, val: CachedPreviewSpec) {
-        if let Ok(mut guard) = self.specs.write() {
-            if guard.len() >= MAX_PREVIEW_CACHE_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(key, val);
-        }
+        self.specs.insert(key, val);
     }
 
     pub(super) fn get(
@@ -232,28 +227,17 @@ impl PreviewBaselineCache {
         key: &PreviewBaselineKey,
         expected_sig: &Option<FileSig>,
     ) -> Option<CachedPreviewBaseline> {
-        self.entries.read().ok().and_then(|guard| {
-            let entry = guard.get(key)?;
-            (entry.base_spec_sig == *expected_sig).then(|| entry.clone())
-        })
+        self.entries
+            .get_where(key, |e| e.base_spec_sig == *expected_sig)
     }
 
     pub(super) fn insert(&self, key: PreviewBaselineKey, value: CachedPreviewBaseline) {
-        if let Ok(mut guard) = self.entries.write() {
-            if guard.len() >= MAX_PREVIEW_CACHE_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(key, value);
-        }
+        self.entries.insert(key, value);
     }
 
     pub(super) fn clear(&self) {
-        if let Ok(mut guard) = self.entries.write() {
-            guard.clear();
-        }
-        if let Ok(mut guard) = self.specs.write() {
-            guard.clear();
-        }
+        self.entries.clear();
+        self.specs.clear();
     }
 }
 
@@ -380,7 +364,7 @@ mod tests {
                 outputs: base_m,
                 base_points_used: 95,
                 base_asc_points_used: 8,
-                base_spec_sig: sig1.clone(),
+                base_spec_sig: sig1,
             },
         );
         let hit = pcache.get(&pkey, &sig1).expect("baseline cache hit");

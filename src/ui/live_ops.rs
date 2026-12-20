@@ -1,9 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::MutexGuard;
 
 use anyhow::Context;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
+use crate::character::validate::non_empty_trimmed;
 use crate::character::{
     CharacterProfile, LiveInitMode, LiveSkillAction, LiveTreeToggleParams,
     apply_live_equip_mutation, apply_live_skill_action, apply_live_tree_toggle,
@@ -53,6 +55,31 @@ pub(crate) fn persist_live_spec(
     write_live_spec_atomic(&state.paths, slug, spec)
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("{e:#}")))?;
     Ok(())
+}
+
+fn load_optional_planned(dir: &Path) -> Option<BuildSpec> {
+    let planned_path = dir.join("spec.toml");
+    planned_path
+        .is_file()
+        .then(|| BuildSpec::from_file(&planned_path).ok())
+        .flatten()
+}
+
+fn finish_live_edit(
+    state: &AppState,
+    live_guard: MutexGuard<'_, ()>,
+    slug: &str,
+    spec: &BuildSpec,
+    compare_milestone: Option<&str>,
+    event_payload: Value,
+) -> Result<OverviewResponse, ApiError> {
+    persist_live_spec(state, slug, spec)?;
+    drop(live_guard);
+    state.invalidate_character_caches(slug);
+    state
+        .companion
+        .broadcast_json("live_updated", &event_payload);
+    compute_overview_sync(state, slug, compare_milestone)
 }
 
 fn load_live_edit_target(
@@ -109,20 +136,20 @@ pub(crate) fn init_live_spec_sync(
     };
     ms_ctx.strip_milestone_env_config(&mut live_spec.config);
     validate_live_xml_with_pob(state, &live_spec, &ms_ctx, "initialized live spec")?;
-    persist_live_spec(state, &clean_slug, &live_spec)?;
-    drop(live_guard);
-    state.invalidate_character_caches(&clean_slug);
-    state.companion.broadcast_json(
-        "live_updated",
-        &json!({
+    finish_live_edit(
+        state,
+        live_guard,
+        &clean_slug,
+        &live_spec,
+        body.milestone.as_deref(),
+        json!({
             "slug": clean_slug,
             "kind": "init",
             "mode": body.mode,
             "level": live_spec.character.level,
             "milestone": live_milestone,
         }),
-    );
-    compute_overview_sync(state, &clean_slug, body.milestone.as_deref())
+    )
 }
 
 pub(crate) fn equip_live_item_sync(
@@ -137,11 +164,7 @@ pub(crate) fn equip_live_item_sync(
     ms_ctx.strip_milestone_env_config(&mut live_spec.config);
 
     let (resolved_slot, item_name, replaced_item) = if body.unequip {
-        let slot = body
-            .slot
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let slot = non_empty_trimmed(body.slot.as_deref())
             .ok_or_else(|| ApiError::BadRequest("slot is required when unequip=true".to_string()))?
             .to_string();
         let removed = apply_live_unequip_mutation(&mut live_spec, &slot)
@@ -149,13 +172,9 @@ pub(crate) fn equip_live_item_sync(
         validate_live_xml_with_pob(state, &live_spec, &ms_ctx, "live unequip")?;
         (slot, None, removed)
     } else {
-        let raw_in = body
-            .raw_text
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                ApiError::BadRequest("raw_text is required when equipping a live item".to_string())
-            })?;
+        let raw_in = non_empty_trimmed(body.raw_text.as_deref()).ok_or_else(|| {
+            ApiError::BadRequest("raw_text is required when equipping a live item".to_string())
+        })?;
         let normalized =
             normalize_raw_item_text(raw_in).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         let base_xml = buildspec_to_xml(&live_spec, &ms_ctx)
@@ -174,20 +193,20 @@ pub(crate) fn equip_live_item_sync(
         (slot, Some(valid_info.item_name), replaced)
     };
 
-    persist_live_spec(state, &clean_slug, &live_spec)?;
-    drop(live_guard);
-    state.invalidate_character_caches(&clean_slug);
-    state.companion.broadcast_json(
-        "live_updated",
-        &json!({
+    let overview = finish_live_edit(
+        state,
+        live_guard,
+        &clean_slug,
+        &live_spec,
+        body.milestone.as_deref(),
+        json!({
             "slug": clean_slug,
             "kind": if body.unequip { "unequip" } else { "equip" },
             "slot": resolved_slot,
             "item_name": item_name,
             "replaced_item": replaced_item,
         }),
-    );
-    let overview = compute_overview_sync(state, &clean_slug, body.milestone.as_deref())?;
+    )?;
     Ok(LiveEquipResponse {
         slug: clean_slug,
         slot: resolved_slot,
@@ -210,14 +229,10 @@ pub(crate) fn save_live_tree_sync(
     ms_ctx.strip_milestone_env_config(&mut candidate_spec.config);
 
     if let Some(toggle) = body.toggle_node {
-        let planned_path = character_dir(&state.paths, &clean_slug)?.join("spec.toml");
-        let planned = planned_path
-            .is_file()
-            .then(|| BuildSpec::from_file(&planned_path).ok())
-            .flatten();
+        let dir = character_dir(&state.paths, &clean_slug)?;
         apply_live_tree_toggle(
             &mut candidate_spec,
-            planned.as_ref(),
+            load_optional_planned(&dir).as_ref(),
             &res.graph,
             LiveTreeToggleParams {
                 node_id: toggle.node_id,
@@ -246,14 +261,14 @@ pub(crate) fn save_live_tree_sync(
     }
 
     validate_live_xml_with_pob(state, &candidate_spec, &ms_ctx, "live passive tree")?;
-    persist_live_spec(state, &clean_slug, &candidate_spec)?;
-    drop(live_guard);
-    state.invalidate_character_caches(&clean_slug);
-    state.companion.broadcast_json(
-        "live_updated",
-        &json!({ "slug": clean_slug, "kind": "tree" }),
-    );
-    compute_overview_sync(state, &clean_slug, body.milestone.as_deref())
+    finish_live_edit(
+        state,
+        live_guard,
+        &clean_slug,
+        &candidate_spec,
+        body.milestone.as_deref(),
+        json!({ "slug": clean_slug, "kind": "tree" }),
+    )
 }
 
 pub(crate) fn update_live_skills_sync(
@@ -268,10 +283,7 @@ pub(crate) fn update_live_skills_sync(
     let step_ms = match &body.action {
         LiveSkillAction::ApplyRoadmapStep {
             step_id, milestone, ..
-        } => milestone
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        } => non_empty_trimmed(milestone.as_deref())
             .or_else(|| step_id.trim().split(':').next())
             .filter(|m| res.milestones.get(m).is_ok())
             .unwrap_or(live_milestone.as_str()),
@@ -283,20 +295,21 @@ pub(crate) fn update_live_skills_sync(
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
 
     let planned_path = character_dir(&state.paths, &clean_slug)?.join("spec.toml");
-    let planned_ms_spec = if planned_path.is_file() {
-        resolve_ui_milestone_spec(
-            &state.paths,
-            &res,
-            &profile,
-            &planned_path,
-            "planned",
-            step_ms,
-        )
-        .ok()
-        .map(|r| r.spec)
-    } else {
-        None
-    };
+    let planned_ms_spec = planned_path
+        .is_file()
+        .then(|| {
+            resolve_ui_milestone_spec(
+                &state.paths,
+                &res,
+                &profile,
+                &planned_path,
+                "planned",
+                step_ms,
+            )
+            .ok()
+            .map(|r| r.spec)
+        })
+        .flatten();
 
     let mut candidate_spec =
         BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
@@ -314,12 +327,12 @@ pub(crate) fn update_live_skills_sync(
     }
 
     validate_live_xml_with_pob(state, &candidate_spec, &ms_ctx, "live skill update")?;
-    persist_live_spec(state, &clean_slug, &candidate_spec)?;
-    drop(live_guard);
-    state.invalidate_character_caches(&clean_slug);
-    state.companion.broadcast_json(
-        "live_updated",
-        &json!({ "slug": clean_slug, "kind": "skills" }),
-    );
-    compute_overview_sync(state, &clean_slug, body.milestone.as_deref())
+    finish_live_edit(
+        state,
+        live_guard,
+        &clean_slug,
+        &candidate_spec,
+        body.milestone.as_deref(),
+        json!({ "slug": clean_slug, "kind": "skills" }),
+    )
 }

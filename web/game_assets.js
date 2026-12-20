@@ -114,10 +114,6 @@ export function setGameAssetsForTest(payload, mode = 'offline') {
   gaNotifyListeners();
 }
 
-export function hasGameAssets() {
-  return Boolean(gaState.available);
-}
-
 export async function loadGameAssets({ mode = 'live', bootstrap = null, fetchFn, force = false } = {}) {
   if (mode === 'offline') {
     const offline = bootstrap?.game_assets || null;
@@ -216,18 +212,18 @@ export function resolveRuneIcon(runeName) {
   return resolveGameAssetUrl(rel);
 }
 
+function gaGemCandidates(gemOrName) {
+  if (typeof gemOrName === 'string') return [gemOrName];
+  if (!gemOrName || typeof gemOrName !== 'object') return [];
+  const out = [gemOrName.id, gemOrName.skill_id, gemOrName.gem_id, gemOrName.name_spec, gemOrName.name].filter(Boolean);
+  if (gemOrName.id) out.push(gaPrettifyId(gemOrName.id));
+  return out;
+}
+
 export function resolveSkillIcon(gemOrName) {
   const m = gaState.manifest;
   if (!m) return null;
-  const candidates = [];
-  if (typeof gemOrName === 'string') {
-    candidates.push(gemOrName);
-  } else if (gemOrName && typeof gemOrName === 'object') {
-    for (const raw of [gemOrName.id, gemOrName.skill_id, gemOrName.gem_id, gemOrName.name_spec, gemOrName.name]) {
-      if (raw) candidates.push(raw);
-    }
-    if (gemOrName.id) candidates.push(gaPrettifyId(gemOrName.id));
-  }
+  const candidates = gaGemCandidates(gemOrName);
   for (const raw of candidates) {
     const k = gaNorm(raw);
     if (!k) continue;
@@ -237,9 +233,7 @@ export function resolveSkillIcon(gemOrName) {
   const compactSkills = gaEnsureCompactMap('compactSkills', 'skills');
   for (const raw of candidates) {
     const ck = gaCompact(raw);
-    if (ck && compactSkills.has(ck)) {
-      return resolveGameAssetUrl(compactSkills.get(ck));
-    }
+    if (ck && compactSkills.has(ck)) return resolveGameAssetUrl(compactSkills.get(ck));
   }
   return null;
 }
@@ -247,39 +241,28 @@ export function resolveSkillIcon(gemOrName) {
 export function resolveSupportArt(gemOrName) {
   const m = gaState.manifest;
   if (!m) return null;
-  const candidates = [];
-  if (typeof gemOrName === 'string') {
-    candidates.push(gemOrName);
-  } else if (gemOrName && typeof gemOrName === 'object') {
-    for (const raw of [gemOrName.id, gemOrName.skill_id, gemOrName.gem_id, gemOrName.name_spec, gemOrName.name]) {
-      if (raw) candidates.push(raw);
-    }
-    if (gemOrName.id) candidates.push(gaPrettifyId(gemOrName.id));
-  }
+  const wrap = (hit) => {
+    const url = hit ? resolveGameAssetUrl(hit.icon) : null;
+    return url ? { url, lineage: Boolean(hit.lineage) } : null;
+  };
+  const candidates = gaGemCandidates(gemOrName);
   for (const raw of candidates) {
     const k = gaNorm(raw);
     if (!k) continue;
-    const hit = m.supports?.[k] || m.supports?.[gaAltGemId(k)];
-    if (hit) {
-      const url = resolveGameAssetUrl(hit.icon);
-      if (url) return { url, lineage: Boolean(hit.lineage) };
-    }
+    const direct = wrap(m.supports?.[k] || m.supports?.[gaAltGemId(k)]);
+    if (direct) return direct;
     const strippedTier = k.replace(/\s+(i|ii|iii|iv|v)$/i, '').trim();
     if (strippedTier && strippedTier !== k) {
-      const tierHit = m.supports?.[strippedTier] || m.supports?.[`${strippedTier} i`];
-      if (tierHit) {
-        const url = resolveGameAssetUrl(tierHit.icon);
-        if (url) return { url, lineage: Boolean(tierHit.lineage) };
-      }
+      const tiered = wrap(m.supports?.[strippedTier] || m.supports?.[`${strippedTier} i`]);
+      if (tiered) return tiered;
     }
   }
   const compactSupports = gaEnsureCompactMap('compactSupports', 'supports');
   for (const raw of candidates) {
     const ck = gaCompact(raw);
     if (ck && compactSupports.has(ck)) {
-      const hit = compactSupports.get(ck);
-      const url = resolveGameAssetUrl(hit.icon);
-      if (url) return { url, lineage: Boolean(hit.lineage) };
+      const hit = wrap(compactSupports.get(ck));
+      if (hit) return hit;
     }
   }
   return null;
@@ -331,19 +314,15 @@ export function renderSlotSilhouetteSvg(slotKind = 'weapon') {
 
 export function renderGemIconHtml(gem, { isSupport = false, attr = 'neutral', size = 'md', lineage = false } = {}) {
   const cleanAttr = attr === 'str' || attr === 'dex' || attr === 'int' ? attr : 'neutral';
-  if (isSupport) {
-    const sup = resolveSupportArt(gem);
-    const isLin = Boolean(lineage || sup?.lineage);
-    if (sup?.url) {
-      return `<span class="gem-icon-frame gem-icon-${size} gem-is-support attr-${cleanAttr}${isLin ? ' is-lineage' : ''}" aria-hidden="true"><img class="gem-icon-img" src="${escapeHtml(sup.url)}" alt="" loading="lazy" decoding="async" /></span>`;
-    }
-    return `<span class="gem-icon-frame gem-icon-${size} gem-is-support gem-icon-fallback attr-${cleanAttr}" aria-hidden="true"><span class="gem-attr-dot attr-${cleanAttr}"></span></span>`;
-  }
-  const url = resolveSkillIcon(gem);
-  if (url) {
-    return `<span class="gem-icon-frame gem-icon-${size} attr-${cleanAttr}" aria-hidden="true"><img class="gem-icon-img" src="${escapeHtml(url)}" alt="" loading="lazy" decoding="async" /></span>`;
-  }
-  return `<span class="gem-icon-frame gem-icon-${size} gem-icon-fallback attr-${cleanAttr}" aria-hidden="true"><span class="gem-attr-dot attr-${cleanAttr}"></span></span>`;
+  const sup = isSupport ? resolveSupportArt(gem) : null;
+  const url = isSupport ? sup?.url : resolveSkillIcon(gem);
+  const supCls = isSupport ? ' gem-is-support' : '';
+  const linCls = isSupport && url && (lineage || sup?.lineage) ? ' is-lineage' : '';
+  const fbCls = url ? '' : ' gem-icon-fallback';
+  const inner = url
+    ? `<img class="gem-icon-img" src="${escapeHtml(url)}" alt="" loading="lazy" decoding="async" />`
+    : `<span class="gem-attr-dot attr-${cleanAttr}"></span>`;
+  return `<span class="gem-icon-frame gem-icon-${size}${supCls}${fbCls} attr-${cleanAttr}${linCls}" aria-hidden="true">${inner}</span>`;
 }
 
 export function renderItemThumbHtml({ title = '', baseName = '', rarity = '', slotKind = 'weapon', raw = '', size = 'sm' } = {}) {

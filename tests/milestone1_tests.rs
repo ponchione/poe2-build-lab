@@ -35,7 +35,7 @@ fn assert_sig6(label: &str, actual: f64, expected: f64) {
 #[test]
 fn m1_parity_embedded_player_stats_and_regression_snapshots() {
     let paths = common::workspace_paths();
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let report = run_regress_with_supervisor(&paths, &mut sup, &RegressOptions::default())
         .expect("run regress");
@@ -48,7 +48,6 @@ fn m1_parity_embedded_player_stats_and_regression_snapshots() {
     assert_eq!(report.passed_fixtures, 4);
     assert_eq!(report.failed_fixtures, 0);
 
-    // Every SaveDB XML fixture must verify embedded <PlayerStat> parity to 6 sig figs.
     let xml_fixtures: Vec<_> = report
         .fixtures
         .iter()
@@ -74,8 +73,6 @@ fn m1_parity_embedded_player_stats_and_regression_snapshots() {
         );
     }
 
-    // Negative check: tampering either a baseline snapshot or an embedded <PlayerStat>
-    // beyond 6 significant figures must be detected and fail regression.
     let tmp = tempdir().expect("tempdir");
     let src_dir = paths.root.join("tests/fixtures/regress");
     let xml_name = "shadow_infiltrator_savedb.xml";
@@ -86,7 +83,6 @@ fn m1_parity_embedded_player_stats_and_regression_snapshots() {
 
     fs::create_dir_all(tmp.path().join("snapshots")).expect("mkdir snapshots");
 
-    // (a) Baseline snapshot drift detection (alter Life by +10.0)
     let mut drifted_snap: FixtureSnapshot =
         serde_json::from_str(&orig_snap_text).expect("parse snapshot");
     drifted_snap.outputs.insert(
@@ -125,7 +121,6 @@ fn m1_parity_embedded_player_stats_and_regression_snapshots() {
         drifted_report.fixtures[0].diffs
     );
 
-    // (b) Embedded <PlayerStat> mismatch detection
     let stats = parse_embedded_player_stats(&orig_xml).expect("parse player stats");
     let life_str = stats.get("Life").expect("Life PlayerStat");
     let tampered_xml = orig_xml.replacen(
@@ -168,7 +163,7 @@ fn m1_parity_embedded_player_stats_and_regression_snapshots() {
 #[test]
 fn m1_round_trip_buildspec_xml_worker_savedb_is_identity_on_fixtures() {
     let paths = common::workspace_paths();
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let fixtures = [
         (
@@ -186,7 +181,6 @@ fn m1_round_trip_buildspec_xml_worker_savedb_is_identity_on_fixtures() {
         let orig = BuildSpec::from_file(&full_path).expect("load fixture spec");
         let ctx = MilestoneContext::for_milestone(milestone_name).expect("milestone context");
 
-        // 1. BuildSpec -> XML -> Share Code -> XML (byte-identical)
         let xml_1 = buildspec_to_xml(&orig, &ctx).expect("render XML");
         let code = encode_share_code(&xml_1).expect("encode share code");
         let decoded_xml = decode_share_code(&code).expect("decode share code");
@@ -195,14 +189,12 @@ fn m1_round_trip_buildspec_xml_worker_savedb_is_identity_on_fixtures() {
             "{rel_path}: share-code round-trip must be byte-identical"
         );
 
-        // 2. Load into worker -> eval -> save_xml -> BuildSpec
         let loaded_1 = sup.load_xml(&decoded_xml).expect("load rendered XML");
         assert!(!loaded_1.applied_state.has_mismatches());
         let eval_1 = sup.eval(None, None).expect("eval #1");
         let saved_xml_1 = sup.save_xml().expect("save_xml #1");
         let rt_1 = xml_to_buildspec(&saved_xml_1).expect("parse SaveDB XML #1");
 
-        // Verify all PoB2-represented fields survived BuildSpec -> XML -> PoB2 -> SaveDB -> BuildSpec.
         assert_eq!(
             rt_1.character, orig.character,
             "{rel_path}: character mismatch"
@@ -277,8 +269,6 @@ fn m1_round_trip_buildspec_xml_worker_savedb_is_identity_on_fixtures() {
         }
         assert_eq!(rt_1.runes, orig.runes, "{rel_path}: runes mismatch");
 
-        // 3. Second full cycle must be literal structural identity (`rt_1 == rt_2`) and produce
-        //    identical worker outputs + embedded PlayerStat parity.
         let xml_2 = buildspec_to_xml(&rt_1, &ctx).expect("render XML #2");
         sup.load_xml(&xml_2).expect("load XML #2");
         let eval_2 = sup.eval(None, None).expect("eval #2");
@@ -307,7 +297,7 @@ fn m1_round_trip_buildspec_xml_worker_savedb_is_identity_on_fixtures() {
 #[test]
 fn m1_echo_silent_failures_return_applied_state_mismatch() {
     let paths = common::workspace_paths();
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
     let restarts_before = sup.restart_count();
 
     let shadow_path = paths
@@ -317,11 +307,9 @@ fn m1_echo_silent_failures_return_applied_state_mismatch() {
     let ctx = MilestoneContext::for_milestone("endgame").expect("endgame ctx");
     let base_xml = buildspec_to_xml(&base_spec, &ctx).expect("render base XML");
 
-    // Establish clean baseline state first.
     sup.load_xml(&base_xml).expect("load clean base");
     let base_life = sup.eval(None, None).unwrap().get_f64("Life").unwrap();
 
-    // (a) Disconnected passive node (node 26725 is far from Shadow start).
     let mut disconnected = base_spec.clone();
     disconnected.tree.nodes.push(26725);
     let err = sup
@@ -338,9 +326,6 @@ fn m1_echo_silent_failures_return_applied_state_mismatch() {
         other => panic!("expected AppliedStateMismatch, got {other:?}"),
     }
 
-    // (b) Weapon-set path violation: node 48658 connects to Set 0 strictly through WS1 nodes
-    //     (21080 -> 1869/14890 -> 27095 -> 48658); moving 48658 to WS2 creates an illegal
-    //     WS2-behind-WS1 path that PoB2 silently drops.
     let mut ws_violation = base_spec.clone();
     ws_violation.tree.weapon_set_1.retain(|&id| id != 48658);
     ws_violation.tree.weapon_set_2.push(48658);
@@ -358,7 +343,6 @@ fn m1_echo_silent_failures_return_applied_state_mismatch() {
         other => panic!("expected AppliedStateMismatch, got {other:?}"),
     }
 
-    // (c) Unassigned generic attribute node (remove 4203 from AttributeOverride).
     let mut unassigned_attr = base_spec.clone();
     unassigned_attr.tree.attributes.str.retain(|&id| id != 4203);
     let err = sup
@@ -375,7 +359,6 @@ fn m1_echo_silent_failures_return_applied_state_mismatch() {
         other => panic!("expected AppliedStateMismatch, got {other:?}"),
     }
 
-    // (d) Unknown / stale gemId (PoB2 silently leaves gemData == nil).
     let mut bad_gem = base_spec.clone();
     bad_gem.skills[0].gems[1].id = "Metadata/Items/Gems/SupportGemShockConductionStale".to_string();
     let err = sup
@@ -395,8 +378,6 @@ fn m1_echo_silent_failures_return_applied_state_mismatch() {
         other => panic!("expected AppliedStateMismatch, got {other:?}"),
     }
 
-    // (e) Item in invalid slot (Prismatic Ring forced into Helmet slot) AND Weapon Set 3 item
-    //     on a class without AdditionalWeaponSet.
     let mut bad_slot = base_spec.clone();
     for item in &mut bad_slot.items {
         if item.slot.as_deref() == Some("Helmet") {
@@ -432,7 +413,7 @@ fn m1_echo_silent_failures_return_applied_state_mismatch() {
 #[test]
 fn m1_determinism_1000_evals_and_tier_a_equals_tier_c_across_weapon_sets() {
     let paths = common::workspace_paths();
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
 
     let shadow_path = paths
         .root
@@ -506,7 +487,6 @@ fn m1_recovery_forced_lua_error_poisons_and_recovers_cleanly() {
     let pid_before = sup.worker_pid().expect("pid before");
     let eval_before = sup.eval(None, None).expect("eval before fault");
 
-    // Trigger forced Lua runtime error -> must poison, kill, spawn fresh worker, reload base XML.
     let err = sup
         .trigger_debug_fault(DebugFaultKind::LuaError {
             message: Some("m1 forced lua crash".to_string()),
@@ -527,14 +507,12 @@ fn m1_recovery_forced_lua_error_poisons_and_recovers_cleanly() {
         "recovered worker must be a brand-new process"
     );
 
-    // Next request must immediately succeed on the new worker with identical outputs.
     let eval_after = sup.eval(None, None).expect("eval after recovery");
     assert_eq!(
         eval_after.outputs, eval_before.outputs,
         "recovered worker outputs must match pre-fault outputs"
     );
 
-    // Also verify timeout poisoning recovers identically.
     sup.set_request_timeout(Duration::from_millis(150));
     let timeout_err = sup
         .trigger_debug_fault(DebugFaultKind::BusyWait { ms: 600 })
@@ -641,52 +619,26 @@ fn m1_output_keys_manifest_and_cli_eval_regress_end_to_end() {
 #[test]
 fn f2_c2_h5_h6_m10_live_pob2_regressions() {
     let paths = common::workspace_paths();
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
     let tmp = tempdir().expect("tempdir");
 
-    // --- C2: Withered Wand granting Chaos Bolt (skillId-only) + Arcane Tempo + includeInFullDPS ---
-    let wand_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-	<Build level="78" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
-	<Tree activeSpec="1">
-		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683" masteryEffects="">
-			<Sockets/>
-			<Overrides>
-				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
-			</Overrides>
-		</Spec>
-	</Tree>
-	<Skills activeSkillSet="1">
-		<SkillSet id="1">
-			<Skill enabled="true" set1="true" set2="false" set3="false" includeInFullDPS="true" mainActiveSkill="1" mainActiveSkillCalcs="1" slot="Weapon 1" source="Item:1:Gloom Spire, Withered Wand">
-				<Gem skillId="WeaponGrantedChaosboltPlayer" level="18" quality="0" enabled="true" enableGlobal1="true" enableGlobal2="true" count="1"/>
-				<Gem gemId="Metadata/Items/Gems/SupportGemArcaneTempo" level="1" quality="0" enabled="true" count="1"/>
-			</Skill>
-		</SkillSet>
-	</Skills>
-	<Items activeItemSet="1" weaponSet="1">
-		<Item id="1">
-Rarity: RARE
-Gloom Spire
-Withered Wand
-Implicits: 1
-Grants Skill: Level 18 Chaos Bolt
-+25% increased Spell Damage
-		</Item>
-		<ItemSet id="1" title="Default" weaponSet="1">
-			<Slot name="Weapon 1" itemId="1"/>
-		</ItemSet>
-	</Items>
-	<Config activeConfigSet="1">
-		<ConfigSet id="1" title="Default">
-			<Input name="resistancePenalty" number="-60"/>
-			<Input name="enemyIsBoss" string="Boss"/>
-		</ConfigSet>
-	</Config>
-</PathOfBuilding2>
-"#;
+    let wand_xml = common::PobXmlBuilder::shadow("44683")
+        .level(78)
+        .skill(
+            "set1=\"true\" set2=\"false\" set3=\"false\" mainActiveSkill=\"1\" mainActiveSkillCalcs=\"1\" slot=\"Weapon 1\" source=\"Item:1:Gloom Spire, Withered Wand\"",
+            "<Gem skillId=\"WeaponGrantedChaosboltPlayer\" level=\"18\" quality=\"0\" enabled=\"true\" enableGlobal1=\"true\" enableGlobal2=\"true\" count=\"1\"/>\
+             <Gem gemId=\"Metadata/Items/Gems/SupportGemArcaneTempo\" level=\"1\" quality=\"0\" enabled=\"true\" count=\"1\"/>",
+        )
+        .item(
+            1,
+            "",
+            "Rarity: RARE\nGloom Spire\nWithered Wand\nImplicits: 1\nGrants Skill: Level 18 Chaos Bolt\n+25% increased Spell Damage",
+        )
+        .slot("Weapon 1", 1, "")
+        .config("<Input name=\"resistancePenalty\" number=\"-60\"/><Input name=\"enemyIsBoss\" string=\"Boss\"/>")
+        .build();
     let wand_path = tmp.path().join("wand_chaos_bolt.xml");
-    fs::write(&wand_path, wand_xml).expect("write wand xml");
+    fs::write(&wand_path, &wand_xml).expect("write wand xml");
 
     let raw_wand = evaluate_with_supervisor(
         &paths,
@@ -729,44 +681,21 @@ Grants Skill: Level 18 Chaos Bolt
     assert_sig6("c2_wand_total_dps", ms_total_dps, raw_total_dps);
     assert_sig6("c2_wand_speed", ms_speed, raw_speed);
 
-    // --- H5: <CustomModifierBlock> + corrupted/corruptLevel + <StatSetIndex index="2"/> ---
-    let h5_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-	<Build level="78" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
-	<Tree activeSpec="1">
-		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683" masteryEffects="">
-			<Sockets/>
-			<Overrides>
-				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
-			</Overrides>
-		</Spec>
-	</Tree>
-	<Skills activeSkillSet="1">
-		<SkillSet id="1">
-			<Skill enabled="true" set1="true" set2="true" set3="true" includeInFullDPS="true" mainActiveSkill="1" mainActiveSkillCalcs="1" label="Corrupted Fireball Explosion">
-				<Gem gemId="Metadata/Items/Gem/SkillGemFireball" level="18" quality="0" enabled="true" count="1" corrupted="true" corruptLevel="1">
-					<StatSetIndex grantedEffect="FireballPlayer" index="2"/>
-					<StatSetCalcsIndex grantedEffect="FireballPlayer" index="2"/>
-				</Gem>
-			</Skill>
-		</SkillSet>
-	</Skills>
-	<Items activeItemSet="1" weaponSet="1">
-		<ItemSet id="1" title="Default" weaponSet="1"/>
-	</Items>
-	<Config activeConfigSet="1">
-		<ConfigSet id="1" title="Default">
-			<Input name="resistancePenalty" number="-60"/>
-			<Input name="enemyIsBoss" string="Boss"/>
-			<CustomModifierBlock enabled="true" title="Default">
-				+500 to maximum Life
-			</CustomModifierBlock>
-		</ConfigSet>
-	</Config>
-</PathOfBuilding2>
-"#;
+    let h5_xml = common::PobXmlBuilder::shadow("44683")
+        .level(78)
+        .skill(
+            "set1=\"true\" set2=\"true\" set3=\"true\" mainActiveSkill=\"1\" mainActiveSkillCalcs=\"1\" label=\"Corrupted Fireball Explosion\"",
+            "<Gem gemId=\"Metadata/Items/Gem/SkillGemFireball\" level=\"18\" quality=\"0\" enabled=\"true\" count=\"1\" corrupted=\"true\" corruptLevel=\"1\">\
+             <StatSetIndex grantedEffect=\"FireballPlayer\" index=\"2\"/>\
+             <StatSetCalcsIndex grantedEffect=\"FireballPlayer\" index=\"2\"/></Gem>",
+        )
+        .config(
+            "<Input name=\"resistancePenalty\" number=\"-60\"/><Input name=\"enemyIsBoss\" string=\"Boss\"/>\
+             <CustomModifierBlock enabled=\"true\" title=\"Default\">\n+500 to maximum Life\n</CustomModifierBlock>",
+        )
+        .build();
     let h5_path = tmp.path().join("h5_custom_corrupt_statset.xml");
-    fs::write(&h5_path, h5_xml).expect("write h5 xml");
+    fs::write(&h5_path, &h5_xml).expect("write h5 xml");
 
     let h5_raw = evaluate_with_supervisor(
         &paths,
@@ -797,7 +726,6 @@ Grants Skill: Level 18 Chaos Bolt
         h5_raw.get_f64("TotalDPS").unwrap(),
     );
 
-    // Verify CustomModifierBlock actually survived SaveDB and applied_state.custom_mods!
     let saved_h5 = sup.save_xml().expect("save h5 xml");
     let loaded_h5_rt = sup.load_xml(&saved_h5).expect("reload saved h5 xml");
     assert!(
@@ -810,8 +738,7 @@ Grants Skill: Level 18 Chaos Bolt
         loaded_h5_rt.applied_state.custom_mods
     );
 
-    // Confirm stripping custom mod / corruption / statSet actually changes Life and DPS (non-vacuous).
-    let mut stripped = xml_to_buildspec(h5_xml).expect("parse h5");
+    let mut stripped = xml_to_buildspec(&h5_xml).expect("parse h5");
     stripped.custom_modifier_blocks.clear();
     stripped.skills[0].gems[0].corrupted = false;
     stripped.skills[0].gems[0].corrupt_level = 0;
@@ -838,65 +765,24 @@ Grants Skill: Level 18 Chaos Bolt
         stripped_eval.get_f64("TotalDPS").unwrap()
     );
 
-    // --- H6: Act 4/5 choice quest rewards reset under --milestone act1; duelist_maa --milestone endgame ---
-    let quest_leak_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-	<Build level="16" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
-	<Tree activeSpec="1">
-		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683,30762,61559,7855,48343" masteryEffects="">
-			<Sockets/>
-			<Overrides>
-				<VariantOverride nodeId="30762" effectId="24890"/>
-				<VariantOverride nodeId="61559" effectId="37405"/>
-				<VariantOverride nodeId="7855" effectId="47471"/>
-				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
-			</Overrides>
-		</Spec>
-	</Tree>
-	<Skills activeSkillSet="1">
-		<SkillSet id="1"/>
-	</Skills>
-	<Items activeItemSet="1" weaponSet="1">
-		<ItemSet id="1" title="Default" weaponSet="1"/>
-	</Items>
-	<Config activeConfigSet="1">
-		<ConfigSet id="1" title="Default">
-			<Input name="resistancePenalty" number="-60"/>
-			<Input name="enemyIsBoss" string="Pinnacle"/>
-		</ConfigSet>
-	</Config>
-</PathOfBuilding2>
-"#;
-    let clean_act1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-	<Build level="16" targetVersion="0_1" className="Shadow" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
-	<Tree activeSpec="1">
-		<Spec treeVersion="1_0" classId="4" ascendClassId="0" classInternalId="4" ascendancyInternalId="" secondaryAscendClassId="0" nodes="44683" masteryEffects="">
-			<Sockets/>
-			<Overrides>
-				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
-			</Overrides>
-		</Spec>
-	</Tree>
-	<Skills activeSkillSet="1">
-		<SkillSet id="1"/>
-	</Skills>
-	<Items activeItemSet="1" weaponSet="1">
-		<ItemSet id="1" title="Default" weaponSet="1"/>
-	</Items>
-	<Config activeConfigSet="1">
-		<ConfigSet id="1" title="Default"/>
-	</Config>
-</PathOfBuilding2>
-"#;
+    let quest_leak_xml = common::PobXmlBuilder::shadow("44683,30762,61559,7855,48343")
+        .level(16)
+        .overrides_extra(
+            "<VariantOverride nodeId=\"30762\" effectId=\"24890\"/>\
+             <VariantOverride nodeId=\"61559\" effectId=\"37405\"/>\
+             <VariantOverride nodeId=\"7855\" effectId=\"47471\"/>",
+        )
+        .config("<Input name=\"resistancePenalty\" number=\"-60\"/><Input name=\"enemyIsBoss\" string=\"Pinnacle\"/>")
+        .build();
+    let clean_act1_xml = common::PobXmlBuilder::shadow("44683").level(16).build();
 
     let act1_opts = EvalOptions {
         milestone: Some("act1".to_string()),
         ..Default::default()
     };
-    let rep_leaked = evaluate_with_supervisor(&paths, &mut sup, quest_leak_xml, &act1_opts)
+    let rep_leaked = evaluate_with_supervisor(&paths, &mut sup, &quest_leak_xml, &act1_opts)
         .expect("eval quest_leak_xml under act1");
-    let rep_clean = evaluate_with_supervisor(&paths, &mut sup, clean_act1_xml, &act1_opts)
+    let rep_clean = evaluate_with_supervisor(&paths, &mut sup, &clean_act1_xml, &act1_opts)
         .expect("eval clean_act1_xml under act1");
     for res_key in ["FireResist", "ColdResist", "LightningResist", "Life"] {
         assert_sig6(
@@ -906,9 +792,6 @@ Grants Skill: Level 18 Chaos Bolt
         );
     }
 
-    // duelist_maa_savedb.xml (early-maps enemyIsBoss="Boss") evaluated under --milestone endgame
-    // strips "Boss" and applies endgame's "Pinnacle" (which is PoB2's defaultIndex=3, so it is no
-    // longer reported as non-default "Boss" and raises enemy boss stats accordingly).
     let duelist_xml_path = paths
         .root
         .join("tests/fixtures/regress/duelist_maa_savedb.xml");
@@ -947,7 +830,6 @@ Grants Skill: Level 18 Chaos Bolt
         rep_duelist_raw.get_f64("PhysicalEnemyDamage").unwrap()
     );
 
-    // --- M10 (eval side): custom workspace profiles/milestones.toml honored by eval resolver ---
     let custom_ws_dir = tmp.path().join("custom_ws");
     fs::create_dir_all(custom_ws_dir.join("profiles")).expect("mkdir custom profiles");
     fs::write(
@@ -994,41 +876,18 @@ ascendancy_points = 0
 #[test]
 fn f2_m4_regress_snapshots_diff_skill_dps_minion_outputs_selectors_and_minion_stat_parity() {
     let paths = common::workspace_paths();
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
     let tmp = tempdir().expect("tempdir");
 
-    // 1. Build a real PoE 2 v1.0 Skeletal Sniper minion XML and produce SaveDB XML containing
-    //    real embedded `<MinionStat>` elements.
-    let minion_seed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<PathOfBuilding2>
-	<Build level="62" targetVersion="0_1" className="Witch" ascendClassName="None" mainSocketGroup="1" viewMode="TREE" characterLevelAutoMode="false"/>
-	<Tree activeSpec="1">
-		<Spec treeVersion="1_0" classId="1" ascendClassId="0" classInternalId="1" ascendancyInternalId="" secondaryAscendClassId="0" nodes="54447" masteryEffects="">
-			<Sockets/>
-			<Overrides>
-				<AttributeOverride strNodes="" dexNodes="" intNodes=""/>
-			</Overrides>
-		</Spec>
-	</Tree>
-	<Skills activeSkillSet="1">
-		<SkillSet id="1">
-			<Skill enabled="true" set1="true" set2="true" set3="true" includeInFullDPS="true" mainActiveSkill="1" mainActiveSkillCalcs="1" label="Skeletal Sniper">
-				<Gem gemId="Metadata/Items/Gems/SkillGemSkeletalSniper" variantId="SkeletalSniper" level="14" quality="0" enabled="true" count="2"/>
-			</Skill>
-		</SkillSet>
-	</Skills>
-	<Items activeItemSet="1" weaponSet="1">
-		<ItemSet id="1" title="Default" weaponSet="1"/>
-	</Items>
-	<Config activeConfigSet="1">
-		<ConfigSet id="1" title="Default">
-			<Input name="resistancePenalty" number="-50"/>
-			<Input name="enemyIsBoss" string="Boss"/>
-		</ConfigSet>
-	</Config>
-</PathOfBuilding2>
-"#;
-    sup.load_xml(minion_seed_xml).expect("load minion seed");
+    let minion_seed_xml = common::PobXmlBuilder::witch("54447")
+        .level(62)
+        .skill(
+            "set1=\"true\" set2=\"true\" set3=\"true\" mainActiveSkill=\"1\" mainActiveSkillCalcs=\"1\" label=\"Skeletal Sniper\"",
+            "<Gem gemId=\"Metadata/Items/Gems/SkillGemSkeletalSniper\" variantId=\"SkeletalSniper\" level=\"14\" quality=\"0\" enabled=\"true\" count=\"2\"/>",
+        )
+        .config("<Input name=\"resistancePenalty\" number=\"-50\"/><Input name=\"enemyIsBoss\" string=\"Boss\"/>")
+        .build();
+    sup.load_xml(&minion_seed_xml).expect("load minion seed");
     let minion_eval = sup.eval(None, None).expect("eval minion seed");
     assert!(
         minion_eval.minion_outputs.is_some(),
@@ -1096,8 +955,6 @@ fn f2_m4_regress_snapshots_diff_skill_dps_minion_outputs_selectors_and_minion_st
     assert!(matched.ok);
     assert_eq!(matched.fixtures[0].baseline_status, BaselineStatus::Matched);
 
-    // 3. Unit-test `diff_snapshots` drift detection on weapon_set, main_socket_group, skill_dps,
-    //    and minion_outputs.
     let mut mutated_snap = recorded_snap.clone();
     mutated_snap.weapon_set = 2;
     mutated_snap.main_socket_group = 3;
@@ -1135,7 +992,6 @@ fn f2_m4_regress_snapshots_diff_skill_dps_minion_outputs_selectors_and_minion_st
         "expected minion.Life diff, got {diff_keys:?}"
     );
 
-    // 4. Tamper an embedded `<MinionStat>` value in the XML -> `run_regress` must FAIL!
     let life_stat = embedded_minions.get("Life").expect("MinionStat Life");
     let tampered_minion_xml = minion_savedb_xml.replacen(
         &format!(r#"<MinionStat stat="Life" value="{life_stat}"/>"#),

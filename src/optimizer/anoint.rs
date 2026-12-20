@@ -3,24 +3,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
+use crate::buildspec::{BuildSpec, buildspec_to_xml, strip_prefix_ascii_ci, strip_suffix_ascii_ci};
 use crate::copilot::MetricDelta;
 use crate::db::{CoverageOverallStatus, IndexDb};
 use crate::guardrails::{
     MilestonesFile, OutputKeyRegistry, apply_default_ranged_enemy_distance,
     primary_skill_group_for_ws,
 };
-use crate::pob::{EvalRequestOptions, PobSupervisor};
+use crate::pob::PobSupervisor;
 
 use super::anoint_eval::{
-    AnointEvalContext, effective_combined_dps_from_eval, evaluate_anoint_candidates,
+    AnointEvalContext, AnointTierCRequest, evaluate_anoint_candidates, verify_anoint_tier_c,
 };
 use super::db_cache::load_anointable_notables_cached;
 use super::helpers::resolve_milestone_name;
-use super::output_proj::ANOINT_DPS_ONLY_OUTPUT_KEYS;
 
 /// Ranking metric for amulet anoint proposals (§6.10 step 6).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum AnointMetric {
     /// Rank by `FullDPS` gain (falls back to `CombinedDPS` if no skills have `full_dps = true`).
@@ -179,9 +178,7 @@ pub fn propose_anoints(
         spec,
         &milestones.default_milestone,
     );
-    let milestone_profile = milestones.get(effective_milestone)?;
-    let milestone_ctx = milestone_profile.to_milestone_context();
-
+    let milestone_ctx = milestones.get(effective_milestone)?.to_milestone_context();
     let weapon_set = opts
         .weapon_set
         .unwrap_or_else(|| spec.character.weapon_set.clamp(1, 3));
@@ -198,17 +195,13 @@ pub fn propose_anoints(
         .context("failed to load BuildSpec into PoB2 worker for anoint proposal")?;
 
     let tree_allocated = crate::guardrails::types::collect_allocated_passives(spec, None);
-
     let all_anointables = load_anointable_notables_cached(db)?;
     let total_recipe_notables_in_db = all_anointables.len();
-    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut name_to_node_ids: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut anointable_ids: BTreeSet<u32> = BTreeSet::new();
     for cand in all_anointables.iter() {
-        let lower = cand.name.to_lowercase();
-        *name_counts.entry(lower.clone()).or_insert(0) += 1;
         name_to_node_ids
-            .entry(lower)
+            .entry(cand.name.to_lowercase())
             .or_default()
             .push(cand.node_id);
         anointable_ids.insert(cand.node_id);
@@ -232,15 +225,13 @@ pub fn propose_anoints(
             if let Some(parsed) = parse_anoint_line(line)
                 && !parsed.disabled
                 && parsed.matches_variant(item.variant)
+                && let Some(ids) = name_to_node_ids.get(&parsed.notable_name.to_lowercase())
             {
-                let target_name = parsed.notable_name.to_lowercase();
-                if let Some(ids) = name_to_node_ids.get(&target_name) {
-                    for &nid in ids {
-                        if !tree_allocated.contains(&nid) {
-                            existing_anoint_set.insert(nid);
-                        }
-                    }
-                }
+                existing_anoint_set.extend(
+                    ids.iter()
+                        .copied()
+                        .filter(|id| !tree_allocated.contains(id)),
+                );
             }
         }
     }
@@ -307,14 +298,16 @@ pub fn propose_anoints(
         rec.rank = idx + 1;
     }
 
-    let top_tier_c_verification = if opts.verify_top_with_tier_c {
-        if let Some(top) = evaluated.first() {
-            let unique_name = name_counts
-                .get(&top.name.to_lowercase())
-                .copied()
-                .unwrap_or(0)
-                == 1;
-            let tc_req = AnointTierCRequest {
+    let top_tier_c_verification = if opts.verify_top_with_tier_c
+        && let Some(top) = evaluated.first()
+    {
+        let unique_name = name_to_node_ids
+            .get(&top.name.to_lowercase())
+            .is_some_and(|ids| ids.len() == 1);
+        Some(verify_anoint_tier_c(
+            sup,
+            keys,
+            &AnointTierCRequest {
                 base_spec: &eval_spec,
                 milestone_ctx: &milestone_ctx,
                 weapon_set,
@@ -322,11 +315,8 @@ pub fn propose_anoints(
                 top,
                 unique_name,
                 restore_base_after: opts.restore_base_after_tier_c,
-            };
-            Some(verify_anoint_tier_c(sup, keys, &tc_req)?)
-        } else {
-            None
-        }
+            },
+        )?)
     } else {
         None
     };
@@ -357,8 +347,7 @@ impl ParsedAnointLine {
     pub(crate) fn matches_variant(&self, selected: Option<u32>) -> bool {
         match (&self.variants, selected) {
             (Some(vs), Some(sel)) => vs.contains(&sel),
-            (Some(_), None) => true,
-            (None, _) => true,
+            _ => true,
         }
     }
 }
@@ -368,72 +357,38 @@ impl ParsedAnointLine {
 /// and optional trailing `(enchant)` / `(implicit)` suffixes.
 pub(crate) fn parse_anoint_line(line: &str) -> Option<ParsedAnointLine> {
     let mut s = line.trim();
-    let mut disabled = false;
-    let mut variants: Option<Vec<u32>> = None;
-    while s.starts_with('{') {
-        let end = s.find('}')?;
-        let tag = &s[1..end];
+    let (mut disabled, mut variants) = (false, None);
+    while let Some(end) = s.strip_prefix('{').and_then(|r| r.find('}')) {
+        let tag = &s[1..=end];
         if !tag.is_ascii() || tag.is_empty() {
             return None;
         }
         if tag.eq_ignore_ascii_case("disabled") {
             disabled = true;
-        } else if let Some(rest) = tag.get(8..)
-            && tag[..8].eq_ignore_ascii_case("variant:")
-        {
-            let parsed_vs: Vec<u32> = rest
+        } else if let Some(rest) = strip_prefix_ascii_ci(tag, "variant:") {
+            let vs: Vec<u32> = rest
                 .split(',')
-                .filter_map(|p| p.trim().parse::<u32>().ok())
+                .filter_map(|p| p.trim().parse().ok())
                 .collect();
-            if !parsed_vs.is_empty() {
-                variants = Some(parsed_vs);
+            if !vs.is_empty() {
+                variants = Some(vs);
             }
         }
-        s = s[end + 1..].trim_start();
+        s = s[end + 2..].trim_start();
     }
-
-    const PREFIX: &str = "allocates ";
-    let prefix_slice = s.get(..PREFIX.len())?;
-    if !prefix_slice.eq_ignore_ascii_case(PREFIX) {
-        return None;
+    let mut rest = strip_prefix_ascii_ci(s, "allocates ")?.trim();
+    while let Some(stripped) = ["(enchant)", "(implicit)", "(crafted)"]
+        .into_iter()
+        .find_map(|sfx| strip_suffix_ascii_ci(rest.trim_end(), sfx))
+    {
+        rest = stripped.trim_end();
     }
-
-    let mut rest = s[PREFIX.len()..].trim();
-    loop {
-        let trimmed = rest.trim_end();
-        if let Some((paren_idx, _)) = trimmed.char_indices().rev().find(|&(_, ch)| ch == '(') {
-            let suffix = &trimmed[paren_idx..];
-            if suffix.eq_ignore_ascii_case("(enchant)")
-                || suffix.eq_ignore_ascii_case("(implicit)")
-                || suffix.eq_ignore_ascii_case("(crafted)")
-            {
-                rest = trimmed[..paren_idx].trim_end();
-                continue;
-            }
-        }
-        rest = trimmed;
-        break;
-    }
-
-    if rest.is_empty() {
-        return None;
-    }
-
-    Some(ParsedAnointLine {
+    let rest = rest.trim_end();
+    (!rest.is_empty()).then(|| ParsedAnointLine {
         notable_name: rest.to_string(),
         disabled,
         variants,
     })
-}
-
-fn parse_implicits_header(line: &str) -> Option<usize> {
-    let trimmed = line.trim();
-    const HEADER: &str = "implicits:";
-    let prefix = trimmed.get(..HEADER.len())?;
-    if !prefix.eq_ignore_ascii_case(HEADER) {
-        return None;
-    }
-    trimmed[HEADER.len()..].trim().parse::<usize>().ok()
 }
 
 /// Replaces any existing `Allocates ...` line on `raw` in-place with
@@ -442,188 +397,52 @@ fn parse_implicits_header(line: &str) -> Option<usize> {
 pub fn apply_anoint_line_to_item_raw(raw: &str, notable_name: &str) -> String {
     let clean_name = notable_name.replace(['{', '}'], "").trim().to_string();
     let replacement_line = format!("{{enchant}}Allocates {clean_name}");
-    let raw_lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+    let mut out_lines = Vec::new();
+    let (mut out_imp_idx, mut imp_count, mut imp_seen, mut replaced) =
+        (None, 0usize, 0usize, false);
 
-    let mut implicits_idx: Option<usize> = None;
-    let mut implicits_count: usize = 0;
-    for (idx, line) in raw_lines.iter().enumerate() {
-        if let Some(count) = parse_implicits_header(line) {
-            implicits_idx = Some(idx);
-            implicits_count = count;
-            break;
-        }
-    }
-
-    let mut in_implicits_block = vec![false; raw_lines.len()];
-    if let Some(imp_idx) = implicits_idx {
-        let mut seen = 0usize;
-        for (idx, line) in raw_lines.iter().enumerate().skip(imp_idx + 1) {
-            let trimmed = line.trim();
-            if trimmed.is_empty()
-                || trimmed == "--------"
-                || trimmed
-                    .get(..15)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("requires class "))
-            {
-                continue;
-            }
-            if seen < implicits_count {
-                in_implicits_block[idx] = true;
-                seen += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len() + 1);
-    let mut out_implicits_idx: Option<usize> = None;
-    let mut replaced = false;
-
-    for (idx, line) in raw_lines.into_iter().enumerate() {
-        if Some(idx) == implicits_idx {
-            out_implicits_idx = Some(out_lines.len());
-            out_lines.push(line);
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if out_imp_idx.is_none()
+            && let Some(count) = strip_prefix_ascii_ci(trimmed, "implicits:")
+                .and_then(|r| r.trim().parse::<usize>().ok())
+        {
+            out_imp_idx = Some(out_lines.len());
+            imp_count = count;
+            out_lines.push(line.to_string());
             continue;
         }
-        if parse_anoint_line(&line).is_some() {
+        let counts_as_imp = out_imp_idx.is_some()
+            && imp_seen < imp_count
+            && !trimmed.is_empty()
+            && trimmed != "--------"
+            && strip_prefix_ascii_ci(trimmed, "requires class ").is_none();
+        if counts_as_imp {
+            imp_seen += 1;
+        }
+        if parse_anoint_line(line).is_some() {
             if !replaced {
                 out_lines.push(replacement_line.clone());
                 replaced = true;
-            } else if in_implicits_block[idx] {
-                implicits_count = implicits_count.saturating_sub(1);
+            } else if counts_as_imp {
+                imp_count = imp_count.saturating_sub(1);
+                imp_seen = imp_seen.saturating_sub(1);
             }
-            continue;
+        } else {
+            out_lines.push(line.to_string());
         }
-        out_lines.push(line);
     }
 
     if !replaced {
-        if let Some(imp_out_idx) = out_implicits_idx {
-            implicits_count += 1;
-            out_lines.insert(imp_out_idx + 1, replacement_line);
+        if let Some(i) = out_imp_idx {
+            imp_count += 1;
+            out_lines.insert(i + 1, replacement_line);
         } else {
             out_lines.push(replacement_line);
         }
     }
-
-    if let Some(imp_out_idx) = out_implicits_idx {
-        out_lines[imp_out_idx] = format!("Implicits: {implicits_count}");
+    if let Some(i) = out_imp_idx {
+        out_lines[i] = format!("Implicits: {imp_count}");
     }
-
-    let mut joined = out_lines.join("\n");
-    joined.push('\n');
-    joined
-}
-
-fn skipped_tier_c(top: &AnointRecommendation, note: String) -> AnointTierCVerification {
-    AnointTierCVerification {
-        node_id: top.node_id,
-        name: top.name.clone(),
-        verified: false,
-        tier_a_score: Some(top.score),
-        tier_c_full_dps: None,
-        tier_c_combined_dps: None,
-        note: Some(note),
-    }
-}
-
-struct AnointTierCRequest<'a> {
-    base_spec: &'a BuildSpec,
-    milestone_ctx: &'a MilestoneContext,
-    weapon_set: u8,
-    main_socket_group: usize,
-    top: &'a AnointRecommendation,
-    unique_name: bool,
-    restore_base_after: bool,
-}
-
-fn verify_anoint_tier_c(
-    sup: &mut PobSupervisor,
-    keys: &OutputKeyRegistry,
-    req: &AnointTierCRequest<'_>,
-) -> Result<AnointTierCVerification> {
-    if !req.unique_name {
-        return Ok(skipped_tier_c(
-            req.top,
-            "skipped Amulet text Tier C verification because multiple tree notables share this name"
-                .to_string(),
-        ));
-    }
-    let mut trial = req.base_spec.clone();
-    let Some(amulet) = trial.items.iter_mut().find(|it| {
-        it.slot
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("Amulet"))
-    }) else {
-        return Ok(skipped_tier_c(
-            req.top,
-            "skipped Tier C verification: no Amulet equipped in spec".to_string(),
-        ));
-    };
-    amulet.raw = apply_anoint_line_to_item_raw(&amulet.raw, &req.top.name);
-    let trial_xml = buildspec_to_xml(&trial, req.milestone_ctx)?;
-    let out = match sup.load_xml(&trial_xml) {
-        Ok(loaded) => {
-            let target_lower = req.top.name.to_lowercase();
-            let line_is_target = |l: &str| {
-                parse_anoint_line(l).is_some_and(|p| p.notable_name.to_lowercase() == target_lower)
-            };
-            let anoint_unparsed = loaded.applied_state.coverage.items.iter().any(|ic| {
-                ic.slot == "Amulet"
-                    && (ic.unparsed_lines.iter().any(|l| line_is_target(l))
-                        || ic.partial_lines.iter().any(|p| line_is_target(&p.line)))
-            });
-            let eval_opts = EvalRequestOptions {
-                include_coverage: Some(false),
-                include_warnings: Some(false),
-                output_keys: Some(ANOINT_DPS_ONLY_OUTPUT_KEYS),
-                include_skill_dps: Some(false),
-                include_minion_outputs: Some(true),
-            };
-            let eval_out = sup.eval_with_options(
-                Some(req.weapon_set),
-                Some(req.main_socket_group),
-                &eval_opts,
-            )?;
-            let tc_full = keys.optional_f64(&eval_out, "FullDPS")?.unwrap_or(0.0);
-            let tc_comb = effective_combined_dps_from_eval(keys, &eval_out)?;
-            let rel_diff = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-6);
-            let dps_matches = rel_diff(tc_full, req.top.full_dps.candidate) < 1e-4
-                && rel_diff(tc_comb, req.top.combined_dps.candidate) < 1e-4;
-            let verified = !anoint_unparsed && dps_matches;
-            let note = if verified {
-                None
-            } else if anoint_unparsed {
-                Some(format!(
-                    "PoB2 failed to parse 'Allocates {}' on Amulet",
-                    req.top.name
-                ))
-            } else {
-                Some(format!(
-                    "Tier A vs Tier C DPS mismatch for 'Allocates {}' (FullDPS: {:.2} vs {:.2}, CombinedDPS: {:.2} vs {:.2})",
-                    req.top.name,
-                    req.top.full_dps.candidate,
-                    tc_full,
-                    req.top.combined_dps.candidate,
-                    tc_comb
-                ))
-            };
-            AnointTierCVerification {
-                node_id: req.top.node_id,
-                name: req.top.name.clone(),
-                verified,
-                tier_a_score: Some(req.top.score),
-                tier_c_full_dps: Some(tc_full),
-                tier_c_combined_dps: Some(tc_comb),
-                note,
-            }
-        }
-        Err(err) => skipped_tier_c(req.top, format!("Tier C amulet verification failed: {err}")),
-    };
-    if req.restore_base_after {
-        let base_xml = buildspec_to_xml(req.base_spec, req.milestone_ctx)?;
-        let _ = sup.ensure_loaded_xml(&base_xml);
-    }
-    Ok(out)
+    format!("{}\n", out_lines.join("\n"))
 }

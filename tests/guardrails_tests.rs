@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use common::{
-    clean_act6_warrior_baseline, open_db, poe2lab_cmd, shared_graph, shared_guardrails,
-    shared_keys, shared_milestones, shared_starter_profiles, shared_supervisor, workspace_paths,
+    audit_spec as run_audit_in_test, clean_act6_warrior_baseline, open_db, poe2lab_cmd,
+    shared_graph, shared_guardrails, shared_keys, shared_milestones, workspace_paths,
 };
 use poe2lab::buildspec::{
     AilmentAnswer, BuildSpec, CharacterSpec, ClaimSource, ConfigValue as SpecConfigValue, GemSpec,
@@ -14,51 +14,22 @@ use poe2lab::buildspec::{
 };
 use poe2lab::eval::InputFormat;
 use poe2lab::guardrails::{
-    AuditOptions, AuditResources, DEFAULT_RANGED_ENEMY_DISTANCE, FindingSeverity, GuardrailsFile,
-    MilestonesFile, OutputKeyError, StarterGearProfileFile, audit_spec_with_supervisor,
-    generate_starter_build, roll_mod_line, run_pass4_survivability, run_pass5_resources,
-    spec_uses_ranged_projectile_primary,
+    AuditOptions, DEFAULT_RANGED_ENEMY_DISTANCE, FindingSeverity, GuardrailsFile, MilestonesFile,
+    OutputKeyError, StarterGearProfileFile, generate_starter_build, roll_mod_line,
+    run_pass4_survivability, run_pass5_resources, spec_uses_ranged_projectile_primary,
 };
-use poe2lab::optimizer::{AscendancyMode, AscendancyStageOptions, resolve_ascendancy_stage};
+use poe2lab::optimizer::{
+    AscendancyMode, AscendancyStageOptions, StageEvalEnv, resolve_ascendancy_stage,
+};
 use poe2lab::pob::{DeltaNodeAdd, DeltaOverride, EvalOutput};
 use serde_json::Value as JsonValue;
 use tempfile::tempdir;
-
-fn run_audit_in_test(spec: &BuildSpec, opts: &AuditOptions) -> poe2lab::guardrails::AuditReport {
-    let paths = workspace_paths();
-    let db = open_db();
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    audit_spec_with_supervisor(
-        &mut sup,
-        AuditResources {
-            paths: &paths,
-            graph: shared_graph(),
-            db: &db,
-            keys: shared_keys(),
-            milestones: shared_milestones(),
-            guardrails: shared_guardrails(),
-            starter_profiles: shared_starter_profiles(),
-        },
-        "<test-spec>".to_string(),
-        InputFormat::BuildSpecToml,
-        spec,
-        opts,
-    )
-    .expect("audit_spec_with_supervisor")
-}
-
-// ============================================================================
-// 1. Profile TOMLs & data/poe2.db Ground-Truth Parity
-// ============================================================================
 
 #[test]
 fn profiles_match_poe2_db_and_spec_thresholds() {
     let paths = workspace_paths();
     let db = open_db();
 
-    // 1. milestones.toml matches data/poe2.db quest_reward + resistancePenalty.
     let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones.toml");
     milestones
         .verify_against_db(&db)
@@ -96,7 +67,6 @@ fn profiles_match_poe2_db_and_spec_thresholds() {
     );
     assert_eq!(milestones.get("endgame").unwrap().resistance_penalty, -60);
 
-    // 2. guardrails.toml defines balanced, relaxed, active matching §6.6 numbers.
     let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails.toml");
     let balanced = guardrails.get("balanced").expect("balanced profile");
     let relaxed = guardrails.get("relaxed").expect("relaxed profile");
@@ -166,7 +136,6 @@ fn profiles_match_poe2_db_and_spec_thresholds() {
         }
     }
 
-    // Verify deterministic roll_mod_line helper.
     assert_eq!(
         roll_mod_line("+(120-139) to maximum Life", 0.5),
         "+129 to maximum Life"
@@ -180,7 +149,6 @@ fn profiles_match_poe2_db_and_spec_thresholds() {
         "15% increased Armour"
     );
 
-    // Verify all 3 fixed benchmark rare jewels against `data/poe2.db` (`scope = 'Jewel'`).
     for key in ["ruby", "emerald", "sapphire"] {
         let j = starter
             .benchmark_jewels
@@ -212,10 +180,6 @@ fn profiles_match_poe2_db_and_spec_thresholds() {
     }
 }
 
-// ============================================================================
-// 2. Strict Output-Key Registry (Fail Loudly on Missing / Unverified Keys)
-// ============================================================================
-
 #[test]
 fn output_key_registry_fails_loudly_on_unverified_or_missing_keys() {
     let keys = shared_keys();
@@ -238,7 +202,6 @@ fn output_key_registry_fails_loudly_on_unverified_or_missing_keys() {
         coverage: Default::default(),
     };
 
-    // Unverified key rejected immediately.
     let unverified = keys.require_f64(&empty_eval, "NonExistentPoB1OutputKey");
     assert_eq!(
         unverified,
@@ -247,7 +210,6 @@ fn output_key_registry_fails_loudly_on_unverified_or_missing_keys() {
         })
     );
 
-    // Verified key absent from EvalOutput fails loudly instead of silently returning 0.
     let missing = keys.require_f64(&empty_eval, "PhysicalMaximumHitTaken");
     assert_eq!(
         missing,
@@ -256,7 +218,6 @@ fn output_key_registry_fails_loudly_on_unverified_or_missing_keys() {
         })
     );
 
-    // Pass 4 fails loudly when required defensive keys are absent.
     let spec = clean_act6_warrior_baseline();
     let p4_err = run_pass4_survivability(&spec, floors, keys, &empty_eval, shared_graph(), &db)
         .expect_err("Pass 4 must fail loudly on missing verified keys");
@@ -265,7 +226,6 @@ fn output_key_registry_fails_loudly_on_unverified_or_missing_keys() {
         "expected missing PhysicalMaximumHitTaken error, got: {p4_err}"
     );
 
-    // Pass 5 fails loudly when required resource keys are absent.
     let mut ws_evals = BTreeMap::new();
     ws_evals.insert(1u8, empty_eval);
     let p5_err = run_pass5_resources(&spec, balanced, keys, &ws_evals)
@@ -276,10 +236,6 @@ fn output_key_registry_fails_loudly_on_unverified_or_missing_keys() {
     );
 }
 
-// ============================================================================
-// 3. Engine Defensive Characterization Tests (§6.6 Pass 4)
-// ============================================================================
-
 #[test]
 fn engine_characterization_defensive_rules_and_benchmark_jewels() {
     let paths = workspace_paths();
@@ -287,7 +243,6 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
     let starter = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
     let keys = shared_keys();
 
-    // Minimal bare Level 80 Shadow (no items, no tree -> 0 Armour, 0 ES, 0% Chaos Res).
     let bare_spec = BuildSpec {
         meta: MetaSpec {
             slug: "char-bare-shadow".to_string(),
@@ -318,11 +273,8 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         uptime_claims: Vec::new(),
     };
 
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
-    // --- 3A. PoE 2 Resistance Penalty characterization (act1 = 0% vs endgame = -60% + +10% quests) ---
     let act1_ctx = milestones.get("act1").unwrap().to_milestone_context();
     let act1_xml = buildspec_to_xml(&bare_spec, &act1_ctx).unwrap();
     sup.load_xml(&act1_xml).unwrap();
@@ -363,7 +315,6 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         "uncapped FireResist must report MissingFireResist > 0"
     );
 
-    // --- 3B. PoE 2 2x Chaos Damage to Energy Shield characterization ---
     let base_life = keys.require_f64(&eval_endgame, "Life").unwrap();
     let base_es = keys.require_f64(&eval_endgame, "EnergyShield").unwrap();
     let base_phys_mh = keys
@@ -376,7 +327,6 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
     assert!((base_phys_mh - base_life).abs() <= 2.0);
     assert!((base_chaos_mh - base_life).abs() <= 2.0);
 
-    // Equip a flat +1000 Energy Shield ring via Tier A delta (0 Armour, 0% Chaos Resist).
     let es_ring =
         "Rarity: RARE\nES Probe\nGold Ring\nImplicits: 0\n+1000 to maximum Energy Shield\n";
     let deltas = sup
@@ -386,14 +336,12 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
                 rep_item_raw: Some(es_ring.to_string()),
                 ..Default::default()
             },
-            // --- 3C. Chaos Inoculation (node 56349) characterization ---
             DeltaOverride {
                 add_nodes: Some(vec![DeltaNodeAdd::global(56349)]),
                 rep_slot_name: Some("Ring 1".to_string()),
                 rep_item_raw: Some(es_ring.to_string()),
                 ..Default::default()
             },
-            // --- 3D. PoE 2 Armour formula (ArmourRatio = 10) characterization ---
             DeltaOverride {
                 rep_slot_name: Some("Ring 1".to_string()),
                 rep_item_raw: Some(
@@ -405,9 +353,6 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         ])
         .expect("characterization deltas");
 
-    // Verify 2x Chaos damage to ES:
-    // +1000 ES adds +1000 to PhysicalMaximumHitTaken (0 Armour),
-    // but only +500 to ChaosMaximumHitTaken (ES takes 2x damage from Chaos, 0% bypass!).
     let es_val = deltas[0].get_f64("EnergyShield").unwrap();
     let phys_with_es = deltas[0].get_f64("PhysicalMaximumHitTaken").unwrap();
     let chaos_with_es = deltas[0].get_f64("ChaosMaximumHitTaken").unwrap();
@@ -431,9 +376,6 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         "expected +500 ChaosMaxHit from +1000 ES (PoE 2 2x Chaos damage to ES), got +{chaos_gain}"
     );
 
-    // Verify Chaos Inoculation (passive 56349): in PoE 2 1.0 PoB2 (`ModParser.lua:2449-2453`),
-    // CI sets Life == 1, ChaosDamageTaken MORE -100% (`ChaosMaximumHitTaken == +inf`),
-    // and BleedImmune (`BleedAvoidChance >= 100`) without forcing ChaosResist = 100.
     let ci_life = deltas[1].get_f64("Life").unwrap();
     let ci_chaos_mh = deltas[1].get_f64("ChaosMaximumHitTaken").unwrap();
     let ci_bleed_avoid = deltas[1].get_f64("BleedAvoidChance").unwrap();
@@ -447,7 +389,6 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         "PoE 2 CI must grant Bleeding immunity (BleedAvoidChance >= 100), got {ci_bleed_avoid}"
     );
 
-    // Also verify Pass 4 recognizes PoE 2 CI outputs for `chaos_capped_or_ci`, `bleed`, and `poison`.
     let db = open_db();
     let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
     let eg_floors = guardrails
@@ -491,9 +432,6 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         p4_ci.ailment_answers
     );
 
-    // Verify PoE 2 Armour formula (ArmourRatio = 10):
-    // Mitigated hit H satisfies H * (1 - A / (A + 10*H)) = Life => 10*H^2 / (A + 10*H) = Life
-    // => 10*H^2 - 10*Life*H - A*Life = 0 => H = (10*Life + sqrt(100*Life^2 + 40*A*Life)) / 20.
     let armour_val = deltas[2].get_f64("Armour").unwrap();
     let phys_with_armour = deltas[2].get_f64("PhysicalMaximumHitTaken").unwrap();
     let expected_poe2_phys_mh = (10.0 * base_life
@@ -504,7 +442,6 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         "expected PoE 2 ArmourRatio=10 PhysMaxHit ~{expected_poe2_phys_mh:.1} (Life={base_life}, Armour={armour_val}), got {phys_with_armour:.1}"
     );
 
-    // --- 3E. Fixed benchmark rare jewels load in a real jewel socket with ZERO unparsed lines ---
     let shadow_fixture = BuildSpec::from_file(
         &paths
             .root
@@ -530,7 +467,6 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
             "benchmark jewel {key} must have 0 unparsed/partial lines in PoB2, got {:?}",
             d[0].rep_item_coverage
         );
-        // Sapphire adds +15% max ES and +10% Spell Damage; verify non-zero signal for M5 scoring.
         if key == "sapphire" {
             assert!(
                 d[0].get_f64("EnergyShield").unwrap() > 1300.0
@@ -540,10 +476,6 @@ fn engine_characterization_defensive_rules_and_benchmark_jewels() {
         }
     }
 }
-
-// ============================================================================
-// 4. Clean Passing Baseline & Starter-Gear Determinism
-// ============================================================================
 
 #[test]
 fn clean_baseline_passes_all_six_passes_and_starter_gear_is_deterministic() {
@@ -555,7 +487,6 @@ fn clean_baseline_passes_all_six_passes_and_starter_gear_is_deterministic() {
 
     let spec = clean_act6_warrior_baseline();
 
-    // Determinism check on Pass 3 starter-gear generation.
     let gen1 = generate_starter_build(
         &spec,
         milestones.get("act6").unwrap(),
@@ -575,7 +506,6 @@ fn clean_baseline_passes_all_six_passes_and_starter_gear_is_deterministic() {
     assert_eq!(gen1.starter_spec.items, gen2.starter_spec.items);
     assert_eq!(gen1.generated_items, gen2.generated_items);
 
-    // Full 6-pass audit on clean Act 6 Warrior baseline must PASS cleanly!
     let report = run_audit_in_test(&spec, &AuditOptions::default());
     assert!(
         report.passed,
@@ -591,7 +521,6 @@ fn clean_baseline_passes_all_six_passes_and_starter_gear_is_deterministic() {
     assert!(report.pass5_resources.as_ref().unwrap().passed);
     assert!(report.pass6_playability.as_ref().unwrap().passed);
 
-    // Verify Pass 4 reports MaximumHitTaken / EnemyDamage ratios > 0 for all 5 damage types.
     let p4 = report.pass4_survivability.as_ref().unwrap();
     assert_eq!(p4.max_hits.len(), 5);
     for mh in &p4.max_hits {
@@ -603,10 +532,6 @@ fn clean_baseline_passes_all_six_passes_and_starter_gear_is_deterministic() {
     }
 }
 
-// ============================================================================
-// 5. Planted Cheats — Pass 2 (Honest Configuration & Burst Separation)
-// ============================================================================
-
 #[test]
 fn planted_cheat_unclaimed_config_toggle_and_burst_separation() {
     let base = clean_act6_warrior_baseline();
@@ -615,7 +540,6 @@ fn planted_cheat_unclaimed_config_toggle_and_burst_separation() {
         ..Default::default()
     };
 
-    // 5A. Unclaimed config toggle (`conditionEnemyShocked = true` without uptime_claims).
     let mut unclaimed_cfg = base.clone();
     unclaimed_cfg.config.insert(
         "conditionEnemyShocked".to_string(),
@@ -630,7 +554,6 @@ fn planted_cheat_unclaimed_config_toggle_and_burst_separation() {
         r.error_codes()
     );
 
-    // 5B. Unclaimed active Flask toggle (`active = true` without uptime_claims).
     let mut unclaimed_flask = base.clone();
     unclaimed_flask
         .items
@@ -647,7 +570,6 @@ fn planted_cheat_unclaimed_config_toggle_and_burst_separation() {
         r.error_codes()
     );
 
-    // 5C. Invalid claim source (uptime_claim citing a gem NOT in the build).
     let mut bogus_claim = base.clone();
     bogus_claim.uptime_claims.push(UptimeClaim {
         var: "conditionEnemyShocked".to_string(),
@@ -667,7 +589,6 @@ fn planted_cheat_unclaimed_config_toggle_and_burst_separation() {
         r.error_codes()
     );
 
-    // 5D. Valid low-uptime claim (< 0.75 threshold) -> Pass 2 PASSES and separates burst vs headline!
     let mut burst_claim = base.clone();
     burst_claim.uptime_claims.push(UptimeClaim {
         var: "conditionEnemyShocked".to_string(),
@@ -703,10 +624,6 @@ fn planted_cheat_unclaimed_config_toggle_and_burst_separation() {
     );
 }
 
-// ============================================================================
-// 6. Planted Cheats — Pass 5 (Negative Spirit, Unmet Attributes, Swap Drop)
-// ============================================================================
-
 #[test]
 fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
     let base = clean_act6_warrior_baseline();
@@ -715,7 +632,6 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
         ..Default::default()
     };
 
-    // 6A. Negative Spirit: reserve more persistent Spirit gems than the 100 quest Spirit budget.
     let mut neg_spirit = base.clone();
     for (idx, gem_id) in [
         "Metadata/Items/Gem/SkillGemArchmage",
@@ -754,7 +670,6 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
         r.error_codes()
     );
 
-    // 6B. Unmet attribute requirement: socket Level 20 Fireball (high Int req) on a pure-Str Warrior.
     let mut unmet_attr = base.clone();
     unmet_attr.skills.push(SkillGroup {
         role: "boss".to_string(),
@@ -783,7 +698,6 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
         r.error_codes()
     );
 
-    // 6C. Dual weapon-set swap EHP drop > 20%: equip a naked swap weapon with no shield on WS2.
     let mut bad_swap = base.clone();
     bad_swap.items.push(ItemSpec {
         key: "mace-ws2".to_string(),
@@ -811,10 +725,6 @@ fn planted_cheat_negative_spirit_unmet_attributes_and_swap_drop() {
     );
 }
 
-// ============================================================================
-// 7. Planted Cheats — Pass 4 (Glass Cannon Below Floors & Missing Ailments)
-// ============================================================================
-
 #[test]
 fn planted_cheat_glass_cannon_and_missing_ailment_answers() {
     let base = clean_act6_warrior_baseline();
@@ -823,7 +733,6 @@ fn planted_cheat_glass_cannon_and_missing_ailment_answers() {
         ..Default::default()
     };
 
-    // 7A. Glass cannon: strip all defensive gear (armour/shield/jewellery) -> fails MaxHit & Resist floors!
     let mut glass_cannon = base.clone();
     glass_cannon
         .items
@@ -852,7 +761,6 @@ fn planted_cheat_glass_cannon_and_missing_ailment_answers() {
         r.error_codes()
     );
 
-    // 7B. Missing & unverified ailment answers at `early-maps` (requires freeze & bleed answers).
     let mut no_ailments = base.clone();
     no_ailments.character.level = 78;
     no_ailments.meta.milestone = "early-maps".to_string();
@@ -870,7 +778,6 @@ fn planted_cheat_glass_cannon_and_missing_ailment_answers() {
         r.error_codes()
     );
 
-    // Declaring a bogus charm item key that is not equipped fails with UNVERIFIED_AILMENT_ANSWER.
     let mut bogus_ailments = no_ailments;
     bogus_ailments.answers.push(AilmentAnswer {
         ailment: "freeze".to_string(),
@@ -886,10 +793,6 @@ fn planted_cheat_glass_cannon_and_missing_ailment_answers() {
         r.error_codes()
     );
 }
-
-// ============================================================================
-// 8. Planted Cheats — Pass 6 (6-Button Piano Rotation & Short Maintenance Loop)
-// ============================================================================
 
 #[test]
 fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
@@ -984,7 +887,7 @@ fn cli_audit_command_supports_profiles_milestones_precondition_and_json() {
 }
 
 mod f7_regression_tests {
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::collections::BTreeMap;
 
     use poe2lab::buildspec::{
         AilmentAnswer, BuildSpec, ClaimSource, ConfigValue, CustomModifierBlock, GemSpec,
@@ -997,16 +900,16 @@ mod f7_regression_tests {
     };
     use poe2lab::guardrails::{
         AuditOptions, GuardrailsFile, MilestonesFile, StarterGearProfileFile,
-        audit_spec_with_supervisor, load_buildspec_input, run_pass2_config,
-        run_pass4_survivability, run_pass5_resources_with_db, run_pass6_playability,
+        audit_spec_with_supervisor, run_pass2_config, run_pass4_survivability,
+        run_pass5_resources_with_db, run_pass6_playability,
     };
     use poe2lab::pob::{EvalOutput, OutputScalar};
     use poe2lab::tree::PassiveGraph;
 
-    use super::common::{make_gem, make_item};
+    use super::common::{self, make_gem, make_item};
     use super::{
         clean_act6_warrior_baseline, open_db, run_audit_in_test, shared_graph, shared_guardrails,
-        shared_keys, shared_milestones, shared_supervisor, workspace_paths,
+        shared_keys, shared_milestones, workspace_paths,
     };
 
     fn fast_opts() -> AuditOptions {
@@ -1015,6 +918,8 @@ mod f7_regression_tests {
             ..AuditOptions::default()
         }
     }
+
+    use super::common::sync_tree_attributes;
 
     fn make_group(
         role: &str,
@@ -1027,76 +932,10 @@ mod f7_regression_tests {
     }
 
     fn connect_single_keystone_path(graph: &PassiveGraph, start: u32, target: u32) -> Vec<u32> {
-        let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut seen: BTreeSet<u32> = BTreeSet::new();
-        let mut q = VecDeque::new();
-        seen.insert(start);
-        q.push_back(start);
-
-        while let Some(cur) = q.pop_front() {
-            if cur == target {
-                let mut rev = vec![target];
-                let mut p = target;
-                while let Some(&prev) = parent.get(&p) {
-                    rev.push(prev);
-                    p = prev;
-                    if p == start {
-                        break;
-                    }
-                }
-                rev.reverse();
-                return rev;
-            }
-            for &nxt in graph.neighbors(cur) {
-                if !seen.insert(nxt) {
-                    continue;
-                }
-                let Some(node) = graph.node(nxt) else {
-                    continue;
-                };
-                if nxt != target && (node.is_start_node() || node.ascendancy_id.is_some()) {
-                    continue;
-                }
-                parent.insert(nxt, cur);
-                q.push_back(nxt);
-            }
-        }
-        panic!("no path found in passive graph from {start} to {target}");
-    }
-
-    fn sync_tree_attributes(graph: &PassiveGraph, spec: &mut BuildSpec) {
-        let alloc: BTreeSet<u32> = spec
-            .tree
-            .nodes
-            .iter()
-            .chain(&spec.tree.weapon_set_1)
-            .chain(&spec.tree.weapon_set_2)
-            .chain(&spec.tree.weapon_set_3)
-            .copied()
-            .collect();
-        spec.tree.attributes.str.retain(|id| alloc.contains(id));
-        spec.tree.attributes.dex.retain(|id| alloc.contains(id));
-        spec.tree.attributes.int.retain(|id| alloc.contains(id));
-        spec.tree.variants.retain(|id, _| alloc.contains(id));
-
-        let chosen: BTreeSet<u32> = spec
-            .tree
-            .attributes
-            .str
-            .iter()
-            .chain(&spec.tree.attributes.dex)
-            .chain(&spec.tree.attributes.int)
-            .copied()
-            .collect();
-        for id in alloc {
-            if !chosen.contains(&id) && graph.node(id).is_some_and(|n| n.is_generic_attribute) {
-                if spec.character.class.eq_ignore_ascii_case("Warrior") {
-                    spec.tree.attributes.str.push(id);
-                } else {
-                    spec.tree.attributes.int.push(id);
-                }
-            }
-        }
+        super::common::bfs_node_path(graph, start, target, true, |nxt, node| {
+            nxt == target || (!node.is_start_node() && node.ascendancy_id.is_none())
+        })
+        .unwrap_or_else(|| panic!("no path found in passive graph from {start} to {target}"))
     }
 
     #[test]
@@ -1104,7 +943,6 @@ mod f7_regression_tests {
         let paths = workspace_paths();
         let graph = shared_graph();
 
-        // A. Eternal Youth (33404) redirects recharge to LifeRecharge and omits EnergyShieldRecharge.
         let shadow_path = paths
             .root
             .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
@@ -1139,7 +977,6 @@ mod f7_regression_tests {
             p4.recovery
         );
 
-        // B. Bow primary skill with incompatible Wand -> TotalDPS omitted and CombinedDPS == 0 -> C7 error.
         let mut disabled_spec = clean_act6_warrior_baseline();
         if let Some(wep) = disabled_spec
             .items
@@ -1182,7 +1019,6 @@ Withered Wand
             .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
         let base_shadow = BuildSpec::from_file(&shadow_path).expect("load shadow fixture");
 
-        // A. Prefixed and unprefixed Shadow passives resolve and detect unparsed lines -> engine_unverified.
         let mut with_shadow_cores = base_shadow.clone();
         with_shadow_cores.meta.core_mechanics = vec![
             "passive:From the Shadows".to_string(),
@@ -1198,7 +1034,6 @@ Withered Wand
         assert!(!report_a.passed);
         assert!(report_a.has_finding_code("CORE_MECHANIC_UNPARSED"));
 
-        // B. Nonexistent / unresolved core mechanic must NEVER pass as verified.
         let mut with_fake_core = base_shadow;
         with_fake_core.meta.core_mechanics = vec![
             "Definitely Nonexistent Keystone Name".to_string(),
@@ -1222,7 +1057,6 @@ Withered Wand
     fn f7_h15_m10_l3_charm_preflight_earlier_milestone_derivation_and_caps() {
         let paths = workspace_paths();
 
-        // A. Charm 4 returns structured `engine_unverified: true` via audit_spec_with_supervisor.
         let mut four_charms = clean_act6_warrior_baseline();
         for idx in 1..=4 {
             four_charms.items.push(make_item(
@@ -1245,17 +1079,17 @@ Lasts 4 Seconds",
                 .is_some_and(|p| p.engine_unverified && !p.passed)
         );
 
-        // B. L3 shared loader + H15 auto-derivation when `--milestone act6` audits an endgame spec.
         let shadow_path = paths
             .root
             .join("tests/fixtures/regress/shadow_infiltrator_endgame.toml");
         let shadow_str = shadow_path.to_str().expect("utf8 path");
-        let (_, _, via_guardrails_loader) =
-            load_buildspec_input(shadow_str, Some("act6")).expect("shared loader delegates");
+        let via_default_ws =
+            poe2lab::buildspec::load_buildspec_input(shadow_str, Some("act6"), None)
+                .expect("default workspace loader delegates");
         let canonical =
             poe2lab::buildspec::load_buildspec_input(shadow_str, Some("act6"), Some(&paths))
                 .expect("canonical loader");
-        assert_eq!(via_guardrails_loader.character, canonical.spec.character);
+        assert_eq!(via_default_ws.spec.character, canonical.spec.character);
 
         let shadow_spec = BuildSpec::from_file(&shadow_path).expect("load shadow spec");
         let derived_report = run_audit_in_test(
@@ -1271,7 +1105,6 @@ Lasts 4 Seconds",
         assert!(!derived_report.has_finding_code("GEM_LEVEL_EXCEEDS_MILESTONE"));
         assert!(!derived_report.has_finding_code("SUPPORT_COUNT_EXCEEDS_MILESTONE"));
 
-        // C. M10 + H15: Act 6 spec cheating level, gem level, and support count is rejected.
         let mut cheating_act6 = clean_act6_warrior_baseline();
         cheating_act6.character.level = 92;
         if let Some(group) = cheating_act6.skills.first_mut() {
@@ -1342,11 +1175,9 @@ Lasts 4 Seconds",
             .unwrap()
             .clone();
 
-        // Real PoB2 eval on a non-CI build claiming fake ailment answers & ES-only regen masking Life degen.
         let mut spec = clean_act6_warrior_baseline();
         spec.meta.milestone = "endgame".to_string();
         spec.character.level = 92;
-        // Add Fireball active skill to try using it as a fake "freeze" ailment answer.
         spec.skills.push(make_group(
             "utility",
             false,
@@ -1394,7 +1225,7 @@ Amethyst Ring
         let milestone_ctx = milestones.get("endgame").unwrap().to_milestone_context();
         let xml = poe2lab::buildspec::buildspec_to_xml(&spec, &milestone_ctx).unwrap();
         let eval_out = {
-            let mut sup = shared_supervisor().lock().unwrap();
+            let mut sup = common::lock_supervisor();
             sup.load_xml(&xml).unwrap();
             sup.eval(Some(1), Some(1)).unwrap()
         };
@@ -1419,8 +1250,6 @@ Amethyst Ring
                 .any(|f| f.code == "MISSING_AILMENT_ANSWER")
         );
 
-        // M12 + C10: Naked Chaos Inoculation (Life=1, EnergyShield < 50% elem_max_hit floor)
-        // must NOT satisfy stun/freeze thresholds when StunAvoidChance/FreezeAvoidChance < 100.
         let mut naked_ci_eval = eval_out.clone();
         naked_ci_eval
             .outputs
@@ -1457,8 +1286,6 @@ Amethyst Ring
             );
         }
 
-        // M12: ES recharge only (with zero continuous regen/leech) cannot satisfy recovery plan,
-        // and positive ES regen cannot hide negative Life net regen.
         let mut m12_eval = eval_out;
         m12_eval.outputs.insert(
             "LifeRegenRecovery".to_string(),
@@ -1542,7 +1369,7 @@ Amethyst Ring
             .to_milestone_context();
         let xml = buildspec_to_xml(&fake_mana_spec, &ctx).unwrap();
         let mut ws1_eval = {
-            let mut sup = shared_supervisor().lock().unwrap();
+            let mut sup = common::lock_supervisor();
             sup.load_xml(&xml).unwrap();
             sup.eval(Some(1), Some(1)).unwrap()
         };
@@ -1640,7 +1467,6 @@ Amethyst Ring
         assert_eq!(real_coc.classification, "persistent_or_passive");
         assert!(!real_coc.counts_as_active_combat);
 
-        // B. Maintenance group bound to WS2 evaluates Duration on `group.sets[0]` (= 2) in audit_spec_with_supervisor.
         let mut ws2_maint = clean_act6_warrior_baseline();
         ws2_maint.items.push(make_item(
             "ws2_wand",
@@ -1682,7 +1508,6 @@ Withered Wand
         let balanced = guardrails.get("balanced").unwrap();
 
         let mut spec = clean_act6_warrior_baseline();
-        // Add a valid high-uptime life sustain claim (`flask:flask-life`): CI must STILL fail unconditionally!
         spec.uptime_claims.push(UptimeClaim {
             var: "conditionFullLife".to_string(),
             value: ConfigValue::Bool(true),
@@ -1695,7 +1520,7 @@ Withered Wand
         let ctx = milestones.get("act6").unwrap().to_milestone_context();
         let xml = buildspec_to_xml(&spec, &ctx).unwrap();
         let base_eval = {
-            let mut sup = shared_supervisor().lock().unwrap();
+            let mut sup = common::lock_supervisor();
             sup.load_xml(&xml).unwrap();
             sup.eval(Some(1), Some(1)).unwrap()
         };
@@ -1736,7 +1561,6 @@ Withered Wand
             p5.findings
         );
 
-        // Unconditional even if profile disables require_mana_sustain!
         let mut relaxed_sustain = balanced.clone();
         relaxed_sustain.resources.require_mana_sustain = false;
         let p5_uncond =
@@ -1752,7 +1576,6 @@ Withered Wand
             p5_uncond.findings
         );
 
-        // Zero LifePerSecondCost on CI must NOT trigger CI_LIFE_COST_FATAL.
         ci_eval
             .outputs
             .insert("LifePerSecondCost".to_string(), OutputScalar::Number(0.0));
@@ -1780,7 +1603,6 @@ Withered Wand
         let act6_ctx = act6.to_milestone_context();
         let balanced = guardrails.get("balanced").unwrap();
 
-        // 1. Canonical `<kind>:<id>` and bare IDs for passive, gem, support, item, flask, charm.
         let mut valid_spec = clean_act6_warrior_baseline();
         valid_spec
             .items
@@ -1864,7 +1686,7 @@ Withered Wand
         ];
 
         let loaded = {
-            let mut sup = shared_supervisor().lock().unwrap();
+            let mut sup = common::lock_supervisor();
             let xml = buildspec_to_xml(&valid_spec, &act6_ctx).unwrap();
             sup.load_xml(&xml).unwrap()
         };
@@ -1893,7 +1715,6 @@ Withered Wand
             p2_ok.report.unclaimed_flask_or_charm_slots
         );
 
-        // 2. Unallocated, double-prefixed, cross-kind, empty-after-prefix, missing gem/item rejected.
         let mut bad_spec = clean_act6_warrior_baseline();
         bad_spec.uptime_claims = vec![
             UptimeClaim {
@@ -1978,7 +1799,6 @@ Withered Wand
         let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
         let starter_profiles = StarterGearProfileFile::load_from_workspace(&paths).unwrap();
 
-        // 1. Deterministic unit tests on Flameblast 10-stage fixture vs 1-stage vs non-channeled.
         let diag = detect_staged_channel_dps_inflation(
             Some(0.96899224806202),
             Some(10.32),
@@ -2060,7 +1880,6 @@ Withered Wand
             summary.effective_channel_dps
         );
 
-        // 2. Live PoB2 integration test: 10-stage Flameblast vs Fireball & Arc.
         let mut fb_spec = clean_act6_warrior_baseline();
         fb_spec.meta.milestone = "endgame".to_string();
         fb_spec.character.class = "Witch".to_string();
@@ -2101,7 +1920,7 @@ Withered Wand
         let fb_xml = buildspec_to_xml(&fb_spec, &endgame_ctx).unwrap();
 
         let (eval_rep, audit_rep) = {
-            let mut sup = shared_supervisor().lock().unwrap();
+            let mut sup = common::lock_supervisor();
             let ev = evaluate_with_supervisor(&paths, &mut sup, &fb_xml, &EvalOptions::default())
                 .expect("eval 10-stage Flameblast");
             let au = audit_spec_with_supervisor(
@@ -2190,7 +2009,6 @@ Withered Wand
             future_rep.findings
         );
 
-        // Non-channeled spells (`Fireball`, `Arc`) must NOT trigger STAGED_CHANNEL_DPS_INFLATED.
         for (label, gem_id) in [
             ("Fireball", "Metadata/Items/Gem/SkillGemFireball"),
             ("Arc", "Metadata/Items/Gems/SkillGemArc"),
@@ -2204,7 +2022,7 @@ Withered Wand
                 vec![make_gem(gem_id, 20)],
             )];
             let normal_xml = buildspec_to_xml(&normal_spec, &endgame_ctx).unwrap();
-            let mut sup = shared_supervisor().lock().unwrap();
+            let mut sup = common::lock_supervisor();
             let ev =
                 evaluate_with_supervisor(&paths, &mut sup, &normal_xml, &EvalOptions::default())
                     .unwrap();
@@ -2290,10 +2108,17 @@ fn guardrails_derive_milestone_variant_with_db_export_index_caps_tree_and_gems()
 
     let act1 = milestones.get("act1").expect("act1 milestone");
     let balanced = guardrails.get("balanced").expect("balanced profile");
-    let staged = poe2lab::guardrails::derive_milestone_variant(
-        &base, None, act1, balanced, &starters, graph, &index, &db, true, 0,
-    )
-    .expect("derive act1 milestone variant");
+    let stage_ctx = poe2lab::guardrails::MilestoneStageContext::full(
+        act1,
+        balanced,
+        &starters,
+        graph,
+        Some(&index),
+        &db,
+        true,
+    );
+    let staged = poe2lab::guardrails::derive_milestone_variant(&base, None, &stage_ctx, 0)
+        .expect("derive act1 milestone variant");
 
     assert_eq!(
         staged.source,
@@ -2341,10 +2166,17 @@ fn audit_default_allows_quest_points_on_set0_and_strict_ws_pool_is_opt_in() {
     let base = clean_act6_warrior_baseline();
     let act1 = milestones.get("act1").expect("act1 milestone");
     let balanced = guardrails.get("balanced").expect("balanced profile");
-    let staged = poe2lab::guardrails::derive_milestone_variant(
-        &base, None, act1, balanced, &starters, graph, &index, &db, false, 0,
-    )
-    .expect("derive act1 milestone variant with strict_ws_pool=false");
+    let stage_ctx = poe2lab::guardrails::MilestoneStageContext::full(
+        act1,
+        balanced,
+        &starters,
+        graph,
+        Some(&index),
+        &db,
+        false,
+    );
+    let staged = poe2lab::guardrails::derive_milestone_variant(&base, None, &stage_ctx, 0)
+        .expect("derive act1 milestone variant with strict_ws_pool=false");
     assert!(staged.tree_validation.legal);
     assert_eq!(staged.tree_validation.budget.main_set0_used, 19);
     assert_eq!(staged.tree_validation.budget.total_points_cap, 19);
@@ -3139,20 +2971,16 @@ Implicits: 0
         .config
         .insert("enemyDistance".to_string(), SpecConfigValue::Int(20));
 
-    let mut sup = shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let asc_default_report = resolve_ascendancy_stage(
+    let mut sup = common::lock_supervisor();
+    let stage_env = StageEvalEnv {
         graph,
-        &db,
-        &mut asc_default_spec,
-        act2,
-        balanced,
+        milestone: act2,
+        profile: balanced,
         keys,
-        &mut sup,
-        &asc_opts,
-    )
-    .expect("resolve_ascendancy_stage with unset enemyDistance");
+    };
+    let asc_default_report =
+        resolve_ascendancy_stage(&stage_env, &db, &mut asc_default_spec, &mut sup, &asc_opts)
+            .expect("resolve_ascendancy_stage with unset enemyDistance");
     assert_eq!(
         asc_default_spec.config.get("enemyDistance"),
         Some(&SpecConfigValue::Int(DEFAULT_RANGED_ENEMY_DISTANCE)),
@@ -3166,12 +2994,9 @@ Implicits: 0
     );
 
     let asc_melee_report = resolve_ascendancy_stage(
-        graph,
+        &stage_env,
         &db,
         &mut asc_melee_override_spec,
-        act2,
-        balanced,
-        keys,
         &mut sup,
         &asc_opts,
     )

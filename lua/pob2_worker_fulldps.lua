@@ -50,42 +50,36 @@ local function init_env_with_node_count_deltas(calcs, build, mode, override, spe
 	local next_mastery, next_mastery_type = prev_mastery, prev_mastery_type
 	local next_types = nil
 
+	local function apply_node_delta(node, sign)
+		if node.type == "Notable" then
+			next_notable = next_notable + sign
+			if node.applyToArmour then next_smith = next_smith + sign end
+		elseif node.type == "Mastery" then
+			if not next_types then
+				next_types = {}
+				for k, v in pairs(prev_types) do next_types[k] = v end
+			end
+			next_mastery = next_mastery + sign
+			local prev = next_types[node.name] or 0
+			next_types[node.name] = prev + sign
+			if sign > 0 and prev == 0 then
+				next_mastery_type = next_mastery_type + 1
+			elseif sign < 0 and prev == 1 then
+				next_mastery_type = next_mastery_type - 1
+			end
+		end
+	end
+
 	if override.addNodes then
 		for node in pairs(override.addNodes) do
 			if type(node) == "table" and (not spec.allocNodes[node.id] or (override.removeNodes and (override.removeNodes[node.id] or override.removeNodes[spec.allocNodes[node.id]]))) then
-				if node.type == "Notable" then
-					next_notable = next_notable + 1
-					if node.applyToArmour then next_smith = next_smith + 1 end
-				elseif node.type == "Mastery" then
-					if not next_types then
-						next_types = {}
-						for k, v in pairs(prev_types) do next_types[k] = v end
-					end
-					next_mastery = next_mastery + 1
-					local prev = next_types[node.name] or 0
-					if prev == 0 then next_mastery_type = next_mastery_type + 1 end
-					next_types[node.name] = prev + 1
-				end
+				apply_node_delta(node, 1)
 			end
 		end
 	end
 	if override.removeNodes then
 		for node in pairs(override.removeNodes) do
-			if type(node) == "table" and spec.allocNodes[node.id] then
-				if node.type == "Notable" then
-					next_notable = next_notable - 1
-					if node.applyToArmour then next_smith = next_smith - 1 end
-				elseif node.type == "Mastery" then
-					if not next_types then
-						next_types = {}
-						for k, v in pairs(prev_types) do next_types[k] = v end
-					end
-					next_mastery = next_mastery - 1
-					local prev = next_types[node.name] or 0
-					next_types[node.name] = prev - 1
-					if prev == 1 then next_mastery_type = next_mastery_type - 1 end
-				end
-			end
+			if type(node) == "table" and spec.allocNodes[node.id] then apply_node_delta(node, -1) end
 		end
 	end
 
@@ -193,31 +187,21 @@ end
 local function finalize_full_dps(full_dps, sources, dot_dps_cap)
 	full_dps.TotalDotDPS = 0
 	local dot_entries = {
-		{ "bleedDPS", "Best Bleed DPS", true },
-		{ "corruptingBloodDPS", "Best Corr. Blood DPS", true },
-		{ "igniteDPS", "Best Ignite DPS", true },
-		{ "burningGroundDPS", "Best Burning Ground DPS", true },
-		{ "poisonDPS", "Best Poison DPS", true },
-		{ "causticGroundDPS", "Best Caustic Ground DPS", true },
+		{ "bleedDPS", "Best Bleed DPS", true }, { "corruptingBloodDPS", "Best Corr. Blood DPS", true },
+		{ "igniteDPS", "Best Ignite DPS", true }, { "burningGroundDPS", "Best Burning Ground DPS", true },
+		{ "poisonDPS", "Best Poison DPS", true }, { "causticGroundDPS", "Best Caustic Ground DPS", true },
+		{ "decayDPS", "Full Decay DPS", false }, { "dotDPS", "Full DoT DPS", false },
 	}
 	for _, entry in ipairs(dot_entries) do
 		local v = full_dps[entry[1]]
 		if v > 0 then
-			t_insert(full_dps.skills, { name = entry[2], dps = v, count = 1, source = sources[entry[1]] or "" })
+			t_insert(full_dps.skills, { name = entry[2], dps = v, count = 1, source = entry[3] and (sources[entry[1]] or "") or nil })
 			full_dps.TotalDotDPS = full_dps.TotalDotDPS + v
 		end
 	end
 	if full_dps.impaleDPS > 0 then
 		t_insert(full_dps.skills, { name = "Full Impale DPS", dps = full_dps.impaleDPS, count = 1 })
 		full_dps.combinedDPS = full_dps.combinedDPS + full_dps.impaleDPS
-	end
-	if full_dps.decayDPS > 0 then
-		t_insert(full_dps.skills, { name = "Full Decay DPS", dps = full_dps.decayDPS, count = 1 })
-		full_dps.TotalDotDPS = full_dps.TotalDotDPS + full_dps.decayDPS
-	end
-	if full_dps.dotDPS > 0 then
-		t_insert(full_dps.skills, { name = "Full DoT DPS", dps = full_dps.dotDPS, count = 1 })
-		full_dps.TotalDotDPS = full_dps.TotalDotDPS + full_dps.dotDPS
 	end
 	full_dps.TotalDotDPS = m_min(full_dps.TotalDotDPS, dot_dps_cap or 35791394)
 	full_dps.combinedDPS = full_dps.combinedDPS + full_dps.TotalDotDPS
@@ -354,5 +338,4 @@ function M.calc_full_dps_fast(build, calcs, override, base_env, cached_player_db
 	return finalize_full_dps(full_dps, sources, build.data and build.data.misc and build.data.misc.DotDpsCap)
 end
 
-M.FULL_DPS_ACCELERATE = FULL_DPS_ACCELERATE
 return M

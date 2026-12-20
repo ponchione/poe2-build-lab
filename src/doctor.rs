@@ -271,23 +271,12 @@ fn check_git_repo(dir: &Path, expected_rev: Option<&str>) -> GitRepoCheck {
 
     let (rev_out, status_res) = thread::scope(|s| {
         let h = s.spawn(|| git_status_clean(dir));
-        let rev = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(dir)
-            .output();
+        let rev = run_git_stdout(dir, &["rev-parse", "HEAD"], false);
         (rev, h.join().expect("git status thread panicked"))
     });
     let actual_rev = match rev_out {
-        Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).trim().to_string()),
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
-            return git_repo_error(
-                true,
-                expected_rev,
-                format!("git rev-parse HEAD failed: {}", err.trim()),
-            );
-        }
-        Err(e) => return git_repo_error(true, expected_rev, format!("failed to run git: {e}")),
+        Ok(stdout) => Some(stdout.trim().to_string()),
+        Err(msg) => return git_repo_error(true, expected_rev, msg),
     };
 
     let rev_matches = matches!((actual_rev.as_deref(), expected_rev), (Some(a), Some(e)) if a == e);
@@ -380,37 +369,43 @@ fn apply_git_clean_after(
     }
 }
 
-fn git_status_clean(dir: &Path) -> (Option<bool>, Vec<String>, Option<String>) {
-    let out = match Command::new("git")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["status", "--porcelain"])
+fn run_git_stdout(
+    dir: &Path,
+    args: &[&str],
+    no_locks: bool,
+) -> std::result::Result<String, String> {
+    let mut cmd = Command::new("git");
+    if no_locks {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    let out = cmd
+        .args(args)
         .current_dir(dir)
         .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            return (
-                None,
-                Vec::new(),
-                Some(format!("failed to run git status: {e}")),
-            );
-        }
-    };
+        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return (
-            None,
-            Vec::new(),
-            Some(format!("git status failed: {}", stderr.trim())),
-        );
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    (Some(lines.is_empty()), lines, None)
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_status_clean(dir: &Path) -> (Option<bool>, Vec<String>, Option<String>) {
+    match run_git_stdout(dir, &["status", "--porcelain"], true) {
+        Err(msg) => (None, Vec::new(), Some(msg)),
+        Ok(stdout) => {
+            let lines: Vec<String> = stdout
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            (Some(lines.is_empty()), lines, None)
+        }
+    }
 }
 
 fn check_wsl_interop() -> (WslInteropCheck, Poe2DisplayConfigCheck) {

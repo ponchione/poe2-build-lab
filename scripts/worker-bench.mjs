@@ -88,22 +88,15 @@ function selectDeltaNodes(xmlText, targetAdds, targetRemoves) {
       "SELECT name, json FROM entities WHERE kind = 'passive' AND id = ?"
     );
 
+    const DISQUALIFY_KEYS = [
+      'isAttribute', 'is_attribute', 'isKeystone', 'is_keystone', 'isJewelSocket', 'is_jewel_socket',
+      'ascendancyName', 'ascendancy_name', 'isMultipleChoice', 'isMultipleChoiceOption', 'isClassStart',
+    ];
     const isSimpleStatNode = (row) => {
-      if (!row) return false;
+      if (!row || row.name === 'Attribute') return false;
       const data = JSON.parse(row.json);
       if (
-        row.name === 'Attribute' ||
-        data.isAttribute ||
-        data.is_attribute ||
-        data.isKeystone ||
-        data.is_keystone ||
-        data.isJewelSocket ||
-        data.is_jewel_socket ||
-        data.ascendancyName ||
-        data.ascendancy_name ||
-        data.isMultipleChoice ||
-        data.isMultipleChoiceOption ||
-        data.isClassStart ||
+        DISQUALIFY_KEYS.some((k) => data[k]) ||
         data.classStartIndex !== undefined ||
         data.kind === 'class_start' ||
         data.kind === 'asc_start'
@@ -113,21 +106,18 @@ function selectDeltaNodes(xmlText, targetAdds, targetRemoves) {
       return Array.isArray(data.stats) && data.stats.length > 0;
     };
 
-    const addNodes = [];
-    for (const nid of [...unallocNeighbors].sort((a, b) => a - b)) {
-      if (isSimpleStatNode(getPassive.get(String(nid)))) {
-        addNodes.push(nid);
-        if (addNodes.length >= targetAdds) break;
+    const pickNodes = (sourceSet, target) => {
+      const picked = [];
+      for (const nid of [...sourceSet].sort((a, b) => a - b)) {
+        if (isSimpleStatNode(getPassive.get(String(nid)))) {
+          picked.push(nid);
+          if (picked.length >= target) break;
+        }
       }
-    }
-
-    const removeNodes = [];
-    for (const nid of [...allocated].sort((a, b) => a - b)) {
-      if (isSimpleStatNode(getPassive.get(String(nid)))) {
-        removeNodes.push(nid);
-        if (removeNodes.length >= targetRemoves) break;
-      }
-    }
+      return picked;
+    };
+    const addNodes = pickNodes(unallocNeighbors, targetAdds);
+    const removeNodes = pickNodes(allocated, targetRemoves);
 
     if (addNodes.length < targetAdds || removeNodes.length < targetRemoves) {
       throw new Error(
@@ -385,49 +375,15 @@ async function main() {
     const deltaMinMs = sortedDeltas[0];
     const deltaMaxMs = sortedDeltas[sortedDeltas.length - 1];
 
+    const r1 = (n) => Number(n.toFixed(1));
+    const mkCheck = (metric, raw, budget, unit) => ({ metric, actual: r1(raw), budget, unit, passed: raw <= budget });
     const checks = [
-      {
-        metric: 'worker_boot_ms',
-        actual: Number(bootMs.toFixed(1)),
-        budget: bootBudgetMs,
-        unit: 'ms',
-        passed: bootMs <= bootBudgetMs,
-      },
-      {
-        metric: 'warm_load_ms',
-        actual: Number(loadCall.elapsedMs.toFixed(1)),
-        budget: loadBudgetMs,
-        unit: 'ms',
-        passed: loadCall.elapsedMs <= loadBudgetMs,
-      },
-      {
-        metric: 'delta_median_ms',
-        actual: Number(deltaMedianMs.toFixed(1)),
-        budget: deltaMedianBudgetMs,
-        unit: 'ms',
-        passed: deltaMedianMs <= deltaMedianBudgetMs,
-      },
-      {
-        metric: 'delta_p95_ms',
-        actual: Number(deltaP95Ms.toFixed(1)),
-        budget: deltaP95BudgetMs,
-        unit: 'ms',
-        passed: deltaP95Ms <= deltaP95BudgetMs,
-      },
-      {
-        metric: 'worker_peak_rss_mb',
-        actual: Number(peakRssMb.toFixed(1)),
-        budget: rssBudgetMb,
-        unit: 'MB',
-        passed: peakRssMb <= rssBudgetMb,
-      },
-      {
-        metric: 'delta_rss_growth_mb',
-        actual: Number(rssGrowthMb.toFixed(1)),
-        budget: rssGrowthBudgetMb,
-        unit: 'MB',
-        passed: rssGrowthMb <= rssGrowthBudgetMb,
-      },
+      mkCheck('worker_boot_ms', bootMs, bootBudgetMs, 'ms'),
+      mkCheck('warm_load_ms', loadCall.elapsedMs, loadBudgetMs, 'ms'),
+      mkCheck('delta_median_ms', deltaMedianMs, deltaMedianBudgetMs, 'ms'),
+      mkCheck('delta_p95_ms', deltaP95Ms, deltaP95BudgetMs, 'ms'),
+      mkCheck('worker_peak_rss_mb', peakRssMb, rssBudgetMb, 'MB'),
+      mkCheck('delta_rss_growth_mb', rssGrowthMb, rssGrowthBudgetMb, 'MB'),
     ];
 
     const allPassed = checks.every((c) => c.passed);
@@ -435,13 +391,13 @@ async function main() {
       ok: allPassed,
       hello,
       deltas_count: overrides.length,
-      eval_ms: Number(evalBase.elapsedMs.toFixed(1)),
-      delta_min_ms: Number(deltaMinMs.toFixed(1)),
-      delta_max_ms: Number(deltaMaxMs.toFixed(1)),
-      boot_rss_mb: Number(bootMem.rssMb.toFixed(1)),
-      load_rss_mb: Number(loadMem.rssMb.toFixed(1)),
-      post_delta_rss_mb: Number(postDeltaMem.rssMb.toFixed(1)),
-      peak_hwm_mb: Number(postDeltaMem.hwmMb.toFixed(1)),
+      eval_ms: r1(evalBase.elapsedMs),
+      delta_min_ms: r1(deltaMinMs),
+      delta_max_ms: r1(deltaMaxMs),
+      boot_rss_mb: r1(bootMem.rssMb),
+      load_rss_mb: r1(loadMem.rssMb),
+      post_delta_rss_mb: r1(postDeltaMem.rssMb),
+      peak_hwm_mb: r1(postDeltaMem.hwmMb),
       applied_state_mismatches: 0,
       post_delta_eval_parity: true,
       checks,

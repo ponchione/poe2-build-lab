@@ -18,31 +18,16 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --update)
-      UPDATE_MODE=1
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "Unknown argument: $1" >&2
-      usage >&2
-      exit 1
-      ;;
+    --update) UPDATE_MODE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
 
-if [[ ! -f "${LOCK_FILE}" ]]; then
-  echo "Missing ${LOCK_FILE}" >&2
-  exit 1
-fi
+[[ -f "${LOCK_FILE}" ]] || { echo "Missing ${LOCK_FILE}" >&2; exit 1; }
 
 read_lock() {
-  local section="$1"
-  local key="$2"
-  awk -v sec="[${section}]" -v k="${key}" '
+  awk -v sec="[$1]" -v k="$2" '
     $0 == sec { in_sec = 1; next }
     /^\[/ { in_sec = 0 }
     in_sec && $0 ~ "^" k "[[:space:]]*=" {
@@ -55,70 +40,23 @@ read_lock() {
 }
 
 update_lock_rev() {
-  local section="$1"
-  local new_rev="$2"
-  local new_tag="${3:-}"
   local tmp
   tmp="$(mktemp)"
-  awk -v sec="[${section}]" -v rev="${new_rev}" -v tag="${new_tag}" '
+  awk -v sec="[$1]" -v rev="$2" -v tag="${3:-}" '
     $0 == sec { in_sec = 1; tag_written = 0; print; next }
     /^\[/ { in_sec = 0; print; next }
     in_sec && /^tag[[:space:]]*=/ {
-      if (tag != "") {
-        print "tag = \"" tag "\""
-        tag_written = 1
-      }
+      if (tag != "") { print "tag = \"" tag "\""; tag_written = 1 }
       next
     }
     in_sec && /^rev[[:space:]]*=/ {
-      if (tag != "" && !tag_written) {
-        print "tag = \"" tag "\""
-        tag_written = 1
-      }
+      if (tag != "" && !tag_written) { print "tag = \"" tag "\""; tag_written = 1 }
       print "rev = \"" rev "\""
       next
     }
     { print }
   ' "${LOCK_FILE}" > "${tmp}"
   mv "${tmp}" "${LOCK_FILE}"
-}
-
-SKILLTREE_REPO="$(read_lock skilltree repo)"
-SKILLTREE_BRANCH="$(read_lock skilltree branch)"
-SKILLTREE_REV="$(read_lock skilltree rev)"
-
-POB_REPO="$(read_lock pob2 repo)"
-POB_BRANCH="$(read_lock pob2 branch)"
-POB_REV="$(read_lock pob2 rev)"
-
-mkdir -p "${VENDOR_DIR}"
-
-sync_skilltree() {
-  local dir="${VENDOR_DIR}/poe2-skilltree-export"
-  if [[ ! -d "${dir}/.git" ]]; then
-    echo "==> Cloning poe2-skilltree-export..."
-    git clone --depth 1 --single-branch --branch "${SKILLTREE_BRANCH}" "${SKILLTREE_REPO}" "${dir}"
-  fi
-
-  if [[ "${UPDATE_MODE}" -eq 1 ]]; then
-    echo "==> Updating poe2-skilltree-export (${SKILLTREE_BRANCH})..."
-    git -C "${dir}" fetch --depth 1 --tags origin "${SKILLTREE_BRANCH}"
-    git -C "${dir}" checkout -f --detach FETCH_HEAD
-    SKILLTREE_REV="$(git -C "${dir}" rev-parse HEAD)"
-    local exact_tag
-    exact_tag="$(git -C "${dir}" describe --tags --exact-match HEAD 2>/dev/null || true)"
-    update_lock_rev skilltree "${SKILLTREE_REV}" "${exact_tag}"
-  else
-    local current
-    current="$(git -C "${dir}" rev-parse HEAD 2>/dev/null || true)"
-    if [[ "${current}" != "${SKILLTREE_REV}" ]]; then
-      echo "==> Checking out locked poe2-skilltree-export (${SKILLTREE_REV:0:12})..."
-      git -C "${dir}" fetch --depth 1 origin "${SKILLTREE_REV}"
-      git -C "${dir}" checkout -f --detach "${SKILLTREE_REV}"
-    else
-      echo "==> poe2-skilltree-export already at locked ${SKILLTREE_REV:0:12}"
-    fi
-  fi
 }
 
 configure_pob_sparse() {
@@ -142,39 +80,52 @@ configure_pob_sparse() {
 EOF
 }
 
-sync_pob2() {
-  local dir="${VENDOR_DIR}/PathOfBuilding-PoE2"
+sync_repo() {
+  local section="$1" name="$2" sparse="$3" fetch_tags="$4"
+  local repo branch rev dir
+  repo="$(read_lock "${section}" repo)"
+  branch="$(read_lock "${section}" branch)"
+  rev="$(read_lock "${section}" rev)"
+  dir="${VENDOR_DIR}/${name}"
+
   if [[ ! -d "${dir}/.git" ]]; then
-    echo "==> Cloning PathOfBuilding-PoE2 (${POB_BRANCH}, sparse checkout excluding heavy UI art)..."
-    git clone --depth 1 --single-branch --branch "${POB_BRANCH}" --filter=blob:none --no-checkout \
-      "${POB_REPO}" "${dir}"
-    configure_pob_sparse "${dir}"
-    git -C "${dir}" checkout
+    if [[ "${sparse}" -eq 1 ]]; then
+      echo "==> Cloning ${name} (${branch}, sparse checkout excluding heavy UI art)..."
+      git clone --depth 1 --single-branch --branch "${branch}" --filter=blob:none --no-checkout "${repo}" "${dir}"
+      configure_pob_sparse "${dir}"
+      git -C "${dir}" checkout
+    else
+      echo "==> Cloning ${name}..."
+      git clone --depth 1 --single-branch --branch "${branch}" "${repo}" "${dir}"
+    fi
   fi
 
   if [[ "${UPDATE_MODE}" -eq 1 ]]; then
-    echo "==> Updating PathOfBuilding-PoE2 (${POB_BRANCH})..."
-    git -C "${dir}" fetch --depth 1 origin "${POB_BRANCH}"
+    echo "==> Updating ${name} (${branch})..."
+    if [[ "${fetch_tags}" -eq 1 ]]; then
+      git -C "${dir}" fetch --depth 1 --tags origin "${branch}"
+    else
+      git -C "${dir}" fetch --depth 1 origin "${branch}"
+    fi
     git -C "${dir}" checkout -f --detach FETCH_HEAD
-    POB_REV="$(git -C "${dir}" rev-parse HEAD)"
-    local exact_tag
-    exact_tag="$(git -C "${dir}" describe --tags --exact-match HEAD 2>/dev/null || true)"
-    update_lock_rev pob2 "${POB_REV}" "${exact_tag}"
+    rev="$(git -C "${dir}" rev-parse HEAD)"
+    update_lock_rev "${section}" "${rev}" "$(git -C "${dir}" describe --tags --exact-match HEAD 2>/dev/null || true)"
   else
     local current
     current="$(git -C "${dir}" rev-parse HEAD 2>/dev/null || true)"
-    if [[ "${current}" != "${POB_REV}" ]]; then
-      echo "==> Checking out locked PathOfBuilding-PoE2 (${POB_REV:0:12})..."
-      git -C "${dir}" fetch --depth 1 origin "${POB_REV}"
-      git -C "${dir}" checkout -f --detach "${POB_REV}"
+    if [[ "${current}" != "${rev}" ]]; then
+      echo "==> Checking out locked ${name} (${rev:0:12})..."
+      git -C "${dir}" fetch --depth 1 origin "${rev}"
+      git -C "${dir}" checkout -f --detach "${rev}"
     else
-      echo "==> PathOfBuilding-PoE2 already at locked ${POB_REV:0:12}"
+      echo "==> ${name} already at locked ${rev:0:12}"
     fi
   fi
 }
 
-sync_skilltree
-sync_pob2
+mkdir -p "${VENDOR_DIR}"
+sync_repo skilltree poe2-skilltree-export 0 1
+sync_repo pob2 PathOfBuilding-PoE2 1 0
 
 echo "==> Upstream summary:"
 echo "  poe2-skilltree-export: $(git -C "${VENDOR_DIR}/poe2-skilltree-export" rev-parse HEAD) ($(git -C "${VENDOR_DIR}/poe2-skilltree-export" log -1 --format=%ci))"

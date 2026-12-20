@@ -175,31 +175,68 @@ fn extract_inline_scripts(html: &str) -> Vec<String> {
     scripts
 }
 
+struct TestUiServer {
+    rt: tokio::runtime::Runtime,
+    state: Arc<AppState>,
+    handle: poe2lab::ui::UiServerHandle,
+    addr: SocketAddr,
+}
+
+impl TestUiServer {
+    fn from_state(state: Arc<AppState>) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let handle = rt
+            .block_on(spawn_ui_server(Arc::clone(&state), 0))
+            .expect("spawn loopback UI server");
+        let addr = handle.addr;
+        Self {
+            rt,
+            state,
+            handle,
+            addr,
+        }
+    }
+
+    fn start_with_timeouts(paths: poe2lab::config::WorkspacePaths, boot: u64, req: u64) -> Self {
+        let state = Arc::new(
+            AppState::initialize(paths, Duration::from_secs(boot), Duration::from_secs(req))
+                .expect("initialize UI AppState"),
+        );
+        Self::from_state(state)
+    }
+
+    fn start(paths: poe2lab::config::WorkspacePaths) -> Self {
+        Self::start_with_timeouts(paths, 30, 30)
+    }
+
+    fn shutdown(self) {
+        self.rt
+            .block_on(self.handle.shutdown())
+            .expect("shutdown UI server");
+        shutdown_app_supervisor(self.state);
+    }
+}
+
+fn shutdown_app_supervisor(state: Arc<AppState>) {
+    if let Ok(owned) = Arc::try_unwrap(state)
+        && let Ok(sup_mutex) = Arc::try_unwrap(owned.supervisor)
+        && let Ok(sup) = sup_mutex.into_inner()
+    {
+        sup.shutdown().expect("shutdown PoB2 supervisor");
+    }
+}
+
 #[test]
 fn full_ui_server_e2e_workflow() {
     let (tempdir, paths) = create_temp_workspace();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-
-    let state = Arc::new(
-        AppState::initialize(
-            paths.clone(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-        )
-        .expect("initialize UI AppState"),
-    );
-
-    let handle = rt
-        .block_on(spawn_ui_server(Arc::clone(&state), 0))
-        .expect("spawn loopback UI server on 127.0.0.1:0");
-    let addr = handle.addr;
+    let srv = TestUiServer::start(paths.clone());
+    let addr = srv.addr;
     assert!(addr.ip().is_loopback(), "server must bind to 127.0.0.1");
     assert_ne!(addr.port(), 0, "ephemeral port must be assigned");
 
-    // 1. Static web/ serving + clean MIME types + /api/* 404 JSON
     let index_resp = http_request(addr, "GET", "/", None);
     assert_eq!(index_resp.status, 200);
     assert!(
@@ -273,7 +310,6 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(api_404.status, 404);
     assert_eq!(api_404.json()["code"], "NOT_FOUND");
 
-    // 2. /api/health & empty /api/characters
     let health = http_request(addr, "GET", "/api/health", None);
     assert_eq!(health.status, 200);
     let health_json = health.json();
@@ -288,7 +324,6 @@ fn full_ui_server_e2e_workflow() {
     assert!(empty_chars_json["active_slug"].is_null());
     assert_eq!(empty_chars_json["characters"].as_array().unwrap().len(), 0);
 
-    // Invalid slug -> 400
     let bad_slug = http_request(
         addr,
         "POST",
@@ -297,7 +332,6 @@ fn full_ui_server_e2e_workflow() {
     );
     assert_eq!(bad_slug.status, 400);
 
-    // 3. Create starter Witch character & test duplicate 409 & switching active
     let witch_create = http_request(
         addr,
         "POST",
@@ -323,7 +357,6 @@ fn full_ui_server_e2e_workflow() {
     );
     assert_eq!(witch_dup.status, 409);
 
-    // Import full endgame fixture as shadow-endgame
     let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
     let shadow_create = http_request(
         addr,
@@ -345,7 +378,6 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(chars_json["active_slug"], "shadow-endgame");
     assert_eq!(chars_json["characters"].as_array().unwrap().len(), 2);
 
-    // Switch active back and forth
     let switch_witch = http_request(
         addr,
         "POST",
@@ -366,7 +398,6 @@ fn full_ui_server_e2e_workflow() {
     );
     assert_eq!(switch_shadow.status, 200);
 
-    // Patch character metadata
     let patched = http_request(
         addr,
         "PATCH",
@@ -382,7 +413,6 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(patched_json["current_level"], 91);
     assert_eq!(patched_json["notes"], "updated note </script> safe");
 
-    // 4. /api/tree/geometry for Witch/Blood Mage and Shadow/Infiltrator
     let geom_witch_resp = http_request(
         addr,
         "GET",
@@ -472,7 +502,6 @@ fn full_ui_server_e2e_workflow() {
         geom_witch["class_start_node_id"]
     );
 
-    // Verify class overridePairs produced real stat/name differences between Witch and Shadow
     let witch_by_id: HashMap<u64, &Value> = witch_nodes
         .iter()
         .map(|n| (n["id"].as_u64().unwrap(), n))
@@ -500,8 +529,6 @@ fn full_ui_server_e2e_workflow() {
         &shadow_live_path,
     )
     .expect("seed live.toml with the endgame build");
-
-    // 5. /api/characters/:slug/overview (matching real PoB2 evaluation, audit, milestones)
     let overview_resp = http_request(addr, "GET", "/api/characters/shadow-endgame/overview", None);
     assert_eq!(overview_resp.status, 200, "body={}", overview_resp.text());
     let overview = overview_resp.json();
@@ -591,7 +618,6 @@ fn full_ui_server_e2e_workflow() {
         "milestone=act1 only picks the planned comparison stage; live DPS ({act1_full_dps}) must match ({full_dps})"
     );
 
-    // Build lookup maps from Shadow geometry and current tree_state for real graph-connected node tests
     let shadow_node_map: HashMap<u32, &Value> = shadow_nodes
         .iter()
         .map(|n| (n["id"].as_u64().unwrap() as u32, n))
@@ -636,7 +662,6 @@ fn full_ui_server_e2e_workflow() {
     allocated_all.extend(ws2_orig.iter().copied());
     allocated_all.insert(geom_shadow["class_start_node_id"].as_u64().unwrap() as u32);
 
-    // Pick a legal unallocated neighbor attached to `set0` whose kind is attribute/small/notable
     let candidate_node = set0_orig
         .iter()
         .flat_map(|nid| adj.get(nid).into_iter().flatten().copied())
@@ -656,7 +681,6 @@ fn full_ui_server_e2e_workflow() {
         None
     };
 
-    // 5b. Run the frontend's own §6.13 payload shape validator + buildEffectiveTreePayload against live responses
     let live_health = http_request(addr, "GET", "/api/health", None).json();
     let live_bundle_path = tempdir.path().join("live_shape_check.json");
     fs::write(
@@ -697,7 +721,6 @@ fn full_ui_server_e2e_workflow() {
         String::from_utf8_lossy(&shape_check.stderr)
     );
 
-    // 6. /api/characters/:slug/eval-preview (legal move matching Tier A delta + illegal move)
     let mut add_entry = json!({ "id": candidate_node, "weapon_set": 0 });
     if let Some(attr) = candidate_attr {
         add_entry["attribute"] = json!(attr);
@@ -717,7 +740,6 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(lp_json["violations"].as_array().unwrap().len(), 0);
     assert_eq!(lp_json["points_delta"], 1);
 
-    // Cross-check preview against a fresh evaluation of the spec + added node using PoB2
     let mut spec_copy =
         load_buildspec_input(&shadow_live_path.display().to_string(), None, Some(&paths))
             .expect("load spec")
@@ -731,7 +753,7 @@ fn full_ui_server_e2e_workflow() {
     let primary_ws = spec_copy.character.weapon_set.clamp(1, 3);
     let primary_group = primary_skill_group_for_ws(&spec_copy, primary_ws);
     let direct_eval = {
-        let mut sup = state.supervisor.lock().expect("sup lock");
+        let mut sup = srv.state.supervisor.lock().expect("sup lock");
         evaluate_with_supervisor(
             &paths,
             &mut sup,
@@ -756,7 +778,6 @@ fn full_ui_server_e2e_workflow() {
         "preview full_dps delta ({preview_dps_delta}) should closely match full PoB2 eval delta ({expected_dps_delta})"
     );
 
-    // Illegal preview: jewel socket in weapon_set 1
     let jewel_node_id = shadow_nodes
         .iter()
         .find(|n| {
@@ -872,7 +893,6 @@ fn full_ui_server_e2e_workflow() {
             .contains(&json!(candidate_node))
     );
 
-    // 8. /api/characters/:slug/item-eval & loot_evals.jsonl persistence
     let helmet_raw = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt"))
         .expect("read rare_helmet_upgrade.txt");
     let item_eval = http_request(
@@ -901,7 +921,6 @@ fn full_ui_server_e2e_workflow() {
             .is_file()
     );
 
-    // 9. /api/characters/:slug/supports
     let supports_resp = http_request(
         addr,
         "POST",
@@ -954,7 +973,6 @@ fn full_ui_server_e2e_workflow() {
     );
     assert_eq!(bad_opt_resp.status, 400);
 
-    // 10. /api/characters/:slug/sensitivity
     let sens_resp = http_request(
         addr,
         "POST",
@@ -968,7 +986,6 @@ fn full_ui_server_e2e_workflow() {
         poe2lab::optimizer::default_sensitivity_probes().len()
     );
 
-    // 11. /api/characters/:slug/deaths
     let death_resp = http_request(
         addr,
         "POST",
@@ -995,7 +1012,6 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(ov_after_copilot["deaths"].as_array().unwrap().len(), 1);
     assert_eq!(ov_after_copilot["loot_evals"].as_array().unwrap().len(), 1);
 
-    // 12. /api/search & /api/synergy
     let search_resp = http_request(
         addr,
         "GET",
@@ -1062,7 +1078,6 @@ fn full_ui_server_e2e_workflow() {
         );
     }
 
-    // 13. /api/characters/:slug/export
     let export_resp = http_request(
         addr,
         "POST",
@@ -1096,9 +1111,8 @@ fn full_ui_server_e2e_workflow() {
     assert!(!act1_share_code.is_empty());
     assert_ne!(act1_share_code, exp_json["share_code"].as_str().unwrap());
 
-    // 14. Offline HTML export (via AppState) + XSS </script> escaping + node --check
     let html_out = tempdir.path().join("snapshot.html");
-    let export_report = export_standalone_html(&state, &html_out, Some("shadow-endgame"))
+    let export_report = export_standalone_html(&srv.state, &html_out, Some("shadow-endgame"))
         .expect("export standalone HTML");
     assert_eq!(export_report.characters_embedded, 2);
     assert_eq!(export_report.active_slug.as_deref(), Some("shadow-endgame"));
@@ -1108,7 +1122,6 @@ fn full_ui_server_e2e_workflow() {
     assert!(!html_content.contains(r#"<link rel="stylesheet" href="styles.css" />"#));
     assert!(!html_content.contains(r#"<script type="module" src="app.js"></script>"#));
     assert!(html_content.contains("window.__POE2LAB_BOOTSTRAP__ = "));
-    // Our injected character note contained </script><script>alert(1)</script> — ensure it stays escaped
     assert!(!html_content.contains("updated note </script>"));
     assert!(html_content.contains(r"updated note \u003c/script\u003e safe"));
 
@@ -1166,14 +1179,7 @@ fn full_ui_server_e2e_workflow() {
         String::from_utf8_lossy(&node_check.stderr)
     );
 
-    // Shutdown cleanly
-    rt.block_on(handle.shutdown()).expect("shutdown UI server");
-    if let Ok(owned) = Arc::try_unwrap(state)
-        && let Ok(sup_mutex) = Arc::try_unwrap(owned.supervisor)
-        && let Ok(sup) = sup_mutex.into_inner()
-    {
-        sup.shutdown().expect("shutdown PoB2 supervisor");
-    }
+    srv.shutdown();
 }
 
 #[test]
@@ -1361,24 +1367,12 @@ impl SseClient {
 #[test]
 fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     let (_tempdir, paths) = create_temp_workspace();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-
-    let state = Arc::new(
-        AppState::initialize(
-            paths.clone(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-        )
-        .expect("initialize UI AppState"),
-    );
-
-    let handle = rt
-        .block_on(spawn_ui_server(Arc::clone(&state), 0))
-        .expect("spawn loopback UI server");
-    let addr = handle.addr;
+    let TestUiServer {
+        rt,
+        state,
+        handle,
+        addr,
+    } = TestUiServer::start(paths.clone());
     assert!(probe_existing_ui_server(addr.port()));
 
     let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
@@ -1808,12 +1802,7 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
 
     assert!(!probe_existing_ui_server(addr.port()));
 
-    if let Ok(owned) = Arc::try_unwrap(state)
-        && let Ok(sup_mutex) = Arc::try_unwrap(owned.supervisor)
-        && let Ok(sup) = sup_mutex.into_inner()
-    {
-        sup.shutdown().expect("shutdown PoB2 supervisor");
-    }
+    shutdown_app_supervisor(state);
 }
 
 #[test]
@@ -1826,15 +1815,8 @@ fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
             .expect("initialize AppState")
             .with_log_store(store),
     );
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let handle = rt
-        .block_on(spawn_ui_server(Arc::clone(&state), 0))
-        .expect("spawn loopback UI server");
-    let addr = handle.addr;
+    let srv = TestUiServer::from_state(state);
+    let addr = srv.addr;
 
     let missing = http_request(addr, "GET", "/api/characters/no-such-char/overview", None);
     assert_eq!(missing.status, 404);
@@ -1924,13 +1906,7 @@ fn ui_diagnostics_logs_api_errors_and_client_telemetry_end_to_end() {
         .collect();
     assert_eq!(file_lines.len(), 3);
 
-    rt.block_on(handle.shutdown()).expect("shutdown UI server");
-    if let Ok(owned) = Arc::try_unwrap(state)
-        && let Ok(sup_mutex) = Arc::try_unwrap(owned.supervisor)
-        && let Ok(sup) = sup_mutex.into_inner()
-    {
-        sup.shutdown().expect("shutdown PoB2 supervisor");
-    }
+    srv.shutdown();
 }
 
 #[test]
@@ -2117,10 +2093,6 @@ fn audit_ui_overview_propagates_passive_coverage_and_guards_headline_spec_reuse(
 #[test]
 fn audit_save_tree_sync_prunes_attributes_other_on_deallocate_and_reassign() {
     let (_tempdir, paths) = create_temp_workspace();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
 
     let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
     let mut spec = BuildSpec::from_file(&fixture_spec).expect("load shadow spec");
@@ -2160,20 +2132,9 @@ fn audit_save_tree_sync_prunes_attributes_other_on_deallocate_and_reassign() {
         .join("live.toml");
     fs::copy(&seeded_path, &saved_path).expect("seed live.toml with attributes.other choices");
 
-    let state = Arc::new(
-        AppState::initialize(
-            paths.clone(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-        )
-        .expect("initialize AppState"),
-    );
-    let handle = rt
-        .block_on(spawn_ui_server(Arc::clone(&state), 0))
-        .expect("spawn loopback UI server");
-    let addr = handle.addr;
-
-    let res = state.resources();
+    let srv = TestUiServer::start(paths.clone());
+    let addr = srv.addr;
+    let res = srv.state.resources();
     let mut set0 = Vec::new();
     let mut ascendancy = Vec::new();
     for &nid in &spec.tree.nodes {
@@ -2237,13 +2198,7 @@ fn audit_save_tree_sync_prunes_attributes_other_on_deallocate_and_reassign() {
     assert!(saved.tree.attributes.str.contains(&4203));
     assert!(!saved.tree.weapon_set_2.contains(&16705));
 
-    rt.block_on(handle.shutdown()).expect("shutdown UI server");
-    if let Ok(owned) = Arc::try_unwrap(state)
-        && let Ok(sup_mutex) = Arc::try_unwrap(owned.supervisor)
-        && let Ok(sup) = sup_mutex.into_inner()
-    {
-        sup.shutdown().expect("shutdown PoB2 supervisor");
-    }
+    srv.shutdown();
 }
 
 #[test]
@@ -2342,56 +2297,55 @@ fn companion_adopts_fresh_character_and_ignores_lower_level_stranger() {
     );
 }
 
-#[test]
-fn upgrade_and_launcher_scripts_auto_pull_detect_staleness_and_reuse_or_restart_companion() {
-    use std::net::TcpListener;
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
+const STUB_LUAJIT_REV: &str = "2460b3ff93a1c955de3d62cfc825de7d68dc272e";
+const STUB_LUAUTF8_REV: &str = "1bb70d45208d4033dcc75efee968be70534dd3ab";
 
-    let tmp = tempfile::tempdir().expect("create tempdir");
+fn run_git_cmd(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("git {args:?} failed: {e}"));
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}:\nstdout={}\nstderr={}",
+        cwd.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn render_stub_vendor_lock(
+    pob2_repo: &str,
+    pob2_rev: &str,
+    tree_repo: &str,
+    tree_rev: &str,
+) -> String {
+    format!(
+        "[pob2]\nrepo = \"{pob2_repo}\"\nbranch = \"main\"\nrev = \"{pob2_rev}\"\n\n\
+         [skilltree]\nrepo = \"{tree_repo}\"\nbranch = \"main\"\nrev = \"{tree_rev}\"\n\n\
+         [luajit]\nrepo = \"https://example.invalid/luajit.git\"\nrev = \"{STUB_LUAJIT_REV}\"\n\n\
+         [luautf8]\nrepo = \"https://example.invalid/luautf8.git\"\nrev = \"{STUB_LUAUTF8_REV}\"\n"
+    )
+}
+
+fn seed_stub_upgrade_repo(
+    tmp_root: &Path,
+    remote_dir: &Path,
+    seed_dir: &Path,
+    scripts: &[&str],
+    lock_body: &str,
+) {
     let root_ws = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let remote_dir = tmp.path().join("remote.git");
-    let seed_dir = tmp.path().join("seed");
-    let repo_dir = tmp.path().join("repo");
-
-    let run_git = |cwd: &Path, args: &[&str]| -> String {
-        let out = Command::new("git")
-            .current_dir(cwd)
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-            ])
-            .args(args)
-            .output()
-            .unwrap_or_else(|e| panic!("git {args:?} failed: {e}"));
-        assert!(
-            out.status.success(),
-            "git {args:?} failed in {}:\nstdout={}\nstderr={}",
-            cwd.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-
-    let init_dummy_vendor = |dir: &Path, extra_file: Option<(&str, &str)>| -> String {
-        fs::create_dir_all(dir).expect("mkdir vendor");
-        run_git(dir, &["init", "-q", "-b", "main"]);
-        if let Some((name, body)) = extra_file {
-            fs::write(dir.join(name), body).expect("write vendor file");
-        } else {
-            fs::write(dir.join("README.txt"), "stub\n").expect("write vendor readme");
-        }
-        run_git(dir, &["add", "."]);
-        run_git(dir, &["commit", "-q", "-m", "init"]);
-        run_git(dir, &["rev-parse", "HEAD"])
-    };
-
-    run_git(
-        tmp.path(),
+    run_git_cmd(
+        tmp_root,
         &[
             "init",
             "--bare",
@@ -2401,21 +2355,16 @@ fn upgrade_and_launcher_scripts_auto_pull_detect_staleness_and_reuse_or_restart_
             remote_dir.to_str().unwrap(),
         ],
     );
-    fs::create_dir_all(seed_dir.join("scripts")).expect("mkdir seed scripts");
-    fs::create_dir_all(seed_dir.join("lua")).expect("mkdir seed lua");
-    fs::create_dir_all(seed_dir.join("overlays")).expect("mkdir seed overlays");
-    fs::create_dir_all(seed_dir.join("src/db")).expect("mkdir seed src/db");
-
-    fs::copy(
-        root_ws.join("scripts/upgrade.sh"),
-        seed_dir.join("scripts/upgrade.sh"),
-    )
-    .expect("copy upgrade.sh");
-    fs::copy(
-        root_ws.join("scripts/play-companion.sh"),
-        seed_dir.join("scripts/play-companion.sh"),
-    )
-    .expect("copy play-companion.sh");
+    for sub in ["scripts", "lua", "overlays", "src/db"] {
+        fs::create_dir_all(seed_dir.join(sub)).expect("mkdir seed subdir");
+    }
+    for script in scripts {
+        fs::copy(
+            root_ws.join("scripts").join(script),
+            seed_dir.join("scripts").join(script),
+        )
+        .expect("copy script");
+    }
     fs::write(
         seed_dir.join("Cargo.toml"),
         "[package]\nname = \"stub\"\nversion = \"0.1.0\"\n",
@@ -2430,51 +2379,19 @@ fn upgrade_and_launcher_scripts_auto_pull_detect_staleness_and_reuse_or_restart_
         .expect("write stub dump_gamedata.lua");
     fs::write(seed_dir.join("overlays/patch_1_0.toml"), "version = 1\n")
         .expect("write stub overlay");
-
-    let pob2_dir = repo_dir.join("vendor/PathOfBuilding-PoE2");
-    let tree_dir = repo_dir.join("vendor/poe2-skilltree-export");
-    let pob2_rev = init_dummy_vendor(&pob2_dir, None);
-    let tree_rev = init_dummy_vendor(&tree_dir, Some(("data.json", "{\"nodes\":{}}\n")));
-    let luajit_rev = "2460b3ff93a1c955de3d62cfc825de7d68dc272e";
-    let luautf8_rev = "1bb70d45208d4033dcc75efee968be70534dd3ab";
-
-    let lock_body = format!(
-        "[pob2]\nrepo = \"file://{}\"\nbranch = \"main\"\nrev = \"{}\"\n\n\
-         [skilltree]\nrepo = \"file://{}\"\nbranch = \"main\"\nrev = \"{}\"\n\n\
-         [luajit]\nrepo = \"https://example.invalid/luajit.git\"\nrev = \"{}\"\n\n\
-         [luautf8]\nrepo = \"https://example.invalid/luautf8.git\"\nrev = \"{}\"\n",
-        pob2_dir.display(),
-        pob2_rev,
-        tree_dir.display(),
-        tree_rev,
-        luajit_rev,
-        luautf8_rev
-    );
-    fs::write(seed_dir.join("vendor.lock"), &lock_body).expect("write vendor.lock");
-
-    run_git(&seed_dir, &["init", "-q", "-b", "main"]);
-    run_git(&seed_dir, &["add", "."]);
-    run_git(&seed_dir, &["commit", "-q", "-m", "seed"]);
-    run_git(
-        &seed_dir,
+    fs::write(seed_dir.join("vendor.lock"), lock_body).expect("write vendor.lock");
+    run_git_cmd(seed_dir, &["init", "-q", "-b", "main"]);
+    run_git_cmd(seed_dir, &["add", "."]);
+    run_git_cmd(seed_dir, &["commit", "-q", "-m", "seed"]);
+    run_git_cmd(
+        seed_dir,
         &["remote", "add", "origin", remote_dir.to_str().unwrap()],
     );
-    run_git(&seed_dir, &["push", "-q", "-u", "origin", "main"]);
+    run_git_cmd(seed_dir, &["push", "-q", "-u", "origin", "main"]);
+}
 
-    let repo_vendor_backup = tmp.path().join("vendor_backup");
-    fs::rename(repo_dir.join("vendor"), &repo_vendor_backup).expect("stash dummy vendor");
-    fs::remove_dir_all(&repo_dir).expect("remove empty repo_dir before clone");
-    run_git(
-        tmp.path(),
-        &[
-            "clone",
-            "-q",
-            remote_dir.to_str().unwrap(),
-            repo_dir.to_str().unwrap(),
-        ],
-    );
-    fs::rename(&repo_vendor_backup, repo_dir.join("vendor")).expect("restore dummy vendor");
-
+fn install_stub_runtime_and_poe2lab(repo_dir: &Path, ui_launch_marker: Option<&Path>) {
+    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(repo_dir.join(".runtime/bin")).expect("mkdir runtime bin");
     fs::create_dir_all(repo_dir.join(".runtime/lib")).expect("mkdir runtime lib");
     fs::write(
@@ -2490,13 +2407,16 @@ fn upgrade_and_launcher_scripts_auto_pull_detect_staleness_and_reuse_or_restart_
     fs::write(repo_dir.join(".runtime/lib/lua-utf8.so"), b"stub").expect("write stub luautf8");
     fs::write(
         repo_dir.join(".runtime/manifest.json"),
-        format!(
-            "{{\n  \"luajit_rev\": \"{luajit_rev}\",\n  \"luautf8_rev\": \"{luautf8_rev}\"\n}}\n"
-        ),
+        format!("{{\n  \"luajit_rev\": \"{STUB_LUAJIT_REV}\",\n  \"luautf8_rev\": \"{STUB_LUAUTF8_REV}\"\n}}\n"),
     )
     .expect("write runtime manifest");
 
-    let launch_marker = tmp.path().join("stub_ui_launch.txt");
+    let ui_case = ui_launch_marker.map_or_else(String::new, |m| {
+        format!(
+            "        ui) printf '%s\\n' \"$*\" > \"{}\"; exit 0 ;;\n",
+            m.display()
+        )
+    });
     let stub_bin = repo_dir.join("target/debug/poe2lab");
     fs::create_dir_all(stub_bin.parent().unwrap()).expect("mkdir target/debug");
     let stub_script = format!(
@@ -2514,11 +2434,10 @@ root = Path(sys.argv[1])
 lock = tomllib.loads((root / "vendor.lock").read_text(encoding="utf-8"))
 db_path = root / "data" / "poe2.db"
 db_path.parent.mkdir(parents=True, exist_ok=True)
-if db_path.exists():
-    db_path.unlink()
+db_path.unlink(missing_ok=True)
 conn = sqlite3.connect(db_path)
 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-entries = [
+conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", [
     ("schema_version", "2"),
     ("pob2_rev", lock["pob2"]["rev"]),
     ("skilltree_rev", lock["skilltree"]["rev"]),
@@ -2527,26 +2446,78 @@ entries = [
     ("overlay_sha256", hashlib.sha256((root / "overlays/patch_1_0.toml").read_bytes()).hexdigest()),
     ("data_json_sha256", hashlib.sha256((root / "vendor/poe2-skilltree-export/data.json").read_bytes()).hexdigest()),
     ("ingested_at", str(time.time_ns())),
-]
-conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", entries)
+])
 conn.commit()
 conn.close()
 PY
             echo '{{"ok":true}}'
             exit 0
             ;;
-        ui)
-            printf '%s\n' "$*" > "{}"
-            exit 0
-            ;;
-        *) shift ;;
+{ui_case}        *) shift ;;
     esac
 done
-"#,
-        launch_marker.display()
+"#
     );
     fs::write(&stub_bin, stub_script).expect("write stub poe2lab");
     fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).expect("chmod stub poe2lab");
+}
+
+#[test]
+fn upgrade_and_launcher_scripts_auto_pull_detect_staleness_and_reuse_or_restart_companion() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let remote_dir = tmp.path().join("remote.git");
+    let seed_dir = tmp.path().join("seed");
+    let repo_dir = tmp.path().join("repo");
+    let run_git = run_git_cmd;
+
+    let init_dummy_vendor = |dir: &Path, extra_file: Option<(&str, &str)>| -> String {
+        fs::create_dir_all(dir).expect("mkdir vendor");
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        let (name, body) = extra_file.unwrap_or(("README.txt", "stub\n"));
+        fs::write(dir.join(name), body).expect("write vendor file");
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "init"]);
+        run_git(dir, &["rev-parse", "HEAD"])
+    };
+
+    let pob2_dir = repo_dir.join("vendor/PathOfBuilding-PoE2");
+    let tree_dir = repo_dir.join("vendor/poe2-skilltree-export");
+    let pob2_rev = init_dummy_vendor(&pob2_dir, None);
+    let tree_rev = init_dummy_vendor(&tree_dir, Some(("data.json", "{\"nodes\":{}}\n")));
+    let lock_body = render_stub_vendor_lock(
+        &format!("file://{}", pob2_dir.display()),
+        &pob2_rev,
+        &format!("file://{}", tree_dir.display()),
+        &tree_rev,
+    );
+    seed_stub_upgrade_repo(
+        tmp.path(),
+        &remote_dir,
+        &seed_dir,
+        &["upgrade.sh", "play-companion.sh"],
+        &lock_body,
+    );
+
+    let repo_vendor_backup = tmp.path().join("vendor_backup");
+    fs::rename(repo_dir.join("vendor"), &repo_vendor_backup).expect("stash dummy vendor");
+    fs::remove_dir_all(&repo_dir).expect("remove empty repo_dir before clone");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            remote_dir.to_str().unwrap(),
+            repo_dir.to_str().unwrap(),
+        ],
+    );
+    fs::rename(&repo_vendor_backup, repo_dir.join("vendor")).expect("restore dummy vendor");
+
+    let launch_marker = tmp.path().join("stub_ui_launch.txt");
+    install_stub_runtime_and_poe2lab(&repo_dir, Some(&launch_marker));
 
     let status_file = tmp.path().join("upgrade-status.env");
     let parse_status = |path: &Path| -> BTreeMap<String, String> {
@@ -2735,37 +2706,13 @@ done
 
 #[test]
 fn upgrade_script_reconciles_ui_applied_vendor_lock_without_blocking_repo_pulls() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().expect("create tempdir");
-    let root_ws = Path::new(env!("CARGO_MANIFEST_DIR"));
     let remote_dir = tmp.path().join("remote.git");
     let seed_dir = tmp.path().join("seed");
     let repo_dir = tmp.path().join("repo");
     let pob2_origin = tmp.path().join("pob2-origin");
     let tree_origin = tmp.path().join("tree-origin");
-
-    let run_git = |cwd: &Path, args: &[&str]| -> String {
-        let out = Command::new("git")
-            .current_dir(cwd)
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-            ])
-            .args(args)
-            .output()
-            .unwrap_or_else(|e| panic!("git {args:?} failed: {e}"));
-        assert!(
-            out.status.success(),
-            "git {args:?} failed in {}:\nstdout={}\nstderr={}",
-            cwd.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
+    let run_git = run_git_cmd;
 
     let commit_file = |dir: &Path, file: &str, body: &str, msg: &str| -> String {
         fs::write(dir.join(file), body).expect("write commit file");
@@ -2789,66 +2736,18 @@ fn upgrade_script_reconciles_ui_applied_vendor_lock_without_blocking_repo_pulls(
     run_git(&tree_origin, &["init", "-q", "-b", "main"]);
     let tree_rev = commit_file(&tree_origin, "data.json", "{\"nodes\":{}}\n", "tree r1");
 
-    let luajit_rev = "2460b3ff93a1c955de3d62cfc825de7d68dc272e";
-    let luautf8_rev = "1bb70d45208d4033dcc75efee968be70534dd3ab";
+    let tree_url = format!("file://{}", tree_origin.display());
     let render_lock = |pob2_repo: &str, pob2_rev: &str| -> String {
-        format!(
-            "[pob2]\nrepo = \"{pob2_repo}\"\nbranch = \"main\"\nrev = \"{pob2_rev}\"\n\n\
-             [skilltree]\nrepo = \"file://{}\"\nbranch = \"main\"\nrev = \"{tree_rev}\"\n\n\
-             [luajit]\nrepo = \"https://example.invalid/luajit.git\"\nrev = \"{luajit_rev}\"\n\n\
-             [luautf8]\nrepo = \"https://example.invalid/luautf8.git\"\nrev = \"{luautf8_rev}\"\n",
-            tree_origin.display(),
-        )
+        render_stub_vendor_lock(pob2_repo, pob2_rev, &tree_url, &tree_rev)
     };
     let pob2_url = format!("file://{}", pob2_origin.display());
-
-    run_git(
+    seed_stub_upgrade_repo(
         tmp.path(),
-        &[
-            "init",
-            "--bare",
-            "-q",
-            "-b",
-            "main",
-            remote_dir.to_str().unwrap(),
-        ],
-    );
-    fs::create_dir_all(seed_dir.join("scripts")).expect("mkdir seed scripts");
-    fs::create_dir_all(seed_dir.join("lua")).expect("mkdir seed lua");
-    fs::create_dir_all(seed_dir.join("overlays")).expect("mkdir seed overlays");
-    fs::create_dir_all(seed_dir.join("src/db")).expect("mkdir seed src/db");
-    for script in ["upgrade.sh", "sync-upstream.sh"] {
-        fs::copy(
-            root_ws.join("scripts").join(script),
-            seed_dir.join("scripts").join(script),
-        )
-        .expect("copy script");
-    }
-    fs::write(
-        seed_dir.join("Cargo.toml"),
-        "[package]\nname = \"stub\"\nversion = \"0.1.0\"\n",
-    )
-    .expect("write stub Cargo.toml");
-    fs::write(
-        seed_dir.join("src/db/schema.rs"),
-        "pub const SCHEMA_VERSION: &str = \"2\";\n",
-    )
-    .expect("write stub schema.rs");
-    fs::write(seed_dir.join("lua/dump_gamedata.lua"), "return { v = 1 }\n")
-        .expect("write stub dump_gamedata.lua");
-    fs::write(seed_dir.join("overlays/patch_1_0.toml"), "version = 1\n")
-        .expect("write stub overlay");
-    fs::write(seed_dir.join("vendor.lock"), render_lock(&pob2_url, &rev1))
-        .expect("write seed vendor.lock");
-
-    run_git(&seed_dir, &["init", "-q", "-b", "main"]);
-    run_git(&seed_dir, &["add", "."]);
-    run_git(&seed_dir, &["commit", "-q", "-m", "seed"]);
-    run_git(
+        &remote_dir,
         &seed_dir,
-        &["remote", "add", "origin", remote_dir.to_str().unwrap()],
+        &["upgrade.sh", "sync-upstream.sh"],
+        &render_lock(&pob2_url, &rev1),
     );
-    run_git(&seed_dir, &["push", "-q", "-u", "origin", "main"]);
 
     run_git(
         tmp.path(),
@@ -2883,70 +2782,7 @@ fn upgrade_script_reconciles_ui_applied_vendor_lock_without_blocking_repo_pulls(
     );
     run_git(&tree_dir, &["checkout", "-q", "--detach", &tree_rev]);
 
-    fs::create_dir_all(repo_dir.join(".runtime/bin")).expect("mkdir runtime bin");
-    fs::create_dir_all(repo_dir.join(".runtime/lib")).expect("mkdir runtime lib");
-    fs::write(
-        repo_dir.join(".runtime/bin/luajit"),
-        "#!/usr/bin/env bash\nexit 0\n",
-    )
-    .expect("write stub luajit");
-    fs::set_permissions(
-        repo_dir.join(".runtime/bin/luajit"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .expect("chmod stub luajit");
-    fs::write(repo_dir.join(".runtime/lib/lua-utf8.so"), b"stub").expect("write stub luautf8");
-    fs::write(
-        repo_dir.join(".runtime/manifest.json"),
-        format!(
-            "{{\n  \"luajit_rev\": \"{luajit_rev}\",\n  \"luautf8_rev\": \"{luautf8_rev}\"\n}}\n"
-        ),
-    )
-    .expect("write runtime manifest");
-
-    let stub_bin = repo_dir.join("target/debug/poe2lab");
-    fs::create_dir_all(stub_bin.parent().unwrap()).expect("mkdir target/debug");
-    let stub_script = r#"#!/usr/bin/env bash
-set -euo pipefail
-root=""
-while (($#)); do
-    case "$1" in
-        --root) root="$2"; shift 2 ;;
-        ingest)
-            python3 - "$root" <<'PY'
-import hashlib, sqlite3, sys, time, tomllib
-from pathlib import Path
-root = Path(sys.argv[1])
-lock = tomllib.loads((root / "vendor.lock").read_text(encoding="utf-8"))
-db_path = root / "data" / "poe2.db"
-db_path.parent.mkdir(parents=True, exist_ok=True)
-if db_path.exists():
-    db_path.unlink()
-conn = sqlite3.connect(db_path)
-conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-entries = [
-    ("schema_version", "2"),
-    ("pob2_rev", lock["pob2"]["rev"]),
-    ("skilltree_rev", lock["skilltree"]["rev"]),
-    ("luajit_rev", lock["luajit"]["rev"]),
-    ("luautf8_rev", lock["luautf8"]["rev"]),
-    ("overlay_sha256", hashlib.sha256((root / "overlays/patch_1_0.toml").read_bytes()).hexdigest()),
-    ("data_json_sha256", hashlib.sha256((root / "vendor/poe2-skilltree-export/data.json").read_bytes()).hexdigest()),
-    ("ingested_at", str(time.time_ns())),
-]
-conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", entries)
-conn.commit()
-conn.close()
-PY
-            echo '{"ok":true}'
-            exit 0
-            ;;
-        *) shift ;;
-    esac
-done
-"#;
-    fs::write(&stub_bin, stub_script).expect("write stub poe2lab");
-    fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).expect("chmod stub poe2lab");
+    install_stub_runtime_and_poe2lab(&repo_dir, None);
 
     let status_file = tmp.path().join("upgrade-status.env");
     let run_upgrade = || -> (std::process::Output, BTreeMap<String, String>) {
@@ -2972,8 +2808,8 @@ done
     let make_pins = |pob2_rev: &str| poe2lab::eval::UpstreamPins {
         pob2_rev: pob2_rev.to_string(),
         skilltree_rev: tree_rev.clone(),
-        luajit_rev: luajit_rev.to_string(),
-        luautf8_rev: luautf8_rev.to_string(),
+        luajit_rev: STUB_LUAJIT_REV.to_string(),
+        luautf8_rev: STUB_LUAUTF8_REV.to_string(),
     };
     let marker_path = repo_dir.join(".git/poe2-verify/upstream-applied-lock.json");
 
@@ -3280,22 +3116,8 @@ fn ui_e2e_quest_tracker_filter_export_and_death_screenshot_routes() {
     )
     .expect("create shadow-s4");
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let state = Arc::new(
-        AppState::initialize(
-            paths.clone(),
-            Duration::from_secs(90),
-            Duration::from_secs(60),
-        )
-        .expect("AppState"),
-    );
-    let handle = rt
-        .block_on(spawn_ui_server(Arc::clone(&state), 0))
-        .expect("spawn_ui_server");
-    let addr = handle.addr;
+    let srv = TestUiServer::start_with_timeouts(paths.clone(), 90, 60);
+    let addr = srv.addr;
 
     let ov_before = http_request(
         addr,
@@ -3375,16 +3197,9 @@ fn ui_e2e_quest_tracker_filter_export_and_death_screenshot_routes() {
             .is_some_and(|s| s.contains("Show"))
     );
 
-    let mut minimal_png = Vec::new();
-    minimal_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    minimal_png.extend_from_slice(&[
-        0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77,
-        0x53, 0xDE,
-    ]);
-    minimal_png.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
     let shots_dir = death_screenshots_dir(&paths, "shadow-s4").expect("shots dir");
     fs::create_dir_all(&shots_dir).expect("mkdir shots dir");
-    fs::write(shots_dir.join("death-s4-01.png"), &minimal_png).expect("write test png");
+    fs::write(shots_dir.join("death-s4-01.png"), common::MINIMAL_PNG).expect("write test png");
 
     let img_resp = http_request(
         addr,
@@ -3397,7 +3212,7 @@ fn ui_e2e_quest_tracker_filter_export_and_death_screenshot_routes() {
         img_resp.headers.get("content-type").map(String::as_str),
         Some("image/png")
     );
-    assert_eq!(img_resp.body, minimal_png);
+    assert_eq!(img_resp.body, common::MINIMAL_PNG);
 
     let traversal_resp = http_request(
         addr,
@@ -3412,16 +3227,12 @@ fn ui_e2e_quest_tracker_filter_export_and_death_screenshot_routes() {
         traversal_resp.text()
     );
 
-    rt.block_on(handle.shutdown()).expect("shutdown ui server");
+    srv.shutdown();
 }
 
 #[test]
 fn live_character_state_engine_and_companion_scan_gear_e2e() {
     let (_tempdir, paths) = create_temp_workspace();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
 
     let spec_fixture = fixture_path("regress/shadow_infiltrator_endgame.toml");
     let created = create_character(
@@ -3448,18 +3259,8 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     fs::write(char_dir.join("spec.act1.toml"), "[character]\nlevel = 16\n")
         .expect("write spec.act1.toml");
 
-    let state = Arc::new(
-        AppState::initialize(
-            paths.clone(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-        )
-        .expect("initialize UI AppState"),
-    );
-    let handle = rt
-        .block_on(spawn_ui_server(Arc::clone(&state), 0))
-        .expect("spawn server");
-    let addr = handle.addr;
+    let srv = TestUiServer::start(paths.clone());
+    let addr = srv.addr;
 
     let ring_raw_1 = "Item Class: Rings\nRarity: Magic\nSapphire Ring\n--------\nRequirements:\nLevel: 8\n--------\n+22% to Cold Resistance (implicit)\n--------\n+18 to maximum Life\n";
     let ring_raw_2 = "Item Class: Rings\nRarity: Magic\nRuby Ring\n--------\nRequirements:\nLevel: 8\n--------\n+22% to Fire Resistance (implicit)\n--------\n+16 to maximum Life\n";
@@ -3551,7 +3352,7 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     );
 
     let planned_ov =
-        compute_overview_sync(&state, "live-e2e", Some("act1")).expect("planned overview");
+        compute_overview_sync(&srv.state, "live-e2e", Some("act1")).expect("planned overview");
     let first_step = planned_ov
         .tree_progression
         .steps
@@ -3687,7 +3488,7 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     assert_eq!(death_json["entry"]["baseline_source"], "live");
     assert_eq!(death_json["entry"]["baseline_level"], 9);
 
-    let mut sse_rx = state.companion.subscribe_events();
+    let mut sse_rx = srv.state.companion.subscribe_events();
     let comp_mode = http_request(
         addr,
         "POST",
@@ -3698,7 +3499,7 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     assert_eq!(comp_mode.json()["clipboard_mode"], "equip");
 
     handle_clipboard_event(
-        &state,
+        &srv.state,
         CompanionClipboardEvent::Payload {
             source_app: Some("PathOfExileSteam".to_string()),
             payload: ClipboardPayload::Poe2Item(ring_raw_2.to_string()),
@@ -3716,7 +3517,7 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     );
 
     handle_client_log_event(
-        &state,
+        &srv.state,
         ClientLogEvent::LevelUp {
             timestamp: "2026/12/19 15:00:00".to_string(),
             character_name: "ShadowRunner".to_string(),
@@ -3732,7 +3533,7 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     assert_eq!(updated_live.character.ascendancy, "Shadow2");
 
     poe2lab::ui::catch_up_character_from_recent_state(
-        &state,
+        &srv.state,
         &poe2lab::copilot::ClientLogRecentState {
             events: vec![
                 ClientLogEvent::ZoneEntered {
@@ -3764,7 +3565,7 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         "live mutations must never modify spec.toml"
     );
 
-    rt.block_on(handle.shutdown()).expect("shutdown server");
+    srv.shutdown();
 }
 
 #[test]
@@ -3792,24 +3593,10 @@ fn ui_e2e_smart_clipboard_intelligence_routes_and_companion_sse() {
     fs::copy(clip_dir.join("spec.toml"), clip_dir.join("live.toml"))
         .expect("seed live.toml with the endgame build");
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let state = Arc::new(
-        AppState::initialize(
-            paths.clone(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-        )
-        .expect("initialize UI AppState"),
-    );
-    let handle = rt
-        .block_on(spawn_ui_server(Arc::clone(&state), 0))
-        .expect("spawn UI server");
-    let addr = handle.addr;
+    let srv = TestUiServer::start(paths.clone());
+    let (state, addr) = (Arc::clone(&srv.state), srv.addr);
 
-    let mut sse_rx = state.companion.subscribe_events();
+    let mut sse_rx = srv.state.companion.subscribe_events();
 
     let waystone_raw = "\
 Item Class: Waystones
@@ -3833,14 +3620,14 @@ Breach Precursor Tablet
 ";
 
     handle_clipboard_event(
-        &state,
+        &srv.state,
         CompanionClipboardEvent::Payload {
             source_app: Some("PathOfExileSteam".to_string()),
             payload: ClipboardPayload::Waystone(waystone_raw.to_string()),
         },
     );
     handle_clipboard_event(
-        &state,
+        &srv.state,
         CompanionClipboardEvent::Payload {
             source_app: Some("PathOfExileSteam".to_string()),
             payload: ClipboardPayload::PrecursorTablet(tablet_raw.to_string()),
@@ -3982,7 +3769,7 @@ Breach Precursor Tablet
         String::from_utf8_lossy(&node_check.stderr)
     );
 
-    rt.block_on(handle.shutdown()).expect("shutdown server");
+    srv.shutdown();
 }
 
 #[test]

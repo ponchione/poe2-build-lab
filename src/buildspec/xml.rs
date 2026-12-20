@@ -15,7 +15,7 @@ use super::xml_attrs::{
     ParsedConfigSetXml, ParsedItemSetXml, ParsedItemXml, ParsedSkillSetXml, ParsedSlotXml,
     ParsedSpecXml, apply_attribute_override_attrs, apply_build_attrs, apply_config_input_attrs,
     apply_rune_slot_attrs, apply_socket_attrs, apply_variant_override_attrs, apply_weapon_set_tag,
-    attr_non_empty_string, attr_u32, attr_usize, parse_custom_mod_attrs, parse_item_attrs,
+    attr_non_empty_string, attr_parse, parse_custom_mod_attrs, parse_item_attrs,
     parse_item_set_attrs, parse_items_header_attrs, parse_slot_attrs, parse_spec_attrs,
 };
 use super::xml_fmt::{
@@ -31,6 +31,65 @@ use super::xml_skills::{
 
 const TARGET_VERSION: &str = "0_1";
 const TREE_VERSION: &str = "1_0";
+
+struct XmlOut(Writer<Cursor<Vec<u8>>>);
+
+impl XmlOut {
+    fn new() -> Self {
+        Self(Writer::new_with_indent(
+            Cursor::new(Vec::with_capacity(16 * 1024)),
+            b'\t',
+            1,
+        ))
+    }
+
+    fn write(&mut self, ev: Event<'_>) -> Result<(), BuildSpecError> {
+        self.0
+            .write_event(ev)
+            .map_err(|e| BuildSpecError::XmlWrite(e.to_string()))
+    }
+
+    fn start(&mut self, el: BytesStart<'_>) -> Result<(), BuildSpecError> {
+        self.write(Event::Start(el))
+    }
+
+    fn empty(&mut self, el: BytesStart<'_>) -> Result<(), BuildSpecError> {
+        self.write(Event::Empty(el))
+    }
+
+    fn start_kv(&mut self, tag: &str, attrs: &[(&str, &str)]) -> Result<(), BuildSpecError> {
+        let mut el = BytesStart::new(tag);
+        for &(k, v) in attrs {
+            el.push_attribute((k, v));
+        }
+        self.start(el)
+    }
+
+    fn empty_kv(&mut self, tag: &str, attrs: &[(&str, &str)]) -> Result<(), BuildSpecError> {
+        let mut el = BytesStart::new(tag);
+        for &(k, v) in attrs {
+            el.push_attribute((k, v));
+        }
+        self.empty(el)
+    }
+
+    fn end(&mut self, tag: &str) -> Result<(), BuildSpecError> {
+        self.write(Event::End(BytesEnd::new(tag)))
+    }
+
+    fn text(&mut self, s: &str) -> Result<(), BuildSpecError> {
+        self.write(Event::Text(BytesText::new(s)))
+    }
+
+    fn finish(self) -> Result<String, BuildSpecError> {
+        let mut xml = String::from_utf8(self.0.into_inner().into_inner())
+            .map_err(|e| BuildSpecError::XmlWrite(format!("UTF-8 encoding error: {e}")))?;
+        if !xml.ends_with('\n') {
+            xml.push('\n');
+        }
+        Ok(xml)
+    }
+}
 
 /// Optional controls for XML rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,16 +235,12 @@ pub fn buildspec_to_xml_with_options(
     }
 
     let merged_config = build_effective_config(spec, milestone, options.apply_uptime_claims)?;
-    let mut writer = Writer::new_with_indent(Cursor::new(Vec::with_capacity(16 * 1024)), b'\t', 1);
+    let mut out = XmlOut::new();
     let mut ib = IntBuf::new();
     let mut text_buf = String::with_capacity(512);
 
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))
-        .map_err(xml_write_err)?;
-    writer
-        .write_event(Event::Start(BytesStart::new("PathOfBuilding2")))
-        .map_err(xml_write_err)?;
+    out.write(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
+    out.start_kv("PathOfBuilding2", &[])?;
 
     {
         let ascend_name = ascend_info.map_or("None", |a| a.display_name);
@@ -204,49 +259,23 @@ pub fn buildspec_to_xml_with_options(
         let has_children = spec.spectres.iter().any(|s| !s.is_empty())
             || spec.beast_companions.iter().any(|s| !s.is_empty());
         if !has_children {
-            writer
-                .write_event(Event::Empty(build_el))
-                .map_err(xml_write_err)?;
+            out.empty(build_el)?;
         } else {
-            writer
-                .write_event(Event::Start(build_el))
-                .map_err(xml_write_err)?;
-            for id in spec
-                .spectres
-                .iter()
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                let mut el = BytesStart::new("Spectre");
-                el.push_attribute(("id", id));
-                writer
-                    .write_event(Event::Empty(el))
-                    .map_err(xml_write_err)?;
+            out.start(build_el)?;
+            for (tag, list) in [
+                ("Spectre", &spec.spectres),
+                ("BeastCompanion", &spec.beast_companions),
+            ] {
+                for id in list.iter().map(String::as_str).filter(|s| !s.is_empty()) {
+                    out.empty_kv(tag, &[("id", id)])?;
+                }
             }
-            for id in spec
-                .beast_companions
-                .iter()
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                let mut el = BytesStart::new("BeastCompanion");
-                el.push_attribute(("id", id));
-                writer
-                    .write_event(Event::Empty(el))
-                    .map_err(xml_write_err)?;
-            }
-            writer
-                .write_event(Event::End(BytesEnd::new("Build")))
-                .map_err(xml_write_err)?;
+            out.end("Build")?;
         }
     }
 
     {
-        let mut tree_el = BytesStart::new("Tree");
-        tree_el.push_attribute(("activeSpec", "1"));
-        writer
-            .write_event(Event::Start(tree_el))
-            .map_err(xml_write_err)?;
+        out.start_kv("Tree", &[("activeSpec", "1")])?;
 
         let ascend_internal = ascend_info.map_or("", |a| a.internal_id);
         let nodes_csv = join_u32_slice(&all_nodes);
@@ -264,9 +293,7 @@ pub fn buildspec_to_xml_with_options(
         spec_el.push_attribute(("secondaryAscendClassId", "0"));
         spec_el.push_attribute(("nodes", nodes_csv.as_str()));
         spec_el.push_attribute(("masteryEffects", mastery_csv.as_str()));
-        writer
-            .write_event(Event::Start(spec_el))
-            .map_err(xml_write_err)?;
+        out.start(spec_el)?;
 
         for (tag, set_nodes) in [
             ("WeaponSet1", ws1.as_slice()),
@@ -275,104 +302,68 @@ pub fn buildspec_to_xml_with_options(
         ] {
             if !set_nodes.is_empty() {
                 let csv = join_u32_slice(set_nodes);
-                let mut ws_el = BytesStart::new(tag);
-                ws_el.push_attribute(("nodes", csv.as_str()));
-                writer
-                    .write_event(Event::Empty(ws_el))
-                    .map_err(xml_write_err)?;
+                out.empty_kv(tag, &[("nodes", csv.as_str())])?;
             }
         }
 
         if resolved_jewels.is_empty() {
-            writer
-                .write_event(Event::Empty(BytesStart::new("Sockets")))
-                .map_err(xml_write_err)?;
+            out.empty_kv("Sockets", &[])?;
         } else {
-            writer
-                .write_event(Event::Start(BytesStart::new("Sockets")))
-                .map_err(xml_write_err)?;
+            out.start_kv("Sockets", &[])?;
             for &(node_id, item_id) in &resolved_jewels {
                 let mut sock_el = BytesStart::new("Socket");
                 sock_el.push_attribute(("nodeId", ib.fmt_u32(node_id)));
                 sock_el.push_attribute(("itemId", ib.fmt_u32(item_id)));
-                writer
-                    .write_event(Event::Empty(sock_el))
-                    .map_err(xml_write_err)?;
+                out.empty(sock_el)?;
             }
-            writer
-                .write_event(Event::End(BytesEnd::new("Sockets")))
-                .map_err(xml_write_err)?;
+            out.end("Sockets")?;
         }
 
-        writer
-            .write_event(Event::Start(BytesStart::new("Overrides")))
-            .map_err(xml_write_err)?;
+        out.start_kv("Overrides", &[])?;
         for (&node_id, &effect_id) in &spec.tree.variants {
             let mut var_el = BytesStart::new("VariantOverride");
             var_el.push_attribute(("nodeId", ib.fmt_u32(node_id)));
             var_el.push_attribute(("effectId", ib.fmt_u32(effect_id)));
-            writer
-                .write_event(Event::Empty(var_el))
-                .map_err(xml_write_err)?;
+            out.empty(var_el)?;
         }
         {
             let str_csv = join_u32_slice(&str_nodes);
             let dex_csv = join_u32_slice(&dex_nodes);
             let int_csv = join_u32_slice(&int_nodes);
-            let mut attr_el = BytesStart::new("AttributeOverride");
-            attr_el.push_attribute(("strNodes", str_csv.as_str()));
-            attr_el.push_attribute(("dexNodes", dex_csv.as_str()));
-            attr_el.push_attribute(("intNodes", int_csv.as_str()));
+            let attrs = [
+                ("strNodes", str_csv.as_str()),
+                ("dexNodes", dex_csv.as_str()),
+                ("intNodes", int_csv.as_str()),
+            ];
             if spec.tree.attributes.other.is_empty() {
-                writer
-                    .write_event(Event::Empty(attr_el))
-                    .map_err(xml_write_err)?;
+                out.empty_kv("AttributeOverride", &attrs)?;
             } else {
-                writer
-                    .write_event(Event::Start(attr_el))
-                    .map_err(xml_write_err)?;
+                out.start_kv("AttributeOverride", &attrs)?;
                 for (&nid, dn) in &spec.tree.attributes.other {
-                    let mut o_el = BytesStart::new("other");
-                    o_el.push_attribute(("id", ib.fmt_u32(nid)));
-                    o_el.push_attribute(("dn", dn.as_str()));
-                    writer
-                        .write_event(Event::Empty(o_el))
-                        .map_err(xml_write_err)?;
+                    out.empty_kv("other", &[("id", ib.fmt_u32(nid)), ("dn", dn.as_str())])?;
                 }
-                writer
-                    .write_event(Event::End(BytesEnd::new("AttributeOverride")))
-                    .map_err(xml_write_err)?;
+                out.end("AttributeOverride")?;
             }
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("Overrides")))
-            .map_err(xml_write_err)?;
-        writer
-            .write_event(Event::End(BytesEnd::new("Spec")))
-            .map_err(xml_write_err)?;
-        writer
-            .write_event(Event::End(BytesEnd::new("Tree")))
-            .map_err(xml_write_err)?;
+        out.end("Overrides")?;
+        out.end("Spec")?;
+        out.end("Tree")?;
     }
 
     {
-        let mut skills_el = BytesStart::new("Skills");
-        skills_el.push_attribute(("activeSkillSet", "1"));
-        skills_el.push_attribute(("defaultGemLevel", "normalMaximum"));
-        skills_el.push_attribute(("defaultGemQuality", "0"));
-        skills_el.push_attribute(("sortGemsByDPS", "true"));
-        skills_el.push_attribute(("showSupportGemTypes", "ALL"));
-        skills_el.push_attribute(("sortGemsByDPSField", "CombinedDPS"));
-        skills_el.push_attribute(("showLegacyGems", "false"));
-        writer
-            .write_event(Event::Start(skills_el))
-            .map_err(xml_write_err)?;
-
-        let mut skill_set_el = BytesStart::new("SkillSet");
-        skill_set_el.push_attribute(("id", "1"));
-        writer
-            .write_event(Event::Start(skill_set_el))
-            .map_err(xml_write_err)?;
+        out.start_kv(
+            "Skills",
+            &[
+                ("activeSkillSet", "1"),
+                ("defaultGemLevel", "normalMaximum"),
+                ("defaultGemQuality", "0"),
+                ("sortGemsByDPS", "true"),
+                ("showSupportGemTypes", "ALL"),
+                ("sortGemsByDPSField", "CombinedDPS"),
+                ("showLegacyGems", "false"),
+            ],
+        )?;
+        out.start_kv("SkillSet", &[("id", "1")])?;
 
         for group in &spec.skills {
             let (set1, set2, set3) = if group.sets.is_empty() {
@@ -393,52 +384,43 @@ pub fn buildspec_to_xml_with_options(
             skill_el.push_attribute(("includeInFullDPS", bool_str(group.full_dps)));
             skill_el.push_attribute(("mainActiveSkill", ib.fmt_u32(main_active)));
             skill_el.push_attribute(("mainActiveSkillCalcs", ib.fmt_u32(main_active)));
-            if let Some(label) = group.label.as_deref() {
-                skill_el.push_attribute(("label", label));
-            }
-            if let Some(slot) = group.slot.as_deref() {
-                skill_el.push_attribute(("slot", slot));
-            }
-            if let Some(source) = group.source.as_deref() {
-                skill_el.push_attribute(("source", source));
+            for (k, v) in [
+                ("label", group.label.as_deref()),
+                ("slot", group.slot.as_deref()),
+                ("source", group.source.as_deref()),
+            ] {
+                if let Some(val) = v {
+                    skill_el.push_attribute((k, val));
+                }
             }
             if let Some(gc) = group.group_count {
                 skill_el.push_attribute(("groupCount", ib.fmt_u32(gc)));
             }
 
             if group.gems.is_empty() {
-                writer
-                    .write_event(Event::Empty(skill_el))
-                    .map_err(xml_write_err)?;
+                out.empty(skill_el)?;
             } else {
-                writer
-                    .write_event(Event::Start(skill_el))
-                    .map_err(xml_write_err)?;
+                out.start(skill_el)?;
                 for gem in &group.gems {
-                    write_gem_xml(&mut writer, gem, &mut ib)?;
+                    write_gem_xml(&mut out, gem, &mut ib)?;
                 }
-                writer
-                    .write_event(Event::End(BytesEnd::new("Skill")))
-                    .map_err(xml_write_err)?;
+                out.end("Skill")?;
             }
         }
 
-        writer
-            .write_event(Event::End(BytesEnd::new("SkillSet")))
-            .map_err(xml_write_err)?;
-        writer
-            .write_event(Event::End(BytesEnd::new("Skills")))
-            .map_err(xml_write_err)?;
+        out.end("SkillSet")?;
+        out.end("Skills")?;
     }
 
     {
-        let mut items_el = BytesStart::new("Items");
-        items_el.push_attribute(("activeItemSet", "1"));
-        items_el.push_attribute(("weaponSet", ib.fmt_u8(spec.character.weapon_set)));
-        items_el.push_attribute(("showStatDifferences", "true"));
-        writer
-            .write_event(Event::Start(items_el))
-            .map_err(xml_write_err)?;
+        out.start_kv(
+            "Items",
+            &[
+                ("activeItemSet", "1"),
+                ("weaponSet", ib.fmt_u8(spec.character.weapon_set)),
+                ("showStatDifferences", "true"),
+            ],
+        )?;
 
         const ALT_ATTRS: [&str; 5] = [
             "variantAlt",
@@ -459,34 +441,26 @@ pub fn buildspec_to_xml_with_options(
                     item_el.push_attribute((ALT_ATTRS[alt_idx], ib.fmt_u32(alt_val)));
                 }
             }
-            writer
-                .write_event(Event::Start(item_el))
-                .map_err(xml_write_err)?;
-
+            out.start(item_el)?;
             normalize_item_raw_into(&item.raw, &mut text_buf, true);
-            writer
-                .write_event(Event::Text(BytesText::new(&text_buf)))
-                .map_err(xml_write_err)?;
+            out.text(&text_buf)?;
             for (&mod_id, range_str) in &item.mod_ranges {
-                let mut mr_el = BytesStart::new("ModRange");
-                mr_el.push_attribute(("id", ib.fmt_u32(mod_id)));
-                mr_el.push_attribute(("range", range_str.as_str()));
-                writer
-                    .write_event(Event::Empty(mr_el))
-                    .map_err(xml_write_err)?;
+                out.empty_kv(
+                    "ModRange",
+                    &[("id", ib.fmt_u32(mod_id)), ("range", range_str.as_str())],
+                )?;
             }
-            writer
-                .write_event(Event::End(BytesEnd::new("Item")))
-                .map_err(xml_write_err)?;
+            out.end("Item")?;
         }
 
-        let mut item_set_el = BytesStart::new("ItemSet");
-        item_set_el.push_attribute(("id", "1"));
-        item_set_el.push_attribute(("title", "Default"));
-        item_set_el.push_attribute(("weaponSet", ib.fmt_u8(spec.character.weapon_set)));
-        writer
-            .write_event(Event::Start(item_set_el))
-            .map_err(xml_write_err)?;
+        out.start_kv(
+            "ItemSet",
+            &[
+                ("id", "1"),
+                ("title", "Default"),
+                ("weaponSet", ib.fmt_u8(spec.character.weapon_set)),
+            ],
+        )?;
 
         for (idx, item) in spec.items.iter().enumerate() {
             if let Some(slot_name) = item.slot.as_deref().filter(|s| !s.is_empty()) {
@@ -499,42 +473,27 @@ pub fn buildspec_to_xml_with_options(
                 if let Some(note) = item.note.as_deref() {
                     slot_el.push_attribute(("note", note));
                 }
-                writer
-                    .write_event(Event::Empty(slot_el))
-                    .map_err(xml_write_err)?;
+                out.empty(slot_el)?;
             }
         }
 
         for (slot_name, rune_name) in &spec.runes {
-            let mut rune_el = BytesStart::new("RuneSlot");
-            rune_el.push_attribute(("slotName", slot_name.as_str()));
-            rune_el.push_attribute(("runeName", rune_name.as_str()));
-            writer
-                .write_event(Event::Empty(rune_el))
-                .map_err(xml_write_err)?;
+            out.empty_kv(
+                "RuneSlot",
+                &[
+                    ("slotName", slot_name.as_str()),
+                    ("runeName", rune_name.as_str()),
+                ],
+            )?;
         }
 
-        writer
-            .write_event(Event::End(BytesEnd::new("ItemSet")))
-            .map_err(xml_write_err)?;
-        writer
-            .write_event(Event::End(BytesEnd::new("Items")))
-            .map_err(xml_write_err)?;
+        out.end("ItemSet")?;
+        out.end("Items")?;
     }
 
     {
-        let mut cfg_el = BytesStart::new("Config");
-        cfg_el.push_attribute(("activeConfigSet", "1"));
-        writer
-            .write_event(Event::Start(cfg_el))
-            .map_err(xml_write_err)?;
-
-        let mut cfg_set_el = BytesStart::new("ConfigSet");
-        cfg_set_el.push_attribute(("id", "1"));
-        cfg_set_el.push_attribute(("title", "Default"));
-        writer
-            .write_event(Event::Start(cfg_set_el))
-            .map_err(xml_write_err)?;
+        out.start_kv("Config", &[("activeConfigSet", "1")])?;
+        out.start_kv("ConfigSet", &[("id", "1"), ("title", "Default")])?;
 
         for (name, value) in &merged_config {
             let mut inp_el = BytesStart::new("Input");
@@ -548,9 +507,7 @@ pub fn buildspec_to_xml_with_options(
                 }
                 EffectiveConfigVal::Str(s) => inp_el.push_attribute(("string", s)),
             }
-            writer
-                .write_event(Event::Empty(inp_el))
-                .map_err(xml_write_err)?;
+            out.empty(inp_el)?;
         }
 
         for block in &spec.custom_modifier_blocks {
@@ -563,46 +520,23 @@ pub fn buildspec_to_xml_with_options(
             } else {
                 block.title.as_str()
             };
-            let mut blk_el = BytesStart::new("CustomModifierBlock");
-            blk_el.push_attribute(("enabled", bool_str(block.enabled)));
-            blk_el.push_attribute(("title", title));
-            writer
-                .write_event(Event::Start(blk_el))
-                .map_err(xml_write_err)?;
-            writer
-                .write_event(Event::Text(BytesText::new(&text_buf)))
-                .map_err(xml_write_err)?;
-            writer
-                .write_event(Event::End(BytesEnd::new("CustomModifierBlock")))
-                .map_err(xml_write_err)?;
+            out.start_kv(
+                "CustomModifierBlock",
+                &[("enabled", bool_str(block.enabled)), ("title", title)],
+            )?;
+            out.text(&text_buf)?;
+            out.end("CustomModifierBlock")?;
         }
 
-        writer
-            .write_event(Event::End(BytesEnd::new("ConfigSet")))
-            .map_err(xml_write_err)?;
-        writer
-            .write_event(Event::End(BytesEnd::new("Config")))
-            .map_err(xml_write_err)?;
+        out.end("ConfigSet")?;
+        out.end("Config")?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("PathOfBuilding2")))
-        .map_err(xml_write_err)?;
-
-    let bytes = writer.into_inner().into_inner();
-    let mut xml = String::from_utf8(bytes)
-        .map_err(|e| BuildSpecError::XmlWrite(format!("UTF-8 encoding error: {e}")))?;
-    if !xml.ends_with('\n') {
-        xml.push('\n');
-    }
-    Ok(xml)
+    out.end("PathOfBuilding2")?;
+    out.finish()
 }
 
-fn write_gem_xml(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
-    gem: &GemSpec,
-    ib: &mut IntBuf,
-) -> Result<(), BuildSpecError> {
+fn write_gem_xml(out: &mut XmlOut, gem: &GemSpec, ib: &mut IntBuf) -> Result<(), BuildSpecError> {
     let mut gem_el = BytesStart::new("Gem");
     if !gem.id.trim().is_empty() {
         gem_el.push_attribute(("gemId", gem.id.as_str()));
@@ -632,41 +566,35 @@ fn write_gem_xml(
     if gem.corrupt_level != 0 {
         gem_el.push_attribute(("corruptLevel", ib.fmt_i32(gem.corrupt_level)));
     }
-    if let Some(part) = gem.skill_part {
-        gem_el.push_attribute(("skillPart", ib.fmt_u32(part)));
+    for (k, v) in [
+        ("skillPart", gem.skill_part),
+        ("skillPartCalcs", gem.skill_part_calcs),
+        ("skillStageCount", gem.skill_stage_count),
+        ("skillStageCountCalcs", gem.skill_stage_count_calcs),
+        ("skillMineCount", gem.skill_mine_count),
+        ("skillMineCountCalcs", gem.skill_mine_count_calcs),
+    ] {
+        if let Some(val) = v {
+            gem_el.push_attribute((k, ib.fmt_u32(val)));
+        }
     }
-    if let Some(part) = gem.skill_part_calcs {
-        gem_el.push_attribute(("skillPartCalcs", ib.fmt_u32(part)));
+    for (k, v) in [
+        ("skillMinion", gem.skill_minion.as_deref()),
+        ("skillMinionCalcs", gem.skill_minion_calcs.as_deref()),
+    ] {
+        if let Some(val) = v {
+            gem_el.push_attribute((k, val));
+        }
     }
-    if let Some(stage) = gem.skill_stage_count {
-        gem_el.push_attribute(("skillStageCount", ib.fmt_u32(stage)));
-    }
-    if let Some(stage) = gem.skill_stage_count_calcs {
-        gem_el.push_attribute(("skillStageCountCalcs", ib.fmt_u32(stage)));
-    }
-    if let Some(mine) = gem.skill_mine_count {
-        gem_el.push_attribute(("skillMineCount", ib.fmt_u32(mine)));
-    }
-    if let Some(mine) = gem.skill_mine_count_calcs {
-        gem_el.push_attribute(("skillMineCountCalcs", ib.fmt_u32(mine)));
-    }
-    if let Some(minion) = gem.skill_minion.as_deref() {
-        gem_el.push_attribute(("skillMinion", minion));
-    }
-    if let Some(minion) = gem.skill_minion_calcs.as_deref() {
-        gem_el.push_attribute(("skillMinionCalcs", minion));
-    }
-    if let Some(set_id) = gem.skill_minion_item_set {
-        gem_el.push_attribute(("skillMinionItemSet", ib.fmt_u32(set_id)));
-    }
-    if let Some(set_id) = gem.skill_minion_item_set_calcs {
-        gem_el.push_attribute(("skillMinionItemSetCalcs", ib.fmt_u32(set_id)));
-    }
-    if let Some(ms) = gem.skill_minion_skill {
-        gem_el.push_attribute(("skillMinionSkill", ib.fmt_u32(ms)));
-    }
-    if let Some(ms) = gem.skill_minion_skill_calcs {
-        gem_el.push_attribute(("skillMinionSkillCalcs", ib.fmt_u32(ms)));
+    for (k, v) in [
+        ("skillMinionItemSet", gem.skill_minion_item_set),
+        ("skillMinionItemSetCalcs", gem.skill_minion_item_set_calcs),
+        ("skillMinionSkill", gem.skill_minion_skill),
+        ("skillMinionSkillCalcs", gem.skill_minion_skill_calcs),
+    ] {
+        if let Some(val) = v {
+            gem_el.push_attribute((k, ib.fmt_u32(val)));
+        }
     }
     if let Some(note) = gem.note.as_deref() {
         gem_el.push_attribute(("note", note));
@@ -676,67 +604,41 @@ fn write_gem_xml(
         || !gem.stat_set_calcs.is_empty()
         || !gem.minion_skill_stat_set_lookup.is_empty()
         || !gem.minion_skill_stat_set_lookup_calcs.is_empty();
-
     if !has_children {
-        writer
-            .write_event(Event::Empty(gem_el))
-            .map_err(xml_write_err)?;
-        return Ok(());
+        return out.empty(gem_el);
     }
 
-    writer
-        .write_event(Event::Start(gem_el))
-        .map_err(xml_write_err)?;
-    for (ge, &idx) in &gem.stat_set {
-        let mut el = BytesStart::new("StatSetIndex");
-        el.push_attribute(("grantedEffect", ge.as_str()));
-        el.push_attribute(("index", ib.fmt_u32(idx)));
-        writer
-            .write_event(Event::Empty(el))
-            .map_err(xml_write_err)?;
+    out.start(gem_el)?;
+    for (tag, map) in [
+        ("StatSetIndex", &gem.stat_set),
+        ("StatSetCalcsIndex", &gem.stat_set_calcs),
+    ] {
+        for (ge, &idx) in map {
+            out.empty_kv(
+                tag,
+                &[("grantedEffect", ge.as_str()), ("index", ib.fmt_u32(idx))],
+            )?;
+        }
     }
-    for (ge, &idx) in &gem.stat_set_calcs {
-        let mut el = BytesStart::new("StatSetCalcsIndex");
-        el.push_attribute(("grantedEffect", ge.as_str()));
-        el.push_attribute(("index", ib.fmt_u32(idx)));
-        writer
-            .write_event(Event::Empty(el))
-            .map_err(xml_write_err)?;
+    for (tag, lookup) in [
+        ("MinionSkillIndexLookup", &gem.minion_skill_stat_set_lookup),
+        (
+            "MinionSkillIndexLookupCalcs",
+            &gem.minion_skill_stat_set_lookup_calcs,
+        ),
+    ] {
+        for (ge, map) in lookup {
+            out.start_kv(tag, &[("grantedEffect", ge.as_str())])?;
+            for (&skill_idx, &stat_idx) in map {
+                let mut map_el = BytesStart::new("MinionSkillIndexMap");
+                map_el.push_attribute(("skillIndex", ib.fmt_u32(skill_idx)));
+                map_el.push_attribute(("statSetIndex", ib.fmt_u32(stat_idx)));
+                out.empty(map_el)?;
+            }
+            out.end(tag)?;
+        }
     }
-    for (ge, map) in &gem.minion_skill_stat_set_lookup {
-        write_minion_lookup_xml(writer, "MinionSkillIndexLookup", ge, map, ib)?;
-    }
-    for (ge, map) in &gem.minion_skill_stat_set_lookup_calcs {
-        write_minion_lookup_xml(writer, "MinionSkillIndexLookupCalcs", ge, map, ib)?;
-    }
-    writer
-        .write_event(Event::End(BytesEnd::new("Gem")))
-        .map_err(xml_write_err)
-}
-
-fn write_minion_lookup_xml(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
-    tag: &str,
-    granted_effect: &str,
-    map: &BTreeMap<u32, u32>,
-    ib: &mut IntBuf,
-) -> Result<(), BuildSpecError> {
-    let mut el = BytesStart::new(tag);
-    el.push_attribute(("grantedEffect", granted_effect));
-    writer
-        .write_event(Event::Start(el))
-        .map_err(xml_write_err)?;
-    for (&skill_idx, &stat_idx) in map {
-        let mut map_el = BytesStart::new("MinionSkillIndexMap");
-        map_el.push_attribute(("skillIndex", ib.fmt_u32(skill_idx)));
-        map_el.push_attribute(("statSetIndex", ib.fmt_u32(stat_idx)));
-        writer
-            .write_event(Event::Empty(map_el))
-            .map_err(xml_write_err)?;
-    }
-    writer
-        .write_event(Event::End(BytesEnd::new(tag)))
-        .map_err(xml_write_err)
+    out.end("Gem")
 }
 
 #[derive(Clone, Copy)]
@@ -919,7 +821,7 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                             Section::Ignored
                         }
                         (Some(Section::Root), "Tree") => {
-                            if let Some(v) = attr_usize(e, &reader, "activeSpec")? {
+                            if let Some(v) = attr_parse::<usize>(e, &reader, "activeSpec")? {
                                 active_spec_idx = v;
                             }
                             Section::Tree
@@ -961,13 +863,13 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                             Section::Ignored
                         }
                         (Some(Section::Root), "Skills") => {
-                            if let Some(v) = attr_u32(e, &reader, "activeSkillSet")? {
+                            if let Some(v) = attr_parse::<u32>(e, &reader, "activeSkillSet")? {
                                 active_skill_set_id = v;
                             }
                             Section::Skills
                         }
                         (Some(Section::Skills), "SkillSet") => {
-                            let id = attr_u32(e, &reader, "id")?.unwrap_or(1);
+                            let id = attr_parse::<u32>(e, &reader, "id")?.unwrap_or(1);
                             cur_skill_set = Some(ParsedSkillSetXml {
                                 id,
                                 skills: Vec::new(),
@@ -1076,13 +978,13 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                             Section::Ignored
                         }
                         (Some(Section::Root), "Config") => {
-                            if let Some(v) = attr_u32(e, &reader, "activeConfigSet")? {
+                            if let Some(v) = attr_parse::<u32>(e, &reader, "activeConfigSet")? {
                                 active_config_set_id = v;
                             }
                             Section::Config
                         }
                         (Some(Section::Config), "ConfigSet") => {
-                            let id = attr_u32(e, &reader, "id")?.unwrap_or(1);
+                            let id = attr_parse::<u32>(e, &reader, "id")?.unwrap_or(1);
                             cur_config_set = Some(ParsedConfigSetXml {
                                 id,
                                 inputs: BTreeMap::new(),
@@ -1111,38 +1013,36 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
                     stack.push(next_section);
                     close_section = is_empty;
                 }
-                Ok(Event::Text(e)) => match stack.last().copied() {
-                    Some(Section::Item) => {
-                        let text = e.unescape().map_err(|err| {
-                            BuildSpecError::XmlParse(format!("failed to unescape item text: {err}"))
-                        })?;
-                        cur_item_text.push_str(&text);
-                    }
-                    Some(Section::CustomModifierBlock) => {
+                Ok(Event::Text(e)) => {
+                    let target = match stack.last().copied() {
+                        Some(Section::Item) => Some((&mut cur_item_text, "item")),
+                        Some(Section::CustomModifierBlock) => {
+                            Some((&mut cur_custom_mod_text, "custom modifier"))
+                        }
+                        _ => None,
+                    };
+                    if let Some((buf_out, kind)) = target {
                         let text = e.unescape().map_err(|err| {
                             BuildSpecError::XmlParse(format!(
-                                "failed to unescape custom modifier text: {err}"
+                                "failed to unescape {kind} text: {err}"
                             ))
                         })?;
-                        cur_custom_mod_text.push_str(&text);
+                        buf_out.push_str(&text);
                     }
-                    _ => {}
-                },
-                Ok(Event::CData(e)) => match stack.last().copied() {
-                    Some(Section::Item) => {
+                }
+                Ok(Event::CData(e)) => {
+                    let target = match stack.last().copied() {
+                        Some(Section::Item) => Some(&mut cur_item_text),
+                        Some(Section::CustomModifierBlock) => Some(&mut cur_custom_mod_text),
+                        _ => None,
+                    };
+                    if let Some(buf_out) = target {
                         let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
                             BuildSpecError::XmlParse(format!("invalid UTF-8 in CDATA: {err}"))
                         })?;
-                        cur_item_text.push_str(text);
+                        buf_out.push_str(text);
                     }
-                    Some(Section::CustomModifierBlock) => {
-                        let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
-                            BuildSpecError::XmlParse(format!("invalid UTF-8 in CDATA: {err}"))
-                        })?;
-                        cur_custom_mod_text.push_str(text);
-                    }
-                    _ => {}
-                },
+                }
                 Ok(Event::End(_)) => {
                     close_section = true;
                 }
@@ -1307,30 +1207,18 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
     });
     let ws0 = sorted_dedup_owned_u32(active_spec.all_nodes);
 
-    let raw_skills: Vec<SkillGroup> =
-        if let Some(pos) = skill_sets.iter().position(|s| s.id == active_skill_set_id) {
-            skill_sets.swap_remove(pos).skills
-        } else if !skill_sets.is_empty() {
-            skill_sets.swap_remove(0).skills
-        } else {
-            legacy_skills
-        };
+    let raw_skills = select_active_set(&mut skill_sets, |s| s.id == active_skill_set_id)
+        .map_or(legacy_skills, |s| s.skills);
     let (mut skills, remapped_main_socket_group) =
         filter_generated_skills_remapping_main(raw_skills, build_main_socket_group.max(1));
 
-    let active_item_set =
-        if let Some(pos) = item_sets.iter().position(|s| s.id == active_item_set_id) {
-            item_sets.swap_remove(pos)
-        } else if !item_sets.is_empty() {
-            item_sets.swap_remove(0)
-        } else {
-            ParsedItemSetXml {
-                id: 1,
-                weapon_set: items_weapon_set,
-                slots: legacy_slots,
-                runes: BTreeMap::new(),
-            }
-        };
+    let active_item_set = select_active_set(&mut item_sets, |s| s.id == active_item_set_id)
+        .unwrap_or(ParsedItemSetXml {
+            id: 1,
+            weapon_set: items_weapon_set,
+            slots: legacy_slots,
+            runes: BTreeMap::new(),
+        });
 
     let weapon_set = active_item_set
         .weapon_set
@@ -1411,16 +1299,11 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
         }
     }
 
-    let (config, custom_modifier_blocks) = if !config_sets.is_empty() {
-        let pos = config_sets
-            .iter()
-            .position(|s| s.id == active_config_set_id)
-            .unwrap_or(0);
-        let active_cfg = config_sets.swap_remove(pos);
-        (active_cfg.inputs, active_cfg.custom_modifier_blocks)
-    } else {
-        (legacy_inputs, legacy_custom_mod_blocks)
-    };
+    let (config, custom_modifier_blocks) =
+        select_active_set(&mut config_sets, |s| s.id == active_config_set_id)
+            .map_or((legacy_inputs, legacy_custom_mod_blocks), |c| {
+                (c.inputs, c.custom_modifier_blocks)
+            });
 
     Ok(BuildSpec {
         meta: MetaSpec::default(),
@@ -1462,6 +1345,10 @@ pub fn xml_to_buildspec(xml: &str) -> Result<BuildSpec, BuildSpecError> {
     })
 }
 
-fn xml_write_err(err: std::io::Error) -> BuildSpecError {
-    BuildSpecError::XmlWrite(err.to_string())
+fn select_active_set<T>(sets: &mut Vec<T>, matches_id: impl Fn(&T) -> bool) -> Option<T> {
+    if sets.is_empty() {
+        return None;
+    }
+    let pos = sets.iter().position(matches_id).unwrap_or(0);
+    Some(sets.swap_remove(pos))
 }

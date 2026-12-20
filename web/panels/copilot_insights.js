@@ -159,7 +159,7 @@ function ciRenderUncutGemBody(detail, tableId) {
   const tableHtml = recs.length
     ? `<div tabindex="0" role="region" aria-labelledby="${escapeHtml(tableId)}" class="table-wrap insight-table-wrap">
         <table class="data-table insight-uncut-table">
-          <caption id="${escapeHtml(tableId)}" class="sr-only">Uncut gem recommendations</caption>
+          <caption id="${escapeHtml(tableId)}" class="visually-hidden">Uncut gem recommendations</caption>
           <thead><tr><th scope="col">Action</th><th scope="col">Gem</th><th scope="col">Group</th><th scope="col">Reason</th></tr></thead>
           <tbody>${recs.map((r) => {
             const act = CI_UNCUT_ACTION_META[r.action] || { label: String(r.action || 'CUT').toUpperCase(), badgeClass: 'badge-info' };
@@ -193,7 +193,7 @@ function ciRenderSocketableBody(detail, tableId) {
   const tableHtml = sims.length
     ? `<div tabindex="0" role="region" aria-labelledby="${escapeHtml(tableId)}" class="table-wrap insight-table-wrap">
         <table class="data-table insight-rune-table">
-          <caption id="${escapeHtml(tableId)}" class="sr-only">PoB2 rune socket slot simulations</caption>
+          <caption id="${escapeHtml(tableId)}" class="visually-hidden">PoB2 rune socket slot simulations</caption>
           <thead><tr><th scope="col">Slot</th><th scope="col">DPS Δ</th><th scope="col">EHP Δ</th><th scope="col">Phys Max Δ</th><th scope="col">Res / Spirit Δ</th></tr></thead>
           <tbody>${sims.map((s, idx) => {
             const dps = s.dps_delta || {};

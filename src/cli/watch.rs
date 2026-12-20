@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::Args;
 use tracing::info;
 
+use super::{WorkerTimeoutArgs, emit};
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     LootEvalRecord, WatchDirReport, WatchOptions, run_watch_dir, run_watch_loop, run_watch_once,
@@ -41,13 +41,8 @@ pub struct WatchArgs {
     #[arg(long)]
     pub log_file: Option<PathBuf>,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 30)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 pub fn run(paths: &WorkspacePaths, args: WatchArgs, json_output: bool) -> Result<ExitCode> {
@@ -58,16 +53,11 @@ pub fn run(paths: &WorkspacePaths, args: WatchArgs, json_output: bool) -> Result
         interval_ms: args.interval_ms,
         log_file: args.log_file,
     };
-    let boot_timeout = Duration::from_secs(args.boot_timeout_secs);
-    let request_timeout = Duration::from_secs(args.request_timeout_secs);
+    let (boot_timeout, request_timeout) = args.timeouts.durations();
 
     if let Some(dir) = args.from_dir.as_deref() {
         let report = run_watch_dir(paths, dir, &opts, boot_timeout, request_timeout)?;
-        if json_output {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            print_watch_dir_pretty(&report);
-        }
+        emit(&report, json_output, print_watch_dir_pretty)?;
         return Ok(ExitCode::SUCCESS);
     }
 

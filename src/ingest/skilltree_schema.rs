@@ -10,6 +10,7 @@ use crate::db::{
 };
 
 use super::lua_dump::{LuaCoverageLine, compute_table_mat_cols_from_json};
+use super::tables::EntityMatCols;
 use super::types::PassiveCounts;
 use super::util::clean_skilltree_stat_text;
 
@@ -139,24 +140,35 @@ pub(super) fn is_json_true(obj: &JsonMap<String, JsonValue>, key: &str) -> bool 
     obj.get(key).and_then(JsonValue::as_bool).unwrap_or(false)
 }
 
+fn has_non_empty_array(obj: &JsonMap<String, JsonValue>, key: &str) -> bool {
+    obj.get(key)
+        .and_then(JsonValue::as_array)
+        .is_some_and(|a| !a.is_empty())
+}
+
 pub(super) fn tally_passive_flags(
     base_obj: &JsonMap<String, JsonValue>,
     counts: &mut PassiveCounts,
 ) {
-    if is_json_true(base_obj, "isJewelSocket") {
-        counts.jewel_sockets += 1;
-    }
-    if is_json_true(base_obj, "isNotable") {
-        counts.notables += 1;
-    }
-    if is_json_true(base_obj, "isKeystone") {
-        counts.keystones += 1;
-    }
-    if is_json_true(base_obj, "isMastery") {
-        counts.masteries += 1;
-    }
-    if is_json_true(base_obj, "isGenericAttribute") {
-        counts.generic_attributes += 1;
+    let bool_targets: [(&str, &mut usize); 10] = [
+        ("isJewelSocket", &mut counts.jewel_sockets),
+        ("isNotable", &mut counts.notables),
+        ("isKeystone", &mut counts.keystones),
+        ("isMastery", &mut counts.masteries),
+        ("isGenericAttribute", &mut counts.generic_attributes),
+        ("isBlighted", &mut counts.blighted),
+        ("isFree", &mut counts.free_nodes),
+        ("isMultipleChoiceVariant", &mut counts.variant_nodes),
+        ("isMultipleChoice", &mut counts.multiple_choice_nodes),
+        (
+            "isMultipleChoiceOption",
+            &mut counts.multiple_choice_options,
+        ),
+    ];
+    for (key, dst) in bool_targets {
+        if is_json_true(base_obj, key) {
+            *dst += 1;
+        }
     }
     if base_obj
         .get("unlockConstraint")
@@ -164,27 +176,8 @@ pub(super) fn tally_passive_flags(
     {
         counts.unlock_constraints += 1;
     }
-    if is_json_true(base_obj, "isBlighted") {
-        counts.blighted += 1;
-    }
-    if base_obj
-        .get("recipe")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
+    if has_non_empty_array(base_obj, "recipe") {
         counts.anoint_recipes += 1;
-    }
-    if is_json_true(base_obj, "isFree") {
-        counts.free_nodes += 1;
-    }
-    if is_json_true(base_obj, "isMultipleChoiceVariant") {
-        counts.variant_nodes += 1;
-    }
-    if is_json_true(base_obj, "isMultipleChoice") {
-        counts.multiple_choice_nodes += 1;
-    }
-    if is_json_true(base_obj, "isMultipleChoiceOption") {
-        counts.multiple_choice_options += 1;
     }
 }
 
@@ -195,33 +188,24 @@ pub(super) fn compute_passive_mat_cols(
     let is_keystone = is_json_true(obj, "isKeystone");
     let is_notable = is_json_true(obj, "isNotable");
     let is_mastery = is_json_true(obj, "isMastery");
-    let has_recipe = obj
-        .get("recipe")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|a| !a.is_empty());
-    let has_variants = obj
-        .get("variantEffects")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|a| !a.is_empty());
-    let is_statless_mastery = is_mastery && clean_stats.is_empty() && !has_variants;
     let mut flags = 0i64;
-    if is_keystone {
-        flags |= ENTITY_FLAG_KEYSTONE;
+    for (key, bit) in [
+        ("isKeystone", ENTITY_FLAG_KEYSTONE),
+        ("isNotable", ENTITY_FLAG_NOTABLE),
+        ("isMastery", ENTITY_FLAG_MASTERY),
+        ("isJewelSocket", ENTITY_FLAG_JEWEL_SOCKET),
+        ("isAscendancyStart", ENTITY_FLAG_ASCENDANCY_START),
+        ("is_blank_placeholder", ENTITY_FLAG_BLANK_PLACEHOLDER),
+    ] {
+        if is_json_true(obj, key) {
+            flags |= bit;
+        }
     }
-    if is_notable {
-        flags |= ENTITY_FLAG_NOTABLE;
-    }
-    if is_mastery {
-        flags |= ENTITY_FLAG_MASTERY;
-    }
-    if is_statless_mastery {
+    if is_mastery && clean_stats.is_empty() && !has_non_empty_array(obj, "variantEffects") {
         flags |= ENTITY_FLAG_STATLESS_MASTERY;
     }
-    if has_recipe {
+    if has_non_empty_array(obj, "recipe") {
         flags |= ENTITY_FLAG_HAS_RECIPE;
-    }
-    if is_json_true(obj, "isJewelSocket") {
-        flags |= ENTITY_FLAG_JEWEL_SOCKET;
     }
     if obj
         .get("ascendancyId")
@@ -230,41 +214,15 @@ pub(super) fn compute_passive_mat_cols(
     {
         flags |= ENTITY_FLAG_ASCENDANCY;
     }
-    if is_json_true(obj, "isAscendancyStart") {
-        flags |= ENTITY_FLAG_ASCENDANCY_START;
-    }
-    if is_json_true(obj, "is_blank_placeholder") {
-        flags |= ENTITY_FLAG_BLANK_PLACEHOLDER;
-    }
     let rank_tier = if is_keystone || is_notable { 0 } else { 2 };
     (rank_tier, flags)
-}
-
-pub(super) struct MaterializedEntityCols<'a> {
-    pub(super) rank_tier: i64,
-    pub(super) flags: i64,
-    pub(super) pob_id: &'a str,
-    pub(super) full_name: &'a str,
-    pub(super) ascendancy_id: &'a str,
-}
-
-impl Default for MaterializedEntityCols<'_> {
-    fn default() -> Self {
-        Self {
-            rank_tier: 1,
-            flags: 0,
-            pob_id: "",
-            full_name: "",
-            ascendancy_id: "",
-        }
-    }
 }
 
 pub(super) fn compute_entity_mat_cols_from_json<'a>(
     kind: &str,
     id: &'a str,
     obj: Option<&'a JsonMap<String, JsonValue>>,
-) -> MaterializedEntityCols<'a> {
+) -> EntityMatCols<'a> {
     match kind {
         "passive" => {
             if let Some(map) = obj {
@@ -289,7 +247,7 @@ pub(super) fn compute_entity_mat_cols_from_json<'a>(
                     .get("ascendancyId")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("");
-                MaterializedEntityCols {
+                EntityMatCols {
                     rank_tier,
                     flags,
                     pob_id,
@@ -297,13 +255,13 @@ pub(super) fn compute_entity_mat_cols_from_json<'a>(
                     ascendancy_id,
                 }
             } else {
-                MaterializedEntityCols {
+                EntityMatCols {
                     rank_tier: 2,
                     ..Default::default()
                 }
             }
         }
-        "ascendancy" => MaterializedEntityCols {
+        "ascendancy" => EntityMatCols {
             rank_tier: 0,
             ascendancy_id: obj
                 .and_then(|m| m.get("id").and_then(JsonValue::as_str))
@@ -336,52 +294,38 @@ pub(super) fn build_passive_tags(
     asc_id_to_meta: &HashMap<&str, (&str, &str)>,
     scope_tag: Option<&str>,
 ) -> String {
-    let mut tags: Vec<String> = Vec::new();
-    if is_json_true(obj, "isKeystone") {
-        tags.push("keystone".to_string());
-    }
-    if is_json_true(obj, "isNotable") {
-        tags.push("notable".to_string());
-    }
-    if is_json_true(obj, "isJewelSocket") {
-        tags.push("jewel_socket".to_string());
-    }
-    if is_json_true(obj, "isMastery") {
-        tags.push("mastery".to_string());
-    }
-    if is_json_true(obj, "isGenericAttribute") {
-        tags.push("attribute".to_string());
-    }
-    if is_json_true(obj, "isBlighted") {
-        tags.push("blighted".to_string());
-    }
-    if is_json_true(obj, "isFree") {
-        tags.push("free".to_string());
-    }
-    if is_json_true(obj, "isMultipleChoiceVariant") {
-        tags.push("variant".to_string());
+    let mut tags: Vec<&str> = Vec::new();
+    for (key, tag) in [
+        ("isKeystone", "keystone"),
+        ("isNotable", "notable"),
+        ("isJewelSocket", "jewel_socket"),
+        ("isMastery", "mastery"),
+        ("isGenericAttribute", "attribute"),
+        ("isBlighted", "blighted"),
+        ("isFree", "free"),
+        ("isMultipleChoiceVariant", "variant"),
+    ] {
+        if is_json_true(obj, key) {
+            tags.push(tag);
+        }
     }
     if obj.get("unlockConstraint").is_some_and(|v| !v.is_null()) {
-        tags.push("unlock_constraint".to_string());
+        tags.push("unlock_constraint");
     }
-    if obj
-        .get("recipe")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        tags.push("anointable".to_string());
+    if has_non_empty_array(obj, "recipe") {
+        tags.push("anointable");
     }
     if let Some(aid) = asc_id {
-        tags.push("ascendancy".to_string());
-        tags.push(aid.to_string());
+        tags.push("ascendancy");
+        tags.push(aid);
         if let Some((aname, cname)) = asc_id_to_meta.get(aid) {
-            tags.push((*aname).to_string());
-            tags.push((*cname).to_string());
+            tags.push(aname);
+            tags.push(cname);
         }
     }
     if let Some(sc) = scope_tag {
-        tags.push("override".to_string());
-        tags.push(sc.to_string());
+        tags.push("override");
+        tags.push(sc);
     }
     tags.join(" ")
 }

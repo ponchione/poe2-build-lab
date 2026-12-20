@@ -2,9 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 
-use crate::buildspec::BuildSpec;
 use crate::pob::{AttributeChoice, DeltaOverride, PobSupervisor};
-use crate::tree::{EngineTreeGrants, PointBudgetSummary};
 
 use super::branches::Set0CutBranchCache;
 use super::budget::{
@@ -19,7 +17,7 @@ use super::expansion::{
 };
 use super::snapshot::{WsSnapshot, ws_delta_options};
 use super::types::{
-    CandidateMovePlan, CleanBranch, LeafBranchCandidate, SplitEnv, WsExpansionBundle,
+    CandidateMovePlan, CleanBranch, LeafBranchCandidate, RoundCtx, SplitEnv, WsExpansionBundle,
 };
 
 pub(super) struct BranchRemovalEval {
@@ -102,15 +100,10 @@ fn run_batched_expansion_windows<M>(
     Ok(candidates)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_direct_expansion_candidates(
     sup: &mut PobSupervisor,
     env: &SplitEnv<'_>,
-    current_spec: &BuildSpec,
-    grants: &EngineTreeGrants,
-    budget: &PointBudgetSummary,
-    ws_groups: &BTreeMap<u8, usize>,
-    current_snapshots: &BTreeMap<u8, WsSnapshot>,
+    round: &RoundCtx<'_>,
     deprioritized_expand_targets: &mut BTreeMap<u8, BTreeSet<u32>>,
     tier_c_blocked_expand_targets: &BTreeMap<u8, BTreeSet<u32>>,
 ) -> Result<Vec<CandidateMovePlan>> {
@@ -123,15 +116,15 @@ pub(super) fn collect_direct_expansion_candidates(
     let mut combined_overrides: Vec<DeltaOverride> = Vec::new();
 
     for &ws in env.combat_sets {
-        let avail = available_ws_points_for_set(budget, ws);
+        let avail = available_ws_points_for_set(round.budget, ws);
         if avail == 0 {
             continue;
         }
         let max_len = avail.min(env.opts.max_branch_size);
         let mut bundles = enumerate_all_ws_expansion_bundles(
             env.graph,
-            current_spec,
-            grants,
+            round.spec,
+            round.grants,
             ws,
             &empty_excl,
             max_len,
@@ -146,13 +139,13 @@ pub(super) fn collect_direct_expansion_candidates(
         order_expansion_bundles_for_ws(&mut bundles, Some(deprioritized));
 
         let req = ExpansionScanRequest {
-            spec: current_spec,
+            spec: round.spec,
             target_ws: ws,
-            ws_group: ws_groups[&ws],
+            ws_group: round.ws_groups[&ws],
             remove_nodes: None,
-            base_ws_snap: &current_snapshots[&ws],
-            base_snapshots_for_check: current_snapshots.clone(),
-            current_snapshots,
+            base_ws_snap: &round.snapshots[&ws],
+            base_snapshots_for_check: round.snapshots.clone(),
+            current_snapshots: round.snapshots,
             record_all_rejects_as_deprioritized: true,
         };
         let first_len = bundles.len().min(window_size);
@@ -188,11 +181,7 @@ pub(super) fn collect_direct_expansion_candidates(
 pub(super) fn evaluate_set0_branch_removals(
     sup: &mut PobSupervisor,
     env: &SplitEnv<'_>,
-    current_spec: &BuildSpec,
-    grants: &EngineTreeGrants,
-    budget: &PointBudgetSummary,
-    ws_groups: &BTreeMap<u8, usize>,
-    current_snapshots: &BTreeMap<u8, WsSnapshot>,
+    round: &RoundCtx<'_>,
 ) -> Result<BranchRemovalEval> {
     let mut branches_by_target: BTreeMap<u8, Vec<LeafBranchCandidate>> = BTreeMap::new();
     let mut unique_branches: Vec<Vec<u32>> = Vec::new();
@@ -201,8 +190,8 @@ pub(super) fn evaluate_set0_branch_removals(
     let mut max_needed_len = 0usize;
     let mut caps_by_target: Vec<(u8, usize)> = Vec::new();
     for &target_ws in env.combat_sets {
-        let ws_used = ws_used_for_set(budget, target_ws);
-        let remaining_ws_cap = budget.weapon_set_cap.saturating_sub(ws_used) as usize;
+        let ws_used = ws_used_for_set(round.budget, target_ws);
+        let remaining_ws_cap = round.budget.weapon_set_cap.saturating_sub(ws_used) as usize;
         if remaining_ws_cap == 0 {
             continue;
         }
@@ -215,15 +204,15 @@ pub(super) fn evaluate_set0_branch_removals(
     if max_needed_len > 0
         && let Some(cache) = Set0CutBranchCache::build(
             env.graph,
-            current_spec,
-            grants,
+            round.spec,
+            round.grants,
             max_needed_len,
             env.opts.protect_required_in_set0,
         )
     {
         for (target_ws, max_len) in caps_by_target {
             let branches = cache.enumerate_for_ws(
-                grants,
+                round.grants,
                 target_ws,
                 max_len,
                 env.opts.protect_required_in_set0,
@@ -256,7 +245,7 @@ pub(super) fn evaluate_set0_branch_removals(
             overrides.push(DeltaOverride {
                 remove_nodes: Some(unique_branches[b_idx].clone()),
                 weapon_set: Some(ws),
-                main_socket_group: Some(ws_groups[&ws]),
+                main_socket_group: Some(round.ws_groups[&ws]),
                 use_full_dps: Some(false),
                 skip_ehp: Some(false),
                 ..Default::default()
@@ -274,32 +263,24 @@ pub(super) fn evaluate_set0_branch_removals(
 
     let mut pure_moves: Vec<CandidateMovePlan> = Vec::new();
     let mut clean_branches: Vec<CleanBranch> = Vec::new();
+    let has_mom = round.spec.tree.nodes.contains(&45918);
 
     for (&target_ws, branches) in &branches_by_target {
         for branch in branches {
             let b_idx = unique_branch_idx[&branch.node_ids];
-            let mut next_snaps = current_snapshots.clone();
+            let mut next_snaps = round.snapshots.clone();
             for &ws in env.active_sets {
                 if ws != target_ws {
                     next_snaps.insert(ws, remove_snaps[&(b_idx, ws)].clone());
                 }
             }
-            let swap_check = check_pass5_snapshots(
-                &next_snaps,
-                current_snapshots,
-                env.has_claimed_mana_sustain,
-                env.has_claimed_life_sustain,
-                current_spec.tree.nodes.contains(&45918),
-                env.profile,
-                env.floors,
-            );
-            if !swap_check.safe {
+            if !check_pass5_snapshots(&next_snaps, round.snapshots, env, has_mom) {
                 continue;
             }
 
-            let gain_pct = combat_dps_gain_pct(current_snapshots, &next_snaps, env.combat_sets);
+            let gain_pct = combat_dps_gain_pct(round.snapshots, &next_snaps, env.combat_sets);
             if gain_pct >= env.opts.min_dps_gain_pct
-                && no_combat_set_regressed(current_snapshots, &next_snaps, env.combat_sets, 0.5)
+                && no_combat_set_regressed(round.snapshots, &next_snaps, env.combat_sets, 0.5)
             {
                 pure_moves.push(CandidateMovePlan::PureMove {
                     target_ws,
@@ -308,7 +289,7 @@ pub(super) fn evaluate_set0_branch_removals(
                 });
             }
 
-            if no_combat_set_regressed(current_snapshots, &next_snaps, env.combat_sets, 3.0) {
+            if no_combat_set_regressed(round.snapshots, &next_snaps, env.combat_sets, 3.0) {
                 clean_branches.push(CleanBranch {
                     target_ws,
                     branch: branch.clone(),
@@ -334,28 +315,25 @@ pub(super) fn evaluate_set0_branch_removals(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_paired_split_candidates(
     sup: &mut PobSupervisor,
     env: &SplitEnv<'_>,
-    current_spec: &BuildSpec,
-    grants: &EngineTreeGrants,
-    budget: &PointBudgetSummary,
-    ws_groups: &BTreeMap<u8, usize>,
-    current_snapshots: &BTreeMap<u8, WsSnapshot>,
-    clean_branches: &[CleanBranch],
-    remove_snaps: &BTreeMap<(usize, u8), WsSnapshot>,
+    round: &RoundCtx<'_>,
+    removals: &BranchRemovalEval,
     deprioritized_expand_targets: &mut BTreeMap<u8, BTreeSet<u32>>,
 ) -> Result<Vec<CandidateMovePlan>> {
     if !env.opts.allow_ws_expansion
         || env.opts.max_expansion_candidates_per_set == 0
-        || clean_branches.is_empty()
+        || removals.clean_branches.is_empty()
     {
         return Ok(Vec::new());
     }
 
     let window_size = env.opts.max_expansion_candidates_per_set;
-    let top_clean = &clean_branches[..clean_branches.len().min(env.opts.max_paired_branches)];
+    let top_clean = &removals.clean_branches[..removals
+        .clean_branches
+        .len()
+        .min(env.opts.max_paired_branches)];
     let excluded_sets: Vec<BTreeSet<u32>> = top_clean
         .iter()
         .map(|cb| cb.branch.node_ids.iter().copied().collect())
@@ -371,15 +349,15 @@ pub(super) fn collect_paired_split_candidates(
                 continue;
             }
             let avail_other =
-                available_ws_points_after_move(budget, cb.target_ws, moved_len, other_ws);
+                available_ws_points_after_move(round.budget, cb.target_ws, moved_len, other_ws);
             if avail_other == 0 {
                 continue;
             }
             let max_len = avail_other.min(env.opts.max_branch_size);
             let mut bundles = enumerate_all_ws_expansion_bundles(
                 env.graph,
-                current_spec,
-                grants,
+                round.spec,
+                round.grants,
                 other_ws,
                 excluded_set0,
                 max_len,
@@ -390,20 +368,20 @@ pub(super) fn collect_paired_split_candidates(
             let deprioritized = deprioritized_expand_targets.entry(other_ws).or_default();
             order_expansion_bundles_for_ws(&mut bundles, Some(deprioritized));
 
-            let mut base_snaps_for_check = current_snapshots.clone();
+            let mut base_snaps_for_check = round.snapshots.clone();
             for &ws in env.active_sets {
                 if ws != cb.target_ws && ws != other_ws {
-                    base_snaps_for_check.insert(ws, remove_snaps[&(cb.b_idx, ws)].clone());
+                    base_snaps_for_check.insert(ws, removals.remove_snaps[&(cb.b_idx, ws)].clone());
                 }
             }
             let req = ExpansionScanRequest {
-                spec: current_spec,
+                spec: round.spec,
                 target_ws: other_ws,
-                ws_group: ws_groups[&other_ws],
+                ws_group: round.ws_groups[&other_ws],
                 remove_nodes: Some(&cb.branch.node_ids),
-                base_ws_snap: &remove_snaps[&(cb.b_idx, other_ws)],
+                base_ws_snap: &removals.remove_snaps[&(cb.b_idx, other_ws)],
                 base_snapshots_for_check: base_snaps_for_check,
-                current_snapshots,
+                current_snapshots: round.snapshots,
                 record_all_rejects_as_deprioritized: false,
             };
             let first_len = bundles.len().min(window_size);

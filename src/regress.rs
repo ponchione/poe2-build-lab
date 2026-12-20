@@ -76,39 +76,28 @@ pub struct OutputDiff {
 }
 
 impl OutputDiff {
-    fn added(key: impl Into<String>, actual: impl Into<String>) -> Self {
-        Self {
-            key: key.into(),
-            kind: DiffKind::Added,
-            expected: None,
-            actual: Some(actual.into()),
-            rel_delta: None,
-        }
-    }
-
-    fn removed(key: impl Into<String>, expected: impl Into<String>) -> Self {
-        Self {
-            key: key.into(),
-            kind: DiffKind::Removed,
-            expected: Some(expected.into()),
-            actual: None,
-            rel_delta: None,
-        }
-    }
-
-    fn changed(
+    fn new(
         key: impl Into<String>,
+        kind: DiffKind,
         expected: Option<String>,
         actual: Option<String>,
         rel_delta: Option<f64>,
     ) -> Self {
         Self {
             key: key.into(),
-            kind: DiffKind::Changed,
+            kind,
             expected,
             actual,
             rel_delta,
         }
+    }
+
+    fn added(key: impl Into<String>, actual: impl Into<String>) -> Self {
+        Self::new(key, DiffKind::Added, None, Some(actual.into()), None)
+    }
+
+    fn removed(key: impl Into<String>, expected: impl Into<String>) -> Self {
+        Self::new(key, DiffKind::Removed, Some(expected.into()), None, None)
     }
 
     fn changed_values(
@@ -117,7 +106,13 @@ impl OutputDiff {
         actual: impl Into<String>,
         rel_delta: Option<f64>,
     ) -> Self {
-        Self::changed(key, Some(expected.into()), Some(actual.into()), rel_delta)
+        Self::new(
+            key,
+            DiffKind::Changed,
+            Some(expected.into()),
+            Some(actual.into()),
+            rel_delta,
+        )
     }
 }
 
@@ -283,7 +278,6 @@ fn parse_embedded_build_stats_inner(
 
     let mut player_stats = BTreeMap::new();
     let mut minion_stats = BTreeMap::new();
-    let mut in_build = false;
     let mut depth_in_build: usize = 0;
     let mut buf = Vec::with_capacity(256);
 
@@ -293,10 +287,11 @@ fn parse_embedded_build_stats_inner(
                 let name = e.name();
                 let tag = std::str::from_utf8(name.as_ref())
                     .context("invalid UTF-8 XML tag while reading embedded Build stats")?;
-                if tag == "Build" && !in_build {
-                    in_build = true;
-                    depth_in_build = 1;
-                } else if in_build {
+                if depth_in_build == 0 {
+                    if tag == "Build" {
+                        depth_in_build = 1;
+                    }
+                } else {
                     depth_in_build += 1;
                     record_embedded_stat_tag(
                         tag,
@@ -309,7 +304,7 @@ fn parse_embedded_build_stats_inner(
                     )?;
                 }
             }
-            Ok(Event::Empty(ref e)) if in_build => {
+            Ok(Event::Empty(ref e)) if depth_in_build > 0 => {
                 let name = e.name();
                 let tag = std::str::from_utf8(name.as_ref())
                     .context("invalid UTF-8 XML tag while reading embedded Build stats")?;
@@ -323,19 +318,15 @@ fn parse_embedded_build_stats_inner(
                     &mut minion_stats,
                 )?;
             }
-            Ok(Event::End(_)) => {
-                if in_build {
-                    depth_in_build = depth_in_build.saturating_sub(1);
-                    if depth_in_build == 0 {
-                        break;
-                    }
+            Ok(Event::End(_)) if depth_in_build > 0 => {
+                depth_in_build -= 1;
+                if depth_in_build == 0 {
+                    break;
                 }
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
-            Err(err) => {
-                bail!("XML parse error while reading embedded Build stats: {err}");
-            }
+            Err(err) => bail!("XML parse error while reading embedded Build stats: {err}"),
         }
         buf.clear();
     }
@@ -352,47 +343,32 @@ fn record_embedded_stat_tag(
     player_stats: &mut BTreeMap<String, String>,
     minion_stats: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    if want_player && tag == "PlayerStat" {
-        extract_player_stat_attrs(e, reader, player_stats)?;
-    } else if want_minion && tag == "MinionStat" {
-        extract_player_stat_attrs(e, reader, minion_stats)?;
-    }
-    Ok(())
-}
-
-fn extract_player_stat_attrs(
-    e: &BytesStart<'_>,
-    reader: &Reader<&[u8]>,
-    out: &mut BTreeMap<String, String>,
-) -> Result<()> {
-    let mut stat_name: Option<String> = None;
-    let mut stat_val: Option<String> = None;
+    let target = match tag {
+        "PlayerStat" if want_player => player_stats,
+        "MinionStat" if want_minion => minion_stats,
+        _ => return Ok(()),
+    };
+    let (mut stat_name, mut stat_val) = (None, None);
     let decoder = reader.decoder();
     for attr in e.attributes() {
         let attr = attr.context("failed to read PlayerStat XML attribute")?;
         let key = std::str::from_utf8(attr.key.as_ref()).context("invalid UTF-8 attr key")?;
-        match key {
-            "stat" => {
-                stat_name = Some(
-                    attr.decode_and_unescape_value(decoder)
-                        .context("invalid PlayerStat attr value")?
-                        .into_owned(),
-                );
+        if key == "stat" || key == "value" {
+            let val = attr
+                .decode_and_unescape_value(decoder)
+                .context("invalid PlayerStat attr value")?
+                .into_owned();
+            if key == "stat" {
+                stat_name = Some(val);
+            } else {
+                stat_val = Some(val);
             }
-            "value" => {
-                stat_val = Some(
-                    attr.decode_and_unescape_value(decoder)
-                        .context("invalid PlayerStat attr value")?
-                        .into_owned(),
-                );
-            }
-            _ => {}
         }
     }
     if let (Some(name), Some(val)) = (stat_name, stat_val)
         && !name.is_empty()
     {
-        out.insert(name, val);
+        target.insert(name, val);
     }
     Ok(())
 }
@@ -509,17 +485,10 @@ fn verify_stat_map_parity(
             }
         } else if let Some(actual_nf) = non_finite_outputs.and_then(|m| m.get(stat)) {
             checked += 1;
-            let expected_nf = parse_lua_number(raw_expected);
-            let actual_num = match actual_nf.as_str() {
-                "inf" => Some(f64::INFINITY),
-                "-inf" => Some(f64::NEG_INFINITY),
-                "nan" => Some(f64::NAN),
-                _ => None,
-            };
-            let matches = match (actual_num, expected_nf) {
-                (Some(a), Some(e)) => values_match_6_sig_figs(a, e),
-                _ => false,
-            };
+            let matches = matches!(
+                (parse_lua_number(actual_nf), parse_lua_number(raw_expected)),
+                (Some(a), Some(e)) if values_match_6_sig_figs(a, e)
+            );
             if !matches {
                 push_mismatch(
                     stat,
@@ -604,6 +573,30 @@ pub fn diff_snapshots(expected: &FixtureSnapshot, actual: &FixtureSnapshot) -> V
     diffs
 }
 
+enum StatVal<'a> {
+    Finite(&'a OutputScalar),
+    NonFinite(&'a str),
+}
+
+impl StatVal<'_> {
+    fn formatted(&self) -> String {
+        match self {
+            Self::Finite(s) => format_scalar(s),
+            Self::NonFinite(s) => (*s).to_string(),
+        }
+    }
+}
+
+fn lookup_stat_val<'a>(
+    m: &'a BTreeMap<String, OutputScalar>,
+    nf: Option<&'a BTreeMap<String, String>>,
+    k: &str,
+) -> Option<StatVal<'a>> {
+    m.get(k)
+        .map(StatVal::Finite)
+        .or_else(|| nf.and_then(|n| n.get(k)).map(|s| StatVal::NonFinite(s)))
+}
+
 fn diff_scalar_maps(
     prefix: &str,
     expected: &BTreeMap<String, OutputScalar>,
@@ -612,73 +605,42 @@ fn diff_scalar_maps(
     actual_nf: Option<&BTreeMap<String, String>>,
     diffs: &mut Vec<OutputDiff>,
 ) {
-    let fmt_key = |k: &str| {
-        if prefix.is_empty() {
-            k.to_string()
+    let mut keys = std::collections::BTreeSet::new();
+    keys.extend(expected.keys().map(String::as_str));
+    keys.extend(actual.keys().map(String::as_str));
+    if let Some(m) = expected_nf {
+        keys.extend(m.keys().map(String::as_str));
+    }
+    if let Some(m) = actual_nf {
+        keys.extend(m.keys().map(String::as_str));
+    }
+    for key in keys {
+        let full_key = if prefix.is_empty() {
+            key.to_string()
         } else {
-            format!("{prefix}{k}")
-        }
-    };
-
-    for (key, exp_val) in expected {
-        let full_key = fmt_key(key);
-        match actual.get(key) {
-            None => {
-                if let Some(act_nf) = actual_nf.and_then(|m| m.get(key)) {
-                    diffs.push(OutputDiff::changed_values(
-                        full_key,
-                        format_scalar(exp_val),
-                        act_nf.clone(),
-                        None,
-                    ));
-                } else {
-                    diffs.push(OutputDiff::removed(full_key, format_scalar(exp_val)));
-                }
-            }
-            Some(act_val) => {
-                if let Some(diff) = compare_scalars(&full_key, exp_val, act_val) {
+            format!("{prefix}{key}")
+        };
+        match (
+            lookup_stat_val(expected, expected_nf, key),
+            lookup_stat_val(actual, actual_nf, key),
+        ) {
+            (Some(StatVal::Finite(e)), Some(StatVal::Finite(a))) => {
+                if let Some(diff) = compare_scalars(&full_key, e, a) {
                     diffs.push(diff);
                 }
             }
-        }
-    }
-
-    for (key, act_val) in actual {
-        if !expected.contains_key(key) && !expected_nf.is_some_and(|m| m.contains_key(key)) {
-            diffs.push(OutputDiff::added(fmt_key(key), format_scalar(act_val)));
-        }
-    }
-
-    if let (Some(exp_nf_map), Some(act_nf_map)) = (expected_nf, actual_nf) {
-        for (key, exp_nf) in exp_nf_map {
-            let full_key = fmt_key(key);
-            match act_nf_map.get(key) {
-                Some(act_nf) if act_nf == exp_nf => {}
-                Some(act_nf) => diffs.push(OutputDiff::changed_values(
+            (Some(StatVal::NonFinite(e)), Some(StatVal::NonFinite(a))) if e == a => {}
+            (Some(e), Some(a)) => {
+                diffs.push(OutputDiff::changed_values(
                     full_key,
-                    exp_nf.clone(),
-                    act_nf.clone(),
+                    e.formatted(),
+                    a.formatted(),
                     None,
-                )),
-                None => {
-                    if let Some(act_val) = actual.get(key) {
-                        diffs.push(OutputDiff::changed_values(
-                            full_key,
-                            exp_nf.clone(),
-                            format_scalar(act_val),
-                            None,
-                        ));
-                    } else {
-                        diffs.push(OutputDiff::removed(full_key, exp_nf.clone()));
-                    }
-                }
+                ));
             }
-        }
-
-        for (key, act_nf) in act_nf_map {
-            if !exp_nf_map.contains_key(key) && !expected.contains_key(key) {
-                diffs.push(OutputDiff::added(fmt_key(key), act_nf.clone()));
-            }
+            (Some(e), None) => diffs.push(OutputDiff::removed(full_key, e.formatted())),
+            (None, Some(a)) => diffs.push(OutputDiff::added(full_key, a.formatted())),
+            (None, None) => {}
         }
     }
 }
@@ -724,8 +686,9 @@ fn diff_skill_dps(
                     ("source", &e.source, &a.source),
                 ] {
                     if exp_opt != act_opt {
-                        diffs.push(OutputDiff::changed(
+                        diffs.push(OutputDiff::new(
                             format!("skill_dps[{idx}].{field}"),
+                            DiffKind::Changed,
                             exp_opt.clone(),
                             act_opt.clone(),
                             None,
@@ -747,29 +710,27 @@ fn diff_minion_outputs(
     actual: Option<&BTreeMap<String, OutputScalar>>,
     diffs: &mut Vec<OutputDiff>,
 ) {
+    let mut emit_side = |map: &BTreeMap<String, OutputScalar>, added: bool| {
+        let mk = |k: String, v: String| {
+            if added {
+                OutputDiff::added(k, v)
+            } else {
+                OutputDiff::removed(k, v)
+            }
+        };
+        if map.is_empty() {
+            diffs.push(mk("minion".to_string(), "{}".to_string()));
+        } else {
+            for (k, v) in map {
+                diffs.push(mk(format!("minion.{k}"), format_scalar(v)));
+            }
+        }
+    };
     match (expected, actual) {
         (None, None) => {}
-        (Some(exp_m), None) => {
-            if exp_m.is_empty() {
-                diffs.push(OutputDiff::removed("minion", "{}"));
-            } else {
-                for (k, v) in exp_m {
-                    diffs.push(OutputDiff::removed(format!("minion.{k}"), format_scalar(v)));
-                }
-            }
-        }
-        (None, Some(act_m)) => {
-            if act_m.is_empty() {
-                diffs.push(OutputDiff::added("minion", "{}"));
-            } else {
-                for (k, v) in act_m {
-                    diffs.push(OutputDiff::added(format!("minion.{k}"), format_scalar(v)));
-                }
-            }
-        }
-        (Some(exp_m), Some(act_m)) => {
-            diff_scalar_maps("minion.", exp_m, act_m, None, None, diffs);
-        }
+        (Some(exp_m), None) => emit_side(exp_m, false),
+        (None, Some(act_m)) => emit_side(act_m, true),
+        (Some(exp_m), Some(act_m)) => diff_scalar_maps("minion.", exp_m, act_m, None, None, diffs),
     }
 }
 
@@ -881,12 +842,7 @@ fn run_regress_prepared(
     let worker = sup
         .boot_info()
         .map(|b| b.hello.clone())
-        .unwrap_or(HelloFrame {
-            event: "hello".to_string(),
-            tree_version: String::new(),
-            luajit_version: String::new(),
-            pob2_version: String::new(),
-        });
+        .unwrap_or_else(HelloFrame::empty_hello);
 
     let results: Vec<FixtureRegressResult> = fixture_paths
         .iter()

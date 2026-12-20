@@ -1,25 +1,34 @@
-import { cleanStatText, escapeHtml } from '../core.js';
+import { cleanStatText, escapeHtml, readJsonObject, writeJsonObject } from '../core.js';
 import { MILESTONE_LABELS } from '../milestones.js';
 
 const TREE_CHECKS_PREFIX = 'poe2lab.treeChecks.';
+const TP_MAJOR_KINDS = new Set(['notable', 'keystone', 'jewel', 'variant', 'choice']);
+
+export function formatProgressionClusterKey(step) {
+  return `${step.milestone}:${step.pool}:${step.cluster_name || 'Passive Path'}`;
+}
+
+export function formatScrubStepStatus(step, val, total, isUnscrubbed = false) {
+  if (isUnscrubbed) {
+    return { label: `All ${total} steps`, aria: `All ${total} passive steps` };
+  }
+  return step
+    ? {
+        label: `Step ${val}/${total} · ${step.source_label}`,
+        aria: `Step ${val} of ${total}, ${step.source_label}, ${step.name}`,
+      }
+    : {
+        label: `Step 0/${total} · Start`,
+        aria: `Step 0 of ${total}, Class Start`,
+      };
+}
 
 export function loadSavedTreeChecks(slug, storage = globalThis.window?.localStorage) {
-  if (!slug || !storage) return {};
-  try {
-    const raw = storage.getItem(`${TREE_CHECKS_PREFIX}${slug}`);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
+  return slug ? readJsonObject(`${TREE_CHECKS_PREFIX}${slug}`, storage) : {};
 }
 
 export function saveTreeChecks(slug, overrides, storage = globalThis.window?.localStorage) {
-  if (!slug || !storage) return;
-  try {
-    storage.setItem(`${TREE_CHECKS_PREFIX}${slug}`, JSON.stringify(overrides || {}));
-  } catch {}
+  if (slug) writeJsonObject(`${TREE_CHECKS_PREFIX}${slug}`, overrides, storage);
 }
 
 export function isTreeStepChecked(step, overrides = {}, hasLiveSpec = false) {
@@ -99,7 +108,7 @@ export function buildProgressionClusterGroups(steps) {
   let cur = null;
   for (const step of steps || []) {
     const name = step.cluster_name || 'Passive Path';
-    const key = `${step.milestone}:${step.pool}:${name}`;
+    const key = formatProgressionClusterKey(step);
     if (!cur || cur.key !== key) {
       cur = {
         key,
@@ -118,9 +127,7 @@ export function buildProgressionClusterGroups(steps) {
     if (step.quest_banner && !cur.questBanner) cur.questBanner = step.quest_banner;
     if (step.estimated_level < cur.minLevel) cur.minLevel = step.estimated_level;
     if (step.estimated_level > cur.maxLevel) cur.maxLevel = step.estimated_level;
-    if (['notable', 'keystone', 'jewel', 'variant', 'choice'].includes(step.kind)) {
-      cur.landmarkStep = step;
-    }
+    if (TP_MAJOR_KINDS.has(step.kind)) cur.landmarkStep = step;
   }
   return groups;
 }
@@ -152,7 +159,7 @@ function renderStepRowHtml(step, {
   supportsHas,
 }) {
   const inputId = `tp-chk-${instanceId}-${step.step_index}`;
-  const isMajor = ['notable', 'keystone', 'jewel', 'variant', 'choice'].includes(step.kind);
+  const isMajor = TP_MAJOR_KINDS.has(step.kind);
   const compact = variant === 'drawer';
   const rowClasses = [
     'tp-step-row',
@@ -247,16 +254,22 @@ export function renderTreeProgressionHtml(
   const doneCount = allSteps.filter((s) => isTreeStepChecked(s, overrides, hasLiveSpec)).length;
   const scrubVal = scrubStepIndex != null ? Math.max(0, Math.min(totalSteps, scrubStepIndex)) : totalSteps;
   const scrubbedStep = scrubVal > 0 ? allSteps[scrubVal - 1] : null;
-  const scrubLabel = scrubStepIndex == null
-    ? `All ${totalSteps} steps`
-    : scrubbedStep
-      ? `Step ${scrubVal}/${totalSteps} · ${scrubbedStep.source_label}`
-      : `Step 0/${totalSteps} · Start`;
-  const scrubAria = scrubStepIndex == null
-    ? `All ${totalSteps} passive steps`
-    : scrubbedStep
-      ? `Step ${scrubVal} of ${totalSteps}, ${scrubbedStep.source_label}, ${scrubbedStep.name}`
-      : `Step 0 of ${totalSteps}, Class Start`;
+  const { label: scrubLabel, aria: scrubAria } = formatScrubStepStatus(
+    scrubbedStep,
+    scrubVal,
+    totalSteps,
+    scrubStepIndex == null
+  );
+  const renderRow = (s) =>
+    renderStepRowHtml(s, {
+      instanceId,
+      variant,
+      checked: isTreeStepChecked(s, overrides, hasLiveSpec),
+      isNext: Boolean(nextStep && nextStep.step_index === s.step_index),
+      isSelected: selectedNodeId != null && Number(selectedNodeId) === Number(s.node_id),
+      isScrubbed: scrubStepIndex != null && s.step_index > scrubStepIndex,
+      supportsHas,
+    });
 
   const grpId = `tp-grp-${instanceId}`;
   const bdgId = `tp-bdg-${instanceId}`;
@@ -291,19 +304,7 @@ export function renderTreeProgressionHtml(
             const questHtml = c.questBanner
               ? `<div class="tp-quest-banner">${c.pool === 'asc' ? '✦' : '⚔'} ${escapeHtml(c.questBanner)}</div>`
               : '';
-            const rowsHtml = c.steps
-              .map((s) =>
-                renderStepRowHtml(s, {
-                  instanceId,
-                  variant,
-                  checked: isTreeStepChecked(s, overrides, hasLiveSpec),
-                  isNext: Boolean(nextStep && nextStep.step_index === s.step_index),
-                  isSelected: selectedNodeId != null && Number(selectedNodeId) === Number(s.node_id),
-                  isScrubbed: scrubStepIndex != null && s.step_index > scrubStepIndex,
-                  supportsHas,
-                })
-              )
-              .join('');
+            const rowsHtml = c.steps.map(renderRow).join('');
 
             return `
               ${questHtml}
@@ -329,15 +330,7 @@ export function renderTreeProgressionHtml(
             const qHtml = s.quest_banner
               ? `<div class="tp-quest-banner">${s.pool === 'asc' ? '✦' : '⚔'} ${escapeHtml(s.quest_banner)}</div>`
               : '';
-            return `${qHtml}${renderStepRowHtml(s, {
-              instanceId,
-              variant,
-              checked: isTreeStepChecked(s, overrides, hasLiveSpec),
-              isNext: Boolean(nextStep && nextStep.step_index === s.step_index),
-              isSelected: selectedNodeId != null && Number(selectedNodeId) === Number(s.node_id),
-              isScrubbed: scrubStepIndex != null && s.step_index > scrubStepIndex,
-              supportsHas,
-            })}`;
+            return `${qHtml}${renderRow(s)}`;
           })
           .join('');
       }

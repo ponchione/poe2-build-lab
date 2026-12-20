@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde::Deserialize;
 
-use crate::buildspec::BuildSpec;
-use crate::db::{DbCacheKey, IndexDb};
+use crate::buildspec::{BuildSpec, strip_prefix_ascii_ci, strip_suffix_ascii_ci};
+use crate::db::{IndexDb, ReadonlyDbCache};
 use crate::tree::PassiveGraph;
 
 use super::playability_caps::{
@@ -44,32 +44,11 @@ struct LeanQuestRewardJson {
     act: u8,
 }
 
-type CachedEntry = (DbCacheKey, Arc<GuardrailDbCache>);
-static GUARDRAIL_DB_CACHE: OnceLock<Mutex<Option<CachedEntry>>> = OnceLock::new();
+static GUARDRAIL_DB_CACHE: ReadonlyDbCache<GuardrailDbCache> = ReadonlyDbCache::new();
 
 impl GuardrailDbCache {
     pub(crate) fn load_or_cached(db: &IndexDb) -> Result<Arc<Self>> {
-        let key = db.readonly_cache_key();
-        if let Some(k) = key {
-            let guard = GUARDRAIL_DB_CACHE
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .expect("guardrail db cache mutex poisoned");
-            if let Some((ck, cv)) = guard.as_ref()
-                && ck == k
-            {
-                return Ok(Arc::clone(cv));
-            }
-        }
-        let loaded = Arc::new(Self::load(db)?);
-        if let Some(k) = key {
-            let mut guard = GUARDRAIL_DB_CACHE
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .expect("guardrail db cache mutex poisoned");
-            *guard = Some((k.clone(), Arc::clone(&loaded)));
-        }
-        Ok(loaded)
+        GUARDRAIL_DB_CACHE.get_or_load(db, Self::load)
     }
 
     fn load(db: &IndexDb) -> Result<Self> {
@@ -256,40 +235,24 @@ pub(crate) fn append_static_passive_variant_issues(
 fn strip_anoint_tags(line: &str) -> &str {
     let mut s = line.trim();
     for prefix in ["{enchant}", "{crafted}", "{implicit}"] {
-        if s.len() >= prefix.len()
-            && let Some(head) = s.get(..prefix.len())
-            && head.eq_ignore_ascii_case(prefix)
-        {
-            s = s[prefix.len()..].trim_start();
+        if let Some(rest) = strip_prefix_ascii_ci(s, prefix) {
+            s = rest.trim_start();
         }
     }
     for suffix in ["(enchant)", "(implicit)", "(crafted)"] {
-        if s.len() >= suffix.len() {
-            let split_at = s.len() - suffix.len();
-            if let Some(tail) = s.get(split_at..)
-                && tail.eq_ignore_ascii_case(suffix)
-            {
-                s = s[..split_at].trim_end();
-            }
+        if let Some(rest) = strip_suffix_ascii_ci(s, suffix) {
+            s = rest.trim_end();
         }
     }
     s
 }
 
 pub(crate) fn item_allocates_passive_name(spec: &BuildSpec, target: &str) -> bool {
-    for item in &spec.items {
-        if !super::types::is_item_equipped_or_socketed(spec, item) {
-            continue;
-        }
-        for line in item.raw.lines() {
-            let clean = strip_anoint_tags(line);
-            if let Some(head) = clean.get(..10)
-                && head.eq_ignore_ascii_case("allocates ")
-                && clean[10..].trim().eq_ignore_ascii_case(target)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    spec.items.iter().any(|item| {
+        super::types::is_item_equipped_or_socketed(spec, item)
+            && item.raw.lines().any(|line| {
+                strip_prefix_ascii_ci(strip_anoint_tags(line), "allocates ")
+                    .is_some_and(|rest| rest.trim().eq_ignore_ascii_case(target))
+            })
+    })
 }

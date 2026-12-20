@@ -2,14 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 
+use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::copilot::MetricDelta;
 use crate::guardrails::OutputKeyRegistry;
 use crate::pob::{
-    DeltaNodeAdd, DeltaOverride, DeltaRequestOptions, DeltaResult, EvalOutput, OutputScalar,
-    PobSupervisor,
+    DeltaNodeAdd, DeltaOverride, DeltaRequestOptions, DeltaResult, EvalRequestOptions,
+    OutputScalar, PobSupervisor,
 };
 
-use super::anoint::{AnointCandidate, AnointMetric, AnointOptions, AnointRecommendation};
+use super::anoint::{
+    AnointCandidate, AnointMetric, AnointOptions, AnointRecommendation, AnointTierCVerification,
+    apply_anoint_line_to_item_raw, parse_anoint_line,
+};
 use super::output_proj::{ANOINT_DPS_ONLY_OUTPUT_KEYS, ANOINT_FULL_OUTPUT_KEYS};
 
 #[derive(Debug, Clone, Copy)]
@@ -42,16 +46,14 @@ fn effective_combined_dps(
     let Some(minion) = minion_outputs else {
         return Ok(0.0);
     };
-    let get = |k: &str| -> Result<Option<f64>> {
+    let get = |k: &str| {
         keys.verify_numeric_key(k)?;
-        Ok(minion.get(k).and_then(OutputScalar::as_f64))
+        Ok::<_, anyhow::Error>(minion.get(k).and_then(OutputScalar::as_f64))
     };
-    if let Some(c) = get("CombinedDPS")?
-        && c.abs() > 1e-9
-    {
-        return Ok(c);
+    match get("CombinedDPS")? {
+        Some(c) if c.abs() > 1e-9 => Ok(c),
+        _ => Ok(get("TotalDPS")?.unwrap_or(0.0) + get("TotalDotDPS")?.unwrap_or(0.0)),
     }
-    Ok(get("TotalDPS")?.unwrap_or(0.0) + get("TotalDotDPS")?.unwrap_or(0.0))
 }
 
 fn effective_combined_dps_from_delta(keys: &OutputKeyRegistry, res: &DeltaResult) -> Result<f64> {
@@ -60,28 +62,20 @@ fn effective_combined_dps_from_delta(keys: &OutputKeyRegistry, res: &DeltaResult
     })
 }
 
-pub(crate) fn effective_combined_dps_from_eval(
-    keys: &OutputKeyRegistry,
-    eval: &EvalOutput,
-) -> Result<f64> {
-    effective_combined_dps(keys, eval.minion_outputs.as_ref(), |k| {
-        Ok(keys.optional_f64(eval, k)?)
-    })
-}
-
 impl AnointMetrics {
     pub(crate) fn from_delta(keys: &OutputKeyRegistry, res: &DeltaResult) -> Result<Self> {
+        let req = |k| keys.require_delta_f64(res, k);
         Ok(Self {
             full_dps: keys.optional_delta_f64(res, "FullDPS")?.unwrap_or(0.0),
             combined_dps: effective_combined_dps_from_delta(keys, res)?,
-            total_ehp: keys.require_delta_f64(res, "TotalEHP")?,
-            life: keys.require_delta_f64(res, "Life")?,
-            energy_shield: keys.require_delta_f64(res, "EnergyShield")?,
-            phys_max_hit: keys.require_delta_f64(res, "PhysicalMaximumHitTaken")?,
-            str_val: keys.require_delta_f64(res, "Str")?,
-            dex_val: keys.require_delta_f64(res, "Dex")?,
-            int_val: keys.require_delta_f64(res, "Int")?,
-            spirit: keys.require_delta_f64(res, "Spirit")?,
+            total_ehp: req("TotalEHP")?,
+            life: req("Life")?,
+            energy_shield: req("EnergyShield")?,
+            phys_max_hit: req("PhysicalMaximumHitTaken")?,
+            str_val: req("Str")?,
+            dex_val: req("Dex")?,
+            int_val: req("Int")?,
+            spirit: req("Spirit")?,
         })
     }
 }
@@ -108,16 +102,25 @@ pub(crate) fn evaluate_anoint_candidates(
 
     let make_override = |add_node: Option<u32>, skip_ehp: bool| DeltaOverride {
         add_nodes: add_node.map(|id| vec![DeltaNodeAdd::global(id)]),
-        remove_nodes: if ctx.existing_anoint_node_ids.is_empty() {
-            None
-        } else {
-            Some(ctx.existing_anoint_node_ids.to_vec())
-        },
+        remove_nodes: (!ctx.existing_anoint_node_ids.is_empty())
+            .then(|| ctx.existing_anoint_node_ids.to_vec()),
         weapon_set: Some(ctx.weapon_set),
         main_socket_group: Some(ctx.main_socket_group),
         use_full_dps: Some(ctx.use_full_dps),
         skip_ehp: Some(skip_ehp),
         ..Default::default()
+    };
+    let build_chunk_overrides = |chunk: &[AnointCandidate], include_base: bool, skip_ehp: bool| {
+        let mut overrides = Vec::with_capacity(chunk.len() + usize::from(include_base));
+        if include_base {
+            overrides.push(make_override(None, skip_ehp));
+        }
+        overrides.extend(
+            chunk
+                .iter()
+                .map(|c| make_override(Some(c.node_id), skip_ehp)),
+        );
+        overrides
     };
 
     let full_opts = DeltaRequestOptions {
@@ -140,15 +143,11 @@ pub(crate) fn evaluate_anoint_candidates(
 
     if use_two_pass_dps {
         let (mut base_full, mut base_comb) = (0.0_f64, 0.0_f64);
-        let mut pass1: Vec<(usize, f64, f64)> = Vec::with_capacity(candidates.len());
+        let mut pass1 = Vec::with_capacity(candidates.len());
 
         for (chunk_idx, chunk) in candidates.chunks(chunk_size).enumerate() {
             let include_base = chunk_idx == 0;
-            let mut overrides = Vec::with_capacity(chunk.len() + usize::from(include_base));
-            if include_base {
-                overrides.push(make_override(None, true));
-            }
-            overrides.extend(chunk.iter().map(|c| make_override(Some(c.node_id), true)));
+            let overrides = build_chunk_overrides(chunk, include_base, true);
             let results = run_anoint_delta(sup, &overrides, &dps_opts, "DPS pre-pass")?;
             let cand_results = if include_base {
                 base_full = keys
@@ -210,27 +209,20 @@ pub(crate) fn evaluate_anoint_candidates(
             .iter()
             .zip(pass2_results[1..].iter())
             .map(|(&idx, res)| {
-                let cand_snap = AnointMetrics::from_delta(keys, res)?;
                 Ok(build_anoint_recommendation(
                     &candidates[idx],
-                    ctx.existing_anoint_set,
                     base_snap,
-                    cand_snap,
-                    ctx.opts.metric,
-                    ctx.has_full_dps_groups,
+                    AnointMetrics::from_delta(keys, res)?,
+                    ctx,
                 ))
             })
             .collect()
     } else {
-        let mut base_snap_opt: Option<AnointMetrics> = None;
+        let mut base_snap_opt = None;
         let mut recs = Vec::with_capacity(candidates.len());
         for (chunk_idx, chunk) in candidates.chunks(chunk_size).enumerate() {
             let include_base = chunk_idx == 0;
-            let mut overrides = Vec::with_capacity(chunk.len() + usize::from(include_base));
-            if include_base {
-                overrides.push(make_override(None, false));
-            }
-            overrides.extend(chunk.iter().map(|c| make_override(Some(c.node_id), false)));
+            let overrides = build_chunk_overrides(chunk, include_base, false);
             let results = run_anoint_delta(sup, &overrides, &full_opts, "delta batch")?;
             let cand_results = if include_base {
                 base_snap_opt = Some(AnointMetrics::from_delta(keys, &results[0])?);
@@ -240,14 +232,11 @@ pub(crate) fn evaluate_anoint_candidates(
             };
             let base_snap = base_snap_opt.expect("baseline evaluated in first chunk");
             for (cand, res) in chunk.iter().zip(cand_results.iter()) {
-                let cand_snap = AnointMetrics::from_delta(keys, res)?;
                 recs.push(build_anoint_recommendation(
                     cand,
-                    ctx.existing_anoint_set,
                     base_snap,
-                    cand_snap,
-                    ctx.opts.metric,
-                    ctx.has_full_dps_groups,
+                    AnointMetrics::from_delta(keys, res)?,
+                    ctx,
                 ));
             }
         }
@@ -276,21 +265,16 @@ fn run_anoint_delta(
 
 fn build_anoint_recommendation(
     cand: &AnointCandidate,
-    existing_anoint_set: &BTreeSet<u32>,
     base_snap: AnointMetrics,
     cand_snap: AnointMetrics,
-    metric: AnointMetric,
-    has_full_dps_groups: bool,
+    ctx: &AnointEvalContext<'_>,
 ) -> AnointRecommendation {
     let full_dps = MetricDelta::compute(base_snap.full_dps, cand_snap.full_dps);
     let combined_dps = MetricDelta::compute(base_snap.combined_dps, cand_snap.combined_dps);
     let total_ehp = MetricDelta::compute(base_snap.total_ehp, cand_snap.total_ehp);
-    let life = MetricDelta::compute(base_snap.life, cand_snap.life);
-    let energy_shield = MetricDelta::compute(base_snap.energy_shield, cand_snap.energy_shield);
-    let phys_max_hit = MetricDelta::compute(base_snap.phys_max_hit, cand_snap.phys_max_hit);
     let score = compute_anoint_score(
-        metric,
-        has_full_dps_groups,
+        ctx.opts.metric,
+        ctx.has_full_dps_groups,
         &full_dps,
         &combined_dps,
         &total_ehp,
@@ -301,7 +285,7 @@ fn build_anoint_recommendation(
         ggg_id: cand.ggg_id.clone(),
         name: cand.name.clone(),
         is_blighted: cand.is_blighted,
-        currently_anointed: existing_anoint_set.contains(&cand.node_id),
+        currently_anointed: ctx.existing_anoint_set.contains(&cand.node_id),
         recipe: cand.recipe.clone(),
         stats: cand.stats.clone(),
         coverage_status: cand.coverage_status,
@@ -310,9 +294,9 @@ fn build_anoint_recommendation(
         full_dps,
         combined_dps,
         total_ehp,
-        life,
-        energy_shield,
-        phys_max_hit,
+        life: MetricDelta::compute(base_snap.life, cand_snap.life),
+        energy_shield: MetricDelta::compute(base_snap.energy_shield, cand_snap.energy_shield),
+        phys_max_hit: MetricDelta::compute(base_snap.phys_max_hit, cand_snap.phys_max_hit),
         str_delta: cand_snap.str_val - base_snap.str_val,
         dex_delta: cand_snap.dex_val - base_snap.dex_val,
         int_delta: cand_snap.int_val - base_snap.int_val,
@@ -329,23 +313,18 @@ fn compute_anoint_score(
     total_ehp: &MetricDelta,
 ) -> f64 {
     let raw = match metric {
-        AnointMetric::FullDps => {
-            if has_full_dps_groups && full_dps.base.abs() > 1e-9 {
-                full_dps.delta
-            } else {
-                combined_dps.delta
-            }
+        AnointMetric::FullDps if has_full_dps_groups && full_dps.base.abs() > 1e-9 => {
+            full_dps.delta
         }
-        AnointMetric::CombinedDps => combined_dps.delta,
+        AnointMetric::FullDps | AnointMetric::CombinedDps => combined_dps.delta,
         AnointMetric::TotalEhp => total_ehp.delta,
         AnointMetric::Balanced => {
             let dps_pct = if has_full_dps_groups {
-                full_dps.pct.or(combined_dps.pct).unwrap_or(0.0)
+                full_dps.pct.or(combined_dps.pct)
             } else {
-                combined_dps.pct.unwrap_or(0.0)
+                combined_dps.pct
             };
-            let ehp_pct = total_ehp.pct.unwrap_or(0.0);
-            dps_pct + ehp_pct
+            dps_pct.unwrap_or(0.0) + total_ehp.pct.unwrap_or(0.0)
         }
     };
     if raw.is_finite() {
@@ -353,4 +332,115 @@ fn compute_anoint_score(
     } else {
         f64::NEG_INFINITY
     }
+}
+
+pub(crate) struct AnointTierCRequest<'a> {
+    pub(crate) base_spec: &'a BuildSpec,
+    pub(crate) milestone_ctx: &'a MilestoneContext,
+    pub(crate) weapon_set: u8,
+    pub(crate) main_socket_group: usize,
+    pub(crate) top: &'a AnointRecommendation,
+    pub(crate) unique_name: bool,
+    pub(crate) restore_base_after: bool,
+}
+
+fn skipped_tier_c(top: &AnointRecommendation, note: String) -> AnointTierCVerification {
+    AnointTierCVerification {
+        node_id: top.node_id,
+        name: top.name.clone(),
+        verified: false,
+        tier_a_score: Some(top.score),
+        tier_c_full_dps: None,
+        tier_c_combined_dps: None,
+        note: Some(note),
+    }
+}
+
+pub(crate) fn verify_anoint_tier_c(
+    sup: &mut PobSupervisor,
+    keys: &OutputKeyRegistry,
+    req: &AnointTierCRequest<'_>,
+) -> Result<AnointTierCVerification> {
+    if !req.unique_name {
+        return Ok(skipped_tier_c(
+            req.top,
+            "skipped Amulet text Tier C verification because multiple tree notables share this name"
+                .to_string(),
+        ));
+    }
+    let mut trial = req.base_spec.clone();
+    let Some(amulet) = trial.items.iter_mut().find(|it| {
+        it.slot
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Amulet"))
+    }) else {
+        return Ok(skipped_tier_c(
+            req.top,
+            "skipped Tier C verification: no Amulet equipped in spec".to_string(),
+        ));
+    };
+    amulet.raw = apply_anoint_line_to_item_raw(&amulet.raw, &req.top.name);
+    let trial_xml = buildspec_to_xml(&trial, req.milestone_ctx)?;
+    let out = match sup.load_xml(&trial_xml) {
+        Ok(loaded) => {
+            let is_target = |l: &str| {
+                parse_anoint_line(l)
+                    .is_some_and(|p| p.notable_name.eq_ignore_ascii_case(&req.top.name))
+            };
+            let anoint_unparsed = loaded.applied_state.coverage.items.iter().any(|ic| {
+                ic.slot == "Amulet"
+                    && (ic.unparsed_lines.iter().any(|l| is_target(l))
+                        || ic.partial_lines.iter().any(|p| is_target(&p.line)))
+            });
+            let eval_out = sup.eval_with_options(
+                Some(req.weapon_set),
+                Some(req.main_socket_group),
+                &EvalRequestOptions {
+                    include_coverage: Some(false),
+                    include_warnings: Some(false),
+                    output_keys: Some(ANOINT_DPS_ONLY_OUTPUT_KEYS),
+                    include_skill_dps: Some(false),
+                    include_minion_outputs: Some(true),
+                },
+            )?;
+            let tc_full = keys.optional_f64(&eval_out, "FullDPS")?.unwrap_or(0.0);
+            let tc_comb = effective_combined_dps(keys, eval_out.minion_outputs.as_ref(), |k| {
+                Ok(keys.optional_f64(&eval_out, k)?)
+            })?;
+            let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-6);
+            let verified = !anoint_unparsed
+                && rel(tc_full, req.top.full_dps.candidate) < 1e-4
+                && rel(tc_comb, req.top.combined_dps.candidate) < 1e-4;
+            let note = if verified {
+                None
+            } else if anoint_unparsed {
+                Some(format!(
+                    "PoB2 failed to parse 'Allocates {}' on Amulet",
+                    req.top.name
+                ))
+            } else {
+                Some(format!(
+                    "Tier A vs Tier C DPS mismatch for 'Allocates {}' (FullDPS: {:.2} vs {:.2}, CombinedDPS: {:.2} vs {:.2})",
+                    req.top.name,
+                    req.top.full_dps.candidate,
+                    tc_full,
+                    req.top.combined_dps.candidate,
+                    tc_comb
+                ))
+            };
+            AnointTierCVerification {
+                verified,
+                tier_c_full_dps: Some(tc_full),
+                tier_c_combined_dps: Some(tc_comb),
+                note,
+                ..skipped_tier_c(req.top, String::new())
+            }
+        }
+        Err(err) => skipped_tier_c(req.top, format!("Tier C amulet verification failed: {err}")),
+    };
+    if req.restore_base_after {
+        let base_xml = buildspec_to_xml(req.base_spec, req.milestone_ctx)?;
+        let _ = sup.ensure_loaded_xml(&base_xml);
+    }
+    Ok(out)
 }

@@ -206,10 +206,6 @@ impl LogStore {
         &self.session_id
     }
 
-    pub fn log_file_path(&self) -> Option<&Path> {
-        self.log_file.as_deref()
-    }
-
     pub fn log_file_string(&self) -> Option<String> {
         self.log_file.as_ref().map(|p| p.display().to_string())
     }
@@ -274,23 +270,13 @@ impl LogStore {
         let floor_seq = since_seq.unwrap_or(0);
 
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let mut matched: Vec<LogEntry> = guard
-            .ring
-            .iter()
-            .filter(|e| e.seq > floor_seq)
-            .filter(|e| level_rank(&e.level) >= min_rank)
-            .filter(|e| {
-                target_needle
+        let matched = collect_tail(&guard.ring, capped_limit, |e| {
+            e.seq > floor_seq
+                && level_rank(&e.level) >= min_rank
+                && target_needle
                     .as_deref()
                     .is_none_or(|needle| e.target.to_ascii_lowercase().contains(needle))
-            })
-            .cloned()
-            .collect();
-
-        if matched.len() > capped_limit {
-            let drain_count = matched.len() - capped_limit;
-            matched.drain(0..drain_count);
-        }
+        });
 
         LogQueryResult {
             session_id: self.session_id.clone(),
@@ -307,16 +293,9 @@ impl LogStore {
     pub fn diagnostics_summary(&self, max_recent_errors: usize) -> LogDiagnosticsSummary {
         let cap = max_recent_errors.clamp(1, 100);
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let mut recent_errors: Vec<LogEntry> = guard
-            .ring
-            .iter()
-            .filter(|e| level_rank(&e.level) >= level_rank("WARN"))
-            .cloned()
-            .collect();
-        if recent_errors.len() > cap {
-            let drain_count = recent_errors.len() - cap;
-            recent_errors.drain(0..drain_count);
-        }
+        let recent_errors = collect_tail(&guard.ring, cap, |e| {
+            level_rank(&e.level) >= level_rank("WARN")
+        });
 
         LogDiagnosticsSummary {
             session_id: self.session_id.clone(),
@@ -419,23 +398,20 @@ fn unix_millis() -> u128 {
         .unwrap_or(0)
 }
 
+fn collect_tail(
+    ring: &VecDeque<LogEntry>,
+    cap: usize,
+    pred: impl Fn(&LogEntry) -> bool,
+) -> Vec<LogEntry> {
+    let mut out: Vec<LogEntry> = ring.iter().filter(|e| pred(e)).cloned().collect();
+    if out.len() > cap {
+        out.drain(0..out.len() - cap);
+    }
+    out
+}
+
 fn format_utc_millis(total_ms: u128) -> String {
-    let secs = (total_ms / 1000) as i64;
-    let millis = (total_ms % 1000) as u32;
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = sod / 3600;
-    let min = (sod % 3600) / 60;
-    let sec = sod % 60;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + i64::from(m <= 2);
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+    let base = crate::config::format_unix_secs_utc((total_ms / 1000) as u64);
+    let prefix = base.strip_suffix('Z').unwrap_or(&base);
+    format!("{prefix}.{:03}Z", (total_ms % 1000) as u32)
 }

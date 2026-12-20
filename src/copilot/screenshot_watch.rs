@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 
-use crate::character::store::is_windows_reserved_device_name;
+use crate::character::store::{is_windows_reserved_device_name, write_file_atomic};
 use crate::character::{character_dir, validate_slug};
 use crate::config::{
     WorkspacePaths, build_planner_candidates_from_roots, discover_wsl_build_planner_dir,
@@ -148,18 +148,9 @@ pub fn capture_screenshot_file_for_death(
         .with_context(|| format!("failed to read screenshot {}", src_path.display()))?;
     validate_png_bytes(&bytes)?;
 
-    let dest_dir = death_screenshots_dir(paths, &clean_slug)?;
-    fs::create_dir_all(&dest_dir)
-        .with_context(|| format!("failed to create {}", dest_dir.display()))?;
     let filename = format!("{clean_id}.png");
-    let dest_path = dest_dir.join(&filename);
-    let tmp_path = dest_dir.join(format!(".{clean_id}.{}.tmp", std::process::id()));
-    fs::write(&tmp_path, &bytes)
-        .with_context(|| format!("failed to write temp screenshot {}", tmp_path.display()))?;
-    fs::rename(&tmp_path, &dest_path).with_context(|| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("failed to finalize screenshot {}", dest_path.display())
-    })?;
+    let dest_path = death_screenshots_dir(paths, &clean_slug)?.join(&filename);
+    write_file_atomic(&dest_path, &bytes)?;
 
     Ok(CapturedDeathScreenshot {
         slug: clean_slug,
@@ -189,27 +180,21 @@ pub fn discover_screenshots_dir_with(
         let path = pure_windows_to_wsl_path(raw).unwrap_or_else(|| PathBuf::from(raw));
         return path.is_dir().then_some(path);
     }
+    let screenshots_sibling = |wsl_path: Option<&Path>| {
+        let shots = wsl_path?.parent()?.join("Screenshots");
+        shots.is_dir().then_some(shots)
+    };
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let candidates = build_planner_candidates_from_roots(Some(&profile), None);
-        if let Some(selected) = select_best_build_planner_candidate(&candidates)
-            && let Some(parent) = selected.wsl_path.as_deref().and_then(Path::parent)
+        if let Some(shots) = select_best_build_planner_candidate(&candidates)
+            .and_then(|c| screenshots_sibling(c.wsl_path.as_deref()))
         {
-            let shots = parent.join("Screenshots");
-            if shots.is_dir() {
-                return Some(shots);
-            }
-        }
-    }
-    let discovery = discover_wsl_build_planner_dir();
-    if let Some(selected) = discovery.selected
-        && let Some(parent) = selected.wsl_path.as_deref().and_then(Path::parent)
-    {
-        let shots = parent.join("Screenshots");
-        if shots.is_dir() {
             return Some(shots);
         }
     }
-    None
+    discover_wsl_build_planner_dir()
+        .selected
+        .and_then(|c| screenshots_sibling(c.wsl_path.as_deref()))
 }
 
 fn snapshot_screenshot_names(dir: &Path) -> HashSet<String> {
@@ -248,14 +233,6 @@ pub struct DeathScreenshotWatcher {
 impl DeathScreenshotWatcher {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn is_armed(&self) -> bool {
-        self.armed.is_some()
-    }
-
-    pub fn disarm(&mut self) {
-        self.armed = None;
     }
 
     pub fn arm(

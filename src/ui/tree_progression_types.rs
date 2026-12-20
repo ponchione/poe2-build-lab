@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::buildspec::BuildSpec;
 use crate::tree::{PassiveGraph, PassiveNode};
 
-use super::api::{StagedMilestoneView, TreeStateAttributeChoices};
+use super::api::StagedMilestoneView;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TreeProgressionView {
@@ -46,16 +46,16 @@ pub struct TreeProgressionStep {
     pub source_kind: String,
     pub source_label: String,
     pub short_badge: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quest_banner: Option<String>,
     pub cluster_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub attribute_choice: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub variant_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub jewel_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub paired_with: Option<String>,
     pub stats: Vec<String>,
     pub live_done: bool,
@@ -98,8 +98,16 @@ impl<'a> StepBuilder<'a> {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("Node #{nid}"));
         let kind = node.map(node_kind_label).unwrap_or("small").to_string();
-        let attribute_choice = resolve_attr_choice(&stage.attributes, nid)
-            .or_else(|| resolve_spec_attr_choice(self.spec, nid));
+        let attribute_choice = find_attr_choice(
+            &stage.attributes.str,
+            &stage.attributes.dex,
+            &stage.attributes.int,
+            nid,
+        )
+        .or_else(|| {
+            let a = &self.spec.tree.attributes;
+            find_attr_choice(&a.str, &a.dex, &a.int, nid)
+        });
         let variant_name = node.and_then(|n| resolve_variant_name(self.spec, stage, n, nid));
         let jewel_name = resolve_jewel_name(self.spec, nid);
         let stats: Vec<String> = node
@@ -170,24 +178,12 @@ pub(crate) fn is_landmark_kind(kind: &str) -> bool {
     )
 }
 
-fn resolve_attr_choice(attrs: &TreeStateAttributeChoices, nid: u32) -> Option<String> {
-    if attrs.str.contains(&nid) {
+fn find_attr_choice(str_ids: &[u32], dex_ids: &[u32], int_ids: &[u32], nid: u32) -> Option<String> {
+    if str_ids.contains(&nid) {
         Some("STR".to_string())
-    } else if attrs.dex.contains(&nid) {
+    } else if dex_ids.contains(&nid) {
         Some("DEX".to_string())
-    } else if attrs.int.contains(&nid) {
-        Some("INT".to_string())
-    } else {
-        None
-    }
-}
-
-fn resolve_spec_attr_choice(spec: &BuildSpec, nid: u32) -> Option<String> {
-    if spec.tree.attributes.str.contains(&nid) {
-        Some("STR".to_string())
-    } else if spec.tree.attributes.dex.contains(&nid) {
-        Some("DEX".to_string())
-    } else if spec.tree.attributes.int.contains(&nid) {
+    } else if int_ids.contains(&nid) {
         Some("INT".to_string())
     } else {
         None

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::hash::Hash;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -12,8 +13,12 @@ use axum::response::{IntoResponse, Response};
 
 use crate::copilot::{DeathLogEntry, LootEvalRecord};
 use crate::db::IndexDb;
+use crate::pob::OutputScalar;
 use crate::synergy::SynergyReport;
 use crate::tree::TreeViolation;
+
+use super::HeadlineStats;
+use crate::ui::server::http_cache::fnv1a_64;
 
 const MAX_IDLE_DB_CONNS: usize = 8;
 const MAX_SYNERGY_CACHE_ENTRIES: usize = 32;
@@ -86,6 +91,46 @@ impl IntoResponse for ApiError {
     }
 }
 
+pub(super) struct BoundedMapCache<K, V> {
+    max_entries: usize,
+    entries: RwLock<HashMap<K, V>>,
+}
+
+impl<K: Eq + Hash, V: Clone> BoundedMapCache<K, V> {
+    pub(super) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(super) fn get(&self, key: &K) -> Option<V> {
+        self.entries.read().ok().and_then(|g| g.get(key).cloned())
+    }
+
+    pub(super) fn get_where(&self, key: &K, pred: impl FnOnce(&V) -> bool) -> Option<V> {
+        self.entries.read().ok().and_then(|g| {
+            let v = g.get(key)?;
+            pred(v).then(|| v.clone())
+        })
+    }
+
+    pub(super) fn insert(&self, key: K, value: V) {
+        if let Ok(mut g) = self.entries.write() {
+            if g.len() >= self.max_entries {
+                g.clear();
+            }
+            g.insert(key, value);
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        if let Ok(mut g) = self.entries.write() {
+            g.clear();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct SynergyCacheKey {
     pub(super) mechanic: Option<String>,
@@ -94,114 +139,28 @@ pub(super) struct SynergyCacheKey {
     pub(super) milestone: Option<String>,
 }
 
-pub(super) struct SynergyResponseCache {
-    entries: RwLock<HashMap<SynergyCacheKey, Arc<SynergyReport>>>,
-}
+pub(super) type SynergyResponseCache = BoundedMapCache<SynergyCacheKey, Arc<SynergyReport>>;
 
-impl SynergyResponseCache {
-    pub(super) fn new() -> Self {
-        Self {
-            entries: RwLock::new(HashMap::new()),
-        }
-    }
-
-    pub(super) fn get(&self, key: &SynergyCacheKey) -> Option<Arc<SynergyReport>> {
-        self.entries
-            .read()
-            .ok()
-            .and_then(|guard| guard.get(key).cloned())
-    }
-
-    pub(super) fn insert(&self, key: SynergyCacheKey, report: Arc<SynergyReport>) {
-        if let Ok(mut guard) = self.entries.write() {
-            if guard.len() >= MAX_SYNERGY_CACHE_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(key, report);
-        }
-    }
-
-    pub(super) fn clear(&self) {
-        if let Ok(mut guard) = self.entries.write() {
-            guard.clear();
-        }
-    }
+pub(super) fn new_synergy_cache() -> SynergyResponseCache {
+    BoundedMapCache::new(MAX_SYNERGY_CACHE_ENTRIES)
 }
 
 #[derive(Clone)]
-struct CachedCopilotLogs {
+pub(super) struct CachedCopilotLogs {
     deaths_sig: Option<FileSig>,
     loot_sig: Option<FileSig>,
     deaths: Arc<Vec<DeathLogEntry>>,
     loot_evals: Arc<Vec<LootEvalRecord>>,
 }
 
-pub(super) struct CopilotLogsCache {
-    entries: RwLock<HashMap<String, CachedCopilotLogs>>,
+pub(super) type CopilotLogsCache = BoundedMapCache<String, CachedCopilotLogs>;
+
+pub(super) fn new_copilot_logs_cache() -> CopilotLogsCache {
+    BoundedMapCache::new(MAX_COPILOT_LOGS_CACHE_ENTRIES)
 }
 
-pub(super) type CopilotLogsPair = (Arc<Vec<DeathLogEntry>>, Arc<Vec<LootEvalRecord>>);
-
-impl CopilotLogsCache {
-    pub(super) fn new() -> Self {
-        Self {
-            entries: RwLock::new(HashMap::new()),
-        }
-    }
-
-    pub(super) fn get(
-        &self,
-        slug: &str,
-        deaths_sig: &Option<FileSig>,
-        loot_sig: &Option<FileSig>,
-    ) -> Option<CopilotLogsPair> {
-        self.entries.read().ok().and_then(|guard| {
-            let entry = guard.get(slug)?;
-            (entry.deaths_sig == *deaths_sig && entry.loot_sig == *loot_sig)
-                .then(|| (Arc::clone(&entry.deaths), Arc::clone(&entry.loot_evals)))
-        })
-    }
-
-    pub(super) fn insert(
-        &self,
-        slug: String,
-        deaths_sig: Option<FileSig>,
-        loot_sig: Option<FileSig>,
-        deaths: Arc<Vec<DeathLogEntry>>,
-        loot_evals: Arc<Vec<LootEvalRecord>>,
-    ) {
-        if let Ok(mut guard) = self.entries.write() {
-            if guard.len() >= MAX_COPILOT_LOGS_CACHE_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(
-                slug,
-                CachedCopilotLogs {
-                    deaths_sig,
-                    loot_sig,
-                    deaths,
-                    loot_evals,
-                },
-            );
-        }
-    }
-
-    pub(super) fn clear(&self) {
-        if let Ok(mut guard) = self.entries.write() {
-            guard.clear();
-        }
-    }
-}
-
-fn fnv1a_feed_u64(hash: &mut u64, value: u64) {
-    for b in value.to_le_bytes() {
-        *hash ^= u64::from(b);
-        *hash = hash.wrapping_mul(0x00000100000001b3);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct FileSig {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FileSig {
     len: u64,
     mtime_secs: u64,
     mtime_nanos: u32,
@@ -209,7 +168,7 @@ pub(super) struct FileSig {
     ino: u64,
 }
 
-pub(super) fn file_sig(path: &Path) -> Option<FileSig> {
+pub(crate) fn file_sig(path: &Path) -> Option<FileSig> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -255,19 +214,16 @@ pub(super) fn sibling_overrides_sig(char_dir: &Path) -> u64 {
         return 0;
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut buf = Vec::with_capacity(items.len() * 48);
     for (name, sig) in items {
-        for &b in name.as_bytes() {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x00000100000001b3);
-        }
-        fnv1a_feed_u64(&mut hash, sig.len);
-        fnv1a_feed_u64(&mut hash, sig.mtime_secs);
-        fnv1a_feed_u64(&mut hash, u64::from(sig.mtime_nanos));
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&sig.len.to_le_bytes());
+        buf.extend_from_slice(&sig.mtime_secs.to_le_bytes());
+        buf.extend_from_slice(&sig.mtime_nanos.to_le_bytes());
         #[cfg(unix)]
-        fnv1a_feed_u64(&mut hash, sig.ino);
+        buf.extend_from_slice(&sig.ino.to_le_bytes());
     }
-    hash
+    fnv1a_64(&buf)
 }
 
 /// Lightweight checkout pool of read-only [`IndexDb`] handles eliminating SQLite mutex contention.
@@ -323,10 +279,6 @@ impl Drop for PooledIndexDb {
     }
 }
 
-use crate::pob::OutputScalar;
-
-use super::HeadlineStats;
-
 pub(super) fn build_headline_stats(outputs: &BTreeMap<String, OutputScalar>) -> HeadlineStats {
     let get_f64 = |key: &str| -> Option<f64> { outputs.get(key).and_then(OutputScalar::as_f64) };
     let finite = |key: &str| -> f64 { get_f64(key).filter(|v| v.is_finite()).unwrap_or(0.0) };
@@ -376,8 +328,10 @@ pub(super) fn read_recent_copilot_logs(
     let loot_path = crate::copilot::default_loot_evals_path(paths, clean_slug)?;
     let deaths_sig = file_sig(&deaths_path);
     let loot_sig = file_sig(&loot_path);
-    if let Some((deaths, loot_evals)) = cache.get(clean_slug, &deaths_sig, &loot_sig) {
-        return Ok(((*deaths).clone(), (*loot_evals).clone()));
+    if let Some(hit) = cache.get_where(&clean_slug.to_string(), |e| {
+        e.deaths_sig == deaths_sig && e.loot_sig == loot_sig
+    }) {
+        return Ok(((*hit.deaths).clone(), (*hit.loot_evals).clone()));
     }
     let mut deaths = crate::copilot::read_death_entries(&deaths_path)?;
     deaths.reverse();
@@ -387,10 +341,12 @@ pub(super) fn read_recent_copilot_logs(
     let loot_arc = Arc::new(loot_evals);
     cache.insert(
         clean_slug.to_string(),
-        deaths_sig,
-        loot_sig,
-        Arc::clone(&deaths_arc),
-        Arc::clone(&loot_arc),
+        CachedCopilotLogs {
+            deaths_sig,
+            loot_sig,
+            deaths: Arc::clone(&deaths_arc),
+            loot_evals: Arc::clone(&loot_arc),
+        },
     );
     Ok(((*deaths_arc).clone(), (*loot_arc).clone()))
 }

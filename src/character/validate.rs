@@ -20,6 +20,16 @@ pub fn resolve_playable_class(class_raw: &str) -> Result<&'static ClassInfo> {
     })
 }
 
+pub(crate) fn lookup_ascendancy_any(raw: &str) -> Option<&'static AscendancyInfo> {
+    lookup_ascendancy(raw)
+        .or_else(|| {
+            ASCENDANCIES_1_0
+                .iter()
+                .find(|a| a.internal_id.eq_ignore_ascii_case(raw))
+        })
+        .or_else(|| lookup_ascendancy_by_name(raw))
+}
+
 pub fn resolve_ascendancy_for_class(
     class_info: &ClassInfo,
     asc_raw: Option<&str>,
@@ -27,25 +37,18 @@ pub fn resolve_ascendancy_for_class(
     let Some(raw) = non_empty_trimmed(asc_raw).filter(|r| !r.eq_ignore_ascii_case("none")) else {
         return Ok(None);
     };
-    let asc = lookup_ascendancy(raw)
-        .or_else(|| {
-            ASCENDANCIES_1_0
-                .iter()
-                .find(|a| a.internal_id.eq_ignore_ascii_case(raw))
-        })
-        .or_else(|| lookup_ascendancy_by_name(raw))
-        .ok_or_else(|| {
-            let valid: Vec<&str> = ASCENDANCIES_1_0
-                .iter()
-                .filter(|a| a.class_name == class_info.name)
-                .map(|a| a.display_name)
-                .collect();
-            anyhow::anyhow!(
-                "unknown PoE 2 v1.0 ascendancy '{raw}' for class '{}' (available: {})",
-                class_info.name,
-                valid.join(", ")
-            )
-        })?;
+    let asc = lookup_ascendancy_any(raw).ok_or_else(|| {
+        let valid: Vec<&str> = ASCENDANCIES_1_0
+            .iter()
+            .filter(|a| a.class_name == class_info.name)
+            .map(|a| a.display_name)
+            .collect();
+        anyhow::anyhow!(
+            "unknown PoE 2 v1.0 ascendancy '{raw}' for class '{}' (available: {})",
+            class_info.name,
+            valid.join(", ")
+        )
+    })?;
     if asc.class_name != class_info.name {
         bail!(
             "ascendancy '{}' ({}) belongs to class '{}', not '{}'",

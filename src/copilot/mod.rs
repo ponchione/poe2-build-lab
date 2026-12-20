@@ -15,7 +15,6 @@ mod gem_clipboard_parse;
 mod gem_db;
 pub mod hud_overlay;
 mod hud_script;
-mod hud_script_audio;
 mod hud_types;
 pub mod item_eval;
 pub mod item_session;
@@ -33,7 +32,6 @@ pub mod waystone_eval;
 mod waystone_modmap;
 mod waystone_parse;
 mod waystone_rules;
-mod waystone_rules_extra;
 pub mod world_areas;
 
 pub use client_log::{
@@ -60,8 +58,8 @@ pub use clipboard_insight::{
 pub use death_log::{
     DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathHistorySummary, DeathLogEntry,
     DeathLogOptions, DeathLogReport, DeathLogResources, FloorRelevance, ImplicatedFloor,
-    PreparedDeathLog, UpdateDeathEntryPatch, append_death_entry, default_death_log_path,
-    finish_death_log, map_death_to_pass4_floors, parse_area_mods, prepare_death_log,
+    PreparedDeathLog, UpdateDeathEntryPatch, default_death_log_path, finish_death_log,
+    map_death_to_pass4_floors, parse_area_mods, prepare_death_log,
     prepare_death_log_with_resources, read_death_entries, record_auto_death_with_resources,
     record_death, record_death_with_resources, record_death_with_supervisor,
     summarize_death_history, summarize_death_history_from_path, update_death_entry_with_resources,
@@ -82,7 +80,7 @@ pub use hud_overlay::{
     DEFAULT_HUD_DURATION_MS, DEFAULT_HUD_OPACITY, HudChime, HudCorner, HudDispatchOptions,
     HudOverlayBridge, HudToastKind, HudToastMessage, HudTone, HudWireCommand,
     build_hud_overlay_csharp, build_hud_overlay_script, default_hud_test_toast,
-    encode_hud_script_utf16le, encode_wire_json_line, is_powershell_available,
+    encode_hud_script_utf16le, encode_wire_json_line,
 };
 pub use item_eval::{
     AttributeDeltas, DpsDeltas, ItemEvalOptions, ItemEvalReport, ItemInputSource, MaxHitDeltas,
@@ -110,9 +108,8 @@ pub use screenshot_watch::{
 };
 pub use verdict::{LootEvalVerdict, classify_item_eval_verdict};
 pub use watch::{
-    LootEvalRecord, WatchDirReport, WatchOptions, append_loot_eval, append_loot_eval_to_path,
-    build_loot_eval_record, default_loot_evals_path, load_loot_evals, read_loot_evals_from_path,
-    run_watch_dir, run_watch_loop, run_watch_once,
+    LootEvalRecord, WatchDirReport, WatchOptions, append_loot_eval, build_loot_eval_record,
+    default_loot_evals_path, load_loot_evals, run_watch_dir, run_watch_loop, run_watch_once,
 };
 pub use waystone_eval::{
     CharacterDefenseSnapshot, ModMapEntry, ParsedWaystoneMod, WAYSTONE_DEFENSE_OUTPUT_KEYS,

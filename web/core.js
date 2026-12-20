@@ -1,113 +1,45 @@
-/**
- * Pure domain, geometry, diff, search, and formatting helpers for poe2-build-lab workbench.
- * Zero DOM dependencies so every function is directly testable in Node.js (`web/ui.test.mjs`).
- */
-
 export const GUARDRAIL_PROFILES = ['balanced', 'relaxed', 'active'];
 
-/**
- * Authoritative PoE 2 v1.0 playable classes & ascendancies from `src/buildspec/schema.rs`
- * (sourced from `vendor/PathOfBuilding-PoE2/src/TreeData/1_0/tree.lua`).
- */
-export const CLASSES_1_0 = [
-  {
-    name: 'Witch',
-    integer_id: 1,
-    start_node_id: 54447,
-    ascendancies: [
-      { id: 'Witch1', name: 'Infernalist', start_node_id: 32699 },
-      { id: 'Witch2', name: 'Blood Mage', start_node_id: 59822 },
-      { id: 'Witch3', name: 'Lich', start_node_id: 23710 },
-      { id: 'Witch3b', name: 'Abyssal Lich', start_node_id: 23710 },
-    ],
-  },
-  {
-    name: 'Ranger',
-    integer_id: 2,
-    start_node_id: 50459,
-    ascendancies: [
-      { id: 'Ranger1', name: 'Deadeye', start_node_id: 46990 },
-      { id: 'Ranger3', name: 'Pathfinder', start_node_id: 1583 },
-    ],
-  },
-  {
-    name: 'Duelist',
-    integer_id: 3,
-    start_node_id: 50986,
-    ascendancies: [
-      { id: 'Duelist1', name: 'Master at Arms', start_node_id: 62386 },
-      { id: 'Duelist2', name: 'Knight', start_node_id: 39383 },
-    ],
-  },
-  {
-    name: 'Shadow',
-    integer_id: 4,
-    start_node_id: 44683,
-    ascendancies: [
-      { id: 'Shadow1', name: 'Assassin', start_node_id: 5162 },
-      { id: 'Shadow2', name: 'Infiltrator', start_node_id: 45406 },
-    ],
-  },
-  {
-    name: 'Warrior',
-    integer_id: 6,
-    start_node_id: 47175,
-    ascendancies: [
-      { id: 'Warrior1', name: 'Titan', start_node_id: 32534 },
-      { id: 'Warrior2', name: 'Warbringer', start_node_id: 33812 },
-      { id: 'Warrior3', name: 'Smith of Kitava', start_node_id: 5852 },
-    ],
-  },
-  {
-    name: 'Sorceress',
-    integer_id: 7,
-    start_node_id: 54447,
-    ascendancies: [
-      { id: 'Sorceress1', name: 'Stormweaver', start_node_id: 40721 },
-      { id: 'Sorceress2', name: 'Chronomancer', start_node_id: 22147 },
-      { id: 'Sorceress3', name: 'Disciple of Varashta', start_node_id: 8305 },
-    ],
-  },
-  {
-    name: 'Huntress',
-    integer_id: 8,
-    start_node_id: 50459,
-    ascendancies: [
-      { id: 'Huntress1', name: 'Amazon', start_node_id: 41736 },
-      { id: 'Huntress2', name: 'Spirit Walker', start_node_id: 63493 },
-      { id: 'Huntress3', name: 'Ritualist', start_node_id: 36365 },
-    ],
-  },
-  {
-    name: 'Mercenary',
-    integer_id: 9,
-    start_node_id: 50986,
-    ascendancies: [
-      { id: 'Mercenary1', name: 'Tactician', start_node_id: 36252 },
-      { id: 'Mercenary2', name: 'Witchhunter', start_node_id: 7120 },
-      { id: 'Mercenary3', name: 'Gemling Legionnaire', start_node_id: 55536 },
-    ],
-  },
-  {
-    name: 'Monk',
-    integer_id: 10,
-    start_node_id: 44683,
-    ascendancies: [
-      { id: 'Monk1', name: 'Martial Artist', start_node_id: 11495 },
-      { id: 'Monk2', name: 'Invoker', start_node_id: 9994 },
-      { id: 'Monk3', name: 'Acolyte of Chayula', start_node_id: 74 },
-    ],
-  },
-  {
-    name: 'Druid',
-    integer_id: 11,
-    start_node_id: 61525,
-    ascendancies: [
-      { id: 'Druid1', name: 'Oracle', start_node_id: 42761 },
-      { id: 'Druid2', name: 'Shaman', start_node_id: 35535 },
-    ],
-  },
+const RAW_CLASSES_1_0 = [
+  ['Witch', [['Witch1', 'Infernalist'], ['Witch2', 'Blood Mage'], ['Witch3', 'Lich'], ['Witch3b', 'Abyssal Lich']]],
+  ['Ranger', [['Ranger1', 'Deadeye'], ['Ranger3', 'Pathfinder']]],
+  ['Duelist', [['Duelist1', 'Master at Arms'], ['Duelist2', 'Knight']]],
+  ['Shadow', [['Shadow1', 'Assassin'], ['Shadow2', 'Infiltrator']]],
+  ['Warrior', [['Warrior1', 'Titan'], ['Warrior2', 'Warbringer'], ['Warrior3', 'Smith of Kitava']]],
+  ['Sorceress', [['Sorceress1', 'Stormweaver'], ['Sorceress2', 'Chronomancer'], ['Sorceress3', 'Disciple of Varashta']]],
+  ['Huntress', [['Huntress1', 'Amazon'], ['Huntress2', 'Spirit Walker'], ['Huntress3', 'Ritualist']]],
+  ['Mercenary', [['Mercenary1', 'Tactician'], ['Mercenary2', 'Witchhunter'], ['Mercenary3', 'Gemling Legionnaire']]],
+  ['Monk', [['Monk1', 'Martial Artist'], ['Monk2', 'Invoker'], ['Monk3', 'Acolyte of Chayula']]],
+  ['Druid', [['Druid1', 'Oracle'], ['Druid2', 'Shaman']]],
 ];
+
+export const CLASSES_1_0 = RAW_CLASSES_1_0.map(([name, ascs]) => ({
+  name,
+  ascendancies: ascs.map(([id, ascName]) => ({ id, name: ascName })),
+}));
+
+export function readStorage(key, storage = globalThis.window?.localStorage) {
+  if (!key || !storage?.getItem) return null;
+  try { return storage.getItem(key); } catch { return null; }
+}
+
+export function writeStorage(key, value, storage = globalThis.window?.localStorage) {
+  if (!key || !storage?.setItem) return;
+  try { storage.setItem(key, String(value)); } catch {}
+}
+
+export function readJsonObject(key, storage = globalThis.window?.localStorage) {
+  const raw = readStorage(key, storage);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+
+export function writeJsonObject(key, value, storage = globalThis.window?.localStorage) {
+  writeStorage(key, JSON.stringify(value || {}), storage);
+}
 
 export const NODE_COLORS = {
   unallocatedEdge: 'rgba(138, 153, 179, 0.28)',
@@ -204,9 +136,6 @@ export function isPointerOutsideRect(rect, clientX, clientY) {
   return clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom;
 }
 
-/**
- * Escapes HTML special characters so dynamic data never causes XSS.
- */
 export function escapeHtml(value) {
   if (value === null || value === undefined) return '';
   return String(value)
@@ -217,13 +146,12 @@ export function escapeHtml(value) {
     .replaceAll("'", '&#39;');
 }
 
-/**
- * Computes bounding box from a node array, or returns fallback bounds.
- */
+const DEFAULT_TREE_BOUNDS = Object.freeze({
+  min_x: -1000, min_y: -1000, max_x: 1000, max_y: 1000, width: 2000, height: 2000, cx: 0, cy: 0,
+});
+
 export function computeTreeBounds(nodes) {
-  if (!Array.isArray(nodes) || nodes.length === 0) {
-    return { min_x: -1000, min_y: -1000, max_x: 1000, max_y: 1000, width: 2000, height: 2000, cx: 0, cy: 0 };
-  }
+  if (!Array.isArray(nodes) || nodes.length === 0) return { ...DEFAULT_TREE_BOUNDS };
   let min_x = Infinity;
   let min_y = Infinity;
   let max_x = -Infinity;
@@ -235,28 +163,14 @@ export function computeTreeBounds(nodes) {
     if (node.x > max_x) max_x = node.x;
     if (node.y > max_y) max_y = node.y;
   }
-  if (!Number.isFinite(min_x)) {
-    return { min_x: -1000, min_y: -1000, max_x: 1000, max_y: 1000, width: 2000, height: 2000, cx: 0, cy: 0 };
-  }
+  if (!Number.isFinite(min_x)) return { ...DEFAULT_TREE_BOUNDS };
   const width = Math.max(1, max_x - min_x);
   const height = Math.max(1, max_y - min_y);
   return {
-    min_x,
-    min_y,
-    max_x,
-    max_y,
-    width,
-    height,
-    cx: (min_x + max_x) / 2,
-    cy: (min_y + max_y) / 2,
+    min_x, min_y, max_x, max_y, width, height, cx: (min_x + max_x) / 2, cy: (min_y + max_y) / 2,
   };
 }
 
-/**
- * Computes curved orbital arc geometry when `orbit_x != null && orbit_y != null`,
- * choosing the shorter circular arc on the circle centered at `(orbit_x, orbit_y)`
- * through `fromNode` and `toNode`. Falls back to `{ type: 'line' }` when degenerate/collinear.
- */
 export function computeOrbitArcGeometry(fromNode, toNode, edge) {
   if (!fromNode || !toNode || !edge) return { type: 'line' };
   const ox = edge.orbit_x;
@@ -310,9 +224,6 @@ export function computeOrbitArcGeometry(fromNode, toNode, edge) {
   };
 }
 
-/**
- * World-to-screen and screen-to-world camera transforms.
- */
 export function worldToScreen(wx, wy, cam) {
   return {
     x: (wx - cam.x) * cam.scale + cam.viewW / 2,
@@ -327,67 +238,38 @@ export function screenToWorld(sx, sy, cam) {
   };
 }
 
-/**
- * Zooms camera toward a screen coordinate `(sx, sy)` without drifting the cursor's world target.
- */
 export function zoomCameraAtPoint(cam, sx, sy, factor, minScale = 0.015, maxScale = 0.45) {
   const before = screenToWorld(sx, sy, cam);
   const nextScale = Math.min(maxScale, Math.max(minScale, cam.scale * factor));
   const nextX = before.x - (sx - cam.viewW / 2) / nextScale;
   const nextY = before.y - (sy - cam.viewH / 2) / nextScale;
-  return {
-    ...cam,
-    x: nextX,
-    y: nextY,
-    scale: nextScale,
-  };
+  return { ...cam, x: nextX, y: nextY, scale: nextScale };
 }
 
-/**
- * Computes a camera framing the given bounds inside `(viewW, viewH)`.
- */
 export function fitBoundsCamera(bounds, viewW, viewH, padding = 72, minScale = 0.015, maxScale = 0.35) {
   const w = Math.max(1, viewW - padding * 2);
   const h = Math.max(1, viewH - padding * 2);
   const bw = Math.max(200, bounds.max_x - bounds.min_x);
   const bh = Math.max(200, bounds.max_y - bounds.min_y);
   const scale = Math.min(maxScale, Math.max(minScale, Math.min(w / bw, h / bh)));
-  return {
-    x: (bounds.min_x + bounds.max_x) / 2,
-    y: (bounds.min_y + bounds.max_y) / 2,
-    scale,
-    viewW,
-    viewH,
-  };
+  return { x: (bounds.min_x + bounds.max_x) / 2, y: (bounds.min_y + bounds.max_y) / 2, scale, viewW, viewH };
 }
 
-/**
- * Returns shape and base radius metadata for every §6.13 node `kind`.
- */
+const NODE_VISUAL_SPECS = Object.freeze({
+  class_start: { shape: 'crest', radius: 44, label: 'Class Start', showLabelZoom: 0.03 },
+  asc_start: { shape: 'asc_crest', radius: 36, label: 'Ascendancy Start', showLabelZoom: 0.03 },
+  keystone: { shape: 'diamond', radius: 34, label: 'Keystone', showLabelZoom: 0.045 },
+  notable: { shape: 'octagon', radius: 24, label: 'Notable', showLabelZoom: 0.09 },
+  jewel: { shape: 'socket', radius: 23, label: 'Jewel Socket', showLabelZoom: 0.1 },
+  variant: { shape: 'prism', radius: 24, label: 'Variant Node', showLabelZoom: 0.08 },
+  choice: { shape: 'star', radius: 24, label: 'Choice Hub', showLabelZoom: 0.08 },
+  choice_option: { shape: 'diamond_small', radius: 18, label: 'Choice Option', showLabelZoom: 0.12 },
+  attribute: { shape: 'hex', radius: 16, label: 'Attribute', showLabelZoom: 0.22 },
+  small: { shape: 'circle', radius: 14, label: 'Passive', showLabelZoom: 0.24 },
+});
+
 export function getNodeVisualSpec(kind) {
-  switch (kind) {
-    case 'class_start':
-      return { shape: 'crest', radius: 44, label: 'Class Start', showLabelZoom: 0.03 };
-    case 'asc_start':
-      return { shape: 'asc_crest', radius: 36, label: 'Ascendancy Start', showLabelZoom: 0.03 };
-    case 'keystone':
-      return { shape: 'diamond', radius: 34, label: 'Keystone', showLabelZoom: 0.045 };
-    case 'notable':
-      return { shape: 'octagon', radius: 24, label: 'Notable', showLabelZoom: 0.09 };
-    case 'jewel':
-      return { shape: 'socket', radius: 23, label: 'Jewel Socket', showLabelZoom: 0.1 };
-    case 'variant':
-      return { shape: 'prism', radius: 24, label: 'Variant Node', showLabelZoom: 0.08 };
-    case 'choice':
-      return { shape: 'star', radius: 24, label: 'Choice Hub', showLabelZoom: 0.08 };
-    case 'choice_option':
-      return { shape: 'diamond_small', radius: 18, label: 'Choice Option', showLabelZoom: 0.12 };
-    case 'attribute':
-      return { shape: 'hex', radius: 16, label: 'Attribute', showLabelZoom: 0.22 };
-    case 'small':
-    default:
-      return { shape: 'circle', radius: 14, label: 'Passive', showLabelZoom: 0.24 };
-  }
+  return NODE_VISUAL_SPECS[kind] || NODE_VISUAL_SPECS.small;
 }
 
 export function computeLivePlannedDiff(liveTreeDiff) {
@@ -411,9 +293,6 @@ export function computeLivePlannedDiff(liveTreeDiff) {
   };
 }
 
-/**
- * Resolves the active tree sets for a selected leveling milestone slider position.
- */
 export function getMilestoneViewState(overview) {
   const treeState = overview?.tree_state || {};
   const set0 = new Set(treeState.set0 || []);
@@ -444,10 +323,8 @@ export function getMilestoneViewState(overview) {
   };
 }
 
-/**
- * Resolves exact allocation & visual state for one node, incorporating milestone scrubbing,
- * live-vs-planned diff overlay, and what-if preview staging.
- */
+const SET_NODE_COLORS = [NODE_COLORS.set0, NODE_COLORS.ws1, NODE_COLORS.ws2, NODE_COLORS.ws3];
+
 export function resolveNodeAllocation(nodeId, viewState, {
   classStartId = null,
   ascStartId = null,
@@ -496,26 +373,13 @@ export function resolveNodeAllocation(nodeId, viewState, {
     else if (diffSets.onlyInLive.has(id)) diffState = 'removed_live';
   }
 
-  let color = NODE_COLORS.unallocatedStroke;
-  if (previewState === 'preview_add') {
-    color = NODE_COLORS.previewAdd;
-  } else if (previewState === 'preview_remove') {
-    color = NODE_COLORS.previewRemove;
-  } else if (diffState === 'added_planned') {
-    color = NODE_COLORS.diffAdd;
-  } else if (diffState === 'removed_live') {
-    color = NODE_COLORS.diffRespec;
-  } else if (isAscAllocated) {
-    color = NODE_COLORS.ascendancy;
-  } else if (effectiveSet === 0) {
-    color = NODE_COLORS.set0;
-  } else if (effectiveSet === 1) {
-    color = NODE_COLORS.ws1;
-  } else if (effectiveSet === 2) {
-    color = NODE_COLORS.ws2;
-  } else if (effectiveSet === 3) {
-    color = NODE_COLORS.ws3;
-  }
+  const color =
+    previewState === 'preview_add' ? NODE_COLORS.previewAdd
+      : previewState === 'preview_remove' ? NODE_COLORS.previewRemove
+        : diffState === 'added_planned' ? NODE_COLORS.diffAdd
+          : diffState === 'removed_live' ? NODE_COLORS.diffRespec
+            : isAscAllocated ? NODE_COLORS.ascendancy
+              : SET_NODE_COLORS[effectiveSet] || NODE_COLORS.unallocatedStroke;
 
   const variantEffectId =
     stagedAdd?.variant_effect_id != null
@@ -600,9 +464,6 @@ export function isInfiniteValue(value) {
   return false;
 }
 
-/**
- * Formats numbers compactly for ARPG stats (e.g. `142,850` or `1.42M` or `8,450`).
- */
 export function formatCompactNumber(value, decimals = 1) {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
   const n = Number(value);
@@ -618,9 +479,6 @@ export function formatInteger(value) {
   return Math.round(Number(value)).toLocaleString('en-US');
 }
 
-/**
- * Formats a signed numeric delta + optional percentage change.
- */
 export function formatSignedDelta(delta, pct = null, suffix = '') {
   if (delta === null || delta === undefined || !Number.isFinite(Number(delta))) return '—';
   const n = Number(delta);
@@ -634,26 +492,17 @@ export function formatSignedDelta(delta, pct = null, suffix = '') {
   return baseStr;
 }
 
-/**
- * Returns CSS tone and uppercase label for loot eval / floor status verdicts.
- */
+const VERDICT_TONES = Object.freeze({
+  upgrade: 'good', pass: 'good', legal: 'good', full: 'good',
+  warning: 'warn', warn: 'warn', partial: 'warn', sidegrade: 'warn',
+  downgrade: 'bad', fail: 'bad', illegal: 'bad', none: 'bad',
+});
+
 export function formatVerdictBadge(verdict) {
   const v = String(verdict || 'sidegrade').toLowerCase();
-  if (v === 'upgrade' || v === 'pass' || v === 'legal' || v === 'full') {
-    return { text: v.toUpperCase(), tone: 'good' };
-  }
-  if (v === 'warning' || v === 'warn' || v === 'partial' || v === 'sidegrade') {
-    return { text: v.toUpperCase(), tone: 'warn' };
-  }
-  if (v === 'downgrade' || v === 'fail' || v === 'illegal' || v === 'none') {
-    return { text: v.toUpperCase(), tone: 'bad' };
-  }
-  return { text: v.toUpperCase(), tone: 'neutral' };
+  return { text: v.toUpperCase(), tone: VERDICT_TONES[v] || 'neutral' };
 }
 
-/**
- * Formats PoE 2 liquid emotion / oil recipe names cleanly (e.g. `DilutedLiquidGuilt` -> `Diluted Liquid Guilt`).
- */
 export function formatAnointRecipe(recipe) {
   if (!Array.isArray(recipe) || recipe.length === 0) return [];
   return recipe.map((item) =>
@@ -663,18 +512,15 @@ export function formatAnointRecipe(recipe) {
   );
 }
 
-/**
- * Formats unlock constraints cleanly into readable strings using the node map.
- */
 export function formatUnlockConstraints(unlockConstraints, nodeById = null) {
   if (!unlockConstraints) return [];
+  const fmtNode = (nid) => {
+    const target = nodeById?.get(nid);
+    return target ? `Requires node: ${target.name} (#${nid})` : `Requires node #${nid}`;
+  };
   if (Array.isArray(unlockConstraints)) {
     return unlockConstraints.map((entry) => {
-      if (typeof entry === 'number' || /^\d+$/.test(String(entry))) {
-        const nid = Number(entry);
-        const target = nodeById?.get(nid);
-        return target ? `Requires node: ${target.name} (#${nid})` : `Requires node #${nid}`;
-      }
+      if (typeof entry === 'number' || /^\d+$/.test(String(entry))) return fmtNode(Number(entry));
       if (typeof entry === 'object' && entry !== null) {
         return entry.label || entry.message || JSON.stringify(entry);
       }
@@ -682,32 +528,20 @@ export function formatUnlockConstraints(unlockConstraints, nodeById = null) {
     });
   }
   if (typeof unlockConstraints === 'object') {
-    const out = [];
-    if (Array.isArray(unlockConstraints.nodes)) {
-      for (const nid of unlockConstraints.nodes) {
-        const target = nodeById?.get(Number(nid));
-        out.push(target ? `Requires node: ${target.name} (#${nid})` : `Requires node #${nid}`);
-      }
-    }
-    if (unlockConstraints.ascendancy) {
-      out.push(`Requires ascendancy: ${unlockConstraints.ascendancy}`);
-    }
+    const out = Array.isArray(unlockConstraints.nodes)
+      ? unlockConstraints.nodes.map((nid) => fmtNode(Number(nid)))
+      : [];
+    if (unlockConstraints.ascendancy) out.push(`Requires ascendancy: ${unlockConstraints.ascendancy}`);
     return out;
   }
   return [String(unlockConstraints)];
 }
 
-/**
- * Cleans PoB2 `[Tag|Label]` inline markup in skill tree stat lines for clean UI display.
- */
 export function cleanStatText(line) {
   if (!line) return '';
   return String(line).replace(/\[(?:[^|\]]+\|)?([^\]]+)\]/g, '$1');
 }
 
-/**
- * Parses raw PoE 2 item clipboard header `(rarity, title, baseName)`.
- */
 export function parseRawItemHeader(raw) {
   const lines = String(raw || '')
     .split(/\r?\n/)

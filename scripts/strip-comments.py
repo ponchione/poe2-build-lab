@@ -28,15 +28,9 @@ LANGUAGES = {
     ".sh": "bash",
 }
 COMMENT_NODES = {"comment", "line_comment", "block_comment"}
-SKIPPED_DIRS = (
-    "vendor/",
-    ".runtime/",
-    "target/",
-    "data/",
-    "builds/",
-    "scripts/strip-comments-fixtures/",
-)
 SWEEP_EXCLUDED = ("vendor/", ".runtime/", "target/", "data/", "builds/")
+SKIPPED_DIRS = (*SWEEP_EXCLUDED, "scripts/strip-comments-fixtures/")
+WORD_RE = re.compile(rb"\w")
 GENERATED_MARKER = re.compile(rb"DO NOT EDIT|Do not hand-edit|@generated", re.IGNORECASE)
 PEP723_BLOCK = re.compile(rb"(?m)^# /// [a-zA-Z0-9-]+$\s(?:^#(?:| .*)$\s)+^# ///$")
 DIRECTIVES = re.compile(
@@ -175,8 +169,7 @@ def strip(language: str, source: bytes, comments: list[Comment]) -> bytes:
             cuts.append([line_start + len(before.rstrip()), line_end, False, b""])
         else:
             end = c.end + len(after) - len(after.lstrip(b" \t"))
-            word = re.compile(rb"\w")
-            joins_words = bool(word.match(before[-1:]) and word.match(after[:1]))
+            joins_words = bool(WORD_RE.match(before[-1:]) and WORD_RE.match(after[:1]))
             cuts.append([c.start, end, False, b" " if joins_words else b""])
 
     merged: list[list] = []

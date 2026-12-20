@@ -71,6 +71,18 @@ pub struct GeneratedStarterBuild {
     pub kept_build_enabler: Option<String>,
     pub build_enablers_declared: usize,
     pub findings: Vec<AuditFinding>,
+    pub(crate) enabler_jewel_slots: Vec<String>,
+}
+
+/// Shared read-only resources and profile settings for [`run_pass3_starter_gear`].
+#[derive(Clone, Copy)]
+pub struct Pass3Env<'a> {
+    pub milestone: &'a MilestoneProfile,
+    pub profile: &'a GuardrailProfile,
+    pub starter_profiles: &'a StarterGearProfileFile,
+    pub keys: &'a OutputKeyRegistry,
+    pub graph: &'a PassiveGraph,
+    pub db: &'a IndexDb,
 }
 
 /// Deterministically generates a starter-gear `BuildSpec` for `milestone` using
@@ -82,23 +94,6 @@ pub fn generate_starter_build(
     starter_profiles: &StarterGearProfileFile,
     db: &IndexDb,
 ) -> Result<GeneratedStarterBuild> {
-    generate_starter_build_with_enabler_slots(
-        headline_spec,
-        milestone,
-        guardrail_profile,
-        starter_profiles,
-        db,
-    )
-    .map(|(built, _)| built)
-}
-
-fn generate_starter_build_with_enabler_slots(
-    headline_spec: &BuildSpec,
-    milestone: &MilestoneProfile,
-    guardrail_profile: &GuardrailProfile,
-    starter_profiles: &StarterGearProfileFile,
-    db: &IndexDb,
-) -> Result<(GeneratedStarterBuild, Vec<String>)> {
     let template = starter_profiles.for_milestone(&milestone.name)?;
     let mut findings: Vec<AuditFinding> = Vec::new();
 
@@ -455,16 +450,14 @@ fn generate_starter_build_with_enabler_slots(
         }
     }
 
-    Ok((
-        GeneratedStarterBuild {
-            starter_spec,
-            generated_items,
-            kept_build_enabler,
-            build_enablers_declared,
-            findings,
-        },
+    Ok(GeneratedStarterBuild {
+        starter_spec,
+        generated_items,
+        kept_build_enabler,
+        build_enablers_declared,
+        findings,
         enabler_jewel_slots,
-    ))
+    })
 }
 
 fn select_special_base_for_ilvl<'a>(
@@ -550,50 +543,52 @@ fn push_normalized_special_item<'a>(
 /// Generates deterministic milestone starter rares from `profiles/starter_gear.toml` +
 /// `data/poe2.db`, loads them into PoB2 via Tier C `load`, verifies 0 unparsed lines on generated
 /// items / kept build_enabler, and checks starter survivability (Pass 4) & resources (Pass 5).
-#[allow(clippy::too_many_arguments)]
 pub fn run_pass3_starter_gear(
     headline_spec: &BuildSpec,
-    milestone: &MilestoneProfile,
-    profile: &GuardrailProfile,
-    starter_profiles: &StarterGearProfileFile,
-    keys: &OutputKeyRegistry,
-    graph: &PassiveGraph,
-    db: &IndexDb,
+    env: &Pass3Env<'_>,
     sup: &mut PobSupervisor,
 ) -> Result<Pass3StarterGearReport> {
-    let (report, _starter_spec) = run_pass3_starter_gear_with_spec(
-        headline_spec,
+    Ok(run_pass3_starter_gear_with_spec(headline_spec, env, sup)?.0)
+}
+
+pub(crate) fn run_pass3_starter_gear_with_spec(
+    headline_spec: &BuildSpec,
+    env: &Pass3Env<'_>,
+    sup: &mut PobSupervisor,
+) -> Result<(Pass3StarterGearReport, BuildSpec)> {
+    let Pass3Env {
         milestone,
         profile,
         starter_profiles,
         keys,
         graph,
         db,
-        sup,
-    )?;
-    Ok(report)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_pass3_starter_gear_with_spec(
-    headline_spec: &BuildSpec,
-    milestone: &MilestoneProfile,
-    profile: &GuardrailProfile,
-    starter_profiles: &StarterGearProfileFile,
-    keys: &OutputKeyRegistry,
-    graph: &PassiveGraph,
-    db: &IndexDb,
-    sup: &mut PobSupervisor,
-) -> Result<(Pass3StarterGearReport, BuildSpec)> {
+    } = *env;
     let template = starter_profiles.for_milestone(&milestone.name)?;
-    let (generated, enabler_jewel_slots) = generate_starter_build_with_enabler_slots(
-        headline_spec,
-        milestone,
-        profile,
-        starter_profiles,
-        db,
-    )?;
+    let generated =
+        generate_starter_build(headline_spec, milestone, profile, starter_profiles, db)?;
     let mut findings = generated.findings;
+    let make_report = |passed,
+                       metrics,
+                       survivability,
+                       resources,
+                       findings,
+                       kept_build_enabler,
+                       generated_items| Pass3StarterGearReport {
+        passed,
+        milestone: milestone.name.clone(),
+        item_level: template.item_level,
+        affix_count: template.affix_count,
+        tier_offset_from_top: template.tier_offset_from_top,
+        roll_fraction: template.roll_fraction,
+        build_enablers_declared: generated.build_enablers_declared,
+        kept_build_enabler,
+        generated_items,
+        metrics,
+        survivability,
+        resources,
+        findings,
+    };
 
     let ctx = milestone.to_milestone_context();
     let starter_xml = buildspec_to_xml(&generated.starter_spec, &ctx)
@@ -608,21 +603,15 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
                 format!("starter-gear build failed to load cleanly in PoB2: {err}"),
             ));
             return Ok((
-                Pass3StarterGearReport {
-                    passed: false,
-                    milestone: milestone.name.clone(),
-                    item_level: template.item_level,
-                    affix_count: template.affix_count,
-                    tier_offset_from_top: template.tier_offset_from_top,
-                    roll_fraction: template.roll_fraction,
-                    build_enablers_declared: generated.build_enablers_declared,
-                    kept_build_enabler: generated.kept_build_enabler,
-                    generated_items: generated.generated_items,
-                    metrics: None,
-                    survivability: None,
-                    resources: None,
+                make_report(
+                    false,
+                    None,
+                    None,
+                    None,
                     findings,
-                },
+                    generated.kept_build_enabler,
+                    generated.generated_items,
+                ),
                 generated.starter_spec,
             ));
         }
@@ -650,7 +639,8 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
                 || title
                     .as_deref()
                     .is_some_and(|t| coverage_name_matches_title(&ic.name, t))
-        }) || enabler_jewel_slots
+        }) || generated
+            .enabler_jewel_slots
             .iter()
             .any(|js| ic.slot.eq_ignore_ascii_case(js))
             || generated
@@ -668,9 +658,9 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
             ));
             continue;
         }
-        let is_charm = parse_charm_slot_index(&ic.slot).is_some()
-            || ic.slot.to_ascii_lowercase().contains("charm");
-        if is_charm {
+        if parse_charm_slot_index(&ic.slot).is_some()
+            || ic.slot.to_ascii_lowercase().contains("charm")
+        {
             continue;
         }
         findings.push(AuditFinding::warning(
@@ -719,60 +709,52 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
     let starter_res =
         run_pass5_resources_with_db(&generated.starter_spec, profile, keys, &ws_evals, Some(db))?;
 
-    if profile.starter_gear.enforce_survivability_floors && !starter_surv.passed {
-        let err_codes: Vec<&str> = starter_surv
-            .findings
-            .iter()
-            .filter(|f| f.severity == FindingSeverity::Error)
-            .map(|f| f.code.as_str())
-            .collect();
-        findings.push(AuditFinding::error(
-            3,
+    for (enforce, ok, sub_findings, code, label) in [
+        (
+            profile.starter_gear.enforce_survivability_floors,
+            starter_surv.passed,
+            starter_surv.findings.as_slice(),
             "STARTER_GEAR_SURVIVABILITY_FAILED",
-            format!(
-                "starter-gear build failed '{}' survivability floors (codes: {:?})",
-                milestone.name, err_codes
-            ),
-        ));
-    }
-
-    if profile.starter_gear.enforce_resource_checks && !starter_res.passed {
-        let err_codes: Vec<&str> = starter_res
-            .findings
-            .iter()
-            .filter(|f| f.severity == FindingSeverity::Error)
-            .map(|f| f.code.as_str())
-            .collect();
-        findings.push(AuditFinding::error(
-            3,
+            "survivability floors",
+        ),
+        (
+            profile.starter_gear.enforce_resource_checks,
+            starter_res.passed,
+            starter_res.findings.as_slice(),
             "STARTER_GEAR_RESOURCES_FAILED",
-            format!(
-                "starter-gear build failed '{}' resource/weapon-set checks (codes: {:?})",
-                milestone.name, err_codes
-            ),
-        ));
+            "resource/weapon-set checks",
+        ),
+    ] {
+        if enforce && !ok {
+            let err_codes: Vec<&str> = sub_findings
+                .iter()
+                .filter(|f| f.severity == FindingSeverity::Error)
+                .map(|f| f.code.as_str())
+                .collect();
+            findings.push(AuditFinding::error(
+                3,
+                code,
+                format!(
+                    "starter-gear build failed '{}' {label} (codes: {:?})",
+                    milestone.name, err_codes
+                ),
+            ));
+        }
     }
 
     let passed = findings
         .iter()
         .all(|f| f.severity != FindingSeverity::Error);
-
     Ok((
-        Pass3StarterGearReport {
+        make_report(
             passed,
-            milestone: milestone.name.clone(),
-            item_level: template.item_level,
-            affix_count: template.affix_count,
-            tier_offset_from_top: template.tier_offset_from_top,
-            roll_fraction: template.roll_fraction,
-            build_enablers_declared: generated.build_enablers_declared,
-            kept_build_enabler: generated.kept_build_enabler,
-            generated_items: generated.generated_items,
-            metrics: Some(metrics),
-            survivability: Some(starter_surv),
-            resources: Some(starter_res),
+            Some(metrics),
+            Some(starter_surv),
+            Some(starter_res),
             findings,
-        },
+            generated.kept_build_enabler,
+            generated.generated_items,
+        ),
         generated.starter_spec,
     ))
 }

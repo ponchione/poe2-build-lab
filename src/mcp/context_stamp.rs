@@ -4,8 +4,6 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 
-use crate::db::IndexDb;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DbFileStamp {
     path: PathBuf,
@@ -66,9 +64,4 @@ pub(crate) fn ensure_stamped<'a, T>(
         changed,
         &slot.as_ref().expect("stamped value ensured").value,
     ))
-}
-
-pub(crate) struct CachedIndexDb {
-    pub(crate) stamp: DbFileStamp,
-    pub(crate) db: IndexDb,
 }

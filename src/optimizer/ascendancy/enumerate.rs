@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::tree::{AscendancyTreeInfo, PassiveGraph};
 
+use super::AscCandidate;
 use super::branches::{AscBranchQuery, enumerate_next_ascendancy_branches_impl};
 use super::phase_b::expand_skeleton_phase_b;
-use super::{AscCandidate, ascendancy_point_cost};
 
 pub(super) struct AscEnumContext<'a> {
     pub graph: &'a PassiveGraph,
@@ -58,7 +58,9 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
             return;
         }
 
-        let spent = ascendancy_point_cost(q.graph, &sorted_nodes);
+        let spent = q
+            .graph
+            .paid_ascendancy_node_count(sorted_nodes.iter().copied());
         let remaining = asc_cap.saturating_sub(spent);
         let expansions = enumerate_next_ascendancy_branches_impl(q, alloc, variants, remaining);
 
@@ -140,19 +142,6 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
     let mut emitted: Vec<AscCandidate> = Vec::new();
     let mut seen: BTreeSet<(Vec<u32>, BTreeMap<u32, u32>)> = BTreeSet::new();
 
-    for q in &mut queues {
-        if emitted.len() >= ctx.max_candidates {
-            break;
-        }
-        while let Some(cand) = q.pop_front() {
-            let key = (cand.nodes.clone(), cand.variants.clone());
-            if seen.insert(key) {
-                emitted.push(cand);
-                break;
-            }
-        }
-    }
-
     while emitted.len() < ctx.max_candidates {
         let mut progressed = false;
         for q in &mut queues {
@@ -160,8 +149,7 @@ pub(super) fn enumerate_ascendancy_candidates_with_locks(
                 break;
             }
             while let Some(cand) = q.pop_front() {
-                let key = (cand.nodes.clone(), cand.variants.clone());
-                if seen.insert(key) {
+                if seen.insert((cand.nodes.clone(), cand.variants.clone())) {
                     emitted.push(cand);
                     progressed = true;
                     break;

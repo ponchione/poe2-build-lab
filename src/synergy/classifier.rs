@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::role_cues::{push_unique_reason, score_enabler_line, score_payoff_line};
+use super::role_cues::{CueAcc, score_enabler_line, score_payoff_line};
 use super::text_match::{
     is_self_mitigation_line, line_matches_any_term, strip_support_restriction_sentences,
     support_blocks_mechanic_lower,
@@ -91,32 +91,27 @@ pub(super) fn classify_candidate_role(
         matched_indices.extend(0..all_lines.len().min(4));
     }
 
-    let mut enabler_score = 0.0f64;
-    let mut payoff_score = 0.0f64;
-    let mut enabler_reasons: Vec<String> = Vec::new();
-    let mut payoff_reasons: Vec<String> = Vec::new();
+    let mut enabler = CueAcc::default();
+    let mut payoff = CueAcc::default();
 
     let has_tag = |needle: &str| tags_lower.iter().any(|t| t == needle);
-    if has_tag("payoff") && push_unique_reason(&mut payoff_reasons, "tag:payoff") {
-        payoff_score += 4.0;
+    if has_tag("payoff") {
+        payoff.add_tag(4.0, "tag:payoff");
     }
-    if has_tag("detonator") && push_unique_reason(&mut payoff_reasons, "tag:detonator") {
-        payoff_score += 3.5;
+    if has_tag("detonator") {
+        payoff.add_tag(3.5, "tag:detonator");
     }
-    if has_tag("herald") && push_unique_reason(&mut payoff_reasons, "tag:herald") {
-        payoff_score += 2.0;
+    if has_tag("herald") {
+        payoff.add_tag(2.0, "tag:herald");
     }
     if has_tag("remnant")
         && match_terms
             .iter()
             .any(|t| t.contains("remnant") || t.contains("infusion"))
-        && push_unique_reason(&mut enabler_reasons, "tag:remnant")
     {
-        enabler_score += 1.5;
+        enabler.add_tag(1.5, "tag:remnant");
     }
 
-    let mut payoff_mask = 0u16;
-    let mut enabler_mask = 0u16;
     let mut non_defensive_lines = 0usize;
     for &idx in &matched_indices {
         let lower = &all_lines_lower[idx];
@@ -125,80 +120,73 @@ pub(super) fn classify_candidate_role(
             continue;
         }
         non_defensive_lines += 1;
-
-        score_payoff_line(
-            lower,
-            &mut payoff_mask,
-            &mut payoff_score,
-            &mut payoff_reasons,
-        );
-        score_enabler_line(
-            lower,
-            &mut enabler_mask,
-            &mut enabler_score,
-            &mut enabler_reasons,
-        );
+        score_payoff_line(lower, &mut payoff);
+        score_enabler_line(lower, &mut enabler);
     }
 
     let blocks_mechanic = kind == "support"
         && support_blocks_mechanic_lower(all_lines_lower, mechanic_id, match_terms);
     if blocks_mechanic {
-        enabler_score = 0.0;
-        enabler_reasons.clear();
+        enabler.score = 0.0;
+        enabler.reasons.clear();
     }
 
-    if non_defensive_lines == 0 && enabler_score == 0.0 && payoff_score == 0.0 {
+    if non_defensive_lines == 0 && enabler.score == 0.0 && payoff.score == 0.0 {
         return None;
     }
 
-    if enabler_score == 0.0 && payoff_score == 0.0 {
+    if enabler.score == 0.0 && payoff.score == 0.0 {
         match kind {
             "gem" => {
-                enabler_score = 2.0;
-                enabler_reasons.push("active skill matching mechanic".to_string());
+                enabler.score = 2.0;
+                enabler
+                    .reasons
+                    .push("active skill matching mechanic".to_string());
             }
             "support" | "unique" => {
-                payoff_score = 2.0;
-                payoff_reasons.push("modifier/item scaling mechanic".to_string());
+                payoff.score = 2.0;
+                payoff
+                    .reasons
+                    .push("modifier/item scaling mechanic".to_string());
             }
             "passive" => {
-                if category == "keystone"
-                    || category == "ascendancy_notable"
-                    || category == "ascendancy_option"
-                {
-                    payoff_score = 2.2;
-                    payoff_reasons.push("keystone/ascendancy scaling mechanic".to_string());
-                } else {
-                    payoff_score = 1.6;
-                    payoff_reasons.push("notable/passive scaling mechanic".to_string());
-                }
+                let is_major = matches!(
+                    category,
+                    "keystone" | "ascendancy_notable" | "ascendancy_option"
+                );
+                payoff.score = if is_major { 2.2 } else { 1.6 };
+                payoff.reasons.push(
+                    if is_major {
+                        "keystone/ascendancy scaling mechanic"
+                    } else {
+                        "notable/passive scaling mechanic"
+                    }
+                    .to_string(),
+                );
             }
             _ => return None,
         }
     }
 
-    let role = if enabler_score > 0.0 && payoff_score > 0.0 {
-        let hi = enabler_score.max(payoff_score);
-        let lo = enabler_score.min(payoff_score);
+    let role = if enabler.score > 0.0 && payoff.score > 0.0 {
+        let hi = enabler.score.max(payoff.score);
+        let lo = enabler.score.min(payoff.score);
         if lo >= hi * 0.45 {
             SynergyRole::Both
-        } else if enabler_score >= payoff_score {
+        } else if enabler.score >= payoff.score {
             SynergyRole::Enabler
         } else {
             SynergyRole::Payoff
         }
-    } else if enabler_score > 0.0 {
+    } else if enabler.score > 0.0 {
         SynergyRole::Enabler
     } else {
         SynergyRole::Payoff
     };
 
     const MAX_ENTITY_ROLE_SCORE: f64 = 8.0;
-    let capped_enabler = enabler_score.min(MAX_ENTITY_ROLE_SCORE);
-    let capped_payoff = payoff_score.min(MAX_ENTITY_ROLE_SCORE);
-
-    let mut reasons = Vec::with_capacity(payoff_reasons.len() + enabler_reasons.len());
-    for r in payoff_reasons.into_iter().chain(enabler_reasons) {
+    let mut reasons = Vec::with_capacity(payoff.reasons.len() + enabler.reasons.len());
+    for r in payoff.reasons.into_iter().chain(enabler.reasons) {
         if !reasons.iter().any(|existing| existing == &r) {
             reasons.push(r);
         }
@@ -206,8 +194,8 @@ pub(super) fn classify_candidate_role(
 
     Some(RoleClassification {
         role,
-        enabler_score: capped_enabler,
-        payoff_score: capped_payoff,
+        enabler_score: enabler.score.min(MAX_ENTITY_ROLE_SCORE),
+        payoff_score: payoff.score.min(MAX_ENTITY_ROLE_SCORE),
         blocks_mechanic,
         matched_lines: matched_indices
             .into_iter()

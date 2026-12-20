@@ -48,56 +48,70 @@ pub(crate) struct AreaModAnalysis {
 }
 
 pub(crate) fn analyze_area_mods(area_mods: &[String]) -> AreaModAnalysis {
+    const RULES: &[(&str, bool, bool, &[&str])] = &[
+        (
+            "resist/curse pressure",
+            true,
+            false,
+            &[
+                "minus max",
+                "-max",
+                "maximum resistance",
+                "exposure",
+                "elemental weakness",
+                "ele weakness",
+                "vulnerability",
+                "penetrat",
+                "curse",
+            ],
+        ),
+        (
+            "recovery penalty",
+            false,
+            true,
+            &[
+                "less recovery",
+                "reduced recovery",
+                "cannot regenerate",
+                "no regen",
+                "cannot leech",
+            ],
+        ),
+        ("crit spike multiplier", false, false, &["critical", "crit"]),
+        (
+            "added enemy damage scaling",
+            false,
+            false,
+            &[
+                "extra physical",
+                "extra fire",
+                "extra cold",
+                "extra lightning",
+                "extra chaos",
+                "extra damage",
+                "as extra",
+            ],
+        ),
+        (
+            "defence reduction",
+            false,
+            false,
+            &["less armour", "less evasion", "less block", "reduced block"],
+        ),
+    ];
     let mut resist_pressure = false;
     let mut recovery_pressure = false;
     let mut factors = Vec::new();
-
     for m in area_mods {
         let l = m.to_ascii_lowercase();
-        if l.contains("minus max")
-            || l.contains("-max")
-            || l.contains("maximum resistance")
-            || l.contains("exposure")
-            || l.contains("elemental weakness")
-            || l.contains("ele weakness")
-            || l.contains("vulnerability")
-            || l.contains("penetrat")
-            || l.contains("curse")
-        {
-            resist_pressure = true;
-            factors.push(format!("resist/curse pressure: '{m}'"));
-        }
-        if l.contains("less recovery")
-            || l.contains("reduced recovery")
-            || l.contains("cannot regenerate")
-            || l.contains("no regen")
-            || l.contains("cannot leech")
-        {
-            recovery_pressure = true;
-            factors.push(format!("recovery penalty: '{m}'"));
-        }
-        if l.contains("critical") || l.contains("crit") {
-            factors.push(format!("crit spike multiplier: '{m}'"));
-        }
-        if l.contains("extra physical")
-            || l.contains("extra fire")
-            || l.contains("extra cold")
-            || l.contains("extra lightning")
-            || l.contains("extra chaos")
-            || l.contains("extra damage")
-            || l.contains("as extra")
-        {
-            factors.push(format!("added enemy damage scaling: '{m}'"));
-        }
-        if l.contains("less armour")
-            || l.contains("less evasion")
-            || l.contains("less block")
-            || l.contains("reduced block")
-        {
-            factors.push(format!("defence reduction: '{m}'"));
+        for &(label, sets_res, sets_rec, needles) in RULES {
+            if needles.iter().any(|n| l.contains(n)) {
+                resist_pressure |= sets_res;
+                recovery_pressure |= sets_rec;
+                factors.push(format!("{label}: '{m}'"));
+            }
         }
     }
-
     AreaModAnalysis {
         resist_pressure,
         recovery_pressure,
@@ -147,20 +161,12 @@ pub fn summarize_death_history_from_path(log_path: &Path) -> Result<DeathHistory
         let parsed: DeathSummaryRow = serde_json::from_str(trimmed).with_context(|| {
             format!("invalid JSONL record at {}:{}", log_path.display(), line_no)
         })?;
-        summary.total_deaths += 1;
-        *summary
-            .by_damage_type
-            .entry(parsed.damage_type.as_str().to_string())
-            .or_insert(0) += 1;
-        *summary
-            .by_kind
-            .entry(parsed.kind.as_str().to_string())
-            .or_insert(0) += 1;
-        for f in parsed.implicated_floors {
-            if f.relevance == FloorRelevance::Primary {
-                *summary.by_primary_floor.entry(f.floor_key).or_insert(0) += 1;
-            }
-        }
+        let primary = parsed
+            .implicated_floors
+            .into_iter()
+            .filter(|f| f.relevance == FloorRelevance::Primary)
+            .map(|f| f.floor_key);
+        summary.record(parsed.damage_type, parsed.kind, primary);
     }
     Ok(summary)
 }

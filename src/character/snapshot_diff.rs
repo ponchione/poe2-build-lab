@@ -38,7 +38,7 @@ pub fn diff_passive_trees(
             let from_choice = from_attr.get(&nid).cloned();
             if from_mode != to_mode || from_choice != to_choice {
                 let name = graph
-                    .resolve_node(nid, Some(to_class), to_asc)
+                    .resolve_node_ref(nid, Some(to_class), to_asc)
                     .map(|n| n.name.clone())
                     .unwrap_or_else(|| format!("Node {nid}"));
                 moved.push(DiffMovedPassiveNode {
@@ -142,7 +142,7 @@ fn build_diff_passive_node(
     asc_id: Option<&str>,
     attribute_choice: Option<String>,
 ) -> DiffPassiveNode {
-    let resolved = graph.resolve_node(node_id, Some(class_name), asc_id);
+    let resolved = graph.resolve_node_ref(node_id, Some(class_name), asc_id);
     let name = resolved
         .as_ref()
         .map(|n| n.name.clone())

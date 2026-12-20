@@ -7,86 +7,57 @@ use crate::buildspec::{BuildSpec, ItemSpec, MilestoneContext};
 use super::graph::{AscendancyTreeInfo, PassiveGraph, PassiveNode, VariantRequirement};
 use super::item_effects::{ParsedItemTreeEffects, parse_item_tree_effects};
 
-/// Machine-readable violation codes emitted by [`validate_tree`] for all 8 §6.4 legality rules
-/// plus structural/identity pre-checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ViolationCode {
-    UnknownClass,
-    UnknownAscendancy,
-    AscendancyClassMismatch,
-    InvalidLevel,
-    UnknownNode,
-    DuplicateNode,
-    ConflictingNodeWeaponSet,
-    UnallocatableNode,
-    ForeignStartNode,
-    WrongAscendancyNode,
-    InvalidJewelSocket,
+macro_rules! define_violation_codes {
+    ($( $variant:ident => $code:literal ),* $(,)?) => {
+        /// Machine-readable violation codes emitted by [`validate_tree`] for all 8 §6.4 legality rules
+        /// plus structural/identity pre-checks.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        pub enum ViolationCode {
+            $( $variant, )*
+        }
 
-    DisconnectedNode,
-    WeaponSetPathViolation,
-
-    GlobalNodeInWeaponSet,
-
-    PassivePointsOverspent,
-    WeaponSetPointsOverspent,
-    StrictWsPoolOverspent,
-
-    WeaponSet3NotUnlocked,
-
-    AscendancyPointsOverspent,
-    WeaponMasteryLimitExceeded,
-
-    UnlockConstraintUnmet,
-    VariantRequirementUnmet,
-
-    UnassignedAttributeNode,
-    ConflictingAttributeChoice,
-    InvalidAttributeChoice,
-    MissingVariantChoice,
-    InvalidVariantChoice,
-    MultipleChoiceLimitExceeded,
-    MultipleChoiceMissingParent,
-
-    ItemGrantedNodeInTree,
+        impl ViolationCode {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $code, )*
+                }
+            }
+        }
+    };
 }
 
-impl ViolationCode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::UnknownClass => "UNKNOWN_CLASS",
-            Self::UnknownAscendancy => "UNKNOWN_ASCENDANCY",
-            Self::AscendancyClassMismatch => "ASCENDANCY_CLASS_MISMATCH",
-            Self::InvalidLevel => "INVALID_LEVEL",
-            Self::UnknownNode => "UNKNOWN_NODE",
-            Self::DuplicateNode => "DUPLICATE_NODE",
-            Self::ConflictingNodeWeaponSet => "CONFLICTING_NODE_WEAPON_SET",
-            Self::UnallocatableNode => "UNALLOCATABLE_NODE",
-            Self::ForeignStartNode => "FOREIGN_START_NODE",
-            Self::WrongAscendancyNode => "WRONG_ASCENDANCY_NODE",
-            Self::InvalidJewelSocket => "INVALID_JEWEL_SOCKET",
-            Self::DisconnectedNode => "DISCONNECTED_NODE",
-            Self::WeaponSetPathViolation => "WEAPON_SET_PATH_VIOLATION",
-            Self::GlobalNodeInWeaponSet => "GLOBAL_NODE_IN_WEAPON_SET",
-            Self::PassivePointsOverspent => "PASSIVE_POINTS_OVERSPENT",
-            Self::WeaponSetPointsOverspent => "WEAPON_SET_POINTS_OVERSPENT",
-            Self::StrictWsPoolOverspent => "STRICT_WS_POOL_OVERSPENT",
-            Self::WeaponSet3NotUnlocked => "WEAPON_SET_3_NOT_UNLOCKED",
-            Self::AscendancyPointsOverspent => "ASCENDANCY_POINTS_OVERSPENT",
-            Self::WeaponMasteryLimitExceeded => "WEAPON_MASTERY_LIMIT_EXCEEDED",
-            Self::UnlockConstraintUnmet => "UNLOCK_CONSTRAINT_UNMET",
-            Self::VariantRequirementUnmet => "VARIANT_REQUIREMENT_UNMET",
-            Self::UnassignedAttributeNode => "UNASSIGNED_ATTRIBUTE_NODE",
-            Self::ConflictingAttributeChoice => "CONFLICTING_ATTRIBUTE_CHOICE",
-            Self::InvalidAttributeChoice => "INVALID_ATTRIBUTE_CHOICE",
-            Self::MissingVariantChoice => "MISSING_VARIANT_CHOICE",
-            Self::InvalidVariantChoice => "INVALID_VARIANT_CHOICE",
-            Self::MultipleChoiceLimitExceeded => "MULTIPLE_CHOICE_LIMIT_EXCEEDED",
-            Self::MultipleChoiceMissingParent => "MULTIPLE_CHOICE_MISSING_PARENT",
-            Self::ItemGrantedNodeInTree => "ITEM_GRANTED_NODE_IN_TREE",
-        }
-    }
+define_violation_codes! {
+    UnknownClass => "UNKNOWN_CLASS",
+    UnknownAscendancy => "UNKNOWN_ASCENDANCY",
+    AscendancyClassMismatch => "ASCENDANCY_CLASS_MISMATCH",
+    InvalidLevel => "INVALID_LEVEL",
+    UnknownNode => "UNKNOWN_NODE",
+    DuplicateNode => "DUPLICATE_NODE",
+    ConflictingNodeWeaponSet => "CONFLICTING_NODE_WEAPON_SET",
+    UnallocatableNode => "UNALLOCATABLE_NODE",
+    ForeignStartNode => "FOREIGN_START_NODE",
+    WrongAscendancyNode => "WRONG_ASCENDANCY_NODE",
+    InvalidJewelSocket => "INVALID_JEWEL_SOCKET",
+    DisconnectedNode => "DISCONNECTED_NODE",
+    WeaponSetPathViolation => "WEAPON_SET_PATH_VIOLATION",
+    GlobalNodeInWeaponSet => "GLOBAL_NODE_IN_WEAPON_SET",
+    PassivePointsOverspent => "PASSIVE_POINTS_OVERSPENT",
+    WeaponSetPointsOverspent => "WEAPON_SET_POINTS_OVERSPENT",
+    StrictWsPoolOverspent => "STRICT_WS_POOL_OVERSPENT",
+    WeaponSet3NotUnlocked => "WEAPON_SET_3_NOT_UNLOCKED",
+    AscendancyPointsOverspent => "ASCENDANCY_POINTS_OVERSPENT",
+    WeaponMasteryLimitExceeded => "WEAPON_MASTERY_LIMIT_EXCEEDED",
+    UnlockConstraintUnmet => "UNLOCK_CONSTRAINT_UNMET",
+    VariantRequirementUnmet => "VARIANT_REQUIREMENT_UNMET",
+    UnassignedAttributeNode => "UNASSIGNED_ATTRIBUTE_NODE",
+    ConflictingAttributeChoice => "CONFLICTING_ATTRIBUTE_CHOICE",
+    InvalidAttributeChoice => "INVALID_ATTRIBUTE_CHOICE",
+    MissingVariantChoice => "MISSING_VARIANT_CHOICE",
+    InvalidVariantChoice => "INVALID_VARIANT_CHOICE",
+    MultipleChoiceLimitExceeded => "MULTIPLE_CHOICE_LIMIT_EXCEEDED",
+    MultipleChoiceMissingParent => "MULTIPLE_CHOICE_MISSING_PARENT",
+    ItemGrantedNodeInTree => "ITEM_GRANTED_NODE_IN_TREE",
 }
 
 /// A single structured tree legality violation with its §6.4 rule number, exact code,
@@ -529,6 +500,23 @@ impl TreeValidationReport {
     pub fn has_code(&self, code: ViolationCode) -> bool {
         self.violations.iter().any(|v| v.code == code)
     }
+
+    pub fn format_violations(&self, skip_budget_overspend: bool) -> String {
+        self.violations
+            .iter()
+            .filter(|v| {
+                !skip_budget_overspend
+                    || !matches!(
+                        v.code,
+                        ViolationCode::PassivePointsOverspent
+                            | ViolationCode::StrictWsPoolOverspent
+                            | ViolationCode::AscendancyPointsOverspent
+                    )
+            })
+            .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
 }
 
 /// Infers static [`EngineTreeGrants`] and validates the tree in a single combined pass,
@@ -853,9 +841,7 @@ fn validate_tree_with_context<'a>(
         }
         if node.is_free {
             free_allocated += 1;
-            if node.ascendancy_id.as_deref() == Some("Duelist1")
-                && node.name.starts_with("Weapon Mastery:")
-            {
+            if node.is_duelist_weapon_mastery() {
                 duelist_weapon_masteries.push(nid);
             }
             continue;
@@ -1267,22 +1253,16 @@ fn validate_tree_with_context<'a>(
         );
     }
     for (&nid, &attr_name) in &attr_choices {
-        let msg = match graph.node(nid) {
-            None => Some(format!(
-                "attribute override ({attr_name}) references unknown node {nid}"
-            )),
-            Some(node) if !node.is_generic_attribute => Some(format!(
-                "attribute override ({attr_name}) targets node {nid} ('{}') which is not a generic attribute node",
-                rname(nid)
-            )),
-            Some(_) if !valid_alloc.contains_key(&nid) => Some(format!(
-                "attribute override ({attr_name}) targets unallocated attribute node {nid} ('{}')",
-                rname(nid)
-            )),
-            Some(_) => None,
-        };
-        if let Some(message) = msg {
-            push(7, VC::InvalidAttributeChoice, vec![nid], message);
+        if let Some(m) = validate_override_target(
+            graph,
+            &valid_alloc,
+            nid,
+            &format!("attribute override ({attr_name})"),
+            "generic attribute",
+            |n| n.is_generic_attribute,
+            &rname,
+        ) {
+            push(7, VC::InvalidAttributeChoice, vec![nid], m);
         }
     }
 
@@ -1357,21 +1337,15 @@ fn validate_tree_with_context<'a>(
     }
 
     for (&nid, &eff_id) in &spec.tree.variants {
-        let msg = match graph.node(nid) {
-            None => Some(format!(
-                "variant override (effect {eff_id}) references unknown node {nid}"
-            )),
-            Some(n) if !n.is_multiple_choice_variant => Some(format!(
-                "variant override (effect {eff_id}) targets node {nid} ('{}') which is not a variant node",
-                rname(nid)
-            )),
-            Some(_) if !valid_alloc.contains_key(&nid) => Some(format!(
-                "variant override (effect {eff_id}) targets unallocated variant node {nid} ('{}')",
-                rname(nid)
-            )),
-            Some(_) => None,
-        };
-        if let Some(m) = msg {
+        if let Some(m) = validate_override_target(
+            graph,
+            &valid_alloc,
+            nid,
+            &format!("variant override (effect {eff_id})"),
+            "variant",
+            |n| n.is_multiple_choice_variant,
+            &rname,
+        ) {
             push(7, VC::InvalidVariantChoice, vec![nid], m);
         }
     }
@@ -1473,26 +1447,17 @@ fn validate_tree_with_context<'a>(
         if let Some((rule, m)) = jerr {
             push(rule, VC::InvalidJewelSocket, vec![sid], m);
         } else if let Some(p) = parsed.as_ref()
-            && let Some(limit) = p.limit
+            && let Some(limit) = record_jewel_limit(&mut jewel_limits, p)
         {
-            let key = if p.is_historic {
-                "historic".to_string()
-            } else {
-                p.title.trim().to_ascii_lowercase()
-            };
-            let count = jewel_limits.entry(key).or_insert(0);
-            *count += 1;
-            if *count > limit {
-                push(
-                    0,
-                    VC::InvalidJewelSocket,
-                    vec![sid],
-                    format!(
-                        "jewel '{item_key}' in socket {sid} ('{}') exceeds its 'Limited to: {limit}' cap",
-                        nm()
-                    ),
-                );
-            }
+            push(
+                0,
+                VC::InvalidJewelSocket,
+                vec![sid],
+                format!(
+                    "jewel '{item_key}' in socket {sid} ('{}') exceeds its 'Limited to: {limit}' cap",
+                    nm()
+                ),
+            );
         }
     }
     drop(push);
@@ -1507,6 +1472,47 @@ fn validate_tree_with_context<'a>(
         budget,
         violations,
     }
+}
+
+fn validate_override_target<'a>(
+    graph: &PassiveGraph,
+    valid_alloc: &BTreeMap<u32, u8>,
+    nid: u32,
+    label: &str,
+    kind_noun: &str,
+    pred: impl FnOnce(&PassiveNode) -> bool,
+    rname: &impl Fn(u32) -> &'a str,
+) -> Option<String> {
+    match graph.node(nid) {
+        None => Some(format!("{label} references unknown node {nid}")),
+        Some(n) if !pred(n) => Some(format!(
+            "{label} targets node {nid} ('{}') which is not a {kind_noun} node",
+            rname(nid)
+        )),
+        Some(_) if !valid_alloc.contains_key(&nid) => Some(format!(
+            "{label} targets unallocated {kind_noun} node {nid} ('{}')",
+            rname(nid)
+        )),
+        Some(_) => None,
+    }
+}
+
+fn record_jewel_limit(
+    jewel_limits: &mut HashMap<String, u32>,
+    parsed: &ParsedItemTreeEffects,
+) -> Option<u32> {
+    let limit = parsed.limit?;
+    let key = if parsed.is_historic {
+        "historic".to_string()
+    } else {
+        parsed.title.trim().to_ascii_lowercase()
+    };
+    let count = jewel_limits.entry(key).or_insert(0);
+    if *count >= limit {
+        return Some(limit);
+    }
+    *count += 1;
+    None
 }
 
 fn tree_lists(spec: &BuildSpec) -> [(u8, &[u32]); 4] {
@@ -1852,21 +1858,8 @@ fn collect_active_socketed_jewels_dense<'a>(
     let mut out = Vec::new();
     let mut jewel_limits: HashMap<String, u32> = HashMap::new();
     let mut blighted_candidates: Vec<(u32, &'a ItemSpec, bool)> = Vec::new();
-    let mut accept_limit = |parsed: &ParsedItemTreeEffects| -> bool {
-        if let Some(limit) = parsed.limit {
-            let key = if parsed.is_historic {
-                "historic".to_string()
-            } else {
-                parsed.title.trim().to_ascii_lowercase()
-            };
-            let count = jewel_limits.entry(key).or_insert(0);
-            if *count >= limit {
-                return false;
-            }
-            *count += 1;
-        }
-        true
-    };
+    let mut accept_limit =
+        |parsed: &ParsedItemTreeEffects| record_jewel_limit(&mut jewel_limits, parsed).is_none();
     for (&socket_id, item_key) in &ctx.spec.tree.jewels {
         let Some(sidx) = ctx.graph.node_idx(socket_id) else {
             continue;

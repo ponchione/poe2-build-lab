@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::character::{current_utc_iso8601, get_active_character, load_character};
+use crate::character::{get_active_character, load_character};
+use crate::config::utc_now_iso8601;
 use crate::copilot::{
     ClientLogEvent, ClientLogTailer, ClipboardPayload, CompanionClipboardConfig,
     CompanionClipboardEvent, discover_client_txt, run_companion_clipboard_loop,
@@ -204,7 +205,7 @@ fn attach_client_log(
             timestamp: recent
                 .last_event_timestamp
                 .clone()
-                .unwrap_or_else(current_utc_iso8601),
+                .unwrap_or_else(utc_now_iso8601),
             area_id: resolved.area_id.clone(),
             area_name: resolved.area_name.or_else(|| recent.area_name.clone()),
             area_level: resolved.area_level,
@@ -328,7 +329,7 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                     code,
                     source_app,
                     preview,
-                    detected_at: current_utc_iso8601(),
+                    detected_at: utc_now_iso8601(),
                 };
                 state.companion.set_pending_share_code(pending.clone());
                 state

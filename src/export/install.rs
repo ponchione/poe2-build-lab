@@ -5,6 +5,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::buildspec::strip_prefix_ascii_ci;
 pub use crate::config::pure_windows_to_wsl_path;
 use crate::config::{
     WorkspacePaths, build_planner_candidates_from_roots, discover_wsl_build_planner_dir,
@@ -123,19 +124,11 @@ struct WorkspaceExportSection {
     build_planner_dir: Option<String>,
 }
 
-fn is_windows_drive_path(trimmed: &str) -> bool {
-    let bytes = trimmed.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-}
-
 /// Normalize a user-supplied install directory string (accepting either POSIX `/mnt/c/...`
 /// or Windows `C:\...` syntax).
 pub fn normalize_install_path(raw: &str) -> (PathBuf, Option<String>) {
     let trimmed = raw.trim();
-    if is_windows_drive_path(trimmed) {
+    if pure_windows_to_wsl_path(trimmed).is_some() {
         let wsl = windows_to_wsl_path(trimmed).expect("drive-prefixed path always converts");
         (wsl, Some(trimmed.to_string()))
     } else {
@@ -385,29 +378,19 @@ fn parse_reg_personal_value(stdout: &str, user_profile: Option<&str>) -> Option<
     None
 }
 
-fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix)
-        .then(|| &s[prefix.len()..])
-}
-
 fn replace_ascii_ci(input: &str, needle: &str, replacement: &str) -> String {
     if needle.is_empty() || input.len() < needle.len() {
         return input.to_string();
     }
     let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    let bytes = input.as_bytes();
-    let needle_bytes = needle.as_bytes();
-    while i < bytes.len() {
-        if i + needle_bytes.len() <= bytes.len()
-            && bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
-        {
+    let mut rest = input;
+    while !rest.is_empty() {
+        if let Some(after) = strip_prefix_ascii_ci(rest, needle) {
             out.push_str(replacement);
-            i += needle_bytes.len();
-        } else if let Some(ch) = input[i..].chars().next() {
+            rest = after;
+        } else if let Some(ch) = rest.chars().next() {
             out.push(ch);
-            i += ch.len_utf8();
+            rest = &rest[ch.len_utf8()..];
         } else {
             break;
         }

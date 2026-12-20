@@ -1,9 +1,9 @@
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::Args;
 
+use super::{WorkerTimeoutArgs, emit, short_rev};
 use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::eval::{EvalOptions, EvalReport, evaluate_input};
@@ -30,36 +30,20 @@ pub struct EvalArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub main_socket_group: Option<u32>,
 
-    /// Timeout in seconds waiting for worker boot
-    #[arg(long, default_value_t = 30)]
-    pub boot_timeout_secs: u64,
-
-    /// Timeout in seconds per worker RPC request
-    #[arg(long, default_value_t = 30)]
-    pub request_timeout_secs: u64,
+    #[command(flatten)]
+    pub timeouts: WorkerTimeoutArgs,
 }
 
 pub fn run(paths: &WorkspacePaths, args: EvalArgs, json_output: bool) -> Result<ExitCode> {
     let target = resolve_spec_target(paths, args.input.as_deref(), args.char_slug.as_deref())?;
+    let (boot_timeout, request_timeout) = args.timeouts.durations();
     let opts = EvalOptions {
         milestone: args.milestone.or(target.default_milestone),
         weapon_set: args.weapon_set,
         main_socket_group: args.main_socket_group.map(|v| v as usize),
     };
-    let report = evaluate_input(
-        paths,
-        &target.input,
-        &opts,
-        Duration::from_secs(args.boot_timeout_secs),
-        Duration::from_secs(args.request_timeout_secs),
-    )?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_eval_pretty(&report);
-    }
-
+    let report = evaluate_input(paths, &target.input, &opts, boot_timeout, request_timeout)?;
+    emit(&report, json_output, print_eval_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -84,8 +68,8 @@ fn print_eval_pretty(r: &EvalReport) {
     );
     println!(
         "  upstream:   pob2={} skilltree={} (tree={}, pob2={})",
-        &r.upstream.pob2_rev[..r.upstream.pob2_rev.len().min(12)],
-        &r.upstream.skilltree_rev[..r.upstream.skilltree_rev.len().min(12)],
+        short_rev(&r.upstream.pob2_rev),
+        short_rev(&r.upstream.skilltree_rev),
         r.worker.tree_version,
         r.worker.pob2_version
     );

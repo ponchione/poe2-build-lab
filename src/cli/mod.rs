@@ -20,11 +20,13 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
 
 use crate::config::WorkspacePaths;
-use crate::db::{IndexDb, default_db_path};
+use crate::db::{ActFilter, IndexDb, default_db_path};
 use crate::doctor::{DoctorReport, run_doctor};
+use crate::guardrails::MilestonesFile;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -141,16 +143,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Commands::Doctor { boot_timeout_secs } => {
             let report = run_doctor(&paths, Duration::from_secs(boot_timeout_secs))?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print_doctor_pretty(&report);
-            }
-            if report.healthy {
-                Ok(ExitCode::SUCCESS)
-            } else {
-                Ok(ExitCode::FAILURE)
-            }
+            emit_status(&report, cli.json, report.healthy, print_doctor_pretty)
         }
         Commands::Eval(args) => eval::run(&paths, args, cli.json),
         Commands::Regress(args) => regress::run(&paths, args, cli.json),
@@ -176,6 +169,131 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::Mcp(args) => mcp::run(&paths, args),
         Commands::Ui(args) => ui::run(&paths, args, cli.json),
     }
+}
+
+#[derive(Debug, Args)]
+pub struct SpecTargetArgs {
+    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
+    pub spec: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct BuildTargetArgs {
+    /// Build input: path to spec.toml / spec.json / PoB2 .xml, or a PoB2 share code
+    /// (omit to use --char, POE2LAB_CHAR, or builds/.active)
+    #[arg(long)]
+    pub build: Option<String>,
+
+    /// Character profile slug to resolve (overrides POE2LAB_CHAR and builds/.active)
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct StrictWsPoolArgs {
+    /// Opt in to §6.4 Rule 3 strict_ws_pool check (m <= level - 1 + E; default: off)
+    #[arg(long, conflicts_with = "no_strict_ws_pool")]
+    pub strict_ws_pool: bool,
+
+    /// Disable §6.4 Rule 3 strict_ws_pool check (default; kept for backwards compatibility)
+    #[arg(long, conflicts_with = "strict_ws_pool")]
+    pub no_strict_ws_pool: bool,
+}
+
+impl StrictWsPoolArgs {
+    pub(super) fn enabled(&self) -> bool {
+        self.strict_ws_pool && !self.no_strict_ws_pool
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerTimeoutArgs {
+    /// Timeout in seconds waiting for worker boot
+    #[arg(long, default_value_t = 30)]
+    pub boot_timeout_secs: u64,
+
+    /// Timeout in seconds per worker RPC request
+    #[arg(long, default_value_t = 30)]
+    pub request_timeout_secs: u64,
+}
+
+impl WorkerTimeoutArgs {
+    pub(super) fn durations(&self) -> (Duration, Duration) {
+        (
+            Duration::from_secs(self.boot_timeout_secs),
+            Duration::from_secs(self.request_timeout_secs),
+        )
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerTimeoutArgs60 {
+    /// Timeout in seconds waiting for worker boot
+    #[arg(long, default_value_t = 30)]
+    pub boot_timeout_secs: u64,
+
+    /// Timeout in seconds per worker RPC request
+    #[arg(long, default_value_t = 60)]
+    pub request_timeout_secs: u64,
+}
+
+impl WorkerTimeoutArgs60 {
+    pub(super) fn durations(&self) -> (Duration, Duration) {
+        (
+            Duration::from_secs(self.boot_timeout_secs),
+            Duration::from_secs(self.request_timeout_secs),
+        )
+    }
+}
+
+pub(super) fn emit<T: Serialize>(
+    report: &T,
+    json_output: bool,
+    pretty: impl FnOnce(&T),
+) -> Result<()> {
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        pretty(report);
+    }
+    Ok(())
+}
+
+pub(super) fn emit_status<T: Serialize>(
+    report: &T,
+    json_output: bool,
+    ok: bool,
+    pretty: impl FnOnce(&T),
+) -> Result<ExitCode> {
+    emit(report, json_output, pretty)?;
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+pub(super) fn short_rev(s: &str) -> &str {
+    &s[..s.len().min(12)]
+}
+
+pub(super) fn resolve_act_filter(
+    paths: &WorkspacePaths,
+    milestone: Option<&str>,
+) -> Result<Option<ActFilter>> {
+    milestone
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| {
+            let milestones = MilestonesFile::load_from_workspace(paths)?;
+            Ok(milestones.get(m)?.to_act_filter())
+        })
+        .transpose()
 }
 
 pub(super) fn open_index_db(
@@ -209,7 +327,7 @@ fn print_doctor_pretty(r: &DoctorReport) {
         r.vendor_pob2
             .actual_rev
             .as_deref()
-            .map(|s| &s[..s.len().min(12)])
+            .map(short_rev)
             .unwrap_or("missing"),
         r.vendor_pob2.clean_before_boot,
         r.vendor_pob2.clean_after_boot
@@ -220,7 +338,7 @@ fn print_doctor_pretty(r: &DoctorReport) {
         r.vendor_skilltree
             .actual_rev
             .as_deref()
-            .map(|s| &s[..s.len().min(12)])
+            .map(short_rev)
             .unwrap_or("missing"),
         r.vendor_skilltree.clean_before_boot,
         r.vendor_skilltree.clean_after_boot

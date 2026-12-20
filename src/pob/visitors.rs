@@ -3,7 +3,7 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
 
-use super::protocol::{ConfigValue, OutputScalar};
+use super::protocol::OutputScalar;
 
 struct OutputScalarVisitor;
 
@@ -42,15 +42,5 @@ impl<'de> Visitor<'de> for OutputScalarVisitor {
 impl<'de> Deserialize<'de> for OutputScalar {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(OutputScalarVisitor)
-    }
-}
-
-impl<'de> Deserialize<'de> for ConfigValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(match OutputScalar::deserialize(deserializer)? {
-            OutputScalar::Bool(v) => Self::Bool(v),
-            OutputScalar::Number(v) => Self::Number(v),
-            OutputScalar::String(v) => Self::String(v),
-        })
     }
 }

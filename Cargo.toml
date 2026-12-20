@@ -15,7 +15,7 @@ base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.0"
 futures-core = "0.3"
-image = { version = "0.25", default-features = false, features = ["webp", "png"] }
+image = { version = "0.25", default-features = false, features = ["webp"] }
 image_dds = { version = "0.7", default-features = false, features = ["ddsfile", "image"] }
 oozextract = "0.5"
 quick-xml = "0.37"
@@ -25,14 +25,14 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "sync"] }
 toml = "0.8"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 tempfile = "3.15"
-tokio = { version = "1", features = ["io-util"] }
+tokio = { version = "1", features = ["io-util", "time"] }
 
 [lints.rust]
 unused_lifetimes = "warn"

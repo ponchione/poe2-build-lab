@@ -4,7 +4,7 @@ import {
   drawBatchedSpritePass,
   drawCachedWorldEdges,
   drawVectorFallbackNode,
-  resolveFallbackEdgeColor,
+  resolveActiveEdgeColor,
   strokePreparedEdgeList,
 } from './tree-render-passes.js';
 import { querySpatialVisibleNodes } from './tree-spatial.js';
@@ -37,7 +37,7 @@ export function drawBatchedTreeEdges(ctx, preparedEdges, allocById, cam, tl, br,
       const aFrom = allocById.get(pe.fromId);
       const aTo = allocById.get(pe.toId);
       if ((aFrom?.allocated && aTo?.allocated) || (showDiff && (aFrom?.diffState || aTo?.diffState))) {
-        const color = resolveFallbackEdgeColor(aFrom, aTo);
+        const color = resolveActiveEdgeColor(aFrom, aTo);
         let list = activeBuckets.get(color);
         if (!list) { list = []; activeBuckets.set(color, list); }
         list.push(pe);

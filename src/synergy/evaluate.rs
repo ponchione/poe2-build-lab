@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use rusqlite::{params, params_from_iter};
+use rusqlite::params;
 
 use crate::db::{
     ActFilter, CoverageOverallStatus, CoverageStatusCounts, ENTITY_FLAG_ASCENDANCY,
@@ -63,35 +63,15 @@ pub(super) fn preload_passive_overrides(db: &IndexDb) -> Result<PassiveOverrideM
     Ok(map)
 }
 
-fn insert_coverage_count(
-    map: &mut CoverageMap,
-    kind: String,
-    id: String,
-    scope: String,
-    status: &str,
-    count: usize,
-) {
-    let entry = map
-        .entry(kind)
-        .or_default()
-        .entry(id)
-        .or_default()
-        .entry(scope)
-        .or_default();
-    match status {
-        "full" => entry.full += count,
-        "partial" => entry.partial += count,
-        "none" => entry.none += count,
-        _ => {}
-    }
-}
-
-fn collect_coverage_rows(
-    stmt: &mut rusqlite::Statement<'_>,
-    query_params: impl rusqlite::Params,
-    map: &mut CoverageMap,
-) -> Result<()> {
-    let rows = stmt.query_map(query_params, |r| {
+pub(super) fn preload_coverage_counts(db: &IndexDb) -> Result<CoverageMap> {
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT kind, id, scope, status, COUNT(*) \
+         FROM coverage \
+         WHERE kind IN ('gem', 'support', 'unique', 'passive') \
+         GROUP BY kind, id, scope, status",
+    )?;
+    let mut map: CoverageMap = HashMap::with_capacity(4);
+    let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -102,52 +82,18 @@ fn collect_coverage_rows(
     })?;
     for row in rows {
         let (kind, id, scope, status, count) = row?;
-        insert_coverage_count(map, kind, id, scope, &status, count);
-    }
-    Ok(())
-}
-
-pub(super) fn preload_coverage_counts(db: &IndexDb) -> Result<CoverageMap> {
-    let mut stmt = db.connection().prepare_cached(
-        "SELECT kind, id, scope, status, COUNT(*) \
-         FROM coverage \
-         WHERE kind IN ('gem', 'support', 'unique', 'passive') \
-         GROUP BY kind, id, scope, status",
-    )?;
-    let mut map: CoverageMap = HashMap::with_capacity(4);
-    collect_coverage_rows(&mut stmt, [], &mut map)?;
-    Ok(map)
-}
-
-fn load_coverage_counts_for_rows(
-    db: &IndexDb,
-    raw_rows: &[(String, String, String, String, String, CoverageStatusCounts)],
-) -> Result<CoverageMap> {
-    let mut map: CoverageMap = HashMap::with_capacity(4);
-    if raw_rows.is_empty() {
-        return Ok(map);
-    }
-    const CHUNK_SIZE: usize = 64;
-    for chunk in raw_rows.chunks(CHUNK_SIZE) {
-        let mut sql = String::from("SELECT kind, id, scope, status, COUNT(*) FROM coverage WHERE ");
-        let mut bind_vals: Vec<&str> = Vec::with_capacity(chunk.len() * 3);
-        for (i, (kind, id, _name, scope, _json, _cov)) in chunk.iter().enumerate() {
-            if i > 0 {
-                sql.push_str(" OR ");
-            }
-            sql.push_str("(kind = ? AND id = ? AND scope = ?)");
-            bind_vals.push(kind.as_str());
-            bind_vals.push(id.as_str());
-            bind_vals.push(scope.as_str());
-        }
-        sql.push_str(" GROUP BY kind, id, scope, status");
-        let query_params = params_from_iter(bind_vals.iter().copied());
-        if chunk.len() == CHUNK_SIZE {
-            let mut stmt = db.connection().prepare_cached(&sql)?;
-            collect_coverage_rows(&mut stmt, query_params, &mut map)?;
-        } else {
-            let mut stmt = db.connection().prepare(&sql)?;
-            collect_coverage_rows(&mut stmt, query_params, &mut map)?;
+        let entry = map
+            .entry(kind)
+            .or_default()
+            .entry(id)
+            .or_default()
+            .entry(scope)
+            .or_default();
+        match status.as_str() {
+            "full" => entry.full += count,
+            "partial" => entry.partial += count,
+            "none" => entry.none += count,
+            _ => {}
         }
     }
     Ok(map)
@@ -159,18 +105,6 @@ fn lookup_coverage(map: &CoverageMap, kind: &str, id: &str, scope: &str) -> Cove
         .and_then(|by_scope| by_scope.get(scope))
         .cloned()
         .unwrap_or_default()
-}
-
-fn coverage_status_from_counts(counts: &CoverageStatusCounts) -> CoverageOverallStatus {
-    if counts.total() == 0 {
-        CoverageOverallStatus::NoLines
-    } else if counts.partial == 0 && counts.none == 0 {
-        CoverageOverallStatus::Full
-    } else if counts.full == 0 && counts.partial == 0 {
-        CoverageOverallStatus::None
-    } else {
-        CoverageOverallStatus::Partial
-    }
 }
 
 fn non_passive_category(kind: &str) -> &'static str {
@@ -269,7 +203,7 @@ pub(super) fn evaluate_single_mechanic(
     } else if let Some(preloaded) = coverage_map {
         Some(preloaded)
     } else {
-        local_coverage = load_coverage_counts_for_rows(db, &raw_rows)?;
+        local_coverage = preload_coverage_counts(db)?;
         Some(&local_coverage)
     };
 
@@ -292,7 +226,7 @@ pub(super) fn evaluate_single_mechanic(
         }
         let cov_counts =
             fallback_cov_map.map_or(mat_cov, |m| lookup_coverage(m, &kind, &id, &scope));
-        let cov_status = coverage_status_from_counts(&cov_counts);
+        let cov_status = cov_counts.overall_status();
 
         if kind != "passive"
             && !eval_params.include_unverified

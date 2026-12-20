@@ -77,15 +77,7 @@ pub struct EvalReport {
 
 impl EvalReport {
     pub fn get_f64(&self, key: &str) -> Option<f64> {
-        if let Some(v) = self.outputs.get(key).and_then(OutputScalar::as_f64) {
-            return Some(v);
-        }
-        match self.non_finite_outputs.get(key).map(String::as_str) {
-            Some("inf") => Some(f64::INFINITY),
-            Some("-inf") => Some(f64::NEG_INFINITY),
-            Some("nan") => Some(f64::NAN),
-            _ => None,
-        }
+        crate::pob::protocol::lookup_output_f64(&self.outputs, &self.non_finite_outputs, key)
     }
 }
 
@@ -290,12 +282,7 @@ fn evaluate_xml_with_supervisor(
     let worker = sup
         .boot_info()
         .map(|b| b.hello.clone())
-        .unwrap_or(HelloFrame {
-            event: "hello".to_string(),
-            tree_version: String::new(),
-            luajit_version: String::new(),
-            pob2_version: String::new(),
-        });
+        .unwrap_or_else(HelloFrame::empty_hello);
 
     let staged_diag = detect_staged_channel_dps_from_eval(&eval);
     let effective_channel_dps = staged_diag.map(|d| d.effective_channel_dps);

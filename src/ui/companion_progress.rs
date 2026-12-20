@@ -15,6 +15,31 @@ use super::api::AppState;
 use super::companion_hud::build_level_up_hud_toast;
 use super::companion_passives::apply_logged_allocations;
 
+fn broadcast_level_up(
+    state: &AppState,
+    timestamp: &str,
+    character_name: &str,
+    class_name: &str,
+    previous_level: u8,
+    updated: &CharacterProfile,
+    milestone_updated: bool,
+) {
+    state.companion.broadcast_json(
+        "level_up",
+        &json!({
+            "timestamp": timestamp,
+            "character_name": character_name,
+            "class_name": class_name,
+            "ascendancy": updated.ascendancy,
+            "level": updated.current_level,
+            "previous_level": previous_level,
+            "slug": updated.slug,
+            "current_milestone": updated.current_milestone,
+            "milestone_updated": milestone_updated,
+        }),
+    );
+}
+
 /// Record a `Client.txt` character event that no profile can own and surface it in the companion bar.
 pub fn report_unmatched_character(state: &AppState, message: String) {
     warn!(target: "poe2lab::companion", "{message}");
@@ -119,19 +144,14 @@ pub fn handle_companion_level_up(
             &updated.current_milestone,
             milestone_updated,
         ));
-        state.companion.broadcast_json(
-            "level_up",
-            &json!({
-                "timestamp": timestamp,
-                "character_name": character_name,
-                "class_name": class_name,
-                "ascendancy": updated.ascendancy,
-                "level": updated.current_level,
-                "previous_level": previous_level,
-                "slug": updated.slug,
-                "current_milestone": updated.current_milestone,
-                "milestone_updated": milestone_updated,
-            }),
+        broadcast_level_up(
+            state,
+            &timestamp,
+            &character_name,
+            &class_name,
+            previous_level,
+            &updated,
+            milestone_updated,
         );
         if state.companion.auto_install_build() {
             super::companion_export::trigger_companion_live_build_hot_reload(
@@ -342,19 +362,14 @@ pub fn catch_up_character_from_recent_state(state: &AppState, recent: &ClientLog
         if let Some(updated) = apply_logged_level(state, profile, None, level, live_asc.as_deref())
             && updated.current_level != profile.current_level
         {
-            state.companion.broadcast_json(
-                "level_up",
-                &json!({
-                    "timestamp": recent.last_event_timestamp.clone().unwrap_or_default(),
-                    "character_name": name,
-                    "class_name": class_name,
-                    "ascendancy": updated.ascendancy,
-                    "level": updated.current_level,
-                    "previous_level": profile.current_level,
-                    "slug": updated.slug,
-                    "current_milestone": updated.current_milestone,
-                    "milestone_updated": false,
-                }),
+            broadcast_level_up(
+                state,
+                recent.last_event_timestamp.as_deref().unwrap_or(""),
+                name,
+                class_name,
+                profile.current_level,
+                &updated,
+                false,
             );
         }
     }

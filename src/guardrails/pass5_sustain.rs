@@ -65,23 +65,19 @@ fn claim_provides_resource_sustain(
     }
 
     if let Some(db) = db {
-        if matches!(kind_lower.as_str(), "gem" | "skill" | "support") {
-            if let Some(row) =
-                lookup_entity_by_id_or_name(db, &["gem", "skill", "support"], src_id)?
-            {
-                return Ok(json_describes_resource_sustain(&row.json, resource));
+        let kinds: Option<&[&str]> = match kind_lower.as_str() {
+            "gem" | "skill" | "support" => Some(&["gem", "skill", "support"]),
+            "passive" | "node" | "keystone" | "notable" | "ascendancy" => {
+                Some(&["passive", "ascendancy"])
             }
-            return Ok(false);
-        }
-        if matches!(
-            kind_lower.as_str(),
-            "passive" | "node" | "keystone" | "notable" | "ascendancy"
-        ) {
-            if let Some(row) = lookup_entity_by_id_or_name(db, &["passive", "ascendancy"], src_id)?
-            {
-                return Ok(json_describes_resource_sustain(&row.json, resource));
-            }
-            return Ok(false);
+            _ => None,
+        };
+        if let Some(kinds) = kinds {
+            return Ok(
+                lookup_entity_json_by_id_or_name(db, kinds, src_id)?.is_some_and(|val| {
+                    json_any_str(&val, |s| line_describes_resource_sustain(s, resource))
+                }),
+            );
         }
     }
 
@@ -100,69 +96,40 @@ fn claim_provides_resource_sustain(
     Ok(explicit_var)
 }
 
-fn lookup_entity_by_id_or_name(
+fn lookup_entity_json_by_id_or_name(
     db: &IndexDb,
     kinds: &[&str],
     id_or_name: &str,
-) -> Result<Option<crate::db::EntityRow>> {
+) -> Result<Option<serde_json::Value>> {
     use rusqlite::OptionalExtension;
 
     for &kind in kinds {
         if let Some(row) = db.get_entity(kind, id_or_name, "")? {
-            return Ok(Some(row));
+            return Ok(Some(row.json));
         }
     }
+    let mut stmt = db.connection().prepare_cached(
+        "SELECT json FROM entities WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND scope = '' LIMIT 1",
+    )?;
     for &kind in kinds {
-        let mut stmt = db.connection().prepare_cached(
-            "SELECT kind, id, name, scope, json FROM entities WHERE kind = ?1 AND name = ?2 COLLATE NOCASE AND scope = '' LIMIT 1",
-        )?;
-        let row = stmt
+        if let Some(json_str) = stmt
             .query_row(rusqlite::params![kind, id_or_name], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
+                r.get::<_, String>(0)
             })
-            .optional()?;
-        if let Some((k, id, name, scope, json_str)) = row {
-            let json: serde_json::Value = serde_json::from_str(&json_str)?;
-            return Ok(Some(crate::db::EntityRow {
-                kind: k,
-                id,
-                name,
-                scope,
-                json,
-            }));
+            .optional()?
+        {
+            return Ok(Some(serde_json::from_str(&json_str)?));
         }
     }
     Ok(None)
 }
 
-fn json_describes_resource_sustain(val: &serde_json::Value, resource: SustainResource) -> bool {
-    let mut lines: Vec<&str> = Vec::new();
-    collect_strings(val, &mut lines);
-    lines
-        .into_iter()
-        .any(|line| line_describes_resource_sustain(line, resource))
-}
-
-fn collect_strings<'a>(val: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+fn json_any_str(val: &serde_json::Value, pred: impl Copy + Fn(&str) -> bool) -> bool {
     match val {
-        serde_json::Value::String(s) => out.push(s.as_str()),
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                collect_strings(item, out);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for item in map.values() {
-                collect_strings(item, out);
-            }
-        }
-        _ => {}
+        serde_json::Value::String(s) => pred(s),
+        serde_json::Value::Array(arr) => arr.iter().any(|v| json_any_str(v, pred)),
+        serde_json::Value::Object(map) => map.values().any(|v| json_any_str(v, pred)),
+        _ => false,
     }
 }
 

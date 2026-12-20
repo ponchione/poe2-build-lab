@@ -12,6 +12,7 @@ import {
   getNodeFirstMilestoneMap,
   getPreviousMilestoneNodes,
 } from './milestones.js';
+import { resolveActiveEdgeColor } from './tree-render-passes.js';
 import {
   filterVisibleAscendancyPlates,
   resolveNodeSpriteDimensions,
@@ -281,18 +282,6 @@ export function filterPreparedTreeNodes(preparedNodes, query, limit = 20) {
   return { matchedIds, matchedMeta, results };
 }
 
-function resolveBucketEdgeColor(aFrom, aTo) {
-  if (aFrom.diffState === 'removed_live' || aTo.diffState === 'removed_live') return NODE_COLORS.diffRespec;
-  if (aFrom.diffState === 'added_planned' || aTo.diffState === 'added_planned') return NODE_COLORS.diffAdd;
-  if (aFrom.previewState === 'preview_add' || aTo.previewState === 'preview_add') return NODE_COLORS.previewAdd;
-  if (aFrom.isAscendancy || aTo.isAscendancy) return NODE_COLORS.ascendancy;
-  const ws = Math.max(aFrom.set || 0, aTo.set || 0);
-  if (ws === 1) return NODE_COLORS.ws1;
-  if (ws === 2) return NODE_COLORS.ws2;
-  if (ws === 3) return NODE_COLORS.ws3;
-  return NODE_COLORS.set0;
-}
-
 function applyScrubbedProgressionViewState(baseViewState, progressionSteps, scrubStepIndex) {
   const limit = Math.max(0, Math.min(progressionSteps.length, Number(scrubStepIndex)));
   const set0 = new Set();
@@ -422,7 +411,7 @@ export function buildDerivedAllocState(
     const bothAlloc = aFrom?.allocated && aTo?.allocated;
     const anyDiff = aFrom?.diffState || aTo?.diffState;
     if (bothAlloc || (showDiff && anyDiff)) {
-      const color = resolveBucketEdgeColor(aFrom, aTo);
+      const color = resolveActiveEdgeColor(aFrom, aTo);
       let list = activeEdgeBuckets.get(color);
       if (!list) {
         list = [];

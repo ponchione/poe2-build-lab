@@ -6,17 +6,16 @@ use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value as JsonValue, json};
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::buildspec::load_buildspec_input;
 use crate::character::{
     CharacterUseReport, ResolvedSpecTarget, SnapshotDiffOptions, character_dir,
     diff_snapshots_with_supervisor, list_characters_report, set_active_character, show_character,
-    validate_slug as validate_character_slug,
 };
 use crate::copilot::{
-    DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, ItemEvalOptions,
-    ItemInputSource, evaluate_item_with_session, flag_level_requirement, normalize_raw_item_text,
+    DeathDamageKind, DeathDamageType, DeathLogOptions, ItemEvalOptions, ItemInputSource,
+    evaluate_item_with_session, flag_level_requirement, normalize_raw_item_text,
     read_item_from_clipboard, read_item_from_file,
 };
 use crate::db::QueryOptions;
@@ -24,26 +23,25 @@ use crate::doctor::run_doctor;
 use crate::eval::{EvalOptions, evaluate_loaded_with_supervisor};
 use crate::export::{ExportOptions, StagingMode, run_export_with_resources};
 use crate::guardrails::{
-    AuditContext, AuditOptions, AuditReport, AuditResources, apply_requested_milestone_if_needed,
+    AuditOptions, AuditReport, apply_requested_milestone_if_needed,
     audit_spec_with_eval_and_context,
 };
 use crate::optimizer::{
     AnointMetric, AnointOptions, AscendancyMode, OptimizeOptions, SensitivityOptions,
-    SensitivitySortBy, SolveTreeOptions, SupportRankMetric, SupportRankOptions,
+    SensitivitySortBy, ServiceInput, SolveTreeOptions, SupportRankMetric, SupportRankOptions,
     optimize_spec_with_supervisor, sensitivity_with_supervisor, solve_tree_with_supervisor,
     supports_with_supervisor,
 };
-use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, RadarReport, run_radar};
+use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, run_radar};
 use crate::synergy::{SynergyOptions, query_synergies};
-use crate::tree::{CheckTreeCliReport, WeaponSetSplitOptions, check_tree};
+use crate::tree::{WeaponSetSplitOptions, check_tree};
 
 use super::context::ToolExecutionContext;
 use super::protocol::{CallToolResult, ToolDefinition};
 use super::validation::{
-    parse_tool_args, resolve_mcp_build_target, resolve_mcp_live_build_target,
-    serialize_tool_report, validate_benchmark_jewel_opt, validate_exploration_noise,
-    validate_positive_u64, validate_positive_u64_opt, validate_positive_usize_opt,
-    validate_profile_opt, validate_weapon_set_opt,
+    DispatchRes, exec_json, invalid_arg, parse_tool_args, resolve_mcp_target, validate_enum_opt,
+    validate_exploration_noise, validate_non_empty, validate_positive, validate_positive_opt,
+    validate_slug, validate_slug_opt, validate_weapon_set_opt,
 };
 
 /// Canonical ordered list of all 19 MCP tools exposed by `poe2lab mcp` (M6.2 + F12 + M8).
@@ -78,46 +76,30 @@ pub enum ToolDispatchError {
     ExecutionFailed(anyhow::Error),
 }
 
-fn default_true() -> bool {
+const PROFILES: &[&str] = &["balanced", "relaxed", "active"];
+const JEWELS: &[&str] = &["ruby", "emerald", "sapphire"];
+
+const fn def_u64<const N: u64>() -> u64 {
+    N
+}
+const fn def_u32<const N: u32>() -> u32 {
+    N
+}
+const fn def_usize<const N: usize>() -> usize {
+    N
+}
+fn def_true() -> bool {
     true
 }
-fn default_radar_league() -> String {
+fn def_league() -> String {
     DEFAULT_LEAGUE.to_string()
-}
-fn default_radar_timeout_secs() -> u64 {
-    10
-}
-fn default_doctor_boot_timeout_secs() -> u64 {
-    20
-}
-fn default_limit_20() -> usize {
-    20
-}
-fn default_max_bundle_cost() -> u32 {
-    10
-}
-fn default_ws_max_rounds() -> usize {
-    6
-}
-fn default_ws_max_branch_size() -> usize {
-    6
-}
-fn default_anoint_top() -> usize {
-    10
-}
-fn default_group_1() -> usize {
-    1
-}
-fn default_supports_top() -> usize {
-    25
 }
 
 fn deserialize_string_or_u64<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let val = JsonValue::deserialize(deserializer)?;
-    match val {
+    match JsonValue::deserialize(deserializer)? {
         JsonValue::String(s) => Ok(s),
         JsonValue::Number(n) if n.is_u64() => Ok(n.to_string()),
         other => Err(serde::de::Error::custom(format!(
@@ -126,10 +108,44 @@ where
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+macro_rules! define_solver_args {
+    ($name:ident { $( $(#[$meta:meta])* $field:ident : $ty:ty ),* $(,)? }) => {
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct $name {
+            spec: Option<String>,
+            #[serde(rename = "char")]
+            char_slug: Option<String>,
+            profile: Option<String>,
+            milestone: Option<String>,
+            seed: u64,
+            exploration_noise: f64,
+            extra_required: Vec<u32>,
+            blocked_nodes: Vec<u32>,
+            enumerate_ascendancy: bool,
+            include_unverified_ascendancy: bool,
+            #[serde(default = "def_u32::<10>")]
+            max_bundle_cost: u32,
+            max_candidates: Option<usize>,
+            max_main_points: Option<u32>,
+            #[serde(default = "def_true")]
+            allow_keystones: bool,
+            #[serde(default = "def_true")]
+            fill_remaining_small_nodes: bool,
+            benchmark_jewel: Option<String>,
+            strict_ws_pool: bool,
+            allow_unverified: bool,
+            out: Option<PathBuf>,
+            request_timeout_secs: Option<u64>,
+            $( $(#[$meta])* $field: $ty, )*
+        }
+    };
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct DoctorToolArgs {
-    #[serde(default = "default_doctor_boot_timeout_secs")]
+    #[serde(default = "def_u64::<20>")]
     boot_timeout_secs: u64,
 }
 
@@ -141,7 +157,7 @@ struct QueryToolArgs {
     kind: Option<String>,
     #[serde(default)]
     scope: Option<String>,
-    #[serde(default = "default_limit_20")]
+    #[serde(default = "def_usize::<20>")]
     limit: usize,
     #[serde(default)]
     db: Option<PathBuf>,
@@ -158,96 +174,67 @@ struct NodeToolArgs {
     db: Option<PathBuf>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct EvalToolArgs {
-    #[serde(default)]
     input: Option<String>,
-    #[serde(default, rename = "char")]
+    #[serde(rename = "char")]
     char_slug: Option<String>,
-    #[serde(default)]
     milestone: Option<String>,
-    #[serde(default)]
     weapon_set: Option<u8>,
-    #[serde(default)]
     main_socket_group: Option<usize>,
-    #[serde(default)]
     request_timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct CheckTreeToolArgs {
-    #[serde(default)]
     spec: Option<String>,
-    #[serde(default, rename = "char")]
+    #[serde(rename = "char")]
     char_slug: Option<String>,
-    #[serde(default)]
     milestone: Option<String>,
-    #[serde(default)]
     strict_ws_pool: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct AuditToolArgs {
-    #[serde(default)]
     spec: Option<String>,
-    #[serde(default, rename = "char")]
+    #[serde(rename = "char")]
     char_slug: Option<String>,
-    #[serde(default)]
     profile: Option<String>,
-    #[serde(default)]
     milestone: Option<String>,
-    #[serde(default)]
     strict_ws_pool: bool,
-    #[serde(default)]
     request_timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct ExportToolArgs {
-    #[serde(default)]
     spec: Option<String>,
-    #[serde(default, rename = "char")]
+    #[serde(rename = "char")]
     char_slug: Option<String>,
-    #[serde(default)]
     out: Option<PathBuf>,
-    #[serde(default)]
     install: bool,
-    #[serde(default)]
     create: bool,
-    #[serde(default)]
     install_dir: Option<PathBuf>,
-    #[serde(default)]
     milestones: Option<Vec<String>>,
-    #[serde(default)]
     unified_level_interval: bool,
-    #[serde(default)]
     link: Option<String>,
-    #[serde(default)]
     strict_ws_pool: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct ItemEvalToolArgs {
-    #[serde(default)]
     build: Option<String>,
-    #[serde(default, rename = "char")]
+    #[serde(rename = "char")]
     char_slug: Option<String>,
-    #[serde(default)]
     item: Option<PathBuf>,
-    #[serde(default)]
     item_text: Option<String>,
-    #[serde(default)]
     clipboard: bool,
-    #[serde(default)]
     slot: Option<String>,
-    #[serde(default)]
     milestone: Option<String>,
-    #[serde(default)]
     request_timeout_secs: Option<u64>,
 }
 
@@ -281,117 +268,25 @@ struct DeathLogToolArgs {
     request_timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SolveTreeToolArgs {
-    #[serde(default)]
-    spec: Option<String>,
-    #[serde(default, rename = "char")]
-    char_slug: Option<String>,
-    #[serde(default)]
-    profile: Option<String>,
-    #[serde(default)]
-    milestone: Option<String>,
-    #[serde(default)]
-    seed: u64,
-    #[serde(default)]
-    exploration_noise: f64,
-    #[serde(default)]
-    extra_required: Vec<u32>,
-    #[serde(default)]
-    blocked_nodes: Vec<u32>,
-    #[serde(default)]
-    enumerate_ascendancy: bool,
-    #[serde(default)]
-    include_unverified_ascendancy: bool,
-    #[serde(default)]
+define_solver_args!(SolveTreeToolArgs {
     backbone_only: bool,
-    #[serde(default = "default_max_bundle_cost")]
-    max_bundle_cost: u32,
-    #[serde(default)]
-    max_candidates: Option<usize>,
-    #[serde(default)]
-    max_main_points: Option<u32>,
-    #[serde(default = "default_true")]
-    allow_keystones: bool,
-    #[serde(default = "default_true")]
-    fill_remaining_small_nodes: bool,
-    #[serde(default)]
-    benchmark_jewel: Option<String>,
-    #[serde(default)]
     skip_attributes: bool,
-    #[serde(default)]
     weapon_set_split: bool,
-    #[serde(default)]
-    strict_ws_pool: bool,
-    #[serde(default)]
-    allow_unverified: bool,
-    #[serde(default)]
-    out: Option<PathBuf>,
-    #[serde(default)]
-    request_timeout_secs: Option<u64>,
-}
+});
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OptimizeToolArgs {
-    #[serde(default)]
-    spec: Option<String>,
-    #[serde(default, rename = "char")]
-    char_slug: Option<String>,
-    #[serde(default)]
-    seed: u64,
-    #[serde(default)]
-    milestone: Option<String>,
-    #[serde(default)]
-    profile: Option<String>,
-    #[serde(default)]
-    exploration_noise: f64,
-    #[serde(default)]
-    extra_required: Vec<u32>,
-    #[serde(default)]
-    blocked_nodes: Vec<u32>,
-    #[serde(default)]
-    enumerate_ascendancy: bool,
-    #[serde(default)]
-    include_unverified_ascendancy: bool,
-    #[serde(default = "default_max_bundle_cost")]
-    max_bundle_cost: u32,
-    #[serde(default)]
-    max_candidates: Option<usize>,
-    #[serde(default)]
-    max_main_points: Option<u32>,
-    #[serde(default = "default_true")]
-    allow_keystones: bool,
-    #[serde(default = "default_true")]
-    fill_remaining_small_nodes: bool,
-    #[serde(default)]
-    benchmark_jewel: Option<String>,
-    #[serde(default)]
+define_solver_args!(OptimizeToolArgs {
     skip_weapon_set_split: bool,
-    #[serde(default = "default_ws_max_rounds")]
+    #[serde(default = "def_usize::<6>")]
     ws_max_rounds: usize,
-    #[serde(default = "default_ws_max_branch_size")]
+    #[serde(default = "def_usize::<6>")]
     ws_max_branch_size: usize,
-    #[serde(default)]
     skip_anoint: bool,
-    #[serde(default)]
     anoint_metric: AnointMetric,
-    #[serde(default = "default_anoint_top")]
+    #[serde(default = "def_usize::<10>")]
     anoint_top: usize,
-    #[serde(default)]
     include_unverified_anoints: bool,
-    #[serde(default)]
     apply_anoint: bool,
-    #[serde(default)]
-    strict_ws_pool: bool,
-    #[serde(default)]
-    allow_unverified: bool,
-    #[serde(default)]
-    out: Option<PathBuf>,
-    #[serde(default)]
-    request_timeout_secs: Option<u64>,
-}
+});
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -399,14 +294,14 @@ struct SupportsToolArgs {
     spec: Option<String>,
     #[serde(rename = "char")]
     char_slug: Option<String>,
-    #[serde(default = "default_group_1")]
+    #[serde(default = "def_usize::<1>")]
     group: usize,
     replace_gem: Option<usize>,
     stat_set: Option<u32>,
     milestone: Option<String>,
     weapon_set: Option<u8>,
     metric: SupportRankMetric,
-    #[serde(default = "default_supports_top")]
+    #[serde(default = "def_usize::<25>")]
     top: usize,
     candidate_supports: Vec<String>,
     include_same_family: bool,
@@ -417,74 +312,56 @@ struct SupportsToolArgs {
     request_timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct SensitivityToolArgs {
-    #[serde(default)]
     spec: Option<String>,
-    #[serde(default, rename = "char")]
+    #[serde(rename = "char")]
     char_slug: Option<String>,
-    #[serde(default)]
     milestone: Option<String>,
-    #[serde(default)]
     weapon_set: Option<u8>,
-    #[serde(default)]
     group: Option<usize>,
-    #[serde(default)]
     sort: SensitivitySortBy,
-    #[serde(default = "default_true")]
+    #[serde(default = "def_true")]
     use_full_dps: bool,
-    #[serde(default)]
     request_timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct SynergyToolArgs {
-    #[serde(default)]
     mechanic: Option<String>,
-    #[serde(default)]
     include_unverified: bool,
-    #[serde(default = "default_limit_20")]
+    #[serde(default = "def_usize::<20>")]
     limit: usize,
-    #[serde(default)]
     db: Option<PathBuf>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct RadarToolArgs {
-    #[serde(default = "default_radar_league")]
+    #[serde(default = "def_league")]
     league: String,
-    #[serde(default)]
     skill: Option<String>,
-    #[serde(default)]
     unique: Option<String>,
-    #[serde(default)]
     offline: bool,
-    #[serde(default)]
     snapshot: Option<PathBuf>,
-    #[serde(default)]
     no_cache: bool,
-    #[serde(default)]
     base_url: Option<String>,
-    #[serde(default = "default_radar_timeout_secs")]
+    #[serde(default = "def_u64::<10>")]
     timeout_secs: u64,
-    #[serde(default)]
     db: Option<PathBuf>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct CharacterListToolArgs {
-    #[serde(default)]
     include_archived: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct CharacterShowToolArgs {
-    #[serde(default)]
     slug: Option<String>,
 }
 
@@ -494,18 +371,14 @@ struct CharacterUseToolArgs {
     slug: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct SnapshotDiffToolArgs {
-    #[serde(default, rename = "char")]
+    #[serde(rename = "char")]
     char_slug: Option<String>,
-    #[serde(default)]
     from: Option<String>,
-    #[serde(default)]
     to: Option<String>,
-    #[serde(default)]
     milestone: Option<String>,
-    #[serde(default)]
     request_timeout_secs: Option<u64>,
 }
 
@@ -520,305 +393,244 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
 
 type Prop = (&'static str, JsonValue);
 
-const MILESTONE_CONTEXT_DESC: &str =
-    "Optional milestone checkpoint context (act1..act6, early-maps, endgame).";
-const MILESTONE_OVERRIDE_DESC: &str =
-    "Optional milestone checkpoint override (act1..act6, early-maps, endgame).";
-const PROFILE_OVERRIDE_DESC: &str = "Optional guardrail profile override.";
-const STRICT_WS_POOL_DESC: &str = "Opt in to Rule 3 strict_ws_pool check.";
-
 fn tool_def(
     name: &str,
     description: &str,
     props: impl IntoIterator<Item = Prop>,
     required: &[&str],
 ) -> ToolDefinition {
-    let map: serde_json::Map<String, JsonValue> =
+    let map: JsonMap<String, JsonValue> =
         props.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-    let mut schema = serde_json::Map::new();
-    schema.insert("type".to_string(), json!("object"));
-    schema.insert("properties".to_string(), JsonValue::Object(map));
+    let mut schema = JsonMap::from_iter([
+        ("type".into(), json!("object")),
+        ("properties".into(), JsonValue::Object(map)),
+        ("additionalProperties".into(), json!(false)),
+    ]);
     if !required.is_empty() {
-        schema.insert("required".to_string(), json!(required));
+        schema.insert("required".into(), json!(required));
     }
-    schema.insert("additionalProperties".to_string(), json!(false));
     ToolDefinition {
-        name: name.to_string(),
-        description: description.to_string(),
+        name: name.into(),
+        description: description.into(),
         input_schema: JsonValue::Object(schema),
     }
 }
 
-fn p_str(k: &'static str, desc: &str) -> Prop {
-    (k, json!({ "type": "string", "description": desc }))
+fn p_str(k: &'static str, d: &str) -> Prop {
+    (k, json!({ "type": "string", "description": d }))
 }
-
-fn p_str1(k: &'static str, desc: &str) -> Prop {
+fn p_str1(k: &'static str, d: &str) -> Prop {
     (
         k,
-        json!({ "type": "string", "minLength": 1, "description": desc }),
+        json!({ "type": "string", "minLength": 1, "description": d }),
     )
 }
-
-fn p_enum(k: &'static str, values: &[&str], default: Option<&str>, desc: &str) -> Prop {
-    let mut map = serde_json::Map::new();
-    map.insert("type".to_string(), json!("string"));
-    map.insert("enum".to_string(), json!(values));
-    if let Some(d) = default {
-        map.insert("default".to_string(), json!(d));
+fn p_bool(k: &'static str, def: bool, d: &str) -> Prop {
+    (
+        k,
+        json!({ "type": "boolean", "default": def, "description": d }),
+    )
+}
+fn p_strs(k: &'static str, d: &str) -> Prop {
+    (
+        k,
+        json!({ "type": "array", "items": { "type": "string" }, "description": d }),
+    )
+}
+fn p_u32s(k: &'static str, d: &str) -> Prop {
+    (
+        k,
+        json!({ "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": d }),
+    )
+}
+fn p_enum(k: &'static str, vals: &[&str], def: Option<&str>, d: &str) -> Prop {
+    let mut m = JsonMap::from_iter([
+        ("type".into(), json!("string")),
+        ("enum".into(), json!(vals)),
+        ("description".into(), json!(d)),
+    ]);
+    if let Some(v) = def {
+        m.insert("default".into(), json!(v));
     }
-    map.insert("description".to_string(), json!(desc));
-    (k, JsonValue::Object(map))
+    (k, JsonValue::Object(m))
 }
-
-fn p_bool(k: &'static str, default: bool, desc: &str) -> Prop {
-    (
-        k,
-        json!({ "type": "boolean", "default": default, "description": desc }),
-    )
-}
-
-fn p_int(k: &'static str, min: u64, default: Option<u64>, desc: &str) -> Prop {
-    let mut map = serde_json::Map::new();
-    map.insert("type".to_string(), json!("integer"));
-    map.insert("minimum".to_string(), json!(min));
-    if let Some(d) = default {
-        map.insert("default".to_string(), json!(d));
+fn p_int(k: &'static str, min: u64, def: Option<u64>, d: &str) -> Prop {
+    let mut m = JsonMap::from_iter([
+        ("type".into(), json!("integer")),
+        ("minimum".into(), json!(min)),
+        ("description".into(), json!(d)),
+    ]);
+    if let Some(v) = def {
+        m.insert("default".into(), json!(v));
     }
-    map.insert("description".to_string(), json!(desc));
-    (k, JsonValue::Object(map))
+    (k, JsonValue::Object(m))
 }
-
-fn p_int_range(k: &'static str, min: u64, max: u64, desc: &str) -> Prop {
+fn p_ws() -> Prop {
     (
-        k,
-        json!({ "type": "integer", "minimum": min, "maximum": max, "description": desc }),
+        "weapon_set",
+        json!({ "type": "integer", "minimum": 1, "maximum": 3, "description": "Optional weapon set override (1, 2, or 3)." }),
     )
 }
-
-fn p_strs(k: &'static str, desc: &str) -> Prop {
-    (
-        k,
-        json!({ "type": "array", "items": { "type": "string" }, "description": desc }),
-    )
-}
-
-fn p_u32s(k: &'static str, desc: &str) -> Prop {
-    (
-        k,
-        json!({ "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": desc }),
-    )
-}
-
-fn p_build(key: &'static str) -> Prop {
+fn p_build(k: &'static str) -> Prop {
     p_str1(
-        key,
-        "Path to spec.toml / spec.json / PoB2 .xml, inline PoB2 XML, or a PoB2 share code (omit to use 'char', POE2LAB_CHAR, or builds/.active).",
+        k,
+        "Path to spec/XML, inline PoB2 XML, or share code (omit to use char/active).",
     )
 }
-
 fn p_char() -> Prop {
-    p_str1(
-        "char",
-        "Optional character slug under builds/<slug>/ (overrides POE2LAB_CHAR and builds/.active).",
+    p_str1("char", "Optional character slug under builds/<slug>/.")
+}
+fn p_ms() -> Prop {
+    p_str(
+        "milestone",
+        "Optional milestone checkpoint (act1..act6, early-maps, endgame).",
     )
 }
-
-fn p_milestone(desc: &str) -> Prop {
-    p_str("milestone", desc)
+fn p_prof() -> Prop {
+    p_enum(
+        "profile",
+        PROFILES,
+        None,
+        "Optional guardrail profile override.",
+    )
 }
-
-fn p_profile(desc: &str) -> Prop {
-    p_enum("profile", &["balanced", "relaxed", "active"], None, desc)
-}
-
-fn p_timeout() -> Prop {
+fn p_to() -> Prop {
     p_int(
         "request_timeout_secs",
         1,
         None,
-        "Optional per-request worker RPC timeout override in seconds.",
+        "Optional worker RPC timeout override (seconds).",
     )
 }
-
 fn p_db() -> Prop {
     p_str(
         "db",
-        "Optional override path to SQLite mechanics index (defaults to data/poe2.db).",
+        "Optional SQLite index path override (defaults to data/poe2.db).",
+    )
+}
+fn p_sws() -> Prop {
+    p_bool(
+        "strict_ws_pool",
+        false,
+        "Opt in to Rule 3 strict_ws_pool check.",
     )
 }
 
-fn common_solver_props() -> Vec<Prop> {
-    vec![
+fn common_solver_props(extra: impl IntoIterator<Item = Prop>) -> Vec<Prop> {
+    let mut v = vec![
         p_build("spec"),
         p_char(),
-        p_profile(PROFILE_OVERRIDE_DESC),
-        p_milestone(MILESTONE_OVERRIDE_DESC),
+        p_prof(),
+        p_ms(),
         p_int("seed", 0, Some(0), "Deterministic RNG seed."),
         (
             "exploration_noise",
-            json!({
-                "type": "number",
-                "minimum": 0.0,
-                "maximum": 0.25,
-                "default": 0.0,
-                "description": "Relative seeded exploration perturbation in [0.0, 0.25]."
-            }),
+            json!({ "type": "number", "minimum": 0.0, "maximum": 0.25, "default": 0.0, "description": "Seeded exploration perturbation in [0.0, 0.25]." }),
         ),
-        p_u32s(
-            "extra_required",
-            "Additional required passive node IDs merged with spec.tree.required.",
-        ),
+        p_u32s("extra_required", "Additional required passive node IDs."),
         p_u32s(
             "blocked_nodes",
-            "Passive node IDs excluded from traversal/allocation.",
+            "Passive node IDs excluded from allocation.",
         ),
         p_bool(
             "enumerate_ascendancy",
             false,
-            "Enumerate maximal legal ascendancy allocations instead of preserving spec ascendancy.",
+            "Enumerate legal ascendancy allocations.",
         ),
         p_bool(
             "include_unverified_ascendancy",
             false,
-            "Include ascendancy nodes with partial/unparsed PoB2 coverage during ascendancy enumeration.",
+            "Include partial/unparsed ascendancy nodes.",
         ),
         p_int(
             "max_bundle_cost",
             0,
             Some(10),
-            "Maximum hop-cost per greedy candidate path bundle.",
+            "Max hop-cost per greedy path bundle.",
         ),
         p_int(
             "max_candidates",
             0,
             None,
-            "Optional cap on greedy path-bundle candidates scored per iteration.",
+            "Optional cap on greedy candidates scored per step.",
         ),
         p_int(
             "max_main_points",
             0,
             None,
-            "Optional cap on Weapon Set 0 main-tree passive points.",
+            "Optional cap on WS0 main-tree passive points.",
         ),
         p_bool(
             "allow_keystones",
             true,
-            "Allow Keystones as greedy path-bundle targets.",
+            "Allow Keystones as greedy targets.",
         ),
         p_bool(
             "fill_remaining_small_nodes",
             true,
-            "Enable 1-hop small passive fallback when no notable/keystone/socket fits remaining budget.",
+            "Enable 1-hop small passive fallback.",
         ),
         p_enum(
             "benchmark_jewel",
-            &["ruby", "emerald", "sapphire"],
+            JEWELS,
             None,
-            "Optional explicit benchmark rare jewel base from profiles/starter_gear.toml.",
+            "Optional benchmark rare jewel base.",
         ),
-        p_bool("strict_ws_pool", false, STRICT_WS_POOL_DESC),
-        p_timeout(),
-    ]
-}
-
-fn build_tool_definitions() -> Vec<ToolDefinition> {
-    let mut solve_tree_props = common_solver_props();
-    solve_tree_props.extend([
-        p_bool(
-            "backbone_only",
-            false,
-            "Stop after Stage 2 KMB Steiner backbone without greedy fill, attributes, or WS split.",
-        ),
-        p_bool(
-            "skip_attributes",
-            false,
-            "Skip Stage 4 generic attribute assignment.",
-        ),
-        p_bool(
-            "weapon_set_split",
-            false,
-            "Also run Stage 5 Weapon-Set split after attribute solving.",
-        ),
+        p_sws(),
+        p_to(),
         p_bool(
             "allow_unverified",
             false,
-            "Allow solving builds flagged engine_unverified by Pass 1 (exploratory override).",
+            "Allow running on engine_unverified builds.",
         ),
         p_str(
             "out",
-            "Optional file path (.toml or .json) to write the solved BuildSpec.",
+            "Optional .toml/.json output path for the resulting BuildSpec.",
         ),
-    ]);
+    ];
+    v.extend(extra);
+    v
+}
 
-    let mut optimize_props = common_solver_props();
-    optimize_props.extend([
-        p_bool("skip_weapon_set_split", false, "Skip Stage 5 Weapon-Set split."),
-        p_int("ws_max_rounds", 0, Some(6), "Maximum iterative rounds for Stage 5 Weapon-Set split."),
-        p_int("ws_max_branch_size", 0, Some(6), "Maximum branch size for Stage 5 Weapon-Set split."),
-        p_bool("skip_anoint", false, "Skip Stage 6 amulet anoint proposal."),
-        p_enum("anoint_metric", &["full_dps", "combined_dps", "total_ehp", "balanced"], Some("full_dps"), "Ranking metric for Stage 6 amulet anoint proposal."),
-        p_int("anoint_top", 0, Some(10), "Number of top anoint recommendations to return (0 = return all evaluated)."),
-        p_bool("include_unverified_anoints", false, "Include notables with partial/unparsed PoB2 coverage in Stage 6 anoint ranking."),
-        p_bool("apply_anoint", false, "Apply the Tier-C-verified #1 anoint directly to the equipped Amulet before final audit."),
-        p_bool("allow_unverified", false, "Allow optimizing builds flagged engine_unverified by Pass 1 (exploratory override)."),
-        p_str("out", "Optional file path (.toml or .json) to write the optimized BuildSpec."),
-    ]);
-
+fn build_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool_def(
             "doctor",
-            "Verify pinned vendor checkouts, compiled LuaJIT + lua-utf8 runtime, headless PoB2 worker boot/clean-vendor invariant, and WSL2 interop.",
+            "Verify pinned vendor checkouts, LuaJIT + lua-utf8 runtime, headless PoB2 worker boot, and WSL2 interop.",
             [p_int(
                 "boot_timeout_secs",
                 1,
                 Some(20),
-                "Timeout in seconds waiting for the headless PoB2 worker hello frame.",
+                "Worker boot timeout in seconds.",
             )],
             &[],
         ),
         tool_def(
             "query",
-            "Search the local PoE 2 v1.0 SQLite + FTS5 mechanics index (gems, supports, uniques, bases, mods, passives, ascendancies) with PoB2 parse-coverage metadata.",
+            "Search the local PoE 2 v1.0 SQLite + FTS5 mechanics index with PoB2 parse-coverage metadata.",
             [
                 p_str1(
                     "text",
-                    "Search text (quotes preserved; supports uppercase OR/AND and trailing * prefixes).",
+                    "Search text (quotes, uppercase OR/AND, trailing * prefixes).",
                 ),
-                p_str(
-                    "kind",
-                    "Optional entity kind filter (gem, support, skill, unique, base, mod, passive, ascendancy, quest_reward, inventory_slot, config_option, world_area).",
-                ),
-                p_str(
-                    "scope",
-                    "Optional entity scope filter (e.g. Shadow, Duelist, Witch3b, Item, Charm, Act 1).",
-                ),
-                p_int(
-                    "limit",
-                    1,
-                    Some(20),
-                    "Maximum number of ranked hits to return.",
-                ),
+                p_str("kind", "Optional entity kind filter."),
+                p_str("scope", "Optional entity scope filter."),
+                p_int("limit", 1, Some(20), "Max ranked hits to return."),
                 p_db(),
             ],
             &["text"],
         ),
         tool_def(
             "node",
-            "Inspect a passive tree node by numeric GGG ID or exact name, resolving optional class/ascendancy overridePairs, neighbors, unlockConstraint, anoint recipe, variants, and PoB2 parse coverage.",
+            "Inspect a passive node by numeric GGG ID or exact name with class overridePairs, neighbors, unlockConstraint, anoint recipe, variants, and coverage.",
             [
                 (
                     "id_or_name",
-                    json!({
-                        "type": ["string", "integer"],
-                        "minLength": 1,
-                        "minimum": 0,
-                        "description": "Passive node numeric GGG ID (e.g. \"50042\" or 50042) or exact name (e.g. \"Manifold Master\", \"From the Shadows\")."
-                    }),
+                    json!({ "type": ["string", "integer"], "minLength": 1, "minimum": 0, "description": "Passive node numeric GGG ID or exact name." }),
                 ),
                 p_str(
                     "class",
-                    "Optional class or ascendancy name/ID to apply overridePairs (e.g. Shadow, Duelist, Witch3b).",
+                    "Optional class/ascendancy name or ID for overridePairs.",
                 ),
                 p_db(),
             ],
@@ -826,133 +638,87 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def(
             "eval",
-            "Evaluate a BuildSpec (.toml/.json), PoB2 XML (file or inline), PoB2 share code, or character profile against the persistent headless PathOfBuilding-PoE2 engine, returning full outputs, warnings, and coverage flags.",
+            "Evaluate a BuildSpec, PoB2 XML, share code, or character against headless PoB2.",
             [
                 p_build("input"),
                 p_char(),
-                p_milestone(MILESTONE_CONTEXT_DESC),
-                p_int_range(
-                    "weapon_set",
-                    1,
-                    3,
-                    "Optional weapon set to evaluate (1, 2, or 3).",
-                ),
+                p_ms(),
+                p_ws(),
                 p_int(
                     "main_socket_group",
                     1,
                     None,
-                    "Optional 1-based main socket group index to evaluate.",
+                    "Optional 1-based main socket group index.",
                 ),
-                p_timeout(),
+                p_to(),
             ],
             &[],
         ),
         tool_def(
             "check_tree",
-            "Validate a build's passive tree against all 8 PoE 2 v1.0 legality rules (connectivity, global nodes, point/weapon-set budgets, Weapon Set 3 grant, ascendancy points, unlockConstraint gates, choices, item-granted nodes).",
-            [
-                p_build("spec"),
-                p_char(),
-                p_milestone(MILESTONE_CONTEXT_DESC),
-                p_bool(
-                    "strict_ws_pool",
-                    false,
-                    "Opt in to Rule 3 strict_ws_pool check (m <= max(0, level - 1 + E)).",
-                ),
-            ],
+            "Validate a build's passive tree against all 8 PoE 2 v1.0 legality rules.",
+            [p_build("spec"), p_char(), p_ms(), p_sws()],
             &[],
         ),
         tool_def(
             "audit",
-            "Run the 6-pass Anti-PoB-Warrior guardrail audit (tree legality precondition, model coverage, honest uptime config, starter-gear gate, survivability floors, multi-weapon-set resources, and playability) using the persistent PoB2 worker.",
-            [
-                p_build("spec"),
-                p_char(),
-                p_profile(
-                    "Optional guardrail profile override (defaults to spec.meta.profile or balanced).",
-                ),
-                p_milestone(MILESTONE_OVERRIDE_DESC),
-                p_bool("strict_ws_pool", false, STRICT_WS_POOL_DESC),
-                p_timeout(),
-            ],
+            "Run the 6-pass Anti-PoB-Warrior guardrail audit using the persistent PoB2 worker.",
+            [p_build("spec"), p_char(), p_prof(), p_ms(), p_sws(), p_to()],
             &[],
         ),
         tool_def(
             "export",
-            "Export a PoB2 share code and strict GGG .build v1 milestone files (with optional WSL2 Windows BuildPlanner installation).",
+            "Export a PoB2 share code and strict GGG .build v1 milestone files.",
             [
                 p_build("spec"),
                 p_char(),
-                p_str(
-                    "out",
-                    "Optional output directory override (defaults to builds/<slug>/export/).",
-                ),
+                p_str("out", "Optional output directory override."),
                 p_bool(
                     "install",
                     false,
-                    "Copy exported .build files to the Windows BuildPlanner directory via /mnt/c.",
+                    "Install .build files into Windows BuildPlanner via /mnt/c.",
                 ),
                 p_bool(
                     "create",
                     false,
-                    "Allow install to create the BuildPlanner directory if it does not exist yet.",
+                    "Allow install to create BuildPlanner dir if missing.",
                 ),
                 p_str(
                     "install_dir",
                     "Explicit target directory override for install.",
                 ),
-                p_strs(
-                    "milestones",
-                    "Optional list of specific milestones to stage (act1..act6, early-maps, endgame).",
-                ),
+                p_strs("milestones", "Optional specific milestones to stage."),
                 p_bool(
                     "unified_level_interval",
                     false,
-                    "Emit a single unified .build file using level_interval spans instead of one file per milestone.",
+                    "Emit a single unified level_interval .build file.",
                 ),
                 p_str(
                     "link",
-                    "Optional reference URL written into the GGG .build link field.",
+                    "Optional reference URL written into GGG .build link field.",
                 ),
-                p_bool(
-                    "strict_ws_pool",
-                    false,
-                    "Opt in to Rule 3 strict_ws_pool check when deriving milestone prefix trees.",
-                ),
+                p_sws(),
             ],
             &[],
         ),
         tool_def(
             "item_eval",
-            "Compare a candidate item (file path, raw inline item text, or Windows clipboard) against a build across every active weapon set via PoB2's item parser and Tier A deltas, surfacing unparsed/partial lines.",
+            "Compare a candidate item (file, inline text, or clipboard) against a build across active weapon sets.",
             [
                 p_build("build"),
                 p_char(),
-                p_str(
-                    "item",
-                    "Path to a file containing raw PoE 2 / PoB2 item text (mutually exclusive with item_text and clipboard).",
-                ),
-                p_str(
-                    "item_text",
-                    "Raw PoE 2 / PoB2 item text passed inline (mutually exclusive with item and clipboard).",
-                ),
-                p_bool(
-                    "clipboard",
-                    false,
-                    "Read raw item text from the Windows clipboard via WSL2 powershell.exe (mutually exclusive with item and item_text).",
-                ),
-                p_str(
-                    "slot",
-                    "Optional explicit PoB2 equipment slot override (e.g. \"Helmet\", \"Ring 2\", \"Weapon 1 Swap\").",
-                ),
-                p_milestone(MILESTONE_OVERRIDE_DESC),
-                p_timeout(),
+                p_str("item", "Path to file containing raw item text."),
+                p_str("item_text", "Inline raw PoE 2 / PoB2 item text."),
+                p_bool("clipboard", false, "Read item text from Windows clipboard."),
+                p_str("slot", "Optional explicit PoB2 equipment slot override."),
+                p_ms(),
+                p_to(),
             ],
             &[],
         ),
         tool_def(
             "death_log",
-            "Append a structured death record to builds/<slug>/deaths.jsonl and map it against Pass 4 survivability floors (reusing cached audit data or the persistent PoB2 worker).",
+            "Append a structured death record to builds/<slug>/deaths.jsonl mapped against Pass 4 survivability floors.",
             [
                 p_build("build"),
                 p_char(),
@@ -976,7 +742,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                         "unknown",
                     ],
                     None,
-                    "Fatal damage type (also accepts CLI aliases like phys, light, elem, bleeding, burn).",
+                    "Fatal damage type (also accepts CLI aliases).",
                 ),
                 p_enum(
                     "kind",
@@ -984,83 +750,105 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                     None,
                     "Damage delivery kind ('hit' or 'dot').",
                 ),
-                p_str1(
-                    "source",
-                    "Source of the lethal hit or DoT (e.g. \"Pinnacle Boss Slam\").",
-                ),
+                p_str1("source", "Source of the lethal hit or DoT."),
                 p_strs("area_mods", "Optional active area/map modifiers."),
-                p_str("notes", "Optional free-form notes about the death."),
-                p_profile(PROFILE_OVERRIDE_DESC),
-                p_milestone(MILESTONE_OVERRIDE_DESC),
-                p_str(
-                    "slug",
-                    "Optional build slug override used for builds/<slug>/deaths.jsonl.",
-                ),
-                p_str(
-                    "audit_file",
-                    "Optional path to a saved poe2lab audit --json report to cross-reference Pass 4 floors.",
-                ),
-                p_str(
-                    "log_file",
-                    "Optional override for the output JSONL file path (defaults to builds/<slug>/deaths.jsonl).",
-                ),
-                p_bool(
-                    "no_eval",
-                    false,
-                    "Skip live PoB2 Pass 4 evaluation when no cached audit JSON exists (map against profile floors only).",
-                ),
-                p_timeout(),
+                p_str("notes", "Optional free-form notes."),
+                p_prof(),
+                p_ms(),
+                p_str("slug", "Optional build slug override."),
+                p_str("audit_file", "Optional saved audit --json report path."),
+                p_str("log_file", "Optional output JSONL path override."),
+                p_bool("no_eval", false, "Skip live PoB2 Pass 4 evaluation."),
+                p_to(),
             ],
             &["damage_type", "kind", "source"],
         ),
         tool_def(
             "solve_tree",
-            "Solve a legal PoE 2 v1.0 passive tree (Ascendancy -> KMB Steiner backbone -> Greedy path-bundle fill -> Generic attributes -> optional Weapon-Set split) using the persistent PoB2 worker.",
-            solve_tree_props,
+            "Solve a legal PoE 2 v1.0 passive tree using the persistent PoB2 worker.",
+            common_solver_props([
+                p_bool(
+                    "backbone_only",
+                    false,
+                    "Stop after Stage 2 KMB Steiner backbone.",
+                ),
+                p_bool(
+                    "skip_attributes",
+                    false,
+                    "Skip Stage 4 generic attribute assignment.",
+                ),
+                p_bool("weapon_set_split", false, "Run Stage 5 Weapon-Set split."),
+            ]),
             &[],
         ),
         tool_def(
             "optimize",
-            "Run the full M5 optimization pipeline (Ascendancy -> Steiner backbone -> Greedy fill -> Attributes -> Weapon-Set split -> Anoint proposal -> Tier C 6-pass audit in starter & target gear) using the persistent PoB2 worker.",
-            optimize_props,
+            "Run the full M5 optimization pipeline (Stages 1-6 + Tier C 6-pass audit).",
+            common_solver_props([
+                p_bool(
+                    "skip_weapon_set_split",
+                    false,
+                    "Skip Stage 5 Weapon-Set split.",
+                ),
+                p_int(
+                    "ws_max_rounds",
+                    0,
+                    Some(6),
+                    "Max iterative rounds for WS split.",
+                ),
+                p_int(
+                    "ws_max_branch_size",
+                    0,
+                    Some(6),
+                    "Max branch size for WS split.",
+                ),
+                p_bool("skip_anoint", false, "Skip Stage 6 amulet anoint proposal."),
+                p_enum(
+                    "anoint_metric",
+                    &["full_dps", "combined_dps", "total_ehp", "balanced"],
+                    Some("full_dps"),
+                    "Ranking metric for Stage 6 anoint.",
+                ),
+                p_int(
+                    "anoint_top",
+                    0,
+                    Some(10),
+                    "Top anoint recommendations to return (0 = all).",
+                ),
+                p_bool(
+                    "include_unverified_anoints",
+                    false,
+                    "Include unparsed notables in anoint ranking.",
+                ),
+                p_bool(
+                    "apply_anoint",
+                    false,
+                    "Apply #1 Tier-C-verified anoint to equipped Amulet.",
+                ),
+            ]),
             &[],
         ),
         tool_def(
             "supports",
-            "Rank PoB2-compatible support gems for a socket group via Tier B mutations using the persistent PoB2 worker, reporting exact DPS, Spirit, Mana, and attribute deltas plus conditional-padding flags.",
+            "Rank PoB2-compatible support gems for a socket group via Tier B mutations.",
             [
                 p_build("spec"),
                 p_char(),
-                p_int(
-                    "group",
-                    1,
-                    Some(1),
-                    "1-based socket group index in spec.skills.",
-                ),
+                p_int("group", 1, Some(1), "1-based socket group index."),
                 p_int(
                     "replace_gem",
                     1,
                     None,
                     "Optional 1-based gem index to replace.",
                 ),
-                p_int(
-                    "stat_set",
-                    1,
-                    None,
-                    "Optional 1-based statSet index (e.g. 1=Arrow, 2=Poison Burst).",
-                ),
-                p_milestone(MILESTONE_OVERRIDE_DESC),
-                p_int_range(
-                    "weapon_set",
-                    1,
-                    3,
-                    "Optional weapon set override (1, 2, or 3).",
-                ),
+                p_int("stat_set", 1, None, "Optional 1-based statSet index."),
+                p_ms(),
+                p_ws(),
                 p_enum(
                     "metric",
                     &["combined_dps", "full_dps", "total_dps", "total_dot_dps"],
                     Some("combined_dps"),
-                    "Primary DPS metric used to rank candidate supports.",
+                    "Primary DPS ranking metric.",
                 ),
                 p_int(
                     "top",
@@ -1068,10 +856,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                     Some(25),
                     "Max ranked supports returned (0 = all).",
                 ),
-                p_strs(
-                    "candidate_supports",
-                    "Optional explicit support gameId(s) to evaluate.",
-                ),
+                p_strs("candidate_supports", "Optional explicit support gameId(s)."),
                 p_bool(
                     "include_same_family",
                     false,
@@ -1089,23 +874,18 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                 ),
                 p_int("level", 0, None, "Optional support gem level override."),
                 p_int("quality", 0, Some(0), "Support gem quality."),
-                p_timeout(),
+                p_to(),
             ],
             &[],
         ),
         tool_def(
             "sensitivity",
-            "Run fixed-probe Tier A affix sensitivity analysis using the persistent PoB2 worker to produce ranked offensive and defensive gear stat weights.",
+            "Run fixed-probe Tier A affix sensitivity analysis for ranked gear stat weights.",
             [
                 p_build("spec"),
                 p_char(),
-                p_milestone(MILESTONE_OVERRIDE_DESC),
-                p_int_range(
-                    "weapon_set",
-                    1,
-                    3,
-                    "Optional weapon set override (1, 2, or 3).",
-                ),
+                p_ms(),
+                p_ws(),
                 p_int(
                     "group",
                     1,
@@ -1116,88 +896,62 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                     "sort",
                     &["combined", "offence", "defence"],
                     Some("combined"),
-                    "Primary sort order for sensitivity probes.",
+                    "Sort order for probes.",
                 ),
                 p_bool(
                     "use_full_dps",
                     true,
-                    "Score against build-wide FullDPS (true) or socket-group CombinedDPS (false).",
+                    "Score against FullDPS (true) or CombinedDPS (false).",
                 ),
-                p_timeout(),
+                p_to(),
             ],
             &[],
         ),
         tool_def(
             "synergy",
-            "Run saved SQLite/FTS5 synergy queries pairing enablers and payoffs across gems, supports, uniques, ascendancies, and passives, defaulting strictly to full PoB2 parse coverage.",
+            "Run saved SQLite/FTS5 synergy queries pairing enablers and payoffs (full coverage default).",
             [
-                p_str(
-                    "mechanic",
-                    "Optional mechanic term or saved query ID (e.g. bleed, poison, freeze, armour-break, frenzy-charge, thorns). Omit to scan all saved mechanics.",
-                ),
+                p_str("mechanic", "Optional mechanic term or saved query ID."),
                 p_bool(
                     "include_unverified",
                     false,
-                    "Include entities whose PoB2 coverage is partial, none, or no_lines.",
+                    "Include partial/none/no_lines entities.",
                 ),
-                p_int(
-                    "limit",
-                    1,
-                    Some(20),
-                    "Maximum number of ranked enabler-payoff synergy pairs to return.",
-                ),
+                p_int("limit", 1, Some(20), "Max ranked synergy pairs to return."),
                 p_db(),
             ],
             &[],
         ),
         tool_def(
             "radar",
-            "Check Softcore Trade build popularity and Currency Exchange pricing via optional poe.ninja endpoints with clean offline/snapshot fallback and local data/poe2.db cross-referencing.",
+            "Check Softcore Trade build popularity and Currency Exchange pricing with offline/snapshot fallback.",
             [
                 (
                     "league",
-                    json!({
-                        "type": "string",
-                        "default": DEFAULT_LEAGUE,
-                        "description": "Target PoE 2 league name (defaults to Softcore Trade \"Conquerors of Wraeclast\")."
-                    }),
+                    json!({ "type": "string", "default": DEFAULT_LEAGUE, "description": "Target PoE 2 league name." }),
                 ),
-                p_str(
-                    "skill",
-                    "Optional skill gem, support, class, or ascendancy filter.",
-                ),
-                p_str("unique", "Optional unique item or exchange item filter."),
+                p_str("skill", "Optional skill/support/class/ascendancy filter."),
+                p_str("unique", "Optional unique or exchange item filter."),
                 p_bool(
                     "offline",
                     false,
-                    "Force offline mode without performing HTTP requests even when built with --features radar-live.",
+                    "Force offline mode without HTTP requests.",
                 ),
-                p_str(
-                    "snapshot",
-                    "Optional path to a local RadarSnapshotBundle JSON file for deterministic offline inspection.",
-                ),
+                p_str("snapshot", "Optional local RadarSnapshotBundle JSON path."),
                 p_bool(
                     "no_cache",
                     false,
-                    "Bypass local file cache when running live poe.ninja requests.",
+                    "Bypass local file cache for live requests.",
                 ),
-                p_str(
-                    "base_url",
-                    "Optional override for the poe.ninja base URL (for testing or local proxy).",
-                ),
-                p_int(
-                    "timeout_secs",
-                    1,
-                    Some(10),
-                    "HTTP request timeout in seconds for live poe.ninja queries.",
-                ),
+                p_str("base_url", "Optional poe.ninja base URL override."),
+                p_int("timeout_secs", 1, Some(10), "HTTP timeout in seconds."),
                 p_db(),
             ],
             &[],
         ),
         tool_def(
             "character_list",
-            "List isolated character workspaces under builds/<slug>/ along with the active character slug.",
+            "List isolated character workspaces under builds/<slug>/.",
             [p_bool(
                 "include_archived",
                 false,
@@ -1207,11 +961,8 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def(
             "character_show",
-            "Inspect a character workspace (character.toml metadata, active spec path, snapshot/death/loot counts). Defaults to POE2LAB_CHAR or builds/.active when slug is omitted.",
-            [p_str1(
-                "slug",
-                "Optional character slug (defaults to POE2LAB_CHAR or builds/.active).",
-            )],
+            "Inspect a character workspace (defaults to POE2LAB_CHAR or builds/.active).",
+            [p_str1("slug", "Optional character slug.")],
             &[],
         ),
         tool_def(
@@ -1222,37 +973,49 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def(
             "snapshot_diff",
-            "Evaluate two character specs/snapshots (defaulting to live vs planned) via the persistent PoB2 worker and return exact DPS, EHP, Max Hit, Spirit, Mana, passive node (resolved via PassiveGraph), gem, and item slot diffs.",
+            "Evaluate and diff two character specs/snapshots via the persistent PoB2 worker.",
             [
                 p_char(),
-                p_str(
-                    "from",
-                    "Baseline endpoint (`live`, `planned`, snapshot ID, or build path; defaults to `live`).",
-                ),
-                p_str(
-                    "to",
-                    "Target endpoint (`planned`, `live`, snapshot ID, or build path; defaults to `planned`).",
-                ),
-                p_milestone(
-                    "Optional milestone override applied to both builds (act1..act6, early-maps, endgame).",
-                ),
-                p_timeout(),
+                p_str("from", "Baseline endpoint (default: live)."),
+                p_str("to", "Target endpoint (default: planned)."),
+                p_ms(),
+                p_to(),
             ],
             &[],
         ),
     ]
 }
 
+fn validate_solver_common(
+    profile: Option<&str>,
+    jewel: Option<&str>,
+    noise: f64,
+    timeout: Option<u64>,
+) -> DispatchRes<()> {
+    validate_enum_opt(profile, "profile", PROFILES)?;
+    validate_enum_opt(jewel, "benchmark_jewel", JEWELS)?;
+    validate_exploration_noise(noise)?;
+    validate_positive_opt(timeout, "request_timeout_secs")
+}
+
+fn ascendancy_mode(enumerate: bool) -> AscendancyMode {
+    if enumerate {
+        AscendancyMode::Enumerate
+    } else {
+        AscendancyMode::FromSpec
+    }
+}
+
 pub fn dispatch_tool(
     ctx: &mut ToolExecutionContext<'_>,
     name: &str,
     raw_arguments: Option<JsonValue>,
-) -> std::result::Result<CallToolResult, ToolDispatchError> {
+) -> DispatchRes<CallToolResult> {
     let args_value = match raw_arguments {
         None | Some(JsonValue::Null) => json!({}),
         Some(val @ JsonValue::Object(_)) => val,
         Some(other) => {
-            return Err(ToolDispatchError::InvalidArguments(format!(
+            return Err(invalid_arg(format!(
                 "tool 'arguments' must be a JSON object, got {other}"
             )));
         }
@@ -1260,404 +1023,358 @@ pub fn dispatch_tool(
 
     match name {
         "doctor" => {
-            let args: DoctorToolArgs = parse_tool_args(name, args_value)?;
-            validate_positive_u64(args.boot_timeout_secs, "boot_timeout_secs")?;
-            let report = run_doctor(ctx.paths, Duration::from_secs(args.boot_timeout_secs))
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            let a: DoctorToolArgs = parse_tool_args(name, args_value)?;
+            validate_positive(a.boot_timeout_secs, "boot_timeout_secs")?;
+            exec_json(run_doctor(
+                ctx.paths,
+                Duration::from_secs(a.boot_timeout_secs),
+            ))
         }
         "query" => {
-            let args: QueryToolArgs = parse_tool_args(name, args_value)?;
-            if args.text.trim().is_empty() {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'text' must not be empty".to_string(),
-                ));
-            }
-            if args.limit == 0 {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'limit' must be >= 1".to_string(),
-                ));
-            }
-            let db = ctx
-                .ensure_db(args.db.as_deref())
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            let response = db
-                .query(
-                    &args.text,
+            let a: QueryToolArgs = parse_tool_args(name, args_value)?;
+            validate_non_empty(&a.text, "text")?;
+            validate_positive(a.limit as u64, "limit")?;
+            exec_json(ctx.ensure_db(a.db.as_deref()).and_then(|db| {
+                db.query(
+                    &a.text,
                     &QueryOptions {
-                        kind: args.kind,
-                        scope: args.scope,
-                        limit: args.limit,
+                        kind: a.kind,
+                        scope: a.scope,
+                        limit: a.limit,
                     },
                 )
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&response)
+            }))
         }
         "node" => {
-            let args: NodeToolArgs = parse_tool_args(name, args_value)?;
-            if args.id_or_name.trim().is_empty() {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'id_or_name' must not be empty".to_string(),
-                ));
-            }
-            let db = ctx
-                .ensure_db(args.db.as_deref())
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            let inspection = db
-                .inspect_node(&args.id_or_name, args.class.as_deref())
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&inspection)
+            let a: NodeToolArgs = parse_tool_args(name, args_value)?;
+            validate_non_empty(&a.id_or_name, "id_or_name")?;
+            exec_json(
+                ctx.ensure_db(a.db.as_deref())
+                    .and_then(|db| db.inspect_node(&a.id_or_name, a.class.as_deref())),
+            )
         }
         "eval" => {
-            let args: EvalToolArgs = parse_tool_args(name, args_value)?;
-            validate_weapon_set_opt(args.weapon_set)?;
-            validate_positive_usize_opt(args.main_socket_group, "main_socket_group")?;
-            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_build_target(
+            let a: EvalToolArgs = parse_tool_args(name, args_value)?;
+            validate_weapon_set_opt(a.weapon_set)?;
+            validate_positive_opt(a.main_socket_group.map(|v| v as u64), "main_socket_group")?;
+            validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
+            let target = resolve_mcp_target(
                 ctx.paths,
-                args.input.as_deref(),
-                args.char_slug.as_deref(),
+                a.input.as_deref(),
+                a.char_slug.as_deref(),
                 "input",
+                false,
             )?;
             let opts = EvalOptions {
-                milestone: args.milestone.or(target.default_milestone),
-                weapon_set: args.weapon_set,
-                main_socket_group: args.main_socket_group,
+                milestone: a.milestone.or(target.default_milestone),
+                weapon_set: a.weapon_set,
+                main_socket_group: a.main_socket_group,
             };
-            ctx.ensure_upstream()
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            ctx.ensure_supervisor()
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            let loaded =
-                load_buildspec_input(&target.input, opts.milestone.as_deref(), Some(ctx.paths))
-                    .map_err(ToolDispatchError::ExecutionFailed)?;
-            let report = ctx
-                .run_with_timeout(args.request_timeout_secs, |_paths, cache| {
+            exec_json((|| {
+                ctx.ensure_upstream()?;
+                ctx.ensure_supervisor()?;
+                let loaded = load_buildspec_input(
+                    &target.input,
+                    opts.milestone.as_deref(),
+                    Some(ctx.paths),
+                )?;
+                ctx.run_with_timeout(a.request_timeout_secs, |_paths, cache| {
                     let sup = cache.supervisor.as_mut().expect("supervisor ensured");
                     let upstream = &cache.upstream.as_ref().expect("upstream ensured").value;
                     evaluate_loaded_with_supervisor(sup, &loaded, upstream, &opts)
                 })
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            })())
         }
         "check_tree" => {
-            let args: CheckTreeToolArgs = parse_tool_args(name, args_value)?;
-            let target = resolve_mcp_build_target(
+            let a: CheckTreeToolArgs = parse_tool_args(name, args_value)?;
+            let target = resolve_mcp_target(
                 ctx.paths,
-                args.spec.as_deref(),
-                args.char_slug.as_deref(),
+                a.spec.as_deref(),
+                a.char_slug.as_deref(),
                 "spec",
+                false,
             )?;
-            let report = execute_check_tree(ctx, target, args)
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            exec_json((|| {
+                let paths = ctx.paths;
+                let graph = ctx.ensure_graph()?;
+                let ms = a.milestone.or(target.default_milestone);
+                check_tree(paths, graph, &target.input, ms.as_deref(), a.strict_ws_pool)
+            })())
         }
         "audit" => {
-            let args: AuditToolArgs = parse_tool_args(name, args_value)?;
-            validate_profile_opt(args.profile.as_deref())?;
-            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_build_target(
+            let a: AuditToolArgs = parse_tool_args(name, args_value)?;
+            validate_enum_opt(a.profile.as_deref(), "profile", PROFILES)?;
+            validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
+            let target = resolve_mcp_target(
                 ctx.paths,
-                args.spec.as_deref(),
-                args.char_slug.as_deref(),
+                a.spec.as_deref(),
+                a.char_slug.as_deref(),
                 "spec",
+                false,
             )?;
-            let report =
-                execute_audit(ctx, target, args).map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            exec_json(execute_audit(ctx, target, a))
         }
         "export" => {
-            let args: ExportToolArgs = parse_tool_args(name, args_value)?;
-            let target = resolve_mcp_build_target(
+            let a: ExportToolArgs = parse_tool_args(name, args_value)?;
+            let target = resolve_mcp_target(
                 ctx.paths,
-                args.spec.as_deref(),
-                args.char_slug.as_deref(),
+                a.spec.as_deref(),
+                a.char_slug.as_deref(),
                 "spec",
+                false,
             )?;
-            let default_out = match target.slug.as_deref() {
-                Some(slug) => Some(
-                    character_dir(ctx.paths, slug)
-                        .map_err(ToolDispatchError::ExecutionFailed)?
-                        .join("export"),
-                ),
-                None => None,
-            };
-            let milestones = args.milestones.and_then(|v| (!v.is_empty()).then_some(v));
-            let opts = ExportOptions {
-                out_dir: args.out.or(default_out),
-                milestones,
-                staging_mode: if args.unified_level_interval {
-                    StagingMode::UnifiedLevelInterval
-                } else {
-                    StagingMode::PerMilestone
-                },
-                install: args.install,
-                create: args.create,
-                install_dir: args.install_dir,
-                link: args.link,
-                strict_ws_pool: args.strict_ws_pool,
-                live_notes: None,
-            };
-            ctx.ensure_export_resources()
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            let resources = ctx.cache.export_resources();
-            let report =
+            exec_json((|| {
+                let default_out = target
+                    .slug
+                    .as_deref()
+                    .map(|slug| {
+                        Ok::<_, anyhow::Error>(character_dir(ctx.paths, slug)?.join("export"))
+                    })
+                    .transpose()?;
+                let opts = ExportOptions {
+                    out_dir: a.out.or(default_out),
+                    milestones: a.milestones.filter(|v| !v.is_empty()),
+                    staging_mode: if a.unified_level_interval {
+                        StagingMode::UnifiedLevelInterval
+                    } else {
+                        StagingMode::PerMilestone
+                    },
+                    install: a.install,
+                    create: a.create,
+                    install_dir: a.install_dir,
+                    link: a.link,
+                    strict_ws_pool: a.strict_ws_pool,
+                    live_notes: None,
+                };
+                ctx.ensure_export_resources()?;
+                let resources = ctx.cache.export_resources();
                 run_export_with_resources(ctx.paths, &target.input, &opts, false, &resources)
-                    .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            })())
         }
         "item_eval" => {
-            let args: ItemEvalToolArgs = parse_tool_args(name, args_value)?;
-            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_live_build_target(
+            let a: ItemEvalToolArgs = parse_tool_args(name, args_value)?;
+            validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
+            let sources = usize::from(a.item.is_some())
+                + usize::from(a.item_text.is_some())
+                + usize::from(a.clipboard);
+            if sources != 1 {
+                return Err(invalid_arg(
+                    "item_eval requires exactly one of 'item' (file path), 'item_text' (raw text), or 'clipboard: true'",
+                ));
+            }
+            if a.item.as_deref() == Some(Path::new("-")) {
+                return Err(invalid_arg(
+                    "'item' cannot be '-' under MCP stdio transport; pass raw item text via 'item_text' instead",
+                ));
+            }
+            let target = resolve_mcp_target(
                 ctx.paths,
-                args.build.as_deref(),
-                args.char_slug.as_deref(),
+                a.build.as_deref(),
+                a.char_slug.as_deref(),
                 "build",
+                true,
             )?;
-            let report = execute_item_eval(ctx, target, args)?;
-            serialize_tool_report(&report)
+            exec_json(execute_item_eval(ctx, target, a))
         }
         "death_log" => {
-            let args: DeathLogToolArgs = parse_tool_args(name, args_value)?;
-            if args.source.trim().is_empty() {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'source' must not be empty".to_string(),
-                ));
-            }
-            validate_profile_opt(args.profile.as_deref())?;
-            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let damage_type = DeathDamageType::from_str(&args.damage_type)
-                .map_err(|e| ToolDispatchError::InvalidArguments(e.to_string()))?;
-            let kind = DeathDamageKind::from_str(&args.kind)
-                .map_err(|e| ToolDispatchError::InvalidArguments(e.to_string()))?;
-            let target = resolve_mcp_live_build_target(
+            let a: DeathLogToolArgs = parse_tool_args(name, args_value)?;
+            validate_non_empty(&a.source, "source")?;
+            validate_enum_opt(a.profile.as_deref(), "profile", PROFILES)?;
+            validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
+            let damage_type = DeathDamageType::from_str(&a.damage_type)
+                .map_err(|e| invalid_arg(e.to_string()))?;
+            let kind =
+                DeathDamageKind::from_str(&a.kind).map_err(|e| invalid_arg(e.to_string()))?;
+            let target = resolve_mcp_target(
                 ctx.paths,
-                args.build.as_deref(),
-                args.char_slug.as_deref(),
+                a.build.as_deref(),
+                a.char_slug.as_deref(),
                 "build",
+                true,
             )?;
-            let report = execute_death_log(ctx, target, args, damage_type, kind)
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            let opts = DeathLogOptions {
+                build_input: target.input,
+                damage_type,
+                kind,
+                source: a.source,
+                area_mods: a.area_mods,
+                notes: a.notes,
+                profile: a.profile.or(target.default_profile),
+                milestone: a.milestone.or(target.default_milestone),
+                slug: a.slug.or(target.slug),
+                audit_file: a.audit_file,
+                log_file: a.log_file,
+                no_eval: a.no_eval,
+            };
+            exec_json(ctx.execute_death_log_cached(a.request_timeout_secs, &opts))
         }
         "solve_tree" => {
-            let args: SolveTreeToolArgs = parse_tool_args(name, args_value)?;
-            validate_profile_opt(args.profile.as_deref())?;
-            validate_benchmark_jewel_opt(args.benchmark_jewel.as_deref())?;
-            validate_exploration_noise(args.exploration_noise)?;
-            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_build_target(
-                ctx.paths,
-                args.spec.as_deref(),
-                args.char_slug.as_deref(),
-                "spec",
+            let a: SolveTreeToolArgs = parse_tool_args(name, args_value)?;
+            validate_solver_common(
+                a.profile.as_deref(),
+                a.benchmark_jewel.as_deref(),
+                a.exploration_noise,
+                a.request_timeout_secs,
             )?;
-            let report = execute_solve_tree(ctx, target, args)
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            let target = resolve_mcp_target(
+                ctx.paths,
+                a.spec.as_deref(),
+                a.char_slug.as_deref(),
+                "spec",
+                false,
+            )?;
+            exec_json(execute_solve_tree(ctx, target, a))
         }
         "optimize" => {
-            let args: OptimizeToolArgs = parse_tool_args(name, args_value)?;
-            validate_profile_opt(args.profile.as_deref())?;
-            validate_benchmark_jewel_opt(args.benchmark_jewel.as_deref())?;
-            validate_exploration_noise(args.exploration_noise)?;
-            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_build_target(
-                ctx.paths,
-                args.spec.as_deref(),
-                args.char_slug.as_deref(),
-                "spec",
+            let a: OptimizeToolArgs = parse_tool_args(name, args_value)?;
+            validate_solver_common(
+                a.profile.as_deref(),
+                a.benchmark_jewel.as_deref(),
+                a.exploration_noise,
+                a.request_timeout_secs,
             )?;
-            let report =
-                execute_optimize(ctx, target, args).map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            let target = resolve_mcp_target(
+                ctx.paths,
+                a.spec.as_deref(),
+                a.char_slug.as_deref(),
+                "spec",
+                false,
+            )?;
+            exec_json(execute_optimize(ctx, target, a))
         }
         "supports" => {
-            let args: SupportsToolArgs = parse_tool_args(name, args_value)?;
-            if args.group == 0 {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'group' must be >= 1 (1-based socket group index)".to_string(),
+            let a: SupportsToolArgs = parse_tool_args(name, args_value)?;
+            if a.group == 0 {
+                return Err(invalid_arg(
+                    "'group' must be >= 1 (1-based socket group index)",
                 ));
             }
-            validate_positive_usize_opt(args.replace_gem, "replace_gem")?;
-            validate_weapon_set_opt(args.weapon_set)?;
-            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_build_target(
+            validate_positive_opt(a.replace_gem.map(|v| v as u64), "replace_gem")?;
+            validate_weapon_set_opt(a.weapon_set)?;
+            validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
+            let target = resolve_mcp_target(
                 ctx.paths,
-                args.spec.as_deref(),
-                args.char_slug.as_deref(),
+                a.spec.as_deref(),
+                a.char_slug.as_deref(),
                 "spec",
+                false,
             )?;
-            let report =
-                execute_supports(ctx, target, args).map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            exec_json(execute_supports(ctx, target, a))
         }
         "sensitivity" => {
-            let args: SensitivityToolArgs = parse_tool_args(name, args_value)?;
-            validate_weapon_set_opt(args.weapon_set)?;
-            validate_positive_usize_opt(args.group, "group")?;
-            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_build_target(
+            let a: SensitivityToolArgs = parse_tool_args(name, args_value)?;
+            validate_weapon_set_opt(a.weapon_set)?;
+            validate_positive_opt(a.group.map(|v| v as u64), "group")?;
+            validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
+            let target = resolve_mcp_target(
                 ctx.paths,
-                args.spec.as_deref(),
-                args.char_slug.as_deref(),
+                a.spec.as_deref(),
+                a.char_slug.as_deref(),
                 "spec",
+                false,
             )?;
-            let report = execute_sensitivity(ctx, target, args)
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            exec_json(execute_sensitivity(ctx, target, a))
         }
         "synergy" => {
-            let args: SynergyToolArgs = parse_tool_args(name, args_value)?;
-            if args.limit == 0 {
-                return Err(ToolDispatchError::InvalidArguments(
-                    "'limit' must be >= 1".to_string(),
-                ));
-            }
-            let db = ctx
-                .ensure_db(args.db.as_deref())
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            let report = query_synergies(
-                db,
-                &SynergyOptions {
-                    mechanic: args.mechanic,
-                    include_unverified: args.include_unverified,
-                    limit: args.limit,
-                },
-            )
-            .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            let a: SynergyToolArgs = parse_tool_args(name, args_value)?;
+            validate_positive(a.limit as u64, "limit")?;
+            exec_json(ctx.ensure_db(a.db.as_deref()).and_then(|db| {
+                query_synergies(
+                    db,
+                    &SynergyOptions {
+                        mechanic: a.mechanic,
+                        include_unverified: a.include_unverified,
+                        limit: a.limit,
+                    },
+                )
+            }))
         }
         "radar" => {
-            let args: RadarToolArgs = parse_tool_args(name, args_value)?;
-            validate_positive_u64(args.timeout_secs, "timeout_secs")?;
-            let report = execute_radar(ctx, args).map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            let a: RadarToolArgs = parse_tool_args(name, args_value)?;
+            validate_positive(a.timeout_secs, "timeout_secs")?;
+            exec_json(run_radar(
+                ctx.paths,
+                &RadarOptions {
+                    league: a.league,
+                    skill: a.skill,
+                    unique: a.unique,
+                    offline: a.offline,
+                    base_url: a.base_url,
+                    timeout_secs: a.timeout_secs,
+                    cache_dir: None,
+                    no_cache: a.no_cache,
+                    snapshot: a.snapshot,
+                    db_path: a.db,
+                },
+            ))
         }
         "character_list" => {
-            let args: CharacterListToolArgs = parse_tool_args(name, args_value)?;
-            let report = list_characters_report(ctx.paths, args.include_archived)
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            let a: CharacterListToolArgs = parse_tool_args(name, args_value)?;
+            exec_json(list_characters_report(ctx.paths, a.include_archived))
         }
         "character_show" => {
-            let args: CharacterShowToolArgs = parse_tool_args(name, args_value)?;
-            if let Some(slug) = args.slug.as_deref()
-                && let Err(err) = validate_character_slug(slug.trim())
-            {
-                return Err(ToolDispatchError::InvalidArguments(err.to_string()));
-            }
-            let report = show_character(ctx.paths, args.slug.as_deref())
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            let a: CharacterShowToolArgs = parse_tool_args(name, args_value)?;
+            validate_slug_opt(a.slug.as_deref())?;
+            exec_json(show_character(ctx.paths, a.slug.as_deref()))
         }
         "character_use" => {
-            let args: CharacterUseToolArgs = parse_tool_args(name, args_value)?;
-            if let Err(err) = validate_character_slug(args.slug.trim()) {
-                return Err(ToolDispatchError::InvalidArguments(err.to_string()));
-            }
-            let profile = set_active_character(ctx.paths, args.slug.trim())
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&CharacterUseReport {
-                active_slug: profile.slug.clone(),
-                character: profile,
-            })
+            let a: CharacterUseToolArgs = parse_tool_args(name, args_value)?;
+            validate_slug(&a.slug)?;
+            exec_json(
+                set_active_character(ctx.paths, a.slug.trim()).map(|profile| CharacterUseReport {
+                    active_slug: profile.slug.clone(),
+                    character: profile,
+                }),
+            )
         }
         "snapshot_diff" => {
-            let args: SnapshotDiffToolArgs = parse_tool_args(name, args_value)?;
-            validate_positive_u64_opt(args.request_timeout_secs, "request_timeout_secs")?;
-            if let Some(ch) = args.char_slug.as_deref()
-                && let Err(err) = validate_character_slug(ch.trim())
-            {
-                return Err(ToolDispatchError::InvalidArguments(err.to_string()));
-            }
+            let a: SnapshotDiffToolArgs = parse_tool_args(name, args_value)?;
+            validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
+            validate_slug_opt(a.char_slug.as_deref())?;
             let opts = SnapshotDiffOptions {
-                char_slug: args.char_slug,
-                from: args.from,
-                to: args.to,
-                milestone: args.milestone,
+                char_slug: a.char_slug,
+                from: a.from,
+                to: a.to,
+                milestone: a.milestone,
             };
-            ctx.ensure_supervisor_and_graph()
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            let report = ctx
-                .run_with_timeout(args.request_timeout_secs, |paths, cache| {
+            exec_json((|| {
+                ctx.ensure_supervisor_and_graph()?;
+                ctx.run_with_timeout(a.request_timeout_secs, |paths, cache| {
                     let sup = cache.supervisor.as_mut().expect("supervisor ensured");
                     let graph = cache.graph.as_deref().expect("graph ensured");
                     diff_snapshots_with_supervisor(paths, sup, graph, &opts)
                 })
-                .map_err(ToolDispatchError::ExecutionFailed)?;
-            serialize_tool_report(&report)
+            })())
         }
         unknown => Err(ToolDispatchError::UnknownTool(unknown.to_string())),
     }
 }
 
-fn execute_check_tree(
-    ctx: &mut ToolExecutionContext<'_>,
-    target: ResolvedSpecTarget,
-    args: CheckTreeToolArgs,
-) -> Result<CheckTreeCliReport> {
-    let paths = ctx.paths;
-    let graph = ctx.ensure_graph()?;
-    let milestone = args.milestone.or(target.default_milestone);
-    check_tree(
-        paths,
-        graph,
-        &target.input,
-        milestone.as_deref(),
-        args.strict_ws_pool,
-    )
-}
-
 fn execute_audit(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
-    args: AuditToolArgs,
+    a: AuditToolArgs,
 ) -> Result<AuditReport> {
-    let effective_milestone = args.milestone.or(target.default_milestone);
-    let effective_profile = args.profile.or(target.default_profile);
-    let mut loaded = load_buildspec_input(
-        &target.input,
-        effective_milestone.as_deref(),
-        Some(ctx.paths),
-    )?;
-
+    let ms = a.milestone.or(target.default_milestone);
+    let mut loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
     let milestones = ctx.ensure_milestones()?;
     apply_requested_milestone_if_needed(
         &mut loaded.spec,
         loaded.format,
         Some(Path::new(&loaded.source)),
         milestones,
-        effective_milestone.as_deref(),
+        ms.as_deref(),
     )?;
-
     let opts = AuditOptions {
-        profile: effective_profile,
-        milestone: effective_milestone,
-        strict_ws_pool: args.strict_ws_pool,
+        profile: a.profile.or(target.default_profile),
+        milestone: ms,
+        strict_ws_pool: a.strict_ws_pool,
         skip_starter_gear: false,
     };
-
-    ctx.ensure_audit_resources()?;
-    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
-        let r = cache.audit_resources();
-        let audit_ctx = AuditContext {
-            upstream: r.upstream,
-            export_index: r.export_index,
-            skip_milestone_db_verify: false,
-        };
+    ctx.with_audit_resources(a.request_timeout_secs, |sup, res, audit_ctx| {
         audit_spec_with_eval_and_context(
-            r.sup,
-            AuditResources {
-                paths,
-                graph: r.graph,
-                db: r.db,
-                keys: r.keys,
-                milestones: r.milestones,
-                guardrails: r.guardrails,
-                starter_profiles: r.starter_profiles,
-            },
+            sup,
+            res,
             loaded.source,
             loaded.format,
             &loaded.spec,
@@ -1671,278 +1388,151 @@ fn execute_audit(
 fn execute_item_eval(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
-    args: ItemEvalToolArgs,
-) -> std::result::Result<crate::copilot::ItemEvalReport, ToolDispatchError> {
-    let source_count = usize::from(args.item.is_some())
-        + usize::from(args.item_text.is_some())
-        + usize::from(args.clipboard);
-    if source_count != 1 {
-        return Err(ToolDispatchError::InvalidArguments(
-            "item_eval requires exactly one of 'item' (file path), 'item_text' (raw text), or 'clipboard: true'"
-                .to_string(),
-        ));
-    }
-
-    let (raw_item, item_source) = if args.clipboard {
-        read_item_from_clipboard().map_err(ToolDispatchError::ExecutionFailed)?
-    } else if let Some(path) = args.item.as_deref() {
-        if path == Path::new("-") {
-            return Err(ToolDispatchError::InvalidArguments(
-                "'item' cannot be '-' under MCP stdio transport; pass raw item text via 'item_text' instead"
-                    .to_string(),
-            ));
-        }
-        read_item_from_file(path).map_err(ToolDispatchError::ExecutionFailed)?
+    a: ItemEvalToolArgs,
+) -> Result<crate::copilot::ItemEvalReport> {
+    let (raw_item, item_source) = if a.clipboard {
+        read_item_from_clipboard()?
+    } else if let Some(path) = a.item.as_deref() {
+        read_item_from_file(path)?
     } else {
-        let raw = args.item_text.as_deref().unwrap_or_default();
-        let normalized =
-            normalize_raw_item_text(raw).map_err(ToolDispatchError::ExecutionFailed)?;
-        (normalized, ItemInputSource::Inline)
+        (
+            normalize_raw_item_text(a.item_text.as_deref().unwrap_or_default())?,
+            ItemInputSource::Inline,
+        )
     };
-
     let opts = ItemEvalOptions {
-        slot: args.slot,
-        milestone: args.milestone.or(target.default_milestone),
+        slot: a.slot,
+        milestone: a.milestone.or(target.default_milestone),
     };
-
-    ctx.ensure_item_eval_session()
-        .map_err(ToolDispatchError::ExecutionFailed)?;
-    let mut report = ctx
-        .run_with_timeout(args.request_timeout_secs, |paths, cache| {
-            let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-            evaluate_item_with_session(
-                paths,
-                sup,
-                &mut cache.item_session,
-                &target.input,
-                &raw_item,
-                item_source,
-                &opts,
-            )
-        })
-        .map_err(ToolDispatchError::ExecutionFailed)?;
+    ctx.ensure_item_eval_session()?;
+    let mut report = ctx.run_with_timeout(a.request_timeout_secs, |paths, cache| {
+        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
+        evaluate_item_with_session(
+            paths,
+            sup,
+            &mut cache.item_session,
+            &target.input,
+            &raw_item,
+            item_source,
+            &opts,
+        )
+    })?;
     if let Some(profile) = &target.character {
         flag_level_requirement(&mut report, profile.current_level);
     }
     Ok(report)
 }
 
-fn execute_death_log(
-    ctx: &mut ToolExecutionContext<'_>,
-    target: ResolvedSpecTarget,
-    args: DeathLogToolArgs,
-    damage_type: DeathDamageType,
-    kind: DeathDamageKind,
-) -> Result<DeathLogReport> {
-    let request_timeout_secs = args.request_timeout_secs;
-    let opts = DeathLogOptions {
-        build_input: target.input,
-        damage_type,
-        kind,
-        source: args.source,
-        area_mods: args.area_mods,
-        notes: args.notes,
-        profile: args.profile.or(target.default_profile),
-        milestone: args.milestone.or(target.default_milestone),
-        slug: args.slug.or(target.slug),
-        audit_file: args.audit_file,
-        log_file: args.log_file,
-        no_eval: args.no_eval,
-    };
-
-    ctx.execute_death_log_cached(request_timeout_secs, &opts)
-}
-
-fn execute_radar(ctx: &mut ToolExecutionContext<'_>, args: RadarToolArgs) -> Result<RadarReport> {
-    run_radar(
-        ctx.paths,
-        &RadarOptions {
-            league: args.league,
-            skill: args.skill,
-            unique: args.unique,
-            offline: args.offline,
-            base_url: args.base_url,
-            timeout_secs: args.timeout_secs,
-            cache_dir: None,
-            no_cache: args.no_cache,
-            snapshot: args.snapshot,
-            db_path: args.db,
-        },
-    )
-}
-
 fn execute_solve_tree(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
-    args: SolveTreeToolArgs,
+    a: SolveTreeToolArgs,
 ) -> Result<crate::optimizer::SolveTreeReport> {
-    let effective_milestone = args.milestone.or(target.default_milestone);
-    let effective_profile = args.profile.or(target.default_profile);
-    let loaded = load_buildspec_input(
-        &target.input,
-        effective_milestone.as_deref(),
-        Some(ctx.paths),
-    )?;
-
+    let ms = a.milestone.or(target.default_milestone);
+    let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
     let opts = SolveTreeOptions {
-        profile: effective_profile,
-        milestone: effective_milestone,
-        seed: args.seed,
-        exploration_noise: args.exploration_noise,
-        extra_required: args.extra_required,
-        blocked_nodes: args.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
-        ascendancy_mode: if args.enumerate_ascendancy {
-            AscendancyMode::Enumerate
-        } else {
-            AscendancyMode::FromSpec
-        },
-        include_unverified_ascendancy: args.include_unverified_ascendancy,
-        backbone_only: args.backbone_only,
-        max_bundle_cost: args.max_bundle_cost,
-        max_candidates_per_step: args.max_candidates,
-        max_main_points: args.max_main_points,
-        allow_keystones: args.allow_keystones,
-        fill_remaining_small_nodes: args.fill_remaining_small_nodes,
-        benchmark_jewel: args.benchmark_jewel,
-        skip_attributes: args.skip_attributes,
-        run_weapon_set_split: args.weapon_set_split,
+        profile: a.profile.or(target.default_profile),
+        milestone: ms,
+        seed: a.seed,
+        exploration_noise: a.exploration_noise,
+        extra_required: a.extra_required,
+        blocked_nodes: a.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
+        ascendancy_mode: ascendancy_mode(a.enumerate_ascendancy),
+        include_unverified_ascendancy: a.include_unverified_ascendancy,
+        backbone_only: a.backbone_only,
+        max_bundle_cost: a.max_bundle_cost,
+        max_candidates_per_step: a.max_candidates,
+        max_main_points: a.max_main_points,
+        allow_keystones: a.allow_keystones,
+        fill_remaining_small_nodes: a.fill_remaining_small_nodes,
+        benchmark_jewel: a.benchmark_jewel,
+        skip_attributes: a.skip_attributes,
+        run_weapon_set_split: a.weapon_set_split,
         weapon_set_split_options: WeaponSetSplitOptions::default(),
-        strict_ws_pool: args.strict_ws_pool,
-        allow_unverified: args.allow_unverified,
-        out_spec_path: args.out,
+        strict_ws_pool: a.strict_ws_pool,
+        allow_unverified: a.allow_unverified,
+        out_spec_path: a.out,
     };
-
-    ctx.ensure_audit_resources()?;
-    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
-        let r = cache.audit_resources();
-        solve_tree_with_supervisor(
-            paths,
-            r.sup,
-            r.graph,
-            r.db,
-            r.keys,
-            r.milestones,
-            r.guardrails,
-            r.starter_profiles,
-            loaded.source,
-            loaded.format,
-            &loaded.spec,
-            &opts,
-        )
+    ctx.with_audit_resources(a.request_timeout_secs, |sup, res, _| {
+        solve_tree_with_supervisor(sup, res, loaded.source, loaded.format, &loaded.spec, &opts)
     })
 }
 
 fn execute_optimize(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
-    args: OptimizeToolArgs,
+    a: OptimizeToolArgs,
 ) -> Result<crate::optimizer::OptimizeReport> {
-    let effective_milestone = args.milestone.or(target.default_milestone);
-    let effective_profile = args.profile.or(target.default_profile);
-    let loaded = load_buildspec_input(
-        &target.input,
-        effective_milestone.as_deref(),
-        Some(ctx.paths),
-    )?;
-
-    let ws_opts = WeaponSetSplitOptions {
-        max_rounds: args.ws_max_rounds,
-        max_branch_size: args.ws_max_branch_size,
-        strict_ws_pool: args.strict_ws_pool,
-        ..Default::default()
-    };
-    let anoint_opts = AnointOptions {
-        metric: args.anoint_metric,
-        top_n: args.anoint_top,
-        include_unverified_coverage: args.include_unverified_anoints,
-        ..Default::default()
-    };
-
+    let ms = a.milestone.or(target.default_milestone);
+    let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
     let opts = OptimizeOptions {
-        profile: effective_profile,
-        milestone: effective_milestone,
-        seed: args.seed,
-        exploration_noise: args.exploration_noise,
-        extra_required: args.extra_required,
-        blocked_nodes: args.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
-        ascendancy_mode: if args.enumerate_ascendancy {
-            AscendancyMode::Enumerate
-        } else {
-            AscendancyMode::FromSpec
+        profile: a.profile.or(target.default_profile),
+        milestone: ms,
+        seed: a.seed,
+        exploration_noise: a.exploration_noise,
+        extra_required: a.extra_required,
+        blocked_nodes: a.blocked_nodes.into_iter().collect::<BTreeSet<_>>(),
+        ascendancy_mode: ascendancy_mode(a.enumerate_ascendancy),
+        include_unverified_ascendancy: a.include_unverified_ascendancy,
+        max_bundle_cost: a.max_bundle_cost,
+        max_candidates_per_step: a.max_candidates,
+        max_main_points: a.max_main_points,
+        allow_keystones: a.allow_keystones,
+        fill_remaining_small_nodes: a.fill_remaining_small_nodes,
+        benchmark_jewel: a.benchmark_jewel,
+        skip_weapon_set_split: a.skip_weapon_set_split,
+        weapon_set_split_options: WeaponSetSplitOptions {
+            max_rounds: a.ws_max_rounds,
+            max_branch_size: a.ws_max_branch_size,
+            strict_ws_pool: a.strict_ws_pool,
+            ..Default::default()
         },
-        include_unverified_ascendancy: args.include_unverified_ascendancy,
-        max_bundle_cost: args.max_bundle_cost,
-        max_candidates_per_step: args.max_candidates,
-        max_main_points: args.max_main_points,
-        allow_keystones: args.allow_keystones,
-        fill_remaining_small_nodes: args.fill_remaining_small_nodes,
-        benchmark_jewel: args.benchmark_jewel,
-        skip_weapon_set_split: args.skip_weapon_set_split,
-        weapon_set_split_options: ws_opts,
-        skip_anoint: args.skip_anoint,
-        anoint_options: anoint_opts,
-        apply_top_anoint: args.apply_anoint,
-        strict_ws_pool: args.strict_ws_pool,
-        allow_unverified: args.allow_unverified,
-        out_spec_path: args.out,
+        skip_anoint: a.skip_anoint,
+        anoint_options: AnointOptions {
+            metric: a.anoint_metric,
+            top_n: a.anoint_top,
+            include_unverified_coverage: a.include_unverified_anoints,
+            ..Default::default()
+        },
+        apply_top_anoint: a.apply_anoint,
+        strict_ws_pool: a.strict_ws_pool,
+        allow_unverified: a.allow_unverified,
+        out_spec_path: a.out,
     };
-
-    ctx.ensure_audit_resources()?;
-    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
-        let r = cache.audit_resources();
-        optimize_spec_with_supervisor(
-            paths,
-            r.sup,
-            r.graph,
-            r.db,
-            r.keys,
-            r.milestones,
-            r.guardrails,
-            r.starter_profiles,
-            loaded.source,
-            loaded.format,
-            &loaded.spec,
-            &opts,
-        )
+    ctx.with_audit_resources(a.request_timeout_secs, |sup, res, _| {
+        optimize_spec_with_supervisor(sup, res, loaded.source, loaded.format, &loaded.spec, &opts)
     })
 }
 
 fn execute_supports(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
-    args: SupportsToolArgs,
+    a: SupportsToolArgs,
 ) -> Result<crate::optimizer::SupportsServiceReport> {
-    let effective_milestone = args.milestone.or(target.default_milestone);
-    let loaded = load_buildspec_input(
-        &target.input,
-        effective_milestone.as_deref(),
-        Some(ctx.paths),
-    )?;
-
+    let ms = a.milestone.or(target.default_milestone);
+    let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
     let opts = SupportRankOptions {
-        milestone: effective_milestone,
-        group_index: args.group,
-        replace_gem_index: args.replace_gem,
-        stat_set: args.stat_set,
-        weapon_set: args.weapon_set,
-        metric: args.metric,
-        top_n: args.top,
-        candidate_support_ids: (!args.candidate_supports.is_empty())
-            .then_some(args.candidate_supports),
-        skip_same_family: !args.include_same_family,
-        exclude_conditional: args.exclude_conditional,
-        exclude_unverified_coverage: args.exclude_unverified,
-        level: args.level,
-        quality: args.quality,
+        milestone: ms,
+        group_index: a.group,
+        replace_gem_index: a.replace_gem,
+        stat_set: a.stat_set,
+        weapon_set: a.weapon_set,
+        metric: a.metric,
+        top_n: a.top,
+        candidate_support_ids: (!a.candidate_supports.is_empty()).then_some(a.candidate_supports),
+        skip_same_family: !a.include_same_family,
+        exclude_conditional: a.exclude_conditional,
+        exclude_unverified_coverage: a.exclude_unverified,
+        level: a.level,
+        quality: a.quality,
     };
-
     ctx.ensure_supervisor()?;
     ctx.ensure_default_db()?;
     ctx.ensure_keys()?;
     let _ = ctx.ensure_milestones()?;
-    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
+    ctx.run_with_timeout(a.request_timeout_secs, |paths, cache| {
         let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-        let db = &cache.default_db.as_ref().expect("default db ensured").db;
+        let db = &cache.default_db.as_ref().expect("default db ensured").value;
         let keys = &cache.keys.as_ref().expect("keys ensured").value;
         let milestones = &cache.milestones.as_ref().expect("milestones ensured").value;
         supports_with_supervisor(
@@ -1951,9 +1541,11 @@ fn execute_supports(
             db,
             keys,
             milestones,
-            loaded.source,
-            loaded.format,
-            &loaded.spec,
+            ServiceInput {
+                source: loaded.source,
+                input_format: loaded.format,
+                spec: &loaded.spec,
+            },
             &opts,
         )
     })
@@ -1962,28 +1554,22 @@ fn execute_supports(
 fn execute_sensitivity(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
-    args: SensitivityToolArgs,
+    a: SensitivityToolArgs,
 ) -> Result<crate::optimizer::SensitivityServiceReport> {
-    let effective_milestone = args.milestone.or(target.default_milestone);
-    let loaded = load_buildspec_input(
-        &target.input,
-        effective_milestone.as_deref(),
-        Some(ctx.paths),
-    )?;
-
+    let ms = a.milestone.or(target.default_milestone);
+    let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
     let opts = SensitivityOptions {
-        milestone: effective_milestone,
-        weapon_set: args.weapon_set,
-        main_socket_group: args.group,
-        use_full_dps: args.use_full_dps,
-        sort_by: args.sort,
+        milestone: ms,
+        weapon_set: a.weapon_set,
+        main_socket_group: a.group,
+        use_full_dps: a.use_full_dps,
+        sort_by: a.sort,
         probes: None,
     };
-
     ctx.ensure_supervisor()?;
     ctx.ensure_keys()?;
     let _ = ctx.ensure_milestones()?;
-    ctx.run_with_timeout(args.request_timeout_secs, |paths, cache| {
+    ctx.run_with_timeout(a.request_timeout_secs, |paths, cache| {
         let sup = cache.supervisor.as_mut().expect("supervisor ensured");
         let keys = &cache.keys.as_ref().expect("keys ensured").value;
         let milestones = &cache.milestones.as_ref().expect("milestones ensured").value;
@@ -1992,9 +1578,11 @@ fn execute_sensitivity(
             sup,
             keys,
             milestones,
-            loaded.source,
-            loaded.format,
-            &loaded.spec,
+            ServiceInput {
+                source: loaded.source,
+                input_format: loaded.format,
+                spec: &loaded.spec,
+            },
             &opts,
         )
     })
@@ -2076,11 +1664,11 @@ mod tests {
             crate::character::write_live_spec_atomic(&temp_paths, &profile.slug, &live_spec)
                 .expect("write live");
 
-        let planned = resolve_mcp_build_target(&temp_paths, None, Some(&profile.slug), "spec")
+        let planned = resolve_mcp_target(&temp_paths, None, Some(&profile.slug), "spec", false)
             .expect("planned target");
         assert!(planned.input.ends_with("spec.toml"));
 
-        let live = resolve_mcp_live_build_target(&temp_paths, None, Some(&profile.slug), "build")
+        let live = resolve_mcp_target(&temp_paths, None, Some(&profile.slug), "build", true)
             .expect("live target");
         assert_eq!(PathBuf::from(&live.input), live_path);
     }

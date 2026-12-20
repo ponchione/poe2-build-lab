@@ -5,7 +5,8 @@ use serde_json::Value as JsonValue;
 
 use crate::db::IndexDb;
 
-use super::clipboard_filter::{extract_item_header_lines, starts_with_ascii_ci};
+use super::clipboard_filter::starts_with_ascii_ci;
+use super::item_text::extract_base_type;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedSocketable {
@@ -58,18 +59,14 @@ pub(super) struct BaseAugmentInfo {
 }
 
 #[derive(Deserialize)]
+#[serde(default)]
 struct DbRuneSlotJson {
-    #[serde(default)]
     lines: Vec<String>,
-    #[serde(default)]
     bonded: Vec<String>,
-    #[serde(default)]
     local_mod: bool,
-    #[serde(default)]
     level_req: Option<u32>,
-    #[serde(default)]
     limit: Option<u32>,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type")]
     mod_type: Option<String>,
     #[serde(default = "default_true")]
     can_socket_in_unique_items: bool,
@@ -77,25 +74,36 @@ struct DbRuneSlotJson {
     can_socket_in_corrupted_sanctified: bool,
 }
 
-#[derive(Deserialize)]
+impl Default for DbRuneSlotJson {
+    fn default() -> Self {
+        Self {
+            lines: Vec::new(),
+            bonded: Vec::new(),
+            local_mod: false,
+            level_req: None,
+            limit: None,
+            mod_type: None,
+            can_socket_in_unique_items: true,
+            can_socket_in_corrupted_sanctified: true,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct DbRuneJson {
-    #[serde(default)]
     mod_type: Option<String>,
-    #[serde(default)]
     slots: BTreeMap<String, DbRuneSlotJson>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct DbBaseJson {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type")]
     item_type: String,
-    #[serde(default)]
     sub_type: Option<String>,
-    #[serde(default)]
     tags: Vec<String>,
-    #[serde(default)]
     weapon: Option<JsonValue>,
-    #[serde(default)]
     armour: Option<JsonValue>,
 }
 
@@ -162,12 +170,8 @@ pub fn lookup_rune_in_db(db: &IndexDb, name: &str) -> Option<DbRuneRecord> {
 /// Resolve an equipped item's base in `data/poe2.db` (`kind = 'base'`) and derive its
 /// PoB2 `ItemClass:GetSocketedAugmentTypes()` broad and specific slot categories.
 pub(super) fn resolve_item_augment_info(db: &IndexDb, item_raw: &str) -> Option<BaseAugmentInfo> {
-    let (_rarity, header_lines) = extract_item_header_lines(item_raw);
-    let candidate_base = if header_lines.len() >= 2 {
-        header_lines[1].trim()
-    } else {
-        header_lines.first().map(String::as_str)?.trim()
-    };
+    let candidate_base = extract_base_type(item_raw)?;
+    let candidate_base = candidate_base.trim();
     if candidate_base.is_empty() {
         return None;
     }

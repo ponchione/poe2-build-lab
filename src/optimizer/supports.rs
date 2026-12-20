@@ -26,7 +26,7 @@ pub use super::supports_meta::is_conditional_support_text;
 pub use crate::db::does_type_expression_match;
 
 /// Primary DPS metric used to rank candidate support gems (§6.10).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum SupportRankMetric {
     /// Rank by `CombinedDPS` of the targeted socket group (default).

@@ -85,11 +85,6 @@ pub fn default_loot_evals_path(paths: &WorkspacePaths, slug: &str) -> Result<Pat
     Ok(character_dir(paths, &clean)?.join("loot_evals.jsonl"))
 }
 
-/// Append a [`LootEvalRecord`] to an explicit JSONL path, creating parent directories if needed.
-pub fn append_loot_eval_to_path(log_path: &Path, record: &LootEvalRecord) -> Result<()> {
-    append_jsonl_record(log_path, record, "LootEvalRecord")
-}
-
 /// Append a [`LootEvalRecord`] to `builds/<slug>/loot_evals.jsonl` and return the path.
 pub fn append_loot_eval(
     paths: &WorkspacePaths,
@@ -97,19 +92,13 @@ pub fn append_loot_eval(
     record: &LootEvalRecord,
 ) -> Result<PathBuf> {
     let log_path = default_loot_evals_path(paths, slug)?;
-    append_loot_eval_to_path(&log_path, record)?;
+    append_jsonl_record(&log_path, record, "LootEvalRecord")?;
     Ok(log_path)
-}
-
-/// Read all [`LootEvalRecord`] entries from an explicit JSONL path.
-pub fn read_loot_evals_from_path(log_path: &Path) -> Result<Vec<LootEvalRecord>> {
-    read_jsonl_records(log_path, "LootEvalRecord")
 }
 
 /// Load all [`LootEvalRecord`] entries from `builds/<slug>/loot_evals.jsonl`.
 pub fn load_loot_evals(paths: &WorkspacePaths, slug: &str) -> Result<Vec<LootEvalRecord>> {
-    let log_path = default_loot_evals_path(paths, slug)?;
-    read_loot_evals_from_path(&log_path)
+    read_jsonl_records(&default_loot_evals_path(paths, slug)?, "LootEvalRecord")
 }
 
 /// Construct a [`LootEvalRecord`] from an evaluated [`ItemEvalReport`] and raw item text.
@@ -357,7 +346,7 @@ where
         }
         iteration += 1;
 
-        let (event, slept_by_watcher) = poller.next_event();
+        let event = poller.next_event();
         match event {
             ClipboardPollEvent::Text { source_app, text } => {
                 match classify_clipboard_payload(source_app.as_deref(), &text) {
@@ -399,7 +388,7 @@ where
         {
             break;
         }
-        poller.sleep_if_needed(slept_by_watcher);
+        poller.sleep();
     }
 
     drop(poller);
@@ -446,7 +435,7 @@ fn evaluate_and_log_item(
 
     let record_id = format!("loot-{:04}", *eval_count + 1);
     let record = build_loot_eval_record(record_id, normalized_raw_item.to_string(), report);
-    append_loot_eval_to_path(ctx.log_path, &record)?;
+    append_jsonl_record(ctx.log_path, &record, "LootEvalRecord")?;
     *eval_count += 1;
     Ok(record)
 }

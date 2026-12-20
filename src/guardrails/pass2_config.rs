@@ -8,12 +8,13 @@ use crate::db::IndexDb;
 use crate::pob::{AppliedStateReport, ConfigValue as PobConfigValue};
 use crate::tree::PassiveGraph;
 
-use super::db_cache::GuardrailDbCache;
+use super::db_cache::{GuardrailDbCache, item_allocates_passive_name};
 use super::profiles::{GuardrailProfile, MilestoneProfile};
 use super::types::{
-    AuditFinding, EvalMetricsSummary, collect_allocated_passives, is_flask_or_charm_slot,
-    is_item_equipped_or_socketed, item_matches_target, resolve_ascendancy_id,
-    resolve_gem_or_skill_candidate_ids, strip_canonical_entity_prefix,
+    AuditFinding, EvalMetricsSummary, collect_allocated_passives, find_enabled_matching_gems,
+    is_flask_or_charm_slot, is_item_equipped_or_socketed, item_matches_target,
+    passive_matches_target, resolve_ascendancy_id, resolve_gem_or_skill_candidate_ids,
+    strip_canonical_entity_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -233,11 +234,9 @@ pub fn run_pass2_config(
             check_milestone_baseline_override(
                 key,
                 &milestone.name,
-                milestone.resistance_penalty.to_string(),
+                BaselineExpect::Int(i64::from(milestone.resistance_penalty)),
                 applied_state.non_default_config.get(key),
                 spec.config.get(key),
-                |v| pob_value_matches_i64(v, i64::from(milestone.resistance_penalty)),
-                |v| spec_value_matches_i64(v, i64::from(milestone.resistance_penalty)),
                 &mut findings,
             );
             continue;
@@ -246,11 +245,9 @@ pub fn run_pass2_config(
             check_milestone_baseline_override(
                 key,
                 &milestone.name,
-                format!("'{}'", milestone.enemy_is_boss),
+                BaselineExpect::Str(&milestone.enemy_is_boss),
                 applied_state.non_default_config.get(key),
                 spec.config.get(key),
-                |v| pob_value_matches_str(v, &milestone.enemy_is_boss),
-                |v| spec_value_matches_str(v, &milestone.enemy_is_boss),
                 &mut findings,
             );
             continue;
@@ -392,63 +389,21 @@ pub(crate) fn verify_claim_source(
 
     match kind.as_str() {
         "gem" | "support" | "skill" => {
-            let valid_ids = resolve_gem_or_skill_candidate_ids(db, target, true)?;
-            for group in &spec.skills {
-                if !group.enabled {
-                    continue;
-                }
-                for gem in &group.gems {
-                    if !gem.enabled {
-                        continue;
-                    }
-                    let id_matches = !gem.id.is_empty()
-                        && valid_ids.iter().any(|id| id.eq_ignore_ascii_case(&gem.id));
-                    let skill_id_matches = gem
-                        .skill_id
-                        .as_deref()
-                        .is_some_and(|sid| valid_ids.iter().any(|id| id.eq_ignore_ascii_case(sid)));
-                    let name_matches = gem
-                        .name_spec
-                        .as_deref()
-                        .is_some_and(|ns| ns.eq_ignore_ascii_case(target));
-                    if id_matches || skill_id_matches || name_matches {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
+            let valid_ids = resolve_gem_or_skill_candidate_ids(db, target)?;
+            Ok(!find_enabled_matching_gems(spec, &valid_ids, Some(target)).is_empty())
         }
         "passive" | "node" | "keystone" | "notable" | "ascendancy" => {
             let alloc = collect_allocated_passives(spec, Some(graph));
-
             if let Ok(nid) = target.parse::<u32>() {
                 return Ok(alloc.contains(&nid));
             }
             let cls_name = Some(spec.character.class.as_str());
             let asc_opt = resolve_ascendancy_id(graph, &spec.character.ascendancy);
-            for &nid in &alloc {
-                if let Some(node) = graph.resolve_node_ref(nid, cls_name, asc_opt)
-                    && (node.name.eq_ignore_ascii_case(target)
-                        || node.string_id.eq_ignore_ascii_case(target)
-                        || spec
-                            .tree
-                            .variants
-                            .get(&nid)
-                            .and_then(|&eff_id| node.variant_effect(eff_id))
-                            .is_some_and(|eff| eff.name.eq_ignore_ascii_case(target)))
-                {
-                    return Ok(true);
-                }
-            }
-            let alloc_phrase = format!("allocates {}", target.to_ascii_lowercase());
-            for item in &spec.items {
-                if is_item_equipped_or_socketed(spec, item)
-                    && item.raw.to_ascii_lowercase().contains(&alloc_phrase)
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            Ok(alloc.iter().any(|&nid| {
+                graph
+                    .resolve_node_ref(nid, cls_name, asc_opt)
+                    .is_some_and(|node| passive_matches_target(node, spec, nid, target))
+            }) || item_allocates_passive_name(spec, target))
         }
         "item" | "unique" | "flask" | "charm" | "jewel" => Ok(spec.items.iter().any(|item| {
             is_item_equipped_or_socketed(spec, item) && item_matches_target(item, target)
@@ -484,35 +439,67 @@ fn is_claim_for_flask_or_charm(spec: &BuildSpec, claim: &UptimeClaim) -> bool {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+enum BaselineExpect<'a> {
+    Int(i64),
+    Str(&'a str),
+}
+
+impl BaselineExpect<'_> {
+    fn display(&self) -> String {
+        match self {
+            Self::Int(n) => n.to_string(),
+            Self::Str(s) => format!("'{s}'"),
+        }
+    }
+
+    fn matches_pob(&self, val: &PobConfigValue) -> bool {
+        match self {
+            Self::Int(n) => {
+                matches!(val, PobConfigValue::Number(v) if (*v - *n as f64).abs() < 1e-6)
+            }
+            Self::Str(s) => matches!(val, PobConfigValue::String(v) if v == s),
+        }
+    }
+
+    fn matches_spec(&self, val: &SpecConfigValue) -> bool {
+        match self {
+            Self::Int(n) => {
+                matches!(val, SpecConfigValue::Int(i) if *i == *n)
+                    || matches!(val, SpecConfigValue::Float(f) if (*f - *n as f64).abs() < 1e-6)
+            }
+            Self::Str(s) => matches!(val, SpecConfigValue::String(v) if v == s),
+        }
+    }
+}
+
 fn check_milestone_baseline_override(
     key: &str,
     milestone_name: &str,
-    expected_display: String,
+    expected: BaselineExpect<'_>,
     applied: Option<&PobConfigValue>,
     spec_val: Option<&SpecConfigValue>,
-    pob_matches: impl FnOnce(&PobConfigValue) -> bool,
-    spec_matches: impl FnOnce(&SpecConfigValue) -> bool,
     findings: &mut Vec<AuditFinding>,
 ) {
     if let Some(applied) = applied
-        && !pob_matches(applied)
+        && !expected.matches_pob(applied)
     {
         findings.push(AuditFinding::error(
             2,
             "MILESTONE_BASELINE_TAMPERED",
             format!(
-                "config '{key}' applied as {applied:?}, but milestone '{milestone_name}' requires {expected_display}"
+                "config '{key}' applied as {applied:?}, but milestone '{milestone_name}' requires {}",
+                expected.display()
             ),
         ));
     } else if let Some(spec_v) = spec_val
-        && !spec_matches(spec_v)
+        && !expected.matches_spec(spec_v)
     {
         findings.push(AuditFinding::error(
             2,
             "MILESTONE_BASELINE_TAMPERED",
             format!(
-                "spec.config overrides '{key}' to {spec_v:?}, but milestone '{milestone_name}' requires {expected_display}"
+                "spec.config overrides '{key}' to {spec_v:?}, but milestone '{milestone_name}' requires {}",
+                expected.display()
             ),
         ));
     }
@@ -629,7 +616,6 @@ fn is_conditional_stat_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
         "if you",
-        "if you've",
         "while ",
         "when you",
         "recently",
@@ -642,31 +628,10 @@ fn is_conditional_stat_line(line: &str) -> bool {
         "on hit",
         "on kill",
         "on critical",
-        "while stationary",
-        "while moving",
-        "while surrounded",
         "in your presence",
         "after spending",
-        "if your hits",
     ];
     PATTERNS.iter().any(|pat| lower.contains(pat))
-}
-
-fn pob_value_matches_i64(val: &PobConfigValue, expected: i64) -> bool {
-    matches!(val, PobConfigValue::Number(n) if (*n - expected as f64).abs() < 1e-6)
-}
-
-fn spec_value_matches_i64(val: &SpecConfigValue, expected: i64) -> bool {
-    matches!(val, SpecConfigValue::Int(i) if *i == expected)
-        || matches!(val, SpecConfigValue::Float(f) if (*f - expected as f64).abs() < 1e-6)
-}
-
-fn pob_value_matches_str(val: &PobConfigValue, expected: &str) -> bool {
-    matches!(val, PobConfigValue::String(s) if s == expected)
-}
-
-fn spec_value_matches_str(val: &SpecConfigValue, expected: &str) -> bool {
-    matches!(val, SpecConfigValue::String(s) if s == expected)
 }
 
 fn is_falsy_spec_val(val: &SpecConfigValue) -> bool {

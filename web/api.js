@@ -291,23 +291,13 @@ export function createApiClient({
     },
 
     async searchIndex({ q, kind = '', limit = 20, milestone = '' } = {}) {
-      if (mode === 'offline') {
-        throw new ApiError('Server search is unavailable in Offline Snapshot mode.', {
-          status: 403,
-          code: 'OFFLINE_READ_ONLY',
-        });
-      }
+      requireWritable('Server search');
       const qs = buildQuery({ q, kind: kind || undefined, limit, milestone: milestone || undefined });
       return requestJson(`/api/search${qs}`, { method: 'GET' });
     },
 
     async querySynergy({ mechanic = '', include_unverified = false, limit = 20, milestone = '' } = {}) {
-      if (mode === 'offline') {
-        throw new ApiError('Synergy database queries are unavailable in Offline Snapshot mode.', {
-          status: 403,
-          code: 'OFFLINE_READ_ONLY',
-        });
-      }
+      requireWritable('Synergy database queries');
       const qs = buildQuery({
         mechanic,
         include_unverified: Boolean(include_unverified),

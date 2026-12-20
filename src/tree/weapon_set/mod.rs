@@ -12,9 +12,10 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use branches::enumerate_removable_set0_branches;
 pub use branches::enumerate_set0_leaf_branches;
-pub use optimize::{optimize_weapon_set_split, optimize_weapon_set_split_with_db};
+pub use optimize::optimize_weapon_set_split;
 pub use types::{
     LeafBranchCandidate, WeaponSetMoveKind, WeaponSetSplitMove, WeaponSetSplitOptions,
-    WeaponSetSplitReport, WsExpansionBundle,
+    WeaponSetSplitReport, WeaponSetSplitResources, WsExpansionBundle,
 };

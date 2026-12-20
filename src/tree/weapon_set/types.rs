@@ -3,12 +3,40 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, MilestoneContext};
+use crate::config::WorkspacePaths;
 use crate::db::IndexDb;
 use crate::guardrails::{
-    GuardrailProfile, OutputKeyRegistry, Pass5ResourcesReport, SurvivabilityFloors,
+    AuditResources, GuardrailProfile, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
+    Pass5ResourcesReport, SurvivabilityFloors,
 };
 use crate::pob::AttributeChoice;
-use crate::tree::{PassiveGraph, TreeValidationReport};
+use crate::tree::{EngineTreeGrants, PassiveGraph, PointBudgetSummary, TreeValidationReport};
+
+use super::snapshot::WsSnapshot;
+
+/// Shared read-only resources required by [`optimize_weapon_set_split`].
+#[derive(Clone, Copy)]
+pub struct WeaponSetSplitResources<'a> {
+    pub paths: &'a WorkspacePaths,
+    pub graph: &'a PassiveGraph,
+    pub db: Option<&'a IndexDb>,
+    pub keys: &'a OutputKeyRegistry,
+    pub milestones: &'a MilestonesFile,
+    pub guardrails: &'a GuardrailsFile,
+}
+
+impl<'a> WeaponSetSplitResources<'a> {
+    pub fn from_audit(res: AuditResources<'a>) -> Self {
+        Self {
+            paths: res.paths,
+            graph: res.graph,
+            db: Some(res.db),
+            keys: res.keys,
+            milestones: res.milestones,
+            guardrails: res.guardrails,
+        }
+    }
+}
 
 /// Options controlling the §6.10 step 5 weapon-set split pass.
 #[derive(Debug, Clone)]
@@ -134,11 +162,6 @@ pub struct WeaponSetSplitReport {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct SwapCheckResult {
-    pub(super) safe: bool,
-}
-
 #[derive(Debug, Clone)]
 pub(super) enum CandidateMovePlan {
     Expand {
@@ -237,4 +260,12 @@ pub(super) struct SplitEnv<'a> {
     pub(super) has_claimed_life_sustain: bool,
     pub(super) opts: &'a WeaponSetSplitOptions,
     pub(super) starting_total_points: u32,
+}
+
+pub(super) struct RoundCtx<'a> {
+    pub(super) spec: &'a BuildSpec,
+    pub(super) grants: &'a EngineTreeGrants,
+    pub(super) budget: &'a PointBudgetSummary,
+    pub(super) ws_groups: &'a BTreeMap<u8, usize>,
+    pub(super) snapshots: &'a BTreeMap<u8, WsSnapshot>,
 }

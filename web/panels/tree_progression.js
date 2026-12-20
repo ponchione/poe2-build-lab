@@ -1,5 +1,9 @@
+import { readStorage, writeStorage } from '../core.js';
+import { supportsCssHas } from '../live_state.js';
 import {
   buildProgressionStepByNodeMap,
+  formatProgressionClusterKey,
+  formatScrubStepStatus,
   isTreeStepChecked,
   loadSavedTreeChecks,
   renderTreeProgressionHtml,
@@ -11,18 +15,12 @@ const DRAWER_PREF_KEY = 'poe2lab.treeStepsDrawerOpen';
 const BADGES_PREF_KEY = 'poe2lab.treeStepBadges';
 
 function readBoolPref(key, fallback) {
-  try {
-    const raw = globalThis.window?.localStorage?.getItem(key);
-    if (raw === '1') return true;
-    if (raw === '0') return false;
-  } catch {}
-  return fallback;
+  const raw = readStorage(key);
+  return raw === '1' ? true : raw === '0' ? false : fallback;
 }
 
 function writeBoolPref(key, value) {
-  try {
-    globalThis.window?.localStorage?.setItem(key, value ? '1' : '0');
-  } catch {}
+  writeStorage(key, value ? '1' : '0');
 }
 
 export function createTreeProgressionController({
@@ -34,11 +32,7 @@ export function createTreeProgressionController({
   onDrawerToggle = null,
   onToggleLiveNode = null,
 } = {}) {
-  const supportsHas = Boolean(
-    typeof globalThis.CSS !== 'undefined' && typeof globalThis.CSS.supports === 'function'
-      ? globalThis.CSS.supports('selector(:has(*))')
-      : true
-  );
+  const supportsHas = supportsCssHas();
 
   const state = {
     overview: null,
@@ -148,8 +142,7 @@ export function createTreeProgressionController({
     const step = next > 0 ? state.progression.steps[next - 1] : null;
     state.selectedNodeId = step ? Number(step.node_id) : null;
     if (step) {
-      const key = `${step.milestone}:${step.pool}:${step.cluster_name || 'Passive Path'}`;
-      state.openClusters.add(key);
+      state.openClusters.add(formatProgressionClusterKey(step));
       onFocusNode?.(step.node_id);
     }
     emitOverlay();
@@ -235,16 +228,10 @@ export function createTreeProgressionController({
       const step = val > 0 ? state.progression.steps[val - 1] : null;
       state.selectedNodeId = step ? Number(step.node_id) : null;
       syncSliderCssVars(host);
+      const { label, aria } = formatScrubStepStatus(step, val, total);
       const readout = host.querySelector('[data-tp-scrubber-readout]');
-      if (readout) {
-        readout.textContent = step
-          ? `Step ${val}/${total} · ${step.source_label}`
-          : `Step 0/${total} · Start`;
-      }
-      slider.setAttribute(
-        'aria-valuetext',
-        step ? `Step ${val} of ${total}, ${step.source_label}, ${step.name}` : `Step 0 of ${total}, Class Start`
-      );
+      if (readout) readout.textContent = label;
+      slider.setAttribute('aria-valuetext', aria);
       pendingScrubHost = host;
       const flushScrub = () => {
         scrubRafId = null;
@@ -343,7 +330,7 @@ export function createTreeProgressionController({
       const step = nid != null ? state.stepByNodeId.get(nid) : null;
       let openedNewCluster = false;
       if (step) {
-        const key = `${step.milestone}:${step.pool}:${step.cluster_name || 'Passive Path'}`;
+        const key = formatProgressionClusterKey(step);
         if (!state.openClusters.has(key)) {
           state.openClusters.add(key);
           openedNewCluster = true;

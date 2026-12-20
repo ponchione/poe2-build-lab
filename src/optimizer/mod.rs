@@ -13,7 +13,6 @@ mod attrs_types;
 mod db_cache;
 mod finalize;
 mod greedy_anchors;
-mod greedy_branches;
 mod greedy_fast;
 mod greedy_frontier;
 mod greedy_refine;
@@ -21,7 +20,7 @@ mod greedy_search;
 mod greedy_support;
 mod helpers;
 mod objective;
-mod output_proj;
+pub(crate) mod output_proj;
 mod pipeline;
 mod services;
 mod solve;
@@ -63,7 +62,8 @@ pub use supports::{
     does_type_expression_match, is_conditional_support_text, rank_supports,
 };
 pub use types::{
-    AscendancyMode, AscendancyStageOptions, AscendancyStageReport, ObjectiveComparison,
-    OptimizeOptions, OptimizeReport, PipelineTimingsMs, SensitivityServiceReport, SolveTreeOptions,
-    SolveTreeReport, SupportsServiceReport,
+    AscendancyMode, AscendancyStageOptions, AscendancyStageReport, BundleScoreEnv,
+    ObjectiveComparison, OptimizeOptions, OptimizeReport, PipelineTimingsMs,
+    SensitivityServiceReport, ServiceInput, SolveTreeOptions, SolveTreeReport, StageEvalEnv,
+    SupportsServiceReport,
 };

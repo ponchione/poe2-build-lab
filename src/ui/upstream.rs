@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use crate::character::current_utc_iso8601;
+use crate::config::utc_now_iso8601;
 use crate::eval::UpstreamPins;
 use crate::ingest::sha256_hex;
 
@@ -151,63 +151,44 @@ fn finish_startup_probe(
         guard.remote_skilltree_rev = remote_skilltree;
     }
     guard.refresh_update_available();
-    guard.checked_at = Some(current_utc_iso8601());
+    guard.checked_at = Some(utc_now_iso8601());
     guard.clone()
 }
 
 /// Start a guarded background `scripts/bump-upstream.sh` dry-run qualification check.
 pub fn trigger_upstream_check(state: Arc<AppState>) -> UpstreamStatus {
-    let (started, snapshot) = state.companion.upstream().try_begin(false);
-    if !started {
-        return snapshot;
-    }
-    state.companion.broadcast_json("upstream_status", &snapshot);
-
-    tokio::task::spawn_blocking(move || {
-        let run_res = run_bump_upstream_script(&state.paths.root, false);
-        let report = read_upstream_report(&state.paths.root);
-        let snap = {
-            let mut guard = state.companion.upstream().lock_status();
-            guard.checking = false;
-            guard.checked_at = Some(current_utc_iso8601());
-            apply_report_metadata(&mut guard, report);
-            guard.last_error = run_res.err();
-            if let Some(err) = guard.last_error.as_deref() {
-                warn!(target: "poe2lab::upstream", error = %err, "upstream qualification check failed");
-            } else {
-                info!(target: "poe2lab::upstream", update_available = guard.update_available, "upstream qualification check completed");
-            }
-            guard.clone()
-        };
-        state.companion.broadcast_json("upstream_status", &snap);
-    });
-    snapshot
+    trigger_upstream_run(state, false)
 }
 
 /// Start a guarded background `scripts/bump-upstream.sh --apply` and hot-reload [`AppState`].
 pub fn trigger_upstream_apply(state: Arc<AppState>) -> UpstreamStatus {
-    let (started, snapshot) = state.companion.upstream().try_begin(true);
+    trigger_upstream_run(state, true)
+}
+
+fn trigger_upstream_run(state: Arc<AppState>, apply: bool) -> UpstreamStatus {
+    let (started, snapshot) = state.companion.upstream().try_begin(apply);
     if !started {
         return snapshot;
     }
     state.companion.broadcast_json("upstream_status", &snapshot);
 
     tokio::task::spawn_blocking(move || {
-        let run_res = run_bump_upstream_script(&state.paths.root, true);
+        let run_res = run_bump_upstream_script(&state.paths.root, apply);
         let report = read_upstream_report(&state.paths.root);
-        let reload_res = run_res
-            .as_ref()
-            .ok()
-            .map(|()| state.reload_after_upstream_apply());
+        let reload_res = (apply && run_res.is_ok()).then(|| state.reload_after_upstream_apply());
 
         let snap = {
             let mut guard = state.companion.upstream().lock_status();
-            guard.applying = false;
-            guard.checked_at = Some(current_utc_iso8601());
+            if apply {
+                guard.applying = false;
+            } else {
+                guard.checking = false;
+            }
+            guard.checked_at = Some(utc_now_iso8601());
             apply_report_metadata(&mut guard, report);
             match (run_res, reload_res) {
                 (Err(err), _) => {
-                    warn!(target: "poe2lab::upstream", error = %err, "upstream apply script failed");
+                    warn!(target: "poe2lab::upstream", apply, error = %err, "upstream script failed");
                     guard.last_error = Some(err);
                 }
                 (Ok(()), Some(Ok(new_pins))) => {
@@ -224,7 +205,10 @@ pub fn trigger_upstream_apply(state: Arc<AppState>) -> UpstreamStatus {
                     warn!(error = %err, "failed to hot-reload AppState after upstream apply");
                     guard.last_error = Some(format!("upstream applied, reload failed: {err:#}"));
                 }
-                (Ok(()), None) => {}
+                (Ok(()), None) => {
+                    guard.last_error = None;
+                    info!(target: "poe2lab::upstream", update_available = guard.update_available, "upstream qualification check completed");
+                }
             }
             guard.clone()
         };
@@ -402,7 +386,7 @@ pub fn record_applied_vendor_lock(root: &Path, pins: &UpstreamPins) {
         "vendor_lock_sha256": sha256_hex(&bytes),
         "pob2_rev": pins.pob2_rev,
         "skilltree_rev": pins.skilltree_rev,
-        "applied_at": current_utc_iso8601(),
+        "applied_at": utc_now_iso8601(),
     });
     let _ = fs::write(&marker, format!("{payload}\n"));
 }

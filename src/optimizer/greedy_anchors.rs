@@ -11,10 +11,10 @@ use super::greedy::{
     CandidateTargetKind, GreedyFillConfig, GreedyFillEnv, GreedyLoopState, PathBundle,
     compute_set0_budget_cap, finite_delta, load_and_eval_boss_view, run_greedy_fill_loop,
 };
-use super::greedy_branches::apply_branch_removal;
 use super::greedy_fast::InertTargetTracker;
 use super::greedy_frontier::{FrontierBfs, build_frontier_context, collect_bundles_from_bfs};
 use super::greedy_search::{cmp_f64_desc_safe, is_better_objective};
+use super::greedy_support::apply_branch_removal;
 use super::greedy_support::{
     assign_deficit_attributes, default_attribute_for_class, normalize_generic_attributes,
     set_generic_attribute_choice,

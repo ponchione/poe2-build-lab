@@ -15,47 +15,9 @@ use poe2lab::character::{
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
 use poe2lab::mcp::{ERR_INVALID_PARAMS, McpServer, McpServerConfig};
 use poe2lab::tree::check_tree;
-use serde_json::{Value as JsonValue, json};
+use serde_json::json;
 
-fn run_cli_json_with_env(
-    root: &Path,
-    args: &[&str],
-    envs: &[(&str, Option<&str>)],
-    allow_nonzero: bool,
-) -> JsonValue {
-    let mut cmd = common::poe2lab_cmd();
-    cmd.arg("--root").arg(root).arg("--json").args(args);
-    cmd.env_remove("POE2LAB_CHAR");
-    for &(k, v) in envs {
-        match v {
-            Some(val) => {
-                cmd.env(k, val);
-            }
-            None => {
-                cmd.env_remove(k);
-            }
-        }
-    }
-    let out = cmd.output().expect("run poe2lab CLI");
-    if !allow_nonzero && !out.status.success() {
-        panic!(
-            "poe2lab {:?} failed ({}):\nstdout:\n{}\nstderr:\n{}",
-            args,
-            out.status,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(&stdout).unwrap_or_else(|e| {
-        panic!(
-            "invalid JSON from {:?} ({e}):\nstdout:\n{}\nstderr:\n{}",
-            args,
-            stdout,
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })
-}
+use common::run_cli_json_with_env;
 
 #[test]
 fn slug_validation_strict_rules() {
@@ -98,9 +60,7 @@ fn slug_validation_strict_rules() {
 fn bootstrap_all_10_playable_classes_legal_and_eval_passes() {
     let (_tmp, paths) = common::create_temp_workspace();
     let graph = common::shared_graph();
-    let mut sup = common::shared_supervisor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut sup = common::lock_supervisor();
 
     for cls in CLASSES_1_0 {
         let slug = format!("lv1-{}", cls.name.to_ascii_lowercase());
@@ -159,7 +119,6 @@ fn multi_character_crud_import_and_archive() {
     let (_tmp, paths) = common::create_temp_workspace();
     assert_eq!(get_active_character(&paths).unwrap(), None);
 
-    // 1. First character auto-activates.
     let c1 = create_character(
         &paths,
         CreateCharacterOptions {
@@ -179,7 +138,6 @@ fn multi_character_crud_import_and_archive() {
         Some("witch-cannon")
     );
 
-    // 2. Second character without --activate does NOT steal active.
     let shadow_fixture = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
     let c2 = create_character(
         &paths,
@@ -199,7 +157,6 @@ fn multi_character_crud_import_and_archive() {
         Some("witch-cannon")
     );
 
-    // 3. Third character imported from share code + --activate switches active.
     let loaded = load_buildspec_input(&shadow_fixture.display().to_string(), None, Some(&paths))
         .expect("load shadow fixture");
     let xml = buildspec_to_xml(&loaded.spec, &loaded.milestone_context).expect("render XML");
@@ -221,7 +178,6 @@ fn multi_character_crud_import_and_archive() {
         Some("shadow-code")
     );
 
-    // 4. Update metadata.
     let updated = update_character(
         &paths,
         "witch-cannon",
@@ -244,7 +200,6 @@ fn multi_character_crud_import_and_archive() {
     let reloaded = load_character(&paths, "witch-cannon").expect("reload character");
     assert_eq!(reloaded, updated);
 
-    // 5. Switch active & archive active -> clears .active.
     set_active_character(&paths, "shadow-test").expect("activate shadow-test");
     assert_eq!(
         get_active_character(&paths).unwrap().as_deref(),
@@ -274,7 +229,6 @@ fn cli_char_management_precedence_and_commands_wiring() {
     let shadow_fixture = common::fixture_path("regress/shadow_infiltrator_endgame.toml");
     let duelist_fixture = common::fixture_path("regress/duelist_maa_triset.toml");
 
-    // 1. Create two characters via CLI `poe2lab char new`.
     let created_shadow: CharacterShowReport = serde_json::from_value(run_cli_json_with_env(
         &paths.root,
         &[
@@ -308,7 +262,6 @@ fn cli_char_management_precedence_and_commands_wiring() {
     .expect("parse char new duelist-alt");
     assert!(!created_duelist.active);
 
-    // 2. `char list --json`
     let list_rep: CharacterListReport = serde_json::from_value(run_cli_json_with_env(
         &paths.root,
         &["char", "list"],
@@ -319,12 +272,9 @@ fn cli_char_management_precedence_and_commands_wiring() {
     assert_eq!(list_rep.active_slug.as_deref(), Some("shadow-main"));
     assert_eq!(list_rep.characters.len(), 2);
 
-    // 3. Precedence: `--char` > `POE2LAB_CHAR` > `builds/.active`, and explicit `<spec>` overrides env/active.
-    //    - Default active = shadow-main
     let check_active = run_cli_json_with_env(&paths.root, &["check-tree"], &[], false);
     assert_eq!(check_active["class"], "Shadow");
 
-    //    - POE2LAB_CHAR=duelist-alt overrides builds/.active
     let check_env = run_cli_json_with_env(
         &paths.root,
         &["check-tree"],
@@ -333,7 +283,6 @@ fn cli_char_management_precedence_and_commands_wiring() {
     );
     assert_eq!(check_env["class"], "Duelist");
 
-    //    - `--char shadow-main` overrides POE2LAB_CHAR=duelist-alt
     let check_flag = run_cli_json_with_env(
         &paths.root,
         &["check-tree", "--char", "shadow-main"],
@@ -342,7 +291,6 @@ fn cli_char_management_precedence_and_commands_wiring() {
     );
     assert_eq!(check_flag["class"], "Shadow");
 
-    //    - Explicit `<spec>` overrides both POE2LAB_CHAR and builds/.active (100% backwards compat)
     let check_explicit = run_cli_json_with_env(
         &paths.root,
         &["check-tree", &shadow_fixture.display().to_string()],
@@ -351,7 +299,6 @@ fn cli_char_management_precedence_and_commands_wiring() {
     );
     assert_eq!(check_explicit["class"], "Shadow");
 
-    //    - Direct library helper `resolve_spec_target` when passing explicit input
     let resolved_explicit =
         resolve_spec_target(&paths, Some(&duelist_fixture.display().to_string()), None)
             .expect("resolve explicit");
@@ -403,7 +350,6 @@ fn cli_char_management_precedence_and_commands_wiring() {
         run_cli_json_with_env(&paths.root, &["solve-tree", "--backbone-only"], &[], false);
     assert_eq!(solve_json["solved"], true);
 
-    // 5. `char use`, `char update`, `char archive` via CLI
     let used = run_cli_json_with_env(&paths.root, &["char", "use", "duelist-alt"], &[], false);
     assert_eq!(used["active_slug"], "duelist-alt");
 
@@ -474,7 +420,6 @@ fn mcp_character_tools_and_char_fallback() {
         .to_string(),
     );
 
-    // 1. `character_list`
     let list_resp = server
         .handle_line(
             &json!({
@@ -490,7 +435,6 @@ fn mcp_character_tools_and_char_fallback() {
     assert_eq!(list_sc["active_slug"], "shadow-mcp");
     assert_eq!(list_sc["characters"].as_array().unwrap().len(), 2);
 
-    // 2. `character_use` -> switch to duelist-mcp
     let use_resp = server
         .handle_line(
             &json!({
@@ -507,7 +451,6 @@ fn mcp_character_tools_and_char_fallback() {
         "duelist-mcp"
     );
 
-    // 3. `character_show` without slug inspects active character (duelist-mcp)
     let show_resp = server
         .handle_line(
             &json!({
@@ -524,7 +467,6 @@ fn mcp_character_tools_and_char_fallback() {
         "duelist-mcp"
     );
 
-    // 4. `check_tree` without `spec` falls back to active character (`duelist-mcp`), and with `char: "shadow-mcp"` overrides!
     let active_tree = server
         .handle_line(
             &json!({
@@ -557,7 +499,6 @@ fn mcp_character_tools_and_char_fallback() {
         "Shadow"
     );
 
-    // 5. Passing both `spec` and `char` returns ERR_INVALID_PARAMS.
     let conflict_resp = server
         .handle_line(
             &json!({
@@ -577,7 +518,6 @@ fn mcp_character_tools_and_char_fallback() {
         ERR_INVALID_PARAMS
     );
 
-    // 6. `eval` and `death_log` with `char`
     let eval_resp = server
         .handle_line(
             &json!({

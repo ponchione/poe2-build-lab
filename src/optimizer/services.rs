@@ -2,40 +2,36 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::buildspec::BuildSpec;
-use crate::config::WorkspacePaths;
-use crate::db::IndexDb;
-use crate::eval::{InputFormat, UpstreamPins};
-use crate::guardrails::{MilestonesFile, OutputKeyRegistry, load_buildspec_input};
+use crate::buildspec::load_buildspec_input;
+use crate::config::{UpstreamPins, WorkspacePaths};
+use crate::db::{IndexDb, default_db_path};
+use crate::guardrails::{MilestonesFile, OutputKeyRegistry};
 use crate::pob::PobSupervisor;
 
-use super::helpers::{open_index_db, with_booted_supervisor};
+use super::helpers::with_booted_supervisor;
 use super::sensitivity::{SensitivityOptions, run_sensitivity_report};
 use super::supports::{SupportRankOptions, rank_supports};
-use super::types::{SensitivityServiceReport, SupportsServiceReport};
+use super::types::{SensitivityServiceReport, ServiceInput, SupportsServiceReport};
 
 /// Runs the support ranker on an existing [`PobSupervisor`] and wraps the result with upstream
 /// pins, input metadata, and wall-clock duration.
-#[allow(clippy::too_many_arguments)]
 pub fn supports_with_supervisor(
     paths: &WorkspacePaths,
     sup: &mut PobSupervisor,
     db: &IndexDb,
     keys: &OutputKeyRegistry,
     milestones: &MilestonesFile,
-    source: String,
-    input_format: InputFormat,
-    spec: &BuildSpec,
+    input: ServiceInput<'_>,
     opts: &SupportRankOptions,
 ) -> Result<SupportsServiceReport> {
     let started = Instant::now();
     let lock = paths.load_vendor_lock()?;
     let upstream = UpstreamPins::from_lock(&lock);
     let worker = sup.boot_info().map(|b| b.hello.clone());
-    let report = rank_supports(sup, db, keys, milestones, spec, opts)?;
+    let report = rank_supports(sup, db, keys, milestones, input.spec, opts)?;
     Ok(SupportsServiceReport {
-        input: source,
-        input_format,
+        input: input.source,
+        input_format: input.input_format,
         upstream,
         worker,
         duration_ms: started.elapsed().as_millis() as u64,
@@ -56,23 +52,24 @@ pub fn run_supports_service(
         boot_timeout,
         request_timeout,
         || {
-            let (source, input_format, spec) =
-                load_buildspec_input(input, opts.milestone.as_deref())?;
-            let db = open_index_db(paths)?;
+            let loaded = load_buildspec_input(input, opts.milestone.as_deref(), Some(paths))?;
+            let db = IndexDb::open_readonly(&default_db_path(paths))?;
             let keys = OutputKeyRegistry::load_from_workspace(paths)?;
             let milestones = MilestonesFile::load_from_workspace(paths)?;
-            Ok((source, input_format, spec, db, keys, milestones))
+            Ok((loaded, db, keys, milestones))
         },
-        |sup, (source, input_format, spec, db, keys, milestones)| {
+        |sup, (loaded, db, keys, milestones)| {
             supports_with_supervisor(
                 paths,
                 sup,
                 &db,
                 &keys,
                 &milestones,
-                source,
-                input_format,
-                &spec,
+                ServiceInput {
+                    source: loaded.source,
+                    input_format: loaded.format,
+                    spec: &loaded.spec,
+                },
                 opts,
             )
         },
@@ -81,25 +78,22 @@ pub fn run_supports_service(
 
 /// Runs the affix sensitivity report on an existing [`PobSupervisor`] and wraps the result with
 /// upstream pins, input metadata, and wall-clock duration.
-#[allow(clippy::too_many_arguments)]
 pub fn sensitivity_with_supervisor(
     paths: &WorkspacePaths,
     sup: &mut PobSupervisor,
     keys: &OutputKeyRegistry,
     milestones: &MilestonesFile,
-    source: String,
-    input_format: InputFormat,
-    spec: &BuildSpec,
+    input: ServiceInput<'_>,
     opts: &SensitivityOptions,
 ) -> Result<SensitivityServiceReport> {
     let started = Instant::now();
     let lock = paths.load_vendor_lock()?;
     let upstream = UpstreamPins::from_lock(&lock);
     let worker = sup.boot_info().map(|b| b.hello.clone());
-    let report = run_sensitivity_report(sup, keys, milestones, spec, opts)?;
+    let report = run_sensitivity_report(sup, keys, milestones, input.spec, opts)?;
     Ok(SensitivityServiceReport {
-        input: source,
-        input_format,
+        input: input.source,
+        input_format: input.input_format,
         upstream,
         worker,
         duration_ms: started.elapsed().as_millis() as u64,
@@ -120,21 +114,22 @@ pub fn run_sensitivity_service(
         boot_timeout,
         request_timeout,
         || {
-            let (source, input_format, spec) =
-                load_buildspec_input(input, opts.milestone.as_deref())?;
+            let loaded = load_buildspec_input(input, opts.milestone.as_deref(), Some(paths))?;
             let keys = OutputKeyRegistry::load_from_workspace(paths)?;
             let milestones = MilestonesFile::load_from_workspace(paths)?;
-            Ok((source, input_format, spec, keys, milestones))
+            Ok((loaded, keys, milestones))
         },
-        |sup, (source, input_format, spec, keys, milestones)| {
+        |sup, (loaded, keys, milestones)| {
             sensitivity_with_supervisor(
                 paths,
                 sup,
                 &keys,
                 &milestones,
-                source,
-                input_format,
-                &spec,
+                ServiceInput {
+                    source: loaded.source,
+                    input_format: loaded.format,
+                    spec: &loaded.spec,
+                },
                 opts,
             )
         },

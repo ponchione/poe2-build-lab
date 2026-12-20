@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
+use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml, load_buildspec_input};
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::eval::InputFormat;
 use crate::guardrails::{
-    AuditFinding, FindingSeverity, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
-    Pass1CoverageReport, StarterGearProfileFile, load_buildspec_input, pass1_coverage,
+    AuditFinding, AuditResources, FindingSeverity, GuardrailsFile, MilestonesFile,
+    OutputKeyRegistry, Pass1CoverageReport, StarterGearProfileFile, pass1_coverage,
     run_pass1_coverage,
 };
 use crate::pob::PobSupervisor;
@@ -76,7 +76,8 @@ impl OptimizerWorkspace {
         input: &str,
         milestone_override: Option<&str>,
     ) -> Result<Self> {
-        let (source, input_format, spec) = load_buildspec_input(input, milestone_override)?;
+        let loaded = load_buildspec_input(input, milestone_override, Some(paths))?;
+        let (source, input_format, spec) = (loaded.source, loaded.format, loaded.spec);
         let graph = PassiveGraph::load_cached_from_workspace(paths)?;
         let db = open_index_db(paths)?;
         let keys = OutputKeyRegistry::load_from_workspace(paths)?;
@@ -94,6 +95,18 @@ impl OptimizerWorkspace {
             guardrails,
             starter_profiles,
         })
+    }
+
+    pub(super) fn audit_resources<'a>(&'a self, paths: &'a WorkspacePaths) -> AuditResources<'a> {
+        AuditResources {
+            paths,
+            graph: &self.graph,
+            db: &self.db,
+            keys: &self.keys,
+            milestones: &self.milestones,
+            guardrails: &self.guardrails,
+            starter_profiles: &self.starter_profiles,
+        }
     }
 }
 

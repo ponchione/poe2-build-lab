@@ -12,11 +12,11 @@ use super::greedy::{
     load_and_eval_boss_view, run_greedy_fill_loop,
 };
 use super::greedy_anchors::try_keystone_anchor_escape;
-use super::greedy_branches::{
-    RemovableBranch, apply_branch_removal, enumerate_removable_set0_branches, eval_branch_removals,
-};
 use super::greedy_fast::InertTargetTracker;
 use super::greedy_search::{cmp_f64_desc_safe, is_better_objective};
+use super::greedy_support::{
+    RemovableBranch, apply_branch_removal, enumerate_removable_set0_branches, eval_branch_removals,
+};
 use super::objective::ObjectiveMetrics;
 
 fn sync_boss_view(

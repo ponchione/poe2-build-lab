@@ -123,16 +123,18 @@ impl PobWorker {
             }
         });
 
+        let kill_wait = |c: &mut Child| {
+            let _ = c.kill();
+            let _ = c.wait();
+        };
         let hello_line = match rx.recv_timeout(boot_timeout) {
             Ok(Ok(line)) => line,
             Ok(Err(e)) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_wait(&mut child);
                 return Err(WorkerError::Io(e));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_wait(&mut child);
                 let stderr = stderr_buf.lock().map(|s| s.clone()).unwrap_or_default();
                 return Err(WorkerError::BootTimeout {
                     timeout_ms: boot_timeout.as_millis() as u64,
@@ -149,8 +151,7 @@ impl PobWorker {
         let hello: HelloFrame = match serde_json::from_str(&hello_line) {
             Ok(h) => h,
             Err(source) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_wait(&mut child);
                 return Err(WorkerError::InvalidFrame {
                     line: hello_line,
                     source,
@@ -158,8 +159,7 @@ impl PobWorker {
             }
         };
         if hello.event != "hello" {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_wait(&mut child);
             return Err(WorkerError::UnexpectedHello { line: hello_line });
         }
         let _ = recycle_tx.send(hello_line);

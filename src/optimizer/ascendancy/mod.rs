@@ -10,14 +10,12 @@ use anyhow::{Context, Result, bail};
 
 use crate::buildspec::BuildSpec;
 use crate::db::IndexDb;
-use crate::guardrails::{
-    GuardrailProfile, MilestoneProfile, OutputKeyRegistry, apply_default_ranged_enemy_distance,
-};
+use crate::guardrails::apply_default_ranged_enemy_distance;
 use crate::pob::PobSupervisor;
 use crate::tree::{AscendancyTreeInfo, PassiveGraph, SteinerOptions, solve_steiner_backbone};
 
 use super::greedy;
-use super::types::{AscendancyMode, AscendancyStageOptions, AscendancyStageReport};
+use super::types::{AscendancyMode, AscendancyStageOptions, AscendancyStageReport, StageEvalEnv};
 use enumerate::{AscEnumContext, enumerate_ascendancy_candidates_with_locks};
 use scoring::{AscScoringContext, score_ascendancy_candidates};
 
@@ -34,17 +32,15 @@ pub(super) struct AscCandidate {
 /// - `Enumerate`: enumerates maximal legal connected ascendancy subtrees up to `milestone.ascendancy_points`
 ///   containing all required ascendancy terminals, scores them in PoB2, and updates `spec` with the
 ///   highest-scoring legal allocation.
-#[allow(clippy::too_many_arguments)]
 pub fn resolve_ascendancy_stage(
-    graph: &PassiveGraph,
+    stage: &StageEvalEnv<'_>,
     db: &IndexDb,
     spec: &mut BuildSpec,
-    milestone: &MilestoneProfile,
-    guardrail_profile: &GuardrailProfile,
-    keys: &OutputKeyRegistry,
     sup: &mut PobSupervisor,
     opts: &AscendancyStageOptions,
 ) -> Result<AscendancyStageReport> {
+    let (graph, milestone, guardrail_profile, keys) =
+        (stage.graph, stage.milestone, stage.profile, stage.keys);
     let started = Instant::now();
     let milestone_ctx = milestone.to_milestone_context();
     let asc_cap = u32::from(milestone.ascendancy_points.min(8));
@@ -99,7 +95,7 @@ pub fn resolve_ascendancy_stage(
             .collect();
         selected_nodes.sort_unstable();
         selected_nodes.dedup();
-        let points_used = ascendancy_point_cost(graph, &selected_nodes);
+        let points_used = graph.paid_ascendancy_node_count(selected_nodes.iter().copied());
         let selected_variants: BTreeMap<u32, u32> = spec
             .tree
             .variants
@@ -263,17 +259,6 @@ pub fn resolve_ascendancy_stage(
         duration_ms: started.elapsed().as_millis() as u64,
         notes,
     })
-}
-
-pub(super) fn ascendancy_point_cost(graph: &PassiveGraph, nodes: &[u32]) -> u32 {
-    nodes
-        .iter()
-        .filter(|&&nid| {
-            graph
-                .node(nid)
-                .is_some_and(|n| !n.is_free && !n.is_multiple_choice_option && !n.is_start_node())
-        })
-        .count() as u32
 }
 
 fn collect_eligible_ascendancy_nodes(

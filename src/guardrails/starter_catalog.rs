@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde::Deserialize;
 
-use crate::db::{DbCacheKey, IndexDb};
+use crate::db::{IndexDb, ReadonlyDbCache};
 
 #[derive(Debug, Clone)]
 pub(crate) struct DbBaseEntry {
@@ -57,9 +57,7 @@ pub(crate) struct StarterGearCatalog {
     pub(crate) mods_by_group: HashMap<String, Vec<DbModEntry>>,
 }
 
-type CachedCatalogEntry = (DbCacheKey, Arc<StarterGearCatalog>);
-
-static CATALOG_CACHE: OnceLock<Mutex<Option<CachedCatalogEntry>>> = OnceLock::new();
+static CATALOG_CACHE: ReadonlyDbCache<StarterGearCatalog> = ReadonlyDbCache::new();
 
 #[derive(Deserialize)]
 struct LeanBaseReq {
@@ -105,28 +103,7 @@ impl StarterGearCatalog {
     /// Returns a cached [`StarterGearCatalog`] for read-only file-backed DBs, or loads a fresh
     /// catalog for read-write / in-memory databases.
     pub(crate) fn load_or_cached(db: &IndexDb) -> Result<Arc<Self>> {
-        let cache_key = db.readonly_cache_key();
-        if let Some(key) = cache_key {
-            let guard = CATALOG_CACHE
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .expect("starter catalog cache mutex poisoned");
-            if let Some((cached_key, cached_val)) = guard.as_ref()
-                && cached_key == key
-            {
-                return Ok(Arc::clone(cached_val));
-            }
-        }
-
-        let loaded = Arc::new(Self::load(db)?);
-        if let Some(key) = cache_key {
-            let mut guard = CATALOG_CACHE
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .expect("starter catalog cache mutex poisoned");
-            *guard = Some((key.clone(), Arc::clone(&loaded)));
-        }
-        Ok(loaded)
+        CATALOG_CACHE.get_or_load(db, Self::load)
     }
 
     pub(crate) fn load(db: &IndexDb) -> Result<Self> {

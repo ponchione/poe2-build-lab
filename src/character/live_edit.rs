@@ -1,12 +1,9 @@
-use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{
-    BuildSpec, CharacterSpec, MetaSpec, TreeSpec, lookup_ascendancy, lookup_ascendancy_by_name,
-};
+use crate::buildspec::{BuildSpec, MetaSpec};
 use crate::config::WorkspacePaths;
 use crate::guardrails::MilestoneProfile;
 use crate::guardrails::milestone_staging::derive_tree_prefix_for_level;
@@ -14,8 +11,10 @@ use crate::tree::{PassiveGraph, validate_tree_inferred};
 
 use super::live::LIVE_SPEC;
 use super::store::{
-    CharacterProfile, character_dir, resolve_ascendancy_for_class, resolve_playable_class,
+    CharacterProfile, build_minimal_spec, character_dir, resolve_ascendancy_for_class,
+    resolve_playable_class, write_file_atomic,
 };
+use super::validate::{lookup_ascendancy_any, non_empty_trimmed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,35 +44,22 @@ pub fn write_live_spec_atomic(
     spec: &BuildSpec,
 ) -> Result<PathBuf> {
     let path = live_spec_file_path(paths, slug)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
     let toml_text = spec
         .to_toml_string()
         .context("failed to serialize live BuildSpec to TOML")?;
-    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
-    fs::write(&tmp, &toml_text)
-        .with_context(|| format!("failed to write temporary file {}", tmp.display()))?;
-    if let Err(err) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err)
-            .with_context(|| format!("failed to atomically replace {}", path.display()));
-    }
+    write_file_atomic(&path, toml_text.as_bytes())?;
     Ok(path)
 }
 
 pub fn detect_ascendancy_internal_id(class_name: &str, event_class_raw: &str) -> Option<String> {
-    let trimmed = event_class_raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(class_name.trim()) {
+    let trimmed = non_empty_trimmed(Some(event_class_raw))?;
+    if trimmed.eq_ignore_ascii_case(class_name.trim()) {
         return None;
     }
-    let info = lookup_ascendancy(trimmed).or_else(|| lookup_ascendancy_by_name(trimmed))?;
-    if info.class_name.eq_ignore_ascii_case(class_name.trim()) {
-        Some(info.internal_id.to_string())
-    } else {
-        None
-    }
+    let info = lookup_ascendancy_any(trimmed)?;
+    info.class_name
+        .eq_ignore_ascii_case(class_name.trim())
+        .then(|| info.internal_id.to_string())
 }
 
 pub fn sync_live_spec_profile_fields(
@@ -128,36 +114,19 @@ pub fn sync_live_spec_profile_fields(
 /// gear, gems, or planned metadata until live data (Client.txt, Ctrl+C scans, PoB2 codes) fills it.
 pub fn build_fresh_live_spec(profile: &CharacterProfile, milestone: &str) -> Result<BuildSpec> {
     let class_info = resolve_playable_class(&profile.class)?;
-    Ok(BuildSpec {
-        meta: MetaSpec {
+    Ok(build_minimal_spec(
+        MetaSpec {
             slug: profile.slug.clone(),
             milestone: milestone.to_string(),
             profile: profile.guardrail_profile.clone(),
             ..Default::default()
         },
-        character: CharacterSpec {
-            class: class_info.name.to_string(),
-            ascendancy: String::new(),
-            level: profile.current_level.clamp(1, 100),
-            main_socket_group: 1,
-            weapon_set: 1,
-        },
-        tree: TreeSpec {
-            nodes: vec![class_info.start_node_id],
-            ..Default::default()
-        },
-        skills: Vec::new(),
-        items: Vec::new(),
-        runes: Default::default(),
-        starter_gear: Default::default(),
-        objective: Default::default(),
-        answers: Vec::new(),
-        config: Default::default(),
-        custom_modifier_blocks: Vec::new(),
-        spectres: Vec::new(),
-        beast_companions: Vec::new(),
-        uptime_claims: Vec::new(),
-    })
+        class_info,
+        None,
+        profile.current_level.clamp(1, 100),
+        Default::default(),
+        Default::default(),
+    ))
 }
 
 /// Seeds a live sheet from the planned build's act split, for a character that follows the plan.
@@ -203,6 +172,7 @@ mod tests {
     use super::*;
     use crate::buildspec::{ConfigValue, load_buildspec_input};
     use crate::character::{CreateCharacterOptions, create_character};
+    use std::fs;
     use std::path::Path;
 
     #[test]

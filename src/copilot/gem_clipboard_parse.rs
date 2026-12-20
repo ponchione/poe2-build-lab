@@ -10,7 +10,9 @@ use crate::pob::{
     DeltaOverride, DeltaRequestOptions, DeltaSwapGem, EvalRequestOptions, PobSupervisor,
 };
 
-use super::clipboard_filter::starts_with_ascii_ci;
+use super::clipboard_filter::{
+    is_section_separator, parse_first_u32, starts_with_ascii_ci, strip_prefix_ascii_ci,
+};
 use super::gem_db::{DbGemRecord, primary_active_in_group, resolve_gem_cached};
 
 const SUPPORT_PROBE_KEYS: &[&str] = &["CombinedDPS", "FullDPS", "TotalDPS", "TotalDotDPS"];
@@ -71,16 +73,6 @@ pub struct ParsedUncutGem {
     pub level_or_tier: u32,
 }
 
-fn parse_first_u32(s: &str) -> Option<u32> {
-    let start = s.find(|c: char| c.is_ascii_digit())?;
-    s[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse::<u32>()
-        .ok()
-}
-
 /// Parse a cut PoE 2 Skill, Support, or Spirit Gem clipboard block (including `G`-panel copies
 /// where `Item Class:` is omitted).
 pub fn parse_cut_gem_text(raw: &str) -> ParsedCutGem {
@@ -102,14 +94,14 @@ pub fn parse_cut_gem_text(raw: &str) -> ParsedCutGem {
         if line.is_empty() {
             continue;
         }
-        if line.len() >= 8 && line.bytes().all(|b| b == b'-') {
+        if is_section_separator(line) {
             section_idx += 1;
             in_requirements = false;
             continue;
         }
         if section_idx == 0 {
-            if starts_with_ascii_ci(line, "item class:") {
-                item_class = line["item class:".len()..].trim().to_ascii_lowercase();
+            if let Some(cls) = strip_prefix_ascii_ci(line, "item class:") {
+                item_class = cls.to_ascii_lowercase();
             } else if !starts_with_ascii_ci(line, "rarity:") && name.is_empty() {
                 name = line.to_string();
             }
@@ -193,13 +185,13 @@ pub fn parse_uncut_gem_text(raw: &str) -> ParsedUncutGem {
         if line.is_empty() {
             continue;
         }
-        if line.len() >= 8 && line.bytes().all(|b| b == b'-') {
+        if is_section_separator(line) {
             section_idx += 1;
             continue;
         }
         if section_idx == 0 {
-            if starts_with_ascii_ci(line, "item class:") {
-                item_class = line["item class:".len()..].trim().to_ascii_lowercase();
+            if let Some(cls) = strip_prefix_ascii_ci(line, "item class:") {
+                item_class = cls.to_ascii_lowercase();
             } else if !starts_with_ascii_ci(line, "rarity:") && name.is_empty() {
                 name = line.to_string();
             }
@@ -263,56 +255,58 @@ pub(super) fn probe_alternative_support(
         &skill_types,
         (!minion_types.is_empty()).then_some(&minion_types),
     );
-    if !compatible {
-        return Some(SupportProbeResult {
+    let make_res = |compatible, coverage_verified, dps_delta_pct, combined_dps_delta, note| {
+        Some(SupportProbeResult {
             group_index: group_idx,
             active_name: active_db.name.clone(),
-            compatible: false,
-            coverage_verified: sup_db.coverage_verified,
-            dps_delta_pct: None,
-            combined_dps_delta: None,
-            note: format!(
+            compatible,
+            coverage_verified,
+            dps_delta_pct,
+            combined_dps_delta,
+            note,
+        })
+    };
+    if !compatible {
+        return make_res(
+            false,
+            sup_db.coverage_verified,
+            None,
+            None,
+            format!(
                 "{} cannot support {} (incompatible skill tags).",
                 sup_db.name, active_db.name
             ),
-        });
+        );
     }
     if !sup_db.coverage_verified {
-        return Some(SupportProbeResult {
-            group_index: group_idx,
-            active_name: active_db.name.clone(),
-            compatible: true,
-            coverage_verified: false,
-            dps_delta_pct: None,
-            combined_dps_delta: None,
-            note: format!(
+        return make_res(
+            true,
+            false,
+            None,
+            None,
+            format!(
                 "Compatible with {}, but has {} partial / {} unparsed PoB2 lines — not ranked by partial numbers.",
                 active_db.name, sup_db.cov_partial, sup_db.cov_none
             ),
-        });
+        );
     }
 
     let Some((sup, build_input, milestone)) = sup_probe else {
-        return Some(SupportProbeResult {
-            group_index: group_idx,
-            active_name: active_db.name.clone(),
-            compatible: true,
-            coverage_verified: true,
-            dps_delta_pct: None,
-            combined_dps_delta: None,
-            note: format!(
+        return make_res(
+            true,
+            true,
+            None,
+            None,
+            format!(
                 "Compatible with {} (verified PoB2 coverage).",
                 active_db.name
             ),
-        });
+        );
     };
 
     let loaded =
         crate::buildspec::load_buildspec_input(build_input, milestone, Some(paths)).ok()?;
-    let xml = match loaded.raw_xml {
-        Some(ref raw) if milestone.is_none() => raw.clone(),
-        _ => crate::buildspec::buildspec_to_xml(&loaded.spec, &loaded.milestone_context).ok()?,
-    };
+    let (_, xml) = loaded.render_xml(milestone).ok()?;
     sup.ensure_loaded_xml(&xml).ok()?;
     let base = sup
         .eval_with_options(

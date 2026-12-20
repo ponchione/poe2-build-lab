@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::utc_now_iso8601;
 
-use super::clipboard_filter::starts_with_ascii_ci;
+use super::clipboard_filter::{
+    is_section_separator, parse_first_u32, starts_with_ascii_ci, strip_prefix_ascii_ci,
+};
 use super::gem_clipboard::{GemAdviceStatus, GemClipboardReport, UncutGemClipboardReport};
 use super::rune_eval::RuneEvalReport;
 use super::waystone_eval::{WaystoneEvalReport, WaystoneSeverity};
@@ -83,16 +85,6 @@ pub struct ClipboardInsight {
     pub detail: ClipboardInsightPayload,
 }
 
-fn parse_first_num(s: &str) -> Option<u32> {
-    let start = s.find(|c: char| c.is_ascii_digit())?;
-    s[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse::<u32>()
-        .ok()
-}
-
 fn detect_tablet_type(name: &str, mods: &[String]) -> String {
     let combined = format!("{} {}", name, mods.join(" ")).to_ascii_lowercase();
     for (needle, label) in [
@@ -129,7 +121,7 @@ pub fn parse_precursor_tablet(raw: &str) -> PrecursorTabletReport {
         if line.is_empty() {
             continue;
         }
-        if line.len() >= 8 && line.bytes().all(|b| b == b'-') {
+        if is_section_separator(line) {
             section_idx += 1;
             continue;
         }
@@ -137,8 +129,7 @@ pub fn parse_precursor_tablet(raw: &str) -> PrecursorTabletReport {
             if starts_with_ascii_ci(line, "item class:") {
                 continue;
             }
-            if starts_with_ascii_ci(line, "rarity:") {
-                let v = line["rarity:".len()..].trim();
+            if let Some(v) = strip_prefix_ascii_ci(line, "rarity:") {
                 if !v.is_empty() {
                     rarity = v.to_string();
                 }
@@ -163,15 +154,15 @@ pub fn parse_precursor_tablet(raw: &str) -> PrecursorTabletReport {
             continue;
         }
         if starts_with_ascii_ci(line, "item level:") {
-            item_level = parse_first_num(line).and_then(|v| u8::try_from(v).ok());
+            item_level = parse_first_u32(line).and_then(|v| u8::try_from(v).ok());
             continue;
         }
         if lower.contains("uses remaining") {
-            uses_remaining = parse_first_num(line).or(uses_remaining);
+            uses_remaining = parse_first_u32(line).or(uses_remaining);
             continue;
         }
         if lower.contains("maps in range") || lower.contains("maps in radius") {
-            maps_in_range = parse_first_num(line).or(maps_in_range);
+            maps_in_range = parse_first_u32(line).or(maps_in_range);
             if starts_with_ascii_ci(line, "maps in range:")
                 || starts_with_ascii_ci(line, "maps in radius:")
             {
@@ -226,6 +217,28 @@ pub fn parse_precursor_tablet(raw: &str) -> PrecursorTabletReport {
     }
 }
 
+fn make_insight(
+    slug: Option<String>,
+    milestone: Option<String>,
+    kind: &str,
+    severity: InsightSeverity,
+    headline: String,
+    summary: String,
+    detail: ClipboardInsightPayload,
+) -> ClipboardInsight {
+    ClipboardInsight {
+        id: next_insight_id(),
+        timestamp: utc_now_iso8601(),
+        slug,
+        milestone,
+        kind: kind.to_string(),
+        severity,
+        headline,
+        summary,
+        detail,
+    }
+}
+
 pub fn build_waystone_insight(
     slug: Option<String>,
     milestone: Option<String>,
@@ -246,17 +259,16 @@ pub fn build_waystone_insight(
             report.waystone.mods.len()
         )
     };
-    ClipboardInsight {
-        id: next_insight_id(),
-        timestamp: utc_now_iso8601(),
+    let headline = report.headline.clone();
+    make_insight(
         slug,
         milestone,
-        kind: "waystone".to_string(),
+        "waystone",
         severity,
-        headline: report.headline.clone(),
+        headline,
         summary,
-        detail: ClipboardInsightPayload::Waystone(Box::new(report)),
-    }
+        ClipboardInsightPayload::Waystone(Box::new(report)),
+    )
 }
 
 pub fn build_tablet_insight(
@@ -264,17 +276,16 @@ pub fn build_tablet_insight(
     milestone: Option<String>,
     report: PrecursorTabletReport,
 ) -> ClipboardInsight {
-    ClipboardInsight {
-        id: next_insight_id(),
-        timestamp: utc_now_iso8601(),
+    let (headline, summary) = (report.headline.clone(), report.summary.clone());
+    make_insight(
         slug,
         milestone,
-        kind: "precursor_tablet".to_string(),
-        severity: InsightSeverity::Info,
-        headline: report.headline.clone(),
-        summary: report.summary.clone(),
-        detail: ClipboardInsightPayload::PrecursorTablet(report),
-    }
+        "precursor_tablet",
+        InsightSeverity::Info,
+        headline,
+        summary,
+        ClipboardInsightPayload::PrecursorTablet(report),
+    )
 }
 
 pub fn build_gem_insight(
@@ -290,17 +301,16 @@ pub fn build_gem_insight(
             InsightSeverity::Info
         }
     };
-    ClipboardInsight {
-        id: next_insight_id(),
-        timestamp: utc_now_iso8601(),
+    let (headline, summary) = (report.headline.clone(), report.summary.clone());
+    make_insight(
         slug,
         milestone,
-        kind: "gem".to_string(),
+        "gem",
         severity,
-        headline: report.headline.clone(),
-        summary: report.summary.clone(),
-        detail: ClipboardInsightPayload::Gem(Box::new(report)),
-    }
+        headline,
+        summary,
+        ClipboardInsightPayload::Gem(Box::new(report)),
+    )
 }
 
 pub fn build_uncut_gem_insight(
@@ -308,22 +318,21 @@ pub fn build_uncut_gem_insight(
     milestone: Option<String>,
     report: UncutGemClipboardReport,
 ) -> ClipboardInsight {
-    let severity = if !report.recommendations.is_empty() {
-        InsightSeverity::Good
-    } else {
+    let severity = if report.recommendations.is_empty() {
         InsightSeverity::Info
+    } else {
+        InsightSeverity::Good
     };
-    ClipboardInsight {
-        id: next_insight_id(),
-        timestamp: utc_now_iso8601(),
+    let (headline, summary) = (report.headline.clone(), report.summary.clone());
+    make_insight(
         slug,
         milestone,
-        kind: "uncut_gem".to_string(),
+        "uncut_gem",
         severity,
-        headline: report.headline.clone(),
-        summary: report.summary.clone(),
-        detail: ClipboardInsightPayload::UncutGem(report),
-    }
+        headline,
+        summary,
+        ClipboardInsightPayload::UncutGem(report),
+    )
 }
 
 pub fn build_socketable_insight(
@@ -342,15 +351,14 @@ pub fn build_socketable_insight(
     } else {
         InsightSeverity::Info
     };
-    ClipboardInsight {
-        id: next_insight_id(),
-        timestamp: utc_now_iso8601(),
+    let (headline, summary) = (report.headline.clone(), report.summary.clone());
+    make_insight(
         slug,
         milestone,
-        kind: "socketable".to_string(),
+        "socketable",
         severity,
-        headline: report.headline.clone(),
-        summary: report.summary.clone(),
-        detail: ClipboardInsightPayload::Socketable(Box::new(report)),
-    }
+        headline,
+        summary,
+        ClipboardInsightPayload::Socketable(Box::new(report)),
+    )
 }

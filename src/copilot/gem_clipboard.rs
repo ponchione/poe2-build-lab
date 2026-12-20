@@ -13,7 +13,7 @@ pub use super::gem_clipboard_parse::{
     parse_uncut_gem_text,
 };
 pub use super::gem_db::{DbGemRecord, lookup_gem_in_db};
-use super::gem_db::{primary_active_in_group, resolve_gem_cached};
+use super::gem_db::{resolve_gem_cached, resolve_group_active_and_label};
 pub use super::uncut_gem_eval::{
     UncutGemClipboardReport, UncutGemRecommendation, evaluate_uncut_gem_clipboard,
 };
@@ -27,19 +27,6 @@ pub enum GemAdviceStatus {
     Lower,
     Alternative,
     OffBuild,
-}
-
-impl GemAdviceStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Upgrade => "upgrade",
-            Self::EquipPlanned => "equip_planned",
-            Self::Matched => "matched",
-            Self::Lower => "lower",
-            Self::Alternative => "alternative",
-            Self::OffBuild => "off_build",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +83,13 @@ fn same_gem(
     display.eq_ignore_ascii_case(target_name)
 }
 
+fn enabled_gems(spec: &BuildSpec) -> impl Iterator<Item = &GemSpec> {
+    spec.skills
+        .iter()
+        .filter(|grp| grp.enabled)
+        .flat_map(|grp| grp.gems.iter().filter(|g| g.enabled))
+}
+
 pub(super) fn find_live_gem_match<'a>(
     live_spec: &'a BuildSpec,
     target_name: &str,
@@ -104,20 +98,12 @@ pub(super) fn find_live_gem_match<'a>(
     cache: &mut HashMap<String, Option<DbGemRecord>>,
 ) -> Option<&'a GemSpec> {
     let mut best: Option<&GemSpec> = None;
-    for grp in &live_spec.skills {
-        if !grp.enabled {
-            continue;
-        }
-        for g in &grp.gems {
-            if !g.enabled {
-                continue;
-            }
-            let gdb = resolve_gem_cached(g, db, cache);
-            if same_gem(g, gdb.as_ref(), target_name, target_db)
-                && best.is_none_or(|b| (g.level, g.quality) > (b.level, b.quality))
-            {
-                best = Some(g);
-            }
+    for g in enabled_gems(live_spec) {
+        let gdb = resolve_gem_cached(g, db, cache);
+        if same_gem(g, gdb.as_ref(), target_name, target_db)
+            && best.is_none_or(|b| (g.level, g.quality) > (b.level, b.quality))
+        {
+            best = Some(g);
         }
     }
     best
@@ -130,23 +116,15 @@ pub(super) fn find_live_family_match(
     cache: &mut HashMap<String, Option<DbGemRecord>>,
 ) -> Option<(String, u32)> {
     let mut best: Option<(String, u32)> = None;
-    for grp in &live_spec.skills {
-        if !grp.enabled {
-            continue;
-        }
-        for g in &grp.gems {
-            if !g.enabled {
-                continue;
-            }
-            if let Some(gdb) = resolve_gem_cached(g, db, cache)
-                && gdb
-                    .gem_family
-                    .as_deref()
-                    .is_some_and(|f| f.eq_ignore_ascii_case(family))
-                && best.as_ref().is_none_or(|(_, t)| gdb.tier > *t)
-            {
-                best = Some((gdb.name, gdb.tier));
-            }
+    for g in enabled_gems(live_spec) {
+        if let Some(gdb) = resolve_gem_cached(g, db, cache)
+            && gdb
+                .gem_family
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(family))
+            && best.as_ref().is_none_or(|(_, t)| gdb.tier > *t)
+        {
+            best = Some((gdb.name, gdb.tier));
         }
     }
     best
@@ -179,19 +157,8 @@ pub fn evaluate_cut_gem_clipboard(
         if !grp.enabled {
             continue;
         }
-        let active_name = primary_active_in_group(grp, db, &mut cache)
-            .and_then(|a| {
-                resolve_gem_cached(a, db, &mut cache)
-                    .map(|d| d.name)
-                    .or_else(|| a.name_spec.clone())
-            })
-            .unwrap_or_else(|| format!("Group #{}", idx + 1));
-        let group_label = grp
-            .label
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&active_name)
-            .to_string();
+        let (active_name, group_label) =
+            resolve_group_active_and_label(grp, idx + 1, db, &mut cache);
 
         for gem in &grp.gems {
             if !gem.enabled {

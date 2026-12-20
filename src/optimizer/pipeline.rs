@@ -4,13 +4,9 @@ use anyhow::{Context, Result};
 
 use crate::buildspec::BuildSpec;
 use crate::config::WorkspacePaths;
-use crate::db::IndexDb;
 use crate::eval::InputFormat;
-use crate::guardrails::{
-    GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
-};
+use crate::guardrails::AuditResources;
 use crate::pob::PobSupervisor;
-use crate::tree::PassiveGraph;
 
 use super::anoint::{apply_anoint_line_to_item_raw, propose_anoints};
 use super::attrs::AttributeSolverConfig;
@@ -25,16 +21,9 @@ use super::types::{OptimizeOptions, OptimizeReport};
 /// Runs the complete Milestone 5 pipeline using an existing [`PobSupervisor`]:
 /// Ascendancy -> Steiner backbone -> Greedy fill -> Attribute assignment -> Weapon-set split
 /// -> Anoint proposal -> Tier C full audit (starter + target gear) & objective verification.
-#[allow(clippy::too_many_arguments)]
 pub fn optimize_spec_with_supervisor(
-    paths: &WorkspacePaths,
     sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    db: &IndexDb,
-    keys: &OutputKeyRegistry,
-    milestones: &MilestonesFile,
-    guardrails: &GuardrailsFile,
-    starter_profiles: &StarterGearProfileFile,
+    res: AuditResources<'_>,
     source: String,
     input_format: InputFormat,
     base_spec: &BuildSpec,
@@ -43,30 +32,18 @@ pub fn optimize_spec_with_supervisor(
     let effective_milestone = resolve_milestone_name(
         opts.milestone.as_deref(),
         base_spec,
-        &milestones.default_milestone,
+        &res.milestones.default_milestone,
     );
     let effective_profile_name = resolve_profile_name(
         opts.profile.as_deref(),
         base_spec,
-        &guardrails.default_profile,
+        &res.guardrails.default_profile,
     );
-    let guardrail_profile = guardrails.get(effective_profile_name)?;
+    let guardrail_profile = res.guardrails.get(effective_profile_name)?;
     let floors = guardrail_profile.survivability_for_milestone(effective_milestone)?;
 
     let cfg = TreeStagesConfig::from_optimize_options(opts);
-
-    let completed = match run_tree_pipeline_stages(
-        paths,
-        sup,
-        graph,
-        db,
-        keys,
-        milestones,
-        guardrails,
-        starter_profiles,
-        base_spec,
-        &cfg,
-    )? {
+    let completed = match run_tree_pipeline_stages(sup, res, base_spec, &cfg)? {
         TreeStagesOutcome::Aborted(aborted) => {
             let aborted = *aborted;
             return Ok(OptimizeReport {
@@ -102,7 +79,7 @@ pub fn optimize_spec_with_supervisor(
         TreeStagesOutcome::Completed(c) => *c,
     };
 
-    let milestone_profile = milestones.get(&completed.header.effective_milestone)?;
+    let milestone_profile = res.milestones.get(&completed.header.effective_milestone)?;
     let milestone_ctx = milestone_profile.to_milestone_context();
     let mut timings = completed.header.timings;
     let mut notes = completed.header.notes;
@@ -123,8 +100,15 @@ pub fn optimize_spec_with_supervisor(
         let mut a_opts = opts.anoint_options.clone();
         a_opts.milestone = Some(completed.header.effective_milestone.clone());
         a_opts.restore_base_after_tier_c = false;
-        let report = propose_anoints(sup, db, keys, milestones, &current_spec, &a_opts)
-            .context("Stage 6 anoint proposal failed")?;
+        let report = propose_anoints(
+            sup,
+            res.db,
+            res.keys,
+            res.milestones,
+            &current_spec,
+            &a_opts,
+        )
+        .context("Stage 6 anoint proposal failed")?;
         if opts.apply_top_anoint
             && let Some(top) = report.recommendations.first()
             && report
@@ -152,13 +136,7 @@ pub fn optimize_spec_with_supervisor(
     };
     let audit_outcome = run_final_audit_stage(
         FinalAuditParams {
-            paths,
-            graph,
-            db,
-            keys,
-            milestones,
-            guardrails,
-            starter_profiles,
+            res,
             milestone_profile,
             milestone_ctx: &milestone_ctx,
             guardrail_profile,
@@ -234,15 +212,9 @@ pub fn run_optimize(
         || OptimizerWorkspace::load(paths, input, opts.milestone.as_deref()),
         |sup, ws| {
             optimize_spec_with_supervisor(
-                paths,
                 sup,
-                &ws.graph,
-                &ws.db,
-                &ws.keys,
-                &ws.milestones,
-                &ws.guardrails,
-                &ws.starter_profiles,
-                ws.source,
+                ws.audit_resources(paths),
+                ws.source.clone(),
                 ws.input_format,
                 &ws.spec,
                 opts,

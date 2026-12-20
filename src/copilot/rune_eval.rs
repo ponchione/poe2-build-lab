@@ -6,8 +6,10 @@ use crate::db::IndexDb;
 use crate::guardrails::{active_weapon_sets_for_spec, primary_skill_group_for_ws};
 use crate::pob::{DeltaOverride, PobSupervisor};
 
-use super::clipboard_filter::{extract_item_header_lines, starts_with_ascii_ci};
-use super::item_eval::MetricDelta;
+use super::clipboard_filter::{
+    extract_item_header_lines, is_section_separator, parse_first_u32, starts_with_ascii_ci,
+};
+use super::item_eval::{MetricDelta, slot_weapon_set};
 use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession};
 use super::item_text::display_name_from_header;
 pub use super::rune_db::{
@@ -28,7 +30,7 @@ pub fn parse_socketable_text(raw: &str) -> ParsedSocketable {
         if line.is_empty() {
             continue;
         }
-        if line.len() >= 8 && line.bytes().all(|b| b == b'-') {
+        if is_section_separator(line) {
             section_idx += 1;
             continue;
         }
@@ -41,15 +43,10 @@ pub fn parse_socketable_text(raw: &str) -> ParsedSocketable {
             }
             continue;
         }
-        if starts_with_ascii_ci(line, "requires:") && line.to_ascii_lowercase().contains("level") {
-            if let Some(pos) = line.to_ascii_lowercase().find("level") {
-                let digits: String = line[pos + 5..]
-                    .chars()
-                    .skip_while(|c| !c.is_ascii_digit())
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                level_req = digits.parse::<u32>().ok().or(level_req);
-            }
+        if starts_with_ascii_ci(line, "requires:")
+            && let Some(pos) = line.to_ascii_lowercase().find("level")
+        {
+            level_req = parse_first_u32(&line[pos + 5..]).or(level_req);
             continue;
         }
         if starts_with_ascii_ci(line, "stack size:")
@@ -173,7 +170,7 @@ pub fn evaluate_socketable_with_session(
         else {
             continue;
         };
-        if !slot_belongs_to_weapon_set(slot, ws) {
+        if slot_weapon_set(slot).is_some_and(|s| s != ws) {
             continue;
         }
         let Some(info) = resolve_item_augment_info(db, &item.raw) else {
@@ -375,19 +372,6 @@ pub fn evaluate_socketable_with_session(
         slot_simulations: sims,
         warnings,
     })
-}
-
-fn slot_belongs_to_weapon_set(slot: &str, ws: u8) -> bool {
-    let lower = slot.to_ascii_lowercase();
-    if lower.contains("swap") {
-        ws == 2
-    } else if lower.contains("set 3") {
-        ws == 3
-    } else if lower.starts_with("weapon ") {
-        ws == 1
-    } else {
-        true
-    }
 }
 
 fn format_res_deltas(s: &RuneSlotSimulation) -> String {

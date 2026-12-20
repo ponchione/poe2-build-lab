@@ -23,14 +23,6 @@ pub struct LiveBuildNotes {
     pub survivability_gaps: Vec<String>,
 }
 
-impl LiveBuildNotes {
-    pub fn is_empty(&self) -> bool {
-        self.next_passives.is_empty()
-            && self.unlocked_gems.is_empty()
-            && self.survivability_gaps.is_empty()
-    }
-}
-
 fn append_note(existing: Option<String>, addition: &str) -> Option<String> {
     let clean = sanitize_note_preserving_markup(addition);
     if clean.is_empty() {

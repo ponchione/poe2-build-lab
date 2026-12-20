@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde::Deserialize;
 
-use crate::db::{DbCacheKey, IndexDb};
+use crate::db::{IndexDb, ReadonlyDbCache};
 use crate::guardrails::{CANONICAL_MILESTONES, MilestonesFile};
 use crate::tree::PassiveGraph;
 
@@ -76,21 +76,15 @@ impl StageTracker {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct LeanQuestGrantJson {
-    #[serde(default)]
     quest_points: u64,
-    #[serde(default)]
     act: u64,
-    #[serde(default)]
     index: u64,
-    #[serde(default)]
     area_level: Option<u64>,
-    #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
     area: Option<String>,
-    #[serde(default)]
     info: Option<String>,
 }
 
@@ -131,23 +125,8 @@ fn query_quest_point_grants(db: &IndexDb) -> Result<Vec<QuestPointGrant>> {
 
 /// Loads all PoE 2 v1.0 quest skill point grants from `data/poe2.db`, cached by read-only DB key.
 pub(crate) fn load_quest_point_grants(db: &IndexDb) -> Result<Arc<Vec<QuestPointGrant>>> {
-    type CachedQuestGrants = (DbCacheKey, Arc<Vec<QuestPointGrant>>);
-    static CACHE: OnceLock<Mutex<Option<CachedQuestGrants>>> = OnceLock::new();
-    let Some(key) = db.readonly_cache_key() else {
-        return Ok(Arc::new(query_quest_point_grants(db)?));
-    };
-    let slot = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = slot.lock()
-        && let Some((cached_key, cached)) = guard.as_ref()
-        && cached_key == key
-    {
-        return Ok(Arc::clone(cached));
-    }
-    let fresh = Arc::new(query_quest_point_grants(db)?);
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some((key.clone(), Arc::clone(&fresh)));
-    }
-    Ok(fresh)
+    static CACHE: ReadonlyDbCache<Vec<QuestPointGrant>> = ReadonlyDbCache::new();
+    CACHE.get_or_load(db, query_quest_point_grants)
 }
 
 /// Builds the chronological interleaved Level-Up + Quest Book point stream from Lv 2 to `max_level`.

@@ -2,7 +2,6 @@ import { escapeHtml } from '../core.js';
 import { onGameAssetsReady } from '../game_assets.js';
 import { MILESTONE_LABELS, filterRecordsByMilestone } from '../milestones.js';
 import {
-  QUICK_DEATH_DAMAGE_TAGS,
   renderDeathCardHtml,
   renderLootHistoryTableHtml,
   resolveDeathEntryKey,
@@ -15,7 +14,6 @@ import {
 
 const DAMAGE_TYPES = ['physical', 'fire', 'cold', 'lightning', 'chaos', 'elemental', 'bleed', 'poison', 'ignite', 'freeze', 'shock', 'electrocute', 'stun', 'mixed', 'unknown'];
 export const getDeathEntryKey = (entry) => resolveDeathEntryKey(entry);
-export const getCopilotDeathTags = () => QUICK_DEATH_DAMAGE_TAGS;
 
 export function buildDeathRecapPrefill(pendingDeath) {
   if (!pendingDeath || typeof pendingDeath !== 'object') return null;

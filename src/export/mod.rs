@@ -43,9 +43,9 @@ pub use install::{
 };
 pub use live_notes::{LiveBuildNotes, apply_live_notes_to_build};
 pub use staging::{
-    CANONICAL_MILESTONES, MilestoneVariantSource, StagedBuildArtifact, StagedMilestoneSpec,
-    StagingMode, build_staged_artifacts, derive_milestone_variant, milestone_display_label,
-    resolve_milestones_to_stage, sanitize_filename_component,
+    CANONICAL_MILESTONES, MilestoneStageContext, MilestoneVariantSource, StagedBuildArtifact,
+    StagedMilestoneSpec, StagingMode, build_staged_artifacts, derive_milestone_variant,
+    milestone_display_label, resolve_milestones_to_stage, sanitize_filename_component,
 };
 
 /// Options controlling `poe2lab export` (§6.7).
@@ -249,18 +249,16 @@ pub fn run_export_with_resources(
                 tree_validation: target_tree_validation.clone(),
             }
         } else {
-            derive_milestone_variant(
-                &spec,
-                base_spec_path.as_deref(),
+            let stage_ctx = MilestoneStageContext::full(
                 ms_profile,
                 guardrail_profile,
                 resources.starter_profile,
                 resources.graph,
-                resources.index,
+                Some(resources.index),
                 resources.db,
                 opts.strict_ws_pool,
-                idx,
-            )?
+            );
+            derive_milestone_variant(&spec, base_spec_path.as_deref(), &stage_ctx, idx)?
         };
         staged_specs.push(stage);
     }

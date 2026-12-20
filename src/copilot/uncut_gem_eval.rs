@@ -2,12 +2,12 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::{BuildSpec, GemSpec, SkillGroup};
+use crate::buildspec::{BuildSpec, GemSpec};
 use crate::db::IndexDb;
 
 use super::gem_clipboard::{find_live_family_match, find_live_gem_match};
 use super::gem_clipboard_parse::{GemKind, ParsedUncutGem, parse_uncut_gem_text};
-use super::gem_db::{DbGemRecord, primary_active_in_group, resolve_gem_cached};
+use super::gem_db::{DbGemRecord, resolve_gem_cached, resolve_group_active_and_label};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UncutGemRecommendation {
@@ -81,7 +81,7 @@ pub fn evaluate_uncut_gem_clipboard(
             continue;
         }
         let group_idx = idx + 1;
-        let group_label = resolve_group_label(grp, group_idx, db, &mut acc.cache);
+        let (_, group_label) = resolve_group_active_and_label(grp, group_idx, db, &mut acc.cache);
         let role_lower = grp.role.to_ascii_lowercase();
         let gctx = GroupEntryCtx {
             group_idx,
@@ -192,6 +192,30 @@ pub fn evaluate_uncut_gem_clipboard(
 }
 
 impl UncutEvalAcc<'_> {
+    fn push_rec(
+        &mut self,
+        gctx: &GroupEntryCtx<'_>,
+        gdb: &DbGemRecord,
+        priority: u8,
+        action: &str,
+        levels: (Option<u32>, u32),
+        reason: String,
+    ) {
+        self.recommendations.push(UncutGemRecommendation {
+            priority,
+            action: action.to_string(),
+            gem_name: gdb.name.clone(),
+            gem_id: gdb.canonical_id.clone(),
+            attr: gdb.attr.clone(),
+            gem_tier: gdb.tier,
+            group_index: Some(gctx.group_idx),
+            group_label: gctx.group_label.to_string(),
+            live_level: levels.0,
+            target_level: levels.1,
+            reason,
+        });
+    }
+
     fn record_support(
         &mut self,
         gctx: &GroupEntryCtx<'_>,
@@ -213,7 +237,7 @@ impl UncutEvalAcc<'_> {
             if gdb.tier > old_tier {
                 (
                     2,
-                    "upgrade_tier".to_string(),
+                    "upgrade_tier",
                     format!(
                         "Upgrades {old_name} (T{old_tier}) -> {} (T{}) in {}",
                         gdb.name, gdb.tier, gctx.group_label
@@ -233,26 +257,21 @@ impl UncutEvalAcc<'_> {
             };
             (
                 prio,
-                "cut_new".to_string(),
+                "cut_new",
                 format!(
                     "Cut Tier {} support for {} ({exact})",
                     gdb.tier, gctx.group_label
                 ),
             )
         };
-        self.recommendations.push(UncutGemRecommendation {
+        self.push_rec(
+            gctx,
+            gdb,
             priority,
             action,
-            gem_name: gdb.name.clone(),
-            gem_id: gdb.canonical_id.clone(),
-            attr: gdb.attr.clone(),
-            gem_tier: gdb.tier,
-            group_index: Some(gctx.group_idx),
-            group_label: gctx.group_label.to_string(),
-            live_level: None,
-            target_level: gem.level.max(1),
+            (None, gem.level.max(1)),
             reason,
-        });
+        );
     }
 
     fn record_active(
@@ -277,41 +296,25 @@ impl UncutEvalAcc<'_> {
                         gctx.group_label, gdb.tier
                     )
                 };
-                self.recommendations.push(UncutGemRecommendation {
-                    priority: prio,
-                    action: "cut_new".to_string(),
-                    gem_name: gdb.name.clone(),
-                    gem_id: gdb.canonical_id.clone(),
-                    attr: gdb.attr.clone(),
-                    gem_tier: gdb.tier,
-                    group_index: Some(gctx.group_idx),
-                    group_label: gctx.group_label.to_string(),
-                    live_level: None,
-                    target_level: target_lv,
-                    reason,
-                });
+                self.push_rec(gctx, gdb, prio, "cut_new", (None, target_lv), reason);
             }
             Some(eq) => {
                 let live_lv = eq.level.max(1);
                 if live_lv < self.parsed.level_or_tier && live_lv < target_lv {
                     let prio = if gctx.is_priority_dps { 2 } else { 3 };
                     let next_lv = self.parsed.level_or_tier.min(target_lv);
-                    self.recommendations.push(UncutGemRecommendation {
-                        priority: prio,
-                        action: "upgrade_level".to_string(),
-                        gem_name: gdb.name.clone(),
-                        gem_id: gdb.canonical_id.clone(),
-                        attr: gdb.attr.clone(),
-                        gem_tier: gdb.tier,
-                        group_index: Some(gctx.group_idx),
-                        group_label: gctx.group_label.to_string(),
-                        live_level: Some(live_lv),
-                        target_level: target_lv,
-                        reason: format!(
-                            "Upgrade equipped Lv {live_lv} -> Lv {next_lv} (target Lv {target_lv}) in {}",
-                            gctx.group_label
-                        ),
-                    });
+                    let reason = format!(
+                        "Upgrade equipped Lv {live_lv} -> Lv {next_lv} (target Lv {target_lv}) in {}",
+                        gctx.group_label
+                    );
+                    self.push_rec(
+                        gctx,
+                        gdb,
+                        prio,
+                        "upgrade_level",
+                        (Some(live_lv), target_lv),
+                        reason,
+                    );
                 } else {
                     self.already_satisfied
                         .push(format!("{} (Lv {live_lv})", gdb.name));
@@ -319,24 +322,6 @@ impl UncutEvalAcc<'_> {
             }
         }
     }
-}
-
-fn resolve_group_label(
-    grp: &SkillGroup,
-    group_idx: usize,
-    db: &IndexDb,
-    cache: &mut HashMap<String, Option<DbGemRecord>>,
-) -> String {
-    if let Some(label) = grp.label.as_deref().filter(|s| !s.trim().is_empty()) {
-        return label.trim().to_string();
-    }
-    primary_active_in_group(grp, db, cache)
-        .and_then(|a| {
-            resolve_gem_cached(a, db, cache)
-                .map(|d| d.name)
-                .or_else(|| a.name_spec.clone())
-        })
-        .unwrap_or_else(|| format!("Group #{group_idx}"))
 }
 
 fn classify_planned_gem_kind(gdb: &DbGemRecord, role_lower: &str) -> GemKind {

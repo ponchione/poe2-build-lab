@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use super::context_stamp::{CachedIndexDb, DbFileStamp, StampedValue, ensure_stamped};
+use super::context_stamp::{DbFileStamp, StampedValue, ensure_stamped};
 
 use crate::config::{UpstreamPins, WorkspacePaths};
 use crate::copilot::{
@@ -14,24 +14,12 @@ use crate::copilot::{
 use crate::db::{ExportIndex, IndexDb, default_db_path};
 use crate::export::ExportResources;
 use crate::guardrails::{
-    GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
-    guardrails_profile_path, milestones_profile_path, output_keys_fixture_path,
-    starter_gear_profile_path,
+    AuditContext, AuditResources, GuardrailsFile, MilestonesFile, OutputKeyRegistry,
+    StarterGearProfileFile, guardrails_profile_path, milestones_profile_path,
+    output_keys_fixture_path, starter_gear_profile_path,
 };
 use crate::pob::PobSupervisor;
 use crate::tree::PassiveGraph;
-
-pub(crate) struct AuditResources<'a> {
-    pub(crate) sup: &'a mut PobSupervisor,
-    pub(crate) graph: &'a PassiveGraph,
-    pub(crate) db: &'a IndexDb,
-    pub(crate) keys: &'a OutputKeyRegistry,
-    pub(crate) milestones: &'a MilestonesFile,
-    pub(crate) guardrails: &'a GuardrailsFile,
-    pub(crate) starter_profiles: &'a StarterGearProfileFile,
-    pub(crate) upstream: Option<&'a UpstreamPins>,
-    pub(crate) export_index: Option<&'a ExportIndex>,
-}
 
 /// Long-lived per-session resource cache owned by [`super::server::McpServer`], reusing one
 /// persistent [`PobSupervisor`], read-only [`PassiveGraph`], stat-checked [`IndexDb`],
@@ -40,8 +28,8 @@ pub(crate) struct AuditResources<'a> {
 pub struct McpSessionCache {
     pub(crate) supervisor: Option<PobSupervisor>,
     pub(crate) graph: Option<Arc<PassiveGraph>>,
-    pub(crate) default_db: Option<CachedIndexDb>,
-    override_db: Option<CachedIndexDb>,
+    pub(crate) default_db: Option<StampedValue<IndexDb>>,
+    override_db: Option<StampedValue<IndexDb>>,
     pub(crate) export_index: Option<ExportIndex>,
     pub(crate) keys: Option<StampedValue<OutputKeyRegistry>>,
     pub(crate) milestones: Option<StampedValue<MilestonesFile>>,
@@ -78,7 +66,7 @@ impl McpSessionCache {
     }
 
     pub(crate) fn default_db(&self) -> &IndexDb {
-        &self.default_db.as_ref().expect("default db ensured").db
+        &self.default_db.as_ref().expect("default db ensured").value
     }
 
     pub(crate) fn export_resources(&self) -> ExportResources<'_> {
@@ -96,22 +84,31 @@ impl McpSessionCache {
         }
     }
 
-    pub(crate) fn audit_resources(&mut self) -> AuditResources<'_> {
-        AuditResources {
-            sup: self.supervisor.as_mut().expect("supervisor ensured"),
-            graph: self.graph.as_deref().expect("graph ensured"),
-            db: &self.default_db.as_ref().expect("default db ensured").db,
-            keys: &self.keys.as_ref().expect("keys ensured").value,
-            milestones: &self.milestones.as_ref().expect("milestones ensured").value,
-            guardrails: &self.guardrails.as_ref().expect("guardrails ensured").value,
-            starter_profiles: &self
-                .starter_profiles
-                .as_ref()
-                .expect("starter profiles ensured")
-                .value,
-            upstream: self.upstream.as_ref().map(|u| &u.value),
-            export_index: self.export_index.as_ref(),
-        }
+    pub(crate) fn audit_resources<'a>(
+        &'a mut self,
+        paths: &'a WorkspacePaths,
+    ) -> (&'a mut PobSupervisor, AuditResources<'a>, AuditContext<'a>) {
+        (
+            self.supervisor.as_mut().expect("supervisor ensured"),
+            AuditResources {
+                paths,
+                graph: self.graph.as_deref().expect("graph ensured"),
+                db: &self.default_db.as_ref().expect("default db ensured").value,
+                keys: &self.keys.as_ref().expect("keys ensured").value,
+                milestones: &self.milestones.as_ref().expect("milestones ensured").value,
+                guardrails: &self.guardrails.as_ref().expect("guardrails ensured").value,
+                starter_profiles: &self
+                    .starter_profiles
+                    .as_ref()
+                    .expect("starter profiles ensured")
+                    .value,
+            },
+            AuditContext {
+                upstream: self.upstream.as_ref().map(|u| &u.value),
+                export_index: self.export_index.as_ref(),
+                skip_milestone_db_verify: false,
+            },
+        )
     }
 }
 
@@ -177,12 +174,11 @@ impl<'a> ToolExecutionContext<'a> {
 
     pub(crate) fn ensure_default_db(&mut self) -> Result<&IndexDb> {
         let db_path = default_db_path(self.paths);
-        let stamp = DbFileStamp::read(&db_path)?;
-        let cache = &mut *self.cache;
-        if !cache.default_db.as_ref().is_some_and(|c| c.stamp == stamp) {
-            let db = IndexDb::open_readonly(&db_path)?;
-            cache.default_db = Some(CachedIndexDb { stamp, db });
-            cache.export_index = None;
+        let (changed, _) = ensure_stamped(&mut self.cache.default_db, &db_path, || {
+            IndexDb::open_readonly(&db_path)
+        })?;
+        if changed {
+            self.cache.export_index = None;
         }
         Ok(self.cache.default_db())
     }
@@ -192,13 +188,12 @@ impl<'a> ToolExecutionContext<'a> {
         let Some(override_path) = db_override.filter(|p| *p != default_path.as_path()) else {
             return self.ensure_default_db();
         };
-        let stamp = DbFileStamp::read(override_path)?;
-        let slot = &mut self.cache.override_db;
-        if !slot.as_ref().is_some_and(|c| c.stamp == stamp) {
-            let db = IndexDb::open_readonly(override_path)?;
-            *slot = Some(CachedIndexDb { stamp, db });
-        }
-        Ok(&slot.as_ref().expect("override db ensured").db)
+        Ok(
+            ensure_stamped(&mut self.cache.override_db, override_path, || {
+                IndexDb::open_readonly(override_path)
+            })?
+            .1,
+        )
     }
 
     pub(crate) fn ensure_keys(&mut self) -> Result<()> {
@@ -280,6 +275,18 @@ impl<'a> ToolExecutionContext<'a> {
         Ok(())
     }
 
+    pub(crate) fn with_audit_resources<T>(
+        &mut self,
+        request_timeout_secs: Option<u64>,
+        f: impl FnOnce(&mut PobSupervisor, AuditResources<'_>, AuditContext<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_audit_resources()?;
+        self.run_with_timeout(request_timeout_secs, |paths, cache| {
+            let (sup, res, audit_ctx) = cache.audit_resources(paths);
+            f(sup, res, audit_ctx)
+        })
+    }
+
     pub(crate) fn ensure_export_resources(&mut self) -> Result<()> {
         let db_path = default_db_path(self.paths);
         let stamp = DbFileStamp::read(&db_path)?;
@@ -305,7 +312,7 @@ impl<'a> ToolExecutionContext<'a> {
             });
             self.cache.graph = Some(graph_res?);
             let (db, index) = db_idx_res?;
-            self.cache.default_db = Some(CachedIndexDb { stamp, db });
+            self.cache.default_db = Some(StampedValue { stamp, value: db });
             self.cache.export_index = Some(index);
         } else {
             self.ensure_graph()?;
@@ -372,7 +379,7 @@ impl<'a> ToolExecutionContext<'a> {
             let sup = cache.supervisor.as_mut().expect("supervisor ensured");
             let resources = DeathLogResources {
                 graph: cache.graph.as_deref(),
-                db: cache.default_db.as_ref().map(|c| &c.db),
+                db: cache.default_db.as_ref().map(|c| &c.value),
                 keys: cache.keys.as_ref().map(|k| &k.value),
                 guardrails: cache.guardrails.as_ref().map(|g| &g.value),
             };

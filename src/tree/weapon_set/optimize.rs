@@ -3,21 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 
 use crate::buildspec::BuildSpec;
-use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::guardrails::pass5_resources::{SustainResource, spec_has_claimed_resource_sustain};
-use crate::guardrails::{
-    GuardrailsFile, MilestonesFile, OutputKeyRegistry, active_weapon_sets_for_spec,
-    primary_skill_group_for_ws,
-};
+use crate::guardrails::{active_weapon_sets_for_spec, primary_skill_group_for_ws};
 use crate::pob::PobSupervisor;
-use crate::tree::{EngineTreeGrants, PassiveGraph, validate_tree_inferred};
+use crate::tree::{EngineTreeGrants, validate_tree_inferred};
 
 use super::budget::{
     available_ws_points_for_set, projected_total_points_after_plan, ws_used_for_set,
 };
 use super::candidates::{
-    BranchRemovalEval, collect_direct_expansion_candidates, collect_paired_split_candidates,
+    collect_direct_expansion_candidates, collect_paired_split_candidates,
     evaluate_set0_branch_removals,
 };
 use super::dual_split::collect_dual_split_candidates;
@@ -25,7 +21,10 @@ use super::eval::{
     TierCWeaponSetEval, combat_dps_gain_pct, evaluate_tier_c_weapon_sets,
     identify_combat_weapon_sets, reload_spec_into_supervisor, round_metric,
 };
-use super::types::{CandidateMovePlan, SplitEnv, WeaponSetSplitOptions, WeaponSetSplitReport};
+use super::types::{
+    CandidateMovePlan, RoundCtx, SplitEnv, WeaponSetSplitOptions, WeaponSetSplitReport,
+    WeaponSetSplitResources,
+};
 use super::verify::{
     RoundVerifyOutcome, SplitCheckpoint, SplitState, verify_and_accept_round_candidate,
 };
@@ -33,45 +32,25 @@ use super::verify::{
 /// Evaluates moving Set 0 leaf branches into Weapon Set 1 / 2 (and WS 3 when unlocked) and
 /// allocating weapon-set-specialized branches within the per-set cap `Q + C` and strict §6.4
 /// connectivity rules, preserving Pass 5 swap EHP / PhysMaxHit / attribute / Spirit safety.
-#[allow(clippy::too_many_arguments)]
 pub fn optimize_weapon_set_split(
-    paths: &WorkspacePaths,
     sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    keys: &OutputKeyRegistry,
-    milestones: &MilestonesFile,
-    guardrails: &GuardrailsFile,
+    res: &WeaponSetSplitResources<'_>,
     base_spec: &BuildSpec,
     opts: &WeaponSetSplitOptions,
 ) -> Result<WeaponSetSplitReport> {
-    let owned_db = IndexDb::open_readonly(&default_db_path(paths)).ok();
-    optimize_weapon_set_split_with_db(
-        paths,
-        sup,
-        graph,
-        owned_db.as_ref(),
-        keys,
-        milestones,
-        guardrails,
-        base_spec,
-        opts,
-    )
-}
-
-/// Same as [`optimize_weapon_set_split`], reusing an already-opened [`IndexDb`] handle instead of
-/// reopening `data/poe2.db`.
-#[allow(clippy::too_many_arguments)]
-pub fn optimize_weapon_set_split_with_db(
-    paths: &WorkspacePaths,
-    sup: &mut PobSupervisor,
-    graph: &PassiveGraph,
-    db_opt: Option<&IndexDb>,
-    keys: &OutputKeyRegistry,
-    milestones: &MilestonesFile,
-    guardrails: &GuardrailsFile,
-    base_spec: &BuildSpec,
-    opts: &WeaponSetSplitOptions,
-) -> Result<WeaponSetSplitReport> {
+    let owned_db = if res.db.is_none() {
+        IndexDb::open_readonly(&default_db_path(res.paths)).ok()
+    } else {
+        None
+    };
+    let db_opt = res.db.or(owned_db.as_ref());
+    let (paths, graph, keys, milestones, guardrails) = (
+        res.paths,
+        res.graph,
+        res.keys,
+        res.milestones,
+        res.guardrails,
+    );
     let effective_milestone = opts
         .milestone
         .as_deref()
@@ -122,23 +101,33 @@ pub fn optimize_weapon_set_split_with_db(
     }
 
     let combat_sets = identify_combat_weapon_sets(base_spec, &active_sets);
+    let has_claimed_mana_sustain =
+        spec_has_claimed_resource_sustain(base_spec, profile, SustainResource::Mana, db_opt)
+            .unwrap_or(false);
+    let has_claimed_life_sustain =
+        spec_has_claimed_resource_sustain(base_spec, profile, SustainResource::Life, db_opt)
+            .unwrap_or(false);
+    let starting_total_points = initial_legality.budget.total_points_used;
+    let env = SplitEnv {
+        graph,
+        keys,
+        profile,
+        floors,
+        db: db_opt,
+        milestone_ctx: &milestone_ctx,
+        active_sets: &active_sets,
+        combat_sets: &combat_sets,
+        has_claimed_mana_sustain,
+        has_claimed_life_sustain,
+        opts,
+        starting_total_points,
+    };
 
     let TierCWeaponSetEval {
         snapshots: baseline_snapshots,
         pass5: baseline_pass5,
         pass4_passed: baseline_pass4_passed,
-    } = evaluate_tier_c_weapon_sets(
-        sup,
-        graph,
-        keys,
-        profile,
-        floors,
-        db_opt,
-        base_spec,
-        &milestone_ctx,
-        &active_sets,
-    )
-    .with_context(|| {
+    } = evaluate_tier_c_weapon_sets(sup, &env, base_spec).with_context(|| {
         format!(
             "failed baseline Tier C evaluation for weapon-set split (workspace {})",
             paths.root.display()
@@ -174,29 +163,6 @@ pub fn optimize_weapon_set_split_with_db(
             notes,
         });
     }
-
-    let has_claimed_mana_sustain =
-        spec_has_claimed_resource_sustain(base_spec, profile, SustainResource::Mana, db_opt)
-            .unwrap_or(false);
-    let has_claimed_life_sustain =
-        spec_has_claimed_resource_sustain(base_spec, profile, SustainResource::Life, db_opt)
-            .unwrap_or(false);
-
-    let starting_total_points = initial_legality.budget.total_points_used;
-    let env = SplitEnv {
-        graph,
-        keys,
-        profile,
-        floors,
-        db: db_opt,
-        milestone_ctx: &milestone_ctx,
-        active_sets: &active_sets,
-        combat_sets: &combat_sets,
-        has_claimed_mana_sustain,
-        has_claimed_life_sustain,
-        opts,
-        starting_total_points,
-    };
 
     let checkpoint = SplitCheckpoint {
         spec: base_spec.clone(),
@@ -251,63 +217,41 @@ pub fn optimize_weapon_set_split_with_db(
             .iter()
             .map(|&ws| (ws, primary_skill_group_for_ws(&state.spec, ws)))
             .collect();
+        let round_ctx = RoundCtx {
+            spec: &state.spec,
+            grants: &grants,
+            budget: &state.legality.budget,
+            ws_groups: &ws_groups,
+            snapshots: &state.snapshots,
+        };
 
         let mut candidates: Vec<CandidateMovePlan> = collect_direct_expansion_candidates(
             sup,
             &env,
-            &state.spec,
-            &grants,
-            &state.legality.budget,
-            &ws_groups,
-            &state.snapshots,
+            &round_ctx,
             &mut deprioritized_expand_targets,
             &tier_c_blocked_expand_targets,
         )?;
 
         if candidates.is_empty() {
-            let BranchRemovalEval {
-                pure_moves,
-                clean_branches,
-                remove_snaps,
-            } = evaluate_set0_branch_removals(
+            let mut removals = evaluate_set0_branch_removals(sup, &env, &round_ctx)?;
+            candidates.append(&mut removals.pure_moves);
+            candidates.extend(collect_paired_split_candidates(
                 sup,
                 &env,
-                &state.spec,
-                &grants,
-                &state.legality.budget,
-                &ws_groups,
-                &state.snapshots,
-            )?;
-            candidates.extend(pure_moves);
-
-            let paired_cands = collect_paired_split_candidates(
-                sup,
-                &env,
-                &state.spec,
-                &grants,
-                &state.legality.budget,
-                &ws_groups,
-                &state.snapshots,
-                &clean_branches,
-                &remove_snaps,
+                &round_ctx,
+                &removals,
                 &mut deprioritized_expand_targets,
-            )?;
-            candidates.extend(paired_cands);
-
+            )?);
             if candidates.is_empty() {
-                let dual_cands = collect_dual_split_candidates(
+                candidates.extend(collect_dual_split_candidates(
                     sup,
                     &env,
-                    &state.spec,
-                    &state.legality.budget,
-                    &ws_groups,
-                    &state.snapshots,
-                    &clean_branches,
-                    &remove_snaps,
+                    &round_ctx,
+                    &removals,
                     can_refill_later,
                     state.consecutive_dual_splits_without_expand,
-                )?;
-                candidates.extend(dual_cands);
+                )?);
             }
         }
 

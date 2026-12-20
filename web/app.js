@@ -9,7 +9,6 @@ import {
   renderEmptyWorkbenchState,
   renderLoadingOverlay,
   scheduleIdleTask,
-  upsertDeathInOverview,
   writeSavedLayoutMode,
 } from './app_chrome.js';
 import { createClientLogger, installGlobalClientLogger, setActiveClientLogger } from './client_log.js';
@@ -22,7 +21,11 @@ import {
   resetGameAssetsCache,
 } from './game_assets.js';
 import { createHotReloadController } from './hot_reload.js';
-import { createLiveActionsController, ensureLiveDialogsHost } from './live_state.js';
+import {
+  createLiveActionsController,
+  ensureLiveDialogsHost,
+  upsertDeathInOverview,
+} from './live_state.js';
 import { wireCompanionWorkbench } from './panels/companion_bar.js';
 import { mountCopilotPanel } from './panels/copilot.js';
 import { mountExplorerPanel } from './panels/explorer.js';

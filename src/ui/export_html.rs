@@ -15,8 +15,8 @@ use super::geometry::TreeGeometryResponse;
 use super::tree_assets::{OfflineTreeAssets, load_offline_tree_assets};
 
 const MODULE_ORDER: &[&str] = &[
-    "milestones.js",
     "core.js",
+    "milestones.js",
     "live_state.js",
     "hot_reload.js",
     "game_assets.js",
@@ -116,18 +116,18 @@ pub fn escape_json_for_html_script(raw_json: &str) -> String {
     out
 }
 
-/// Escape closing `</script` sequences inside bundled inline JS (case-insensitive).
-fn escape_inline_script_closing_tags(js: &str) -> String {
-    let bytes = js.as_bytes();
-    let needle = b"</script";
-    let mut out = String::with_capacity(js.len());
+fn escape_closing_tag(src: &str, needle: &[u8], prefix: &str, preserve_tail: bool) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
     let mut last = 0;
     let mut i = 0;
     while i + needle.len() <= bytes.len() {
         if bytes[i] == b'<' && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            out.push_str(&js[last..i]);
-            out.push_str("<\\/");
-            out.push_str(&js[i + 2..i + needle.len()]);
+            out.push_str(&src[last..i]);
+            out.push_str(prefix);
+            if preserve_tail {
+                out.push_str(&src[i + 2..i + needle.len()]);
+            }
             i += needle.len();
             last = i;
         } else {
@@ -135,34 +135,18 @@ fn escape_inline_script_closing_tags(js: &str) -> String {
         }
     }
     if last == 0 {
-        return js.to_string();
+        return src.to_string();
     }
-    out.push_str(&js[last..]);
+    out.push_str(&src[last..]);
     out
 }
 
-/// Escape closing `</style` sequences inside inlined CSS (case-insensitive).
+fn escape_inline_script_closing_tags(js: &str) -> String {
+    escape_closing_tag(js, b"</script", "<\\/", true)
+}
+
 fn escape_inline_style_closing_tags(css: &str) -> String {
-    let bytes = css.as_bytes();
-    let needle = b"</style";
-    let mut out = String::with_capacity(css.len());
-    let mut last = 0;
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        if bytes[i] == b'<' && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            out.push_str(&css[last..i]);
-            out.push_str("\\3c /style");
-            i += needle.len();
-            last = i;
-        } else {
-            i += 1;
-        }
-    }
-    if last == 0 {
-        return css.to_string();
-    }
-    out.push_str(&css[last..]);
-    out
+    escape_closing_tag(css, b"</style", "\\3c /style", false)
 }
 
 fn strip_modulepreload_links(html: &str) -> String {

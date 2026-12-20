@@ -4,10 +4,6 @@ const HR_MUTATION_SUPPRESS_MS = 1_200;
 
 let hrAssetRev = '';
 
-export function getAssetRevision() {
-  return hrAssetRev;
-}
-
 export function setAssetRevision(rev) {
   if (rev === undefined || rev === null || rev === '') return hrAssetRev;
   hrAssetRev = String(rev);

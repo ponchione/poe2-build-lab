@@ -27,10 +27,41 @@ use super::api_pool::{
 use super::{
     ApiError, AppState, LiveTreeDiffResponse, LoadedGameResources, OverviewEvalBlock,
     OverviewResponse, OverviewTreeState, TreeStateAttributeChoices, lock_ready_supervisor,
-    resolve_live_spec,
+    resolve_effective_milestone, resolve_live_spec,
 };
+use crate::character::CharacterProfile;
 use crate::ui::skill_roadmap::{BuildOptionContext, build_skill_roadmap_sync};
 use crate::ui::tree_progression::{build_tree_progression_sync, resolve_set0_leveling_order};
+
+fn assemble_overview_response(
+    state: &AppState,
+    res: &LoadedGameResources,
+    clean_slug: &str,
+    profile: CharacterProfile,
+    milestone: String,
+    core: &CachedOverviewCore,
+) -> Result<OverviewResponse, ApiError> {
+    let (deaths, loot_evals) =
+        read_recent_copilot_logs(&state.paths, &state.copilot_logs_cache, clean_slug)?;
+    let quest_tracker = res
+        .quest_catalog
+        .build_tracker_view(&profile.quest_flags, &profile.quest_choices);
+    Ok(OverviewResponse {
+        character: profile,
+        milestone,
+        spec: core.spec.clone(),
+        tree_state: core.tree_state.clone(),
+        live_tree_diff: core.live_tree_diff.clone(),
+        staged_milestones: core.staged_milestones.clone(),
+        skill_roadmap: core.skill_roadmap.clone(),
+        tree_progression: core.tree_progression.clone(),
+        eval: core.eval.clone(),
+        audit: core.audit.clone(),
+        deaths,
+        loot_evals,
+        quest_tracker,
+    })
+}
 
 /// Builds the workbench overview for a character's live state (`live.toml`, evaluated at the
 /// character's own act) with the planned build as a comparison overlay at `compare_milestone`
@@ -42,11 +73,7 @@ pub fn compute_overview_sync(
 ) -> Result<OverviewResponse, ApiError> {
     let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
     let live_milestone = profile.current_milestone.clone();
-    let effective_milestone = compare_milestone
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&live_milestone)
-        .to_string();
+    let effective_milestone = resolve_effective_milestone(compare_milestone, &profile);
     let res = state.resources();
     for ms in [&live_milestone, &effective_milestone] {
         res.milestones
@@ -66,26 +93,14 @@ pub fn compute_overview_sync(
     };
 
     if let Some(cached) = state.overview_cache.get(&cache_key) {
-        let (deaths, loot_evals) =
-            read_recent_copilot_logs(&state.paths, &state.copilot_logs_cache, &clean_slug)?;
-        let quest_tracker = res
-            .quest_catalog
-            .build_tracker_view(&profile.quest_flags, &profile.quest_choices);
-        return Ok(OverviewResponse {
-            character: profile,
-            milestone: effective_milestone,
-            spec: cached.spec.clone(),
-            tree_state: cached.tree_state.clone(),
-            live_tree_diff: cached.live_tree_diff.clone(),
-            staged_milestones: cached.staged_milestones.clone(),
-            skill_roadmap: cached.skill_roadmap.clone(),
-            tree_progression: cached.tree_progression.clone(),
-            eval: cached.eval.clone(),
-            audit: cached.audit.clone(),
-            deaths,
-            loot_evals,
-            quest_tracker,
-        });
+        return assemble_overview_response(
+            state,
+            &res,
+            &clean_slug,
+            profile,
+            effective_milestone,
+            &cached,
+        );
     }
 
     let resolved = resolve_ui_milestone_spec(
@@ -237,28 +252,14 @@ pub fn compute_overview_sync(
         audit: audit_report,
     });
     state.overview_cache.insert(cache_key, Arc::clone(&core));
-
-    let (deaths, loot_evals) =
-        read_recent_copilot_logs(&state.paths, &state.copilot_logs_cache, &clean_slug)?;
-    let quest_tracker = res
-        .quest_catalog
-        .build_tracker_view(&profile.quest_flags, &profile.quest_choices);
-
-    Ok(OverviewResponse {
-        character: profile,
-        milestone: effective_milestone,
-        spec: core.spec.clone(),
-        tree_state: core.tree_state.clone(),
-        live_tree_diff: core.live_tree_diff.clone(),
-        staged_milestones: core.staged_milestones.clone(),
-        skill_roadmap: core.skill_roadmap.clone(),
-        tree_progression: core.tree_progression.clone(),
-        eval: core.eval.clone(),
-        audit: core.audit.clone(),
-        deaths,
-        loot_evals,
-        quest_tracker,
-    })
+    assemble_overview_response(
+        state,
+        &res,
+        &clean_slug,
+        profile,
+        effective_milestone,
+        &core,
+    )
 }
 
 fn build_overview_tree_state(

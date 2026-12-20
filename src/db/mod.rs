@@ -80,6 +80,36 @@ pub struct IndexDb {
     readonly_cache_key: Option<DbCacheKey>,
 }
 
+pub(super) fn read_raw_entity_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, String, String, String, String)> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+}
+
+pub(super) fn decode_entity_row(
+    (kind, id, name, scope, json_str): (String, String, String, String, String),
+) -> Result<EntityRow> {
+    let json: serde_json::Value = serde_json::from_str(&json_str)
+        .with_context(|| format!("invalid JSON payload for {kind}:{id}:{scope}"))?;
+    Ok(EntityRow {
+        kind,
+        id,
+        name,
+        scope,
+        json,
+    })
+}
+
+pub(super) fn map_coverage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CoverageRow> {
+    Ok(CoverageRow {
+        kind: r.get(0)?,
+        id: r.get(1)?,
+        scope: r.get(2)?,
+        line: r.get(3)?,
+        status: r.get(4)?,
+    })
+}
+
 impl IndexDb {
     /// Opens an existing mechanics index database in read-only mode and verifies
     /// `meta.schema_version` matches [`SCHEMA_VERSION`] (L1).
@@ -191,46 +221,18 @@ impl IndexDb {
         let mut stmt = self
             .conn
             .prepare_cached("SELECT key, value FROM meta ORDER BY key")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut out = BTreeMap::new();
-        for row in rows {
-            let (k, v) = row?;
-            out.insert(k, v);
-        }
-        Ok(out)
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn get_entity(&self, kind: &str, id: &str, scope: &str) -> Result<Option<EntityRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT kind, id, name, scope, json FROM entities WHERE kind = ?1 AND id = ?2 AND scope = ?3",
         )?;
-        let row = stmt
-            .query_row(params![kind, id, scope], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })
-            .optional()?;
-        match row {
-            Some((kind, id, name, scope, json_str)) => {
-                let json: serde_json::Value = serde_json::from_str(&json_str)
-                    .with_context(|| format!("invalid JSON payload for {kind}:{id}:{scope}"))?;
-                Ok(Some(EntityRow {
-                    kind,
-                    id,
-                    name,
-                    scope,
-                    json,
-                }))
-            }
-            None => Ok(None),
-        }
+        stmt.query_row(params![kind, id, scope], read_raw_entity_row)
+            .optional()?
+            .map(decode_entity_row)
+            .transpose()
     }
 
     /// Returns all sorted neighbor node IDs for `node_id` from the undirected `passive_edges` table.
@@ -241,12 +243,8 @@ impl IndexDb {
              SELECT from_id AS neighbor FROM passive_edges WHERE to_id = ?1 \
              ORDER BY neighbor",
         )?;
-        let rows = stmt.query_map(params![node_id], |row| row.get::<_, u32>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        let rows = stmt.query_map(params![node_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Returns coverage lines recorded for an entity `(kind, id, scope)`.
@@ -256,20 +254,8 @@ impl IndexDb {
              WHERE kind = ?1 AND id = ?2 AND scope = ?3 \
              ORDER BY rowid",
         )?;
-        let rows = stmt.query_map(params![kind, id, scope], |r| {
-            Ok(CoverageRow {
-                kind: r.get(0)?,
-                id: r.get(1)?,
-                scope: r.get(2)?,
-                line: r.get(3)?,
-                status: r.get(4)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        let rows = stmt.query_map(params![kind, id, scope], map_coverage_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn count_fts_rows(&self) -> Result<usize> {

@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::buildspec::{
     BuildSpec, InputFormat, buildspec_to_xml, load_buildspec_input, lookup_ascendancy, lookup_class,
 };
-use crate::config::WorkspacePaths;
+use crate::config::{WorkspacePaths, utc_now_iso8601};
+use crate::copilot::item_eval::build_metric_delta_groups;
 use crate::copilot::{
     DpsDeltas, MaxHitDeltas, MetricDelta, ResistDeltas, SpiritDeltas, read_windows_clipboard_raw,
 };
@@ -22,9 +23,10 @@ use super::jsonl::{append_jsonl_record, count_jsonl_records, read_jsonl_records}
 pub use super::snapshot_diff::diff_passive_trees;
 use super::snapshot_diff::{diff_item_slots, diff_skill_groups};
 use super::store::{
-    character_dir, current_utc_iso8601, load_character, resolve_ascendancy_for_class,
-    resolve_character_slug, save_character, validate_slug,
+    character_dir, load_character, resolve_ascendancy_for_class, resolve_character_slug,
+    save_character, validate_slug,
 };
+use super::validate::non_empty_trimmed;
 
 const SNAPSHOT_VALIDATE_EVAL_OPTS: EvalRequestOptions<'static> = EvalRequestOptions {
     include_coverage: Some(false),
@@ -245,7 +247,7 @@ pub struct SnapshotDiffReport {
     pub to_warnings: Vec<String>,
 }
 
-fn boot_supervisor_with<T, F>(
+pub(crate) fn boot_supervisor_with<T, F>(
     paths: &WorkspacePaths,
     boot_timeout: Duration,
     request_timeout: Duration,
@@ -358,7 +360,7 @@ pub fn save_snapshot_with_supervisor(
     let snapshots_dir = char_dir.join("snapshots");
     fs::create_dir_all(&snapshots_dir)
         .with_context(|| format!("failed to create {}", snapshots_dir.display()))?;
-    let timestamp_utc = current_utc_iso8601();
+    let timestamp_utc = utc_now_iso8601();
     let ts_compact = timestamp_utc.replace(['-', ':'], "");
     let index_path = snapshots_dir.join("index.jsonl");
     let mut seq = count_jsonl_records(&index_path) + 1;
@@ -393,12 +395,7 @@ pub fn save_snapshot_with_supervisor(
         .with_context(|| format!("failed to write {}", live_path.display()))?;
 
     let passive_count = count_allocated_non_start_passives(&spec, loaded_cls.start_node_id);
-    let note = opts
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let note = non_empty_trimmed(opts.note.as_deref()).map(ToOwned::to_owned);
     let asc = (!spec.character.ascendancy.trim().is_empty()).then(|| {
         resolve_ascendancy_for_class(loaded_cls, Some(&spec.character.ascendancy))
             .ok()
@@ -436,7 +433,7 @@ pub fn save_snapshot_with_supervisor(
     if profile.ascendancy.is_none() && asc.is_some() {
         profile.ascendancy = asc;
     }
-    profile.updated_at = current_utc_iso8601();
+    profile.updated_at = utc_now_iso8601();
     save_character(paths, &profile)?;
 
     Ok(SaveSnapshotReport {
@@ -495,21 +492,7 @@ fn eval_loaded_for_diff(
     loaded: &crate::buildspec::LoadedBuildSpec,
     milestone_override: Option<&str>,
 ) -> Result<(EvalOutput, Option<String>)> {
-    let is_xml = matches!(loaded.format, InputFormat::Pob2Xml | InputFormat::ShareCode);
-    let (milestone, xml) = if is_xml && milestone_override.is_none() {
-        (
-            None,
-            loaded
-                .raw_xml
-                .clone()
-                .expect("XML/share-code load always populates raw_xml"),
-        )
-    } else {
-        (
-            Some(loaded.milestone.clone()),
-            buildspec_to_xml(&loaded.spec, &loaded.milestone_context)?,
-        )
-    };
+    let (milestone, xml) = loaded.render_xml(milestone_override)?;
     let load_ack = sup.ensure_loaded_xml(&xml)?;
     let mut out = sup.eval_with_options(None, None, &SNAPSHOT_DIFF_EVAL_OPTS)?;
     for w in load_ack.applied_state.warnings {
@@ -572,53 +555,20 @@ pub fn diff_snapshots_with_supervisor(
     let (to_eval, to_eval_ms) = eval_loaded_for_diff(sup, &to_loaded, opts.milestone.as_deref())
         .with_context(|| format!("failed to evaluate diff target '{to_label}'"))?;
 
-    let (dps, max_hits, resists, spirit) = {
-        let d = |k: &str| {
-            MetricDelta::compute(
+    let (dps, max_hits, resists, spirit) = build_metric_delta_groups(
+        |k| {
+            Ok(MetricDelta::compute(
                 from_eval.get_f64(k).unwrap_or(0.0),
                 to_eval.get_f64(k).unwrap_or(0.0),
-            )
-        };
-        let spirit_unreserved = d("SpiritUnreserved");
-        let spirit_deficit_after = spirit_unreserved.candidate < -1e-6;
-        (
-            DpsDeltas {
-                full_dps: d("FullDPS"),
-                combined_dps: d("CombinedDPS"),
-                total_dps: d("TotalDPS"),
-                total_dot_dps: d("TotalDotDPS"),
-            },
-            MaxHitDeltas {
-                total_ehp: d("TotalEHP"),
-                life: d("Life"),
-                energy_shield: d("EnergyShield"),
-                armour: d("Armour"),
-                evasion: d("Evasion"),
-                physical: d("PhysicalMaximumHitTaken"),
-                fire: d("FireMaximumHitTaken"),
-                cold: d("ColdMaximumHitTaken"),
-                lightning: d("LightningMaximumHitTaken"),
-                chaos: d("ChaosMaximumHitTaken"),
-            },
-            ResistDeltas {
-                fire: d("FireResist"),
-                cold: d("ColdResist"),
-                lightning: d("LightningResist"),
-                chaos: d("ChaosResist"),
-                fire_overcap: d("FireResistOverCap"),
-                cold_overcap: d("ColdResistOverCap"),
-                lightning_overcap: d("LightningResistOverCap"),
-                chaos_overcap: d("ChaosResistOverCap"),
-            },
-            SpiritDeltas {
-                spirit: d("Spirit"),
-                spirit_unreserved,
-                mana: d("Mana"),
-                mana_unreserved: d("ManaUnreserved"),
-                spirit_deficit_after,
-            },
-        )
-    };
+            ))
+        },
+        |k| {
+            Ok(MetricDelta::compute(
+                from_eval.get_f64(k).unwrap_or(0.0),
+                to_eval.get_f64(k).unwrap_or(0.0),
+            ))
+        },
+    )?;
     let resolve_asc_display = |raw: &str| -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() {

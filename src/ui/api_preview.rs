@@ -4,10 +4,11 @@ use std::sync::Arc;
 use anyhow::Context;
 
 use crate::buildspec::{GemSpec, SkillGroup, buildspec_to_xml};
+use crate::character::validate::non_empty_trimmed;
 use crate::guardrails::primary_skill_group_for_ws;
 use crate::optimizer::{
-    SensitivityOptions, SensitivityServiceReport, SupportRankOptions, SupportsServiceReport,
-    sensitivity_with_supervisor, supports_with_supervisor,
+    SensitivityOptions, SensitivityServiceReport, ServiceInput, SupportRankOptions,
+    SupportsServiceReport, sensitivity_with_supervisor, supports_with_supervisor,
 };
 use crate::pob::{DeltaNodeAdd, DeltaOverride, DeltaRequestOptions};
 use crate::tree::validate_tree_inferred;
@@ -16,14 +17,27 @@ use super::api_cache::{
     CachedPreviewBaseline, CachedPreviewSpec, EVAL_PREVIEW_OUTPUT_KEYS, PreviewBaselineKey,
     PreviewMetrics, PreviewSpecKey,
 };
-use super::api_milestone::resolve_ui_milestone_spec;
+use super::api_milestone::{ResolvedUiMilestoneSpec, resolve_ui_milestone_spec};
 use super::api_pool::{file_sig, sibling_overrides_sig};
 use super::{
     ApiError, AppState, EvalPreviewDeltas, EvalPreviewRequest, EvalPreviewResponse,
-    SensitivityRequest, SupportsRequest, lock_ready_supervisor, resolve_live_spec,
+    LoadedGameResources, SensitivityRequest, SupportsRequest, lock_ready_supervisor,
+    resolve_live_spec,
 };
 use crate::ui::server::http_cache::fnv1a_64;
 use crate::ui::skill_roadmap_index::load_or_cache_gem_meta_index;
+
+fn resolve_live_milestone_for_action(
+    state: &AppState,
+    slug: &str,
+) -> Result<(Arc<LoadedGameResources>, ResolvedUiMilestoneSpec, String), ApiError> {
+    let (_, profile, spec_path) = resolve_live_spec(state, slug)?;
+    let milestone = profile.current_milestone.clone();
+    let res = state.resources();
+    let resolved =
+        resolve_ui_milestone_spec(&state.paths, &res, &profile, &spec_path, "live", &milestone)?;
+    Ok((res, resolved, milestone))
+}
 
 fn normalize_pob2_attr_choice(raw: &str) -> Result<&'static str, ApiError> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -55,7 +69,7 @@ pub(super) fn eval_preview_sync(
     let spec_key = PreviewSpecKey {
         spec_path: spec_path.clone(),
         milestone: effective_milestone.clone(),
-        base_spec_sig: base_spec_sig.clone(),
+        base_spec_sig,
         sibling_override_sig: sibling_sig,
     };
     let cached_spec = if let Some(hit) = state.preview_cache.get_spec(&spec_key) {
@@ -218,32 +232,29 @@ pub(super) fn eval_preview_sync(
         include_requirement_warnings: Some(false),
     };
 
+    let mut overrides = Vec::with_capacity(2);
+    if cached_baseline.is_none() {
+        overrides.push(DeltaOverride {
+            weapon_set: Some(target_ws),
+            main_socket_group: Some(primary_group),
+            use_full_dps: Some(true),
+            ..Default::default()
+        });
+    }
+    overrides.push(candidate_override);
+    let results = {
+        let mut sup = lock_ready_supervisor(state)?;
+        sup.ensure_loaded_xml_fast(base_xml)
+            .map_err(|e| anyhow::anyhow!("PoB2 worker failed to load base build: {e}"))?;
+        sup.delta_with_options(&overrides, &delta_opts)
+            .map_err(|e| anyhow::anyhow!("PoB2 Tier A delta failed: {e}"))?
+    };
     let (base_metrics, cand_metrics) = if let Some(cached) = cached_baseline {
-        let results = {
-            let mut sup = lock_ready_supervisor(state)?;
-            sup.ensure_loaded_xml_fast(base_xml)
-                .map_err(|e| anyhow::anyhow!("PoB2 worker failed to load base build: {e}"))?;
-            sup.delta_with_options(&[candidate_override], &delta_opts)
-                .map_err(|e| anyhow::anyhow!("PoB2 Tier A delta failed: {e}"))?
-        };
         let cand_out = results
             .first()
             .ok_or_else(|| anyhow::anyhow!("missing candidate delta result"))?;
         (cached.outputs, PreviewMetrics::from_delta(cand_out))
     } else {
-        let baseline_override = DeltaOverride {
-            weapon_set: Some(target_ws),
-            main_socket_group: Some(primary_group),
-            use_full_dps: Some(true),
-            ..Default::default()
-        };
-        let results = {
-            let mut sup = lock_ready_supervisor(state)?;
-            sup.ensure_loaded_xml_fast(base_xml)
-                .map_err(|e| anyhow::anyhow!("PoB2 worker failed to load base build: {e}"))?;
-            sup.delta_with_options(&[baseline_override, candidate_override], &delta_opts)
-                .map_err(|e| anyhow::anyhow!("PoB2 Tier A delta failed: {e}"))?
-        };
         let base_out = results
             .first()
             .ok_or_else(|| anyhow::anyhow!("missing baseline delta result"))?;
@@ -251,7 +262,6 @@ pub(super) fn eval_preview_sync(
             .get(1)
             .ok_or_else(|| anyhow::anyhow!("missing candidate delta result"))?;
         let base_metrics = PreviewMetrics::from_delta(base_out);
-        let cand_metrics = PreviewMetrics::from_delta(cand_out);
         state.preview_cache.insert(
             baseline_key,
             CachedPreviewBaseline {
@@ -261,7 +271,7 @@ pub(super) fn eval_preview_sync(
                 base_spec_sig,
             },
         );
-        (base_metrics, cand_metrics)
+        (base_metrics, PreviewMetrics::from_delta(cand_out))
     };
 
     let deltas = cand_metrics.deltas_from(base_metrics);
@@ -279,71 +289,63 @@ pub(super) fn supports_sync(
     slug: &str,
     body: SupportsRequest,
 ) -> Result<SupportsServiceReport, ApiError> {
-    let (_, profile, spec_path) = resolve_live_spec(state, slug)?;
-    let milestone = profile.current_milestone.clone();
-    let res = state.resources();
-    let resolved =
-        resolve_ui_milestone_spec(&state.paths, &res, &profile, &spec_path, "live", &milestone)?;
+    let (res, resolved, milestone) = resolve_live_milestone_for_action(state, slug)?;
     let db = res.db_pool.checkout()?;
     let mut eval_spec = resolved.spec;
-    let (group_index, replace_gem_index) = if let Some(raw_gem_id) = body
-        .gem_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let meta = load_or_cache_gem_meta_index(&db)
-            .lookup(raw_gem_id)
-            .cloned()
-            .ok_or_else(|| {
-                ApiError::BadRequest(format!("unknown active gem '{raw_gem_id}' in poe2.db"))
-            })?;
-        if meta.is_support {
-            return Err(ApiError::BadRequest(format!(
-                "'{}' is a support gem, expected an active or spirit gem",
-                meta.name
-            )));
-        }
-        let ms_max = res
-            .milestones
-            .get(&milestone)
-            .map(|m| m.max_gem_level)
-            .unwrap_or(1);
-        let level = body
-            .gem_level
-            .unwrap_or_else(|| ms_max.max(meta.tier))
-            .clamp(1, 20);
-        let ws = eval_spec.character.weapon_set.clamp(1, 3);
-        eval_spec.skills.push(SkillGroup {
-            role: if meta.is_spirit {
-                "aura_reservation"
-            } else {
-                "optional"
+    let (group_index, replace_gem_index) =
+        if let Some(raw_gem_id) = non_empty_trimmed(body.gem_id.as_deref()) {
+            let meta = load_or_cache_gem_meta_index(&db)
+                .lookup(raw_gem_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::BadRequest(format!("unknown active gem '{raw_gem_id}' in poe2.db"))
+                })?;
+            if meta.is_support {
+                return Err(ApiError::BadRequest(format!(
+                    "'{}' is a support gem, expected an active or spirit gem",
+                    meta.name
+                )));
             }
-            .to_string(),
-            enabled: true,
-            sets: vec![ws],
-            full_dps: false,
-            label: Some(meta.name),
-            main_active_skill: 1,
-            gems: vec![GemSpec {
-                id: meta.canonical_id,
-                level,
-                quality: 0,
+            let ms_max = res
+                .milestones
+                .get(&milestone)
+                .map(|m| m.max_gem_level)
+                .unwrap_or(1);
+            let level = body
+                .gem_level
+                .unwrap_or_else(|| ms_max.max(meta.tier))
+                .clamp(1, 20);
+            let ws = eval_spec.character.weapon_set.clamp(1, 3);
+            eval_spec.skills.push(SkillGroup {
+                role: if meta.is_spirit {
+                    "aura_reservation"
+                } else {
+                    "optional"
+                }
+                .to_string(),
                 enabled: true,
+                sets: vec![ws],
+                full_dps: false,
+                label: Some(meta.name),
+                main_active_skill: 1,
+                gems: vec![GemSpec {
+                    id: meta.canonical_id,
+                    level,
+                    quality: 0,
+                    enabled: true,
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        });
-        (eval_spec.skills.len(), None)
-    } else {
-        if eval_spec.skills.is_empty() {
-            return Err(ApiError::BadRequest(
-                "character has no skill groups in live.toml yet".to_string(),
-            ));
-        }
-        (body.group_index.unwrap_or(1), body.replace_gem_index)
-    };
+            });
+            (eval_spec.skills.len(), None)
+        } else {
+            if eval_spec.skills.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "character has no skill groups in live.toml yet".to_string(),
+                ));
+            }
+            (body.group_index.unwrap_or(1), body.replace_gem_index)
+        };
     let opts = SupportRankOptions {
         milestone: Some(milestone),
         group_index,
@@ -359,9 +361,11 @@ pub(super) fn supports_sync(
         &db,
         &res.keys,
         &res.milestones,
-        resolved.input_source,
-        resolved.input_format,
-        &eval_spec,
+        ServiceInput {
+            source: resolved.input_source,
+            input_format: resolved.input_format,
+            spec: &eval_spec,
+        },
         &opts,
     )
     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
@@ -372,11 +376,7 @@ pub(super) fn sensitivity_sync(
     slug: &str,
     body: SensitivityRequest,
 ) -> Result<SensitivityServiceReport, ApiError> {
-    let (_, profile, spec_path) = resolve_live_spec(state, slug)?;
-    let milestone = profile.current_milestone.clone();
-    let res = state.resources();
-    let resolved =
-        resolve_ui_milestone_spec(&state.paths, &res, &profile, &spec_path, "live", &milestone)?;
+    let (res, resolved, milestone) = resolve_live_milestone_for_action(state, slug)?;
     let opts = SensitivityOptions {
         milestone: Some(milestone),
         weapon_set: body.weapon_set,
@@ -388,9 +388,11 @@ pub(super) fn sensitivity_sync(
         &mut sup,
         &res.keys,
         &res.milestones,
-        resolved.input_source,
-        resolved.input_format,
-        &resolved.spec,
+        ServiceInput {
+            source: resolved.input_source,
+            input_format: resolved.input_format,
+            spec: &resolved.spec,
+        },
         &opts,
     )
     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))

@@ -256,16 +256,11 @@ fn m2_ingest_reproducible_and_exact_spec_2_3_counts() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 2. Shadow, Duelist & Witch3b overridePairs resolution + special node fields
-// ---------------------------------------------------------------------------
-
 #[test]
 fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
     let paths = common::workspace_paths();
     let db = open_shared_db();
 
-    // Load ground-truth overridePairs directly from vendor/poe2-skilltree-export/data.json.
     let raw_tree: JsonValue = serde_json::from_slice(
         &fs::read(paths.skilltree_dir().join("data.json")).expect("read data.json"),
     )
@@ -310,8 +305,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
     assert_eq!(expected_class_overrides["Duelist"].len(), 30);
     assert_eq!(expected_witch3b_overrides.len(), 13);
 
-    // Exhaustively verify every Shadow and Duelist overridePair resolves cleanly,
-    // replaces content per `skillOverrides`, and leaves graph edges unchanged (§2.3 / §6.4).
     for (cls_name, pairs) in &expected_class_overrides {
         for (&node_id, &ov_skill_id) in pairs {
             let expected_ov = skill_overrides[&ov_skill_id.to_string()]
@@ -343,7 +336,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
                 base_insp.name
             );
 
-            // Graph topology (neighbor node IDs) MUST remain identical under overridePairs.
             let base_nbr_ids: Vec<u32> = base_insp.neighbors.iter().map(|n| n.node_id).collect();
             let cls_nbr_ids: Vec<u32> = cls_insp.neighbors.iter().map(|n| n.node_id).collect();
             assert_eq!(
@@ -353,7 +345,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
         }
     }
 
-    // Verify Witch3b (Abyssal Lich) ascendancy overridePairs via both internal ID and display name.
     for (&node_id, &ov_skill_id) in &expected_witch3b_overrides {
         let expected_name = skill_overrides[&ov_skill_id.to_string()]["name"]
             .as_str()
@@ -372,7 +363,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
         assert_eq!(by_id.stats, by_name.stats);
     }
 
-    // Spot-check landmark Shadow & Duelist notable overrides by ID, overridden name, and base name.
     let from_shadows = db
         .inspect_node("63064", Some("Shadow"))
         .expect("63064 Shadow");
@@ -387,7 +377,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
             .iter()
             .any(|s| s.contains("Ambushing Skills"))
     );
-    // Neighbors of 63064 (30634, 65437) must also show their Shadow-overridden names ("Evasion").
     assert_eq!(from_shadows.neighbors.len(), 2);
     assert!(
         from_shadows
@@ -396,7 +385,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
             .all(|n| n.name == "Evasion" && n.scope == "Shadow")
     );
 
-    // Looking up by Shadow-only override name works both with and without `--class Shadow`.
     let by_ov_name_scoped = db
         .inspect_node("From the Shadows", Some("Shadow"))
         .expect("From the Shadows with Shadow");
@@ -409,7 +397,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
     assert_eq!(by_ov_name_unscoped.node_id, 63064);
     assert_eq!(by_ov_name_unscoped.resolved_scope, "Shadow");
 
-    // Looking up by base name "Mystic Stance" with `--class Shadow` resolves the Shadow override.
     let by_base_with_shadow = db
         .inspect_node("Mystic Stance", Some("Shadow"))
         .expect("Mystic Stance with Shadow");
@@ -417,7 +404,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
     assert_eq!(by_base_with_shadow.name, "From the Shadows");
     assert!(by_base_with_shadow.override_applied);
 
-    // Duelist landmark override: 11037 (Volatile Catalyst -> Combatant).
     let combatant = db
         .inspect_node("Combatant", Some("Duelist"))
         .expect("Combatant Duelist");
@@ -436,7 +422,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
             .all(|n| n.name == "Block and Parry Debuff Magnitude" && n.scope == "Duelist")
     );
 
-    // Special passive fields: anoint recipe, unlockConstraint, variants, weapon-set grant.
     let fast_toxins = db
         .inspect_node("Fast Acting Toxins", None)
         .expect("node 55");
@@ -489,7 +474,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
     assert_eq!(manifold.passive_points_granted, Some(-6));
     assert_eq!(manifold.coverage_status, CoverageOverallStatus::Partial);
 
-    // Error handling: unknown class, unknown ID, typo name suggests close matches.
     assert!(db.inspect_node("50042", Some("InvalidClass")).is_err());
     assert!(db.inspect_node("9999999", None).is_err());
     let typo_err = db
@@ -501,10 +485,6 @@ fn m2_shadow_duelist_and_ascendancy_override_pairs_resolution() {
         "expected helpful not-found error, got: {typo_err}"
     );
 }
-
-// ---------------------------------------------------------------------------
-// 3. Cross-check: `coverage` table in `poe2.db` vs `pob2_worker.lua` runtime flags
-// ---------------------------------------------------------------------------
 
 /// Shortest-path BFS over `passive_edges` staying inside either the main tree (`asc_filter = None`)
 /// or a single ascendancy (`asc_filter = Some("Shadow1")`), skipping gated/variant/choice nodes
@@ -587,7 +567,6 @@ fn build_connected_spec(
         }
     }
 
-    // Assign every allocated generic attribute node so PoB2 has 0 unassigned-attribute mismatches.
     let mut dex_attrs = Vec::new();
     for &nid in &nodes {
         let ent = db
@@ -686,9 +665,6 @@ fn verify_applied_coverage_against_db(
             .inspect_node(&id_str, Some(class_name))
             .unwrap_or_else(|e| panic!("{label}: inspect_node({nid}, {class_name}) failed: {e}"));
 
-        // Determine the exact coverage rows in `data/poe2.db` for this allocated node:
-        // - If a variant effect is active on this node, combine base coverage + `variant:<effectId>`.
-        // - Otherwise use the effective scope's coverage rows (`class_name` override if present, else `""`).
         let mut cov_rows = db
             .entity_coverage("passive", &id_str, &insp.resolved_scope)
             .expect("query base/override coverage");
@@ -727,9 +703,6 @@ fn verify_applied_coverage_against_db(
             .map(|r| r.line.as_str())
             .collect();
 
-        // Exact line-by-line agreement between `coverage` table and PoB2 worker's runtime
-        // `node.sd` / `node.mods` inspection holds for EVERY allocated passive — including
-        // main-tree notables, keystones, ascendancy nodes, class overrides, and variants.
         assert_eq!(
             db_unparsed, worker_unparsed,
             "{label}: node {nid} ({}, scope={:?}) DB unparsed lines != worker unparsed_lines",
@@ -741,13 +714,6 @@ fn verify_applied_coverage_against_db(
             insp.name, insp.resolved_scope
         );
 
-        // Upstream PoB2 `PassiveSpec:ReplaceNode` (PassiveSpec.lua:2237-2253) copies `sd`/`mods`
-        // from switchable/variant options but omits copying `unknown`/`extra` flags onto the spec
-        // node. Thus:
-        // - For all non-replaced nodes (main-tree notables, keystones, regular ascendancy nodes),
-        //   both `node.unknown`/`node.extra` AND `NodeInspection.coverage_flags` match `coverage`.
-        // - For replaced nodes (class overrides & variants), runtime `node.mods` (verified above)
-        //   and `NodeInspection.coverage_flags` (from `tree.nodes[id].options`) match `coverage`.
         if !insp.override_applied && !is_variant {
             assert_eq!(
                 db_has_unknown, worker_unknown,
@@ -820,20 +786,12 @@ fn verify_applied_coverage_against_db(
 fn m2_coverage_table_agrees_with_pob2_worker_runtime_flags() {
     let paths = common::workspace_paths();
     let db = open_shared_db();
-    let mut sup = common::shared_supervisor().lock().expect("lock supervisor");
+    let mut sup = common::lock_supervisor();
     let ctx_endgame = MilestoneContext::for_milestone("endgame").expect("endgame ctx");
     let ctx_maps = MilestoneContext::for_milestone("early-maps").expect("early-maps ctx");
 
     let mut tally = CrossCheckTally::default();
 
-    // 1. Shadow / Assassin (`Shadow1`):
-    //    - Keystones: 55208 Arcane Archery (full), 56349 Chaos Inoculation (full),
-    //      34497 Heartstopper (partial/extra), 25520 Resonance (none/unknown),
-    //      14793 Embrace the Night (unknown + extra).
-    //    - Main-tree notables: 44914 Eye for Trouble (partial), 62431 Anticipation (none),
-    //      56893 Thicket Warding (unknown + extra), plus Shadow overrides 63064/34168/36479/7344.
-    //    - Assassin (`Shadow1`) ascendancy nodes: 19530 First Blood (full), 12799 Reaper's Touch
-    //      (partial), 1053 Prospero's Blade (none), 63282 Dark Fortune (unknown + extra).
     let shadow_assassin = build_connected_spec(
         &db,
         "Shadow",
@@ -855,7 +813,6 @@ fn m2_coverage_table_agrees_with_pob2_worker_runtime_flags() {
         &mut tally,
     );
 
-    // 2. Shadow / Infiltrator (`Shadow2`) — real full-gear fixture with variant node 42151 (15108).
     let shadow2_spec = BuildSpec::from_file(
         &paths
             .root
@@ -872,7 +829,6 @@ fn m2_coverage_table_agrees_with_pob2_worker_runtime_flags() {
         &mut tally,
     );
 
-    // 3. Duelist / Master at Arms (`Duelist1`) — real 3-WS fixture including 50042 Manifold Master.
     let duelist1_spec = BuildSpec::from_file(
         &paths
             .root
@@ -889,14 +845,6 @@ fn m2_coverage_table_agrees_with_pob2_worker_runtime_flags() {
         &mut tally,
     );
 
-    // 4. Duelist / Knight (`Duelist2`):
-    //    - Keystones: 9085 Crimson Assault (full), 28492 Iron Reflexes (full),
-    //      33420 Trarthan Ingenuity (none/unknown), 14540 Unwavering Stance (none/unknown).
-    //    - Main-tree notables: 20827 Full Counter (partial), 64327 Defender's Resolve (none),
-    //      plus Duelist overrides 11037 Combatant (full), 41210 Armed to the Teeth, 44605, 44836, 56910.
-    //    - Knight (`Duelist2`) ascendancy nodes: 7040 Glorious Entrance (full),
-    //      39210 Honourbound (partial/extra), 14460 Oathsworn (none/unknown),
-    //      60095 Righteous Bastion (none/unknown).
     let duelist_knight = build_connected_spec(
         &db,
         "Duelist",
@@ -939,10 +887,6 @@ fn m2_coverage_table_agrees_with_pob2_worker_runtime_flags() {
     assert!(tally.status_both_unknown_and_extra >= 3, "tally={tally:?}");
     assert!(tally.variants_checked >= 1, "tally={tally:?}");
 }
-
-// ---------------------------------------------------------------------------
-// 4. Fixed FTS5 query assertions across all major entity kinds & scopes
-// ---------------------------------------------------------------------------
 
 #[test]
 fn m2_fixed_fts5_query_assertions() {
@@ -1022,7 +966,6 @@ fn m2_fixed_fts5_query_assertions() {
             expected_top_name: "Combatant",
             expected_coverage: CoverageOverallStatus::Full,
         },
-        // Punctuation (`:`, `'`) must not break FTS5 MATCH syntax.
         ExpectedQuery {
             text: "Target: Cadigan's Forge",
             kind: Some("passive"),
@@ -1031,7 +974,6 @@ fn m2_fixed_fts5_query_assertions() {
             expected_top_name: "Target: Cadigan's Forge",
             expected_coverage: CoverageOverallStatus::Partial,
         },
-        // Hyphen (`-`) must not be misread as FTS5 NOT operator.
         ExpectedQuery {
             text: "Battle-hardened",
             kind: Some("passive"),
@@ -1112,7 +1054,6 @@ fn m2_fixed_fts5_query_assertions() {
         }
     }
 
-    // Scoped mod search (`--kind mod --scope Item`).
     let mod_resp = db
         .query(
             "Cold damage to Attacks",
@@ -1137,7 +1078,6 @@ fn m2_fixed_fts5_query_assertions() {
             .any(|h| h.stats.iter().any(|s| s.contains("Cold")))
     );
 
-    // Exact ID lookup via `query` works for both numeric passive IDs and gem metadata IDs.
     let by_gem_id = db
         .query(
             "Metadata/Items/Gem/SkillGemFireball",
@@ -1160,7 +1100,6 @@ fn m2_fixed_fts5_query_assertions() {
     assert_eq!(by_node_id.hits[0].id, "50042");
     assert_eq!(by_node_id.hits[0].name, "Manifold Master");
 
-    // Prefix search + boolean OR + `--limit`.
     let or_resp = db
         .query(
             "Fireball OR Spark",
@@ -1187,7 +1126,6 @@ fn m2_fixed_fts5_query_assertions() {
         .expect("prefix query");
     assert_eq!(prefix_resp.hits.len(), 3);
 
-    // Invalid `--kind` must fail loudly.
     assert!(
         db.query(
             "Fireball",
@@ -1201,19 +1139,14 @@ fn m2_fixed_fts5_query_assertions() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 5. CLI end-to-end tests (`poe2lab query` & `poe2lab node`, `--json` & pretty)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn m2_cli_query_and_node_json_and_pretty_outputs() {
     let paths = common::workspace_paths();
     let db_arg = shared_index().db_path.to_str().expect("utf8 db path");
 
-    let q_out = common::poe2lab_cmd()
-        .args([
-            "--root",
-            paths.root.to_str().unwrap(),
+    let q_resp: QueryResponse = common::run_cli_json_typed(
+        &paths.root,
+        &[
             "query",
             "additional Weapon Set",
             "--kind",
@@ -1222,27 +1155,17 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
             "5",
             "--db",
             db_arg,
-            "--json",
-        ])
-        .output()
-        .expect("run poe2lab query --json");
-    assert!(
-        q_out.status.success(),
-        "query --json failed: {}",
-        String::from_utf8_lossy(&q_out.stderr)
+        ],
     );
-    let q_resp: QueryResponse =
-        serde_json::from_slice(&q_out.stdout).expect("parse QueryResponse JSON");
     assert_eq!(q_resp.hits.len(), 1);
     assert_eq!(q_resp.hits[0].id, "50042");
     assert_eq!(q_resp.hits[0].name, "Manifold Master");
     assert_eq!(q_resp.hits[0].coverage_counts.full, 3);
     assert_eq!(q_resp.hits[0].coverage_counts.none, 1);
 
-    let q_shadow = common::poe2lab_cmd()
-        .args([
-            "--root",
-            paths.root.to_str().unwrap(),
+    let q_shadow_resp: QueryResponse = common::run_cli_json_typed(
+        &paths.root,
+        &[
             "query",
             "From the Shadows",
             "--kind",
@@ -1251,37 +1174,15 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
             "Shadow",
             "--db",
             db_arg,
-            "--json",
-        ])
-        .output()
-        .expect("run poe2lab query --scope Shadow");
-    assert!(q_shadow.status.success());
-    let q_shadow_resp: QueryResponse =
-        serde_json::from_slice(&q_shadow.stdout).expect("parse Shadow query JSON");
+        ],
+    );
     assert_eq!(q_shadow_resp.hits[0].id, "63064");
     assert_eq!(q_shadow_resp.hits[0].scope, "Shadow");
 
-    let n_shadow = common::poe2lab_cmd()
-        .args([
-            "--root",
-            paths.root.to_str().unwrap(),
-            "node",
-            "63064",
-            "--class",
-            "Shadow",
-            "--db",
-            db_arg,
-            "--json",
-        ])
-        .output()
-        .expect("run poe2lab node 63064 --class Shadow --json");
-    assert!(
-        n_shadow.status.success(),
-        "node --json failed: {}",
-        String::from_utf8_lossy(&n_shadow.stderr)
+    let insp_shadow: NodeInspection = common::run_cli_json_typed(
+        &paths.root,
+        &["node", "63064", "--class", "Shadow", "--db", db_arg],
     );
-    let insp_shadow: NodeInspection =
-        serde_json::from_slice(&n_shadow.stdout).expect("parse NodeInspection JSON");
     assert_eq!(insp_shadow.node_id, 63064);
     assert_eq!(insp_shadow.name, "From the Shadows");
     assert!(insp_shadow.override_applied);
@@ -1290,23 +1191,10 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
     assert_eq!(insp_shadow.coverage_lines.len(), 3);
     assert!(insp_shadow.coverage_flags.extra);
 
-    let n_duelist = common::poe2lab_cmd()
-        .args([
-            "--root",
-            paths.root.to_str().unwrap(),
-            "node",
-            "Combatant",
-            "--class",
-            "Duelist",
-            "--db",
-            db_arg,
-            "--json",
-        ])
-        .output()
-        .expect("run poe2lab node Combatant --class Duelist --json");
-    assert!(n_duelist.status.success());
-    let insp_duelist: NodeInspection =
-        serde_json::from_slice(&n_duelist.stdout).expect("parse Duelist NodeInspection");
+    let insp_duelist: NodeInspection = common::run_cli_json_typed(
+        &paths.root,
+        &["node", "Combatant", "--class", "Duelist", "--db", db_arg],
+    );
     assert_eq!(insp_duelist.node_id, 11037);
     assert!(insp_duelist.override_applied);
     assert_eq!(insp_duelist.coverage_status, CoverageOverallStatus::Full);
@@ -1367,16 +1255,10 @@ fn m2_cli_query_and_node_json_and_pretty_outputs() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 6. Audit F3 Regression Tests (C6, H8, H10, H11, H18, M6, M7, M9, L1)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn m2_f3_c6_m6_h18_multi_effect_gems_q20_and_minion_trigger_fields() {
     let db = open_shared_db();
 
-    // 1. C6: Blade of Night aggregates EngulfedInDarknessPlayer (Grasp of Darkness)
-    //    stat_sets, descriptions, and unsupported coverage lines.
     let blade_resp = db
         .query(
             "Blade of Night",
@@ -1425,8 +1307,6 @@ fn m2_f3_c6_m6_h18_multi_effect_gems_q20_and_minion_trigger_fields() {
         "Blade of Night should have 3 aggregated stat_sets (Normal Strikes, Ambushing, Grasp of Darkness)"
     );
 
-    // 2. C6 + M6: Armour Piercing Rounds aggregates ArmourPiercingBoltsPlayer (Projectile)
-    //    + ArmourPiercingBoltsAmmoPlayer (Ammunition) and Q20 Armour Break stat.
     let apr_resp = db
         .query(
             "Armour Piercing Rounds",
@@ -1474,7 +1354,6 @@ fn m2_f3_c6_m6_h18_multi_effect_gems_q20_and_minion_trigger_fields() {
         "C6: active multi-effect gem must expose Projectile/CrossbowSkill types: {apr_skill_types:?}"
     );
 
-    // 3. M6: All 12 endgame gems with unmapped Q20 qualityStats must NOT report full coverage.
     let m6_gems = [
         "Comet",
         "Frostbolt",
@@ -1517,8 +1396,6 @@ fn m2_f3_c6_m6_h18_multi_effect_gems_q20_and_minion_trigger_fields() {
         );
     }
 
-    // 4. H18: minion_skill_types, ignore_minion_types, support_gems_only,
-    //    cannot_be_supported, and is_trigger are dumped cleanly on gems, supports, and skills.
     let sniper = db
         .get_entity("gem", "Metadata/Items/Gems/SkillGemSkeletalSniper", "")
         .expect("get Skeletal Sniper")
@@ -1594,7 +1471,6 @@ fn m2_f3_c6_m6_h18_multi_effect_gems_q20_and_minion_trigger_fields() {
 fn m2_f3_h8_passive_coverage_entropy_natural_essence_and_zero_mod_extra() {
     let db = open_shared_db();
 
-    // 1. Clean Witch override 64046 (Entropy) must NOT leak base Principal Infusion unknown/extra flags.
     let entropy = db
         .inspect_node("64046", Some("Witch"))
         .expect("inspect 64046 Witch");
@@ -1608,7 +1484,6 @@ fn m2_f3_h8_passive_coverage_entropy_natural_essence_and_zero_mod_extra() {
         entropy.coverage_flags
     );
 
-    // 2. Clean Druid override 5777 (Natural Essence) must NOT leak base extra flag.
     let natural_essence = db
         .inspect_node("5777", Some("Druid"))
         .expect("inspect 5777 Druid");
@@ -1622,8 +1497,6 @@ fn m2_f3_h8_passive_coverage_entropy_natural_essence_and_zero_mod_extra() {
         natural_essence.coverage_flags
     );
 
-    // 3. Zero-mod `m.extra` node 31288 (Impale Magnitude) must classify as `none` (unknown=true, extra=false),
-    //    matching F1's `lua/pob2_worker.lua`.
     let impale_mag = db
         .inspect_node("31288", None)
         .expect("inspect 31288 Impale Magnitude");
@@ -1634,8 +1507,6 @@ fn m2_f3_h8_passive_coverage_entropy_natural_essence_and_zero_mod_extra() {
     assert!(impale_mag.coverage_flags.unknown);
     assert!(!impale_mag.coverage_flags.extra);
 
-    // 4. Every single passive row in `data/poe2.db` must have coverage_summary flags matching
-    //    its actual `coverage` table rows (0 metatable leaks across all 5,656 passive rows).
     let mut stmt = db
         .connection()
         .prepare("SELECT id, scope, json FROM entities WHERE kind = 'passive'")
@@ -1703,7 +1574,6 @@ fn m2_ascendancy_coverage_summary_counts_granted_skill_lines() {
 fn m2_f3_h11_m7_unique_buff_lines_multi_variants_and_exclusive_mods() {
     let db = open_shared_db();
 
-    // 1. H11: Unique Charms surface `buffModLines` (`buff_lines`) in FTS5 search and `stats`.
     let poison_resp = db
         .query(
             "Immune to Poison",
@@ -1745,7 +1615,6 @@ fn m2_f3_h11_m7_unique_buff_lines_multi_variants_and_exclusive_mods() {
         stun_resp.hits.iter().map(|h| &h.id).collect::<Vec<_>>()
     );
 
-    // All 12 Unique Charms must have non-empty `buff_lines`.
     let mut charm_stmt = db
         .connection()
         .prepare(
@@ -1764,7 +1633,6 @@ fn m2_f3_h11_m7_unique_buff_lines_multi_variants_and_exclusive_mods() {
         "all 12 Unique Charms must capture buff_lines: {charm_rows:?}"
     );
 
-    // 2. H11: Non-legacy multi-option variants are preserved while legacy versions are excluded.
     let prism = db
         .get_entity("unique", "Prism of Belief, Diamond", "")
         .expect("get Prism of Belief")
@@ -1866,7 +1734,6 @@ fn m2_f3_m9_witch3b_metadata_and_class_ranked_marked_for_death() {
     let db = open_shared_db();
     let db_arg = shared_index().db_path.to_str().expect("utf8 db path");
 
-    // 1. M9: Witch3b (Abyssal Lich) derives node_count=19 and start_node_id=23710 from Witch3.
     let witch3b = db
         .get_entity("ascendancy", "Witch3b", "Witch")
         .expect("get Witch3b")
@@ -1904,7 +1771,6 @@ fn m2_f3_m9_witch3b_metadata_and_class_ranked_marked_for_death() {
         Some(23_710)
     );
 
-    // 2. M9: `Marked for Death --class Witch` returns generic 36976 over foreign Shadow1 20159.
     let mfd_witch = db
         .inspect_node("Marked for Death", Some("Witch"))
         .expect("Marked for Death Witch");
@@ -1918,14 +1784,12 @@ fn m2_f3_m9_witch3b_metadata_and_class_ranked_marked_for_death() {
         "foreign Shadow1 match should remain visible in other_matches"
     );
 
-    // Shadow1 (Assassin) prefers its own Shadow1 ascendancy notable 20159.
     let mfd_assassin = db
         .inspect_node("Marked for Death", Some("Assassin"))
         .expect("Marked for Death Assassin");
     assert_eq!(mfd_assassin.node_id, 20_159);
     assert_eq!(mfd_assassin.ascendancy_id.as_deref(), Some("Shadow1"));
 
-    // Shadow2 (Infiltrator) cannot take Shadow1 20159, so it prefers generic 36976.
     let mfd_infiltrator = db
         .inspect_node("Marked for Death", Some("Infiltrator"))
         .expect("Marked for Death Infiltrator");

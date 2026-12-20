@@ -4,8 +4,8 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Args;
 
+use super::{emit, resolve_act_filter};
 use crate::config::WorkspacePaths;
-use crate::guardrails::MilestonesFile;
 use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, RadarReport, run_radar};
 use crate::synergy::{SynergyOptions, SynergyReport, query_synergies_with_act_filter};
 
@@ -78,16 +78,7 @@ pub fn run_synergy(
     json_output: bool,
 ) -> Result<ExitCode> {
     let db = super::open_index_db(paths, args.db)?;
-    let act_filter = args
-        .milestone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|m| {
-            let milestones = MilestonesFile::load_from_workspace(paths)?;
-            Ok::<_, anyhow::Error>(milestones.get(m)?.to_act_filter())
-        })
-        .transpose()?;
+    let act_filter = resolve_act_filter(paths, args.milestone.as_deref())?;
     let report = query_synergies_with_act_filter(
         &db,
         &SynergyOptions {
@@ -97,13 +88,7 @@ pub fn run_synergy(
         },
         act_filter.as_ref(),
     )?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_synergy_pretty(&report);
-    }
-
+    emit(&report, json_output, print_synergy_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -127,13 +112,7 @@ pub fn run_radar_cli(
             db_path: args.db,
         },
     )?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_radar_pretty(&report);
-    }
-
+    emit(&report, json_output, print_radar_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 

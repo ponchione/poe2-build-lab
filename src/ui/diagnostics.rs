@@ -64,43 +64,29 @@ pub struct DiagnosticsResponse {
 
 /// Query parameters accepted by `GET /api/logs`.
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct LogsQuery {
-    #[serde(default)]
     pub since_seq: Option<u64>,
-    #[serde(default)]
     pub level: Option<String>,
-    #[serde(default)]
     pub target: Option<String>,
-    #[serde(default)]
     pub limit: Option<usize>,
 }
 
 /// One browser telemetry event accepted by `POST /api/client-log`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct ClientLogEventInput {
-    #[serde(default)]
     pub level: Option<String>,
-    #[serde(default)]
     pub kind: Option<String>,
-    #[serde(default)]
     pub message: String,
-    #[serde(default)]
     pub stack: Option<String>,
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub line: Option<u32>,
-    #[serde(default)]
     pub col: Option<u32>,
-    #[serde(default)]
     pub status: Option<u16>,
-    #[serde(default)]
     pub code: Option<String>,
-    #[serde(default)]
     pub page_session_id: Option<String>,
-    #[serde(default)]
     pub client_ts: Option<String>,
-    #[serde(default)]
     pub context: Option<Value>,
 }
 
@@ -386,21 +372,25 @@ fn ingest_client_event(state: &AppState, ev: ClientLogEventInput) {
 
     if !is_subscriber_initialized() {
         let mut fields = BTreeMap::from([("kind".to_string(), json!(kind))]);
-        insert_opt_str(&mut fields, "url", url.as_deref());
-        if let Some(l) = ev.line {
-            fields.insert("line".to_string(), json!(l));
+        for (k, v) in [
+            ("url", url.as_deref()),
+            ("code", code.as_deref()),
+            ("stack", stack.as_deref()),
+            ("page_session_id", page_session_id.as_deref()),
+            ("client_ts", client_ts.as_deref()),
+            ("context", context.as_deref()),
+        ] {
+            insert_opt_str(&mut fields, k, v);
         }
-        if let Some(c) = ev.col {
-            fields.insert("col".to_string(), json!(c));
+        for (k, v) in [
+            ("line", ev.line.map(|n| json!(n))),
+            ("col", ev.col.map(|n| json!(n))),
+            ("status", ev.status.map(|n| json!(n))),
+        ] {
+            if let Some(val) = v {
+                fields.insert(k.to_string(), val);
+            }
         }
-        if let Some(st) = ev.status {
-            fields.insert("status".to_string(), json!(st));
-        }
-        insert_opt_str(&mut fields, "code", code.as_deref());
-        insert_opt_str(&mut fields, "stack", stack.as_deref());
-        insert_opt_str(&mut fields, "page_session_id", page_session_id.as_deref());
-        insert_opt_str(&mut fields, "client_ts", client_ts.as_deref());
-        insert_opt_str(&mut fields, "context", context.as_deref());
         state
             .log_store
             .record(level, "poe2lab::browser", message, fields);

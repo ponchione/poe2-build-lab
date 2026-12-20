@@ -1,15 +1,16 @@
-import { isPointerOutsideRect } from '../core.js';
 import {
   applyCompanionSseEvent, createCompanionClient, createDefaultCompanionState, formatAutoInstallSummary,
   formatCompanionZone, formatLootEvalNotification, formatPendingDeathToast, formatShareCodeBanner,
   formatUpstreamUpdateToast, getCompanionIndicator, hasCompanionAlert, renderShareBannerHtml,
   renderUpstreamCardHtml, upstreamUpdateKey,
 } from '../companion_api.js';
-import { formatLiveUpdatedToast } from '../live_state.js';
+import {
+  applySwitchRoleFallback, formatLiveUpdatedToast, patchOverviewLootEvals, upsertDeathInOverview,
+} from '../live_state.js';
 import { mountCompanionHudControls, playBrowserHudChime, resolveCompanionHudChime } from './companion_hud_controls.js';
 import {
   bindCompanionOverlayFallbacks, buildCompanionBannersHtml, buildCompanionOverlayHtml,
-  buildCompanionTriggerHtml, formatClipboardModeMeta, patchOverviewDeaths, patchOverviewLootEvals,
+  buildCompanionTriggerHtml, formatClipboardModeMeta,
 } from './companion_view.js';
 import { createCompanionZoneCoordinator } from './companion_zone.js';
 import { formatClipboardInsightNotification } from './copilot_insights.js';
@@ -44,12 +45,10 @@ export function mountCompanionControls({
   const toggleInputs = Array.from(overlayHost?.querySelectorAll('[data-comp-toggle]') || []);
   const hudControls = mountCompanionHudControls({ host: hudMount, isLive, companionClient, onStateChange: setState, onToast });
 
-  if (typeof HTMLInputElement !== 'undefined' && !('switch' in HTMLInputElement.prototype)) {
-    toggleInputs.forEach((input) => input.setAttribute('role', 'switch'));
-  }
+  applySwitchRoleFallback(toggleInputs);
 
   const { hidePopoverPanel, openDialog: openCompanionDialog } = bindCompanionOverlayFallbacks({
-    popoverEl, triggerBtn, stopBtn, shutdownDialog, isLive, isPointerOutsideRectFn: isPointerOutsideRect,
+    popoverEl, triggerBtn, stopBtn, shutdownDialog, isLive,
   });
 
   popoverEl?.addEventListener('toggle', (e) => {
@@ -282,9 +281,9 @@ export function wireCompanionWorkbench({
   const patchDeathsAcrossCache = (slug, entry, deathId) => {
     if (!slug) return;
     if (entry && deathId) {
-      patchOverviewCacheForSlug?.(slug, (ov) => patchOverviewDeaths(ov, entry, deathId));
+      patchOverviewCacheForSlug?.(slug, (ov) => upsertDeathInOverview(ov, entry, deathId));
       if (slug === appState.activeSlug && appState.overview) {
-        patchOverviewDeaths(appState.overview, entry, deathId);
+        upsertDeathInOverview(appState.overview, entry, deathId);
         copilotPanel.update(appState.overview);
       }
     } else invalidateOverviewCache(slug);

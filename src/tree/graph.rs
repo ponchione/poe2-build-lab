@@ -1,6 +1,4 @@
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,9 +11,7 @@ pub use super::graph_types::{
     AscendancyTreeInfo, ClassTreeInfo, GraphStats, PassiveNode, SkillOverride, VariantEffect,
     VariantRequirement,
 };
-use super::pob_tree_sync::{
-    load_cached_graph_for_workspace, load_cached_graph_pair, reconcile_raw_tree_with_pob,
-};
+use super::pob_tree_sync::{load_cached_graph_for_workspace, reconcile_raw_tree_with_pob};
 use super::raw_tree::{
     FlexOverridePairs, FlexU32, POB_JEWEL_DISTANCE_MULTIPLIER, POB_JEWEL_RADII, POB_ORBIT_RADII,
     RawSkilltreeAscendancy, RawSkilltreeExport, VOICES_SINISTER_SOCKET_ALIASES, calc_orbit_angles,
@@ -72,22 +68,9 @@ impl PassiveGraph {
         load_cached_graph_for_workspace(paths)
     }
 
-    /// Load a process-cached `Arc<PassiveGraph>` from a GGG `data.json` file.
-    pub fn load_cached_from_data_json(path: &Path) -> Result<Arc<Self>> {
-        load_cached_graph_pair(path, None)
-    }
-
     /// Load the 1.0 passive tree graph reconciled with PoB2 `TreeData/1_0/tree.json` inside `paths`.
     pub fn load_from_workspace(paths: &WorkspacePaths) -> Result<Self> {
         Ok((*Self::load_cached_from_workspace(paths)?).clone())
-    }
-
-    /// Load and clean the passive tree graph from a GGG `data.json` file.
-    pub fn load_from_data_json(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path)
-            .with_context(|| format!("failed to read passive tree data {}", path.display()))?;
-        Self::from_data_json_bytes(&bytes)
-            .with_context(|| format!("failed to parse passive tree data {}", path.display()))
     }
 
     /// Parse a cleaned passive tree graph from raw `data.json` bytes.
@@ -426,22 +409,11 @@ impl PassiveGraph {
             adj_targets_idx[pb] = ai;
             cursor[bi as usize] += 1;
         }
-        for i in 0..n_nodes {
-            let start = adj_offsets[i] as usize;
-            let end = adj_offsets[i + 1] as usize;
-            if end - start > 1 {
-                let ids_slice = &mut adj_targets_id[start..end];
-                let idxs_slice = &mut adj_targets_idx[start..end];
-                for j in 1..ids_slice.len() {
-                    let mut k = j;
-                    while k > 0 && ids_slice[k - 1] > ids_slice[k] {
-                        ids_slice.swap(k - 1, k);
-                        idxs_slice.swap(k - 1, k);
-                        k -= 1;
-                    }
-                }
-            }
-        }
+        debug_assert!((0..n_nodes).all(|i| {
+            let s = adj_offsets[i] as usize;
+            let e = adj_offsets[i + 1] as usize;
+            adj_targets_id[s..e].windows(2).all(|w| w[0] < w[1])
+        }));
 
         let mut all_class_start_nodes: HashMap<String, u32> = HashMap::new();
         let mut classes: BTreeMap<String, ClassTreeInfo> = BTreeMap::new();
@@ -472,60 +444,50 @@ impl PassiveGraph {
                 )
             })?;
 
-            let raw_cls_ov = cls
-                .override_pairs
-                .map_or_else(|| Ok(BTreeMap::new()), FlexOverridePairs::into_pairs)?;
-            let mut class_overrides = BTreeMap::new();
-            let mut cls_precomp: HashMap<u32, PassiveNode> =
-                HashMap::with_capacity(raw_cls_ov.len());
-            for (target_str, ov_id) in raw_cls_ov {
-                if let Ok(target_id) = target_str.parse::<u32>()
-                    && let Some(base_idx) = lookup_idx(target_id)
-                {
-                    let Some(ov) = skill_overrides.get(&ov_id) else {
-                        bail!(
-                            "missing skillOverrides entry {} referenced by class '{}' node {}",
-                            ov_id,
-                            cls.name,
-                            target_id
-                        );
-                    };
-                    class_overrides.insert(target_id, ov_id);
-                    cls_precomp.insert(
-                        target_id,
-                        nodes_dense[base_idx as usize].with_override(ov, None),
-                    );
-                }
-            }
+            let build_overrides =
+                |raw_ov: Option<FlexOverridePairs>,
+                 owner_label: &str,
+                 base_map: Option<&HashMap<u32, PassiveNode>>,
+                 forced_asc: Option<&str>|
+                 -> Result<(BTreeMap<u32, u32>, HashMap<u32, PassiveNode>)> {
+                    let pairs = raw_ov
+                        .map_or_else(|| Ok(BTreeMap::new()), FlexOverridePairs::into_pairs)?;
+                    let mut map = BTreeMap::new();
+                    let mut precomp = HashMap::with_capacity(pairs.len());
+                    for (target_str, ov_id) in pairs {
+                        if let Ok(target_id) = target_str.parse::<u32>()
+                            && let Some(base_idx) = lookup_idx(target_id)
+                        {
+                            let Some(ov) = skill_overrides.get(&ov_id) else {
+                                bail!(
+                                    "missing skillOverrides entry {ov_id} referenced by {owner_label} node {target_id}"
+                                );
+                            };
+                            map.insert(target_id, ov_id);
+                            let base_node = base_map
+                                .and_then(|m| m.get(&target_id))
+                                .unwrap_or(&nodes_dense[base_idx as usize]);
+                            precomp.insert(target_id, base_node.with_override(ov, forced_asc));
+                        }
+                    }
+                    Ok((map, precomp))
+                };
+            let (class_overrides, cls_precomp) = build_overrides(
+                cls.override_pairs,
+                &format!("class '{}'", cls.name),
+                None,
+                None,
+            )?;
 
             let mut class_asc_ids = Vec::with_capacity(named_ascs.len());
             for asc in named_ascs {
                 let asc_name = asc.name.expect("filtered non-empty");
-                let raw_asc_ov = asc
-                    .override_pairs
-                    .map_or_else(|| Ok(BTreeMap::new()), FlexOverridePairs::into_pairs)?;
-                let mut asc_overrides = BTreeMap::new();
-                let mut asc_precomp: HashMap<u32, PassiveNode> =
-                    HashMap::with_capacity(raw_asc_ov.len());
-                for (target_str, ov_id) in raw_asc_ov {
-                    if let Ok(target_id) = target_str.parse::<u32>()
-                        && let Some(base_idx) = lookup_idx(target_id)
-                    {
-                        let Some(ov) = skill_overrides.get(&ov_id) else {
-                            bail!(
-                                "missing skillOverrides entry {} referenced by ascendancy '{}' node {}",
-                                ov_id,
-                                asc.id,
-                                target_id
-                            );
-                        };
-                        asc_overrides.insert(target_id, ov_id);
-                        let base_node = cls_precomp
-                            .get(&target_id)
-                            .unwrap_or(&nodes_dense[base_idx as usize]);
-                        asc_precomp.insert(target_id, base_node.with_override(ov, Some(&asc.id)));
-                    }
-                }
+                let (asc_overrides, asc_precomp) = build_overrides(
+                    asc.override_pairs,
+                    &format!("ascendancy '{}'", asc.id),
+                    Some(&cls_precomp),
+                    Some(&asc.id),
+                )?;
                 if !asc_precomp.is_empty() {
                     asc_overridden_nodes.insert(asc.id.clone(), asc_precomp);
                 }
@@ -827,26 +789,52 @@ impl PassiveGraph {
     /// Maps a PoB2 `Radius: <Label>` header label (`"Small"`, `"Medium"`, `"Large"`, `"Very Large"`)
     /// to its 1-based PoB2 `data.jewelRadius` index (`1..=4`, `Data.lua:681-684`).
     pub fn jewel_radius_index_for_label(label: &str) -> Option<usize> {
+        const LABELS: &[(&str, usize)] = &[
+            ("small", 1),
+            ("medium", 2),
+            ("large", 3),
+            ("very large", 4),
+            ("increased small", 13),
+            ("increased medium", 14),
+            ("increased large", 15),
+            ("increased very large", 16),
+        ];
         let t = label.trim();
-        if t.eq_ignore_ascii_case("small") {
-            Some(1)
-        } else if t.eq_ignore_ascii_case("medium") {
-            Some(2)
-        } else if t.eq_ignore_ascii_case("large") {
-            Some(3)
-        } else if t.eq_ignore_ascii_case("very large") {
-            Some(4)
-        } else if t.eq_ignore_ascii_case("increased small") {
-            Some(13)
-        } else if t.eq_ignore_ascii_case("increased medium") {
-            Some(14)
-        } else if t.eq_ignore_ascii_case("increased large") {
-            Some(15)
-        } else if t.eq_ignore_ascii_case("increased very large") {
-            Some(16)
-        } else {
-            None
+        LABELS
+            .iter()
+            .find_map(|&(k, idx)| t.eq_ignore_ascii_case(k).then_some(idx))
+    }
+
+    pub fn main_roots(&self, class_start: u32, alt_starts: &BTreeSet<u32>) -> Vec<u32> {
+        let mut roots = vec![class_start];
+        for &alt in alt_starts {
+            if self.node(alt).is_some_and(PassiveNode::is_class_start) && !roots.contains(&alt) {
+                roots.push(alt);
+            }
         }
+        roots
+    }
+
+    pub fn paid_main_node_count(&self, ids: impl IntoIterator<Item = u32>) -> u32 {
+        ids.into_iter()
+            .filter(|&id| {
+                self.node(id)
+                    .is_some_and(|n| n.ascendancy_id.is_none() && !n.is_free && !n.is_start_node())
+            })
+            .count() as u32
+    }
+
+    pub fn paid_ascendancy_node_count(&self, ids: impl IntoIterator<Item = u32>) -> u32 {
+        ids.into_iter()
+            .filter(|&id| {
+                self.node(id).is_some_and(|n| {
+                    n.ascendancy_id.is_some()
+                        && !n.is_free
+                        && !n.is_multiple_choice_option
+                        && !n.is_start_node()
+                })
+            })
+            .count() as u32
     }
 
     /// Returns all allocatable main-tree non-socket nodes within PoB2's 1-based `radius_index`
@@ -950,18 +938,6 @@ impl PassiveGraph {
         Some(&self.nodes_dense[idx as usize])
     }
 
-    /// Resolves `node_id` with optional class `overridePairs` applied first, then ascendancy
-    /// `overridePairs` applied second as content replacement without changing edges (§6.4).
-    pub fn resolve_node<'a>(
-        &'a self,
-        node_id: u32,
-        class_name: Option<&str>,
-        ascendancy_id: Option<&str>,
-    ) -> Option<Cow<'a, PassiveNode>> {
-        self.resolve_node_ref(node_id, class_name, ascendancy_id)
-            .map(Cow::Borrowed)
-    }
-
     /// Returns a new [`PassiveGraph`] with the class's `overridePairs`, then the optional
     /// ascendancy's `overridePairs`, materialized as content replacement. Edges are untouched.
     pub fn apply_overrides(&self, class_name: &str, ascendancy_id: Option<&str>) -> Result<Self> {
@@ -987,31 +963,23 @@ impl PassiveGraph {
         };
 
         let mut out = self.clone();
-        for (&target_id, &ov_id) in &cls.override_pairs {
-            if let (Some(node), Some(ov)) = (
-                out.nodes.get_mut(&target_id),
-                self.skill_overrides.get(&ov_id),
-            ) {
-                let updated = node.with_override(ov, None);
-                *node = updated.clone();
-                if let Some(idx) = out.node_idx(target_id) {
-                    out.nodes_dense[idx as usize] = updated;
-                }
-            }
-        }
-        if let Some(asc_info) = asc {
-            for (&target_id, &ov_id) in &asc_info.override_pairs {
+        let mut apply_pairs = |pairs: &BTreeMap<u32, u32>, forced_asc: Option<&str>| {
+            for (&target_id, &ov_id) in pairs {
                 if let (Some(node), Some(ov)) = (
                     out.nodes.get_mut(&target_id),
                     self.skill_overrides.get(&ov_id),
                 ) {
-                    let updated = node.with_override(ov, Some(asc_info.id.as_str()));
+                    let updated = node.with_override(ov, forced_asc);
                     *node = updated.clone();
                     if let Some(idx) = out.node_idx(target_id) {
                         out.nodes_dense[idx as usize] = updated;
                     }
                 }
             }
+        };
+        apply_pairs(&cls.override_pairs, None);
+        if let Some(asc_info) = asc {
+            apply_pairs(&asc_info.override_pairs, Some(asc_info.id.as_str()));
         }
         Ok(out)
     }
@@ -1072,15 +1040,16 @@ mod tests {
         }
 
         for (cls, asc) in [
-            (Some("Shadow"), None),
-            (Some("Witch"), Some("Witch3b")),
-            (Some("Mercenary"), Some("Mercenary1")),
+            ("Shadow", None),
+            ("Witch", Some("Witch3b")),
+            ("Mercenary", Some("Mercenary1")),
         ] {
+            let materialized = graph.apply_overrides(cls, asc).expect("apply overrides");
             for &nid in graph.nodes().keys() {
-                let by_ref = graph.resolve_node_ref(nid, cls, asc).expect("ref");
-                let by_val = graph.resolve_node(nid, cls, asc).expect("val");
-                assert_eq!(by_ref.name, by_val.name);
-                assert_eq!(by_ref.stats, by_val.stats);
+                let by_ref = graph.resolve_node_ref(nid, Some(cls), asc).expect("ref");
+                let by_mat = materialized.node(nid).expect("mat");
+                assert_eq!(by_ref.name, by_mat.name);
+                assert_eq!(by_ref.stats, by_mat.stats);
             }
         }
 

@@ -13,6 +13,7 @@ use crate::db::skilltree_data_path;
 use crate::ingest::default_game_assets_dir;
 
 use super::api::AppState;
+use super::api::api_pool::{FileSig, file_sig};
 
 const HOT_RELOAD_POLL_MS: u64 = 250;
 const HOT_RELOAD_SLEEP_STEP_MS: u64 = 50;
@@ -43,31 +44,7 @@ pub(crate) fn generate_boot_id() -> (String, u64) {
     (boot_id, rev)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    mtime_secs: u64,
-    mtime_nanos: u32,
-}
-
-fn stamp_file(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
-    Some(FileStamp {
-        len: meta.len(),
-        mtime_secs,
-        mtime_nanos,
-    })
-}
-
-fn scan_web_dir(root: &Path, dir: &Path, out: &mut BTreeMap<String, FileStamp>) {
+fn scan_web_dir(root: &Path, dir: &Path, out: &mut BTreeMap<String, FileSig>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -87,7 +64,7 @@ fn scan_web_dir(root: &Path, dir: &Path, out: &mut BTreeMap<String, FileStamp>) 
                 continue;
             }
             if let Ok(rel) = path.strip_prefix(root)
-                && let Some(stamp) = stamp_file(&path)
+                && let Some(stamp) = file_sig(&path)
             {
                 out.insert(rel.to_string_lossy().replace('\\', "/"), stamp);
             }
@@ -95,7 +72,7 @@ fn scan_web_dir(root: &Path, dir: &Path, out: &mut BTreeMap<String, FileStamp>) 
     }
 }
 
-fn snapshot_web(web_dir: &Path) -> BTreeMap<String, FileStamp> {
+fn snapshot_web(web_dir: &Path) -> BTreeMap<String, FileSig> {
     let mut out = BTreeMap::new();
     if web_dir.is_dir() {
         scan_web_dir(web_dir, web_dir, &mut out);
@@ -103,13 +80,13 @@ fn snapshot_web(web_dir: &Path) -> BTreeMap<String, FileStamp> {
     out
 }
 
-fn snapshot_builds(builds_dir: &Path) -> BTreeMap<String, FileStamp> {
+fn snapshot_builds(builds_dir: &Path) -> BTreeMap<String, FileSig> {
     let mut out = BTreeMap::new();
     if !builds_dir.is_dir() {
         return out;
     }
     let active_file = builds_dir.join(".active");
-    if let Some(stamp) = stamp_file(&active_file) {
+    if let Some(stamp) = file_sig(&active_file) {
         out.insert(".active".to_string(), stamp);
     }
     let Ok(entries) = fs::read_dir(builds_dir) else {
@@ -136,7 +113,7 @@ fn snapshot_builds(builds_dir: &Path) -> BTreeMap<String, FileStamp> {
             {
                 continue;
             }
-            if let Some(stamp) = stamp_file(&file.path()) {
+            if let Some(stamp) = file_sig(&file.path()) {
                 out.insert(format!("{slug}/{fname}"), stamp);
             }
         }
@@ -144,14 +121,14 @@ fn snapshot_builds(builds_dir: &Path) -> BTreeMap<String, FileStamp> {
     out
 }
 
-fn snapshot_assets_and_profiles(state: &AppState) -> BTreeMap<String, FileStamp> {
+fn snapshot_assets_and_profiles(state: &AppState) -> BTreeMap<String, FileSig> {
     let mut out = BTreeMap::new();
     let manifest = default_game_assets_dir(&state.paths).join("manifest.json");
-    if let Some(stamp) = stamp_file(&manifest) {
+    if let Some(stamp) = file_sig(&manifest) {
         out.insert("game-assets/manifest.json".to_string(), stamp);
     }
     let tree_json = skilltree_data_path(&state.paths);
-    if let Some(stamp) = stamp_file(&tree_json) {
+    if let Some(stamp) = file_sig(&tree_json) {
         out.insert("skilltree/data.json".to_string(), stamp);
     }
     let profiles_dir = state.paths.root.join("profiles");
@@ -159,7 +136,7 @@ fn snapshot_assets_and_profiles(state: &AppState) -> BTreeMap<String, FileStamp>
         for entry in entries.flatten() {
             let fname = entry.file_name().to_string_lossy().into_owned();
             if fname.ends_with(".toml")
-                && let Some(stamp) = stamp_file(&entry.path())
+                && let Some(stamp) = file_sig(&entry.path())
             {
                 out.insert(format!("profiles/{fname}"), stamp);
             }
@@ -177,8 +154,8 @@ fn classify_web_changes(diff: &[String]) -> &'static str {
 }
 
 fn diff_snapshots(
-    prev: &BTreeMap<String, FileStamp>,
-    next: &BTreeMap<String, FileStamp>,
+    prev: &BTreeMap<String, FileSig>,
+    next: &BTreeMap<String, FileSig>,
 ) -> Vec<String> {
     let mut changed = Vec::new();
     for (k, v) in next {
@@ -212,7 +189,7 @@ fn sleep_interruptible(stop_flag: &std::sync::atomic::AtomicBool, total_ms: u64)
 pub(crate) struct HotReloadBuildsGate {
     builds_dir: PathBuf,
     in_flight: AtomicUsize,
-    snapshot: Mutex<BTreeMap<String, FileStamp>>,
+    snapshot: Mutex<BTreeMap<String, FileSig>>,
 }
 
 pub(crate) struct InternalBuildWriteGuard {
@@ -288,19 +265,11 @@ pub(crate) fn start_hot_reload_watcher(state: Arc<AppState>) {
                 if !web_diff.is_empty() {
                     prev_web = next_web;
                     state_bg.web_cache.clear();
-                    let rev = state_bg.companion.bump_asset_rev();
                     let kind = classify_web_changes(&web_diff);
+                    let rev = state_bg
+                        .companion
+                        .broadcast_hot_reload(kind, None, web_diff.clone());
                     debug!(target: "poe2lab::hot_reload", kind, rev, ?web_diff, "web change detected");
-                    state_bg.companion.broadcast_json(
-                        "hot_reload",
-                        &HotReloadEvent {
-                            kind: kind.to_string(),
-                            rev,
-                            boot_id: state_bg.companion.boot_id().to_string(),
-                            slug: None,
-                            paths: web_diff,
-                        },
-                    );
                 }
 
                 let next_assets = snapshot_assets_and_profiles(&state_bg);
@@ -316,18 +285,12 @@ pub(crate) fn start_hot_reload_watcher(state: Arc<AppState>) {
                         warn!(target: "poe2lab::hot_reload", error = %err, "failed to reload static resources");
                     }
                     state_bg.clear_asset_and_query_caches();
-                    let rev = state_bg.companion.bump_asset_rev();
-                    info!(target: "poe2lab::hot_reload", rev, ?asset_diff, "asset/profile change detected");
-                    state_bg.companion.broadcast_json(
-                        "hot_reload",
-                        &HotReloadEvent {
-                            kind: "assets".to_string(),
-                            rev,
-                            boot_id: state_bg.companion.boot_id().to_string(),
-                            slug: None,
-                            paths: asset_diff,
-                        },
+                    let rev = state_bg.companion.broadcast_hot_reload(
+                        "assets",
+                        None,
+                        asset_diff.clone(),
                     );
+                    info!(target: "poe2lab::hot_reload", rev, ?asset_diff, "asset/profile change detected");
                 }
 
                 let build_diff = state_bg.builds_gate.poll_external_diff();
@@ -342,21 +305,15 @@ pub(crate) fn start_hot_reload_watcher(state: Arc<AppState>) {
                         state_bg.invalidate_overview_cache_slug(slug);
                     }
                     state_bg.clear_preview_and_logs_caches();
-                    let rev = state_bg.companion.bump_asset_rev();
                     let single_slug = (touched_slugs.len() == 1)
                         .then(|| touched_slugs.iter().next().cloned())
                         .flatten();
-                    debug!(target: "poe2lab::hot_reload", rev, slug = ?single_slug, ?build_diff, "build data change detected");
-                    state_bg.companion.broadcast_json(
-                        "hot_reload",
-                        &HotReloadEvent {
-                            kind: "data".to_string(),
-                            rev,
-                            boot_id: state_bg.companion.boot_id().to_string(),
-                            slug: single_slug,
-                            paths: build_diff,
-                        },
+                    let rev = state_bg.companion.broadcast_hot_reload(
+                        "data",
+                        single_slug.clone(),
+                        build_diff.clone(),
                     );
+                    debug!(target: "poe2lab::hot_reload", rev, slug = ?single_slug, ?build_diff, "build data change detected");
                 }
             }
         });

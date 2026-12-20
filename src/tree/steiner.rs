@@ -8,8 +8,7 @@ use crate::buildspec::{AttributeOverrides, BuildSpec, MilestoneContext};
 use super::graph::{
     AscendancyTreeInfo, ClassTreeInfo, PassiveGraph, PassiveNode, VariantRequirement,
 };
-use super::item_effects::parse_item_tree_effects;
-use super::legality::{ViolationCode, validate_tree_inferred};
+use super::legality::validate_tree_inferred;
 pub use super::steiner_kmb::solve_kmb_steiner_subgraph;
 use super::steiner_kmb::{CachedKmbBfs, solve_kmb_from_cache, solve_kmb_steiner_dense};
 
@@ -164,64 +163,22 @@ impl SteinerBackbone {
         dst.weapon_set_1.clear();
         dst.weapon_set_2.clear();
         dst.weapon_set_3.clear();
-        let mut buckets: [BTreeSet<u32>; 3] = Default::default();
-        for (i, src) in [
-            &base_tree.attributes.str,
-            &base_tree.attributes.dex,
-            &base_tree.attributes.int,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for &id in src {
-                if alloc_set.contains(&id)
-                    && graph.node(id).is_some_and(|n| n.is_generic_attribute)
-                    && !buckets[..i].iter().any(|b| b.contains(&id))
-                {
-                    buckets[i].insert(id);
-                }
-            }
-        }
-        let def = default_attr_bucket(graph, &self.class_name) as usize;
+        dst.attributes =
+            normalize_tree_attributes(graph, &self.class_name, &alloc_set, &base_tree.attributes);
         let mut variants: BTreeMap<u32, u32> = base_tree
             .variants
             .iter()
             .filter_map(|(&k, &v)| alloc_set.contains(&k).then_some((k, v)))
             .collect();
-        let other: BTreeMap<u32, String> = base_tree
-            .attributes
-            .other
-            .iter()
-            .filter(|(nid, _)| alloc_set.contains(nid))
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
         for &nid in &alloc_set {
-            let Some(n) = graph.node(nid) else { continue };
-            if n.is_generic_attribute
-                && !other.contains_key(&nid)
-                && !buckets.iter().any(|b| b.contains(&nid))
-            {
-                buckets[def].insert(nid);
-            }
-            if n.is_multiple_choice_variant
+            if let Some(n) = graph.node(nid)
+                && n.is_multiple_choice_variant
                 && !variants.contains_key(&nid)
                 && let Some(e) = n.variant_effects.iter().min_by_key(|e| e.effect_id)
             {
                 variants.insert(nid, e.effect_id);
             }
         }
-        let [mut s, mut d, mut i] = buckets;
-        for &nid in other.keys() {
-            s.remove(&nid);
-            d.remove(&nid);
-            i.remove(&nid);
-        }
-        dst.attributes = AttributeOverrides {
-            str: s.into_iter().collect(),
-            dex: d.into_iter().collect(),
-            int: i.into_iter().collect(),
-            other,
-        };
         dst.variants = variants;
         dst.jewels = base_tree
             .jewels
@@ -626,25 +583,12 @@ impl<'a> SolveEnv<'a> {
                 }
             }
         }
-        let mut main_roots = vec![self.class_info.start_node_id];
-        for sid in alt_starts {
-            if self
-                .graph
-                .node(sid)
-                .is_some_and(PassiveNode::is_class_start)
-                && !main_roots.contains(&sid)
-            {
-                main_roots.push(sid);
-            }
-        }
-        let asc_cost = asc_nodes
-            .iter()
-            .filter(|&&id| {
-                self.graph.node(id).is_some_and(|n| {
-                    !n.is_free && !n.is_multiple_choice_option && !n.is_start_node()
-                })
-            })
-            .count() as u32;
+        let main_roots = self
+            .graph
+            .main_roots(self.class_info.start_node_id, &alt_starts);
+        let asc_cost = self
+            .graph
+            .paid_ascendancy_node_count(asc_nodes.iter().copied());
         Ok((asc_nodes, pruned_asc, asc_cost, main_roots))
     }
 
@@ -653,53 +597,18 @@ impl<'a> SolveEnv<'a> {
         main_terms: &BTreeSet<u32>,
         asc_nodes: &[u32],
     ) -> BTreeSet<u32> {
-        let mut radius_nodes = BTreeSet::new();
-        let mut keystone_radii = Vec::new();
-        for &nid in asc_nodes.iter().chain(main_terms.iter()) {
-            if let Some(node) = self.resolve(nid)
-                && let Some(ri) = node.allocate_from_keystone_radius_index
-                && !keystone_radii.contains(&ri)
-            {
-                keystone_radii.push(ri);
-            }
-        }
-        if !keystone_radii.is_empty() {
-            for &nid in main_terms {
-                if self
-                    .graph
-                    .node(nid)
-                    .is_some_and(|n| n.is_keystone && !n.is_blighted)
-                {
-                    for &ri in &keystone_radii {
-                        for rid in self.graph.nodes_in_keystone_radius(nid, ri) {
-                            if self.graph.node(rid).is_some_and(|n| !n.is_keystone) {
-                                radius_nodes.insert(rid);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for (&sid, item_key) in &self.spec.tree.jewels {
-            if !main_terms.contains(&sid) {
-                continue;
-            }
-            let Some(item) = self.spec.items.iter().find(|it| it.key == *item_key) else {
-                continue;
-            };
-            let parsed = parse_item_tree_effects(item);
-            let Some(ri) = parsed.radius_index else {
-                continue;
-            };
-            if parsed.intuitive_leap_like {
-                radius_nodes.extend(self.graph.nodes_in_socket_radius(sid, ri));
-            }
-            for ks_name in &parsed.from_nothing_keystones {
-                if let Some(ks) = self.graph.keystone_by_name(ks_name) {
-                    radius_nodes.extend(self.graph.nodes_in_keystone_radius(ks.skill_id, ri));
-                }
-            }
-        }
+        let radius_nodes = super::item_effects::collect_radius_allocatable_nodes(
+            self.graph,
+            self.spec,
+            Some((
+                Some(self.class_info.name.as_str()),
+                self.asc_info.map(|a| a.id.as_str()),
+            )),
+            main_terms,
+            main_terms,
+            asc_nodes.iter().chain(main_terms.iter()).copied(),
+            None,
+        );
         main_terms
             .iter()
             .copied()
@@ -887,25 +796,56 @@ impl<'a> SolveEnv<'a> {
                 });
             }
         }
-        let detail = val
-            .violations
-            .iter()
-            .filter(|v| {
-                self.options.enforce_budget
-                    || !matches!(
-                        v.code,
-                        ViolationCode::PassivePointsOverspent
-                            | ViolationCode::StrictWsPoolOverspent
-                            | ViolationCode::AscendancyPointsOverspent
-                    )
-            })
-            .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let detail = val.format_violations(!self.options.enforce_budget);
         if !detail.is_empty() {
             return Err(SteinerError::LegalityInvariantViolated { detail });
         }
         Ok(backbone)
+    }
+}
+
+pub(crate) fn normalize_tree_attributes(
+    graph: &PassiveGraph,
+    class_name: &str,
+    alloc_set: &BTreeSet<u32>,
+    base_attrs: &AttributeOverrides,
+) -> AttributeOverrides {
+    let other: BTreeMap<u32, String> = base_attrs
+        .other
+        .iter()
+        .filter(|(nid, _)| alloc_set.contains(nid))
+        .map(|(&k, v)| (k, v.clone()))
+        .collect();
+    let mut buckets: [BTreeSet<u32>; 3] = Default::default();
+    for (i, src) in [&base_attrs.str, &base_attrs.dex, &base_attrs.int]
+        .into_iter()
+        .enumerate()
+    {
+        for &id in src {
+            if alloc_set.contains(&id)
+                && !other.contains_key(&id)
+                && graph.node(id).is_some_and(|n| n.is_generic_attribute)
+                && !buckets[..i].iter().any(|b| b.contains(&id))
+            {
+                buckets[i].insert(id);
+            }
+        }
+    }
+    let def = default_attr_bucket(graph, class_name) as usize;
+    for &nid in alloc_set {
+        if graph.node(nid).is_some_and(|n| n.is_generic_attribute)
+            && !other.contains_key(&nid)
+            && !buckets.iter().any(|b| b.contains(&nid))
+        {
+            buckets[def].insert(nid);
+        }
+    }
+    let [s, d, i] = buckets;
+    AttributeOverrides {
+        str: s.into_iter().collect(),
+        dex: d.into_iter().collect(),
+        int: i.into_iter().collect(),
+        other,
     }
 }
 

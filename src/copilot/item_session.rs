@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
-use crate::buildspec::{BuildSpec, InputFormat, buildspec_to_xml, load_buildspec_input};
+use crate::buildspec::{BuildSpec, InputFormat, load_buildspec_input};
 use crate::config::WorkspacePaths;
 use crate::eval::UpstreamPins;
 use crate::guardrails::{OutputKeyRegistry, milestones_profile_path};
@@ -210,27 +210,7 @@ impl ItemEvalSession {
         if !cache_valid {
             let tracked_files = collect_tracked_files(paths, build_input, milestone);
             let loaded_build = load_buildspec_input(build_input, milestone, Some(paths))?;
-            let is_xml_or_code = matches!(
-                loaded_build.format,
-                InputFormat::Pob2Xml | InputFormat::ShareCode
-            );
-            let (resolved_milestone, xml) = if is_xml_or_code && milestone.is_none() {
-                let raw_xml = loaded_build
-                    .raw_xml
-                    .clone()
-                    .expect("XML/share-code load always populates raw_xml");
-                (None, raw_xml)
-            } else {
-                let rendered =
-                    buildspec_to_xml(&loaded_build.spec, &loaded_build.milestone_context)
-                        .with_context(|| {
-                            format!(
-                                "failed to render milestone `{}` PoB2 XML for {}",
-                                loaded_build.milestone, loaded_build.source
-                            )
-                        })?;
-                (Some(loaded_build.milestone.clone()), rendered)
-            };
+            let (resolved_milestone, xml) = loaded_build.render_xml(milestone)?;
             self.cached_build = Some(CachedBuildContext {
                 build_input: build_input.to_string(),
                 milestone_override: milestone.map(ToOwned::to_owned),

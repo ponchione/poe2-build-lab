@@ -114,9 +114,11 @@ impl PassiveNode {
             || self.is_free
     }
 
-    /// True for PoE 2 v1.0 permanent campaign quest reward passives (`QuestFlagRewardPassive*`).
-    pub fn is_quest_reward_node(&self) -> bool {
-        self.is_free && self.string_id.starts_with("QuestFlagRewardPassive")
+    /// True for Master at Arms (`Duelist1`) free `Weapon Mastery: *` ascendancy nodes.
+    pub fn is_duelist_weapon_mastery(&self) -> bool {
+        self.is_free
+            && self.ascendancy_id.as_deref() == Some("Duelist1")
+            && self.name.starts_with("Weapon Mastery:")
     }
 
     /// True if this node is never allocatable in the passive tree graph (mastery `OnlyImage`

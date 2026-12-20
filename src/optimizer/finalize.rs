@@ -4,37 +4,28 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
-use crate::config::WorkspacePaths;
-use crate::db::IndexDb;
 use crate::eval::{InputFormat, UpstreamPins};
 use crate::guardrails::{
     AuditContext, AuditOptions, AuditReport, AuditResources, FindingSeverity, GuardrailProfile,
-    GuardrailsFile, MilestoneProfile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
-    SurvivabilityFloors, audit_spec_with_eval_and_context, generate_starter_build,
-    primary_skill_group_for_ws,
+    MilestoneProfile, OutputKeyRegistry, SurvivabilityFloors, audit_spec_with_eval_and_context,
+    generate_starter_build, primary_skill_group_for_ws,
 };
 use crate::pob::PobSupervisor;
-use crate::tree::{PassiveGraph, SteinerBackbone};
+use crate::tree::SteinerBackbone;
 
 use super::attrs::{AttributeSolverConfig, AttributeSolverResult, solve_attributes_joint};
 use super::greedy::{
-    self, ObjectiveMetrics, boss_scoring_spec, eval_combined_or_minion_dps,
-    find_clear_primary_group, measure_clear_primary_none_dps_opt,
+    self, BossViewContext, ObjectiveMetrics, ObjectiveOutputs, boss_scoring_spec,
+    eval_combined_or_minion_dps, eval_loaded_boss_view, find_clear_primary_group,
 };
 use super::greedy_fast::spec_matches_boss_scoring;
-use super::output_proj::objective_eval_opts;
-use super::types::ObjectiveComparison;
+use super::output_proj::validate_objective_keys;
+use super::types::{ObjectiveComparison, StageEvalEnv};
 
 const OBJ_EPS: f64 = 1e-9;
 
 pub(super) struct FinalAuditParams<'a> {
-    pub paths: &'a WorkspacePaths,
-    pub graph: &'a PassiveGraph,
-    pub db: &'a IndexDb,
-    pub keys: &'a OutputKeyRegistry,
-    pub milestones: &'a MilestonesFile,
-    pub guardrails: &'a GuardrailsFile,
-    pub starter_profiles: &'a StarterGearProfileFile,
+    pub res: AuditResources<'a>,
     pub milestone_profile: &'a MilestoneProfile,
     pub milestone_ctx: &'a MilestoneContext,
     pub guardrail_profile: &'a GuardrailProfile,
@@ -81,15 +72,7 @@ pub(super) fn run_final_audit_stage(
         export_index: None,
         skip_milestone_db_verify: true,
     };
-    let audit_res = AuditResources {
-        paths: params.paths,
-        graph: params.graph,
-        db: params.db,
-        keys: params.keys,
-        milestones: params.milestones,
-        guardrails: params.guardrails,
-        starter_profiles: params.starter_profiles,
-    };
+    let audit_res = params.res;
     let mut audit_out = audit_spec_with_eval_and_context(
         sup,
         audit_res,
@@ -113,19 +96,22 @@ pub(super) fn run_final_audit_stage(
                     &current_spec,
                     params.milestone_profile,
                     params.guardrail_profile,
-                    params.starter_profiles,
-                    params.db,
+                    audit_res.starter_profiles,
+                    audit_res.db,
                 )?
                 .starter_spec
             }
         };
+        let stage_env = StageEvalEnv {
+            graph: audit_res.graph,
+            milestone: params.milestone_profile,
+            profile: params.guardrail_profile,
+            keys: audit_res.keys,
+        };
         if let Ok(joint) = solve_attributes_joint(
-            params.graph,
+            &stage_env,
             &current_spec,
             &starter_spec_owned,
-            params.milestone_profile,
-            params.guardrail_profile,
-            params.keys,
             sup,
             params.attr_cfg,
         ) && joint.accepted
@@ -181,18 +167,18 @@ pub(super) fn run_final_audit_stage(
     let final_metrics = if can_reuse_primary && let Some(ref primary_eval) = audit_out.primary_eval
     {
         let clear_none_dps = if current_spec.objective.clear_dps_floor > 0.0 {
-            Some(eval_combined_or_minion_dps(params.keys, primary_eval)?)
+            Some(eval_combined_or_minion_dps(audit_res.keys, primary_eval)?)
         } else {
             None
         };
         let has_claimed_mana =
             greedy::spec_has_claimed_mana_sustain(&current_spec, params.guardrail_profile);
-        greedy::evaluate_eval_objective(
+        greedy::evaluate_outputs_objective(
             &current_spec,
             params.guardrail_profile,
             params.floors,
-            params.keys,
-            primary_eval,
+            audit_res.keys,
+            ObjectiveOutputs::from_eval(primary_eval),
             clear_none_dps,
             has_claimed_mana,
         )?
@@ -203,7 +189,7 @@ pub(super) fn run_final_audit_stage(
             params.milestone_ctx,
             params.guardrail_profile,
             params.floors,
-            params.keys,
+            audit_res.keys,
         )
         .context("failed to measure final Tier C objective metrics")?
     };
@@ -231,25 +217,7 @@ pub(super) fn run_final_audit_stage(
         &params.backbone_spec.tree.nodes,
     ) == Ordering::Greater;
 
-    let passed_target_audit = final_audit.tree_legality.legal
-        && !final_audit.engine_unverified
-        && final_audit
-            .pass1_coverage
-            .as_ref()
-            .is_some_and(|p| p.passed)
-        && final_audit.pass2_config.as_ref().is_some_and(|p| p.passed)
-        && final_audit
-            .pass4_survivability
-            .as_ref()
-            .is_some_and(|p| p.passed)
-        && final_audit
-            .pass5_resources
-            .as_ref()
-            .is_some_and(|p| p.passed)
-        && final_audit
-            .pass6_playability
-            .as_ref()
-            .is_some_and(|p| p.passed);
+    let passed_target_audit = audit_target_passes_ok(&final_audit);
     let passed_starter_audit = final_audit
         .pass3_starter_gear
         .as_ref()
@@ -327,15 +295,7 @@ fn audit_target_passes_ok(audit: &AuditReport) -> bool {
 }
 
 fn starter_failed_on_attributes_only(audit: &AuditReport) -> bool {
-    if audit.engine_unverified || !audit.tree_legality.legal {
-        return false;
-    }
-    let target_passes_ok = audit.pass1_coverage.as_ref().is_some_and(|p| p.passed)
-        && audit.pass2_config.as_ref().is_some_and(|p| p.passed)
-        && audit.pass4_survivability.as_ref().is_some_and(|p| p.passed)
-        && audit.pass5_resources.as_ref().is_some_and(|p| p.passed)
-        && audit.pass6_playability.as_ref().is_some_and(|p| p.passed);
-    if !target_passes_ok {
+    if !audit_target_passes_ok(audit) {
         return false;
     }
     let Some(p3) = audit.pass3_starter_gear.as_ref() else {
@@ -368,44 +328,20 @@ fn evaluate_spec_tier_c_objective(
     floors: &SurvivabilityFloors,
     keys: &OutputKeyRegistry,
 ) -> Result<ObjectiveMetrics> {
+    validate_objective_keys(keys)?;
     let boss_spec = boss_scoring_spec(spec);
     let xml = buildspec_to_xml(&boss_spec, milestone_ctx)
         .context("failed to render boss-scoring XML for Tier C objective evaluation")?;
     sup.ensure_loaded_xml(&xml)
         .context("failed to load boss-scoring XML for Tier C objective evaluation")?;
 
-    let primary_ws = boss_spec.character.weapon_set.clamp(1, 3);
-    let primary_group = primary_skill_group_for_ws(&boss_spec, primary_ws);
-    let eval_out = sup
-        .eval_with_options(
-            Some(primary_ws),
-            Some(primary_group),
-            &objective_eval_opts(false, true),
-        )
-        .context("failed to evaluate boss-scoring view in PoB2")?;
-
-    let clear_none_dps = if spec.objective.clear_dps_floor > 0.0 {
-        measure_clear_primary_none_dps_opt(
-            sup,
-            &boss_spec,
-            milestone_ctx,
-            keys,
-            false,
-            Some(&eval_out),
-        )?
-        .map(|(none_dps, _)| none_dps)
-    } else {
-        None
-    };
-
-    let has_claimed_mana = greedy::spec_has_claimed_mana_sustain(&boss_spec, profile);
-    greedy::evaluate_eval_objective(
-        &boss_spec,
+    let ctx = BossViewContext {
+        milestone_ctx,
         profile,
         floors,
         keys,
-        &eval_out,
-        clear_none_dps,
-        has_claimed_mana,
-    )
+        has_claimed_mana: greedy::spec_has_claimed_mana_sustain(&boss_spec, profile),
+        has_claimed_life: greedy::spec_has_claimed_life_sustain(&boss_spec, profile),
+    };
+    Ok(eval_loaded_boss_view(sup, &boss_spec, &ctx)?.0)
 }

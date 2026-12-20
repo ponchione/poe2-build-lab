@@ -18,35 +18,11 @@ EOF
 
 while (($#)); do
     case "$1" in
-        --dry-run)
-            dry_run=1
-            shift
-            ;;
-        --repo)
-            if (($# < 2)); then
-                echo "missing value for --repo" >&2
-                exit 1
-            fi
-            repo_dir="$2"
-            shift 2
-            ;;
-        --distro)
-            if (($# < 2)); then
-                echo "missing value for --distro" >&2
-                exit 1
-            fi
-            distro="$2"
-            shift 2
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            echo "unknown argument: $1" >&2
-            usage >&2
-            exit 1
-            ;;
+        --dry-run) dry_run=1; shift ;;
+        --repo) (($# < 2)) && { echo "missing value for --repo" >&2; exit 1; }; repo_dir="$2"; shift 2 ;;
+        --distro) (($# < 2)) && { echo "missing value for --distro" >&2; exit 1; }; distro="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; usage >&2; exit 1 ;;
     esac
 done
 

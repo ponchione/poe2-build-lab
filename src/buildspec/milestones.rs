@@ -67,6 +67,7 @@ pub fn milestone_display_label(milestone: &str) -> &str {
 /// from this context rather than relying on PoB2 endgame defaults.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MilestoneContext {
+    #[serde(default)]
     pub name: String,
     pub level: u8,
     pub act: u8,
@@ -200,20 +201,7 @@ struct WorkspaceMilestonesToml {
     #[serde(default = "default_milestone")]
     default_milestone: String,
     #[serde(default)]
-    milestones: BTreeMap<String, WorkspaceMilestoneEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WorkspaceMilestoneEntry {
-    #[serde(default)]
-    name: String,
-    level: u8,
-    act: u8,
-    quest_weapon_set_points: u8,
-    resistance_penalty: i32,
-    enemy_is_boss: String,
-    #[serde(default)]
-    ascendancy_points: u8,
+    milestones: BTreeMap<String, MilestoneContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,31 +264,16 @@ impl WorkspaceMilestonesToml {
     }
 
     fn resolve_context(&self, name: &str) -> Result<MilestoneContext, BuildSpecError> {
-        let entry = self
-            .milestones
-            .get(name)
-            .ok_or_else(|| BuildSpecError::UnknownMilestone {
-                milestone: name.to_string(),
-            })?;
-        Ok(entry.to_context(name))
-    }
-}
-
-impl WorkspaceMilestoneEntry {
-    fn to_context(&self, key: &str) -> MilestoneContext {
-        let name = if self.name.trim().is_empty() {
-            key.to_string()
-        } else {
-            self.name.clone()
-        };
-        MilestoneContext {
-            name,
-            level: self.level,
-            act: self.act,
-            quest_weapon_set_points: self.quest_weapon_set_points,
-            resistance_penalty: self.resistance_penalty,
-            enemy_is_boss: self.enemy_is_boss.clone(),
-            ascendancy_points: self.ascendancy_points,
+        let mut entry =
+            self.milestones
+                .get(name)
+                .cloned()
+                .ok_or_else(|| BuildSpecError::UnknownMilestone {
+                    milestone: name.to_string(),
+                })?;
+        if entry.name.trim().is_empty() {
+            entry.name = name.to_string();
         }
+        Ok(entry)
     }
 }

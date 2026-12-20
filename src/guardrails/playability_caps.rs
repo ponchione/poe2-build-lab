@@ -135,21 +135,21 @@ pub(crate) struct LeanCapabilityJson {
     pub(crate) weapon_types: Vec<String>,
 }
 
-fn str_slice_contains_ci(list: &[String], needle: &str) -> bool {
-    list.iter().any(|s| s.eq_ignore_ascii_case(needle))
+fn any_ci(list: &[String], needles: &[&str]) -> bool {
+    needles
+        .iter()
+        .any(|n| list.iter().any(|s| s.eq_ignore_ascii_case(n)))
 }
 
 pub(crate) fn merge_support_capabilities(
     json: &LeanCapabilityJson,
     caps: &mut GroupDbCapabilities,
 ) {
-    if str_slice_contains_ci(&json.add_skill_types, "TriggersOtherSkill")
-        || str_slice_contains_ci(&json.add_skill_types, "Triggers")
-    {
+    if any_ci(&json.add_skill_types, &["TriggersOtherSkill", "Triggers"]) {
         caps.is_triggered_or_meta = true;
     }
-    if str_slice_contains_ci(&json.add_skill_types, "IsBlasphemy")
-        || str_slice_contains_ci(&json.skill_types, "IsBlasphemy")
+    if any_ci(&json.add_skill_types, &["IsBlasphemy"])
+        || any_ci(&json.skill_types, &["IsBlasphemy"])
     {
         caps.is_aura = true;
         caps.is_persistent = true;
@@ -157,88 +157,43 @@ pub(crate) fn merge_support_capabilities(
 }
 
 pub(crate) fn merge_active_capabilities(json: &LeanCapabilityJson, caps: &mut GroupDbCapabilities) {
-    let is_warcry = str_slice_contains_ci(&json.tags, "warcry")
-        || str_slice_contains_ci(&json.skill_types, "Warcry");
-    let has_travel = str_slice_contains_ci(&json.tags, "travel")
-        || str_slice_contains_ci(&json.skill_types, "Travel")
-        || str_slice_contains_ci(&json.skill_types, "Movement");
-    let is_manual_attack_or_totem = str_slice_contains_ci(&json.skill_types, "Totem")
-        || str_slice_contains_ci(&json.skill_types, "Attack")
-        || str_slice_contains_ci(&json.skill_types, "Slam")
-        || str_slice_contains_ci(&json.skill_types, "Strike");
+    let (tags, st) = (&json.tags, &json.skill_types);
+    let is_warcry = any_ci(tags, &["warcry"]) || any_ci(st, &["Warcry"]);
+    let has_travel = any_ci(tags, &["travel"]) || any_ci(st, &["Travel", "Movement"]);
+    let is_manual_attack_or_totem = any_ci(st, &["Totem", "Attack", "Slam", "Strike"]);
 
-    if has_travel {
-        caps.is_movement = true;
-    }
+    caps.is_movement |= has_travel;
+    caps.is_persistent |= any_ci(tags, &["persistent"])
+        || any_ci(st, &["Persistent", "HasReservation", "OngoingSkill"]);
+    caps.is_aura |= any_ci(tags, &["aura"]) || any_ci(st, &["Aura", "IsBlasphemy"]);
+    caps.is_herald |= any_ci(tags, &["herald"]) || any_ci(st, &["Herald"]);
 
-    if str_slice_contains_ci(&json.tags, "persistent")
-        || str_slice_contains_ci(&json.skill_types, "Persistent")
-        || str_slice_contains_ci(&json.skill_types, "HasReservation")
-        || str_slice_contains_ci(&json.skill_types, "OngoingSkill")
-    {
-        caps.is_persistent = true;
-    }
-
-    if str_slice_contains_ci(&json.tags, "aura")
-        || str_slice_contains_ci(&json.skill_types, "Aura")
-        || str_slice_contains_ci(&json.skill_types, "IsBlasphemy")
-    {
-        caps.is_aura = true;
-    }
-
-    if str_slice_contains_ci(&json.tags, "herald")
-        || str_slice_contains_ci(&json.skill_types, "Herald")
-    {
-        caps.is_herald = true;
-    }
-
-    let has_triggers_type = str_slice_contains_ci(&json.skill_types, "TriggersOtherSkill")
-        || str_slice_contains_ci(&json.skill_types, "Triggers");
-    let is_meta_or_invocation = str_slice_contains_ci(&json.tags, "meta")
-        || str_slice_contains_ci(&json.tags, "invocation")
-        || str_slice_contains_ci(&json.skill_types, "Meta")
-        || str_slice_contains_ci(&json.skill_types, "Invocation")
+    let has_triggers_type = any_ci(st, &["TriggersOtherSkill", "Triggers"]);
+    let is_meta_or_invocation = any_ci(tags, &["meta", "invocation"])
+        || any_ci(st, &["Meta", "Invocation"])
         || (has_triggers_type && !is_warcry && !is_manual_attack_or_totem);
-    let is_inbuilt_trigger = (str_slice_contains_ci(&json.skill_types, "Triggered")
-        || str_slice_contains_ci(&json.skill_types, "InbuiltTrigger"))
-        && !is_warcry
-        && !has_travel;
+    let is_inbuilt_trigger =
+        any_ci(st, &["Triggered", "InbuiltTrigger"]) && !is_warcry && !has_travel;
+    caps.is_triggered_or_meta |= json.is_trigger || is_meta_or_invocation || is_inbuilt_trigger;
+    caps.no_attack_or_cast_time |= any_ci(st, &["NoAttackOrCastTime"]) && !is_warcry;
 
-    if json.is_trigger || is_meta_or_invocation || is_inbuilt_trigger {
-        caps.is_triggered_or_meta = true;
-    }
-
-    if str_slice_contains_ci(&json.skill_types, "NoAttackOrCastTime") && !is_warcry {
-        caps.no_attack_or_cast_time = true;
-    }
-
-    let is_melee = str_slice_contains_ci(&json.tags, "melee")
-        || str_slice_contains_ci(&json.skill_types, "Melee");
-    let is_minion = str_slice_contains_ci(&json.tags, "minion")
-        || str_slice_contains_ci(&json.skill_types, "CreatesMinion")
-        || str_slice_contains_ci(&json.skill_types, "Minion");
+    let is_melee = any_ci(tags, &["melee"]) || any_ci(st, &["Melee"]);
+    let is_minion = any_ci(tags, &["minion"]) || any_ci(st, &["CreatesMinion", "Minion"]);
     let ranged_only_weapons = !json.weapon_types.is_empty()
         && json
             .weapon_types
             .iter()
             .all(|s| s.eq_ignore_ascii_case("Bow") || s.eq_ignore_ascii_case("Crossbow"));
-    let has_projectile = str_slice_contains_ci(&json.tags, "projectile")
-        || str_slice_contains_ci(&json.skill_types, "Projectile")
-        || str_slice_contains_ci(&json.skill_types, "Bow")
-        || str_slice_contains_ci(&json.skill_types, "CrossbowSkill")
+    let has_projectile = any_ci(tags, &["projectile"])
+        || any_ci(st, &["Projectile", "Bow", "CrossbowSkill"])
         || ranged_only_weapons;
-    if is_melee {
-        caps.is_melee = true;
-    }
-    if has_projectile
+    caps.is_melee |= is_melee;
+    caps.is_ranged_projectile |= has_projectile
         && !is_melee
         && !is_minion
         && !caps.is_persistent
         && !caps.is_aura
-        && !caps.is_herald
-    {
-        caps.is_ranged_projectile = true;
-    }
+        && !caps.is_herald;
 }
 
 /// Returns true when the skill group's primary active skills are ranged Bow/Crossbow/Projectile
@@ -287,20 +242,24 @@ pub fn spec_uses_ranged_projectile_primary(spec: &BuildSpec, db: &IndexDb) -> Re
     Ok(has_ranged && !has_melee)
 }
 
+fn insert_default_enemy_distance_if(
+    spec: &mut BuildSpec,
+    check: impl FnOnce(&BuildSpec) -> Result<bool>,
+) -> Result<bool> {
+    if spec.config.contains_key("enemyDistance") || !check(spec)? {
+        return Ok(false);
+    }
+    spec.config.insert(
+        "enemyDistance".to_string(),
+        ConfigValue::Int(DEFAULT_RANGED_ENEMY_DISTANCE),
+    );
+    Ok(true)
+}
+
 /// Applies [`DEFAULT_RANGED_ENEMY_DISTANCE`] when `spec.config` leaves `enemyDistance` unset and
 /// the build's primary scoring skill is a ranged Bow/Crossbow/Projectile skill.
 pub fn apply_default_ranged_enemy_distance(spec: &mut BuildSpec, db: &IndexDb) -> Result<bool> {
-    if spec.config.contains_key("enemyDistance") {
-        return Ok(false);
-    }
-    if spec_uses_ranged_projectile_primary(spec, db)? {
-        spec.config.insert(
-            "enemyDistance".to_string(),
-            ConfigValue::Int(DEFAULT_RANGED_ENEMY_DISTANCE),
-        );
-        return Ok(true);
-    }
-    Ok(false)
+    insert_default_enemy_distance_if(spec, |s| spec_uses_ranged_projectile_primary(s, db))
 }
 
 /// Applies [`DEFAULT_RANGED_ENEMY_DISTANCE`] when `spec.config` leaves `enemyDistance` unset and
@@ -310,17 +269,7 @@ pub fn apply_default_ranged_enemy_distance_for_group(
     group: &SkillGroup,
     db: &IndexDb,
 ) -> Result<bool> {
-    if spec.config.contains_key("enemyDistance") {
-        return Ok(false);
-    }
-    if group_uses_ranged_projectile(group, db)? {
-        spec.config.insert(
-            "enemyDistance".to_string(),
-            ConfigValue::Int(DEFAULT_RANGED_ENEMY_DISTANCE),
-        );
-        return Ok(true);
-    }
-    Ok(false)
+    insert_default_enemy_distance_if(spec, |_| group_uses_ranged_projectile(group, db))
 }
 
 pub(crate) fn parse_role_and_loop_secs(

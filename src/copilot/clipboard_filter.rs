@@ -95,6 +95,20 @@ pub fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+pub(crate) fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    starts_with_ascii_ci(s, prefix).then(|| s[prefix.len()..].trim())
+}
+
+pub(crate) fn parse_first_u32(s: &str) -> Option<u32> {
+    let start = s.find(|c: char| c.is_ascii_digit())?;
+    s[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse::<u32>()
+        .ok()
+}
+
 /// Check whether `proc_name` matches a known PoE 2 game client or Path of Building process.
 pub fn is_allowed_clipboard_process(proc_name: &str) -> bool {
     let trimmed = proc_name.trim();
@@ -139,11 +153,7 @@ fn contains_url_scheme(text: &str) -> bool {
 }
 
 fn extract_rarity_value(line: &str) -> Option<&str> {
-    if !starts_with_ascii_ci(line, "rarity:") {
-        return None;
-    }
-    let value = line["rarity:".len()..].trim();
-    (!value.is_empty()).then_some(value)
+    strip_prefix_ascii_ci(line, "rarity:").filter(|v| !v.is_empty())
 }
 
 fn is_valid_item_rarity(val: &str) -> bool {
@@ -152,7 +162,7 @@ fn is_valid_item_rarity(val: &str) -> bool {
         .any(|valid| valid.eq_ignore_ascii_case(val))
 }
 
-fn is_section_separator(line: &str) -> bool {
+pub(crate) fn is_section_separator(line: &str) -> bool {
     line.len() >= 8 && line.bytes().all(|b| b == b'-')
 }
 

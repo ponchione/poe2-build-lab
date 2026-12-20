@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::tree::{AscendancyTreeInfo, PassiveGraph};
 
+use super::AscCandidate;
 use super::branches::{is_duelist_weapon_mastery, max_duelist_weapon_masteries};
-use super::{AscCandidate, ascendancy_point_cost};
 
 pub(super) fn expand_skeleton_phase_b(
     graph: &PassiveGraph,
@@ -132,7 +132,7 @@ pub(super) fn expand_skeleton_phase_b(
         nodes_set.extend(mc_picks.iter().copied());
         nodes_set.extend(masteries.iter().copied());
         let nodes: Vec<u32> = nodes_set.into_iter().collect();
-        let points_used = ascendancy_point_cost(graph, &nodes);
+        let points_used = graph.paid_ascendancy_node_count(nodes.iter().copied());
         AscCandidate {
             nodes,
             variants: vmap,

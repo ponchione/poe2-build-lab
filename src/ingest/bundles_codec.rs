@@ -143,46 +143,10 @@ pub fn decompress_bundle_all(raw: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub(super) fn decompress_bundle_range(path: &Path, offset: u32, size: u32) -> Result<Vec<u8>> {
-    if size == 0 {
-        return Ok(Vec::new());
-    }
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open bundle {}", path.display()))?;
-    let hdr = read_bundle_header_from_file(&mut file)?;
-    let start = u64::from(offset);
-    let end = start + u64::from(size);
-    if end > hdr.uncompressed_size {
-        bail!(
-            "requested range {start}..{end} exceeds bundle uncompressed size {}",
-            hdr.uncompressed_size
-        );
-    }
-    let chunk_sz = u64::from(hdr.chunk_size);
-    let first_chunk = (start / chunk_sz) as usize;
-    let last_chunk = ((end - 1) / chunk_sz) as usize;
-    let skip_comp: u64 = hdr.chunk_sizes[..first_chunk]
-        .iter()
-        .map(|&s| u64::from(s))
-        .sum();
-    file.seek(SeekFrom::Start(hdr.data_start + skip_comp))?;
-
-    let mut extractor = Extractor::new();
-    let mut slice_buf = Vec::with_capacity(size as usize);
-    let mut comp_buf = Vec::new();
-    let mut uncomp_buf = vec![0u8; hdr.chunk_size as usize];
-
-    for chunk_idx in first_chunk..=last_chunk {
-        let comp_len = hdr.chunk_sizes[chunk_idx] as usize;
-        comp_buf.resize(comp_len, 0);
-        file.read_exact(&mut comp_buf)?;
-        let chunk_start = (chunk_idx as u64) * chunk_sz;
-        let chunk_uncomp = (hdr.uncompressed_size - chunk_start).min(chunk_sz) as usize;
-        decompress_chunk(&mut extractor, &comp_buf, &mut uncomp_buf[..chunk_uncomp])?;
-        let lo = start.saturating_sub(chunk_start) as usize;
-        let hi = (end - chunk_start).min(chunk_uncomp as u64) as usize;
-        slice_buf.extend_from_slice(&uncomp_buf[lo..hi]);
-    }
-    Ok(slice_buf)
+    decompress_bundle_ranges(path, &[(offset, size)])?
+        .into_iter()
+        .next()
+        .expect("single range")
 }
 
 pub(super) fn decompress_bundle_ranges(
@@ -276,8 +240,7 @@ pub(super) fn decompress_bundle_ranges(
     Ok(out)
 }
 
-fn fnv1a_64_bytes(data: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
+fn fnv1a_64_extend(mut hash: u64, data: &[u8]) -> u64 {
     for &b in data {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x00000100000001b3);
@@ -315,20 +278,12 @@ fn murmur64a(data: &[u8], seed: u64) -> u64 {
 }
 
 pub(super) fn hash_path(algo: PathHashAlgo, lower_path: &str) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     match algo {
         PathHashAlgo::Fnv1aPlusPlus => {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for &b in lower_path.as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x00000100000001b3);
-            }
-            for &b in b"++" {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x00000100000001b3);
-            }
-            h
+            fnv1a_64_extend(fnv1a_64_extend(FNV_OFFSET, lower_path.as_bytes()), b"++")
         }
-        PathHashAlgo::Fnv1aRaw => fnv1a_64_bytes(lower_path.as_bytes()),
+        PathHashAlgo::Fnv1aRaw => fnv1a_64_extend(FNV_OFFSET, lower_path.as_bytes()),
         PathHashAlgo::Murmur64A => murmur64a(lower_path.as_bytes(), 0x1337b33f),
     }
 }

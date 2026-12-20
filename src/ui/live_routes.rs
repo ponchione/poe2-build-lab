@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::character::{LiveInitMode, LiveSkillAction};
 
-use super::api::{ApiError, AppState, OverviewResponse, TreeSaveRequest};
+use super::api::{ApiError, AppState, OverviewResponse, TreeSaveRequest, run_blocking_json};
 use super::live_ops::{
     equip_live_item_sync, init_live_spec_sync, save_live_tree_sync, update_live_skills_sync,
 };
@@ -38,15 +38,13 @@ pub struct LiveEquipResponse {
     pub overview: OverviewResponse,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct LiveTreeToggle {
     pub node_id: u32,
     pub allocated: bool,
-    #[serde(default)]
     pub pool: Option<String>,
-    #[serde(default)]
     pub attribute: Option<String>,
-    #[serde(default)]
     pub variant_effect_id: Option<u32>,
 }
 
@@ -72,11 +70,10 @@ pub async fn post_live_init(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<LiveInitRequest>,
 ) -> Result<Json<OverviewResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || init_live_spec_sync(&state_cloned, &slug, body))
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("live init task failed: {e}")))??;
-    Ok(Json(resp))
+    run_blocking_json("live init", move || {
+        init_live_spec_sync(&state, &slug, body)
+    })
+    .await
 }
 
 pub async fn post_live_equip(
@@ -84,12 +81,10 @@ pub async fn post_live_equip(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<LiveEquipRequest>,
 ) -> Result<Json<LiveEquipResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp =
-        tokio::task::spawn_blocking(move || equip_live_item_sync(&state_cloned, &slug, body))
-            .await
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("live equip task failed: {e}")))??;
-    Ok(Json(resp))
+    run_blocking_json("live equip", move || {
+        equip_live_item_sync(&state, &slug, body)
+    })
+    .await
 }
 
 pub async fn post_live_tree(
@@ -97,11 +92,10 @@ pub async fn post_live_tree(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<LiveTreeRequest>,
 ) -> Result<Json<OverviewResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp = tokio::task::spawn_blocking(move || save_live_tree_sync(&state_cloned, &slug, body))
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("live tree task failed: {e}")))??;
-    Ok(Json(resp))
+    run_blocking_json("live tree", move || {
+        save_live_tree_sync(&state, &slug, body)
+    })
+    .await
 }
 
 pub async fn post_live_skills(
@@ -109,10 +103,8 @@ pub async fn post_live_skills(
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<LiveSkillsRequest>,
 ) -> Result<Json<OverviewResponse>, ApiError> {
-    let state_cloned = Arc::clone(&state);
-    let resp =
-        tokio::task::spawn_blocking(move || update_live_skills_sync(&state_cloned, &slug, body))
-            .await
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("live skills task failed: {e}")))??;
-    Ok(Json(resp))
+    run_blocking_json("live skills", move || {
+        update_live_skills_sync(&state, &slug, body)
+    })
+    .await
 }
