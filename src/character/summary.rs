@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::WorkspacePaths;
 
-use super::store::{CharacterProfile, count_character_history, list_character_profiles};
+use super::profile::CharacterProfile;
+use super::store::{count_character_history, list_character_profiles};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterSummary {

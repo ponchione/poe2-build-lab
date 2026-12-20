@@ -5,7 +5,8 @@ use anyhow::{Context, Result};
 use crate::config::WorkspacePaths;
 
 use super::live_edit::{build_fresh_live_spec, live_spec_file_path, write_live_spec_atomic};
-use super::store::{CharacterProfile, ResolvedSpecTarget, resolve_spec_target};
+use super::profile::CharacterProfile;
+use super::store::{ResolvedSpecTarget, resolve_spec_target};
 
 pub const LIVE_SPEC: &str = "live.toml";
 

@@ -10,9 +10,10 @@ use crate::guardrails::milestone_staging::derive_tree_prefix_for_level;
 use crate::tree::{PassiveGraph, validate_tree_inferred};
 
 use super::live::LIVE_SPEC;
+use super::profile::CharacterProfile;
 use super::store::{
-    CharacterProfile, build_minimal_spec, character_dir, resolve_ascendancy_for_class,
-    resolve_playable_class, write_file_atomic,
+    build_minimal_spec, character_dir, resolve_ascendancy_for_class, resolve_playable_class,
+    write_file_atomic,
 };
 use super::validate::{lookup_ascendancy_any, non_empty_trimmed};
 

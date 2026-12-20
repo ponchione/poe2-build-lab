@@ -1,4 +1,4 @@
-use super::store::CharacterProfile;
+use super::profile::CharacterProfile;
 use super::summary::CharacterSummary;
 use super::validate::{lookup_ascendancy_any, non_empty_trimmed};
 

@@ -113,7 +113,7 @@ pub struct SaveSnapshotReport {
     pub live_spec_path: String,
     pub index_path: String,
     pub character_level_updated: bool,
-    pub character: super::store::CharacterProfile,
+    pub character: super::profile::CharacterProfile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

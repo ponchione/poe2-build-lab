@@ -14,8 +14,7 @@ use crate::buildspec::{
 use crate::config::{WorkspacePaths, utc_now_iso8601};
 use crate::guardrails::has_sibling_milestone_override;
 
-pub use super::profile::CharacterProfile;
-use super::profile::default_league;
+use super::profile::{CharacterProfile, default_league};
 pub(crate) use super::validate::is_windows_reserved_device_name;
 use super::validate::{
     non_empty_trimmed, normalize_tags, playable_class_names_csv, validate_guardrail_profile,
