@@ -8,6 +8,11 @@ use crate::db::IndexDb;
 
 use super::world_areas::WorldAreaCatalog;
 
+/// Steam achievement ids that `Client.txt` logs when a campaign quest reward passive is used,
+/// paired with the quest flag they prove. Only ids observed in a real log belong here.
+const ACHIEVEMENT_QUEST_REWARDS: &[(&str, &str)] =
+    &[("FRGemSkull1", "QuestFlagRewardPassiveSpiritDraught1Used")];
+
 /// Variant choice entry for an `isMultipleChoiceVariant` campaign quest passive node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestVariantOption {
@@ -185,6 +190,13 @@ impl QuestRewardCatalog {
         self.by_id
             .get(quest_id.trim())
             .map(|&idx| &self.entries[idx])
+    }
+
+    pub fn quest_for_achievement(&self, achievement_id: &str) -> Option<&QuestRewardEntry> {
+        let (_, quest_id) = ACHIEVEMENT_QUEST_REWARDS
+            .iter()
+            .find(|&&(id, _)| id == achievement_id)?;
+        self.get(quest_id)
     }
 
     pub fn entry_status(

@@ -16,6 +16,7 @@ use crate::ingest::clean_skilltree_stat_text;
 use crate::pob::PassiveCoverage;
 use crate::tree::PassiveGraph;
 
+use super::super::live_spirit_gap::live_spirit_gap;
 use super::api_cache::{CachedOverviewCore, OverviewCacheKey};
 use super::api_milestone::{
     build_staged_milestones_sync, resolve_ui_milestone_spec, split_set0_and_ascendancy,
@@ -46,6 +47,7 @@ fn assemble_overview_response(
     let quest_tracker = res
         .quest_catalog
         .build_tracker_view(&profile.quest_flags, &profile.quest_choices);
+    let spirit_gap = live_spirit_gap(res, &profile, &core.spec, &core.eval, &quest_tracker);
     Ok(OverviewResponse {
         character: profile,
         milestone,
@@ -60,6 +62,7 @@ fn assemble_overview_response(
         deaths,
         loot_evals,
         quest_tracker,
+        live_spirit_gap: spirit_gap,
     })
 }
 

@@ -6,7 +6,7 @@ export function buildCompanionTriggerHtml(isLive) {
 }
 
 export function buildCompanionBannersHtml() {
-  return `<div class="companion-banner companion-scan-banner hidden" data-scan-gear-banner role="status" aria-live="polite"><div class="companion-banner-copy"><span class="badge badge-gold">SCAN GEAR MODE</span><strong>Hover equipped items in PoE 2 and press Ctrl+C to build your Live character sheet</strong></div><div class="companion-banner-actions"><button type="button" class="btn btn-sm btn-primary" data-scan-gear-done>Done Scanning</button></div></div><div class="companion-banner hidden" data-share-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-new-char-banner role="status" aria-live="polite"></div>`;
+  return `<div class="companion-banner companion-scan-banner hidden" data-scan-gear-banner role="status" aria-live="polite"><div class="companion-banner-copy"><span class="badge badge-gold">SCAN GEAR MODE</span><strong>Hover equipped items in PoE 2 and press Ctrl+C to build your Live character sheet</strong></div><div class="companion-banner-actions"><button type="button" class="btn btn-sm btn-primary" data-scan-gear-done>Done Scanning</button></div></div><div class="companion-banner hidden" data-share-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-new-char-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-spirit-gap-banner role="status" aria-live="polite"></div>`;
 }
 
 export function buildCompanionOverlayHtml() {

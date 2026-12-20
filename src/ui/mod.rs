@@ -21,6 +21,7 @@ pub mod geometry;
 pub mod hot_reload;
 mod live_ops;
 pub mod live_routes;
+mod live_spirit_gap;
 pub mod open_browser;
 pub mod server;
 pub mod skill_roadmap;

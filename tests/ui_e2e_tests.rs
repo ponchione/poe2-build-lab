@@ -20,7 +20,8 @@ use poe2lab::character::{
 };
 use poe2lab::copilot::{
     ClientLogEvent, ClipboardPayload, CompanionClipboardEvent, HudChime, HudCorner,
-    HudOverlayBridge, HudToastKind, ShareCodePreview, default_death_log_path, read_death_entries,
+    HudOverlayBridge, HudToastKind, ShareCodePreview, default_death_log_path,
+    parse_client_log_line, read_death_entries,
 };
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
 use poe2lab::guardrails::{
@@ -2359,6 +2360,158 @@ fn companion_adopts_fresh_character_and_offers_to_track_unknown_ones() {
             .is_none(),
         "a dismissed name is not offered again"
     );
+    drop(state);
+    srv.shutdown();
+}
+
+#[test]
+fn companion_records_spirit_quest_from_achievement_and_closes_live_spirit_gap() {
+    let (_tempdir, paths) = create_temp_workspace();
+    let srv = TestUiServer::start(paths.clone());
+    let state = Arc::clone(&srv.state);
+    let slug = "spirit-ranger";
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: slug.to_string(),
+            class: Some("Ranger".to_string()),
+            current_level: Some(15),
+            current_milestone: Some("act1".to_string()),
+            activate: true,
+            ..Default::default()
+        },
+    )
+    .expect("create ranger profile");
+
+    let init = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/init"),
+        Some(&json!({ "mode": "fresh", "milestone": "act1" })),
+    );
+    assert_eq!(init.status, 200, "body={}", init.text());
+
+    let add_wd = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/skills"),
+        Some(&json!({
+            "milestone": "act1",
+            "action": "add_group",
+            "gem_id": "Metadata/Items/Gem/SkillGemWindDancer"
+        })),
+    );
+    assert_eq!(add_wd.status, 200, "body={}", add_wd.text());
+
+    let before = http_request(
+        srv.addr,
+        "GET",
+        &format!("/api/characters/{slug}/overview"),
+        None,
+    );
+    assert_eq!(before.status, 200, "body={}", before.text());
+    let before_json = before.json();
+    assert_eq!(
+        before_json["eval"]["headline"]["spirit_unreserved"],
+        json!(-30.0)
+    );
+    assert_eq!(
+        before_json["live_spirit_gap"]["quests"][0]["quest_id"],
+        json!("QuestFlagRewardPassiveSpiritDraught1Used")
+    );
+    assert_eq!(
+        before_json["live_spirit_gap"]["quests"][0]["spirit"],
+        json!(30)
+    );
+    let gap_groups = before_json["live_spirit_gap"]["groups"]
+        .as_array()
+        .expect("live_spirit_gap.groups array");
+    assert_eq!(gap_groups.len(), 1);
+    assert_eq!(gap_groups[0]["spirit_cost"], json!(30));
+
+    handle_client_log_event(
+        &state,
+        ClientLogEvent::LevelUp {
+            timestamp: "2026/12/19 19:27:00".to_string(),
+            character_name: "Ptoelma".to_string(),
+            class_name: "Ranger".to_string(),
+            level: 15,
+        },
+    );
+    let ach_line =
+        "2026/12/19 19:27:54 124838812 d0ae25a7 [INFO Client 20628] Achivement stored: FRGemSkull1";
+    let ach_event = parse_client_log_line(ach_line).expect("parse achievement line");
+    assert_eq!(
+        ach_event,
+        ClientLogEvent::AchievementStored {
+            timestamp: "2026/12/19 19:27:54".to_string(),
+            achievement_id: "FRGemSkull1".to_string(),
+        }
+    );
+    handle_client_log_event(&state, ach_event.clone());
+    handle_client_log_event(&state, ach_event.clone());
+
+    let profile = load_character(&paths, slug).expect("load ranger after achievement");
+    assert_eq!(
+        profile
+            .quest_flags
+            .get("QuestFlagRewardPassiveSpiritDraught1Used")
+            .copied(),
+        Some(true)
+    );
+    let live_path = character_dir(&paths, slug).unwrap().join("live.toml");
+    let live_spec = BuildSpec::from_file(&live_path).expect("load live.toml");
+    assert!(
+        live_spec.tree.nodes.contains(&46213),
+        "live.toml nodes should contain quest node 46213: {:?}",
+        live_spec.tree.nodes
+    );
+    assert!(
+        live_spec.skills.iter().any(|g| g.enabled
+            && g.gems
+                .iter()
+                .any(|gem| gem.enabled && gem.id.contains("WindDancer"))),
+        "Wind Dancer group must remain enabled: {:?}",
+        live_spec.skills
+    );
+
+    let after = http_request(
+        srv.addr,
+        "GET",
+        &format!("/api/characters/{slug}/overview"),
+        None,
+    );
+    assert_eq!(after.status, 200, "body={}", after.text());
+    let after_json = after.json();
+    assert_eq!(
+        after_json["eval"]["headline"]["spirit_unreserved"],
+        json!(0.0)
+    );
+    assert!(
+        after_json.get("live_spirit_gap").is_none(),
+        "live_spirit_gap should be omitted once Spirit is non-negative: {after_json:?}"
+    );
+
+    let unclaim = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/quests"),
+        Some(&json!({
+            "quest_id": "QuestFlagRewardPassiveSpiritDraught1Used",
+            "claimed": false
+        })),
+    );
+    assert_eq!(unclaim.status, 200, "body={}", unclaim.text());
+    handle_client_log_event(&state, ach_event);
+    let after_unclaim = load_character(&paths, slug).expect("load ranger after unclaim");
+    assert_eq!(
+        after_unclaim
+            .quest_flags
+            .get("QuestFlagRewardPassiveSpiritDraught1Used")
+            .copied(),
+        Some(false)
+    );
+
     drop(state);
     srv.shutdown();
 }

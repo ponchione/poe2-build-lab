@@ -444,6 +444,6 @@ pub fn handle_client_log_event(state: &AppState, event: ClientLogEvent) {
         ClientLogEvent::OtherPlayerSeen { character_name, .. } => {
             debug!(target: "poe2lab::companion", character = %character_name, "other player seen");
         }
-        ClientLogEvent::Connected { .. } => {}
+        ClientLogEvent::Connected { .. } | ClientLogEvent::AchievementStored { .. } => {}
     }
 }

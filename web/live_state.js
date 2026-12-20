@@ -122,6 +122,10 @@ export function formatLiveUpdatedToast(payload) {
     const names = Array.isArray(payload.names) ? payload.names.filter(Boolean) : [];
     return names.length ? `Allocated ${names.join(', ')} on live tree (Client.txt)` : 'Allocated live passives (Client.txt)';
   }
+  if (kind === 'quest') {
+    const label = payload.label || payload.quest_id || 'Quest reward';
+    return payload.stat ? `Recorded ${label} (${payload.stat}) from Client.txt` : `Recorded ${label} from Client.txt`;
+  }
   if (kind === 'tree') return 'Saved live passive tree (live.toml)';
   if (kind === 'skills') return 'Updated live skill gems (live.toml)';
   if (kind === 'snapshot') return 'Saved PoB2 snapshot to live.toml';

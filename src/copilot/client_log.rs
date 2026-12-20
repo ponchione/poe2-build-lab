@@ -65,6 +65,12 @@ pub enum ClientLogEvent {
         string_id: String,
         name: String,
     },
+    /// A Steam achievement was stored (`Achivement stored: <id>`, the game's spelling). The line
+    /// names no character; see [`ClientLogSession`].
+    AchievementStored {
+        timestamp: String,
+        achievement_id: String,
+    },
     Connected {
         timestamp: String,
         host: String,
@@ -139,6 +145,7 @@ pub fn read_recent_state(path: &Path, max_bytes: u64) -> Result<ClientLogRecentS
             ClientLogEvent::LevelUp { .. }
                 | ClientLogEvent::ZoneEntered { .. }
                 | ClientLogEvent::PassiveAllocated { .. }
+                | ClientLogEvent::AchievementStored { .. }
                 | ClientLogEvent::OtherPlayerSeen { .. }
                 | ClientLogEvent::Connected { .. }
                 | ClientLogEvent::LogFileOpened
@@ -213,7 +220,8 @@ pub fn read_recent_state(path: &Path, max_bytes: u64) -> Result<ClientLogRecentS
             ClientLogEvent::PlayerSlain { .. }
             | ClientLogEvent::NpcDialogue { .. }
             | ClientLogEvent::OtherPlayerSeen { .. }
-            | ClientLogEvent::PassiveAllocated { .. } => {}
+            | ClientLogEvent::PassiveAllocated { .. }
+            | ClientLogEvent::AchievementStored { .. } => {}
         }
     }
     Ok(state)
@@ -372,7 +380,9 @@ impl ClientLogSession {
                     .insert(character_name.trim().to_ascii_lowercase());
                 None
             }
-            ClientLogEvent::ZoneEntered { .. } | ClientLogEvent::PassiveAllocated { .. } => {
+            ClientLogEvent::ZoneEntered { .. }
+            | ClientLogEvent::PassiveAllocated { .. }
+            | ClientLogEvent::AchievementStored { .. } => {
                 if self.character.is_none() {
                     self.pending.push(event.clone());
                 }

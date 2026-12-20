@@ -1,18 +1,24 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::{debug, info, warn};
 
 use crate::buildspec::BuildSpec;
 use crate::character::{
     CharacterProfile, get_active_character, load_character, save_character, write_live_spec_atomic,
 };
 use crate::config::utc_now_iso8601;
-use crate::copilot::{QuestTrackerView, QuestZoneAlert};
+use crate::copilot::{
+    DEFAULT_HUD_DURATION_MS, HudToastKind, HudToastMessage, HudTone, QuestTrackerView,
+    QuestZoneAlert,
+};
 
-use super::api::{ApiError, AppState, resolve_live_spec, run_blocking_json};
+use super::api::{ApiError, AppState, api_error_message, resolve_live_spec, run_blocking_json};
 use super::companion_hud::build_quest_zone_hud_toast;
 
 /// Request payload for `POST /api/characters/{slug}/quests`.
@@ -42,6 +48,103 @@ pub async fn post_character_quests(
         update_character_quest_sync(&state, &slug, body)
     })
     .await
+}
+
+fn persist_quest_reward(
+    state: &AppState,
+    slug: &str,
+    profile: &mut CharacterProfile,
+    live_path: &Path,
+    quest_id: &str,
+    claimed: bool,
+    option: Option<&str>,
+) -> Result<bool, ApiError> {
+    let _live = state.lock_live_writes();
+    let _guard = state.builds_gate.begin_internal_write();
+    profile.updated_at = utc_now_iso8601();
+    save_character(&state.paths, profile)?;
+    let mut live_spec =
+        BuildSpec::from_file(live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    if state.resources().quest_catalog.sync_live_spec_quest_reward(
+        &mut live_spec,
+        quest_id,
+        claimed,
+        option,
+    ) {
+        write_live_spec_atomic(&state.paths, slug, &live_spec)
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("{e:#}")))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn record_logged_quest_rewards(
+    state: &AppState,
+    slug: &str,
+    achievement_ids: &[String],
+) {
+    let (clean_slug, mut profile, live_path) = match resolve_live_spec(state, slug) {
+        Ok(found) => found,
+        Err(err) => {
+            let msg = api_error_message(&err);
+            warn!(slug = %slug, error = %msg, "failed to resolve live spec for Client.txt quest rewards");
+            state.companion.set_last_error(Some(msg));
+            return;
+        }
+    };
+    let res = state.resources();
+    let mut seen = BTreeSet::new();
+    for raw_id in achievement_ids {
+        if !seen.insert(raw_id.as_str()) {
+            continue;
+        }
+        let Some(entry) = res.quest_catalog.quest_for_achievement(raw_id) else {
+            debug!(target: "poe2lab::companion", slug = %clean_slug, achievement_id = %raw_id, "unmapped Client.txt achievement");
+            continue;
+        };
+        if entry.is_choice() || profile.quest_flags.contains_key(&entry.id) {
+            continue;
+        }
+        profile.quest_flags.insert(entry.id.clone(), true);
+        if let Err(err) = persist_quest_reward(
+            state,
+            &clean_slug,
+            &mut profile,
+            &live_path,
+            &entry.id,
+            true,
+            None,
+        ) {
+            let msg = api_error_message(&err);
+            warn!(slug = %clean_slug, quest_id = %entry.id, error = %msg, "failed to record Client.txt quest reward");
+            state.companion.set_last_error(Some(msg));
+            return;
+        }
+        info!(target: "poe2lab::companion", slug = %clean_slug, quest_id = %entry.id, achievement_id = %raw_id, "recorded quest reward from Client.txt");
+        state.invalidate_character_caches(&clean_slug);
+        refresh_active_quest_zone_after_update(state, &clean_slug, &profile);
+        let stat = entry.stat.clone().unwrap_or_else(|| entry.summary_label());
+        state.companion.broadcast_json(
+            "live_updated",
+            &json!({
+                "slug": clean_slug,
+                "kind": "quest",
+                "quest_id": entry.id,
+                "label": entry.info,
+                "stat": stat,
+            }),
+        );
+        state.companion.dispatch_hud_toast(HudToastMessage {
+            kind: HudToastKind::ZoneQuest,
+            tone: HudTone::Good,
+            title: "Quest reward recorded".to_string(),
+            subtitle: Some(entry.info.clone()),
+            metrics: vec![stat],
+            warnings: Vec::new(),
+            duration_ms: DEFAULT_HUD_DURATION_MS,
+            chime: None,
+        });
+    }
 }
 
 fn update_character_quest_sync(
@@ -88,25 +191,15 @@ fn update_character_quest_sync(
         (next_claimed, None)
     };
 
-    let mut updated_live_toml = false;
-    {
-        let _guard = state.builds_gate.begin_internal_write();
-        profile.updated_at = utc_now_iso8601();
-        save_character(&state.paths, &profile)?;
-
-        let mut live_spec =
-            BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        if res.quest_catalog.sync_live_spec_quest_reward(
-            &mut live_spec,
-            &entry.id,
-            claimed,
-            normalized_opt.as_deref(),
-        ) {
-            write_live_spec_atomic(&state.paths, &clean_slug, &live_spec)
-                .map_err(|e| ApiError::Internal(anyhow::anyhow!("{e:#}")))?;
-            updated_live_toml = true;
-        }
-    }
+    let updated_live_toml = persist_quest_reward(
+        state,
+        &clean_slug,
+        &mut profile,
+        &live_path,
+        &entry.id,
+        claimed,
+        normalized_opt.as_deref(),
+    )?;
 
     state.invalidate_overview_cache_slug(&clean_slug);
     let quest_tracker = res

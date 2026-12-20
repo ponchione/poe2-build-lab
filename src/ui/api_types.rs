@@ -188,6 +188,31 @@ pub struct OverviewEvalBlock {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct LiveSpiritGap {
+    pub spirit: f64,
+    pub reserved: f64,
+    pub missing: f64,
+    pub quests: Vec<SpiritQuestCandidate>,
+    pub groups: Vec<SpiritGroupCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpiritQuestCandidate {
+    pub quest_id: String,
+    pub info: String,
+    pub area: String,
+    pub act: u8,
+    pub spirit: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpiritGroupCandidate {
+    pub group_index: usize,
+    pub label: String,
+    pub spirit_cost: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct OverviewResponse {
     pub character: CharacterProfile,
     pub milestone: String,
@@ -202,6 +227,8 @@ pub struct OverviewResponse {
     pub deaths: Vec<DeathLogEntry>,
     pub loot_evals: Vec<LootEvalRecord>,
     pub quest_tracker: QuestTrackerView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_spirit_gap: Option<LiveSpiritGap>,
 }
 
 #[derive(Debug, Default, Deserialize)]

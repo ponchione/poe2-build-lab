@@ -102,6 +102,18 @@ pub fn parse_client_log_line(line: &str) -> Option<ClientLogEvent> {
         });
     }
 
+    if let Some(ach_rest) = rest.strip_prefix("Achivement stored: ") {
+        let achievement_id = ach_rest.trim();
+        let valid = !achievement_id.is_empty()
+            && achievement_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        return valid.then(|| ClientLogEvent::AchievementStored {
+            timestamp: timestamp.to_string(),
+            achievement_id: achievement_id.to_string(),
+        });
+    }
+
     if let Some(conn_rest) = rest.strip_prefix("Connected to ") {
         let (host, timing) = conn_rest.split_once(" in ")?;
         let (host, timing) = (host.trim(), timing.trim());

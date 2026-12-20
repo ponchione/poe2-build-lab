@@ -350,6 +350,7 @@ gems = [
             deaths: Vec::new(),
             loot_evals: Vec::new(),
             quest_tracker: Default::default(),
+            live_spirit_gap: None,
         };
 
         let mut overviews = BTreeMap::new();

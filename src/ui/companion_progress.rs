@@ -15,6 +15,7 @@ use super::api::AppState;
 use super::companion_hud::build_level_up_hud_toast;
 use super::companion_new_character::offer_new_character;
 use super::companion_passives::apply_logged_allocations;
+use super::companion_quests::record_logged_quest_rewards;
 
 fn broadcast_level_up(
     state: &AppState,
@@ -234,6 +235,7 @@ pub fn apply_owned_log_events(state: &AppState, owner: &str, events: Vec<ClientL
     let res = state.resources();
     let mut next_milestone: Option<String> = None;
     let mut allocations: Vec<(String, String)> = Vec::new();
+    let mut achievements: Vec<String> = Vec::new();
     for event in events {
         match event {
             ClientLogEvent::ZoneEntered {
@@ -267,6 +269,9 @@ pub fn apply_owned_log_events(state: &AppState, owner: &str, events: Vec<ClientL
             {
                 allocations.push((timestamp, string_id));
             }
+            ClientLogEvent::AchievementStored { achievement_id, .. } => {
+                achievements.push(achievement_id);
+            }
             _ => {}
         }
     }
@@ -275,6 +280,9 @@ pub fn apply_owned_log_events(state: &AppState, owner: &str, events: Vec<ClientL
     }
     if !allocations.is_empty() {
         apply_logged_allocations(state, &profile.slug, &allocations);
+    }
+    if !achievements.is_empty() {
+        record_logged_quest_rewards(state, &profile.slug, &achievements);
     }
 }
 

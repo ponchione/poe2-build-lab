@@ -31,6 +31,7 @@ import { mountCopilotPanel } from './panels/copilot.js';
 import { mountExplorerPanel } from './panels/explorer.js';
 import { mountHeaderPanel, normalizeLayoutMode } from './panels/header.js';
 import { mountLiveDialogs } from './panels/live_dialogs.js';
+import { mountSpiritGapBanner } from './panels/live_spirit_gap.js';
 import { mountSkillsGearPanel } from './panels/skills_gear.js';
 import { mountStatsPanel } from './panels/stats.js';
 import { createTreeProgressionController } from './panels/tree_progression.js';
@@ -282,6 +283,13 @@ export async function bootstrapApp() {
     onEquipLootRecord: (rec) => liveActions.equipLive({ raw_text: rec.raw_text, slot: rec.slot || undefined, unequip: false }),
     onSwitchMilestone: switchMilestone,
   });
+  const spiritGapBanner = mountSpiritGapBanner({
+    host: document.querySelector('[data-spirit-gap-banner]'),
+    isOffline: api.isOffline,
+    onClaimQuest: (quest_id) => liveActions.updateQuestReward({ quest_id, claimed: true }),
+    onDisableGroup: (group_index) => liveActions.updateLiveSkills({ action: 'toggle_group', group_index, enabled: false }),
+    onToast: showToast,
+  });
 
   setLayoutMode(appState.layoutMode, { persist: false });
   bindWorkbenchShortcuts({
@@ -321,6 +329,7 @@ export async function bootstrapApp() {
 
     treeProgression.update(appState.overview, appState.geometry, { renderPanel: appState.activeTab === 'progression', emit: false });
     treeCanvas.setData({ geometry: appState.geometry, overview: appState.overview, preserveCamera, progOverlay: treeProgression.getCanvasOverlay() });
+    spiritGapBanner.render(appState.overview?.live_spirit_gap || null);
     dirtyTabs.add('stats');
     if (appState.activeTab !== 'progression') dirtyTabs.add('progression');
     if (updateSkillsPanel) dirtyTabs.add('skills');
