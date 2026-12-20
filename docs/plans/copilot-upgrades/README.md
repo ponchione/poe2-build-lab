@@ -11,10 +11,9 @@ A spec's file is deleted in the commit that lands it.
 - [16 Provenance records the attribute of every generic attribute node](16-provenance-greedy-attribute.md): a greedy-picked lone attribute node makes a freshly written plan report `tree_changed: true`.
 - [17 Compact staged audits in the optimize headline](17-compact-staged-audit-headline.md): `staged_audits` is 3.5 KB of the headline and leaves spec 13's size test 244 B of room. Cut it to about 1.6 KB.
 - [18 Live tree resync keeps socketed jewels](18-tree-resync-keeps-jewels.md): a resync drops live jewels, and fails outright when the share code has its own jewel.
-- [19 Live banners stop covering the workbench](19-banners-stop-covering-workbench.md): the attribute-picks form covers the inspector tabs and the tree toolbar. Move banners into normal flow and put the form in a dialog.
 - [20 Drop the `store::CharacterProfile` re-export](20-drop-store-profile-reexport.md): an ADR-0007 leftover from spec 09.
 
-15 to 20 touch different files and can all start now. Spec 15 and spec 17 both add to `tests/mcp_tests.rs`, so rebase the second one onto the first.
+15 to 18 and 20 touch different files and can all start now. Spec 15 and spec 17 both add to `tests/mcp_tests.rs`, so rebase the second one onto the first.
 
 Run 06 with the owner, not unattended, because it writes the owner's live character. It can run now; running it after 15 and 16 is safer, because it uses `what_if` and writes the first provenance sidecar under `builds/`.
 
@@ -32,6 +31,7 @@ Run 06 with the owner, not unattended, because it writes the owner's live charac
 - 11 Keep the attribute picks of required nodes: `cb4014e`
 - 12 Report guardrails at every staged act: `64d8862`
 - 13 Headline output for the remaining tools: `4eed00a`
+- 19 Live banners stop covering the workbench: this commit
 
 ## Dropped
 

@@ -294,7 +294,7 @@ export async function bootstrapApp() {
     onToast: showToast,
   });
   const attrPicksBanner = mountAttributePicksBanner({
-    host: document.querySelector('[data-attr-picks-banner]'),
+    host: document.querySelector('[data-attr-picks-banner]'), dialogHost: document.getElementById('companion-overlay-mount'),
     isOffline: api.isOffline,
     onConfirm: (choices) => liveActions.confirmLiveAttributes(choices),
     onFocusNode: (id) => treeCanvas.focusNode(id),

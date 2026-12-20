@@ -3201,3 +3201,45 @@ test('bootstrapApp initializes hotReload and panels without TDZ ReferenceError',
     globalThis.ResizeObserver = prevResizeObs;
   }
 });
+
+test('attribute picks banner is one line and opens the form in a dialog', async () => {
+  const attrPicks = await import('./panels/live_attribute_picks.js');
+  const picks = [
+    { node_id: 1140, pool: 'set0', current: 'str' },
+    { node_id: 15507, pool: 'set0', current: 'dex' },
+    { node_id: 48401, pool: 'set0', current: 'int' },
+    { node_id: 10909, pool: 'set0', current: 'dex' },
+  ];
+
+  const onlineHtml = attrPicks.renderAttributePicksHtml(picks, { offline: false, instanceId: 't1' });
+  assert.ok(onlineHtml.includes('ATTRIBUTE PICKS'));
+  assert.ok(onlineHtml.includes('4 attribute picks to confirm'));
+  assert.ok(onlineHtml.includes('data-attr-review'));
+  assert.ok(onlineHtml.includes('>Review<'));
+  assert.ok(onlineHtml.includes('data-attr-later'));
+  assert.ok(!onlineHtml.includes('<fieldset'));
+  assert.ok(!onlineHtml.includes('type="radio"'));
+
+  const singularHtml = attrPicks.renderAttributePicksHtml([picks[0]], { offline: false, instanceId: 't1' });
+  assert.ok(singularHtml.includes('1 attribute pick to confirm'));
+  assert.ok(!singularHtml.includes('1 attribute picks'));
+
+  assert.equal(typeof attrPicks.renderAttributePicksFormHtml, 'function');
+  const formHtml = attrPicks.renderAttributePicksFormHtml(picks, { instanceId: 't1' });
+  assert.equal((formHtml.match(/<fieldset\b/g) || []).length, 4);
+  for (const p of picks) {
+    assert.ok(formHtml.includes(`name="attr-${p.node_id}" value="${p.current}" checked`));
+    assert.ok(formHtml.includes(`data-attr-show="${p.node_id}"`));
+  }
+  assert.ok(formHtml.includes('>Confirm picks<'));
+  assert.ok(formHtml.includes('data-attr-later'));
+
+  const offlineHtml = attrPicks.renderAttributePicksHtml(picks, { offline: true, instanceId: 't1' });
+  assert.ok(offlineHtml.includes('attr-picks-offline-list'));
+  assert.ok(offlineHtml.includes('Node 1140: Str'));
+  assert.ok(offlineHtml.includes('Node 15507: Dex'));
+  assert.ok(offlineHtml.includes('Node 48401: Int'));
+  assert.ok(offlineHtml.includes('Node 10909: Dex'));
+  assert.ok(!offlineHtml.includes('data-attr-review'));
+  assert.ok(!offlineHtml.includes('>Review<'));
+});
