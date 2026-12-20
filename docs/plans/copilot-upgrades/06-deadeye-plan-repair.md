@@ -1,7 +1,7 @@
 # 06 Repair the deadeye plan
 
 - Status: proposed, not started. A build task, not a tool change. Source references are at `5c5ed08`; measurements used a `target/release/poe2lab` built at 06:15 ET on 2026-12-20, after `c75038b` and before `5c5ed08`.
-- Depends on: 01 (`what-if`), 02 (`--detail headline`), 03 (provenance sidecar and `node --spec`), 04 (Stage 4b attribute-only prune) and 05 (generated status line), all landed and built into `target/release/poe2lab`.
+- Depends on: 01 (`what-if`), 02 (`--detail headline`), 03 (provenance sidecar and `node --spec`), 04 (Stage 4b attribute-only prune), 05 (generated status line) and 11 (the optimizer keeps the four live attribute picks), all landed and built into `target/release/poe2lab`; also 12 if it has landed (per-act audits in the optimize report replace the four `audit --milestone` calls per candidate). With 11 in, the swap repair below should find nothing to swap; keep it as a check.
 - Files touched: no tracked file except deleting this spec (and the README if this is the last spec). After the owner chooses, and only then: `builds/deadeye-dogfood/spec.toml`, `builds/deadeye-dogfood/spec.provenance.json` (new), the description line of `builds/deadeye-dogfood/live.toml`, the `notes` of `builds/deadeye-dogfood/character.toml`, `builds/deadeye-dogfood/export/*`, the installed copies in the Windows BuildPlanner folder, and a new backup directory.
 - Parallel with: nothing; build it last. Specs 07 to 09 never write the plan, but do not run this while another agent writes under `builds/deadeye-dogfood/`.
 
