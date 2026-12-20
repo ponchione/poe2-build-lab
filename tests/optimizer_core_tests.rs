@@ -3,8 +3,8 @@ mod common;
 use std::collections::{BTreeSet, VecDeque};
 
 use poe2lab::buildspec::{
-    AttributeOverrides, BuildSpec, ClaimSource, ConfigValue, MilestoneContext, UptimeClaim,
-    buildspec_to_xml,
+    AttributeOverrides, BuildSpec, ClaimSource, ConfigValue, MilestoneContext,
+    QUEST_REWARD_PASSIVE_ACTS, UptimeClaim, buildspec_to_xml,
 };
 use poe2lab::guardrails::{
     AuditResources, OutputKeyRegistry, derive_milestone_tree_only, primary_skill_group_for_ws,
@@ -131,6 +131,13 @@ fn test_kmb_steiner_shadow_and_duelist_backbones_are_minimal_and_legal() {
     }
 
     let shadow_spec = shadow_backbone.apply_to_spec(&shadow, graph);
+    for &(_, quest_nid) in QUEST_REWARD_PASSIVE_ACTS {
+        assert_eq!(
+            shadow.tree.nodes.contains(&quest_nid),
+            shadow_spec.tree.nodes.contains(&quest_nid),
+            "Steiner backbone must keep quest reward passive {quest_nid} exactly as the spec had it"
+        );
+    }
     let shadow_grants = EngineTreeGrants::infer_from_tree_with_strict(graph, &shadow_spec, true);
     let shadow_val = validate_tree(graph, &shadow_spec, &endgame, &shadow_grants);
     assert!(

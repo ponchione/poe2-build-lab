@@ -133,13 +133,11 @@ pub struct SteinerBackbone {
 
 impl SteinerBackbone {
     /// Returns the combined sorted Set-0 node list (`main_nodes ∪ ascendancy_nodes`).
-    pub fn all_set0_nodes(&self) -> Vec<u32> {
+    pub fn all_set0_nodes(&self) -> BTreeSet<u32> {
         self.main_nodes
             .iter()
             .chain(&self.ascendancy_nodes)
             .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
             .collect()
     }
 
@@ -157,9 +155,10 @@ impl SteinerBackbone {
         base_tree: &crate::buildspec::TreeSpec,
         graph: &PassiveGraph,
     ) {
-        let all_nodes = self.all_set0_nodes();
-        let alloc_set: BTreeSet<u32> = all_nodes.iter().copied().collect();
-        dst.nodes = all_nodes;
+        let is_free = |n: &&u32| graph.node(**n).is_some_and(|g| g.is_free);
+        let mut alloc_set = self.all_set0_nodes();
+        alloc_set.extend(base_tree.nodes.iter().filter(is_free));
+        dst.nodes = alloc_set.iter().copied().collect();
         dst.weapon_set_1.clear();
         dst.weapon_set_2.clear();
         dst.weapon_set_3.clear();
