@@ -364,3 +364,41 @@ impl<'a> ObjectiveOutputs<'a> {
         }
     }
 }
+
+impl ObjectiveMetrics {
+    /// Per-term barrier changes (`after - self`), keeping magnitudes above 0.0005 rounded to 3 decimals.
+    pub fn barrier_term_changes(&self, after: &ObjectiveMetrics) -> BTreeMap<String, f64> {
+        let mut out = BTreeMap::new();
+        for (name, before_v, after_v) in [
+            ("resist", self.resist_deficit, after.resist_deficit),
+            ("max_hit", self.max_hit_deficit, after.max_hit_deficit),
+            ("recovery", self.recovery_deficit, after.recovery_deficit),
+            ("resource", self.resource_deficit, after.resource_deficit),
+            ("clear", self.clear_dps_deficit, after.clear_dps_deficit),
+        ] {
+            let diff = after_v - before_v;
+            if diff.is_finite() && diff.abs() > 0.0005 {
+                let rounded = (diff * 1000.0).round() / 1000.0;
+                out.insert(name.to_string(), if rounded == 0.0 { 0.0 } else { rounded });
+            }
+        }
+        out
+    }
+
+    /// Attribute shortfall changes (`after - self`), keeping magnitudes >= 1 rounded to whole numbers.
+    pub fn attribute_shortfall_changes(&self, after: &ObjectiveMetrics) -> BTreeMap<String, f64> {
+        let mut out = BTreeMap::new();
+        for (name, before_v, after_v) in [
+            ("str", self.str_deficit, after.str_deficit),
+            ("dex", self.dex_deficit, after.dex_deficit),
+            ("int", self.int_deficit, after.int_deficit),
+        ] {
+            let diff = after_v - before_v;
+            if diff.is_finite() && diff.abs() >= 1.0 {
+                let rounded = diff.round();
+                out.insert(name.to_string(), if rounded == 0.0 { 0.0 } else { rounded });
+            }
+        }
+        out
+    }
+}

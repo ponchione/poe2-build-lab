@@ -17,7 +17,9 @@ use crate::tree::{
 
 use super::anoint::{AnointOptions, AnointReport};
 use super::attrs::AttributeSolverResult;
-use super::greedy::{GreedyFillResult, ObjectiveMetrics};
+use super::greedy::ObjectiveMetrics;
+use super::greedy_report::GreedyFillResult;
+use super::provenance::PickProvenance;
 use super::sensitivity::SensitivityReport;
 use super::slot_priority::SlotStatPriority;
 use super::supports::SupportRankReport;
@@ -239,6 +241,8 @@ pub struct SolveTreeReport {
     pub spec: BuildSpec,
     pub tree_legality: TreeValidationReport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<PickProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_spec_path: Option<String>,
     pub timings_ms: PipelineTimingsMs,
 }
@@ -346,6 +350,8 @@ pub struct OptimizeReport {
     pub objective: Option<ObjectiveComparison>,
     pub spec: BuildSpec,
     pub tree_legality: TreeValidationReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<PickProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_spec_path: Option<String>,
     pub timings_ms: PipelineTimingsMs,

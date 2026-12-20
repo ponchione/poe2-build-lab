@@ -57,6 +57,8 @@ pub struct TreeProgressionStep {
     pub jewel_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paired_with: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
     pub stats: Vec<String>,
     pub live_done: bool,
 }
@@ -145,6 +147,7 @@ impl<'a> StepBuilder<'a> {
             variant_name,
             jewel_name,
             paired_with: None,
+            why: None,
             stats,
             live_done,
         }

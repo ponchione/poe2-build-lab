@@ -29,6 +29,7 @@ use super::greedy_frontier::{
     FrontierBfs, build_frontier_context, collect_bundles_from_bfs, enumerate_adjacent_small_bundles,
 };
 use super::greedy_refine::{prune_barrier_deadweight, refine_tree_lns};
+use super::greedy_report::{GreedyFillResult, GreedyStepRecord};
 use super::greedy_search::{
     CliffBridgeCtx, build_cliff_bridge_bundles, build_cluster_union_bundles,
     classify_candidate_tier, cmp_f64_with_eps,
@@ -330,44 +331,6 @@ impl Default for GreedyFillConfig {
             blocked_nodes: BTreeSet::new(),
         }
     }
-}
-
-/// Trace entry for one committed greedy fill step.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GreedyStepRecord {
-    pub step: usize,
-    pub target_node_id: u32,
-    pub target_name: String,
-    pub target_kind: CandidateTargetKind,
-    pub added_nodes: Vec<u32>,
-    pub point_cost: u32,
-    pub benchmark_socket_id: Option<u32>,
-    pub priority_tier: u8,
-    pub barrier_reduction_per_point: f64,
-    pub dps_gain_per_point: f64,
-    pub ehp_gain_per_point: f64,
-    pub cumulative_main_points: u32,
-    pub metrics: ObjectiveMetrics,
-}
-
-/// Result of Step 3 greedy path-bundle fill (§6.10 step 3).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GreedyFillResult {
-    /// Final optimized, 100% legal, Tier-C-verified `BuildSpec`.
-    pub spec: BuildSpec,
-    pub seed: u64,
-    pub benchmark_jewel_used: String,
-    pub benchmark_jewel_sockets: Vec<u32>,
-    pub initial_points_used: u32,
-    pub final_points_used: u32,
-    pub point_budget_cap: u32,
-    pub initial_metrics: ObjectiveMetrics,
-    pub final_metrics: ObjectiveMetrics,
-    pub steps: Vec<GreedyStepRecord>,
-    pub allocation_order: Vec<u32>,
-    pub tier_a_evaluations: usize,
-    pub tier_c_verifications: usize,
-    pub tree_validation: TreeValidationReport,
 }
 
 fn bundle_add_nodes_and_attrs(
@@ -1178,6 +1141,7 @@ pub(crate) fn run_greedy_fill_loop(
             state.inert_tracker.clear();
         }
 
+        let before_metrics = state.base_metrics.clone();
         let can_defer_reload = !has_radius_jewels
             && winner.bundle.benchmark_socket_id.is_none()
             && !winner.bundle.nodes.iter().any(|&nid| {
@@ -1222,6 +1186,8 @@ pub(crate) fn run_greedy_fill_loop(
             state.include_minion = new_minion;
         }
 
+        let mut terms = before_metrics.barrier_term_changes(&state.base_metrics);
+        terms.extend(before_metrics.attribute_shortfall_changes(&state.base_metrics));
         state.steps.push(GreedyStepRecord {
             step: state.steps.len() + 1,
             target_node_id: winner.bundle.target_node_id,
@@ -1236,6 +1202,7 @@ pub(crate) fn run_greedy_fill_loop(
             ehp_gain_per_point: winner.ehp_gain_per_point,
             cumulative_main_points: state.validation.budget.main_set0_used,
             metrics: state.base_metrics.clone(),
+            terms,
         });
 
         if !was_feasible {

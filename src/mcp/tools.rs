@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Deserializer};
-use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use serde_json::{Value as JsonValue, json};
 
 use crate::buildspec::load_buildspec_input;
 use crate::character::{
@@ -29,8 +29,8 @@ use crate::guardrails::{
 use crate::optimizer::{
     AnointMetric, AnointOptions, AscendancyMode, OptimizeOptions, SensitivityOptions,
     SensitivitySortBy, ServiceInput, SolveTreeOptions, SupportRankMetric, SupportRankOptions,
-    optimize_spec_with_supervisor, sensitivity_with_supervisor, solve_tree_with_supervisor,
-    supports_with_supervisor,
+    node_report, optimize_spec_with_supervisor, sensitivity_with_supervisor,
+    solve_tree_with_supervisor, supports_with_supervisor,
 };
 use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, run_radar};
 use crate::synergy::{SynergyOptions, query_synergies};
@@ -38,6 +38,10 @@ use crate::tree::{WeaponSetSplitOptions, check_tree};
 
 use super::context::ToolExecutionContext;
 use super::protocol::{CallToolResult, ToolDefinition};
+use super::schema::{
+    Prop, p_bool, p_build, p_char, p_db, p_enum, p_int, p_ms, p_prof, p_str, p_str1, p_strs, p_sws,
+    p_to, p_u32s, p_ws, tool_def,
+};
 use super::validation::{
     DispatchRes, exec_json, invalid_arg, parse_tool_args, resolve_mcp_target, validate_enum_opt,
     validate_exploration_noise, validate_non_empty, validate_positive, validate_positive_opt,
@@ -76,7 +80,7 @@ pub enum ToolDispatchError {
     ExecutionFailed(anyhow::Error),
 }
 
-const PROFILES: &[&str] = &["balanced", "relaxed", "active"];
+pub(super) const PROFILES: &[&str] = &["balanced", "relaxed", "active"];
 const JEWELS: &[&str] = &["ruby", "emerald", "sapphire"];
 
 const fn def_u64<const N: u64>() -> u64 {
@@ -170,6 +174,10 @@ struct NodeToolArgs {
     id_or_name: String,
     #[serde(default)]
     class: Option<String>,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default, rename = "char")]
+    char_slug: Option<String>,
     #[serde(default)]
     db: Option<PathBuf>,
 }
@@ -391,131 +399,6 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
     cached_tool_definitions().to_vec()
 }
 
-type Prop = (&'static str, JsonValue);
-
-fn tool_def(
-    name: &str,
-    description: &str,
-    props: impl IntoIterator<Item = Prop>,
-    required: &[&str],
-) -> ToolDefinition {
-    let map: JsonMap<String, JsonValue> =
-        props.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-    let mut schema = JsonMap::from_iter([
-        ("type".into(), json!("object")),
-        ("properties".into(), JsonValue::Object(map)),
-        ("additionalProperties".into(), json!(false)),
-    ]);
-    if !required.is_empty() {
-        schema.insert("required".into(), json!(required));
-    }
-    ToolDefinition {
-        name: name.into(),
-        description: description.into(),
-        input_schema: JsonValue::Object(schema),
-    }
-}
-
-fn p_str(k: &'static str, d: &str) -> Prop {
-    (k, json!({ "type": "string", "description": d }))
-}
-fn p_str1(k: &'static str, d: &str) -> Prop {
-    (
-        k,
-        json!({ "type": "string", "minLength": 1, "description": d }),
-    )
-}
-fn p_bool(k: &'static str, def: bool, d: &str) -> Prop {
-    (
-        k,
-        json!({ "type": "boolean", "default": def, "description": d }),
-    )
-}
-fn p_strs(k: &'static str, d: &str) -> Prop {
-    (
-        k,
-        json!({ "type": "array", "items": { "type": "string" }, "description": d }),
-    )
-}
-fn p_u32s(k: &'static str, d: &str) -> Prop {
-    (
-        k,
-        json!({ "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": d }),
-    )
-}
-fn p_enum(k: &'static str, vals: &[&str], def: Option<&str>, d: &str) -> Prop {
-    let mut m = JsonMap::from_iter([
-        ("type".into(), json!("string")),
-        ("enum".into(), json!(vals)),
-        ("description".into(), json!(d)),
-    ]);
-    if let Some(v) = def {
-        m.insert("default".into(), json!(v));
-    }
-    (k, JsonValue::Object(m))
-}
-fn p_int(k: &'static str, min: u64, def: Option<u64>, d: &str) -> Prop {
-    let mut m = JsonMap::from_iter([
-        ("type".into(), json!("integer")),
-        ("minimum".into(), json!(min)),
-        ("description".into(), json!(d)),
-    ]);
-    if let Some(v) = def {
-        m.insert("default".into(), json!(v));
-    }
-    (k, JsonValue::Object(m))
-}
-fn p_ws() -> Prop {
-    (
-        "weapon_set",
-        json!({ "type": "integer", "minimum": 1, "maximum": 3, "description": "Optional weapon set override (1, 2, or 3)." }),
-    )
-}
-fn p_build(k: &'static str) -> Prop {
-    p_str1(
-        k,
-        "Path to spec/XML, inline PoB2 XML, or share code (omit to use char/active).",
-    )
-}
-fn p_char() -> Prop {
-    p_str1("char", "Optional character slug under builds/<slug>/.")
-}
-fn p_ms() -> Prop {
-    p_str(
-        "milestone",
-        "Optional milestone checkpoint (act1..act6, early-maps, endgame).",
-    )
-}
-fn p_prof() -> Prop {
-    p_enum(
-        "profile",
-        PROFILES,
-        None,
-        "Optional guardrail profile override.",
-    )
-}
-fn p_to() -> Prop {
-    p_int(
-        "request_timeout_secs",
-        1,
-        None,
-        "Optional worker RPC timeout override (seconds).",
-    )
-}
-fn p_db() -> Prop {
-    p_str(
-        "db",
-        "Optional SQLite index path override (defaults to data/poe2.db).",
-    )
-}
-fn p_sws() -> Prop {
-    p_bool(
-        "strict_ws_pool",
-        false,
-        "Opt in to Rule 3 strict_ws_pool check.",
-    )
-}
-
 fn common_solver_props(extra: impl IntoIterator<Item = Prop>) -> Vec<Prop> {
     let mut v = vec![
         p_build("spec"),
@@ -622,7 +505,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def(
             "node",
-            "Inspect a passive node by numeric GGG ID or exact name with class overridePairs, neighbors, unlockConstraint, anoint recipe, variants, and coverage.",
+            "Inspect a passive node by numeric GGG ID or exact name with class overridePairs, neighbors, unlockConstraint, anoint recipe, variants, and coverage. With spec or char, also returns why the optimizer picked the node (provenance).",
             [
                 (
                     "id_or_name",
@@ -631,6 +514,14 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                 p_str(
                     "class",
                     "Optional class/ascendancy name or ID for overridePairs.",
+                ),
+                p_str(
+                    "spec",
+                    "Optional spec file; adds why the optimizer picked this node, from <spec>.provenance.json.",
+                ),
+                p_str(
+                    "char",
+                    "Optional character slug; reads builds/<slug>/spec.toml and its provenance.",
                 ),
                 p_db(),
             ],
@@ -765,7 +656,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def(
             "solve_tree",
-            "Solve a legal PoE 2 v1.0 passive tree using the persistent PoB2 worker.",
+            "Solve a legal PoE 2 v1.0 passive tree using the persistent PoB2 worker. With out, also writes <out>.provenance.json recording why each passive was picked.",
             common_solver_props([
                 p_bool(
                     "backbone_only",
@@ -783,7 +674,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def(
             "optimize",
-            "Run the full M5 optimization pipeline (Stages 1-6 + Tier C 6-pass audit).",
+            "Run the full M5 optimization pipeline (Stages 1-6 + Tier C 6-pass audit). With out, also writes <out>.provenance.json recording why each passive was picked.",
             common_solver_props([
                 p_bool(
                     "skip_weapon_set_split",
@@ -1048,9 +939,24 @@ pub fn dispatch_tool(
         "node" => {
             let a: NodeToolArgs = parse_tool_args(name, args_value)?;
             validate_non_empty(&a.id_or_name, "id_or_name")?;
+            if a.spec.is_some() && a.char_slug.is_some() {
+                return Err(invalid_arg("cannot specify both 'spec' and 'char'"));
+            }
+            if let Some(ref spec) = a.spec {
+                validate_non_empty(spec, "spec")?;
+            }
+            validate_slug_opt(a.char_slug.as_deref())?;
             exec_json(
                 ctx.ensure_db(a.db.as_deref())
-                    .and_then(|db| db.inspect_node(&a.id_or_name, a.class.as_deref())),
+                    .and_then(|db| db.inspect_node(&a.id_or_name, a.class.as_deref()))
+                    .and_then(|inspection| {
+                        node_report(
+                            ctx.paths,
+                            inspection,
+                            a.spec.as_deref(),
+                            a.char_slug.as_deref(),
+                        )
+                    }),
             )
         }
         "eval" => {

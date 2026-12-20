@@ -6,7 +6,8 @@ use clap::Args;
 
 use super::{emit, resolve_act_filter};
 use crate::config::WorkspacePaths;
-use crate::db::{NodeInspection, QueryOptions, QueryResponse};
+use crate::db::{QueryOptions, QueryResponse};
+use crate::optimizer::{NodeReport, RunTool, node_report};
 
 #[derive(Debug, Args)]
 pub struct QueryArgs {
@@ -45,6 +46,14 @@ pub struct NodeArgs {
     #[arg(long)]
     pub class: Option<String>,
 
+    /// Spec file whose optimizer provenance explains this node
+    #[arg(long)]
+    pub spec: Option<String>,
+
+    /// Character slug; reads builds/<slug>/spec.toml and its provenance
+    #[arg(long = "char")]
+    pub char_slug: Option<String>,
+
     /// Override SQLite index database path (defaults to data/poe2.db)
     #[arg(long)]
     pub db: Option<PathBuf>,
@@ -71,7 +80,13 @@ pub fn run_node(paths: &WorkspacePaths, args: NodeArgs, json_output: bool) -> Re
     let db = super::open_index_db(paths, args.db)?;
     let target = args.id_or_name.join(" ");
     let inspection = db.inspect_node(&target, args.class.as_deref())?;
-    emit(&inspection, json_output, print_node_pretty)?;
+    let report = node_report(
+        paths,
+        inspection,
+        args.spec.as_deref(),
+        args.char_slug.as_deref(),
+    )?;
+    emit(&report, json_output, print_node_pretty)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -126,7 +141,8 @@ fn print_query_pretty(r: &QueryResponse) {
     }
 }
 
-fn print_node_pretty(n: &NodeInspection) {
+fn print_node_pretty(report: &NodeReport) {
+    let n = &report.node;
     let scope_badge = if n.resolved_scope.is_empty() {
         "base".to_string()
     } else {
@@ -260,5 +276,26 @@ fn print_node_pretty(n: &NodeInspection) {
             n.other_matches.len(),
             others.join(", ")
         );
+    }
+
+    if let Some(ref prov) = report.provenance {
+        println!("  why:        {}", prov.why);
+        if let Some(ref r) = prov.run {
+            let tool = match r.tool {
+                RunTool::Optimize => "optimize",
+                RunTool::SolveTree => "solve-tree",
+            };
+            let verdict = match r.passed {
+                Some(true) => "PASS",
+                Some(false) => "FAIL",
+                None => "not audited",
+            };
+            let pob2: String = r.pob2_rev.chars().take(12).collect();
+            let skilltree: String = r.skilltree_rev.chars().take(12).collect();
+            println!(
+                "  run:        {tool} seed {}, {} {}, {verdict}; poe2lab {}, pob2 {pob2}, skilltree {skilltree}",
+                r.seed, r.milestone, r.profile, r.poe2lab_rev
+            );
+        }
     }
 }

@@ -10,9 +10,10 @@ use crate::pob::PobSupervisor;
 use crate::tree::validate_tree_inferred;
 
 use super::helpers::{
-    OptimizerWorkspace, validate_exploration_noise, with_booted_supervisor,
-    write_optional_buildspec,
+    OptimizerWorkspace, validate_exploration_noise, with_booted_supervisor, write_optional_outputs,
 };
+use super::provenance::RunTool;
+use super::provenance_build::{ProvenanceInputs, build_pick_provenance, provenance_run};
 use super::stages::{TreeStagesConfig, TreeStagesOutcome, run_tree_pipeline_stages};
 use super::types::{SolveTreeOptions, SolveTreeReport};
 
@@ -49,6 +50,7 @@ pub fn solve_tree_with_supervisor(
                 weapon_set_split: None,
                 spec: aborted.preflight_spec,
                 tree_legality: aborted.tree_legality,
+                provenance: None,
                 written_spec_path: None,
                 timings_ms: aborted.header.timings,
             });
@@ -82,8 +84,25 @@ pub fn solve_tree_with_supervisor(
     sup.ensure_loaded_xml(&final_xml)
         .context("final Tier C verification failed for solved tree")?;
 
-    let written_spec_path =
-        write_optional_buildspec(&completed.spec, opts.out_spec_path.as_deref())?;
+    let run = provenance_run(RunTool::SolveTree, &source, &completed.header, &cfg, false);
+    let provenance = build_pick_provenance(ProvenanceInputs {
+        graph: res.graph,
+        run,
+        base_spec,
+        extra_required: &opts.extra_required,
+        ascendancy: &completed.ascendancy,
+        backbone: &completed.backbone,
+        greedy_fill: completed.greedy_fill.as_ref(),
+        attributes: completed.attributes.as_ref(),
+        weapon_set_split: completed.weapon_set_split.as_ref(),
+        final_spec: &completed.spec,
+        strict_ws_pool: opts.strict_ws_pool,
+    });
+    let written_spec_path = write_optional_outputs(
+        &completed.spec,
+        Some(&provenance),
+        opts.out_spec_path.as_deref(),
+    )?;
     let mut timings = completed.header.timings;
     timings.total_ms = completed.header.total_started.elapsed().as_millis() as u64;
 
@@ -106,6 +125,7 @@ pub fn solve_tree_with_supervisor(
         weapon_set_split: completed.weapon_set_split,
         spec: completed.spec,
         tree_legality,
+        provenance: Some(provenance),
         written_spec_path,
         timings_ms: timings,
     })

@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::buildspec::{BuildSpec, milestone_display_label};
-use crate::optimizer::build_leveling_allocation_order;
+use crate::optimizer::{build_leveling_allocation_order, plan_why_map, read_pick_provenance};
 use crate::tree::{EngineTreeGrants, PassiveGraph};
 
 use super::api::{LoadedGameResources, StagedMilestoneView};
@@ -158,6 +158,23 @@ pub fn build_tree_progression_sync(
         step.step_index = idx + 1;
     }
     assign_cluster_names(&mut steps);
+
+    match read_pick_provenance(&char_dir.join("spec.toml")) {
+        Ok(Some(prov)) => {
+            let why_map = plan_why_map(&prov, &res.graph, base_spec);
+            for step in &mut steps {
+                step.why = why_map.get(&step.node_id).cloned();
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                char_dir = %char_dir.display(),
+                error = %format!("{err:#}"),
+                "failed to read spec.provenance.json; omitting why lines"
+            );
+        }
+    }
 
     let live_allocated_count = if has_live {
         steps

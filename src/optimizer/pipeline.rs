@@ -13,8 +13,10 @@ use super::attrs::AttributeSolverConfig;
 use super::finalize::{FinalAuditParams, run_final_audit_stage};
 use super::helpers::{
     OptimizerWorkspace, resolve_milestone_name, resolve_profile_name, validate_exploration_noise,
-    with_booted_supervisor, write_optional_buildspec,
+    with_booted_supervisor, write_optional_outputs,
 };
+use super::provenance::{AnointPick, RunAudit, RunTool};
+use super::provenance_build::{ProvenanceInputs, build_pick_provenance, provenance_run};
 use super::stages::{TreeStagesConfig, TreeStagesOutcome, run_tree_pipeline_stages};
 use super::types::{OptimizeOptions, OptimizeReport};
 
@@ -71,6 +73,7 @@ pub fn optimize_spec_with_supervisor(
                 objective: None,
                 spec: aborted.preflight_spec,
                 tree_legality: aborted.tree_legality,
+                provenance: None,
                 written_spec_path: None,
                 timings_ms: aborted.header.timings,
                 notes: aborted.header.notes,
@@ -81,6 +84,13 @@ pub fn optimize_spec_with_supervisor(
 
     let milestone_profile = res.milestones.get(&completed.header.effective_milestone)?;
     let milestone_ctx = milestone_profile.to_milestone_context();
+    let mut run = provenance_run(
+        RunTool::Optimize,
+        &source,
+        &completed.header,
+        &cfg,
+        opts.apply_top_anoint,
+    );
     let mut timings = completed.header.timings;
     let mut notes = completed.header.notes;
     let mut current_spec = completed.spec;
@@ -92,6 +102,7 @@ pub fn optimize_spec_with_supervisor(
         .expect("solve_attributes always runs in optimize pipeline");
     let backbone_metrics = fill.initial_metrics.clone();
 
+    let mut applied_anoint: Option<AnointPick> = None;
     let anoint_res = if opts.skip_anoint {
         notes.push("skipped Stage 6 anoint proposal by request".to_string());
         None
@@ -121,6 +132,7 @@ pub fn optimize_spec_with_supervisor(
                 .find(|it| it.slot.as_deref() == Some("Amulet"))
         {
             amulet.raw = apply_anoint_line_to_item_raw(&amulet.raw, &top.name);
+            applied_anoint = Some(AnointPick::from_recommendation(top));
             notes.push(format!(
                 "applied Tier-C-verified #1 anoint '{}' ({}) to equipped Amulet",
                 top.name, top.node_id
@@ -158,10 +170,30 @@ pub fn optimize_spec_with_supervisor(
         &mut notes,
     )?;
     timings.final_audit_ms = audit_outcome.duration_ms;
+    run.audit = Some(RunAudit::from_final(&audit_outcome));
+    run.anoint = applied_anoint;
     current_spec = audit_outcome.spec;
     let tree_legality = audit_outcome.final_audit.tree_legality.clone();
 
-    let written_spec_path = write_optional_buildspec(&current_spec, opts.out_spec_path.as_deref())?;
+    let provenance = build_pick_provenance(ProvenanceInputs {
+        graph: res.graph,
+        run,
+        base_spec,
+        extra_required: &opts.extra_required,
+        ascendancy: &completed.ascendancy,
+        backbone: &completed.backbone,
+        greedy_fill: Some(&fill),
+        attributes: Some(&attr_res),
+        weapon_set_split: completed.weapon_set_split.as_ref(),
+        final_spec: &current_spec,
+        strict_ws_pool: opts.strict_ws_pool,
+    });
+
+    let written_spec_path = write_optional_outputs(
+        &current_spec,
+        Some(&provenance),
+        opts.out_spec_path.as_deref(),
+    )?;
     timings.total_ms = completed.header.total_started.elapsed().as_millis() as u64;
 
     Ok(OptimizeReport {
@@ -189,6 +221,7 @@ pub fn optimize_spec_with_supervisor(
         objective: Some(audit_outcome.objective),
         spec: current_spec,
         tree_legality,
+        provenance: Some(provenance),
         written_spec_path,
         timings_ms: timings,
         notes,

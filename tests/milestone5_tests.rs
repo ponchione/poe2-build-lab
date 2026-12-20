@@ -7,9 +7,9 @@ use poe2lab::buildspec::{BuildSpec, buildspec_to_xml};
 use poe2lab::eval::InputFormat;
 use poe2lab::guardrails::{AuditResources, primary_skill_group_for_ws};
 use poe2lab::optimizer::{
-    AnointOptions, AscendancyMode, OptimizeOptions, SolveTreeOptions, boss_scoring_spec,
-    optimize_spec_with_supervisor, run_optimize, run_solve_tree, solve_tree_with_supervisor,
-    write_buildspec_file,
+    AnointOptions, AscendancyMode, OptimizeOptions, ProvenanceStatus, ReasonKind, SolveTreeOptions,
+    boss_scoring_spec, node_provenance_view, optimize_spec_with_supervisor, read_pick_provenance,
+    run_optimize, run_solve_tree, solve_tree_with_supervisor, write_buildspec_file,
 };
 use poe2lab::tree::{
     EngineTreeGrants, PassiveGraph, ViolationCode, WeaponSetSplitOptions, validate_tree,
@@ -837,4 +837,162 @@ fn test_f10_m17_exploration_noise_validation_cli_and_lib() {
             "M17: run_optimize must reject exploration_noise={bad}"
         );
     }
+}
+
+#[test]
+fn test_optimize_records_pick_provenance_and_flags_later_edits() {
+    let paths = common::workspace_paths();
+    let graph = common::shared_graph();
+    let db = common::open_db();
+    let res = shared_audit_resources(&paths, &db);
+    let base_spec = clean_act6_warrior_required_only_spec();
+    let mut sup = common::lock_supervisor();
+    let dir = tempdir().expect("tempdir");
+    let plan_path = dir.path().join("plan.toml");
+
+    let opts = OptimizeOptions {
+        seed: 20261212,
+        max_bundle_cost: 6,
+        max_candidates_per_step: Some(36),
+        max_main_points: Some(46),
+        anoint_options: AnointOptions {
+            top_n: 5,
+            verify_top_with_tier_c: true,
+            ..Default::default()
+        },
+        out_spec_path: Some(plan_path.clone()),
+        ..Default::default()
+    };
+
+    let report = optimize_spec_with_supervisor(
+        &mut sup,
+        res,
+        "m5-act6-warrior.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &base_spec,
+        &opts,
+    )
+    .expect("optimize run");
+
+    let prov = read_pick_provenance(&plan_path)
+        .expect("read plan.provenance.json")
+        .expect("sidecar file must exist");
+    assert_eq!(report.provenance.as_ref(), Some(&prov));
+
+    assert_eq!(prov.run.seed, 20261212);
+    assert_eq!(prov.run.upstream, report.upstream);
+    assert!(!prov.run.poe2lab_rev.is_empty());
+    assert_eq!(
+        prov.run.audit.as_ref().expect("run.audit present").passed,
+        report.passed
+    );
+    assert_eq!(prov.run.profile, "balanced");
+    assert_eq!(prov.run.milestone, "act6");
+
+    let allocated: BTreeSet<u32> = report
+        .spec
+        .tree
+        .nodes
+        .iter()
+        .chain(report.spec.tree.weapon_set_1.iter())
+        .chain(report.spec.tree.weapon_set_2.iter())
+        .chain(report.spec.tree.weapon_set_3.iter())
+        .copied()
+        .collect();
+    let prov_keys: BTreeSet<u32> = prov.nodes.keys().copied().collect();
+    assert_eq!(prov_keys, allocated);
+    assert!(
+        prov.nodes
+            .values()
+            .all(|r| r.kind != ReasonKind::Unexplained),
+        "no node may be unexplained: {:?}",
+        prov.nodes
+            .iter()
+            .filter(|(_, r)| r.kind == ReasonKind::Unexplained)
+            .collect::<Vec<_>>()
+    );
+    for req in [7721u32, 32416] {
+        let entry = prov.nodes.get(&req).expect("required node in provenance");
+        assert_eq!(entry.kind, ReasonKind::Required);
+        assert_eq!(entry.source.as_deref(), Some("spec"));
+    }
+
+    let steps = &report
+        .greedy_fill
+        .as_ref()
+        .expect("greedy_fill present")
+        .steps;
+    for s in steps {
+        if !allocated.contains(&s.target_node_id) {
+            continue;
+        }
+        let last_step = steps
+            .iter()
+            .filter(|cand| cand.added_nodes.contains(&s.target_node_id))
+            .map(|cand| cand.step)
+            .max()
+            .expect("target appears in at least one step");
+        let entry = &prov.nodes[&s.target_node_id];
+        assert_eq!(entry.kind, ReasonKind::Greedy);
+        assert_eq!(entry.step, Some(last_step));
+    }
+    for (&nid, entry) in &prov.nodes {
+        if entry.kind == ReasonKind::Travel {
+            let step_no = entry.step.expect("travel step");
+            let target = entry.target.expect("travel target");
+            let step_rec = steps
+                .iter()
+                .find(|s| s.step == step_no)
+                .expect("travel step exists");
+            assert!(step_rec.added_nodes.contains(&nid));
+            assert_eq!(step_rec.target_node_id, target);
+        }
+    }
+
+    assert!(serde_json::to_vec(&prov).expect("serialize").len() < 8192);
+
+    let mut edited = BuildSpec::from_file(&plan_path).expect("load written plan.toml");
+    let removed_id = prov
+        .nodes
+        .iter()
+        .filter(|(id, r)| r.kind == ReasonKind::Greedy && allocated.contains(id))
+        .max_by_key(|(_, r)| r.step.unwrap_or(0))
+        .map(|(&id, _)| id)
+        .expect("at least one greedy node");
+    edited.tree.nodes.retain(|&id| id != removed_id);
+    let class_start = graph
+        .class(&edited.character.class)
+        .expect("warrior class")
+        .start_node_id;
+    let added_id = graph
+        .neighbors(class_start)
+        .iter()
+        .copied()
+        .find(|id| !allocated.contains(id))
+        .expect("unallocated neighbor of class start");
+    edited.tree.nodes.push(added_id);
+    let edited_path = dir.path().join("edited.toml");
+    write_buildspec_file(&edited, &edited_path).expect("write edited.toml");
+    let edited_prov_path = dir.path().join("edited.provenance.json");
+    std::fs::copy(dir.path().join("plan.provenance.json"), &edited_prov_path)
+        .expect("copy sidecar");
+
+    let removed_view =
+        node_provenance_view(&edited_prov_path, Some(&prov), graph, &edited, removed_id);
+    assert_eq!(removed_view.status, ProvenanceStatus::RemovedAfterRun);
+    assert!(
+        removed_view.why.starts_with("Removed after the run"),
+        "unexpected removed why: {}",
+        removed_view.why
+    );
+    assert!(removed_view.tree_changed);
+
+    let added_view = node_provenance_view(&edited_prov_path, Some(&prov), graph, &edited, added_id);
+    assert_eq!(added_view.status, ProvenanceStatus::AddedAfterRun);
+    assert!(added_view.tree_changed);
+
+    let req_view = node_provenance_view(&edited_prov_path, Some(&prov), graph, &edited, 7721);
+    assert_eq!(req_view.status, ProvenanceStatus::Recorded);
+    assert_eq!(req_view.why, "Required by the plan (tree.required)");
+    assert!(req_view.tree_changed);
 }

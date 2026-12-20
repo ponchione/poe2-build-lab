@@ -22,7 +22,9 @@ use crate::tree::{
 };
 
 use super::allocation_order::build_leveling_allocation_order;
-use super::greedy::GreedyFillResult;
+use super::greedy_report::GreedyFillResult;
+use super::provenance::PickProvenance;
+use super::provenance_read::write_pick_provenance;
 use super::types::AscendancyMode;
 
 /// Writes a `BuildSpec` to `path` (`.json` -> pretty JSON, otherwise pretty TOML), creating
@@ -47,14 +49,18 @@ pub fn write_buildspec_file(spec: &BuildSpec, path: &Path) -> Result<()> {
         .with_context(|| format!("failed to write BuildSpec to {}", path.display()))
 }
 
-pub(super) fn write_optional_buildspec(
+pub(super) fn write_optional_outputs(
     spec: &BuildSpec,
+    provenance: Option<&PickProvenance>,
     out_spec_path: Option<&Path>,
 ) -> Result<Option<String>> {
     let Some(out_path) = out_spec_path else {
         return Ok(None);
     };
     write_buildspec_file(spec, out_path)?;
+    if let Some(prov) = provenance {
+        write_pick_provenance(out_path, prov)?;
+    }
     Ok(Some(out_path.display().to_string()))
 }
 

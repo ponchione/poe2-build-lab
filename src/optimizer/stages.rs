@@ -18,7 +18,8 @@ use crate::tree::{
 
 use super::ascendancy::resolve_ascendancy_stage;
 use super::attrs::{AttributeSolverConfig, AttributeSolverResult, solve_attributes};
-use super::greedy::{GreedyFillConfig, GreedyFillResult, greedy_fill};
+use super::greedy::{GreedyFillConfig, greedy_fill};
+use super::greedy_report::GreedyFillResult;
 use super::helpers::{
     build_preflight_spec_for_pass1, finalize_allocation_order, format_unverified_abort_reason,
     merge_extra_required, resolve_milestone_name, resolve_profile_name, run_preflight_pass1_check,

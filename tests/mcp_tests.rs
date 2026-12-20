@@ -471,6 +471,17 @@ fn mcp_non_pob_tools_match_cli_json() {
         "MCP `node` (int ID) must match CLI `--json`"
     );
 
+    let mcp_node_spec = client.call_tool_json(
+        "node",
+        json!({ "id_or_name": 31950, "spec": shadow_fixture }),
+    );
+    let cli_node_spec = run_cli_json(&["node", "31950", "--spec", &shadow_fixture], false);
+    assert_eq!(
+        mcp_node_spec, cli_node_spec,
+        "MCP `node` (with spec) must match CLI `--json`"
+    );
+    assert_eq!(mcp_node_spec["provenance"]["status"], "no_provenance");
+
     let mcp_tree = client.call_tool_json("check_tree", json!({ "spec": shadow_fixture }));
     let cli_tree = run_cli_json(&["check-tree", &shadow_fixture], false);
     assert_eq!(
@@ -915,6 +926,8 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     strip_ephemeral_fields(&mut cli_solve, &["timings_ms"]);
     strip_nested_field(&mut mcp_solve, &["ascendancy", "duration_ms"]);
     strip_nested_field(&mut cli_solve, &["ascendancy", "duration_ms"]);
+    strip_nested_field(&mut mcp_solve, &["provenance", "run", "created_at"]);
+    strip_nested_field(&mut cli_solve, &["provenance", "run", "created_at"]);
     assert_eq!(
         mcp_solve, cli_solve,
         "MCP `solve_tree` must match CLI `--json`"
@@ -976,6 +989,8 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     strip_ephemeral_fields(&mut cli_opt, &["timings_ms"]);
     strip_nested_field(&mut mcp_opt, &["ascendancy", "duration_ms"]);
     strip_nested_field(&mut cli_opt, &["ascendancy", "duration_ms"]);
+    strip_nested_field(&mut mcp_opt, &["provenance", "run", "created_at"]);
+    strip_nested_field(&mut cli_opt, &["provenance", "run", "created_at"]);
     assert_eq!(mcp_opt, cli_opt, "MCP `optimize` must match CLI `--json`");
 
     let mut mcp_eval_final =

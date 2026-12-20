@@ -159,7 +159,7 @@ export function buildNodeTooltipHtml(node, alloc, { nodeById, overview, previewM
   }
 
   const progHtml = progStep
-    ? `<div class="tt-section"><strong>Progression:</strong> ${escapeHtml(progStep.cluster_name || 'Passive Path')} (${escapeHtml(MILESTONE_LABELS[progStep.milestone] || progStep.milestone)} · ~Lv ${progStep.estimated_level})${progStep.paired_with ? `<div class="tt-muted">Paired: ${escapeHtml(progStep.paired_with)}</div>` : ''}</div>`
+    ? `<div class="tt-section"><strong>Progression:</strong> ${escapeHtml(progStep.cluster_name || 'Passive Path')} (${escapeHtml(MILESTONE_LABELS[progStep.milestone] || progStep.milestone)} · ~Lv ${progStep.estimated_level})${progStep.paired_with ? `<div class="tt-muted">Paired: ${escapeHtml(progStep.paired_with)}</div>` : ''}${progStep.why ? `<div class="tt-muted"><strong>Why:</strong> ${escapeHtml(progStep.why)}</div>` : ''}</div>`
     : '';
 
   const previewHint = previewMode

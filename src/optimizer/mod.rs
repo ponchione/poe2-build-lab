@@ -16,12 +16,17 @@ mod greedy_anchors;
 mod greedy_fast;
 mod greedy_frontier;
 mod greedy_refine;
+mod greedy_report;
 mod greedy_search;
 mod greedy_support;
 mod helpers;
 mod objective;
 pub(crate) mod output_proj;
 mod pipeline;
+mod provenance;
+mod provenance_build;
+mod provenance_read;
+mod provenance_why;
 mod services;
 mod slot_priority;
 mod solve;
@@ -42,12 +47,22 @@ pub use attrs::{
     JointAttributeSolveResult, WeaponSetAttrState, solve_attributes, solve_attributes_joint,
 };
 pub use greedy::{
-    CandidateTargetKind, GreedyFillConfig, GreedyFillResult, GreedyStepRecord, ObjectiveMetrics,
-    PathBundle, ScoredBundle, boss_scoring_spec, enumerate_candidate_bundles,
-    find_clear_primary_group, greedy_fill, measure_clear_primary_none_dps, score_candidate_bundles,
+    CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics, PathBundle, ScoredBundle,
+    boss_scoring_spec, enumerate_candidate_bundles, find_clear_primary_group, greedy_fill,
+    measure_clear_primary_none_dps, score_candidate_bundles,
 };
+pub use greedy_report::{GreedyFillResult, GreedyStepRecord};
 pub use helpers::write_buildspec_file;
 pub use pipeline::{optimize_spec_with_supervisor, run_optimize};
+pub use provenance::{
+    AnointPick, AttributeBy, NodeReason, POE2LAB_GIT_REV, PROVENANCE_SCHEMA, PerPointGains,
+    PickProvenance, ProvenanceRun, ReasonKind, RunAudit, RunAuditError, RunOptions, RunTool,
+    WsMove,
+};
+pub use provenance_read::{
+    NodeProvenanceView, NodeReport, ProvenanceStatus, RunSummary, node_provenance_view,
+    node_report, plan_why_map, provenance_path_for, read_pick_provenance, write_pick_provenance,
+};
 pub use sensitivity::{
     ProbeCategory, ProbeSensitivityResult, RankedStatWeight, SensitivityOptions, SensitivityProbe,
     SensitivityReport, SensitivitySortBy, default_sensitivity_probes, run_sensitivity_report,

@@ -1,6 +1,7 @@
 mod context;
 mod context_stamp;
 pub mod protocol;
+mod schema;
 pub mod server;
 pub mod tools;
 mod validation;

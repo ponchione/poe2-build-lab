@@ -18,9 +18,9 @@ file_lines:
   src/guardrails/pass3_starter_gear.rs: 877
   src/guardrails/pass4_survivability.rs: 555
   src/guardrails/pass5_resources.rs: 557
-  src/mcp/tools.rs: 1675
+  src/mcp/tools.rs: 1581
   src/optimizer/attrs.rs: 941
-  src/optimizer/greedy.rs: 1568
+  src/optimizer/greedy.rs: 1535
   src/optimizer/supports.rs: 797
   src/regress.rs: 1082
   src/synergy/radar.rs: 1069
