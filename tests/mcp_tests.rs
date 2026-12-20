@@ -1901,9 +1901,78 @@ fn mcp_ranking_tree_and_catalogue_tools_default_to_headline() {
     );
     assert!(opt_h.get("spec").is_none());
     assert!(opt_h.get("greedy_fill").is_none());
+    let staged_h = opt_h["staged_audits"]
+        .as_array()
+        .expect("headline staged_audits array");
+    assert!(!staged_h.is_empty(), "expected non-empty staged_audits");
+    let staged_size = size(&opt_h["staged_audits"]);
+    assert!(
+        staged_size < 2048,
+        "expected staged_audits compact size < 2048 B, got {staged_size}"
+    );
+    for entry in staged_h {
+        assert!(entry["milestone"].is_string(), "missing milestone: {entry}");
+        let passed = entry["passed"].as_bool().expect("staged passed bool");
+        assert!(entry.get("errors").is_none(), "unexpected errors: {entry}");
+        assert!(
+            entry.get("full_dps").is_none(),
+            "unexpected full_dps: {entry}"
+        );
+        assert!(entry.get("level").is_none(), "unexpected level: {entry}");
+        assert!(
+            entry.get("attribute_only") != Some(&json!(false)),
+            "expected false attribute_only omitted: {entry}"
+        );
+        if !passed {
+            assert!(
+                entry["codes"]
+                    .as_array()
+                    .is_some_and(|codes| !codes.is_empty()),
+                "failing staged audit missing codes: {entry}"
+            );
+        }
+    }
     let mut opt_full_args = opt_args;
     opt_full_args["detail"] = json!("full");
     let opt_f = client.call_tool_json("optimize", opt_full_args);
+    let staged_f = opt_f["staged_audits"]
+        .as_array()
+        .expect("full staged_audits array");
+    assert_eq!(staged_h.len(), staged_f.len());
+    for (hs, fs) in staged_h.iter().zip(staged_f.iter()) {
+        assert!(fs.get("level").is_some(), "full staged audit missing level");
+        assert!(
+            fs.get("full_dps").is_some(),
+            "full staged audit missing full_dps"
+        );
+        assert_eq!(hs["milestone"], fs["milestone"]);
+        assert_eq!(hs["passed"], fs["passed"]);
+        let full_attr_only = fs["attribute_only"].as_bool().unwrap_or(false);
+        let head_attr_only = hs
+            .get("attribute_only")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        assert_eq!(head_attr_only, full_attr_only);
+        let mut expected_codes: Vec<JsonValue> = Vec::new();
+        if let Some(errs) = fs.get("errors").and_then(JsonValue::as_array) {
+            for err in errs {
+                let code = &err["code"];
+                if !expected_codes.contains(code) {
+                    expected_codes.push(code.clone());
+                }
+            }
+        }
+        let actual_codes = hs
+            .get("codes")
+            .and_then(JsonValue::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            actual_codes, expected_codes,
+            "staged audit codes mismatch for {}",
+            fs["milestone"]
+        );
+    }
     assert_eq!(opt_h["passed"], opt_f["passed"]);
     assert_eq!(
         opt_h["points"]["used"],

@@ -7,7 +7,6 @@ These specs turn poe2lab into a faster build-crafting copilot. They let an LLM q
 A spec's file is deleted in the commit that lands it.
 
 - [06 Repair the deadeye plan](06-deadeye-plan-repair.md): a build task, not a tool change. Use the improved tools to produce a plan that passes every guardrail and keeps as much DPS as possible, then let the owner choose.
-- [17 Compact staged audits in the optimize headline](17-compact-staged-audit-headline.md): `staged_audits` is 3.5 KB of the headline and leaves spec 13's size test 244 B of room. Cut it to about 1.6 KB.
 
 Run 06 with the owner, not unattended, because it writes the owner's live character. It can run now.
 
@@ -27,9 +26,10 @@ Run 06 with the owner, not unattended, because it writes the owner's live charac
 - 13 Headline output for the remaining tools: `4eed00a`
 - 15 Weapon-set moves leave the PoB2 worker's build changed: `a71dd63`
 - 16 Provenance records the attribute of every generic attribute node: `3f9f71e`
+- 17 Compact staged audits in the optimize headline
 - 18 Live tree resync keeps socketed jewels: `5695364`
 - 19 Live banners stop covering the workbench: `77de419`
-- 20 Drop the `store::CharacterProfile` re-export
+- 20 Drop the `store::CharacterProfile` re-export: `dd0cf8c`
 
 ## Dropped
 

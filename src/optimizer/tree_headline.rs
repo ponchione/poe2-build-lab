@@ -133,6 +133,17 @@ pub struct WeaponSetSplitHeadline {
     pub dps_gain_pct: f64,
 }
 
+/// Compact per-milestone audit summary for [`OptimizeHeadlineReport`].
+#[derive(Debug, Clone, Serialize)]
+pub struct StagedAuditHeadline {
+    pub milestone: String,
+    pub passed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attribute_only: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub codes: Vec<String>,
+}
+
 /// Compact projection of [`OptimizeReport`] returned by MCP `optimize` by default.
 #[derive(Debug, Clone, Serialize)]
 pub struct OptimizeHeadlineReport {
@@ -156,7 +167,7 @@ pub struct OptimizeHeadlineReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditHeadlineReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub staged_audits: Vec<StagedAudit>,
+    pub staged_audits: Vec<StagedAuditHeadline>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub picks: Vec<PickHeadline>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,6 +262,26 @@ fn project_provenance_file(
     }
 }
 
+fn project_staged_audits(staged: &[StagedAudit]) -> Vec<StagedAuditHeadline> {
+    staged
+        .iter()
+        .map(|s| {
+            let mut codes = Vec::new();
+            for err in &s.errors {
+                if !codes.contains(&err.code) {
+                    codes.push(err.code.clone());
+                }
+            }
+            StagedAuditHeadline {
+                milestone: s.milestone.clone(),
+                passed: s.passed,
+                attribute_only: s.attribute_only,
+                codes,
+            }
+        })
+        .collect()
+}
+
 fn project_ws_split(ws: Option<&WeaponSetSplitReport>) -> Option<WeaponSetSplitHeadline> {
     ws.map(|w| WeaponSetSplitHeadline {
         applied: w.applied,
@@ -312,7 +343,7 @@ impl OptimizeReport {
             points: PointsHeadline::from_budget(&self.tree_legality.budget),
             objective,
             audit: self.final_audit.as_ref().map(AuditReport::headline),
-            staged_audits: self.staged_audits.clone(),
+            staged_audits: project_staged_audits(&self.staged_audits),
             picks,
             node_kinds,
             anoint: project_anoint(self.anoint.as_ref(), self.provenance.as_ref()),
