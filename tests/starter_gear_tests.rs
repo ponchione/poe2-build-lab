@@ -1189,3 +1189,87 @@ fn verify_build_enabler_unique_checks_selected_variant_coverage_only() {
         gen_v2.findings
     );
 }
+
+#[test]
+fn starter_armour_never_spends_max_es_priority_on_recharge_rate() {
+    let db = open_db();
+    let milestones = shared_milestones();
+    let guardrails = shared_guardrails();
+    let starter = shared_starter_profiles();
+
+    let mut spec = load_shadow_fixture();
+    spec.meta.milestone = "act4".to_string();
+    spec.starter_gear.priorities = vec![
+        "maximum life".to_string(),
+        "maximum energy shield".to_string(),
+        "elemental resistances".to_string(),
+    ];
+
+    let generated = generate_starter_build(
+        &spec,
+        milestones.get("act4").unwrap(),
+        guardrails.get("balanced").unwrap(),
+        starter,
+        &db,
+    )
+    .expect("generate starter build for act4");
+
+    for item in generated
+        .generated_items
+        .iter()
+        .filter(|it| it.kind == "starter_rare")
+    {
+        assert!(
+            !item
+                .mod_ids
+                .iter()
+                .any(|id| id.contains("EnergyShieldRechargeRate")),
+            "starter_rare item '{}' ({:?}, {}) rolled ES recharge rate: {:?}",
+            item.key,
+            item.slot,
+            item.base_name,
+            item.mod_ids
+        );
+    }
+
+    for slot in ["Helmet", "Body Armour", "Gloves"] {
+        let item = generated
+            .generated_items
+            .iter()
+            .find(|it| it.slot.as_deref() == Some(slot) && it.kind == "starter_rare")
+            .unwrap_or_else(|| panic!("missing starter_rare item for {slot}"));
+        assert!(
+            item.mod_ids.iter().any(|id| {
+                id.starts_with("FireResist")
+                    || id.starts_with("ColdResist")
+                    || id.starts_with("LightningResist")
+            }),
+            "{slot} must roll at least one elemental resistance mod, got {:?} ({:?})",
+            item.mod_ids,
+            item.mod_lines
+        );
+    }
+
+    let mut recharge_spec = load_shadow_fixture();
+    recharge_spec.meta.milestone = "act4".to_string();
+    recharge_spec.starter_gear.priorities = vec!["energy shield recharge".to_string()];
+    let recharge_generated = generate_starter_build(
+        &recharge_spec,
+        milestones.get("act4").unwrap(),
+        guardrails.get("balanced").unwrap(),
+        starter,
+        &db,
+    )
+    .expect("generate starter build with energy shield recharge priority");
+    assert!(
+        recharge_generated
+            .generated_items
+            .iter()
+            .filter(|it| it.kind == "starter_rare")
+            .any(|it| it
+                .mod_ids
+                .iter()
+                .any(|id| id.contains("EnergyShieldRechargeRate"))),
+        "explicit 'energy shield recharge' priority must still roll EnergyShieldRechargeRate"
+    );
+}

@@ -147,7 +147,6 @@ max_charms = 3
   "LocalArmourAndEnergyShield",
   "EnergyShield",
   "GlobalEnergyShieldPercent",
-  "EnergyShieldRegeneration",
 ]
 "energy shield" = [
   "LocalEnergyShield",
@@ -159,6 +158,7 @@ max_charms = 3
   "EnergyShield",
   "GlobalEnergyShieldPercent",
 ]
+"energy shield recharge" = ["EnergyShieldRegeneration"]
 "armour" = [
   "LocalPhysicalDamageReductionRating",
   "LocalPhysicalDamageReductionRatingPercent",
