@@ -2,33 +2,37 @@
 
 These specs turn poe2lab into a faster build-crafting copilot. They let an LLM question any passive pick in one call, make the optimizer's picks better and explain them, and keep the live character sheet honest. Each spec is self-contained: one builder agent can implement it from the spec, `AGENTS.md`, and the code.
 
-## Specs and build order
+## Open specs and build order
 
-A spec whose file is gone has landed; `git log --diff-filter=D -- docs/plans/copilot-upgrades/` shows the commit.
+A spec's file is deleted in the commit that lands it.
 
-- [01 MCP `what_if` tool](01-mcp-what-if.md): test node adds and removes, or every branch of a tree, as deltas against the cached build in one call.
-- [02 Headline output for `eval` and `audit`](02-slim-eval-audit-output.md): about 1 KB instead of 26 KB per call, so an LLM can iterate without drowning in JSON.
-- 03 Optimizer pick provenance: record why each passive was picked, plus seed and revisions, where the UI, CLI and MCP can read it. Landed in `58e0fdc`.
-- [04 Re-test attribute-only picks](04-optimizer-attribute-only-prune.md): after the attribute stage, drop notables that were only taken for attributes and refill the points.
-- [05 Honest `optimize --out` description](05-optimize-out-honest-description.md): stop writing "all guardrails passing" into specs that fail.
 - [06 Repair the deadeye plan](06-deadeye-plan-repair.md): a build task, not a tool change. Use the improved tools to produce a plan that passes every guardrail and keeps as much DPS as possible, then let the owner choose.
-- [07 Live gear upgrade list](07-live-gear-upgrade-list.md): price each gear affix against the item you wear (upgrade a roll, fill a free slot, or swap out a named weaker affix) instead of stacking it on top, and list the best next change per slot.
-- [08 Live Spirit quest capture](08-live-spirit-quest-capture.md): record Spirit quest rewards from the `Achivement stored` line in Client.txt, so the live sheet stops showing Spirit −30 for a skill the player really runs.
-- [09 Live attribute and respec capture](09-live-attribute-and-respec-capture.md): record which attribute you picked and notice refunds, which Client.txt does not log.
 - [10 Live flask and charm uptime](10-live-flask-charm-uptime.md): a flask or charm counts as active only when an uptime claim backs it, on the plan and the live sheet alike, and the player sets that claim on the gear slot. Clears the three false P2 errors on the live sheet.
 - [11 Keep the attribute picks of required nodes](11-optimizer-keep-required-attribute-picks.md): the attribute stages stop changing the Str/Dex/Int pick on attribute nodes the player already allocated, so a re-optimized plan never asks for a respec.
 - [12 Report guardrails at every staged act](12-staged-act-guardrails.md): `optimize` audits every act's tree and reports which acts fail and why. Report only, because a different node order would fix only 3 of the 15 measured act failures.
 - [13 Headline output for the remaining tools](13-headline-output-remaining-tools.md): extend 02's headline mode to `supports`, `sensitivity`, `optimize`, `solve_tree`, `query` and `synergy`, which return 22 to 84 KB today.
-- [14 Pass 5 on-kill mana](14-pass5-on-kill-mana.md): recommendation is not to build it. PoB2 has no kill-rate basis, Client.txt logs no kills, and the live sheet's mana failure is real. Build it only if the owner overrides.
 
-Build in these lanes. Specs in one lane go in order; lanes are independent.
+Every dependency outside these lanes has landed, so all three code lanes can start now. Specs in one lane go in order.
 
-- 01, then 02, then 13. All three edit `src/mcp/tools.rs`, and 13 also waits until 03 and 07 have landed.
-- 04, then 05, then 11, then 12. They edit the same optimizer files.
-- 07.
-- 08.
-- 09, then 10. Spec 10 needs code that 09 moves out of `src/character/live_gear.rs`.
-- 06 last, after 01, 02, 04, 05 and 11 have landed, and after 12 if possible. It writes the owner's live character, so run it with the owner, not unattended.
+- 11, then 12. They edit the same optimizer files.
+- 10.
+- 13.
+- 06 last, after 11, and after 12 if possible. It writes the owner's live character, so run it with the owner, not unattended.
+
+## Landed
+
+- 01 MCP `what_if` tool: `6a171a8`
+- 02 Headline output for `eval` and `audit`: `a92685b`
+- 03 Optimizer pick provenance: `58e0fdc`
+- 04 Re-test attribute-only picks: `a1322ae`
+- 05 Honest `optimize --out` description: `dd4f8f3`
+- 07 Live gear upgrade list: `4a174e8`
+- 08 Live Spirit quest capture: `65ef6e0`
+- 09 Live attribute and respec capture: `137a9bd`
+
+## Dropped
+
+- 14 Pass 5 on-kill mana. PoB2 stores mana per kill but never turns it into a rate, Client.txt logs no kills, and the deadeye live sheet's mana failure is real: it would need about 1.9 kills per second without a break. The owner dropped it on 2026-12-20. The loophole it found is the first follow-up below.
 
 ## Follow-ups found while writing, not specced yet
 
@@ -38,7 +42,7 @@ Build in these lanes. Specs in one lane go in order; lanes are independent.
 - Three act failures are attribute-only and would pass with per-act attribute choices.
 - The quest reward label "+4 Weapon Set Passive Skill Points" (`src/copilot/quest_tracker.rs:89`, `src/db/query_extract.rs:265`) leaves out the 4 regular points the same books grant. Display only.
 
-Checked and not a bug: the passive point budget. Each book grants 2 regular and 2 weapon-set points, and every weapon-set node still spends a regular point. PoB2 (`Build.lua:1051-1058`) and `src/tree/legality.rs:595-597` count it the same way, so spec 09's first open question needs no change.
+Checked and not a bug: the passive point budget. Each book grants 2 regular and 2 weapon-set points, and every weapon-set node still spends a regular point. PoB2 (`Build.lua:1051-1058`) and `src/tree/legality.rs:595-597` count it the same way, so spec 09's first open question needs no change. The owner reports that none of the deadeye character's passives are in a weapon set yet, which matches the log.
 
 ## How to build one
 
