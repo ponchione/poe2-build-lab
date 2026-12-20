@@ -52,6 +52,7 @@ pub(super) fn provenance_run(
         audit: None,
         anoint: None,
         dropped: Vec::new(),
+        staged: Vec::new(),
     }
 }
 

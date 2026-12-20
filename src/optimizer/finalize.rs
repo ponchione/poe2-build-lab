@@ -20,6 +20,7 @@ use super::greedy::{
 };
 use super::greedy_fast::spec_matches_boss_scoring;
 use super::output_proj::validate_objective_keys;
+use super::staged_audit::ATTRIBUTE_REQUIREMENT_CODES;
 use super::types::{ObjectiveComparison, StageEvalEnv};
 
 const OBJ_EPS: f64 = 1e-9;
@@ -307,7 +308,7 @@ fn starter_failed_on_attributes_only(audit: &AuditReport) -> bool {
     p3.resources.as_ref().is_some_and(|r| {
         r.findings.iter().any(|f| {
             f.severity == FindingSeverity::Error
-                && (f.code == "UNMET_ATTRIBUTE_REQUIREMENT" || f.code == "POB_REQUIREMENT_WARNING")
+                && ATTRIBUTE_REQUIREMENT_CODES.contains(&f.code.as_str())
         })
     })
 }

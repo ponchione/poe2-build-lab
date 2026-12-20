@@ -1,4 +1,5 @@
 use super::provenance::{ProvenanceRun, RunAudit, RunTool};
+use super::staged_audit::staged_status_clause;
 
 const STATUS_PREFIXES: [&str; 2] = ["poe2lab optimize (", "poe2lab solve-tree ("];
 const MAX_LISTED_ERRORS: usize = 4;
@@ -17,10 +18,14 @@ pub(super) fn run_status_line(run: &ProvenanceRun) -> String {
         None => "not audited; run poe2lab audit.".to_string(),
         Some(audit) => format_audit_verdict(audit),
     };
-    format!(
+    let base = format!(
         "poe2lab {tool} ({} {}, seed {}{noise}): {verdict}",
         run.milestone, run.profile, run.seed
-    )
+    );
+    match staged_status_clause(&run.staged) {
+        Some(clause) => format!("{base} {clause}"),
+        None => base,
+    }
 }
 
 fn format_audit_verdict(audit: &RunAudit) -> String {

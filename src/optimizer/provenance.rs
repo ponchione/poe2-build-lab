@@ -4,12 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{AttributeOverrides, BuildSpec};
 use crate::config::UpstreamPins;
-use crate::guardrails::FindingSeverity;
+use crate::guardrails::{AuditFinding, FindingSeverity};
 use crate::tree::PassiveGraph;
 
 use super::anoint::AnointRecommendation;
 use super::finalize::FinalAuditOutcome;
 use super::greedy::CandidateTargetKind;
+use super::staged_audit::StagedAudit;
 use super::types::AscendancyMode;
 
 pub const PROVENANCE_SCHEMA: u32 = 1;
@@ -49,6 +50,8 @@ pub struct ProvenanceRun {
     pub anoint: Option<AnointPick>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<DroppedPick>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged: Vec<StagedAudit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -247,28 +250,32 @@ pub(super) fn resolved_node_name(
         .unwrap_or_else(|| format!("Node #{node_id}"))
 }
 
+pub(super) fn group_error_findings(findings: &[AuditFinding]) -> Vec<RunAuditError> {
+    let mut errors: Vec<RunAuditError> = Vec::new();
+    let mut index: BTreeMap<(u8, String), usize> = BTreeMap::new();
+    for f in findings {
+        if f.severity != FindingSeverity::Error {
+            continue;
+        }
+        let key = (f.pass, f.code.clone());
+        if let Some(&pos) = index.get(&key) {
+            errors[pos].count += 1;
+        } else {
+            index.insert(key, errors.len());
+            errors.push(RunAuditError {
+                pass: f.pass,
+                code: f.code.clone(),
+                count: 1,
+            });
+        }
+    }
+    errors
+}
+
 impl RunAudit {
     pub(super) fn from_final(outcome: &FinalAuditOutcome) -> Self {
         let m = &outcome.objective.final_metrics;
         let budget = &outcome.final_audit.tree_legality.budget;
-        let mut errors: Vec<RunAuditError> = Vec::new();
-        let mut index: BTreeMap<(u8, String), usize> = BTreeMap::new();
-        for f in &outcome.final_audit.findings {
-            if f.severity != FindingSeverity::Error {
-                continue;
-            }
-            let key = (f.pass, f.code.clone());
-            if let Some(&pos) = index.get(&key) {
-                errors[pos].count += 1;
-            } else {
-                index.insert(key, errors.len());
-                errors.push(RunAuditError {
-                    pass: f.pass,
-                    code: f.code.clone(),
-                    count: 1,
-                });
-            }
-        }
         Self {
             passed: outcome.passed,
             audit_passed: outcome.audit_passed,
@@ -279,7 +286,7 @@ impl RunAudit {
             total_ehp: round_decimals(m.total_ehp, 1),
             points: budget.total_points_used,
             points_cap: budget.total_points_cap,
-            errors,
+            errors: group_error_findings(&outcome.final_audit.findings),
         }
     }
 }

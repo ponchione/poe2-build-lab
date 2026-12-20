@@ -13,6 +13,7 @@ use super::anoint::AnointReport;
 use super::objective::ObjectiveMetrics;
 use super::provenance::{PickProvenance, ReasonKind};
 use super::provenance_read::{plan_why_map, provenance_path_for};
+use super::staged_audit::StagedAudit;
 use super::types::{OptimizeReport, SolveTreeReport};
 
 const HEADLINE_ANOINT_ROWS: usize = 3;
@@ -154,6 +155,8 @@ pub struct OptimizeHeadlineReport {
     pub objective: Option<ObjectiveHeadline>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditHeadlineReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub staged_audits: Vec<StagedAudit>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub picks: Vec<PickHeadline>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -309,6 +312,7 @@ impl OptimizeReport {
             points: PointsHeadline::from_budget(&self.tree_legality.budget),
             objective,
             audit: self.final_audit.as_ref().map(AuditReport::headline),
+            staged_audits: self.staged_audits.clone(),
             picks,
             node_kinds,
             anoint: project_anoint(self.anoint.as_ref(), self.provenance.as_ref()),

@@ -17,6 +17,7 @@ use super::helpers::{
 use super::provenance::{AnointPick, RunAudit, RunTool};
 use super::provenance_build::{ProvenanceInputs, build_pick_provenance, provenance_run};
 use super::run_status::{description_with_status, run_status_line};
+use super::staged_audit::{StagedAuditParams, audit_staged_milestones, staged_status_clause};
 use super::stages::{TreeStagesConfig, TreeStagesOutcome, run_tree_pipeline_stages};
 use super::types::{OptimizeOptions, OptimizeReport};
 
@@ -71,6 +72,7 @@ pub fn optimize_spec_with_supervisor(
                 anoint: None,
                 starter_attribute_reconciled: false,
                 final_audit: None,
+                staged_audits: Vec::new(),
                 objective: None,
                 spec: aborted.preflight_spec,
                 tree_legality: aborted.tree_legality,
@@ -170,6 +172,27 @@ pub fn optimize_spec_with_supervisor(
     run.audit = Some(RunAudit::from_final(&audit_outcome));
     run.anoint = applied_anoint;
     current_spec = audit_outcome.spec;
+    let t_staged = Instant::now();
+    let staged_audits = audit_staged_milestones(
+        sup,
+        &StagedAuditParams {
+            res,
+            source: &source,
+            input_format,
+            profile: &completed.header.effective_profile_name,
+            target_milestone: &completed.header.effective_milestone,
+            strict_ws_pool: opts.strict_ws_pool,
+            upstream: &completed.header.upstream,
+        },
+        &current_spec,
+        &mut notes,
+    )
+    .context("Stage 7b staged milestone audits failed")?;
+    timings.staged_audits_ms = t_staged.elapsed().as_millis() as u64;
+    if let Some(clause) = staged_status_clause(&staged_audits) {
+        notes.push(clause);
+    }
+    run.staged = staged_audits.clone();
     current_spec.meta.description = Some(description_with_status(
         current_spec.meta.description.as_deref(),
         &run_status_line(&run),
@@ -221,6 +244,7 @@ pub fn optimize_spec_with_supervisor(
         anoint: anoint_res,
         starter_attribute_reconciled: audit_outcome.starter_attribute_reconciled,
         final_audit: Some(audit_outcome.final_audit),
+        staged_audits,
         objective: Some(audit_outcome.objective),
         spec: current_spec,
         tree_legality,

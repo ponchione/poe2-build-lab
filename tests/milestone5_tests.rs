@@ -5,11 +5,15 @@ use std::time::Duration;
 
 use poe2lab::buildspec::{BuildSpec, buildspec_to_xml};
 use poe2lab::eval::InputFormat;
-use poe2lab::guardrails::{AuditResources, primary_skill_group_for_ws};
+use poe2lab::guardrails::{
+    AuditOptions, AuditResources, FindingSeverity, audit_spec_with_supervisor,
+    primary_skill_group_for_ws,
+};
 use poe2lab::optimizer::{
-    AnointOptions, AscendancyMode, OptimizeOptions, ProvenanceStatus, ReasonKind, SolveTreeOptions,
-    boss_scoring_spec, node_provenance_view, optimize_spec_with_supervisor, read_pick_provenance,
-    run_optimize, run_solve_tree, solve_tree_with_supervisor, write_buildspec_file,
+    AnointOptions, AscendancyMode, OptimizeOptions, ProvenanceStatus, ReasonKind, RunAuditError,
+    SolveTreeOptions, StagedAudit, boss_scoring_spec, node_provenance_view,
+    optimize_spec_with_supervisor, read_pick_provenance, run_optimize, run_solve_tree,
+    solve_tree_with_supervisor, write_buildspec_file,
 };
 use poe2lab::tree::{
     EngineTreeGrants, PassiveGraph, ViolationCode, WeaponSetSplitOptions, validate_tree,
@@ -189,6 +193,130 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
     let reloaded_json = BuildSpec::from_file(&out_json).expect("reload written JSON");
     assert_eq!(reloaded_toml.tree, run1.spec.tree);
     assert_eq!(reloaded_json.tree, run1.spec.tree);
+}
+
+#[test]
+fn test_optimize_reports_staged_milestone_audits() {
+    let paths = common::workspace_paths();
+    let db = common::open_db();
+    let res = shared_audit_resources(&paths, &db);
+    let base_spec = clean_act6_warrior_required_only_spec();
+    let mut sup = common::lock_supervisor();
+    let dir = tempdir().expect("tempdir");
+    let plan_path = dir.path().join("plan.toml");
+
+    let opts = OptimizeOptions {
+        seed: 20261212,
+        max_bundle_cost: 6,
+        max_candidates_per_step: Some(36),
+        max_main_points: Some(46),
+        anoint_options: AnointOptions {
+            top_n: 5,
+            verify_top_with_tier_c: true,
+            ..Default::default()
+        },
+        out_spec_path: Some(plan_path.clone()),
+        ..Default::default()
+    };
+
+    let report = optimize_spec_with_supervisor(
+        &mut sup,
+        res,
+        "m5-act6-warrior.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &base_spec,
+        &opts,
+    )
+    .expect("optimize run");
+
+    assert!(report.passed, "expected target optimize run to pass");
+    let staged: &[StagedAudit] = &report.staged_audits;
+    let milestones: Vec<&str> = staged.iter().map(|s| s.milestone.as_str()).collect();
+    let points: Vec<u32> = staged.iter().map(|s| s.points).collect();
+    let points_cap: Vec<u32> = staged.iter().map(|s| s.points_cap).collect();
+    let passed: Vec<bool> = staged.iter().map(|s| s.passed).collect();
+    assert_eq!(milestones, vec!["act1", "act2", "act3", "act4", "act5"]);
+    assert_eq!(points, vec![19, 39, 46, 46, 46]);
+    assert_eq!(points_cap, vec![19, 39, 51, 68, 79]);
+    assert_eq!(passed, vec![true, true, true, false, true]);
+
+    let act4 = &staged[3];
+    assert!(!act4.attribute_only);
+    assert_eq!(
+        act4.errors,
+        vec![
+            RunAuditError {
+                pass: 3,
+                code: "STARTER_GEAR_SURVIVABILITY_FAILED".to_string(),
+                count: 1,
+            },
+            RunAuditError {
+                pass: 4,
+                code: "BELOW_ELEMENTAL_RESIST_FLOOR".to_string(),
+                count: 1,
+            },
+        ]
+    );
+
+    for entry in staged {
+        let audit = audit_spec_with_supervisor(
+            &mut sup,
+            res,
+            "<test-spec>".to_string(),
+            InputFormat::BuildSpecToml,
+            &report.spec,
+            &AuditOptions {
+                milestone: Some(entry.milestone.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("audit staged milestone");
+        assert_eq!(entry.passed, audit.passed, "milestone {}", entry.milestone);
+        let mut grouped: Vec<RunAuditError> = Vec::new();
+        let mut index: std::collections::BTreeMap<(u8, String), usize> =
+            std::collections::BTreeMap::new();
+        for f in &audit.findings {
+            if f.severity != FindingSeverity::Error {
+                continue;
+            }
+            let key = (f.pass, f.code.clone());
+            if let Some(&pos) = index.get(&key) {
+                grouped[pos].count += 1;
+            } else {
+                index.insert(key, grouped.len());
+                grouped.push(RunAuditError {
+                    pass: f.pass,
+                    code: f.code.clone(),
+                    count: 1,
+                });
+            }
+        }
+        assert_eq!(entry.errors, grouped, "milestone {}", entry.milestone);
+        let expected_dps = audit.headline_metrics.as_ref().map_or(0.0, |m| m.full_dps);
+        assert!(
+            (entry.full_dps - expected_dps).abs() <= 0.05,
+            "milestone {}: staged {} vs audit {}",
+            entry.milestone,
+            entry.full_dps,
+            expected_dps
+        );
+    }
+
+    let written = BuildSpec::from_file(&plan_path).expect("load written plan.toml");
+    let first_line = written
+        .meta
+        .description
+        .as_deref()
+        .and_then(|d| d.lines().next())
+        .expect("written description first line");
+    assert!(
+        first_line.ends_with("Earlier milestones: act1, act2, act3, act5 pass; act4 fail."),
+        "unexpected first line: {first_line:?}"
+    );
+    assert_eq!(
+        report.provenance.as_ref().expect("provenance").run.staged,
+        report.staged_audits
+    );
 }
 
 #[test]
