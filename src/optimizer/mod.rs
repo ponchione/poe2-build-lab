@@ -57,7 +57,8 @@ pub use attr_prune_types::{
 };
 pub use attrs::{
     AttributeDeficitSnapshot, AttributeSolverConfig, AttributeSolverResult,
-    JointAttributeSolveResult, WeaponSetAttrState, solve_attributes, solve_attributes_joint,
+    JointAttributeSolveResult, WeaponSetAttrState, kept_required_attribute_nodes, solve_attributes,
+    solve_attributes_joint,
 };
 pub use greedy::{
     CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics, PathBundle, ScoredBundle,

@@ -17,11 +17,12 @@ use super::attrs_delta::{
 };
 use super::attrs_types::{
     ATTR_EPS, EvalSnapshot, GenericAttrNode, SymmetricSolveState, SymmetricStepMove, attr_rank,
-    compare_deficit_phase_candidates, compare_objective_metrics, compare_surplus_phase_candidates,
+    build_assignment_map, collect_allocated_generic_nodes, compare_deficit_phase_candidates,
+    compare_objective_metrics, compare_surplus_phase_candidates, movable_generic_nodes,
 };
 pub use super::attrs_types::{
     AttributeDeficitSnapshot, AttributeSolverConfig, AttributeSolverResult,
-    JointAttributeSolveResult, WeaponSetAttrState,
+    JointAttributeSolveResult, WeaponSetAttrState, kept_required_attribute_nodes,
 };
 use super::greedy::{
     ObjectiveFlags, ObjectiveOutputs, boss_scoring_spec, evaluate_outputs_objective_fast,
@@ -66,6 +67,7 @@ pub fn solve_attributes(
     }
 
     let generic_nodes = collect_allocated_generic_nodes(graph, &current_spec);
+    let movable = movable_generic_nodes(&generic_nodes, &config.kept_attribute_nodes);
     let mut assignments = build_assignment_map(&current_spec, &generic_nodes);
     let loaded_base = assignments.clone();
     let used_ws = active_weapon_sets_for_spec(&current_spec);
@@ -96,7 +98,7 @@ pub fn solve_attributes(
     let tier_b_mutations = 0usize;
     let mut changes_made = 0usize;
 
-    if !generic_nodes.is_empty() {
+    if !movable.is_empty() {
         let delta_ctx = AttrDeltaContext::new(AttrDeltaParams {
             boss_spec: &boss_spec,
             used_ws: &used_ws,
@@ -109,7 +111,7 @@ pub fn solve_attributes(
         });
 
         let mut solve = SymmetricSolveState {
-            generic_nodes: &generic_nodes,
+            generic_nodes: &movable,
             loaded_base: &loaded_base,
             assignments: &mut assignments,
             state: &mut state,
@@ -130,7 +132,7 @@ pub fn solve_attributes(
         let mut opt_rounds = 0usize;
         while opt_rounds < config.max_rounds {
             opt_rounds += 1;
-            let reps = representative_nodes(&generic_nodes, solve.assignments, has_radius_jewels);
+            let reps = representative_nodes(&movable, solve.assignments, has_radius_jewels);
             let mut probe_meta: Vec<(GenericAttrNode, AttributeChoice, AttributeChoice)> =
                 Vec::new();
             let mut trials: Vec<Vec<(GenericAttrNode, AttributeChoice)>> = Vec::new();
@@ -157,7 +159,7 @@ pub fn solve_attributes(
             let snaps = eval_attr_trials_batched(
                 sup,
                 &delta_ctx,
-                &generic_nodes,
+                &movable,
                 &loaded_base,
                 solve.assignments,
                 &trials,
@@ -367,7 +369,8 @@ pub fn solve_attributes_joint(
     let starter_before = starter_state.deficits.clone();
 
     let generic_nodes = collect_allocated_generic_nodes(graph, &working_starter);
-    if starter_before.all_requirements_met || generic_nodes.is_empty() {
+    let movable = movable_generic_nodes(&generic_nodes, &config.kept_attribute_nodes);
+    if starter_before.all_requirements_met || movable.is_empty() {
         return Ok(rejected_joint_result(
             working_target,
             starter_before.clone(),
@@ -394,7 +397,7 @@ pub fn solve_attributes_joint(
     });
 
     let mut solve = SymmetricSolveState {
-        generic_nodes: &generic_nodes,
+        generic_nodes: &movable,
         loaded_base: &loaded_base,
         assignments: &mut assignments,
         state: &mut starter_state,
@@ -674,55 +677,6 @@ const ALL_ATTRS: [AttributeChoice; 3] = [
     AttributeChoice::Dexterity,
     AttributeChoice::Intelligence,
 ];
-
-fn collect_allocated_generic_nodes(graph: &PassiveGraph, spec: &BuildSpec) -> Vec<GenericAttrNode> {
-    let mut nodes: BTreeMap<u32, u8> = BTreeMap::new();
-    for (ws, list) in [
-        (0u8, &spec.tree.nodes),
-        (1u8, &spec.tree.weapon_set_1),
-        (2u8, &spec.tree.weapon_set_2),
-        (3u8, &spec.tree.weapon_set_3),
-    ] {
-        for &nid in list {
-            if !spec.tree.attributes.other.contains_key(&nid)
-                && graph.node(nid).is_some_and(|n| n.is_generic_attribute)
-            {
-                nodes.entry(nid).or_insert(ws);
-            }
-        }
-    }
-    nodes
-        .into_iter()
-        .map(|(node_id, weapon_set)| GenericAttrNode {
-            node_id,
-            weapon_set,
-        })
-        .collect()
-}
-
-fn build_assignment_map(
-    spec: &BuildSpec,
-    generic_nodes: &[GenericAttrNode],
-) -> BTreeMap<u32, AttributeChoice> {
-    let mut map = BTreeMap::new();
-    let str_set: BTreeSet<u32> = spec.tree.attributes.str.iter().copied().collect();
-    let dex_set: BTreeSet<u32> = spec.tree.attributes.dex.iter().copied().collect();
-    let int_set: BTreeSet<u32> = spec.tree.attributes.int.iter().copied().collect();
-
-    for n in generic_nodes {
-        let choice = if str_set.contains(&n.node_id) {
-            AttributeChoice::Strength
-        } else if dex_set.contains(&n.node_id) {
-            AttributeChoice::Dexterity
-        } else if int_set.contains(&n.node_id) {
-            AttributeChoice::Intelligence
-        } else {
-            AttributeChoice::Strength
-        };
-        map.insert(n.node_id, choice);
-    }
-    map
-}
 
 fn representative_nodes(
     generic_nodes: &[GenericAttrNode],

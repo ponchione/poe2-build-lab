@@ -192,6 +192,74 @@ fn test_optimize_end_to_end_seeded_reproducible_full_audit_and_beats_backbone() 
 }
 
 #[test]
+fn test_optimize_keeps_attribute_choice_of_required_nodes() {
+    let paths = common::workspace_paths();
+    let db = common::open_db();
+    let res = shared_audit_resources(&paths, &db);
+
+    let mut spec = common::clean_act6_warrior_baseline();
+    spec.tree.required = vec![1207, 7721, 13397, 32416];
+    spec.tree
+        .attributes
+        .str
+        .retain(|&id| id != 1207 && id != 13397);
+    spec.tree.attributes.int = vec![1207, 13397];
+
+    let mut sup = common::lock_supervisor();
+    let opts = OptimizeOptions {
+        seed: 20261212,
+        max_bundle_cost: 6,
+        max_candidates_per_step: Some(36),
+        max_main_points: Some(46),
+        anoint_options: AnointOptions {
+            top_n: 5,
+            verify_top_with_tier_c: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let report = optimize_spec_with_supervisor(
+        &mut sup,
+        res,
+        "keep-required-attrs.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &spec,
+        &opts,
+    )
+    .expect("optimize with required attribute picks");
+
+    let attrs = report.attributes.as_ref().expect("attributes stage ran");
+    for nid in [1207u32, 13397] {
+        for (label, table) in [
+            ("attributes.spec", &attrs.spec.tree.attributes),
+            ("report.spec", &report.spec.tree.attributes),
+        ] {
+            assert!(
+                table.int.contains(&nid) && !table.str.contains(&nid) && !table.dex.contains(&nid),
+                "expected kept required node {nid} to stay on int in {label}, got str={:?} dex={:?} int={:?}",
+                table.str,
+                table.dex,
+                table.int
+            );
+        }
+    }
+    assert!(
+        attrs.changes_made > 0,
+        "attribute stage should still optimize unkept nodes"
+    );
+    assert!(
+        report.passed,
+        "optimize should pass; findings={:?}",
+        report
+            .final_audit
+            .as_ref()
+            .map(|a| a.error_codes())
+            .unwrap_or_default()
+    );
+}
+
+#[test]
 fn test_optimize_refuses_engine_unverified_by_default() {
     let paths = common::workspace_paths();
     let db = common::open_db();

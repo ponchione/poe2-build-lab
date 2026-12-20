@@ -19,7 +19,9 @@ use crate::tree::{
 use super::ascendancy::resolve_ascendancy_stage;
 use super::attr_prune::{attribute_pick_candidates, prune_attribute_only_picks};
 use super::attr_prune_types::{AttrPruneConfig, AttrPruneReport};
-use super::attrs::{AttributeSolverConfig, AttributeSolverResult, solve_attributes};
+use super::attrs::{
+    AttributeSolverConfig, AttributeSolverResult, kept_required_attribute_nodes, solve_attributes,
+};
 use super::greedy::{GreedyFillConfig, greedy_fill};
 use super::greedy_report::GreedyFillResult;
 use super::helpers::{
@@ -128,6 +130,7 @@ pub(super) struct TreeStagesCompleted {
     pub(super) backbone_spec: BuildSpec,
     pub(super) greedy_fill: Option<GreedyFillResult>,
     pub(super) attributes: Option<AttributeSolverResult>,
+    pub(super) attr_cfg: AttributeSolverConfig,
     pub(super) attr_prune: Option<AttrPruneReport>,
     pub(super) weapon_set_split: Option<WeaponSetSplitReport>,
     pub(super) spec: BuildSpec,
@@ -175,6 +178,7 @@ pub(super) fn run_tree_pipeline_stages(
 
     let mut working_spec = base_spec.clone();
     merge_extra_required(&mut working_spec, cfg.extra_required);
+    let kept_attribute_nodes = kept_required_attribute_nodes(res.graph, &working_spec);
     let mut notes: Vec<String> = Vec::new();
     if apply_default_ranged_enemy_distance(&mut working_spec, res.db)? && cfg.record_optimize_notes
     {
@@ -279,6 +283,11 @@ pub(super) fn run_tree_pipeline_stages(
     let mut attr_prune: Option<AttrPruneReport> = None;
     let mut ws_res: Option<WeaponSetSplitReport> = None;
 
+    let attr_cfg = AttributeSolverConfig {
+        strict_ws_pool: cfg.strict_ws_pool,
+        kept_attribute_nodes,
+        ..Default::default()
+    };
     if cfg.run_greedy_and_beyond {
         let t_greedy = Instant::now();
         let greedy_cfg = GreedyFillConfig {
@@ -305,10 +314,6 @@ pub(super) fn run_tree_pipeline_stages(
         greedy_res = Some(fill);
         timings.greedy_fill_ms = t_greedy.elapsed().as_millis() as u64;
 
-        let attr_cfg = AttributeSolverConfig {
-            strict_ws_pool: cfg.strict_ws_pool,
-            ..Default::default()
-        };
         if cfg.run_attributes {
             let t_attr = Instant::now();
             let solved_attrs = solve_attributes(
@@ -394,6 +399,18 @@ pub(super) fn run_tree_pipeline_stages(
         }
     }
 
+    if cfg.record_optimize_notes
+        && !attr_cfg.kept_attribute_nodes.is_empty()
+        && attr_res
+            .as_ref()
+            .is_some_and(|r| !r.final_deficits.all_requirements_met)
+    {
+        notes.push(format!(
+            "attribute requirements are still unmet after the attribute stage while keeping the planned Str/Dex/Int choice of required attribute node(s) {:?}; to let optimize choose a node's attribute (a respec in game), remove its id from [tree.attributes]",
+            attr_cfg.kept_attribute_nodes
+        ));
+    }
+
     finalize_allocation_order(
         res.graph,
         base_spec,
@@ -420,6 +437,7 @@ pub(super) fn run_tree_pipeline_stages(
             backbone_spec,
             greedy_fill: greedy_res,
             attributes: attr_res,
+            attr_cfg,
             attr_prune,
             weapon_set_split: ws_res,
             spec: current_spec,

@@ -1,11 +1,11 @@
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
 use crate::pob::AttributeChoice;
-use crate::tree::TreeValidationReport;
+use crate::tree::{PassiveGraph, TreeValidationReport};
 
 use super::greedy::{ObjectiveMetrics, finite_delta};
 
@@ -19,6 +19,8 @@ pub struct AttributeSolverConfig {
     pub strict_ws_pool: bool,
     /// Safety cap on outer coordinate-descent rounds (default `128`).
     pub max_rounds: usize,
+    /// Allocated generic attribute nodes whose Str/Dex/Int choice the attribute solvers never change.
+    pub kept_attribute_nodes: BTreeSet<u32>,
 }
 
 impl Default for AttributeSolverConfig {
@@ -26,8 +28,94 @@ impl Default for AttributeSolverConfig {
         Self {
             strict_ws_pool: false,
             max_rounds: 128,
+            kept_attribute_nodes: BTreeSet::new(),
         }
     }
+}
+
+/// Generic attribute nodes in `spec.tree.required` that `spec` allocates with an explicit Str/Dex/Int choice.
+pub fn kept_required_attribute_nodes(graph: &PassiveGraph, spec: &BuildSpec) -> BTreeSet<u32> {
+    let mut kept = BTreeSet::new();
+    for &id in &spec.tree.required {
+        let allocated = spec.tree.nodes.contains(&id)
+            || spec.tree.weapon_set_1.contains(&id)
+            || spec.tree.weapon_set_2.contains(&id)
+            || spec.tree.weapon_set_3.contains(&id);
+        let explicit = spec.tree.attributes.str.contains(&id)
+            || spec.tree.attributes.dex.contains(&id)
+            || spec.tree.attributes.int.contains(&id);
+        if allocated
+            && explicit
+            && !spec.tree.attributes.other.contains_key(&id)
+            && graph.node(id).is_some_and(|n| n.is_generic_attribute)
+        {
+            kept.insert(id);
+        }
+    }
+    kept
+}
+
+pub(crate) fn collect_allocated_generic_nodes(
+    graph: &PassiveGraph,
+    spec: &BuildSpec,
+) -> Vec<GenericAttrNode> {
+    let mut nodes: BTreeMap<u32, u8> = BTreeMap::new();
+    for (ws, list) in [
+        (0u8, &spec.tree.nodes),
+        (1u8, &spec.tree.weapon_set_1),
+        (2u8, &spec.tree.weapon_set_2),
+        (3u8, &spec.tree.weapon_set_3),
+    ] {
+        for &nid in list {
+            if !spec.tree.attributes.other.contains_key(&nid)
+                && graph.node(nid).is_some_and(|n| n.is_generic_attribute)
+            {
+                nodes.entry(nid).or_insert(ws);
+            }
+        }
+    }
+    nodes
+        .into_iter()
+        .map(|(node_id, weapon_set)| GenericAttrNode {
+            node_id,
+            weapon_set,
+        })
+        .collect()
+}
+
+pub(crate) fn build_assignment_map(
+    spec: &BuildSpec,
+    generic_nodes: &[GenericAttrNode],
+) -> BTreeMap<u32, AttributeChoice> {
+    let mut map = BTreeMap::new();
+    let str_set: BTreeSet<u32> = spec.tree.attributes.str.iter().copied().collect();
+    let dex_set: BTreeSet<u32> = spec.tree.attributes.dex.iter().copied().collect();
+    let int_set: BTreeSet<u32> = spec.tree.attributes.int.iter().copied().collect();
+
+    for n in generic_nodes {
+        let choice = if str_set.contains(&n.node_id) {
+            AttributeChoice::Strength
+        } else if dex_set.contains(&n.node_id) {
+            AttributeChoice::Dexterity
+        } else if int_set.contains(&n.node_id) {
+            AttributeChoice::Intelligence
+        } else {
+            AttributeChoice::Strength
+        };
+        map.insert(n.node_id, choice);
+    }
+    map
+}
+
+pub(crate) fn movable_generic_nodes(
+    generic_nodes: &[GenericAttrNode],
+    kept: &BTreeSet<u32>,
+) -> Vec<GenericAttrNode> {
+    generic_nodes
+        .iter()
+        .copied()
+        .filter(|n| !kept.contains(&n.node_id))
+        .collect()
 }
 
 /// Attribute totals, requirements, deficits, and PoB2 requirement warnings for one weapon set.

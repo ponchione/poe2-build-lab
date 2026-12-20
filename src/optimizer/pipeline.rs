@@ -9,7 +9,6 @@ use crate::guardrails::AuditResources;
 use crate::pob::PobSupervisor;
 
 use super::anoint::{apply_anoint_line_to_item_raw, propose_anoints};
-use super::attrs::AttributeSolverConfig;
 use super::finalize::{FinalAuditParams, run_final_audit_stage};
 use super::helpers::{
     OptimizerWorkspace, resolve_milestone_name, resolve_profile_name, validate_exploration_noise,
@@ -144,10 +143,6 @@ pub fn optimize_spec_with_supervisor(
         Some(report)
     };
 
-    let attr_cfg = AttributeSolverConfig {
-        strict_ws_pool: opts.strict_ws_pool,
-        ..Default::default()
-    };
     let audit_outcome = run_final_audit_stage(
         FinalAuditParams {
             res,
@@ -161,7 +156,7 @@ pub fn optimize_spec_with_supervisor(
             input_format,
             upstream: &completed.header.upstream,
             strict_ws_pool: opts.strict_ws_pool,
-            attr_cfg: &attr_cfg,
+            attr_cfg: &completed.attr_cfg,
             attr_res: &attr_res,
             backbone: &completed.backbone,
             backbone_spec: &completed.backbone_spec,
