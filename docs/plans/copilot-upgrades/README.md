@@ -7,12 +7,11 @@ These specs turn poe2lab into a faster build-crafting copilot. They let an LLM q
 A spec's file is deleted in the commit that lands it.
 
 - [06 Repair the deadeye plan](06-deadeye-plan-repair.md): a build task, not a tool change. Use the improved tools to produce a plan that passes every guardrail and keeps as much DPS as possible, then let the owner choose.
-- [21 Pass 5 counts claimed sustain as a measured rate](21-pass5-claimed-sustain-is-a-rate.md): a "Killed Recently" claim citing the bow, or any claim citing Arcane Alchemy, turns the live sheet's real mana failure (15.1/s against 5.7/s) into a pass. Count only claimed flasks, at their PoB2 rate times uptime.
 - [22 Starter gear stops treating ES Recharge Rate as maximum Energy Shield](22-starter-gear-es-recharge-mapping.md): one mapping line makes every starter armour piece roll Recharge Rate instead of a resist. Fixing it clears 4 of the 5 act-4 survivability errors on the deadeye plan.
 - [23 Derived act plans fit their Spirit budget](23-derived-acts-fit-spirit.md): derived act-1 and act-2 plans and in-game guides keep three Spirit skills on 30 Spirit (−60 unreserved).
 - [24 Attribute choices satisfy every staged act](24-staged-attribute-repair.md): Poisonburst Arrow is short on Dex at acts 2 to 4 while act 6 has 80 Str to spare. Four Str-to-Dex flips fix all three for −1.6% act-6 TotalEHP.
 
-21 to 24 can all start now. 21 and 23 both edit `src/guardrails/mod.rs`, so rebase the second one onto the first.
+22 to 24 can all start now.
 
 Run 06 with the owner, not unattended, because it writes the owner's live character. Run it after 21 to 24 land, because they change which plans pass and what the act guides say.
 
@@ -36,6 +35,7 @@ Run 06 with the owner, not unattended, because it writes the owner's live charac
 - 18 Live tree resync keeps socketed jewels: `5695364`
 - 19 Live banners stop covering the workbench: `77de419`
 - 20 Drop the `store::CharacterProfile` re-export: `dd0cf8c`
+- 21 Pass 5 counts claimed sustain as a measured rate
 
 ## Dropped
 

@@ -53,8 +53,9 @@ pub use pass4_survivability::{
     run_pass4_survivability,
 };
 pub use pass5_resources::{
-    Pass5ResourcesReport, WeaponSetResourceReport, active_weapon_sets_for_spec,
-    primary_skill_group_for_ws, run_pass5_resources, run_pass5_resources_with_db,
+    ClaimedSustainRates, Pass5ResourcesReport, WeaponSetResourceReport,
+    active_weapon_sets_for_spec, primary_skill_group_for_ws, run_pass5_resources,
+    run_pass5_resources_probed, run_pass5_resources_with_rates,
 };
 pub use pass6_playability::{Pass6PlayabilityReport, SkillPlayabilityEntry, run_pass6_playability};
 pub use playability_caps::{
@@ -397,13 +398,8 @@ pub fn audit_spec_with_eval_and_context(
         res.graph,
         res.db,
     )?;
-    let pass5 = run_pass5_resources_with_db(
-        &headline_spec,
-        guardrail_profile,
-        res.keys,
-        &ws_evals,
-        Some(res.db),
-    )?;
+    let pass5 =
+        run_pass5_resources_probed(sup, &headline_spec, guardrail_profile, res.keys, &ws_evals)?;
     let pass6 = run_pass6_playability_with_durations(
         &headline_spec,
         guardrail_profile,

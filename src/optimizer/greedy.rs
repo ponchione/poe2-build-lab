@@ -7,7 +7,7 @@ use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
-use crate::guardrails::pass5_resources::{SustainResource, spec_has_claimed_resource_sustain};
+use crate::guardrails::pass5_resources::{SustainResource, claimed_flask_slots};
 use crate::guardrails::{
     BenchmarkJewelTemplate, GuardrailProfile, OutputKeyRegistry, StarterGearProfileFile,
     SurvivabilityFloors, primary_skill_group_for_ws,
@@ -139,11 +139,11 @@ pub fn find_clear_primary_group(spec: &BuildSpec) -> Option<(usize, u8)> {
 }
 
 pub(crate) fn spec_has_claimed_mana_sustain(spec: &BuildSpec, profile: &GuardrailProfile) -> bool {
-    spec_has_claimed_resource_sustain(spec, profile, SustainResource::Mana, None).unwrap_or(false)
+    !claimed_flask_slots(spec, profile, SustainResource::Mana).is_empty()
 }
 
 pub(crate) fn spec_has_claimed_life_sustain(spec: &BuildSpec, profile: &GuardrailProfile) -> bool {
-    spec_has_claimed_resource_sustain(spec, profile, SustainResource::Life, None).unwrap_or(false)
+    !claimed_flask_slots(spec, profile, SustainResource::Life).is_empty()
 }
 
 /// Measures the exact `CombinedDPS` (falling back to `minion_outputs` for minion skills, H18) of

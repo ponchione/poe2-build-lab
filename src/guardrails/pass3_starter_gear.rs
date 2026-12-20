@@ -13,7 +13,7 @@ use super::output_keys::OutputKeyRegistry;
 use super::pass4_survivability::{Pass4SurvivabilityReport, run_pass4_survivability};
 use super::pass5_resources::{
     Pass5ResourcesReport, active_weapon_sets_for_spec, primary_skill_group_for_ws,
-    run_pass5_resources_with_db,
+    run_pass5_resources_probed,
 };
 use super::profiles::{GuardrailProfile, MilestoneProfile, StarterGearProfileFile};
 use super::starter_catalog::{DbBaseEntry, StarterGearCatalog};
@@ -707,7 +707,7 @@ pub(crate) fn run_pass3_starter_gear_with_spec(
         db,
     )?;
     let starter_res =
-        run_pass5_resources_with_db(&generated.starter_spec, profile, keys, &ws_evals, Some(db))?;
+        run_pass5_resources_probed(sup, &generated.starter_spec, profile, keys, &ws_evals)?;
 
     for (enforce, ok, sub_findings, code, label) in [
         (

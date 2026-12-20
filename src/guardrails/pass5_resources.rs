@@ -4,12 +4,12 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
-use crate::db::IndexDb;
 use crate::pob::{EvalOutput, OutputScalar};
 
 use super::output_keys::OutputKeyRegistry;
 use super::pass4_survivability::{build_resist_check, check_resist_floors};
-pub(crate) use super::pass5_sustain::{SustainResource, spec_has_claimed_resource_sustain};
+pub use super::pass5_sustain::{ClaimedSustainRates, run_pass5_resources_probed};
+pub(crate) use super::pass5_sustain::{SustainResource, claimed_flask_slots};
 use super::profiles::GuardrailProfile;
 use super::types::{AuditFinding, FindingSeverity, is_chaos_inoculation, resolve_primary_ws};
 
@@ -30,6 +30,8 @@ pub struct WeaponSetResourceReport {
     pub mana_per_second_cost: f64,
     pub mana_regen_recovery: f64,
     pub mana_leech_rate: f64,
+    #[serde(default)]
+    pub claimed_mana_rate: f64,
     pub mana_sustain_covered: bool,
     #[serde(default)]
     pub life_per_second_cost: f64,
@@ -37,6 +39,8 @@ pub struct WeaponSetResourceReport {
     pub life_regen_recovery: f64,
     #[serde(default)]
     pub life_leech_rate: f64,
+    #[serde(default)]
+    pub claimed_life_rate: f64,
     #[serde(default = "default_true")]
     pub life_sustain_covered: bool,
     pub total_ehp: f64,
@@ -151,40 +155,26 @@ pub fn primary_skill_group_for_ws(spec: &BuildSpec, weapon_set: u8) -> usize {
         })
 }
 
-/// Pass 5 — Dual / multi-weapon-set resources & swap safety (§6.6).
-///
-/// Checked across every weapon set the build uses (`ws_evals`):
-/// - `SpiritUnreserved >= 0`
-/// - `ManaUnreserved >= 0`
-/// - `Str >= ReqStr`, `Dex >= ReqDex`, `Int >= ReqInt`, and zero PoB2 requirement warnings
-/// - `ManaPerSecondCost` covered by `ManaRegenRecovery + ManaLeechRateTotal` (plus claimed mana
-///   flask / sustain sources with headline uptime)
-/// - Weapon-set swap drop in `TotalEHP` and `PhysicalMaximumHitTaken` <= profile allowance
+/// Pass 5 — Dual / multi-weapon-set resources & swap safety (§6.6) with zero claimed flask rates.
 pub fn run_pass5_resources(
     spec: &BuildSpec,
     profile: &GuardrailProfile,
     keys: &OutputKeyRegistry,
     ws_evals: &BTreeMap<u8, EvalOutput>,
 ) -> Result<Pass5ResourcesReport> {
-    run_pass5_resources_with_db(spec, profile, keys, ws_evals, None)
+    run_pass5_resources_with_rates(spec, profile, keys, ws_evals, &BTreeMap::new())
 }
 
-/// Pass 5 with optional [`IndexDb`] lookup so claimed mana/life sustain sources are verified
-/// against item/gem/passive text rather than substring heuristics (`docs/AUDIT.md` M12, H17).
-pub fn run_pass5_resources_with_db(
+/// Pass 5 using PoB2-measured claimed flask recovery rates per weapon set.
+pub fn run_pass5_resources_with_rates(
     spec: &BuildSpec,
     profile: &GuardrailProfile,
     keys: &OutputKeyRegistry,
     ws_evals: &BTreeMap<u8, EvalOutput>,
-    db: Option<&IndexDb>,
+    claimed_rates: &BTreeMap<u8, ClaimedSustainRates>,
 ) -> Result<Pass5ResourcesReport> {
     let mut findings: Vec<AuditFinding> = Vec::new();
     let res_cfg = &profile.resources;
-
-    let has_claimed_mana_sustain =
-        spec_has_claimed_resource_sustain(spec, profile, SustainResource::Mana, db)?;
-    let has_claimed_life_sustain =
-        spec_has_claimed_resource_sustain(spec, profile, SustainResource::Life, db)?;
 
     let primary_ws = resolve_primary_ws(spec, ws_evals);
     let milestone_key = if spec.meta.milestone.trim().is_empty() {
@@ -334,15 +324,16 @@ pub fn run_pass5_resources_with_db(
             }
         }
 
+        let claimed = claimed_rates.get(&ws).copied().unwrap_or_default();
         let mana_recovery = mana_regen_recovery + mana_leech_rate + mana_on_hit_rate.max(0.0);
         let mana_sustain_covered = mana_per_second_cost <= 1e-6
-            || mana_recovery + 1e-6 >= mana_per_second_cost
-            || has_claimed_mana_sustain;
+            || mana_recovery + claimed.mana + 1e-6 >= mana_per_second_cost;
         if res_cfg.require_mana_sustain && !mana_sustain_covered {
             fail(
                 "INSUFFICIENT_MANA_SUSTAIN",
                 format!(
-                    "Weapon Set {ws}: ManaPerSecondCost is {mana_per_second_cost:.1}/s, exceeding ManaRegenRecovery+Leech+OnHit ({mana_recovery:.1}/s) with no claimed mana sustain source"
+                    "Weapon Set {ws}: ManaPerSecondCost is {mana_per_second_cost:.1}/s, exceeding ManaRegenRecovery+Leech+OnHit ({mana_recovery:.1}/s) plus claimed flask {:.1}/s",
+                    claimed.mana
                 ),
             );
         }
@@ -401,8 +392,7 @@ pub fn run_pass5_resources_with_db(
         let ci_life_cost_fatal = chaos_inoculation && life_per_second_cost > 1e-6;
         let life_sustain_covered = !ci_life_cost_fatal
             && (life_per_second_cost <= 1e-6
-                || life_recovery + 1e-6 >= life_per_second_cost
-                || has_claimed_life_sustain);
+                || life_recovery + claimed.life + 1e-6 >= life_per_second_cost);
         if ci_life_cost_fatal {
             fail(
                 "CI_LIFE_COST_FATAL",
@@ -414,7 +404,8 @@ pub fn run_pass5_resources_with_db(
             fail(
                 "INSUFFICIENT_LIFE_COST_SUSTAIN",
                 format!(
-                    "Weapon Set {ws}: LifePerSecondCost is {life_per_second_cost:.1}/s, exceeding LifeRegenRecovery+Leech ({life_recovery:.1}/s) with no claimed life sustain source"
+                    "Weapon Set {ws}: LifePerSecondCost is {life_per_second_cost:.1}/s, exceeding LifeRegenRecovery+Leech ({life_recovery:.1}/s) plus claimed flask {:.1}/s",
+                    claimed.life
                 ),
             );
         }
@@ -455,10 +446,12 @@ pub fn run_pass5_resources_with_db(
             mana_per_second_cost,
             mana_regen_recovery,
             mana_leech_rate,
+            claimed_mana_rate: claimed.mana,
             mana_sustain_covered,
             life_per_second_cost,
             life_regen_recovery,
             life_leech_rate,
+            claimed_life_rate: claimed.life,
             life_sustain_covered,
             total_ehp,
             phys_max_hit,

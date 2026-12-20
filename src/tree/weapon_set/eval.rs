@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::guardrails::{
     Pass4SurvivabilityReport, Pass5ResourcesReport, primary_skill_group_for_ws,
-    run_pass4_survivability, run_pass5_resources_with_db,
+    run_pass4_survivability, run_pass5_resources_probed,
 };
 use crate::pob::{EvalOutput, EvalRequestOptions, PobSupervisor};
 
@@ -155,7 +155,7 @@ pub(super) fn evaluate_tier_c_weapon_sets(
         snapshots.insert(ws, snap);
     }
 
-    let pass5 = run_pass5_resources_with_db(spec, env.profile, env.keys, &ws_evals, env.db)?;
+    let pass5 = run_pass5_resources_probed(sup, spec, env.profile, env.keys, &ws_evals)?;
     Ok(TierCWeaponSetEval {
         snapshots,
         pass5,

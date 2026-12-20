@@ -26,7 +26,7 @@ use poe2lab::db::{CoverageOverallStatus, summarize_coverage};
 use poe2lab::guardrails::types::detect_staged_channel_dps_from_eval;
 use poe2lab::guardrails::{
     AuditOptions, active_weapon_sets_for_spec, primary_skill_group_for_ws, run_pass4_survivability,
-    run_pass5_resources_with_db, run_pass6_playability,
+    run_pass5_resources, run_pass6_playability,
 };
 use poe2lab::optimizer::greedy::{ObjectiveOutputs, evaluate_outputs_objective};
 use poe2lab::optimizer::{
@@ -1187,8 +1187,8 @@ fn scenario_matrix_optimizer_non_regression_and_guardrail_safety() {
     );
     let mut ci_ws_evals = BTreeMap::new();
     ci_ws_evals.insert(1u8, ci_eval);
-    let ci_p5 = run_pass5_resources_with_db(&ci_fill.spec, balanced, keys, &ci_ws_evals, Some(&db))
-        .expect("CI Pass 5 check");
+    let ci_p5 =
+        run_pass5_resources(&ci_fill.spec, balanced, keys, &ci_ws_evals).expect("CI Pass 5 check");
     assert!(
         !ci_p5
             .findings
@@ -1829,12 +1829,11 @@ Wind Skills which can be boosted by Elemental Ground Surfaces have:
         .insert("ManaLeechRateTotal".to_string(), OutputScalar::Number(0.0));
     let mut mana_ws_evals = BTreeMap::new();
     mana_ws_evals.insert(1u8, pass5_mana_eval);
-    let p5_mana = run_pass5_resources_with_db(
+    let p5_mana = run_pass5_resources(
         &clean_act6_warrior_baseline(),
         balanced,
         keys,
         &mana_ws_evals,
-        Some(&db),
     )
     .expect("Pass 5 mana sustain check");
     assert!(!p5_mana.passed);

@@ -900,8 +900,8 @@ mod f7_regression_tests {
     };
     use poe2lab::guardrails::{
         AuditOptions, GuardrailsFile, MilestonesFile, StarterGearProfileFile,
-        audit_spec_with_supervisor, run_pass2_config, run_pass4_survivability,
-        run_pass5_resources_with_db, run_pass6_playability,
+        audit_spec_with_supervisor, run_pass2_config, run_pass4_survivability, run_pass5_resources,
+        run_pass6_playability,
     };
     use poe2lab::pob::{EvalOutput, OutputScalar};
     use poe2lab::tree::PassiveGraph;
@@ -1348,7 +1348,6 @@ Amethyst Ring
 
     #[test]
     fn f7_h17_m12_pass5_ws_swap_resists_life_cost_and_rejected_mana_multiplier() {
-        let db = open_db();
         let keys = shared_keys();
         let balanced = shared_guardrails().get("balanced").unwrap();
 
@@ -1384,14 +1383,141 @@ Amethyst Ring
             .insert("ManaLeechRateTotal".to_string(), OutputScalar::Number(0.0));
         let mut ws_evals = BTreeMap::new();
         ws_evals.insert(1u8, ws1_eval);
-        let p5 = run_pass5_resources_with_db(&fake_mana_spec, balanced, keys, &ws_evals, Some(&db))
-            .unwrap();
+        let p5 = run_pass5_resources(&fake_mana_spec, balanced, keys, &ws_evals).unwrap();
         assert!(
             p5.findings
                 .iter()
                 .any(|f| f.code == "INSUFFICIENT_MANA_SUSTAIN"),
             "expected multiplierCurrentManaPercentage to NOT waive mana sustain: {:?}",
             p5.findings
+        );
+    }
+
+    #[test]
+    fn pass5_claimed_sustain_counts_only_measured_flask_recovery() {
+        let base_spec = |mana_flask_raw: &str| {
+            let mut spec = clean_act6_warrior_baseline();
+            spec.items[0].raw.push_str("Gain 3 Mana per enemy killed\n");
+            spec.skills[0] = make_group(
+                "clear_primary",
+                true,
+                "Leap Slam",
+                vec![1],
+                vec![
+                    make_gem("Metadata/Items/Gems/SkillGemLeapSlam", 14),
+                    make_gem("Metadata/Items/Gems/SupportGemMartialTempo", 1),
+                    make_gem("Metadata/Items/Gems/SupportGemBrutality", 1),
+                ],
+            );
+            let mut flask = make_item("flask-mana", Some("Flask 2"), mana_flask_raw);
+            flask.active = true;
+            spec.items.push(flask);
+            spec
+        };
+        let ultimate_flask =
+            "Item Class: Mana Flasks\nRarity: NORMAL\nUltimate Mana Flask\nQuality: 0\n";
+        let lesser_flask =
+            "Item Class: Mana Flasks\nRarity: NORMAL\nLesser Mana Flask\nQuality: 0\n";
+        let min_uptime = shared_guardrails()
+            .get("balanced")
+            .unwrap()
+            .config
+            .headline_min_uptime;
+
+        let no_claims_report = run_audit_in_test(&base_spec(ultimate_flask), &fast_opts());
+        let no_claims_p5 = no_claims_report.pass5_resources.expect("pass5 report");
+        let ws0 = &no_claims_p5.weapon_sets[0];
+        assert!(
+            ws0.mana_per_second_cost > ws0.mana_regen_recovery + ws0.mana_leech_rate + 18.75
+                && ws0.mana_per_second_cost < ws0.mana_regen_recovery + ws0.mana_leech_rate + 77.5,
+            "fixture mana gap must sit between lesser (18.8/s) and ultimate (77.5/s) flask claims: cost={}, regen={}, leech={}",
+            ws0.mana_per_second_cost,
+            ws0.mana_regen_recovery,
+            ws0.mana_leech_rate
+        );
+        assert!(
+            no_claims_p5
+                .findings
+                .iter()
+                .any(|f| f.code == "INSUFFICIENT_MANA_SUSTAIN"),
+            "case 1 (no claims) must fail with INSUFFICIENT_MANA_SUSTAIN: {:?}",
+            no_claims_p5.findings
+        );
+
+        let mut on_kill_spec = base_spec(ultimate_flask);
+        on_kill_spec.uptime_claims.push(UptimeClaim {
+            var: "conditionKilledRecently".to_string(),
+            value: ConfigValue::Bool(true),
+            uptime: 0.9,
+            source: ClaimSource {
+                kind: "item".to_string(),
+                id: "mace-1".to_string(),
+            },
+        });
+        let on_kill_p5 = run_audit_in_test(&on_kill_spec, &fast_opts())
+            .pass5_resources
+            .expect("pass5 report");
+        assert!(
+            on_kill_p5
+                .findings
+                .iter()
+                .any(|f| f.code == "INSUFFICIENT_MANA_SUSTAIN"),
+            "case 2 (on-kill mana item claim) must still fail with INSUFFICIENT_MANA_SUSTAIN: {:?}",
+            on_kill_p5.findings
+        );
+
+        let mut covering_flask_spec = base_spec(ultimate_flask);
+        covering_flask_spec.uptime_claims.push(UptimeClaim {
+            var: "Flask 2".to_string(),
+            value: ConfigValue::Bool(true),
+            uptime: min_uptime,
+            source: ClaimSource {
+                kind: "flask".to_string(),
+                id: "flask-mana".to_string(),
+            },
+        });
+        let covering_p5 = run_audit_in_test(&covering_flask_spec, &fast_opts())
+            .pass5_resources
+            .expect("pass5 report");
+        assert!(
+            covering_p5.findings.is_empty(),
+            "case 3 (covering mana flask claim) must have no pass5 findings: {:?}",
+            covering_p5.findings
+        );
+
+        let mut short_flask_spec = base_spec(lesser_flask);
+        short_flask_spec.uptime_claims.push(UptimeClaim {
+            var: "Flask 2".to_string(),
+            value: ConfigValue::Bool(true),
+            uptime: min_uptime,
+            source: ClaimSource {
+                kind: "flask".to_string(),
+                id: "flask-mana".to_string(),
+            },
+        });
+        let short_p5 = run_audit_in_test(&short_flask_spec, &fast_opts())
+            .pass5_resources
+            .expect("pass5 report");
+        let short_finding = short_p5
+            .findings
+            .iter()
+            .find(|f| f.code == "INSUFFICIENT_MANA_SUSTAIN")
+            .unwrap_or_else(|| {
+                panic!(
+                    "case 4 (short mana flask claim) must fail with INSUFFICIENT_MANA_SUSTAIN: {:?}",
+                    short_p5.findings
+                )
+            });
+        let short_rate = short_p5.weapon_sets[0].claimed_mana_rate;
+        assert!(
+            (short_rate - 18.75).abs() < 0.1,
+            "case 4 claimed_mana_rate must match Lesser Mana Flask (25/s) * 0.75, got {short_rate}"
+        );
+        let expected_rate_text = format!("claimed flask {short_rate:.1}/s");
+        assert!(
+            short_finding.message.contains(&expected_rate_text),
+            "case 4 message must report the measured claimed flask rate ({expected_rate_text}): {}",
+            short_finding.message
         );
     }
 
@@ -1501,7 +1627,6 @@ Withered Wand
     #[test]
     fn m7_bug1_ci_life_cost_fatal_unconditional_in_pass5() {
         let paths = workspace_paths();
-        let db = open_db();
         let keys = shared_keys();
         let milestones = MilestonesFile::load_from_workspace(&paths).unwrap();
         let guardrails = GuardrailsFile::load_from_workspace(&paths).unwrap();
@@ -1549,7 +1674,7 @@ Withered Wand
         let mut ws_evals = BTreeMap::new();
         ws_evals.insert(1u8, ci_eval.clone());
 
-        let p5 = run_pass5_resources_with_db(&spec, balanced, keys, &ws_evals, Some(&db)).unwrap();
+        let p5 = run_pass5_resources(&spec, balanced, keys, &ws_evals).unwrap();
         assert!(!p5.passed, "CI + LifePerSecondCost > 0 must fail Pass 5");
         assert!(
             !p5.weapon_sets[0].life_sustain_covered,
@@ -1563,9 +1688,7 @@ Withered Wand
 
         let mut relaxed_sustain = balanced.clone();
         relaxed_sustain.resources.require_mana_sustain = false;
-        let p5_uncond =
-            run_pass5_resources_with_db(&spec, &relaxed_sustain, keys, &ws_evals, Some(&db))
-                .unwrap();
+        let p5_uncond = run_pass5_resources(&spec, &relaxed_sustain, keys, &ws_evals).unwrap();
         assert!(!p5_uncond.passed);
         assert!(
             p5_uncond
@@ -1580,8 +1703,7 @@ Withered Wand
             .outputs
             .insert("LifePerSecondCost".to_string(), OutputScalar::Number(0.0));
         ws_evals.insert(1u8, ci_eval);
-        let p5_ok =
-            run_pass5_resources_with_db(&spec, balanced, keys, &ws_evals, Some(&db)).unwrap();
+        let p5_ok = run_pass5_resources(&spec, balanced, keys, &ws_evals).unwrap();
         assert!(
             !p5_ok
                 .findings

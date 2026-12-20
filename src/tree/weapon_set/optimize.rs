@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::buildspec::BuildSpec;
 use crate::db::{IndexDb, default_db_path};
-use crate::guardrails::pass5_resources::{SustainResource, spec_has_claimed_resource_sustain};
+use crate::guardrails::pass5_resources::{SustainResource, claimed_flask_slots};
 use crate::guardrails::{active_weapon_sets_for_spec, primary_skill_group_for_ws};
 use crate::pob::PobSupervisor;
 use crate::tree::{EngineTreeGrants, validate_tree_inferred};
@@ -102,11 +102,9 @@ pub fn optimize_weapon_set_split(
 
     let combat_sets = identify_combat_weapon_sets(base_spec, &active_sets);
     let has_claimed_mana_sustain =
-        spec_has_claimed_resource_sustain(base_spec, profile, SustainResource::Mana, db_opt)
-            .unwrap_or(false);
+        !claimed_flask_slots(base_spec, profile, SustainResource::Mana).is_empty();
     let has_claimed_life_sustain =
-        spec_has_claimed_resource_sustain(base_spec, profile, SustainResource::Life, db_opt)
-            .unwrap_or(false);
+        !claimed_flask_slots(base_spec, profile, SustainResource::Life).is_empty();
     let starting_total_points = initial_legality.budget.total_points_used;
     let env = SplitEnv {
         graph,
