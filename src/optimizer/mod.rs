@@ -24,6 +24,7 @@ mod greedy_refine;
 mod greedy_report;
 mod greedy_search;
 pub(crate) mod greedy_support;
+mod headline;
 mod helpers;
 mod item_affixes;
 mod item_affixes_match;
@@ -41,6 +42,7 @@ mod solve;
 mod stages;
 mod supports_eval;
 mod supports_meta;
+mod tree_headline;
 mod types;
 
 pub use allocation_order::build_leveling_allocation_order;
@@ -66,6 +68,10 @@ pub use greedy::{
     measure_clear_primary_none_dps, score_candidate_bundles,
 };
 pub use greedy_report::{GreedyFillResult, GreedyStepRecord};
+pub use headline::{
+    HEADLINE_STAT_WEIGHTS, HEADLINE_SUPPORT_ROWS, SensitivityBaseline, SensitivityHeadlineReport,
+    SlotNote, SupportHeadlineRow, SupportsBaseline, SupportsHeadlineReport,
+};
 pub use helpers::write_buildspec_file;
 pub use pipeline::{optimize_spec_with_supervisor, run_optimize};
 pub use provenance::{
@@ -93,6 +99,10 @@ pub use supports::{
     CompatibleSupportsScan, SupportCandidate, SupportEvaluation, SupportRankMetric,
     SupportRankOptions, SupportRankReport, can_support_skill_types, compatible_supports_for_group,
     does_type_expression_match, is_conditional_support_text, rank_supports,
+};
+pub use tree_headline::{
+    AnointHeadline, AnointHeadlineRow, NodeKindCounts, ObjectiveHeadline, OptimizeHeadlineReport,
+    PickHeadline, SolveTreeHeadlineReport, WeaponSetSplitHeadline,
 };
 pub use types::{
     AscendancyMode, AscendancyStageOptions, AscendancyStageReport, BundleScoreEnv,

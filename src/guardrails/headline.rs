@@ -2,7 +2,7 @@ use serde::Serialize;
 
 use super::{AuditFinding, AuditReport, EvalMetricsSummary, FindingSeverity};
 use crate::pob::headline::ReportDetail;
-use crate::tree::TreeViolation;
+use crate::tree::{PointBudgetSummary, TreeViolation};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditHeadlineReport {
@@ -31,6 +31,17 @@ pub struct PointsHeadline {
     pub cap: u32,
     pub ascendancy_used: u32,
     pub ascendancy_cap: u32,
+}
+
+impl PointsHeadline {
+    pub fn from_budget(b: &PointBudgetSummary) -> Self {
+        Self {
+            used: b.total_points_used,
+            cap: b.total_points_cap,
+            ascendancy_used: b.ascendancy_points_used,
+            ascendancy_cap: b.ascendancy_points_cap,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,12 +86,7 @@ impl AuditReport {
             milestone: self.milestone.clone(),
             tree_legal: self.tree_legality.legal,
             tree_violations: self.tree_legality.violations.clone(),
-            points: PointsHeadline {
-                used: self.tree_legality.budget.total_points_used,
-                cap: self.tree_legality.budget.total_points_cap,
-                ascendancy_used: self.tree_legality.budget.ascendancy_points_used,
-                ascendancy_cap: self.tree_legality.budget.ascendancy_points_cap,
-            },
+            points: PointsHeadline::from_budget(&self.tree_legality.budget),
             passes: PassesHeadline {
                 coverage: self.pass1_coverage.as_ref().map(|p| p.passed),
                 config: self.pass2_config.as_ref().map(|p| p.passed),

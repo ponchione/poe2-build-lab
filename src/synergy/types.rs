@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{CoverageOverallStatus, CoverageStatusCounts};
+use crate::pob::headline::ReportDetail;
 
 use super::conflicts::UniqueEquipSlot;
 use super::extract::ActiveSkillEffectTypes;
@@ -151,6 +152,90 @@ pub struct SynergyReport {
     pub payoffs: Vec<SynergyEntity>,
     pub pairs: Vec<SynergyPair>,
     pub available_saved_mechanics: Vec<String>,
+}
+
+/// Compact projection of [`SynergyReport`] returned by MCP `synergy` by default.
+#[derive(Debug, Clone, Serialize)]
+pub struct SynergyHeadlineReport {
+    pub detail: ReportDetail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mechanic_query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_saved_query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    pub include_unverified: bool,
+    pub limit: usize,
+    pub total_pairs_found: usize,
+    pub total_returned: usize,
+    pub pairs: Vec<SynergyPairHeadline>,
+    pub filtered_unverified: usize,
+    pub available_saved_mechanics: Vec<String>,
+}
+
+/// Compact ranked synergy pair retaining entity refs and rationale.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SynergyPairHeadline {
+    pub rank: usize,
+    pub mechanic: String,
+    pub score: f64,
+    pub verified: bool,
+    pub enabler: SynergyEntityRef,
+    pub payoff: SynergyEntityRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_support_compatible: Option<bool>,
+    pub rationale: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_warning: Option<String>,
+}
+
+/// Minimal entity identifier for a headline synergy pair.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SynergyEntityRef {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+}
+
+impl SynergyReport {
+    pub fn headline(&self) -> SynergyHeadlineReport {
+        let pairs = self
+            .pairs
+            .iter()
+            .map(|p| SynergyPairHeadline {
+                rank: p.rank,
+                mechanic: p.mechanic.clone(),
+                score: p.score,
+                verified: p.verified,
+                enabler: SynergyEntityRef {
+                    kind: p.enabler.kind.clone(),
+                    id: p.enabler.id.clone(),
+                    name: p.enabler.name.clone(),
+                },
+                payoff: SynergyEntityRef {
+                    kind: p.payoff.kind.clone(),
+                    id: p.payoff.id.clone(),
+                    name: p.payoff.name.clone(),
+                },
+                direct_support_compatible: p.direct_support_compatible,
+                rationale: p.rationale.clone(),
+                coverage_warning: p.coverage_warning.clone(),
+            })
+            .collect();
+        SynergyHeadlineReport {
+            detail: ReportDetail::Headline,
+            mechanic_query: self.mechanic_query.clone(),
+            resolved_saved_query: self.resolved_saved_query.clone(),
+            milestone: self.milestone.clone(),
+            include_unverified: self.include_unverified,
+            limit: self.limit,
+            total_pairs_found: self.total_pairs_found,
+            total_returned: self.total_returned,
+            pairs,
+            filtered_unverified: self.filtered_unverified.total_filtered,
+            available_saved_mechanics: self.available_saved_mechanics.clone(),
+        }
+    }
 }
 
 pub(super) type CoverageMap =

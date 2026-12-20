@@ -42,6 +42,34 @@ pub enum ReportDetail {
     Full,
 }
 
+/// Serializes either the full report `F` or its projected headline `H` without a wrapper tag.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum Detailed<F, H> {
+    Full(F),
+    Headline(H),
+}
+
+impl ReportDetail {
+    /// Projects `full` to `Detailed::Headline` or keeps it as `Detailed::Full`.
+    pub fn apply<F, H>(self, full: F, headline: impl FnOnce(&F) -> H) -> Detailed<F, H> {
+        match self {
+            Self::Full => Detailed::Full(full),
+            Self::Headline => Detailed::Headline(headline(&full)),
+        }
+    }
+}
+
+/// Rounds `v` half away from zero to `places` decimal places and normalizes `-0.0` to `0.0`.
+pub fn round_to(v: f64, places: i32) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let scale = 10_f64.powi(places);
+    let r = (v * scale).round() / scale;
+    if r == 0.0 { 0.0 } else { r }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct HeadlineStats {
     pub full_dps: f64,

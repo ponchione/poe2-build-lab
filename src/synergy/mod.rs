@@ -31,8 +31,9 @@ use types::PassiveOverrideMap;
 
 pub use queries::{SavedMechanicQuery, resolve_saved_mechanic, saved_mechanic_queries};
 pub use types::{
-    ExcludedEntityRef, FilteredUnverifiedSummary, MechanicBreakdown, SynergyEntity, SynergyOptions,
-    SynergyPair, SynergyReport, SynergyRole,
+    ExcludedEntityRef, FilteredUnverifiedSummary, MechanicBreakdown, SynergyEntity,
+    SynergyEntityRef, SynergyHeadlineReport, SynergyOptions, SynergyPair, SynergyPairHeadline,
+    SynergyReport, SynergyRole,
 };
 
 /// Runs saved or free-form SQLite/FTS5 synergy queries over `data/poe2.db` (§6.11).

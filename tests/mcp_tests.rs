@@ -449,13 +449,28 @@ fn mcp_non_pob_tools_match_cli_json() {
 
     let mcp_query = client.call_tool_json(
         "query",
-        json!({ "text": "Fireball", "kind": "gem", "limit": 5 }),
+        json!({ "text": "Fireball", "kind": "gem", "limit": 5, "detail": "full" }),
     );
     let cli_query = run_cli_json(
         &["query", "Fireball", "--kind", "gem", "--limit", "5"],
         false,
     );
     assert_eq!(mcp_query, cli_query, "MCP `query` must match CLI `--json`");
+
+    let mcp_query_headline = client.call_tool_json(
+        "query",
+        json!({ "text": "Fireball", "kind": "gem", "limit": 5 }),
+    );
+    let cli_query_headline = run_cli_json(
+        &[
+            "query", "Fireball", "--kind", "gem", "--limit", "5", "--detail", "headline",
+        ],
+        false,
+    );
+    assert_eq!(
+        mcp_query_headline, cli_query_headline,
+        "MCP `query` headline must match CLI `--json --detail headline`"
+    );
 
     let mcp_node_str =
         client.call_tool_json("node", json!({ "id_or_name": "50042", "class": "Duelist" }));
@@ -491,9 +506,31 @@ fn mcp_non_pob_tools_match_cli_json() {
     assert_eq!(mcp_tree["legal"], true);
     assert_eq!(mcp_tree["budget"]["strict_ws_pool"], false);
 
-    let mcp_syn = client.call_tool_json("synergy", json!({ "mechanic": "bleed", "limit": 5 }));
+    let mcp_syn = client.call_tool_json(
+        "synergy",
+        json!({ "mechanic": "bleed", "limit": 5, "detail": "full" }),
+    );
     let cli_syn = run_cli_json(&["synergy", "--mechanic", "bleed", "--limit", "5"], false);
     assert_eq!(mcp_syn, cli_syn, "MCP `synergy` must match CLI `--json`");
+
+    let mcp_syn_headline =
+        client.call_tool_json("synergy", json!({ "mechanic": "bleed", "limit": 5 }));
+    let cli_syn_headline = run_cli_json(
+        &[
+            "synergy",
+            "--mechanic",
+            "bleed",
+            "--limit",
+            "5",
+            "--detail",
+            "headline",
+        ],
+        false,
+    );
+    assert_eq!(
+        mcp_syn_headline, cli_syn_headline,
+        "MCP `synergy` headline must match CLI `--json --detail headline`"
+    );
 
     let mcp_radar_off = client.call_tool_json(
         "radar",
@@ -795,7 +832,7 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
 
     let mut mcp_sens = client.call_tool_json(
         "sensitivity",
-        json!({ "spec": shadow_fixture, "sort": "offence" }),
+        json!({ "spec": shadow_fixture, "sort": "offence", "detail": "full" }),
     );
     let mut cli_sens = run_cli_json(
         &["sensitivity", &shadow_fixture, "--sort", "offence"],
@@ -806,6 +843,26 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     assert_eq!(
         mcp_sens, cli_sens,
         "MCP `sensitivity` must match CLI `--json`"
+    );
+
+    let mcp_sens_headline = client.call_tool_json(
+        "sensitivity",
+        json!({ "spec": shadow_fixture, "sort": "offence" }),
+    );
+    let cli_sens_headline = run_cli_json(
+        &[
+            "sensitivity",
+            &shadow_fixture,
+            "--sort",
+            "offence",
+            "--detail",
+            "headline",
+        ],
+        false,
+    );
+    assert_eq!(
+        mcp_sens_headline, cli_sens_headline,
+        "MCP `sensitivity` headline must match CLI `--json --detail headline`"
     );
 
     let candidate_supports = [
@@ -819,6 +876,7 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
             "spec": shadow_fixture,
             "group": 1,
             "candidate_supports": candidate_supports,
+            "detail": "full",
         }),
     );
     let mut cli_sup = run_cli_json(
@@ -839,6 +897,36 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     strip_ephemeral_fields(&mut mcp_sup, &["duration_ms"]);
     strip_ephemeral_fields(&mut cli_sup, &["duration_ms"]);
     assert_eq!(mcp_sup, cli_sup, "MCP `supports` must match CLI `--json`");
+
+    let mcp_sup_headline = client.call_tool_json(
+        "supports",
+        json!({
+            "spec": shadow_fixture,
+            "group": 1,
+            "candidate_supports": candidate_supports,
+        }),
+    );
+    let cli_sup_headline = run_cli_json(
+        &[
+            "supports",
+            &shadow_fixture,
+            "--group",
+            "1",
+            "--support",
+            candidate_supports[0],
+            "--support",
+            candidate_supports[1],
+            "--support",
+            candidate_supports[2],
+            "--detail",
+            "headline",
+        ],
+        false,
+    );
+    assert_eq!(
+        mcp_sup_headline, cli_sup_headline,
+        "MCP `supports` headline must match CLI `--json --detail headline`"
+    );
 
     let mut mcp_what_if = client.call_tool_json(
         "what_if",
@@ -954,6 +1042,7 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
             "backbone_only": true,
             "allow_unverified": true,
             "seed": 7,
+            "detail": "full",
         }),
     );
     let mut cli_solve = run_cli_json(
@@ -978,6 +1067,35 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
         "MCP `solve_tree` must match CLI `--json`"
     );
 
+    let mut mcp_solve_headline = client.call_tool_json(
+        "solve_tree",
+        json!({
+            "spec": shadow_fixture,
+            "backbone_only": true,
+            "allow_unverified": true,
+            "seed": 7,
+        }),
+    );
+    let mut cli_solve_headline = run_cli_json(
+        &[
+            "solve-tree",
+            &shadow_fixture,
+            "--backbone-only",
+            "--allow-unverified",
+            "--seed",
+            "7",
+            "--detail",
+            "headline",
+        ],
+        true,
+    );
+    strip_ephemeral_fields(&mut mcp_solve_headline, &["duration_ms"]);
+    strip_ephemeral_fields(&mut cli_solve_headline, &["duration_ms"]);
+    assert_eq!(
+        mcp_solve_headline, cli_solve_headline,
+        "MCP `solve_tree` headline must match CLI `--json --detail headline`"
+    );
+
     let mcp_solve_zero = client.call_tool_json(
         "solve_tree",
         json!({
@@ -987,6 +1105,7 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
             "max_main_points": 14,
             "allow_unverified": true,
             "seed": 7,
+            "detail": "full",
         }),
     );
     assert_eq!(mcp_solve_zero["solved"], true);
@@ -1005,6 +1124,7 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
             "anoint_top": 0,
             "skip_anoint": true,
             "allow_unverified": true,
+            "detail": "full",
         }),
     );
     let mut cli_opt = run_cli_json(
@@ -1037,6 +1157,53 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     strip_nested_field(&mut mcp_opt, &["provenance", "run", "created_at"]);
     strip_nested_field(&mut cli_opt, &["provenance", "run", "created_at"]);
     assert_eq!(mcp_opt, cli_opt, "MCP `optimize` must match CLI `--json`");
+
+    let mut mcp_opt_headline = client.call_tool_json(
+        "optimize",
+        json!({
+            "spec": shadow_fixture,
+            "seed": 7,
+            "max_bundle_cost": 0,
+            "max_candidates": 0,
+            "max_main_points": 14,
+            "ws_max_rounds": 0,
+            "ws_max_branch_size": 0,
+            "anoint_top": 0,
+            "skip_anoint": true,
+            "allow_unverified": true,
+        }),
+    );
+    let mut cli_opt_headline = run_cli_json(
+        &[
+            "optimize",
+            &shadow_fixture,
+            "--seed",
+            "7",
+            "--max-bundle-cost",
+            "0",
+            "--max-candidates",
+            "0",
+            "--max-main-points",
+            "14",
+            "--ws-max-rounds",
+            "0",
+            "--ws-max-branch-size",
+            "0",
+            "--anoint-top",
+            "0",
+            "--skip-anoint",
+            "--allow-unverified",
+            "--detail",
+            "headline",
+        ],
+        true,
+    );
+    strip_ephemeral_fields(&mut mcp_opt_headline, &["duration_ms"]);
+    strip_ephemeral_fields(&mut cli_opt_headline, &["duration_ms"]);
+    assert_eq!(
+        mcp_opt_headline, cli_opt_headline,
+        "MCP `optimize` headline must match CLI `--json --detail headline`"
+    );
 
     let mut mcp_eval_final = client.call_tool_json(
         "eval",
@@ -1555,6 +1722,272 @@ fn mcp_eval_and_audit_default_to_headline() {
     assert_eq!(ah["findings"], JsonValue::Array(expected_findings));
     assert_eq!(ah["info_findings"], expected_info_count);
     assert_eq!(ah["headline_metrics"], af["headline_metrics"]);
+
+    let status = client.close_and_wait();
+    assert!(status.success());
+}
+
+#[test]
+fn mcp_ranking_tree_and_catalogue_tools_default_to_headline() {
+    ensure_default_index_db();
+    let mut client = StdioMcpClient::spawn();
+    client.initialize("2025-06-18");
+
+    let size = |v: &JsonValue| serde_json::to_vec(v).expect("serialize").len();
+    let round = |v: f64, places: i32| {
+        let factor = 10_f64.powi(places);
+        let r = (v * factor).round() / factor;
+        if r == 0.0 { 0.0 } else { r }
+    };
+    let shadow = fixture_str("regress/shadow_infiltrator_endgame.toml");
+
+    let sup_args = json!({ "spec": shadow, "group": 1 });
+    let sup_h = client.call_tool_json("supports", sup_args.clone());
+    assert_eq!(sup_h["detail"], "headline");
+    assert!(sup_h.get("upstream").is_none());
+    let sup_size = size(&sup_h);
+    assert!(
+        sup_size < 4096,
+        "expected supports headline compact size < 4096 B, got {sup_size}"
+    );
+    let mut sup_full_args = sup_args;
+    sup_full_args["detail"] = json!("full");
+    let sup_f = client.call_tool_json("supports", sup_full_args);
+    let sup_h_rows = sup_h["rankings"].as_array().expect("headline rankings");
+    let sup_f_rows = sup_f["rankings"].as_array().expect("full rankings");
+    assert_eq!(sup_h_rows.len(), 10);
+    assert_eq!(sup_h["more_rankings"], json!(sup_f_rows.len() - 10));
+    let mut saw_unsupported = false;
+    let mut saw_conditional = false;
+    for (hr, fr) in sup_h_rows.iter().zip(sup_f_rows.iter().take(10)) {
+        assert_eq!(hr["gem_id"], fr["gem_id"]);
+        let expected_pct = fr["combined_dps"]["pct"].as_f64().map(|v| round(v, 2));
+        assert_eq!(hr["dps_pct"].as_f64(), expected_pct);
+        if fr["coverage_status"] == "full" {
+            assert!(hr.get("coverage").is_none());
+            assert!(hr.get("unsupported_lines").is_none());
+        } else {
+            assert_eq!(hr["coverage"], fr["coverage_status"]);
+            let expected_lines = fr.get("unsupported_lines");
+            assert_eq!(hr.get("unsupported_lines"), expected_lines);
+            if expected_lines
+                .and_then(JsonValue::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                saw_unsupported = true;
+            }
+        }
+        let f_cond = fr["conditional_padding"].as_bool().unwrap_or(false);
+        let h_cond = hr
+            .get("conditional")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        assert_eq!(h_cond, f_cond);
+        if h_cond {
+            saw_conditional = true;
+        }
+    }
+    assert!(
+        saw_unsupported,
+        "expected at least one row with unsupported_lines"
+    );
+    assert!(
+        saw_conditional,
+        "expected at least one row with conditional"
+    );
+
+    let sens_args = json!({ "spec": shadow });
+    let sens_h = client.call_tool_json("sensitivity", sens_args.clone());
+    assert!(sens_h.get("probes").is_none());
+    assert!(sens_h.get("slots").is_none());
+    let sens_size = size(&sens_h);
+    assert!(
+        sens_size < 4096,
+        "expected sensitivity headline compact size < 4096 B, got {sens_size}"
+    );
+    let mut sens_full_args = sens_args;
+    sens_full_args["detail"] = json!("full");
+    let sens_f = client.call_tool_json("sensitivity", sens_full_args);
+    assert_eq!(sens_h["next_upgrades"], sens_f["next_upgrades"]);
+    let exp_off: Vec<JsonValue> = sens_f["top_offence_weights"]
+        .as_array()
+        .expect("top_offence_weights")
+        .iter()
+        .take(5)
+        .cloned()
+        .collect();
+    let exp_def: Vec<JsonValue> = sens_f["top_defence_weights"]
+        .as_array()
+        .expect("top_defence_weights")
+        .iter()
+        .take(5)
+        .cloned()
+        .collect();
+    assert_eq!(sens_h["top_offence"], JsonValue::Array(exp_off));
+    assert_eq!(sens_h["top_defence"], JsonValue::Array(exp_def));
+    assert_eq!(
+        sens_h["baseline"]["total_ehp"],
+        json!(round(
+            sens_f["baseline_total_ehp"]
+                .as_f64()
+                .expect("baseline_total_ehp"),
+            1
+        ))
+    );
+
+    let out_dir = tempdir().expect("optimize out tempdir");
+    let plan_path = out_dir.path().join("plan.toml");
+    let opt_args = json!({
+        "spec": shadow,
+        "seed": 7,
+        "max_bundle_cost": 0,
+        "max_candidates": 0,
+        "max_main_points": 14,
+        "ws_max_rounds": 0,
+        "ws_max_branch_size": 0,
+        "anoint_top": 0,
+        "skip_anoint": true,
+        "allow_unverified": true,
+        "out": plan_path.display().to_string(),
+    });
+    let opt_h = client.call_tool_json("optimize", opt_args.clone());
+    let opt_size = size(&opt_h);
+    assert!(
+        opt_size < 10240,
+        "expected optimize headline compact size < 10240 B, got {opt_size}"
+    );
+    assert!(opt_h.get("spec").is_none());
+    assert!(opt_h.get("greedy_fill").is_none());
+    let mut opt_full_args = opt_args;
+    opt_full_args["detail"] = json!("full");
+    let opt_f = client.call_tool_json("optimize", opt_full_args);
+    assert_eq!(opt_h["passed"], opt_f["passed"]);
+    assert_eq!(
+        opt_h["points"]["used"],
+        opt_f["tree_legality"]["budget"]["total_points_used"]
+    );
+    let f_findings = opt_f["final_audit"]["findings"]
+        .as_array()
+        .expect("final_audit findings");
+    let exp_findings: Vec<JsonValue> = f_findings
+        .iter()
+        .filter(|e| e["severity"] != "info")
+        .cloned()
+        .collect();
+    assert!(!exp_findings.is_empty(), "expected non-info findings");
+    assert_eq!(opt_h["audit"]["findings"], JsonValue::Array(exp_findings));
+    for (hk, fk) in [
+        ("coverage", "pass1_coverage"),
+        ("config", "pass2_config"),
+        ("starter_gear", "pass3_starter_gear"),
+        ("survivability", "pass4_survivability"),
+        ("resources", "pass5_resources"),
+        ("playability", "pass6_playability"),
+    ] {
+        let expected = opt_f["final_audit"]
+            .get(fk)
+            .filter(|v| !v.is_null())
+            .map(|v| v["passed"].clone())
+            .unwrap_or(JsonValue::Null);
+        assert_eq!(opt_h["audit"]["passes"][hk], expected, "pass {hk}");
+    }
+    let prov_nodes = opt_f["provenance"]["nodes"]
+        .as_object()
+        .expect("provenance nodes");
+    let expected_pick_ids: BTreeSet<u64> = prov_nodes
+        .iter()
+        .filter(|(_, v)| v["kind"] == "greedy" || v["kind"] == "ws_split")
+        .map(|(k, _)| k.parse::<u64>().expect("node id key"))
+        .collect();
+    let picks = opt_h["picks"].as_array().expect("picks array");
+    let actual_pick_ids: BTreeSet<u64> = picks
+        .iter()
+        .map(|p| {
+            assert!(
+                p["why"].as_str().is_some_and(|w| !w.trim().is_empty()),
+                "pick missing why: {p}"
+            );
+            p["id"].as_u64().expect("pick id")
+        })
+        .collect();
+    assert_eq!(actual_pick_ids, expected_pick_ids);
+    let kind_sum: u64 = opt_h["node_kinds"]
+        .as_object()
+        .expect("node_kinds object")
+        .values()
+        .map(|v| v.as_u64().expect("node kind count"))
+        .sum();
+    assert_eq!(kind_sum as usize, prov_nodes.len());
+    assert!(
+        opt_h["provenance_file"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("plan.provenance.json"))
+    );
+
+    let query_args = json!({ "text": "Fireball" });
+    let query_h = client.call_tool_json("query", query_args.clone());
+    let query_size = size(&query_h);
+    assert!(
+        query_size < 4096,
+        "expected query headline compact size < 4096 B, got {query_size}"
+    );
+    let mut query_full_args = query_args;
+    query_full_args["detail"] = json!("full");
+    let query_f = client.call_tool_json("query", query_full_args);
+    let q_h_hits = query_h["hits"].as_array().expect("query headline hits");
+    let q_f_hits = query_f["hits"].as_array().expect("query full hits");
+    let q_h_ids: Vec<&JsonValue> = q_h_hits.iter().map(|h| &h["id"]).collect();
+    let q_f_ids: Vec<&JsonValue> = q_f_hits.iter().map(|h| &h["id"]).collect();
+    assert_eq!(q_h_ids, q_f_ids);
+    assert!(q_h_hits.iter().all(|h| h.get("metadata").is_none()));
+    let (richest_idx, richest_f) = q_f_hits
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, h)| h["stats"].as_array().map_or(0, Vec::len))
+        .expect("at least one query hit");
+    let richest_h = &q_h_hits[richest_idx];
+    let richest_stats = richest_f["stats"].as_array().expect("full stats");
+    let exp_stats: Vec<JsonValue> = richest_stats.iter().take(6).cloned().collect();
+    assert_eq!(richest_h["stats"], JsonValue::Array(exp_stats));
+    assert_eq!(
+        richest_h["more_stats"],
+        json!(richest_stats.len().saturating_sub(6))
+    );
+    let exp_uncovered: Vec<JsonValue> = richest_f["coverage_lines"]
+        .as_array()
+        .expect("full coverage_lines")
+        .iter()
+        .filter(|cl| cl["status"] != "full")
+        .take(4)
+        .map(|cl| cl["line"].clone())
+        .collect();
+    assert_eq!(richest_h["uncovered"], JsonValue::Array(exp_uncovered));
+
+    let syn_args = json!({ "mechanic": "bleed", "limit": 5 });
+    let syn_h = client.call_tool_json("synergy", syn_args.clone());
+    let syn_size = size(&syn_h);
+    assert!(
+        syn_size < 4096,
+        "expected synergy headline compact size < 4096 B, got {syn_size}"
+    );
+    assert!(syn_h.get("enablers").is_none());
+    assert!(syn_h.get("payoffs").is_none());
+    let mut syn_full_args = syn_args;
+    syn_full_args["detail"] = json!("full");
+    let syn_f = client.call_tool_json("synergy", syn_full_args);
+    let syn_h_pairs = syn_h["pairs"].as_array().expect("synergy headline pairs");
+    let syn_f_pairs = syn_f["pairs"].as_array().expect("synergy full pairs");
+    assert_eq!(syn_h_pairs.len(), syn_f_pairs.len());
+    for (hp, fp) in syn_h_pairs.iter().zip(syn_f_pairs.iter()) {
+        assert_eq!(hp["rank"], fp["rank"]);
+        assert_eq!(hp["enabler"]["id"], fp["enabler"]["id"]);
+        assert_eq!(hp["payoff"]["id"], fp["payoff"]["id"]);
+        assert_eq!(hp["rationale"], fp["rationale"]);
+    }
+    assert_eq!(
+        syn_h["filtered_unverified"],
+        syn_f["filtered_unverified"]["total_filtered"]
+    );
 
     let status = client.close_and_wait();
     assert!(status.success());

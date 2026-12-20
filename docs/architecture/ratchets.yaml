@@ -8,7 +8,7 @@ file_lines:
   src/buildspec/xml.rs: 1354
   src/character/snapshot.rs: 767
   src/character/store.rs: 762
-  src/cli/optimize.rs: 802
+  src/cli/optimize.rs: 548
   src/copilot/death_log.rs: 1103
   src/copilot/item_eval.rs: 1264
   src/db/query.rs: 1302
@@ -18,7 +18,7 @@ file_lines:
   src/guardrails/pass3_starter_gear.rs: 877
   src/guardrails/pass4_survivability.rs: 555
   src/guardrails/pass5_resources.rs: 557
-  src/mcp/tools.rs: 1379
+  src/mcp/tools.rs: 1294
   src/optimizer/attrs.rs: 895
   src/optimizer/greedy.rs: 1535
   src/optimizer/supports.rs: 797

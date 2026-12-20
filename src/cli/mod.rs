@@ -7,6 +7,7 @@ mod ingest;
 mod mcp;
 mod optimize;
 mod query;
+mod ranking;
 mod regress;
 mod snapshot;
 mod synergy;
@@ -123,9 +124,9 @@ pub enum Commands {
     /// Run the full M5 optimization pipeline (Ascendancy -> Steiner -> Greedy -> Attributes -> Attribute-only prune -> WS split -> Anoint -> Tier C full audit) (§6.10)
     Optimize(optimize::OptimizeArgs),
     /// Rank all PoB2-compatible support gems for a socket group via Tier B mutations with DPS/Spirit/Mana/attribute deltas (§6.10)
-    Supports(optimize::SupportsArgs),
+    Supports(ranking::SupportsArgs),
     /// Run fixed-probe Tier A affix sensitivity analysis to produce ranked gear stat weights (§6.10)
-    Sensitivity(optimize::SensitivityArgs),
+    Sensitivity(ranking::SensitivityArgs),
     /// Run saved SQLite/FTS5 synergy queries pairing enablers and payoffs (defaults strictly to full PoB2 coverage) (§6.11)
     Synergy(synergy::SynergyArgs),
     /// Check Softcore Trade build popularity & exchange pricing via optional poe.ninja client with clean offline fallback (§6.11, Q11)
@@ -164,8 +165,8 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Commands::DeathLog(args) => copilot::run_death_log(&paths, args, cli.json),
         Commands::SolveTree(args) => optimize::run_solve_tree_cli(&paths, args, cli.json),
         Commands::Optimize(args) => optimize::run_optimize_cli(&paths, args, cli.json),
-        Commands::Supports(args) => optimize::run_supports_cli(&paths, args, cli.json),
-        Commands::Sensitivity(args) => optimize::run_sensitivity_cli(&paths, args, cli.json),
+        Commands::Supports(args) => ranking::run_supports_cli(&paths, args, cli.json),
+        Commands::Sensitivity(args) => ranking::run_sensitivity_cli(&paths, args, cli.json),
         Commands::Synergy(args) => synergy::run_synergy(&paths, args, cli.json),
         Commands::Radar(args) => synergy::run_radar_cli(&paths, args, cli.json),
         Commands::Char(args) => character::run(&paths, args, cli.json),

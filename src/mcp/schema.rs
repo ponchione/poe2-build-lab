@@ -132,7 +132,7 @@ pub(super) fn p_detail() -> Prop {
         "detail",
         &["headline", "full"],
         Some("headline"),
-        "headline: about 1 KB of key numbers (default). full: the complete report.",
+        "headline (default): the key numbers and top entries only. full: the complete report.",
     )
 }
 
@@ -197,6 +197,7 @@ pub(super) fn common_solver_props(extra: impl IntoIterator<Item = Prop>) -> Vec<
             "Optional benchmark rare jewel base.",
         ),
         p_sws(),
+        p_detail(),
         p_to(),
         p_bool(
             "allow_unverified",

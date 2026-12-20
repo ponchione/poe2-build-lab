@@ -2,6 +2,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::db::{CoverageRow, CoverageStatusCounts};
+use crate::pob::headline::ReportDetail;
+
+/// Maximum stat lines retained per hit in [`QueryHeadlineReport`].
+pub const HEADLINE_STAT_LINES: usize = 6;
+/// Maximum non-full coverage lines retained per hit in [`QueryHeadlineReport`].
+pub const HEADLINE_UNCOVERED_LINES: usize = 4;
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
 
 /// Aggregate PoB2 model-coverage classification for an entity or variant.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,6 +133,92 @@ pub struct QueryHit {
     pub coverage_counts: CoverageStatusCounts,
     pub coverage_lines: Vec<CoverageLine>,
     pub metadata: JsonValue,
+}
+
+/// Compact projection of [`QueryResponse`] returned by MCP `query` by default.
+#[derive(Debug, Clone, Serialize)]
+pub struct QueryHeadlineReport {
+    pub detail: ReportDetail,
+    pub query: String,
+    pub kind: Option<String>,
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    pub limit: usize,
+    pub total_returned: usize,
+    pub hits: Vec<QueryHeadlineHit>,
+}
+
+/// Compact projection of a single [`QueryHit`] capping stat and uncovered lines.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QueryHeadlineHit {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub coverage: CoverageOverallStatus,
+    pub stats: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub more_stats: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uncovered: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub more_uncovered: usize,
+}
+
+impl QueryResponse {
+    pub fn headline(&self) -> QueryHeadlineReport {
+        let hits = self
+            .hits
+            .iter()
+            .map(|hit| {
+                let stats: Vec<String> = hit
+                    .stats
+                    .iter()
+                    .take(HEADLINE_STAT_LINES)
+                    .cloned()
+                    .collect();
+                let more_stats = hit.stats.len().saturating_sub(HEADLINE_STAT_LINES);
+                let non_full: Vec<&str> = hit
+                    .coverage_lines
+                    .iter()
+                    .filter(|cl| cl.status != "full")
+                    .map(|cl| cl.line.as_str())
+                    .collect();
+                let uncovered: Vec<String> = non_full
+                    .iter()
+                    .take(HEADLINE_UNCOVERED_LINES)
+                    .map(|line| (*line).to_string())
+                    .collect();
+                let more_uncovered = non_full.len().saturating_sub(HEADLINE_UNCOVERED_LINES);
+                QueryHeadlineHit {
+                    kind: hit.kind.clone(),
+                    id: hit.id.clone(),
+                    name: hit.name.clone(),
+                    scope: hit.scope.clone(),
+                    tags: hit.tags.clone(),
+                    coverage: hit.coverage_status,
+                    stats,
+                    more_stats,
+                    uncovered,
+                    more_uncovered,
+                }
+            })
+            .collect();
+        QueryHeadlineReport {
+            detail: ReportDetail::Headline,
+            query: self.query.clone(),
+            kind: self.kind.clone(),
+            scope: self.scope.clone(),
+            milestone: self.milestone.clone(),
+            limit: self.limit,
+            total_returned: self.total_returned,
+            hits,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

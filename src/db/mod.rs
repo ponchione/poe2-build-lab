@@ -24,6 +24,9 @@ pub use query::{
     QueryOptions, QueryResponse, ResolvedClassScope, UnlockConstraintInfo, UnlockRequirementNode,
     build_fts5_match_expr, normalize_entity_kind, summarize_coverage,
 };
+pub use query_types::{
+    HEADLINE_STAT_LINES, HEADLINE_UNCOVERED_LINES, QueryHeadlineHit, QueryHeadlineReport,
+};
 pub use schema::*;
 pub use skill_types::*;
 

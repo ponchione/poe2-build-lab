@@ -33,7 +33,7 @@ use crate::db::{ExportIndex, IndexDb};
 use crate::pob::{EvalOutput, EvalRequestOptions, HelloFrame, PobSupervisor};
 use crate::tree::{PassiveGraph, TreeValidationReport, validate_tree_inferred};
 
-pub use headline::AuditHeadlineReport;
+pub use headline::{AuditHeadlineReport, PointsHeadline};
 pub use milestone_staging::{
     CANONICAL_MILESTONES, MilestoneStageContext, MilestoneVariantSource, StagedMilestoneSpec,
     canonical_milestone_index, canonical_milestone_rank, derive_milestone_tree_only,

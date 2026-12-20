@@ -6,6 +6,7 @@ use clap::Args;
 
 use super::{emit, resolve_act_filter};
 use crate::config::WorkspacePaths;
+use crate::pob::headline::ReportDetail;
 use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, RadarReport, run_radar};
 use crate::synergy::{SynergyOptions, SynergyReport, query_synergies_with_act_filter};
 
@@ -31,6 +32,10 @@ pub struct SynergyArgs {
     /// Override SQLite index database path (defaults to data/poe2.db)
     #[arg(long)]
     pub db: Option<PathBuf>,
+
+    /// JSON detail level for --json: full report (default) or the MCP headline
+    #[arg(long, value_enum, default_value_t = ReportDetail::Full)]
+    pub detail: ReportDetail,
 }
 
 #[derive(Debug, Args)]
@@ -88,7 +93,11 @@ pub fn run_synergy(
         },
         act_filter.as_ref(),
     )?;
-    emit(&report, json_output, print_synergy_pretty)?;
+    if json_output && args.detail == ReportDetail::Headline {
+        emit(&report.headline(), true, |_| {})?;
+    } else {
+        emit(&report, json_output, print_synergy_pretty)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 

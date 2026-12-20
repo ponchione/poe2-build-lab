@@ -18,24 +18,28 @@ use crate::copilot::{
     evaluate_item_with_session, flag_level_requirement, normalize_raw_item_text,
     read_item_from_clipboard, read_item_from_file,
 };
-use crate::db::QueryOptions;
+use crate::db::{QueryOptions, QueryResponse};
 use crate::doctor::run_doctor;
 use crate::export::{ExportOptions, StagingMode, run_export_with_resources};
 use crate::optimizer::{
-    AnointMetric, AnointOptions, AscendancyMode, OptimizeOptions, SensitivityOptions,
-    SensitivitySortBy, ServiceInput, SolveTreeOptions, SupportRankMetric, SupportRankOptions,
-    node_report, optimize_spec_with_supervisor, sensitivity_with_supervisor,
-    solve_tree_with_supervisor, supports_with_supervisor,
+    AnointMetric, AnointOptions, AscendancyMode, OptimizeHeadlineReport, OptimizeOptions,
+    OptimizeReport, SensitivityServiceReport, SolveTreeHeadlineReport, SolveTreeOptions,
+    SolveTreeReport, SupportsServiceReport, node_report, optimize_spec_with_supervisor,
+    solve_tree_with_supervisor,
 };
+use crate::pob::headline::{Detailed, ReportDetail};
 use crate::synergy::radar::{DEFAULT_LEAGUE, RadarOptions, run_radar};
-use crate::synergy::{SynergyOptions, query_synergies};
+use crate::synergy::{SynergyOptions, SynergyReport, query_synergies};
 use crate::tree::{WeaponSetSplitOptions, check_tree};
 
 use super::context::ToolExecutionContext;
 use super::protocol::{CallToolResult, ToolDefinition};
+use super::ranking::{
+    SensitivityToolArgs, SupportsToolArgs, execute_sensitivity, execute_supports,
+};
 use super::schema::{
-    common_solver_props, p_bool, p_build, p_char, p_db, p_enum, p_int, p_ms, p_prof, p_str, p_str1,
-    p_strs, p_sws, p_to, p_ws, tool_def,
+    common_solver_props, p_bool, p_build, p_char, p_db, p_detail, p_enum, p_int, p_ms, p_prof,
+    p_str, p_str1, p_strs, p_sws, p_to, p_ws, tool_def,
 };
 use super::validation::{
     DispatchRes, exec_json, invalid_arg, parse_tool_args, resolve_mcp_target, validate_enum_opt,
@@ -85,10 +89,10 @@ const fn def_u64<const N: u64>() -> u64 {
 const fn def_u32<const N: u32>() -> u32 {
     N
 }
-const fn def_usize<const N: usize>() -> usize {
+pub(super) const fn def_usize<const N: usize>() -> usize {
     N
 }
-fn def_true() -> bool {
+pub(super) fn def_true() -> bool {
     true
 }
 fn def_league() -> String {
@@ -136,6 +140,7 @@ macro_rules! define_solver_args {
             strict_ws_pool: bool,
             allow_unverified: bool,
             out: Option<PathBuf>,
+            detail: ReportDetail,
             request_timeout_secs: Option<u64>,
             $( $(#[$meta])* $field: $ty, )*
         }
@@ -161,6 +166,8 @@ struct QueryToolArgs {
     limit: usize,
     #[serde(default)]
     db: Option<PathBuf>,
+    #[serde(default)]
+    detail: ReportDetail,
 }
 
 #[derive(Debug, Deserialize)]
@@ -270,51 +277,13 @@ define_solver_args!(OptimizeToolArgs {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct SupportsToolArgs {
-    spec: Option<String>,
-    #[serde(rename = "char")]
-    char_slug: Option<String>,
-    #[serde(default = "def_usize::<1>")]
-    group: usize,
-    replace_gem: Option<usize>,
-    stat_set: Option<u32>,
-    milestone: Option<String>,
-    weapon_set: Option<u8>,
-    metric: SupportRankMetric,
-    #[serde(default = "def_usize::<25>")]
-    top: usize,
-    candidate_supports: Vec<String>,
-    include_same_family: bool,
-    exclude_conditional: bool,
-    exclude_unverified: bool,
-    level: Option<u32>,
-    quality: u32,
-    request_timeout_secs: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct SensitivityToolArgs {
-    spec: Option<String>,
-    #[serde(rename = "char")]
-    char_slug: Option<String>,
-    milestone: Option<String>,
-    weapon_set: Option<u8>,
-    group: Option<usize>,
-    sort: SensitivitySortBy,
-    #[serde(default = "def_true")]
-    use_full_dps: bool,
-    request_timeout_secs: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 struct SynergyToolArgs {
     mechanic: Option<String>,
     include_unverified: bool,
     #[serde(default = "def_usize::<20>")]
     limit: usize,
     db: Option<PathBuf>,
+    detail: ReportDetail,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -386,7 +355,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def(
             "query",
-            "Search the local PoE 2 v1.0 SQLite + FTS5 mechanics index with PoB2 parse-coverage metadata.",
+            "Search the local PoE 2 v1.0 SQLite + FTS5 mechanics index with PoB2 parse-coverage metadata. Returns a headline by default: kind, id, name, tags, coverage, the first 6 stat lines and up to 4 lines PoB2 does not fully parse. Pass detail=full for metadata and every coverage line.",
             [
                 p_str1(
                     "text",
@@ -396,6 +365,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                 p_str("scope", "Optional entity scope filter."),
                 p_int("limit", 1, Some(20), "Max ranked hits to return."),
                 p_db(),
+                p_detail(),
             ],
             &["text"],
         ),
@@ -531,7 +501,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def(
             "solve_tree",
-            "Solve a legal PoE 2 v1.0 passive tree using the persistent PoB2 worker. With out, also writes <out>.provenance.json recording why each passive was picked.",
+            "Solve a legal PoE 2 v1.0 passive tree using the persistent PoB2 worker. Returns a headline by default: points, objective, and each greedy pick with why it was taken. Pass detail=full for every stage report and the solved spec. With out, also writes <out>.provenance.json recording why each passive was picked.",
             common_solver_props([
                 p_bool(
                     "backbone_only",
@@ -549,7 +519,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def(
             "optimize",
-            "Run the full M5 optimization pipeline (Stages 1-6 + Tier C 6-pass audit). With out, also writes <out>.provenance.json recording why each passive was picked.",
+            "Run the full M5 optimization pipeline (Stages 1-6 + Tier C 6-pass audit). Returns a headline by default: pass/fail, points, objective, the final audit's pass flags and findings, each greedy pick with why it was taken, and the top anoints. Pass detail=full for every stage report and the optimized spec. With out, also writes <out>.provenance.json recording why each passive was picked.",
             common_solver_props([
                 p_bool(
                     "skip_weapon_set_split",
@@ -596,7 +566,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_def(
             "supports",
-            "Rank PoB2-compatible support gems for a socket group via Tier B mutations.",
+            "Rank PoB2-compatible support gems for a socket group via Tier B mutations. Returns a headline by default: baseline DPS, then the first 10 rankings with DPS %, Spirit and mana-per-second cost, attribute requirement changes, failed budgets, and conditional or unparsed lines. Pass detail=full for every field of all `top` rankings.",
             [
                 p_build("spec"),
                 p_char(),
@@ -640,13 +610,14 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                 ),
                 p_int("level", 0, None, "Optional support gem level override."),
                 p_int("quality", 0, Some(0), "Support gem quality."),
+                p_detail(),
                 p_to(),
             ],
             &[],
         ),
         tool_def(
             "sensitivity",
-            "Run fixed-probe Tier A affix sensitivity analysis for ranked gear stat weights.",
+            "Rank gear stat weights and per-slot affix upgrades with Tier A PoB2 deltas. Returns a headline by default: the best next upgrade per slot, empty or locked slots, and the top 5 offence and defence stat weights. Pass detail=full for every probe and every ranked slot affix.",
             [
                 p_build("spec"),
                 p_char(),
@@ -669,13 +640,14 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                     true,
                     "Score against FullDPS (true) or CombinedDPS (false).",
                 ),
+                p_detail(),
                 p_to(),
             ],
             &[],
         ),
         tool_def(
             "synergy",
-            "Run saved SQLite/FTS5 synergy queries pairing enablers and payoffs (full coverage default).",
+            "Run saved SQLite/FTS5 synergy queries pairing enablers and payoffs (full coverage default). Returns a headline by default: ranked pairs with ids, names and rationale. Pass detail=full for matched lines, tags, the enabler and payoff lists and per-mechanic counts.",
             [
                 p_str("mechanic", "Optional mechanic term or saved query ID."),
                 p_bool(
@@ -685,6 +657,7 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
                 ),
                 p_int("limit", 1, Some(20), "Max ranked synergy pairs to return."),
                 p_db(),
+                p_detail(),
             ],
             &[],
         ),
@@ -800,16 +773,21 @@ pub fn dispatch_tool(
             let a: QueryToolArgs = parse_tool_args(name, args_value)?;
             validate_non_empty(&a.text, "text")?;
             validate_positive(a.limit as u64, "limit")?;
-            exec_json(ctx.ensure_db(a.db.as_deref()).and_then(|db| {
-                db.query(
-                    &a.text,
-                    &QueryOptions {
-                        kind: a.kind,
-                        scope: a.scope,
-                        limit: a.limit,
-                    },
-                )
-            }))
+            let detail = a.detail;
+            exec_json(
+                ctx.ensure_db(a.db.as_deref())
+                    .and_then(|db| {
+                        db.query(
+                            &a.text,
+                            &QueryOptions {
+                                kind: a.kind,
+                                scope: a.scope,
+                                limit: a.limit,
+                            },
+                        )
+                    })
+                    .map(|r| detail.apply(r, QueryResponse::headline)),
+            )
         }
         "node" => {
             let a: NodeToolArgs = parse_tool_args(name, args_value)?;
@@ -962,7 +940,8 @@ pub fn dispatch_tool(
                 "spec",
                 false,
             )?;
-            exec_json(execute_solve_tree(ctx, target, a))
+            let detail = a.detail;
+            exec_json(execute_solve_tree(ctx, target, a, detail))
         }
         "optimize" => {
             let a: OptimizeToolArgs = parse_tool_args(name, args_value)?;
@@ -979,7 +958,8 @@ pub fn dispatch_tool(
                 "spec",
                 false,
             )?;
-            exec_json(execute_optimize(ctx, target, a))
+            let detail = a.detail;
+            exec_json(execute_optimize(ctx, target, a, detail))
         }
         "supports" => {
             let a: SupportsToolArgs = parse_tool_args(name, args_value)?;
@@ -998,7 +978,11 @@ pub fn dispatch_tool(
                 "spec",
                 false,
             )?;
-            exec_json(execute_supports(ctx, target, a))
+            let detail = a.detail;
+            exec_json(
+                execute_supports(ctx, target, a)
+                    .map(|r| detail.apply(r, SupportsServiceReport::headline)),
+            )
         }
         "sensitivity" => {
             let a: SensitivityToolArgs = parse_tool_args(name, args_value)?;
@@ -1012,21 +996,30 @@ pub fn dispatch_tool(
                 "spec",
                 false,
             )?;
-            exec_json(execute_sensitivity(ctx, target, a))
+            let detail = a.detail;
+            exec_json(
+                execute_sensitivity(ctx, target, a)
+                    .map(|r| detail.apply(r, SensitivityServiceReport::headline)),
+            )
         }
         "synergy" => {
             let a: SynergyToolArgs = parse_tool_args(name, args_value)?;
             validate_positive(a.limit as u64, "limit")?;
-            exec_json(ctx.ensure_db(a.db.as_deref()).and_then(|db| {
-                query_synergies(
-                    db,
-                    &SynergyOptions {
-                        mechanic: a.mechanic,
-                        include_unverified: a.include_unverified,
-                        limit: a.limit,
-                    },
-                )
-            }))
+            let detail = a.detail;
+            exec_json(
+                ctx.ensure_db(a.db.as_deref())
+                    .and_then(|db| {
+                        query_synergies(
+                            db,
+                            &SynergyOptions {
+                                mechanic: a.mechanic,
+                                include_unverified: a.include_unverified,
+                                limit: a.limit,
+                            },
+                        )
+                    })
+                    .map(|r| detail.apply(r, SynergyReport::headline)),
+            )
         }
         "radar" => {
             let a: RadarToolArgs = parse_tool_args(name, args_value)?;
@@ -1131,7 +1124,8 @@ fn execute_solve_tree(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
     a: SolveTreeToolArgs,
-) -> Result<crate::optimizer::SolveTreeReport> {
+    detail: ReportDetail,
+) -> Result<Detailed<SolveTreeReport, SolveTreeHeadlineReport>> {
     let ms = a.milestone.or(target.default_milestone);
     let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
     let opts = SolveTreeOptions {
@@ -1158,7 +1152,9 @@ fn execute_solve_tree(
         out_spec_path: a.out,
     };
     ctx.with_audit_resources(a.request_timeout_secs, |sup, res, _| {
+        let graph = res.graph;
         solve_tree_with_supervisor(sup, res, loaded.source, loaded.format, &loaded.spec, &opts)
+            .map(|r| detail.apply(r, |r| r.headline(graph)))
     })
 }
 
@@ -1166,7 +1162,8 @@ fn execute_optimize(
     ctx: &mut ToolExecutionContext<'_>,
     target: ResolvedSpecTarget,
     a: OptimizeToolArgs,
-) -> Result<crate::optimizer::OptimizeReport> {
+    detail: ReportDetail,
+) -> Result<Detailed<OptimizeReport, OptimizeHeadlineReport>> {
     let ms = a.milestone.or(target.default_milestone);
     let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
     let opts = OptimizeOptions {
@@ -1204,91 +1201,9 @@ fn execute_optimize(
         out_spec_path: a.out,
     };
     ctx.with_audit_resources(a.request_timeout_secs, |sup, res, _| {
+        let graph = res.graph;
         optimize_spec_with_supervisor(sup, res, loaded.source, loaded.format, &loaded.spec, &opts)
-    })
-}
-
-fn execute_supports(
-    ctx: &mut ToolExecutionContext<'_>,
-    target: ResolvedSpecTarget,
-    a: SupportsToolArgs,
-) -> Result<crate::optimizer::SupportsServiceReport> {
-    let ms = a.milestone.or(target.default_milestone);
-    let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
-    let opts = SupportRankOptions {
-        milestone: ms,
-        group_index: a.group,
-        replace_gem_index: a.replace_gem,
-        stat_set: a.stat_set,
-        weapon_set: a.weapon_set,
-        metric: a.metric,
-        top_n: a.top,
-        candidate_support_ids: (!a.candidate_supports.is_empty()).then_some(a.candidate_supports),
-        skip_same_family: !a.include_same_family,
-        exclude_conditional: a.exclude_conditional,
-        exclude_unverified_coverage: a.exclude_unverified,
-        level: a.level,
-        quality: a.quality,
-    };
-    ctx.ensure_supervisor()?;
-    ctx.ensure_default_db()?;
-    ctx.ensure_keys()?;
-    let _ = ctx.ensure_milestones()?;
-    ctx.run_with_timeout(a.request_timeout_secs, |paths, cache| {
-        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-        let db = &cache.default_db.as_ref().expect("default db ensured").value;
-        let keys = &cache.keys.as_ref().expect("keys ensured").value;
-        let milestones = &cache.milestones.as_ref().expect("milestones ensured").value;
-        supports_with_supervisor(
-            paths,
-            sup,
-            db,
-            keys,
-            milestones,
-            ServiceInput {
-                source: loaded.source,
-                input_format: loaded.format,
-                spec: &loaded.spec,
-            },
-            &opts,
-        )
-    })
-}
-
-fn execute_sensitivity(
-    ctx: &mut ToolExecutionContext<'_>,
-    target: ResolvedSpecTarget,
-    a: SensitivityToolArgs,
-) -> Result<crate::optimizer::SensitivityServiceReport> {
-    let ms = a.milestone.or(target.default_milestone);
-    let loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
-    let opts = SensitivityOptions {
-        milestone: ms,
-        weapon_set: a.weapon_set,
-        main_socket_group: a.group,
-        use_full_dps: a.use_full_dps,
-        sort_by: a.sort,
-        probes: None,
-    };
-    ctx.ensure_supervisor()?;
-    ctx.ensure_keys()?;
-    let _ = ctx.ensure_milestones()?;
-    ctx.run_with_timeout(a.request_timeout_secs, |paths, cache| {
-        let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-        let keys = &cache.keys.as_ref().expect("keys ensured").value;
-        let milestones = &cache.milestones.as_ref().expect("milestones ensured").value;
-        sensitivity_with_supervisor(
-            paths,
-            sup,
-            keys,
-            milestones,
-            ServiceInput {
-                source: loaded.source,
-                input_format: loaded.format,
-                spec: &loaded.spec,
-            },
-            &opts,
-        )
+            .map(|r| detail.apply(r, |r| r.headline(graph)))
     })
 }
 

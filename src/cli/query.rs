@@ -8,6 +8,7 @@ use super::{emit, resolve_act_filter};
 use crate::config::WorkspacePaths;
 use crate::db::{QueryOptions, QueryResponse};
 use crate::optimizer::{NodeReport, RunTool, node_report};
+use crate::pob::headline::ReportDetail;
 
 #[derive(Debug, Args)]
 pub struct QueryArgs {
@@ -34,6 +35,10 @@ pub struct QueryArgs {
     /// Override SQLite index database path (defaults to data/poe2.db)
     #[arg(long)]
     pub db: Option<PathBuf>,
+
+    /// JSON detail level for --json: full report (default) or the MCP headline
+    #[arg(long, value_enum, default_value_t = ReportDetail::Full)]
+    pub detail: ReportDetail,
 }
 
 #[derive(Debug, Args)]
@@ -72,7 +77,11 @@ pub fn run_query(paths: &WorkspacePaths, args: QueryArgs, json_output: bool) -> 
         },
         act_filter.as_ref(),
     )?;
-    emit(&response, json_output, print_query_pretty)?;
+    if json_output && args.detail == ReportDetail::Headline {
+        emit(&response.headline(), true, |_| {})?;
+    } else {
+        emit(&response, json_output, print_query_pretty)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 

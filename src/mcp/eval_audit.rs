@@ -120,6 +120,8 @@ pub(super) fn dispatch_eval(
         weapon_set: a.weapon_set,
         main_socket_group: a.main_socket_group,
     };
+    let detail = a.detail;
+    let outputs = a.outputs;
     let res = (|| {
         ctx.ensure_upstream()?;
         ctx.ensure_supervisor()?;
@@ -131,10 +133,7 @@ pub(super) fn dispatch_eval(
             evaluate_loaded_with_supervisor(sup, &loaded, upstream, &opts)
         })
     })();
-    match (a.detail, res) {
-        (ReportDetail::Headline, Ok(report)) => exec_json(Ok(report.headline(&a.outputs))),
-        (_, res) => exec_json(res),
-    }
+    exec_json(res.map(|report| detail.apply(report, |r| r.headline(&outputs))))
 }
 
 pub(super) fn dispatch_audit(
@@ -152,10 +151,9 @@ pub(super) fn dispatch_audit(
         "spec",
         false,
     )?;
-    match (detail, execute_audit(ctx, target, a)) {
-        (ReportDetail::Headline, Ok(report)) => exec_json(Ok(report.headline())),
-        (_, res) => exec_json(res),
-    }
+    exec_json(
+        execute_audit(ctx, target, a).map(|report| detail.apply(report, AuditReport::headline)),
+    )
 }
 
 fn execute_audit(
