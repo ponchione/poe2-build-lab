@@ -4,6 +4,7 @@ pub mod live_edit;
 pub mod live_gear;
 pub mod live_log_tree;
 pub mod live_skills;
+pub mod live_uptime;
 pub mod matching;
 pub mod profile;
 pub mod snapshot;
@@ -29,6 +30,7 @@ pub use live_log_tree::{
     parse_attr_short,
 };
 pub use live_skills::{LiveSkillAction, apply_live_skill_action};
+pub use live_uptime::apply_live_uptime_claim;
 pub use matching::{
     match_character_for_game_event, match_profile_for_game_event, unbound_active_profile,
 };

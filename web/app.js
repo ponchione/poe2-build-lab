@@ -227,7 +227,7 @@ export async function bootstrapApp() {
       return resp?.result_kind === 'item' ? resp.item_eval : resp;
     },
     onEquipLive: (payload) => liveActions.equipLive(payload),
-    onOpenSlotDialog: (ctx) => liveDialogs?.openSlotActionDialog(ctx),
+    onOpenSlotDialog: (ctx) => liveDialogs?.openSlotActionDialog({ ...ctx, overview: appState.overview }),
     onStartScanGear: () => liveActions.startScanGear(),
     onToggleLiveSkillStep: (stepId, completed) => liveActions.toggleLiveSkillStep(stepId, completed),
     onUpdateLiveSkills: (action) => liveActions.updateLiveSkills(action),
@@ -249,6 +249,7 @@ export async function bootstrapApp() {
   liveDialogs = mountLiveDialogs(ensureLiveDialogsHost(appRoot), {
     onInitLive: (opts) => liveActions.initLive(opts),
     onEquipLive: (payload) => liveActions.equipLive(payload),
+    onSetUptime: (body) => liveActions.setLiveUptime(body),
     onTestSlot: ({ slot, rawText }) => {
       setWorkbenchTab('skills');
       skillsPanel.prefillItemTester({ slot, rawText });

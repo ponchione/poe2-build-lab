@@ -1362,23 +1362,23 @@ Used when you take Cold damage from a Hit
     )
     .expect("item-eval inactive Ruby Charm");
 
-    assert_eq!(report.resolved_slot, "Charm 3");
-    assert_eq!(report.replaced_item, None);
+    assert_eq!(report.resolved_slot, "Charm 1");
+    assert_eq!(report.replaced_item.as_deref(), Some("Thawing Charm"));
     let alt_slots: Vec<&str> = report
         .alternate_slot_comparisons
         .iter()
         .map(|a| a.slot.as_str())
         .collect();
-    assert_eq!(alt_slots, vec!["Charm 1", "Charm 2"]);
+    assert_eq!(alt_slots, vec!["Charm 2", "Charm 3"]);
 
     for ws in &report.weapon_sets {
         assert!(
             ws.evaluated_active,
-            "empty Charm 3 must set evaluated_active"
+            "inactive Charm 1 must set evaluated_active"
         );
         assert!(
             approx_eq(ws.resists.fire_overcap.delta, 25.0, 1e-6),
-            "WS{} Ruby Charm in Charm 3 must add +25% Fire overcap, got {}",
+            "WS{} Ruby Charm in Charm 1 must add +25% Fire overcap, got {}",
             ws.weapon_set,
             ws.resists.fire_overcap.delta
         );

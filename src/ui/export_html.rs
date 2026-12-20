@@ -31,6 +31,7 @@ const MODULE_ORDER: &[&str] = &[
     "tree-hud.js",
     "tree-canvas.js",
     "panels/act_bar.js",
+    "panels/live_uptime.js",
     "panels/live_dialogs.js",
     "panels/copilot_quests.js",
     "panels/companion_zone.js",

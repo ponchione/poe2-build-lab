@@ -39,7 +39,7 @@ use super::diagnostics::{get_diagnostics, get_logs, http_logging_middleware, pos
 use super::hot_reload::start_hot_reload_watcher;
 use super::live_routes::{
     post_live_attributes, post_live_equip, post_live_init, post_live_skills, post_live_tree,
-    post_live_tree_resync,
+    post_live_tree_resync, post_live_uptime,
 };
 
 /// Handle to a running loopback `poe2lab ui` HTTP server (`127.0.0.1:<port>`).
@@ -94,6 +94,7 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/characters/{slug}/eval-preview", post(post_eval_preview))
         .route("/characters/{slug}/live/init", post(post_live_init))
         .route("/characters/{slug}/live/equip", post(post_live_equip))
+        .route("/characters/{slug}/live/uptime", post(post_live_uptime))
         .route("/characters/{slug}/live/tree", post(post_live_tree))
         .route(
             "/characters/{slug}/live/attributes",

@@ -10,7 +10,7 @@ file_lines:
   src/character/store.rs: 762
   src/cli/optimize.rs: 548
   src/copilot/death_log.rs: 1103
-  src/copilot/item_eval.rs: 1264
+  src/copilot/item_eval.rs: 1259
   src/db/query.rs: 1302
   src/export/ggg_build.rs: 1034
   src/guardrails/mod.rs: 483

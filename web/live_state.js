@@ -99,6 +99,12 @@ export function renderBaselineBadgeHtml(opts) {
   return `<span class="badge badge-${info.tone}" title="${escapeHtml(info.title)}">${escapeHtml(info.label)}</span>`;
 }
 
+function formatUptimeToast(slot, uptime) {
+  const label = slot || 'Slot';
+  if (uptime == null) return `${label} off on the live sheet`;
+  return `${label} counted at ${Math.round(Number(uptime) * 100)}% uptime`;
+}
+
 export function formatLiveUpdatedToast(payload) {
   if (!payload || typeof payload !== 'object') return 'Live character state updated';
   const kind = String(payload.kind || '').toLowerCase();
@@ -109,6 +115,9 @@ export function formatLiveUpdatedToast(payload) {
   }
   if (kind === 'unequip') {
     return `Unequipped ${payload.replaced_item || payload.slot || 'slot'}`;
+  }
+  if (kind === 'uptime') {
+    return formatUptimeToast(payload.slot, payload.uptime);
   }
   if (kind === 'init') {
     const modeLabel = payload.mode === 'from_planned' ? 'seeded from Planned' : 'fresh empty sheet';
@@ -199,6 +208,18 @@ export function createLiveActionsController({
         'good'
       );
       return res;
+    },
+    async setLiveUptime({ slot, uptime }) {
+      if (!appState.activeSlug || api.isOffline) return null;
+      hotReload.markLocalMutation();
+      const overview = await api.setLiveUptime(appState.activeSlug, {
+        milestone: appState.milestone,
+        slot,
+        uptime,
+      });
+      await commitLiveOverview(overview);
+      showToast(formatUptimeToast(slot, uptime), 'good');
+      return overview;
     },
     async toggleLiveNode(step, allocated) {
       if (!appState.activeSlug || api.isOffline) return;

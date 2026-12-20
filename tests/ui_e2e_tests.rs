@@ -4369,3 +4369,220 @@ Pyrophyte Staff
         "got {spell_act1:?}"
     );
 }
+
+#[test]
+fn live_flasks_and_charms_stay_off_until_the_player_claims_uptime() {
+    const BELT: &str = "Item Class: Belts\nRarity: Normal\nLinen Belt\n--------\nItem Level: 8\n--------\nHas 1 Charm Slot (implicit)\n";
+    const MANA_FLASK: &str = "Item Class: Mana Flasks\nRarity: Normal\nGreater Mana Flask\n--------\nRecovers 90 Mana over 2.50 Seconds\nConsumes 10 of 70 Charges on use\nCurrently has 70 Charges\n--------\nRequires: Level 10\n--------\nItem Level: 10\n";
+    const CHARM: &str = "Item Class: Charms\nRarity: Magic\nSapphire Charm of the Wide\n--------\nLasts 4 Seconds\nConsumes 20 of 50 (augmented) Charges on use\nCurrently has 50 Charges\n+25% to Cold Resistance\n--------\nRequires: Level 5\n--------\nItem Level: 7\n--------\n{ Implicit Modifier }\nUsed when you take Cold damage from a Hit\n--------\n{ Suffix Modifier \"of the Wide\" (Tier: 6) }\n26(23-30)% increased maximum Charges\n";
+    const NORMAL_CHARM: &str = "Item Class: Charms\nRarity: Normal\nSapphire Charm\n--------\nLasts 4 Seconds\nConsumes 20 of 40 Charges on use\nCurrently has 40 Charges\n+25% to Cold Resistance\n--------\nRequires: Level 5\n--------\nItem Level: 7\n--------\n{ Implicit Modifier }\nUsed when you take Cold damage from a Hit\n";
+
+    let (_tempdir, paths) = create_temp_workspace();
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: "uptime-e2e".to_string(),
+            display_name: Some("Uptime E2E".to_string()),
+            class: Some("Ranger".to_string()),
+            current_level: Some(15),
+            current_milestone: Some("act1".to_string()),
+            guardrail_profile: Some("balanced".to_string()),
+            activate: true,
+            ..Default::default()
+        },
+    )
+    .expect("create uptime-e2e");
+
+    let live_path = character_dir(&paths, "uptime-e2e")
+        .expect("char dir")
+        .join("live.toml");
+    let srv = TestUiServer::start(paths.clone());
+    let addr = srv.addr;
+
+    let init = http_request(
+        addr,
+        "POST",
+        "/api/characters/uptime-e2e/live/init",
+        Some(&json!({ "mode": "fresh", "milestone": "act1" })),
+    );
+    assert_eq!(init.status, 200, "body={}", init.text());
+
+    for body in [
+        json!({ "raw_text": BELT, "milestone": "act1" }),
+        json!({ "raw_text": MANA_FLASK, "slot": "Flask 2", "milestone": "act1" }),
+        json!({ "raw_text": CHARM, "slot": "Charm 1", "milestone": "act1" }),
+    ] {
+        let eq = http_request(
+            addr,
+            "POST",
+            "/api/characters/uptime-e2e/live/equip",
+            Some(&body),
+        );
+        assert_eq!(eq.status, 200, "body={}", eq.text());
+    }
+
+    let spec_after_equip = BuildSpec::from_file(&live_path).expect("load live.toml after equip");
+    let slot_active = |spec: &BuildSpec, slot: &str| {
+        spec.items
+            .iter()
+            .find(|it| it.slot.as_deref() == Some(slot))
+            .unwrap_or_else(|| panic!("missing item in {slot}"))
+            .active
+    };
+    assert!(
+        !slot_active(&spec_after_equip, "Flask 2"),
+        "Flask 2 must be off after equip"
+    );
+    assert!(
+        !slot_active(&spec_after_equip, "Charm 1"),
+        "Charm 1 must be off after equip"
+    );
+    assert!(
+        spec_after_equip.uptime_claims.is_empty(),
+        "uptime_claims must be empty after equip, got {:?}",
+        spec_after_equip.uptime_claims
+    );
+
+    let ov_off = http_request(
+        addr,
+        "GET",
+        "/api/characters/uptime-e2e/overview?milestone=act1",
+        None,
+    );
+    assert_eq!(ov_off.status, 200, "body={}", ov_off.text());
+    let ov_off_json = ov_off.json();
+    assert!(
+        !ov_off_json["audit"]["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|f| f["code"] == "UNCLAIMED_FLASK_OR_CHARM_TOGGLE"),
+        "off-by-default equip must not trigger UNCLAIMED_FLASK_OR_CHARM_TOGGLE"
+    );
+    let cold_off = ov_off_json["eval"]["raw_outputs"]["ColdResist"]
+        .as_f64()
+        .expect("ColdResist off");
+    let ehp_off = ov_off_json["eval"]["headline"]["total_ehp"]
+        .as_f64()
+        .expect("total_ehp off");
+
+    let eval_resp = http_request(
+        addr,
+        "POST",
+        "/api/characters/uptime-e2e/item-eval",
+        Some(&json!({ "raw_text": CHARM })),
+    );
+    assert_eq!(eval_resp.status, 200, "body={}", eval_resp.text());
+    let eval_json = eval_resp.json();
+    assert_eq!(eval_json["report"]["resolved_slot"], "Charm 1");
+    let cold_delta = eval_json["report"]["weapon_sets"][0]["resists"]["cold"]["delta"]
+        .as_f64()
+        .expect("cold delta");
+    assert!(
+        cold_delta.abs() < 1e-6,
+        "worn charm item-eval must report 0 cold delta, got {cold_delta}"
+    );
+
+    let live_before_reject = fs::read_to_string(&live_path).expect("read live.toml before reject");
+    let reject = http_request(
+        addr,
+        "POST",
+        "/api/characters/uptime-e2e/live/uptime",
+        Some(&json!({ "slot": "Charm 1", "uptime": 0.5, "milestone": "act1" })),
+    );
+    assert_eq!(reject.status, 400, "body={}", reject.text());
+    assert_eq!(
+        fs::read_to_string(&live_path).expect("read live.toml after reject"),
+        live_before_reject,
+        "rejected uptime must leave live.toml unchanged"
+    );
+
+    let claim = http_request(
+        addr,
+        "POST",
+        "/api/characters/uptime-e2e/live/uptime",
+        Some(&json!({ "slot": "Charm 1", "uptime": 0.8, "milestone": "act1" })),
+    );
+    assert_eq!(claim.status, 200, "body={}", claim.text());
+    let claim_json = claim.json();
+    let expected_claim = vec![UptimeClaim {
+        var: "Charm 1".to_string(),
+        value: ConfigValue::Bool(true),
+        source: ClaimSource {
+            kind: "charm".to_string(),
+            id: "live_charm_1".to_string(),
+        },
+        uptime: 0.8,
+    }];
+    let spec_claimed = BuildSpec::from_file(&live_path).expect("load live.toml after claim");
+    assert!(slot_active(&spec_claimed, "Charm 1"));
+    assert_eq!(spec_claimed.uptime_claims, expected_claim);
+    let cold_on = claim_json["eval"]["raw_outputs"]["ColdResist"]
+        .as_f64()
+        .expect("ColdResist on");
+    let ehp_on = claim_json["eval"]["headline"]["total_ehp"]
+        .as_f64()
+        .expect("total_ehp on");
+    assert!(
+        (cold_on - (cold_off + 25.0)).abs() < 1e-6,
+        "expected ColdResist {cold_off} + 25, got {cold_on}"
+    );
+    assert!(ehp_on > ehp_off, "expected ehp {ehp_on} > {ehp_off}");
+    assert!(
+        !claim_json["audit"]["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|f| f["pass"] == 2 && f["severity"] == "error"),
+        "claimed charm must have no pass 2 error findings"
+    );
+
+    let recopy = http_request(
+        addr,
+        "POST",
+        "/api/characters/uptime-e2e/live/equip",
+        Some(&json!({ "raw_text": CHARM, "slot": "Charm 1", "milestone": "act1" })),
+    );
+    assert_eq!(recopy.status, 200, "body={}", recopy.text());
+    let spec_recopy = BuildSpec::from_file(&live_path).expect("load live.toml after recopy");
+    assert!(slot_active(&spec_recopy, "Charm 1"));
+    assert_eq!(spec_recopy.uptime_claims, expected_claim);
+
+    let replace = http_request(
+        addr,
+        "POST",
+        "/api/characters/uptime-e2e/live/equip",
+        Some(&json!({ "raw_text": NORMAL_CHARM, "slot": "Charm 1", "milestone": "act1" })),
+    );
+    assert_eq!(replace.status, 200, "body={}", replace.text());
+    let spec_replaced = BuildSpec::from_file(&live_path).expect("load live.toml after replace");
+    assert!(!slot_active(&spec_replaced, "Charm 1"));
+    assert!(spec_replaced.uptime_claims.is_empty());
+
+    let re_claim = http_request(
+        addr,
+        "POST",
+        "/api/characters/uptime-e2e/live/uptime",
+        Some(&json!({ "slot": "Charm 1", "uptime": 0.9, "milestone": "act1" })),
+    );
+    assert_eq!(re_claim.status, 200, "body={}", re_claim.text());
+    let unequip = http_request(
+        addr,
+        "POST",
+        "/api/characters/uptime-e2e/live/equip",
+        Some(&json!({ "slot": "Charm 1", "unequip": true, "milestone": "act1" })),
+    );
+    assert_eq!(unequip.status, 200, "body={}", unequip.text());
+    let spec_unequipped = BuildSpec::from_file(&live_path).expect("load live.toml after unequip");
+    assert!(spec_unequipped.uptime_claims.is_empty());
+    assert!(
+        !unequip.json()["overview"]["audit"]["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|f| f["code"] == "INVALID_CLAIM_SOURCE"),
+        "unequipping claimed charm must not leave INVALID_CLAIM_SOURCE"
+    );
+
+    srv.shutdown();
+}

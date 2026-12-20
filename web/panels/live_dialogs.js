@@ -1,5 +1,6 @@
 import { CLASSES_1_0, GUARDRAIL_PROFILES, escapeHtml, isPointerOutsideRect, parseRawItemHeader } from '../core.js';
 import { MILESTONES_ORDER, MILESTONE_LABELS } from '../milestones.js';
+import { mountLiveUptimeForm, renderLiveUptimeFormHtml } from './live_uptime.js';
 
 export function buildWorkbenchHeaderShellHtml() {
   return `
@@ -174,7 +175,7 @@ export function attachNativeModalBehavior(dialog, { resetReturnValue = true } = 
   }
 }
 
-export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot } = {}) {
+export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot, onSetUptime } = {}) {
   if (!host) {
     return {
       openLiveInitDialog() {},
@@ -216,6 +217,7 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot } =
         <h2 id="live-slot-title" data-live-slot-heading>Live Gear Slot</h2>
         <button type="button" class="btn-icon" data-close-live-slot aria-label="Close">✕</button>
       </div>
+      ${renderLiveUptimeFormHtml()}
       <form class="modal-form" data-live-slot-form>
         <div class="live-slot-current" data-live-slot-current></div>
         <label class="field">
@@ -315,6 +317,14 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot } =
     }
   }
 
+  const uptimeControl = mountLiveUptimeForm(host, {
+    getSlotContext: () => activeSlotCtx,
+    isBusy: () => busy,
+    setBusy: (next) => { busy = next; },
+    closeDialog: () => closeNativeModalDialog(slotDialog),
+    onSetUptime,
+  });
+
   slotUnequipBtn?.addEventListener('click', () =>
     runSlotAction({ slot: activeSlotCtx?.slot, unequip: true }, 'Failed to unequip slot')
   );
@@ -339,7 +349,7 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot } =
       initErr.classList.add('hidden');
       openNativeModalDialog(initDialog);
     },
-    openSlotActionDialog({ slot, item = null } = {}) {
+    openSlotActionDialog({ slot, item = null, overview = null } = {}) {
       if (!slot) return;
       activeSlotCtx = { slot, item };
       slotHeading.textContent = `Live Slot · ${slot}`;
@@ -353,10 +363,12 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot } =
         slotCurrent.innerHTML = `<span class="badge badge-neutral">Empty Slot</span> <span class="muted">No item equipped in live.toml</span>`;
         slotUnequipBtn.classList.add('hidden');
       }
+      const hasUptime = uptimeControl.update({ slot, item, overview });
       slotTextarea.value = '';
       slotErr.classList.add('hidden');
       openNativeModalDialog(slotDialog);
-      slotTextarea.focus?.();
+      if (hasUptime) uptimeControl.focus();
+      else slotTextarea.focus?.();
     },
   };
 }

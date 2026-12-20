@@ -412,7 +412,7 @@ pub(crate) fn verify_claim_source(
     }
 }
 
-fn claim_matches_item(claim: &UptimeClaim, item_key: &str, slot: &str) -> bool {
+pub(crate) fn claim_matches_item(claim: &UptimeClaim, item_key: &str, slot: &str) -> bool {
     let var = claim.var.trim();
     let var_lower = var.to_ascii_lowercase();
     let key_lower = item_key.to_ascii_lowercase();

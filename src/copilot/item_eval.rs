@@ -348,17 +348,7 @@ pub fn evaluate_item_with_session(
     let mut active_baseline_map: BTreeMap<(usize, String), usize> = BTreeMap::new();
     let mut empty_non_radius_jewel_override: BTreeMap<usize, usize> = BTreeMap::new();
     let charm_limit = valid_info.charm_limit as usize;
-    let active_charm_count = if valid_info.active_charm_count > 0 {
-        valid_info.active_charm_count as usize
-    } else {
-        session
-            .cached_build()
-            .spec
-            .items
-            .iter()
-            .filter(|it| it.slot.as_deref().is_some_and(is_charm_slot) && it.active)
-            .count()
-    };
+    let active_charm_count = active_charm_count(&session.cached_build().spec, &valid_info);
 
     let mut enqueue_target = |session: &mut ItemEvalSession,
                               is_primary: bool,
@@ -889,6 +879,17 @@ fn is_flask_slot(slot: &str) -> bool {
     slot.starts_with("Flask ")
 }
 
+fn active_charm_count(spec: &BuildSpec, valid_info: &ValidSlotsResult) -> usize {
+    if valid_info.active_charm_count > 0 {
+        valid_info.active_charm_count as usize
+    } else {
+        spec.items
+            .iter()
+            .filter(|it| it.slot.as_deref().is_some_and(is_charm_slot) && it.active)
+            .count()
+    }
+}
+
 fn charm_slot_index(slot: &str) -> Option<usize> {
     slot.strip_prefix("Charm ")?.trim().parse::<usize>().ok()
 }
@@ -1117,17 +1118,11 @@ fn build_slot_plan(
         };
         slots.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.cmp(b)));
     } else if valid_info.item_type == "Charm" {
-        let active_charm_count = if valid_info.active_charm_count > 0 {
-            valid_info.active_charm_count as usize
-        } else {
-            spec.items
-                .iter()
-                .filter(|it| it.slot.as_deref().is_some_and(is_charm_slot) && it.active)
-                .count()
-        };
+        let active_charm_count = active_charm_count(spec, valid_info);
         let key = |s: &str| {
             let occ = is_slot_occupied(spec, s);
             (
+                charm_slot_index(s).is_some_and(|i| i > usize::from(valid_info.charm_limit)),
                 active_charm_count > 0 && !is_slot_active(spec, s),
                 if active_charm_count == 0 { occ } else { !occ },
                 charm_slot_index(s).unwrap_or(usize::MAX),

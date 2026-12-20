@@ -8,6 +8,7 @@ use crate::pob::ValidSlotsResult;
 use crate::tree::PassiveGraph;
 
 use super::live_log_tree::find_planned_attr_choice;
+use super::live_uptime::{apply_live_uptime_claim, clear_slot_uptime_claims, slot_uptime_claim};
 
 pub fn parse_jewel_slot_node_id(slot: &str) -> Option<u32> {
     let rest = slot.trim().strip_prefix("Jewel ")?;
@@ -139,12 +140,12 @@ fn item_display_or_key(it: &ItemSpec) -> String {
     }
 }
 
-fn live_item(key: String, slot: Option<String>, raw: &str, active: bool) -> ItemSpec {
+fn live_item(key: String, slot: Option<String>, raw: &str) -> ItemSpec {
     ItemSpec {
         key,
         slot,
         raw: raw.to_string(),
-        active,
+        active: false,
         note: None,
         variant: None,
         variant_alts: Vec::new(),
@@ -159,6 +160,7 @@ fn remove_slot_item_inner(spec: &mut BuildSpec, slot: &str) -> Option<String> {
         let idx = spec.items.iter().position(|it| it.key == key)?;
         return Some(item_display_or_key(&spec.items.remove(idx)));
     }
+    clear_slot_uptime_claims(spec, slot);
     spec.runes.retain(|k, _| !k.eq_ignore_ascii_case(slot));
     let mut removed_name = None;
     spec.items.retain(|it| {
@@ -179,7 +181,10 @@ pub fn apply_live_equip_mutation(
     raw_item: &str,
     slot: &str,
     valid_info: &ValidSlotsResult,
-) -> Option<String> {
+) -> Result<Option<String>> {
+    let kept = slot_item_raw(spec, slot)
+        .filter(|old| display_name_from_header(old) == display_name_from_header(raw_item))
+        .and_then(|_| slot_uptime_claim(spec, slot));
     let replaced = remove_slot_item_inner(spec, slot);
     let blocks_offhand = valid_info.is_two_handed
         && !valid_info.item_type.eq_ignore_ascii_case("Bow")
@@ -194,30 +199,17 @@ pub fn apply_live_equip_mutation(
 
     let key = make_unique_item_key(spec, slot);
     if let Some(node_id) = parse_jewel_slot_node_id(slot) {
-        spec.items
-            .push(live_item(key.clone(), None, raw_item, false));
+        spec.items.push(live_item(key.clone(), None, raw_item));
         spec.tree.jewels.insert(node_id, key);
-        return replaced;
+        return Ok(replaced);
     }
 
-    let lower = slot.to_ascii_lowercase();
-    let active_charms = spec
-        .items
-        .iter()
-        .filter(|it| {
-            it.active
-                && it
-                    .slot
-                    .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().starts_with("charm "))
-        })
-        .count();
-    let active = lower.starts_with("flask ")
-        || (lower.starts_with("charm ")
-            && active_charms < usize::from(valid_info.charm_limit.max(1)));
     spec.items
-        .push(live_item(key, Some(slot.to_string()), raw_item, active));
-    replaced
+        .push(live_item(key, Some(slot.to_string()), raw_item));
+    if let Some(u) = kept {
+        apply_live_uptime_claim(spec, slot, Some(u))?;
+    }
+    Ok(replaced)
 }
 
 pub fn apply_live_unequip_mutation(spec: &mut BuildSpec, slot: &str) -> Result<Option<String>> {

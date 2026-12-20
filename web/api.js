@@ -197,6 +197,14 @@ export function createApiClient({
       });
     },
 
+    async setLiveUptime(slug, body = {}) {
+      requireWritable('Setting flask or charm uptime');
+      return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/uptime`, {
+        method: 'POST',
+        body,
+      });
+    },
+
     async saveLiveTree(slug, body = {}) {
       requireWritable('Updating live passive tree');
       return requestJson(`/api/characters/${encodeURIComponent(slug)}/live/tree`, {

@@ -189,7 +189,8 @@ pub(crate) fn equip_live_item_sync(
         };
         let slot = resolve_equip_slot(&live_spec, &valid_info, body.slot.as_deref(), &normalized)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        let replaced = apply_live_equip_mutation(&mut live_spec, &normalized, &slot, &valid_info);
+        let replaced = apply_live_equip_mutation(&mut live_spec, &normalized, &slot, &valid_info)
+            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         validate_live_xml_with_pob(state, &live_spec, &ms_ctx, "live item equip")?;
         (slot, Some(valid_info.item_name), replaced)
     };

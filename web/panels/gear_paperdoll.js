@@ -72,6 +72,10 @@ function renderRuneOverlayHtml(runes, socketCount) {
   return `<span class="pd-rune-cluster" aria-hidden="true">${slots.join('')}</span>`;
 }
 
+function isSwitchedOffFlaskOrCharm(item) {
+  return /^(flask|charm) /i.test(String(item?.slot || '')) && !item?.active;
+}
+
 function renderPaperdollSlotHtml({
   area,
   slotKey,
@@ -117,7 +121,7 @@ function renderPaperdollSlotHtml({
   const art = resolveItemArt({ title: detailed.title, baseName: detailed.baseName, rarity: detailed.rarity, raw: item.raw });
   const displayName = detailed.title || detailed.baseName || slotLabel;
   const accessibleName = `${slotLabel}: ${displayName}${detailed.title && detailed.baseName ? ` (${detailed.baseName})` : ''}, ${detailed.rarity}${isLiveEditable ? ' — click to edit live slot' : ''}`;
-  const isInactive = item.active === false;
+  const isInactive = isSwitchedOffFlaskOrCharm(item);
 
   const cornerBadges = [];
   if (item.build_enabler) cornerBadges.push(`<span class="pd-flag-dot pd-flag-enabler" title="Build Enabler">★</span>`);
@@ -283,12 +287,12 @@ export function renderGearCardsHtml(items, {
             size: 'md',
           });
           return `
-            <div class="gear-card ${rarityClass} ${it.active === false ? 'disabled' : ''}">
+            <div class="gear-card ${rarityClass} ${isSwitchedOffFlaskOrCharm(it) ? 'disabled' : ''}">
               <div class="gear-card-head">
                 <span class="gear-slot">${escapeHtml(slotLabel)}</span>
                 <span class="inline-join">
                   ${it.build_enabler ? `<span class="badge badge-gold">Enabler</span>` : ''}
-                  ${it.active === false ? `<span class="badge badge-neutral">Inactive</span>` : ''}
+                  ${isSwitchedOffFlaskOrCharm(it) ? `<span class="badge badge-neutral">Inactive</span>` : ''}
                   ${hasCovIssue ? `<span class="badge badge-warn">Partial PoB2</span>` : ''}
                   <span class="badge badge-neutral">${escapeHtml(parsed.rarity)}</span>
                 </span>

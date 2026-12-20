@@ -11,6 +11,7 @@ use super::live_attributes::{confirm_live_attributes_sync, resync_live_tree_sync
 use super::live_ops::{
     equip_live_item_sync, init_live_spec_sync, save_live_tree_sync, update_live_skills_sync,
 };
+use super::live_uptime::set_live_uptime_sync;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -25,6 +26,14 @@ pub struct LiveEquipRequest {
     pub raw_text: Option<String>,
     pub slot: Option<String>,
     pub unequip: bool,
+    pub milestone: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LiveUptimeRequest {
+    pub slot: String,
+    pub uptime: Option<f64>,
     pub milestone: Option<String>,
 }
 
@@ -105,6 +114,17 @@ pub async fn post_live_equip(
 ) -> Result<Json<LiveEquipResponse>, ApiError> {
     run_blocking_json("live equip", move || {
         equip_live_item_sync(&state, &slug, body)
+    })
+    .await
+}
+
+pub async fn post_live_uptime(
+    State(state): State<Arc<AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(body): Json<LiveUptimeRequest>,
+) -> Result<Json<OverviewResponse>, ApiError> {
+    run_blocking_json("live uptime", move || {
+        set_live_uptime_sync(&state, &slug, body)
     })
     .await
 }

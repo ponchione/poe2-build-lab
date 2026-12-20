@@ -23,6 +23,7 @@ mod live_attributes;
 mod live_ops;
 pub mod live_routes;
 mod live_spirit_gap;
+mod live_uptime;
 pub mod open_browser;
 pub mod server;
 pub mod skill_roadmap;
@@ -74,6 +75,7 @@ pub use hot_reload::{HotReloadEvent, prewarm_ui_caches};
 pub use live_routes::{
     LiveAttributeChoice, LiveAttributesRequest, LiveEquipRequest, LiveEquipResponse,
     LiveInitRequest, LiveSkillsRequest, LiveTreeRequest, LiveTreeResyncRequest, LiveTreeToggle,
+    LiveUptimeRequest,
 };
 pub use open_browser::open_in_browser;
 pub use server::{
