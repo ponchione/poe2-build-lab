@@ -19,6 +19,7 @@ pub use live_edit::{
     detect_ascendancy_internal_id, live_spec_file_path, load_live_spec,
     sync_live_spec_profile_fields, write_live_spec_atomic,
 };
+pub(crate) use live_gear::retain_tree_maps_for_allocated;
 pub use live_gear::{
     LiveTreeToggleParams, apply_live_equip_mutation, apply_live_tree_toggle,
     apply_live_unequip_mutation, parse_jewel_slot_node_id, resolve_equip_slot,

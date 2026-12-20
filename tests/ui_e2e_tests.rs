@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use common::{create_temp_workspace, fixture_path, poe2lab_cmd};
 use poe2lab::buildspec::{
-    BuildSpec, ClaimSource, ConfigValue, InputFormat, UptimeClaim, buildspec_to_xml,
-    encode_share_code, load_buildspec_input,
+    BuildSpec, ClaimSource, ConfigValue, InputFormat, ItemSpec, MilestoneContext, UptimeClaim,
+    buildspec_to_xml, encode_share_code, load_buildspec_input,
 };
 use poe2lab::character::{
     CreateCharacterOptions, UpdateCharacterOptions, character_dir, create_character,
@@ -2712,6 +2712,184 @@ fn companion_places_logged_attribute_picks_and_resyncs_after_refunds() {
     );
 
     drop(state);
+    srv.shutdown();
+}
+
+#[test]
+fn live_tree_resync_keeps_socketed_jewels() {
+    let (_tempdir, paths) = create_temp_workspace();
+    let srv = TestUiServer::start(paths.clone());
+    let slug = "jewel-ranger";
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: slug.to_string(),
+            class: Some("Ranger".to_string()),
+            current_level: Some(15),
+            current_milestone: Some("act1".to_string()),
+            activate: true,
+            ..Default::default()
+        },
+    )
+    .expect("create ranger profile");
+
+    let init = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/init"),
+        Some(&json!({ "mode": "fresh", "milestone": "act1" })),
+    );
+    assert_eq!(init.status, 200, "body={}", init.text());
+
+    let socket_id = 60735u32;
+    let path_nodes = vec![
+        50459u32, 13828, 1140, 15507, 48401, 61312, 21280, 30047, 18882, 29941, 28268, 61104,
+        socket_id,
+    ];
+    let dex_nodes = vec![1140u32, 15507, 48401, 61312, 21280, 30047, 18882];
+    let set_tree = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/tree"),
+        Some(&json!({
+            "set0": path_nodes,
+            "attributes": { "str": [], "dex": dex_nodes, "int": [] },
+            "milestone": "act1"
+        })),
+    );
+    assert_eq!(set_tree.status, 200, "body={}", set_tree.text());
+
+    let es_armour = fs::read_to_string(
+        paths
+            .root
+            .join("tests/fixtures/real_gameplay/items/02_rare_body_armour_with_runes.txt"),
+    )
+    .expect("read body armour fixture");
+    let equip_armour = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/equip"),
+        Some(&json!({ "raw_text": es_armour, "slot": "Body Armour", "milestone": "act1" })),
+    );
+    assert_eq!(equip_armour.status, 200, "body={}", equip_armour.text());
+    let es_before = equip_armour.json()["overview"]["eval"]["raw_outputs"]["EnergyShield"]
+        .as_f64()
+        .expect("EnergyShield before jewel");
+
+    let jewel_raw = fs::read_to_string(
+        paths
+            .root
+            .join("tests/fixtures/real_gameplay/items/07_rare_sapphire_jewel.txt"),
+    )
+    .expect("read sapphire jewel fixture");
+    let equip_jewel = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/equip"),
+        Some(&json!({
+            "raw_text": jewel_raw,
+            "slot": format!("Jewel {socket_id}"),
+            "milestone": "act1"
+        })),
+    );
+    assert_eq!(equip_jewel.status, 200, "body={}", equip_jewel.text());
+    let es_with_jewel = equip_jewel.json()["overview"]["eval"]["raw_outputs"]["EnergyShield"]
+        .as_f64()
+        .expect("EnergyShield with jewel");
+    assert!(
+        es_with_jewel > es_before,
+        "expected jewel 14% increased maximum Energy Shield to raise EnergyShield: {es_with_jewel} <= {es_before}"
+    );
+
+    let live_path = character_dir(&paths, slug).unwrap().join("live.toml");
+    let live_after_equip = BuildSpec::from_file(&live_path).expect("load live.toml after equip");
+    let live_jewel_key = live_after_equip
+        .tree
+        .jewels
+        .get(&socket_id)
+        .expect("live jewel socket entry")
+        .clone();
+    let live_item_count = live_after_equip.items.len();
+
+    let ms_ctx = MilestoneContext::for_milestone("act1").expect("act1 milestone context");
+    let other_jewel_raw = fs::read_to_string(
+        paths
+            .root
+            .join("tests/fixtures/real_gameplay/items/08_rare_timelost_sapphire_jewel.txt"),
+    )
+    .expect("read foreign jewel fixture");
+    let mut code_spec = live_after_equip.clone();
+    code_spec.items.retain(|it| it.key != live_jewel_key);
+    code_spec.items.push(ItemSpec {
+        key: "foreign_jewel_key".to_string(),
+        slot: None,
+        raw: other_jewel_raw.to_string(),
+        active: false,
+        note: None,
+        variant: None,
+        variant_alts: Vec::new(),
+        build_enabler: false,
+        mod_ranges: BTreeMap::new(),
+    });
+    code_spec
+        .tree
+        .jewels
+        .insert(socket_id, "foreign_jewel_key".to_string());
+    let code_xml = buildspec_to_xml(&code_spec, &ms_ctx).expect("render resync xml with jewel");
+    let code_with_jewel = encode_share_code(&code_xml).expect("encode resync share code");
+
+    let resync = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/tree-resync"),
+        Some(&json!({ "code": code_with_jewel, "milestone": "act1" })),
+    );
+    assert_eq!(resync.status, 200, "body={}", resync.text());
+    let resync_json = resync.json();
+    let live_after_resync = BuildSpec::from_file(&live_path).expect("load live.toml after resync");
+    assert_eq!(
+        live_after_resync.tree.jewels.get(&socket_id),
+        Some(&live_jewel_key)
+    );
+    assert_eq!(live_after_resync.items.len(), live_item_count);
+    let es_after_resync = resync_json["eval"]["raw_outputs"]["EnergyShield"]
+        .as_f64()
+        .expect("EnergyShield after resync");
+    assert!(
+        (es_after_resync - es_with_jewel).abs() < 1e-6,
+        "expected EnergyShield {es_with_jewel} after resync, got {es_after_resync}"
+    );
+
+    let mut refund_spec = live_after_resync.clone();
+    refund_spec.tree.nodes.retain(|&id| id != socket_id);
+    refund_spec.tree.jewels.remove(&socket_id);
+    let refund_xml =
+        buildspec_to_xml(&refund_spec, &ms_ctx).expect("render resync xml without socket");
+    let code_without_socket = encode_share_code(&refund_xml).expect("encode refund share code");
+
+    let resync_refund = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/tree-resync"),
+        Some(&json!({ "code": code_without_socket, "milestone": "act1" })),
+    );
+    assert_eq!(resync_refund.status, 200, "body={}", resync_refund.text());
+    let refund_json = resync_refund.json();
+    let live_after_refund = BuildSpec::from_file(&live_path).expect("load live.toml after refund");
+    assert!(
+        live_after_refund.tree.jewels.is_empty(),
+        "unallocated jewel socket must be pruned, got {:?}",
+        live_after_refund.tree.jewels
+    );
+    assert_eq!(live_after_refund.items.len(), live_item_count);
+    let es_after_refund = refund_json["eval"]["raw_outputs"]["EnergyShield"]
+        .as_f64()
+        .expect("EnergyShield after refund");
+    assert!(
+        (es_after_refund - es_before).abs() < 1e-6,
+        "expected EnergyShield {es_before} after refunding socket, got {es_after_refund}"
+    );
+
     srv.shutdown();
 }
 

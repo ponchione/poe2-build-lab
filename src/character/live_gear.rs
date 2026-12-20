@@ -286,6 +286,11 @@ pub fn apply_live_tree_toggle(
         clear_node_attr(spec, node_id);
     }
 
+    retain_tree_maps_for_allocated(spec);
+    Ok(())
+}
+
+pub(crate) fn retain_tree_maps_for_allocated(spec: &mut BuildSpec) {
     let alloc: BTreeSet<u32> = spec
         .tree
         .nodes
@@ -305,7 +310,6 @@ pub fn apply_live_tree_toggle(
         .attributes
         .other
         .retain(|nid, _| alloc.contains(nid));
-    Ok(())
 }
 
 fn clear_node_attr(spec: &mut BuildSpec, node_id: u32) {

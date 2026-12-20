@@ -6,7 +6,7 @@ use crate::character::{
     CharacterProfile, LiveTreeToggleParams, allocated_generic_attribute_nodes,
     apply_live_tree_toggle, default_attr_short_for_class, load_character, load_snapshot_buildspec,
     node_attribute_choice, node_pool, normalize_confirmed_attributes, parse_attr_short,
-    save_character,
+    retain_tree_maps_for_allocated, save_character,
 };
 use crate::tree::{PassiveGraph, validate_tree_inferred};
 
@@ -217,7 +217,10 @@ pub(crate) fn resync_live_tree_sync(
     let mut candidate_spec =
         BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     ms_ctx.strip_milestone_env_config(&mut candidate_spec.config);
+    let live_jewels = std::mem::take(&mut candidate_spec.tree.jewels);
     candidate_spec.tree = decoded.spec.tree;
+    candidate_spec.tree.jewels = live_jewels;
+    retain_tree_maps_for_allocated(&mut candidate_spec);
     candidate_spec.character.ascendancy = decoded.spec.character.ascendancy;
 
     let (_, validation) = validate_tree_inferred(&res.graph, &candidate_spec, &ms_ctx, false);
