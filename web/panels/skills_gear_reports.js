@@ -284,39 +284,69 @@ export function renderSupportReportHtml(
   `;
 }
 
-export function renderSensitivityReportHtml(sensitivityReport, currentOverview) {
-  if (!sensitivityReport) return '';
-  const probes = sensitivityReport.probes || [];
-  const ms = sensitivityReport.milestone || currentOverview?.milestone || 'endgame';
+const STAT_PRIORITY_SLOT_LABELS = {
+  'Weapon 1': 'Main Hand', 'Weapon 2': 'Off Hand', 'Weapon 1 Swap': 'Main Hand', 'Weapon 2 Swap': 'Off Hand',
+  'Weapon 1 Set 3': 'Main Hand', 'Weapon 2 Set 3': 'Off Hand', 'Ring 1': 'Rings',
+};
+
+function formatAffixGain(affix) {
+  const parts = [];
+  if (affix.dps_gain_pct > 0) parts.push(`DPS +${Number(affix.dps_gain_pct).toFixed(1)}%`);
+  if (affix.ehp_gain_pct > 0) parts.push(`EHP +${Number(affix.ehp_gain_pct).toFixed(1)}%`);
+  return parts.join(' · ');
+}
+
+function renderSlotPriorityHtml(slot) {
+  const label = STAT_PRIORITY_SLOT_LABELS[slot.slot] || slot.slot;
+  const source = slot.note === 'empty' ? 'Empty' : slot.note || (slot.equipped ? slot.base : 'Empty · affixes any base rolls');
+  const affixes = (slot.affixes || []).slice(0, 5);
+  const rows = affixes.length
+    ? affixes.map((a) => `<li><span class="stat-priority-line">${escapeHtml((a.lines || []).join(' / '))}</span><span class="mono tone-good">${escapeHtml(formatAffixGain(a))}</span></li>`).join('')
+    : `<li class="muted">${slot.note ? 'Equip an item to rank this slot' : 'No affix moves DPS or EHP here'}</li>`;
+  return `<section class="stat-priority-slot" aria-label="${escapeHtml(label)} stat priority"><div class="stat-priority-head"><strong>${escapeHtml(label)}</strong><span class="muted">${escapeHtml(source || '')}</span></div><ol class="stat-priority-list">${rows}</ol></section>`;
+}
+
+export function renderStatPriorityHtml(report, currentOverview, { loading = false } = {}) {
+  if (!report) {
+    return loading ? `<div class="subcard muted" role="status">Ranking affixes for each slot with PoB2...</div>` : '';
+  }
+  const probes = report.probes || [];
+  const ms = report.milestone || currentOverview?.milestone || 'endgame';
+  const level = currentOverview?.spec?.character?.level;
   return `
     <div class="subcard">
       <div class="card-header-row">
-        <h3 class="subhead">Affix Sensitivity (WS ${sensitivityReport.weapon_set} · ${escapeHtml(MILESTONE_LABELS[ms] || ms)})</h3>
-        <span class="muted mono">Base DPS ${formatCompactNumber(sensitivityReport.baseline_full_dps)} · EHP ${formatCompactNumber(sensitivityReport.baseline_total_ehp)}</span>
+        <h3 class="subhead">Stat Priority (WS ${report.weapon_set} · ${escapeHtml(MILESTONE_LABELS[ms] || ms)})${loading ? ' <span class="badge badge-neutral">Updating</span>' : ''}</h3>
+        <span class="muted">Best roll each slot can get${level ? ` at Lv ${level}` : ''}, measured by PoB2. Movement speed and rarity aren't scored.</span>
       </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr><th scope="col">#</th><th scope="col">Probe Affix</th><th scope="col">Axis</th><th scope="col">DPS Δ%</th><th scope="col">EHP Δ%</th><th scope="col">Phys Max Δ%</th></tr>
-          </thead>
-          <tbody>
-            ${probes
-              .map(
-                (p) => `
-              <tr>
-                <td class="mono">${p.rank}</td>
-                <td><strong>${escapeHtml(p.label)}</strong><div class="muted small-code">${escapeHtml(p.mod_line)}</div></td>
-                <td><span class="badge badge-neutral">${escapeHtml(p.category)}</span></td>
-                <td class="mono ${(p.dps_gain_pct || 0) > 0 ? 'tone-good' : ''}">${Number(p.dps_gain_pct || 0).toFixed(2)}%</td>
-                <td class="mono ${(p.ehp_gain_pct || 0) > 0 ? 'tone-good' : ''}">${Number(p.ehp_gain_pct || 0).toFixed(2)}%</td>
-                <td class="mono">${Number(p.phys_max_hit_gain_pct || 0).toFixed(2)}%</td>
-              </tr>
-            `
-              )
-              .join('')}
-          </tbody>
-        </table>
-      </div>
+      ${(currentOverview?.spec?.skills || []).some((g) => g.enabled !== false) ? '' : '<p class="muted">No skill on the live sheet yet, so slots are ranked by EHP only. Scan your gear or paste a PoB2 code to rank damage too.</p>'}
+      <div class="stat-priority-grid">${(report.slots || []).map(renderSlotPriorityHtml).join('')}</div>
+      <details class="stat-priority-overall">
+        <summary>Overall stat weights · Base DPS ${formatCompactNumber(report.baseline_full_dps)} · EHP ${formatCompactNumber(report.baseline_total_ehp)}</summary>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th scope="col">#</th><th scope="col">Probe Affix</th><th scope="col">Axis</th><th scope="col">DPS Δ%</th><th scope="col">EHP Δ%</th><th scope="col">Phys Max Δ%</th></tr>
+            </thead>
+            <tbody>
+              ${probes
+                .map(
+                  (p) => `
+                <tr>
+                  <td class="mono">${p.rank}</td>
+                  <td><strong>${escapeHtml(p.label)}</strong><div class="muted small-code">${escapeHtml(p.mod_line)}</div></td>
+                  <td><span class="badge badge-neutral">${escapeHtml(p.category)}</span></td>
+                  <td class="mono ${(p.dps_gain_pct || 0) > 0 ? 'tone-good' : ''}">${Number(p.dps_gain_pct || 0).toFixed(2)}%</td>
+                  <td class="mono ${(p.ehp_gain_pct || 0) > 0 ? 'tone-good' : ''}">${Number(p.ehp_gain_pct || 0).toFixed(2)}%</td>
+                  <td class="mono">${Number(p.phys_max_hit_gain_pct || 0).toFixed(2)}%</td>
+                </tr>
+              `
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </details>
     </div>
   `;
 }

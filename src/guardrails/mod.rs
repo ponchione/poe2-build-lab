@@ -16,8 +16,8 @@ pub mod pass6_playability;
 mod playability_caps;
 pub mod profiles;
 mod runner;
-mod starter_catalog;
-mod starter_craft;
+pub(crate) mod starter_catalog;
+pub(crate) mod starter_craft;
 pub mod types;
 
 use std::collections::BTreeMap;

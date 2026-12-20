@@ -1613,7 +1613,7 @@ test('PoE 2 v1.0 UI fidelity: CI immunity, cleaned variant search, variant edits
   assert.ok(!mods.some((m) => m.includes('Corrupted') || m.includes('Item Level')));
 });
 
-test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, persistence, and raw fallback', () => {
+test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, persistence, and raw fallback', async () => {
   const mem = new Map();
   const fakeStorage = {
     getItem: (k) => (mem.has(k) ? mem.get(k) : null),
@@ -1843,7 +1843,30 @@ test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, pers
   const panel = mountSkillsGearPanel(host, { isOffline: true });
   panel.update({ ...testFixture.overview, skill_roadmap: roadmap });
   assert.ok(host.innerHTML.includes('Skill Gem Roadmap'));
-  assert.ok(host.innerHTML.includes('Affix Sensitivity'));
+
+  let rankCalls = 0;
+  const liveHost = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+  const livePanel = mountSkillsGearPanel(liveHost, {
+    onRunSensitivity: async () => {
+      rankCalls += 1;
+      return {
+        weapon_set: 1, milestone: 'act2', probes: [],
+        slots: [{ slot: 'Ring 1', base: 'Amethyst Ring', equipped: false, affixes: [{ rank: 1, lines: ['+39 to maximum Life'], dps_gain_pct: 0, ehp_gain_pct: 6.5, score: 6.5 }] }],
+      };
+    },
+  });
+  const liveOverview = { ...testFixture.overview, skill_roadmap: roadmap };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  livePanel.update(liveOverview);
+  await settle();
+  livePanel.update(liveOverview);
+  await settle();
+  assert.equal(rankCalls, 1, 'an unchanged build is not re-ranked');
+  assert.ok(liveHost.innerHTML.includes('Rings') && liveHost.innerHTML.includes('+39 to maximum Life') && liveHost.innerHTML.includes('EHP +6.5%'));
+  const spec = liveOverview.spec;
+  livePanel.update({ ...liveOverview, spec: { ...spec, character: { ...spec.character, level: Number(spec.character.level) + 1 } } });
+  await settle();
+  assert.equal(rankCalls, 2, 'a level-up re-ranks the slots');
 });
 
 test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, co-pilot, and explorer consistently', async () => {

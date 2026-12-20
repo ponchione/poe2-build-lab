@@ -23,6 +23,7 @@ mod objective;
 pub(crate) mod output_proj;
 mod pipeline;
 mod services;
+mod slot_priority;
 mod solve;
 mod stages;
 mod supports_eval;
@@ -55,6 +56,7 @@ pub use services::{
     run_sensitivity_service, run_supports_service, sensitivity_with_supervisor,
     supports_with_supervisor,
 };
+pub use slot_priority::{SlotAffixPriority, SlotStatPriority};
 pub use solve::{run_solve_tree, solve_tree_with_supervisor};
 pub use supports::{
     CompatibleSupportsScan, SupportCandidate, SupportEvaluation, SupportRankMetric,

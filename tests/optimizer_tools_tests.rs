@@ -2,13 +2,14 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use poe2lab::buildspec::{GemSpec, MilestoneContext, SkillGroup};
+use poe2lab::buildspec::{GemSpec, InputFormat, MilestoneContext, SkillGroup};
 use poe2lab::db::{CoverageOverallStatus, IndexDb, SCHEMA_VERSION};
 use poe2lab::optimizer::{
-    AnointMetric, AnointOptions, ProbeCategory, SensitivityOptions, SensitivityProbe,
+    AnointMetric, AnointOptions, ProbeCategory, SensitivityOptions, SensitivityProbe, ServiceInput,
     SupportRankMetric, SupportRankOptions, apply_anoint_line_to_item_raw, can_support_skill_types,
     compatible_supports_for_group, default_sensitivity_probes, does_type_expression_match,
     load_anointable_notables, propose_anoints, rank_supports, run_sensitivity_report,
+    sensitivity_with_supervisor,
 };
 use poe2lab::tree::{
     EngineTreeGrants, WeaponSetSplitOptions, WeaponSetSplitResources, enumerate_set0_leaf_branches,
@@ -1381,6 +1382,79 @@ fn sensitivity_report_produces_reproducible_weights_with_clean_probe_parsing() {
     assert!(empty_carrier_rep.all_probes_parsed_cleanly);
     assert!(find_probe(&empty_carrier_rep, "life_100").life.delta > 0.0);
     assert!(find_probe(&empty_carrier_rep, "skill_level_1").dps_gain_pct > 0.0);
+}
+
+#[test]
+fn stat_priority_ranks_real_slot_affixes_on_equipped_items_and_empty_slots() {
+    let paths = common::workspace_paths();
+    common::ensure_default_index_db();
+    let keys = common::shared_keys();
+    let milestones = common::shared_milestones();
+    let mut sup = common::lock_supervisor();
+    let mut rank = |spec: &poe2lab::buildspec::BuildSpec| {
+        sensitivity_with_supervisor(
+            &paths,
+            &mut sup,
+            keys,
+            milestones,
+            ServiceInput {
+                source: "test".to_string(),
+                input_format: InputFormat::BuildSpecToml,
+                spec,
+            },
+            &SensitivityOptions::default(),
+        )
+        .expect("stat priority report")
+        .slots
+    };
+
+    let duelist = common::load_fixture_spec("regress/duelist_maa_triset.toml");
+    let duelist_slots = rank(&duelist);
+    let main_hand = duelist_slots
+        .iter()
+        .find(|s| s.slot == "Weapon 1")
+        .expect("main hand ranked");
+    assert!(main_hand.equipped);
+    assert!(
+        main_hand
+            .affixes
+            .iter()
+            .any(|a| a.group == "LocalPhysicalDamagePercent" && a.dps_gain_pct > 0.0),
+        "local weapon % physical damage must be measured on the weapon itself, got {:?}",
+        main_hand.affixes
+    );
+
+    let mut fresh = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
+    fresh.character.level = 20;
+    fresh
+        .items
+        .retain(|it| !matches!(it.slot.as_deref(), Some("Helmet" | "Gloves")));
+    let fresh_slots = rank(&fresh);
+    let helmet = fresh_slots
+        .iter()
+        .find(|s| s.slot == "Helmet")
+        .expect("empty helmet ranked");
+    assert!(!helmet.equipped);
+    assert!(
+        helmet.affixes.iter().any(|a| a.group == "IncreasedLife"),
+        "flat life rolls on every helmet base, got {:?}",
+        helmet.affixes
+    );
+    for slot in &fresh_slots {
+        assert!(
+            slot.affixes.iter().all(|a| a.tier_level <= 20),
+            "{} lists a tier above item level 20: {:?}",
+            slot.slot,
+            slot.affixes
+        );
+        assert!(
+            slot.equipped || slot.affixes.iter().all(|a| !a.group.starts_with("Local")),
+            "empty {} must not assume a defence type: {:?}",
+            slot.slot,
+            slot.affixes
+        );
+        assert!(slot.affixes.windows(2).all(|w| w[0].score >= w[1].score));
+    }
 }
 
 #[test]

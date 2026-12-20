@@ -10,6 +10,7 @@ use crate::pob::PobSupervisor;
 
 use super::helpers::with_booted_supervisor;
 use super::sensitivity::{SensitivityOptions, run_sensitivity_report};
+use super::slot_priority::rank_slot_affixes;
 use super::supports::{SupportRankOptions, rank_supports};
 use super::types::{SensitivityServiceReport, ServiceInput, SupportsServiceReport};
 
@@ -91,6 +92,8 @@ pub fn sensitivity_with_supervisor(
     let upstream = UpstreamPins::from_lock(&lock);
     let worker = sup.boot_info().map(|b| b.hello.clone());
     let report = run_sensitivity_report(sup, keys, milestones, input.spec, opts)?;
+    let db = IndexDb::open_readonly(&default_db_path(paths))?;
+    let slots = rank_slot_affixes(sup, &db, keys, milestones, input.spec, &report)?;
     Ok(SensitivityServiceReport {
         input: input.source,
         input_format: input.input_format,
@@ -98,6 +101,7 @@ pub fn sensitivity_with_supervisor(
         worker,
         duration_ms: started.elapsed().as_millis() as u64,
         report,
+        slots,
     })
 }
 

@@ -373,12 +373,12 @@ fn rank_weights(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct SensitivityMetrics {
-    full_dps: f64,
-    combined_dps: f64,
+pub(super) struct SensitivityMetrics {
+    pub(super) full_dps: f64,
+    pub(super) combined_dps: f64,
     total_dps: f64,
     total_dot_dps: f64,
-    total_ehp: f64,
+    pub(super) total_ehp: f64,
     life: f64,
     energy_shield: f64,
     armour: f64,
@@ -393,7 +393,7 @@ struct SensitivityMetrics {
 }
 
 impl SensitivityMetrics {
-    fn from_delta(keys: &OutputKeyRegistry, res: &DeltaResult) -> Result<Self> {
+    pub(super) fn from_delta(keys: &OutputKeyRegistry, res: &DeltaResult) -> Result<Self> {
         let req = |k| keys.require_delta_f64(res, k);
         let opt = |k| Ok::<_, anyhow::Error>(keys.optional_delta_f64(res, k)?.unwrap_or(0.0));
         let (player_combined, player_total, player_dot) =

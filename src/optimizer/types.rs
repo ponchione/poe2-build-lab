@@ -19,6 +19,7 @@ use super::anoint::{AnointOptions, AnointReport};
 use super::attrs::AttributeSolverResult;
 use super::greedy::{GreedyFillResult, ObjectiveMetrics};
 use super::sensitivity::SensitivityReport;
+use super::slot_priority::SlotStatPriority;
 use super::supports::SupportRankReport;
 
 /// Shared read-only graph, milestone, guardrail profile, and output-key registry for
@@ -376,4 +377,7 @@ pub struct SensitivityServiceReport {
     pub duration_ms: u64,
     #[serde(flatten)]
     pub report: SensitivityReport,
+    /// Per-slot affixes to chase, ranked by PoB2 on the build's own items.
+    #[serde(default)]
+    pub slots: Vec<SlotStatPriority>,
 }

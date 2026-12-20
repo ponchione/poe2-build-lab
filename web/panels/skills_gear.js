@@ -19,7 +19,7 @@ import {
 import { wireSupportRankControls } from './skill_roadmap_options.js';
 import {
   renderItemTesterDrawerHtml,
-  renderSensitivityReportHtml,
+  renderStatPriorityHtml,
   renderSupportReportHtml,
 } from './skills_gear_reports.js';
 
@@ -83,7 +83,7 @@ export function mountSkillsGearPanel(container, {
   let loadingAction = null, loadingOptionalGemId = null, actionError = null, selectedGroupIndex = 1, selectedStatSet = null;
   let selectedReplaceGemIndex = null, itemDraftText = '', itemDraftSlot = '', itemTesterOpen = false, optionalSkillsOpen = false;
   let hideCheckedSteps = false, showAllRoadmapActs = false, roadmapOverrides = {};
-  let gearViewMode = loadSavedGearViewMode(), gearWeaponSet = 1;
+  let gearViewMode = loadSavedGearViewMode(), gearWeaponSet = 1, priorityKey = '', priorityLoading = false;
 
   onGameAssetsReady(() => {
     if (currentOverview && !container?.hidden) render();
@@ -190,13 +190,13 @@ export function mountSkillsGearPanel(container, {
               ${isLiveEditable ? `<button type="button" class="btn btn-sm btn-gold" data-action="scan-gear">Scan Gear</button>` : ''}
               ${wsToggleHtml}
               ${viewToggleHtml}
-              <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${loadingAction === 'sensitivity' ? 'disabled' : ''}>
-                ${loadingAction === 'sensitivity' ? 'Probing...' : 'Affix Sensitivity'}
+              <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${priorityLoading ? 'disabled' : ''}>
+                ${priorityLoading ? 'Ranking...' : 'Refresh Stat Priority'}
               </button>
             </div>
           </div>
           ${liveGearPromptHtml}
-          ${renderSensitivityReportHtml(sensitivityReport, currentOverview)}
+          ${renderStatPriorityHtml(sensitivityReport, currentOverview, { loading: priorityLoading })}
           ${gearHtml}
         </div>
       </div>
@@ -356,10 +356,7 @@ export function mountSkillsGearPanel(container, {
       runSupportRankRequest,
     });
 
-    container.querySelector('[data-action="run-sensitivity"]')?.addEventListener('click', () => {
-      if (isOffline || !onRunSensitivity) return;
-      runPanelAction('sensitivity', async () => { sensitivityReport = await onRunSensitivity(); }, 'Sensitivity probe failed');
-    });
+    container.querySelector('[data-action="run-sensitivity"]')?.addEventListener('click', () => refreshStatPriority(true));
 
     const itemForm = container.querySelector('[data-item-eval-form]');
     itemForm?.addEventListener('submit', async (e) => {
@@ -380,6 +377,23 @@ export function mountSkillsGearPanel(container, {
         'Item evaluation failed'
       );
     });
+  }
+
+  async function refreshStatPriority(force) {
+    const spec = currentOverview?.spec;
+    const key = JSON.stringify([currentOverview?.character?.slug, currentOverview?.milestone, spec?.character?.level, spec?.items, spec?.skills]);
+    if (isOffline || !onRunSensitivity || !currentOverview || (!force && key === priorityKey)) return;
+    priorityKey = key;
+    priorityLoading = true;
+    render();
+    try {
+      const report = await onRunSensitivity();
+      if (priorityKey === key) sensitivityReport = report;
+    } catch (err) {
+      if (priorityKey === key) actionError = err.message || 'Stat priority failed';
+    } finally {
+      if (priorityKey === key) { priorityLoading = false; render(); }
+    }
   }
 
   return {
@@ -408,6 +422,7 @@ export function mountSkillsGearPanel(container, {
         roadmapOverrides = nextSlug ? loadSavedRoadmapChecks(nextSlug) : {};
       }
       render();
+      refreshStatPriority(false);
     },
     prefillItemTester({ slot = '', rawText = '' } = {}) {
       itemDraftSlot = String(slot || '');
