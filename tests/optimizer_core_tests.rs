@@ -1,6 +1,6 @@
 mod common;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use poe2lab::buildspec::{
     AttributeOverrides, BuildSpec, ClaimSource, ConfigValue, MilestoneContext,
@@ -12,10 +12,11 @@ use poe2lab::guardrails::{
 };
 use poe2lab::optimizer::greedy::{ObjectiveOutputs, evaluate_outputs_objective};
 use poe2lab::optimizer::{
-    AscendancyMode, AttributeSolverConfig, BundleScoreEnv, CandidateTargetKind, GreedyFillConfig,
-    ObjectiveMetrics, SolveTreeOptions, StageEvalEnv, boss_scoring_spec,
-    enumerate_candidate_bundles, greedy_fill, measure_clear_primary_none_dps,
-    score_candidate_bundles, solve_attributes, solve_attributes_joint, solve_tree_with_supervisor,
+    AscendancyMode, AttrPruneCandidate, AttrPruneConfig, AttrPruneScreen, AttrPruneVerdict,
+    AttributeSolverConfig, BundleScoreEnv, CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics,
+    SolveTreeOptions, StageEvalEnv, boss_scoring_spec, enumerate_candidate_bundles, greedy_fill,
+    measure_clear_primary_none_dps, prune_attribute_only_picks, score_candidate_bundles,
+    solve_attributes, solve_attributes_joint, solve_tree_with_supervisor,
 };
 use poe2lab::pob::{AttributeChoice, DeltaNodeAdd, DeltaOverride, EvalOutput, OutputScalar};
 use poe2lab::tree::{
@@ -2675,5 +2676,140 @@ Implicits: 0
         &[56651, 35234, 6789, 4313, 28992],
         "empty allocation_order on pre-allocated spokes must complete Honed Instincts cluster before branching instead of interleaving BFS: {:?}",
         &cluster_res.allocation_order[..7.min(cluster_res.allocation_order.len())]
+    );
+}
+
+#[test]
+fn test_attribute_only_prune_drops_redundant_notable_and_refills() {
+    let graph = common::shared_graph();
+    let keys = common::shared_keys();
+    let milestones = common::shared_milestones();
+    let guardrails = common::shared_guardrails();
+    let starter_profiles = common::shared_starter_profiles();
+    let act6_profile = milestones.get("act6").expect("act6 milestone");
+    let act6_ctx = act6_profile.to_milestone_context();
+    let balanced = guardrails.get("balanced").expect("balanced profile");
+
+    let mut spec = common::clean_act6_warrior_baseline();
+    spec.tree.nodes.extend([26532, 41657, 45992, 17029]);
+
+    let mut sup = common::lock_supervisor();
+    let incumbent = solve_attributes(
+        graph,
+        &spec,
+        act6_profile,
+        balanced,
+        keys,
+        &mut sup,
+        &AttributeSolverConfig::default(),
+    )
+    .expect("solve_attributes incumbent");
+    assert!(
+        incumbent.final_metrics.feasible,
+        "incumbent must be feasible: {:?}",
+        incumbent.final_metrics
+    );
+
+    let stage_env = StageEvalEnv {
+        graph,
+        milestone: act6_profile,
+        profile: balanced,
+        keys,
+    };
+    let candidates = vec![
+        AttrPruneCandidate {
+            node_id: 5710,
+            name: "Brutal".to_string(),
+            step: 0,
+            dps_gain_per_point: 0.0,
+            terms: BTreeMap::new(),
+        },
+        AttrPruneCandidate {
+            node_id: 17029,
+            name: "Blade Catcher".to_string(),
+            step: 0,
+            dps_gain_per_point: 0.0,
+            terms: BTreeMap::new(),
+        },
+    ];
+    let config = AttrPruneConfig {
+        greedy: GreedyFillConfig {
+            seed: 0,
+            max_bundle_cost: 6,
+            max_candidates_per_step: Some(36),
+            max_main_points: Some(42),
+            ..Default::default()
+        },
+        attributes: AttributeSolverConfig::default(),
+        user_jewel_sockets: BTreeSet::new(),
+    };
+
+    let out = prune_attribute_only_picks(
+        &stage_env,
+        &incumbent,
+        &candidates,
+        starter_profiles,
+        &mut sup,
+        &config,
+    )
+    .expect("prune_attribute_only_picks");
+
+    let pruned = out
+        .attributes
+        .as_ref()
+        .expect("prune must accept an improved Blade Catcher removal");
+    assert!(
+        !pruned.spec.tree.nodes.contains(&17029),
+        "pruned tree must drop Blade Catcher (17029)"
+    );
+    assert!(
+        pruned.spec.tree.nodes.contains(&5710),
+        "pruned tree must keep Brutal (5710)"
+    );
+    assert_eq!(out.report.dropped, vec![17029]);
+
+    let brutal_screen = out
+        .report
+        .screened
+        .iter()
+        .find(|s| s.node_id == 5710)
+        .expect("Brutal must appear in screened");
+    match &brutal_screen.screen {
+        AttrPruneScreen::DpsLoss { pct } => assert!(
+            *pct < -5.0,
+            "expected Brutal removal DPS loss < -5.0%, got {pct}%"
+        ),
+        other => panic!("expected Brutal screen DpsLoss, got {other:?}"),
+    }
+
+    let bc_trials: Vec<_> = out
+        .report
+        .trials
+        .iter()
+        .filter(|t| t.node_id == 17029)
+        .collect();
+    assert_eq!(
+        bc_trials.len(),
+        2,
+        "expected exactly 2 trials for Blade Catcher, got {bc_trials:?}"
+    );
+    assert_eq!(
+        bc_trials
+            .iter()
+            .filter(|t| t.verdict == AttrPruneVerdict::Accepted)
+            .count(),
+        1,
+        "expected exactly 1 accepted trial for Blade Catcher, got {bc_trials:?}"
+    );
+
+    assert!(pruned.final_metrics.feasible);
+    assert_eq!(pruned.tree_validation.budget.main_set0_used, 42);
+    let (_, reval) = validate_tree_inferred(graph, &pruned.spec, &act6_ctx, false);
+    assert!(reval.legal, "pruned spec illegal: {:?}", reval.violations);
+    assert!(
+        pruned.final_metrics.boss_full_dps > incumbent.final_metrics.boss_full_dps * 1.15,
+        "expected pruned FullDPS ({:.2}) > 1.15x incumbent ({:.2})",
+        pruned.final_metrics.boss_full_dps,
+        incumbent.final_metrics.boss_full_dps
     );
 }

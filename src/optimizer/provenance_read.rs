@@ -16,7 +16,9 @@ use super::provenance::{
     NodeReason, PROVENANCE_SCHEMA, PickProvenance, ProvenanceRun, RunTool, allocated_weapon_sets,
     spec_node_attribute,
 };
-use super::provenance_why::{attr_title, format_anoint_note, format_recorded_why, tool_label};
+use super::provenance_why::{
+    attr_title, format_anoint_note, format_dropped_why, format_recorded_why, tool_label,
+};
 
 pub fn provenance_path_for(spec_path: &Path) -> PathBuf {
     spec_path.with_extension("provenance.json")
@@ -64,6 +66,7 @@ pub fn read_pick_provenance(spec_path: &Path) -> Result<Option<PickProvenance>> 
 #[serde(rename_all = "snake_case")]
 pub enum ProvenanceStatus {
     Recorded,
+    Dropped,
     AddedAfterRun,
     RemovedAfterRun,
     NotAllocated,
@@ -159,10 +162,11 @@ pub fn node_provenance_view(
     let tree_changed = is_tree_changed(prov, spec, &allocated);
     let is_alloc = allocated.contains_key(&node_id);
     let rec = prov.nodes.get(&node_id);
+    let dropped_match = prov.run.dropped.iter().find(|d| d.node_id == node_id);
     let anoint_match = prov.run.anoint.as_ref().filter(|a| a.node_id == node_id);
 
-    let (status, mut why) = match (is_alloc, rec) {
-        (true, Some(reason)) => {
+    let (status, mut why) = match (is_alloc, rec, dropped_match) {
+        (true, Some(reason), _) => {
             let mut text = format_recorded_why(reason, graph, spec, &allocated);
             if let Some(cur) = spec_node_attribute(spec, node_id)
                 && reason.attribute.as_deref() != Some(cur)
@@ -174,21 +178,25 @@ pub fn node_provenance_view(
             }
             (ProvenanceStatus::Recorded, text)
         }
-        (true, None) => (
+        (true, None, _) => (
             ProvenanceStatus::AddedAfterRun,
             format!(
                 "Added after the {} run (hand edit or another tool)",
                 tool_label(prov.run.tool)
             ),
         ),
-        (false, Some(reason)) => (
+        (false, _, Some(dropped)) => (
+            ProvenanceStatus::Dropped,
+            format_dropped_why(dropped, graph, spec),
+        ),
+        (false, Some(reason), None) => (
             ProvenanceStatus::RemovedAfterRun,
             format!(
                 "Removed after the run; it was: {}",
                 format_recorded_why(reason, graph, spec, &allocated)
             ),
         ),
-        (false, None) => (
+        (false, None, None) => (
             ProvenanceStatus::NotAllocated,
             "Not allocated in this spec".to_string(),
         ),

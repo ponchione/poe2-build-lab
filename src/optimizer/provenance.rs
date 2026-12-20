@@ -2,10 +2,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::buildspec::BuildSpec;
+use crate::buildspec::{AttributeOverrides, BuildSpec};
 use crate::config::UpstreamPins;
+use crate::guardrails::FindingSeverity;
 use crate::tree::PassiveGraph;
 
+use super::anoint::AnointRecommendation;
+use super::finalize::FinalAuditOutcome;
 use super::greedy::CandidateTargetKind;
 use super::types::AscendancyMode;
 
@@ -44,6 +47,21 @@ pub struct ProvenanceRun {
     pub audit: Option<RunAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anoint: Option<AnointPick>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<DroppedPick>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DroppedPick {
+    pub node_id: u32,
+    pub name: String,
+    pub step: usize,
+    pub terms: BTreeMap<String, f64>,
+    pub removed_nodes: Vec<u32>,
+    pub freed_points: u32,
+    pub refill_targets: Vec<u32>,
+    pub full_dps_pct: f64,
+    pub total_ehp_pct: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +157,8 @@ pub struct NodeReason {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<u32>,
@@ -177,16 +197,23 @@ pub(super) fn round_decimals(v: f64, places: i32) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
-pub(super) fn spec_node_attribute(spec: &BuildSpec, node_id: u32) -> Option<&'static str> {
-    if spec.tree.attributes.str.contains(&node_id) {
+pub(super) fn override_node_attribute(
+    attrs: &AttributeOverrides,
+    node_id: u32,
+) -> Option<&'static str> {
+    if attrs.str.contains(&node_id) {
         Some("str")
-    } else if spec.tree.attributes.dex.contains(&node_id) {
+    } else if attrs.dex.contains(&node_id) {
         Some("dex")
-    } else if spec.tree.attributes.int.contains(&node_id) {
+    } else if attrs.int.contains(&node_id) {
         Some("int")
     } else {
         None
     }
+}
+
+pub(super) fn spec_node_attribute(spec: &BuildSpec, node_id: u32) -> Option<&'static str> {
+    override_node_attribute(&spec.tree.attributes, node_id)
 }
 
 pub(super) fn allocated_weapon_sets(spec: &BuildSpec) -> BTreeMap<u32, u8> {
@@ -218,4 +245,53 @@ pub(super) fn resolved_node_name(
         .or_else(|| graph.node(node_id))
         .map(|n| n.name.clone())
         .unwrap_or_else(|| format!("Node #{node_id}"))
+}
+
+impl RunAudit {
+    pub(super) fn from_final(outcome: &FinalAuditOutcome) -> Self {
+        let m = &outcome.objective.final_metrics;
+        let budget = &outcome.final_audit.tree_legality.budget;
+        let mut errors: Vec<RunAuditError> = Vec::new();
+        let mut index: BTreeMap<(u8, String), usize> = BTreeMap::new();
+        for f in &outcome.final_audit.findings {
+            if f.severity != FindingSeverity::Error {
+                continue;
+            }
+            let key = (f.pass, f.code.clone());
+            if let Some(&pos) = index.get(&key) {
+                errors[pos].count += 1;
+            } else {
+                index.insert(key, errors.len());
+                errors.push(RunAuditError {
+                    pass: f.pass,
+                    code: f.code.clone(),
+                    count: 1,
+                });
+            }
+        }
+        Self {
+            passed: outcome.passed,
+            audit_passed: outcome.audit_passed,
+            clear_dps_floor_met: outcome.clear_dps_floor_met,
+            clear_dps: round_decimals(m.clear_primary_dps, 1),
+            clear_dps_floor: round_decimals(m.clear_dps_floor, 1),
+            full_dps: round_decimals(m.boss_full_dps, 1),
+            total_ehp: round_decimals(m.total_ehp, 1),
+            points: budget.total_points_used,
+            points_cap: budget.total_points_cap,
+            errors,
+        }
+    }
+}
+
+impl AnointPick {
+    pub(super) fn from_recommendation(rec: &AnointRecommendation) -> Self {
+        Self {
+            node_id: rec.node_id,
+            name: rec.name.clone(),
+            rank: rec.rank,
+            full_dps_pct: rec.full_dps.pct.map(|v| round_decimals(v, 2)),
+            total_ehp_pct: rec.total_ehp.pct.map(|v| round_decimals(v, 2)),
+        }
+    }
 }

@@ -17,6 +17,8 @@ use crate::tree::{
 };
 
 use super::ascendancy::resolve_ascendancy_stage;
+use super::attr_prune::{attribute_pick_candidates, prune_attribute_only_picks};
+use super::attr_prune_types::{AttrPruneConfig, AttrPruneReport};
 use super::attrs::{AttributeSolverConfig, AttributeSolverResult, solve_attributes};
 use super::greedy::{GreedyFillConfig, greedy_fill};
 use super::greedy_report::GreedyFillResult;
@@ -126,6 +128,7 @@ pub(super) struct TreeStagesCompleted {
     pub(super) backbone_spec: BuildSpec,
     pub(super) greedy_fill: Option<GreedyFillResult>,
     pub(super) attributes: Option<AttributeSolverResult>,
+    pub(super) attr_prune: Option<AttrPruneReport>,
     pub(super) weapon_set_split: Option<WeaponSetSplitReport>,
     pub(super) spec: BuildSpec,
 }
@@ -273,6 +276,7 @@ pub(super) fn run_tree_pipeline_stages(
     let mut current_spec = backbone_spec.clone();
     let mut greedy_res: Option<GreedyFillResult> = None;
     let mut attr_res: Option<AttributeSolverResult> = None;
+    let mut attr_prune: Option<AttrPruneReport> = None;
     let mut ws_res: Option<WeaponSetSplitReport> = None;
 
     if cfg.run_greedy_and_beyond {
@@ -320,6 +324,34 @@ pub(super) fn run_tree_pipeline_stages(
             current_spec = solved_attrs.spec.clone();
             attr_res = Some(solved_attrs);
             timings.attributes_ms = t_attr.elapsed().as_millis() as u64;
+
+            if let (Some(fill), Some(attrs)) = (greedy_res.as_ref(), attr_res.as_ref()) {
+                let t_prune = Instant::now();
+                let candidates = attribute_pick_candidates(res.graph, &fill.steps, &attrs.spec);
+                let prune_cfg = AttrPruneConfig {
+                    greedy: GreedyFillConfig {
+                        benchmark_jewel: Some(fill.benchmark_jewel_used.clone()),
+                        ..greedy_cfg.clone()
+                    },
+                    attributes: attr_cfg.clone(),
+                    user_jewel_sockets: backbone_spec.tree.jewels.keys().copied().collect(),
+                };
+                let outcome = prune_attribute_only_picks(
+                    &stage_env,
+                    attrs,
+                    &candidates,
+                    res.starter_profiles,
+                    sup,
+                    &prune_cfg,
+                )
+                .context("Stage 4b attribute-only prune failed")?;
+                if let Some(pruned) = outcome.attributes {
+                    current_spec = pruned.spec.clone();
+                    attr_res = Some(pruned);
+                }
+                attr_prune = Some(outcome.report);
+                timings.attr_prune_ms = t_prune.elapsed().as_millis() as u64;
+            }
         }
 
         if cfg.run_weapon_set_split {
@@ -388,6 +420,7 @@ pub(super) fn run_tree_pipeline_stages(
             backbone_spec,
             greedy_fill: greedy_res,
             attributes: attr_res,
+            attr_prune,
             weapon_set_split: ws_res,
             spec: current_spec,
         },

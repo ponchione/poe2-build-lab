@@ -4,7 +4,7 @@ use crate::buildspec::BuildSpec;
 use crate::tree::PassiveGraph;
 
 use super::provenance::{
-    AnointPick, AttributeBy, NodeReason, ReasonKind, RunTool, resolved_node_name,
+    AnointPick, AttributeBy, DroppedPick, NodeReason, ReasonKind, RunTool, resolved_node_name,
 };
 
 pub(super) fn tool_label(tool: RunTool) -> &'static str {
@@ -95,6 +95,40 @@ pub(super) fn format_anoint_note(anoint: &AnointPick) -> String {
     }
 }
 
+pub(super) fn format_dropped_why(
+    dropped: &DroppedPick,
+    graph: &PassiveGraph,
+    spec: &BuildSpec,
+) -> String {
+    let asc_id = (!spec.character.ascendancy.trim().is_empty())
+        .then(|| {
+            graph
+                .ascendancy(&spec.character.ascendancy)
+                .map(|a| a.id.as_str())
+        })
+        .flatten();
+    let targets = dropped
+        .refill_targets
+        .iter()
+        .map(|&id| resolved_node_name(graph, &spec.character.class, asc_id, id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pt_word = if dropped.freed_points == 1 {
+        "point"
+    } else {
+        "points"
+    };
+    format!(
+        "Dropped after the attribute stage: greedy step {} took it to close {}; attribute nodes cover that now. Its {} {pt_word} went to {}: FullDPS {:+.1}%, TotalEHP {:+.1}%",
+        dropped.step,
+        fmt_terms(&dropped.terms),
+        dropped.freed_points,
+        if targets.is_empty() { "none" } else { &targets },
+        norm_zero(dropped.full_dps_pct),
+        norm_zero(dropped.total_ehp_pct),
+    )
+}
+
 pub(super) fn format_recorded_why(
     reason: &NodeReason,
     graph: &PassiveGraph,
@@ -140,12 +174,35 @@ pub(super) fn format_recorded_why(
                 "Path in required backbone".to_string()
             }
         }
-        ReasonKind::Greedy => format_greedy_why(reason),
+        ReasonKind::Greedy => {
+            if let Some(dropped_id) = reason.replaces {
+                let dropped_name =
+                    resolved_node_name(graph, &spec.character.class, asc_id, dropped_id);
+                let step = reason.step.unwrap_or(0);
+                let cost = reason.cost.unwrap_or(0);
+                let (_, dps, ehp) = reason
+                    .per_pt
+                    .as_ref()
+                    .map(|p| (norm_zero(p.barrier), norm_zero(p.dps), norm_zero(p.ehp)))
+                    .unwrap_or((0.0, 0.0, 0.0));
+                format!(
+                    "Refill step {step} after dropping {dropped_name}: {dps:+.0} DPS/pt, {ehp:+.0} EHP/pt; {cost} pts"
+                )
+            } else {
+                format_greedy_why(reason)
+            }
+        }
         ReasonKind::Travel => {
             let step = reason.step.unwrap_or(0);
             let target = reason.target.unwrap_or(0);
             let target_name = resolved_node_name(graph, &spec.character.class, asc_id, target);
-            let mut s = format!("Path to {target_name} (greedy step {step})");
+            let mut s = if let Some(dropped_id) = reason.replaces {
+                let dropped_name =
+                    resolved_node_name(graph, &spec.character.class, asc_id, dropped_id);
+                format!("Path to {target_name} (refill after dropping {dropped_name})")
+            } else {
+                format!("Path to {target_name} (greedy step {step})")
+            };
             if !allocated.contains_key(&target) {
                 s.push_str(" (target later removed)");
             }

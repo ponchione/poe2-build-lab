@@ -16,6 +16,7 @@ use crate::tree::{
 };
 
 use super::anoint::{AnointOptions, AnointReport};
+use super::attr_prune_types::AttrPruneReport;
 use super::attrs::AttributeSolverResult;
 use super::greedy::ObjectiveMetrics;
 use super::greedy_report::GreedyFillResult;
@@ -65,6 +66,7 @@ pub struct PipelineTimingsMs {
     pub steiner_backbone_ms: u64,
     pub greedy_fill_ms: u64,
     pub attributes_ms: u64,
+    pub attr_prune_ms: u64,
     pub weapon_set_split_ms: u64,
     pub anoint_ms: u64,
     pub final_audit_ms: u64,
@@ -237,6 +239,8 @@ pub struct SolveTreeReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributes: Option<AttributeSolverResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attr_prune: Option<AttrPruneReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon_set_split: Option<WeaponSetSplitReport>,
     pub spec: BuildSpec,
     pub tree_legality: TreeValidationReport,
@@ -338,6 +342,8 @@ pub struct OptimizeReport {
     pub greedy_fill: Option<GreedyFillResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributes: Option<AttributeSolverResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attr_prune: Option<AttrPruneReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon_set_split: Option<WeaponSetSplitReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

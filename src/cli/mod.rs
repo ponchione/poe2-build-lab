@@ -120,7 +120,7 @@ pub enum Commands {
     DeathLog(copilot::DeathLogArgs),
     /// Solve a legal passive tree (Ascendancy -> Steiner backbone -> Greedy fill -> Attributes -> optional WS split) (§6.10)
     SolveTree(optimize::SolveTreeArgs),
-    /// Run the full M5 optimization pipeline (Ascendancy -> Steiner -> Greedy -> Attributes -> WS split -> Anoint -> Tier C full audit) (§6.10)
+    /// Run the full M5 optimization pipeline (Ascendancy -> Steiner -> Greedy -> Attributes -> Attribute-only prune -> WS split -> Anoint -> Tier C full audit) (§6.10)
     Optimize(optimize::OptimizeArgs),
     /// Rank all PoB2-compatible support gems for a socket group via Tier B mutations with DPS/Spirit/Mana/attribute deltas (§6.10)
     Supports(optimize::SupportsArgs),

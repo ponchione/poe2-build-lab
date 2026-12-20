@@ -17,7 +17,7 @@ use super::greedy_search::{cmp_f64_desc_safe, is_better_objective};
 use super::greedy_support::{
     RemovableBranch, apply_branch_removal, enumerate_removable_set0_branches, eval_branch_removals,
 };
-use super::objective::ObjectiveMetrics;
+use super::objective::{ObjectiveMetrics, PRUNE_DPS_LOSS_TOL};
 
 fn sync_boss_view(
     env: &GreedyFillEnv<'_>,
@@ -73,7 +73,7 @@ pub(crate) fn prune_barrier_deadweight(
         )?;
         state.tier_a_evaluations += evals;
 
-        let dps_tol = state.base_metrics.boss_full_dps * 0.005 + 1e-6;
+        let dps_tol = state.base_metrics.boss_full_dps * PRUNE_DPS_LOSS_TOL + 1e-6;
         let best_idx = branches
             .iter()
             .zip(metrics_list.iter())

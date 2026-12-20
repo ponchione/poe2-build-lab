@@ -1,71 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::buildspec::BuildSpec;
+use crate::buildspec::{AttributeOverrides, BuildSpec};
 use crate::config::utc_now_iso8601;
-use crate::guardrails::FindingSeverity;
 use crate::tree::{EngineTreeGrants, PassiveGraph, SteinerBackbone, WeaponSetSplitReport};
 
-use super::anoint::AnointRecommendation;
+use super::attr_prune_types::{AttrPruneReport, AttrPruneVerdict};
 use super::attrs::AttributeSolverResult;
-use super::finalize::FinalAuditOutcome;
 use super::greedy_fast::collect_connected_subset;
 use super::greedy_report::{GreedyFillResult, GreedyStepRecord};
 use super::provenance::{
-    AnointPick, AttributeBy, NodeReason, POE2LAB_GIT_REV, PROVENANCE_SCHEMA, PerPointGains,
-    PickProvenance, ProvenanceRun, ReasonKind, RunAudit, RunAuditError, RunOptions, RunTool,
-    WsMove, allocated_weapon_sets, round_decimals, spec_node_attribute,
+    AttributeBy, DroppedPick, NodeReason, POE2LAB_GIT_REV, PROVENANCE_SCHEMA, PerPointGains,
+    PickProvenance, ProvenanceRun, ReasonKind, RunOptions, RunTool, WsMove, allocated_weapon_sets,
+    override_node_attribute, round_decimals, spec_node_attribute,
 };
 use super::stages::{TreeStagesConfig, TreeStagesHeader};
 use super::types::{AscendancyMode, AscendancyStageReport};
-
-impl RunAudit {
-    pub(super) fn from_final(outcome: &FinalAuditOutcome) -> Self {
-        let m = &outcome.objective.final_metrics;
-        let budget = &outcome.final_audit.tree_legality.budget;
-        let mut errors: Vec<RunAuditError> = Vec::new();
-        let mut index: BTreeMap<(u8, String), usize> = BTreeMap::new();
-        for f in &outcome.final_audit.findings {
-            if f.severity != FindingSeverity::Error {
-                continue;
-            }
-            let key = (f.pass, f.code.clone());
-            if let Some(&pos) = index.get(&key) {
-                errors[pos].count += 1;
-            } else {
-                index.insert(key, errors.len());
-                errors.push(RunAuditError {
-                    pass: f.pass,
-                    code: f.code.clone(),
-                    count: 1,
-                });
-            }
-        }
-        Self {
-            passed: outcome.passed,
-            audit_passed: outcome.audit_passed,
-            clear_dps_floor_met: outcome.clear_dps_floor_met,
-            clear_dps: round_decimals(m.clear_primary_dps, 1),
-            clear_dps_floor: round_decimals(m.clear_dps_floor, 1),
-            full_dps: round_decimals(m.boss_full_dps, 1),
-            total_ehp: round_decimals(m.total_ehp, 1),
-            points: budget.total_points_used,
-            points_cap: budget.total_points_cap,
-            errors,
-        }
-    }
-}
-
-impl AnointPick {
-    pub(super) fn from_recommendation(rec: &AnointRecommendation) -> Self {
-        Self {
-            node_id: rec.node_id,
-            name: rec.name.clone(),
-            rank: rec.rank,
-            full_dps_pct: rec.full_dps.pct.map(|v| round_decimals(v, 2)),
-            total_ehp_pct: rec.total_ehp.pct.map(|v| round_decimals(v, 2)),
-        }
-    }
-}
 
 pub(super) fn provenance_run(
     tool: RunTool,
@@ -102,6 +51,7 @@ pub(super) fn provenance_run(
         },
         audit: None,
         anoint: None,
+        dropped: Vec::new(),
     }
 }
 
@@ -114,6 +64,7 @@ pub(super) struct ProvenanceInputs<'a> {
     pub backbone: &'a SteinerBackbone,
     pub greedy_fill: Option<&'a GreedyFillResult>,
     pub attributes: Option<&'a AttributeSolverResult>,
+    pub attr_prune: Option<&'a AttrPruneReport>,
     pub weapon_set_split: Option<&'a WeaponSetSplitReport>,
     pub final_spec: &'a BuildSpec,
     pub strict_ws_pool: bool,
@@ -156,10 +107,18 @@ fn classify_attribute_by(
     node_id: u32,
     final_attr: &str,
     in_greedy: bool,
+    refill_attrs: Option<&AttributeOverrides>,
 ) -> AttributeBy {
     if let Some(attr_res) = inp.attributes {
         if spec_node_attribute(&attr_res.spec, node_id) != Some(final_attr) {
             return AttributeBy::StarterReconcile;
+        }
+        if let Some(ra) = refill_attrs {
+            return if override_node_attribute(ra, node_id) == Some(final_attr) {
+                AttributeBy::Greedy
+            } else {
+                AttributeBy::Attributes
+            };
         }
         if inp
             .greedy_fill
@@ -201,6 +160,7 @@ fn base_reason(name: String, kind: ReasonKind, weapon_set: u8) -> NodeReason {
         kind,
         weapon_set,
         source: None,
+        replaces: None,
         step: None,
         target: None,
         target_kind: None,
@@ -216,20 +176,79 @@ fn base_reason(name: String, kind: ReasonKind, weapon_set: u8) -> NodeReason {
     }
 }
 
-pub(super) fn build_pick_provenance(inp: ProvenanceInputs<'_>) -> PickProvenance {
+struct StepEntry<'a> {
+    rec: &'a GreedyStepRecord,
+    replaces: Option<u32>,
+    refill_attrs: Option<&'a AttributeOverrides>,
+}
+
+fn collect_dropped_and_refills<'a>(
+    prune: &'a AttrPruneReport,
+    last_greedy: &mut BTreeMap<u32, StepEntry<'a>>,
+) -> Vec<DroppedPick> {
+    let mut dropped = Vec::new();
+    for t in &prune.trials {
+        if t.verdict != AttrPruneVerdict::Accepted {
+            continue;
+        }
+        let mut refill_targets = Vec::new();
+        for step in &t.refill_steps {
+            if !refill_targets.contains(&step.target_node_id) {
+                refill_targets.push(step.target_node_id);
+            }
+            for &nid in &step.added_nodes {
+                last_greedy.insert(
+                    nid,
+                    StepEntry {
+                        rec: step,
+                        replaces: Some(t.node_id),
+                        refill_attrs: Some(&t.refill_attributes),
+                    },
+                );
+            }
+        }
+        let cand = prune.candidates.iter().find(|c| c.node_id == t.node_id);
+        dropped.push(DroppedPick {
+            node_id: t.node_id,
+            name: cand
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("Node #{}", t.node_id)),
+            step: cand.map(|c| c.step).unwrap_or(0),
+            terms: cand.map(|c| c.terms.clone()).unwrap_or_default(),
+            removed_nodes: t.removed_nodes.clone(),
+            freed_points: t.freed_points,
+            refill_targets,
+            full_dps_pct: t.full_dps_pct,
+            total_ehp_pct: t.total_ehp_pct,
+        });
+    }
+    dropped
+}
+
+pub(super) fn build_pick_provenance(mut inp: ProvenanceInputs<'_>) -> PickProvenance {
     let allocated = allocated_weapon_sets(inp.final_spec);
     let base_req: BTreeSet<u32> = inp.base_spec.tree.required.iter().copied().collect();
     let extra_req: BTreeSet<u32> = inp.extra_required.iter().copied().collect();
     let all_req: BTreeSet<u32> = base_req.union(&extra_req).copied().collect();
     let backbone_main: BTreeSet<u32> = inp.backbone.main_nodes.iter().copied().collect();
 
-    let mut last_greedy: BTreeMap<u32, &GreedyStepRecord> = BTreeMap::new();
+    let mut last_greedy: BTreeMap<u32, StepEntry<'_>> = BTreeMap::new();
     if let Some(fill) = inp.greedy_fill {
         for step in &fill.steps {
             for &nid in &step.added_nodes {
-                last_greedy.insert(nid, step);
+                last_greedy.insert(
+                    nid,
+                    StepEntry {
+                        rec: step,
+                        replaces: None,
+                        refill_attrs: None,
+                    },
+                );
             }
         }
+    }
+    if let Some(prune) = inp.attr_prune {
+        inp.run.dropped = collect_dropped_and_refills(prune, &mut last_greedy);
     }
 
     let mut ws_added: BTreeMap<u32, WsMove> = BTreeMap::new();
@@ -296,7 +315,7 @@ pub(super) fn build_pick_provenance(inp: ProvenanceInputs<'_>) -> PickProvenance
         let is_landmark =
             resolved.is_some_and(|n| n.is_notable || n.is_keystone || n.is_jewel_socket);
         let is_generic = resolved.is_some_and(|n| n.is_generic_attribute);
-        let greedy_step = last_greedy.get(&nid).copied();
+        let greedy_entry = last_greedy.get(&nid);
 
         let attach_attr = |reason: &mut NodeReason| {
             if is_generic && let Some(code) = spec_node_attribute(inp.final_spec, nid) {
@@ -305,7 +324,8 @@ pub(super) fn build_pick_provenance(inp: ProvenanceInputs<'_>) -> PickProvenance
                     &inp,
                     nid,
                     code,
-                    greedy_step.is_some(),
+                    greedy_entry.is_some(),
+                    greedy_entry.and_then(|e| e.refill_attrs),
                 ));
             }
         };
@@ -344,9 +364,13 @@ pub(super) fn build_pick_provenance(inp: ProvenanceInputs<'_>) -> PickProvenance
             r.ws_move = Some(m.clone());
             attach_attr(&mut r);
             r
-        } else if let Some(step) = greedy_step {
+        } else if let Some(entry) = greedy_entry {
+            let step = entry.rec;
+            let source = entry.replaces.map(|_| "attr_prune".to_string());
             if step.target_node_id == nid {
                 let mut r = base_reason(name, ReasonKind::Greedy, ws);
+                r.source = source;
+                r.replaces = entry.replaces;
                 r.step = Some(step.step);
                 r.target_kind = Some(step.target_kind);
                 r.tier = Some(step.priority_tier);
@@ -361,6 +385,8 @@ pub(super) fn build_pick_provenance(inp: ProvenanceInputs<'_>) -> PickProvenance
                 r
             } else {
                 let mut r = base_reason(name, ReasonKind::Travel, ws);
+                r.source = source;
+                r.replaces = entry.replaces;
                 r.step = Some(step.step);
                 r.target = Some(step.target_node_id);
                 attach_serves(&mut r);

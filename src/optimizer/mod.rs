@@ -11,6 +11,8 @@ mod what_if_score;
 mod allocation_order;
 mod anoint_eval;
 mod ascendancy;
+mod attr_prune;
+mod attr_prune_types;
 mod attrs_delta;
 mod attrs_types;
 mod db_cache;
@@ -45,6 +47,11 @@ pub use anoint::{
     propose_anoints,
 };
 pub use ascendancy::resolve_ascendancy_stage;
+pub use attr_prune::{attribute_pick_candidates, prune_attribute_only_picks};
+pub use attr_prune_types::{
+    AttrPruneCandidate, AttrPruneConfig, AttrPruneOutcome, AttrPruneReport, AttrPruneScreen,
+    AttrPruneScreened, AttrPruneTrial, AttrPruneVerdict, MAX_ATTR_PRUNE_TRIALS,
+};
 pub use attrs::{
     AttributeDeficitSnapshot, AttributeSolverConfig, AttributeSolverResult,
     JointAttributeSolveResult, WeaponSetAttrState, solve_attributes, solve_attributes_joint,
@@ -58,9 +65,9 @@ pub use greedy_report::{GreedyFillResult, GreedyStepRecord};
 pub use helpers::write_buildspec_file;
 pub use pipeline::{optimize_spec_with_supervisor, run_optimize};
 pub use provenance::{
-    AnointPick, AttributeBy, NodeReason, POE2LAB_GIT_REV, PROVENANCE_SCHEMA, PerPointGains,
-    PickProvenance, ProvenanceRun, ReasonKind, RunAudit, RunAuditError, RunOptions, RunTool,
-    WsMove,
+    AnointPick, AttributeBy, DroppedPick, NodeReason, POE2LAB_GIT_REV, PROVENANCE_SCHEMA,
+    PerPointGains, PickProvenance, ProvenanceRun, ReasonKind, RunAudit, RunAuditError, RunOptions,
+    RunTool, WsMove,
 };
 pub use provenance_read::{
     NodeProvenanceView, NodeReport, ProvenanceStatus, RunSummary, node_provenance_view,

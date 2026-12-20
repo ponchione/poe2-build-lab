@@ -14,6 +14,7 @@ use super::output_proj::{Pass4DeficitInputs, compute_pass4_deficits, validate_ob
 use crate::guardrails::types::{has_mind_over_matter_spec, is_chaos_inoculation};
 
 pub(crate) const SCORE_EPS: f64 = 1e-9;
+pub(crate) const PRUNE_DPS_LOSS_TOL: f64 = 0.005;
 
 /// Dimensionless guardrail barrier + boss/clear DPS + defensive summary extracted from PoB2
 /// strictly via [`OutputKeyRegistry`] (§6.10 objective).
