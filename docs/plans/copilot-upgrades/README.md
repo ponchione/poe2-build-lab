@@ -7,17 +7,16 @@ These specs turn poe2lab into a faster build-crafting copilot. They let an LLM q
 A spec's file is deleted in the commit that lands it.
 
 - [06 Repair the deadeye plan](06-deadeye-plan-repair.md): a build task, not a tool change. Use the improved tools to produce a plan that passes every guardrail and keeps as much DPS as possible, then let the owner choose.
-- [10 Live flask and charm uptime](10-live-flask-charm-uptime.md): a flask or charm counts as active only when an uptime claim backs it, on the plan and the live sheet alike, and the player sets that claim on the gear slot. Clears the three false P2 errors on the live sheet.
-- [11 Keep the attribute picks of required nodes](11-optimizer-keep-required-attribute-picks.md): the attribute stages stop changing the Str/Dex/Int pick on attribute nodes the player already allocated, so a re-optimized plan never asks for a respec.
-- [12 Report guardrails at every staged act](12-staged-act-guardrails.md): `optimize` audits every act's tree and reports which acts fail and why. Report only, because a different node order would fix only 3 of the 15 measured act failures.
-- [13 Headline output for the remaining tools](13-headline-output-remaining-tools.md): extend 02's headline mode to `supports`, `sensitivity`, `optimize`, `solve_tree`, `query` and `synergy`, which return 22 to 84 KB today.
+- [15 Weapon-set moves leave the PoB2 worker's build changed](15-worker-weapon-set-move-leak.md): after a `what_if` patch moves a node into a weapon set, later rows and later `what_if` and `sensitivity` calls quietly compute a build without that node. Reproduces on the shadow fixture.
+- [16 Provenance records the attribute of every generic attribute node](16-provenance-greedy-attribute.md): a greedy-picked lone attribute node makes a freshly written plan report `tree_changed: true`.
+- [17 Compact staged audits in the optimize headline](17-compact-staged-audit-headline.md): `staged_audits` is 3.5 KB of the headline and leaves spec 13's size test 244 B of room. Cut it to about 1.6 KB.
+- [18 Live tree resync keeps socketed jewels](18-tree-resync-keeps-jewels.md): a resync drops live jewels, and fails outright when the share code has its own jewel.
+- [19 Live banners stop covering the workbench](19-banners-stop-covering-workbench.md): the attribute-picks form covers the inspector tabs and the tree toolbar. Move banners into normal flow and put the form in a dialog.
+- [20 Drop the `store::CharacterProfile` re-export](20-drop-store-profile-reexport.md): an ADR-0007 leftover from spec 09.
 
-Every dependency outside these lanes has landed, so all three code lanes can start now. Specs in one lane go in order.
+15 to 20 touch different files and can all start now. Spec 15 and spec 17 both add to `tests/mcp_tests.rs`, so rebase the second one onto the first.
 
-- 11, then 12. They edit the same optimizer files.
-- 10.
-- 13.
-- 06 last, after 11, and after 12 if possible. It writes the owner's live character, so run it with the owner, not unattended.
+Run 06 with the owner, not unattended, because it writes the owner's live character. It can run now; running it after 15 and 16 is safer, because it uses `what_if` and writes the first provenance sidecar under `builds/`.
 
 ## Landed
 
@@ -29,6 +28,10 @@ Every dependency outside these lanes has landed, so all three code lanes can sta
 - 07 Live gear upgrade list: `4a174e8`
 - 08 Live Spirit quest capture: `65ef6e0`
 - 09 Live attribute and respec capture: `137a9bd`
+- 10 Live flask and charm uptime: `6f37bd3`
+- 11 Keep the attribute picks of required nodes: `cb4014e`
+- 12 Report guardrails at every staged act: `64d8862`
+- 13 Headline output for the remaining tools: `4eed00a`
 
 ## Dropped
 
@@ -39,7 +42,8 @@ Every dependency outside these lanes has landed, so all three code lanes can sta
 - Pass 5 treats any uptime claim that cites an item with on-kill mana as full mana sustain (`src/guardrails/pass5_sustain.rs:146-154`): a "Killed Recently" claim citing the bow passed with 15.1/s mana cost against 5.7/s recovery. Close it with one negative test.
 - The act-4 starter armour rolls ES recharge instead of resists, because the "maximum energy shield" priority includes `EnergyShieldRegeneration` (`profiles/starter_gear.toml:141-150`). This causes most act-4 resist failures.
 - Derived act-1 and act-2 trees keep every Spirit skill (`src/guardrails/milestone_prefix.rs:237-285`), so they reserve 90 Spirit against 30 and fail Pass 3.
-- Three act failures are attribute-only and would pass with per-act attribute choices.
+- Some act failures are attribute-only and would pass with per-act attribute choices. Since spec 11 keeps 1140 on Str, seed 0 on the deadeye plan fails act2 only on Dex 50 of 57 and act3 only on Dex 65 of 70 (`staged_audits` marks act3 `attribute_only`).
+- Stage 4b has no EHP limit. On the deadeye plan at seed 7, noise 0.1, it dropped Pure Energy (2254) for +9.21% FullDPS and −6.42% TotalEHP. With Staunching also dropped, the run ends +12.3% FullDPS and −7.4% TotalEHP, and it still passes every guardrail. Spec 04 said to revisit this if a run showed a large EHP loss. A limit would be one extra check where trials are accepted (`src/optimizer/attr_prune.rs:425-429`). The owner decides.
 - The quest reward label "+4 Weapon Set Passive Skill Points" (`src/copilot/quest_tracker.rs:89`, `src/db/query_extract.rs:265`) leaves out the 4 regular points the same books grant. Display only.
 
 Checked and not a bug: the passive point budget. Each book grants 2 regular and 2 weapon-set points, and every weapon-set node still spends a regular point. PoB2 (`Build.lua:1051-1058`) and `src/tree/legality.rs:595-597` count it the same way, so spec 09's first open question needs no change. The owner reports that none of the deadeye character's passives are in a weapon set yet, which matches the log.
