@@ -7,6 +7,7 @@ use super::{WorkerTimeoutArgs, emit, short_rev};
 use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::eval::{EvalOptions, EvalReport, evaluate_input};
+use crate::pob::headline::ReportDetail;
 
 #[derive(Debug, Args)]
 pub struct EvalArgs {
@@ -30,6 +31,10 @@ pub struct EvalArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub main_socket_group: Option<u32>,
 
+    /// JSON detail level for --json: full report (default) or the MCP headline
+    #[arg(long, value_enum, default_value_t = ReportDetail::Full)]
+    pub detail: ReportDetail,
+
     #[command(flatten)]
     pub timeouts: WorkerTimeoutArgs,
 }
@@ -43,7 +48,11 @@ pub fn run(paths: &WorkspacePaths, args: EvalArgs, json_output: bool) -> Result<
         main_socket_group: args.main_socket_group.map(|v| v as usize),
     };
     let report = evaluate_input(paths, &target.input, &opts, boot_timeout, request_timeout)?;
-    emit(&report, json_output, print_eval_pretty)?;
+    if json_output && args.detail == ReportDetail::Headline {
+        emit(&report.headline(&[]), true, |_| {})?;
+    } else {
+        emit(&report, json_output, print_eval_pretty)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 

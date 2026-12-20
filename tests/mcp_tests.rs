@@ -696,8 +696,10 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     let duelist_fixture = fixture_str("regress/duelist_maa_triset.toml");
     let helmet_fixture = fixture_str("items/rare_helmet_upgrade.txt");
 
-    let mut mcp_eval_1 =
-        client.call_tool_json("eval", json!({ "input": shadow_fixture, "weapon_set": 1 }));
+    let mut mcp_eval_1 = client.call_tool_json(
+        "eval",
+        json!({ "input": shadow_fixture, "weapon_set": 1, "detail": "full" }),
+    );
     let state_id_1 = mcp_eval_1["state_id"].as_u64().expect("state_id_1");
     assert_eq!(
         state_id_1, 1,
@@ -712,9 +714,31 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
         "MCP `eval` (Shadow) must match CLI `--json`"
     );
 
+    let mut mcp_eval_headline =
+        client.call_tool_json("eval", json!({ "input": shadow_fixture, "weapon_set": 1 }));
+    let mut cli_eval_headline = run_cli_json(
+        &[
+            "eval",
+            &shadow_fixture,
+            "--weapon-set",
+            "1",
+            "--detail",
+            "headline",
+        ],
+        false,
+    );
+    strip_ephemeral_fields(&mut mcp_eval_headline, &["state_id"]);
+    strip_ephemeral_fields(&mut cli_eval_headline, &["state_id"]);
+    assert_eq!(
+        mcp_eval_headline, cli_eval_headline,
+        "MCP `eval` headline (Shadow) must match CLI `--json --detail headline`"
+    );
+
     let t_warm = Instant::now();
-    let mcp_eval_2 =
-        client.call_tool_json("eval", json!({ "input": duelist_fixture, "weapon_set": 1 }));
+    let mcp_eval_2 = client.call_tool_json(
+        "eval",
+        json!({ "input": duelist_fixture, "weapon_set": 1, "detail": "full" }),
+    );
     let warm_ms = t_warm.elapsed().as_millis();
     let state_id_2 = mcp_eval_2["state_id"].as_u64().expect("state_id_2");
     assert_eq!(
@@ -828,7 +852,16 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
         "MCP `what_if` must match CLI `--json`"
     );
 
-    let mcp_audit = client.call_tool_json("audit", json!({ "spec": shadow_fixture }));
+    let mcp_audit_headline = client.call_tool_json("audit", json!({ "spec": shadow_fixture }));
+    let cli_audit_headline =
+        run_cli_json(&["audit", &shadow_fixture, "--detail", "headline"], true);
+    assert_eq!(
+        mcp_audit_headline, cli_audit_headline,
+        "MCP `audit` headline must match CLI `--json --detail headline`"
+    );
+
+    let mcp_audit =
+        client.call_tool_json("audit", json!({ "spec": shadow_fixture, "detail": "full" }));
     assert_eq!(
         mcp_audit["tree_legality"]["budget"]["strict_ws_pool"],
         false
@@ -847,7 +880,7 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
 
     let mcp_audit_strict = client.call_tool_json(
         "audit",
-        json!({ "spec": shadow_fixture, "strict_ws_pool": true }),
+        json!({ "spec": shadow_fixture, "strict_ws_pool": true, "detail": "full" }),
     );
     assert_eq!(
         mcp_audit_strict["tree_legality"]["budget"]["strict_ws_pool"],
@@ -1005,8 +1038,10 @@ fn mcp_pob_tools_match_cli_json_and_reuse_single_supervisor() {
     strip_nested_field(&mut cli_opt, &["provenance", "run", "created_at"]);
     assert_eq!(mcp_opt, cli_opt, "MCP `optimize` must match CLI `--json`");
 
-    let mut mcp_eval_final =
-        client.call_tool_json("eval", json!({ "input": shadow_fixture, "weapon_set": 1 }));
+    let mut mcp_eval_final = client.call_tool_json(
+        "eval",
+        json!({ "input": shadow_fixture, "weapon_set": 1, "detail": "full" }),
+    );
     let state_id_final = mcp_eval_final["state_id"].as_u64().expect("state_id_final");
     assert!(
         state_id_final > state_id_2 + 5,
@@ -1435,6 +1470,91 @@ fn mcp_what_if_cascades_removals_and_flags_requirement_breaks() {
         compact_len < 1500,
         "expected compact structuredContent < 1500 B, got {compact_len}"
     );
+
+    let status = client.close_and_wait();
+    assert!(status.success());
+}
+
+#[test]
+fn mcp_eval_and_audit_default_to_headline() {
+    ensure_default_index_db();
+    let mut client = StdioMcpClient::spawn();
+    client.initialize("2025-06-18");
+
+    let shadow = fixture_str("regress/shadow_infiltrator_endgame.toml");
+
+    let h = client.call_tool_json("eval", json!({ "input": shadow, "weapon_set": 1 }));
+    let f = client.call_tool_json(
+        "eval",
+        json!({ "input": shadow, "weapon_set": 1, "detail": "full" }),
+    );
+    assert_eq!(h["detail"], "headline");
+    assert!(h.get("outputs").is_none());
+    assert!(h.get("upstream").is_none());
+    let h_len = serde_json::to_vec(&h)
+        .expect("serialize eval headline")
+        .len();
+    assert!(
+        h_len < 2048,
+        "expected eval headline compact size < 2048 B, got {h_len}"
+    );
+    assert_eq!(h["headline"]["full_dps"], f["outputs"]["FullDPS"]);
+    assert_eq!(h["headline"]["total_ehp"], f["outputs"]["TotalEHP"]);
+    assert_eq!(h["headline"]["int"], f["outputs"]["Int"]);
+    assert_eq!(h["requirements"]["int"], f["outputs"]["ReqInt"]);
+    assert!(h["requirements"]["str"].is_null());
+    assert_eq!(h["character"], f["character"]);
+
+    let o = client.call_tool_json(
+        "eval",
+        json!({ "input": shadow, "weapon_set": 1, "outputs": ["Life", "NoSuchOutput"] }),
+    );
+    assert_eq!(o["outputs"]["Life"], f["outputs"]["Life"]);
+    assert!(o["outputs"]["NoSuchOutput"].is_null());
+
+    let ah = client.call_tool_json("audit", json!({ "spec": shadow }));
+    let af = client.call_tool_json("audit", json!({ "spec": shadow, "detail": "full" }));
+    assert_eq!(ah["passed"], af["passed"]);
+    assert!(ah.get("pass3_starter_gear").is_none());
+    let ah_len = serde_json::to_vec(&ah)
+        .expect("serialize audit headline")
+        .len();
+    assert!(
+        ah_len < 6144,
+        "expected audit headline compact size < 6144 B, got {ah_len}"
+    );
+    let pass_map = [
+        ("coverage", "pass1_coverage"),
+        ("config", "pass2_config"),
+        ("starter_gear", "pass3_starter_gear"),
+        ("survivability", "pass4_survivability"),
+        ("resources", "pass5_resources"),
+        ("playability", "pass6_playability"),
+    ];
+    for (headline_key, full_key) in pass_map {
+        let expected = af
+            .get(full_key)
+            .filter(|v| !v.is_null())
+            .map(|v| v["passed"].clone())
+            .unwrap_or(JsonValue::Null);
+        assert_eq!(
+            ah["passes"][headline_key], expected,
+            "mismatch for pass '{headline_key}'"
+        );
+    }
+    let full_findings = af["findings"].as_array().expect("full findings array");
+    let expected_findings: Vec<JsonValue> = full_findings
+        .iter()
+        .filter(|entry| entry["severity"] != "info")
+        .cloned()
+        .collect();
+    let expected_info_count = full_findings
+        .iter()
+        .filter(|entry| entry["severity"] == "info")
+        .count();
+    assert_eq!(ah["findings"], JsonValue::Array(expected_findings));
+    assert_eq!(ah["info_findings"], expected_info_count);
+    assert_eq!(ah["headline_metrics"], af["headline_metrics"]);
 
     let status = client.close_and_wait();
     assert!(status.success());

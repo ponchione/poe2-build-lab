@@ -252,7 +252,7 @@ mod tests {
     use super::*;
     use crate::guardrails::has_sibling_milestone_override;
     use crate::pob::OutputScalar;
-    use crate::ui::api::HeadlineStats;
+    use crate::pob::headline::HeadlineStats;
     use crate::ui::api::api_pool::{file_sig, sibling_overrides_sig};
     use crate::ui::server::http_cache::{accepts_gzip, etag_matches, fnv1a_64};
 

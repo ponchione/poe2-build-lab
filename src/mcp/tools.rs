@@ -20,12 +20,7 @@ use crate::copilot::{
 };
 use crate::db::QueryOptions;
 use crate::doctor::run_doctor;
-use crate::eval::{EvalOptions, evaluate_loaded_with_supervisor};
 use crate::export::{ExportOptions, StagingMode, run_export_with_resources};
-use crate::guardrails::{
-    AuditOptions, AuditReport, apply_requested_milestone_if_needed,
-    audit_spec_with_eval_and_context,
-};
 use crate::optimizer::{
     AnointMetric, AnointOptions, AscendancyMode, OptimizeOptions, SensitivityOptions,
     SensitivitySortBy, ServiceInput, SolveTreeOptions, SupportRankMetric, SupportRankOptions,
@@ -185,36 +180,12 @@ struct NodeToolArgs {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct EvalToolArgs {
-    input: Option<String>,
-    #[serde(rename = "char")]
-    char_slug: Option<String>,
-    milestone: Option<String>,
-    weapon_set: Option<u8>,
-    main_socket_group: Option<usize>,
-    request_timeout_secs: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 struct CheckTreeToolArgs {
     spec: Option<String>,
     #[serde(rename = "char")]
     char_slug: Option<String>,
     milestone: Option<String>,
     strict_ws_pool: bool,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct AuditToolArgs {
-    spec: Option<String>,
-    #[serde(rename = "char")]
-    char_slug: Option<String>,
-    profile: Option<String>,
-    milestone: Option<String>,
-    strict_ws_pool: bool,
-    request_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -452,36 +423,14 @@ fn build_tool_definitions() -> Vec<ToolDefinition> {
             ],
             &["id_or_name"],
         ),
-        tool_def(
-            "eval",
-            "Evaluate a BuildSpec, PoB2 XML, share code, or character against headless PoB2.",
-            [
-                p_build("input"),
-                p_char(),
-                p_ms(),
-                p_ws(),
-                p_int(
-                    "main_socket_group",
-                    1,
-                    None,
-                    "Optional 1-based main socket group index.",
-                ),
-                p_to(),
-            ],
-            &[],
-        ),
+        super::eval_audit::eval_tool_definition(),
         tool_def(
             "check_tree",
             "Validate a build's passive tree against all 8 PoE 2 v1.0 legality rules.",
             [p_build("spec"), p_char(), p_ms(), p_sws()],
             &[],
         ),
-        tool_def(
-            "audit",
-            "Run the 6-pass Anti-PoB-Warrior guardrail audit using the persistent PoB2 worker.",
-            [p_build("spec"), p_char(), p_prof(), p_ms(), p_sws(), p_to()],
-            &[],
-        ),
+        super::eval_audit::audit_tool_definition(),
         super::what_if::tool_definition(),
         tool_def(
             "export",
@@ -885,38 +834,7 @@ pub fn dispatch_tool(
                     }),
             )
         }
-        "eval" => {
-            let a: EvalToolArgs = parse_tool_args(name, args_value)?;
-            validate_weapon_set_opt(a.weapon_set)?;
-            validate_positive_opt(a.main_socket_group.map(|v| v as u64), "main_socket_group")?;
-            validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_target(
-                ctx.paths,
-                a.input.as_deref(),
-                a.char_slug.as_deref(),
-                "input",
-                false,
-            )?;
-            let opts = EvalOptions {
-                milestone: a.milestone.or(target.default_milestone),
-                weapon_set: a.weapon_set,
-                main_socket_group: a.main_socket_group,
-            };
-            exec_json((|| {
-                ctx.ensure_upstream()?;
-                ctx.ensure_supervisor()?;
-                let loaded = load_buildspec_input(
-                    &target.input,
-                    opts.milestone.as_deref(),
-                    Some(ctx.paths),
-                )?;
-                ctx.run_with_timeout(a.request_timeout_secs, |_paths, cache| {
-                    let sup = cache.supervisor.as_mut().expect("supervisor ensured");
-                    let upstream = &cache.upstream.as_ref().expect("upstream ensured").value;
-                    evaluate_loaded_with_supervisor(sup, &loaded, upstream, &opts)
-                })
-            })())
-        }
+        "eval" => super::eval_audit::dispatch_eval(ctx, args_value),
         "check_tree" => {
             let a: CheckTreeToolArgs = parse_tool_args(name, args_value)?;
             let target = resolve_mcp_target(
@@ -933,19 +851,7 @@ pub fn dispatch_tool(
                 check_tree(paths, graph, &target.input, ms.as_deref(), a.strict_ws_pool)
             })())
         }
-        "audit" => {
-            let a: AuditToolArgs = parse_tool_args(name, args_value)?;
-            validate_enum_opt(a.profile.as_deref(), "profile", PROFILES)?;
-            validate_positive_opt(a.request_timeout_secs, "request_timeout_secs")?;
-            let target = resolve_mcp_target(
-                ctx.paths,
-                a.spec.as_deref(),
-                a.char_slug.as_deref(),
-                "spec",
-                false,
-            )?;
-            exec_json(execute_audit(ctx, target, a))
-        }
+        "audit" => super::eval_audit::dispatch_audit(ctx, args_value),
         "what_if" => super::what_if::dispatch(ctx, args_value),
         "export" => {
             let a: ExportToolArgs = parse_tool_args(name, args_value)?;
@@ -1181,41 +1087,6 @@ pub fn dispatch_tool(
         }
         unknown => Err(ToolDispatchError::UnknownTool(unknown.to_string())),
     }
-}
-
-fn execute_audit(
-    ctx: &mut ToolExecutionContext<'_>,
-    target: ResolvedSpecTarget,
-    a: AuditToolArgs,
-) -> Result<AuditReport> {
-    let ms = a.milestone.or(target.default_milestone);
-    let mut loaded = load_buildspec_input(&target.input, ms.as_deref(), Some(ctx.paths))?;
-    let milestones = ctx.ensure_milestones()?;
-    apply_requested_milestone_if_needed(
-        &mut loaded.spec,
-        loaded.format,
-        Some(Path::new(&loaded.source)),
-        milestones,
-        ms.as_deref(),
-    )?;
-    let opts = AuditOptions {
-        profile: a.profile.or(target.default_profile),
-        milestone: ms,
-        strict_ws_pool: a.strict_ws_pool,
-        skip_starter_gear: false,
-    };
-    ctx.with_audit_resources(a.request_timeout_secs, |sup, res, audit_ctx| {
-        audit_spec_with_eval_and_context(
-            sup,
-            res,
-            loaded.source,
-            loaded.format,
-            &loaded.spec,
-            &opts,
-            audit_ctx,
-        )
-        .map(|out| out.report)
-    })
 }
 
 fn execute_item_eval(

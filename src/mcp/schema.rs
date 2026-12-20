@@ -127,6 +127,14 @@ pub(super) fn p_sws() -> Prop {
         "Opt in to Rule 3 strict_ws_pool check.",
     )
 }
+pub(super) fn p_detail() -> Prop {
+    p_enum(
+        "detail",
+        &["headline", "full"],
+        Some("headline"),
+        "headline: about 1 KB of key numbers (default). full: the complete report.",
+    )
+}
 
 pub(super) fn common_solver_props(extra: impl IntoIterator<Item = Prop>) -> Vec<Prop> {
     let mut v = vec![

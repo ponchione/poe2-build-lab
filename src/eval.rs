@@ -12,6 +12,10 @@ use crate::buildspec::{
 };
 use crate::config::WorkspacePaths;
 use crate::guardrails::types::detect_staged_channel_dps_from_eval;
+pub use crate::pob::headline::{
+    AttributeRequirements, CoverageCount, CoverageHeadline, SkillDpsHeadline,
+};
+use crate::pob::headline::{HEADLINE_SOURCE_KEYS, HeadlineStats, ReportDetail};
 use crate::pob::{
     ConfigValue, CoverageReport, EvalOutput, HelloFrame, LoadResult, OutputScalar, PobSupervisor,
     SkillDpsEntry,
@@ -75,9 +79,73 @@ pub struct EvalReport {
     pub timings_ms: EvalTimings,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct EvalHeadlineReport {
+    pub detail: ReportDetail,
+    pub input: String,
+    pub input_format: InputFormat,
+    pub milestone: Option<String>,
+    pub state_id: u64,
+    pub character: CharacterSummary,
+    pub weapon_set: u8,
+    pub main_socket_group: usize,
+    pub headline: HeadlineStats,
+    pub requirements: AttributeRequirements,
+    pub mana_cost_per_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_channel_dps: Option<f64>,
+    pub skill_dps: Vec<SkillDpsHeadline>,
+    pub coverage: CoverageHeadline,
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub non_finite: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, Option<OutputScalar>>,
+}
+
 impl EvalReport {
     pub fn get_f64(&self, key: &str) -> Option<f64> {
         crate::pob::protocol::lookup_output_f64(&self.outputs, &self.non_finite_outputs, key)
+    }
+
+    pub fn headline(&self, extra_outputs: &[String]) -> EvalHeadlineReport {
+        let (out, nf) = (&self.outputs, &self.non_finite_outputs);
+        let non_finite = HEADLINE_SOURCE_KEYS
+            .iter()
+            .filter(|k| nf.contains_key(**k))
+            .map(|k| (*k).to_string())
+            .collect();
+        let get_extra = |k: &String| {
+            out.get(k)
+                .cloned()
+                .or_else(|| nf.get(k).cloned().map(OutputScalar::String))
+        };
+        let outputs = extra_outputs
+            .iter()
+            .map(|k| (k.clone(), get_extra(k)))
+            .collect();
+        EvalHeadlineReport {
+            detail: ReportDetail::Headline,
+            input: self.input.clone(),
+            input_format: self.input_format,
+            milestone: self.milestone.clone(),
+            state_id: self.state_id,
+            character: self.character.clone(),
+            weapon_set: self.weapon_set,
+            main_socket_group: self.main_socket_group,
+            headline: HeadlineStats::from_outputs(out),
+            requirements: AttributeRequirements::from_outputs(out),
+            mana_cost_per_sec: out
+                .get("ManaPerSecondCost")
+                .and_then(OutputScalar::as_f64)
+                .filter(|v| v.is_finite()),
+            effective_channel_dps: self.effective_channel_dps,
+            skill_dps: SkillDpsHeadline::from_entries(&self.skill_dps),
+            coverage: CoverageHeadline::from_coverage(&self.coverage),
+            warnings: self.warnings.clone(),
+            non_finite,
+            outputs,
+        }
     }
 }
 

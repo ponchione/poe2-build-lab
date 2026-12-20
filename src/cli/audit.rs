@@ -7,6 +7,7 @@ use super::{SpecTargetArgs, StrictWsPoolArgs, WorkerTimeoutArgs, emit_status, sh
 use crate::character::resolve_spec_target;
 use crate::config::WorkspacePaths;
 use crate::guardrails::{AuditOptions, AuditReport, FindingSeverity, run_audit};
+use crate::pob::headline::ReportDetail;
 
 #[derive(Debug, Args)]
 pub struct AuditArgs {
@@ -21,6 +22,10 @@ pub struct AuditArgs {
     /// Defaults to spec.meta.milestone or endgame.
     #[arg(long)]
     pub milestone: Option<String>,
+
+    /// JSON detail level for --json: full report (default) or the MCP headline
+    #[arg(long, value_enum, default_value_t = ReportDetail::Full)]
+    pub detail: ReportDetail,
 
     #[command(flatten)]
     pub strict_ws: StrictWsPoolArgs,
@@ -44,7 +49,11 @@ pub fn run(paths: &WorkspacePaths, args: AuditArgs, json_output: bool) -> Result
     };
 
     let report = run_audit(paths, &target.input, &opts, boot_timeout, request_timeout)?;
-    emit_status(&report, json_output, report.passed, print_audit_pretty)
+    if json_output && args.detail == ReportDetail::Headline {
+        emit_status(&report.headline(), true, report.passed, |_| {})
+    } else {
+        emit_status(&report, json_output, report.passed, print_audit_pretty)
+    }
 }
 
 fn print_audit_pretty(r: &AuditReport) {

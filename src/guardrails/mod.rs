@@ -1,5 +1,6 @@
 mod ailment_match;
 pub(crate) mod db_cache;
+mod headline;
 pub mod json_f64;
 mod milestone_prefix;
 pub mod milestone_staging;
@@ -32,6 +33,7 @@ use crate::db::{ExportIndex, IndexDb};
 use crate::pob::{EvalOutput, EvalRequestOptions, HelloFrame, PobSupervisor};
 use crate::tree::{PassiveGraph, TreeValidationReport, validate_tree_inferred};
 
+pub use headline::AuditHeadlineReport;
 pub use milestone_staging::{
     CANONICAL_MILESTONES, MilestoneStageContext, MilestoneVariantSource, StagedMilestoneSpec,
     canonical_milestone_index, canonical_milestone_rank, derive_milestone_tree_only,
@@ -157,20 +159,6 @@ pub struct AuditReport {
     pub pass6_playability: Option<Pass6PlayabilityReport>,
     #[serde(default)]
     pub findings: Vec<AuditFinding>,
-}
-
-impl AuditReport {
-    pub fn has_finding_code(&self, code: &str) -> bool {
-        self.findings.iter().any(|f| f.code == code)
-    }
-
-    pub fn error_codes(&self) -> Vec<&str> {
-        self.findings
-            .iter()
-            .filter(|f| f.severity == FindingSeverity::Error)
-            .map(|f| f.code.as_str())
-            .collect()
-    }
 }
 
 /// Runs the full §6.6 guardrail audit on a `BuildSpec` using an already-running [`PobSupervisor`],

@@ -1,4 +1,5 @@
 mod delta;
+pub mod headline;
 pub mod protocol;
 mod recovery;
 mod rpc;

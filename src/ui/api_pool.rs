@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::hash::Hash;
 use std::ops::Deref;
@@ -13,11 +13,9 @@ use axum::response::{IntoResponse, Response};
 
 use crate::copilot::{DeathLogEntry, LootEvalRecord};
 use crate::db::IndexDb;
-use crate::pob::OutputScalar;
 use crate::synergy::SynergyReport;
 use crate::tree::TreeViolation;
 
-use super::HeadlineStats;
 use crate::ui::server::http_cache::fnv1a_64;
 
 const MAX_IDLE_DB_CONNS: usize = 8;
@@ -276,46 +274,6 @@ impl Drop for PooledIndexDb {
         {
             guard.push(db);
         }
-    }
-}
-
-pub(super) fn build_headline_stats(outputs: &BTreeMap<String, OutputScalar>) -> HeadlineStats {
-    let get_f64 = |key: &str| -> Option<f64> { outputs.get(key).and_then(OutputScalar::as_f64) };
-    let finite = |key: &str| -> f64 { get_f64(key).filter(|v| v.is_finite()).unwrap_or(0.0) };
-    let chaos_max_hit = get_f64("ChaosMaximumHitTaken").filter(|v| v.is_finite());
-
-    HeadlineStats {
-        full_dps: finite("FullDPS"),
-        total_dps: finite("TotalDPS"),
-        combined_dps: finite("CombinedDPS"),
-        life: finite("Life"),
-        energy_shield: finite("EnergyShield"),
-        mana: finite("Mana"),
-        total_ehp: finite("TotalEHP"),
-        phys_max_hit: finite("PhysicalMaximumHitTaken"),
-        fire_max_hit: finite("FireMaximumHitTaken"),
-        cold_max_hit: finite("ColdMaximumHitTaken"),
-        lightning_max_hit: finite("LightningMaximumHitTaken"),
-        chaos_max_hit,
-        fire_res: finite("FireResist"),
-        cold_res: finite("ColdResist"),
-        lightning_res: finite("LightningResist"),
-        chaos_res: finite("ChaosResist"),
-        spirit_unreserved: finite("SpiritUnreserved"),
-        mana_unreserved: finite("ManaUnreserved"),
-        mana_regen: get_f64("ManaRegenRecovery")
-            .or_else(|| get_f64("ManaRegen"))
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0),
-        life_regen: get_f64("LifeRegenRecovery")
-            .or_else(|| get_f64("LifeRegen"))
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0),
-        str: finite("Str"),
-        dex: finite("Dex"),
-        int: finite("Int"),
-        crit_chance: finite("CritChance"),
-        crit_multi: finite("CritMultiplier") * 100.0,
     }
 }
 

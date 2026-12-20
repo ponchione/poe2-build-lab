@@ -11,6 +11,7 @@ use crate::copilot::{
 use crate::export::ExportWarning;
 use crate::guardrails::AuditReport;
 use crate::pob::OutputScalar;
+use crate::pob::headline::HeadlineStats;
 use crate::tree::TreeViolation;
 use crate::ui::skill_roadmap::SkillRoadmapView;
 use crate::ui::tree_progression::TreeProgressionView;
@@ -149,35 +150,6 @@ pub struct StagedMilestoneView {
     pub attributes: TreeStateAttributeChoices,
     pub variants: BTreeMap<String, u32>,
     pub point_count: usize,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct HeadlineStats {
-    pub full_dps: f64,
-    pub total_dps: f64,
-    pub combined_dps: f64,
-    pub life: f64,
-    pub energy_shield: f64,
-    pub mana: f64,
-    pub total_ehp: f64,
-    pub phys_max_hit: f64,
-    pub fire_max_hit: f64,
-    pub cold_max_hit: f64,
-    pub lightning_max_hit: f64,
-    pub chaos_max_hit: Option<f64>,
-    pub fire_res: f64,
-    pub cold_res: f64,
-    pub lightning_res: f64,
-    pub chaos_res: f64,
-    pub spirit_unreserved: f64,
-    pub mana_unreserved: f64,
-    pub mana_regen: f64,
-    pub life_regen: f64,
-    pub str: f64,
-    pub dex: f64,
-    pub int: f64,
-    pub crit_chance: f64,
-    pub crit_multi: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

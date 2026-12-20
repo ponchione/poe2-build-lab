@@ -14,6 +14,7 @@ use crate::guardrails::{
 };
 use crate::ingest::clean_skilltree_stat_text;
 use crate::pob::PassiveCoverage;
+use crate::pob::headline::HeadlineStats;
 use crate::tree::PassiveGraph;
 
 use super::super::live_spirit_gap::live_spirit_gap;
@@ -22,8 +23,7 @@ use super::api_milestone::{
     build_staged_milestones_sync, resolve_ui_milestone_spec, split_set0_and_ascendancy,
 };
 use super::api_pool::{
-    build_headline_stats, file_sig, read_recent_copilot_logs, sibling_overrides_sig,
-    strip_braces_prefix,
+    file_sig, read_recent_copilot_logs, sibling_overrides_sig, strip_braces_prefix,
 };
 use super::{
     ApiError, AppState, LiveTreeDiffResponse, LoadedGameResources, OverviewEvalBlock,
@@ -237,7 +237,7 @@ pub fn compute_overview_sync(
         .map(|plan| compute_live_tree_diff(&res, &planned_path, &effective_milestone, &spec, plan))
         .transpose()?;
 
-    let headline = build_headline_stats(&eval_outputs);
+    let headline = HeadlineStats::from_outputs(&eval_outputs);
     let eval = OverviewEvalBlock {
         headline,
         raw_outputs: eval_outputs,
