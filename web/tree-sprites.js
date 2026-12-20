@@ -14,6 +14,8 @@ import {
   resolveSkillSpriteLookupKeys,
 } from './tree-sprite-spec.js';
 
+const BACKDROP_BASE = '#0b1018';
+
 function yieldSpriteWork() {
   if (typeof globalThis.scheduler?.yield === 'function') return globalThis.scheduler.yield();
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -35,10 +37,9 @@ export function createTreeSpriteStore({
   let spritesVersion = 0;
   let bgPattern = null;
   let bgPatternSource = null;
-  let cachedBgGrad = null;
-  let cachedBgCtx = null;
-  let cachedBgW = 0;
-  let cachedBgH = 0;
+  let bgPatternDpr = 0;
+  let bgTileW = 0;
+  let bgTileH = 0;
 
   function buildMaskedAtlas(entry) {
     if (typeof document === 'undefined' || !entry?.image || !entry?.frames) return null;
@@ -207,43 +208,49 @@ export function createTreeSpriteStore({
     return Boolean(atlases.get('frame')?.ready && atlases.get('skills')?.ready && atlases.get('skills-disabled')?.ready);
   }
 
-  function drawBackdrop(ctx, cam, geometry, startNode, precomputedAscPlates = null) {
-    const { viewW, viewH, scale } = cam;
-    if (cachedBgCtx !== ctx || cachedBgW !== viewW || cachedBgH !== viewH) {
-      const bg = ctx.createRadialGradient(viewW * 0.5, viewH * 0.45, 40, viewW * 0.5, viewH * 0.5, Math.max(viewW, viewH) * 0.82);
-      bg.addColorStop(0, '#0f1520');
-      bg.addColorStop(1, '#070a0f');
-      cachedBgGrad = bg;
-      cachedBgCtx = ctx;
-      cachedBgW = viewW;
-      cachedBgH = viewH;
-    }
-    ctx.fillStyle = cachedBgGrad;
-    ctx.fillRect(0, 0, viewW, viewH);
+  function getBackdropPattern(ctx, tile, dpr) {
+    if (bgPattern && bgPatternSource === tile.image && bgPatternDpr === dpr) return bgPattern;
+    if (typeof document === 'undefined') return null;
+    const tileCanvas = document.createElement('canvas');
+    tileCanvas.width = Math.max(1, Math.round(tile.w * dpr));
+    tileCanvas.height = Math.max(1, Math.round(tile.h * dpr));
+    const tctx = tileCanvas.getContext('2d', { alpha: false });
+    if (!tctx) return null;
+    tctx.fillStyle = BACKDROP_BASE;
+    tctx.fillRect(0, 0, tileCanvas.width, tileCanvas.height);
+    tctx.globalAlpha = 0.72;
+    tctx.drawImage(tile.image, tile.x, tile.y, tile.w, tile.h, 0, 0, tileCanvas.width, tileCanvas.height);
+    bgPattern = ctx.createPattern(tileCanvas, 'repeat');
+    bgPatternSource = tile.image;
+    bgPatternDpr = dpr;
+    bgTileW = tileCanvas.width;
+    bgTileH = tileCanvas.height;
+    return bgPattern;
+  }
 
+  function drawBackdrop(ctx, cam, dpr, geometry, startNode, precomputedAscPlates = null) {
+    const { viewW, viewH, scale } = cam;
     const tile = getSprite('background', 'background:Background2');
-    if (tile) {
-      if (bgPatternSource !== tile.image) {
-        bgPattern = ctx.createPattern(tile.image, 'repeat');
-        bgPatternSource = tile.image;
-      }
-      if (bgPattern) {
-        ctx.save();
-        ctx.globalAlpha = 0.72;
-        const ox = (((-cam.x * scale) % tile.w) + tile.w) % tile.w;
-        const oy = (((-cam.y * scale) % tile.h) + tile.h) % tile.h;
-        ctx.translate(ox - tile.w, oy - tile.h);
-        ctx.fillStyle = bgPattern;
-        ctx.fillRect(0, 0, viewW + tile.w * 2, viewH + tile.h * 2);
-        ctx.restore();
-      }
+    const pattern = tile ? getBackdropPattern(ctx, tile, dpr) : null;
+    if (pattern) {
+      const ox = Math.round((((-cam.x * scale * dpr) % bgTileW) + bgTileW) % bgTileW);
+      const oy = Math.round((((-cam.y * scale * dpr) % bgTileH) + bgTileH) % bgTileH);
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, ox - bgTileW, oy - bgTileH);
+      ctx.fillStyle = pattern;
+      ctx.fillRect(0, 0, viewW * dpr + bgTileW * 2, viewH * dpr + bgTileH * 2);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = BACKDROP_BASE;
+      ctx.fillRect(0, 0, viewW, viewH);
     }
 
     const backgrounds = geometry?.backgrounds;
     if (!backgrounds) return;
     const center = backgrounds.center;
-    if (center) {
-      const pos = worldToScreen(center.x, center.y, cam);
+    const pos = center ? worldToScreen(center.x, center.y, cam) : null;
+    const reach = center ? Math.max(center.width * 0.98, Math.hypot(center.wheel_width, center.wheel_height)) * scale : 0;
+    if (center && pos.x + reach > 0 && pos.x - reach < viewW && pos.y + reach > 0 && pos.y - reach < viewH) {
       const portrait = getSprite(center.atlas, center.frame_key);
       if (portrait) {
         const r = center.width * scale * 0.98;

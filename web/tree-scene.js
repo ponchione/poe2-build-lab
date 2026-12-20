@@ -2,18 +2,29 @@ import { NODE_COLORS, screenToWorld } from './core.js';
 import { drawProgressionStepBadges } from './tree-hud.js';
 import {
   drawBatchedSpritePass,
-  drawCachedWorldEdges,
   drawVectorFallbackNode,
-  resolveActiveEdgeColor,
   strokePreparedEdgeList,
 } from './tree-render-passes.js';
 import { querySpatialVisibleNodes } from './tree-spatial.js';
 
 const LOD_SCALE_THRESHOLD = 0.045;
 const MAX_SEARCH_OVERLAY_LABELS = 60;
+const SCENE_OVERSCAN = 256;
+const SCENE_MAX_STRETCH = 1.6;
 
-export function drawBatchedTreeEdges(ctx, preparedEdges, allocById, cam, tl, br, showDiff, spritesReady, derived = null) {
-  if (derived && drawCachedWorldEdges(ctx, derived, cam, spritesReady)) return;
+/**
+ * Places a static scene rendered at `sceneCam` so it lines up with `cam`, letting pans and zooms reuse it.
+ */
+export function computeSceneBlit(sceneCam, cam) {
+  const k = cam.scale / sceneCam.scale;
+  const w = sceneCam.viewW * k;
+  const h = sceneCam.viewH * k;
+  const x = cam.viewW / 2 + (sceneCam.x - cam.x) * cam.scale - w / 2;
+  const y = cam.viewH / 2 + (sceneCam.y - cam.y) * cam.scale - h / 2;
+  return { x, y, w, h, k, covers: x <= 0 && y <= 0 && x + w >= cam.viewW && y + h >= cam.viewH };
+}
+
+export function drawBatchedTreeEdges(ctx, derived, cam, tl, br, spritesReady) {
   const { x: camX, y: camY, scale } = cam;
   const halfW = cam.viewW / 2;
   const halfH = cam.viewH / 2;
@@ -26,29 +37,11 @@ export function drawBatchedTreeEdges(ctx, preparedEdges, allocById, cam, tl, br,
   const activeW = Math.max(2.4, 28 * scale);
 
   ctx.lineCap = 'round';
-  let unalloc = derived?.unallocEdges;
-  let activeBuckets = derived?.activeEdgeBuckets;
-  if (!unalloc || !activeBuckets) {
-    unalloc = [];
-    activeBuckets = new Map();
-    for (let i = 0; i < preparedEdges.length; i += 1) {
-      const pe = preparedEdges[i];
-      if (pe.isCrossAsc) continue;
-      const aFrom = allocById.get(pe.fromId);
-      const aTo = allocById.get(pe.toId);
-      if ((aFrom?.allocated && aTo?.allocated) || (showDiff && (aFrom?.diffState || aTo?.diffState))) {
-        const color = resolveActiveEdgeColor(aFrom, aTo);
-        let list = activeBuckets.get(color);
-        if (!list) { list = []; activeBuckets.set(color, list); }
-        list.push(pe);
-      } else unalloc.push(pe);
-    }
-  }
-  strokePreparedEdgeList(ctx, unalloc, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, unallocColor, unallocW);
-  if (derived?.futureEdges?.length) {
+  strokePreparedEdgeList(ctx, derived.unallocEdges, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, unallocColor, unallocW);
+  if (derived.futureEdges.length) {
     strokePreparedEdgeList(ctx, derived.futureEdges, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, 'rgba(226, 188, 103, 0.3)', Math.max(1.5, 17 * scale));
   }
-  for (const [color, list] of activeBuckets) {
+  for (const [color, list] of derived.activeEdgeBuckets) {
     strokePreparedEdgeList(ctx, list, camX, camY, scale, halfW, halfH, minVisX, maxVisX, minVisY, maxVisY, color, activeW);
   }
 }
@@ -154,24 +147,37 @@ export function drawPassiveLabelList(ctx, labelQueue) {
 export function createTreeSceneRenderer(spriteStore) {
   const sceneCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
   const sceneCtx = sceneCanvas ? sceneCanvas.getContext('2d', { alpha: false }) : null;
-  let lastSceneKey = '';
+  let dpr = 1;
+  let sceneCam = null;
+  let sceneKey = '';
 
-  function resize(backingW, backingH, dpr) {
-    if (!sceneCanvas || !sceneCtx) return;
-    sceneCanvas.width = backingW;
-    sceneCanvas.height = backingH;
-    sceneCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    lastSceneKey = '';
+  function resize(nextDpr) {
+    dpr = nextDpr;
+    sceneKey = '';
   }
 
   function invalidate() {
-    lastSceneKey = '';
+    sceneKey = '';
+  }
+
+  function renderScene(prepared, derived, cam, spritesReady) {
+    sceneCam = { x: cam.x, y: cam.y, scale: cam.scale, viewW: cam.viewW + SCENE_OVERSCAN * 2, viewH: cam.viewH + SCENE_OVERSCAN * 2 };
+    const backingW = Math.round(sceneCam.viewW * dpr);
+    const backingH = Math.round(sceneCam.viewH * dpr);
+    if (sceneCanvas.width !== backingW || sceneCanvas.height !== backingH) {
+      sceneCanvas.width = backingW;
+      sceneCanvas.height = backingH;
+    }
+    sceneCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const tl = screenToWorld(-140, -140, sceneCam);
+    const br = screenToWorld(sceneCam.viewW + 140, sceneCam.viewH + 140, sceneCam);
+    drawStaticLayer(sceneCtx, prepared, derived, sceneCam, spritesReady, tl, br);
   }
 
   const visibleNodesBuf = [];
   const spriteBatchBuf = [];
 
-  function drawStaticLayer(targetCtx, prepared, derived, cam, showDiff, spritesReady, tl, br) {
+  function drawStaticLayer(targetCtx, prepared, derived, cam, spritesReady, tl, br) {
     const scale = cam.scale;
     const camX = cam.x;
     const camY = cam.y;
@@ -182,13 +188,13 @@ export function createTreeSceneRenderer(spriteStore) {
     const activeAscendancy = geometry.ascendancy || '';
     const spritesVer = spriteStore.getVersion();
 
-    spriteStore.drawBackdrop(targetCtx, cam, geometry, prepared.startNode, prepared.visibleAscPlates);
+    spriteStore.drawBackdrop(targetCtx, cam, dpr, geometry, prepared.startNode, prepared.visibleAscPlates);
 
     if (spritesReady && !lowDetail) {
       spriteStore.drawDecorations(targetCtx, cam, geometry, derived.allocatedGroupIds, tl, br, prepared.visibleDecorations);
     }
 
-    drawBatchedTreeEdges(targetCtx, prepared.preparedEdges, derived.allocById, cam, tl, br, showDiff, spritesReady, derived);
+    drawBatchedTreeEdges(targetCtx, derived, cam, tl, br, spritesReady);
 
     const staticLabels = [], lodSmallCoords = [], futureCoords = [], progBadges = [];
     spriteBatchBuf.length = 0;
@@ -390,10 +396,10 @@ export function createTreeSceneRenderer(spriteStore) {
     if (overlayLabels.length > 0) drawPassiveLabelList(ctx, overlayLabels);
   }
 
-  function render(ctx, canvas, prepared, derived, cam, overlayState) {
-    const { viewW, viewH, scale } = cam;
+  function render(ctx, prepared, derived, cam, overlayState) {
+    const { viewW, viewH } = cam;
     if (!prepared || !prepared.preparedNodes.length) {
-      spriteStore.drawBackdrop(ctx, cam, prepared?.geometry || null, null);
+      spriteStore.drawBackdrop(ctx, cam, dpr, prepared?.geometry || null, null);
       ctx.fillStyle = '#8a99b3';
       ctx.font = '500 14px system-ui, sans-serif';
       ctx.textAlign = 'center';
@@ -405,19 +411,20 @@ export function createTreeSceneRenderer(spriteStore) {
     const tl = screenToWorld(-140, -140, cam);
     const br = screenToWorld(viewW + 140, viewH + 140, cam);
 
-    if (sceneCanvas && sceneCtx && !overlayState.isInteracting) {
-      const sceneKey = `${cam.x.toFixed(2)}|${cam.y.toFixed(2)}|${scale.toFixed(6)}|${canvas.width}|${canvas.height}|${overlayState.allocVersion}|${spriteStore.getVersion()}`;
-      if (sceneKey !== lastSceneKey) {
-        drawStaticLayer(sceneCtx, prepared, derived, cam, overlayState.showDiff, spritesReady, tl, br);
-        lastSceneKey = sceneKey;
+    if (sceneCanvas && sceneCtx) {
+      const contentKey = `${overlayState.allocVersion}|${spriteStore.getVersion()}|${viewW}|${viewH}`;
+      let blit = sceneCam && contentKey === sceneKey ? computeSceneBlit(sceneCam, cam) : null;
+      if (!blit || !blit.covers || (blit.k !== 1 && (!overlayState.isInteracting || blit.k > SCENE_MAX_STRETCH))) {
+        renderScene(prepared, derived, cam, spritesReady);
+        sceneKey = contentKey;
+        blit = computeSceneBlit(sceneCam, cam);
       }
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(sceneCanvas, 0, 0);
+      ctx.drawImage(sceneCanvas, Math.round(blit.x * dpr), Math.round(blit.y * dpr), sceneCanvas.width * blit.k, sceneCanvas.height * blit.k);
       ctx.restore();
     } else {
-      lastSceneKey = '';
-      drawStaticLayer(ctx, prepared, derived, cam, overlayState.showDiff, spritesReady, tl, br);
+      drawStaticLayer(ctx, prepared, derived, cam, spritesReady, tl, br);
     }
 
     if (

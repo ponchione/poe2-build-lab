@@ -13,6 +13,8 @@ import { createTreeSpriteStore } from './tree-sprites.js';
 import { createTreeSceneRenderer } from './tree-scene.js';
 import { buildNodeTooltipHtml, buildPreviewHudHtml, buildTreeCanvasShellHtml } from './tree-hud.js';
 
+const WHEEL_ZOOM_PER_PIXEL = Math.log(1.16) / 100;
+
 export function mountSkillTreeCanvas(container, {
   isOffline = false,
   treeAssets = null,
@@ -74,7 +76,7 @@ export function mountSkillTreeCanvas(container, {
     searchDebounceId: null, hoveredNodeId: null, selectedNodeId: null,
     tooltipNodeId: null, tooltipAllocVersion: -1, tooltipPreviewMode: false, ttW: 310, ttH: 160,
     isDragging: false, dragMoved: false, dragStartX: 0, dragStartY: 0, camStartX: 0, camStartY: 0,
-    pendingMouse: null, mouseRafId: null, rafId: null, resizeRafId: null, wheelSettleId: null,
+    rafId: null, resizeRafId: null, wheelSettleId: null,
     isWheelZooming: false, canvasSkipped: false, activeVariantNodeId: null, pulsePhase: 0, lastPulseTs: 0, searchPulseUntil: 0,
     progOverlay: { stepByNodeId: null, steps: null, scrubStepIndex: null, showBadges: false, targetNodeId: null },
   };
@@ -155,7 +157,7 @@ export function mountSkillTreeCanvas(container, {
     canvas.style.width = `${w}px`;
     canvas.style.height = `${h}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    sceneRenderer.resize(backingW, backingH, dpr);
+    sceneRenderer.resize(dpr);
     state.cam.viewW = w;
     state.cam.viewH = h;
     draw();
@@ -234,9 +236,8 @@ export function mountSkillTreeCanvas(container, {
   }
 
   function draw() {
-    sceneRenderer.render(ctx, canvas, state.prepared, getDerivedAlloc(), state.cam, {
+    sceneRenderer.render(ctx, state.prepared, getDerivedAlloc(), state.cam, {
       allocVersion: state.allocVersion,
-      showDiff: state.showDiff,
       searchMatchedMeta: state.searchMatchedMeta,
       searchMatchedIds: state.searchMatchedIds,
       hoveredNodeId: state.hoveredNodeId,
@@ -587,7 +588,10 @@ export function mountSkillTreeCanvas(container, {
       state.isWheelZooming = true;
       clearTimeout(state.wheelSettleId);
       state.wheelSettleId = setTimeout(() => { state.isWheelZooming = false; scheduleDraw(); }, 120);
-      state.cam = zoomCameraAtPoint(state.cam, e.clientX - rect.left, e.clientY - rect.top, e.deltaY < 0 ? 1.16 : 1 / 1.16);
+      const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? state.cam.viewH : 1;
+      const delta = Math.max(-300, Math.min(300, e.deltaY * unit));
+      const factor = Math.exp(-delta * (e.ctrlKey ? 0.01 : WHEEL_ZOOM_PER_PIXEL));
+      state.cam = zoomCameraAtPoint(state.cam, e.clientX - rect.left, e.clientY - rect.top, factor);
       scheduleDraw();
     },
     { passive: false }
@@ -668,28 +672,11 @@ export function mountSkillTreeCanvas(container, {
       }
       return;
     }
-    state.pendingMouse = { clientX: e.clientX, clientY: e.clientY };
-    if (state.mouseRafId === null) {
-      state.mouseRafId = requestAnimationFrame(() => {
-        state.mouseRafId = null;
-        const pending = state.pendingMouse;
-        state.pendingMouse = null;
-        if (pending) processMousePosition(pending.clientX, pending.clientY);
-      });
-    }
+    processMousePosition(e.clientX, e.clientY);
   });
 
   window.addEventListener('mouseup', (e) => {
     if (!state.isDragging) return;
-    if (state.mouseRafId !== null) {
-      cancelAnimationFrame(state.mouseRafId);
-      state.mouseRafId = null;
-      if (state.pendingMouse) {
-        const pending = state.pendingMouse;
-        state.pendingMouse = null;
-        processMousePosition(pending.clientX, pending.clientY);
-      }
-    }
     state.isDragging = false;
     stage.classList.remove('dragging');
     scheduleDraw();

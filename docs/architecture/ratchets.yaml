@@ -29,5 +29,5 @@ file_lines:
   src/tree/steiner.rs: 859
   src/ui/api.rs: 858
   web/core.js: 579
-  web/tree-canvas.js: 845
+  web/tree-canvas.js: 832
 legacy_layer_edges: []

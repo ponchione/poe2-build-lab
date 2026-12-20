@@ -129,6 +129,7 @@ import {
 import { mountActSplitBar } from './panels/act_bar.js';
 import { mountExplorerPanel } from './panels/explorer.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
+import { computeSceneBlit } from './tree-scene.js';
 import { isEditableTarget } from './app.js';
 import { formatCharacterOptionLabel, normalizeLayoutMode } from './panels/header.js';
 import { buildDeathRecapPrefill, getDeathEntryKey, mountCopilotPanel } from './panels/copilot.js';
@@ -440,6 +441,17 @@ test('Geometry math: bounds, curved orbital arcs, degenerate fallbacks, camera z
   const backScreen = worldToScreen(worldAfter.x, worldAfter.y, cam1);
   assert.ok(Math.abs(backScreen.x - cursorScreen.x) < 1e-6);
 
+  const sceneCam = { x: 1200, y: -700, scale: 0.1, viewW: 1512, viewH: 1312 };
+  const liveCam = { x: 1350, y: -610, scale: 0.13, viewW: 1000, viewH: 800 };
+  const blit = computeSceneBlit(sceneCam, liveCam);
+  const probe = { x: 1500, y: -400 };
+  const inScene = worldToScreen(probe.x, probe.y, sceneCam);
+  const live = worldToScreen(probe.x, probe.y, liveCam);
+  assert.ok(Math.abs(blit.x + inScene.x * blit.k - live.x) < 1e-6);
+  assert.ok(Math.abs(blit.y + inScene.y * blit.k - live.y) < 1e-6);
+  assert.equal(blit.covers, true);
+  assert.equal(computeSceneBlit(sceneCam, { ...liveCam, x: sceneCam.x + 4000 }).covers, false);
+
   const spatial = createNodeSpatialIndex(testFixture.geometry.nodes, 256);
   const startNode = nodeMap.get(54447);
   const hit = querySpatialHitNode(spatial, startNode.x + 2, startNode.y - 2, 0.1, false);
@@ -675,7 +687,7 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   assert.equal(typeof spriteSpecMod.resolveNodeFrameKey, 'function');
   assert.equal(typeof spatialMod.createNodeSpatialIndex, 'function');
   assert.equal(typeof spritesMod.createTreeSpriteStore, 'function');
-  assert.equal(typeof renderPassesMod.drawCachedWorldEdges, 'function');
+  assert.equal(typeof renderPassesMod.strokePreparedEdgeList, 'function');
   assert.equal(typeof sceneMod.createTreeSceneRenderer, 'function');
   assert.equal(typeof treeMod.mountSkillTreeCanvas, 'function');
   assert.equal(typeof actBarMod.mountActSplitBar, 'function');
