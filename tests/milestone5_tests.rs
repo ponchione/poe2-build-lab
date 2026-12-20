@@ -1255,3 +1255,92 @@ fn test_optimize_out_description_states_failed_run_and_replaces_old_status() {
     );
     assert_eq!(report.spec.meta.description, written.meta.description);
 }
+
+#[test]
+fn test_greedy_attribute_target_keeps_tree_unchanged() {
+    let paths = common::workspace_paths();
+    let graph = common::shared_graph();
+    let db = common::open_db();
+    let res = shared_audit_resources(&paths, &db);
+    let base_spec = clean_act6_warrior_required_only_spec();
+    let mut sup = common::lock_supervisor();
+    let dir = tempdir().expect("tempdir");
+    let plan_path = dir.path().join("plan.toml");
+    let prov_path = dir.path().join("plan.provenance.json");
+
+    let opts = OptimizeOptions {
+        seed: 1,
+        exploration_noise: 0.25,
+        max_bundle_cost: 6,
+        max_candidates_per_step: Some(36),
+        max_main_points: Some(24),
+        anoint_options: AnointOptions {
+            top_n: 1,
+            verify_top_with_tier_c: false,
+            ..Default::default()
+        },
+        skip_weapon_set_split: true,
+        out_spec_path: Some(plan_path.clone()),
+        ..Default::default()
+    };
+
+    optimize_spec_with_supervisor(
+        &mut sup,
+        res,
+        "m5-act6-warrior.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &base_spec,
+        &opts,
+    )
+    .expect("optimize run");
+
+    let written = BuildSpec::from_file(&plan_path).expect("load written plan.toml");
+    let prov = read_pick_provenance(&plan_path)
+        .expect("read plan.provenance.json")
+        .expect("sidecar file must exist");
+
+    let (&attr_nid, attr_reason) = prov
+        .nodes
+        .iter()
+        .find(|(nid, r)| {
+            r.kind == ReasonKind::Greedy
+                && graph
+                    .resolve_node_ref(**nid, Some("Warrior"), None)
+                    .is_some_and(|n| n.is_generic_attribute)
+        })
+        .expect("expected a greedy-targeted generic attribute node");
+
+    let written_attr = if written.tree.attributes.str.contains(&attr_nid) {
+        "str"
+    } else if written.tree.attributes.dex.contains(&attr_nid) {
+        "dex"
+    } else if written.tree.attributes.int.contains(&attr_nid) {
+        "int"
+    } else {
+        panic!("written spec has no attribute override for node {attr_nid}");
+    };
+
+    assert_eq!(
+        attr_reason.attribute.as_deref(),
+        Some(written_attr),
+        "greedy attribute node {attr_nid} must record written spec's attribute choice"
+    );
+    assert!(attr_reason.attribute_by.is_some());
+
+    let attr_view = node_provenance_view(&prov_path, Some(&prov), graph, &written, attr_nid);
+    assert!(
+        !attr_view.tree_changed,
+        "freshly written plan must report tree_changed=false for greedy attribute node {attr_nid}: {attr_view:?}"
+    );
+    assert!(
+        !attr_view.why.contains("changed"),
+        "greedy attribute node why must not contain a changed suffix: {}",
+        attr_view.why
+    );
+
+    let req_view = node_provenance_view(&prov_path, Some(&prov), graph, &written, 7721);
+    assert!(
+        !req_view.tree_changed,
+        "freshly written plan must report tree_changed=false for required node 7721: {req_view:?}"
+    );
+}

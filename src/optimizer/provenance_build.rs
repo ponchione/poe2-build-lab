@@ -339,7 +339,7 @@ pub(super) fn build_pick_provenance(mut inp: ProvenanceInputs<'_>) -> PickProven
             }
         };
 
-        let reason = if is_asc {
+        let mut reason = if is_asc {
             let mut r = base_reason(name, ReasonKind::Ascendancy, ws);
             r.source = Some(asc_source.to_string());
             r
@@ -347,13 +347,11 @@ pub(super) fn build_pick_provenance(mut inp: ProvenanceInputs<'_>) -> PickProven
             let mut r = base_reason(name, ReasonKind::Required, ws);
             r.source = Some("spec".to_string());
             attach_serves(&mut r);
-            attach_attr(&mut r);
             r
         } else if extra_req.contains(&nid) {
             let mut r = base_reason(name, ReasonKind::Required, ws);
             r.source = Some("cli".to_string());
             attach_serves(&mut r);
-            attach_attr(&mut r);
             r
         } else if is_free {
             base_reason(name, ReasonKind::Quest, ws)
@@ -363,7 +361,6 @@ pub(super) fn build_pick_provenance(mut inp: ProvenanceInputs<'_>) -> PickProven
         {
             let mut r = base_reason(name, ReasonKind::WsSplit, ws);
             r.ws_move = Some(m.clone());
-            attach_attr(&mut r);
             r
         } else if let Some(entry) = greedy_entry {
             let step = entry.rec;
@@ -391,18 +388,17 @@ pub(super) fn build_pick_provenance(mut inp: ProvenanceInputs<'_>) -> PickProven
                 r.step = Some(step.step);
                 r.target = Some(step.target_node_id);
                 attach_serves(&mut r);
-                attach_attr(&mut r);
                 r.ws_move = ws_moved.get(&nid).cloned();
                 r
             }
         } else if backbone_main.contains(&nid) {
             let mut r = base_reason(name, ReasonKind::Backbone, ws);
             attach_serves(&mut r);
-            attach_attr(&mut r);
             r
         } else {
             base_reason(name, ReasonKind::Unexplained, ws)
         };
+        attach_attr(&mut reason);
         nodes.insert(nid, reason);
     }
 
