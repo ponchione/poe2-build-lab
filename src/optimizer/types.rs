@@ -23,6 +23,7 @@ use super::greedy_report::GreedyFillResult;
 use super::provenance::PickProvenance;
 use super::sensitivity::SensitivityReport;
 use super::slot_priority::{NextUpgrade, SlotStatPriority};
+use super::staged_attrs::StagedAttributeFlip;
 use super::staged_audit::StagedAudit;
 use super::supports::SupportRankReport;
 
@@ -72,6 +73,7 @@ pub struct PipelineTimingsMs {
     pub anoint_ms: u64,
     pub final_audit_ms: u64,
     pub staged_audits_ms: u64,
+    pub staged_attrs_ms: u64,
     pub total_ms: u64,
 }
 
@@ -356,6 +358,8 @@ pub struct OptimizeReport {
     pub final_audit: Option<AuditReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub staged_audits: Vec<StagedAudit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_attribute_flips: Vec<StagedAttributeFlip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective: Option<ObjectiveComparison>,
     pub spec: BuildSpec,

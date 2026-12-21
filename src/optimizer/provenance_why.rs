@@ -6,6 +6,7 @@ use crate::tree::PassiveGraph;
 use super::provenance::{
     AnointPick, AttributeBy, DroppedPick, NodeReason, ReasonKind, RunTool, resolved_node_name,
 };
+use super::staged_attrs::StagedAttributeFlip;
 
 pub(super) fn tool_label(tool: RunTool) -> &'static str {
     match tool {
@@ -30,6 +31,7 @@ fn attr_by_label(by: Option<AttributeBy>) -> &'static str {
         Some(AttributeBy::Greedy) => "chosen when added",
         Some(AttributeBy::Attributes) => "attribute stage",
         Some(AttributeBy::StarterReconcile) => "starter-gear reconcile",
+        Some(AttributeBy::Staged) => "staged act repair",
     }
 }
 
@@ -130,10 +132,12 @@ pub(super) fn format_dropped_why(
 }
 
 pub(super) fn format_recorded_why(
+    node_id: u32,
     reason: &NodeReason,
     graph: &PassiveGraph,
     spec: &BuildSpec,
     allocated: &BTreeMap<u32, u8>,
+    staged_flips: &[StagedAttributeFlip],
 ) -> String {
     let asc_id = (!spec.character.ascendancy.trim().is_empty())
         .then(|| {
@@ -235,11 +239,35 @@ pub(super) fn format_recorded_why(
     };
 
     if let Some(attr) = reason.attribute.as_deref() {
-        text.push_str(&format!(
-            " · +5 {} ({})",
-            attr_title(attr),
-            attr_by_label(reason.attribute_by)
-        ));
+        let staged_flip = (reason.attribute_by == Some(AttributeBy::Staged))
+            .then(|| {
+                staged_flips
+                    .iter()
+                    .rev()
+                    .find(|f| f.node == node_id && f.to == attr)
+            })
+            .flatten();
+        if let Some(flip) = staged_flip {
+            match flip.requirement.as_deref() {
+                Some(req) => text.push_str(&format!(
+                    " · +5 {} so {}'s {} requirement is met",
+                    attr_title(attr),
+                    req,
+                    flip.act
+                )),
+                None => text.push_str(&format!(
+                    " · +5 {} so {}'s attribute requirement is met",
+                    attr_title(attr),
+                    flip.act
+                )),
+            }
+        } else {
+            text.push_str(&format!(
+                " · +5 {} ({})",
+                attr_title(attr),
+                attr_by_label(reason.attribute_by)
+            ));
+        }
     }
     if reason.kind != ReasonKind::WsSplit
         && let Some(m) = &reason.ws_move

@@ -10,8 +10,8 @@ use poe2lab::guardrails::{
     primary_skill_group_for_ws,
 };
 use poe2lab::optimizer::{
-    AnointOptions, AscendancyMode, OptimizeOptions, ProvenanceStatus, ReasonKind, RunAuditError,
-    SolveTreeOptions, StagedAudit, boss_scoring_spec, node_provenance_view,
+    AnointOptions, AscendancyMode, AttributeBy, OptimizeOptions, ProvenanceStatus, ReasonKind,
+    RunAuditError, SolveTreeOptions, StagedAudit, boss_scoring_spec, node_provenance_view,
     optimize_spec_with_supervisor, read_pick_provenance, run_optimize, run_solve_tree,
     solve_tree_with_supervisor, write_buildspec_file,
 };
@@ -317,6 +317,447 @@ fn test_optimize_reports_staged_milestone_audits() {
         report.provenance.as_ref().expect("provenance").run.staged,
         report.staged_audits
     );
+}
+
+#[test]
+fn optimize_repairs_attribute_choices_for_earlier_acts() {
+    let paths = common::workspace_paths();
+    let db = common::open_db();
+    let res = shared_audit_resources(&paths, &db);
+    let base_toml = r#"
+uptime_claims = []
+
+[meta]
+slug = "staged-attr-repair-test"
+milestone = "act6"
+profile = "balanced"
+core_mechanics = ["gem:Metadata/Items/Gem/SkillGemPoisonBurstArrow"]
+
+[character]
+class = "Ranger"
+ascendancy = "Ranger1"
+level = 62
+main_socket_group = 1
+weapon_set = 1
+
+[tree]
+nodes = [56651, 35234, 6789, 4313, 28992, 22795, 42781, 35987, 13828, 1140, 15507, 48401, 10909, 33053, 4844, 58013, 50795, 17726, 11826, 14354, 46213, 55625]
+required = [56651, 35234, 6789, 4313, 28992, 22795, 42781, 35987, 13828, 1140, 15507, 48401, 10909, 33053, 4844, 58013, 50795, 17726, 11826]
+
+[tree.attributes]
+str = [1140, 15507]
+int = [48401, 10909]
+
+[[skills]]
+role = "clear_primary"
+enabled = true
+sets = [1]
+full_dps = true
+label = "Poisonburst Arrow"
+main_active_skill = 1
+
+[[skills.gems]]
+id = "Metadata/Items/Gem/SkillGemPoisonBurstArrow"
+level = 14
+quality = 0
+enabled = true
+
+[[skills.gems]]
+id = "Metadata/Items/Gem/SupportGemHeft"
+level = 1
+quality = 0
+enabled = true
+
+[[skills.gems]]
+id = "Metadata/Items/Gems/SupportGemBrutalityTwo"
+level = 1
+quality = 0
+enabled = true
+
+[[skills.gems]]
+id = "Metadata/Items/Gems/SupportGemMartialTempoTwo"
+level = 1
+quality = 0
+enabled = true
+
+[[skills]]
+role = "spirit_buff"
+enabled = true
+sets = [1]
+full_dps = false
+label = "Wind Dancer"
+main_active_skill = 1
+
+[[skills.gems]]
+id = "Metadata/Items/Gem/SkillGemWindDancer"
+level = 14
+quality = 0
+enabled = true
+
+[[items]]
+key = "bow"
+slot = "Weapon 1"
+raw = """
+Rarity: RARE
+Tempest Recurve
+Militant Bow
+Quality: 10
+LevelReq: 62
+Implicits: 0
+115% increased Physical Damage
+Adds 16 to 29 Physical Damage
+15% increased Attack Speed
++20 to Dexterity
+"""
+
+[[items]]
+key = "quiver"
+slot = "Weapon 2"
+raw = """
+Rarity: RARE
+Gale Fletch
+Primed Quiver
+LevelReq: 51
+Implicits: 1
+9% increased Attack Speed
+Adds 8 to 14 Physical Damage to Attacks
+28% increased Damage with Bow Skills
++22 to Dexterity
++24% to Lightning Resistance
+"""
+
+[[items]]
+key = "helm"
+slot = "Helmet"
+raw = """
+Rarity: RARE
+Warden Crest
+Death Mask
+Quality: 10
+LevelReq: 61
+Implicits: 0
++110 to maximum Life
++42 to maximum Energy Shield
+55% increased Evasion and Energy Shield
++28% to Cold Resistance
+"""
+
+[[items]]
+key = "body"
+slot = "Body Armour"
+raw = """
+Rarity: RARE
+Windrunner Coat
+Hawker's Jacket
+Quality: 10
+LevelReq: 62
+Implicits: 0
++125 to maximum Life
++65 to maximum Energy Shield
+65% increased Evasion and Energy Shield
++30% to Fire Resistance
+"""
+
+[[items]]
+key = "gloves"
+slot = "Gloves"
+raw = """
+Rarity: RARE
+Swift Grip
+Utility Wraps
+Quality: 10
+LevelReq: 61
+Implicits: 0
++75 to maximum Life
+5% of Physical Attack Damage Leeched as Mana
+11% increased Attack Speed
++26% to Cold Resistance
+"""
+
+[[items]]
+key = "boots"
+slot = "Boots"
+raw = """
+Rarity: RARE
+Gale Treads
+Bladed Shoes
+Quality: 10
+LevelReq: 61
+Implicits: 0
+20% increased Movement Speed
++80 to maximum Life
++28% to Fire Resistance
++28% to Lightning Resistance
+"""
+
+[[items]]
+key = "amulet"
+slot = "Amulet"
+raw = """
+Rarity: RARE
+Horizon Torc
+Pearlescent Amulet
+LevelReq: 30
+Implicits: 1
++9% to all Elemental Resistances
++85 to maximum Life
++80 to maximum Mana
++14% to all Elemental Resistances
+55% increased Mana Regeneration Rate
+"""
+
+[[items]]
+key = "ring1"
+slot = "Ring 1"
+raw = """
+Rarity: RARE
+Storm Band
+Amethyst Ring
+LevelReq: 20
+Implicits: 1
++12% to Chaos Resistance
++80 to maximum Life
++75 to maximum Mana
++26% to Fire Resistance
+5% of Physical Attack Damage Leeched as Mana
+"""
+
+[[items]]
+key = "ring2"
+slot = "Ring 2"
+raw = """
+Rarity: RARE
+Viper Loop
+Amethyst Ring
+LevelReq: 20
+Implicits: 1
++12% to Chaos Resistance
++80 to maximum Life
++26% to Lightning Resistance
+55% increased Mana Regeneration Rate
+14 Life Regeneration per second
+"""
+
+[[items]]
+key = "belt"
+slot = "Belt"
+raw = """
+Rarity: RARE
+Ranger Sash
+Utility Belt
+LevelReq: 55
+Implicits: 2
+Has 2 Charm Slots
+20% of Flask Recovery applied Instantly
++95 to maximum Life
++28% to Fire Resistance
++28% to Cold Resistance
++20 to Strength
+"""
+
+[[items]]
+key = "flask-life"
+slot = "Flask 1"
+raw = """
+Rarity: NORMAL
+Ultimate Life Flask
+"""
+
+[[items]]
+key = "flask-mana"
+slot = "Flask 2"
+raw = """
+Rarity: NORMAL
+Ultimate Mana Flask
+"""
+
+[[items]]
+key = "charm-freeze"
+slot = "Charm 1"
+raw = """
+Rarity: NORMAL
+Thawing Charm
+LevelReq: 12
+Implicits: 1
+Used when you become Frozen
+"""
+
+[starter_gear]
+priorities = [
+    "maximum life",
+    "maximum energy shield",
+    "elemental resistances",
+    "chaos resistance",
+    "mana regeneration",
+    "mana",
+    "mana leech",
+    "life regeneration",
+    "physical damage",
+    "attack speed",
+]
+
+[objective]
+clear_dps_floor = 0.0
+
+[[answers]]
+ailment = "freeze"
+kind = "charm"
+item = "charm-freeze"
+
+[config]
+enemyDistance = 50
+"#;
+    let base_spec: BuildSpec = toml::from_str(base_toml).expect("parse staged attr test spec");
+    let mut sup = common::lock_supervisor();
+    let dir = tempdir().expect("tempdir");
+    let plan_path = dir.path().join("plan.toml");
+    let prov_path = dir.path().join("plan.provenance.json");
+    let opts = OptimizeOptions {
+        seed: 0,
+        skip_weapon_set_split: true,
+        skip_anoint: true,
+        out_spec_path: Some(plan_path.clone()),
+        ..Default::default()
+    };
+
+    let report = optimize_spec_with_supervisor(
+        &mut sup,
+        res,
+        "staged-attr-repair-test.toml".to_string(),
+        InputFormat::BuildSpecToml,
+        &base_spec,
+        &opts,
+    )
+    .expect("optimize run");
+
+    assert!(
+        report.passed,
+        "target act6 should pass: {:?}",
+        report
+            .final_audit
+            .as_ref()
+            .map(|a| a.error_codes())
+            .unwrap_or_default()
+    );
+    for s in &report.staged_audits {
+        assert!(
+            !s.errors
+                .iter()
+                .any(|e| e.code == "UNMET_ATTRIBUTE_REQUIREMENT"),
+            "staged act {} still reports UNMET_ATTRIBUTE_REQUIREMENT: {:?}",
+            s.milestone,
+            s.errors
+        );
+    }
+
+    let written = BuildSpec::from_file(&plan_path).expect("load written plan.toml");
+    let prov = read_pick_provenance(&plan_path)
+        .expect("read provenance")
+        .expect("provenance sidecar present");
+    let attr_choice = |s: &BuildSpec, nid: u32| -> Option<&'static str> {
+        if s.tree.attributes.str.contains(&nid) {
+            Some("str")
+        } else if s.tree.attributes.dex.contains(&nid) {
+            Some("dex")
+        } else if s.tree.attributes.int.contains(&nid) {
+            Some("int")
+        } else {
+            None
+        }
+    };
+    for (nid, expected) in [
+        (1140u32, "str"),
+        (15507, "str"),
+        (48401, "int"),
+        (10909, "int"),
+    ] {
+        assert_eq!(attr_choice(&report.spec, nid), Some(expected));
+        assert_eq!(attr_choice(&written, nid), Some(expected));
+    }
+
+    assert!(
+        !report.staged_attribute_flips.is_empty(),
+        "expected at least one staged attribute flip"
+    );
+    assert_eq!(
+        prov.run.staged_attribute_flips,
+        report.staged_attribute_flips
+    );
+    let kept: BTreeSet<u32> = [1140u32, 15507, 48401, 10909].into_iter().collect();
+    let flipped_ids: BTreeSet<u32> = report
+        .staged_attribute_flips
+        .iter()
+        .map(|f| f.node)
+        .collect();
+    for flip in &report.staged_attribute_flips {
+        assert!(
+            !kept.contains(&flip.node),
+            "flipped kept node {}",
+            flip.node
+        );
+        assert_eq!(attr_choice(&report.spec, flip.node), Some(flip.to.as_str()));
+        assert_eq!(attr_choice(&written, flip.node), Some(flip.to.as_str()));
+        let reason = prov
+            .nodes
+            .get(&flip.node)
+            .expect("flipped node in provenance");
+        assert_eq!(
+            reason.attribute_by,
+            Some(AttributeBy::Staged),
+            "node {} flipped by staged repair must record AttributeBy::Staged",
+            flip.node
+        );
+        let view = node_provenance_view(
+            &prov_path,
+            Some(&prov),
+            common::shared_graph(),
+            &written,
+            flip.node,
+        );
+        assert!(!view.tree_changed, "node {} tree_changed", flip.node);
+        assert!(
+            view.why.contains("requirement is met"),
+            "unexpected why for {}: {}",
+            flip.node,
+            view.why
+        );
+    }
+
+    let pre_repair = &report.attributes.as_ref().expect("attributes stage").spec;
+    for (&nid, reason) in &prov.nodes {
+        let before = attr_choice(pre_repair, nid);
+        let after = attr_choice(&written, nid);
+        if before != after && !flipped_ids.contains(&nid) {
+            assert_eq!(
+                reason.attribute_by,
+                Some(AttributeBy::StarterReconcile),
+                "node {nid} changed {before:?} -> {after:?} without Staged or StarterReconcile"
+            );
+        }
+    }
+    assert_eq!(report.spec.tree.attributes, written.tree.attributes);
+    for s in &report.staged_audits {
+        let audit = audit_spec_with_supervisor(
+            &mut sup,
+            res,
+            "<written-plan>".to_string(),
+            InputFormat::BuildSpecToml,
+            &written,
+            &AuditOptions {
+                milestone: Some(s.milestone.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("re-audit written plan milestone");
+        assert!(
+            !audit.findings.iter().any(|f| {
+                f.severity == FindingSeverity::Error && f.code == "UNMET_ATTRIBUTE_REQUIREMENT"
+            }),
+            "written plan still fails {} attributes: {:?}",
+            s.milestone,
+            audit.error_codes()
+        );
+    }
 }
 
 #[test]

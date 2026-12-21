@@ -10,6 +10,7 @@ use crate::tree::PassiveGraph;
 use super::anoint::AnointRecommendation;
 use super::finalize::FinalAuditOutcome;
 use super::greedy::CandidateTargetKind;
+use super::staged_attrs::StagedAttributeFlip;
 use super::staged_audit::StagedAudit;
 use super::types::AscendancyMode;
 
@@ -52,6 +53,8 @@ pub struct ProvenanceRun {
     pub dropped: Vec<DroppedPick>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub staged: Vec<StagedAudit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_attribute_flips: Vec<StagedAttributeFlip>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +138,7 @@ pub enum AttributeBy {
     Greedy,
     Attributes,
     StarterReconcile,
+    Staged,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

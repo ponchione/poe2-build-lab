@@ -721,17 +721,17 @@ fn eval_weapon_sets(
     Ok(ws_evals)
 }
 
-struct AttrEvalCtx<'a> {
-    boss_spec: &'a BuildSpec,
-    used_ws: &'a [u8],
-    profile: &'a GuardrailProfile,
-    floors: &'a SurvivabilityFloors,
-    keys: &'a OutputKeyRegistry,
-    has_claimed_mana: bool,
-    has_claimed_life: bool,
+pub(super) struct AttrEvalCtx<'a> {
+    pub(super) boss_spec: &'a BuildSpec,
+    pub(super) used_ws: &'a [u8],
+    pub(super) profile: &'a GuardrailProfile,
+    pub(super) floors: &'a SurvivabilityFloors,
+    pub(super) keys: &'a OutputKeyRegistry,
+    pub(super) has_claimed_mana: bool,
+    pub(super) has_claimed_life: bool,
 }
 
-fn evaluate_initial_attr_state(
+pub(super) fn evaluate_initial_attr_state(
     sup: &mut PobSupervisor,
     ctx: &AttrEvalCtx<'_>,
     milestone_ctx: &MilestoneContext,

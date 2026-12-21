@@ -167,7 +167,14 @@ pub fn node_provenance_view(
 
     let (status, mut why) = match (is_alloc, rec, dropped_match) {
         (true, Some(reason), _) => {
-            let mut text = format_recorded_why(reason, graph, spec, &allocated);
+            let mut text = format_recorded_why(
+                node_id,
+                reason,
+                graph,
+                spec,
+                &allocated,
+                &prov.run.staged_attribute_flips,
+            );
             if let Some(cur) = spec_node_attribute(spec, node_id)
                 && reason.attribute.as_deref() != Some(cur)
             {
@@ -193,7 +200,14 @@ pub fn node_provenance_view(
             ProvenanceStatus::RemovedAfterRun,
             format!(
                 "Removed after the run; it was: {}",
-                format_recorded_why(reason, graph, spec, &allocated)
+                format_recorded_why(
+                    node_id,
+                    reason,
+                    graph,
+                    spec,
+                    &allocated,
+                    &prov.run.staged_attribute_flips,
+                )
             ),
         ),
         (false, None, None) => (

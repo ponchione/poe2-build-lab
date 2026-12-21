@@ -53,6 +53,7 @@ pub(super) fn provenance_run(
         anoint: None,
         dropped: Vec::new(),
         staged: Vec::new(),
+        staged_attribute_flips: Vec::new(),
     }
 }
 
@@ -110,6 +111,15 @@ fn classify_attribute_by(
     in_greedy: bool,
     refill_attrs: Option<&AttributeOverrides>,
 ) -> AttributeBy {
+    if inp
+        .run
+        .staged_attribute_flips
+        .iter()
+        .rev()
+        .any(|f| f.node == node_id && f.to == final_attr)
+    {
+        return AttributeBy::Staged;
+    }
     if let Some(attr_res) = inp.attributes {
         if spec_node_attribute(&attr_res.spec, node_id) != Some(final_attr) {
             return AttributeBy::StarterReconcile;

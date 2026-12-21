@@ -17,6 +17,10 @@ use super::helpers::{
 use super::provenance::{AnointPick, RunAudit, RunTool};
 use super::provenance_build::{ProvenanceInputs, build_pick_provenance, provenance_run};
 use super::run_status::{description_with_status, run_status_line};
+use super::staged_attrs::{
+    StagedAttrRepairParams, format_staged_repair_note, repair_staged_attributes,
+    staged_audits_need_attr_repair,
+};
 use super::staged_audit::{StagedAuditParams, audit_staged_milestones, staged_status_clause};
 use super::stages::{TreeStagesConfig, TreeStagesOutcome, run_tree_pipeline_stages};
 use super::types::{OptimizeOptions, OptimizeReport};
@@ -73,6 +77,7 @@ pub fn optimize_spec_with_supervisor(
                 starter_attribute_reconciled: false,
                 final_audit: None,
                 staged_audits: Vec::new(),
+                staged_attribute_flips: Vec::new(),
                 objective: None,
                 spec: aborted.preflight_spec,
                 tree_legality: aborted.tree_legality,
@@ -145,7 +150,7 @@ pub fn optimize_spec_with_supervisor(
         Some(report)
     };
 
-    let audit_outcome = run_final_audit_stage(
+    let mut audit_outcome = run_final_audit_stage(
         FinalAuditParams {
             res,
             milestone_profile,
@@ -162,7 +167,7 @@ pub fn optimize_spec_with_supervisor(
             attr_res: &attr_res,
             backbone: &completed.backbone,
             backbone_spec: &completed.backbone_spec,
-            backbone_metrics,
+            backbone_metrics: backbone_metrics.clone(),
         },
         sup,
         current_spec,
@@ -171,28 +176,95 @@ pub fn optimize_spec_with_supervisor(
     timings.final_audit_ms = audit_outcome.duration_ms;
     run.audit = Some(RunAudit::from_final(&audit_outcome));
     run.anoint = applied_anoint;
-    current_spec = audit_outcome.spec;
+    current_spec = audit_outcome.spec.clone();
+    let staged_params = StagedAuditParams {
+        res,
+        source: &source,
+        input_format,
+        profile: &completed.header.effective_profile_name,
+        target_milestone: &completed.header.effective_milestone,
+        strict_ws_pool: opts.strict_ws_pool,
+        upstream: &completed.header.upstream,
+    };
     let t_staged = Instant::now();
-    let staged_audits = audit_staged_milestones(
-        sup,
-        &StagedAuditParams {
-            res,
-            source: &source,
-            input_format,
-            profile: &completed.header.effective_profile_name,
-            target_milestone: &completed.header.effective_milestone,
-            strict_ws_pool: opts.strict_ws_pool,
-            upstream: &completed.header.upstream,
-        },
-        &current_spec,
-        &mut notes,
-    )
-    .context("Stage 7b staged milestone audits failed")?;
+    let mut staged_notes = Vec::new();
+    let mut staged_audits =
+        audit_staged_milestones(sup, &staged_params, &current_spec, &mut staged_notes)
+            .context("Stage 7b staged milestone audits failed")?;
     timings.staged_audits_ms = t_staged.elapsed().as_millis() as u64;
+
+    let mut staged_attribute_flips = Vec::new();
+    if staged_audits_need_attr_repair(&staged_audits) {
+        let t_repair = Instant::now();
+        let repair = repair_staged_attributes(
+            sup,
+            &StagedAttrRepairParams {
+                res,
+                source: &source,
+                input_format,
+                profile: &completed.header.effective_profile_name,
+                target_milestone: &completed.header.effective_milestone,
+                strict_ws_pool: opts.strict_ws_pool,
+                upstream: &completed.header.upstream,
+                kept_attribute_nodes: &completed.attr_cfg.kept_attribute_nodes,
+            },
+            &current_spec,
+            &audit_outcome.final_audit,
+            audit_outcome.clear_dps_floor_met,
+        )
+        .context("Stage 7c staged attribute repair failed")?;
+        timings.staged_attrs_ms = t_repair.elapsed().as_millis() as u64;
+        if !repair.flips.is_empty() {
+            let before_metrics = audit_outcome.objective.final_metrics.clone();
+            let prev_reconciled = audit_outcome.starter_attribute_reconciled;
+            staged_attribute_flips = repair.flips;
+            audit_outcome = run_final_audit_stage(
+                FinalAuditParams {
+                    res,
+                    milestone_profile,
+                    milestone_ctx: &milestone_ctx,
+                    guardrail_profile,
+                    floors,
+                    effective_profile_name: &completed.header.effective_profile_name,
+                    effective_milestone: &completed.header.effective_milestone,
+                    source: &source,
+                    input_format,
+                    upstream: &completed.header.upstream,
+                    strict_ws_pool: opts.strict_ws_pool,
+                    attr_cfg: &completed.attr_cfg,
+                    attr_res: &attr_res,
+                    backbone: &completed.backbone,
+                    backbone_spec: &completed.backbone_spec,
+                    backbone_metrics,
+                },
+                sup,
+                repair.spec,
+                &mut notes,
+            )?;
+            audit_outcome.starter_attribute_reconciled |= prev_reconciled;
+            timings.final_audit_ms += audit_outcome.duration_ms;
+            run.audit = Some(RunAudit::from_final(&audit_outcome));
+            current_spec = audit_outcome.spec;
+            notes.push(format_staged_repair_note(
+                &staged_attribute_flips,
+                &completed.header.effective_milestone,
+                &before_metrics,
+                &audit_outcome.objective.final_metrics,
+            ));
+            let t_staged2 = Instant::now();
+            staged_notes.clear();
+            staged_audits =
+                audit_staged_milestones(sup, &staged_params, &current_spec, &mut staged_notes)
+                    .context("Stage 7b staged milestone re-audit failed")?;
+            timings.staged_audits_ms += t_staged2.elapsed().as_millis() as u64;
+        }
+    }
+    notes.extend(staged_notes);
     if let Some(clause) = staged_status_clause(&staged_audits) {
         notes.push(clause);
     }
     run.staged = staged_audits.clone();
+    run.staged_attribute_flips = staged_attribute_flips.clone();
     current_spec.meta.description = Some(description_with_status(
         current_spec.meta.description.as_deref(),
         &run_status_line(&run),
@@ -245,6 +317,7 @@ pub fn optimize_spec_with_supervisor(
         starter_attribute_reconciled: audit_outcome.starter_attribute_reconciled,
         final_audit: Some(audit_outcome.final_audit),
         staged_audits,
+        staged_attribute_flips,
         objective: Some(audit_outcome.objective),
         spec: current_spec,
         tree_legality,

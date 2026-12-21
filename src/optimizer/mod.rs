@@ -39,6 +39,8 @@ mod run_status;
 mod services;
 mod slot_priority;
 mod solve;
+mod staged_attrs;
+mod staged_attrs_eval;
 mod staged_audit;
 mod stages;
 mod supports_eval;
@@ -96,6 +98,7 @@ pub use slot_priority::{
     AffixAction, NextUpgrade, ReplacedAffix, SlotAffixPriority, SlotStatPriority,
 };
 pub use solve::{run_solve_tree, solve_tree_with_supervisor};
+pub use staged_attrs::StagedAttributeFlip;
 pub use staged_audit::StagedAudit;
 pub use supports::{
     CompatibleSupportsScan, SupportCandidate, SupportEvaluation, SupportRankMetric,
