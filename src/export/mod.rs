@@ -4,6 +4,7 @@ pub mod ggg_build;
 mod ggg_item_text;
 pub mod install;
 pub mod live_notes;
+mod runner;
 pub mod staging;
 #[cfg(test)]
 mod tests;
@@ -11,17 +12,19 @@ mod tests;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{buildspec_to_xml, encode_share_code, load_buildspec_input};
 use crate::config::WorkspacePaths;
-use crate::db::{IndexDb, default_db_path};
+use crate::db::IndexDb;
 use crate::eval::{InputFormat, UpstreamPins};
 use crate::guardrails::{
-    GuardrailsFile, MilestonesFile, StarterGearProfileFile, has_sibling_milestone_override,
+    GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile, fit_derived_spirit,
+    has_sibling_milestone_override,
 };
-use crate::tree::{PassiveGraph, TreeValidationReport, TreeViolation, validate_tree_inferred};
+use crate::pob::PobSupervisor;
+use crate::tree::{PassiveGraph, TreeViolation, validate_tree_inferred};
 
 pub use filter::{
     FILTER_DIR_ENV, FilterExportOptions, FilterExportReport, GeneratedBuildFilter,
@@ -42,6 +45,8 @@ pub use install::{
     resolve_build_planner_dir,
 };
 pub use live_notes::{LiveBuildNotes, apply_live_notes_to_build};
+pub use runner::run_export_with_legality;
+use runner::{enforce_export_tree_legality, resolve_slug};
 pub use staging::{
     CANONICAL_MILESTONES, MilestoneStageContext, MilestoneVariantSource, StagedBuildArtifact,
     StagedMilestoneSpec, StagingMode, build_staged_artifacts, derive_milestone_variant,
@@ -86,6 +91,8 @@ pub struct ExportedBuildFile {
     pub skills_count: usize,
     pub inventory_slots_count: usize,
     pub warnings_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spirit_disabled: Vec<String>,
 }
 
 /// Complete structured report emitted by `poe2lab export` (§6.7).
@@ -113,6 +120,7 @@ pub struct ExportResources<'a> {
     pub db: &'a IndexDb,
     pub index: &'a ExportIndex,
     pub graph: &'a PassiveGraph,
+    pub keys: &'a OutputKeyRegistry,
     pub milestones: &'a MilestonesFile,
     pub guardrails: &'a GuardrailsFile,
     pub starter_profile: &'a StarterGearProfileFile,
@@ -127,62 +135,14 @@ pub fn run_export(
     run_export_with_legality(paths, input, opts, false)
 }
 
-/// Run the full M4.1 export pipeline loading workspace resources automatically (overlapping
-/// `PassiveGraph` parsing with SQLite `ExportIndex` and profile loading).
-pub fn run_export_with_legality(
-    paths: &WorkspacePaths,
-    spec_input: &str,
-    opts: &ExportOptions,
-    allow_illegal: bool,
-) -> Result<ExportReport> {
-    let db_path = default_db_path(paths);
-    if !db_path.is_file() {
-        anyhow::bail!(
-            "mechanics index not found at {}; run `poe2lab ingest` first",
-            db_path.display()
-        );
-    }
-
-    let (graph_res, rest_res) = std::thread::scope(|s| {
-        let graph_handle = s.spawn(|| PassiveGraph::load_cached_from_workspace(paths));
-        let rest_res = (|| -> Result<_> {
-            let db = IndexDb::open_readonly(&db_path)?;
-            let idx = ExportIndex::load(&db)?;
-            Ok((
-                db,
-                idx,
-                MilestonesFile::load_from_workspace(paths)?,
-                GuardrailsFile::load_from_workspace(paths)?,
-                StarterGearProfileFile::load_from_workspace(paths)?,
-            ))
-        })();
-        let graph_res = graph_handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("PassiveGraph loader thread panicked"))
-            .and_then(|r| r);
-        (graph_res, rest_res)
-    });
-
-    let graph = graph_res?;
-    let (db, index, milestones, guardrails, starter_profile) = rest_res?;
-    let resources = ExportResources {
-        db: &db,
-        index: &index,
-        graph: &graph,
-        milestones: &milestones,
-        guardrails: &guardrails,
-        starter_profile: &starter_profile,
-    };
-    run_export_with_resources(paths, spec_input, opts, allow_illegal, &resources)
-}
-
-/// Run the full M4.1 export pipeline reusing pre-loaded [`ExportResources`].
+/// Run the full M4.1 export pipeline reusing pre-loaded [`ExportResources`] and a PoB2 worker.
 pub fn run_export_with_resources(
     paths: &WorkspacePaths,
     spec_input: &str,
     opts: &ExportOptions,
     allow_illegal: bool,
     resources: &ExportResources<'_>,
+    sup: &mut PobSupervisor,
 ) -> Result<ExportReport> {
     let lock = paths.load_vendor_lock()?;
     let upstream = UpstreamPins::from_lock(&lock);
@@ -247,6 +207,7 @@ pub fn run_export_with_resources(
                 source: MilestoneVariantSource::TargetSpec,
                 spec: cloned,
                 tree_validation: target_tree_validation.clone(),
+                skills_derived: false,
             }
         } else {
             let stage_ctx = MilestoneStageContext::full(
@@ -270,6 +231,23 @@ pub fn run_export_with_resources(
         allow_illegal,
         opts.install,
     )?;
+
+    let mut spirit_disabled_per_stage: Vec<Vec<String>> = Vec::with_capacity(staged_specs.len());
+    for stage in &mut staged_specs {
+        let dropped = if stage.skills_derived && stage.tree_validation.legal {
+            let ms_ctx = resources
+                .milestones
+                .get(&stage.milestone)?
+                .to_milestone_context();
+            fit_derived_spirit(sup, resources.keys, &mut stage.spec, &ms_ctx, resources.db)?
+                .into_iter()
+                .map(|d| d.skill_name)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        spirit_disabled_per_stage.push(dropped);
+    }
 
     let xml = buildspec_to_xml(&spec, &target_ctx)
         .with_context(|| format!("failed to render PoB2 XML for '{source}'"))?;
@@ -300,7 +278,7 @@ pub fn run_export_with_resources(
     let mut written_build_paths = Vec::with_capacity(artifacts.len());
     let mut all_warnings: Vec<ExportWarning> = Vec::new();
 
-    for mut artifact in artifacts {
+    for (artifact_idx, mut artifact) in artifacts.into_iter().enumerate() {
         if let Some(notes) = opts.live_notes.as_ref() {
             apply_live_notes_to_build(&mut artifact.serialized.build, notes);
             artifact.serialized.json = serde_json::to_string_pretty(&artifact.serialized.build)
@@ -326,6 +304,22 @@ pub fn run_export_with_resources(
         all_warnings.extend(artifact.serialized.warnings);
         written_build_paths.push(file_path.clone());
 
+        let spirit_disabled = match opts.staging_mode {
+            StagingMode::PerMilestone => spirit_disabled_per_stage
+                .get(artifact_idx)
+                .cloned()
+                .unwrap_or_default(),
+            StagingMode::UnifiedLevelInterval => {
+                let mut seen = Vec::new();
+                for name in spirit_disabled_per_stage.iter().flatten() {
+                    if !seen.contains(name) {
+                        seen.push(name.clone());
+                    }
+                }
+                seen
+            }
+        };
+
         staged_files.push(ExportedBuildFile {
             filename: artifact.filename,
             path: file_path.display().to_string(),
@@ -338,6 +332,7 @@ pub fn run_export_with_resources(
             skills_count,
             inventory_slots_count,
             warnings_count,
+            spirit_disabled,
         });
     }
 
@@ -366,83 +361,4 @@ pub fn run_export_with_resources(
         warnings: all_warnings,
         install: install_report,
     })
-}
-
-fn enforce_export_tree_legality(
-    target_milestone: &str,
-    target_tree_validation: &TreeValidationReport,
-    staged_specs: &[StagedMilestoneSpec],
-    allow_illegal: bool,
-    install: bool,
-) -> Result<()> {
-    let mut illegal_reasons: Vec<String> = Vec::new();
-    if !target_tree_validation.legal {
-        illegal_reasons.push(format_tree_violations(
-            &format!("target milestone '{target_milestone}'"),
-            target_tree_validation,
-        ));
-    }
-    for st in staged_specs {
-        if !st.tree_validation.legal {
-            illegal_reasons.push(format_tree_violations(
-                &format!("staged milestone '{}'", st.milestone),
-                &st.tree_validation,
-            ));
-        }
-    }
-
-    if illegal_reasons.is_empty() {
-        return Ok(());
-    }
-
-    let summary = illegal_reasons.join(" | ");
-    if install {
-        bail!(
-            "refusing to --install export with illegal passive tree(s) (disallowed even with --allow-illegal): {summary}"
-        );
-    }
-    if !allow_illegal {
-        bail!(
-            "refusing to export build with illegal passive tree(s) (pass --allow-illegal to export locally without --install): {summary}"
-        );
-    }
-    Ok(())
-}
-
-fn format_tree_violations(label: &str, report: &TreeValidationReport) -> String {
-    let details: Vec<String> = report
-        .violations
-        .iter()
-        .map(|v| format!("[Rule {} {}] {}", v.rule, v.code.as_str(), v.message))
-        .collect();
-    format!(
-        "{label} ({} violation(s)): {}",
-        report.violations.len(),
-        details.join("; ")
-    )
-}
-
-fn resolve_slug(spec: &crate::buildspec::BuildSpec, base_spec_path: Option<&Path>) -> String {
-    let trimmed = spec.meta.slug.trim();
-    if !trimmed.is_empty() {
-        return trimmed.to_string();
-    }
-    if let Some(p) = base_spec_path {
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()).map(str::trim)
-            && !stem.is_empty()
-            && stem != "spec"
-        {
-            return stem.to_string();
-        }
-        if let Some(parent) = p
-            .parent()
-            .and_then(|d| d.file_name())
-            .and_then(|s| s.to_str())
-            .map(str::trim)
-            && !parent.is_empty()
-        {
-            return parent.to_string();
-        }
-    }
-    "unnamed-build".to_string()
 }

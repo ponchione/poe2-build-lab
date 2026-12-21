@@ -13,6 +13,7 @@ use crate::character::{
     build_from_planned_live_spec, character_dir, resolve_equip_slot, write_live_spec_atomic,
 };
 use crate::copilot::normalize_raw_item_text;
+use crate::guardrails::fit_derived_spirit;
 use crate::pob::WorkerError;
 use crate::tree::validate_tree_inferred;
 
@@ -131,8 +132,16 @@ pub(crate) fn init_live_spec_sync(
                 "planned",
                 &live_milestone,
             )?;
-            build_from_planned_live_spec(&profile, &resolved.spec, ms_profile, &res.graph)
-                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
+            let mut live_spec =
+                build_from_planned_live_spec(&profile, &resolved.spec, ms_profile, &res.graph)
+                    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+            if resolved.skills_derived {
+                let db = res.db_pool.checkout()?;
+                let mut sup = lock_ready_supervisor(state)?;
+                fit_derived_spirit(&mut sup, &res.keys, &mut live_spec, &ms_ctx, &db)
+                    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+            }
+            live_spec
         }
     };
     ms_ctx.strip_milestone_env_config(&mut live_spec.config);

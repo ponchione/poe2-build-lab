@@ -864,8 +864,8 @@ pub fn dispatch_tool(
                     live_notes: None,
                 };
                 ctx.ensure_export_resources()?;
-                let resources = ctx.cache.export_resources();
-                run_export_with_resources(ctx.paths, &target.input, &opts, false, &resources)
+                let (sup, resources) = ctx.cache.export_resources_with_sup();
+                run_export_with_resources(ctx.paths, &target.input, &opts, false, &resources, sup)
             })())
         }
         "item_eval" => {

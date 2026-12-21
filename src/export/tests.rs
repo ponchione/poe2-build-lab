@@ -1,9 +1,13 @@
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::config::WorkspacePaths;
 use crate::db::{ExportIndex, IndexDb, default_db_path};
-use crate::guardrails::{GuardrailsFile, MilestonesFile, StarterGearProfileFile};
+use crate::guardrails::{
+    GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
+};
+use crate::pob::PobSupervisor;
 use crate::tree::PassiveGraph;
 
 use super::{ExportOptions, ExportResources, StagingMode, run_export, run_export_with_resources};
@@ -25,14 +29,22 @@ fn run_export_with_resources_matches_run_export_across_staging_modes() {
     let db = IndexDb::open_readonly(&db_path).expect("open db");
     let index = ExportIndex::load(&db).expect("load export index");
     let graph = PassiveGraph::load_from_workspace(&paths).expect("load graph");
+    let keys = OutputKeyRegistry::load_from_workspace(&paths).expect("load output keys");
     let milestones = MilestonesFile::load_from_workspace(&paths).expect("load milestones");
     let guardrails = GuardrailsFile::load_from_workspace(&paths).expect("load guardrails");
     let starter_profile =
         StarterGearProfileFile::load_from_workspace(&paths).expect("load starter profiles");
+    let mut sup = PobSupervisor::new(
+        paths.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )
+    .expect("boot supervisor");
     let resources = ExportResources {
         db: &db,
         index: &index,
         graph: &graph,
+        keys: &keys,
         milestones: &milestones,
         guardrails: &guardrails,
         starter_profile: &starter_profile,
@@ -54,7 +66,7 @@ fn run_export_with_resources_matches_run_export_across_staging_modes() {
         };
 
         let rep_a = run_export(&paths, &spec, &opts_a).expect("run_export");
-        let rep_b = run_export_with_resources(&paths, &spec, &opts_b, false, &resources)
+        let rep_b = run_export_with_resources(&paths, &spec, &opts_b, false, &resources, &mut sup)
             .expect("resources");
 
         assert_eq!(rep_a.share_code, rep_b.share_code);
@@ -69,9 +81,11 @@ fn run_export_with_resources_matches_run_export_across_staging_modes() {
             assert_eq!(fa.passives_count, fb.passives_count);
             assert_eq!(fa.skills_count, fb.skills_count);
             assert_eq!(fa.inventory_slots_count, fb.inventory_slots_count);
+            assert_eq!(fa.spirit_disabled, fb.spirit_disabled);
             let bytes_a = fs::read_to_string(&fa.path).expect("read artifact a");
             let bytes_b = fs::read_to_string(&fb.path).expect("read artifact b");
             assert_eq!(bytes_a, bytes_b);
         }
     }
+    let _ = sup.shutdown();
 }

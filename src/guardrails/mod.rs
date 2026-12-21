@@ -17,12 +17,12 @@ pub mod pass6_playability;
 mod playability_caps;
 pub mod profiles;
 mod runner;
+mod spirit_fit;
 pub(crate) mod starter_catalog;
 pub(crate) mod starter_craft;
 pub mod types;
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -71,17 +71,16 @@ pub use profiles::{
     starter_gear_profile_path,
 };
 pub use runner::{apply_requested_milestone_if_needed, audit_spec_with_supervisor, run_audit};
+pub use spirit_fit::{
+    DERIVED_SPIRIT_FIT_DROPPED_CODE, SpiritFitDrop, fit_derived_spirit, spirit_fit_info_finding,
+};
 pub use types::{AuditFinding, EvalMetricsSummary, FindingSeverity};
 
-use pass3_starter_gear::run_pass3_starter_gear_with_spec;
-use pass6_playability::run_pass6_playability_with_durations;
-use playability_caps::{
-    inspect_all_group_capabilities, non_persistent_maintenance_group_indices_from_caps,
-};
 use runner::{
     AuditHeader, build_charm_limit_pass1, build_early_exit_audit, collect_maintenance_durations,
     enforce_milestone_gem_and_support_caps,
 };
+use spirit_fit::{AuditStageTarget, stage_audit_working_spec};
 use types::resolve_primary_ws;
 
 #[derive(Debug, Clone, Default)]
@@ -211,34 +210,14 @@ pub fn audit_spec_with_eval_and_context(
     };
     let mut all_findings: Vec<AuditFinding> = Vec::new();
 
-    let orig_milestone = non_empty(&spec.meta.milestone).unwrap_or("endgame");
-    let mut working_spec = if opts.milestone.is_some()
-        && let Some(orig_pos) = canonical_milestone_index(orig_milestone)
-        && let Some(req_pos) = canonical_milestone_index(effective_milestone)
-        && req_pos < orig_pos
-    {
-        let p = Path::new(&source);
-        let stage_ctx = MilestoneStageContext::full(
-            milestone_profile,
-            guardrail_profile,
-            res.starter_profiles,
-            res.graph,
-            ctx.export_index,
-            res.db,
-            opts.strict_ws_pool,
-        );
-        let mut staged =
-            derive_milestone_variant(spec, p.is_file().then_some(p), &stage_ctx, req_pos)?;
-        milestone_ctx.strip_milestone_owned_config(&mut staged.spec.config);
-        staged.spec
-    } else {
-        let mut cloned = spec.clone();
-        cloned.meta.milestone = effective_milestone.to_string();
-        if opts.milestone.is_some() {
-            milestone_ctx.strip_milestone_owned_config(&mut cloned.config);
-        }
-        cloned
+    let target = AuditStageTarget {
+        effective_milestone,
+        milestone_profile,
+        milestone_ctx: &milestone_ctx,
+        guardrail_profile,
     };
+    let (mut working_spec, skills_derived) =
+        stage_audit_working_spec(spec, &source, target, res, opts, ctx)?;
 
     let (_, tree_legality) = validate_tree_inferred(
         res.graph,
@@ -273,6 +252,11 @@ pub fn audit_spec_with_eval_and_context(
             all_findings,
         ));
     }
+
+    let spirit_drops = skills_derived
+        .then(|| fit_derived_spirit(sup, res.keys, &mut working_spec, &milestone_ctx, res.db))
+        .transpose()?
+        .unwrap_or_default();
 
     enforce_milestone_gem_and_support_caps(
         &mut working_spec,
@@ -359,6 +343,11 @@ pub fn audit_spec_with_eval_and_context(
     let primary_ws = resolve_primary_ws(&headline_spec, &ws_evals);
     let mut primary_eval = ws_evals[&primary_ws].clone();
     primary_eval.coverage.passives = active_load.applied_state.coverage.passives;
+    if let Some(info) =
+        spirit_fit::info_from_eval(effective_milestone, res.keys, &primary_eval, &spirit_drops)?
+    {
+        all_findings.push(info);
+    }
 
     let headline_metrics = EvalMetricsSummary::extract(res.keys, &primary_eval)
         .map_err(|e| anyhow::anyhow!("headline output key check failed: {e}"))?;
@@ -377,9 +366,11 @@ pub fn audit_spec_with_eval_and_context(
         ));
     }
 
-    let group_caps = inspect_all_group_capabilities(&headline_spec, res.db)?;
-    let maint_groups =
-        non_persistent_maintenance_group_indices_from_caps(&headline_spec, &group_caps);
+    let group_caps = playability_caps::inspect_all_group_capabilities(&headline_spec, res.db)?;
+    let maint_groups = playability_caps::non_persistent_maintenance_group_indices_from_caps(
+        &headline_spec,
+        &group_caps,
+    );
     let maint_durations = collect_maintenance_durations(
         &headline_spec,
         &maint_groups,
@@ -400,7 +391,7 @@ pub fn audit_spec_with_eval_and_context(
     )?;
     let pass5 =
         run_pass5_resources_probed(sup, &headline_spec, guardrail_profile, res.keys, &ws_evals)?;
-    let pass6 = run_pass6_playability_with_durations(
+    let pass6 = pass6_playability::run_pass6_playability_with_durations(
         &headline_spec,
         guardrail_profile,
         &maint_durations,
@@ -419,7 +410,8 @@ pub fn audit_spec_with_eval_and_context(
             graph: res.graph,
             db: res.db,
         };
-        let (p3, s_spec) = run_pass3_starter_gear_with_spec(&headline_spec, &p3_env, sup)?;
+        let (p3, s_spec) =
+            pass3_starter_gear::run_pass3_starter_gear_with_spec(&headline_spec, &p3_env, sup)?;
         (Some(p3), Some(s_spec))
     };
 

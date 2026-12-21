@@ -9,7 +9,8 @@ use crate::eval::InputFormat;
 use crate::guardrails::{
     AuditContext, AuditFinding, AuditOptions, AuditReport, AuditResources, CANONICAL_MILESTONES,
     FindingSeverity, MilestoneStageContext, audit_spec_with_eval_and_context,
-    canonical_milestone_index, derive_milestone_variant, has_sibling_milestone_override,
+    canonical_milestone_index, derive_milestone_variant, fit_derived_spirit,
+    has_sibling_milestone_override,
 };
 use crate::pob::PobSupervisor;
 
@@ -31,10 +32,17 @@ pub struct StagedAudit {
     pub total_ehp: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<RunAuditError>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spirit_disabled: Vec<String>,
 }
 
 impl StagedAudit {
-    pub(super) fn from_report(milestone: &str, level: u8, report: &AuditReport) -> Self {
+    pub(super) fn from_report(
+        milestone: &str,
+        level: u8,
+        report: &AuditReport,
+        spirit_disabled: Vec<String>,
+    ) -> Self {
         let budget = &report.tree_legality.budget;
         let (full_dps, total_ehp) = report.headline_metrics.as_ref().map_or((0.0, 0.0), |m| {
             (
@@ -74,6 +82,7 @@ impl StagedAudit {
             full_dps,
             total_ehp,
             errors: group_error_findings(&report.findings),
+            spirit_disabled,
         }
     }
 }
@@ -118,8 +127,18 @@ pub(super) fn audit_staged_milestones(
             p.res.db,
             p.strict_ws_pool,
         );
-        let staged = derive_milestone_variant(spec, None, &stage_ctx, index)
+        let mut staged = derive_milestone_variant(spec, None, &stage_ctx, index)
             .with_context(|| format!("staged audit: failed to derive {name}"))?;
+        let spirit_disabled = if staged.skills_derived && staged.tree_validation.legal {
+            let ms_ctx = milestone_profile.to_milestone_context();
+            fit_derived_spirit(sup, p.res.keys, &mut staged.spec, &ms_ctx, p.res.db)
+                .with_context(|| format!("staged audit: failed to fit Spirit for {name}"))?
+                .into_iter()
+                .map(|d| d.skill_name)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let audit_opts = AuditOptions {
             profile: Some(p.profile.to_string()),
             milestone: Some(name.to_string()),
@@ -142,7 +161,12 @@ pub(super) fn audit_staged_milestones(
         )
         .with_context(|| format!("staged audit: failed to audit {name}"))?
         .report;
-        out.push(StagedAudit::from_report(name, staged.level, &report));
+        out.push(StagedAudit::from_report(
+            name,
+            staged.level,
+            &report,
+            spirit_disabled,
+        ));
         if source_is_file && has_sibling_milestone_override(source_path, name) {
             notes.push(format!(
                 "staged audit of {name} uses the tree cut from this plan; the sibling override for {name} next to {} replaces it in export and the UI",

@@ -3,7 +3,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use poe2lab::buildspec::{BuildSpec, buildspec_to_xml};
+use poe2lab::buildspec::{BuildSpec, GemSpec, SkillGroup, buildspec_to_xml};
 use poe2lab::eval::InputFormat;
 use poe2lab::guardrails::{
     AuditOptions, AuditResources, FindingSeverity, audit_spec_with_supervisor,
@@ -758,6 +758,136 @@ enemyDistance = 50
             audit.error_codes()
         );
     }
+}
+
+#[test]
+fn derived_act_plan_disables_spirit_skills_it_cannot_pay_for() {
+    let paths = common::workspace_paths();
+    let db = common::open_db();
+    let res = shared_audit_resources(&paths, &db);
+    let mut sup = common::lock_supervisor();
+
+    let mut spec = common::clean_act6_warrior_baseline();
+    for (role, label, gem_id) in [
+        (
+            "spirit_buff",
+            "Wind Dancer",
+            "Metadata/Items/Gem/SkillGemWindDancer",
+        ),
+        (
+            "herald",
+            "Herald of Plague",
+            "Metadata/Items/Gem/SkillGemHeraldOfPlague",
+        ),
+        (
+            "spirit_buff",
+            "Attrition",
+            "Metadata/Items/Gem/SkillGemAttrition",
+        ),
+        (
+            "herald",
+            "Herald of Ash",
+            "Metadata/Items/Gems/SkillGemHeraldOfAsh",
+        ),
+    ] {
+        spec.skills.push(SkillGroup {
+            role: role.to_string(),
+            enabled: true,
+            sets: vec![1],
+            full_dps: false,
+            label: Some(label.to_string()),
+            main_active_skill: 1,
+            gems: vec![GemSpec {
+                id: gem_id.to_string(),
+                level: 14,
+                quality: 0,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+
+    let act1_report = audit_spec_with_supervisor(
+        &mut sup,
+        res,
+        "<spirit-fit-test>".to_string(),
+        InputFormat::BuildSpecToml,
+        &spec,
+        &AuditOptions {
+            milestone: Some("act1".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("audit act1");
+
+    assert!(
+        !act1_report.has_finding_code("NEGATIVE_SPIRIT"),
+        "derived act1 must not report NEGATIVE_SPIRIT: {:?}",
+        act1_report.findings
+    );
+    assert!(
+        !act1_report.has_finding_code("PRIMARY_SKILL_DISABLED_OR_ZERO_DPS"),
+        "main socket group must stay enabled: {:?}",
+        act1_report.findings
+    );
+    assert!(
+        act1_report
+            .headline_metrics
+            .as_ref()
+            .is_some_and(|m| m.full_dps > 0.0),
+        "main socket group must keep positive FullDPS: {:?}",
+        act1_report.headline_metrics
+    );
+    let fit_infos: Vec<_> = act1_report
+        .findings
+        .iter()
+        .filter(|f| f.severity == FindingSeverity::Info && f.message.starts_with("Disabled "))
+        .collect();
+    assert_eq!(
+        fit_infos.len(),
+        1,
+        "expected one Spirit-fit info finding, got: {:?}",
+        act1_report.findings
+    );
+    let msg = &fit_infos[0].message;
+    let pos_ash = msg.find("Herald of Ash");
+    let pos_attr = msg.find("Attrition");
+    let pos_plague = msg.find("Herald of Plague");
+    assert!(
+        matches!((pos_ash, pos_attr, pos_plague), (Some(a), Some(b), Some(c)) if a < b && b < c),
+        "expected disabled groups highest index first (Herald of Ash, Attrition, Herald of Plague), got: {msg:?}"
+    );
+    assert!(
+        !msg.contains("Wind Dancer") && !msg.contains("Leap Slam") && !msg.contains("Mace Strike"),
+        "must not disable kept Spirit buff, non-reserving group, or main group: {msg:?}"
+    );
+
+    let act6_report = audit_spec_with_supervisor(
+        &mut sup,
+        res,
+        "<spirit-fit-test>".to_string(),
+        InputFormat::BuildSpecToml,
+        &spec,
+        &AuditOptions {
+            milestone: Some("act6".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("audit act6");
+    assert!(
+        act6_report.has_finding_code("NEGATIVE_SPIRIT"),
+        "target act6 milestone must not be silently fitted: {:?}",
+        act6_report.findings
+    );
+    assert!(
+        act6_report
+            .findings
+            .iter()
+            .all(|f| !(f.severity == FindingSeverity::Info && f.message.starts_with("Disabled "))),
+        "target act6 milestone must not emit Spirit-fit drop info: {:?}",
+        act6_report.findings
+    );
 }
 
 #[test]

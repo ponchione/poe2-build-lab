@@ -126,7 +126,7 @@ fn print_export_pretty(r: &ExportReport) {
     println!("  staged ({}):", r.staged_files.len());
     for file in &r.staged_files {
         println!(
-            "    - {} [{} Lv {}, tree={}, passives={}, skills={}, slots={}, warnings={}]",
+            "    - {} [{} Lv {}, tree={}, passives={}, skills={}, slots={}, warnings={}{}]",
             file.filename,
             file.milestone,
             file.level,
@@ -134,7 +134,12 @@ fn print_export_pretty(r: &ExportReport) {
             file.passives_count,
             file.skills_count,
             file.inventory_slots_count,
-            file.warnings_count
+            file.warnings_count,
+            if file.spirit_disabled.is_empty() {
+                String::new()
+            } else {
+                format!(", spirit_disabled=[{}]", file.spirit_disabled.join(", "))
+            }
         );
     }
     if let Some(inst) = &r.install {

@@ -2092,7 +2092,11 @@ gems = [
                 && w.entity_id.as_deref() == Some("Metadata/Items/Gems/SkillGemCastOnCritical")
         })
         .count();
-    assert_eq!(per_ms_coc_warnings, 3);
+    assert_eq!(per_ms_coc_warnings, 2);
+    assert_eq!(
+        per_ms_report.staged_files[1].spirit_disabled,
+        vec!["Cast on Critical"]
+    );
     let ms_order: Vec<&str> = per_ms_report
         .staged_files
         .iter()
@@ -2110,7 +2114,7 @@ gems = [
         .count();
     assert_eq!(
         unified_coc_warnings, 1,
-        "shared warning across 3 stages must be deduplicated to 1, got {unified_coc_warnings}"
+        "shared warning across 2 stages must be deduplicated to 1, got {unified_coc_warnings}"
     );
 
     let partial_dir = tmp.path().join("unified-arc-partial");

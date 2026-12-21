@@ -13,7 +13,7 @@ file_lines:
   src/copilot/item_eval.rs: 1259
   src/db/query.rs: 1302
   src/export/ggg_build.rs: 1034
-  src/guardrails/mod.rs: 479
+  src/guardrails/mod.rs: 471
   src/guardrails/pass2_config.rs: 644
   src/guardrails/pass3_starter_gear.rs: 877
   src/guardrails/pass4_survivability.rs: 555

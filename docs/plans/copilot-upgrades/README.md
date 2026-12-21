@@ -7,9 +7,8 @@ These specs turn poe2lab into a faster build-crafting copilot. They let an LLM q
 A spec's file is deleted in the commit that lands it.
 
 - [06 Repair the deadeye plan](06-deadeye-plan-repair.md): a build task, not a tool change. Use the improved tools to produce a plan that passes every guardrail and keeps as much DPS as possible, then let the owner choose.
-- [23 Derived act plans fit their Spirit budget](23-derived-acts-fit-spirit.md): derived act-1 and act-2 plans and in-game guides keep three Spirit skills on 30 Spirit (−60 unreserved).
 
-23 can start now.
+All tool specs (21 to 24) have landed; 06 is ready to run with the owner.
 
 Run 06 with the owner, not unattended, because it writes the owner's live character. Run it after 21 to 24 land, because they change which plans pass and what the act guides say.
 
@@ -35,7 +34,8 @@ Run 06 with the owner, not unattended, because it writes the owner's live charac
 - 20 Drop the `store::CharacterProfile` re-export: `dd0cf8c`
 - 21 Pass 5 counts claimed sustain as a measured rate: `03613d2`
 - 22 Starter gear stops treating ES Recharge Rate as maximum Energy Shield: `e802165`
-- 24 Attribute choices satisfy every staged act
+- 23 Derived act plans fit their Spirit budget
+- 24 Attribute choices satisfy every staged act: `1492f2f`
 
 ## Dropped
 

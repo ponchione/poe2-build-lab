@@ -25,8 +25,8 @@ use crate::export::{
 use super::api::api_milestone::make_export_resources;
 use super::api::{
     ApiError, AppState, ExportRequest, LoadedGameResources, api_error_message,
-    ensure_character_exists, resolve_effective_milestone, resolve_planned_spec,
-    resolve_ui_milestone_spec, run_blocking, run_blocking_json,
+    ensure_character_exists, lock_ready_supervisor, resolve_effective_milestone,
+    resolve_planned_spec, resolve_ui_milestone_spec, run_blocking, run_blocking_json,
 };
 use super::companion::BuildAutoInstallEvent;
 use super::skill_roadmap::build_skill_roadmap_sync;
@@ -201,6 +201,8 @@ pub fn trigger_companion_live_build_hot_reload(
         ..Default::default()
     };
     let event = match res.db_pool.checkout().and_then(|db| {
+        let mut sup = lock_ready_supervisor(state)
+            .map_err(|e| anyhow::anyhow!("{}", api_error_message(&e)))?;
         let resources = make_export_resources(&res, &db);
         run_export_with_resources(
             &state.paths,
@@ -208,6 +210,7 @@ pub fn trigger_companion_live_build_hot_reload(
             &opts,
             false,
             &resources,
+            &mut sup,
         )
     }) {
         Ok(report) => {

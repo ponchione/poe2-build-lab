@@ -45,6 +45,7 @@ pub struct StagedMilestoneSpec {
     pub source: MilestoneVariantSource,
     pub spec: BuildSpec,
     pub tree_validation: TreeValidationReport,
+    pub skills_derived: bool,
 }
 
 /// Context for deriving or staging a single milestone variant.
@@ -147,7 +148,7 @@ fn derive_milestone_variant_inner(
         target_spec.meta.milestone.trim()
     };
 
-    let (source, spec) = if let Some(base_path) = base_spec_path
+    let (source, skills_derived, spec) = if let Some(base_path) = base_spec_path
         && let Some(override_path) = find_sibling_override(base_path, &milestone_profile.name)
     {
         let ov = BuildSpecOverride::from_file(&override_path).with_context(|| {
@@ -195,6 +196,7 @@ fn derive_milestone_variant_inner(
         } else {
             !override_has_tree || !override_has_skills || !override_has_items
         };
+        let mut skills_derived = false;
         if milestone_profile.name != target_milestone && need_derive {
             let derived_opts = if tree_only {
                 DerivePrefixOptions::tree_only(Some(spec.character.level))
@@ -206,6 +208,7 @@ fn derive_milestone_variant_inner(
                     derive_items: !override_has_items,
                 }
             };
+            skills_derived = derived_opts.derive_skills;
             let mut derived = build_derived_prefix_spec_with_options(&spec, ctx, derived_opts)?;
             for key in explicit_config_keys {
                 if let Some(val) = spec.config.get(&key) {
@@ -217,12 +220,13 @@ fn derive_milestone_variant_inner(
 
         (
             MilestoneVariantSource::OverrideFile(override_path.display().to_string()),
+            skills_derived,
             spec,
         )
     } else if milestone_profile.name == target_milestone {
         let mut spec = target_spec.clone();
         spec.meta.milestone = milestone_profile.name.clone();
-        (MilestoneVariantSource::TargetSpec, spec)
+        (MilestoneVariantSource::TargetSpec, false, spec)
     } else {
         let derived_opts = if tree_only {
             DerivePrefixOptions::tree_only(None)
@@ -230,7 +234,11 @@ fn derive_milestone_variant_inner(
             DerivePrefixOptions::all()
         };
         let derived = build_derived_prefix_spec_with_options(target_spec, ctx, derived_opts)?;
-        (MilestoneVariantSource::DerivedPrefix, derived)
+        (
+            MilestoneVariantSource::DerivedPrefix,
+            derived_opts.derive_skills,
+            derived,
+        )
     };
 
     let ms_ctx = milestone_profile.to_milestone_context();
@@ -243,6 +251,7 @@ fn derive_milestone_variant_inner(
         source,
         spec,
         tree_validation,
+        skills_derived,
     })
 }
 

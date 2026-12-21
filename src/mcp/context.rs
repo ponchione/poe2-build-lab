@@ -69,19 +69,25 @@ impl McpSessionCache {
         &self.default_db.as_ref().expect("default db ensured").value
     }
 
-    pub(crate) fn export_resources(&self) -> ExportResources<'_> {
-        ExportResources {
-            db: self.default_db(),
-            index: self.export_index.as_ref().expect("export index ensured"),
-            graph: self.graph.as_deref().expect("graph ensured"),
-            milestones: &self.milestones.as_ref().expect("milestones ensured").value,
-            guardrails: &self.guardrails.as_ref().expect("guardrails ensured").value,
-            starter_profile: &self
-                .starter_profiles
-                .as_ref()
-                .expect("starter profiles ensured")
-                .value,
-        }
+    pub(crate) fn export_resources_with_sup(
+        &mut self,
+    ) -> (&mut PobSupervisor, ExportResources<'_>) {
+        (
+            self.supervisor.as_mut().expect("supervisor ensured"),
+            ExportResources {
+                db: &self.default_db.as_ref().expect("default db ensured").value,
+                index: self.export_index.as_ref().expect("export index ensured"),
+                graph: self.graph.as_deref().expect("graph ensured"),
+                keys: &self.keys.as_ref().expect("keys ensured").value,
+                milestones: &self.milestones.as_ref().expect("milestones ensured").value,
+                guardrails: &self.guardrails.as_ref().expect("guardrails ensured").value,
+                starter_profile: &self
+                    .starter_profiles
+                    .as_ref()
+                    .expect("starter profiles ensured")
+                    .value,
+            },
+        )
     }
 
     pub(crate) fn audit_resources<'a>(
@@ -272,6 +278,8 @@ impl<'a> ToolExecutionContext<'a> {
         let _ = self.ensure_milestones()?;
         self.ensure_guardrails()?;
         self.ensure_starter_profiles()?;
+        self.ensure_keys()?;
+        self.ensure_supervisor()?;
         Ok(())
     }
 
@@ -324,6 +332,8 @@ impl<'a> ToolExecutionContext<'a> {
         let _ = self.ensure_milestones()?;
         self.ensure_guardrails()?;
         self.ensure_starter_profiles()?;
+        self.ensure_keys()?;
+        self.ensure_supervisor()?;
         Ok(())
     }
 

@@ -16,13 +16,14 @@ use crate::export::{
 };
 use crate::guardrails::{
     MilestoneStageContext, MilestoneVariantSource, canonical_milestone_index,
-    derive_milestone_tree_only, derive_milestone_variant, has_sibling_milestone_override,
+    derive_milestone_tree_only, derive_milestone_variant, fit_derived_spirit,
+    has_sibling_milestone_override,
 };
-use crate::tree::PassiveGraph;
+use crate::tree::{PassiveGraph, validate_tree_inferred};
 
 use super::{
     ApiError, AppState, ExportRequest, ExportUiResponse, LoadedGameResources, StagedMilestoneView,
-    TreeSaveRequest, TreeStateAttributeChoices, resolve_planned_spec,
+    TreeSaveRequest, TreeStateAttributeChoices, lock_ready_supervisor, resolve_planned_spec,
 };
 
 /// Canonical resolved BuildSpec and metadata for a UI workbench Act Split request.
@@ -33,6 +34,7 @@ pub(crate) struct ResolvedUiMilestoneSpec {
     pub(crate) milestone_context: MilestoneContext,
     pub(crate) input_source: String,
     pub(crate) input_format: InputFormat,
+    pub(crate) skills_derived: bool,
 }
 
 /// Resolves the exact `BuildSpec` for a `live` or `planned` spec file at `effective_milestone`.
@@ -66,11 +68,11 @@ pub(crate) fn resolve_ui_milestone_spec(
     };
     let is_target_milestone = effective_milestone.eq_ignore_ascii_case(orig_milestone);
 
-    let mut final_spec = if norm_source == "live" {
+    let (mut final_spec, skills_derived) = if norm_source == "live" {
         let mut live_spec = base_spec;
         live_spec.meta.milestone = effective_milestone.to_string();
         milestone_context.strip_milestone_env_config(&mut live_spec.config);
-        live_spec
+        (live_spec, false)
     } else {
         let has_override = has_sibling_milestone_override(spec_path, effective_milestone);
         let orig_pos = canonical_milestone_index(orig_milestone);
@@ -100,14 +102,14 @@ pub(crate) fn resolve_ui_milestone_spec(
             )
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
             milestone_context.strip_milestone_owned_config(&mut staged.spec.config);
-            staged.spec
+            (staged.spec, staged.skills_derived)
         } else {
             let mut target_spec = base_spec;
             target_spec.meta.milestone = effective_milestone.to_string();
             if !is_target_milestone {
                 milestone_context.strip_milestone_owned_config(&mut target_spec.config);
             }
-            target_spec
+            (target_spec, false)
         }
     };
     res.quest_catalog.apply_character_quest_overrides(
@@ -122,6 +124,7 @@ pub(crate) fn resolve_ui_milestone_spec(
         milestone_context,
         input_source: base_loaded.source,
         input_format: base_loaded.format,
+        skills_derived,
     })
 }
 
@@ -299,6 +302,7 @@ pub(crate) fn make_export_resources<'a>(
         db,
         index: &res.export_index,
         graph: &res.graph,
+        keys: &res.keys,
         milestones: &res.milestones,
         guardrails: &res.guardrails,
         starter_profile: &res.starter_profiles,
@@ -322,18 +326,39 @@ pub(super) fn export_sync(
     let res = state.resources();
     let db = res.db_pool.checkout()?;
     let resources = make_export_resources(&res, &db);
+    let mut sup = lock_ready_supervisor(state)?;
     let report = run_export_with_resources(
         &state.paths,
         &spec_path.display().to_string(),
         &opts,
         false,
         &resources,
+        &mut sup,
     )
     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
 
     let share_code = if let Some(ms) = non_empty_trimmed(body.milestone.as_deref()) {
-        let resolved =
+        let mut resolved =
             resolve_ui_milestone_spec(&state.paths, &res, &profile, &spec_path, "planned", ms)?;
+        if resolved.skills_derived
+            && validate_tree_inferred(
+                &res.graph,
+                &resolved.spec,
+                &resolved.milestone_context,
+                false,
+            )
+            .1
+            .legal
+        {
+            fit_derived_spirit(
+                &mut sup,
+                &res.keys,
+                &mut resolved.spec,
+                &resolved.milestone_context,
+                &db,
+            )
+            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        }
         encode_milestone_share_code(&resolved.spec, &resolved.milestone_context)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
     } else {
