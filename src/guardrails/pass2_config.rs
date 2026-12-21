@@ -115,17 +115,14 @@ pub fn run_pass2_config(
     }
 
     let mut custom_mods: Vec<String> = Vec::new();
-    for cm in &applied_state.custom_mods {
+    let custom_iter = applied_state.custom_mods.iter().chain(
+        spec.custom_modifier_blocks
+            .iter()
+            .filter(|b| b.enabled)
+            .map(|b| &b.text),
+    );
+    for cm in custom_iter {
         let trimmed = cm.trim();
-        if !trimmed.is_empty() && !custom_mods.iter().any(|existing| existing == trimmed) {
-            custom_mods.push(trimmed.to_string());
-        }
-    }
-    for block in &spec.custom_modifier_blocks {
-        if !block.enabled {
-            continue;
-        }
-        let trimmed = block.text.trim();
         if !trimmed.is_empty() && !custom_mods.iter().any(|existing| existing == trimmed) {
             custom_mods.push(trimmed.to_string());
         }
@@ -188,16 +185,10 @@ pub fn run_pass2_config(
             ));
         }
 
-        let source_verified = verify_claim_source(spec, claim, graph, db)?;
-        if !source_verified {
-            findings.push(AuditFinding::error(
-                2,
-                "INVALID_CLAIM_SOURCE",
-                format!(
-                    "uptime_claim '{}' cites source {}:{} which is not present/enabled in the build",
-                    claim.var, claim.source.kind, claim.source.id
-                ),
-            ));
+        let source_err = verify_claim_source(spec, claim, graph, db)?;
+        let source_verified = source_err.is_none();
+        if let Some(msg) = source_err {
+            findings.push(AuditFinding::error(2, "INVALID_CLAIM_SOURCE", msg));
         }
 
         let claim_valid = var_non_empty && !has_duplicates && uptime_ok && source_verified;
@@ -230,22 +221,15 @@ pub fn run_pass2_config(
 
     let mut unclaimed_config_keys: Vec<String> = Vec::new();
     for key in &all_checked_keys {
-        if key == "resistancePenalty" {
+        if let Some(expected) = match key.as_str() {
+            "resistancePenalty" => Some(BaselineExpect::Int(milestone.resistance_penalty.into())),
+            "enemyIsBoss" => Some(BaselineExpect::Str(&milestone.enemy_is_boss)),
+            _ => None,
+        } {
             check_milestone_baseline_override(
                 key,
                 &milestone.name,
-                BaselineExpect::Int(i64::from(milestone.resistance_penalty)),
-                applied_state.non_default_config.get(key),
-                spec.config.get(key),
-                &mut findings,
-            );
-            continue;
-        }
-        if key == "enemyIsBoss" {
-            check_milestone_baseline_override(
-                key,
-                &milestone.name,
-                BaselineExpect::Str(&milestone.enemy_is_boss),
+                expected,
                 applied_state.non_default_config.get(key),
                 spec.config.get(key),
                 &mut findings,
@@ -380,36 +364,55 @@ pub(crate) fn verify_claim_source(
     claim: &UptimeClaim,
     graph: &PassiveGraph,
     db: &IndexDb,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let kind = claim.source.kind.trim().to_ascii_lowercase();
     let target = strip_canonical_entity_prefix(&kind, &claim.source.id);
-    if target.is_empty() {
-        return Ok(false);
-    }
-
-    match kind.as_str() {
-        "gem" | "support" | "skill" => {
-            let valid_ids = resolve_gem_or_skill_candidate_ids(db, target)?;
-            Ok(!find_enabled_matching_gems(spec, &valid_ids, Some(target)).is_empty())
-        }
-        "passive" | "node" | "keystone" | "notable" | "ascendancy" => {
-            let alloc = collect_allocated_passives(spec, Some(graph));
-            if let Ok(nid) = target.parse::<u32>() {
-                return Ok(alloc.contains(&nid));
+    let (v, k, id) = (&claim.var, &claim.source.kind, &claim.source.id);
+    let ok = !target.is_empty()
+        && match kind.as_str() {
+            "gem" | "support" | "skill" => {
+                let valid_ids = resolve_gem_or_skill_candidate_ids(db, target)?;
+                !find_enabled_matching_gems(spec, &valid_ids, Some(target)).is_empty()
             }
-            let cls_name = Some(spec.character.class.as_str());
-            let asc_opt = resolve_ascendancy_id(graph, &spec.character.ascendancy);
-            Ok(alloc.iter().any(|&nid| {
-                graph
-                    .resolve_node_ref(nid, cls_name, asc_opt)
-                    .is_some_and(|node| passive_matches_target(node, spec, nid, target))
-            }) || item_allocates_passive_name(spec, target))
-        }
-        "item" | "unique" | "flask" | "charm" | "jewel" => Ok(spec.items.iter().any(|item| {
-            is_item_equipped_or_socketed(spec, item) && item_matches_target(item, target)
-        })),
-        _ => Ok(false),
-    }
+            "passive" | "node" | "keystone" | "notable" | "ascendancy" => {
+                let alloc = collect_allocated_passives(spec, Some(graph));
+                if let Ok(nid) = target.parse::<u32>() {
+                    alloc.contains(&nid)
+                } else {
+                    let cls = Some(spec.character.class.as_str());
+                    let asc = resolve_ascendancy_id(graph, &spec.character.ascendancy);
+                    alloc.iter().any(|&nid| {
+                        graph
+                            .resolve_node_ref(nid, cls, asc)
+                            .is_some_and(|n| passive_matches_target(n, spec, nid, target))
+                    }) || item_allocates_passive_name(spec, target)
+                }
+            }
+            "item" | "unique" | "flask" | "charm" | "jewel" => {
+                let mut off = false;
+                for it in &spec.items {
+                    if !is_item_equipped_or_socketed(spec, it) || !item_matches_target(it, target) {
+                        continue;
+                    }
+                    if it.active || !it.slot.as_deref().is_some_and(is_flask_or_charm_slot) {
+                        return Ok(None);
+                    }
+                    off = true;
+                }
+                if off {
+                    return Ok(Some(format!(
+                        "uptime_claim '{v}' cites {k}:{id}, which is switched off; set active = true or remove the claim"
+                    )));
+                }
+                false
+            }
+            _ => false,
+        };
+    Ok((!ok).then(|| {
+        format!(
+            "uptime_claim '{v}' cites source {k}:{id} which is not present/enabled in the build"
+        )
+    }))
 }
 
 pub(crate) fn claim_matches_item(claim: &UptimeClaim, item_key: &str, slot: &str) -> bool {
@@ -480,29 +483,24 @@ fn check_milestone_baseline_override(
     spec_val: Option<&SpecConfigValue>,
     findings: &mut Vec<AuditFinding>,
 ) {
-    if let Some(applied) = applied
+    let msg = if let Some(applied) = applied
         && !expected.matches_pob(applied)
     {
-        findings.push(AuditFinding::error(
-            2,
-            "MILESTONE_BASELINE_TAMPERED",
-            format!(
-                "config '{key}' applied as {applied:?}, but milestone '{milestone_name}' requires {}",
-                expected.display()
-            ),
-        ));
+        format!(
+            "config '{key}' applied as {applied:?}, but milestone '{milestone_name}' requires {}",
+            expected.display()
+        )
     } else if let Some(spec_v) = spec_val
         && !expected.matches_spec(spec_v)
     {
-        findings.push(AuditFinding::error(
-            2,
-            "MILESTONE_BASELINE_TAMPERED",
-            format!(
-                "spec.config overrides '{key}' to {spec_v:?}, but milestone '{milestone_name}' requires {}",
-                expected.display()
-            ),
-        ));
-    }
+        format!(
+            "spec.config overrides '{key}' to {spec_v:?}, but milestone '{milestone_name}' requires {}",
+            expected.display()
+        )
+    } else {
+        return;
+    };
+    findings.push(AuditFinding::error(2, "MILESTONE_BASELINE_TAMPERED", msg));
 }
 
 fn append_conditional_json_lines(json: &serde_json::Value, lines: &mut Vec<String>) {

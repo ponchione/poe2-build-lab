@@ -7,9 +7,10 @@ These specs turn poe2lab into a faster build-crafting copilot. They let an LLM q
 A spec's file is deleted in the commit that lands it.
 
 - [06 Repair the deadeye plan](06-deadeye-plan-repair.md): a build task, not a tool change. Use the improved tools to produce a plan that passes every guardrail and keeps as much DPS as possible, then let the owner choose.
-- [25 Flask and charm claims are never silently ignored](25-flask-claims-never-silently-ignored.md): Pass 3 drops claims on Magic and Rare flasks, so the owner's claimed Magic Flask 2 passes Pass 5 but still fails Pass 3. Pass 2 accepts claims on switched-off flasks, which then credit 0.0/s with no finding.
 
-Land 25 first, then run 06 with the owner, not unattended, because it writes the owner's live character.
+All tool specs (21 to 25) have landed; 06 is ready to run with the owner.
+
+Run 06 with the owner, not unattended, because it writes the owner's live character.
 
 ## Landed
 
@@ -35,6 +36,7 @@ Land 25 first, then run 06 with the owner, not unattended, because it writes the
 - 22 Starter gear stops treating ES Recharge Rate as maximum Energy Shield: `e802165`
 - 23 Derived act plans fit their Spirit budget: `1952c60`
 - 24 Attribute choices satisfy every staged act: `1492f2f`
+- 25 Flask and charm claims are never silently ignored
 
 ## Dropped
 

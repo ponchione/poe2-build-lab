@@ -520,10 +520,10 @@ fn push_normalized_special_item<'a>(
     new_item.build_enabler = false;
     new_item.variant = None;
     new_item.variant_alts.clear();
-    if rarity != "NORMAL" {
-        new_item.active = false;
-    } else {
+    if rarity == "NORMAL" || matches!((kind, rarity), ("flask" | "charm", "MAGIC" | "RARE")) {
         dst.2.push(item);
+    } else {
+        new_item.active = false;
     }
     new_item.raw = raw;
     dst.0.push(new_item);

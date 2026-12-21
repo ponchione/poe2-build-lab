@@ -1393,27 +1393,29 @@ Amethyst Ring
         );
     }
 
+    fn leap_slam_mana_flask_spec(mana_flask_raw: &str) -> BuildSpec {
+        let mut spec = clean_act6_warrior_baseline();
+        spec.items[0].raw.push_str("Gain 3 Mana per enemy killed\n");
+        spec.skills[0] = make_group(
+            "clear_primary",
+            true,
+            "Leap Slam",
+            vec![1],
+            vec![
+                make_gem("Metadata/Items/Gems/SkillGemLeapSlam", 14),
+                make_gem("Metadata/Items/Gems/SupportGemMartialTempo", 1),
+                make_gem("Metadata/Items/Gems/SupportGemBrutality", 1),
+            ],
+        );
+        let mut flask = make_item("flask-mana", Some("Flask 2"), mana_flask_raw);
+        flask.active = true;
+        spec.items.push(flask);
+        spec
+    }
+
     #[test]
     fn pass5_claimed_sustain_counts_only_measured_flask_recovery() {
-        let base_spec = |mana_flask_raw: &str| {
-            let mut spec = clean_act6_warrior_baseline();
-            spec.items[0].raw.push_str("Gain 3 Mana per enemy killed\n");
-            spec.skills[0] = make_group(
-                "clear_primary",
-                true,
-                "Leap Slam",
-                vec![1],
-                vec![
-                    make_gem("Metadata/Items/Gems/SkillGemLeapSlam", 14),
-                    make_gem("Metadata/Items/Gems/SupportGemMartialTempo", 1),
-                    make_gem("Metadata/Items/Gems/SupportGemBrutality", 1),
-                ],
-            );
-            let mut flask = make_item("flask-mana", Some("Flask 2"), mana_flask_raw);
-            flask.active = true;
-            spec.items.push(flask);
-            spec
-        };
+        let base_spec = leap_slam_mana_flask_spec;
         let ultimate_flask =
             "Item Class: Mana Flasks\nRarity: NORMAL\nUltimate Mana Flask\nQuality: 0\n";
         let lesser_flask =
@@ -1518,6 +1520,78 @@ Amethyst Ring
             short_finding.message.contains(&expected_rate_text),
             "case 4 message must report the measured claimed flask rate ({expected_rate_text}): {}",
             short_finding.message
+        );
+    }
+
+    #[test]
+    fn flask_claims_count_on_magic_flasks_and_fail_on_switched_off_flasks() {
+        let magic_flask = "Item Class: Mana Flasks\nRarity: MAGIC\nUltimate Mana Flask of the Constant\nQuality: 0\n25% increased Charges gained\n";
+        let min_uptime = shared_guardrails()
+            .get("balanced")
+            .unwrap()
+            .config
+            .headline_min_uptime;
+        let opts = AuditOptions {
+            skip_starter_gear: false,
+            ..AuditOptions::default()
+        };
+
+        let mut active_spec = leap_slam_mana_flask_spec(magic_flask);
+        active_spec.uptime_claims.push(UptimeClaim {
+            var: "Flask 2".to_string(),
+            value: ConfigValue::Bool(true),
+            uptime: min_uptime,
+            source: ClaimSource {
+                kind: "flask".to_string(),
+                id: "flask-mana".to_string(),
+            },
+        });
+        let active_report = run_audit_in_test(&active_spec, &opts);
+        let active_p5 = active_report.pass5_resources.expect("pass5 report");
+        assert!(
+            !active_p5
+                .findings
+                .iter()
+                .any(|f| f.code == "INSUFFICIENT_MANA_SUSTAIN"),
+            "active magic flask claim must cover Pass 5 mana sustain: {:?}",
+            active_p5.findings
+        );
+        let active_p3 = active_report.pass3_starter_gear.expect("pass3 report");
+        assert!(
+            !active_p3
+                .findings
+                .iter()
+                .any(|f| f.code == "STARTER_GEAR_RESOURCES_FAILED"),
+            "active magic flask claim must not fail Pass 3 resources: {:?}",
+            active_p3.findings
+        );
+        let p3_claimed_mana = active_p3
+            .resources
+            .as_ref()
+            .expect("pass3 resources")
+            .weapon_sets[0]
+            .claimed_mana_rate;
+        assert!(
+            p3_claimed_mana > 0.0,
+            "Pass 3 resources must report claimed_mana_rate > 0 for active magic flask, got {p3_claimed_mana}"
+        );
+
+        let mut inactive_spec = active_spec;
+        inactive_spec
+            .items
+            .iter_mut()
+            .find(|it| it.key == "flask-mana")
+            .expect("flask-mana item")
+            .active = false;
+        let inactive_report = run_audit_in_test(&inactive_spec, &opts);
+        let inactive_p2 = inactive_report.pass2_config.expect("pass2 report");
+        assert!(
+            inactive_p2
+                .findings
+                .iter()
+                .any(|f| f.code == "INVALID_CLAIM_SOURCE" && f.message.contains("switched off")),
+            "switched-off flask claim must emit INVALID_CLAIM_SOURCE mentioning switched off: {:?}",
+            inactive_p2.findings
         );
     }
 
@@ -1726,12 +1800,11 @@ Withered Wand
         let balanced = guardrails.get("balanced").unwrap();
 
         let mut valid_spec = clean_act6_warrior_baseline();
-        valid_spec
-            .items
-            .iter_mut()
-            .find(|i| i.key == "flask-life")
-            .unwrap()
-            .active = true;
+        for item in &mut valid_spec.items {
+            if matches!(item.key.as_str(), "flask-life" | "charm-freeze") {
+                item.active = true;
+            }
+        }
         valid_spec.uptime_claims = vec![
             UptimeClaim {
                 var: "conditionEnemyShocked".to_string(),
