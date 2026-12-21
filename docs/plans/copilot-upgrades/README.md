@@ -7,10 +7,9 @@ These specs turn poe2lab into a faster build-crafting copilot. They let an LLM q
 A spec's file is deleted in the commit that lands it.
 
 - [06 Repair the deadeye plan](06-deadeye-plan-repair.md): a build task, not a tool change. Use the improved tools to produce a plan that passes every guardrail and keeps as much DPS as possible, then let the owner choose.
+- [25 Flask and charm claims are never silently ignored](25-flask-claims-never-silently-ignored.md): Pass 3 drops claims on Magic and Rare flasks, so the owner's claimed Magic Flask 2 passes Pass 5 but still fails Pass 3. Pass 2 accepts claims on switched-off flasks, which then credit 0.0/s with no finding.
 
-All tool specs (21 to 24) have landed; 06 is ready to run with the owner.
-
-Run 06 with the owner, not unattended, because it writes the owner's live character. Run it after 21 to 24 land, because they change which plans pass and what the act guides say.
+Land 25 first, then run 06 with the owner, not unattended, because it writes the owner's live character.
 
 ## Landed
 
@@ -34,7 +33,7 @@ Run 06 with the owner, not unattended, because it writes the owner's live charac
 - 20 Drop the `store::CharacterProfile` re-export: `dd0cf8c`
 - 21 Pass 5 counts claimed sustain as a measured rate: `03613d2`
 - 22 Starter gear stops treating ES Recharge Rate as maximum Energy Shield: `e802165`
-- 23 Derived act plans fit their Spirit budget
+- 23 Derived act plans fit their Spirit budget: `1952c60`
 - 24 Attribute choices satisfy every staged act: `1492f2f`
 
 ## Dropped
@@ -43,7 +42,7 @@ Run 06 with the owner, not unattended, because it writes the owner's live charac
 
 ## Follow-ups found while writing, not specced yet
 
-- With 21 to 24 in, the seed-0 deadeye plan's remaining earlier-act failures are real plan problems for spec 06: act1 mana sustain (11.3/s against 5.1/s) and act4 Fire resistance (45% against 50%; seven single-resist rolls cannot give Fire and Lightning three each).
+- With 21 to 24 in, the seed-0 deadeye plan passes act2, act3, act5 and act6. For spec 06: act1 mana (11.3/s against 5.1/s) passes once the plan's Normal Flask 2 is claimed at 0.8 with `active = true` (35.2/s claimed). act4 Fire resistance (45% against 50%) is a real gear limit: seven single-resist rolls cannot give Fire and Lightning three each.
 - Stage 4b has no EHP limit. On the deadeye plan at seed 7, noise 0.1, it dropped Pure Energy (2254) for +9.21% FullDPS and −6.42% TotalEHP. With Staunching also dropped, the run ends +12.3% FullDPS and −7.4% TotalEHP, and it still passes every guardrail. Spec 04 said to revisit this if a run showed a large EHP loss. A limit would be one extra check where trials are accepted (`src/optimizer/attr_prune.rs:425-429`). The owner decides.
 - The quest reward label "+4 Weapon Set Passive Skill Points" (`src/copilot/quest_tracker.rs:93-94`, `src/db/query_extract.rs:265`) leaves out the 4 regular points the same books grant. Display only.
 
