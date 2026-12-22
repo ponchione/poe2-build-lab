@@ -240,7 +240,6 @@ export function renderSkillRoadmapHtml(
     if (scoped.length > 0) rankOrder = scoped;
   }
 
-  const levelTag = `${msLabel} · Lv ${meta.level} · Gems ≤ L${meta.maxGemLevel}`;
   const hideCheckId = `roadmap-hide-${instanceId}`;
   const allActsCheckId = `roadmap-all-acts-${instanceId}`;
   const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
@@ -354,10 +353,7 @@ export function renderSkillRoadmapHtml(
   return `
     <div class="card roadmap-card">
       <div class="card-header-row">
-        <div class="inline-join">
-          <h2 class="card-title">Skill Gem Roadmap</h2>
-          ${levelTag ? `<span class="muted small-code mono">${escapeHtml(levelTag)}</span>` : ''}
-        </div>
+        <h2 class="card-title">Skill Gem Roadmap</h2>
         <div class="inline-join">
           ${allActs.length > 1 ? `
             <label class="roadmap-hide-toggle" for="${allActsCheckId}">

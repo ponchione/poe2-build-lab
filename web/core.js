@@ -42,9 +42,9 @@ export function writeJsonObject(key, value, storage = globalThis.window?.localSt
 }
 
 export const NODE_COLORS = {
-  unallocatedEdge: 'rgba(138, 153, 179, 0.28)',
-  unallocatedFill: '#141c2b',
-  unallocatedStroke: '#52627d',
+  unallocatedEdge: 'rgba(150, 153, 154, 0.28)',
+  unallocatedFill: '#1f2224',
+  unallocatedStroke: '#5f6263',
   set0: '#e2bc67',
   ws1: '#e14b5a',
   ws2: '#38bdf8',

@@ -14,7 +14,7 @@ import {
   resolveSkillSpriteLookupKeys,
 } from './tree-sprite-spec.js';
 
-const BACKDROP_BASE = '#0b1018';
+const BACKDROP_BASE = '#0c0d0e';
 
 function yieldSpriteWork() {
   if (typeof globalThis.scheduler?.yield === 'function') return globalThis.scheduler.yield();
@@ -65,7 +65,7 @@ export function createTreeSpriteStore({
     mctx.globalCompositeOperation = 'destination-in';
     mctx.fill();
     mctx.globalCompositeOperation = 'destination-over';
-    mctx.fillStyle = '#0b1019';
+    mctx.fillStyle = '#121415';
     mctx.fill();
     mctx.globalCompositeOperation = 'source-over';
     return canvas;
@@ -105,7 +105,7 @@ export function createTreeSpriteStore({
     tctx.beginPath();
     tctx.arc(r, r, r, 0, Math.PI * 2);
     tctx.clip();
-    tctx.fillStyle = '#0b1019';
+    tctx.fillStyle = '#121415';
     tctx.fillRect(0, 0, tileSize, tileSize);
     tctx.drawImage(sprite.image, sprite.x, sprite.y, sprite.w, sprite.h, 0, 0, tileSize, tileSize);
     if (plateTileCache.size > 48) plateTileCache.clear();
@@ -220,6 +220,8 @@ export function createTreeSpriteStore({
     tctx.fillRect(0, 0, tileCanvas.width, tileCanvas.height);
     tctx.globalAlpha = 0.72;
     tctx.drawImage(tile.image, tile.x, tile.y, tile.w, tile.h, 0, 0, tileCanvas.width, tileCanvas.height);
+    tctx.globalCompositeOperation = 'saturation';
+    tctx.fillRect(0, 0, tileCanvas.width, tileCanvas.height);
     bgPattern = ctx.createPattern(tileCanvas, 'repeat');
     bgPatternSource = tile.image;
     bgPatternDpr = dpr;
@@ -359,7 +361,7 @@ export function createTreeSpriteStore({
         strokeCircleRing(ctx, sx, sy, frameR * 1.14, alloc.color, 2.2, Boolean(alloc.previewState));
       }
       if (isHovered || isSelected) {
-        strokeCircleRing(ctx, sx, sy, frameR * 1.24, isSelected ? '#eef2f8' : 'rgba(238, 242, 248, 0.72)', 2);
+        strokeCircleRing(ctx, sx, sy, frameR * 1.24, isSelected ? '#eef0f1' : 'rgba(239, 242, 243, 0.72)', 2);
       }
     }
     return true;

@@ -493,9 +493,9 @@ export function mountSkillTreeCanvas(container, {
     const newPart = !view.isStepScrub && derived.newInActCount > 0 ? ` <span class="split-pill-new">(+${derived.newInActCount} new)</span>` : '';
     const badgeHtml = view.isStepScrub
       ? `<span class="badge badge-info" title="Previewing the planned passive order">Plan preview</span>`
-      : `<span class="badge badge-good" title="Your live passive tree (live.toml)">Live</span>${state.overview.live_tree_diff ? `<span class="badge badge-neutral" title="The diff overlay compares against this act of the plan">vs ${escapeHtml(activeLabel)} plan</span>` : ''}`;
+      : state.overview.live_tree_diff ? `<span class="muted" title="The diff overlay compares against this act of the plan">vs ${escapeHtml(activeLabel)} plan</span>` : '';
     splitPillEl.innerHTML = `
-      <span class="split-pill-main">${escapeHtml(mainText)}${newPart}</span>
+      <span class="split-pill-main" title="${view.isStepScrub ? 'Planned passive order' : 'Your live passive tree (live.toml)'}">${escapeHtml(mainText)}${newPart}</span>
       ${badgeHtml}
     `;
     splitPillEl.classList.remove('hidden');

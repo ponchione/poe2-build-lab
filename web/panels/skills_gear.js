@@ -1,7 +1,6 @@
 import { escapeHtml, parseRawItemHeader } from '../core.js';
 import { onGameAssetsReady } from '../game_assets.js';
 import { supportsCssHas } from '../live_state.js';
-import { MILESTONE_LABELS } from '../milestones.js';
 import {
   loadSavedGearViewMode,
   renderGearCardsHtml,
@@ -161,9 +160,6 @@ export function mountSkillsGearPanel(container, {
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
     const drawerOpen = itemTesterOpen || loadingAction === 'item' || Boolean(itemEvalResult);
     const activeMs = currentOverview.milestone || 'endgame';
-    const msLabel = MILESTONE_LABELS[activeMs] || activeMs;
-    const liveMs = currentOverview.character?.current_milestone || activeMs;
-    const liveMsLabel = MILESTONE_LABELS[liveMs] || liveMs;
 
     const openDetails = Array.from(container.querySelectorAll('details[data-keep-open][open]'), (d) => d.dataset.keepOpen);
     container.innerHTML = `
@@ -187,7 +183,7 @@ export function mountSkillsGearPanel(container, {
 
         <div class="card">
           <div class="card-header-row gear-head-row">
-            <div class="inline-join"><h2 class="card-title">Equipped Gear (${items.length})</h2><span class="badge badge-good" title="Equipped on your live character sheet (live.toml)">Live · ${escapeHtml(liveMsLabel)}</span></div>
+            <h2 class="card-title" title="Equipped on your live character sheet (live.toml)">Equipped Gear (${items.length})</h2>
             <div class="inline-join">
               ${isLiveEditable ? `<button type="button" class="btn btn-sm btn-gold" data-action="scan-gear">Scan Gear</button>` : ''}
               ${wsToggleHtml}

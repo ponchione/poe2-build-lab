@@ -126,7 +126,6 @@ export function renderQuestChecklistHtml(
   const claimedCount = Number(questTracker?.claimed_count || 0);
   const totalCount = Number(questTracker?.total_count || entries.length);
   const shouldOpen = Boolean(open || inZoneCount > 0 || questError);
-  const actHintLabel = currentActNum && !showAllActs ? `Act ${currentActNum}` : 'All Acts';
 
   const rowsHtml = visibleEntries
     .map((item) => {
@@ -168,10 +167,7 @@ export function renderQuestChecklistHtml(
     <details class="card drawer-card quest-checklist-card" data-quest-checklist${shouldOpen ? ' open' : ''}>
       <summary class="drawer-summary">
         <span class="card-title">Campaign Permanent Rewards (${claimedCount}/${totalCount})</span>
-        <span class="inline-join">
-          ${inZoneCount > 0 ? `<span class="badge badge-gold">IN ZONE · ${inZoneCount}</span>` : ''}
-          <span class="muted small-code">${escapeHtml(actHintLabel)}</span>
-        </span>
+        ${inZoneCount > 0 ? `<span class="badge badge-gold">IN ZONE · ${inZoneCount}</span>` : ''}
       </summary>
       <div class="drawer-body">
         ${

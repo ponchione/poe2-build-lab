@@ -128,7 +128,7 @@ export function drawPassiveLabelList(ctx, labelQueue) {
     ctx.beginPath();
     if (ctx.roundRect) ctx.roundRect(x1, y1, boxW, boxH, 4);
     else ctx.rect(x1, y1, boxW, boxH);
-    ctx.fillStyle = lbl.highlighted ? 'rgba(7, 10, 16, 0.88)' : 'rgba(7, 10, 16, 0.78)';
+    ctx.fillStyle = lbl.highlighted ? 'rgba(8, 10, 11, 0.88)' : 'rgba(8, 10, 11, 0.78)';
     ctx.fill();
     ctx.strokeStyle = lbl.isSearchMatch
       ? 'rgba(253, 224, 71, 0.75)'
@@ -136,10 +136,10 @@ export function drawPassiveLabelList(ctx, labelQueue) {
         ? 'rgba(224, 184, 97, 0.9)'
         : lbl.highlighted
           ? 'rgba(224, 184, 97, 0.34)'
-          : 'rgba(148, 163, 184, 0.22)';
+          : 'rgba(159, 162, 163, 0.22)';
     ctx.lineWidth = 1;
     ctx.stroke();
-    ctx.fillStyle = lbl.isSearchMatch ? '#fef08a' : lbl.isHovered ? '#fff6db' : lbl.highlighted ? '#f3e7c9' : '#a7b4cc';
+    ctx.fillStyle = lbl.isSearchMatch ? '#fef08a' : lbl.isHovered ? '#fff6db' : lbl.highlighted ? '#f3e7c9' : '#b1b4b5';
     ctx.fillText(lbl.name, lbl.x, y1 + boxH / 2 + 0.5);
   }
 }
@@ -282,7 +282,7 @@ export function createTreeSceneRenderer(spriteStore) {
         targetCtx.moveTo(lx + lr, ly);
         targetCtx.arc(lx, ly, lr, 0, Math.PI * 2);
       }
-      targetCtx.fillStyle = '#141923';
+      targetCtx.fillStyle = '#17191a';
       targetCtx.fill();
       targetCtx.lineWidth = 1;
       targetCtx.strokeStyle = spritesReady ? 'rgba(130, 122, 108, 0.72)' : NODE_COLORS.unallocatedStroke;
@@ -400,7 +400,7 @@ export function createTreeSceneRenderer(spriteStore) {
     const { viewW, viewH } = cam;
     if (!prepared || !prepared.preparedNodes.length) {
       spriteStore.drawBackdrop(ctx, cam, dpr, prepared?.geometry || null, null);
-      ctx.fillStyle = '#8a99b3';
+      ctx.fillStyle = '#92999d';
       ctx.font = '500 14px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText('No passive tree geometry loaded', viewW / 2, viewH / 2);

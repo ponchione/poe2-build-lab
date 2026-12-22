@@ -37,7 +37,7 @@ export function mountCompanionControls({
   const scanDoneBtn = bannerHost?.querySelector('[data-scan-gear-done]');
   const q = (sel) => overlayHost?.querySelector(sel);
   const popoverEl = q('#companion-popover'), closePopBtn = q('[data-comp-close]'), statePill = q('[data-comp-state-pill]');
-  const watchBadge = q('[data-comp-watch-badge]'), autoInstallMeta = q('[data-comp-autoinstall-meta]');
+  const autoInstallMeta = q('[data-comp-autoinstall-meta]');
   const clipModeMeta = q('[data-comp-mode-meta]');
   const clipModeBtns = Array.from(overlayHost?.querySelectorAll('[data-comp-clip-mode]') || []);
   const logBadge = q('[data-comp-log-badge]'), zoneMeta = q('[data-comp-zone-meta]'), hudMount = q('[data-comp-hud-mount]');
@@ -201,10 +201,6 @@ export function mountCompanionControls({
     if (alertDot) alertDot.classList.toggle('hidden', !isLive || !hasCompanionAlert(status));
     if (scanBanner) scanBanner.classList.toggle('hidden', !isScanning);
     if (statePill) { statePill.className = `badge badge-${ind.tone}`; statePill.textContent = ind.label; }
-    if (watchBadge) {
-      watchBadge.className = `badge badge-${status.watch_enabled ? 'good' : 'neutral'}`;
-      watchBadge.textContent = status.watch_enabled ? 'Watch: ON' : 'Watch: PAUSED';
-    }
     if (clipModeMeta) clipModeMeta.textContent = formatClipboardModeMeta(clipMode, status.watch_enabled);
     clipModeBtns.forEach((btn) => {
       const active = btn.dataset.compClipMode === clipMode;
@@ -213,10 +209,7 @@ export function mountCompanionControls({
       btn.disabled = !isLive || toggling || connectionState === 'stopped';
     });
     if (autoInstallMeta) autoInstallMeta.textContent = formatAutoInstallSummary(status.last_auto_install);
-    if (logBadge) {
-      logBadge.className = `badge badge-${!status.client_log_enabled ? 'neutral' : status.client_log_attached ? 'good' : 'warn'}`;
-      logBadge.textContent = !status.client_log_enabled ? 'Paused' : status.client_log_attached ? 'Attached' : 'Not Found';
-    }
+    if (logBadge) logBadge.classList.toggle('hidden', !status.client_log_enabled || Boolean(status.client_log_attached));
     if (zoneMeta) {
       zoneMeta.textContent = formatCompanionZone(status.current_zone) || (status.client_log_attached ? 'Waiting for zone change...' : 'Client.txt not attached');
       zoneMeta.title = status.client_txt_path || '';

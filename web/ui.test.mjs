@@ -142,7 +142,8 @@ import {
   resolveSkillRoadmap,
   saveRoadmapChecks,
 } from './panels/skill_roadmap.js';
-import { formatCountLabel, formatMaxHitRatioMeta, mountStatsPanel } from './panels/stats.js';
+import { formatMaxHitRatioMeta, mountStatsPanel } from './panels/stats.js';
+import { buildAuditFixes, formatCountLabel } from './panels/stats_audit.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1549,6 +1550,63 @@ test('Client logger batches via fetchLater, falls back with low-priority keepali
   const fbBody = JSON.parse(fallbackCalls[0].init.body);
   assert.equal(fbBody.events[0].kind, 'unhandled_rejection');
   assert.equal(fbBody.events[0].code, 'TREE_ILLEGAL');
+});
+
+test('Stats lists audit failures in plain words and colors resistances by the milestone floor', () => {
+  const overview = structuredClone(testFixture.overview);
+  const { audit } = overview;
+  const resist = (damage_type, value, floor, passed, overcap = 0) => ({ damage_type, resist: value, floor, passed, overcap });
+  const error = (pass, code, message) => ({ pass, code, message, severity: 'error' });
+  audit.passed = false;
+  audit.pass3_starter_gear = { ...audit.pass3_starter_gear, passed: false };
+  audit.pass4_survivability.passed = false;
+  audit.pass4_survivability.resists = [
+    resist('Fire', 29, 20, true),
+    resist('Cold', -1, 20, false),
+    resist('Lightning', 75, 75, false, 14),
+    resist('Chaos', -30, -75, true),
+  ];
+  audit.pass4_survivability.max_hits[0] = { damage_type: 'Physical', max_hit: 540, floor: 550, passed: false };
+  audit.pass5_resources = {
+    passed: false,
+    weapon_sets: [{ weapon_set: 1, passed: false, mana_sustain_covered: false, mana_per_second_cost: 12.8, mana_regen_recovery: 6.6 }],
+  };
+  audit.findings = [
+    error(0, 'PRIMARY_SKILL_DISABLED_OR_ZERO_DPS', 'omitted `TotalDPS`'),
+    error(3, 'STARTER_GEAR_SURVIVABILITY_FAILED', 'starter gear failed'),
+    error(4, 'BELOW_PHYS_MAX_HIT_FLOOR', 'phys'),
+    error(4, 'BELOW_ELEMENTAL_RESIST_FLOOR', 'cold'),
+    error(4, 'BELOW_ELEMENTAL_OVERCAP_FLOOR', 'Lightning Resistance overcap is +14%, below required +30%'),
+    error(5, 'INSUFFICIENT_MANA_SUSTAIN', 'mana'),
+    error(5, 'SOMETHING_NEW', 'A check with no plain wording'),
+    { pass: 6, code: 'NOTE', message: 'only a warning', severity: 'warning' },
+  ];
+
+  assert.deepEqual(
+    buildAuditFixes(audit).map((fix) => [fix.title, ...fix.lines]),
+    [
+      ['Main skill deals no damage', 'It may be disabled, or your weapon can’t use it'],
+      ['Survive bigger hits', 'Physical 540, needs 550'],
+      ['Raise resistances', 'Cold -1%, needs 20%', 'Lightning Resistance overcap is +14%, below required +30%'],
+      ['Fix mana sustain', 'Skills cost 12.8/s, regen 6.6/s'],
+      ['Weapon-Set Swap & Resources', 'A check with no plain wording'],
+      ['Starter gear is too weak', 'Basic gear for this act misses the survivability minimums'],
+    ]
+  );
+  assert.deepEqual(buildAuditFixes({ ...audit, tree_legality: { legal: false } }), []);
+
+  const host = { innerHTML: '' };
+  mountStatsPanel(host).render(overview);
+  const chips = [...host.innerHTML.matchAll(/resist-chip tone-(\w+)"><span class="res-name">(\w+)<\/span><strong class="mono">(-?\d+)%<\/strong>(?:<span class="res-over mono">([^<]+))?/g)];
+  assert.deepEqual(
+    chips.map(([, tone, type, value, note = '']) => [type, value, tone, note]),
+    [
+      ['FIRE', '29', 'good', ''],
+      ['COLD', '-1', 'bad', 'needs 20%'],
+      ['LIGHTNING', '75', 'bad', '+14/30% over'],
+      ['CHAOS', '-30', 'good', ''],
+    ]
+  );
 });
 
 test('PoE 2 v1.0 UI fidelity: CI immunity, cleaned variant search, variant edits, and gear tags', () => {

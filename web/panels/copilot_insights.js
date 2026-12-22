@@ -280,7 +280,7 @@ export function createClipboardInsightsController({
   let inspectError = null;
   let lastItemBanner = null;
 
-  function renderSectionHtml({ activeSlug = null, msLabel = 'Endgame' } = {}) {
+  function renderSectionHtml({ activeSlug = null } = {}) {
     const visible = insights.filter((it) => !it?.slug || !activeSlug || it.slug === activeSlug);
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
     const openAttr = inspectDrawerOpen || Boolean(inspectError) || inspecting ? ' open' : '';
@@ -302,7 +302,6 @@ export function createClipboardInsightsController({
         <details class="insight-paste-drawer" data-clipboard-inspect-drawer${openAttr}>
           <summary class="drawer-summary">
             <span>Paste &amp; Inspect Clipboard (Ctrl+C / Ctrl+Alt+C)</span>
-            <span class="muted small-code">${escapeHtml(msLabel)} · Waystone, Gem, Uncut Gem, Rune, Tablet, or Gear</span>
           </summary>
           <div class="drawer-body">
             ${inspectError ? `<div class="alert alert-bad" role="alert">${escapeHtml(inspectError)}</div>` : ''}

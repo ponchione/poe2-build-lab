@@ -18,7 +18,7 @@ export function buildCompanionOverlayHtml() {
       </div>
       <label class="companion-toggle-row">
         <div class="companion-toggle-copy">
-          <div class="inline-join"><span class="companion-row-title">Clipboard Watcher</span><span class="badge badge-neutral" data-comp-watch-badge>Watch: PAUSED</span></div>
+          <span class="companion-row-title">Clipboard Watcher</span>
           <span class="companion-sub">Foreground-gated to PoE 2 + PoB2 only</span>
         </div>
         <input type="checkbox" switch data-comp-toggle="watch_enabled" />
@@ -42,7 +42,7 @@ export function buildCompanionOverlayHtml() {
       </label>
       <label class="companion-toggle-row">
         <div class="companion-toggle-copy">
-          <div class="inline-join"><span class="companion-row-title">Game Log (Client.txt)</span><span class="badge badge-neutral" data-comp-log-badge>Off</span></div>
+          <div class="inline-join"><span class="companion-row-title">Game Log (Client.txt)</span><span class="badge badge-warn hidden" data-comp-log-badge>Not Found</span></div>
           <span class="companion-sub mono" data-comp-zone-meta>No zone detected yet</span>
         </div>
         <input type="checkbox" switch data-comp-toggle="client_log_enabled" />

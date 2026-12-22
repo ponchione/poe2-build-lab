@@ -9,7 +9,7 @@ export function drawCircularClippedSprite(ctx, sprite, cx, cy, radius) {
   ctx.beginPath();
   ctx.arc(cx, cy, radius, 0, Math.PI * 2);
   ctx.clip();
-  ctx.fillStyle = '#0b1019';
+  ctx.fillStyle = '#121415';
   ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2);
   ctx.drawImage(sprite.image, sprite.x, sprite.y, sprite.w, sprite.h, cx - radius, cy - radius, radius * 2, radius * 2);
   ctx.restore();
@@ -31,13 +31,13 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
     strokeCircleRing(ctx, sx, sy, r * 1.45, alloc.color, 2, Boolean(alloc.previewState));
   }
   if (isHovered || isSelected) {
-    strokeCircleRing(ctx, sx, sy, r * 1.65, isSelected ? '#eef2f8' : 'rgba(238, 242, 248, 0.68)', 1.8);
+    strokeCircleRing(ctx, sx, sy, r * 1.65, isSelected ? '#eef0f1' : 'rgba(239, 242, 243, 0.68)', 1.8);
   }
 
   const fill = alloc.allocated
-    ? '#1c2638'
+    ? '#2a2e30'
     : node.kind === 'keystone' || node.kind === 'notable'
-      ? '#141c2b'
+      ? '#1f2224'
       : NODE_COLORS.unallocatedFill;
   const stroke = alloc.allocated || alloc.diffState || alloc.previewState ? alloc.color : NODE_COLORS.unallocatedStroke;
 
@@ -77,7 +77,7 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
   if (node.kind === 'jewel') {
     ctx.beginPath();
     ctx.arc(sx, sy, r * 0.42, 0, Math.PI * 2);
-    ctx.fillStyle = alloc.allocated ? NODE_COLORS.ws2 : '#243148';
+    ctx.fillStyle = alloc.allocated ? NODE_COLORS.ws2 : '#363b3e';
     ctx.fill();
   } else if (node.kind === 'attribute') {
     ctx.beginPath();
@@ -89,7 +89,7 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
           ? NODE_COLORS.attrDex
           : alloc.attributeChoice === 'int'
             ? NODE_COLORS.attrInt
-            : '#8a99b3';
+            : '#92999d';
     ctx.fill();
   } else if (node.kind === 'variant') {
     ctx.beginPath();

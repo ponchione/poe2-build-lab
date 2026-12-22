@@ -276,8 +276,8 @@ export function drawProgressionStepBadges(ctx, badgeQueue) {
     ctx.fillStyle = item.isTarget
       ? 'rgba(5, 150, 105, 0.94)'
       : item.allocated
-        ? 'rgba(11, 16, 25, 0.92)'
-        : 'rgba(15, 21, 32, 0.78)';
+        ? 'rgba(14, 16, 17, 0.92)'
+        : 'rgba(19, 21, 22, 0.78)';
     ctx.fill();
     ctx.strokeStyle = item.isTarget
       ? '#34d399'
@@ -285,10 +285,10 @@ export function drawProgressionStepBadges(ctx, badgeQueue) {
         ? 'rgba(245, 185, 66, 0.85)'
         : item.allocated
           ? 'rgba(226, 188, 103, 0.72)'
-          : 'rgba(138, 153, 179, 0.45)';
+          : 'rgba(150, 153, 154, 0.45)';
     ctx.lineWidth = 1;
     ctx.stroke();
-    ctx.fillStyle = item.isTarget ? '#ecfdf5' : item.allocated ? '#f8fafc' : '#b6c2d6';
+    ctx.fillStyle = item.isTarget ? '#ecfdf5' : item.allocated ? '#f8fafc' : '#bcc2c5';
     ctx.fillText(text, x1 + boxW / 2, y1 + boxH / 2 + 0.5);
   }
   ctx.restore();

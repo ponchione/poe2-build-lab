@@ -142,14 +142,14 @@ export function mountCompanionHudControls({
   host.innerHTML = `
     <label class="companion-toggle-row">
       <div class="companion-toggle-copy">
-        <div class="inline-join"><span class="companion-row-title">In-Game HUD Overlay</span><span class="badge badge-neutral" data-hud-overlay-badge>Off</span></div>
+        <div class="inline-join"><span class="companion-row-title">In-Game HUD Overlay</span><span class="badge badge-warn hidden" data-hud-overlay-badge></span></div>
         <span class="companion-sub" data-hud-overlay-meta>Click-through card over Borderless Windowed PoE 2</span>
       </div>
       <input type="checkbox" switch data-hud-toggle="hud_overlay_enabled" />
     </label>
     <label class="companion-toggle-row">
       <div class="companion-toggle-copy">
-        <div class="inline-join"><span class="companion-row-title">Audio Cues</span><span class="badge badge-neutral" data-hud-audio-badge>Off</span></div>
+        <span class="companion-row-title">Audio Cues</span>
         <span class="companion-sub" data-hud-audio-meta>Subtle chimes for upgrades, warnings &amp; level-ups</span>
       </div>
       <input type="checkbox" switch data-hud-toggle="audio_cues_enabled" />
@@ -167,7 +167,6 @@ export function mountCompanionHudControls({
   const hudInputs = Array.from(host.querySelectorAll('[data-hud-toggle]'));
   const overlayBadge = host.querySelector('[data-hud-overlay-badge]');
   const overlayMeta = host.querySelector('[data-hud-overlay-meta]');
-  const audioBadge = host.querySelector('[data-hud-audio-badge]');
   const audioMeta = host.querySelector('[data-hud-audio-meta]');
   const cornerSelect = host.querySelector('[data-hud-corner]');
   const testBtn = host.querySelector('[data-hud-test]');
@@ -179,21 +178,17 @@ export function mountCompanionHudControls({
     currentStatus = status;
     const disabled = !isLive || busy || connectionState === 'stopped';
     const overlayOn = Boolean(status?.hud_overlay_enabled);
-    const audioOn = Boolean(status?.audio_cues_enabled);
     const backendOk = Boolean(status?.hud_backend_available);
     const display = status?.poe2_display || null;
 
     if (overlayBadge) {
-      overlayBadge.className = `badge badge-${!overlayOn ? 'neutral' : display?.overlay_compatible === false ? 'warn' : backendOk ? 'good' : 'neutral'}`;
-      overlayBadge.textContent = !overlayOn ? 'Off' : display?.overlay_compatible === false ? 'Fullscreen' : backendOk ? 'Ready' : 'No WSL';
+      const problem = !overlayOn ? '' : display?.overlay_compatible === false ? 'Fullscreen' : backendOk ? '' : 'No WSL';
+      overlayBadge.classList.toggle('hidden', !problem);
+      overlayBadge.textContent = problem;
     }
     if (overlayMeta) {
       const modeText = display?.found ? `PoE 2: ${formatPoe2DisplayModeLabel(display.display_mode)}` : 'Click-through card over Borderless Windowed PoE 2';
       overlayMeta.textContent = backendOk ? modeText : `${modeText} (Windows host not detected)`;
-    }
-    if (audioBadge) {
-      audioBadge.className = `badge badge-${audioOn ? 'good' : 'neutral'}`;
-      audioBadge.textContent = audioOn ? (backendOk ? 'Windows' : 'Browser') : 'Off';
     }
     if (audioMeta) {
       audioMeta.textContent = backendOk

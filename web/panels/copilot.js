@@ -192,15 +192,12 @@ export function mountCopilotPanel(container, {
 
     container.innerHTML = `
       <div class="panel-stack">
-        ${insightsCtrl.renderSectionHtml({ activeSlug, msLabel })}
+        ${insightsCtrl.renderSectionHtml({ activeSlug })}
         ${questChecklistHtml}
         <div class="card">
           <div class="card-header-row">
             <h2 id="loot-history-heading" class="card-title">Loot Evaluation History (${escapeHtml(lootCountLabel)})</h2>
-            <div class="inline-join">
-              ${allLootEvals.length > 0 ? `<label class="roadmap-hide-toggle"><input type="checkbox" class="roadmap-check" data-copilot-all-loot ${showAllLoot ? 'checked' : ''} /><span>All acts</span></label>` : ''}
-              <span class="muted small-code">${escapeHtml(msLabel)}</span>
-            </div>
+            ${allLootEvals.length > 0 ? `<label class="roadmap-hide-toggle"><input type="checkbox" class="roadmap-check" data-copilot-all-loot ${showAllLoot ? 'checked' : ''} /><span>All acts</span></label>` : ''}
           </div>
           ${lootHtml}
         </div>
@@ -208,10 +205,7 @@ export function mountCopilotPanel(container, {
         <div class="card">
           <div class="card-header-row">
             <h2 class="card-title">Death Recap Log (${escapeHtml(deathCountLabel)})</h2>
-            <div class="inline-join">
-              ${allDeaths.length > 0 ? `<label class="roadmap-hide-toggle"><input type="checkbox" class="roadmap-check" data-copilot-all-deaths ${showAllDeaths ? 'checked' : ''} /><span>All acts</span></label>` : ''}
-              <span class="muted small-code">${escapeHtml(msLabel)}</span>
-            </div>
+            ${allDeaths.length > 0 ? `<label class="roadmap-hide-toggle"><input type="checkbox" class="roadmap-check" data-copilot-all-deaths ${showAllDeaths ? 'checked' : ''} /><span>All acts</span></label>` : ''}
           </div>
           ${pendingBannerHtml}
           ${tagError ? `<div class="alert alert-bad" role="alert">${escapeHtml(tagError)}</div>` : ''}
@@ -221,7 +215,7 @@ export function mountCopilotPanel(container, {
         <details class="card drawer-card" data-death-manual-drawer${drawerIsOpen ? ' open' : ''}>
           <summary class="drawer-summary">
             <span class="card-title">Log Death Manually</span>
-            <span class="muted small-code">${escapeHtml(msLabel)} · Boss move / area mods</span>
+            <span class="muted small-code">Boss move / area mods</span>
           </summary>
           <div class="drawer-body">
             ${formError ? `<div class="alert alert-bad" role="alert">${escapeHtml(formError)}</div>` : ''}
