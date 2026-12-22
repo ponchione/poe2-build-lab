@@ -154,7 +154,7 @@ pub fn run_pass1_coverage(
     };
     if let Some(msg) = check_charm_limit_violation(spec) {
         engine_limits_hit.push(msg.clone());
-        push_err("ENGINE_LIMIT_CHARMS_OVER_3", msg);
+        push_err("ENGINE_LIMIT_CHARMS", msg);
     }
 
     let db_cache = GuardrailDbCache::load_or_cached(db)?;
@@ -213,8 +213,11 @@ pub fn run_pass1_coverage(
     })
 }
 
-/// Static PoB2 engine limit check for >3 charms or `Charm 4+` slots (§2.4, `CalcPerform.lua:1836`).
-/// Run BEFORE `sup.load_xml` so `Charm 4` produces a structured `engine_unverified: true` audit report
+/// The most charms PoB2 applies, whatever the build's charm limit (`CharmLimit` in `CalcPerform.lua`).
+const MAX_CHARMS: usize = 6;
+
+/// Static PoB2 engine limit check for more than [`MAX_CHARMS`] charms or a slot beyond them (§2.4).
+/// Run BEFORE `sup.load_xml` so `Charm 7` produces a structured `engine_unverified: true` audit report
 /// rather than aborting with an unstructured `APPLIED_STATE_MISMATCH`.
 pub(crate) fn check_charm_limit_violation(spec: &BuildSpec) -> Option<String> {
     let mut equipped_charm_count = 0usize;
@@ -225,16 +228,16 @@ pub(crate) fn check_charm_limit_violation(spec: &BuildSpec) -> Option<String> {
         };
         if let Some(idx) = parse_charm_slot_index(slot) {
             equipped_charm_count += 1;
-            if idx > 3 {
+            if idx > MAX_CHARMS {
                 over_slot_charms.push(format!("{} ({slot})", item.key));
             }
         } else if slot.to_ascii_lowercase().contains("charm") {
             equipped_charm_count += 1;
         }
     }
-    (equipped_charm_count > 3 || !over_slot_charms.is_empty()).then(|| {
+    (equipped_charm_count > MAX_CHARMS || !over_slot_charms.is_empty()).then(|| {
         format!(
-            "build equips {equipped_charm_count} charms (over-3 slots: {over_slot_charms:?}); PoB2 caps charms at 3 (§2.4)"
+            "build equips {equipped_charm_count} charms (slots over the cap: {over_slot_charms:?}); PoB2 caps charms at {MAX_CHARMS} (§2.4)"
         )
     })
 }

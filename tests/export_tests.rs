@@ -352,8 +352,8 @@ fn structured_warnings_fire_for_meta_gems_ws3_extra_charms_and_unknown_ids() {
     spec.tree.nodes.push(999_999);
 
     spec.items.push(common::make_item(
-        "charm-4",
-        Some("Charm 4"),
+        "charm-7",
+        Some("Charm 7"),
         "Rarity: NORMAL\nThawing Charm\nImplicits: 1\nUsed when you become Frozen\n",
     ));
     spec.items.push(common::make_item(

@@ -1533,7 +1533,7 @@ fn scenario_matrix_guardrails_pass1_through_pass6_negative_checks() {
     assert!(r_p1.has_finding_code("CORE_MECHANIC_NOT_IN_BUILD"));
 
     let mut pass1_charms = clean_act6_warrior_baseline();
-    for idx in 1..=4 {
+    for idx in 1..=7 {
         pass1_charms.items.push(make_item(
             &format!("extra-charm-{idx}"),
             Some(&format!("Charm {idx}")),
@@ -1543,7 +1543,7 @@ fn scenario_matrix_guardrails_pass1_through_pass6_negative_checks() {
     let r_p1_charms = audit_with_shared_supervisor(&pass1_charms, &fast_opts);
     assert!(!r_p1_charms.passed);
     assert!(r_p1_charms.engine_unverified);
-    assert!(r_p1_charms.has_finding_code("ENGINE_LIMIT_CHARMS_OVER_3"));
+    assert!(r_p1_charms.has_finding_code("ENGINE_LIMIT_CHARMS"));
 
     let mut pass2_cheat = clean_act6_warrior_baseline();
     pass2_cheat

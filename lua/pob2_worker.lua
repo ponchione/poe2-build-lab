@@ -1002,12 +1002,9 @@ local function collect_applied_state(requested, coverage_kind, coverage_op, skip
 				add_unequipped(slot_name, iid, "item is not valid for slot")
 			elseif parent_err then
 				add_unequipped(slot_name, iid, parent_err)
-			elseif slot_name == "Ring 3" and not (main_mod_db and main_mod_db:Flag(nil, "AdditionalRingSlot")) then
-				add_unequipped(slot_name, iid, "Ring 3 requires AdditionalRingSlot")
-			elseif slot_name:match("^Prospero's Coin") and not (main_mod_db and main_mod_db:Flag(nil, "EnableProsperosCoins")) then
-				add_unequipped(slot_name, iid, slot_name .. " requires EnableProsperosCoins")
-			elseif slot.weaponSet and slot.weaponSet > weapon_set_count then
-				add_unequipped(slot_name, iid, s_format("slot requires weapon set %d, but build only has %d weapon sets", slot.weaponSet, weapon_set_count))
+			else
+				local locked = worker_slots.locked_slot_reason(slot, main_mod_db, worker_fast)
+				if locked then add_unequipped(slot_name, iid, locked) end
 			end
 		end
 		if requested.sockets then

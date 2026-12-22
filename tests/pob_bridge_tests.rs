@@ -2115,6 +2115,27 @@ Topaz Charm
         .expect("load tier C 2-charm-belt fixture");
     let tier_c_two_charm = sup.eval(Some(1), None).expect("eval tier C 2-charm-belt");
 
+    let four_slot_xml = build_xml(None, Some(3));
+    sup.load_xml(&four_slot_xml.replace("name=\"Charm 3\"", "name=\"Charm 4\""))
+        .expect("a build with 4 charm slots holds a charm in Charm 4");
+    let four_slots = sup
+        .valid_slots("Rarity: NORMAL\nSapphire Charm")
+        .expect("valid_slots with 4 charm slots");
+    assert_eq!(four_slots.charm_limit, 4);
+    assert_eq!(
+        four_slots.valid_slots,
+        ["Charm 1", "Charm 2", "Charm 3", "Charm 4"]
+    );
+    let fifth_charm = sup
+        .load_xml(&four_slot_xml.replace("name=\"Charm 3\"", "name=\"Charm 5\""))
+        .expect_err("Charm 5 is locked at 4 charm slots");
+    assert!(
+        fifth_charm
+            .to_string()
+            .contains("Charm 5 requires 5 charm slots, but build only has 4"),
+        "{fifth_charm}"
+    );
+
     assert_close(
         "spirit_expected_265",
         tier_a.get_f64("Spirit").unwrap(),

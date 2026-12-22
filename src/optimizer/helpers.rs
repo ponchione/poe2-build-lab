@@ -236,7 +236,7 @@ pub(super) fn run_preflight_pass1_check(
             .filter(|g| g.enabled)
             .map(|g| g.gems.iter().filter(|gem| gem.enabled).count())
             .sum();
-        let finding = AuditFinding::error(1, "ENGINE_LIMIT_CHARMS_OVER_3", msg);
+        let finding = AuditFinding::error(1, "ENGINE_LIMIT_CHARMS", msg);
         return Ok(Pass1CoverageReport {
             passed: false,
             engine_unverified: true,

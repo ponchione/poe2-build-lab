@@ -208,7 +208,7 @@ function M.effective_charm_limit(mod_db)
 	if not mod_db then return 0 end
 	local lim = mod_db:Override(nil, "CharmLimit") or mod_db:Sum("BASE", nil, "CharmLimit") or 0
 	if lim < 0 then return 0 end
-	if lim > 3 then return 3 end
+	if lim > 6 then return 6 end
 	return math.floor(lim)
 end
 

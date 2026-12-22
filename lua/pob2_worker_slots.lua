@@ -56,17 +56,32 @@ function M.populate_env_cost_warnings(build, calcs, env)
 	end
 end
 
+function M.locked_slot_reason(slot, mod_db, worker_fast)
+	local slot_name = slot.slotName
+	local weapon_set_count = worker_fast.effective_weapon_set_count(mod_db)
+	if slot.weaponSet and slot.weaponSet > weapon_set_count then
+		return string.format("slot requires weapon set %d, but build only has %d weapon sets", slot.weaponSet, weapon_set_count)
+	elseif slot_name == "Ring 3" and not (mod_db and mod_db:Flag(nil, "AdditionalRingSlot")) then
+		return "Ring 3 requires AdditionalRingSlot"
+	elseif slot_name:match("^Prospero's Coin") and not (mod_db and mod_db:Flag(nil, "EnableProsperosCoins")) then
+		return slot_name .. " requires EnableProsperosCoins"
+	elseif slot_name:match("^Charm ") and slot.slotNum > 3 then
+		local charm_limit = worker_fast.effective_charm_limit(mod_db)
+		if slot.slotNum > charm_limit then
+			return string.format("%s requires %d charm slots, but build only has %d", slot_name, slot.slotNum, charm_limit)
+		end
+	end
+end
+
 function M.collect_valid_slots_info(build, item, parent_slot_socket_error, worker_fast, json_array, json_object)
 	local items_tab = build.itemsTab
 	items_tab:UpdateSockets()
 	local main_env = build.calcsTab and build.calcsTab.mainEnv
 	local main_mod_db = main_env and main_env.modDB
 	local weapon_set_count = worker_fast.effective_weapon_set_count(main_mod_db)
-	local has_ring3 = not not (main_mod_db and main_mod_db:Flag(nil, "AdditionalRingSlot"))
-	local has_coins = not not (main_mod_db and main_mod_db:Flag(nil, "EnableProsperosCoins"))
 	local charm_limit = worker_fast.effective_charm_limit(main_mod_db)
 	local active_charm_count = 0
-	for ci = 1, 3 do
+	for ci = 1, 6 do
 		local cslot = items_tab.slots["Charm " .. ci]
 		if cslot and cslot.selItemId and cslot.selItemId > 0 and cslot.active then
 			active_charm_count = active_charm_count + 1
@@ -76,10 +91,7 @@ function M.collect_valid_slots_info(build, item, parent_slot_socket_error, worke
 	local valid_slots = json_array()
 	for _, slot in ipairs(items_tab.orderedSlots or {}) do
 		local slot_name = slot.slotName
-		local eligible = not slot.inactive
-		if eligible and slot.weaponSet and slot.weaponSet > weapon_set_count then eligible = false end
-		if eligible and slot_name == "Ring 3" and not has_ring3 then eligible = false end
-		if eligible and slot_name:match("^Prospero's Coin") and not has_coins then eligible = false end
+		local eligible = not slot.inactive and not M.locked_slot_reason(slot, main_mod_db, worker_fast)
 		if eligible and slot.nodeId and not (build.spec and build.spec.allocNodes and build.spec.allocNodes[slot.nodeId]) then eligible = false end
 		if eligible and slot.parentSlot and parent_slot_socket_error(slot, items_tab, main_mod_db) ~= nil then eligible = false end
 		if eligible then

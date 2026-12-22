@@ -869,7 +869,7 @@ fn build_inventory_slots(
                 (
                     ExportWarningCode::CharmBeyondMappedSlots,
                     format!(
-                        "charm item '{}' in slot '{slot_name}' exceeds PoB2/GGG mapped charm slots (Charm 1..3 in Data/InventorySlots.lua); omitted from .build",
+                        "charm item '{}' in slot '{slot_name}' is not a charm slot mapped in PoB2's Data/InventorySlots.lua; omitted from .build",
                         item.key
                     ),
                 )

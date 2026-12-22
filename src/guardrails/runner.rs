@@ -178,7 +178,7 @@ pub(crate) fn build_charm_limit_pass1(
         .flat_map(|g| g.gems.iter())
         .filter(|g| g.enabled)
         .count();
-    let charm_finding = AuditFinding::error(1, "ENGINE_LIMIT_CHARMS_OVER_3", msg.clone());
+    let charm_finding = AuditFinding::error(1, "ENGINE_LIMIT_CHARMS", msg.clone());
     findings.push(charm_finding.clone());
     Pass1CoverageReport {
         passed: false,

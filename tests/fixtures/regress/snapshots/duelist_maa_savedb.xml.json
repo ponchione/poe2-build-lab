@@ -3,12 +3,12 @@
   "input_format": "pob2_xml",
   "milestone": null,
   "upstream": {
-    "pob2_rev": "ce38506610c879247e771e0ff37223e1bd9ace59",
+    "pob2_rev": "4ca8cb203a5220c38c9be970bf7124c62391b790",
     "skilltree_rev": "73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18",
     "luajit_rev": "2460b3ff93a1c955de3d62cfc825de7d68dc272e",
     "luautf8_rev": "1bb70d45208d4033dcc75efee968be70534dd3ab"
   },
-  "pob2_version": "0.26.0",
+  "pob2_version": "0.27.0",
   "tree_version": "1_0",
   "weapon_set": 1,
   "main_socket_group": 1,
@@ -221,7 +221,7 @@
     "EffectiveSpellProjectileBlockChance": 0.0,
     "EffectiveSpellSuppressionChance": 0.0,
     "ElectrocuteBuildupAvg": 0.0,
-    "EmptyCharms": 2.0,
+    "EmptyCharms": 1.0,
     "EnduranceCharges": 0.0,
     "EnduranceChargesDuration": 15.0,
     "EnduranceChargesMax": 3.0,

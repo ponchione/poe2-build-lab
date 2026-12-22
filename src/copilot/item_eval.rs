@@ -11,6 +11,7 @@ use crate::character::snapshot::boot_supervisor_with;
 use crate::config::WorkspacePaths;
 use crate::eval::UpstreamPins;
 use crate::guardrails::json_f64;
+use crate::guardrails::types::parse_charm_slot_index;
 use crate::guardrails::{
     OutputKeyRegistry, active_weapon_sets_for_spec, primary_skill_group_for_ws,
 };
@@ -890,10 +891,6 @@ fn active_charm_count(spec: &BuildSpec, valid_info: &ValidSlotsResult) -> usize 
     }
 }
 
-fn charm_slot_index(slot: &str) -> Option<usize> {
-    slot.strip_prefix("Charm ")?.trim().parse::<usize>().ok()
-}
-
 fn is_slot_active(spec: &BuildSpec, slot_name: &str) -> bool {
     spec.items
         .iter()
@@ -935,6 +932,9 @@ pub fn normalize_slot_name(slot: &str) -> Result<String> {
         "Charm 1",
         "Charm 2",
         "Charm 3",
+        "Charm 4",
+        "Charm 5",
+        "Charm 6",
         "Arm 1",
         "Arm 2",
         "Leg 1",
@@ -1122,10 +1122,10 @@ fn build_slot_plan(
         let key = |s: &str| {
             let occ = is_slot_occupied(spec, s);
             (
-                charm_slot_index(s).is_some_and(|i| i > usize::from(valid_info.charm_limit)),
+                parse_charm_slot_index(s).is_some_and(|i| i > usize::from(valid_info.charm_limit)),
                 active_charm_count > 0 && !is_slot_active(spec, s),
                 if active_charm_count == 0 { occ } else { !occ },
-                charm_slot_index(s).unwrap_or(usize::MAX),
+                parse_charm_slot_index(s).unwrap_or(usize::MAX),
             )
         };
         slots.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.cmp(b)));

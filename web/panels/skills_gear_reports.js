@@ -82,7 +82,7 @@ export function renderItemEvalResultHtml(
 const ITEM_TESTER_BASE_SLOTS = [
   'Weapon 1', 'Weapon 2', 'Weapon 1 Swap', 'Weapon 2 Swap', 'Weapon 1 Set 3', 'Weapon 2 Set 3',
   'Helmet', 'Body Armour', 'Gloves', 'Boots', 'Amulet', 'Ring 1', 'Ring 2', 'Ring 3', 'Belt',
-  'Flask 1', 'Flask 2', 'Charm 1', 'Charm 2', 'Charm 3', "Prospero's Coin 1", "Prospero's Coin 2",
+  'Flask 1', 'Flask 2', 'Charm 1', 'Charm 2', 'Charm 3', 'Charm 4', 'Charm 5', 'Charm 6', "Prospero's Coin 1", "Prospero's Coin 2",
 ];
 
 export function renderItemTesterDrawerHtml({

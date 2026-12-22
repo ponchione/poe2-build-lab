@@ -233,7 +233,7 @@ export function renderGearPaperdollHtml(items, {
   `;
 
   const coinsAndJewels = [
-    ...["prospero's coin 1", "prospero's coin 2"].map((k) => bySlot.get(k)).filter(Boolean),
+    ...['charm 4', 'charm 5', 'charm 6', "prospero's coin 1", "prospero's coin 2"].map((k) => bySlot.get(k)).filter(Boolean),
     ...extras,
   ];
   const extrasHtml = coinsAndJewels.length

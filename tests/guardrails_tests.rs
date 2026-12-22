@@ -1057,9 +1057,9 @@ Withered Wand
     fn f7_h15_m10_l3_charm_preflight_earlier_milestone_derivation_and_caps() {
         let paths = workspace_paths();
 
-        let mut four_charms = clean_act6_warrior_baseline();
-        for idx in 1..=4 {
-            four_charms.items.push(make_item(
+        let mut seven_charms = clean_act6_warrior_baseline();
+        for idx in 1..=7 {
+            seven_charms.items.push(make_item(
                 &format!("charm_{idx}"),
                 Some(&format!("Charm {idx}")),
                 "\
@@ -1068,10 +1068,10 @@ Thawing Charm
 Lasts 4 Seconds",
             ));
         }
-        let charm_report = run_audit_in_test(&four_charms, &fast_opts());
+        let charm_report = run_audit_in_test(&seven_charms, &fast_opts());
         assert!(!charm_report.passed);
         assert!(charm_report.engine_unverified);
-        assert!(charm_report.has_finding_code("ENGINE_LIMIT_CHARMS_OVER_3"));
+        assert!(charm_report.has_finding_code("ENGINE_LIMIT_CHARMS"));
         assert!(
             charm_report
                 .pass1_coverage
