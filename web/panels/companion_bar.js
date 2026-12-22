@@ -18,7 +18,7 @@ import { formatClipboardInsightNotification } from './copilot_insights.js';
 
 export function mountCompanionControls({
   triggerHost, bannerHost, overlayHost, mode = 'live',
-  companionClient, getActiveSlug, onSnapshotSaved, onToast, onStopRequested, onTrackNewCharacter,
+  companionClient, getActiveSlug, onToast, onStopRequested, onTrackNewCharacter,
 } = {}) {
   const isLive = mode === 'live';
   let status = createDefaultCompanionState(), connectionState = isLive ? 'connecting' : mode;
@@ -136,8 +136,6 @@ export function mountCompanionControls({
         await companionClient.snapshotClipboard(slug, { code: pending.code, note: 'Captured via Companion clipboard' });
         status = { ...status, pending_share_code: null };
         render();
-        await onSnapshotSaved?.(slug);
-        onToast?.(`Saved live snapshot for ${slug} — Spec: Live & Diff unlocked`, 'good');
       } catch (err) {
         onToast?.(err.message || 'Failed to save PoB2 share code snapshot', 'bad');
       } finally {
@@ -253,7 +251,7 @@ export function wireCompanionWorkbench({
   mode, headerPanel, copilotPanel, appState, api, hotReload = null,
   invalidateOverviewCache, patchOverviewCacheForSlug, invalidateAllCaches,
   loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
-  onEquipLootRecord = null, onSwitchMilestone = null,
+  takeOwnEdit, onEquipLootRecord = null, onSwitchMilestone = null,
 }) {
   const client = createCompanionClient({ mode });
   let subscription = null, wasCheckingUpstream = false, wasApplyingUpstream = false, promptedUpstreamKey = '';
@@ -278,11 +276,6 @@ export function wireCompanionWorkbench({
       appState.activeSlug = profile.slug;
       await loadActiveCharacter({ preserveCamera: false });
       showToast(`Tracking ${pending.character_name} as profile ${profile.slug}`, 'good');
-    },
-    onSnapshotSaved: async (slug) => {
-      invalidateOverviewCache(slug);
-      appState.charactersResp = await api.listCharacters();
-      await loadOverviewOnly({ preserveCamera: true, force: true });
     },
   });
 
@@ -336,9 +329,10 @@ export function wireCompanionWorkbench({
         } else if (eventName === 'share_code_detected') {
           if (typeof document !== 'undefined' && typeof document.ariaNotify === 'function') document.ariaNotify(formatShareCodeBanner(payload));
         } else if (eventName === 'live_updated') {
+          showToast(formatLiveUpdatedToast(payload), 'good');
+          if (takeOwnEdit(payload?.kind)) return;
           const slug = payload?.slug;
           if (slug) invalidateOverviewCache(slug);
-          showToast(formatLiveUpdatedToast(payload), 'good');
           try {
             appState.charactersResp = await api.listCharacters();
             if (slug === appState.activeSlug && payload?.kind === 'milestone' && payload.milestone) appState.milestone = payload.milestone;

@@ -175,118 +175,74 @@ export function createLiveActionsController({
     }
   };
 
-  return {
-    async initLive({ mode = 'fresh', scanGear = false } = {}) {
-      if (!appState.activeSlug || api.isOffline) return;
-      hotReload.markLocalMutation();
-      const overview = await api.initLiveSpec(appState.activeSlug, {
-        mode,
-        milestone: appState.milestone,
-      });
-      await commitLiveOverview(overview);
-      if (scanGear) {
-        await getCompanion()?.setClipboardMode?.('equip', { enableWatch: true });
-        showToast('Live sheet created & Scan Gear armed — Ctrl+C equipped items in PoE 2', 'good');
-      } else {
-        showToast(
-          mode === 'from_planned' ? 'Reset live sheet from the plan' : 'Reset live sheet to a fresh character',
-          'good'
-        );
-      }
-    },
-    async equipLive(payload) {
-      if (!appState.activeSlug || api.isOffline) return null;
-      hotReload.markLocalMutation();
-      const res = await api.equipLiveItem(appState.activeSlug, {
-        milestone: appState.milestone,
-        ...payload,
-      });
-      await commitLiveOverview(res?.overview);
-      showToast(formatLiveUpdatedToast({ ...res, kind: payload.unequip ? 'unequip' : 'equip' }), 'good');
+  let ownEditKind = '';
+
+  const saveLiveEdit = async (kind, request) => {
+    if (!appState.activeSlug || api.isOffline) return null;
+    hotReload.markLocalMutation();
+    ownEditKind = kind;
+    try {
+      const res = await request(appState.activeSlug, appState.milestone);
+      await commitLiveOverview(res?.overview ?? res);
       return res;
+    } catch (err) {
+      if (!ownEditKind) await loadOverviewOnly({ preserveCamera: true, force: true });
+      throw err;
+    } finally {
+      ownEditKind = '';
+    }
+  };
+
+  const startScanGear = async () => {
+    if (!appState.activeSlug || api.isOffline) return;
+    await getCompanion()?.setClipboardMode?.('equip', { enableWatch: true });
+    showToast('Scan Gear armed — hover equipped items in PoE 2 and press Ctrl+C', 'good');
+  };
+
+  return {
+    startScanGear,
+    takeOwnEdit(kind) {
+      if (!kind || kind !== ownEditKind) return false;
+      ownEditKind = '';
+      return true;
     },
-    async setLiveUptime({ slot, uptime }) {
-      if (!appState.activeSlug || api.isOffline) return null;
-      hotReload.markLocalMutation();
-      const overview = await api.setLiveUptime(appState.activeSlug, {
-        milestone: appState.milestone,
-        slot,
-        uptime,
-      });
-      await commitLiveOverview(overview);
-      showToast(formatUptimeToast(slot, uptime), 'good');
-      return overview;
+    async initLive({ mode = 'fresh', scanGear = false } = {}) {
+      await saveLiveEdit('init', (slug, milestone) => api.initLiveSpec(slug, { mode, milestone }));
+      if (scanGear) await startScanGear();
     },
+    equipLive: (payload) =>
+      saveLiveEdit(payload.unequip ? 'unequip' : 'equip', (slug, milestone) => api.equipLiveItem(slug, { milestone, ...payload })),
+    setLiveUptime: ({ slot, uptime }) =>
+      saveLiveEdit('uptime', (slug, milestone) => api.setLiveUptime(slug, { milestone, slot, uptime })),
     async toggleLiveNode(step, allocated) {
-      if (!appState.activeSlug || api.isOffline) return;
-      hotReload.markLocalMutation();
       const poolMap = { ws1: 'ws1', ws2: 'ws2', ws3: 'ws3', asc: 'set0', set0: 'set0' };
       try {
-        const overview = await api.saveLiveTree(appState.activeSlug, {
-          milestone: appState.milestone,
+        await saveLiveEdit('tree', (slug, milestone) => api.saveLiveTree(slug, {
+          milestone,
           toggle_node: {
             node_id: Number(step.node_id),
             allocated: Boolean(allocated),
             pool: poolMap[step.pool] || 'set0',
             attribute: step.attribute_choice || undefined,
           },
-        });
-        await commitLiveOverview(overview);
+        }));
       } catch (err) {
         showToast(err?.message || 'Illegal passive tree change for live.toml', 'bad');
         throw err;
       }
     },
-    async updateLiveSkills(action) {
-      if (!appState.activeSlug || api.isOffline) return;
-      hotReload.markLocalMutation();
-      const overview = await api.updateLiveSkills(appState.activeSlug, {
-        milestone: appState.milestone,
-        ...action,
-      });
-      await commitLiveOverview(overview);
-    },
-    async toggleLiveSkillStep(stepId, completed) {
-      if (!appState.activeSlug || api.isOffline) return;
-      hotReload.markLocalMutation();
-      const overview = await api.updateLiveSkills(appState.activeSlug, {
-        milestone: appState.milestone,
-        action: 'apply_roadmap_step',
-        step_id: stepId,
-        completed: Boolean(completed),
-      });
-      await commitLiveOverview(overview);
-    },
-    async startScanGear() {
-      if (!appState.activeSlug || api.isOffline) return;
-      await getCompanion()?.setClipboardMode?.('equip', { enableWatch: true });
-      showToast('Scan Gear armed — hover equipped items in PoE 2 and press Ctrl+C', 'good');
-    },
-    async saveTreeEdits(body) {
-      if (!appState.activeSlug || api.isOffline) return;
-      hotReload.markLocalMutation();
-      const overview = await api.saveLiveTree(appState.activeSlug, { milestone: appState.milestone, ...body });
-      await commitLiveOverview(overview);
-      showToast('Saved updated live passive tree to live.toml', 'good');
-    },
-    async confirmLiveAttributes(choices) {
-      if (!appState.activeSlug || api.isOffline) return;
-      hotReload.markLocalMutation();
-      const overview = await api.confirmLiveAttributes(appState.activeSlug, {
-        choices,
-        milestone: appState.milestone,
-      });
-      await commitLiveOverview(overview);
-      showToast(`Confirmed ${choices.length} attribute pick(s)`, 'good');
-    },
-    async resyncLiveTree(code = null) {
-      if (!appState.activeSlug || api.isOffline) return;
-      hotReload.markLocalMutation();
-      const body = code ? { code, milestone: appState.milestone } : { milestone: appState.milestone };
-      const overview = await api.resyncLiveTree(appState.activeSlug, body);
-      await commitLiveOverview(overview);
-      showToast('Resynced live tree from PoB2 code', 'good');
-    },
+    updateLiveSkills: (action) =>
+      saveLiveEdit('skills', (slug, milestone) => api.updateLiveSkills(slug, { milestone, ...action })),
+    toggleLiveSkillStep: (stepId, completed) =>
+      saveLiveEdit('skills', (slug, milestone) => api.updateLiveSkills(slug, {
+        milestone, action: 'apply_roadmap_step', step_id: stepId, completed: Boolean(completed),
+      })),
+    saveTreeEdits: (body) =>
+      saveLiveEdit('tree', (slug, milestone) => api.saveLiveTree(slug, { milestone, ...body })),
+    confirmLiveAttributes: (choices) =>
+      saveLiveEdit('attributes', (slug, milestone) => api.confirmLiveAttributes(slug, { choices, milestone })),
+    resyncLiveTree: (code = null) =>
+      saveLiveEdit('tree_resync', (slug, milestone) => api.resyncLiveTree(slug, code ? { code, milestone } : { milestone })),
     async inspectClipboardWithCache(body, { onCopilotDirty, onInsight } = {}) {
       if (!appState.activeSlug) return null;
       hotReload.markLocalMutation();

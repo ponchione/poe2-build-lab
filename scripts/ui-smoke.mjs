@@ -555,6 +555,33 @@ async function inspectCanvasAndPanels(cdp, paintTimeoutMs = 5000) {
   return { canvasStats, skillsCheck, layouts, pageErrors };
 }
 
+async function checkEquipAnnouncedOnce(cdp) {
+  const result = await cdp.evaluate(`(async () => {
+    const until = async (fn) => {
+      for (let i = 0; i < 200; i += 1) {
+        const found = fn();
+        if (found) return found;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      return null;
+    };
+    const messages = [];
+    new MutationObserver((records) => records.forEach((r) => r.addedNodes.forEach((n) => messages.push(n.textContent))))
+      .observe(document.getElementById('toast-mount'), { childList: true });
+    document.querySelector('[data-workbench-tab="gear"]').click();
+    (await until(() => document.querySelector('#panel-gear [data-live-slot="Ring 1"]')))?.click();
+    const dialog = await until(() => document.querySelector('#live-slot-dialog[open]'));
+    if (!dialog) return { ok: false, reason: 'Ring 1 dialog did not open' };
+    dialog.querySelector('textarea').value = 'Item Class: Rings\\nRarity: Normal\\nIron Ring\\n--------\\nItem Level: 10\\n';
+    dialog.querySelector('[data-live-slot-submit]').click();
+    const equipped = await until(() => document.querySelector('#panel-gear .pd-slot:not(.is-empty)[data-live-slot="Ring 1"]'));
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    document.querySelector('[data-workbench-tab="stats"]').click();
+    return { ok: Boolean(equipped) && messages.length === 1, equipped: Boolean(equipped), messages };
+  })()`, true);
+  if (!result.ok) throw new Error(`equipping a ring must update the panel and show one message: ${JSON.stringify(result)}`);
+}
+
 function assertPageHealthy(label, hydration, inspection, collectors) {
   const failures = [];
   const { snapshot } = hydration;
@@ -691,6 +718,7 @@ async function main() {
     if (!sawGeometry || !sawOverview) {
       throw new Error(`Live UI did not receive expected 200 API responses (geometry=${sawGeometry}, overview=${sawOverview})`);
     }
+    await checkEquipAnnouncedOnce(cdp);
     assertPageHealthy('live', liveHydration, liveInspection, cdp.collectors);
     const liveSummary = summarizeRun(liveHydration, liveInspection, cdp.collectors, {
       url: uiServer.listening.url,

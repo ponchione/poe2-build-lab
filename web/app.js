@@ -283,6 +283,7 @@ export async function bootstrapApp() {
     mode, headerPanel, copilotPanel, appState, api, hotReload,
     invalidateOverviewCache, patchOverviewCacheForSlug, invalidateAllCaches,
     loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
+    takeOwnEdit: (kind) => liveActions.takeOwnEdit(kind),
     onEquipLootRecord: (rec) => liveActions.equipLive({ raw_text: rec.raw_text, slot: rec.slot || undefined, unequip: false }),
     onSwitchMilestone: switchMilestone,
   });
