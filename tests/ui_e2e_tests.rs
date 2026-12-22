@@ -4645,6 +4645,78 @@ fn skill_roadmap_steps_follow_staged_supports_and_act_spirit() {
 }
 
 #[test]
+fn skill_roadmap_opens_basic_attack_sockets_by_character_level() {
+    let plan = BuildSpec::from_toml_str(
+        r#"
+[meta]
+milestone = "early-maps"
+
+[character]
+class = "Ranger"
+level = 78
+
+[[skills]]
+role = "utility"
+sets = [1]
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemPlayerDefaultBow", level = 18 },
+  { id = "Metadata/Items/Gems/SupportGemBrutality" },
+  { id = "Metadata/Items/Gems/SupportGemMartialTempo" },
+  { id = "Metadata/Items/Gems/SupportGemChain" },
+  { id = "Metadata/Items/Gems/SupportGemDeceleration" },
+]
+
+[[skills]]
+role = "boss"
+sets = [1]
+gems = [
+  { id = "Metadata/Items/Gem/SkillGemSnipe", level = 18 },
+  { id = "Metadata/Items/Gems/SupportGemBrutality" },
+  { id = "Metadata/Items/Gems/SupportGemMartialTempo" },
+  { id = "Metadata/Items/Gems/SupportGemChain" },
+]
+"#,
+    )
+    .expect("parse plan");
+    let paths = poe2lab::config::WorkspacePaths::discover(None).expect("discover workspace");
+    let res = poe2lab::ui::LoadedGameResources::load(&paths).expect("load game resources");
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let view = poe2lab::ui::skill_roadmap::build_skill_roadmap_sync(
+        dir.path(),
+        &plan,
+        "act1",
+        16,
+        &res,
+        None,
+        None,
+    )
+    .expect("build roadmap");
+
+    let links: Vec<(&str, &str, &str)> = view
+        .acts
+        .iter()
+        .flat_map(|act| act.steps.iter())
+        .filter(|s| s.kind.ends_with("-Link"))
+        .map(|s| (s.kind.as_str(), s.main.as_str(), s.meta.as_str()))
+        .collect();
+    assert_eq!(
+        links,
+        vec![
+            ("3-Link", "Bow Shot + Chain I", "Opens at Lv 40 · T1"),
+            ("3-Link", "Snipe + Chain I", "Lesser Jeweller · T1"),
+            (
+                "4-Link",
+                "Bow Shot + Heavy Projectiles I",
+                "Opens at Lv 65 · T1"
+            ),
+        ]
+    );
+    assert_eq!(view.jeweller_order, vec!["Snipe 3L"]);
+    let bow = view.rank_order.iter().find(|r| r.name == "Bow Shot");
+    assert_eq!(bow.map(|r| r.note.as_str()), Some("Levels with you"));
+}
+
+#[test]
 fn live_flasks_and_charms_stay_off_until_the_player_claims_uptime() {
     const BELT: &str = "Item Class: Belts\nRarity: Normal\nLinen Belt\n--------\nItem Level: 8\n--------\nHas 1 Charm Slot (implicit)\n";
     const MANA_FLASK: &str = "Item Class: Mana Flasks\nRarity: Normal\nGreater Mana Flask\n--------\nRecovers 90 Mana over 2.50 Seconds\nConsumes 10 of 70 Charges on use\nCurrently has 70 Charges\n--------\nRequires: Level 10\n--------\nItem Level: 10\n";

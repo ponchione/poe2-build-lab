@@ -144,6 +144,27 @@ pub(crate) struct ResolvedGroup {
     pub(crate) supports: Vec<ResolvedSupport>,
 }
 
+impl ResolvedGroup {
+    /// Whether this is a weapon's basic attack, whose level and support sockets follow character
+    /// level instead of uncut gems and Jeweller's Orbs.
+    pub(crate) fn is_default_attack(&self) -> bool {
+        self.active_key.contains("/SkillGemPlayerDefault")
+    }
+
+    /// What opens the `link`-th support socket; every skill starts with two.
+    pub(crate) fn socket_source(&self, link: usize) -> Option<&'static str> {
+        match (link, self.is_default_attack()) {
+            (3, false) => Some("Lesser Jeweller"),
+            (4, false) => Some("Greater Jeweller"),
+            (5, false) => Some("Perfect Jeweller"),
+            (3, true) => Some("Opens at Lv 40"),
+            (4, true) => Some("Opens at Lv 65"),
+            (5, true) => Some("Opens at Lv 90"),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct LiveSkillIndex {
     pub(crate) active_levels: HashMap<String, u32>,
     pub(crate) active_supports: HashMap<String, BTreeSet<String>>,

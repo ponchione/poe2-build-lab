@@ -171,35 +171,28 @@ fn rank_tier_and_note(
     is_main_group: bool,
     target_max_gem: u32,
 ) -> (u8, bool, String) {
-    let role_base = group
-        .role
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    if group.is_default_attack() {
+        return (5, true, "Levels with you".to_string());
+    }
+    let role = group.role.to_ascii_lowercase();
+    let role_base = role.split(':').next().unwrap_or("").trim();
     if target_max_gem >= 10 && group.active_level <= 5 && !group.full_dps {
         return (5, true, format!("Park @ L{}", group.active_level));
     }
-    if group.full_dps
-        && matches!(
-            role_base.as_str(),
-            "clear_primary" | "clear" | "clear_secondary"
-        )
-    {
+    if group.full_dps && matches!(role_base, "clear_primary" | "clear" | "clear_secondary") {
         return (0, false, "Always max first".to_string());
     }
     if group.full_dps || is_main_group {
         return (1, false, "Max next".to_string());
     }
-    if matches!(role_base.as_str(), "movement" | "travel" | "utility") {
+    if matches!(role_base, "movement" | "travel" | "utility") {
         return (5, true, format!("Park @ L{}", group.active_level.min(5)));
     }
     if group.is_spirit {
         return (3, false, "Spare Spirit gems".to_string());
     }
     if matches!(
-        role_base.as_str(),
+        role_base,
         "curse" | "mark" | "debuff" | "warcry" | "maintenance_buff" | "buff"
     ) {
         return (4, false, "Watch attr/mana".to_string());

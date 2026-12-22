@@ -415,22 +415,18 @@ fn emit_group_diff_steps(
         }
 
         next_link += 1;
-        let (kind, orb) = match next_link {
-            3 => ("3-Link", Some("Lesser Jeweller")),
-            4 => ("4-Link", Some("Greater Jeweller")),
-            5 => ("5-Link", Some("Perfect Jeweller")),
-            _ => ("Support", None),
+        let source = cur.socket_source(next_link);
+        let kind = match source {
+            Some(_) => format!("{next_link}-Link"),
+            None => "Support".to_string(),
         };
-        let mut meta_parts = Vec::new();
-        if let Some(o) = orb {
-            meta_parts.push(o.to_string());
-        }
+        let mut meta_parts: Vec<String> = source.map(str::to_string).into_iter().collect();
         if sup.tier > 0 {
             meta_parts.push(format!("T{}", sup.tier));
         }
         steps.push(SkillRoadmapStep {
             id: format!("{ms_name}:sup-add:{}:{}", cur.active_key, sup.key),
-            kind: kind.to_string(),
+            kind,
             attr: sup.attr.clone(),
             main: format!("{} + {}", cur.active_name, sup.name),
             meta: meta_parts.join(" · "),
