@@ -14,15 +14,10 @@ use super::types::{
     is_chaos_inoculation,
 };
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResistCheck {
-    pub damage_type: String,
-    pub resist: f64,
-    pub cap: f64,
-    pub missing_resist: f64,
-    pub overcap: f64,
-    pub capped: bool,
-}
+mod resists;
+
+pub use resists::ResistCheck;
+pub(crate) use resists::{build_resist_check, check_resist_floors};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaxHitCheck {
@@ -282,7 +277,14 @@ pub fn run_pass4_survivability(
         req("ChaosResistOverCap")?,
         chaos_inoculation,
     ));
-    check_resist_floors(4, None, &resists, chaos_inoculation, floors, &mut findings);
+    check_resist_floors(
+        4,
+        None,
+        &mut resists,
+        chaos_inoculation,
+        floors,
+        &mut findings,
+    );
 
     let extra_pool = ward.max(0.0) + mom_mana.max(0.0);
     let extra_recovery = if chaos_inoculation {
@@ -418,115 +420,6 @@ pub fn run_pass4_survivability(
         ailment_answers,
         findings,
     })
-}
-
-pub(crate) fn check_resist_floors(
-    pass: u8,
-    swap_ws: Option<u8>,
-    resists: &[ResistCheck],
-    chaos_inoculation: bool,
-    floors: &SurvivabilityFloors,
-    findings: &mut Vec<AuditFinding>,
-) -> bool {
-    let before = findings.len();
-    let (prefix, verb) = match swap_ws {
-        Some(ws) => (format!("Weapon Set {ws}: "), "drops to"),
-        None => (String::new(), "is"),
-    };
-    let code_for = |normal: &'static str| {
-        if swap_ws.is_some() {
-            "SWAP_RESIST_FLOOR_FAILED"
-        } else {
-            normal
-        }
-    };
-
-    let check_one = |rc: &ResistCheck,
-                     require_cap: bool,
-                     min_floor: f64,
-                     uncapped_code: &'static str,
-                     floor_code: &'static str,
-                     tail: &str|
-     -> Option<AuditFinding> {
-        if require_cap {
-            (!rc.capped).then(|| {
-                AuditFinding::error(
-                    pass,
-                    code_for(uncapped_code),
-                    format!(
-                        "{prefix}{} Resistance {verb} {:.0}% (missing {:.0}% to engine cap {:.0}%){tail}",
-                        rc.damage_type, rc.resist, rc.missing_resist, rc.cap
-                    ),
-                )
-            })
-        } else {
-            (rc.resist + 1e-6 < min_floor).then(|| {
-                AuditFinding::error(
-                    pass,
-                    code_for(floor_code),
-                    format!(
-                        "{prefix}{} Resistance {verb} {:.0}%, below milestone floor {:.0}%",
-                        rc.damage_type, rc.resist, min_floor
-                    ),
-                )
-            })
-        }
-    };
-
-    for rc in &resists[..3] {
-        findings.extend(check_one(
-            rc,
-            floors.elem_capped,
-            floors.elem_resist_min,
-            "UNCAPPED_ELEMENTAL_RESIST",
-            "BELOW_ELEMENTAL_RESIST_FLOOR",
-            "",
-        ));
-        if floors.elem_overcap_min > 0.0 && rc.overcap + 1e-6 < floors.elem_overcap_min {
-            findings.push(AuditFinding::error(
-                pass,
-                code_for("BELOW_ELEMENTAL_OVERCAP_FLOOR"),
-                format!(
-                    "{prefix}{} Resistance overcap {verb} +{:.0}%, below required +{:.0}%",
-                    rc.damage_type, rc.overcap, floors.elem_overcap_min
-                ),
-            ));
-        }
-    }
-
-    if !chaos_inoculation {
-        let tail = if swap_ws.is_some() {
-            ""
-        } else {
-            " without Chaos Inoculation"
-        };
-        findings.extend(check_one(
-            &resists[3],
-            floors.chaos_capped_or_ci,
-            floors.chaos_resist_min,
-            "UNCAPPED_CHAOS_RESIST",
-            "BELOW_CHAOS_RESIST_FLOOR",
-            tail,
-        ));
-    }
-    findings.len() == before
-}
-
-pub(crate) fn build_resist_check(
-    damage_type: &str,
-    resist: f64,
-    missing_resist: f64,
-    overcap: f64,
-    force_capped: bool,
-) -> ResistCheck {
-    ResistCheck {
-        damage_type: damage_type.to_string(),
-        resist,
-        cap: resist + missing_resist,
-        missing_resist,
-        overcap,
-        capped: force_capped || missing_resist <= 1e-6,
-    }
 }
 
 fn build_max_hit_check(

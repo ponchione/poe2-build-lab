@@ -760,6 +760,13 @@ fn planted_cheat_glass_cannon_and_missing_ailment_answers() {
         "expected BELOW_ELEMENTAL_RESIST_FLOOR, got {:?}",
         r.error_codes()
     );
+    let resists = &r.pass4_survivability.as_ref().unwrap().resists;
+    assert_eq!(resists.len(), 4);
+    assert!(resists[..3].iter().any(|rc| !rc.passed), "{resists:?}");
+    for rc in resists {
+        let floor = if rc.damage_type == "Chaos" { 0.0 } else { 70.0 };
+        assert_eq!((rc.floor, rc.passed), (floor, rc.resist >= floor), "{rc:?}");
+    }
 
     let mut no_ailments = base.clone();
     no_ailments.character.level = 78;

@@ -414,7 +414,7 @@ pub fn run_pass5_resources_with_rates(
         if ws != primary_ws
             && let Some(floors) = milestone_floors
         {
-            let ws_resists = [
+            let mut ws_resists = [
                 build_resist_check("Fire", fire_res, missing_fire, fire_overcap, false),
                 build_resist_check("Cold", cold_res, missing_cold, cold_overcap, false),
                 build_resist_check("Lightning", light_res, missing_light, light_overcap, false),
@@ -423,7 +423,7 @@ pub fn run_pass5_resources_with_rates(
             ws_ok &= check_resist_floors(
                 5,
                 Some(ws),
-                &ws_resists,
+                &mut ws_resists,
                 chaos_inoculation,
                 floors,
                 &mut findings,

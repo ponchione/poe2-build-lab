@@ -535,6 +535,8 @@ fn synthetic_pass4(phys_pass: bool, chaos_pass: bool, bleed_ok: bool) -> Pass4Su
                 missing_resist: 0.0,
                 overcap: 35.0,
                 capped: true,
+                floor: 75.0,
+                passed: true,
             },
             ResistCheck {
                 damage_type: "Cold".to_string(),
@@ -543,6 +545,8 @@ fn synthetic_pass4(phys_pass: bool, chaos_pass: bool, bleed_ok: bool) -> Pass4Su
                 missing_resist: 0.0,
                 overcap: 20.0,
                 capped: true,
+                floor: 75.0,
+                passed: true,
             },
             ResistCheck {
                 damage_type: "Lightning".to_string(),
@@ -551,6 +555,8 @@ fn synthetic_pass4(phys_pass: bool, chaos_pass: bool, bleed_ok: bool) -> Pass4Su
                 missing_resist: 0.0,
                 overcap: 32.0,
                 capped: true,
+                floor: 75.0,
+                passed: true,
             },
             ResistCheck {
                 damage_type: "Chaos".to_string(),
@@ -559,6 +565,8 @@ fn synthetic_pass4(phys_pass: bool, chaos_pass: bool, bleed_ok: bool) -> Pass4Su
                 missing_resist: if chaos_pass { 0.0 } else { 40.0 },
                 overcap: 0.0,
                 capped: chaos_pass,
+                floor: 75.0,
+                passed: chaos_pass,
             },
         ],
         max_hits: vec![
