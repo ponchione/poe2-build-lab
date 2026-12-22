@@ -386,6 +386,11 @@ impl ObjectiveMetrics {
         out
     }
 
+    /// Total Str, Dex, and Int missing for equipped items and gems.
+    pub(crate) fn attribute_shortfall(&self) -> f64 {
+        self.str_deficit + self.dex_deficit + self.int_deficit
+    }
+
     /// Attribute shortfall changes (`after - self`), keeping magnitudes >= 1 rounded to whole numbers.
     pub fn attribute_shortfall_changes(&self, after: &ObjectiveMetrics) -> BTreeMap<String, f64> {
         let mut out = BTreeMap::new();

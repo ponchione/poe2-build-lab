@@ -284,14 +284,14 @@ export function renderSupportReportHtml(
   `;
 }
 
-const STAT_PRIORITY_SLOT_LABELS = {
+export const SLOT_LABELS = {
   'Weapon 1': 'Main Hand', 'Weapon 2': 'Off Hand', 'Weapon 1 Swap': 'Main Hand', 'Weapon 2 Swap': 'Off Hand',
   'Weapon 1 Set 3': 'Main Hand', 'Weapon 2 Set 3': 'Off Hand',
 };
 
 const STAT_PRIORITY_ACTION_LABELS = { add: 'Add', upgrade: 'Upgrade', swap: 'Swap' };
 
-function formatAffixGain(affix) {
+export function formatAffixGain(affix) {
   const parts = [];
   if (affix.dps_gain_pct > 0) parts.push(`DPS +${Number(affix.dps_gain_pct).toFixed(1)}%`);
   if (affix.ehp_gain_pct > 0) parts.push(`EHP +${Number(affix.ehp_gain_pct).toFixed(1)}%`);
@@ -323,7 +323,7 @@ function renderAffixMetaHtml(affix) {
 }
 
 function renderSlotPriorityHtml(slot) {
-  const label = STAT_PRIORITY_SLOT_LABELS[slot.slot] || slot.slot;
+  const label = SLOT_LABELS[slot.slot] || slot.slot;
   const source = formatSlotSource(slot);
   const locked = slot.note === 'unique' || slot.note === 'corrupted';
   const affixes = (slot.affixes || []).slice(0, 5);
@@ -333,17 +333,15 @@ function renderSlotPriorityHtml(slot) {
   return `<section class="stat-priority-slot" aria-label="${escapeHtml(label)} stat priority"><div class="stat-priority-head"><strong>${escapeHtml(label)}</strong><span class="muted">${escapeHtml(source || '')}</span></div><ol class="stat-priority-list">${rows}</ol></section>`;
 }
 
-export function renderStatPriorityHtml(report, currentOverview, { loading = false } = {}) {
-  if (!report) {
-    return loading ? `<div class="subcard muted" role="status">Ranking affixes for each slot with PoB2...</div>` : '';
-  }
+export function renderStatPriorityHtml(report, currentOverview) {
+  if (!report) return '';
   const probes = report.probes || [];
   const slots = report.slots || [];
   const nextUpgrades = report.next_upgrades || [];
-  const emptySlots = slots.filter((s) => s.equipped === false && !s.note).map((s) => STAT_PRIORITY_SLOT_LABELS[s.slot] || s.slot);
+  const emptySlots = slots.filter((s) => s.equipped === false && !s.note).map((s) => SLOT_LABELS[s.slot] || s.slot);
   const nextRows = nextUpgrades.length
     ? nextUpgrades.map((u) => {
-        const label = STAT_PRIORITY_SLOT_LABELS[u.slot] || u.slot;
+        const label = SLOT_LABELS[u.slot] || u.slot;
         return `<li><span class="stat-priority-line"><strong>${escapeHtml(label)}</strong> ${escapeHtml((u.lines || []).join(' / '))}</span>${renderAffixMetaHtml(u)}<span class="mono tone-good">${escapeHtml(formatAffixGain(u))}</span></li>`;
       }).join('')
     : '<li class="muted">No single affix change gains 0.05% or more.</li>';
@@ -351,15 +349,15 @@ export function renderStatPriorityHtml(report, currentOverview, { loading = fals
   const ms = report.milestone || currentOverview?.milestone || 'endgame';
   const level = currentOverview?.spec?.character?.level;
   return `
-    <div class="subcard">
+    <details class="subcard" data-keep-open="worn-upgrades">
+      <summary class="subhead">Improve what you wear (WS ${report.weapon_set} · ${escapeHtml(MILESTONE_LABELS[ms] || ms)})</summary>
       <div class="card-header-row">
-        <h3 class="subhead">Stat Priority (WS ${report.weapon_set} · ${escapeHtml(MILESTONE_LABELS[ms] || ms)})${loading ? ' <span class="badge badge-neutral">Updating</span>' : ''}</h3>
-        <span class="muted">Best roll each slot can get${level ? ` at Lv ${level}` : ''}, measured by PoB2 against the item you wear. Movement speed, mana and rarity score 0, so check what a swap replaces.</span>
+        <span class="muted">For crafting on your current items. Best roll each slot can get${level ? ` at Lv ${level}` : ''}, measured by PoB2 against the item you wear. Movement speed, mana and rarity score 0, so check what a swap replaces.</span>
       </div>
       ${(currentOverview?.spec?.skills || []).some((g) => g.enabled !== false) ? '' : '<p class="muted">No skill on the live sheet yet, so slots are ranked by EHP only. Scan your gear or paste a PoB2 code to rank damage too.</p>'}
       ${nextSection}
       <div class="stat-priority-grid">${slots.map(renderSlotPriorityHtml).join('')}</div>
-      <details class="stat-priority-overall">
+      <details class="stat-priority-overall" data-keep-open="stat-weights">
         <summary>Overall stat weights · Base DPS ${formatCompactNumber(report.baseline_full_dps)} · EHP ${formatCompactNumber(report.baseline_total_ehp)}</summary>
         <div class="table-wrap">
           <table class="data-table">
@@ -385,6 +383,6 @@ export function renderStatPriorityHtml(report, currentOverview, { loading = fals
           </table>
         </div>
       </details>
-    </div>
+    </details>
   `;
 }

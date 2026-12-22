@@ -5,9 +5,12 @@ use anyhow::Result;
 use crate::buildspec::load_buildspec_input;
 use crate::config::{UpstreamPins, WorkspacePaths};
 use crate::db::{IndexDb, default_db_path};
-use crate::guardrails::{MilestonesFile, OutputKeyRegistry};
+use crate::guardrails::{
+    GuardrailsFile, MilestonesFile, OutputKeyRegistry, StarterGearProfileFile,
+};
 use crate::pob::PobSupervisor;
 
+use super::gear_target::{GearTargetEnv, find_gear_targets};
 use super::helpers::with_booted_supervisor;
 use super::item_affixes::next_upgrades;
 use super::sensitivity::{SensitivityOptions, run_sensitivity_report};
@@ -96,6 +99,13 @@ pub fn sensitivity_with_supervisor(
     let db = IndexDb::open_readonly(&default_db_path(paths))?;
     let slots = rank_slot_affixes(sup, &db, keys, milestones, input.spec, &report)?;
     let next = next_upgrades(&slots);
+    let env = GearTargetEnv {
+        keys,
+        milestones,
+        guardrails: &GuardrailsFile::load_from_workspace(paths)?,
+        starter_profiles: &StarterGearProfileFile::load_from_workspace(paths)?,
+    };
+    let gear_targets = find_gear_targets(sup, &db, &env, input.spec, &report, opts.plan.as_ref())?;
     Ok(SensitivityServiceReport {
         input: input.source,
         input_format: input.input_format,
@@ -105,6 +115,7 @@ pub fn sensitivity_with_supervisor(
         next_upgrades: next,
         report,
         slots,
+        gear_targets,
     })
 }
 

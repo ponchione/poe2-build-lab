@@ -17,6 +17,8 @@ mod attrs_delta;
 mod attrs_types;
 mod db_cache;
 mod finalize;
+mod gear_target;
+mod gear_target_types;
 mod greedy_anchors;
 mod greedy_fast;
 mod greedy_frontier;
@@ -64,6 +66,9 @@ pub use attrs::{
     AttributeDeficitSnapshot, AttributeSolverConfig, AttributeSolverResult,
     JointAttributeSolveResult, WeaponSetAttrState, kept_required_attribute_nodes, solve_attributes,
     solve_attributes_joint,
+};
+pub use gear_target_types::{
+    GearGain, GearGoal, GearPlan, GearTarget, GearTargetAffix, GearTargetBase,
 };
 pub use greedy::{
     CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics, PathBundle, ScoredBundle,

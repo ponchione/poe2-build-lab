@@ -183,7 +183,7 @@ primitives:
 
   - id: optimizer
     layer: L3
-    summary: Guardrail-constrained build optimizer (ascendancy enumeration, greedy fill, attribute solver, weapon-set splitting, anoints, support ranking, affix sensitivity).
+    summary: Guardrail-constrained build optimizer (ascendancy enumeration, greedy fill, attribute solver, weapon-set splitting, anoints, support ranking, affix sensitivity, per-slot gear targets).
     reversibility: two_way_door
     paths:
       - "src/optimizer/**"

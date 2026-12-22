@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use anyhow::Context;
 
-use crate::buildspec::{GemSpec, SkillGroup, buildspec_to_xml};
+use crate::buildspec::{BuildSpec, GemSpec, SkillGroup, buildspec_to_xml};
 use crate::character::validate::non_empty_trimmed;
 use crate::guardrails::primary_skill_group_for_ws;
 use crate::optimizer::{
-    AttrChoice, NodeAdd, NodePatch, RemovalPolicy, SensitivityOptions, SensitivityServiceReport,
-    ServiceInput, SupportRankOptions, SupportsServiceReport, prepare_patch,
-    sensitivity_with_supervisor, supports_with_supervisor,
+    AttrChoice, GearPlan, NodeAdd, NodePatch, RemovalPolicy, SensitivityOptions,
+    SensitivityServiceReport, ServiceInput, SupportRankOptions, SupportsServiceReport,
+    prepare_patch, sensitivity_with_supervisor, supports_with_supervisor,
 };
 use crate::pob::{DeltaOverride, DeltaRequestOptions};
 use crate::tree::validate_tree_inferred;
@@ -23,7 +23,7 @@ use super::api_pool::{file_sig, sibling_overrides_sig};
 use super::{
     ApiError, AppState, EvalPreviewDeltas, EvalPreviewRequest, EvalPreviewResponse,
     LoadedGameResources, SensitivityRequest, SupportsRequest, lock_ready_supervisor,
-    resolve_live_spec,
+    resolve_live_spec, resolve_planned_spec,
 };
 use crate::ui::server::http_cache::fnv1a_64;
 use crate::ui::skill_roadmap_index::load_or_cache_gem_meta_index;
@@ -305,10 +305,33 @@ pub(super) fn sensitivity_sync(
     slug: &str,
     body: SensitivityRequest,
 ) -> Result<SensitivityServiceReport, ApiError> {
-    let (res, resolved, milestone) = resolve_live_milestone_for_action(state, slug)?;
+    let (_, profile, live_path) = resolve_live_spec(state, slug)?;
+    let milestone = profile.current_milestone.clone();
+    let res = state.resources();
+    let mut live =
+        resolve_ui_milestone_spec(&state.paths, &res, &profile, &live_path, "live", &milestone)?;
+    live.spec.meta.profile = profile.guardrail_profile.clone();
+    let plan = match resolve_planned_spec(&state.paths, slug) {
+        Ok((_, _, path)) => Some(GearPlan {
+            current: resolve_ui_milestone_spec(
+                &state.paths,
+                &res,
+                &profile,
+                &path,
+                "planned",
+                &milestone,
+            )?
+            .spec,
+            goal: BuildSpec::from_file(&path)
+                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?,
+        }),
+        Err(ApiError::NotFound(_)) => None,
+        Err(err) => return Err(err),
+    };
     let opts = SensitivityOptions {
         milestone: Some(milestone),
         weapon_set: body.weapon_set,
+        plan,
         ..Default::default()
     };
     let mut sup = lock_ready_supervisor(state)?;
@@ -318,9 +341,9 @@ pub(super) fn sensitivity_sync(
         &res.keys,
         &res.milestones,
         ServiceInput {
-            source: resolved.input_source,
-            input_format: resolved.input_format,
-            spec: &resolved.spec,
+            source: live.input_source,
+            input_format: live.input_format,
+            spec: &live.spec,
         },
         &opts,
     )

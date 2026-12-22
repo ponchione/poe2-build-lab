@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 use poe2lab::buildspec::{GemSpec, InputFormat, MilestoneContext, SkillGroup};
 use poe2lab::db::{CoverageOverallStatus, IndexDb, SCHEMA_VERSION};
 use poe2lab::optimizer::{
-    AnointMetric, AnointOptions, ProbeCategory, SensitivityOptions, SensitivityProbe, ServiceInput,
-    SupportRankMetric, SupportRankOptions, apply_anoint_line_to_item_raw, can_support_skill_types,
-    compatible_supports_for_group, default_sensitivity_probes, does_type_expression_match,
-    load_anointable_notables, propose_anoints, rank_supports, run_sensitivity_report,
-    sensitivity_with_supervisor,
+    AnointMetric, AnointOptions, GearPlan, GearTarget, ProbeCategory, SensitivityOptions,
+    SensitivityProbe, ServiceInput, SupportRankMetric, SupportRankOptions,
+    apply_anoint_line_to_item_raw, can_support_skill_types, compatible_supports_for_group,
+    default_sensitivity_probes, does_type_expression_match, load_anointable_notables,
+    propose_anoints, rank_supports, run_sensitivity_report, sensitivity_with_supervisor,
 };
 use poe2lab::tree::{
     EngineTreeGrants, WeaponSetSplitOptions, WeaponSetSplitResources, enumerate_set0_leaf_branches,
@@ -1585,6 +1585,108 @@ fn stat_priority_measures_each_affix_against_the_equipped_item() {
     assert!(next_upgrades.windows(2).all(|w| {
         w[0]["score"].as_f64().unwrap_or(0.0) >= w[1]["score"].as_f64().unwrap_or(0.0)
     }));
+}
+
+#[test]
+fn gear_targets_follow_the_plan_and_failed_floors_instead_of_the_worn_item() {
+    let paths = common::workspace_paths();
+    common::ensure_default_index_db();
+    let keys = common::shared_keys();
+    let milestones = common::shared_milestones();
+    let mut sup = common::lock_supervisor();
+    let mut find = |spec: &poe2lab::buildspec::BuildSpec, plan: Option<GearPlan>| {
+        sensitivity_with_supervisor(
+            &paths,
+            &mut sup,
+            keys,
+            milestones,
+            ServiceInput {
+                source: "test".to_string(),
+                input_format: InputFormat::BuildSpecToml,
+                spec,
+            },
+            &SensitivityOptions {
+                milestone: Some("act2".to_string()),
+                plan,
+                ..Default::default()
+            },
+        )
+        .expect("gear target report")
+        .gear_targets
+    };
+    let slot = |targets: &[GearTarget], name: &str| -> GearTarget {
+        targets
+            .iter()
+            .find(|t| t.slot == name)
+            .unwrap_or_else(|| panic!("{name} target"))
+            .clone()
+    };
+    let equip = |spec: &mut poe2lab::buildspec::BuildSpec, slot: &str, raw: &str| {
+        spec.items.retain(|it| it.slot.as_deref() != Some(slot));
+        spec.items.push(common::make_item(slot, Some(slot), raw));
+    };
+
+    let mut spec = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
+    spec.character.level = 20;
+    let mut plan = spec.clone();
+    equip(&mut plan, "Weapon 1", "Rarity: NORMAL\nShortbow");
+    equip(&mut plan, "Weapon 2", "Rarity: NORMAL\nBroadhead Quiver");
+    let cold_gap_belt = "Rarity: RARE\nGap\nRawhide Belt\nImplicits: 0\n-150% to Cold Resistance";
+    equip(&mut spec, "Belt", cold_gap_belt);
+
+    equip(&mut spec, "Helmet", "Rarity: NORMAL\nRusted Greathelm");
+    let armour_worn = find(&spec, None);
+    equip(&mut spec, "Helmet", "Rarity: NORMAL\nShabby Hood");
+    let mut staff_and_focus = plan.clone();
+    let evasion_worn = find(
+        &spec,
+        Some(GearPlan {
+            current: plan.clone(),
+            goal: plan,
+        }),
+    );
+    equip(
+        &mut staff_and_focus,
+        "Weapon 1",
+        "Rarity: NORMAL\nAshen Staff",
+    );
+    equip(
+        &mut staff_and_focus,
+        "Weapon 2",
+        "Rarity: NORMAL\nTwig Focus",
+    );
+    let focus_not_allowed_yet = find(
+        &spec,
+        Some(GearPlan {
+            current: staff_and_focus.clone(),
+            goal: staff_and_focus,
+        }),
+    );
+    assert_eq!(slot(&focus_not_allowed_yet, "Weapon 1").item_type, "Staff");
+    assert!(focus_not_allowed_yet.iter().all(|t| t.slot != "Weapon 2"));
+
+    let (a, b) = (slot(&armour_worn, "Helmet"), slot(&evasion_worn, "Helmet"));
+    assert_ne!(a.worn, b.worn);
+    assert_eq!((&a.base, &a.affixes), (&b.base, &b.affixes));
+
+    assert_eq!(slot(&armour_worn, "Weapon 1").item_type, "Wand");
+    let bow = slot(&evasion_worn, "Weapon 1");
+    assert_eq!(bow.item_type, "Bow");
+    assert!(bow.goal.is_some_and(|g| g.raw.contains("Shortbow")));
+    let quiver = slot(&evasion_worn, "Weapon 2");
+    assert_eq!(quiver.item_type, "Quiver");
+    assert!(quiver.worn.is_some(), "the worn focus is not an empty slot");
+
+    let first_suffix = b.affixes.iter().find(|x| !x.is_prefix).expect("a suffix");
+    assert_eq!(first_suffix.group, "ColdResistance", "{:?}", b.affixes);
+    assert!(first_suffix.gain.fixes.contains(&"resist".to_string()));
+    for t in &evasion_worn {
+        assert!(t.base.req_level <= 20, "{} is above level 20", t.base.name);
+        for is_prefix in [true, false] {
+            let kind = t.affixes.iter().filter(|x| x.is_prefix == is_prefix);
+            assert!(kind.count() <= 3, "{} cannot roll these affixes", t.slot);
+        }
+    }
 }
 
 #[test]

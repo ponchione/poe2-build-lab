@@ -434,7 +434,7 @@ impl Default for GemSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ItemSpec {
     pub key: String,
     /// PoB2 slot name (e.g. `"Ring 1"`, `"Weapon 1"`). Omitted for passive-tree jewels

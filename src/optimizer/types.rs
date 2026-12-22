@@ -18,6 +18,7 @@ use crate::tree::{
 use super::anoint::{AnointOptions, AnointReport};
 use super::attr_prune_types::AttrPruneReport;
 use super::attrs::AttributeSolverResult;
+use super::gear_target_types::GearTarget;
 use super::greedy::ObjectiveMetrics;
 use super::greedy_report::GreedyFillResult;
 use super::provenance::PickProvenance;
@@ -403,4 +404,7 @@ pub struct SensitivityServiceReport {
     /// Per-slot affixes to chase, ranked by PoB2 on the build's own items.
     #[serde(default)]
     pub slots: Vec<SlotStatPriority>,
+    /// The base and affixes to look for in each slot, whatever is worn there now.
+    #[serde(default)]
+    pub gear_targets: Vec<GearTarget>,
 }

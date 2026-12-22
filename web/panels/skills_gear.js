@@ -8,6 +8,7 @@ import {
   renderGearPaperdollHtml,
   saveGearViewMode,
 } from './gear_paperdoll.js';
+import { renderGearTargetsHtml } from './gear_targets.js';
 import { wirePaperdollTooltips } from './item_tooltip.js';
 import { bindLiveSkillsAndGearControls } from './live_skills_controls.js';
 import {
@@ -154,7 +155,7 @@ export function mountSkillsGearPanel(container, {
       : '';
 
     const liveGearPromptHtml = isLiveEditable
-      ? `<div class="live-slot-hint muted small-code">Click any slot to paste/equip, test, or unequip — or use Scan Gear to Ctrl+C items straight from PoE 2.</div>`
+      ? `<div class="live-slot-hint muted small-code">Level and passives follow the game's log while Companion is on. PoE 2 doesn't log gear changes, so update a slot with Scan Gear (Ctrl+C the item in game), by equipping an evaluated drop, or by clicking the slot.</div>`
       : '';
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
@@ -164,6 +165,7 @@ export function mountSkillsGearPanel(container, {
     const liveMs = currentOverview.character?.current_milestone || activeMs;
     const liveMsLabel = MILESTONE_LABELS[liveMs] || liveMs;
 
+    const openDetails = Array.from(container.querySelectorAll('details[data-keep-open][open]'), (d) => d.dataset.keepOpen);
     container.innerHTML = `
       <div class="panel-stack">
         ${actionError ? `<div class="alert alert-bad" role="alert">${escapeHtml(actionError)}</div>` : ''}
@@ -191,16 +193,18 @@ export function mountSkillsGearPanel(container, {
               ${wsToggleHtml}
               ${viewToggleHtml}
               <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${priorityLoading ? 'disabled' : ''}>
-                ${priorityLoading ? 'Ranking...' : 'Refresh Stat Priority'}
+                ${priorityLoading ? 'Ranking...' : 'Refresh Gear Targets'}
               </button>
             </div>
           </div>
           ${liveGearPromptHtml}
-          ${renderStatPriorityHtml(sensitivityReport, currentOverview, { loading: priorityLoading })}
           ${gearHtml}
+          ${renderStatPriorityHtml(sensitivityReport, currentOverview)}
         </div>
+        ${renderGearTargetsHtml(sensitivityReport, currentOverview, { loading: priorityLoading, extractLines: extractGearCardModLines })}
       </div>
     `;
+    openDetails.forEach((key) => container.querySelector(`details[data-keep-open="${key}"]`)?.setAttribute('open', ''));
 
     if (gearViewMode === 'paperdoll') {
       wirePaperdollTooltips(container);
@@ -390,7 +394,7 @@ export function mountSkillsGearPanel(container, {
       const report = await onRunSensitivity();
       if (priorityKey === key) sensitivityReport = report;
     } catch (err) {
-      if (priorityKey === key) actionError = err.message || 'Stat priority failed';
+      if (priorityKey === key) actionError = err.message || 'Gear ranking failed';
     } finally {
       if (priorityKey === key) { priorityLoading = false; render(); }
     }

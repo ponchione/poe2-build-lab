@@ -4493,6 +4493,42 @@
 
   .stat-priority-next { margin-block-end: 10px; }
 
+  .gear-target {
+    display: grid;
+    align-content: start;
+    gap: 6px;
+    min-inline-size: 0;
+    padding: 8px;
+    font-size: 11.5px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+
+    & h4 { margin: 0; font-size: 12.5px; }
+
+    & p { margin: 0; }
+
+    & > div { display: grid; gap: 4px; }
+
+    & .stat-priority-head { align-items: center; margin-block-end: 0; }
+  }
+
+  .gear-target-base { color: var(--accent-gold); font-size: 12.5px; }
+
+  .gear-target-affix {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0 10px;
+
+    & > .mono { margin-inline-start: auto; }
+  }
+
+  .gear-target-goal > summary {
+    cursor: pointer;
+    color: var(--text-secondary);
+  }
+
   .stat-priority-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-block: 2px; }
 
   .stat-priority-line { color: var(--text-primary); }

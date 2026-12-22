@@ -166,6 +166,7 @@ pub fn run_sensitivity_cli(
         use_full_dps: !args.no_full_dps,
         sort_by: args.sort,
         probes: None,
+        plan: None,
     };
 
     let report =

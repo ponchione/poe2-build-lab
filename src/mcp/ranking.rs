@@ -115,6 +115,7 @@ pub(super) fn execute_sensitivity(
         use_full_dps: a.use_full_dps,
         sort_by: a.sort,
         probes: None,
+        plan: None,
     };
     ctx.ensure_supervisor()?;
     ctx.ensure_keys()?;

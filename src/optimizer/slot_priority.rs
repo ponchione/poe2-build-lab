@@ -16,7 +16,7 @@ use super::item_affixes::{AffixKind, ItemAffixes};
 use super::output_proj::SENSITIVITY_OUTPUT_KEYS;
 use super::sensitivity::{SensitivityMetrics, SensitivityReport};
 
-const ARMOUR_AND_JEWELLERY_SLOTS: [&str; 8] = [
+pub(super) const ARMOUR_AND_JEWELLERY_SLOTS: [&str; 8] = [
     "Helmet",
     "Body Armour",
     "Gloves",
@@ -27,7 +27,7 @@ const ARMOUR_AND_JEWELLERY_SLOTS: [&str; 8] = [
     "Belt",
 ];
 const MAX_AFFIXES_PER_SLOT: usize = 10;
-const MIN_SCORE_PCT: f64 = 0.05;
+pub(super) const MIN_SCORE_PCT: f64 = 0.05;
 
 /// How a ranked affix would be applied to the item worn in a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,7 +357,7 @@ fn delta_pcts(
     )
 }
 
-fn weapon_slots(weapon_set: u8) -> [&'static str; 2] {
+pub(super) fn weapon_slots(weapon_set: u8) -> [&'static str; 2] {
     match weapon_set {
         2 => ["Weapon 1 Swap", "Weapon 2 Swap"],
         3 => ["Weapon 1 Set 3", "Weapon 2 Set 3"],
@@ -429,7 +429,7 @@ fn slot_carrier<'a>(
     })
 }
 
-fn round3(v: f64) -> f64 {
+pub(super) fn round3(v: f64) -> f64 {
     if v.is_finite() {
         (v * 1000.0).round() / 1000.0
     } else {

@@ -64,6 +64,8 @@ pub struct SensitivityOptions {
     pub sort_by: SensitivitySortBy,
     /// Optional custom probe list (`None` uses [`default_sensitivity_probes`]).
     pub probes: Option<Vec<SensitivityProbe>>,
+    /// Planned build whose weapon classes and final items steer the gear targets.
+    pub plan: Option<super::GearPlan>,
 }
 
 impl Default for SensitivityOptions {
@@ -75,6 +77,7 @@ impl Default for SensitivityOptions {
             use_full_dps: true,
             sort_by: SensitivitySortBy::Combined,
             probes: None,
+            plan: None,
         }
     }
 }
