@@ -54,7 +54,7 @@ export function renderItemEvalResultHtml(
         <span class="inline-join">
           ${provBadge}
           <span class="badge badge-${badge.tone}">${badge.text}</span>
-          ${canEquip ? `<button type="button" class="btn btn-xs btn-gold" data-action="equip-eval-item" ${equipping ? 'disabled' : ''}>${equipping ? 'Equipping...' : 'Equip to Live'}</button>` : ''}
+          ${canEquip ? `<button type="button" class="btn btn-xs${verdict === 'upgrade' ? ' btn-gold' : ''}" data-action="equip-eval-item" ${equipping ? 'disabled' : ''}>${equipping ? 'Equipping...' : 'Equip to Live'}</button>` : ''}
         </span>
       </div>
       ${sets
@@ -93,6 +93,7 @@ export function renderItemTesterDrawerHtml({
   itemDraftText,
   itemDraftSlot,
   itemEvalResult,
+  evaluatedText,
   jewelNodeIds = [],
 }) {
   const slotOptions = [
@@ -102,27 +103,27 @@ export function renderItemTesterDrawerHtml({
   return `
     <details class="card drawer-card" data-item-tester-drawer${drawerOpen ? ' open' : ''}>
       <summary class="drawer-summary">
-        <span class="card-title">Raw PoE 2 Item Tester (Ctrl+C)</span>
-        <span class="muted small-code">${itemEvalResult ? 'Result ready' : 'Test vs Live'}</span>
+        <span class="card-title">Test an Item</span>
+        <span class="muted small-code">${itemEvalResult ? 'Result ready' : 'Gear, gems, runes, waystones'}</span>
       </summary>
       <div class="drawer-body">
         <form class="item-eval-form" data-item-eval-form>
-          <textarea class="textarea mono" rows="6" name="raw_text" placeholder="Paste raw PoE 2 Ctrl+C / Ctrl+Alt+C text (Gear, Waystone, Tablet, Gem, Uncut Gem, or Rune/Soul Core)" ${isOffline ? 'disabled' : ''}>${escapeHtml(itemDraftText)}</textarea>
+          <textarea class="textarea mono" rows="6" name="raw_text" aria-label="PoE 2 item text" placeholder="Copy an item in PoE 2 (Ctrl+C or Ctrl+Alt+C) and paste it here" ${isOffline ? 'disabled' : ''}>${escapeHtml(itemDraftText)}</textarea>
           <div class="form-row-between">
             <label class="inline-field">
-              <span>Override Slot</span>
+              <span>Slot</span>
               <select class="select select-sm" name="slot" ${isOffline ? 'disabled' : ''}>
-                <option value="">Auto-detect from Item Class</option>
+                <option value="">Detect automatically</option>
                 ${slotOptions.map((s) => `<option value="${escapeHtml(s)}" ${itemDraftSlot === s ? 'selected' : ''}>${escapeHtml(s)}</option>`).join('')}
               </select>
             </label>
             <button type="submit" class="btn btn-sm btn-gold" ${disabledAttr} ${loadingAction === 'item' ? 'disabled' : ''}>
-              ${loadingAction === 'item' ? 'Evaluating...' : 'Evaluate vs Live'}
+              ${loadingAction === 'item' ? 'Testing...' : 'Test Item'}
             </button>
           </div>
         </form>
         ${renderItemEvalResultHtml(itemEvalResult, {
-          itemDraftText,
+          itemDraftText: evaluatedText,
           itemDraftSlot,
           isOffline,
           equipping: loadingAction === 'equip',

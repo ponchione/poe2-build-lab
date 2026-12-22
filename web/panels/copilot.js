@@ -2,8 +2,9 @@ import { escapeHtml } from '../core.js';
 import { onGameAssetsReady } from '../game_assets.js';
 import { MILESTONE_LABELS, filterRecordsByMilestone } from '../milestones.js';
 import {
+  mergeLootRepeats,
   renderDeathCardHtml,
-  renderLootHistoryTableHtml,
+  renderLootHistoryHtml,
   resolveDeathEntryKey,
 } from './copilot_death_card.js';
 import { createClipboardInsightsController } from './copilot_insights.js';
@@ -41,14 +42,14 @@ export function buildDeathRecapPrefill(pendingDeath) {
 
 export function mountCopilotPanel(container, {
   isOffline = false, onLogDeath, onUpdateDeath, onDismissPendingDeath,
-  onEquipLootRecord, getDeathScreenshotUrl, onUpdateQuest, onInspectClipboard,
+  onEquipLootRecord, getDeathScreenshotUrl, onUpdateQuest,
 } = {}) {
   let currentOverview = null, pendingDeath = null, draftValues = null, submitting = false, formError = null;
   let manualDrawerOpen = false, expandedTagDeathId = null, editingDeathId = null, highlightedDeathId = null;
   let updatingDeathId = null, equippingLootId = null, tagError = null, showAllLoot = false, showAllDeaths = false;
   let currentZone = null, activeQuestZone = null, updatingQuestId = null, questError = null, showAllQuestActs = false, questDrawerOpen = false;
   let lightbox = null;
-  const insightsCtrl = createClipboardInsightsController({ isOffline, onInspectClipboard, onRender: () => render() });
+  const insightsCtrl = createClipboardInsightsController({ onRender: () => render() });
 
   function ensureLightbox() {
     if (!lightbox && typeof document !== 'undefined' && document.body) {
@@ -136,8 +137,10 @@ export function mountCopilotPanel(container, {
     const allDeaths = getAllDeaths(currentOverview);
     const deaths = filterRecordsByMilestone(allDeaths, activeMs, { includeAll: showAllDeaths });
 
-    const lootHtml = renderLootHistoryTableHtml(lootEvals, {
-      allLootCount: allLootEvals.length,
+    const lootCount = mergeLootRepeats(lootEvals).length;
+    const allLootCount = mergeLootRepeats(allLootEvals).length;
+    const lootHtml = renderLootHistoryHtml(lootEvals, {
+      allLootCount,
       msLabel,
       isOffline,
       canEquip: Boolean(onEquipLootRecord),
@@ -187,7 +190,7 @@ export function mountCopilotPanel(container, {
     const valNotes = draftValues?.notes || '';
     const drawerIsOpen = manualDrawerOpen || Boolean(formError) || submitting;
 
-    const lootCountLabel = showAllLoot || lootEvals.length === allLootEvals.length ? `${lootEvals.length}` : `${lootEvals.length} in ${msLabel} · ${allLootEvals.length}`;
+    const lootCountLabel = lootEvals.length === allLootEvals.length ? `${lootCount}` : `${lootCount} in ${msLabel} · ${allLootCount}`;
     const deathCountLabel = showAllDeaths || deaths.length === allDeaths.length ? `${deaths.length}` : `${deaths.length} in ${msLabel} · ${allDeaths.length}`;
 
     container.innerHTML = `
@@ -196,7 +199,7 @@ export function mountCopilotPanel(container, {
         ${questChecklistHtml}
         <div class="card">
           <div class="card-header-row">
-            <h2 id="loot-history-heading" class="card-title">Loot Evaluation History (${escapeHtml(lootCountLabel)})</h2>
+            <h2 class="card-title">Loot Evaluation History (${escapeHtml(lootCountLabel)})</h2>
             ${allLootEvals.length > 0 ? `<label class="roadmap-hide-toggle"><input type="checkbox" class="roadmap-check" data-copilot-all-loot ${showAllLoot ? 'checked' : ''} /><span>All acts</span></label>` : ''}
           </div>
           ${lootHtml}

@@ -60,19 +60,11 @@ export function renderEmptyWorkbenchState(emptyMount, isEmpty, isBooting, onCrea
   }
 }
 
-export function applyWorkbenchLayoutDom({ workspaceGrid, toggleDockBtn, layoutMode }) {
+export function applyWorkbenchLayoutDom({ workspaceGrid, layoutMode }) {
   if (workspaceGrid) {
     workspaceGrid.dataset.layoutMode = layoutMode;
     workspaceGrid.classList.toggle('dock-collapsed', layoutMode === 'tree');
     workspaceGrid.classList.toggle('tree-collapsed', layoutMode === 'play');
-  }
-  if (toggleDockBtn) {
-    const dockHidden = layoutMode === 'tree';
-    const label = dockHidden ? 'Expand inspector dock' : 'Collapse inspector dock';
-    toggleDockBtn.setAttribute('aria-expanded', String(!dockHidden));
-    toggleDockBtn.setAttribute('aria-label', label);
-    toggleDockBtn.title = `${label} (])`;
-    toggleDockBtn.innerHTML = `<span aria-hidden="true">${dockHidden ? '⟨' : '⟩'}</span>`;
   }
 }
 
@@ -157,7 +149,7 @@ export function createWorkbenchDataCache(api) {
 export function bindWorkbenchShortcuts({
   checkEditableTarget,
   onFitAllocated,
-  onToggleStepsDrawer,
+  onOpenTreeSteps,
   onToggleInspectorDock,
   onToggleTreePane,
   onEscape,
@@ -165,11 +157,12 @@ export function bindWorkbenchShortcuts({
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
   window.addEventListener('keydown', (e) => {
     if (checkEditableTarget?.(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (document.querySelector('dialog:modal, dialog[open], .companion-popover.is-open, .build-menu-popover.is-open')) return;
+    if (document.querySelector('dialog:modal, dialog[open], .companion-popover.is-open, .build-menu-popover.is-open, .tree-view-menu.is-open')) return;
     try {
       if (
         document.getElementById('companion-popover')?.matches(':popover-open') ||
-        document.getElementById('build-menu-popover')?.matches(':popover-open')
+        document.getElementById('build-menu-popover')?.matches(':popover-open') ||
+        document.getElementById('tree-view-menu')?.matches(':popover-open')
       ) return;
     } catch {}
     if (e.key === '/') {
@@ -180,7 +173,7 @@ export function bindWorkbenchShortcuts({
       onFitAllocated?.();
     } else if (e.key === 'p' || e.key === 'P') {
       e.preventDefault();
-      onToggleStepsDrawer?.();
+      onOpenTreeSteps?.();
     } else if (e.key === ']') {
       e.preventDefault();
       onToggleInspectorDock?.();

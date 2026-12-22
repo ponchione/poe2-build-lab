@@ -343,7 +343,7 @@ export function wireCompanionWorkbench({
             appState.charactersResp = await api.listCharacters();
             if (slug === appState.activeSlug && payload?.kind === 'milestone' && payload.milestone) appState.milestone = payload.milestone;
             if (!slug || slug === appState.activeSlug) await loadOverviewOnly({ preserveCamera: true, force: true });
-            else syncAllPanels({ preserveCamera: true, updateSkillsPanel: false });
+            else syncAllPanels({ preserveCamera: true, updateBuildPanels: false });
           } catch {}
         } else if (eventName === 'clipboard_insight') {
           copilotPanel.addClipboardInsight?.(payload);
@@ -364,7 +364,7 @@ export function wireCompanionWorkbench({
             }
           } else if (payload?.slug === appState.activeSlug) {
             invalidateOverviewCache(appState.activeSlug);
-            await loadOverviewOnly({ preserveCamera: true, updateSkillsPanel: false, force: true });
+            await loadOverviewOnly({ preserveCamera: true, updateBuildPanels: false, force: true });
           }
         } else if (eventName === 'level_up') {
           if (payload?.slug) invalidateOverviewCache(payload.slug);
@@ -375,7 +375,7 @@ export function wireCompanionWorkbench({
             if (payload?.slug && payload.slug === appState.activeSlug) {
               if (payload.milestone_updated && payload.current_milestone) appState.milestone = payload.current_milestone;
               await loadOverviewOnly({ preserveCamera: true, force: true });
-            } else syncAllPanels({ preserveCamera: true, updateSkillsPanel: false });
+            } else syncAllPanels({ preserveCamera: true, updateBuildPanels: false });
           } catch {}
         } else if (eventName === 'player_slain') {
           copilotPanel.setPendingDeath?.(payload);

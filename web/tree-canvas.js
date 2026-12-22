@@ -11,7 +11,7 @@ import {
 } from './tree-spatial.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { createTreeSceneRenderer } from './tree-scene.js';
-import { buildNodeTooltipHtml, buildPreviewHudHtml, buildTreeCanvasShellHtml } from './tree-hud.js';
+import { bindTreeViewMenu, buildNodeTooltipHtml, buildPreviewHudHtml, buildTreeCanvasShellHtml } from './tree-hud.js';
 
 const WHEEL_ZOOM_PER_PIXEL = Math.log(1.16) / 100;
 
@@ -20,23 +20,16 @@ export function mountSkillTreeCanvas(container, {
   treeAssets = null,
   onPreviewEvaluate = null,
   onTreeSave = null,
-  onToggleStepsDrawer = null,
   onNodeSelect = null,
 } = {}) {
   container.innerHTML = buildTreeCanvasShellHtml();
 
-  const stepsDrawerEl = container.querySelector('[data-tree-steps-drawer]');
   const stage = container.querySelector('.tree-stage');
   const canvas = container.querySelector('.tree-canvas');
   const ctx = canvas.getContext('2d', { alpha: false });
 
-  const btnToggleSteps = container.querySelector('[data-action="toggle-steps"]');
-  const btnCenterStart = container.querySelector('[data-action="center-start"]');
-  const btnFitAlloc = container.querySelector('[data-action="fit-allocated"]');
-  const btnZoomAsc = container.querySelector('[data-action="zoom-asc"]');
   const btnToggleDiff = container.querySelector('[data-action="toggle-diff"]');
   const btnTogglePreview = container.querySelector('[data-action="toggle-preview"]');
-  const btnReset = container.querySelector('[data-action="reset-view"]');
 
   const previewControls = container.querySelector('[data-preview-controls]');
   const selectPreviewWs = container.querySelector('[data-preview-ws]');
@@ -58,7 +51,7 @@ export function mountSkillTreeCanvas(container, {
     btnTogglePreview.title = 'What-If Preview is disabled in Offline Snapshot mode';
   }
   if (toolbarEl && !('focusGroup' in HTMLElement.prototype)) {
-    const toolbarItems = Array.from(toolbarEl.querySelectorAll('button'));
+    const toolbarItems = Array.from(toolbarEl.querySelectorAll(':scope > button'));
     toolbarItems.forEach((b, i) => { b.tabIndex = i === 0 ? 0 : -1; });
     toolbarEl.addEventListener('focusin', (e) => {
       if (toolbarItems.includes(e.target)) toolbarItems.forEach((b) => { b.tabIndex = b === e.target ? 0 : -1; });
@@ -719,11 +712,7 @@ export function mountSkillTreeCanvas(container, {
     animateCameraTo(fitBoundsCamera(state.bounds, state.cam.viewW, state.cam.viewH, 70));
   }
 
-  btnToggleSteps?.addEventListener('click', () => onToggleStepsDrawer?.());
-  btnCenterStart.addEventListener('click', centerOnStart);
-  btnFitAlloc.addEventListener('click', fitAllocated);
-  btnZoomAsc.addEventListener('click', zoomAscendancy);
-  btnReset.addEventListener('click', resetView);
+  bindTreeViewMenu(container, { allocated: fitAllocated, start: centerOnStart, ascendancy: zoomAscendancy, all: resetView });
   btnToggleDiff.addEventListener('click', () => {
     if (btnToggleDiff.getAttribute('aria-disabled') === 'true') return;
     state.showDiff = !state.showDiff;
@@ -802,13 +791,6 @@ export function mountSkillTreeCanvas(container, {
       scheduleDraw();
     },
 
-    setStepsDrawerOpen(open) {
-      const isOpen = Boolean(open);
-      btnToggleSteps?.setAttribute('aria-pressed', String(isOpen));
-      btnToggleSteps?.classList.toggle('btn-active', isOpen);
-      scheduleResize();
-    },
-
     getCamera: () => ({ x: state.cam.x, y: state.cam.y, scale: state.cam.scale }),
     setCamera(nextCam) {
       if (!nextCam || !Number.isFinite(nextCam.x) || !Number.isFinite(nextCam.y) || !Number.isFinite(nextCam.scale)) return;
@@ -825,7 +807,6 @@ export function mountSkillTreeCanvas(container, {
       scheduleDraw();
     },
     getSprite: (atlasName, frameKey) => spriteStore.getSprite(atlasName, frameKey),
-    getStepsDrawerMount: () => stepsDrawerEl,
     fitAllocated,
     clearPreview,
   };

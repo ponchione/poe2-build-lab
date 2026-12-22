@@ -27,14 +27,14 @@
         <section class="tree-pane" aria-label="Passive Skill Tree Canvas">
           <div id="tree-mount" class="tree-mount"></div>
           <div id="empty-state-mount" class="empty-overlay hidden"></div>
-          <button type="button" class="btn btn-xs dock-toggle-btn" data-toggle-dock aria-label="Collapse inspector dock" aria-controls="inspector-panel" aria-expanded="true" title="Toggle Inspector Dock (])"><span aria-hidden="true">⟩</span></button>
         </section>
 
         <aside id="inspector-panel" class="inspector-dock" aria-label="Build Inspector Workbench">
           <div class="inspector-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="Workbench Panels">
             <button type="button" id="tab-stats" class="tab-btn" data-workbench-tab="stats" role="tab" aria-selected="true" focusgroupstart>Stats &amp; Audit</button>
             <button type="button" id="tab-progression" class="tab-btn" data-workbench-tab="progression" role="tab" aria-selected="false" tabindex="-1">Tree Steps</button>
-            <button type="button" id="tab-skills" class="tab-btn" data-workbench-tab="skills" role="tab" aria-selected="false" tabindex="-1">Skills &amp; Gear</button>
+            <button type="button" id="tab-skills" class="tab-btn" data-workbench-tab="skills" role="tab" aria-selected="false" tabindex="-1">Skills</button>
+            <button type="button" id="tab-gear" class="tab-btn" data-workbench-tab="gear" role="tab" aria-selected="false" tabindex="-1">Gear</button>
             <button type="button" id="tab-copilot" class="tab-btn" data-workbench-tab="copilot" role="tab" aria-selected="false" tabindex="-1">Co-Pilot</button>
             <button type="button" id="tab-explorer" class="tab-btn" data-workbench-tab="explorer" role="tab" aria-selected="false" tabindex="-1">Explorer</button>
           </div>
@@ -43,6 +43,7 @@
             <div id="panel-stats" class="tab-panel" data-tab-panel="stats" role="tabpanel" aria-labelledby="tab-stats"></div>
             <div id="panel-progression" class="tab-panel" data-tab-panel="progression" role="tabpanel" aria-labelledby="tab-progression" hidden="until-found"></div>
             <div id="panel-skills" class="tab-panel" data-tab-panel="skills" role="tabpanel" aria-labelledby="tab-skills" hidden="until-found"></div>
+            <div id="panel-gear" class="tab-panel" data-tab-panel="gear" role="tabpanel" aria-labelledby="tab-gear" hidden="until-found"></div>
             <div id="panel-copilot" class="tab-panel" data-tab-panel="copilot" role="tabpanel" aria-labelledby="tab-copilot" hidden="until-found"></div>
             <div id="panel-explorer" class="tab-panel" data-tab-panel="explorer" role="tabpanel" aria-labelledby="tab-explorer" hidden="until-found"></div>
           </div>

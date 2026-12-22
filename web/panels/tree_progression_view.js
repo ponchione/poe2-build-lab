@@ -150,17 +150,14 @@ function nodeGlyph(kind, action) {
 }
 
 function renderStepRowHtml(step, {
-  instanceId,
-  variant,
   checked,
   isNext,
   isSelected,
   isScrubbed,
   supportsHas,
 }) {
-  const inputId = `tp-chk-${instanceId}-${step.step_index}`;
+  const inputId = `tp-chk-${step.step_index}`;
   const isMajor = TP_MAJOR_KINDS.has(step.kind);
-  const compact = variant === 'drawer';
   const rowClasses = [
     'tp-step-row',
     !supportsHas && checked ? 'is-checked' : '',
@@ -187,7 +184,7 @@ function renderStepRowHtml(step, {
   else if (step.pool === 'ws3') chips.push('<span class="badge badge-violet">WS 3</span>');
   else if (step.pool === 'asc') chips.push('<span class="badge badge-gold">Asc</span>');
 
-  const statText = !compact && Array.isArray(step.stats) && step.stats.length
+  const statText = Array.isArray(step.stats) && step.stats.length
     ? `<div class="tp-step-stats">${escapeHtml(step.stats.join(' · '))}</div>`
     : '';
   const pairLine = step.paired_with
@@ -222,8 +219,6 @@ function renderStepRowHtml(step, {
 export function renderTreeProgressionHtml(
   progression,
   {
-    instanceId = 1,
-    variant = 'panel',
     grouped = true,
     showBadges = true,
     showAllActs = true,
@@ -241,7 +236,6 @@ export function renderTreeProgressionHtml(
   const totalSteps = allSteps.length;
   const activeMs = activeMilestone || progression?.current_milestone || 'endgame';
   const acts = showAllActs ? allActs : allActs.filter((a) => a.milestone === activeMs);
-  const compact = variant === 'drawer';
   const hasLiveSpec = Boolean(progression?.has_live_spec);
 
   let nextStep = null;
@@ -262,20 +256,12 @@ export function renderTreeProgressionHtml(
   );
   const renderRow = (s) =>
     renderStepRowHtml(s, {
-      instanceId,
-      variant,
       checked: isTreeStepChecked(s, overrides, hasLiveSpec),
       isNext: Boolean(nextStep && nextStep.step_index === s.step_index),
       isSelected: selectedNodeId != null && Number(selectedNodeId) === Number(s.node_id),
       isScrubbed: scrubStepIndex != null && s.step_index > scrubStepIndex,
       supportsHas,
     });
-
-  const grpId = `tp-grp-${instanceId}`;
-  const bdgId = `tp-bdg-${instanceId}`;
-  const actsId = `tp-all-${instanceId}`;
-  const hideId = `tp-hide-${instanceId}`;
-  const rangeId = `tp-range-${instanceId}`;
 
   let visibleCount = 0;
   const actsHtml = acts
@@ -371,8 +357,8 @@ export function renderTreeProgressionHtml(
       <div class="tp-scrubber">
         <div class="tp-scrubber-row">
           <button type="button" class="btn btn-xs" data-tp-step="-1" aria-label="Previous passive step" title="Step back 1 passive point">‹</button>
-          <label for="${rangeId}" class="visually-hidden">Passive tree progression scrubber</label>
-          <input type="range" id="${rangeId}" class="tp-scrubber-range" data-tp-scrubber min="0" max="${totalSteps}" step="1" value="${scrubVal}" aria-valuetext="${escapeHtml(scrubAria)}" style="--attr-min:0;--attr-max:${totalSteps};--control-value:${scrubVal};" />
+          <label for="tp-range" class="visually-hidden">Passive tree progression scrubber</label>
+          <input type="range" id="tp-range" class="tp-scrubber-range" data-tp-scrubber min="0" max="${totalSteps}" step="1" value="${scrubVal}" aria-valuetext="${escapeHtml(scrubAria)}" style="--attr-min:0;--attr-max:${totalSteps};--control-value:${scrubVal};" />
           <button type="button" class="btn btn-xs" data-tp-step="1" aria-label="Next passive step" title="Advance 1 passive point">›</button>
         </div>
         <div class="tp-scrubber-meta">
@@ -391,39 +377,36 @@ export function renderTreeProgressionHtml(
         : `<div class="tp-acts">${actsHtml}</div>`;
 
   return `
-    <div class="tp-root tp-variant-${escapeHtml(variant)}">
+    <div class="tp-root">
       <div class="tp-header">
-        <div class="tp-header-top">
-          <div class="inline-join">
-            ${compact ? '<span class="tp-title">Tree Steps</span>' : '<h2 class="card-title">Passive Tree Progression</h2>'}
-            <span class="badge badge-neutral mono">${progression?.total_points || 0} pts${progression?.total_ascendancy_points ? ` · ${progression.total_ascendancy_points} Asc` : ''}</span>
-          </div>
-          ${compact ? '<button type="button" class="btn btn-xs" data-tp-close-drawer aria-label="Collapse progression drawer" title="Close Tree Steps Drawer">⟨</button>' : ''}
+        <div class="inline-join">
+          <h2 class="card-title">Passive Tree Progression</h2>
+          <span class="badge badge-neutral mono">${progression?.total_points || 0} pts${progression?.total_ascendancy_points ? ` · ${progression.total_ascendancy_points} Asc` : ''}</span>
         </div>
         <div class="tp-controls">
-          <label class="roadmap-hide-toggle" for="${grpId}">
-            <input type="checkbox" id="${grpId}" class="roadmap-check" data-tp-grouped ${grouped ? 'checked' : ''} />
+          <label class="roadmap-hide-toggle" for="tp-grp">
+            <input type="checkbox" id="tp-grp" class="roadmap-check" data-tp-grouped ${grouped ? 'checked' : ''} />
             <span>Clusters</span>
           </label>
-          <label class="roadmap-hide-toggle" for="${bdgId}">
-            <input type="checkbox" id="${bdgId}" class="roadmap-check" data-tp-badges ${showBadges ? 'checked' : ''} />
+          <label class="roadmap-hide-toggle" for="tp-bdg">
+            <input type="checkbox" id="tp-bdg" class="roadmap-check" data-tp-badges ${showBadges ? 'checked' : ''} />
             <span>Lv badges</span>
           </label>
           ${allActs.length > 1 ? `
-            <label class="roadmap-hide-toggle" for="${actsId}">
-              <input type="checkbox" id="${actsId}" class="roadmap-check" data-tp-all-acts ${showAllActs ? 'checked' : ''} />
+            <label class="roadmap-hide-toggle" for="tp-all">
+              <input type="checkbox" id="tp-all" class="roadmap-check" data-tp-all-acts ${showAllActs ? 'checked' : ''} />
               <span>All acts</span>
             </label>
           ` : ''}
-          <label class="roadmap-hide-toggle" for="${hideId}">
-            <input type="checkbox" id="${hideId}" class="roadmap-check" data-tp-hide-done ${hideDone ? 'checked' : ''} />
+          <label class="roadmap-hide-toggle" for="tp-hide">
+            <input type="checkbox" id="tp-hide" class="roadmap-check" data-tp-hide-done ${hideDone ? 'checked' : ''} />
             <span>Hide checked</span>
           </label>
         </div>
         ${nextBarHtml}
         ${scrubberHtml}
       </div>
-      <div class="tp-scroll">${bodyHtml}</div>
+      ${bodyHtml}
     </div>
   `;
 }

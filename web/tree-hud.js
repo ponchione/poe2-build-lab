@@ -8,86 +8,126 @@ import {
   getNodeVisualSpec,
   parseRawItemHeader,
 } from './core.js';
+import { bindPopoverFallbacks, bindRovingFocus } from './live_state.js';
 import { MILESTONE_LABELS } from './milestones.js';
 
 export function buildTreeCanvasShellHtml() {
   return `
-    <div class="tree-pane-shell">
-      <aside class="tree-steps-drawer hidden" data-tree-steps-drawer aria-label="Passive Tree Progression Steps"></aside>
-      <div class="tree-stage">
-        <canvas id="tree-canvas-el" class="tree-canvas" aria-label="Interactive PoE 2 Passive Skill Tree"></canvas>
-        <div class="tree-hud-top">
-          <div class="tree-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Skill tree controls" aria-controls="tree-canvas-el">
-            <button type="button" class="btn btn-sm" data-action="toggle-steps" aria-pressed="false" title="Toggle Tree Steps Progression Drawer (P)">Steps</button>
-            <button type="button" class="btn btn-sm" data-action="center-start" title="Center on Class Start (0)">Start</button>
-            <button type="button" class="btn btn-sm" data-action="fit-allocated" title="Fit Allocated Nodes (F)">Fit</button>
-            <button type="button" class="btn btn-sm" data-action="zoom-asc" title="Zoom to Ascendancy Tree">Asc</button>
-            <button type="button" class="btn btn-sm" data-action="toggle-diff" aria-pressed="false" title="Live vs Planned Diff — highlight differences between live and planned trees">Diff</button>
-            <button type="button" class="btn btn-sm" data-action="toggle-preview" aria-pressed="false" title="What-If Preview — click nodes to measure live PoB2 deltas">What-If</button>
-            <button type="button" class="btn btn-sm" data-action="reset-view" title="Reset View — fit entire loaded tree">Reset</button>
+    <div class="tree-stage">
+      <canvas id="tree-canvas-el" class="tree-canvas" aria-label="Interactive PoE 2 Passive Skill Tree"></canvas>
+      <div class="tree-hud-top">
+        <div class="tree-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Skill tree controls" aria-controls="tree-canvas-el">
+          <button type="button" id="tree-view-trigger" class="btn btn-sm" aria-haspopup="menu" aria-expanded="false" commandfor="tree-view-menu" command="toggle-popover" title="Move the view to a part of the tree">View <span aria-hidden="true">▾</span></button>
+          <div id="tree-view-menu" popover="auto" class="tree-view-menu">
+            <div focusgroup="menu nomemory" aria-labelledby="tree-view-trigger">
+              <button type="button" data-tree-view="allocated">Allocated passives <kbd aria-hidden="true">F</kbd></button>
+              <button type="button" data-tree-view="start">Class start</button>
+              <button type="button" data-tree-view="ascendancy">Ascendancy</button>
+              <button type="button" data-tree-view="all">Whole tree</button>
+            </div>
           </div>
-          <search class="tree-search" aria-label="Filter passive skill tree">
-            <div class="search-input-wrap">
-              <input type="search" class="input input-sm" data-tree-search placeholder="Search passives or stats..." aria-label="Search skill tree nodes" />
-              <span class="search-count" data-search-count></span>
-            </div>
-            <div class="search-results hidden" data-search-results role="listbox"></div>
-          </search>
+          <button type="button" class="btn btn-sm" data-action="toggle-diff" aria-pressed="false" title="Live vs Planned Diff — highlight differences between live and planned trees">Diff</button>
+          <button type="button" class="btn btn-sm" data-action="toggle-preview" aria-pressed="false" title="What-If Preview — click nodes to measure live PoB2 deltas">What-If</button>
         </div>
-        <div class="tree-preview-controls hidden" data-preview-controls>
-          <span class="badge badge-accent">PREVIEW MODE</span>
-          <label class="inline-field">
-            <span>Set</span>
-            <select data-preview-ws aria-label="Target Weapon Set for added nodes">
-              <option value="0">Set 0 (Main / Gold)</option>
-              <option value="1">WS 1 (Crimson)</option>
-              <option value="2">WS 2 (Cyan)</option>
-              <option value="3">WS 3 (Violet)</option>
-            </select>
-          </label>
-          <label class="inline-field">
-            <span>Attr</span>
-            <select data-preview-attr aria-label="Attribute choice for generic attribute nodes">
-              <option value="int">Int</option>
-              <option value="dex">Dex</option>
-              <option value="str">Str</option>
-            </select>
-          </label>
-          <label class="inline-field hidden" data-preview-variant-wrap>
-            <span>Variant</span>
-            <select data-preview-variant aria-label="Variant effect choice"></select>
-          </label>
-          <span class="hint-text">Click nodes to stage add/remove</span>
-        </div>
-        <div class="tree-hud-bottom">
-          <details class="tree-legend" data-tree-legend>
-            <summary class="legend-summary">
-              <span class="legend-dots" aria-hidden="true">
-                <i class="dot dot-set0"></i>
-                <i class="dot dot-ws1"></i>
-                <i class="dot dot-ws2"></i>
-                <i class="dot dot-ws3"></i>
-              </span>
-              <span>Legend</span>
-            </summary>
-            <div class="legend-items">
-              <span><i class="dot dot-set0"></i>Set 0</span>
-              <span><i class="dot dot-ws1"></i>WS 1</span>
-              <span><i class="dot dot-ws2"></i>WS 2</span>
-              <span><i class="dot dot-ws3"></i>WS 3</span>
-              <span><i class="dot dot-anointed"></i>Anointed</span>
-              <span><i class="dot dot-future"></i>Future Act</span>
-              <span><i class="dot dot-diff-add"></i>Next</span>
-              <span><i class="dot dot-diff-respec"></i>Respec</span>
-            </div>
-          </details>
-          <div class="tree-split-pill hidden" data-tree-split-pill></div>
-        </div>
-        <div class="preview-hud hidden" data-preview-hud role="status" aria-live="polite"></div>
-        <div class="node-tooltip hidden" data-node-tooltip role="tooltip"></div>
+        <search class="tree-search" aria-label="Filter passive skill tree">
+          <div class="search-input-wrap">
+            <input type="search" class="input input-sm" data-tree-search placeholder="Search passives or stats..." aria-label="Search skill tree nodes" />
+            <span class="search-count" data-search-count></span>
+          </div>
+          <div class="search-results hidden" data-search-results role="listbox"></div>
+        </search>
       </div>
+      <div class="tree-preview-controls hidden" data-preview-controls>
+        <span class="badge badge-accent">PREVIEW MODE</span>
+        <label class="inline-field">
+          <span>Set</span>
+          <select data-preview-ws aria-label="Target Weapon Set for added nodes">
+            <option value="0">Set 0 (Main / Gold)</option>
+            <option value="1">WS 1 (Crimson)</option>
+            <option value="2">WS 2 (Cyan)</option>
+            <option value="3">WS 3 (Violet)</option>
+          </select>
+        </label>
+        <label class="inline-field">
+          <span>Attr</span>
+          <select data-preview-attr aria-label="Attribute choice for generic attribute nodes">
+            <option value="int">Int</option>
+            <option value="dex">Dex</option>
+            <option value="str">Str</option>
+          </select>
+        </label>
+        <label class="inline-field hidden" data-preview-variant-wrap>
+          <span>Variant</span>
+          <select data-preview-variant aria-label="Variant effect choice"></select>
+        </label>
+        <span class="hint-text">Click nodes to stage add/remove</span>
+      </div>
+      <div class="tree-hud-bottom">
+        <details class="tree-legend" data-tree-legend>
+          <summary class="legend-summary">
+            <span class="legend-dots" aria-hidden="true">
+              <i class="dot dot-set0"></i>
+              <i class="dot dot-ws1"></i>
+              <i class="dot dot-ws2"></i>
+              <i class="dot dot-ws3"></i>
+            </span>
+            <span>Legend</span>
+          </summary>
+          <div class="legend-items">
+            <span><i class="dot dot-set0"></i>Set 0</span>
+            <span><i class="dot dot-ws1"></i>WS 1</span>
+            <span><i class="dot dot-ws2"></i>WS 2</span>
+            <span><i class="dot dot-ws3"></i>WS 3</span>
+            <span><i class="dot dot-anointed"></i>Anointed</span>
+            <span><i class="dot dot-future"></i>Future Act</span>
+            <span><i class="dot dot-diff-add"></i>Next</span>
+            <span><i class="dot dot-diff-respec"></i>Respec</span>
+          </div>
+        </details>
+        <div class="tree-split-pill hidden" data-tree-split-pill></div>
+      </div>
+      <div class="preview-hud hidden" data-preview-hud role="status" aria-live="polite"></div>
+      <div class="node-tooltip hidden" data-node-tooltip role="tooltip"></div>
     </div>
   `;
+}
+
+export function bindTreeViewMenu(container, views) {
+  const trigger = container.querySelector('#tree-view-trigger');
+  const popover = container.querySelector('#tree-view-menu');
+  const menu = popover.querySelector('[focusgroup]');
+  const items = Array.from(menu.querySelectorAll('button'));
+  const hide = bindPopoverFallbacks(popover, trigger);
+  let enterOnOpen = false;
+
+  if (!('focusGroup' in HTMLElement.prototype)) {
+    menu.setAttribute('role', 'menu');
+    items.forEach((item) => item.setAttribute('role', 'menuitem'));
+  }
+  bindRovingFocus(menu, () => items, { vertical: true });
+
+  trigger.addEventListener('click', (e) => { enterOnOpen = e.detail === 0; });
+  trigger.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    if (trigger.getAttribute('aria-expanded') === 'true') items[0].focus();
+    else trigger.click();
+  });
+  popover.addEventListener('toggle', (e) => {
+    const isOpen = e.newState === 'open';
+    trigger.setAttribute('aria-expanded', String(isOpen));
+    if (isOpen && enterOnOpen) items[0].focus();
+  });
+  popover.addEventListener('focusout', (e) => {
+    if (e.relatedTarget && e.relatedTarget !== trigger && !popover.contains(e.relatedTarget)) hide();
+  });
+  popover.addEventListener('click', (e) => {
+    const view = e.target.closest('[data-tree-view]')?.dataset.treeView;
+    if (!view) return;
+    trigger.focus({ focusVisible: e.detail === 0 });
+    hide();
+    views[view]();
+  });
 }
 
 export function buildNodeTooltipHtml(node, alloc, { nodeById, overview, previewMode, activeMilestone = null }) {

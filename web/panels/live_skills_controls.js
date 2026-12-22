@@ -94,23 +94,7 @@ export function renderActiveActSkillsHtml(groups, { isLiveEditable = false, load
   `;
 }
 
-export function bindLiveSkillsAndGearControls(
-  container,
-  {
-    isOffline,
-    isLiveEditable,
-    items,
-    jewelsByKey,
-    onUpdateLiveSkills,
-    onStartScanGear,
-    onEquipLive,
-    onOpenSlotDialog,
-    getEvalEquipPayload,
-    setBusyAction,
-    setError,
-    rerender,
-  }
-) {
+export function bindLiveSkillControls(container, { isOffline, onUpdateLiveSkills, setBusyAction, setError, rerender }) {
   const runLiveSkillAction = async (action) => {
     if (isOffline || !onUpdateLiveSkills) return;
     setBusyAction('live_skills');
@@ -159,58 +143,5 @@ export function bindLiveSkillsAndGearControls(
     if (!gemId) return;
     if (targetGroup > 0) runLiveSkillAction({ action: 'add_support', group_index: targetGroup, gem_id: gemId });
     else runLiveSkillAction({ action: 'add_group', gem_id: gemId });
-  });
-
-  container.querySelector('[data-action="scan-gear"]')?.addEventListener('click', () => onStartScanGear?.());
-
-  container.querySelector('[data-action="equip-eval-item"]')?.addEventListener('click', async () => {
-    const payload = getEvalEquipPayload?.();
-    if (isOffline || !onEquipLive || !payload?.raw_text) return;
-    setBusyAction('equip');
-    setError(null);
-    rerender();
-    try {
-      await onEquipLive(payload);
-    } catch (err) {
-      setError(err?.message || 'Failed to equip item to Live');
-    } finally {
-      setBusyAction(null);
-      rerender();
-    }
-  });
-
-  const findItemForSlot = (slotName) => {
-    const target = String(slotName || '').trim().toLowerCase();
-    return (
-      items.find((it) => {
-        if (it.slot && String(it.slot).trim().toLowerCase() === target) return true;
-        const nid = !it.slot ? jewelsByKey.get(String(it.key || '')) : null;
-        return nid != null && `jewel ${nid}` === target;
-      }) || null
-    );
-  };
-
-  container.querySelectorAll('[data-live-slot]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      if (!isLiveEditable || !onOpenSlotDialog) return;
-      e.preventDefault();
-      const slotName = btn.dataset.liveSlot;
-      onOpenSlotDialog({ slot: slotName, item: findItemForSlot(slotName) });
-    });
-  });
-
-  container.querySelectorAll('[data-live-unequip]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      if (!isLiveEditable || !onEquipLive) return;
-      const slotName = btn.dataset.liveUnequip;
-      if (!slotName) return;
-      setError(null);
-      try {
-        await onEquipLive({ slot: slotName, unequip: true });
-      } catch (err) {
-        setError(err?.message || 'Failed to unequip slot');
-        rerender();
-      }
-    });
   });
 }

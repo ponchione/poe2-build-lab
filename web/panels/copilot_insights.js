@@ -268,107 +268,30 @@ export function renderClipboardInsightCardHtml(insight, { idPrefix = 'ci' } = {}
   `;
 }
 
-export function createClipboardInsightsController({
-  isOffline = false,
-  onInspectClipboard = null,
-  onRender = null,
-} = {}) {
+export function createClipboardInsightsController({ onRender = null } = {}) {
   let insights = [];
-  let inspectDrawerOpen = false;
-  let inspectDraft = '';
-  let inspecting = false;
-  let inspectError = null;
-  let lastItemBanner = null;
 
   function renderSectionHtml({ activeSlug = null } = {}) {
     const visible = insights.filter((it) => !it?.slug || !activeSlug || it.slug === activeSlug);
-    const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
-    const openAttr = inspectDrawerOpen || Boolean(inspectError) || inspecting ? ' open' : '';
     const feedHtml = visible.length
       ? `<div class="insight-list">${visible.map((it) => renderClipboardInsightCardHtml(it)).join('')}</div>`
-      : `<div class="panel-muted">Copy any Waystone, Precursor Tablet, Skill/Support Gem, Uncut Gem, or Rune/Soul Core in PoE 2 (<code>Ctrl+C</code> / <code>Ctrl+Alt+C</code>) for live character-aware analysis — or paste below.</div>`;
+      : `<div class="panel-muted">Copy a waystone, tablet, gem, or rune in PoE 2 (<code>Ctrl+C</code>) while Companion is live, or paste it into Test an Item on the Gear tab.</div>`;
 
     return `
       <section class="card" aria-labelledby="clipboard-insights-heading" data-clipboard-insights-card>
         <div class="card-header-row">
           <h2 id="clipboard-insights-heading" class="card-title">Clipboard Intelligence (${visible.length})</h2>
-          <div class="inline-join">
-            ${visible.length > 0 ? `<button type="button" class="btn btn-xs" data-clear-insights>Clear Feed</button>` : ''}
-            <span class="muted small-code">Waystones · Gems · Runes</span>
-          </div>
+          ${visible.length > 0 ? `<button type="button" class="btn btn-xs" data-clear-insights>Clear Feed</button>` : ''}
         </div>
-        ${lastItemBanner ? `<div class="alert" role="status">${escapeHtml(lastItemBanner)}</div>` : ''}
         ${feedHtml}
-        <details class="insight-paste-drawer" data-clipboard-inspect-drawer${openAttr}>
-          <summary class="drawer-summary">
-            <span>Paste &amp; Inspect Clipboard (Ctrl+C / Ctrl+Alt+C)</span>
-          </summary>
-          <div class="drawer-body">
-            ${inspectError ? `<div class="alert alert-bad" role="alert">${escapeHtml(inspectError)}</div>` : ''}
-            <form class="item-eval-form" data-clipboard-inspect-form>
-              <label class="field">
-                <span>Raw PoE 2 Clipboard Text</span>
-                <textarea class="textarea mono" rows="5" name="raw_text" placeholder="Paste PoE 2 Ctrl+C / Ctrl+Alt+C text for a Waystone, Precursor Tablet, Skill/Support Gem, Uncut Gem, Rune/Soul Core, or equippable item..." ${isOffline ? 'disabled' : ''}>${escapeHtml(inspectDraft)}</textarea>
-              </label>
-              <div class="form-row-end">
-                <button type="submit" class="btn btn-sm btn-gold" ${disabledAttr} ${inspecting ? 'disabled' : ''}>
-                  ${inspecting ? 'Inspecting...' : 'Inspect Clipboard'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </details>
       </section>
     `;
   }
 
   function bindEvents(container) {
-    if (!container) return;
-    const drawer = container.querySelector('[data-clipboard-inspect-drawer]');
-    drawer?.addEventListener('toggle', () => {
-      inspectDrawerOpen = drawer.open;
-    });
     container.querySelector('[data-clear-insights]')?.addEventListener('click', () => {
       insights = [];
-      lastItemBanner = null;
       onRender?.();
-    });
-    const form = container.querySelector('[data-clipboard-inspect-form]');
-    form?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      if (isOffline || !onInspectClipboard || inspecting) return;
-      const fd = new FormData(form);
-      inspectDraft = String(fd.get('raw_text') || '');
-      if (!inspectDraft.trim()) {
-        inspectError = 'Paste PoE 2 clipboard text before inspecting.';
-        inspectDrawerOpen = true;
-        onRender?.();
-        return;
-      }
-      inspecting = true;
-      inspectError = null;
-      lastItemBanner = null;
-      inspectDrawerOpen = true;
-      onRender?.();
-      try {
-        const resp = await onInspectClipboard({ raw_text: inspectDraft });
-        if (resp?.result_kind === 'insight' && resp.insight) {
-          insights = mergeClipboardInsight(insights, resp.insight);
-          inspectDraft = '';
-          inspectDrawerOpen = false;
-        } else if (resp?.result_kind === 'item' && resp.item_eval) {
-          const itemName = resp.item_eval.report?.item_name || resp.item_eval.record?.item_name || 'Item';
-          const verdict = String(resp.item_eval.verdict || 'evaluated').toUpperCase();
-          lastItemBanner = `Gear evaluated (${verdict}): ${itemName} — logged in Loot Evaluation History below.`;
-          inspectDraft = '';
-          inspectDrawerOpen = false;
-        }
-      } catch (err) {
-        inspectError = err?.message || 'Clipboard inspection failed';
-      } finally {
-        inspecting = false;
-        onRender?.();
-      }
     });
   }
 

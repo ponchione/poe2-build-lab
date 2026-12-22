@@ -15,7 +15,7 @@ export function applySwitchRoleFallback(inputs) {
   }
 }
 
-export function bindRovingFocus(root, getItems, { setTabIndex = false, onSelect = null, skipWhenNative = true } = {}) {
+export function bindRovingFocus(root, getItems, { setTabIndex = false, onSelect = null, skipWhenNative = true, vertical = false } = {}) {
   if (!root || (skipWhenNative && typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype)) {
     return;
   }
@@ -24,7 +24,7 @@ export function bindRovingFocus(root, getItems, { setTabIndex = false, onSelect 
     const idx = items.indexOf(document.activeElement);
     if (idx < 0) return;
     const rtl = typeof getComputedStyle === 'function' && getComputedStyle(root).direction === 'rtl';
-    const next = resolveRovingIndex(idx, items.length, e.key, { rtl, wrap: true });
+    const next = resolveRovingIndex(idx, items.length, e.key, { rtl, vertical, wrap: true });
     if (next < 0) return;
     e.preventDefault();
     if (setTabIndex) items.forEach((el, i) => { el.tabIndex = i === next ? 0 : -1; });
@@ -306,7 +306,7 @@ export function createLiveActionsController({
           onCopilotDirty?.();
         } else {
           dataCache.invalidateOverviewCache(appState.activeSlug);
-          await loadOverviewOnly({ preserveCamera: true, updateSkillsPanel: false, force: true });
+          await loadOverviewOnly({ preserveCamera: true, updateBuildPanels: false, force: true });
         }
         return res;
       }

@@ -133,7 +133,8 @@ import { computeSceneBlit } from './tree-scene.js';
 import { isEditableTarget } from './app.js';
 import { formatCharacterOptionLabel, normalizeLayoutMode } from './panels/header.js';
 import { buildDeathRecapPrefill, getDeathEntryKey, mountCopilotPanel } from './panels/copilot.js';
-import { extractGearCardModLines, formatWeaponSetsLabel, mountSkillsGearPanel } from './panels/skills_gear.js';
+import { extractGearCardModLines, mountGearPanel } from './panels/gear.js';
+import { formatWeaponSetsLabel, mountSkillsPanel } from './panels/skills.js';
 import { renderSupportReportHtml } from './panels/skills_gear_reports.js';
 import {
   isRoadmapStepChecked,
@@ -655,7 +656,7 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
 });
 
 test('All UI ES6 modules import cleanly without DOM globals and contain zero external CDN links', async () => {
-  const [appMod, appChromeMod, hotReloadMod, compApiMod, compHudMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, renderPassesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapOptsMod, roadmapMod, skillsMod, copilotMod, explorerMod] = await Promise.all([
+  const [appMod, appChromeMod, hotReloadMod, compApiMod, compHudMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, renderPassesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapOptsMod, roadmapMod, skillsMod, gearMod, copilotMod, explorerMod] = await Promise.all([
     import('./app.js'),
     import('./app_chrome.js'),
     import('./hot_reload.js'),
@@ -673,7 +674,8 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
     import('./panels/stats.js'),
     import('./panels/skill_roadmap_options.js'),
     import('./panels/skill_roadmap.js'),
-    import('./panels/skills_gear.js'),
+    import('./panels/skills.js'),
+    import('./panels/gear.js'),
     import('./panels/copilot.js'),
     import('./panels/explorer.js'),
   ]);
@@ -696,7 +698,8 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   assert.equal(typeof statsMod.mountStatsPanel, 'function');
   assert.equal(typeof roadmapOptsMod.renderSkillRoadmapOptionsHtml, 'function');
   assert.equal(typeof roadmapMod.renderSkillRoadmapHtml, 'function');
-  assert.equal(typeof skillsMod.mountSkillsGearPanel, 'function');
+  assert.equal(typeof skillsMod.mountSkillsPanel, 'function');
+  assert.equal(typeof gearMod.mountGearPanel, 'function');
   assert.equal(typeof copilotMod.mountCopilotPanel, 'function');
   assert.equal(typeof explorerMod.mountExplorerPanel, 'function');
 
@@ -1461,7 +1464,7 @@ test('Layout focus normalization, readable zone/auto-logged death helpers, updat
       },
     ],
   });
-  assert.ok(panelBox.innerHTML.includes('class="table-wrap loot-table-wrap"'));
+  assert.ok(panelBox.innerHTML.includes('Dusk Wand') && panelBox.innerHTML.includes('+9.4% DPS') && panelBox.innerHTML.includes('+1.2% EHP'));
   assert.ok(panelBox.innerHTML.includes('data-death-tagger="death-auto-1"'));
   assert.ok(panelBox.innerHTML.includes('data-death-manual-drawer>'));
   assert.ok(!panelBox.innerHTML.includes('data-death-manual-drawer open>'));
@@ -1898,13 +1901,13 @@ test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, pers
   assert.equal(fallback.acts[0].steps[0].main, 'Poisonburst Arrow');
 
   const host = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
-  const panel = mountSkillsGearPanel(host, { isOffline: true });
+  const panel = mountSkillsPanel(host, { isOffline: true });
   panel.update({ ...testFixture.overview, skill_roadmap: roadmap });
   assert.ok(host.innerHTML.includes('Skill Gem Roadmap'));
 
   let rankCalls = 0;
   const liveHost = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
-  const livePanel = mountSkillsGearPanel(liveHost, {
+  const livePanel = mountGearPanel(liveHost, {
     onRunSensitivity: async () => {
       rankCalls += 1;
       return {
@@ -1925,7 +1928,7 @@ test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, pers
       };
     },
   });
-  const liveOverview = { ...testFixture.overview, skill_roadmap: roadmap };
+  const liveOverview = testFixture.overview;
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
   livePanel.update(liveOverview);
   await settle();
@@ -2376,7 +2379,6 @@ test('Tree progression clusters, scrubber derived allocation, tooltip step badge
   assert.equal(isTreeStepChecked(prog.steps[2], loaded), false);
 
   const groupedHtml = renderTreeProgressionHtml(prog, {
-    variant: 'panel',
     grouped: true,
     showBadges: true,
     showAllActs: true,
@@ -2391,7 +2393,6 @@ test('Tree progression clusters, scrubber derived allocation, tooltip step badge
   assert.ok(groupedHtml.includes('Reset to Act'));
 
   const act1OnlyHtml = renderTreeProgressionHtml(prog, {
-    variant: 'drawer',
     grouped: false,
     showAllActs: false,
     activeMilestone: 'act1',
@@ -2751,7 +2752,7 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
   } = await import('./live_state.js');
   const { renderItemEvalResultHtml } = await import('./panels/skills_gear_reports.js');
   const { renderGearPaperdollHtml } = await import('./panels/gear_paperdoll.js');
-  const { renderDeathCardHtml, renderLootHistoryTableHtml } = await import('./panels/copilot_death_card.js');
+  const { renderDeathCardHtml, renderLootHistoryHtml } = await import('./panels/copilot_death_card.js');
   const { isTreeStepChecked } = await import('./panels/tree_progression_view.js');
   const { createTreeProgressionController } = await import('./panels/tree_progression.js');
   const { isRoadmapStepChecked } = await import('./panels/skill_roadmap.js');
@@ -2837,10 +2838,12 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
   assert.ok(deathCardHtml.includes('data-toggle-death-edit="d-auto-1"'));
   assert.ok(deathCardHtml.includes('data-death-edit-form="d-auto-1"'));
 
-  const lootTableHtml = renderLootHistoryTableHtml(
+  const crudeBow = { verdict: 'downgrade', item_name: 'Crude Bow', slot: 'Weapon 1', raw_text: 'Item Class: Bows\nRarity: Normal\nCrude Bow' };
+  const lootHtml = renderLootHistoryHtml(
     [
+      { ...crudeBow, id: 'loot-0004', dps_delta_pct: -74.7, unparsed_lines: ['Mystery mod'] },
       {
-        id: 'loot-0001',
+        id: 'loot-0003',
         verdict: 'upgrade',
         item_name: 'Iron Ring',
         slot: 'Ring 1',
@@ -2849,11 +2852,17 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
         baseline_source: 'live',
         baseline_level: 9,
       },
+      { ...crudeBow, id: 'loot-0002', dps_delta_pct: -12.3 },
+      { ...crudeBow, id: 'loot-0001', slot: 'Weapon 1 Swap', dps_delta_pct: -5 },
     ],
-    { allLootCount: 1, msLabel: 'Act 1', canEquip: true }
+    { allLootCount: 3, msLabel: 'Act 1', canEquip: true }
   );
-  assert.ok(lootTableHtml.includes('vs Live Lv 9'));
-  assert.ok(lootTableHtml.includes('data-equip-loot-id="loot-0001"'));
+  const lootRows = lootHtml.split('<li').slice(1);
+  assert.equal(lootRows.length, 3, 'only the same item in the same slot merges');
+  assert.ok(lootRows[0].includes('×2') && lootRows[0].includes('-74.7% DPS') && !lootHtml.includes('-12.3%'), 'a repeat shows its latest result');
+  assert.ok(lootRows[0].includes('data-equip-loot-id="loot-0004"') && !lootRows[0].includes('btn-gold'), 'a downgrade does not invite equipping');
+  assert.ok(lootRows[0].includes('1 unparsed line'));
+  assert.ok(lootRows[1].includes('data-equip-loot-id="loot-0003"') && lootRows[1].includes('btn-gold') && lootRows[1].includes('vs Live Lv 9'));
 
   const liveCalls = [];
   const liveApi = createApiClient({
@@ -3099,7 +3108,7 @@ test('Smart Clipboard Intelligence: SSE reducer, all 5 insight card kinds, Item 
   cp.addClipboardInsight(waystoneInsight);
   assert.ok(cpBox.innerHTML.includes('Clipboard Intelligence (1)'));
   assert.ok(cpBox.innerHTML.includes('WAYSTONE DANGER (T15)'));
-  assert.ok(cpBox.innerHTML.includes('data-clipboard-inspect-form'));
+  assert.ok(!cpBox.innerHTML.includes('<textarea'), 'items are pasted in one place, on the Gear tab');
 
   const calls = [];
   const liveApi = createApiClient({
@@ -3192,13 +3201,13 @@ test('bootstrapApp initializes hotReload and panels without TDZ ReferenceError',
     'toast-mount': makeEl('toast-mount'),
     'panel-stats': makeEl('panel-stats'),
     'panel-skills': makeEl('panel-skills'),
+    'panel-gear': makeEl('panel-gear'),
     'panel-copilot': makeEl('panel-copilot'),
     'panel-explorer': makeEl('panel-explorer'),
     'panel-progression': makeEl('panel-progression'),
   };
   const workspaceGrid = makeEl('workspace-grid');
   const inspectorBody = makeEl('inspector-body');
-  const toggleDockBtn = makeEl('toggle-dock');
   const tablistEl = makeEl('tablist');
   const fetchUrls = [];
   const errors = [];
@@ -3220,7 +3229,6 @@ test('bootstrapApp initializes hotReload and panels without TDZ ReferenceError',
     querySelector: (sel) => ({
       '.workspace-grid': workspaceGrid,
       '.inspector-body': inspectorBody,
-      '[data-toggle-dock]': toggleDockBtn,
       '.inspector-tabs': tablistEl,
     }[sel] || null),
     querySelectorAll: () => [],

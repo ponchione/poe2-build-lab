@@ -132,58 +132,68 @@ export function renderDeathCardHtml(
   `;
 }
 
-export function renderLootHistoryTableHtml(
+const LOOT_VERDICT_GLYPHS = { upgrade: '▲', downgrade: '▼', sidegrade: '≈', warning: '!' };
+
+export function mergeLootRepeats(records) {
+  const rows = new Map();
+  records.forEach((ev, i) => {
+    const key = ev.raw_text ? `${ev.slot || ''}\n${ev.raw_text.trim()}` : i;
+    const row = rows.get(key);
+    if (row) row.times += 1;
+    else rows.set(key, { ev, times: 1 });
+  });
+  return Array.from(rows.values());
+}
+
+function renderLootRowHtml({ ev, times }, { canEquip, equippingLootId }) {
+  const badge = formatVerdictBadge(ev.verdict);
+  const name = ev.item_name || ev.base_type || 'Item';
+  const unparsedCount = (ev.unparsed_lines || []).length;
+  const notes = [
+    ...(unparsedCount > 0 ? [`${unparsedCount} unparsed ${unparsedCount === 1 ? 'line' : 'lines'}`] : []),
+    ...(ev.report?.warnings || []),
+  ];
+  const provPill = renderBaselineBadgeHtml({
+    baselineSource: ev.baseline_source || ev.report?.baseline_source,
+    baselineLevel: ev.baseline_level ?? ev.report?.baseline_level,
+  });
+  const deltaHtml = (pct, label) =>
+    `<span class="mono ${(pct || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${pct == null ? '—' : `${pct >= 0 ? '+' : ''}${Number(pct).toFixed(1)}%`} ${label}</span>`;
+  const facts = [
+    badge.text,
+    ev.slot,
+    ev.base_type !== name ? ev.base_type : '',
+    `Phys max ${formatSignedDelta(ev.phys_max_hit_delta_pct, null, '%')}`,
+    `EHP ${formatSignedDelta(ev.ehp_delta_pct, null, '%')}`,
+    MILESTONE_SHORT_LABELS[ev.milestone] || ev.milestone,
+  ].filter(Boolean);
+  const isEquipping = Boolean(ev.id && equippingLootId === ev.id);
+  return `
+    <li class="loot-row">
+      <details class="loot-entry">
+        <summary class="loot-line">
+          <span class="badge badge-${badge.tone}" title="${badge.text}"><span aria-hidden="true">${LOOT_VERDICT_GLYPHS[ev.verdict] || '·'}</span><span class="visually-hidden">${badge.text}</span></span>
+          ${renderItemThumbHtml({ title: ev.item_name, baseName: ev.base_type || ev.item_name, slotKind: slotToSilhouetteKind(ev.slot), size: 'xs' })}
+          <span class="loot-title"><span class="loot-name">${escapeHtml(name)}</span>${times > 1 ? `<span class="muted mono" title="Evaluated ${times} times; latest result shown">×${times}</span>` : ''}</span>
+          <span class="loot-deltas">${deltaHtml(ev.dps_delta_pct, 'DPS')}${Math.abs(ev.ehp_delta_pct || 0) >= 0.05 ? deltaHtml(ev.ehp_delta_pct, 'EHP') : ''}</span>
+          ${notes.map((note) => `<span class="loot-note tone-warn small-code">${escapeHtml(note)}</span>`).join('')}
+        </summary>
+        <div class="loot-detail muted">${facts.map(escapeHtml).join(' · ')} ${provPill}</div>
+      </details>
+      ${canEquip && ev.raw_text ? `<button type="button" class="btn btn-xs${ev.verdict === 'upgrade' ? ' btn-gold' : ''}" data-equip-loot-id="${escapeHtml(ev.id || '')}" aria-label="Equip ${escapeHtml(name)}" ${isEquipping ? 'disabled' : ''}>${isEquipping ? '...' : 'Equip'}</button>` : ''}
+    </li>
+  `;
+}
+
+export function renderLootHistoryHtml(
   lootEvals,
   { allLootCount = 0, msLabel = '', isOffline = false, canEquip = false, equippingLootId = null } = {}
 ) {
   if (!lootEvals.length) {
     return allLootCount > 0
       ? `<div class="panel-muted">No drops evaluated in ${escapeHtml(msLabel)} (${allLootCount} in other acts). Toggle "All acts" to view history.</div>`
-      : `<div class="panel-muted">No evaluated drops yet. Copy an item in PoE 2 while Companion is live, or paste one in Skills &amp; Gear.</div>`;
+      : `<div class="panel-muted">No evaluated drops yet. Copy an item in PoE 2 while Companion is live, or paste one into Test an Item on the Gear tab.</div>`;
   }
-  const showEquipCol = !isOffline && canEquip;
-  return `
-    <div class="table-wrap loot-table-wrap" tabindex="0" role="region" aria-labelledby="loot-history-heading">
-      <table class="data-table loot-table">
-        <thead>
-          <tr><th scope="col">Verdict</th><th scope="col">Item</th><th scope="col">Slot</th><th scope="col">DPS Δ</th><th scope="col">Phys Max Δ</th><th scope="col">EHP Δ</th>${showEquipCol ? '<th scope="col">Live</th>' : ''}</tr>
-        </thead>
-        <tbody>
-          ${lootEvals
-            .map((ev) => {
-              const badge = formatVerdictBadge(ev.verdict);
-              const unparsedCount = (ev.unparsed_lines || []).length;
-              const warnings = ev.report?.warnings || [];
-              const msPill = ev.milestone ? ` <span class="badge badge-info">${escapeHtml(MILESTONE_SHORT_LABELS[ev.milestone] || ev.milestone)}</span>` : '';
-              const provPill = renderBaselineBadgeHtml({
-                baselineSource: ev.baseline_source || ev.report?.baseline_source,
-                baselineLevel: ev.baseline_level ?? ev.report?.baseline_level,
-              });
-              const thumb = renderItemThumbHtml({ title: ev.item_name, baseName: ev.base_type || ev.item_name, slotKind: slotToSilhouetteKind(ev.slot), size: 'xs' });
-              const canEquipRow = showEquipCol && Boolean(ev.raw_text);
-              const isEquipping = Boolean(ev.id && equippingLootId === ev.id);
-              return `
-                <tr>
-                  <td><span class="badge badge-${badge.tone}">${badge.text}</span></td>
-                  <th scope="row">
-                    <div class="loot-item-cell">${thumb}<div>
-                      <strong>${escapeHtml(ev.item_name || ev.base_type || 'Item')}</strong>${msPill}${provPill ? ` ${provPill}` : ''}
-                      ${ev.base_type && ev.item_name !== ev.base_type ? `<div class="muted small-code">${escapeHtml(ev.base_type)}</div>` : ''}
-                      ${unparsedCount > 0 ? `<div class="tone-warn small-code">${unparsedCount} unparsed ${unparsedCount === 1 ? 'line' : 'lines'}</div>` : ''}
-                      ${warnings.map((w) => `<div class="tone-warn small-code">${escapeHtml(w)}</div>`).join('')}
-                    </div></div>
-                  </th>
-                  <td>${escapeHtml(ev.slot || '—')}</td>
-                  <td class="mono ${(ev.dps_delta_pct || 0) >= 0 ? 'tone-good' : 'tone-bad'}">${ev.dps_delta_pct != null ? `${ev.dps_delta_pct >= 0 ? '+' : ''}${Number(ev.dps_delta_pct).toFixed(1)}%` : '—'}</td>
-                  <td class="mono">${ev.phys_max_hit_delta_pct != null ? formatSignedDelta(ev.phys_max_hit_delta_pct, null, '%') : '—'}</td>
-                  <td class="mono">${ev.ehp_delta_pct != null ? formatSignedDelta(ev.ehp_delta_pct, null, '%') : '—'}</td>
-                  ${showEquipCol ? `<td>${canEquipRow ? `<button type="button" class="btn btn-xs btn-gold" data-equip-loot-id="${escapeHtml(ev.id || '')}" ${isEquipping ? 'disabled' : ''}>${isEquipping ? '...' : 'Equip'}</button>` : '—'}</td>` : ''}
-                </tr>
-              `;
-            })
-            .join('')}
-        </tbody>
-      </table>
-    </div>
-  `;
+  const rowOpts = { canEquip: canEquip && !isOffline, equippingLootId };
+  return `<ul class="loot-list">${mergeLootRepeats(lootEvals).map((row) => renderLootRowHtml(row, rowOpts)).join('')}</ul>`;
 }

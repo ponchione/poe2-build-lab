@@ -1,6 +1,5 @@
 import { escapeHtml, parseRawItemHeader } from '../core.js';
 import { onGameAssetsReady } from '../game_assets.js';
-import { supportsCssHas } from '../live_state.js';
 import {
   loadSavedGearViewMode,
   renderGearCardsHtml,
@@ -9,21 +8,9 @@ import {
 } from './gear_paperdoll.js';
 import { renderGearTargetsHtml } from './gear_targets.js';
 import { wirePaperdollTooltips } from './item_tooltip.js';
-import { bindLiveSkillsAndGearControls } from './live_skills_controls.js';
-import {
-  loadSavedRoadmapChecks,
-  renderSkillRoadmapHtml,
-  resolveSkillRoadmap,
-  saveRoadmapChecks,
-} from './skill_roadmap.js';
-import { wireSupportRankControls } from './skill_roadmap_options.js';
-import {
-  renderItemTesterDrawerHtml,
-  renderStatPriorityHtml,
-  renderSupportReportHtml,
-} from './skills_gear_reports.js';
+import { renderItemTesterDrawerHtml, renderStatPriorityHtml } from './skills_gear_reports.js';
 
-let skillsPanelInstanceSeq = 0;
+let gearPanelInstanceSeq = 0;
 
 const GEAR_HEADER_PREFIXES = [
   'Item Class:', 'Rarity:', 'Requires:', 'LevelReq:', 'Item Level:', 'Quality:', 'Implicits:', 'Sockets:',
@@ -33,12 +20,6 @@ const GEAR_HEADER_PREFIXES = [
   'Weapon Range:', 'Spirit:', 'Charm Slots:', 'Lasts ', 'Consumes ', 'Currently has ', 'Recovers ', 'Stack Size:',
 ];
 const GEAR_EXACT_HEADERS = new Set(['Corrupted', 'Mirrored', 'Split', 'Unidentified']);
-
-export function formatWeaponSetsLabel(sets) {
-  const list = Array.isArray(sets) && sets.length ? sets : [1];
-  const unique = Array.from(new Set(list.map(Number).filter(Number.isFinite))).sort((a, b) => a - b);
-  return `WS ${(unique.length ? unique : [1]).join('+')}`;
-}
 
 export function extractGearCardModLines(raw, parsed = parseRawItemHeader(raw), maxLines = 6) {
   return String(raw || '')
@@ -65,24 +46,18 @@ export function extractGearCardModLines(raw, parsed = parseRawItemHeader(raw), m
     .slice(0, maxLines);
 }
 
-export function mountSkillsGearPanel(container, {
+export function mountGearPanel(container, {
   isOffline = false,
-  onRankSupports,
   onRunSensitivity,
   onEvalItem,
   onEquipLive,
   onOpenSlotDialog,
   onStartScanGear,
-  onToggleLiveSkillStep,
-  onUpdateLiveSkills,
 } = {}) {
-  const instanceId = ++skillsPanelInstanceSeq;
-  const supportsHas = supportsCssHas();
+  const instanceId = ++gearPanelInstanceSeq;
 
-  let currentOverview = null, supportReport = null, supportTarget = null, sensitivityReport = null, itemEvalResult = null;
-  let loadingAction = null, loadingOptionalGemId = null, actionError = null, selectedGroupIndex = 1, selectedStatSet = null;
-  let selectedReplaceGemIndex = null, itemDraftText = '', itemDraftSlot = '', itemTesterOpen = false, optionalSkillsOpen = false;
-  let hideCheckedSteps = false, showAllRoadmapActs = false, roadmapOverrides = {};
+  let currentOverview = null, sensitivityReport = null, itemEvalResult = null, loadingAction = null, actionError = null;
+  let itemDraftText = '', itemDraftSlot = '', evaluatedText = '', itemTesterOpen = false;
   let gearViewMode = loadSavedGearViewMode(), gearWeaponSet = 1, priorityKey = '', priorityLoading = false;
 
   onGameAssetsReady(() => {
@@ -91,25 +66,8 @@ export function mountSkillsGearPanel(container, {
 
   function render() {
     if (!currentOverview) {
-      container.innerHTML = `<div class="panel-empty">Select a character to view skill gem roadmap, support ranking, and gear.</div>`;
+      container.innerHTML = `<div class="panel-empty">Select a character to view equipped gear and upgrades.</div>`;
       return;
-    }
-
-    const roadmap = resolveSkillRoadmap(currentOverview);
-    const groupCount = roadmap.group_options?.length || currentOverview.spec?.skills?.length || 0;
-    if (groupCount > 0 && (selectedGroupIndex < 1 || selectedGroupIndex > groupCount)) {
-      selectedGroupIndex = 1;
-      selectedStatSet = null;
-      selectedReplaceGemIndex = null;
-    }
-    const activeGroup = (roadmap.active_groups || []).find((g) => g.group_index === selectedGroupIndex);
-    if (activeGroup) {
-      const validStatSet = (activeGroup.stat_sets || []).some((s) => s.index === selectedStatSet);
-      if (selectedStatSet && !validStatSet) selectedStatSet = null;
-      const validReplace = (activeGroup.supports || []).some(
-        (s) => Number(s.gem_index) === Number(selectedReplaceGemIndex)
-      );
-      if (selectedReplaceGemIndex && !validReplace) selectedReplaceGemIndex = null;
     }
 
     const items = currentOverview.spec?.items || [];
@@ -159,25 +117,15 @@ export function mountSkillsGearPanel(container, {
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
     const drawerOpen = itemTesterOpen || loadingAction === 'item' || Boolean(itemEvalResult);
-    const activeMs = currentOverview.milestone || 'endgame';
 
     const openDetails = Array.from(container.querySelectorAll('details[data-keep-open][open]'), (d) => d.dataset.keepOpen);
     container.innerHTML = `
       <div class="panel-stack">
         ${actionError ? `<div class="alert alert-bad" role="alert">${escapeHtml(actionError)}</div>` : ''}
 
-        ${renderSkillRoadmapHtml(roadmap, {
-          instanceId, overrides: roadmapOverrides, hideDone: hideCheckedSteps,
-          showAllActs: showAllRoadmapActs, activeMilestone: activeMs, specSkills: currentOverview.spec?.skills,
-          selectedGroupIndex, selectedStatSet, selectedReplaceGemIndex, isOffline, loadingAction, supportsHas,
-          optionsOpen: optionalSkillsOpen, loadingOptionalGemId,
-        })}
-        ${renderSupportReportHtml(supportReport, currentOverview, {
-          instanceId, supportTarget, isOffline, loadingAction,
-        })}
         ${renderItemTesterDrawerHtml({
           drawerOpen, isOffline, disabledAttr, loadingAction,
-          itemDraftText, itemDraftSlot, itemEvalResult,
+          itemDraftText, itemDraftSlot, itemEvalResult, evaluatedText,
           jewelNodeIds: Object.keys(currentOverview.tree_state?.jewels || {}),
         })}
 
@@ -228,143 +176,55 @@ export function mountSkillsGearPanel(container, {
     const drawerEl = container.querySelector('[data-item-tester-drawer]');
     drawerEl?.addEventListener('toggle', () => { itemTesterOpen = drawerEl.open; });
 
-    const optDrawerEl = container.querySelector('[data-roadmap-options-drawer]');
-    optDrawerEl?.addEventListener('toggle', () => { optionalSkillsOpen = optDrawerEl.open; });
+    container.querySelector('[data-action="scan-gear"]')?.addEventListener('click', () => onStartScanGear?.());
 
-    const allActsToggle = container.querySelector('[data-roadmap-show-all]');
-    allActsToggle?.addEventListener('change', () => {
-      showAllRoadmapActs = Boolean(allActsToggle.checked);
-      render();
-      container.querySelector('[data-roadmap-show-all]')?.focus?.();
+    container.querySelector('[data-action="equip-eval-item"]')?.addEventListener('click', () => {
+      if (isOffline || !onEquipLive) return;
+      runPanelAction(
+        'equip',
+        () => onEquipLive({ raw_text: evaluatedText, slot: itemEvalResult?.report?.resolved_slot || itemDraftSlot || undefined, unequip: false }),
+        'Failed to equip item to Live'
+      );
     });
 
-    const hideToggle = container.querySelector('[data-roadmap-hide-done]');
-    hideToggle?.addEventListener('change', () => {
-      hideCheckedSteps = Boolean(hideToggle.checked);
-      render();
-      container.querySelector('[data-roadmap-hide-done]')?.focus?.();
-    });
-
-    container.querySelectorAll('[data-roadmap-check]').forEach((cb) => {
-      cb.addEventListener('change', async () => {
-        const stepId = cb.dataset.roadmapCheck;
-        if (!stepId) return;
-        const checked = Boolean(cb.checked);
-        if (!isOffline && onToggleLiveSkillStep) {
-          cb.disabled = true;
-          actionError = null;
-          try {
-            await onToggleLiveSkillStep(stepId, checked);
-          } catch (err) {
-            cb.checked = !checked;
-            actionError = err?.message || 'Failed to sync skill roadmap step to live.toml';
-            render();
-          } finally {
-            cb.disabled = false;
-          }
-          return;
-        }
-        roadmapOverrides[stepId] = checked;
-        const slug = currentOverview?.character?.slug;
-        if (slug) saveRoadmapChecks(slug, roadmapOverrides);
-        if (hideCheckedSteps && checked) {
-          render();
-          const nextCb = container.querySelector('[data-roadmap-check]') || container.querySelector('[data-roadmap-hide-done]');
-          nextCb?.focus?.();
-        } else if (!supportsHas) {
-          cb.closest('[data-roadmap-step-row]')?.classList.toggle('is-checked', checked);
-        }
+    container.querySelectorAll('[data-live-slot]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        if (!isLiveEditable || !onOpenSlotDialog) return;
+        e.preventDefault();
+        const slot = btn.dataset.liveSlot;
+        const target = slot.trim().toLowerCase();
+        const item = items.find((it) => {
+          if (it.slot) return String(it.slot).trim().toLowerCase() === target;
+          return `jewel ${jewelsByKey.get(String(it.key || ''))}` === target;
+        });
+        onOpenSlotDialog({ slot, item: item || null });
       });
     });
 
-    bindLiveSkillsAndGearControls(container, {
-      isOffline,
-      isLiveEditable,
-      items,
-      jewelsByKey,
-      onUpdateLiveSkills,
-      onStartScanGear,
-      onEquipLive,
-      onOpenSlotDialog,
-      getEvalEquipPayload: () =>
-        itemDraftText.trim()
-          ? {
-              raw_text: itemDraftText,
-              slot: itemEvalResult?.report?.resolved_slot || itemDraftSlot || undefined,
-              unequip: false,
-            }
-          : null,
-      setBusyAction: (next) => { loadingAction = next; },
-      setError: (err) => { actionError = err; },
-      rerender: render,
-    });
-
-    const groupSelect = container.querySelector('[data-support-group-select]');
-    groupSelect?.addEventListener('change', () => {
-      selectedGroupIndex = Number(groupSelect.value || 1);
-      selectedStatSet = null;
-      selectedReplaceGemIndex = null;
-      render();
-      container.querySelector('[data-support-group-select]')?.focus?.();
-    });
-
-    const statSetSelect = container.querySelector('[data-support-stat-set-select]');
-    statSetSelect?.addEventListener('change', () => {
-      const next = Number(statSetSelect.value || 0);
-      selectedStatSet = next > 0 ? next : null;
-    });
-
-    const slotSelect = container.querySelector('[data-support-slot-select]');
-    slotSelect?.addEventListener('change', () => {
-      const next = Number(slotSelect.value || 0);
-      selectedReplaceGemIndex = next > 0 ? next : null;
-    });
-
-    const runPanelAction = async (actionName, fn, fallbackMsg, optGemId = null) => {
-      loadingAction = actionName;
-      loadingOptionalGemId = optGemId;
-      actionError = null;
-      render();
-      try {
-        await fn();
-      } catch (err) {
-        actionError = err.message || fallbackMsg;
-      } finally {
-        loadingAction = null;
-        loadingOptionalGemId = null;
-        render();
-      }
-    };
-
-    const runSupportRankRequest = (req, targetMeta) => {
-      if (isOffline || !onRankSupports) return;
-      return runPanelAction(
-        'supports',
-        async () => { supportTarget = targetMeta; supportReport = await onRankSupports(req); },
-        'Support ranking failed',
-        targetMeta?.optional ? targetMeta.gem_id : null
-      );
-    };
-
-    wireSupportRankControls(container, {
-      getSelectedGroupIndex: () => selectedGroupIndex,
-      getSelectedStatSet: () => selectedStatSet,
-      setSelectedStatSet: (v) => { selectedStatSet = v; },
-      getSelectedReplaceGemIndex: () => selectedReplaceGemIndex,
-      getSupportTarget: () => supportTarget,
-      onKeepOptionsOpen: () => { optionalSkillsOpen = true; },
-      runSupportRankRequest,
+    container.querySelectorAll('[data-live-unequip]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!isLiveEditable || !onEquipLive || !btn.dataset.liveUnequip) return;
+        actionError = null;
+        try {
+          await onEquipLive({ slot: btn.dataset.liveUnequip, unequip: true });
+        } catch (err) {
+          actionError = err?.message || 'Failed to unequip slot';
+          render();
+        }
+      });
     });
 
     container.querySelector('[data-action="run-sensitivity"]')?.addEventListener('click', () => refreshStatPriority(true));
 
     const itemForm = container.querySelector('[data-item-eval-form]');
-    itemForm?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      if (isOffline || !onEvalItem) return;
+    itemForm?.addEventListener('input', () => {
       const fd = new FormData(itemForm);
       itemDraftText = String(fd.get('raw_text') || '');
       itemDraftSlot = String(fd.get('slot') || '');
+    });
+    itemForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (isOffline || !onEvalItem) return;
       itemTesterOpen = true;
       if (!itemDraftText.trim()) {
         actionError = 'Paste PoE 2 item text before running evaluation.';
@@ -373,10 +233,28 @@ export function mountSkillsGearPanel(container, {
       }
       await runPanelAction(
         'item',
-        async () => { itemEvalResult = await onEvalItem({ raw_text: itemDraftText, slot: itemDraftSlot || undefined }); },
+        async () => {
+          const rawText = itemDraftText;
+          itemEvalResult = await onEvalItem({ raw_text: rawText, slot: itemDraftSlot || undefined });
+          evaluatedText = rawText;
+        },
         'Item evaluation failed'
       );
     });
+  }
+
+  async function runPanelAction(actionName, fn, fallbackMsg) {
+    loadingAction = actionName;
+    actionError = null;
+    render();
+    try {
+      await fn();
+    } catch (err) {
+      actionError = err?.message || fallbackMsg;
+    } finally {
+      loadingAction = null;
+      render();
+    }
   }
 
   async function refreshStatPriority(force) {
@@ -398,29 +276,14 @@ export function mountSkillsGearPanel(container, {
 
   return {
     update(overview) {
-      const prevSlug = currentOverview?.character?.slug || null;
-      const prevKey = currentOverview
-        ? `${prevSlug || ''}|${currentOverview.milestone || ''}`
-        : '';
-      const nextSlug = overview?.character?.slug || null;
-      const nextKey = overview
-        ? `${nextSlug || ''}|${overview.milestone || ''}`
-        : '';
-      currentOverview = overview;
-      if (prevKey !== nextKey) {
-        supportReport = null;
-        supportTarget = null;
-        loadingOptionalGemId = null;
+      const slugChanged = currentOverview?.character?.slug !== overview?.character?.slug;
+      if (slugChanged || currentOverview?.milestone !== overview?.milestone) {
         sensitivityReport = null;
         itemEvalResult = null;
         actionError = null;
       }
-      if (prevSlug !== nextSlug) {
-        itemTesterOpen = false;
-        optionalSkillsOpen = false;
-        selectedGroupIndex = 1;
-        roadmapOverrides = nextSlug ? loadSavedRoadmapChecks(nextSlug) : {};
-      }
+      if (slugChanged) itemTesterOpen = false;
+      currentOverview = overview;
       render();
       refreshStatPriority(false);
     },

@@ -227,7 +227,7 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot, on
         <div class="form-error hidden" data-live-slot-err role="alert"></div>
         <div class="modal-footer live-slot-footer">
           <div class="inline-join">
-            <button type="button" class="btn btn-sm" data-live-slot-test>Test in Item Tester</button>
+            <button type="button" class="btn btn-sm" data-live-slot-test>Test Item</button>
             <button type="button" class="btn btn-sm btn-danger hidden" data-live-slot-unequip>Unequip</button>
           </div>
           <div class="inline-join">

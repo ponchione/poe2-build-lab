@@ -630,7 +630,7 @@ function assertPageHealthy(label, hydration, inspection, collectors) {
       if (canvasStats[field] < min) failures.push(`${msg}: ${field}=${canvasStats[field]} (< ${min})`);
     }
   }
-  if (!skillsCheck.ok) failures.push(`skills & gear panel check failed: ${JSON.stringify(skillsCheck)}`);
+  if (!skillsCheck.ok) failures.push(`skills panel check failed: ${JSON.stringify(skillsCheck)}`);
   if (failures.length > 0) throw new Error(`${label} smoke failed:\n  - ${failures.join('\n  - ')}`);
 }
 

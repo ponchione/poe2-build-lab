@@ -11,7 +11,6 @@ import {
   saveTreeChecks,
 } from './tree_progression_view.js';
 
-const DRAWER_PREF_KEY = 'poe2lab.treeStepsDrawerOpen';
 const BADGES_PREF_KEY = 'poe2lab.treeStepBadges';
 
 function readBoolPref(key, fallback) {
@@ -24,12 +23,10 @@ function writeBoolPref(key, value) {
 }
 
 export function createTreeProgressionController({
-  drawerMount = null,
-  panelMount = null,
+  panelMount,
   isOffline = false,
   onFocusNode = null,
   onOverlayChange = null,
-  onDrawerToggle = null,
   onToggleLiveNode = null,
 } = {}) {
   const supportsHas = supportsCssHas();
@@ -40,7 +37,6 @@ export function createTreeProgressionController({
     progression: null,
     stepByNodeId: new Map(),
     slug: null,
-    drawerOpen: !isOffline && readBoolPref(DRAWER_PREF_KEY, false),
     grouped: true,
     showBadges: readBoolPref(BADGES_PREF_KEY, true),
     showAllActs: true,
@@ -73,31 +69,20 @@ export function createTreeProgressionController({
     onOverlayChange?.(getCanvasOverlay());
   }
 
-  function syncSliderCssVars(root) {
-    const slider = root?.querySelector?.('[data-tp-scrubber]');
+  function syncSliderCssVars() {
+    const slider = panelMount.querySelector('[data-tp-scrubber]');
     if (!slider) return;
     slider.style.setProperty('--attr-min', slider.min || '0');
     slider.style.setProperty('--attr-max', slider.max || '100');
     slider.style.setProperty('--control-value', slider.value || '0');
   }
 
-  function renderHost(host, variant, instanceId) {
-    if (!host) return;
-    if (variant === 'drawer' && !state.drawerOpen) {
-      host.classList.add('hidden');
-      host.innerHTML = '';
-      return;
-    }
-    if (variant === 'drawer') host.classList.remove('hidden');
+  function renderPanel() {
     if (!state.overview) {
-      host.innerHTML = `<div class="panel-muted">Load a character to view passive tree progression.</div>`;
+      panelMount.innerHTML = `<div class="panel-muted">Load a character to view passive tree progression.</div>`;
       return;
     }
-    const scrollEl = host.querySelector('.tp-scroll');
-    const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
-    host.innerHTML = renderTreeProgressionHtml(state.progression, {
-      instanceId,
-      variant,
+    panelMount.innerHTML = renderTreeProgressionHtml(state.progression, {
       grouped: state.grouped,
       showBadges: state.showBadges,
       showAllActs: state.showAllActs,
@@ -109,25 +94,20 @@ export function createTreeProgressionController({
       openClusters: state.openClusters,
       supportsHas,
     });
-    syncSliderCssVars(host);
-    const nextScrollEl = host.querySelector('.tp-scroll');
-    if (nextScrollEl && prevScrollTop > 0) nextScrollEl.scrollTop = prevScrollTop;
+    syncSliderCssVars();
   }
 
   let scrubRafId = null;
-  let pendingScrubHost = null;
 
-  function renderAll({ renderPanel = true } = {}) {
-    renderHost(drawerMount, 'drawer', 1);
-    if (renderPanel && !panelMount?.hidden) renderHost(panelMount, 'panel', 2);
+  function renderVisiblePanel() {
+    if (!panelMount.hidden) renderPanel();
   }
 
-  function patchSelectedRowClass(host, nid) {
-    if (!host?.querySelectorAll) return false;
-    const prev = host.querySelectorAll('.tp-step-row.is-selected');
+  function patchSelectedRowClass(nid) {
+    const prev = panelMount.querySelectorAll('.tp-step-row.is-selected');
     prev.forEach((el) => el.classList.remove('is-selected'));
     if (nid == null) return true;
-    const targets = host.querySelectorAll(`[data-tp-focus-node="${nid}"]`);
+    const targets = panelMount.querySelectorAll(`[data-tp-focus-node="${nid}"]`);
     if (targets.length === 0) return false;
     targets.forEach((btn) => btn.closest?.('.tp-step-row')?.classList?.add('is-selected'));
     return true;
@@ -146,27 +126,18 @@ export function createTreeProgressionController({
       onFocusNode?.(step.node_id);
     }
     emitOverlay();
-    renderAll();
+    renderVisiblePanel();
   }
 
   function clearScrub() {
     if (state.scrubStepIndex == null) return;
     state.scrubStepIndex = null;
     emitOverlay();
-    renderAll();
+    renderVisiblePanel();
   }
 
-  function toggleDrawer(next = !state.drawerOpen) {
-    state.drawerOpen = Boolean(next);
-    if (!isOffline) writeBoolPref(DRAWER_PREF_KEY, state.drawerOpen);
-    onDrawerToggle?.(state.drawerOpen);
-    renderHost(drawerMount, 'drawer', 1);
-  }
-
-  function bindHostEvents(host) {
-    if (!host) return;
-
-    host.addEventListener('change', async (e) => {
+  function bindPanelEvents() {
+    panelMount.addEventListener('change', async (e) => {
       const checkEl = e.target.closest?.('[data-tp-check]');
       if (checkEl) {
         const key = String(checkEl.dataset.tpCheck);
@@ -193,33 +164,33 @@ export function createTreeProgressionController({
         state.overrides = { ...state.overrides, [key]: Boolean(checkEl.checked) };
         if (state.slug) saveTreeChecks(state.slug, state.overrides);
         emitOverlay();
-        renderAll();
+        renderVisiblePanel();
         return;
       }
       if (e.target.matches?.('[data-tp-grouped]')) {
         state.grouped = Boolean(e.target.checked);
-        renderAll();
+        renderVisiblePanel();
         return;
       }
       if (e.target.matches?.('[data-tp-badges]')) {
         state.showBadges = Boolean(e.target.checked);
         if (!isOffline) writeBoolPref(BADGES_PREF_KEY, state.showBadges);
         emitOverlay();
-        renderAll();
+        renderVisiblePanel();
         return;
       }
       if (e.target.matches?.('[data-tp-all-acts]')) {
         state.showAllActs = Boolean(e.target.checked);
-        renderAll();
+        renderVisiblePanel();
         return;
       }
       if (e.target.matches?.('[data-tp-hide-done]')) {
         state.hideDone = Boolean(e.target.checked);
-        renderAll();
+        renderVisiblePanel();
       }
     });
 
-    host.addEventListener('input', (e) => {
+    panelMount.addEventListener('input', (e) => {
       const slider = e.target.closest?.('[data-tp-scrubber]');
       if (!slider) return;
       const total = state.progression?.steps?.length || 0;
@@ -227,22 +198,14 @@ export function createTreeProgressionController({
       state.scrubStepIndex = val;
       const step = val > 0 ? state.progression.steps[val - 1] : null;
       state.selectedNodeId = step ? Number(step.node_id) : null;
-      syncSliderCssVars(host);
+      syncSliderCssVars();
       const { label, aria } = formatScrubStepStatus(step, val, total);
-      const readout = host.querySelector('[data-tp-scrubber-readout]');
+      const readout = panelMount.querySelector('[data-tp-scrubber-readout]');
       if (readout) readout.textContent = label;
       slider.setAttribute('aria-valuetext', aria);
-      pendingScrubHost = host;
       const flushScrub = () => {
         scrubRafId = null;
-        const src = pendingScrubHost;
-        pendingScrubHost = null;
         emitOverlay();
-        if (src === drawerMount) {
-          if (!panelMount?.hidden) renderHost(panelMount, 'panel', 2);
-        } else {
-          renderHost(drawerMount, 'drawer', 1);
-        }
       };
       if (typeof requestAnimationFrame === 'function') {
         if (scrubRafId === null) scrubRafId = requestAnimationFrame(flushScrub);
@@ -251,11 +214,7 @@ export function createTreeProgressionController({
       }
     });
 
-    host.addEventListener('click', (e) => {
-      if (e.target.closest?.('[data-tp-close-drawer]')) {
-        toggleDrawer(false);
-        return;
-      }
+    panelMount.addEventListener('click', (e) => {
       if (e.target.closest?.('[data-tp-clear-scrub]')) {
         clearScrub();
         return;
@@ -275,11 +234,11 @@ export function createTreeProgressionController({
         }
         onFocusNode?.(nid);
         emitOverlay();
-        renderAll();
+        renderVisiblePanel();
       }
     });
 
-    host.addEventListener(
+    panelMount.addEventListener(
       'toggle',
       (e) => {
         const det = e.target;
@@ -293,11 +252,10 @@ export function createTreeProgressionController({
     );
   }
 
-  bindHostEvents(drawerMount);
-  bindHostEvents(panelMount);
+  bindPanelEvents();
 
   return {
-    update(overview, geometry, { renderPanel = true, emit = true } = {}) {
+    update(overview, geometry, { emit = true } = {}) {
       const nextSlug = overview?.character?.slug || null;
       if (nextSlug !== state.slug) {
         state.slug = nextSlug;
@@ -315,14 +273,9 @@ export function createTreeProgressionController({
         if (state.scrubStepIndex > maxSteps) state.scrubStepIndex = null;
       }
       if (emit) emitOverlay();
-      onDrawerToggle?.(state.drawerOpen);
-      renderAll({ renderPanel });
+      renderVisiblePanel();
     },
-    renderPanel() {
-      renderHost(panelMount, 'panel', 2);
-    },
-    toggleDrawer,
-    isDrawerOpen: () => state.drawerOpen,
+    renderPanel,
     selectNode(nodeId) {
       const nid = nodeId != null ? Number(nodeId) : null;
       if (nid === state.selectedNodeId) return;
@@ -336,12 +289,7 @@ export function createTreeProgressionController({
           openedNewCluster = true;
         }
       }
-      if (openedNewCluster) {
-        renderAll();
-      } else {
-        if (state.drawerOpen && !patchSelectedRowClass(drawerMount, nid)) renderHost(drawerMount, 'drawer', 1);
-        if (!panelMount?.hidden && !patchSelectedRowClass(panelMount, nid)) renderHost(panelMount, 'panel', 2);
-      }
+      if (openedNewCluster || !patchSelectedRowClass(nid)) renderVisiblePanel();
     },
     clearScrub,
     stepBy,
