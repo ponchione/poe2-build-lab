@@ -180,22 +180,11 @@ pub fn apply_live_equip_mutation(
     spec: &mut BuildSpec,
     raw_item: &str,
     slot: &str,
-    valid_info: &ValidSlotsResult,
 ) -> Result<Option<String>> {
     let kept = slot_item_raw(spec, slot)
         .filter(|old| display_name_from_header(old) == display_name_from_header(raw_item))
         .and_then(|_| slot_uptime_claim(spec, slot));
     let replaced = remove_slot_item_inner(spec, slot);
-    let blocks_offhand = valid_info.is_two_handed
-        && !valid_info.item_type.eq_ignore_ascii_case("Bow")
-        && !valid_info.flag_state.giants_blood
-        && !valid_info.flag_state.lord_of_the_wilds;
-    if blocks_offhand && slot.eq_ignore_ascii_case("Weapon 1") {
-        let _ = remove_slot_item_inner(spec, "Weapon 2");
-    }
-    if blocks_offhand && slot.eq_ignore_ascii_case("Weapon 1 Swap") {
-        let _ = remove_slot_item_inner(spec, "Weapon 2 Swap");
-    }
 
     let key = make_unique_item_key(spec, slot);
     if let Some(node_id) = parse_jewel_slot_node_id(slot) {

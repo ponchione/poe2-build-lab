@@ -111,7 +111,8 @@ export function formatLiveUpdatedToast(payload) {
   if (kind === 'equip') {
     const item = payload.item_name || 'Item';
     const slot = payload.slot || 'slot';
-    return `Equipped ${item} → ${slot}`;
+    const replaced = payload.replaced_item ? `, replaced ${payload.replaced_item}` : '';
+    return `Equipped ${item} → ${slot}${replaced}`;
   }
   if (kind === 'unequip') {
     return `Unequipped ${payload.replaced_item || payload.slot || 'slot'}`;
@@ -201,12 +202,7 @@ export function createLiveActionsController({
         ...payload,
       });
       await commitLiveOverview(res?.overview);
-      showToast(
-        payload.unequip
-          ? `Unequipped ${res?.replaced_item || res?.slot || payload.slot}`
-          : `Equipped ${res?.item_name || 'item'} → ${res?.slot || 'Live'}`,
-        'good'
-      );
+      showToast(formatLiveUpdatedToast({ ...res, kind: payload.unequip ? 'unequip' : 'equip' }), 'good');
       return res;
     },
     async setLiveUptime({ slot, uptime }) {

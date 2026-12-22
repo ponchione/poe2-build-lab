@@ -47,6 +47,34 @@ pub(crate) fn validate_live_xml_with_pob(
     Ok(())
 }
 
+/// Takes off the off-hand when PoB2 no longer allows it beside the main hand just changed in
+/// `slot` (a quiver without a bow, a shield with one), and returns its name.
+fn take_off_blocked_offhand(
+    state: &AppState,
+    spec: &mut BuildSpec,
+    ms_ctx: &MilestoneContext,
+    slot: &str,
+) -> Result<Option<String>, ApiError> {
+    let Some((_, set)) = slot
+        .split_at_checked("Weapon 1".len())
+        .filter(|(hand, _)| hand.eq_ignore_ascii_case("Weapon 1"))
+    else {
+        return Ok(None);
+    };
+    let offhand = format!("Weapon 2{set}");
+    let xml = buildspec_to_xml(spec, ms_ctx).context("failed to render XML for off-hand check")?;
+    let loaded = lock_ready_supervisor(state)?.ensure_loaded_xml(&xml);
+    let blocked = matches!(
+        &loaded,
+        Err(WorkerError::AppliedStateMismatch { report, .. })
+            if report.unequipped_items.iter().any(|u| u.slot.eq_ignore_ascii_case(&offhand))
+    );
+    if !blocked {
+        return Ok(None);
+    }
+    apply_live_unequip_mutation(spec, &offhand).map_err(|e| ApiError::BadRequest(format!("{e:#}")))
+}
+
 /// Writes `live.toml`; callers hold [`AppState::lock_live_writes`] from read to write.
 pub(crate) fn persist_live_spec(
     state: &AppState,
@@ -173,13 +201,12 @@ pub(crate) fn equip_live_item_sync(
         BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     ms_ctx.strip_milestone_env_config(&mut live_spec.config);
 
-    let (resolved_slot, item_name, replaced_item) = if body.unequip {
+    let (resolved_slot, item_name, replaced) = if body.unequip {
         let slot = non_empty_trimmed(body.slot.as_deref())
             .ok_or_else(|| ApiError::BadRequest("slot is required when unequip=true".to_string()))?
             .to_string();
         let removed = apply_live_unequip_mutation(&mut live_spec, &slot)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        validate_live_xml_with_pob(state, &live_spec, &ms_ctx, "live unequip")?;
         (slot, None, removed)
     } else {
         let raw_in = non_empty_trimmed(body.raw_text.as_deref()).ok_or_else(|| {
@@ -198,11 +225,19 @@ pub(crate) fn equip_live_item_sync(
         };
         let slot = resolve_equip_slot(&live_spec, &valid_info, body.slot.as_deref(), &normalized)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        let replaced = apply_live_equip_mutation(&mut live_spec, &normalized, &slot, &valid_info)
+        let replaced = apply_live_equip_mutation(&mut live_spec, &normalized, &slot)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        validate_live_xml_with_pob(state, &live_spec, &ms_ctx, "live item equip")?;
         (slot, Some(valid_info.item_name), replaced)
     };
+    let offhand = take_off_blocked_offhand(state, &mut live_spec, &ms_ctx, &resolved_slot)?;
+    let label = if body.unequip {
+        "live unequip"
+    } else {
+        "live item equip"
+    };
+    validate_live_xml_with_pob(state, &live_spec, &ms_ctx, label)?;
+    let taken_off: Vec<String> = replaced.into_iter().chain(offhand).collect();
+    let replaced_item = (!taken_off.is_empty()).then(|| taken_off.join(" + "));
 
     let overview = finish_live_edit(
         state,

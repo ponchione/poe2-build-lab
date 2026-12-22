@@ -3947,6 +3947,49 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         Some(1)
     );
 
+    let edit_slot = |slot: &str, item: Option<&str>| {
+        let resp = http_request(
+            addr,
+            "POST",
+            "/api/characters/live-e2e/live/equip",
+            Some(&json!({
+                "slot": slot,
+                "raw_text": item.map(|i| format!("Rarity: Normal\n{i}\n--------\nItem Level: 10\n")),
+                "unequip": item.is_none(),
+                "milestone": "act1",
+            })),
+        );
+        assert_eq!(resp.status, 200, "{slot} {item:?} body={}", resp.text());
+        let spec = BuildSpec::from_file(&char_dir.join("live.toml")).expect("load live.toml");
+        let worn: Vec<String> = spec
+            .items
+            .iter()
+            .filter_map(|it| it.slot.clone().filter(|s| s.starts_with("Weapon")))
+            .collect();
+        (worn, resp.json()["replaced_item"].clone())
+    };
+    edit_slot("Weapon 1", Some("Crude Bow"));
+    edit_slot("Weapon 2", Some("Broadhead Quiver"));
+    let (worn, removed) = edit_slot("Weapon 1", None);
+    assert!(
+        worn.is_empty(),
+        "a quiver cannot stay without its bow: {worn:?}"
+    );
+    assert_eq!(removed, "Crude Bow + Broadhead Quiver");
+    edit_slot("Weapon 1", Some("Wooden Club"));
+    edit_slot("Weapon 2", Some("Splintered Tower Shield"));
+    let (worn, removed) = edit_slot("Weapon 1", None);
+    assert_eq!(
+        worn,
+        ["Weapon 2"],
+        "a shield stays when the main hand is emptied"
+    );
+    assert_eq!(removed, "Wooden Club");
+    let (worn, removed) = edit_slot("Weapon 1", Some("Crude Bow"));
+    assert_eq!(worn, ["Weapon 1"], "a shield cannot stay beside a bow");
+    assert_eq!(removed, "Splintered Tower Shield");
+    edit_slot("Weapon 1", None);
+
     let planned_ov =
         compute_overview_sync(&srv.state, "live-e2e", Some("act1")).expect("planned overview");
     let first_step = planned_ov
