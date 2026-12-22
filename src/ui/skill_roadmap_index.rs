@@ -40,7 +40,6 @@ struct LeanGemLevel1 {
 #[serde(default)]
 struct LeanGemMetaJson {
     is_support: bool,
-    is_lineage: bool,
     color: u64,
     tier: Option<f64>,
     level_1: Option<LeanGemLevel1>,
@@ -94,8 +93,7 @@ impl GemMetaDbIndex {
                 _ => "neutral",
             }
             .to_string();
-            let raw_tier = parsed.tier;
-            let tier = raw_tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
+            let tier = parsed.tier.map(|t| t.round().max(0.0) as u32).unwrap_or(0);
             let (primary_ge_id, stat_sets) = if is_support {
                 (None, Vec::new())
             } else {
@@ -153,10 +151,8 @@ impl GemMetaDbIndex {
                 canonical_id: db_id,
                 name,
                 is_support,
-                is_lineage: parsed.is_lineage,
                 attr,
                 tier,
-                raw_tier,
                 spirit_cost,
                 is_spirit,
                 gem_family,

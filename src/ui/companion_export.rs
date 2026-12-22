@@ -21,6 +21,7 @@ use crate::export::{
     ExportOptions, FilterExportOptions, FilterExportReport, LiveBuildNotes,
     run_export_with_resources, run_filter_export_with_db,
 };
+use crate::pob::PobSupervisor;
 
 use super::api::api_milestone::make_export_resources;
 use super::api::{
@@ -192,6 +193,7 @@ pub fn trigger_companion_live_build_hot_reload(
         &res,
         current_level,
         current_milestone,
+        lock_ready_supervisor(state).ok().as_deref_mut(),
     );
     let opts = ExportOptions {
         out_dir: Some(char_dir.join("export")),
@@ -274,6 +276,7 @@ fn build_live_notes_for_character(
     res: &LoadedGameResources,
     current_level: u8,
     current_milestone: &str,
+    sup: Option<&mut PobSupervisor>,
 ) -> Option<LiveBuildNotes> {
     let spec = BuildSpec::from_file(spec_path).ok()?;
     let live_alloc: BTreeSet<u32> = BuildSpec::from_file(&char_dir.join("live.toml"))
@@ -310,9 +313,15 @@ fn build_live_notes_for_character(
         .collect();
 
     let mut unlocked_gems = Vec::new();
-    if let Ok(roadmap) =
-        build_skill_roadmap_sync(char_dir, &spec, current_milestone, current_level, res, None)
-    {
+    if let Ok(roadmap) = build_skill_roadmap_sync(
+        char_dir,
+        &spec,
+        current_milestone,
+        current_level,
+        res,
+        None,
+        sup,
+    ) {
         for act in roadmap.acts.iter().filter(|a| a.is_current) {
             for step in &act.steps {
                 if !step.live_done

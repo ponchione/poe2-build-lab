@@ -6,6 +6,7 @@ use anyhow::Result;
 use crate::buildspec::{BuildSpec, GemSpec};
 use crate::export::resolve_milestones_to_stage;
 use crate::guardrails::{MilestoneProfile, MilestonesFile, canonical_milestone_rank};
+use crate::pob::PobSupervisor;
 
 use super::api::LoadedGameResources;
 use super::skill_roadmap_acts::build_roadmap_acts;
@@ -16,7 +17,7 @@ use super::skill_roadmap_meta::{
 use super::skill_roadmap_options::build_optional_acts;
 use super::skill_roadmap_stage::{
     StageCtx, build_active_groups, build_current_group_lookup, build_group_options,
-    resolve_milestone_raw_skills,
+    resolve_milestone_skills,
 };
 
 pub use super::skill_roadmap_meta::{
@@ -27,6 +28,8 @@ pub use super::skill_roadmap_options::BuildOptionContext;
 pub use super::skill_roadmap_stage::{SkillRoadmapActiveGroup, SkillRoadmapActiveSupport};
 
 /// Build the milestone-by-milestone Skill Gem Roadmap for the workbench UI.
+///
+/// Without `sup`, or when PoB2 rejects a stage, its Spirit gems are listed without a budget check.
 pub fn build_skill_roadmap_sync(
     char_dir: &Path,
     loaded_spec: &BuildSpec,
@@ -34,6 +37,7 @@ pub fn build_skill_roadmap_sync(
     current_level: u8,
     res: &LoadedGameResources,
     option_ctx: Option<&BuildOptionContext>,
+    mut sup: Option<&mut PobSupervisor>,
 ) -> Result<SkillRoadmapView> {
     let planned_path = char_dir.join("spec.toml");
     let base_spec = if planned_path.is_file() {
@@ -72,20 +76,21 @@ pub fn build_skill_roadmap_sync(
         Vec::with_capacity(milestone_names.len());
     let mut prev_supports: HashMap<String, Vec<GemSpec>> = HashMap::new();
     let stage_ctx = StageCtx {
-        planned_path: &planned_path,
+        planned_path: planned_path.is_file().then_some(planned_path.as_path()),
         base_spec: &base_spec,
-        base_target: &base_target,
+        res,
         db: &db,
     };
-    for ms_name in &milestone_names {
+    for (stage_index, ms_name) in milestone_names.iter().enumerate() {
         let ms_prof = res.milestones.get(ms_name)?;
-        let raw_skills = resolve_milestone_raw_skills(
+        let raw_skills = resolve_milestone_skills(
             &stage_ctx,
-            ms_name,
+            stage_index,
             ms_prof,
             &prev_supports,
+            sup.as_deref_mut(),
             &mut meta_cache,
-        );
+        )?;
         prev_supports.clear();
         for grp in &raw_skills {
             if !grp.enabled {
@@ -372,7 +377,7 @@ gems = [
             "[character]\nclass = \"Ranger\"\nlevel = 16\n{act1_override}"
         ))
         .unwrap();
-        let view = build_skill_roadmap_sync(dir.path(), &act1_loaded, "act1", 15, &res, None)
+        let view = build_skill_roadmap_sync(dir.path(), &act1_loaded, "act1", 15, &res, None, None)
             .expect("build roadmap");
 
         assert!(view.has_live_spec);
@@ -434,7 +439,7 @@ gems = [
 "#;
         fs::write(dir.path().join("live.toml"), live_act5_pob_ids).unwrap();
         let loaded = BuildSpec::from_toml_str(act6_toml).unwrap();
-        let view_act5 = build_skill_roadmap_sync(dir.path(), &loaded, "act5", 60, &res, None)
+        let view_act5 = build_skill_roadmap_sync(dir.path(), &loaded, "act5", 60, &res, None, None)
             .expect("act5 roadmap");
         assert!(view_act5.acts[0].steps[0].live_done);
         assert!(!view_act5.acts[0].steps[1].live_done);

@@ -4429,6 +4429,7 @@ Recurve Bow
         16,
         &res,
         Some(&ctx),
+        None,
     )
     .expect("build poison bow roadmap");
 
@@ -4479,6 +4480,7 @@ Recurve Bow
         40,
         &res,
         Some(&ctx),
+        None,
     )
     .expect("build act3 roadmap");
     let act3 = act3_view
@@ -4525,6 +4527,7 @@ Pyrophyte Staff
         16,
         &res,
         None,
+        None,
     )
     .expect("build fire spell roadmap");
     let spell_act1: Vec<&str> = spell_view
@@ -4545,6 +4548,99 @@ Pyrophyte Staff
     assert!(
         spell_act1.contains(&"Frost Bomb") || spell_act1.contains(&"Raging Spirits"),
         "got {spell_act1:?}"
+    );
+}
+
+#[test]
+fn skill_roadmap_steps_follow_staged_supports_and_act_spirit() {
+    let gems = |role: &str, ids: &[&str]| {
+        let list: Vec<String> = ids
+            .iter()
+            .map(|id| format!("{{ id = \"Metadata/Items/{id}\", level = 1 }}"))
+            .collect();
+        format!(
+            "[[skills]]\nrole = \"{role}\"\nsets = [1]\ngems = [{}]\n",
+            list.join(", ")
+        )
+    };
+    const POISONBURST: &str = "Gem/SkillGemPoisonBurstArrow";
+    const ESCALATING_POISON: &str = "Gems/SupportGemComorbidity";
+    let wind_dancer = gems("spirit_buff", &["Gem/SkillGemWindDancer"]);
+    let plan = [
+        "[meta]\nmilestone = \"early-maps\"\n[character]\nclass = \"Ranger\"\nlevel = 78\n[tree]\nnodes = [46213, 14354]\n"
+            .to_string(),
+        gems(
+            "clear_primary",
+            &[
+                POISONBURST,
+                "Gems/SupportGemBurstingPlague",
+                "Gems/SupportGemBrutalityTwo",
+                "Gem/SupportGemHeft",
+                ESCALATING_POISON,
+            ],
+        ),
+        gems("herald", &["Gem/SkillGemHeraldOfPlague"]),
+        wind_dancer.clone(),
+    ]
+    .concat();
+    let act1 = gems(
+        "clear_primary",
+        &[POISONBURST, "Gems/SupportGemBrutality", ESCALATING_POISON],
+    ) + &wind_dancer;
+    let live = "[character]\nclass = \"Ranger\"\nlevel = 60\n".to_string()
+        + &gems(
+            "clear_primary",
+            &[
+                POISONBURST,
+                "Gems/SupportGemBurstingPlague",
+                "Gems/SupportGemBrutalityTwo",
+                "Gem/SupportGemHeft",
+            ],
+        );
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    for (file, body) in [
+        ("spec.toml", &plan),
+        ("spec.act1.toml", &act1),
+        ("live.toml", &live),
+    ] {
+        fs::write(dir.path().join(file), body).expect("write spec");
+    }
+
+    let paths = poe2lab::config::WorkspacePaths::discover(None).expect("discover workspace");
+    let res = poe2lab::ui::LoadedGameResources::load(&paths).expect("load game resources");
+    let view = poe2lab::ui::skill_roadmap::build_skill_roadmap_sync(
+        dir.path(),
+        &BuildSpec::from_toml_str(&live).expect("parse live spec"),
+        "act5",
+        60,
+        &res,
+        None,
+        Some(&mut *common::lock_supervisor()),
+    )
+    .expect("build roadmap");
+
+    let steps: Vec<(&str, &str, bool)> = view
+        .acts
+        .iter()
+        .flat_map(|act| {
+            act.steps
+                .iter()
+                .map(|s| (act.milestone.as_str(), s.main.as_str(), s.live_done))
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            ("act1", "Poisonburst Arrow", true),
+            ("act1", "Wind Dancer", false),
+            ("act2", "Escalating Poison → Bursting Plague", true),
+            ("act2", "Brutality I → Brutality II", true),
+            ("act2", "Wind Dancer → Herald of Plague", false),
+            ("act3", "Poisonburst Arrow + Escalating Poison", true),
+            ("act3", "Wind Dancer", false),
+            ("act5", "Escalating Poison → Heft", true),
+            ("early-maps", "Poisonburst Arrow + Escalating Poison", false),
+        ]
     );
 }
 

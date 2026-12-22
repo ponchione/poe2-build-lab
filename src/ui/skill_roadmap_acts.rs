@@ -10,8 +10,8 @@ use super::skill_roadmap_meta::{
 
 #[derive(Default)]
 struct SwapGraph {
-    active_replaced_by: HashMap<String, String>,
-    support_replaced_by: HashMap<(String, String), Vec<ResolvedSupport>>,
+    active_replaced_by: HashMap<String, (usize, String)>,
+    support_replaced_by: HashMap<(String, String), Vec<(usize, ResolvedSupport)>>,
 }
 
 enum LiveCheck {
@@ -29,18 +29,17 @@ enum LiveCheck {
     },
 }
 
-fn is_active_satisfied(live: &LiveSkillIndex, swaps: &SwapGraph, active_key: &str) -> bool {
-    let mut cur = active_key;
-    for _ in 0..8 {
-        if live.active_levels.contains_key(cur) {
-            return true;
-        }
-        let Some(next) = swaps.active_replaced_by.get(cur) else {
-            break;
-        };
-        cur = next.as_str();
-    }
-    false
+fn is_active_satisfied(
+    live: &LiveSkillIndex,
+    swaps: &SwapGraph,
+    active_key: &str,
+    stage: usize,
+) -> bool {
+    live.active_levels.contains_key(active_key)
+        || swaps
+            .active_replaced_by
+            .get(active_key)
+            .is_some_and(|(at, next)| *at > stage && is_active_satisfied(live, swaps, next, *at))
 }
 
 fn is_support_satisfied(
@@ -48,25 +47,25 @@ fn is_support_satisfied(
     swaps: &SwapGraph,
     active_key: &str,
     sup: &ResolvedSupport,
-    depth: u8,
+    stage: usize,
 ) -> bool {
-    if live_has_support(live, active_key, sup) {
-        return true;
-    }
-    if depth >= 4 {
-        return false;
-    }
-    swaps
-        .support_replaced_by
-        .get(&(active_key.to_string(), sup.key.clone()))
-        .is_some_and(|nexts| {
-            nexts
-                .iter()
-                .any(|n| is_support_satisfied(live, swaps, active_key, n, depth + 1))
-        })
+    live_has_support(live, active_key, sup)
+        || swaps
+            .support_replaced_by
+            .get(&(active_key.to_string(), sup.key.clone()))
+            .is_some_and(|nexts| {
+                nexts.iter().any(|(at, next)| {
+                    *at > stage && is_support_satisfied(live, swaps, active_key, next, *at)
+                })
+            })
 }
 
-fn eval_live_check(live: &LiveSkillIndex, swaps: &SwapGraph, check: &LiveCheck) -> bool {
+fn eval_live_check(
+    live: &LiveSkillIndex,
+    swaps: &SwapGraph,
+    check: &LiveCheck,
+    stage: usize,
+) -> bool {
     match check {
         LiveCheck::Cut {
             active_key,
@@ -75,10 +74,9 @@ fn eval_live_check(live: &LiveSkillIndex, swaps: &SwapGraph, check: &LiveCheck) 
             if live.active_levels.contains_key(active_key) {
                 supports
                     .iter()
-                    .all(|s| is_support_satisfied(live, swaps, active_key, s, 0))
+                    .all(|s| is_support_satisfied(live, swaps, active_key, s, stage))
             } else {
-                swaps.active_replaced_by.contains_key(active_key)
-                    && is_active_satisfied(live, swaps, active_key)
+                is_active_satisfied(live, swaps, active_key, stage)
             }
         }
         LiveCheck::Support {
@@ -86,10 +84,9 @@ fn eval_live_check(live: &LiveSkillIndex, swaps: &SwapGraph, check: &LiveCheck) 
             support,
         } => {
             if live.active_levels.contains_key(active_key) {
-                is_support_satisfied(live, swaps, active_key, support, 0)
+                is_support_satisfied(live, swaps, active_key, support, stage)
             } else {
-                swaps.active_replaced_by.contains_key(active_key)
-                    && is_active_satisfied(live, swaps, active_key)
+                is_active_satisfied(live, swaps, active_key, stage)
             }
         }
         LiveCheck::Rank {
@@ -176,7 +173,7 @@ pub(crate) fn build_roadmap_acts(
     live_index: Option<&LiveSkillIndex>,
 ) -> Vec<SkillRoadmapAct> {
     let mut acts = Vec::new();
-    let mut checks_by_act: Vec<Vec<LiveCheck>> = Vec::new();
+    let mut checks_by_act: Vec<(usize, Vec<LiveCheck>)> = Vec::new();
     let mut swaps = SwapGraph::default();
     let mut prev_by_key: BTreeMap<String, ResolvedGroup> = BTreeMap::new();
     let mut prev_level: u8 = 0;
@@ -203,7 +200,15 @@ pub(crate) fn build_roadmap_acts(
             let mut matched_removed = BTreeSet::new();
             for g in groups {
                 if let Some(prev) = prev_by_key.get(&g.active_key) {
-                    emit_group_diff_steps(ms_name, prev, g, &mut swaps, &mut steps, &mut checks);
+                    emit_group_diff_steps(
+                        ms_name,
+                        idx,
+                        prev,
+                        g,
+                        &mut swaps,
+                        &mut steps,
+                        &mut checks,
+                    );
                 } else if let Some(old) = removed.iter().find(|r| {
                     !matched_removed.contains(&r.active_key)
                         && r.is_spirit == g.is_spirit
@@ -213,7 +218,7 @@ pub(crate) fn build_roadmap_acts(
                     matched_removed.insert(old.active_key.clone());
                     swaps
                         .active_replaced_by
-                        .insert(old.active_key.clone(), g.active_key.clone());
+                        .insert(old.active_key.clone(), (idx, g.active_key.clone()));
                     let detail = if g.supports.is_empty() {
                         format!("Replaces {} · Target L{}", old.active_name, g.active_level)
                     } else {
@@ -293,7 +298,7 @@ pub(crate) fn build_roadmap_acts(
                 is_current,
                 steps,
             });
-            checks_by_act.push(checks);
+            checks_by_act.push((idx, checks));
         }
 
         prev_by_key.clear();
@@ -303,9 +308,9 @@ pub(crate) fn build_roadmap_acts(
     }
 
     if let Some(live) = live_index {
-        for (act, act_checks) in acts.iter_mut().zip(checks_by_act.iter()) {
+        for (act, (stage, act_checks)) in acts.iter_mut().zip(checks_by_act.iter()) {
             for (step, check) in act.steps.iter_mut().zip(act_checks.iter()) {
-                step.live_done = eval_live_check(live, &swaps, check);
+                step.live_done = eval_live_check(live, &swaps, check, *stage);
             }
         }
     }
@@ -315,6 +320,7 @@ pub(crate) fn build_roadmap_acts(
 
 fn emit_group_diff_steps(
     ms_name: &str,
+    stage: usize,
     prev: &ResolvedGroup,
     cur: &ResolvedGroup,
     swaps: &mut SwapGraph,
@@ -380,7 +386,7 @@ fn emit_group_diff_steps(
                 .support_replaced_by
                 .entry((cur.active_key.clone(), old_sup.key.clone()))
                 .or_default()
-                .push((*sup).clone());
+                .push((stage, (*sup).clone()));
             let meta = if sup.tier > 0 {
                 format!("Support T{}", sup.tier)
             } else {

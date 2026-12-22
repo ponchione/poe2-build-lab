@@ -227,6 +227,7 @@ pub fn compute_overview_sync(
         spec.character.level,
         &res,
         Some(&option_ctx),
+        Some(&mut *lock_ready_supervisor(state)?),
     )?;
     let tree_progression = build_tree_progression_sync(
         &char_dir,

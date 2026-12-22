@@ -9,7 +9,7 @@ use crate::copilot::{DEFAULT_HUD_DURATION_MS, HudChime, HudToastKind, HudToastMe
 use crate::db::IndexDb;
 
 use super::api::api_milestone::build_staged_milestones_sync;
-use super::api::{AppState, LoadedGameResources};
+use super::api::{AppState, LoadedGameResources, lock_ready_supervisor};
 use super::skill_roadmap::build_skill_roadmap_sync;
 use super::tree_progression::{build_tree_progression_sync, resolve_set0_leveling_order};
 
@@ -57,7 +57,7 @@ pub fn build_level_up_hud_toast(
                 previous_level,
                 new_level,
                 milestone_updated,
-                &res,
+                state,
             );
             if !unlocked_gems.is_empty() {
                 metrics.push(format!("Unlocked Gems: {}", unlocked_gems.join(", ")));
@@ -170,11 +170,18 @@ fn resolve_unlocked_gems(
     previous_level: u8,
     new_level: u8,
     milestone_updated: bool,
-    res: &LoadedGameResources,
+    state: &AppState,
 ) -> Vec<String> {
-    let Ok(roadmap) =
-        build_skill_roadmap_sync(char_dir, base_spec, current_milestone, new_level, res, None)
-    else {
+    let res = state.resources();
+    let Ok(roadmap) = build_skill_roadmap_sync(
+        char_dir,
+        base_spec,
+        current_milestone,
+        new_level,
+        &res,
+        None,
+        lock_ready_supervisor(state).ok().as_deref_mut(),
+    ) else {
         return Vec::new();
     };
     let mut seen = BTreeSet::new();
