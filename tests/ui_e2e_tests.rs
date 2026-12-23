@@ -20,8 +20,8 @@ use poe2lab::character::{
 };
 use poe2lab::copilot::{
     ClientLogEvent, ClipboardPayload, CompanionClipboardEvent, HudChime, HudCorner,
-    HudOverlayBridge, HudToastKind, ShareCodePreview, default_death_log_path,
-    parse_client_log_line, read_death_entries,
+    HudOverlayBridge, HudToastKind, ShareCodePreview, capture_screenshot_file_for_death,
+    default_death_log_path, parse_client_log_line, read_death_entries,
 };
 use poe2lab::eval::{EvalOptions, evaluate_with_supervisor};
 use poe2lab::guardrails::{
@@ -30,6 +30,7 @@ use poe2lab::guardrails::{
 };
 use poe2lab::logging::LogStore;
 use poe2lab::ui::api::compute_overview_sync;
+use poe2lab::ui::companion_export::attach_captured_death_screenshot;
 use poe2lab::ui::{
     AppState, export_standalone_html, handle_client_log_event, handle_clipboard_event,
     probe_existing_ui_server, spawn_ui_server,
@@ -564,8 +565,6 @@ fn full_ui_server_e2e_workflow() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(overview["live_tree_diff"]["only_in_planned"], json!([]));
-    assert_eq!(overview["live_tree_diff"]["only_in_live"], json!([]));
 
     let act1_overview_resp = http_request(
         addr,
@@ -600,23 +599,12 @@ fn full_ui_server_e2e_workflow() {
     assert_eq!(act1_stage["has_override"], false);
     assert_eq!(act1_stage["set0"].as_array().unwrap().len(), 22);
     assert_eq!(act1_stage["point_count"], 19);
-    assert_eq!(
-        act1_overview["live_tree_diff"]["only_in_planned"],
-        json!([])
-    );
-    assert!(
-        !act1_overview["live_tree_diff"]["only_in_live"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "live endgame tree must extend past the planned act1 stage"
-    );
     let act1_full_dps = act1_overview["eval"]["headline"]["full_dps"]
         .as_f64()
         .unwrap();
     assert!(
         (act1_full_dps - full_dps).abs() <= 1e-6 * full_dps,
-        "milestone=act1 only picks the planned comparison stage; live DPS ({act1_full_dps}) must match ({full_dps})"
+        "milestone=act1 only picks the planned stage; live DPS ({act1_full_dps}) must match ({full_dps})"
     );
 
     let shadow_node_map: HashMap<u32, &Value> = shadow_nodes
@@ -698,18 +686,14 @@ fn full_ui_server_e2e_workflow() {
     let core_js_url = format!("file://{}", paths.root.join("web/core.js").display());
     let shape_script = format!(
         "import fs from 'node:fs'; \
-         import {{ VALID_NODE_KINDS, buildEffectiveTreePayload }} from {core_js_url:?}; \
+         import {{ VALID_NODE_KINDS }} from {core_js_url:?}; \
          const data = JSON.parse(fs.readFileSync({:?}, 'utf8')); \
          for (const k of ['ok','pob2_rev','skilltree_rev','active_character','server_version']) {{ if (!(k in data.health)) process.exit(1); }} \
          if (!('active_slug' in data.characters) || !Array.isArray(data.characters.characters)) process.exit(1); \
          for (const k of ['tree_version','class','ascendancy','class_start_node_id','ascendancy_start_node_id','bounds','nodes','edges']) {{ if (!(k in data.geometry)) process.exit(1); }} \
          for (const n of data.geometry.nodes) {{ if (!VALID_NODE_KINDS.has(n.kind)) process.exit(1); }} \
-         for (const k of ['character','milestone','spec','tree_state','live_tree_diff','staged_milestones','eval','audit','deaths','loot_evals']) {{ if (!(k in data.overview)) process.exit(1); }} \
-         for (const k of ['full_dps','total_dps','combined_dps','life','energy_shield','mana','total_ehp','phys_max_hit','fire_max_hit','cold_max_hit','lightning_max_hit','chaos_max_hit','spirit_unreserved','mana_unreserved']) {{ if (!(k in data.overview.eval.headline)) process.exit(1); }} \
-         const payload = buildEffectiveTreePayload(data.overview.tree_state, new Map(), new Set()); \
-         for (const a of (data.overview.tree_state.ascendancy || [])) {{ \
-           if (!payload.set0.includes(a)) {{ console.error('dropped ascendancy', a); process.exit(2); }} \
-         }}",
+         for (const k of ['character','milestone','spec','tree_state','staged_milestones','eval','audit','tree_progression','quest_tracker']) {{ if (!(k in data.overview)) process.exit(1); }} \
+         for (const k of ['full_dps','total_dps','combined_dps','life','energy_shield','mana','total_ehp','phys_max_hit','fire_max_hit','cold_max_hit','lightning_max_hit','chaos_max_hit','spirit_unreserved','mana_unreserved']) {{ if (!(k in data.overview.eval.headline)) process.exit(1); }}",
         live_bundle_path.display().to_string()
     );
     let shape_check = Command::new("node")
@@ -722,25 +706,6 @@ fn full_ui_server_e2e_workflow() {
         String::from_utf8_lossy(&shape_check.stderr)
     );
 
-    let mut add_entry = json!({ "id": candidate_node, "weapon_set": 0 });
-    if let Some(attr) = candidate_attr {
-        add_entry["attribute"] = json!(attr);
-    }
-    let legal_preview = http_request(
-        addr,
-        "POST",
-        "/api/characters/shadow-endgame/eval-preview",
-        Some(&json!({
-            "add_nodes": [add_entry],
-            "remove_nodes": []
-        })),
-    );
-    assert_eq!(legal_preview.status, 200, "body={}", legal_preview.text());
-    let lp_json = legal_preview.json();
-    assert_eq!(lp_json["legal"], true);
-    assert_eq!(lp_json["violations"].as_array().unwrap().len(), 0);
-    assert_eq!(lp_json["points_delta"], 1);
-
     let mut spec_copy =
         load_buildspec_input(&shadow_live_path.display().to_string(), None, Some(&paths))
             .expect("load spec")
@@ -749,7 +714,7 @@ fn full_ui_server_e2e_workflow() {
     if candidate_attr == Some("int") {
         spec_copy.tree.attributes.int.push(candidate_node);
     }
-    let tmp_spec_path = tempdir.path().join("preview_check.toml");
+    let tmp_spec_path = tempdir.path().join("toggle_check.toml");
     fs::write(&tmp_spec_path, toml::to_string_pretty(&spec_copy).unwrap()).unwrap();
     let primary_ws = spec_copy.character.weapon_set.clamp(1, 3);
     let primary_group = primary_skill_group_for_ws(&spec_copy, primary_ws);
@@ -767,40 +732,11 @@ fn full_ui_server_e2e_workflow() {
         )
         .expect("direct evaluate")
     };
-    let expected_dps_delta = direct_eval
+    let expected_full_dps = direct_eval
         .outputs
         .get("FullDPS")
         .and_then(|v| v.as_f64())
-        .unwrap_or(0.0)
-        - full_dps;
-    let preview_dps_delta = lp_json["deltas"]["full_dps"].as_f64().unwrap();
-    assert!(
-        (preview_dps_delta - expected_dps_delta).abs() <= 1.0,
-        "preview full_dps delta ({preview_dps_delta}) should closely match full PoB2 eval delta ({expected_dps_delta})"
-    );
-
-    let jewel_node_id = shadow_nodes
-        .iter()
-        .find(|n| {
-            let id = n["id"].as_u64().unwrap() as u32;
-            n["kind"] == "jewel" && !allocated_all.contains(&id)
-        })
-        .expect("unused jewel socket")["id"]
-        .as_u64()
-        .unwrap();
-    let illegal_preview = http_request(
-        addr,
-        "POST",
-        "/api/characters/shadow-endgame/eval-preview",
-        Some(&json!({
-            "add_nodes": [{ "id": jewel_node_id, "weapon_set": 1 }],
-            "remove_nodes": []
-        })),
-    );
-    assert_eq!(illegal_preview.status, 200);
-    let ip_json = illegal_preview.json();
-    assert_eq!(ip_json["legal"], false);
-    assert!(!ip_json["violations"].as_array().unwrap().is_empty());
+        .expect("direct FullDPS");
 
     let disconnected_node = shadow_nodes
         .iter()
@@ -817,21 +753,11 @@ fn full_ui_server_e2e_workflow() {
         .as_u64()
         .unwrap() as u32;
 
-    let mut illegal_set0: Vec<u32> = set0_orig.clone();
-    illegal_set0.extend(asc_orig.iter().copied());
-    illegal_set0.push(disconnected_node);
     let illegal_save = http_request(
         addr,
         "POST",
         "/api/characters/shadow-endgame/live/tree",
-        Some(&json!({
-            "set0": illegal_set0,
-            "weapon_set_1": ws1_orig,
-            "weapon_set_2": ws2_orig,
-            "weapon_set_3": [],
-            "attributes": overview["tree_state"]["attributes"],
-            "variants": overview["tree_state"]["variants"]
-        })),
+        Some(&json!({ "toggle_node": { "node_id": disconnected_node, "allocated": true } })),
     );
     assert_eq!(illegal_save.status, 422, "body={}", illegal_save.text());
     let illegal_save_json = illegal_save.json();
@@ -846,27 +772,17 @@ fn full_ui_server_e2e_workflow() {
         illegal_save_json["violations"]
     );
 
-    let mut legal_set0: Vec<u32> = set0_orig.clone();
-    legal_set0.extend(asc_orig.iter().copied());
-    legal_set0.push(candidate_node);
-    let mut attrs_save = overview["tree_state"]["attributes"].clone();
-    if candidate_attr == Some("int") {
-        attrs_save["int"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(candidate_node));
-    }
     let legal_save = http_request(
         addr,
         "POST",
         "/api/characters/shadow-endgame/live/tree",
         Some(&json!({
-            "set0": legal_set0,
-            "weapon_set_1": ws1_orig,
-            "weapon_set_2": ws2_orig,
-            "weapon_set_3": [],
-            "attributes": attrs_save,
-            "variants": overview["tree_state"]["variants"]
+            "toggle_node": {
+                "node_id": candidate_node,
+                "allocated": true,
+                "pool": "set0",
+                "attribute": candidate_attr,
+            }
         })),
     );
     assert_eq!(legal_save.status, 200, "body={}", legal_save.text());
@@ -878,6 +794,22 @@ fn full_ui_server_e2e_workflow() {
         .map(|v| v.as_u64().unwrap() as u32)
         .collect();
     assert!(saved_set0.contains(&candidate_node));
+    for asc in &asc_orig {
+        assert!(
+            saved_overview["tree_state"]["ascendancy"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(asc)),
+            "toggling a passive dropped ascendancy node {asc}"
+        );
+    }
+    let saved_full_dps = saved_overview["eval"]["headline"]["full_dps"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (saved_full_dps - expected_full_dps).abs() <= 1.0,
+        "live full_dps after the toggle ({saved_full_dps}) should match a direct PoB2 eval ({expected_full_dps})"
+    );
     assert!(
         BuildSpec::from_file(&shadow_live_path)
             .expect("reload live.toml")
@@ -885,15 +817,6 @@ fn full_ui_server_e2e_workflow() {
             .nodes
             .contains(&candidate_node)
     );
-    let overview_with_diff =
-        http_request(addr, "GET", "/api/characters/shadow-endgame/overview", None).json();
-    assert!(
-        overview_with_diff["live_tree_diff"]["only_in_live"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(candidate_node))
-    );
-
     let helmet_raw = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt"))
         .expect("read rare_helmet_upgrade.txt");
     let item_eval = http_request(
@@ -986,98 +909,6 @@ fn full_ui_server_e2e_workflow() {
         sens_json["probes"].as_array().unwrap().len(),
         poe2lab::optimizer::default_sensitivity_probes().len()
     );
-
-    let death_resp = http_request(
-        addr,
-        "POST",
-        "/api/characters/shadow-endgame/deaths",
-        Some(&json!({
-            "damage_type": "physical",
-            "kind": "hit",
-            "source": "Abyssal Crusher",
-            "area_mods": ["+25% Monster Damage"],
-            "notes": "e2e death check"
-        })),
-    );
-    assert_eq!(death_resp.status, 200, "body={}", death_resp.text());
-    let death_json = death_resp.json();
-    assert!(
-        !death_json["entry"]["implicated_floors"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-
-    let ov_after_copilot =
-        http_request(addr, "GET", "/api/characters/shadow-endgame/overview", None).json();
-    assert_eq!(ov_after_copilot["deaths"].as_array().unwrap().len(), 1);
-    assert_eq!(ov_after_copilot["loot_evals"].as_array().unwrap().len(), 1);
-
-    let search_resp = http_request(
-        addr,
-        "GET",
-        "/api/search?q=Bonestorm&kind=gem&limit=10",
-        None,
-    );
-    assert_eq!(search_resp.status, 200, "body={}", search_resp.text());
-    let search_json = search_resp.json();
-    assert!(!search_json["hits"].as_array().unwrap().is_empty());
-
-    let synergy_resp = http_request(
-        addr,
-        "GET",
-        "/api/synergy?mechanic=bleed&include_unverified=false&limit=10",
-        None,
-    );
-    assert_eq!(synergy_resp.status, 200, "body={}", synergy_resp.text());
-    assert!(synergy_resp.json()["pairs"].is_array());
-
-    let act1_search_resp = http_request(
-        addr,
-        "GET",
-        "/api/search?q=wand&kind=base&limit=20&milestone=act1",
-        None,
-    );
-    assert_eq!(
-        act1_search_resp.status,
-        200,
-        "body={}",
-        act1_search_resp.text()
-    );
-    let act1_search_json = act1_search_resp.json();
-    assert_eq!(act1_search_json["milestone"], "act1");
-    for hit in act1_search_json["hits"].as_array().unwrap() {
-        let req_lv = hit["metadata"]["req_level"].as_u64().unwrap_or(0);
-        assert!(
-            req_lv <= 16,
-            "unexpected high-level base in Act 1 search: {hit}"
-        );
-    }
-
-    let act1_synergy_resp = http_request(
-        addr,
-        "GET",
-        "/api/synergy?mechanic=bleed&include_unverified=false&limit=10&milestone=act1",
-        None,
-    );
-    assert_eq!(
-        act1_synergy_resp.status,
-        200,
-        "body={}",
-        act1_synergy_resp.text()
-    );
-    let act1_syn_json = act1_synergy_resp.json();
-    assert_eq!(act1_syn_json["milestone"], "act1");
-    for pair in act1_syn_json["pairs"].as_array().unwrap() {
-        assert!(
-            pair["enabler"]["ascendancy_id"].is_null(),
-            "Act 1 synergy should exclude ascendancy enablers"
-        );
-        assert!(
-            pair["payoff"]["ascendancy_id"].is_null(),
-            "Act 1 synergy should exclude ascendancy payoffs"
-        );
-    }
 
     let export_resp = http_request(
         addr,
@@ -1434,7 +1265,6 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     assert_eq!(comp_json["hud_corner"], "top_right");
     assert!(comp_json["poe2_display"].is_object());
     assert!(comp_json["pending_share_code"].is_null());
-    assert!(comp_json["pending_death"].is_null());
 
     let mut sse = SseClient::connect(addr, "/api/events");
     assert_eq!(sse.status, 200);
@@ -1572,39 +1402,20 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     );
     let death_id = slain_ev["death_id"].as_str().expect("auto-logged death_id");
 
-    let patched_death = http_request(
-        addr,
-        "PATCH",
-        &format!("/api/characters/sorc-leveling/deaths/{death_id}"),
-        Some(&json!({ "damage_type": "chaos", "kind": "dot" })),
+    let f8_shot = paths.root.join("screenshot-0001.png");
+    fs::write(&f8_shot, common::MINIMAL_PNG).expect("write F8 screenshot");
+    let captured = capture_screenshot_file_for_death(&paths, "sorc-leveling", death_id, &f8_shot)
+        .expect("capture F8 screenshot");
+    attach_captured_death_screenshot(&state, captured);
+    let death_log = default_death_log_path(&paths, "sorc-leveling").expect("death log path");
+    let deaths = read_death_entries(&death_log).expect("read deaths.jsonl");
+    assert_eq!(deaths.len(), 1);
+    assert_eq!(deaths[0].id.as_deref(), Some(death_id));
+    assert_eq!(
+        deaths[0].screenshot_file,
+        Some(format!("{death_id}.png")),
+        "the F8 screenshot must be linked from the logged death"
     );
-    assert_eq!(patched_death.status, 200, "body={}", patched_death.text());
-    let patched_json = patched_death.json();
-    assert_eq!(patched_json["entry"]["id"], death_id);
-    assert_eq!(patched_json["entry"]["damage_type"], "chaos");
-    assert_eq!(patched_json["entry"]["kind"], "dot");
-    assert_eq!(patched_json["entry"]["auto_logged"], true);
-    assert!(
-        patched_json["entry"]["implicated_floors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["floor_key"] == "chaos_resist")
-    );
-    let _ = sse.wait_for_event("companion_state");
-    let updated_ev = sse.wait_for_event("death_updated");
-    assert_eq!(updated_ev["slug"], "sorc-leveling");
-    assert_eq!(updated_ev["entry"]["damage_type"], "chaos");
-
-    let cleared_death = http_request(
-        addr,
-        "POST",
-        "/api/companion",
-        Some(&json!({ "clear_pending_death": true })),
-    );
-    assert_eq!(cleared_death.status, 200);
-    assert!(cleared_death.json()["pending_death"].is_null());
-    let _ = sse.wait_for_event("companion_state");
 
     let loaded_fixture = load_buildspec_input(
         &fixture_spec.display().to_string(),
@@ -1656,15 +1467,6 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
     assert!(live_path.is_file());
     let after_snap_state = sse.wait_for_event("companion_state");
     assert!(after_snap_state["pending_share_code"].is_null());
-
-    let live_overview = http_request(
-        addr,
-        "GET",
-        "/api/characters/shadow-comp/overview?milestone=endgame",
-        None,
-    );
-    assert_eq!(live_overview.status, 200, "body={}", live_overview.text());
-    let live_ov_json = live_overview.json();
 
     let helmet_raw = fs::read_to_string(fixture_path("items/rare_helmet_upgrade.txt"))
         .expect("read rare_helmet_upgrade.txt");
@@ -1724,21 +1526,11 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
             .is_file()
     );
 
-    let save_body = json!({
-        "set0": live_ov_json["tree_state"]["set0"],
-        "ascendancy": live_ov_json["tree_state"]["ascendancy"],
-        "weapon_set_1": live_ov_json["tree_state"]["weapon_set_1"],
-        "weapon_set_2": live_ov_json["tree_state"]["weapon_set_2"],
-        "weapon_set_3": live_ov_json["tree_state"]["weapon_set_3"],
-        "attributes": live_ov_json["tree_state"]["attributes"],
-        "variants": live_ov_json["tree_state"]["variants"],
-        "milestone": "endgame"
-    });
     let live_tree_save = http_request(
         addr,
         "POST",
         "/api/characters/shadow-comp/live/tree",
-        Some(&save_body),
+        Some(&json!({ "toggle_node": { "node_id": 16705, "allocated": false } })),
     );
     assert_eq!(live_tree_save.status, 200, "body={}", live_tree_save.text());
     let tree_ev = sse.wait_for_event("live_updated");
@@ -2092,24 +1884,10 @@ fn audit_ui_overview_propagates_passive_coverage_and_guards_headline_spec_reuse(
 }
 
 #[test]
-fn audit_save_tree_sync_prunes_attributes_other_on_deallocate_and_reassign() {
+fn live_tree_toggle_prunes_attributes_other_on_deallocate_and_reassign() {
     let (_tempdir, paths) = create_temp_workspace();
 
     let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
-    let mut spec = BuildSpec::from_file(&fixture_spec).expect("load shadow spec");
-    spec.tree.attributes.str.retain(|&id| id != 4203);
-    spec.tree.attributes.dex.retain(|&id| id != 16705);
-    spec.tree
-        .attributes
-        .other
-        .insert(4203, "Damage".to_string());
-    spec.tree
-        .attributes
-        .other
-        .insert(16705, "Defences".to_string());
-
-    let seeded_path = paths.root.join("seeded_other.toml");
-    fs::write(&seeded_path, spec.to_toml_string().expect("serialize")).expect("write seeded spec");
     create_character(
         &paths,
         CreateCharacterOptions {
@@ -2121,7 +1899,7 @@ fn audit_save_tree_sync_prunes_attributes_other_on_deallocate_and_reassign() {
             current_level: None,
             current_milestone: None,
             guardrail_profile: None,
-            from: Some(seeded_path.display().to_string()),
+            from: Some(fixture_spec.display().to_string()),
             tags: Vec::new(),
             notes: None,
             activate: true,
@@ -2131,73 +1909,47 @@ fn audit_save_tree_sync_prunes_attributes_other_on_deallocate_and_reassign() {
     let saved_path = character_dir(&paths, "shadow-other")
         .unwrap()
         .join("live.toml");
-    fs::copy(&seeded_path, &saved_path).expect("seed live.toml with attributes.other choices");
-
     let srv = TestUiServer::start(paths.clone());
-    let addr = srv.addr;
-    let res = srv.state.resources();
-    let mut set0 = Vec::new();
-    let mut ascendancy = Vec::new();
-    for &nid in &spec.tree.nodes {
-        if res.graph.node(nid).is_some_and(|n| n.is_start_node()) {
-            continue;
-        }
-        if res
-            .graph
-            .node(nid)
-            .is_some_and(|n| n.ascendancy_id.is_some())
-        {
-            ascendancy.push(nid);
-        } else {
-            set0.push(nid);
-        }
+
+    for (node_id, stale, toggle) in [
+        (
+            16705,
+            "Defences",
+            json!({ "node_id": 16705, "allocated": false }),
+        ),
+        (
+            4203,
+            "Damage",
+            json!({ "node_id": 4203, "allocated": true, "pool": "set0", "attribute": "str" }),
+        ),
+    ] {
+        let mut spec = BuildSpec::from_file(&fixture_spec).expect("load shadow spec");
+        spec.tree.attributes.str.retain(|&id| id != node_id);
+        spec.tree.attributes.dex.retain(|&id| id != node_id);
+        spec.tree
+            .attributes
+            .other
+            .insert(node_id, stale.to_string());
+        fs::write(&saved_path, spec.to_toml_string().expect("serialize"))
+            .expect("seed live.toml with an attributes.other choice");
+        let resp = http_request(
+            srv.addr,
+            "POST",
+            "/api/characters/shadow-other/live/tree",
+            Some(&json!({ "toggle_node": toggle })),
+        );
+        assert_eq!(resp.status, 200, "body={}", resp.text());
+        let saved = BuildSpec::from_file(&saved_path).expect("reload saved live.toml");
+        assert!(
+            saved.tree.attributes.other.is_empty(),
+            "toggling {node_id} must prune its attributes.other entry, got {:?}",
+            saved.tree.attributes.other
+        );
+        let reassigned = node_id == 4203;
+        assert_eq!(saved.tree.attributes.str.contains(&node_id), reassigned);
+        assert!(!saved.tree.weapon_set_2.contains(&node_id));
+        assert_eq!(saved.tree.nodes.contains(&node_id), reassigned);
     }
-    let mut new_str = spec.tree.attributes.str.clone();
-    new_str.push(4203);
-    let new_ws2: Vec<u32> = spec
-        .tree
-        .weapon_set_2
-        .iter()
-        .copied()
-        .filter(|&id| id != 16705)
-        .collect();
-    let variants: BTreeMap<String, u32> = spec
-        .tree
-        .variants
-        .iter()
-        .map(|(&k, &v)| (k.to_string(), v))
-        .collect();
-
-    let save_body = json!({
-        "set0": set0,
-        "ascendancy": ascendancy,
-        "weapon_set_1": spec.tree.weapon_set_1,
-        "weapon_set_2": new_ws2,
-        "weapon_set_3": spec.tree.weapon_set_3,
-        "attributes": {
-            "str": new_str,
-            "dex": spec.tree.attributes.dex,
-            "int": spec.tree.attributes.int
-        },
-        "variants": variants,
-        "milestone": "endgame"
-    });
-    let save_resp = http_request(
-        addr,
-        "POST",
-        "/api/characters/shadow-other/live/tree",
-        Some(&save_body),
-    );
-    assert_eq!(save_resp.status, 200, "body={}", save_resp.text());
-
-    let saved = BuildSpec::from_file(&saved_path).expect("reload saved live.toml");
-    assert!(
-        saved.tree.attributes.other.is_empty(),
-        "deallocated (16705) and reassigned (4203) attributes.other entries must be pruned, got {:?}",
-        saved.tree.attributes.other
-    );
-    assert!(saved.tree.attributes.str.contains(&4203));
-    assert!(!saved.tree.weapon_set_2.contains(&16705));
 
     srv.shutdown();
 }
@@ -2742,22 +2494,18 @@ fn live_tree_resync_keeps_socketed_jewels() {
     assert_eq!(init.status, 200, "body={}", init.text());
 
     let socket_id = 60735u32;
-    let path_nodes = vec![
-        50459u32, 13828, 1140, 15507, 48401, 61312, 21280, 30047, 18882, 29941, 28268, 61104,
+    let live_path = character_dir(&paths, slug).unwrap().join("live.toml");
+    let mut socket_spec = BuildSpec::from_file(&live_path).expect("load fresh live.toml");
+    socket_spec.tree.nodes = vec![
+        50459, 13828, 1140, 15507, 48401, 61312, 21280, 30047, 18882, 29941, 28268, 61104,
         socket_id,
     ];
-    let dex_nodes = vec![1140u32, 15507, 48401, 61312, 21280, 30047, 18882];
-    let set_tree = http_request(
-        srv.addr,
-        "POST",
-        &format!("/api/characters/{slug}/live/tree"),
-        Some(&json!({
-            "set0": path_nodes,
-            "attributes": { "str": [], "dex": dex_nodes, "int": [] },
-            "milestone": "act1"
-        })),
-    );
-    assert_eq!(set_tree.status, 200, "body={}", set_tree.text());
+    socket_spec.tree.attributes.dex = vec![1140, 15507, 48401, 61312, 21280, 30047, 18882];
+    fs::write(
+        &live_path,
+        socket_spec.to_toml_string().expect("serialize live.toml"),
+    )
+    .expect("seed live.toml with a path to the jewel socket");
 
     let es_armour = fs::read_to_string(
         paths
@@ -3689,9 +3437,7 @@ fn overview_tree_progression_orders_levels_quests_ws_ascendancy_and_live_sync() 
 }
 
 #[test]
-fn ui_e2e_quest_tracker_filter_export_and_death_screenshot_routes() {
-    use poe2lab::copilot::death_screenshots_dir;
-
+fn ui_e2e_quest_tracker_and_filter_export_routes() {
     let (_tmp, paths) = create_temp_workspace();
     let fixture_spec = fixture_path("regress/shadow_infiltrator_endgame.toml");
     create_character(
@@ -3791,36 +3537,6 @@ fn ui_e2e_quest_tracker_filter_export_and_death_screenshot_routes() {
         filter_json["filter_text"]
             .as_str()
             .is_some_and(|s| s.contains("Show"))
-    );
-
-    let shots_dir = death_screenshots_dir(&paths, "shadow-s4").expect("shots dir");
-    fs::create_dir_all(&shots_dir).expect("mkdir shots dir");
-    fs::write(shots_dir.join("death-s4-01.png"), common::MINIMAL_PNG).expect("write test png");
-
-    let img_resp = http_request(
-        addr,
-        "GET",
-        "/api/characters/shadow-s4/deaths/death-s4-01/screenshot",
-        None,
-    );
-    assert_eq!(img_resp.status, 200);
-    assert_eq!(
-        img_resp.headers.get("content-type").map(String::as_str),
-        Some("image/png")
-    );
-    assert_eq!(img_resp.body, common::MINIMAL_PNG);
-
-    let traversal_resp = http_request(
-        addr,
-        "GET",
-        "/api/characters/shadow-s4/deaths/..%2Fcharacter.toml/screenshot",
-        None,
-    );
-    assert_eq!(
-        traversal_resp.status,
-        400,
-        "path traversal must be rejected: {}",
-        traversal_resp.text()
     );
 
     srv.shutdown();
@@ -4112,20 +3828,18 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
 
     fs::write(char_dir.join("latest_audit.json"), "{\"bogus\":true}")
         .expect("write dummy planned audit cache");
-    let death_resp = http_request(
-        addr,
-        "POST",
-        "/api/characters/live-e2e/deaths",
-        Some(&json!({
-            "damage_type": "cold",
-            "kind": "hit",
-            "source": "Act 1 Boss",
-        })),
+    handle_client_log_event(
+        &srv.state,
+        ClientLogEvent::PlayerSlain {
+            timestamp: "2026/12/19 14:50:00".to_string(),
+            character_name: "ShadowRunner".to_string(),
+        },
     );
-    assert_eq!(death_resp.status, 200, "body={}", death_resp.text());
-    let death_json = death_resp.json();
-    assert_eq!(death_json["entry"]["baseline_source"], "live");
-    assert_eq!(death_json["entry"]["baseline_level"], 9);
+    let deaths = read_death_entries(&default_death_log_path(&paths, "live-e2e").unwrap())
+        .expect("read live-e2e deaths");
+    assert_eq!(deaths.len(), 1);
+    assert_eq!(deaths[0].baseline_source.as_deref(), Some("live"));
+    assert_eq!(deaths[0].baseline_level, Some(9));
 
     let mut sse_rx = srv.state.companion.subscribe_events();
     let comp_mode = http_request(
@@ -4329,12 +4043,6 @@ Breach Precursor Tablet
         comp_json["last_error"].is_null(),
         "Waystone/Tablet clipboard events must never pollute last_error: {comp_json}"
     );
-    assert!(
-        comp_json["recent_insights"]
-            .as_array()
-            .is_some_and(|arr| arr.len() >= 2),
-        "expected recent_insights populated: {comp_json}"
-    );
 
     let ws_resp = http_request(
         addr,
@@ -4419,7 +4127,7 @@ Breach Precursor Tablet
     export_standalone_html(&state, &out_html, Some("shadow-clip"))
         .expect("export standalone offline HTML");
     let html = fs::read_to_string(&out_html).expect("read exported HTML");
-    assert!(html.contains("panels/copilot_insights.js"));
+    assert!(html.contains("panels/clipboard_insights.js"));
     let script_marker = "<script>\n(function () {";
     let start = html
         .find(script_marker)

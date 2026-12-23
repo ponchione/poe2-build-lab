@@ -20,17 +20,6 @@ export const MILESTONE_LABELS = {
   endgame: 'Endgame',
 };
 
-export const MILESTONE_SHORT_LABELS = {
-  act1: 'A1',
-  act2: 'A2',
-  act3: 'A3',
-  act4: 'A4',
-  act5: 'A5',
-  act6: 'A6',
-  'early-maps': 'Maps',
-  endgame: 'End',
-};
-
 export const MILESTONE_META = Object.freeze({
   act1: Object.freeze({ act: 1, level: 16, maxGemLevel: 5, maxSupportTier: 1, maxSupportGems: 2, resPenalty: 0, ascendancyPoints: 0, allowLineage: false, allowAscendancy: false, shortBtn: '1' }),
   act2: Object.freeze({ act: 2, level: 32, maxGemLevel: 9, maxSupportTier: 2, maxSupportGems: 2, resPenalty: -10, ascendancyPoints: 2, allowLineage: false, allowAscendancy: true, shortBtn: '2' }),
@@ -100,14 +89,6 @@ export function stepMilestone(current, delta, allowedList = MILESTONES_ORDER) {
   return ordered[nextIdx];
 }
 
-export function formatMilestoneFilterSummary(milestone = 'endgame') {
-  const ms = normalizeMilestone(milestone);
-  const meta = getMilestoneMeta(ms);
-  const label = MILESTONE_LABELS[ms] || ms;
-  const supPart = meta.allowLineage ? 'All Supports' : `Supports ≤ T${meta.maxSupportTier}`;
-  return `${label} · Lv ≤ ${meta.level} · Gems ≤ L${meta.maxGemLevel} · ${supPart} · ≤ ${meta.maxSupportGems} sup`;
-}
-
 function collectStagedNodes(stage) {
   const ids = new Set();
   if (!stage) return ids;
@@ -144,15 +125,3 @@ export function getPreviousMilestoneNodes(stagedMilestones, activeMilestone) {
   }
   return prevIds;
 }
-
-export function filterRecordsByMilestone(records, milestone, { includeAll = false } = {}) {
-  const list = Array.isArray(records) ? records : [];
-  if (includeAll || !milestone) return list;
-  const target = normalizeMilestone(milestone, '');
-  if (!target) return list;
-  return list.filter((rec) => {
-    const recMs = String(rec?.milestone || '').trim().toLowerCase();
-    return !recMs || recMs === target;
-  });
-}
-

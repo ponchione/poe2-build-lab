@@ -8,7 +8,7 @@ import {
 import { renderGemIconHtml, renderItemThumbHtml } from '../game_assets.js';
 import { renderBaselineBadgeHtml } from '../live_state.js';
 import { MILESTONE_LABELS, getMilestoneMeta } from '../milestones.js';
-import { renderClipboardInsightCardHtml } from './copilot_insights.js';
+import { renderClipboardInsightCardHtml } from './clipboard_insights.js';
 import { slotToSilhouetteKind } from './gear_paperdoll.js';
 
 export function renderItemEvalResultHtml(

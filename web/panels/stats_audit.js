@@ -150,7 +150,7 @@ function isTreeLegalityFailed(audit) {
 function renderTreeLegalityBannerHtml(audit) {
   const treeViolations = audit.tree_legality?.violations || [];
   const violations = treeViolations.length ? treeViolations : (audit.findings || []).filter((f) => Number(f.pass) === 0);
-  return `<div class="alert alert-bad" data-tree-legality-banner><strong>Pass 0 · Tree Legality Failed (${escapeHtml(formatCountLabel(violations.length, 'violation'))}):</strong><div>Passes 1–6 are skipped until tree legality passes. Use <strong>What-If Preview</strong> or adjust the target <strong>Milestone</strong>, then save.</div>${violations.length ? `<ul>${violations.map((v) => `<li><code>${escapeHtml(v.code || 'TREE_ILLEGAL')}</code> ${escapeHtml(v.message || '')}</li>`).join('')}</ul>` : ''}</div>`;
+  return `<div class="alert alert-bad" data-tree-legality-banner><strong>Pass 0 · Tree Legality Failed (${escapeHtml(formatCountLabel(violations.length, 'violation'))}):</strong><div>Passes 1–6 are skipped until tree legality passes. Fix the listed passives in Tree Steps, or pick another act.</div>${violations.length ? `<ul>${violations.map((v) => `<li><code>${escapeHtml(v.code || 'TREE_ILLEGAL')}</code> ${escapeHtml(v.message || '')}</li>`).join('')}</ul>` : ''}</div>`;
 }
 
 const FIX_GROUPS = [

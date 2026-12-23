@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
@@ -19,13 +18,11 @@ use crate::character::{
 };
 use crate::config::WorkspacePaths;
 use crate::copilot::{
-    ClientLogSession, DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport,
-    DeathLogResources, ItemEvalOptions, ItemEvalSession, ItemInputSource, QuestRewardCatalog,
-    WorldAreaCatalog, append_loot_eval, build_loot_eval_record, default_death_log_path,
-    default_loot_evals_path, evaluate_item_with_session, flag_level_requirement,
-    normalize_raw_item_text, parse_area_mods, record_death_with_resources,
+    ClientLogSession, ItemEvalOptions, ItemEvalSession, ItemInputSource, QuestRewardCatalog,
+    WorldAreaCatalog, append_loot_eval, build_loot_eval_record, default_loot_evals_path,
+    evaluate_item_with_session, flag_level_requirement, normalize_raw_item_text,
 };
-use crate::db::{IndexDb, QueryOptions, QueryResponse, default_db_path, skilltree_data_path};
+use crate::db::{IndexDb, default_db_path, skilltree_data_path};
 use crate::eval::UpstreamPins;
 use crate::export::ExportIndex;
 use crate::guardrails::{
@@ -35,19 +32,18 @@ use crate::ingest::pob2_tree_json_path;
 use crate::logging::LogStore;
 use crate::optimizer::{SensitivityServiceReport, SupportsServiceReport};
 use crate::pob::PobSupervisor;
-use crate::synergy::{SynergyOptions, SynergyReport, query_synergies_with_act_filter};
 use crate::tree::PassiveGraph;
 
 #[path = "api_cache.rs"]
 mod api_cache;
 #[path = "api_milestone.rs"]
 pub(crate) mod api_milestone;
+#[path = "api_optimizer.rs"]
+mod api_optimizer;
 #[path = "api_overview.rs"]
 mod api_overview;
 #[path = "api_pool.rs"]
 pub(crate) mod api_pool;
-#[path = "api_preview.rs"]
-mod api_preview;
 #[path = "api_types.rs"]
 mod api_types;
 
@@ -56,14 +52,11 @@ pub use self::api_pool::ApiError;
 pub(crate) use self::api_pool::LoggedApiError;
 pub use self::api_types::*;
 
-use self::api_cache::{OverviewCache, PreviewBaselineCache};
-pub(crate) use self::api_milestone::{apply_tree_save_payload, resolve_ui_milestone_spec};
-use self::api_milestone::{export_sync, resolve_optional_act_filter};
-use self::api_pool::{
-    CopilotLogsCache, IndexDbPool, SynergyCacheKey, SynergyResponseCache, new_copilot_logs_cache,
-    new_synergy_cache,
-};
-use self::api_preview::{eval_preview_sync, sensitivity_sync, supports_sync};
+use self::api_cache::OverviewCache;
+use self::api_milestone::export_sync;
+pub(crate) use self::api_milestone::resolve_ui_milestone_spec;
+use self::api_optimizer::{sensitivity_sync, supports_sync};
+use self::api_pool::IndexDbPool;
 use super::companion::CompanionState;
 use super::geometry::TreeGeometryCache;
 use super::server::http_cache::{TreeAssetsState, WebStaticCache, build_cached_response};
@@ -182,9 +175,6 @@ pub struct AppState {
     pub(crate) builds_gate: Arc<super::hot_reload::HotReloadBuildsGate>,
     resources: Arc<RwLock<Arc<LoadedGameResources>>>,
     overview_cache: Arc<OverviewCache>,
-    preview_cache: Arc<PreviewBaselineCache>,
-    synergy_cache: Arc<SynergyResponseCache>,
-    copilot_logs_cache: Arc<CopilotLogsCache>,
     pub(crate) item_eval_session: Arc<Mutex<ItemEvalSession>>,
     live_write: Arc<Mutex<()>>,
     log_session: Mutex<ClientLogSession>,
@@ -240,9 +230,6 @@ impl AppState {
             builds_gate,
             resources: Arc::new(RwLock::new(Arc::new(resources))),
             overview_cache: Arc::new(OverviewCache::new()),
-            preview_cache: Arc::new(PreviewBaselineCache::new()),
-            synergy_cache: Arc::new(new_synergy_cache()),
-            copilot_logs_cache: Arc::new(new_copilot_logs_cache()),
             item_eval_session: Arc::new(Mutex::new(item_eval_session)),
             live_write: Arc::new(Mutex::new(())),
             log_session: Mutex::default(),
@@ -278,22 +265,13 @@ impl AppState {
 
     pub fn invalidate_character_caches(&self, slug: &str) {
         self.overview_cache.invalidate_slug(slug);
-        self.preview_cache.clear();
         if let Ok(mut session) = self.item_eval_session.lock() {
             session.invalidate_cached_build();
         }
     }
 
-    pub(crate) fn clear_preview_and_logs_caches(&self) {
-        self.preview_cache.clear();
-        self.copilot_logs_cache.clear();
-    }
-
-    pub(crate) fn clear_asset_and_query_caches(&self) {
+    pub(crate) fn clear_asset_caches(&self) {
         self.overview_cache.clear();
-        self.preview_cache.clear();
-        self.synergy_cache.clear();
-        self.copilot_logs_cache.clear();
         self.tree_assets.clear();
         self.game_assets.clear();
         self.web_cache.clear();
@@ -315,7 +293,7 @@ impl AppState {
         let fresh = self.reload_static_resources()?;
         let new_pins = fresh.upstream.clone();
         let new_keys = (*fresh.keys).clone();
-        self.clear_asset_and_query_caches();
+        self.clear_asset_caches();
         if let Ok(mut session) = self.item_eval_session.lock() {
             let mut fresh_session = ItemEvalSession::new();
             fresh_session.set_shared_metadata(new_pins.clone(), new_keys);
@@ -378,18 +356,6 @@ pub(crate) fn resolve_effective_milestone(
     non_empty_trimmed(override_ms)
         .unwrap_or(&profile.current_milestone)
         .to_string()
-}
-
-pub(crate) fn death_log_resources<'a>(
-    res: &'a LoadedGameResources,
-    db: &'a IndexDb,
-) -> DeathLogResources<'a> {
-    DeathLogResources {
-        graph: Some(&res.graph),
-        db: Some(db),
-        keys: Some(&res.keys),
-        guardrails: Some(&res.guardrails),
-    }
 }
 
 pub async fn get_health(
@@ -578,17 +544,6 @@ pub async fn get_overview(
     .await
 }
 
-pub async fn post_eval_preview(
-    State(state): State<Arc<AppState>>,
-    AxumPath(slug): AxumPath<String>,
-    Json(body): Json<EvalPreviewRequest>,
-) -> Result<Json<EvalPreviewResponse>, ApiError> {
-    run_blocking_json("eval-preview", move || {
-        eval_preview_sync(&state, &slug, body)
-    })
-    .await
-}
-
 pub async fn post_item_eval(
     State(state): State<Arc<AppState>>,
     AxumPath(slug): AxumPath<String>,
@@ -622,82 +577,6 @@ pub async fn post_export(
     Json(body): Json<ExportRequest>,
 ) -> Result<Json<ExportUiResponse>, ApiError> {
     run_blocking_json("export", move || export_sync(&state, &slug, body)).await
-}
-
-pub async fn post_death_log(
-    State(state): State<Arc<AppState>>,
-    AxumPath(slug): AxumPath<String>,
-    Json(body): Json<DeathLogRequest>,
-) -> Result<Json<DeathLogReport>, ApiError> {
-    run_blocking_json("deaths", move || death_log_sync(&state, &slug, body)).await
-}
-
-pub async fn get_search(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<SearchQuery>,
-) -> Result<Json<QueryResponse>, ApiError> {
-    let q_trimmed = query.q.trim().to_string();
-    if q_trimmed.is_empty() {
-        return Err(ApiError::BadRequest(
-            "query param `q` must not be empty".to_string(),
-        ));
-    }
-    let kind = non_empty_trimmed(query.kind.as_deref()).map(ToOwned::to_owned);
-    let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let res = state.resources();
-    let act_filter = resolve_optional_act_filter(&res, query.milestone.as_deref())?;
-    let pool = Arc::clone(&res.db_pool);
-    run_blocking_json("search", move || {
-        let db = pool.checkout()?;
-        db.query_with_act_filter(
-            &q_trimmed,
-            &QueryOptions {
-                kind,
-                scope: None,
-                limit,
-            },
-            act_filter.as_ref(),
-        )
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
-    })
-    .await
-}
-
-pub async fn get_synergy(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<SynergyQuery>,
-) -> Result<Json<SynergyReport>, ApiError> {
-    let mechanic = non_empty_trimmed(query.mechanic.as_deref()).map(ToOwned::to_owned);
-    let include_unverified = query.include_unverified.unwrap_or(false);
-    let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let milestone_norm = non_empty_trimmed(query.milestone.as_deref()).map(ToOwned::to_owned);
-    let cache_key = SynergyCacheKey {
-        mechanic: mechanic.clone(),
-        include_unverified,
-        limit,
-        milestone: milestone_norm.clone(),
-    };
-    if let Some(hit) = state.synergy_cache.get(&cache_key) {
-        return Ok(Json((*hit).clone()));
-    }
-    let opts = SynergyOptions {
-        mechanic,
-        include_unverified,
-        limit,
-    };
-    let res = state.resources();
-    let act_filter = resolve_optional_act_filter(&res, milestone_norm.as_deref())?;
-    let pool = Arc::clone(&res.db_pool);
-    let resp = run_blocking("synergy", move || {
-        let db = pool.checkout()?;
-        query_synergies_with_act_filter(&db, &opts, act_filter.as_ref())
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
-    })
-    .await?;
-    state
-        .synergy_cache
-        .insert(cache_key, Arc::new(resp.clone()));
-    Ok(Json(resp))
 }
 
 pub(crate) fn resolve_character(
@@ -812,47 +691,4 @@ pub(crate) fn evaluate_and_record_item_sync(
         report,
         record,
     })
-}
-
-fn death_log_sync(
-    state: &AppState,
-    slug: &str,
-    body: DeathLogRequest,
-) -> Result<DeathLogReport, ApiError> {
-    let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
-    let effective_milestone = profile.current_milestone.clone();
-    let damage_type = DeathDamageType::from_str(&body.damage_type)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let kind = DeathDamageKind::from_str(&body.kind)
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    if body.source.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "death source must not be empty".to_string(),
-        ));
-    }
-    let res = state.resources();
-    let build_input = live_path.display().to_string();
-    let opts = DeathLogOptions {
-        build_input,
-        damage_type,
-        kind,
-        source: body.source,
-        area_mods: parse_area_mods(&body.area_mods),
-        notes: body.notes,
-        profile: Some(profile.guardrail_profile),
-        milestone: Some(effective_milestone),
-        slug: Some(clean_slug.clone()),
-        audit_file: None,
-        log_file: Some(default_death_log_path(&state.paths, &clean_slug)?),
-        no_eval: false,
-    };
-    let report = {
-        let db = res.db_pool.checkout()?;
-        let resources = death_log_resources(&res, &db);
-        let mut sup = lock_ready_supervisor(state)?;
-        let _guard = state.builds_gate.begin_internal_write();
-        record_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
-    };
-    Ok(report)
 }

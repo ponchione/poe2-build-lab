@@ -1,8 +1,3 @@
-use std::str::FromStr;
-use std::sync::Arc;
-
-use axum::Json;
-use axum::extract::{Path as AxumPath, State};
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -11,16 +6,12 @@ use crate::character::{
     list_character_profiles, match_profile_for_game_event, unbound_active_profile,
 };
 use crate::copilot::{
-    DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, UpdateDeathEntryPatch,
-    default_death_log_path, parse_area_mods, record_auto_death_with_resources,
-    update_death_entry_with_resources,
+    DeathDamageKind, DeathDamageType, DeathLogOptions, DeathLogReport, DeathLogResources,
+    default_death_log_path, record_auto_death_with_resources,
 };
 
-use super::api::{
-    ApiError, AppState, PatchDeathLogRequest, api_error_message, death_log_resources,
-    lock_ready_supervisor, resolve_live_spec, run_blocking_json,
-};
-use super::companion::{CompanionZone, PendingDeath};
+use super::api::{ApiError, AppState, api_error_message, lock_ready_supervisor, resolve_live_spec};
+use super::companion::CompanionZone;
 use super::companion_hud::build_death_hud_toast;
 use super::companion_progress::{active_profile_is_bound, report_unmatched_character};
 
@@ -77,7 +68,12 @@ pub fn auto_log_companion_death(
 
     let res = state.resources();
     let db = res.db_pool.checkout()?;
-    let resources = death_log_resources(&res, &db);
+    let resources = DeathLogResources {
+        graph: Some(&res.graph),
+        db: Some(&db),
+        keys: Some(&res.keys),
+        guardrails: Some(&res.guardrails),
+    };
     let mut sup = lock_ready_supervisor(state)?;
     let _guard = state.builds_gate.begin_internal_write();
     record_auto_death_with_resources(&state.paths, Some(&mut sup), &opts, &resources)
@@ -85,7 +81,7 @@ pub fn auto_log_companion_death(
 }
 
 /// Handle a `Client.txt` `PlayerSlain` event: match character, auto-log to `deaths.jsonl`,
-/// record pending death state, and broadcast `player_slain` over SSE.
+/// and broadcast `player_slain` over SSE.
 pub fn handle_companion_player_slain(state: &AppState, timestamp: String, character_name: String) {
     let Ok((active_slug, chars)) = list_character_profiles(&state.paths, false) else {
         return;
@@ -149,115 +145,22 @@ pub fn handle_companion_player_slain(state: &AppState, timestamp: String, charac
             .companion
             .arm_death_screenshot_watch(matched.slug.clone(), did.clone(), None);
     }
-    let pending = PendingDeath {
-        timestamp,
-        character_name,
-        slug: Some(matched.slug.clone()),
-        area_id: zone.as_ref().map(|z| z.area_id.clone()),
-        area_name: zone.as_ref().and_then(|z| z.area_name.clone()),
-        area_level: zone.as_ref().map(|z| z.area_level),
-        death_id,
-    };
-    state.companion.set_pending_death(pending.clone());
     state.companion.dispatch_hud_toast(build_death_hud_toast(
-        &pending.character_name,
+        &character_name,
         zone.as_ref(),
         logged_entry.as_ref(),
     ));
     state.companion.broadcast_json(
         "player_slain",
         &json!({
-            "timestamp": pending.timestamp,
-            "character_name": pending.character_name,
-            "slug": pending.slug,
-            "area_id": pending.area_id,
-            "area_name": pending.area_name,
-            "area_level": pending.area_level,
-            "death_id": pending.death_id,
+            "timestamp": timestamp,
+            "character_name": character_name,
+            "slug": matched.slug,
+            "area_id": zone.as_ref().map(|z| &z.area_id),
+            "area_name": zone.as_ref().and_then(|z| z.area_name.as_ref()),
+            "area_level": zone.as_ref().map(|z| z.area_level),
+            "death_id": death_id,
             "entry": logged_entry,
         }),
     );
-}
-
-/// `PATCH /api/characters/{slug}/deaths/{death_id}` — Enrich or re-tag an existing death entry
-/// and recompute Pass 4 floor analysis.
-pub async fn patch_death_log(
-    State(state): State<Arc<AppState>>,
-    AxumPath((slug, death_id)): AxumPath<(String, String)>,
-    Json(body): Json<PatchDeathLogRequest>,
-) -> Result<Json<DeathLogReport>, ApiError> {
-    run_blocking_json("patch death", move || {
-        patch_death_log_sync(&state, &slug, &death_id, body)
-    })
-    .await
-}
-
-fn patch_death_log_sync(
-    state: &AppState,
-    slug: &str,
-    death_id: &str,
-    body: PatchDeathLogRequest,
-) -> Result<DeathLogReport, ApiError> {
-    let (clean_slug, _, target_spec_path) = resolve_live_spec(state, slug)?;
-    let damage_type = body
-        .damage_type
-        .as_deref()
-        .map(DeathDamageType::from_str)
-        .transpose()
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let kind = body
-        .kind
-        .as_deref()
-        .map(DeathDamageKind::from_str)
-        .transpose()
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let patch = UpdateDeathEntryPatch {
-        damage_type,
-        kind,
-        source: body.source,
-        area_mods: body.area_mods.map(|raw| parse_area_mods(&raw)),
-        notes: body
-            .notes
-            .map(|n| non_empty_trimmed(Some(&n)).map(ToOwned::to_owned)),
-        screenshot_file: None,
-    };
-
-    let log_path = default_death_log_path(&state.paths, &clean_slug)?;
-    let res = state.resources();
-    let updated = {
-        let db = res.db_pool.checkout()?;
-        let resources = death_log_resources(&res, &db);
-        let mut sup = lock_ready_supervisor(state)?;
-        let _guard = state.builds_gate.begin_internal_write();
-        update_death_entry_with_resources(
-            &state.paths,
-            Some(&mut sup),
-            &log_path,
-            death_id,
-            &target_spec_path.display().to_string(),
-            &patch,
-            &resources,
-        )
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
-    };
-
-    let Some(report) = updated else {
-        return Err(ApiError::NotFound(format!(
-            "death entry '{death_id}' not found for '{clean_slug}'"
-        )));
-    };
-    let cleared = state.companion.clear_pending_death_if_matches(death_id);
-    if cleared {
-        state
-            .companion
-            .broadcast_json("companion_state", &state.companion.status_snapshot());
-    }
-    state.companion.broadcast_json(
-        "death_updated",
-        &json!({
-            "slug": clean_slug,
-            "entry": report.entry,
-        }),
-    );
-    Ok(report)
 }

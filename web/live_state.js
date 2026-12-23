@@ -15,8 +15,8 @@ export function applySwitchRoleFallback(inputs) {
   }
 }
 
-export function bindRovingFocus(root, getItems, { setTabIndex = false, onSelect = null, skipWhenNative = true, vertical = false } = {}) {
-  if (!root || (skipWhenNative && typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype)) {
+export function bindRovingFocus(root, getItems, { onSelect = null } = {}) {
+  if (!root || (typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype)) {
     return;
   }
   root.addEventListener('keydown', (e) => {
@@ -24,10 +24,9 @@ export function bindRovingFocus(root, getItems, { setTabIndex = false, onSelect 
     const idx = items.indexOf(document.activeElement);
     if (idx < 0) return;
     const rtl = typeof getComputedStyle === 'function' && getComputedStyle(root).direction === 'rtl';
-    const next = resolveRovingIndex(idx, items.length, e.key, { rtl, vertical, wrap: true });
+    const next = resolveRovingIndex(idx, items.length, e.key, { rtl, wrap: true });
     if (next < 0) return;
     e.preventDefault();
-    if (setTabIndex) items.forEach((el, i) => { el.tabIndex = i === next ? 0 : -1; });
     if (onSelect) onSelect(items[next], next);
     else items[next]?.focus?.();
   });
@@ -51,24 +50,6 @@ export function bindPopoverFallbacks(popoverEl, triggerEl, { canOpen = () => tru
     });
   }
   return hide;
-}
-
-export function upsertDeathInOverview(overview, entry, targetId = null) {
-  if (!entry || !overview) return false;
-  const key = targetId || entry.id || entry.timestamp_utc;
-  const raw = overview.deaths;
-  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.entries) ? raw.entries : [];
-  const exists = key && list.some((d) => (d.id || d.timestamp_utc) === key);
-  const next = exists ? list.map((d) => ((d.id || d.timestamp_utc) === key ? entry : d)) : [entry, ...list];
-  if (Array.isArray(raw?.entries)) overview.deaths.entries = next;
-  else overview.deaths = next;
-  return true;
-}
-
-export function patchOverviewLootEvals(ov, record) {
-  if (!ov || !record) return;
-  const prev = Array.isArray(ov.loot_evals) ? ov.loot_evals : [];
-  ov.loot_evals = [record, ...prev.filter((r) => r.id !== record.id)];
 }
 
 export function formatBaselineProvenance({ baselineSource = null, baselineLevel = null } = {}) {
@@ -228,7 +209,6 @@ export function createLiveActionsController({
         }));
       } catch (err) {
         showToast(err?.message || 'Illegal passive tree change for live.toml', 'bad');
-        throw err;
       }
     },
     updateLiveSkills: (action) =>
@@ -237,35 +217,14 @@ export function createLiveActionsController({
       saveLiveEdit('skills', (slug, milestone) => api.updateLiveSkills(slug, {
         milestone, action: 'apply_roadmap_step', step_id: stepId, completed: Boolean(completed),
       })),
-    saveTreeEdits: (body) =>
-      saveLiveEdit('tree', (slug, milestone) => api.saveLiveTree(slug, { milestone, ...body })),
     confirmLiveAttributes: (choices) =>
       saveLiveEdit('attributes', (slug, milestone) => api.confirmLiveAttributes(slug, { choices, milestone })),
     resyncLiveTree: (code = null) =>
       saveLiveEdit('tree_resync', (slug, milestone) => api.resyncLiveTree(slug, code ? { code, milestone } : { milestone })),
-    async inspectClipboardWithCache(body, { onCopilotDirty, onInsight } = {}) {
+    async inspectClipboard(body) {
       if (!appState.activeSlug) return null;
       hotReload.markLocalMutation();
-      const res = await api.inspectClipboard(appState.activeSlug, {
-        milestone: appState.milestone,
-        ...body,
-      });
-      if (res?.result_kind === 'item') {
-        const evalRes = res.item_eval;
-        if (evalRes?.record && appState.overview) {
-          dataCache.patchOverviewCacheForSlug(appState.activeSlug, (ov) => patchOverviewLootEvals(ov, evalRes.record));
-          patchOverviewLootEvals(appState.overview, evalRes.record);
-          onCopilotDirty?.();
-        } else {
-          dataCache.invalidateOverviewCache(appState.activeSlug);
-          await loadOverviewOnly({ preserveCamera: true, updateBuildPanels: false, force: true });
-        }
-        return res;
-      }
-      if (res?.result_kind === 'insight' && res.insight) {
-        onInsight?.(res.insight);
-      }
-      return res;
+      return api.inspectClipboard(appState.activeSlug, { milestone: appState.milestone, ...body });
     },
     async updateCharacterMeta({ in_game_name, current_level, ascendancy }) {
       if (!appState.activeSlug || api.isOffline) return;
@@ -297,31 +256,6 @@ export function createLiveActionsController({
       appState.charactersResp = await api.listCharacters();
       await loadOverviewOnly({ preserveCamera: true, force: true });
       showToast('Updated permanent quest reward & recalculated PoB2 stats', 'good');
-      return res;
-    },
-    async updateDeath(deathId, body, upsertOverviewDeath) {
-      if (!appState.activeSlug || !deathId) return null;
-      hotReload.markLocalMutation();
-      const res = await api.updateDeath(appState.activeSlug, deathId, body);
-      if (!upsertOverviewDeath(res?.entry, deathId)) {
-        dataCache.invalidateOverviewCache(appState.activeSlug);
-        await loadOverviewOnly({ preserveCamera: true, force: true });
-      }
-      showToast('Updated death recap & Pass 4 floor check', 'good');
-      return res;
-    },
-    async logDeath(body, upsertOverviewDeath) {
-      if (!appState.activeSlug) return null;
-      hotReload.markLocalMutation();
-      const res = await api.logDeath(appState.activeSlug, {
-        milestone: appState.milestone,
-        ...body,
-      });
-      if (!upsertOverviewDeath(res?.entry)) {
-        dataCache.invalidateOverviewCache(appState.activeSlug);
-        await loadOverviewOnly({ preserveCamera: true, force: true });
-      }
-      showToast(`Logged ${MILESTONE_LABELS[appState.milestone] || appState.milestone} death recap & checked floors`, 'warn');
       return res;
     },
     async switchCharacter(slug) {

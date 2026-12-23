@@ -19,8 +19,8 @@ use super::death_summary::analyze_area_mods;
 pub use super::death_summary::{parse_area_mods, summarize_death_history_from_path};
 use super::death_update::next_death_entry_id;
 pub use super::death_update::{
-    UpdateDeathEntryPatch, record_auto_death_with_resources, record_death,
-    update_death_entry_with_resources, write_death_entries_atomic,
+    attach_death_screenshot, record_auto_death_with_resources, record_death,
+    write_death_entries_atomic,
 };
 use super::item_eval::baseline_source_label;
 use crate::guardrails::json_f64::opt_json_f64;

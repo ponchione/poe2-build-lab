@@ -122,7 +122,6 @@ pub(crate) fn record_logged_quest_rewards(
         }
         info!(target: "poe2lab::companion", slug = %clean_slug, quest_id = %entry.id, achievement_id = %raw_id, "recorded quest reward from Client.txt");
         state.invalidate_character_caches(&clean_slug);
-        refresh_active_quest_zone_after_update(state, &clean_slug, &profile);
         let stat = entry.stat.clone().unwrap_or_else(|| entry.summary_label());
         state.companion.broadcast_json(
             "live_updated",
@@ -205,7 +204,6 @@ fn update_character_quest_sync(
     let quest_tracker = res
         .quest_catalog
         .build_tracker_view(&profile.quest_flags, &profile.quest_choices);
-    refresh_active_quest_zone_after_update(state, &clean_slug, &profile);
 
     Ok(UpdateCharacterQuestResponse {
         character: profile,
@@ -214,43 +212,7 @@ fn update_character_quest_sync(
     })
 }
 
-fn refresh_active_quest_zone_after_update(
-    state: &AppState,
-    slug: &str,
-    profile: &CharacterProfile,
-) {
-    let Some(zone) = state.companion.current_zone() else {
-        return;
-    };
-    let res = state.resources();
-    let unclaimed = res.quest_catalog.unclaimed_for_area(
-        &zone.area_id,
-        &profile.quest_flags,
-        &profile.quest_choices,
-    );
-    if unclaimed.is_empty() {
-        state.companion.set_active_quest_zone(None);
-    } else {
-        let area_name = zone
-            .area_name
-            .clone()
-            .unwrap_or_else(|| zone.area_id.clone());
-        state.companion.set_active_quest_zone(Some(QuestZoneAlert {
-            slug: Some(slug.to_string()),
-            area_id: zone.area_id,
-            area_name,
-            act: zone.act.unwrap_or(0),
-            rewards: unclaimed,
-            dialogue_hint: None,
-        }));
-    }
-    state
-        .companion
-        .broadcast_json("companion_state", &state.companion.status_snapshot());
-}
-
 fn emit_quest_zone_alert(state: &AppState, alert: QuestZoneAlert) {
-    state.companion.set_active_quest_zone(Some(alert.clone()));
     state
         .companion
         .dispatch_hud_toast(build_quest_zone_hud_toast(&alert));
@@ -284,7 +246,6 @@ pub fn emit_quest_zone_alert_for_area(
         .quest_catalog
         .unclaimed_for_area(area_id, flags, choices);
     if unclaimed.is_empty() {
-        state.companion.set_active_quest_zone(None);
         return;
     }
     emit_quest_zone_alert(

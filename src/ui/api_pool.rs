@@ -1,9 +1,7 @@
-use std::collections::HashMap;
 use std::fs;
-use std::hash::Hash;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
@@ -11,16 +9,12 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use crate::copilot::{DeathLogEntry, LootEvalRecord};
 use crate::db::IndexDb;
-use crate::synergy::SynergyReport;
 use crate::tree::TreeViolation;
 
 use crate::ui::server::http_cache::fnv1a_64;
 
 const MAX_IDLE_DB_CONNS: usize = 8;
-const MAX_SYNERGY_CACHE_ENTRIES: usize = 32;
-const MAX_COPILOT_LOGS_CACHE_ENTRIES: usize = 32;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoggedApiError {
@@ -87,74 +81,6 @@ impl IntoResponse for ApiError {
             ),
         }
     }
-}
-
-pub(super) struct BoundedMapCache<K, V> {
-    max_entries: usize,
-    entries: RwLock<HashMap<K, V>>,
-}
-
-impl<K: Eq + Hash, V: Clone> BoundedMapCache<K, V> {
-    pub(super) fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries,
-            entries: RwLock::new(HashMap::new()),
-        }
-    }
-
-    pub(super) fn get(&self, key: &K) -> Option<V> {
-        self.entries.read().ok().and_then(|g| g.get(key).cloned())
-    }
-
-    pub(super) fn get_where(&self, key: &K, pred: impl FnOnce(&V) -> bool) -> Option<V> {
-        self.entries.read().ok().and_then(|g| {
-            let v = g.get(key)?;
-            pred(v).then(|| v.clone())
-        })
-    }
-
-    pub(super) fn insert(&self, key: K, value: V) {
-        if let Ok(mut g) = self.entries.write() {
-            if g.len() >= self.max_entries {
-                g.clear();
-            }
-            g.insert(key, value);
-        }
-    }
-
-    pub(super) fn clear(&self) {
-        if let Ok(mut g) = self.entries.write() {
-            g.clear();
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct SynergyCacheKey {
-    pub(super) mechanic: Option<String>,
-    pub(super) include_unverified: bool,
-    pub(super) limit: usize,
-    pub(super) milestone: Option<String>,
-}
-
-pub(super) type SynergyResponseCache = BoundedMapCache<SynergyCacheKey, Arc<SynergyReport>>;
-
-pub(super) fn new_synergy_cache() -> SynergyResponseCache {
-    BoundedMapCache::new(MAX_SYNERGY_CACHE_ENTRIES)
-}
-
-#[derive(Clone)]
-pub(super) struct CachedCopilotLogs {
-    deaths_sig: Option<FileSig>,
-    loot_sig: Option<FileSig>,
-    deaths: Arc<Vec<DeathLogEntry>>,
-    loot_evals: Arc<Vec<LootEvalRecord>>,
-}
-
-pub(super) type CopilotLogsCache = BoundedMapCache<String, CachedCopilotLogs>;
-
-pub(super) fn new_copilot_logs_cache() -> CopilotLogsCache {
-    BoundedMapCache::new(MAX_COPILOT_LOGS_CACHE_ENTRIES)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -275,38 +201,6 @@ impl Drop for PooledIndexDb {
             guard.push(db);
         }
     }
-}
-
-pub(super) fn read_recent_copilot_logs(
-    paths: &crate::config::WorkspacePaths,
-    cache: &CopilotLogsCache,
-    clean_slug: &str,
-) -> Result<(Vec<DeathLogEntry>, Vec<LootEvalRecord>)> {
-    let deaths_path = crate::copilot::default_death_log_path(paths, clean_slug)?;
-    let loot_path = crate::copilot::default_loot_evals_path(paths, clean_slug)?;
-    let deaths_sig = file_sig(&deaths_path);
-    let loot_sig = file_sig(&loot_path);
-    if let Some(hit) = cache.get_where(&clean_slug.to_string(), |e| {
-        e.deaths_sig == deaths_sig && e.loot_sig == loot_sig
-    }) {
-        return Ok(((*hit.deaths).clone(), (*hit.loot_evals).clone()));
-    }
-    let mut deaths = crate::copilot::read_death_entries(&deaths_path)?;
-    deaths.reverse();
-    let mut loot_evals = crate::copilot::load_loot_evals(paths, clean_slug)?;
-    loot_evals.reverse();
-    let deaths_arc = Arc::new(deaths);
-    let loot_arc = Arc::new(loot_evals);
-    cache.insert(
-        clean_slug.to_string(),
-        CachedCopilotLogs {
-            deaths_sig,
-            loot_sig,
-            deaths: Arc::clone(&deaths_arc),
-            loot_evals: Arc::clone(&loot_arc),
-        },
-    );
-    Ok(((*deaths_arc).clone(), (*loot_arc).clone()))
 }
 
 pub(super) fn strip_braces_prefix(mut s: &str) -> &str {

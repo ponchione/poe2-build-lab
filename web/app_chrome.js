@@ -53,7 +53,7 @@ export function renderEmptyWorkbenchState(emptyMount, isEmpty, isBooting, onCrea
   if (!emptyMount) return;
   emptyMount.classList.toggle('hidden', !isEmpty);
   if (isEmpty) {
-    emptyMount.innerHTML = `<div class="empty-card"><h2>Welcome to poe2-build-lab</h2><p>No character profiles exist yet. Create your first Path of Exile 2 v1.0 character to unlock the live skill-tree workbench, 6-pass audit, and co-pilot.</p><button type="button" class="btn btn-primary" data-empty-create>+ Create Character</button></div>`;
+    emptyMount.innerHTML = `<div class="empty-card"><h2>Welcome to poe2-build-lab</h2><p>No character profiles exist yet. Create your first Path of Exile 2 v1.0 character to unlock the live skill tree and 6-pass audit.</p><button type="button" class="btn btn-primary" data-empty-create>+ Create Character</button></div>`;
     emptyMount.querySelector('[data-empty-create]')?.addEventListener('click', () => onCreateClick?.());
   } else if (!isBooting) {
     emptyMount.innerHTML = '';
@@ -124,13 +124,6 @@ export function createWorkbenchDataCache(api) {
     for (const k of overviewCache.keys()) if (!slug || k.startsWith(`${slug}|`)) overviewCache.delete(k);
   }
 
-  function patchOverviewCacheForSlug(slug, mutator) {
-    if (!slug || typeof mutator !== 'function') return;
-    for (const [k, ov] of overviewCache.entries()) {
-      if (k.startsWith(`${slug}|`) && ov) mutator(ov);
-    }
-  }
-
   function invalidateAllCaches() {
     overviewCache.clear();
     geometryCache.clear();
@@ -141,7 +134,6 @@ export function createWorkbenchDataCache(api) {
     fetchOverviewOnce,
     setOverviewCache,
     invalidateOverviewCache,
-    patchOverviewCacheForSlug,
     invalidateAllCaches,
   };
 }
@@ -149,7 +141,7 @@ export function createWorkbenchDataCache(api) {
 export function bindWorkbenchShortcuts({
   checkEditableTarget,
   onFitAllocated,
-  onOpenTreeSteps,
+  onToggleTreeSteps,
   onToggleInspectorDock,
   onToggleTreePane,
   onEscape,
@@ -157,12 +149,11 @@ export function bindWorkbenchShortcuts({
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
   window.addEventListener('keydown', (e) => {
     if (checkEditableTarget?.(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (document.querySelector('dialog:modal, dialog[open], .companion-popover.is-open, .build-menu-popover.is-open, .tree-view-menu.is-open')) return;
+    if (document.querySelector('dialog:modal, dialog[open], .companion-popover.is-open, .build-menu-popover.is-open')) return;
     try {
       if (
         document.getElementById('companion-popover')?.matches(':popover-open') ||
-        document.getElementById('build-menu-popover')?.matches(':popover-open') ||
-        document.getElementById('tree-view-menu')?.matches(':popover-open')
+        document.getElementById('build-menu-popover')?.matches(':popover-open')
       ) return;
     } catch {}
     if (e.key === '/') {
@@ -173,7 +164,7 @@ export function bindWorkbenchShortcuts({
       onFitAllocated?.();
     } else if (e.key === 'p' || e.key === 'P') {
       e.preventDefault();
-      onOpenTreeSteps?.();
+      onToggleTreeSteps?.();
     } else if (e.key === ']') {
       e.preventDefault();
       onToggleInspectorDock?.();

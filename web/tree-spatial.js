@@ -1,7 +1,5 @@
 import {
-  NODE_COLORS,
   cleanStatText,
-  computeLivePlannedDiff,
   computeOrbitArcGeometry,
   computeTreeBounds,
   getMilestoneViewState,
@@ -282,77 +280,10 @@ export function filterPreparedTreeNodes(preparedNodes, query, limit = 20) {
   return { matchedIds, matchedMeta, results };
 }
 
-function applyScrubbedProgressionViewState(baseViewState, progressionSteps, scrubStepIndex) {
-  const limit = Math.max(0, Math.min(progressionSteps.length, Number(scrubStepIndex)));
-  const set0 = new Set();
-  const ws1 = new Set();
-  const ws2 = new Set();
-  const ws3 = new Set();
-  const ascendancy = new Set();
-  const attrChoice = new Map(baseViewState.attrChoice || []);
-  let lastStep = null;
-
-  for (let i = 0; i < limit; i += 1) {
-    const s = progressionSteps[i];
-    const nid = Number(s.node_id);
-    if (!Number.isFinite(nid)) continue;
-    lastStep = s;
-    const targetSet =
-      s.pool === 'ws1'
-        ? ws1
-        : s.pool === 'ws2'
-          ? ws2
-          : s.pool === 'ws3'
-            ? ws3
-            : s.pool === 'asc'
-              ? ascendancy
-              : set0;
-    if (s.action === 'respec') targetSet.delete(nid);
-    else targetSet.add(nid);
-    if (s.attribute_choice) attrChoice.set(nid, String(s.attribute_choice).toLowerCase());
-  }
-
-  return {
-    ...baseViewState,
-    milestone: lastStep?.milestone || baseViewState.milestone,
-    level: lastStep?.estimated_level || 1,
-    set0,
-    ws1,
-    ws2,
-    ws3,
-    ascendancy,
-    attrChoice,
-    pointCount: set0.size + Math.max(ws1.size, ws2.size, ws3.size),
-    isStepScrub: true,
-    scrubStepIndex: limit,
-  };
-}
-
-export function buildDerivedAllocState(
-  prepared,
-  overview,
-  {
-    showDiff = false,
-    pendingAdd = null,
-    pendingRemove = null,
-    progressionStepById = null,
-    progressionSteps = null,
-    scrubStepIndex = null,
-    showStepBadges = false,
-    progTargetNodeId = null,
-  } = {}
-) {
-  let viewState = getMilestoneViewState(overview);
-  const isStepScrub =
-    scrubStepIndex != null && Array.isArray(progressionSteps) && progressionSteps.length > 0;
-  if (isStepScrub) {
-    viewState = applyScrubbedProgressionViewState(viewState, progressionSteps, scrubStepIndex);
-  }
-  const diffSets = computeLivePlannedDiff(overview?.live_tree_diff);
+export function buildDerivedAllocState(prepared, overview, { progressionStepById = null, progTargetNodeId = null } = {}) {
+  const viewState = getMilestoneViewState(overview);
   const firstMilestoneByNode = getNodeFirstMilestoneMap(overview?.staged_milestones);
-  const prevMilestoneNodes = isStepScrub
-    ? new Set()
-    : getPreviousMilestoneNodes(overview?.staged_milestones, viewState.milestone);
+  const prevMilestoneNodes = getPreviousMilestoneNodes(overview?.staged_milestones, viewState.milestone);
   const allocById = new Map();
   const allocatedGroupIds = new Set();
   const canAllocateIds = new Set();
@@ -363,26 +294,17 @@ export function buildDerivedAllocState(
 
   if (!prepared) {
     return {
-      viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds,
+      viewState, allocById, allocatedGroupIds, canAllocateIds,
       unallocEdges, futureEdges, activeEdgeBuckets, newInActCount,
-      showStepBadges: Boolean(showStepBadges), progTargetNodeId,
     };
   }
 
   const classStartId = prepared.geometry.class_start_node_id;
   const ascStartId = prepared.geometry.ascendancy_start_node_id;
-  const allocOpts = {
-    classStartId,
-    ascStartId,
-    diffSets,
-    showDiff,
-    pendingAdd,
-    pendingRemove,
-  };
 
   for (let i = 0; i < prepared.preparedNodes.length; i += 1) {
     const node = prepared.preparedNodes[i].node;
-    const alloc = resolveNodeAllocation(node.id, viewState, allocOpts);
+    const alloc = resolveNodeAllocation(node.id, viewState, { classStartId, ascStartId });
     const progStep = progressionStepById?.get(node.id) || null;
     const firstMs = firstMilestoneByNode.get(node.id) || progStep?.milestone || null;
     alloc.firstMilestone = firstMs;
@@ -408,9 +330,7 @@ export function buildDerivedAllocState(
     if (aFrom?.allocated && !aTo?.allocated) canAllocateIds.add(pe.toId);
     else if (aTo?.allocated && !aFrom?.allocated) canAllocateIds.add(pe.fromId);
     if (pe.isCrossAsc) continue;
-    const bothAlloc = aFrom?.allocated && aTo?.allocated;
-    const anyDiff = aFrom?.diffState || aTo?.diffState;
-    if (bothAlloc || (showDiff && anyDiff)) {
+    if (aFrom?.allocated && aTo?.allocated) {
       const color = resolveActiveEdgeColor(aFrom, aTo);
       let list = activeEdgeBuckets.get(color);
       if (!list) {
@@ -430,8 +350,7 @@ export function buildDerivedAllocState(
   }
 
   return {
-    viewState, diffSets, allocById, allocatedGroupIds, canAllocateIds,
+    viewState, allocById, allocatedGroupIds, canAllocateIds,
     unallocEdges, futureEdges, activeEdgeBuckets, newInActCount,
-    showStepBadges: Boolean(showStepBadges), progTargetNodeId,
   };
 }

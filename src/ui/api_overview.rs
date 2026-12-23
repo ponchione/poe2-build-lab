@@ -1,16 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tracing::warn;
 
 use crate::buildspec::{BuildSpec, LoadedBuildSpec};
-use crate::character::{character_dir, diff_passive_trees};
+use crate::character::character_dir;
 use crate::eval::{EvalOptions, evaluate_loaded_with_supervisor};
 use crate::guardrails::{
     AuditContext, AuditOptions, AuditResources, audit_spec_with_eval_and_context,
-    derive_milestone_tree_only, primary_skill_group_for_ws,
+    primary_skill_group_for_ws,
 };
 use crate::ingest::clean_skilltree_stat_text;
 use crate::pob::PassiveCoverage;
@@ -23,12 +22,10 @@ use super::api_cache::{CachedOverviewCore, OverviewCacheKey};
 use super::api_milestone::{
     build_staged_milestones_sync, resolve_ui_milestone_spec, split_set0_and_ascendancy,
 };
-use super::api_pool::{
-    file_sig, read_recent_copilot_logs, sibling_overrides_sig, strip_braces_prefix,
-};
+use super::api_pool::{file_sig, sibling_overrides_sig, strip_braces_prefix};
 use super::{
-    ApiError, AppState, LiveTreeDiffResponse, LoadedGameResources, OverviewEvalBlock,
-    OverviewResponse, OverviewTreeState, TreeStateAttributeChoices, lock_ready_supervisor,
+    ApiError, AppState, LoadedGameResources, OverviewEvalBlock, OverviewResponse,
+    OverviewTreeState, TreeStateAttributeChoices, lock_ready_supervisor,
     resolve_effective_milestone, resolve_live_spec,
 };
 use crate::character::CharacterProfile;
@@ -43,8 +40,6 @@ fn assemble_overview_response(
     milestone: String,
     core: &CachedOverviewCore,
 ) -> Result<OverviewResponse, ApiError> {
-    let (deaths, loot_evals) =
-        read_recent_copilot_logs(&state.paths, &state.copilot_logs_cache, clean_slug)?;
     let quest_tracker = res
         .quest_catalog
         .build_tracker_view(&profile.quest_flags, &profile.quest_choices);
@@ -56,14 +51,11 @@ fn assemble_overview_response(
         milestone,
         spec: core.spec.clone(),
         tree_state: core.tree_state.clone(),
-        live_tree_diff: core.live_tree_diff.clone(),
         staged_milestones: core.staged_milestones.clone(),
         skill_roadmap: core.skill_roadmap.clone(),
         tree_progression: core.tree_progression.clone(),
         eval: core.eval.clone(),
         audit: core.audit.clone(),
-        deaths,
-        loot_evals,
         quest_tracker,
         live_spirit_gap: spirit_gap,
         unconfirmed_attributes: unconfirmed,
@@ -72,7 +64,7 @@ fn assemble_overview_response(
 }
 
 /// Builds the workbench overview for a character's live state (`live.toml`, evaluated at the
-/// character's own act) with the planned build as a comparison overlay at `compare_milestone`
+/// character's own act) with the planned build staged at `compare_milestone`
 /// (default: the character's live act).
 pub fn compute_overview_sync(
     state: &AppState,
@@ -238,11 +230,6 @@ pub fn compute_overview_sync(
         &res,
     )?;
     let tree_state = build_overview_tree_state(&res.graph, &spec, &eval_passive_cov);
-    let live_tree_diff = planned_spec
-        .as_ref()
-        .map(|plan| compute_live_tree_diff(&res, &planned_path, &effective_milestone, &spec, plan))
-        .transpose()?;
-
     let headline = HeadlineStats::from_outputs(&eval_outputs);
     let eval = OverviewEvalBlock {
         headline,
@@ -253,7 +240,6 @@ pub fn compute_overview_sync(
     let core = Arc::new(CachedOverviewCore {
         spec,
         tree_state,
-        live_tree_diff,
         staged_milestones,
         skill_roadmap,
         tree_progression,
@@ -404,27 +390,4 @@ fn build_overview_tree_state(
         jewels,
         allocation_order,
     }
-}
-
-fn compute_live_tree_diff(
-    res: &LoadedGameResources,
-    planned_path: &Path,
-    compare_milestone: &str,
-    live_spec: &BuildSpec,
-    planned_base_spec: &BuildSpec,
-) -> Result<LiveTreeDiffResponse> {
-    let ms_prof = res.milestones.get(compare_milestone)?;
-    let planned_stage = derive_milestone_tree_only(
-        planned_base_spec,
-        Some(planned_path),
-        ms_prof,
-        &res.graph,
-        false,
-        0,
-    )?;
-    let diff = diff_passive_trees(&res.graph, live_spec, &planned_stage.spec);
-    Ok(LiveTreeDiffResponse {
-        only_in_planned: diff.added.into_iter().map(|n| n.id).collect(),
-        only_in_live: diff.removed.into_iter().map(|n| n.id).collect(),
-    })
 }

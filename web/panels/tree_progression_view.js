@@ -1,94 +1,10 @@
-import { cleanStatText, escapeHtml, readJsonObject, writeJsonObject } from '../core.js';
-import { MILESTONE_LABELS } from '../milestones.js';
+import { escapeHtml } from '../core.js';
+import { MILESTONE_LABELS, getMilestoneMeta } from '../milestones.js';
 
-const TREE_CHECKS_PREFIX = 'poe2lab.treeChecks.';
 const TP_MAJOR_KINDS = new Set(['notable', 'keystone', 'jewel', 'variant', 'choice']);
 
 export function formatProgressionClusterKey(step) {
   return `${step.milestone}:${step.pool}:${step.cluster_name || 'Passive Path'}`;
-}
-
-export function formatScrubStepStatus(step, val, total, isUnscrubbed = false) {
-  if (isUnscrubbed) {
-    return { label: `All ${total} steps`, aria: `All ${total} passive steps` };
-  }
-  return step
-    ? {
-        label: `Step ${val}/${total} · ${step.source_label}`,
-        aria: `Step ${val} of ${total}, ${step.source_label}, ${step.name}`,
-      }
-    : {
-        label: `Step 0/${total} · Start`,
-        aria: `Step 0 of ${total}, Class Start`,
-      };
-}
-
-export function loadSavedTreeChecks(slug, storage = globalThis.window?.localStorage) {
-  return slug ? readJsonObject(`${TREE_CHECKS_PREFIX}${slug}`, storage) : {};
-}
-
-export function saveTreeChecks(slug, overrides, storage = globalThis.window?.localStorage) {
-  if (slug) writeJsonObject(`${TREE_CHECKS_PREFIX}${slug}`, overrides, storage);
-}
-
-export function isTreeStepChecked(step, overrides = {}, hasLiveSpec = false) {
-  if (!step) return false;
-  if (hasLiveSpec) return Boolean(step.live_done);
-  const key = String(step.node_id);
-  if (overrides && Object.hasOwn(overrides, key)) {
-    return Boolean(overrides[key]);
-  }
-  return Boolean(step.live_done);
-}
-
-export function resolveTreeProgression(overview, geometry = null) {
-  if (overview?.tree_progression && Array.isArray(overview.tree_progression.steps)) {
-    return overview.tree_progression;
-  }
-  const tree = overview?.tree_state;
-  const milestone = overview?.milestone || overview?.character?.current_milestone || 'endgame';
-  const level = Number(overview?.character?.current_level || overview?.spec?.character?.level || 1);
-  if (!tree) {
-    return {
-      current_milestone: milestone, current_level: level, has_live_spec: Boolean(overview?.live_tree_diff),
-      total_points: 0, total_ascendancy_points: 0, live_allocated_count: 0, next_step_index: null, acts: [], steps: [],
-    };
-  }
-
-  const nodeById = new Map((geometry?.nodes || []).map((n) => [Number(n.id), n]));
-  const ordered =
-    Array.isArray(tree.allocation_order) && tree.allocation_order.length
-      ? tree.allocation_order
-      : Array.isArray(tree.set0)
-        ? tree.set0
-        : [];
-  const strSet = new Set((tree.attributes?.str || []).map(Number));
-  const dexSet = new Set((tree.attributes?.dex || []).map(Number));
-  const intSet = new Set((tree.attributes?.int || []).map(Number));
-  const steps = ordered.map((rawId, idx) => {
-    const nid = Number(rawId);
-    const node = nodeById.get(nid);
-    const lv = Math.min(100, idx + 2);
-    const attr = strSet.has(nid) ? 'STR' : dexSet.has(nid) ? 'DEX' : intSet.has(nid) ? 'INT' : null;
-    const isMajor = node?.kind === 'notable' || node?.kind === 'keystone';
-    return {
-      step_index: idx + 1, point_number: idx + 1, node_id: nid,
-      name: node?.name ? cleanStatText(node.name) : `Node #${nid}`, kind: node?.kind || 'small',
-      pool: 'set0', action: 'allocate', milestone, estimated_level: lv, source_kind: 'level',
-      source_label: `Lv ${lv}`, short_badge: `L${lv}`, quest_banner: null,
-      cluster_name: isMajor ? cleanStatText(node.name || '') : 'Passive Path',
-      attribute_choice: attr, variant_name: null, jewel_name: null, paired_with: null,
-      stats: (node?.stats || []).slice(0, 2).map(cleanStatText), live_done: false,
-    };
-  });
-
-  return {
-    current_milestone: milestone, current_level: level, has_live_spec: Boolean(overview?.live_tree_diff),
-    total_points: steps.length, total_ascendancy_points: Array.isArray(tree.ascendancy) ? tree.ascendancy.length : 0,
-    live_allocated_count: 0, next_step_index: null,
-    acts: steps.length ? [{ milestone, label: MILESTONE_LABELS[milestone] || milestone, level, is_current: true, start_step_index: 1, end_step_index: steps.length, points_added: steps.length, asc_added: 0 }] : [],
-    steps,
-  };
 }
 
 export function buildProgressionStepByNodeMap(progression) {
@@ -103,23 +19,32 @@ export function buildProgressionStepByNodeMap(progression) {
   return byId;
 }
 
+export function selectTreeSteps(progression, questTracker, milestone) {
+  const rewards = (questTracker?.entries || []).filter((entry) => entry.passive_node_id != null);
+  const rewardNodeIds = new Set(rewards.map((entry) => entry.passive_node_id));
+  const pointSteps = (progression?.steps || []).filter((step) => !rewardNodeIds.has(step.node_id));
+  const { act } = getMilestoneMeta(milestone);
+  return {
+    nextStep: pointSteps.find((step) => !step.live_done) || null,
+    actSteps: pointSteps.filter((step) => step.milestone === milestone),
+    freeRewards: rewards.filter((entry) => entry.act === act || (entry.act < act && !entry.claimed)),
+  };
+}
+
 export function buildProgressionClusterGroups(steps) {
   const groups = [];
   let cur = null;
   for (const step of steps || []) {
-    const name = step.cluster_name || 'Passive Path';
     const key = formatProgressionClusterKey(step);
     if (!cur || cur.key !== key) {
       cur = {
         key,
-        milestone: step.milestone,
         pool: step.pool,
-        name,
+        name: step.cluster_name || 'Passive Path',
         steps: [],
         questBanner: null,
         minLevel: step.estimated_level,
         maxLevel: step.estimated_level,
-        landmarkStep: null,
       };
       groups.push(cur);
     }
@@ -127,7 +52,6 @@ export function buildProgressionClusterGroups(steps) {
     if (step.quest_banner && !cur.questBanner) cur.questBanner = step.quest_banner;
     if (step.estimated_level < cur.minLevel) cur.minLevel = step.estimated_level;
     if (step.estimated_level > cur.maxLevel) cur.maxLevel = step.estimated_level;
-    if (TP_MAJOR_KINDS.has(step.kind)) cur.landmarkStep = step;
   }
   return groups;
 }
@@ -149,21 +73,16 @@ function nodeGlyph(kind, action) {
   return '•';
 }
 
-function renderStepRowHtml(step, {
-  checked,
-  isNext,
-  isSelected,
-  isScrubbed,
-  supportsHas,
-}) {
-  const inputId = `tp-chk-${step.step_index}`;
-  const isMajor = TP_MAJOR_KINDS.has(step.kind);
+function stepInputId(step) {
+  return `tp-check-${step.step_index}`;
+}
+
+function renderStepRowHtml(step, { isNext, isSelected, isDone, isOffline, supportsHas }) {
   const rowClasses = [
     'tp-step-row',
-    !supportsHas && checked ? 'is-checked' : '',
+    !supportsHas && isDone ? 'is-checked' : '',
     isSelected ? 'is-selected' : '',
     isNext ? 'is-next' : '',
-    isScrubbed ? 'is-scrub-future' : '',
     step.action === 'respec' ? 'is-respec' : '',
   ]
     .filter(Boolean)
@@ -182,32 +101,25 @@ function renderStepRowHtml(step, {
   if (step.pool === 'ws1') chips.push('<span class="badge badge-crimson">WS 1</span>');
   else if (step.pool === 'ws2') chips.push('<span class="badge badge-cyan">WS 2</span>');
   else if (step.pool === 'ws3') chips.push('<span class="badge badge-violet">WS 3</span>');
-  else if (step.pool === 'asc') chips.push('<span class="badge badge-gold">Asc</span>');
 
-  const statText = Array.isArray(step.stats) && step.stats.length
-    ? `<div class="tp-step-stats">${escapeHtml(step.stats.join(' · '))}</div>`
+  const statText = step.stats?.length
+    ? `<span class="tp-step-stats">${escapeHtml(step.stats.join(' · '))}</span>`
     : '';
   const pairLine = step.paired_with
-    ? `<div class="tp-step-pair">Paired: ${escapeHtml(step.paired_with)}</div>`
+    ? `<span class="tp-step-pair">Paired: ${escapeHtml(step.paired_with)}</span>`
     : '';
-  const ptTag = step.action === 'respec'
-    ? '↺'
-    : step.point_number != null
-      ? `#${step.point_number}`
-      : '★';
 
   return `
-    <div class="${rowClasses}" data-tp-step-row="${step.step_index}">
-      <input type="checkbox" id="${inputId}" class="tp-step-check" data-tp-check="${step.node_id}" aria-label="Mark ${escapeHtml(step.name)} allocated" ${checked ? 'checked' : ''} />
-      <button type="button" class="tp-step-btn" data-tp-focus-node="${step.node_id}" data-tp-focus-step="${step.step_index}">
+    <div class="${rowClasses}">
+      <input type="checkbox" id="${stepInputId(step)}" class="tp-step-check" data-tp-check="${step.step_index}" aria-label="Mark ${escapeHtml(step.name)} ${step.action === 'respec' ? 'refunded' : 'allocated'}" ${isDone ? 'checked' : ''} ${isOffline ? 'disabled' : ''} />
+      <button type="button" id="tp-step-${step.step_index}" class="tp-step-btn" data-tp-focus-node="${step.node_id}">
         <span class="tp-step-top">
           <span class="tp-step-left">
-            <span class="tp-step-pt mono">${isNext ? '→' : ptTag}</span>
             <span class="tp-glyph tp-pool-${escapeHtml(step.pool)}" aria-hidden="true">${nodeGlyph(step.kind, step.action)}</span>
-            <span class="tp-step-name${isMajor ? ' is-major' : ''}">${escapeHtml(step.name)}</span>
+            <span class="tp-step-name${TP_MAJOR_KINDS.has(step.kind) ? ' is-major' : ''}">${escapeHtml(step.name)}</span>
             ${chips.join('')}
           </span>
-          <span class="tp-step-source mono">${escapeHtml(step.source_label)}</span>
+          <span class="tp-step-source mono" title="${escapeHtml(step.source_label)}">${escapeHtml(step.short_badge || step.source_label)}</span>
         </span>
         ${statText}
         ${pairLine}
@@ -216,197 +128,102 @@ function renderStepRowHtml(step, {
   `;
 }
 
-export function renderTreeProgressionHtml(
-  progression,
-  {
-    grouped = true,
-    showBadges = true,
-    showAllActs = true,
-    hideDone = false,
-    activeMilestone = null,
-    scrubStepIndex = null,
-    selectedNodeId = null,
-    overrides = {},
-    openClusters = new Set(),
-    supportsHas = true,
-  } = {}
-) {
-  const allSteps = Array.isArray(progression?.steps) ? progression.steps : [];
-  const allActs = Array.isArray(progression?.acts) ? progression.acts : [];
-  const totalSteps = allSteps.length;
-  const activeMs = activeMilestone || progression?.current_milestone || 'endgame';
-  const acts = showAllActs ? allActs : allActs.filter((a) => a.milestone === activeMs);
-  const hasLiveSpec = Boolean(progression?.has_live_spec);
+function renderClusterHtml(cluster, { nextStep, clusterOpen, renderRow }) {
+  const hasNext = Boolean(nextStep && cluster.steps.includes(nextStep));
+  const isOpen = clusterOpen.get(cluster.key) ?? hasNext;
+  const lvSpan = cluster.minLevel === cluster.maxLevel ? `Lv ${cluster.minLevel}` : `Lv ${cluster.minLevel}–${cluster.maxLevel}`;
+  const statusHtml = hasNext
+    ? '<span class="badge badge-good">Next</span>'
+    : cluster.steps.every((step) => step.live_done)
+      ? '<span class="badge badge-neutral">Done</span>'
+      : `<span class="tp-cluster-count mono">${cluster.steps.length} ${cluster.steps.length === 1 ? 'pt' : 'pts'}</span>`;
+  const questHtml = cluster.questBanner
+    ? `<div class="tp-quest-banner">${cluster.pool === 'asc' ? '✦' : '⚔'} ${escapeHtml(cluster.questBanner)}</div>`
+    : '';
+  return `
+    ${questHtml}
+    <details class="tp-cluster${hasNext ? ' has-next' : ''}" data-tp-cluster="${escapeHtml(cluster.key)}" ${isOpen ? 'open' : ''}>
+      <summary id="tp-cluster-${cluster.steps[0].step_index}" class="tp-cluster-summary">
+        <span class="tp-cluster-left">
+          <i class="dot ${poolDotClass(cluster.pool)}" aria-hidden="true"></i>
+          <span class="tp-cluster-name">${escapeHtml(cluster.name)}</span>
+        </span>
+        <span class="tp-cluster-right">
+          <span class="tp-cluster-lv mono">${lvSpan}</span>
+          ${statusHtml}
+        </span>
+      </summary>
+      <div class="tp-cluster-body">${cluster.steps.map(renderRow).join('')}</div>
+    </details>
+  `;
+}
 
-  let nextStep = null;
-  for (const s of allSteps) {
-    if (!isTreeStepChecked(s, overrides, hasLiveSpec)) {
-      nextStep = s;
-      break;
-    }
-  }
-  const doneCount = allSteps.filter((s) => isTreeStepChecked(s, overrides, hasLiveSpec)).length;
-  const scrubVal = scrubStepIndex != null ? Math.max(0, Math.min(totalSteps, scrubStepIndex)) : totalSteps;
-  const scrubbedStep = scrubVal > 0 ? allSteps[scrubVal - 1] : null;
-  const { label: scrubLabel, aria: scrubAria } = formatScrubStepStatus(
-    scrubbedStep,
-    scrubVal,
-    totalSteps,
-    scrubStepIndex == null
-  );
-  const renderRow = (s) =>
-    renderStepRowHtml(s, {
-      checked: isTreeStepChecked(s, overrides, hasLiveSpec),
-      isNext: Boolean(nextStep && nextStep.step_index === s.step_index),
-      isSelected: selectedNodeId != null && Number(selectedNodeId) === Number(s.node_id),
-      isScrubbed: scrubStepIndex != null && s.step_index > scrubStepIndex,
+function rewardInputId(entry) {
+  return `tp-reward-${entry.passive_node_id}`;
+}
+
+function renderFreeRewardHtml(entry, { act, isOffline, pendingValue }) {
+  const inputId = rewardInputId(entry);
+  const disabledAttr = isOffline ? 'disabled' : '';
+  const options = entry.options || [];
+  const isChoice = options.length > 0;
+  const claimed = pendingValue === undefined ? entry.claimed : Boolean(pendingValue);
+  const picked = claimed ? pendingValue ?? entry.selected_option : '';
+  const name = entry.info || entry.area;
+  const where = entry.act < act ? `${entry.area} · Act ${entry.act}` : entry.area;
+  const controlHtml = isChoice
+    ? `<select id="${inputId}" class="select select-sm tp-reward-choice" data-tp-reward-choice="${escapeHtml(entry.id)}" aria-label="Reward taken from ${escapeHtml(name)}" ${disabledAttr}>
+        <option value="" ${picked ? '' : 'selected'}>Pick one of ${options.length}</option>
+        ${options.map((option) => `<option value="${escapeHtml(option)}" ${picked === option ? 'selected' : ''}>${escapeHtml(option)}</option>`).join('')}
+      </select>`
+    : '';
+  return `
+    <li class="tp-reward${claimed ? ' is-claimed' : ''}">
+      ${isChoice
+        ? `<span class="tp-reward-mark" aria-hidden="true">${claimed ? '✓' : '◇'}</span>`
+        : `<input type="checkbox" id="${inputId}" class="tp-step-check" data-tp-reward="${escapeHtml(entry.id)}" ${claimed ? 'checked' : ''} ${disabledAttr} />`}
+      <div class="tp-reward-copy">
+        ${isChoice ? `<span class="tp-reward-name">${escapeHtml(name)}</span>` : `<label for="${inputId}" class="tp-reward-name">${escapeHtml(name)}</label>`}
+        ${entry.stat ? `<span class="tp-reward-stat">${escapeHtml(entry.stat)}</span>` : ''}
+        <button type="button" id="${inputId}-where" class="tp-reward-where" data-tp-focus-node="${entry.passive_node_id}" title="Show on the tree">${escapeHtml(where)}</button>
+        ${controlHtml}
+      </div>
+    </li>
+  `;
+}
+
+export function renderTreeStepsPillHtml(nextStep) {
+  if (!nextStep) return '<span class="tp-next-copy">Tree Steps</span><span aria-hidden="true">▸</span>';
+  const attribute = nextStep.attribute_choice ? ` (+5 ${escapeHtml(nextStep.attribute_choice)})` : '';
+  return `
+    <span class="tp-next-dot" aria-hidden="true"></span>
+    <span class="tp-next-copy"><strong>Next:</strong> ${escapeHtml(nextStep.name)}${attribute}</span>
+    <span class="tp-next-src mono">${escapeHtml(nextStep.source_label)}</span>
+    <span aria-hidden="true">▸</span>
+  `;
+}
+
+export function renderTreeStepsBodyHtml(
+  { nextStep, actSteps, freeRewards },
+  { milestone, selectedNodeId = null, clusterOpen = new Map(), pendingInputs = new Map(), isOffline = false, supportsHas = true } = {}
+) {
+  const renderRow = (step) =>
+    renderStepRowHtml(step, {
+      isNext: step === nextStep,
+      isSelected: selectedNodeId === step.node_id,
+      isDone: pendingInputs.get(stepInputId(step)) ?? step.live_done,
+      isOffline,
       supportsHas,
     });
-
-  let visibleCount = 0;
-  const actsHtml = acts
-    .map((act) => {
-      const actSteps = allSteps.filter((s) => s.milestone === act.milestone);
-      const filtered = hideDone
-        ? actSteps.filter((s) => !isTreeStepChecked(s, overrides, hasLiveSpec))
-        : actSteps;
-      if (!filtered.length) return '';
-      visibleCount += filtered.length;
-
-      let contentHtml = '';
-      if (grouped) {
-        const clusters = buildProgressionClusterGroups(filtered);
-        contentHtml = clusters
-          .map((c) => {
-            const hasNext = Boolean(nextStep && c.steps.some((s) => s.step_index === nextStep.step_index));
-            const allDone = c.steps.every((s) => isTreeStepChecked(s, overrides, hasLiveSpec));
-            const isOpen = openClusters.has(c.key) || hasNext;
-            const lvSpan = c.minLevel === c.maxLevel ? `Lv ${c.minLevel}` : `Lv ${c.minLevel}–${c.maxLevel}`;
-            const statusPill = hasNext
-              ? '<span class="badge badge-good">Next</span>'
-              : allDone
-                ? '<span class="badge badge-neutral">Done</span>'
-                : `<span class="tp-cluster-count mono">${c.steps.length} pts</span>`;
-            const questHtml = c.questBanner
-              ? `<div class="tp-quest-banner">${c.pool === 'asc' ? '✦' : '⚔'} ${escapeHtml(c.questBanner)}</div>`
-              : '';
-            const rowsHtml = c.steps.map(renderRow).join('');
-
-            return `
-              ${questHtml}
-              <details class="tp-cluster${hasNext ? ' has-next' : ''}" data-tp-cluster="${escapeHtml(c.key)}" ${isOpen ? 'open' : ''}>
-                <summary class="tp-cluster-summary">
-                  <span class="tp-cluster-left">
-                    <i class="dot ${poolDotClass(c.pool)}" aria-hidden="true"></i>
-                    <span class="tp-cluster-name">${escapeHtml(c.name)}</span>
-                  </span>
-                  <span class="tp-cluster-right">
-                    <span class="tp-cluster-lv mono">${lvSpan}</span>
-                    ${statusPill}
-                  </span>
-                </summary>
-                <div class="tp-cluster-body">${rowsHtml}</div>
-              </details>
-            `;
-          })
-          .join('');
-      } else {
-        contentHtml = filtered
-          .map((s) => {
-            const qHtml = s.quest_banner
-              ? `<div class="tp-quest-banner">${s.pool === 'asc' ? '✦' : '⚔'} ${escapeHtml(s.quest_banner)}</div>`
-              : '';
-            return `${qHtml}${renderRow(s)}`;
-          })
-          .join('');
-      }
-
-      const subParts = [];
-      if (act.points_added > 0) subParts.push(`+${act.points_added} pts`);
-      if (act.asc_added > 0) subParts.push(`+${act.asc_added} Asc`);
-      const actSub = `Lv ${act.level}${subParts.length ? ` · ${subParts.join(' · ')}` : ''}`;
-
-      return `
-        <section class="tp-act${act.is_current ? ' is-current' : ''}">
-          <div class="tp-act-head">
-            <span class="inline-join">
-              <span class="tp-act-title">${escapeHtml(act.label)}</span>
-              ${act.is_current ? '<span class="badge badge-good">Active Act</span>' : ''}
-            </span>
-            <span class="tp-act-sub mono">${escapeHtml(actSub)}</span>
-          </div>
-          <div class="tp-act-list">${contentHtml}</div>
-        </section>
-      `;
-    })
-    .filter(Boolean)
-    .join('');
-
-  const nextBarHtml = nextStep
+  const clustersHtml = actSteps.length
+    ? buildProgressionClusterGroups(actSteps).map((cluster) => renderClusterHtml(cluster, { nextStep, clusterOpen, renderRow })).join('')
+    : `<div class="panel-muted">The plan adds no passives in ${escapeHtml(MILESTONE_LABELS[milestone] || milestone)}.</div>`;
+  const { act } = getMilestoneMeta(milestone);
+  const rewardsHtml = freeRewards.length
     ? `
-      <button type="button" class="tp-next-pill" data-tp-focus-node="${nextStep.node_id}" data-tp-focus-step="${nextStep.step_index}" title="Jump to next passive node on the tree">
-        <span class="tp-next-dot" aria-hidden="true"></span>
-        <span class="tp-next-copy"><strong>Next:</strong> ${escapeHtml(nextStep.name)}${nextStep.attribute_choice ? ` (+5 ${escapeHtml(nextStep.attribute_choice)})` : ''}</span>
-        <span class="tp-next-src mono">${escapeHtml(nextStep.source_label)}</span>
-      </button>
+      <h3 class="card-title tp-rewards-title">Free Rewards</h3>
+      <ul class="tp-rewards">${freeRewards.map((entry) => renderFreeRewardHtml(entry, { act, isOffline, pendingValue: pendingInputs.get(rewardInputId(entry)) })).join('')}</ul>
     `
     : '';
-
-  const scrubberHtml = totalSteps > 0
-    ? `
-      <div class="tp-scrubber">
-        <div class="tp-scrubber-row">
-          <button type="button" class="btn btn-xs" data-tp-step="-1" aria-label="Previous passive step" title="Step back 1 passive point">‹</button>
-          <label for="tp-range" class="visually-hidden">Passive tree progression scrubber</label>
-          <input type="range" id="tp-range" class="tp-scrubber-range" data-tp-scrubber min="0" max="${totalSteps}" step="1" value="${scrubVal}" aria-valuetext="${escapeHtml(scrubAria)}" style="--attr-min:0;--attr-max:${totalSteps};--control-value:${scrubVal};" />
-          <button type="button" class="btn btn-xs" data-tp-step="1" aria-label="Next passive step" title="Advance 1 passive point">›</button>
-        </div>
-        <div class="tp-scrubber-meta">
-          <span class="mono" data-tp-scrubber-readout>${escapeHtml(scrubLabel)}</span>
-          ${scrubStepIndex != null ? '<button type="button" class="btn btn-xs" data-tp-clear-scrub>Reset to Act</button>' : `<span class="mono muted">${doneCount}/${totalSteps} checked</span>`}
-        </div>
-      </div>
-    `
-    : '';
-
-  const bodyHtml =
-    totalSteps === 0
-      ? '<div class="panel-muted">No passive tree points allocated yet.</div>'
-      : visibleCount === 0
-        ? '<div class="panel-muted">All steps in this view are checked off. Uncheck "Hide checked" or enable "All acts" to review them.</div>'
-        : `<div class="tp-acts">${actsHtml}</div>`;
-
-  return `
-    <div class="tp-root">
-      <div class="tp-header">
-        <div class="inline-join">
-          <h2 class="card-title">Passive Tree Progression</h2>
-          <span class="badge badge-neutral mono">${progression?.total_points || 0} pts${progression?.total_ascendancy_points ? ` · ${progression.total_ascendancy_points} Asc` : ''}</span>
-        </div>
-        <div class="tp-controls">
-          <label class="roadmap-hide-toggle" for="tp-grp">
-            <input type="checkbox" id="tp-grp" class="roadmap-check" data-tp-grouped ${grouped ? 'checked' : ''} />
-            <span>Clusters</span>
-          </label>
-          <label class="roadmap-hide-toggle" for="tp-bdg">
-            <input type="checkbox" id="tp-bdg" class="roadmap-check" data-tp-badges ${showBadges ? 'checked' : ''} />
-            <span>Lv badges</span>
-          </label>
-          ${allActs.length > 1 ? `
-            <label class="roadmap-hide-toggle" for="tp-all">
-              <input type="checkbox" id="tp-all" class="roadmap-check" data-tp-all-acts ${showAllActs ? 'checked' : ''} />
-              <span>All acts</span>
-            </label>
-          ` : ''}
-          <label class="roadmap-hide-toggle" for="tp-hide">
-            <input type="checkbox" id="tp-hide" class="roadmap-check" data-tp-hide-done ${hideDone ? 'checked' : ''} />
-            <span>Hide checked</span>
-          </label>
-        </div>
-        ${nextBarHtml}
-        ${scrubberHtml}
-      </div>
-      ${bodyHtml}
-    </div>
-  `;
+  return `<div class="tp-act-list">${clustersHtml}</div>${rewardsHtml}`;
 }

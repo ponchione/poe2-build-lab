@@ -268,30 +268,6 @@ export function resolveSupportArt(gemOrName) {
   return null;
 }
 
-export function resolveEntityIcon(entity) {
-  if (!entity || !gaState.manifest) return null;
-  const kind = gaNorm(entity.kind);
-  if (kind === 'support') {
-    const sup = resolveSupportArt(entity);
-    return sup ? { url: sup.url, frame: sup.lineage ? 'support-lineage' : 'support' } : null;
-  }
-  if (kind === 'gem' || kind === 'skill') {
-    const url = resolveSkillIcon(entity);
-    if (url) return { url, frame: 'skill' };
-    const sup = resolveSupportArt(entity);
-    return sup ? { url: sup.url, frame: sup.lineage ? 'support-lineage' : 'support' } : null;
-  }
-  if (kind === 'unique') {
-    const art = resolveItemArt({ title: entity.name, rarity: 'Unique' });
-    return art ? { url: art.url, frame: 'unique' } : null;
-  }
-  if (kind === 'base') {
-    const art = resolveItemArt({ baseName: entity.name });
-    return art ? { url: art.url, frame: 'base' } : null;
-  }
-  return null;
-}
-
 const SLOT_SILHOUETTE_PATHS = {
   weapon: 'M18.5 3.5l2 2-9.2 9.2 2.2 2.2-1.4 1.4-2.2-2.2-3.4 3.4-2-2 3.4-3.4-2.2-2.2 1.4-1.4 2.2 2.2L18.5 3.5z',
   offhand: 'M12 3l7 3v5.5c0 4.5-3 8.1-7 9.5-4-1.4-7-5-7-9.5V6l7-3z',

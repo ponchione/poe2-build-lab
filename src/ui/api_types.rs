@@ -5,14 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::buildspec::BuildSpec;
 use crate::character::{CharacterProfile, CharacterSummary};
-use crate::copilot::{
-    DeathLogEntry, ItemEvalReport, LootEvalRecord, LootEvalVerdict, QuestTrackerView,
-};
+use crate::copilot::{ItemEvalReport, LootEvalRecord, LootEvalVerdict, QuestTrackerView};
 use crate::export::ExportWarning;
 use crate::guardrails::AuditReport;
 use crate::pob::OutputScalar;
 use crate::pob::headline::HeadlineStats;
-use crate::tree::TreeViolation;
 use crate::ui::companion::PendingTreeResync;
 use crate::ui::skill_roadmap::SkillRoadmapView;
 use crate::ui::tree_progression::TreeProgressionView;
@@ -79,24 +76,6 @@ pub struct PatchCharacterRequest {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-pub struct SearchQuery {
-    pub q: String,
-    pub kind: Option<String>,
-    pub limit: Option<usize>,
-    pub milestone: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct SynergyQuery {
-    pub mechanic: Option<String>,
-    pub include_unverified: Option<bool>,
-    pub limit: Option<usize>,
-    pub milestone: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
 pub struct GeometryQuery {
     pub class: Option<String>,
     pub ascendancy: Option<String>,
@@ -108,15 +87,12 @@ pub struct OverviewQuery {
     pub milestone: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct TreeStateAttributeChoices {
     pub str: Vec<u32>,
     pub dex: Vec<u32>,
     pub int: Vec<u32>,
 }
-
-pub type TreeSaveAttributes = TreeStateAttributeChoices;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct OverviewTreeState {
@@ -130,12 +106,6 @@ pub struct OverviewTreeState {
     pub variants: BTreeMap<String, u32>,
     pub jewels: BTreeMap<String, String>,
     pub allocation_order: Vec<u32>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct LiveTreeDiffResponse {
-    pub only_in_planned: Vec<u32>,
-    pub only_in_live: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,73 +169,17 @@ pub struct OverviewResponse {
     pub milestone: String,
     pub spec: BuildSpec,
     pub tree_state: OverviewTreeState,
-    pub live_tree_diff: Option<LiveTreeDiffResponse>,
     pub staged_milestones: Vec<StagedMilestoneView>,
     pub skill_roadmap: SkillRoadmapView,
     pub tree_progression: TreeProgressionView,
     pub eval: OverviewEvalBlock,
     pub audit: Option<AuditReport>,
-    pub deaths: Vec<DeathLogEntry>,
-    pub loot_evals: Vec<LootEvalRecord>,
     pub quest_tracker: QuestTrackerView,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_spirit_gap: Option<LiveSpiritGap>,
     pub unconfirmed_attributes: Vec<UnconfirmedAttribute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_tree_out_of_sync: Option<PendingTreeResync>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct PreviewAddNode {
-    pub id: u32,
-    pub weapon_set: u8,
-    pub attribute: Option<String>,
-    pub variant_effect_id: Option<u32>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct EvalPreviewRequest {
-    pub add_nodes: Vec<PreviewAddNode>,
-    pub remove_nodes: Vec<u32>,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct EvalPreviewDeltas {
-    pub full_dps: f64,
-    pub full_dps_pct: f64,
-    pub total_ehp: f64,
-    pub total_ehp_pct: f64,
-    pub phys_max_hit: f64,
-    pub fire_max_hit: f64,
-    pub cold_max_hit: f64,
-    pub lightning_max_hit: f64,
-    pub chaos_max_hit: f64,
-    pub life: f64,
-    pub energy_shield: f64,
-    pub spirit_unreserved: f64,
-    pub mana_unreserved: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct EvalPreviewResponse {
-    pub legal: bool,
-    pub violations: Vec<TreeViolation>,
-    pub points_delta: i64,
-    pub deltas: EvalPreviewDeltas,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct TreeSaveRequest {
-    pub set0: Vec<u32>,
-    pub weapon_set_1: Vec<u32>,
-    pub weapon_set_2: Vec<u32>,
-    pub weapon_set_3: Vec<u32>,
-    pub ascendancy: Vec<u32>,
-    pub attributes: Option<TreeSaveAttributes>,
-    pub variants: BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -314,30 +228,4 @@ pub struct ExportUiResponse {
     pub files: Vec<String>,
     pub installed_paths: Vec<String>,
     pub warnings: Vec<ExportWarning>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DeathLogRequest {
-    pub damage_type: String,
-    #[serde(default = "default_hit_kind")]
-    pub kind: String,
-    pub source: String,
-    #[serde(default)]
-    pub area_mods: Vec<String>,
-    #[serde(default)]
-    pub notes: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct PatchDeathLogRequest {
-    pub damage_type: Option<String>,
-    pub kind: Option<String>,
-    pub source: Option<String>,
-    pub area_mods: Option<Vec<String>>,
-    pub notes: Option<String>,
-}
-
-fn default_hit_kind() -> String {
-    "hit".to_string()
 }

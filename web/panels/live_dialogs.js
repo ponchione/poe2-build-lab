@@ -19,7 +19,7 @@ export function buildWorkbenchHeaderShellHtml() {
         <div class="segmented layout-segmented" role="group" aria-label="Workbench layout view">
           <button type="button" class="seg-btn" data-layout-btn="tree" aria-pressed="false" title="Tree focus — hide inspector (])">Tree</button>
           <button type="button" class="seg-btn active" data-layout-btn="split" aria-pressed="true" title="Split view — show tree and inspector">Split</button>
-          <button type="button" class="seg-btn" data-layout-btn="play" aria-pressed="false" title="Play focus — hide tree for full-height Co-Pilot & Stats ([)">Play</button>
+          <button type="button" class="seg-btn" data-layout-btn="play" aria-pressed="false" title="Play focus — hide the tree for full-height panels ([)">Play</button>
         </div>
         <div class="header-actions">
           <span class="header-zone-pill hidden" data-live-zone-pill></span>

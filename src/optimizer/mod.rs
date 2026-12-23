@@ -124,6 +124,4 @@ pub use what_if::{
     WhatIfBase, WhatIfOptions, WhatIfReport, WhatIfRow, WhatIfTimings, run_what_if_service,
     what_if_with_supervisor,
 };
-pub use what_if_patch::{
-    AttrChoice, NodeAdd, NodePatch, PreparedPatch, RemovalPolicy, prepare_patch,
-};
+pub use what_if_patch::{AttrChoice, NodeAdd, NodePatch, PreparedPatch, prepare_patch};

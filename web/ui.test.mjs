@@ -17,10 +17,7 @@ import { fileURLToPath } from 'node:url';
 import {
   NODE_COLORS,
   VALID_NODE_KINDS,
-  buildEffectiveTreePayload,
-  buildEvalPreviewRequest,
   cleanStatText,
-  computeLivePlannedDiff,
   computeOrbitArcGeometry,
   computeTreeBounds,
   escapeHtml,
@@ -45,9 +42,6 @@ import {
 import {
   MILESTONES_ORDER,
   MILESTONE_LABELS,
-  MILESTONE_SHORT_LABELS,
-  filterRecordsByMilestone,
-  formatMilestoneFilterSummary,
   getFallbackFloors,
   getMilestoneMeta,
   getNodeFirstMilestoneMap,
@@ -58,7 +52,6 @@ import {
 import { ApiError, createApiClient, detectBootstrapMode } from './api.js';
 import {
   loadGameAssets,
-  resolveEntityIcon,
   resolveItemArt,
   resolveRuneIcon,
   resolveSkillIcon,
@@ -88,7 +81,7 @@ import {
   formatAutoInstallSummary,
   formatCompanionZone,
   formatLootEvalNotification,
-  formatPendingDeathToast,
+  formatPlayerSlainToast,
   formatShareCodeBanner,
   formatUpstreamUpdateToast,
   getCompanionIndicator,
@@ -116,23 +109,19 @@ import {
   prepareTreeGeometry,
   querySpatialHitNode,
 } from './tree-spatial.js';
-import { buildNodeTooltipHtml, buildPreviewHudHtml } from './tree-hud.js';
+import { buildNodeTooltipHtml } from './tree-hud.js';
 import {
   buildProgressionClusterGroups,
   buildProgressionStepByNodeMap,
-  isTreeStepChecked,
-  loadSavedTreeChecks,
-  renderTreeProgressionHtml,
-  resolveTreeProgression,
-  saveTreeChecks,
+  renderTreeStepsBodyHtml,
+  renderTreeStepsPillHtml,
+  selectTreeSteps,
 } from './panels/tree_progression_view.js';
 import { mountActSplitBar } from './panels/act_bar.js';
-import { mountExplorerPanel } from './panels/explorer.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { computeSceneBlit } from './tree-scene.js';
 import { isEditableTarget } from './app.js';
 import { formatCharacterOptionLabel, normalizeLayoutMode } from './panels/header.js';
-import { buildDeathRecapPrefill, getDeathEntryKey, mountCopilotPanel } from './panels/copilot.js';
 import { extractGearCardModLines, mountGearPanel } from './panels/gear.js';
 import { formatWeaponSetsLabel, mountSkillsPanel } from './panels/skills.js';
 import { renderSupportReportHtml } from './panels/skills_gear_reports.js';
@@ -217,12 +206,6 @@ function buildTestFixture() {
       ],
     },
     tree_state: treeState,
-    live_tree_diff: {
-      only_in_planned: [57513],
-      only_in_live: [22419],
-      planned_total: 4,
-      live_total: 4,
-    },
     staged_milestones: [
       { milestone: 'act1', level: 16, set0: [54447, 51184], weapon_set_1: [], weapon_set_2: [], weapon_set_3: [], ascendancy: [] },
       { milestone: 'act2', level: 32, set0: [54447, 51184, 60101], weapon_set_1: [], weapon_set_2: [], weapon_set_3: [], ascendancy: [59822] },
@@ -298,8 +281,6 @@ function buildTestFixture() {
       },
       findings: [],
     },
-    deaths: [{ timestamp_utc: '2026-12-13T10:00:00Z', damage_type: 'physical', kind: 'hit', source: 'Boss Slam' }],
-    loot_evals: [{ id: 'eval-1', item_name: 'Storm Wand', verdict: 'upgrade', dps_delta_pct: 7.4 }],
   };
   return {
     health: { ok: true, pob2_rev: 'abc1234', skilltree_rev: 'def5678', active_character: character.slug, server_version: '0.1.0' },
@@ -395,14 +376,11 @@ test('Test fixture covers all 10 node kinds, curved orbital edges, milestones, a
   assert.deepEqual(MILESTONES_ORDER, ['act1', 'act2', 'act3', 'act4', 'act5', 'act6', 'early-maps', 'endgame']);
   for (const m of MILESTONES_ORDER) {
     assert.ok(MILESTONE_LABELS[m], `missing label for ${m}`);
-    assert.ok(MILESTONE_SHORT_LABELS[m], `missing short label for ${m}`);
     for (const profile of ['balanced', 'relaxed', 'active']) {
       assert.ok(getFallbackFloors(profile, m).phys > 0, `missing fallback floor for ${profile}/${m}`);
     }
   }
   assert.ok(testFixture.overview.audit && testFixture.overview.audit.passed === true);
-  assert.ok(testFixture.overview.deaths.length >= 1);
-  assert.ok(testFixture.overview.loot_evals.length >= 1);
 });
 
 test('Geometry math: bounds, curved orbital arcs, degenerate fallbacks, camera zoom & hit-testing', () => {
@@ -466,15 +444,7 @@ test('Geometry math: bounds, curved orbital arcs, degenerate fallbacks, camera z
   }
 });
 
-test('Live vs Planned diff, milestone scrubbing, allocation colors, and preview state merging', () => {
-  const diffNull = computeLivePlannedDiff(null);
-  assert.equal(diffNull.available, false);
-
-  const diff = computeLivePlannedDiff(testFixture.overview.live_tree_diff);
-  assert.equal(diff.available, true);
-  assert.ok(diff.onlyInPlanned.has(57513));
-  assert.ok(diff.onlyInLive.has(22419));
-
+test('The canvas shows the live level, weapon-set colors, and anointed passives', () => {
   const endgameView = getMilestoneViewState(testFixture.overview);
   assert.equal(endgameView.level, 91, 'the live tree shows the live sheet level, not the compared plan stage level');
   assert.ok(endgameView.set0.has(57513));
@@ -498,28 +468,6 @@ test('Live vs Planned diff, milestone scrubbing, allocation colors, and preview 
 
   const allocAnoint = resolveNodeAllocation(42077, endgameView);
   assert.equal(allocAnoint.isAnointed, true);
-
-  const allocDiffAdd = resolveNodeAllocation(57513, endgameView, { diffSets: diff, showDiff: true });
-  assert.equal(allocDiffAdd.diffState, 'added_planned');
-  assert.equal(allocDiffAdd.color, NODE_COLORS.diffAdd);
-
-  const allocDiffRespec = resolveNodeAllocation(22419, endgameView, { diffSets: diff, showDiff: true });
-  assert.equal(allocDiffRespec.diffState, 'removed_live');
-  assert.equal(allocDiffRespec.color, NODE_COLORS.diffRespec);
-
-  const pendingAdd = new Map([[999, { id: 999, weapon_set: 2, attribute: 'int' }]]);
-  const pendingRemove = new Set([ws1Id]);
-  const previewReq = buildEvalPreviewRequest(pendingAdd, pendingRemove, 'endgame');
-  assert.deepEqual(previewReq, {
-    add_nodes: [{ id: 999, weapon_set: 2, attribute: 'int' }],
-    remove_nodes: [ws1Id],
-    milestone: 'endgame',
-  });
-
-  const savePayload = buildEffectiveTreePayload(testFixture.overview.tree_state, pendingAdd, pendingRemove, 'endgame');
-  assert.ok(savePayload.weapon_set_2.includes(999));
-  assert.ok(!savePayload.weapon_set_1.includes(ws1Id));
-  assert.ok(savePayload.attributes.int.includes(999));
 });
 
 test('Search filtering, tooltip formatters, escaping, and verdict badges', () => {
@@ -586,7 +534,6 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
   assert.equal(offOv.eval.headline.full_dps, 168420.5);
   assert.equal(fetchCallsInOffline, 0);
 
-  await assert.rejects(() => offlineApi.evalPreview('witch-bloodmage-sanguine', {}), (err) => err instanceof ApiError && err.code === 'OFFLINE_READ_ONLY');
   await assert.rejects(() => offlineApi.saveLiveTree('witch-bloodmage-sanguine', {}), (err) => err instanceof ApiError && err.code === 'OFFLINE_READ_ONLY');
 
   const liveDet = detectBootstrapMode({ location: { search: '' } });
@@ -618,17 +565,13 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
   await liveApi.patchCharacter('test-char', { guardrail_profile: 'relaxed' });
   await liveApi.getTreeGeometry('Witch', 'Witch2');
   await liveApi.getOverview('test-char', { milestone: 'early-maps' });
-  await liveApi.evalPreview('test-char', { add_nodes: [{ id: 100, weapon_set: 0 }], remove_nodes: [], milestone: 'endgame' });
   await liveApi.evalItem('test-char', { raw_text: 'Rarity: RARE', slot: 'Wand' });
   await liveApi.rankSupports('test-char', { group_index: 1, top: 15 });
   await liveApi.runSensitivity('test-char');
   await liveApi.exportBuild('test-char', { install: true, create_dir: true });
-  await liveApi.logDeath('test-char', { damage_type: 'chaos', kind: 'dot', source: 'Viper', area_mods: [], notes: '' });
-  await liveApi.searchIndex({ q: 'Bonestorm', kind: 'gem', limit: 20 });
-  await liveApi.querySynergy({ mechanic: 'bleed', include_unverified: false, limit: 20 });
 
   await assert.rejects(
-    () => liveApi.saveLiveTree('test-char', { set0: [99], weapon_set_1: [], weapon_set_2: [], weapon_set_3: [], attributes: { str: [], dex: [], int: [] }, variants: {} }),
+    () => liveApi.saveLiveTree('test-char', { toggle_node: { node_id: 99, allocated: true } }),
     (err) => err instanceof ApiError && err.status === 422 && err.violations[0]?.code === 'DISCONNECTED_NODE'
   );
 
@@ -642,21 +585,17 @@ test('Bootstrap detection & live/offline API client conformance', async () => {
       'PATCH /api/characters/test-char',
       'GET /api/tree/geometry?class=Witch&ascendancy=Witch2',
       'GET /api/characters/test-char/overview?milestone=early-maps',
-      'POST /api/characters/test-char/eval-preview',
       'POST /api/characters/test-char/item-eval',
       'POST /api/characters/test-char/supports',
       'POST /api/characters/test-char/sensitivity',
       'POST /api/characters/test-char/export',
-      'POST /api/characters/test-char/deaths',
-      'GET /api/search?q=Bonestorm&kind=gem&limit=20',
-      'GET /api/synergy?mechanic=bleed&include_unverified=false&limit=20',
       'POST /api/characters/test-char/live/tree',
     ]
   );
 });
 
 test('All UI ES6 modules import cleanly without DOM globals and contain zero external CDN links', async () => {
-  const [appMod, appChromeMod, hotReloadMod, compApiMod, compHudMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, renderPassesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapOptsMod, roadmapMod, skillsMod, gearMod, copilotMod, explorerMod] = await Promise.all([
+  const [appMod, appChromeMod, hotReloadMod, compApiMod, compHudMod, compBarMod, spriteSpecMod, spatialMod, spritesMod, renderPassesMod, sceneMod, treeMod, actBarMod, headerMod, statsMod, roadmapOptsMod, roadmapMod, skillsMod, gearMod] = await Promise.all([
     import('./app.js'),
     import('./app_chrome.js'),
     import('./hot_reload.js'),
@@ -676,8 +615,6 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
     import('./panels/skill_roadmap.js'),
     import('./panels/skills.js'),
     import('./panels/gear.js'),
-    import('./panels/copilot.js'),
-    import('./panels/explorer.js'),
   ]);
 
   assert.equal(typeof appMod.bootstrapApp, 'function');
@@ -700,8 +637,6 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   assert.equal(typeof roadmapMod.renderSkillRoadmapHtml, 'function');
   assert.equal(typeof skillsMod.mountSkillsPanel, 'function');
   assert.equal(typeof gearMod.mountGearPanel, 'function');
-  assert.equal(typeof copilotMod.mountCopilotPanel, 'function');
-  assert.equal(typeof explorerMod.mountExplorerPanel, 'function');
 
   const staticAssets = [
     fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8'),
@@ -1105,8 +1040,6 @@ test('Roving focus index navigation and dialog backdrop hit-testing behave corre
 
   assert.equal(resolveRovingIndex(1, 4, 'ArrowRight', { rtl: true }), 0);
   assert.equal(resolveRovingIndex(1, 4, 'ArrowLeft', { rtl: true }), 2);
-  assert.equal(resolveRovingIndex(0, 3, 'ArrowDown', { vertical: true }), 1);
-  assert.equal(resolveRovingIndex(0, 3, 'ArrowUp', { vertical: true }), 2);
   assert.equal(resolveRovingIndex(2, 3, 'ArrowRight', { wrap: false }), 2);
   assert.equal(resolveRovingIndex(0, 3, 'ArrowLeft', { wrap: false }), 0);
 
@@ -1133,9 +1066,8 @@ test('Roving focus index navigation and dialog backdrop hit-testing behave corre
 });
 
 test('Companion SSE state reducer, banner/upstream/death formatters, and live vs offline client isolation', async () => {
-  assert.equal(COMPANION_SSE_EVENTS.length, 13);
+  assert.equal(COMPANION_SSE_EVENTS.length, 12);
   assert.ok(COMPANION_SSE_EVENTS.includes('clipboard_insight'));
-  assert.ok(COMPANION_SSE_EVENTS.includes('death_updated'));
   assert.ok(COMPANION_SSE_EVENTS.includes('quest_zone'));
   assert.ok(COMPANION_SSE_EVENTS.includes('hot_reload'));
 
@@ -1209,19 +1141,11 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
   assert.equal(warnToast.tone, 'warn');
   assert.ok(warnToast.message.endsWith('Requires Level 61; character is level 3'));
 
-  const pendingDeath = {
-    timestamp: '2026/12/13 14:20:00',
-    character_name: 'SorcRunner',
-    slug: 'sorc-varashta',
-    area_id: 'G2_3',
-    area_level: 28,
-  };
-  state = applyCompanionSseEvent(state, 'player_slain', pendingDeath);
-  assert.equal(formatPendingDeathToast(state.pending_death), 'Slain in G2_3 (Lv 28) — Pre-fill Death Recap');
-  const prefill = buildDeathRecapPrefill(pendingDeath);
-  assert.equal(prefill.source, 'Slain in G2_3 (Lv 28)');
-  assert.ok(prefill.notes.includes('Zone: G2_3 (Lv 28)'));
-  assert.ok(prefill.notes.includes('SorcRunner'));
+  assert.equal(formatPlayerSlainToast({ area_id: 'G2_3', area_level: 28 }), 'Slain in G2_3 (Lv 28)');
+  assert.equal(
+    formatPlayerSlainToast({ area_id: 'G1_4', area_name: 'The Grelwood', area_level: 4, entry: { id: 'death-1' } }),
+    'Death logged in The Grelwood (Lv 4)'
+  );
 
   state = applyCompanionSseEvent(state, 'build_auto_installed', {
     slug: 'sorc-varashta',
@@ -1369,7 +1293,7 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
   );
 });
 
-test('Layout focus normalization, readable zone/auto-logged death helpers, updateDeath API, and Co-Pilot drawer/tagger', async () => {
+test('Layout focus normalization and readable zones', () => {
   assert.equal(normalizeLayoutMode('tree'), 'tree');
   assert.equal(normalizeLayoutMode('PLAY'), 'play');
   assert.equal(normalizeLayoutMode('invalid'), 'split');
@@ -1378,96 +1302,6 @@ test('Layout focus normalization, readable zone/auto-logged death helpers, updat
     formatCompanionZone({ area_id: 'G1_4', area_name: 'The Grelwood', area_level: 4 }),
     'The Grelwood · Lv 4'
   );
-  const autoPending = {
-    timestamp: '2026/12/13 14:25:00',
-    character_name: 'plenx',
-    slug: 'sorc-varashta',
-    area_id: 'G1_4',
-    area_name: 'The Grelwood',
-    area_level: 4,
-    death_id: 'death-123-1',
-  };
-  assert.equal(
-    formatPendingDeathToast(autoPending),
-    'Death logged in The Grelwood (Lv 4) — Tag damage type?'
-  );
-  const autoPrefill = buildDeathRecapPrefill(autoPending);
-  assert.equal(autoPrefill.isAutoLogged, true);
-  assert.equal(autoPrefill.deathId, 'death-123-1');
-  assert.equal(autoPrefill.zoneLabel, 'The Grelwood (Lv 4)');
-
-  let sseState = applyCompanionSseEvent(createDefaultCompanionState(), 'player_slain', autoPending);
-  assert.equal(sseState.pending_death?.death_id, 'death-123-1');
-  sseState = applyCompanionSseEvent(sseState, 'death_updated', {
-    slug: 'sorc-varashta',
-    entry: { id: 'death-123-1', damage_type: 'chaos', kind: 'dot' },
-  });
-  assert.equal(sseState.pending_death, null);
-
-  const patchCalls = [];
-  const liveApi = createApiClient({
-    mode: 'live',
-    fetchFn: async (url, init = {}) => {
-      patchCalls.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
-      return new Response(
-        JSON.stringify({ entry: { id: 'death-123-1', damage_type: 'chaos', kind: 'dot' } }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    },
-  });
-  const deathKey = getDeathEntryKey({ id: 'death-123-1', timestamp_utc: '2026-12-13T14:25:00Z' });
-  assert.equal(deathKey, 'death-123-1');
-  const patched = await liveApi.updateDeath('witch-bm', deathKey, { damage_type: 'chaos', kind: 'dot' });
-  assert.equal(patched.entry.damage_type, 'chaos');
-  assert.equal(patched.entry.kind, 'dot');
-  assert.deepEqual(patchCalls, [
-    { url: '/api/characters/witch-bm/deaths/death-123-1', method: 'PATCH', body: { damage_type: 'chaos', kind: 'dot' } },
-  ]);
-  const offlineApi = createApiClient({ mode: 'offline', bootstrap: {} });
-  await assert.rejects(
-    () => offlineApi.updateDeath('witch-bm', deathKey, { damage_type: 'chaos' }),
-    (err) => err instanceof ApiError && err.code === 'OFFLINE_READ_ONLY'
-  );
-
-  const panelBox = {
-    innerHTML: '',
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
-  const copilot = mountCopilotPanel(panelBox, {
-    isOffline: false,
-    onUpdateDeath: async () => ({}),
-    onLogDeath: async () => ({}),
-  });
-  copilot.update({
-    loot_evals: [
-      {
-        verdict: 'upgrade',
-        item_name: 'Dusk Wand',
-        base_type: 'Attuned Wand',
-        slot: 'Weapon 1',
-        dps_delta_pct: 9.4,
-        phys_max_hit_delta_pct: 0,
-        ehp_delta_pct: 1.2,
-      },
-    ],
-    deaths: [
-      {
-        id: 'death-auto-1',
-        timestamp_utc: '2026-12-13T14:25:00Z',
-        damage_type: 'unknown',
-        kind: 'hit',
-        source: 'The Grelwood (Lv 4)',
-        auto_logged: true,
-        implicated_floors: [],
-        recommendation: 'Check floors.',
-      },
-    ],
-  });
-  assert.ok(panelBox.innerHTML.includes('Dusk Wand') && panelBox.innerHTML.includes('+9.4% DPS') && panelBox.innerHTML.includes('+1.2% EHP'));
-  assert.ok(panelBox.innerHTML.includes('data-death-tagger="death-auto-1"'));
-  assert.ok(panelBox.innerHTML.includes('data-death-manual-drawer>'));
-  assert.ok(!panelBox.innerHTML.includes('data-death-manual-drawer open>'));
 });
 
 test('Client logger batches via fetchLater, falls back with low-priority keepalive, and no-ops offline', () => {
@@ -1612,7 +1446,7 @@ test('Stats lists audit failures in plain words and colors resistances by the mi
   );
 });
 
-test('PoE 2 v1.0 UI fidelity: CI immunity, cleaned variant search, variant edits, and gear tags', () => {
+test('PoE 2 v1.0 UI fidelity: CI immunity, cleaned variant search, and gear tags', () => {
   const statsHost = { innerHTML: '', querySelectorAll: () => [], addEventListener: () => {} };
   const stats = mountStatsPanel(statsHost);
   const ciOverview = structuredClone(testFixture.overview);
@@ -1622,19 +1456,6 @@ test('PoE 2 v1.0 UI fidelity: CI immunity, cleaned variant search, variant edits
   ciOverview.audit.pass4_survivability.max_hits[4].max_hit = 'inf';
   stats.render(ciOverview);
   assert.ok(statsHost.innerHTML.includes('IMMUNE (CI)'));
-
-  const copilotHost = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
-  const copilot = mountCopilotPanel(copilotHost, { isOffline: true });
-  ciOverview.deaths = [{
-    timestamp_utc: '2026-12-13T10:00:00Z',
-    damage_type: 'chaos',
-    kind: 'hit',
-    source: 'Chaos Orb',
-    implicated_floors: [{ floor_key: 'chaos_max_hit', layer: 'Chaos Max Hit', current_value: 'inf', floor_requirement: '>= 8000', floor_passed: true }],
-  }];
-  copilot.update(ciOverview);
-  assert.ok(copilotHost.innerHTML.includes('IMMUNE (CI)'));
-  assert.ok(!copilotHost.innerHTML.includes('NaN'));
 
   const prep = prepareTreeGeometry({
     ...testFixture.geometry,
@@ -1655,16 +1476,6 @@ test('PoE 2 v1.0 UI fidelity: CI immunity, cleaned variant search, variant edits
   });
   assert.ok(filterPreparedTreeNodes(prep.preparedNodes, 'deflection rating').matchedIds.has(70001));
   assert.ok(filterPreparedTreeNodes(prep.preparedNodes, 'iron guard').matchedIds.has(70001));
-
-  const payload = buildEffectiveTreePayload(
-    { ...testFixture.overview.tree_state, variants: { 60301: 11 } },
-    new Map([[70001, { id: 70001, weapon_set: 0, variant_effect_id: 99 }]]),
-    new Set([60301]),
-    'endgame'
-  );
-  assert.equal(payload.variants['60301'], undefined);
-  assert.equal(payload.variants['70001'], 99);
-  assert.equal(payload.milestone, 'endgame');
 
   const mods = extractGearCardModLines(
     'Rarity: UNIQUE\nAstramentis\nStellar Amulet\nItem Level: 82\nCorrupted\n{enchant}Allocates Open Mind\n{implicit}+10 to all Attributes\n+85 to all Attributes'
@@ -1945,7 +1756,7 @@ test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, pers
   assert.equal(rankCalls, 2, 'a level-up re-ranks the slots');
 });
 
-test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, co-pilot, and explorer consistently', async () => {
+test('Act Splits filter toolbar, offline switching, tree annotations, and roadmap consistently', async () => {
   assert.equal(stepMilestone('act1', -1), 'act1');
   assert.equal(stepMilestone('act1', 1), 'act2');
   assert.equal(stepMilestone('endgame', 1), 'endgame');
@@ -1953,8 +1764,6 @@ test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, c
   assert.equal(getMilestoneMeta('act1').maxSupportTier, 1);
   assert.equal(getMilestoneMeta('act1').allowLineage, false);
   assert.equal(getMilestoneMeta('endgame').allowLineage, true);
-  assert.ok(formatMilestoneFilterSummary('act2').includes('Act 2'));
-  assert.ok(formatMilestoneFilterSummary('act2').includes('Supports ≤ T2'));
 
   const firstByNode = getNodeFirstMilestoneMap(testFixture.overview.staged_milestones);
   assert.equal(firstByNode.get(51184), 'act1');
@@ -1979,24 +1788,15 @@ test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, c
   const futureTooltip = buildNodeTooltipHtml(
     prep.nodeById.get(57513),
     derivedAct2.allocById.get(57513),
-    { nodeById: prep.nodeById, overview: testFixture.overview, previewMode: false, activeMilestone: 'act2' }
+    { nodeById: prep.nodeById, overview: testFixture.overview, activeMilestone: 'act2' }
   );
   assert.ok(futureTooltip.includes('Planned: Early Maps'));
   const newTooltip = buildNodeTooltipHtml(
     prep.nodeById.get(60101),
     derivedAct2.allocById.get(60101),
-    { nodeById: prep.nodeById, overview: testFixture.overview, previewMode: false, activeMilestone: 'act2' }
+    { nodeById: prep.nodeById, overview: testFixture.overview, activeMilestone: 'act2' }
   );
   assert.ok(newTooltip.includes('New in Act 2'));
-  const splitSaveHud = buildPreviewHudHtml({
-    pendingAddCount: 1,
-    pendingRemoveCount: 0,
-    previewEval: { legal: true, points_delta: 1, deltas: {} },
-    previewLoading: false,
-    previewError: null,
-  });
-  assert.ok(splitSaveHud.includes('Save to Live'));
-
   const makeMockBtn = (attrs = {}) => {
     const map = new Map(Object.entries(attrs));
     const listeners = {};
@@ -2068,26 +1868,6 @@ test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, c
   assert.deepEqual(offlineClient.getAvailableOfflineMilestones('hero'), ['act1', 'endgame']);
   assert.equal((await offlineClient.getOverview('hero', { milestone: 'act1' })).eval.headline.full_dps, 450);
   assert.equal((await offlineClient.getOverview('hero', { milestone: 'endgame' })).eval.headline.full_dps, 9000);
-
-  const fetchedUrls = [];
-  const liveClient = createApiClient({
-    mode: 'live',
-    fetchFn: async (url) => {
-      fetchedUrls.push(url);
-      return { ok: true, status: 200, text: async () => JSON.stringify({ hits: [], pairs: [] }) };
-    },
-  });
-  await liveClient.searchIndex({ q: 'wand', kind: 'base', limit: 10, milestone: 'act1' });
-  await liveClient.querySynergy({ mechanic: 'bleed', include_unverified: false, limit: 10, milestone: 'act2' });
-  assert.ok(fetchedUrls[0].includes('milestone=act1'));
-  assert.ok(fetchedUrls[1].includes('milestone=act2'));
-
-  const filteredRecs = filterRecordsByMilestone(
-    [{ id: 1, milestone: 'act1' }, { id: 2, milestone: 'endgame' }, { id: 3 }],
-    'act1'
-  );
-  assert.deepEqual(filteredRecs.map((r) => r.id), [1, 3]);
-  assert.equal(filterRecordsByMilestone([{ id: 1, milestone: 'act1' }, { id: 2, milestone: 'endgame' }], 'act1', { includeAll: true }).length, 2);
 
   const act1RoadmapHtml = renderSkillRoadmapHtml(
     {
@@ -2213,35 +1993,6 @@ test('Act Splits filter toolbar, offline switching, tree annotations, roadmap, c
   assert.ok(supportReportHtml.includes('EQUIPPED'));
   assert.ok(supportReportHtml.includes('role="region" aria-labelledby="support-rankings-head-7"'));
 
-  const cpBox = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
-  const cp = mountCopilotPanel(cpBox, { isOffline: false });
-  cp.update({
-    milestone: 'act1',
-    loot_evals: [
-      { verdict: 'upgrade', item_name: 'Act1Wand', milestone: 'act1', slot: 'Weapon 1', dps_delta_pct: 5 },
-      { verdict: 'upgrade', item_name: 'EndgameWand', milestone: 'endgame', slot: 'Weapon 1', dps_delta_pct: 12 },
-    ],
-    deaths: [
-      { id: 'd1', milestone: 'act1', damage_type: 'physical', kind: 'hit', source: 'Act1Boss' },
-      { id: 'd2', milestone: 'endgame', damage_type: 'chaos', kind: 'hit', source: 'EndgameBoss' },
-    ],
-  });
-  assert.ok(cpBox.innerHTML.includes('Act1Wand'));
-  assert.ok(!cpBox.innerHTML.includes('EndgameWand'));
-  assert.ok(cpBox.innerHTML.includes('Act1Boss'));
-  assert.ok(!cpBox.innerHTML.includes('EndgameBoss'));
-  assert.ok(cpBox.innerHTML.includes('Log Death (Act 1)'));
-
-  const expCalls = [];
-  const expBox = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
-  const exp = mountExplorerPanel(expBox, {
-    isOffline: false,
-    onSearch: async (o) => { expCalls.push(['search', o]); return { query: o.q, hits: [] }; },
-    onSynergy: async (o) => { expCalls.push(['synergy', o]); return { pairs: [] }; },
-  });
-  exp.setMilestone('act1');
-  assert.ok(expBox.innerHTML.includes('Filter to <strong>Act 1</strong>'));
-  assert.ok(expBox.innerHTML.includes('Supports ≤ T1'));
 });
 
 test('Game assets resolver, PoE 2 tooltips, rune sockets, and Mobalytics paper-doll layout', async () => {
@@ -2291,7 +2042,6 @@ test('Game assets resolver, PoE 2 tooltips, rune sockets, and Mobalytics paper-d
   assert.deepEqual(resolveSupportArt('Rapid Attacks II'), { url: 'data:image/webp;base64,RAPID', lineage: false });
   assert.deepEqual(resolveSupportArt("Atalui's Bloodletting"), { url: 'data:image/webp;base64,BLOOD', lineage: true });
   assert.equal(resolveRuneIcon('Iron Rune'), 'data:image/webp;base64,IRON');
-  assert.equal(resolveEntityIcon({ kind: 'unique', name: "Death's Harp" })?.frame, 'unique');
 
   const runeMap = extractSlotRunesMap({ 'Weapon 1 Rune 2': 'Storm Rune', 'Weapon 1 Rune 1': 'Iron Rune' });
   assert.deepEqual(runeMap.get('weapon 1'), ['Iron Rune', 'Storm Rune']);
@@ -2327,7 +2077,7 @@ test('Game assets resolver, PoE 2 tooltips, rune sockets, and Mobalytics paper-d
   setGameAssetsForTest(null, 'live');
 });
 
-test('Tree progression clusters, scrubber derived allocation, tooltip step badge, and check persistence', () => {
+test('Tree Steps shows one act, keeps free rewards apart, and marks the next point on the canvas', () => {
   const prog = {
     current_milestone: 'act1',
     current_level: 16,
@@ -2357,66 +2107,58 @@ test('Tree progression clusters, scrubber derived allocation, tooltip step badge
         action: 'allocate', milestone: 'act2', estimated_level: 17, source_kind: 'level', source_label: 'Lv 17',
         short_badge: 'L17', cluster_name: 'Path to Keystone', attribute_choice: 'INT', stats: ['+5 to Intelligence'], live_done: false,
       },
+      {
+        step_index: 4, point_number: null, node_id: 34570, name: 'Winter Wolf', kind: 'small', pool: 'set0',
+        action: 'allocate', milestone: 'act1', estimated_level: 2, source_kind: 'free', source_label: 'Free',
+        short_badge: '★', cluster_name: 'Free Rewards', stats: ['+10% to Cold Resistance'], live_done: false,
+      },
     ],
   };
 
-  const clusters = buildProgressionClusterGroups(prog.steps);
+  const clusters = buildProgressionClusterGroups(prog.steps.slice(0, 3));
   assert.equal(clusters.length, 2);
   assert.equal(clusters[0].name, 'Open Mind');
   assert.equal(clusters[0].steps.length, 2);
   assert.equal(clusters[0].minLevel, 2);
   assert.equal(clusters[0].maxLevel, 10);
 
-  const storeMap = new Map();
-  const mockStorage = {
-    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
-    setItem: (k, v) => storeMap.set(k, String(v)),
+  const reward = (id, act, claimed, options = []) => ({
+    id, act, claimed, options, area: `Area ${id}`, info: `Boss ${id}`, stat: '+10% to Cold Resistance', passive_node_id: 34569 + act,
+  });
+  const quests = {
+    entries: [
+      reward('wolf', 1, false),
+      reward('candlemass', 1, true),
+      { ...reward('relics', 2, true, ['Charm Charges', 'Mana Regen']), selected_option: 'Mana Regen' },
+      reward('venom', 3, false),
+      { id: 'books', act: 2, claimed: false, options: [], area: 'Act 2', info: 'Weapon Set Skill Books', stat: '+4 points' },
+    ],
   };
-  saveTreeChecks('hero', { '42077': true }, mockStorage);
-  const loaded = loadSavedTreeChecks('hero', mockStorage);
-  assert.equal(isTreeStepChecked(prog.steps[0], loaded), true);
-  assert.equal(isTreeStepChecked(prog.steps[1], loaded), true);
-  assert.equal(isTreeStepChecked(prog.steps[2], loaded), false);
+  const act1 = selectTreeSteps(prog, quests, 'act1');
+  assert.deepEqual(act1.actSteps.map((s) => s.step_index), [1, 2], 'a free reward is not a point to spend');
+  assert.equal(act1.nextStep.node_id, 42077);
+  assert.deepEqual(act1.freeRewards.map((r) => r.id), ['wolf', 'candlemass']);
+  const act2 = selectTreeSteps(prog, quests, 'act2');
+  assert.deepEqual(act2.actSteps.map((s) => s.step_index), [3]);
+  assert.equal(act2.nextStep.node_id, 42077, 'the next point stays the same when another act is shown');
+  assert.deepEqual(act2.freeRewards.map((r) => r.id), ['wolf', 'relics'], 'a missed reward stays until it is ticked');
+  assert.ok(renderTreeStepsPillHtml(act2.nextStep).includes('Open Mind'));
 
-  const groupedHtml = renderTreeProgressionHtml(prog, {
-    grouped: true,
-    showBadges: true,
-    showAllActs: true,
-    activeMilestone: 'act1',
-    scrubStepIndex: 1,
-    overrides: {},
-  });
-  assert.ok(groupedHtml.includes('data-tp-cluster="act1:set0:Open Mind"'));
-  assert.ok(groupedHtml.includes('Hunting Grounds — Crowbell'));
-  assert.ok(groupedHtml.includes('Step 1/3 · Lv 2'));
-  assert.ok(groupedHtml.includes('+5 INT'));
-  assert.ok(groupedHtml.includes('Reset to Act'));
-
-  const act1OnlyHtml = renderTreeProgressionHtml(prog, {
-    grouped: false,
-    showAllActs: false,
-    activeMilestone: 'act1',
-    overrides: {},
-  });
-  assert.ok(act1OnlyHtml.includes('Open Mind'));
-  assert.ok(!act1OnlyHtml.includes('Lv 17'));
-
-  const fallback = resolveTreeProgression(testFixture.overview, testFixture.geometry);
-  assert.ok(fallback.steps.length > 0);
-  assert.equal(fallback.steps[0].source_label, 'Lv 2');
+  const act1Html = renderTreeStepsBodyHtml(act1, { milestone: 'act1' });
+  assert.ok(act1Html.includes('data-tp-cluster="act1:set0:Open Mind" open'));
+  assert.ok(act1Html.includes('Hunting Grounds — Crowbell'));
+  assert.ok(!act1Html.includes('Path to Keystone'));
+  const act2Html = renderTreeStepsBodyHtml(act2, { milestone: 'act2' });
+  assert.ok(act2Html.includes('+5 INT'));
+  assert.ok(act2Html.includes('Area wolf · Act 1'));
+  assert.ok(act2Html.includes('<option value="Mana Regen" selected>'));
 
   const prepared = prepareTreeGeometry(testFixture.geometry);
   const byId = buildProgressionStepByNodeMap(prog);
   const derived = buildDerivedAllocState(prepared, testFixture.overview, {
     progressionStepById: byId,
-    progressionSteps: prog.steps,
-    scrubStepIndex: 1,
-    showStepBadges: true,
     progTargetNodeId: 42077,
   });
-  assert.equal(derived.viewState.isStepScrub, true);
-  assert.equal(derived.viewState.set0.has(51184), true);
-  assert.equal(derived.viewState.set0.has(42077), false);
   assert.equal(derived.allocById.get(42077).isFuturePlanned, true);
   assert.equal(derived.allocById.get(42077).isProgTarget, true);
   assert.equal(derived.allocById.get(42077).progStep.short_badge, 'Q1');
@@ -2424,7 +2166,7 @@ test('Tree progression clusters, scrubber derived allocation, tooltip step badge
   const tt = buildNodeTooltipHtml(
     testFixture.geometry.nodes.find((n) => n.id === 42077),
     derived.allocById.get(42077),
-    { nodeById: prepared.nodeById, overview: testFixture.overview, previewMode: false, activeMilestone: 'act1' }
+    { nodeById: prepared.nodeById, overview: testFixture.overview, activeMilestone: 'act1' }
   );
   assert.ok(tt.includes('Pt #2 · Q · Crowbell 1/2'));
   assert.ok(tt.includes('Open Mind'));
@@ -2506,7 +2248,7 @@ test('Hot reload controller swaps CSS in place, clears caches on boot_id change,
     documentObj: mockDoc,
     windowObj: mockWin,
     storage: mockStorage,
-    getViewState: () => ({ activeTab: 'copilot', activeSlug: 'sorc', milestone: 'act1' }),
+    getViewState: () => ({ activeTab: 'gear', activeSlug: 'sorc', milestone: 'act1' }),
     onAssetsReload: () => { assetsReloadCount += 1; },
     onDataReload: () => { dataReloadCount += 1; },
     onToast: (msg) => toasts.push(msg),
@@ -2532,7 +2274,7 @@ test('Hot reload controller swaps CSS in place, clears caches on boot_id change,
   assert.equal(reloaded, true);
   assert.deepEqual(deletedCaches, ['poe2-cache-v1']);
   const afterRestart = consumeHotReloadViewState(mockStorage);
-  assert.equal(afterRestart?.activeTab, 'copilot');
+  assert.equal(afterRestart?.activeTab, 'gear');
   assert.ok(toasts.some((m) => m.includes('Styles updated')));
 });
 
@@ -2602,9 +2344,8 @@ test('Companion HUD controls normalize corners, surface Exclusive Fullscreen war
   assert.equal(typeof mountCompanionHudControls, 'function');
 });
 
-test('WorldAreas zone pill, quest_zone SSE checklist, filter export preview, and F8 death screenshot thumbnail', async () => {
-  const { formatLiveZonePill, createCompanionZoneCoordinator } = await import('./panels/companion_zone.js');
-  const { formatQuestZoneToast, renderDeathScreenshotHtml, renderQuestChecklistHtml } = await import('./panels/copilot_quests.js');
+test('WorldAreas zone pill, quest reward toast, and filter export preview', async () => {
+  const { formatLiveZonePill, formatQuestZoneToast, createCompanionZoneCoordinator } = await import('./panels/companion_zone.js');
   const { renderFilterExportHtml } = await import('./panels/header_export.js');
 
   assert.equal(
@@ -2623,78 +2364,18 @@ test('WorldAreas zone pill, quest_zone SSE checklist, filter export preview, and
   assert.ok(pill.title.includes('Act 1'));
   assert.ok(pill.title.includes('1.45s'));
 
-  let state = createDefaultCompanionState();
   const alert = {
     slug: 'sorc',
     area_id: 'G1_12',
     area_name: 'Freythorn',
     act: 1,
     dialogue_hint: 'King in the Mists spotted',
-    rewards: [
-      {
-        entry: {
-          id: 'act1_king_in_the_mists',
-          act: 1,
-          area: 'Freythorn',
-          area_ids: ['G1_12'],
-          boss: 'The King in the Mists',
-          info: 'Ritual Altar',
-          stat: '+30 to Spirit',
-          options: [],
-          is_overlay_hint: false,
-          upstream_drift: false,
-        },
-        claimed: false,
-        selected_option: null,
-      },
-    ],
+    rewards: [{ id: 'act1_king_in_the_mists', act: 1, area: 'Freythorn', info: 'Ritual Altar', stat: '+30 to Spirit', options: [], claimed: false }],
   };
-  state = applyCompanionSseEvent(state, 'quest_zone', alert);
-  assert.equal(state.active_quest_zone?.area_id, 'G1_12');
-  assert.ok(formatQuestZoneToast(alert).includes('Permanent Reward in Freythorn'));
-  assert.ok(formatQuestZoneToast(alert).includes('+30 to Spirit'));
-
-  state = applyCompanionSseEvent(state, 'zone_entered', { area_id: 'G2_1', area_name: 'Ardura Caravan', area_level: 17 });
-  assert.equal(state.active_quest_zone, null);
-
-  const checklistHtml = renderQuestChecklistHtml(
-    {
-      claimed_count: 1,
-      total_count: 2,
-      entries: [
-        alert.rewards[0],
-        {
-          entry: {
-            id: 'act3_venom_crypts',
-            act: 3,
-            area: 'Venom Crypts',
-            area_ids: ['G3_4'],
-            info: 'Servi Draught',
-            stat: 'Choice',
-            options: ['25% Stun Threshold', '30% Ailment Threshold', '25% Mana Regen'],
-            is_overlay_hint: false,
-            upstream_drift: false,
-          },
-          claimed: true,
-          selected_option: '25% Mana Regen',
-        },
-      ],
-    },
-    { currentZone: { area_id: 'G1_12', act: 1 }, activeQuestZone: alert, showAllActs: true }
+  assert.equal(
+    formatQuestZoneToast(alert),
+    'Permanent Reward in Freythorn: Ritual Altar (+30 to Spirit) · King in the Mists spotted'
   );
-  assert.ok(checklistHtml.includes('IN ZONE'));
-  assert.ok(checklistHtml.includes('data-quest-claim="act1_king_in_the_mists"'));
-  assert.ok(checklistHtml.includes('data-quest-choice="act3_venom_crypts"'));
-  assert.ok(checklistHtml.includes('King in the Mists spotted'));
-
-  const thumbHtml = renderDeathScreenshotHtml(
-    { id: 'd1', source: 'Zarokh slam', screenshot_file: 'd1.png' },
-    '/api/characters/sorc/deaths/d1/screenshot'
-  );
-  assert.ok(thumbHtml.includes('loading="lazy"'));
-  assert.ok(thumbHtml.includes('width="220"'));
-  assert.ok(thumbHtml.includes('height="124"'));
-  assert.ok(!thumbHtml.includes('fetchpriority="low"'));
 
   const filterHtml = renderFilterExportHtml({
     filename: 'poe2lab_sorc.filter',
@@ -2719,44 +2400,42 @@ test('WorldAreas zone pill, quest_zone SSE checklist, filter export preview, and
       return { ok: true, status: 200, text: async () => '{}' };
     },
   });
-  assert.equal(liveApi.getDeathScreenshotUrl('sorc', 'd1'), '/api/characters/sorc/deaths/d1/screenshot');
   await liveApi.updateCharacterQuest('sorc', { quest_id: 'act1_king_in_the_mists', claimed: true });
   await liveApi.exportFilter('sorc', { install: false });
   assert.deepEqual(liveCalls.map((c) => c.url), [
     '/api/characters/sorc/quests',
     '/api/characters/sorc/export-filter',
   ]);
-  const offlineApi = createApiClient({ mode: 'offline' });
-  assert.equal(offlineApi.getDeathScreenshotUrl('sorc', 'd1'), null);
 
   const toasts = [];
   let switchedMs = null;
+  let stepsOpened = 0;
   const coord = createCompanionZoneCoordinator({
     headerPanel: { setCurrentZone() {} },
-    copilotPanel: { setZoneContext() {} },
     appState: { milestone: 'act1' },
     showToast: (msg, tone, action) => toasts.push({ msg, tone, action }),
     onSwitchMilestone: (ms) => { switchedMs = ms; },
+    onOpenTreeSteps: () => { stepsOpened += 1; },
   });
   coord.handleZoneEntered({ area_id: 'G2_4_1', area_name: 'Keth', area_level: 25, inferred_milestone: 'act2', is_town: false });
   assert.equal(toasts.length, 1);
   assert.equal(toasts[0].action.label, 'Switch to Act 2');
   toasts[0].action.onClick();
   assert.equal(switchedMs, 'act2');
+  coord.handleQuestZone(alert);
+  toasts[1].action.onClick();
+  assert.equal(stepsOpened, 1);
 });
 
-test('Live-first UX, baseline provenance, progression sync, Live HUD save, and Co-Pilot/Skills SSE fixes', async () => {
+test('Live-first UX, baseline provenance, Tree Steps ticks, and live edit API', async () => {
   const {
     formatBaselineProvenance,
     formatLiveUpdatedToast,
   } = await import('./live_state.js');
   const { renderItemEvalResultHtml } = await import('./panels/skills_gear_reports.js');
   const { renderGearPaperdollHtml } = await import('./panels/gear_paperdoll.js');
-  const { renderDeathCardHtml, renderLootHistoryHtml } = await import('./panels/copilot_death_card.js');
-  const { isTreeStepChecked } = await import('./panels/tree_progression_view.js');
   const { createTreeProgressionController } = await import('./panels/tree_progression.js');
   const { isRoadmapStepChecked } = await import('./panels/skill_roadmap.js');
-  const { buildPreviewHudHtml } = await import('./tree-hud.js');
 
   assert.ok(COMPANION_SSE_EVENTS.includes('live_updated'));
   assert.equal(hasCompanionAlert({ last_error: 'Clipboard watcher warning' }), true);
@@ -2782,21 +2461,8 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
   });
   assert.ok(lootToast.message.includes('vs Planned Lv 16'));
 
-  assert.equal(isTreeStepChecked({ node_id: 101, live_done: false }, { '101': true }, true), false);
-  assert.equal(isTreeStepChecked({ node_id: 101, live_done: true }, { '101': false }, true), true);
-  assert.equal(isTreeStepChecked({ node_id: 101, live_done: false }, { '101': true }, false), true);
   assert.equal(isRoadmapStepChecked({ id: 'act1:cut:g1', live_done: false }, { 'act1:cut:g1': true }, true), false);
   assert.equal(isRoadmapStepChecked({ id: 'act1:cut:g1', live_done: true }, { 'act1:cut:g1': false }, true), true);
-
-  const liveHudHtml = buildPreviewHudHtml({
-    pendingAddCount: 1,
-    pendingRemoveCount: 0,
-    previewEval: { legal: true, points_delta: 1, deltas: { full_dps: 120, full_dps_pct: 5 } },
-    previewLoading: false,
-    previewError: null,
-  });
-  assert.ok(liveHudHtml.includes('Save to Live'));
-  assert.ok(!liveHudHtml.includes('data-action="apply-preview" disabled'));
 
   const evalCardHtml = renderItemEvalResultHtml(
     {
@@ -2817,52 +2483,6 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
   const livePdHtml = renderGearPaperdollHtml([], { isLiveEditable: true });
   assert.ok(livePdHtml.includes('data-live-slot="Weapon 1"'));
   assert.ok(livePdHtml.includes('data-live-slot="Ring 1"'));
-
-  const deathCardHtml = renderDeathCardHtml(
-    {
-      id: 'd-auto-1',
-      timestamp_utc: '2026-12-19T12:00:00Z',
-      damage_type: 'unknown',
-      kind: 'hit',
-      milestone: 'act1',
-      auto_logged: true,
-      source: 'Clearfell (Lv 9)',
-      baseline_source: 'live',
-      baseline_level: 9,
-      area_mods: ['Extra Cold'],
-      notes: 'stood in slam',
-    },
-    { hasUpdateCallback: true, editingDeathId: 'd-auto-1' }
-  );
-  assert.ok(deathCardHtml.includes('vs Live Lv 9'));
-  assert.ok(deathCardHtml.includes('data-toggle-death-edit="d-auto-1"'));
-  assert.ok(deathCardHtml.includes('data-death-edit-form="d-auto-1"'));
-
-  const crudeBow = { verdict: 'downgrade', item_name: 'Crude Bow', slot: 'Weapon 1', raw_text: 'Item Class: Bows\nRarity: Normal\nCrude Bow' };
-  const lootHtml = renderLootHistoryHtml(
-    [
-      { ...crudeBow, id: 'loot-0004', dps_delta_pct: -74.7, unparsed_lines: ['Mystery mod'] },
-      {
-        id: 'loot-0003',
-        verdict: 'upgrade',
-        item_name: 'Iron Ring',
-        slot: 'Ring 1',
-        dps_delta_pct: 4.5,
-        raw_text: 'Item Class: Rings\nRarity: Magic\nIron Ring',
-        baseline_source: 'live',
-        baseline_level: 9,
-      },
-      { ...crudeBow, id: 'loot-0002', dps_delta_pct: -12.3 },
-      { ...crudeBow, id: 'loot-0001', slot: 'Weapon 1 Swap', dps_delta_pct: -5 },
-    ],
-    { allLootCount: 3, msLabel: 'Act 1', canEquip: true }
-  );
-  const lootRows = lootHtml.split('<li').slice(1);
-  assert.equal(lootRows.length, 3, 'only the same item in the same slot merges');
-  assert.ok(lootRows[0].includes('×2') && lootRows[0].includes('-74.7% DPS') && !lootHtml.includes('-12.3%'), 'a repeat shows its latest result');
-  assert.ok(lootRows[0].includes('data-equip-loot-id="loot-0004"') && !lootRows[0].includes('btn-gold'), 'a downgrade does not invite equipping');
-  assert.ok(lootRows[0].includes('1 unparsed line'));
-  assert.ok(lootRows[1].includes('data-equip-loot-id="loot-0003"') && lootRows[1].includes('btn-gold') && lootRows[1].includes('vs Live Lv 9'));
 
   const liveCalls = [];
   const liveApi = createApiClient({
@@ -2886,59 +2506,68 @@ test('Live-first UX, baseline provenance, progression sync, Live HUD save, and C
     ]
   );
 
-  const overlays = [];
-  const listeners = new Map();
-  const fakePanel = {
-    hidden: false,
-    innerHTML: '',
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener: (ev, fn) => listeners.set(ev, fn),
-  };
-  const progCtrl = createTreeProgressionController({
-    panelMount: fakePanel,
-    onOverlayChange: (ov) => overlays.push(ov),
-  });
-  progCtrl.update(
-    {
-      character: { slug: 'ranger', current_level: 9, current_milestone: 'act1' },
-      milestone: 'act1',
-      tree_progression: {
-        current_milestone: 'act1',
-        current_level: 9,
-        has_live_spec: false,
-        total_points: 2,
-        total_ascendancy_points: 0,
-        live_allocated_count: 0,
-        next_step_index: 1,
-        acts: [{ milestone: 'act1', label: 'Act 1', level: 16, is_current: true, start_step_index: 1, end_step_index: 2, points_added: 2, asc_added: 0 }],
-        steps: [
-          { step_index: 1, point_number: 1, node_id: 501, name: 'Node A', kind: 'small', pool: 'set0', action: 'allocate', milestone: 'act1', estimated_level: 2, source_label: 'Lv 2', short_badge: 'L2', cluster_name: 'Start', stats: [], live_done: false },
-          { step_index: 2, point_number: 2, node_id: 502, name: 'Node B', kind: 'small', pool: 'set0', action: 'allocate', milestone: 'act1', estimated_level: 3, source_label: 'Lv 3', short_badge: 'L3', cluster_name: 'Start', stats: [], live_done: false },
-        ],
+  const makeStepsEl = () => {
+    const parts = new Map();
+    const listeners = new Map();
+    return {
+      hidden: true, innerHTML: '', textContent: '', dataset: {},
+      querySelector(sel) {
+        if (!parts.has(sel)) parts.set(sel, makeStepsEl());
+        return parts.get(sel);
       },
-    },
-    null,
-    { renderPanel: false, emit: true }
-  );
-  assert.equal(progCtrl.getCanvasOverlay().targetNodeId, 501);
-  const changeFn = listeners.get('change');
-  await changeFn({
-    target: {
-      closest: (sel) => (sel === '[data-tp-check]' ? { dataset: { tpCheck: '501' }, checked: true } : null),
-      matches: () => false,
-    },
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      fire: (ev, target) => listeners.get(ev)({ target }),
+      setAttribute() {}, focus() {}, scrollIntoView() {}, contains: () => false,
+    };
+  };
+  const host = makeStepsEl();
+  const edits = [];
+  const steps = createTreeProgressionController({
+    host,
+    onToggleLiveNode: async (step, allocated) => edits.push([step.node_id, step.pool, allocated]),
+    onUpdateQuest: async (body) => edits.push(body),
   });
-  assert.equal(progCtrl.getCanvasOverlay().targetNodeId, 502);
-  assert.equal(overlays.at(-1).targetNodeId, 502);
+  const step = (step_index, node_id, extra = {}) => ({
+    step_index, node_id, name: `Node ${node_id}`, kind: 'small', pool: 'set0', action: 'allocate', milestone: 'act1',
+    estimated_level: step_index + 1, source_label: `Lv ${step_index + 1}`, cluster_name: 'Start', stats: [], live_done: false, ...extra,
+  });
+  const stepsOverview = {
+    character: { slug: 'ranger' },
+    milestone: 'act1',
+    tree_progression: { steps: [step(1, 501, { live_done: true }), step(2, 502, { pool: 'ws1' }), step(3, 501, { action: 'respec' })] },
+    quest_tracker: { entries: [] },
+  };
+  const prevDocument = globalThis.document;
+  globalThis.document = { activeElement: null };
+  try {
+    steps.update(stepsOverview);
+    const pill = host.querySelector('[data-tree-steps-toggle]');
+    const drawer = host.querySelector('[data-tree-steps-drawer]');
+    const body = drawer.querySelector('[data-tree-steps-body]');
+    assert.ok(pill.innerHTML.includes('Node 502'));
+    assert.equal(steps.getCanvasOverlay().targetNodeId, 502);
+    steps.open();
+    assert.deepEqual([drawer.hidden, pill.hidden], [false, true]);
+    await body.fire('change', { id: 'tp-check-2', checked: true, value: 'on', dataset: { tpCheck: '2' } });
+    await body.fire('change', { id: 'tp-check-3', checked: true, value: 'on', dataset: { tpCheck: '3' } });
+    await body.fire('change', { id: 'tp-reward-9', checked: false, value: 'Mana Regen', dataset: { tpRewardChoice: 'relics' } });
+    await body.fire('change', { id: 'tp-reward-9', checked: false, value: '', dataset: { tpRewardChoice: 'relics' } });
+    assert.deepEqual(edits, [
+      [502, 'ws1', true],
+      [501, 'set0', false],
+      { quest_id: 'relics', option: 'Mana Regen', claimed: true },
+      { quest_id: 'relics', option: null, claimed: false },
+    ]);
+  } finally {
+    globalThis.document = prevDocument;
+  }
 });
 
 test('Smart Clipboard Intelligence: SSE reducer, all 5 insight card kinds, Item Tester integration, and inspectClipboard API', async () => {
   const {
     formatClipboardInsightNotification,
-    mergeClipboardInsight,
     renderClipboardInsightCardHtml,
-  } = await import('./panels/copilot_insights.js');
+  } = await import('./panels/clipboard_insights.js');
   const { renderItemEvalResultHtml } = await import('./panels/skills_gear_reports.js');
 
   const waystoneInsight = {
@@ -2983,12 +2612,8 @@ test('Smart Clipboard Intelligence: SSE reducer, all 5 insight card kinds, Item 
     },
   };
 
-  let st = applyCompanionSseEvent({ ...createDefaultCompanionState(), last_error: 'stale err' }, 'clipboard_insight', waystoneInsight);
+  const st = applyCompanionSseEvent({ ...createDefaultCompanionState(), last_error: 'stale err' }, 'clipboard_insight', waystoneInsight);
   assert.equal(st.last_error, null);
-  assert.equal(st.recent_insights.length, 1);
-  assert.equal(st.recent_insights[0].id, 'insight-00001');
-  st = applyCompanionSseEvent(st, 'clipboard_insight', waystoneInsight);
-  assert.equal(st.recent_insights.length, 1);
 
   const toast = formatClipboardInsightNotification(waystoneInsight);
   assert.equal(toast.tone, 'bad');
@@ -3100,16 +2725,6 @@ test('Smart Clipboard Intelligence: SSE reducer, all 5 insight card kinds, Item 
   assert.ok(testerInsightHtml.includes('data-insight-kind="socketable"'));
   assert.ok(!testerInsightHtml.includes('data-action="equip-eval-item"'));
 
-  assert.equal(mergeClipboardInsight([waystoneInsight], runeInsight, 2).length, 2);
-
-  const cpBox = { innerHTML: '', hidden: false, querySelector: () => null, querySelectorAll: () => [] };
-  const cp = mountCopilotPanel(cpBox, { isOffline: false });
-  cp.update({ character: { slug: 'ranger' }, milestone: 'endgame', loot_evals: [], deaths: [] });
-  cp.addClipboardInsight(waystoneInsight);
-  assert.ok(cpBox.innerHTML.includes('Clipboard Intelligence (1)'));
-  assert.ok(cpBox.innerHTML.includes('WAYSTONE DANGER (T15)'));
-  assert.ok(!cpBox.innerHTML.includes('<textarea'), 'items are pasted in one place, on the Gear tab');
-
   const calls = [];
   const liveApi = createApiClient({
     mode: 'live',
@@ -3172,6 +2787,7 @@ test('bootstrapApp initializes hotReload and panels without TDZ ReferenceError',
       removeEventListener() {},
       appendChild: (c) => { children.push(c); c.parentNode = el; return c; },
       remove() {},
+      contains: () => false,
       showModal() { el.open = true; },
       close() { el.open = false; },
       focus() {},
@@ -3202,9 +2818,6 @@ test('bootstrapApp initializes hotReload and panels without TDZ ReferenceError',
     'panel-stats': makeEl('panel-stats'),
     'panel-skills': makeEl('panel-skills'),
     'panel-gear': makeEl('panel-gear'),
-    'panel-copilot': makeEl('panel-copilot'),
-    'panel-explorer': makeEl('panel-explorer'),
-    'panel-progression': makeEl('panel-progression'),
   };
   const workspaceGrid = makeEl('workspace-grid');
   const inspectorBody = makeEl('inspector-body');

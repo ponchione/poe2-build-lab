@@ -475,43 +475,37 @@ async function measureLayoutAtViewport(cdp, width, height) {
 
     const header = document.querySelector('header.workbench-header, header');
     const pane = document.querySelector('.tree-pane, .tree-stage, canvas.tree-canvas');
-    const toolbar = document.querySelector('.tree-toolbar');
+    const stepsPill = document.querySelector('[data-tree-steps-toggle]');
+    const stepsDrawer = document.querySelector('[data-tree-steps-drawer]');
     const searchInput = document.querySelector('[data-tree-search]');
     const searchContainer = document.querySelector('.tree-search') || searchInput?.closest('.tree-search, .search-input-wrap') || searchInput;
     const legend = document.querySelector('.tree-legend, [data-tree-legend]');
     const milestoneBar = document.querySelector('.milestone-bar, .milestone-scrubber, [data-milestone-scrubber]');
 
-    const [headerRect, paneRect, toolbarRect, searchRect, legendRect, milestoneRect] =
-      [header, pane, toolbar, searchContainer, legend, milestoneBar].map(visRect);
-    const ts = toolbar ? window.getComputedStyle(toolbar) : null;
-    const clipModes = ['hidden', 'clip', 'scroll', 'auto'];
-    const toolbarClipsChildren = Boolean(ts && (clipModes.includes(ts.overflowX) || clipModes.includes(ts.overflowY)));
-
-    const toolbarButtons = toolbar
-      ? Array.from(toolbar.querySelectorAll('button')).flatMap((btn) => {
-          const rect = visRect(btn);
-          if (!rect) return [];
-          return [{
-            label: (btn.textContent || btn.getAttribute('aria-label') || btn.dataset.action || '').trim(),
-            rect: roundRect(rect),
-            clippedPane: paneRect ? clipsOutside(rect, paneRect) : true,
-            clippedToolbar: Boolean(toolbarClipsChildren && toolbarRect && clipsOutside(rect, toolbarRect)),
-          }];
-        })
-      : [];
+    const [headerRect, paneRect, stepsPillRect, searchRect, legendRect, milestoneRect] =
+      [header, pane, stepsPill, searchContainer, legend, milestoneBar].map(visRect);
+    stepsPill?.click();
+    stepsDrawer?.getAnimations().forEach((animation) => animation.finish());
+    const stepsDrawerRect = visRect(stepsDrawer);
+    const openSearchRect = visRect(searchContainer);
+    const stepRowCount = stepsDrawer?.querySelectorAll('[data-tp-check]').length ?? 0;
+    stepsDrawer?.querySelector('[data-tree-steps-close]')?.click();
+    const stepsDrawerCloses = Boolean(stepsDrawer?.hidden);
 
     return {
       viewport: { width: window.innerWidth, height: window.innerHeight },
       header: box(header, headerRect),
       pane: box(pane, paneRect),
-      toolbar: {
-        ...box(toolbar, toolbarRect),
-        clippedPane: Boolean(toolbarRect && paneRect && clipsOutside(toolbarRect, paneRect)),
-        buttonCount: toolbarButtons.length,
-        clippedButtons: toolbarButtons.filter((b) => b.clippedPane || b.clippedToolbar),
+      stepsPill: { ...box(stepsPill, stepsPillRect), clippedPane: Boolean(stepsPillRect && paneRect && clipsOutside(stepsPillRect, paneRect)) },
+      stepsDrawer: {
+        ...box(stepsDrawer, stepsDrawerRect),
+        clippedPane: Boolean(stepsDrawerRect && paneRect && clipsOutside(stepsDrawerRect, paneRect)),
+        rowCount: stepRowCount,
+        closes: stepsDrawerCloses,
       },
       search: box(searchContainer, searchRect),
-      toolbarSearchOverlap: toolbarRect && searchRect ? overlapMetrics(toolbarRect, searchRect) : null,
+      stepsPillSearchOverlap: stepsPillRect && searchRect ? overlapMetrics(stepsPillRect, searchRect) : null,
+      stepsDrawerSearchOverlap: stepsDrawerRect && openSearchRect ? overlapMetrics(stepsDrawerRect, openSearchRect) : null,
       legend: box(legend, legendRect),
       milestoneBar: box(milestoneBar, milestoneRect),
       legendMilestoneOverlap: legendRect && milestoneRect ? overlapMetrics(legendRect, milestoneRect) : null,
@@ -609,7 +603,8 @@ function assertPageHealthy(label, hydration, inspection, collectors) {
     for (const [key, desc] of [
       ['header', 'workbench header'],
       ['pane', 'canvas pane'],
-      ['toolbar', '.tree-toolbar'],
+      ['stepsPill', 'Tree Steps pill'],
+      ['stepsDrawer', 'open Tree Steps drawer'],
       ['search', 'node search container (.tree-search / [data-tree-search])'],
       ['milestoneBar', 'milestone bar (.milestone-bar / .milestone-scrubber)'],
     ]) {
@@ -618,18 +613,17 @@ function assertPageHealthy(label, hydration, inspection, collectors) {
     if (layout.header.visible && layout.header.rect.height > MAX_DESKTOP_HEADER_HEIGHT) {
       failures.push(`${tag}: header height ${layout.header.rect.height}px exceeds single-row limit ${MAX_DESKTOP_HEADER_HEIGHT}px`);
     }
-    if (layout.toolbar.visible) {
-      if (layout.toolbar.buttonCount === 0) failures.push(`${tag}: .tree-toolbar has no visible buttons`);
-      if (layout.toolbar.clippedPane) {
-        failures.push(`${tag}: .tree-toolbar clips outside canvas pane (toolbar=${JSON.stringify(layout.toolbar.rect)}, pane=${JSON.stringify(layout.pane.rect)})`);
-      }
-      if (layout.toolbar.clippedButtons.length > 0) {
-        failures.push(`${tag}: clipped toolbar button(s): ${JSON.stringify(layout.toolbar.clippedButtons)} (pane=${JSON.stringify(layout.pane.rect)})`);
+    for (const key of ['stepsPill', 'stepsDrawer']) {
+      if (layout[key].clippedPane) {
+        failures.push(`${tag}: ${key} clips outside canvas pane (${key}=${JSON.stringify(layout[key].rect)}, pane=${JSON.stringify(layout.pane.rect)})`);
       }
     }
+    if (layout.stepsDrawer.rowCount === 0) failures.push(`${tag}: Tree Steps drawer lists no steps`);
+    if (!layout.stepsDrawer.closes) failures.push(`${tag}: Tree Steps drawer did not close`);
     if (!layout.legend.found) failures.push(`${tag}: .tree-legend missing`);
     for (const [ovKey, aName, bName, aKey, bKey] of [
-      ['toolbarSearchOverlap', '.tree-toolbar', 'node search', 'toolbar', 'search'],
+      ['stepsPillSearchOverlap', 'Tree Steps pill', 'node search', 'stepsPill', 'search'],
+      ['stepsDrawerSearchOverlap', 'Tree Steps drawer', 'node search', 'stepsDrawer', 'search'],
       ['legendMilestoneOverlap', '.tree-legend', 'milestone bar', 'legend', 'milestoneBar'],
     ]) {
       if (layout[ovKey]?.overlaps) {
@@ -695,7 +689,7 @@ async function main() {
       layouts: inspection.layouts.map((l) => ({
         viewport: l.viewport,
         header_height: l.header.rect?.height ?? null,
-        toolbar_buttons: l.toolbar.buttonCount,
+        tree_step_rows: l.stepsDrawer.rowCount,
       })),
       requests: collectors.requests.length,
       console_errors: collectors.consoleErrors.length,

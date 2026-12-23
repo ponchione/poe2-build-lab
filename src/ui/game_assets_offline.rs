@@ -125,14 +125,6 @@ fn collect_overview_keys(
             gem_keys.insert(norm(&opt.name));
         }
     }
-    for loot in &ov.loot_evals {
-        if !loot.item_name.trim().is_empty() {
-            item_names.insert(norm(&loot.item_name));
-        }
-        if !loot.base_type.trim().is_empty() {
-            item_names.insert(norm(&loot.base_type));
-        }
-    }
 }
 
 /// Builds a pruned, base64-inlined [`OfflineGameAssets`] bundle containing only the icons
@@ -342,14 +334,11 @@ gems = [
             milestone: "act1".into(),
             spec,
             tree_state: OverviewTreeState::default(),
-            live_tree_diff: None,
             staged_milestones: Vec::new(),
             skill_roadmap: SkillRoadmapView::default(),
             tree_progression: crate::ui::tree_progression::TreeProgressionView::default(),
             eval: OverviewEvalBlock::default(),
             audit: None,
-            deaths: Vec::new(),
-            loot_evals: Vec::new(),
             quest_tracker: Default::default(),
             live_spirit_gap: None,
             unconfirmed_attributes: Vec::new(),

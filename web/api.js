@@ -83,7 +83,6 @@ export function createApiClient({
   fetchFn = globalThis.fetch?.bind(globalThis),
 } = {}) {
   const requestJson = (url, options = {}) => fetchJson(fetchFn, url, options);
-  const apiUrl = (url) => url;
 
   function requireWritable(actionName) {
     if (mode === 'offline') {
@@ -169,15 +168,6 @@ export function createApiClient({
       }
       return requestJson(`/api/characters/${encodeURIComponent(slug)}/overview${buildQuery({ milestone })}`, {
         method: 'GET',
-      });
-    },
-
-    async evalPreview(slug, body, { signal } = {}) {
-      requireWritable('What-If preview evaluation');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/eval-preview`, {
-        method: 'POST',
-        body,
-        signal,
       });
     },
 
@@ -291,44 +281,6 @@ export function createApiClient({
         method: 'POST',
         body,
       });
-    },
-
-    getDeathScreenshotUrl(slug, deathId) {
-      if (mode === 'offline' || !slug || !deathId) return null;
-      return apiUrl(`/api/characters/${encodeURIComponent(slug)}/deaths/${encodeURIComponent(deathId)}/screenshot`);
-    },
-
-    async logDeath(slug, body) {
-      requireWritable('Logging death recap');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/deaths`, {
-        method: 'POST',
-        body,
-      });
-    },
-
-    async updateDeath(slug, deathId, body) {
-      requireWritable('Updating death recap');
-      return requestJson(`/api/characters/${encodeURIComponent(slug)}/deaths/${encodeURIComponent(deathId)}`, {
-        method: 'PATCH',
-        body,
-      });
-    },
-
-    async searchIndex({ q, kind = '', limit = 20, milestone = '' } = {}) {
-      requireWritable('Server search');
-      const qs = buildQuery({ q, kind: kind || undefined, limit, milestone: milestone || undefined });
-      return requestJson(`/api/search${qs}`, { method: 'GET' });
-    },
-
-    async querySynergy({ mechanic = '', include_unverified = false, limit = 20, milestone = '' } = {}) {
-      requireWritable('Synergy database queries');
-      const qs = buildQuery({
-        mechanic,
-        include_unverified: Boolean(include_unverified),
-        limit,
-        milestone: milestone || undefined,
-      });
-      return requestJson(`/api/synergy${qs}`, { method: 'GET' });
     },
   };
 }

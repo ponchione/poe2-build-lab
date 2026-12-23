@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 use crate::config::WorkspacePaths;
 use crate::copilot::{
     CapturedDeathScreenshot, DEATH_SCREENSHOT_WINDOW_SECS, DeathScreenshotWatcher,
-    HudOverlayBridge, HudToastMessage, QuestZoneAlert, discover_screenshots_dir,
+    HudOverlayBridge, HudToastMessage, discover_screenshots_dir,
 };
 use crate::eval::UpstreamPins;
 
@@ -20,7 +20,7 @@ pub use super::companion_routes::{SnapshotClipboardRequest, UpdateCompanionReque
 use super::companion_types::CompanionInner;
 pub use super::companion_types::{
     BuildAutoInstallEvent, ClipboardMode, CompanionSseEvent, CompanionStatus, CompanionZone,
-    PendingDeath, PendingNewCharacter, PendingPassive, PendingShareCode, PendingTreeResync,
+    PendingNewCharacter, PendingPassive, PendingShareCode, PendingTreeResync,
 };
 use super::hot_reload::generate_boot_id;
 use super::upstream::UpstreamManager;
@@ -213,13 +213,10 @@ impl CompanionState {
             client_txt_path: guard.client_txt_path.clone(),
             client_log_attached: guard.client_log_attached,
             current_zone: guard.current_zone.clone(),
-            active_quest_zone: guard.active_quest_zone.clone(),
             pending_share_code: guard.pending_share_code.clone(),
-            pending_death: guard.pending_death.clone(),
             pending_new_character: guard.pending_new_character.clone(),
             last_auto_install: guard.last_auto_install.clone(),
             last_error: guard.last_error.clone(),
-            recent_insights: guard.recent_insights.clone(),
             upstream: self.upstream.status(),
             boot_id: self.boot_id.clone(),
             asset_rev: self.asset_rev.load(Ordering::Relaxed),
@@ -263,9 +260,6 @@ impl CompanionState {
             if req.clear_pending_share_code == Some(true) {
                 guard.pending_share_code = None;
             }
-            if req.clear_pending_death == Some(true) {
-                guard.pending_death = None;
-            }
             if req.dismiss_pending_new_character == Some(true) {
                 guard.dismiss_pending_new_character();
             }
@@ -304,14 +298,7 @@ impl CompanionState {
     }
 
     pub fn clear_current_zone(&self) {
-        self.with_inner_mut(|g| {
-            g.current_zone = None;
-            g.active_quest_zone = None;
-        });
-    }
-
-    pub fn set_active_quest_zone(&self, alert: Option<QuestZoneAlert>) {
-        self.with_inner_mut(|g| g.active_quest_zone = alert);
+        self.with_inner_mut(|g| g.current_zone = None);
     }
 
     pub fn update_current_zone_name(&self, area_name: String) -> Option<CompanionZone> {
@@ -383,15 +370,6 @@ impl CompanionState {
 
     pub fn clear_pending_share_code(&self) {
         self.with_inner_mut(|g| g.pending_share_code = None);
-    }
-
-    pub fn set_pending_death(&self, pending: PendingDeath) {
-        self.with_inner_mut(|g| g.pending_death = Some(pending));
-    }
-
-    pub fn clear_pending_death_if_matches(&self, death_id: &str) -> bool {
-        self.with_inner_mut(|g| g.clear_pending_death_if_matches(death_id))
-            .unwrap_or(false)
     }
 
     pub fn record_auto_install(&self, event: BuildAutoInstallEvent) {

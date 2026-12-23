@@ -26,7 +26,6 @@ file_lines:
   src/tree/graph.rs: 1072
   src/tree/legality.rs: 1986
   src/tree/steiner.rs: 858
-  src/ui/api.rs: 858
-  web/core.js: 579
-  web/tree-canvas.js: 813
+  src/ui/api.rs: 694
+  web/tree-canvas.js: 521
 legacy_layer_edges: []

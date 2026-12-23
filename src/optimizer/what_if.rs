@@ -23,7 +23,7 @@ use super::helpers::with_booted_supervisor;
 use super::objective::ObjectiveFlags;
 use super::output_proj::{objective_delta_opts, validate_objective_keys};
 use super::types::ServiceInput;
-use super::what_if_patch::{NodePatch, PreparedPatch, RemovalPolicy, prepare_patch};
+use super::what_if_patch::{NodePatch, PreparedPatch, prepare_patch};
 use super::what_if_score::{build_base_block, build_branch_row, build_patch_row, score_delta};
 
 const MAX_PATCHES: usize = 32;
@@ -212,16 +212,7 @@ pub fn what_if_with_supervisor(
     let prepared: Vec<PreparedPatch> = opts
         .patches
         .iter()
-        .map(|p| {
-            prepare_patch(
-                res.graph,
-                spec,
-                &milestone_ctx,
-                opts.strict_ws_pool,
-                RemovalPolicy::Cascade,
-                p,
-            )
-        })
+        .map(|p| prepare_patch(res.graph, spec, &milestone_ctx, opts.strict_ws_pool, p))
         .collect::<Result<Vec<_>>>()?;
 
     let branches = if opts.explain {

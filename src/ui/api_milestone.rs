@@ -1,4 +1,3 @@
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -10,7 +9,7 @@ use crate::buildspec::{
 use crate::character::validate::non_empty_trimmed;
 use crate::character::{CharacterProfile, character_dir};
 use crate::config::WorkspacePaths;
-use crate::db::{ActFilter, IndexDb};
+use crate::db::IndexDb;
 use crate::export::{
     ExportOptions, ExportResources, resolve_milestones_to_stage, run_export_with_resources,
 };
@@ -23,7 +22,7 @@ use crate::tree::{PassiveGraph, validate_tree_inferred};
 
 use super::{
     ApiError, AppState, ExportRequest, ExportUiResponse, LoadedGameResources, StagedMilestoneView,
-    TreeSaveRequest, TreeStateAttributeChoices, lock_ready_supervisor, resolve_planned_spec,
+    TreeStateAttributeChoices, lock_ready_supervisor, resolve_planned_spec,
 };
 
 /// Canonical resolved BuildSpec and metadata for a UI workbench Act Split request.
@@ -126,78 +125,6 @@ pub(crate) fn resolve_ui_milestone_spec(
         input_format: base_loaded.format,
         skills_derived,
     })
-}
-
-/// Resolves an optional milestone query parameter into an [`ActFilter`].
-pub(crate) fn resolve_optional_act_filter(
-    res: &LoadedGameResources,
-    milestone: Option<&str>,
-) -> Result<Option<ActFilter>, ApiError> {
-    non_empty_trimmed(milestone)
-        .map(|m| {
-            res.milestones
-                .get(m)
-                .map(|p| p.to_act_filter())
-                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
-        })
-        .transpose()
-}
-
-/// Applies node, weapon-set, attribute, and variant updates from a [`TreeSaveRequest`] to `spec`
-/// and prunes unallocated jewels/variants/allocation_order entries.
-pub(crate) fn apply_tree_save_payload(
-    spec: &mut BuildSpec,
-    body: TreeSaveRequest,
-) -> Result<(), ApiError> {
-    let mut merged_set0 = Vec::with_capacity(body.set0.len() + body.ascendancy.len());
-    let mut seen_set0 = BTreeSet::new();
-    for nid in body.set0.into_iter().chain(body.ascendancy) {
-        if seen_set0.insert(nid) {
-            merged_set0.push(nid);
-        }
-    }
-    spec.tree.nodes = merged_set0;
-    spec.tree.weapon_set_1 = body.weapon_set_1;
-    spec.tree.weapon_set_2 = body.weapon_set_2;
-    spec.tree.weapon_set_3 = body.weapon_set_3;
-
-    if let Some(attrs) = body.attributes {
-        spec.tree.attributes.str = attrs.str;
-        spec.tree.attributes.dex = attrs.dex;
-        spec.tree.attributes.int = attrs.int;
-    }
-
-    let mut parsed_variants = BTreeMap::new();
-    for (k, v) in body.variants {
-        let nid: u32 = k
-            .trim()
-            .parse()
-            .map_err(|_| ApiError::BadRequest(format!("invalid variant node ID '{k}'")))?;
-        parsed_variants.insert(nid, v);
-    }
-    spec.tree.variants = parsed_variants;
-
-    let alloc: BTreeSet<u32> = spec
-        .tree
-        .nodes
-        .iter()
-        .chain(spec.tree.weapon_set_1.iter())
-        .chain(spec.tree.weapon_set_2.iter())
-        .chain(spec.tree.weapon_set_3.iter())
-        .copied()
-        .collect();
-    let tree = &mut spec.tree;
-    tree.jewels.retain(|nid, _| alloc.contains(nid));
-    tree.variants.retain(|nid, _| alloc.contains(nid));
-    tree.allocation_order.retain(|nid| alloc.contains(nid));
-    let attrs = &mut tree.attributes;
-    attrs.other.retain(|nid, _| {
-        alloc.contains(nid)
-            && !attrs.str.contains(nid)
-            && !attrs.dex.contains(nid)
-            && !attrs.int.contains(nid)
-    });
-    Ok(())
 }
 
 /// Generates a PoB2 share code for the resolved Act Split `BuildSpec`.

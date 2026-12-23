@@ -21,14 +21,8 @@ import {
   resetGameAssetsCache,
 } from './game_assets.js';
 import { createHotReloadController } from './hot_reload.js';
-import {
-  createLiveActionsController,
-  ensureLiveDialogsHost,
-  upsertDeathInOverview,
-} from './live_state.js';
+import { createLiveActionsController, ensureLiveDialogsHost } from './live_state.js';
 import { wireCompanionWorkbench } from './panels/companion_bar.js';
-import { mountCopilotPanel } from './panels/copilot.js';
-import { mountExplorerPanel } from './panels/explorer.js';
 import { mountGearPanel } from './panels/gear.js';
 import { mountHeaderPanel, normalizeLayoutMode } from './panels/header.js';
 import { mountAttributePicksBanner } from './panels/live_attribute_picks.js';
@@ -43,7 +37,7 @@ import { mountSkillTreeCanvas } from './tree-canvas.js';
 export function isEditableTarget(target) {
   if (!target) return false;
   const tag = String(target.tagName || '').toUpperCase();
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return true;
+  if ((tag === 'INPUT' && target.type !== 'checkbox') || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return true;
   const ce = typeof target.getAttribute === 'function' ? target.getAttribute('contenteditable') : null;
   return ce === '' || ce === 'true' || ce === 'plaintext-only';
 }
@@ -78,7 +72,6 @@ export async function bootstrapApp() {
     fetchGeometryOnce,
     fetchOverviewOnce,
     invalidateOverviewCache,
-    patchOverviewCacheForSlug,
     invalidateAllCaches,
   } = dataCache;
   const dirtyTabs = new Set();
@@ -87,16 +80,13 @@ export async function bootstrapApp() {
   function flushTabIfDirty(tabName) {
     if (!dirtyTabs.delete(tabName)) return;
     if (tabName === 'stats') statsPanel?.render(appState.overview);
-    else if (tabName === 'progression') treeProgression?.renderPanel();
     else if (tabName === 'skills') skillsPanel?.update(appState.overview);
     else if (tabName === 'gear') gearPanel?.update(appState.overview);
-    else if (tabName === 'copilot') copilotPanel?.update(appState.overview);
-    else if (tabName === 'explorer') explorerPanel?.render();
   }
 
   function setWorkbenchTab(tabName, { moveFocus = false } = {}) {
     appState.activeTab = tabName;
-    if (mode !== 'offline' && ['skills', 'gear', 'copilot', 'explorer'].includes(tabName)) {
+    if (mode !== 'offline' && (tabName === 'skills' || tabName === 'gear')) {
       ensureGameAssetsLoaded({ mode, bootstrap });
     }
     let activeBtn = null;
@@ -108,7 +98,6 @@ export async function bootstrapApp() {
       if (active) activeBtn = btn;
     });
     tabPanels.forEach((panel) => { panel.hidden = panel.dataset.tabPanel === tabName ? false : 'until-found'; });
-    if (tabName === 'progression' || tabName === 'copilot') dirtyTabs.add(tabName);
     flushTabIfDirty(tabName);
     if (activeBtn) { activeBtn.scrollIntoView?.({ block: 'nearest', inline: 'nearest', container: 'nearest' }); if (moveFocus) activeBtn.focus(); }
     if (inspectorBody) inspectorBody.scrollTop = 0;
@@ -124,15 +113,6 @@ export async function bootstrapApp() {
   const toggleInspectorDock = () => setLayoutMode(appState.layoutMode === 'tree' ? 'split' : 'tree');
   const toggleTreePane = () => setLayoutMode(appState.layoutMode === 'play' ? 'split' : 'play');
 
-  function upsertOverviewDeath(entry, targetId = null) {
-    if (!entry) return false;
-    patchOverviewCacheForSlug(appState.activeSlug, (ov) => upsertDeathInOverview(ov, entry, targetId));
-    if (!upsertDeathInOverview(appState.overview, entry, targetId)) return false;
-    if (appState.activeTab === 'copilot') copilotPanel.update(appState.overview);
-    else dirtyTabs.add('copilot');
-    return true;
-  }
-
   renderLoadingOverlay(emptyMount);
   bindWorkbenchTabList({
     tablistEl, tabBtns, inspectorBody,
@@ -141,7 +121,7 @@ export async function bootstrapApp() {
     resolveRovingIndexFn: resolveRovingIndex,
   });
 
-  let headerPanel = null, statsPanel = null, skillsPanel = null, gearPanel = null, copilotPanel = null, explorerPanel = null;
+  let headerPanel = null, statsPanel = null, skillsPanel = null, gearPanel = null;
   let treeCanvas = null, treeProgression = null, companion = null, liveDialogs = null;
 
   const hotReload = createHotReloadController({
@@ -192,12 +172,15 @@ export async function bootstrapApp() {
     });
   };
 
+  const openTreeSteps = () => {
+    if (appState.layoutMode === 'play') setLayoutMode('split');
+    treeProgression.open();
+  };
+
   const switchMilestone = async (milestone) => {
     if (!milestone || milestone === appState.milestone) return;
     appState.milestone = milestone;
     pushHeaderState(true);
-    treeProgression?.clearScrub();
-    explorerPanel.setMilestone?.(milestone);
     await loadOverviewOnly({ preserveCamera: true });
   };
 
@@ -227,25 +210,12 @@ export async function bootstrapApp() {
     isOffline: api.isOffline,
     onRunSensitivity: (body) => (appState.activeSlug ? api.runSensitivity(appState.activeSlug, { milestone: appState.milestone, ...(body || {}) }) : null),
     onEvalItem: async (body) => {
-      const resp = await liveActions.inspectClipboardWithCache(body, {
-        onCopilotDirty: () => { if (appState.activeTab === 'copilot') copilotPanel.update(appState.overview); else dirtyTabs.add('copilot'); },
-        onInsight: (insight) => copilotPanel.addClipboardInsight?.(insight),
-      });
+      const resp = await liveActions.inspectClipboard(body);
       return resp?.result_kind === 'item' ? resp.item_eval : resp;
     },
     onEquipLive: (payload) => liveActions.equipLive(payload),
     onOpenSlotDialog: (ctx) => liveDialogs?.openSlotActionDialog({ ...ctx, overview: appState.overview }),
     onStartScanGear: () => liveActions.startScanGear(),
-  });
-
-  copilotPanel = mountCopilotPanel(document.getElementById('panel-copilot'), {
-    isOffline: api.isOffline,
-    onDismissPendingDeath: () => companion?.clearPendingDeath(),
-    onEquipLootRecord: (rec) => liveActions.equipLive({ raw_text: rec.raw_text, slot: rec.slot || undefined, unequip: false }),
-    getDeathScreenshotUrl: (deathId) => api.getDeathScreenshotUrl(appState.activeSlug, deathId),
-    onUpdateQuest: (body) => liveActions.updateQuestReward(body),
-    onUpdateDeath: (deathId, body) => liveActions.updateDeath(deathId, body, upsertOverviewDeath),
-    onLogDeath: (body) => liveActions.logDeath(body, upsertOverviewDeath),
   });
 
   liveDialogs = mountLiveDialogs(ensureLiveDialogsHost(appRoot), {
@@ -262,27 +232,25 @@ export async function bootstrapApp() {
     isOffline: api.isOffline,
     treeAssets: bootstrap?.tree_assets || null,
     onNodeSelect: (id) => treeProgression?.selectNode(id),
-    onPreviewEvaluate: async (body, opts) => (appState.activeSlug ? api.evalPreview(appState.activeSlug, body, opts) : null),
-    onTreeSave: (body) => liveActions.saveTreeEdits(body),
   });
   registerPortraitSpriteProvider((atlasName, frameKey) => treeCanvas.getSprite(atlasName, frameKey));
   treeProgression = createTreeProgressionController({
-    panelMount: document.getElementById('panel-progression'), isOffline: api.isOffline,
-    onFocusNode: (id) => treeCanvas.focusNode(id), onOverlayChange: (ov) => treeCanvas.setProgressionOverlay(ov),
+    host: treeMount, isOffline: api.isOffline,
+    onFocusNode: (id) => treeCanvas.focusNode(id),
     onToggleLiveNode: (step, allocated) => liveActions.toggleLiveNode(step, allocated),
+    onUpdateQuest: (body) => liveActions.updateQuestReward(body)
+      .catch((err) => showToast(err.message || 'Failed to update quest reward', 'bad')),
   });
 
-  explorerPanel = mountExplorerPanel(document.getElementById('panel-explorer'), { isOffline: api.isOffline, onSearch: (o) => api.searchIndex(o), onSynergy: (o) => api.querySynergy(o), onFocusNode: (id) => treeCanvas.focusNode(id) });
-
   onGameAssetsReady(() => {
-    dirtyTabs.add('skills'); dirtyTabs.add('gear'); dirtyTabs.add('copilot'); dirtyTabs.add('explorer');
+    dirtyTabs.add('skills'); dirtyTabs.add('gear');
     flushTabIfDirty(appState.activeTab);
   });
 
   companion = wireCompanionWorkbench({
-    mode, headerPanel, copilotPanel, appState, api, hotReload,
-    invalidateOverviewCache, patchOverviewCacheForSlug, invalidateAllCaches,
-    loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
+    mode, headerPanel, appState, api, hotReload,
+    invalidateOverviewCache, invalidateAllCaches,
+    loadOverviewOnly, loadActiveCharacter, syncAllPanels, onOpenTreeSteps: openTreeSteps, showToast,
     takeOwnEdit: (kind) => liveActions.takeOwnEdit(kind),
     onEquipLootRecord: (rec) => liveActions.equipLive({ raw_text: rec.raw_text, slot: rec.slot || undefined, unequip: false }),
     onSwitchMilestone: switchMilestone,
@@ -313,10 +281,10 @@ export async function bootstrapApp() {
   bindWorkbenchShortcuts({
     checkEditableTarget: isEditableTarget,
     onFitAllocated: () => treeCanvas.fitAllocated(),
-    onOpenTreeSteps: () => { if (appState.layoutMode === 'tree') setLayoutMode('split'); setWorkbenchTab('progression'); },
+    onToggleTreeSteps: () => { if (appState.layoutMode === 'play') openTreeSteps(); else treeProgression.toggle(); },
     onToggleInspectorDock: toggleInspectorDock,
     onToggleTreePane: toggleTreePane,
-    onEscape: () => { treeCanvas.clearPreview(); treeProgression?.clearScrub(); },
+    onEscape: () => treeProgression.close(),
   });
 
   function pushHeaderState(milestoneLoading = false) {
@@ -336,7 +304,6 @@ export async function bootstrapApp() {
       appState.guardrailProfile = activeChar.guardrail_profile || appState.guardrailProfile;
     }
     pushHeaderState(false);
-    explorerPanel.setMilestone?.(appState.milestone);
 
     renderEmptyWorkbenchState(
       emptyMount,
@@ -345,14 +312,13 @@ export async function bootstrapApp() {
       () => headerPanel.openNewCharacterModal()
     );
 
-    treeProgression.update(appState.overview, appState.geometry, { emit: false });
+    treeProgression.update(appState.overview);
     treeCanvas.setData({ geometry: appState.geometry, overview: appState.overview, preserveCamera, progOverlay: treeProgression.getCanvasOverlay() });
     spiritGapBanner.render(appState.overview?.live_spirit_gap || null);
     attrPicksBanner.render(appState.overview?.unconfirmed_attributes || []);
     treeResyncBanner.render(appState.overview?.live_tree_out_of_sync || null);
     dirtyTabs.add('stats');
     if (updateBuildPanels) { dirtyTabs.add('skills'); dirtyTabs.add('gear'); }
-    dirtyTabs.add('copilot');
     flushTabIfDirty(appState.activeTab);
   }
 
@@ -427,7 +393,7 @@ export async function bootstrapApp() {
     }
     await loadActiveCharacter({ preserveCamera: Boolean(restoredView?.milestone) });
     if (restoredView) {
-      if (restoredView.activeTab) setWorkbenchTab(restoredView.activeTab);
+      if (tabBtns.some((btn) => btn.dataset.workbenchTab === restoredView.activeTab)) setWorkbenchTab(restoredView.activeTab);
       if (restoredView.camera) treeCanvas.setCamera(restoredView.camera);
       if (restoredView.selectedNodeId != null) treeCanvas.setSelectedNodeId(restoredView.selectedNodeId);
     }

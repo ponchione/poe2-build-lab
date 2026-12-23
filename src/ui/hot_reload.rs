@@ -284,7 +284,7 @@ pub(crate) fn start_hot_reload_watcher(state: Arc<AppState>) {
                     {
                         warn!(target: "poe2lab::hot_reload", error = %err, "failed to reload static resources");
                     }
-                    state_bg.clear_asset_and_query_caches();
+                    state_bg.clear_asset_caches();
                     let rev = state_bg.companion.broadcast_hot_reload(
                         "assets",
                         None,
@@ -304,7 +304,6 @@ pub(crate) fn start_hot_reload_watcher(state: Arc<AppState>) {
                     for slug in &touched_slugs {
                         state_bg.invalidate_overview_cache_slug(slug);
                     }
-                    state_bg.clear_preview_and_logs_caches();
                     let single_slug = (touched_slugs.len() == 1)
                         .then(|| touched_slugs.iter().next().cloned())
                         .flatten();

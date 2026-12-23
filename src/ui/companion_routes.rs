@@ -37,7 +37,6 @@ pub struct UpdateCompanionRequest {
     pub audio_cues_enabled: Option<bool>,
     pub hud_corner: Option<String>,
     pub clear_pending_share_code: Option<bool>,
-    pub clear_pending_death: Option<bool>,
     pub dismiss_pending_new_character: Option<bool>,
 }
 

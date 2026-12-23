@@ -1,12 +1,10 @@
 import {
   applyCompanionSseEvent, createCompanionClient, createDefaultCompanionState, formatAutoInstallSummary,
-  formatCompanionZone, formatLootEvalNotification, formatPendingDeathToast, formatShareCodeBanner,
+  formatCompanionZone, formatLootEvalNotification, formatPlayerSlainToast, formatShareCodeBanner,
   formatUpstreamUpdateToast, getCompanionIndicator, hasCompanionAlert, renderShareBannerHtml,
   renderUpstreamCardHtml, upstreamUpdateKey,
 } from '../companion_api.js';
-import {
-  applySwitchRoleFallback, formatLiveUpdatedToast, patchOverviewLootEvals, upsertDeathInOverview,
-} from '../live_state.js';
+import { applySwitchRoleFallback, formatLiveUpdatedToast } from '../live_state.js';
 import { mountCompanionHudControls, playBrowserHudChime, resolveCompanionHudChime } from './companion_hud_controls.js';
 import {
   bindCompanionOverlayFallbacks, buildCompanionBannersHtml, buildCompanionOverlayHtml,
@@ -14,7 +12,7 @@ import {
 } from './companion_view.js';
 import { mountNewCharacterBanner } from './companion_new_character.js';
 import { createCompanionZoneCoordinator } from './companion_zone.js';
-import { formatClipboardInsightNotification } from './copilot_insights.js';
+import { formatClipboardInsightNotification } from './clipboard_insights.js';
 
 export function mountCompanionControls({
   triggerHost, bannerHost, overlayHost, mode = 'live',
@@ -248,15 +246,15 @@ export function mountCompanionControls({
 }
 
 export function wireCompanionWorkbench({
-  mode, headerPanel, copilotPanel, appState, api, hotReload = null,
-  invalidateOverviewCache, patchOverviewCacheForSlug, invalidateAllCaches,
-  loadOverviewOnly, loadActiveCharacter, syncAllPanels, setWorkbenchTab, showToast,
+  mode, headerPanel, appState, api, hotReload = null,
+  invalidateOverviewCache, invalidateAllCaches,
+  loadOverviewOnly, loadActiveCharacter, syncAllPanels, onOpenTreeSteps, showToast,
   takeOwnEdit, onEquipLootRecord = null, onSwitchMilestone = null,
 }) {
   const client = createCompanionClient({ mode });
   let subscription = null, wasCheckingUpstream = false, wasApplyingUpstream = false, promptedUpstreamKey = '';
   const zoneCoordinator = createCompanionZoneCoordinator({
-    headerPanel, copilotPanel, appState, showToast, onSwitchMilestone, setWorkbenchTab,
+    headerPanel, appState, showToast, onSwitchMilestone, onOpenTreeSteps,
   });
 
   const controls = mountCompanionControls({
@@ -278,17 +276,6 @@ export function wireCompanionWorkbench({
       showToast(`Tracking ${pending.character_name} as profile ${profile.slug}`, 'good');
     },
   });
-
-  const patchDeathsAcrossCache = (slug, entry, deathId) => {
-    if (!slug) return;
-    if (entry && deathId) {
-      patchOverviewCacheForSlug?.(slug, (ov) => upsertDeathInOverview(ov, entry, deathId));
-      if (slug === appState.activeSlug && appState.overview) {
-        upsertDeathInOverview(appState.overview, entry, deathId);
-        copilotPanel.update(appState.overview);
-      }
-    } else invalidateOverviewCache(slug);
-  };
 
   const maybePromptUpstreamUpdate = (up) => {
     if (!up?.update_available || up.checking || up.applying || up.last_error) return;
@@ -316,8 +303,6 @@ export function wireCompanionWorkbench({
         }
         if (eventName === 'companion_state') {
           hotReload?.noteBootId(payload?.boot_id, payload?.asset_rev);
-          copilotPanel.setPendingDeath?.(payload?.pending_death || null);
-          copilotPanel.setClipboardInsights?.(payload?.recent_insights || []);
           zoneCoordinator.syncFromCompanionState(payload);
           wasCheckingUpstream = Boolean(payload?.upstream?.checking);
           wasApplyingUpstream = Boolean(payload?.upstream?.applying);
@@ -340,26 +325,12 @@ export function wireCompanionWorkbench({
             else syncAllPanels({ preserveCamera: true, updateBuildPanels: false });
           } catch {}
         } else if (eventName === 'clipboard_insight') {
-          copilotPanel.addClipboardInsight?.(payload);
-          const hasOpenModal = typeof document !== 'undefined' && Boolean(document.querySelector('dialog[open]'));
-          if (!hasOpenModal) {
-            const toast = formatClipboardInsightNotification(payload);
-            showToast(toast.message, toast.tone, { label: 'View', onClick: () => setWorkbenchTab('copilot') });
-          }
+          const toast = formatClipboardInsightNotification(payload);
+          showToast(toast.message, toast.tone);
         } else if (eventName === 'loot_eval') {
           const toast = formatLootEvalNotification(payload), rec = payload?.record || null;
           const action = rec?.raw_text && onEquipLootRecord ? { label: 'Equip to Live', onClick: () => onEquipLootRecord(rec) } : null;
           showToast(toast.message, toast.tone, action);
-          if (payload?.slug && rec) {
-            patchOverviewCacheForSlug?.(payload.slug, (ov) => patchOverviewLootEvals(ov, rec));
-            if (payload.slug === appState.activeSlug && appState.overview) {
-              patchOverviewLootEvals(appState.overview, rec);
-              copilotPanel.update(appState.overview);
-            }
-          } else if (payload?.slug === appState.activeSlug) {
-            invalidateOverviewCache(appState.activeSlug);
-            await loadOverviewOnly({ preserveCamera: true, updateBuildPanels: false, force: true });
-          }
         } else if (eventName === 'level_up') {
           if (payload?.slug) invalidateOverviewCache(payload.slug);
           const msNote = payload?.milestone_updated && payload?.current_milestone ? ` · ${payload.current_milestone}` : '';
@@ -372,20 +343,7 @@ export function wireCompanionWorkbench({
             } else syncAllPanels({ preserveCamera: true, updateBuildPanels: false });
           } catch {}
         } else if (eventName === 'player_slain') {
-          copilotPanel.setPendingDeath?.(payload);
-          const entry = payload?.entry || null, deathId = payload?.death_id || entry?.id || entry?.timestamp_utc || null;
-          patchDeathsAcrossCache(payload?.slug, entry, deathId);
-          showToast(formatPendingDeathToast(payload), 'warn', {
-            label: deathId ? 'Tag' : 'Pre-fill',
-            onClick: () => {
-              setWorkbenchTab('copilot');
-              if (deathId && copilotPanel.focusDeathEntry) copilotPanel.focusDeathEntry(deathId);
-              else copilotPanel.prefillFromPendingDeath?.(payload);
-            },
-          });
-        } else if (eventName === 'death_updated') {
-          const entry = payload?.entry || null;
-          patchDeathsAcrossCache(payload?.slug, entry, entry?.id || entry?.timestamp_utc || null);
+          showToast(formatPlayerSlainToast(payload), 'warn');
         } else if (eventName === 'build_auto_installed') {
           const n = (payload?.installed_paths || []).length;
           showToast(payload?.ok ? `Auto-installed .build (${n} ${n === 1 ? 'file' : 'files'})` : `Auto-install .build warning: ${payload?.error || 'failed'}`, payload?.ok ? 'good' : 'warn');
@@ -413,11 +371,6 @@ export function wireCompanionWorkbench({
   return {
     controls,
     setClipboardMode: (nextMode, opts) => controls.setClipboardMode(nextMode, opts),
-    async clearPendingDeath() {
-      if (mode !== 'live') return;
-      try { const snap = await client.updateCompanion({ clear_pending_death: true }); if (snap) controls.setState(snap); copilotPanel.setPendingDeath?.(null); }
-      catch (err) { showToast(err.message || 'Failed to clear pending death', 'bad'); }
-    },
     close: () => subscription?.close(),
   };
 }

@@ -1,9 +1,7 @@
 import {
-  buildEffectiveTreePayload, buildEvalPreviewRequest,
   computeTreeBounds, escapeHtml, fitBoundsCamera,
   screenToWorld, zoomCameraAtPoint,
 } from './core.js';
-import { bindRovingFocus } from './live_state.js';
 import { MILESTONE_LABELS } from './milestones.js';
 
 import {
@@ -11,15 +9,13 @@ import {
 } from './tree-spatial.js';
 import { createTreeSpriteStore } from './tree-sprites.js';
 import { createTreeSceneRenderer } from './tree-scene.js';
-import { bindTreeViewMenu, buildNodeTooltipHtml, buildPreviewHudHtml, buildTreeCanvasShellHtml } from './tree-hud.js';
+import { buildNodeTooltipHtml, buildTreeCanvasShellHtml } from './tree-hud.js';
 
 const WHEEL_ZOOM_PER_PIXEL = Math.log(1.16) / 100;
 
 export function mountSkillTreeCanvas(container, {
   isOffline = false,
   treeAssets = null,
-  onPreviewEvaluate = null,
-  onTreeSave = null,
   onNodeSelect = null,
 } = {}) {
   container.innerHTML = buildTreeCanvasShellHtml();
@@ -28,50 +24,25 @@ export function mountSkillTreeCanvas(container, {
   const canvas = container.querySelector('.tree-canvas');
   const ctx = canvas.getContext('2d', { alpha: false });
 
-  const btnToggleDiff = container.querySelector('[data-action="toggle-diff"]');
-  const btnTogglePreview = container.querySelector('[data-action="toggle-preview"]');
-
-  const previewControls = container.querySelector('[data-preview-controls]');
-  const selectPreviewWs = container.querySelector('[data-preview-ws]');
-  const selectPreviewAttr = container.querySelector('[data-preview-attr]');
-  const previewVariantWrap = container.querySelector('[data-preview-variant-wrap]');
-  const selectPreviewVariant = container.querySelector('[data-preview-variant]');
-  const previewHud = container.querySelector('[data-preview-hud]');
-
   const searchInput = container.querySelector('[data-tree-search]');
   const searchCount = container.querySelector('[data-search-count]');
   const searchResultsEl = container.querySelector('[data-search-results]');
 
   const splitPillEl = container.querySelector('[data-tree-split-pill]');
   const tooltipEl = container.querySelector('[data-node-tooltip]');
-
-  const toolbarEl = container.querySelector('.tree-toolbar');
-  if (isOffline) {
-    btnTogglePreview.setAttribute('aria-disabled', 'true');
-    btnTogglePreview.title = 'What-If Preview is disabled in Offline Snapshot mode';
-  }
-  if (toolbarEl && !('focusGroup' in HTMLElement.prototype)) {
-    const toolbarItems = Array.from(toolbarEl.querySelectorAll(':scope > button'));
-    toolbarItems.forEach((b, i) => { b.tabIndex = i === 0 ? 0 : -1; });
-    toolbarEl.addEventListener('focusin', (e) => {
-      if (toolbarItems.includes(e.target)) toolbarItems.forEach((b) => { b.tabIndex = b === e.target ? 0 : -1; });
-    });
-    bindRovingFocus(toolbarEl, () => toolbarItems);
-  }
+  const stepsDrawerEl = container.querySelector('[data-tree-steps-drawer]');
 
   const state = {
     geometry: null, overview: null, prepared: null, derivedAlloc: null, allocVersion: 0,
     nodeById: new Map(), bounds: computeTreeBounds([]),
     cam: { x: 0, y: 0, scale: 0.08, viewW: 800, viewH: 600 }, canvasRect: null, animTarget: null,
-    showDiff: false, previewMode: false, pendingAdd: new Map(), pendingRemove: new Set(),
-    previewEval: null, previewLoading: false, previewError: null, previewSeq: 0, previewAbort: null,
     searchQuery: '', searchMatchedIds: new Set(), searchMatchedMeta: [],
     searchDebounceId: null, hoveredNodeId: null, selectedNodeId: null,
-    tooltipNodeId: null, tooltipAllocVersion: -1, tooltipPreviewMode: false, ttW: 310, ttH: 160,
+    tooltipNodeId: null, tooltipAllocVersion: -1, ttW: 310, ttH: 160,
     isDragging: false, dragMoved: false, dragStartX: 0, dragStartY: 0, camStartX: 0, camStartY: 0,
     rafId: null, resizeRafId: null, wheelSettleId: null,
-    isWheelZooming: false, canvasSkipped: false, activeVariantNodeId: null, pulsePhase: 0, lastPulseTs: 0, searchPulseUntil: 0,
-    progOverlay: { stepByNodeId: null, steps: null, scrubStepIndex: null, showBadges: false, targetNodeId: null },
+    isWheelZooming: false, canvasSkipped: false, pulsePhase: 0, lastPulseTs: 0, searchPulseUntil: 0,
+    progOverlay: { stepByNodeId: null, targetNodeId: null },
   };
 
   tooltipEl.style.left = '0px';
@@ -111,12 +82,9 @@ export function mountSkillTreeCanvas(container, {
 
   function getDerivedAlloc() {
     if (!state.derivedAlloc) {
-      const po = state.progOverlay;
       state.derivedAlloc = buildDerivedAllocState(state.prepared, state.overview, {
-        showDiff: state.showDiff,
-        pendingAdd: state.pendingAdd, pendingRemove: state.pendingRemove,
-        progressionStepById: po.stepByNodeId, progressionSteps: po.steps,
-        scrubStepIndex: po.scrubStepIndex, showStepBadges: po.showBadges, progTargetNodeId: po.targetNodeId,
+        progressionStepById: state.progOverlay.stepByNodeId,
+        progTargetNodeId: state.progOverlay.targetNodeId,
       });
     }
     return state.derivedAlloc;
@@ -248,22 +216,15 @@ export function mountSkillTreeCanvas(container, {
       }
       return;
     }
-    if (
-      state.tooltipNodeId === node.id &&
-      state.tooltipAllocVersion === state.allocVersion &&
-      state.tooltipPreviewMode === state.previewMode
-    ) {
-      return;
-    }
+    if (state.tooltipNodeId === node.id && state.tooltipAllocVersion === state.allocVersion) return;
     const derived = getDerivedAlloc();
     const alloc = derived.allocById.get(node.id) || {
       allocated: false, isAnointed: false, isAscendancy: false, set: null,
-      attributeChoice: null, variantEffectId: null, socketedJewelKey: null, diffState: null, previewState: null,
+      attributeChoice: null, variantEffectId: null, socketedJewelKey: null,
     };
     tooltipEl.innerHTML = buildNodeTooltipHtml(node, alloc, {
       nodeById: state.nodeById,
       overview: state.overview,
-      previewMode: state.previewMode,
       activeMilestone: derived.viewState.milestone,
     });
     tooltipEl.classList.remove('hidden');
@@ -271,7 +232,6 @@ export function mountSkillTreeCanvas(container, {
     state.ttH = tooltipEl.offsetHeight || 160;
     state.tooltipNodeId = node.id;
     state.tooltipAllocVersion = state.allocVersion;
-    state.tooltipPreviewMode = state.previewMode;
   }
 
   function positionTooltip(sx, sy) {
@@ -292,180 +252,9 @@ export function mountSkillTreeCanvas(container, {
     if (node) positionTooltip(sx, sy);
   }
 
-  function renderPreviewHud() {
-    const hasEdits = state.pendingAdd.size > 0 || state.pendingRemove.size > 0;
-    if (!state.previewMode && !hasEdits) {
-      previewHud.classList.add('hidden');
-      return;
-    }
-    if (!hasEdits) {
-      previewHud.innerHTML = `
-        <div class="preview-hud-row">
-          <span class="badge badge-accent">WHAT-IF PREVIEW</span>
-          <span class="hint-text">Click any passive node on the canvas to measure live PoB2 Tier-A deltas.</span>
-          <button type="button" class="btn btn-xs" data-action="exit-preview">Close</button>
-        </div>
-      `;
-      previewHud.classList.remove('hidden');
-      previewHud.querySelector('[data-action="exit-preview"]')?.addEventListener('click', () => togglePreviewMode(false));
-      return;
-    }
-
-    previewHud.innerHTML = buildPreviewHudHtml({
-      pendingAddCount: state.pendingAdd.size,
-      pendingRemoveCount: state.pendingRemove.size,
-      previewEval: state.previewEval,
-      previewLoading: state.previewLoading,
-      previewError: state.previewError,
-    });
-    previewHud.classList.remove('hidden');
-
-    previewHud.querySelector('[data-action="clear-preview"]')?.addEventListener('click', clearPreview);
-    previewHud.querySelector('[data-action="apply-preview"]')?.addEventListener('click', applyAndSavePreview);
-  }
-
-  async function triggerPreviewEval() {
-    if (isOffline || !onPreviewEvaluate) return;
-    if (state.previewAbort) {
-      state.previewAbort.abort();
-      state.previewAbort = null;
-    }
-    const seq = ++state.previewSeq;
-    if (state.pendingAdd.size === 0 && state.pendingRemove.size === 0) {
-      state.previewEval = null;
-      state.previewError = null;
-      state.previewLoading = false;
-      renderPreviewHud();
-      scheduleDraw();
-      return;
-    }
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    state.previewAbort = controller;
-    state.previewLoading = true;
-    state.previewError = null;
-    renderPreviewHud();
-    try {
-      const req = buildEvalPreviewRequest(state.pendingAdd, state.pendingRemove, state.overview?.milestone);
-      const res = await onPreviewEvaluate(req, controller ? { signal: controller.signal } : {});
-      if (seq !== state.previewSeq) return;
-      state.previewEval = res;
-    } catch (err) {
-      if (seq !== state.previewSeq || err?.name === 'AbortError') return;
-      state.previewError = err.message || 'Preview evaluation failed';
-    } finally {
-      if (seq === state.previewSeq) {
-        if (state.previewAbort === controller) state.previewAbort = null;
-        state.previewLoading = false;
-        renderPreviewHud();
-        scheduleDraw();
-      }
-    }
-  }
-
-  async function applyAndSavePreview() {
-    if (isOffline || !onTreeSave || !state.overview?.tree_state) return;
-    state.previewLoading = true;
-    state.previewError = null;
-    renderPreviewHud();
-    try {
-      const payload = buildEffectiveTreePayload(
-        state.overview.tree_state,
-        state.pendingAdd,
-        state.pendingRemove,
-        state.overview?.milestone
-      );
-      await onTreeSave(payload);
-      state.pendingAdd.clear();
-      state.pendingRemove.clear();
-      state.previewEval = null;
-      markAllocDirty();
-      renderPreviewHud();
-      scheduleDraw();
-    } catch (err) {
-      state.previewError = err.message || 'Save failed';
-      if (err.violations?.length) {
-        state.previewEval = {
-          ...(state.previewEval || {}),
-          legal: false,
-          violations: err.violations,
-        };
-      }
-      renderPreviewHud();
-    } finally {
-      state.previewLoading = false;
-    }
-  }
-
-  function clearPreview() {
-    if (state.previewAbort) {
-      state.previewAbort.abort();
-      state.previewAbort = null;
-    }
-    state.previewSeq += 1;
-    const hadEdits = state.pendingAdd.size > 0 || state.pendingRemove.size > 0;
-    state.pendingAdd.clear();
-    state.pendingRemove.clear();
-    state.activeVariantNodeId = null;
-    previewVariantWrap?.classList.add('hidden');
-    state.previewEval = null;
-    state.previewError = null;
-    state.previewLoading = false;
-    if (hadEdits) markAllocDirty();
-    renderPreviewHud();
-    scheduleDraw();
-  }
-
-  function togglePreviewMode(next = !state.previewMode) {
-    if (isOffline) return;
-    state.previewMode = Boolean(next);
-    btnTogglePreview.setAttribute('aria-pressed', String(state.previewMode));
-    btnTogglePreview.classList.toggle('btn-active', state.previewMode);
-    previewControls.classList.toggle('hidden', !state.previewMode);
-    if (!state.previewMode) clearPreview();
-    else renderPreviewHud();
-    scheduleDraw();
-  }
-
   function handleNodeClick(node) {
     state.selectedNodeId = node ? node.id : null;
-    if (!node || !state.previewMode || isOffline) {
-      onNodeSelect?.(state.selectedNodeId);
-      scheduleDraw();
-      return;
-    }
-    const id = Number(node.id);
-    if (id === state.geometry?.class_start_node_id || id === state.geometry?.ascendancy_start_node_id) {
-      return;
-    }
-    const alloc = getDerivedAlloc().allocById.get(id);
-
-    if (state.pendingAdd.has(id)) {
-      state.pendingAdd.delete(id);
-      if (state.activeVariantNodeId === id) {
-        state.activeVariantNodeId = null;
-        previewVariantWrap?.classList.add('hidden');
-      }
-    } else if (state.pendingRemove.has(id)) {
-      state.pendingRemove.delete(id);
-    } else if (alloc?.baseAllocated) {
-      state.pendingRemove.add(id);
-    } else {
-      let ws = Number(selectPreviewWs.value || 0);
-      if (node.kind === 'keystone' || node.kind === 'jewel' || node.ascendancy_id) ws = 0;
-      const entry = { id, weapon_set: ws };
-      if (node.kind === 'attribute') entry.attribute = selectPreviewAttr.value || 'int';
-      if (node.kind === 'variant' && Array.isArray(node.variant_effects) && node.variant_effects.length > 0) {
-        state.activeVariantNodeId = id;
-        selectPreviewVariant.innerHTML = node.variant_effects
-          .map((ve) => `<option value="${ve.effect_id}">${escapeHtml(ve.name || `#${ve.effect_id}`)}</option>`)
-          .join('');
-        previewVariantWrap?.classList.remove('hidden');
-        entry.variant_effect_id = Number(selectPreviewVariant.value || node.variant_effects[0].effect_id);
-      }
-      state.pendingAdd.set(id, entry);
-    }
-    markAllocDirty();
-    triggerPreviewEval();
+    onNodeSelect?.(state.selectedNodeId);
     scheduleDraw();
   }
 
@@ -477,20 +266,9 @@ export function mountSkillTreeCanvas(container, {
     }
     const derived = getDerivedAlloc();
     const view = derived.viewState;
-    const activeLabel = MILESTONE_LABELS[view.milestone] || view.milestone;
     const liveMs = state.overview.character?.current_milestone || view.milestone;
-    const liveLabel = MILESTONE_LABELS[liveMs] || liveMs;
-    const mainText = view.isStepScrub
-      ? `Step ${view.scrubStepIndex} · ${activeLabel} · Lv ${view.level} · ${view.pointCount} pts`
-      : `${liveLabel} · Lv ${view.level} · ${view.pointCount} pts`;
-    const newPart = !view.isStepScrub && derived.newInActCount > 0 ? ` <span class="split-pill-new">(+${derived.newInActCount} new)</span>` : '';
-    const badgeHtml = view.isStepScrub
-      ? `<span class="badge badge-info" title="Previewing the planned passive order">Plan preview</span>`
-      : state.overview.live_tree_diff ? `<span class="muted" title="The diff overlay compares against this act of the plan">vs ${escapeHtml(activeLabel)} plan</span>` : '';
-    splitPillEl.innerHTML = `
-      <span class="split-pill-main" title="${view.isStepScrub ? 'Planned passive order' : 'Your live passive tree (live.toml)'}">${escapeHtml(mainText)}${newPart}</span>
-      ${badgeHtml}
-    `;
+    const newPart = derived.newInActCount > 0 ? ` <span class="split-pill-new">(+${derived.newInActCount} new)</span>` : '';
+    splitPillEl.innerHTML = `<span title="Your live passive tree (live.toml)">${escapeHtml(`${MILESTONE_LABELS[liveMs] || liveMs} · Lv ${view.level} · ${view.pointCount} pts`)}${newPart}</span>`;
     splitPillEl.classList.remove('hidden');
   }
 
@@ -524,9 +302,8 @@ export function mountSkillTreeCanvas(container, {
     if (!btn) return;
     const target = state.nodeById.get(Number(btn.dataset.jumpId));
     if (!target) return;
-    state.selectedNodeId = target.id;
-    animateCameraTo({ x: target.x, y: target.y, scale: Math.max(state.cam.scale, 0.16) });
-    renderTooltip(target, state.cam.viewW / 2, state.cam.viewH / 2);
+    focusTreeNode(target);
+    renderTooltip(target, (state.cam.viewW + drawerInset()) / 2, state.cam.viewH / 2);
     searchResultsEl.classList.add('hidden');
   });
 
@@ -559,16 +336,6 @@ export function mountSkillTreeCanvas(container, {
         scheduleDraw();
       }
     }
-  });
-
-  selectPreviewVariant?.addEventListener('change', () => {
-    const vid = state.activeVariantNodeId;
-    if (vid == null || !state.pendingAdd.has(vid)) return;
-    const entry = state.pendingAdd.get(vid);
-    entry.variant_effect_id = Number(selectPreviewVariant.value);
-    markAllocDirty();
-    triggerPreviewEval();
-    scheduleDraw();
   });
 
   canvas.addEventListener(
@@ -681,59 +448,24 @@ export function mountSkillTreeCanvas(container, {
     }
   });
 
-  function centerOnStart() {
-    if (!state.geometry) return;
-    const startNode = state.nodeById.get(state.geometry.class_start_node_id);
-    if (startNode) animateCameraTo({ x: startNode.x, y: startNode.y, scale: 0.13 });
+  function drawerInset() {
+    return stepsDrawerEl.hidden ? 0 : stepsDrawerEl.offsetLeft + stepsDrawerEl.offsetWidth;
+  }
+
+  function animateBesideDrawer(cam) {
+    animateCameraTo({ ...cam, x: cam.x - drawerInset() / 2 / cam.scale });
+  }
+
+  function focusTreeNode(node) {
+    state.selectedNodeId = node.id;
+    animateBesideDrawer({ x: node.x, y: node.y, scale: Math.max(state.cam.scale, 0.16) });
   }
 
   function fitAllocated() {
     if (!state.geometry) return;
     const allocNodes = collectAllocatedNodes(state.geometry, getActiveViewState(), true);
     const bounds = allocNodes.length > 1 ? computeTreeBounds(allocNodes) : state.bounds;
-    animateCameraTo(fitBoundsCamera(bounds, state.cam.viewW, state.cam.viewH, 80));
-  }
-
-  function zoomAscendancy() {
-    if (!state.geometry) return;
-    const activeAsc = state.geometry.ascendancy || '';
-    const baseAsc = state.geometry.base_ascendancy_id || '';
-    const ascNodes = state.geometry.nodes.filter((n) =>
-      activeAsc
-        ? n.ascendancy_id === activeAsc || (baseAsc && n.ascendancy_id === baseAsc) || n.id === state.geometry.ascendancy_start_node_id
-        : Boolean(n.ascendancy_id || n.id === state.geometry.ascendancy_start_node_id)
-    );
-    if (ascNodes.length === 0) return;
-    const bounds = computeTreeBounds(ascNodes);
-    animateCameraTo(fitBoundsCamera(bounds, state.cam.viewW, state.cam.viewH, 90, 0.02, 0.35));
-  }
-
-  function resetView() {
-    animateCameraTo(fitBoundsCamera(state.bounds, state.cam.viewW, state.cam.viewH, 70));
-  }
-
-  bindTreeViewMenu(container, { allocated: fitAllocated, start: centerOnStart, ascendancy: zoomAscendancy, all: resetView });
-  btnToggleDiff.addEventListener('click', () => {
-    if (btnToggleDiff.getAttribute('aria-disabled') === 'true') return;
-    state.showDiff = !state.showDiff;
-    btnToggleDiff.setAttribute('aria-pressed', String(state.showDiff));
-    btnToggleDiff.classList.toggle('btn-active', state.showDiff);
-    markAllocDirty();
-    scheduleDraw();
-  });
-  btnTogglePreview.addEventListener('click', () => {
-    if (btnTogglePreview.getAttribute('aria-disabled') === 'true') return;
-    togglePreviewMode();
-  });
-
-  function normalizeProgOverlay(overlay = {}) {
-    return {
-      stepByNodeId: overlay.stepByNodeId || null,
-      steps: overlay.steps || null,
-      scrubStepIndex: overlay.scrubStepIndex ?? null,
-      showBadges: Boolean(overlay.showBadges),
-      targetNodeId: overlay.targetNodeId ?? null,
-    };
+    animateBesideDrawer(fitBoundsCamera(bounds, state.cam.viewW - drawerInset(), state.cam.viewH, 80));
   }
 
   return {
@@ -742,7 +474,7 @@ export function mountSkillTreeCanvas(container, {
       const geomChanged = nextGeom !== state.geometry;
       state.geometry = nextGeom;
       state.overview = overview || null;
-      if (progOverlay) state.progOverlay = normalizeProgOverlay(progOverlay);
+      if (progOverlay) state.progOverlay = progOverlay;
       if (geomChanged) {
         state.prepared = prepareTreeGeometry(nextGeom);
         state.nodeById = state.prepared ? state.prepared.nodeById : new Map();
@@ -750,18 +482,6 @@ export function mountSkillTreeCanvas(container, {
         sceneRenderer.invalidate();
         if (nextGeom) spriteStore.ensureForGeometry(nextGeom);
       }
-      const hasDiff = Boolean(overview?.live_tree_diff);
-      if (hasDiff) btnToggleDiff.removeAttribute('aria-disabled');
-      else btnToggleDiff.setAttribute('aria-disabled', 'true');
-      btnToggleDiff.title = hasDiff
-        ? 'Live vs Planned Diff — highlight nodes added in Planned or to respec from Live'
-        : 'Live vs Planned Diff disabled: capture a live character snapshot first to compare trees';
-      if (!hasDiff && state.showDiff) {
-        state.showDiff = false;
-        btnToggleDiff.setAttribute('aria-pressed', 'false');
-        btnToggleDiff.classList.remove('btn-active');
-      }
-
       markAllocDirty();
 
       if (!preserveCamera && nextGeom?.nodes?.length) {
@@ -772,23 +492,12 @@ export function mountSkillTreeCanvas(container, {
 
       if (state.searchQuery.trim() && geomChanged) updateSearch();
       renderSplitPill();
-      renderPreviewHud();
       scheduleDraw();
     },
 
     focusNode(nodeId) {
       const target = state.nodeById.get(Number(nodeId));
-      if (target) {
-        state.selectedNodeId = target.id;
-        animateCameraTo({ x: target.x, y: target.y, scale: Math.max(state.cam.scale, 0.16) });
-      }
-    },
-
-    setProgressionOverlay(overlay = {}) {
-      state.progOverlay = normalizeProgOverlay(overlay);
-      markAllocDirty();
-      renderSplitPill();
-      scheduleDraw();
+      if (target) focusTreeNode(target);
     },
 
     getCamera: () => ({ x: state.cam.x, y: state.cam.y, scale: state.cam.scale }),
@@ -808,6 +517,5 @@ export function mountSkillTreeCanvas(container, {
     },
     getSprite: (atlasName, frameKey) => spriteStore.getSprite(atlasName, frameKey),
     fitAllocated,
-    clearPreview,
   };
 }

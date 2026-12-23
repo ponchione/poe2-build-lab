@@ -58,12 +58,12 @@ pub use clipboard_insight::{
 pub use death_log::{
     DEATH_LOG_SCHEMA_VERSION, DeathDamageKind, DeathDamageType, DeathHistorySummary, DeathLogEntry,
     DeathLogOptions, DeathLogReport, DeathLogResources, FloorRelevance, ImplicatedFloor,
-    PreparedDeathLog, UpdateDeathEntryPatch, default_death_log_path, finish_death_log,
+    PreparedDeathLog, attach_death_screenshot, default_death_log_path, finish_death_log,
     map_death_to_pass4_floors, parse_area_mods, prepare_death_log,
     prepare_death_log_with_resources, read_death_entries, record_auto_death_with_resources,
     record_death, record_death_with_resources, record_death_with_supervisor,
-    summarize_death_history, summarize_death_history_from_path, update_death_entry_with_resources,
-    validate_slug, write_death_entries_atomic,
+    summarize_death_history, summarize_death_history_from_path, validate_slug,
+    write_death_entries_atomic,
 };
 pub use display_config::{
     POE2_CONFIG_INI_ENV, Poe2DisplayConfigCheck, Poe2DisplayMode, discover_poe2_display_config,
@@ -103,8 +103,8 @@ pub use screenshot_watch::{
     CapturedDeathScreenshot, DEATH_SCREENSHOT_WINDOW_SECS, DEATH_SCREENSHOTS_SUBDIR,
     DeathScreenshotWatcher, MAX_DEATH_SCREENSHOT_BYTES, SCREENSHOTS_DIR_ENV,
     capture_screenshot_file_for_death, death_screenshots_dir, discover_screenshots_dir,
-    discover_screenshots_dir_with, is_poe2_screenshot_filename, resolve_safe_death_screenshot_path,
-    validate_death_id_filename, validate_png_bytes,
+    discover_screenshots_dir_with, is_poe2_screenshot_filename, validate_death_id_filename,
+    validate_png_bytes,
 };
 pub use verdict::{LootEvalVerdict, classify_item_eval_verdict};
 pub use watch::{

@@ -1,21 +1,15 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use serde_json::json;
 use tracing::{info, warn};
 
 use crate::buildspec::BuildSpec;
 use crate::character::character_dir;
 use crate::copilot::{
-    CapturedDeathScreenshot, DeathLogResources, UpdateDeathEntryPatch, default_death_log_path,
-    read_death_entries, resolve_safe_death_screenshot_path, update_death_entry_with_resources,
-    validate_death_id_filename, validate_png_bytes,
+    CapturedDeathScreenshot, attach_death_screenshot, default_death_log_path, read_death_entries,
 };
 use crate::export::{
     ExportOptions, FilterExportOptions, FilterExportReport, LiveBuildNotes,
@@ -26,8 +20,8 @@ use crate::pob::PobSupervisor;
 use super::api::api_milestone::make_export_resources;
 use super::api::{
     ApiError, AppState, ExportRequest, LoadedGameResources, api_error_message,
-    ensure_character_exists, lock_ready_supervisor, resolve_effective_milestone,
-    resolve_planned_spec, resolve_ui_milestone_spec, run_blocking, run_blocking_json,
+    lock_ready_supervisor, resolve_effective_milestone, resolve_planned_spec,
+    resolve_ui_milestone_spec, run_blocking_json,
 };
 use super::companion::BuildAutoInstallEvent;
 use super::skill_roadmap::build_skill_roadmap_sync;
@@ -86,82 +80,22 @@ fn export_filter_sync(
     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
 }
 
-/// `GET /api/characters/{slug}/deaths/{death_id}/screenshot` — Loopback-only Death Summary PNG serving.
-pub async fn get_death_screenshot(
-    State(state): State<Arc<AppState>>,
-    AxumPath((slug, death_id)): AxumPath<(String, String)>,
-) -> Result<Response, ApiError> {
-    let png_bytes = run_blocking("screenshot serve", move || {
-        let (clean_slug, _) = ensure_character_exists(&state.paths, &slug)?;
-        let clean_id = validate_death_id_filename(&death_id)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        let path = resolve_safe_death_screenshot_path(&state.paths, &clean_slug, &clean_id)
-            .map_err(|e| ApiError::NotFound(format!("{e:#}")))?;
-        let bytes = fs::read(&path)
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("failed reading screenshot: {e}")))?;
-        validate_png_bytes(&bytes).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        Ok(bytes)
-    })
-    .await?;
-
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store"),
-            ),
-        ],
-        png_bytes,
-    )
-        .into_response())
-}
-
-/// Attach a newly captured `F8` screenshot to its `deaths.jsonl` entry and broadcast `death_updated`.
+/// Attach a newly captured `F8` screenshot to its `deaths.jsonl` entry.
 pub fn attach_captured_death_screenshot(state: &AppState, captured: CapturedDeathScreenshot) {
-    let Ok(log_path) = default_death_log_path(&state.paths, &captured.slug) else {
-        return;
-    };
-    let patch = UpdateDeathEntryPatch {
-        screenshot_file: Some(Some(captured.screenshot_file.clone())),
-        ..Default::default()
-    };
-    let build_input = character_dir(&state.paths, &captured.slug)
-        .map(|d| d.join("spec.toml").display().to_string())
-        .unwrap_or_default();
-    let update_res = {
-        let _guard = state.builds_gate.begin_internal_write();
-        update_death_entry_with_resources(
-            &state.paths,
-            None,
-            &log_path,
-            &captured.death_id,
-            &build_input,
-            &patch,
-            &DeathLogResources::default(),
-        )
-    };
-    match update_res {
-        Ok(Some(report)) => {
-            info!(
-                target: "poe2lab::companion",
-                slug = %captured.slug,
-                death_id = %captured.death_id,
-                file = %captured.screenshot_file,
-                bytes = captured.bytes,
-                "attached F8 Death Summary screenshot"
-            );
-            state.clear_preview_and_logs_caches();
-            state.companion.broadcast_json(
-                "death_updated",
-                &json!({
-                    "slug": captured.slug,
-                    "entry": report.entry,
-                }),
-            );
-        }
-        Ok(None) => {
+    let _guard = state.builds_gate.begin_internal_write();
+    let attached = default_death_log_path(&state.paths, &captured.slug).and_then(|log_path| {
+        attach_death_screenshot(&log_path, &captured.death_id, &captured.screenshot_file)
+    });
+    match attached {
+        Ok(true) => info!(
+            target: "poe2lab::companion",
+            slug = %captured.slug,
+            death_id = %captured.death_id,
+            file = %captured.screenshot_file,
+            bytes = captured.bytes,
+            "attached F8 Death Summary screenshot"
+        ),
+        Ok(false) => {
             warn!(slug = %captured.slug, death_id = %captured.death_id, "screenshot captured for missing death entry");
         }
         Err(err) => {

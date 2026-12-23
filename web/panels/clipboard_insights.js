@@ -224,14 +224,6 @@ export function formatClipboardInsightNotification(insight) {
   };
 }
 
-export function mergeClipboardInsight(list, insight, maxItems = 20) {
-  const prev = Array.isArray(list) ? list : [];
-  if (!insight || typeof insight !== 'object') return prev.slice(0, maxItems);
-  const id = String(insight.id || '');
-  const filtered = id ? prev.filter((item) => String(item?.id || '') !== id) : prev;
-  return [insight, ...filtered].slice(0, maxItems);
-}
-
 export function renderClipboardInsightCardHtml(insight, { idPrefix = 'ci' } = {}) {
   if (!insight || typeof insight !== 'object') return '';
   const kind = String(insight.kind || insight.detail?.kind || 'info').toLowerCase();
@@ -266,44 +258,4 @@ export function renderClipboardInsightCardHtml(insight, { idPrefix = 'ci' } = {}
       </div>
     </article>
   `;
-}
-
-export function createClipboardInsightsController({ onRender = null } = {}) {
-  let insights = [];
-
-  function renderSectionHtml({ activeSlug = null } = {}) {
-    const visible = insights.filter((it) => !it?.slug || !activeSlug || it.slug === activeSlug);
-    const feedHtml = visible.length
-      ? `<div class="insight-list">${visible.map((it) => renderClipboardInsightCardHtml(it)).join('')}</div>`
-      : `<div class="panel-muted">Copy a waystone, tablet, gem, or rune in PoE 2 (<code>Ctrl+C</code>) while Companion is live, or paste it into Test an Item on the Gear tab.</div>`;
-
-    return `
-      <section class="card" aria-labelledby="clipboard-insights-heading" data-clipboard-insights-card>
-        <div class="card-header-row">
-          <h2 id="clipboard-insights-heading" class="card-title">Clipboard Intelligence (${visible.length})</h2>
-          ${visible.length > 0 ? `<button type="button" class="btn btn-xs" data-clear-insights>Clear Feed</button>` : ''}
-        </div>
-        ${feedHtml}
-      </section>
-    `;
-  }
-
-  function bindEvents(container) {
-    container.querySelector('[data-clear-insights]')?.addEventListener('click', () => {
-      insights = [];
-      onRender?.();
-    });
-  }
-
-  return {
-    setInsights(nextList) {
-      insights = Array.isArray(nextList) ? nextList.slice(0, 20) : [];
-    },
-    addInsight(insight) {
-      insights = mergeClipboardInsight(insights, insight);
-    },
-    getInsights: () => insights,
-    renderSectionHtml,
-    bindEvents,
-  };
 }

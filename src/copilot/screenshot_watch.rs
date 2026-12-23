@@ -96,29 +96,6 @@ pub fn death_screenshots_dir(paths: &WorkspacePaths, slug: &str) -> Result<PathB
     Ok(character_dir(paths, &clean_slug)?.join(DEATH_SCREENSHOTS_SUBDIR))
 }
 
-/// Resolve and containment-check an existing stored PNG screenshot for `(slug, death_id)`.
-pub fn resolve_safe_death_screenshot_path(
-    paths: &WorkspacePaths,
-    slug: &str,
-    death_id: &str,
-) -> Result<PathBuf> {
-    let clean_slug = validate_slug(slug)?;
-    let clean_id = validate_death_id_filename(death_id)?;
-    let dir = death_screenshots_dir(paths, &clean_slug)?;
-    let candidate = dir.join(format!("{clean_id}.png"));
-    if !candidate.is_file() {
-        bail!("death screenshot not found for '{clean_slug}/{clean_id}'");
-    }
-    let canon_dir = fs::canonicalize(&dir)
-        .with_context(|| format!("failed to canonicalize {}", dir.display()))?;
-    let canon_file = fs::canonicalize(&candidate)
-        .with_context(|| format!("failed to canonicalize {}", candidate.display()))?;
-    if !canon_file.starts_with(&canon_dir) {
-        bail!("refusing to access screenshot outside {}", dir.display());
-    }
-    Ok(canon_file)
-}
-
 /// Copy and validate a PoE 2 `F8` screenshot PNG into `builds/<slug>/death_screenshots/<death_id>.png`.
 pub fn capture_screenshot_file_for_death(
     paths: &WorkspacePaths,

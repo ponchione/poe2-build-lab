@@ -1,6 +1,5 @@
 import { ZONE_TAG_BADGES } from '../companion_api.js';
 import { MILESTONE_LABELS } from '../milestones.js';
-import { formatQuestZoneToast } from './copilot_quests.js';
 
 export function formatLiveZonePill(zone) {
   if (!zone) return null;
@@ -25,38 +24,34 @@ export function formatLiveZonePill(zone) {
   };
 }
 
+export function formatQuestZoneToast(alert) {
+  if (!alert || !Array.isArray(alert.rewards) || alert.rewards.length === 0) return '';
+  const area = String(alert.area_name || alert.area_id || 'Zone').trim();
+  const first = alert.rewards[0];
+  const info = String(first.info || first.boss || first.id || 'Permanent Reward').trim();
+  const stat = String(first.stat || '').trim();
+  const extra = alert.rewards.length > 1 ? ` (+${alert.rewards.length - 1} more)` : '';
+  const hint = alert.dialogue_hint ? ` · ${alert.dialogue_hint}` : '';
+  return stat
+    ? `Permanent Reward in ${area}: ${info} (${stat})${extra}${hint}`
+    : `Permanent Reward in ${area}: ${info}${extra}${hint}`;
+}
+
 export function createCompanionZoneCoordinator({
   headerPanel,
-  copilotPanel,
   appState,
   showToast,
   onSwitchMilestone,
-  setWorkbenchTab,
+  onOpenTreeSteps,
 } = {}) {
   let lastPromptedMilestone = '';
-  let lastZoneState = null;
-  let lastQuestAlert = null;
-
-  function pushToPanels() {
-    headerPanel?.setCurrentZone?.(lastZoneState);
-    copilotPanel?.setZoneContext?.({
-      currentZone: lastZoneState,
-      activeQuestZone: lastQuestAlert,
-    });
-  }
 
   return {
     syncFromCompanionState(status) {
-      lastZoneState = status?.current_zone || null;
-      lastQuestAlert = status?.active_quest_zone || null;
-      pushToPanels();
+      headerPanel?.setCurrentZone?.(status?.current_zone || null);
     },
     handleZoneEntered(zone) {
-      lastZoneState = zone || null;
-      if (lastQuestAlert && lastQuestAlert.area_id !== zone?.area_id) {
-        lastQuestAlert = null;
-      }
-      pushToPanels();
+      headerPanel?.setCurrentZone?.(zone || null);
       const inferred = zone?.inferred_milestone;
       if (
         inferred &&
@@ -75,18 +70,8 @@ export function createCompanionZoneCoordinator({
       }
     },
     handleQuestZone(alert) {
-      lastQuestAlert = alert || null;
-      pushToPanels();
       const msg = formatQuestZoneToast(alert);
-      if (msg) {
-        showToast?.(msg, 'good', {
-          label: 'View',
-          onClick: () => {
-            setWorkbenchTab?.('copilot');
-            copilotPanel?.openQuestChecklist?.();
-          },
-        });
-      }
+      if (msg) showToast?.(msg, 'good', { label: 'View', onClick: onOpenTreeSteps });
     },
   };
 }

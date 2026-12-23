@@ -254,7 +254,7 @@ fn append_set0_stage(
                 None,
                 StepSlotMeta {
                     estimated_level: stage.level,
-                    source_kind: "extra".to_string(),
+                    source_kind: "free".to_string(),
                     source_label: "Free".to_string(),
                     short_badge: "★".to_string(),
                     quest_banner: None,

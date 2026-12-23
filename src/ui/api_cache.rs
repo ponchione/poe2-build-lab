@@ -1,35 +1,15 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use crate::buildspec::BuildSpec;
 use crate::guardrails::AuditReport;
-use crate::pob::DeltaResult;
 
-use super::api_pool::{BoundedMapCache, FileSig};
-use super::{
-    EvalPreviewDeltas, LiveTreeDiffResponse, OverviewEvalBlock, OverviewTreeState,
-    StagedMilestoneView,
-};
+use super::api_pool::FileSig;
+use super::{OverviewEvalBlock, OverviewTreeState, StagedMilestoneView};
 use crate::ui::skill_roadmap::SkillRoadmapView;
 use crate::ui::tree_progression::TreeProgressionView;
 
 const MAX_OVERVIEW_CACHE_ENTRIES: usize = 64;
-const MAX_PREVIEW_CACHE_ENTRIES: usize = 32;
-
-pub(super) const EVAL_PREVIEW_OUTPUT_KEYS: &[&str] = &[
-    "FullDPS",
-    "TotalEHP",
-    "PhysicalMaximumHitTaken",
-    "FireMaximumHitTaken",
-    "ColdMaximumHitTaken",
-    "LightningMaximumHitTaken",
-    "ChaosMaximumHitTaken",
-    "Life",
-    "EnergyShield",
-    "SpiritUnreserved",
-    "ManaUnreserved",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct OverviewCacheKey {
@@ -46,7 +26,6 @@ pub(super) struct OverviewCacheKey {
 pub(super) struct CachedOverviewCore {
     pub(super) spec: BuildSpec,
     pub(super) tree_state: OverviewTreeState,
-    pub(super) live_tree_diff: Option<LiveTreeDiffResponse>,
     pub(super) staged_milestones: Vec<StagedMilestoneView>,
     pub(super) skill_roadmap: SkillRoadmapView,
     pub(super) tree_progression: TreeProgressionView,
@@ -105,145 +84,8 @@ impl OverviewCache {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct PreviewBaselineKey {
-    pub(super) base_xml_hash: u64,
-    pub(super) base_xml_len: usize,
-    pub(super) target_ws: u8,
-    pub(super) primary_group: usize,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(super) struct PreviewMetrics {
-    pub(super) full_dps: f64,
-    pub(super) total_ehp: f64,
-    pub(super) phys_max_hit: f64,
-    pub(super) fire_max_hit: f64,
-    pub(super) cold_max_hit: f64,
-    pub(super) lightning_max_hit: f64,
-    pub(super) chaos_max_hit: f64,
-    pub(super) life: f64,
-    pub(super) energy_shield: f64,
-    pub(super) spirit_unreserved: f64,
-    pub(super) mana_unreserved: f64,
-}
-
-impl PreviewMetrics {
-    pub(super) fn from_delta(res: &DeltaResult) -> Self {
-        let val = |key: &str| -> f64 { res.get_f64(key).filter(|v| v.is_finite()).unwrap_or(0.0) };
-        Self {
-            full_dps: val("FullDPS"),
-            total_ehp: val("TotalEHP"),
-            phys_max_hit: val("PhysicalMaximumHitTaken"),
-            fire_max_hit: val("FireMaximumHitTaken"),
-            cold_max_hit: val("ColdMaximumHitTaken"),
-            lightning_max_hit: val("LightningMaximumHitTaken"),
-            chaos_max_hit: val("ChaosMaximumHitTaken"),
-            life: val("Life"),
-            energy_shield: val("EnergyShield"),
-            spirit_unreserved: val("SpiritUnreserved"),
-            mana_unreserved: val("ManaUnreserved"),
-        }
-    }
-
-    pub(super) fn deltas_from(self, base: Self) -> EvalPreviewDeltas {
-        let pct = |base_v: f64, delta_v: f64| -> f64 {
-            if base_v.abs() > 1e-9 {
-                (delta_v / base_v.abs()) * 100.0
-            } else {
-                0.0
-            }
-        };
-        let dps_delta = self.full_dps - base.full_dps;
-        let ehp_delta = self.total_ehp - base.total_ehp;
-        EvalPreviewDeltas {
-            full_dps: dps_delta,
-            full_dps_pct: pct(base.full_dps, dps_delta),
-            total_ehp: ehp_delta,
-            total_ehp_pct: pct(base.total_ehp, ehp_delta),
-            phys_max_hit: self.phys_max_hit - base.phys_max_hit,
-            fire_max_hit: self.fire_max_hit - base.fire_max_hit,
-            cold_max_hit: self.cold_max_hit - base.cold_max_hit,
-            lightning_max_hit: self.lightning_max_hit - base.lightning_max_hit,
-            chaos_max_hit: self.chaos_max_hit - base.chaos_max_hit,
-            life: self.life - base.life,
-            energy_shield: self.energy_shield - base.energy_shield,
-            spirit_unreserved: self.spirit_unreserved - base.spirit_unreserved,
-            mana_unreserved: self.mana_unreserved - base.mana_unreserved,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct CachedPreviewBaseline {
-    pub(super) outputs: PreviewMetrics,
-    pub(super) base_points_used: u32,
-    pub(super) base_asc_points_used: u32,
-    pub(super) base_spec_sig: Option<FileSig>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct PreviewSpecKey {
-    pub(super) spec_path: PathBuf,
-    pub(super) milestone: String,
-    pub(super) base_spec_sig: Option<FileSig>,
-    pub(super) sibling_override_sig: u64,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct CachedPreviewSpec {
-    pub(super) base_spec: Arc<BuildSpec>,
-    pub(super) base_xml: Arc<String>,
-    pub(super) base_xml_hash: u64,
-    pub(super) base_xml_len: usize,
-    pub(super) base_points_used: u32,
-    pub(super) base_asc_points_used: u32,
-}
-
-/// Thread-safe cache for Tier A eval-preview baselines so hover/click previews send 1 delta.
-pub(super) struct PreviewBaselineCache {
-    entries: BoundedMapCache<PreviewBaselineKey, CachedPreviewBaseline>,
-    specs: BoundedMapCache<PreviewSpecKey, CachedPreviewSpec>,
-}
-
-impl PreviewBaselineCache {
-    pub(super) fn new() -> Self {
-        Self {
-            entries: BoundedMapCache::new(MAX_PREVIEW_CACHE_ENTRIES),
-            specs: BoundedMapCache::new(MAX_PREVIEW_CACHE_ENTRIES),
-        }
-    }
-
-    pub(super) fn get_spec(&self, key: &PreviewSpecKey) -> Option<CachedPreviewSpec> {
-        self.specs.get(key)
-    }
-
-    pub(super) fn insert_spec(&self, key: PreviewSpecKey, val: CachedPreviewSpec) {
-        self.specs.insert(key, val);
-    }
-
-    pub(super) fn get(
-        &self,
-        key: &PreviewBaselineKey,
-        expected_sig: &Option<FileSig>,
-    ) -> Option<CachedPreviewBaseline> {
-        self.entries
-            .get_where(key, |e| e.base_spec_sig == *expected_sig)
-    }
-
-    pub(super) fn insert(&self, key: PreviewBaselineKey, value: CachedPreviewBaseline) {
-        self.entries.insert(key, value);
-    }
-
-    pub(super) fn clear(&self) {
-        self.entries.clear();
-        self.specs.clear();
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::fs;
 
     use axum::http::{HeaderMap, HeaderValue, header};
@@ -251,10 +93,9 @@ mod tests {
 
     use super::*;
     use crate::guardrails::has_sibling_milestone_override;
-    use crate::pob::OutputScalar;
     use crate::pob::headline::HeadlineStats;
     use crate::ui::api::api_pool::{file_sig, sibling_overrides_sig};
-    use crate::ui::server::http_cache::{accepts_gzip, etag_matches, fnv1a_64};
+    use crate::ui::server::http_cache::{accepts_gzip, etag_matches};
 
     fn dummy_overview_core(full_dps: f64) -> CachedOverviewCore {
         let spec = BuildSpec::from_toml_str(
@@ -264,7 +105,6 @@ mod tests {
         CachedOverviewCore {
             spec,
             tree_state: OverviewTreeState::default(),
-            live_tree_diff: None,
             staged_milestones: Vec::new(),
             skill_roadmap: SkillRoadmapView::default(),
             tree_progression: TreeProgressionView::default(),
@@ -280,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_and_preview_caches_hit_invalidate_and_match_keys() {
+    fn overview_cache_hits_invalidates_and_matches_keys() {
         let dir = TempDir::new().expect("tempdir");
         let spec_path = dir.path().join("spec.toml");
         let live_path = dir.path().join("live.toml");
@@ -329,83 +169,6 @@ mod tests {
         assert_eq!(ov_cache.len(), 1);
         assert!(ov_cache.get(&key_a_live).is_none());
         assert_eq!(ov_cache.get(&key_b).unwrap().eval.headline.full_dps, 2000.0);
-
-        let sig1 = file_sig(&spec_path);
-        let xml = "<PathOfBuilding2><Build level=\"90\"/></PathOfBuilding2>";
-        let pkey = PreviewBaselineKey {
-            base_xml_hash: fnv1a_64(xml.as_bytes()),
-            base_xml_len: xml.len(),
-            target_ws: 1,
-            primary_group: 1,
-        };
-        let mut outputs = BTreeMap::new();
-        outputs.insert("FullDPS".to_string(), OutputScalar::Number(50_000.0));
-        outputs.insert("TotalEHP".to_string(), OutputScalar::Number(20_000.0));
-        outputs.insert("Life".to_string(), OutputScalar::Number(2500.0));
-        let mut nf = BTreeMap::new();
-        nf.insert("ChaosMaximumHitTaken".to_string(), "inf".to_string());
-        let base_m = PreviewMetrics::from_delta(&DeltaResult {
-            outputs,
-            non_finite_outputs: nf,
-            skill_dps: Vec::new(),
-            minion_outputs: None,
-            minion_non_finite_outputs: None,
-            rep_item_coverage: None,
-            extra_mods_coverage: None,
-            swap_gem_coverage: None,
-            requirement_warnings: None,
-        });
-        assert_eq!(base_m.chaos_max_hit, 0.0);
-
-        let pcache = PreviewBaselineCache::new();
-        pcache.insert(
-            pkey.clone(),
-            CachedPreviewBaseline {
-                outputs: base_m,
-                base_points_used: 95,
-                base_asc_points_used: 8,
-                base_spec_sig: sig1,
-            },
-        );
-        let hit = pcache.get(&pkey, &sig1).expect("baseline cache hit");
-        assert_eq!((hit.base_points_used, hit.base_asc_points_used), (95, 8));
-        assert!(
-            pcache
-                .get(
-                    &PreviewBaselineKey {
-                        target_ws: 2,
-                        ..pkey.clone()
-                    },
-                    &sig1
-                )
-                .is_none()
-        );
-        assert!(
-            pcache
-                .get(
-                    &PreviewBaselineKey {
-                        primary_group: 2,
-                        ..pkey.clone()
-                    },
-                    &sig1
-                )
-                .is_none()
-        );
-
-        fs::write(&spec_path, "spec-v2-longer").unwrap();
-        assert!(pcache.get(&pkey, &file_sig(&spec_path)).is_none());
-
-        let deltas = PreviewMetrics {
-            full_dps: 55_000.0,
-            total_ehp: 21_000.0,
-            life: 2620.0,
-            ..base_m
-        }
-        .deltas_from(hit.outputs);
-        assert!((deltas.full_dps - 5_000.0).abs() < 1e-6);
-        assert!((deltas.full_dps_pct - 10.0).abs() < 1e-6);
-        assert!((deltas.total_ehp_pct - 5.0).abs() < 1e-6);
-        assert!((deltas.life - 120.0).abs() < 1e-6);
 
         let mut hdrs = HeaderMap::new();
         hdrs.insert(

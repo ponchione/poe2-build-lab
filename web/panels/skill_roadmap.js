@@ -112,7 +112,7 @@ export function resolveSkillRoadmap(overview) {
   return {
     current_milestone: milestone,
     current_level: level,
-    has_live_spec: Boolean(overview?.live_tree_diff),
+    has_live_spec: Boolean(overview?.tree_progression?.has_live_spec),
     rank_order: rankOrder,
     jeweller_order: [],
     quality_order: rankOrder.filter((r) => !r.park).slice(0, 3).map((r) => r.name),

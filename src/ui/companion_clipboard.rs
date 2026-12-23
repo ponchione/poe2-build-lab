@@ -20,16 +20,7 @@ use super::api::{
     evaluate_and_record_item_sync, lock_ready_supervisor, resolve_live_spec, resolve_planned_spec,
     resolve_ui_milestone_spec, run_blocking_json,
 };
-use super::companion::CompanionState;
 use super::companion_hud::build_clipboard_insight_hud_toast;
-
-/// Record a [`ClipboardInsight`] into recent companion history and broadcast SSE `clipboard_insight`.
-pub fn record_clipboard_insight(companion: &CompanionState, insight: ClipboardInsight) {
-    if let Ok(mut guard) = companion.inner.lock() {
-        guard.push_clipboard_insight(insight.clone());
-    }
-    companion.broadcast_json("clipboard_insight", &insight);
-}
 
 /// Request payload for `POST /api/characters/{slug}/clipboard-inspect`.
 pub type ClipboardInspectRequest = ItemEvalRequest;
@@ -166,7 +157,9 @@ fn publish_companion_insight(state: &AppState, insight: ClipboardInsight) {
     state
         .companion
         .dispatch_hud_toast(build_clipboard_insight_hud_toast(&insight));
-    record_clipboard_insight(&state.companion, insight);
+    state
+        .companion
+        .broadcast_json("clipboard_insight", &insight);
 }
 
 /// Process a non-gear PoE 2 clipboard payload captured by the live Companion watcher, updating
@@ -241,7 +234,7 @@ pub async fn post_clipboard_inspect(
                     &slug,
                     payload,
                 )?;
-                record_clipboard_insight(&state.companion, insight.clone());
+                state.companion.broadcast_json("clipboard_insight", &insight);
                 Ok(ClipboardInspectResponse::Insight {
                     insight: Box::new(insight),
                 })

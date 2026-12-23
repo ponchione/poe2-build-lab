@@ -63,12 +63,6 @@ pub struct NodePatch {
     pub remove: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemovalPolicy {
-    Cascade,
-    Reject,
-}
-
 pub struct PreparedPatch {
     pub candidate: BuildSpec,
     pub delta: DeltaOverride,
@@ -96,7 +90,6 @@ pub fn prepare_patch(
     base: &BuildSpec,
     milestone_ctx: &MilestoneContext,
     strict_ws_pool: bool,
-    policy: RemovalPolicy,
     patch: &NodePatch,
 ) -> Result<PreparedPatch> {
     let mut candidate = base.clone();
@@ -157,29 +150,27 @@ pub fn prepare_patch(
 
     let mut cascade = Vec::new();
     let mut validation = validate_tree_inferred(graph, &candidate, milestone_ctx, strict_ws_pool).1;
-    if policy == RemovalPolicy::Cascade {
-        for _ in 0..8 {
-            let mut drop_ids = BTreeSet::new();
-            for v in &validation.violations {
-                if matches!(
-                    v.code,
-                    ViolationCode::DisconnectedNode | ViolationCode::WeaponSetPathViolation
-                ) {
-                    for &nid in &v.node_ids {
-                        if !add_ids.contains(&nid) {
-                            drop_ids.insert(nid);
-                        }
+    for _ in 0..8 {
+        let mut drop_ids = BTreeSet::new();
+        for v in &validation.violations {
+            if matches!(
+                v.code,
+                ViolationCode::DisconnectedNode | ViolationCode::WeaponSetPathViolation
+            ) {
+                for &nid in &v.node_ids {
+                    if !add_ids.contains(&nid) {
+                        drop_ids.insert(nid);
                     }
                 }
             }
-            if drop_ids.is_empty() {
-                break;
-            }
-            strip_nodes(&mut candidate, &drop_ids);
-            cascade.extend(drop_ids.iter().copied());
-            remove_set.extend(drop_ids.iter().copied());
-            validation = validate_tree_inferred(graph, &candidate, milestone_ctx, strict_ws_pool).1;
         }
+        if drop_ids.is_empty() {
+            break;
+        }
+        strip_nodes(&mut candidate, &drop_ids);
+        cascade.extend(drop_ids.iter().copied());
+        remove_set.extend(drop_ids.iter().copied());
+        validation = validate_tree_inferred(graph, &candidate, milestone_ctx, strict_ws_pool).1;
     }
 
     let target_ws = if edited_non_zero_ws.len() == 1 {

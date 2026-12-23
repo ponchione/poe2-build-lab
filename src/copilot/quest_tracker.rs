@@ -107,7 +107,7 @@ pub struct QuestRewardStatus {
     pub selected_option: Option<String>,
 }
 
-/// Complete campaign permanent quest-reward checklist rendered in the Co-Pilot panel.
+/// Complete campaign permanent quest-reward checklist shown in the Tree Steps drawer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestTrackerView {
     pub entries: Vec<QuestRewardStatus>,

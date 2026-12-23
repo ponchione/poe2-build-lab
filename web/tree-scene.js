@@ -198,7 +198,7 @@ export function createTreeSceneRenderer(spriteStore) {
 
     const staticLabels = [], lodSmallCoords = [], futureCoords = [], progBadges = [];
     spriteBatchBuf.length = 0;
-    const wantBadges = Boolean(derived.showStepBadges && scale >= 0.055);
+    const wantBadges = scale >= 0.055;
     const allocById = derived.allocById;
     const canAllocateIds = derived.canAllocateIds;
     const viewArea = (br.x - tl.x) * (br.y - tl.y);
@@ -215,7 +215,7 @@ export function createTreeSceneRenderer(spriteStore) {
       const sy = (meta.y - camY) * scale + halfH;
       const alloc = allocById.get(meta.id);
 
-      if (lowDetail && !alloc.allocated && !alloc.diffState && !alloc.previewState && !alloc.isFuturePlanned && (meta.kind === 'small' || meta.kind === 'attribute')) {
+      if (lowDetail && !alloc.allocated && !alloc.isFuturePlanned && (meta.kind === 'small' || meta.kind === 'attribute')) {
         lodSmallCoords.push(sx, sy, Math.max(2.2, meta.dims.frameRadius * scale * 0.65));
         continue;
       }

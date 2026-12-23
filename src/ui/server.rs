@@ -20,14 +20,13 @@ use self::http_cache::{
     serve_tree_asset, serve_web_static,
 };
 use super::api::{
-    AppState, get_characters, get_health, get_overview, get_search, get_synergy, get_tree_geometry,
-    patch_character, post_active_character, post_character, post_death_log, post_eval_preview,
-    post_export, post_item_eval, post_sensitivity, post_supports,
+    AppState, get_characters, get_health, get_overview, get_tree_geometry, patch_character,
+    post_active_character, post_character, post_export, post_item_eval, post_sensitivity,
+    post_supports,
 };
 use super::companion::CompanionState;
 use super::companion_clipboard::post_clipboard_inspect;
-use super::companion_death::patch_death_log;
-use super::companion_export::{get_death_screenshot, post_export_filter};
+use super::companion_export::post_export_filter;
 use super::companion_hud::post_companion_hud_test;
 use super::companion_new_character::post_track_new_character;
 use super::companion_quests::post_character_quests;
@@ -91,7 +90,6 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/characters/{slug}", patch(patch_character))
         .route("/tree/geometry", get(get_tree_geometry))
         .route("/characters/{slug}/overview", get(get_overview))
-        .route("/characters/{slug}/eval-preview", post(post_eval_preview))
         .route("/characters/{slug}/live/init", post(post_live_init))
         .route("/characters/{slug}/live/equip", post(post_live_equip))
         .route("/characters/{slug}/live/uptime", post(post_live_uptime))
@@ -119,17 +117,6 @@ pub fn build_ui_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/characters/{slug}/export", post(post_export))
         .route("/characters/{slug}/export-filter", post(post_export_filter))
         .route("/characters/{slug}/quests", post(post_character_quests))
-        .route("/characters/{slug}/deaths", post(post_death_log))
-        .route(
-            "/characters/{slug}/deaths/{death_id}",
-            patch(patch_death_log),
-        )
-        .route(
-            "/characters/{slug}/deaths/{death_id}/screenshot",
-            get(get_death_screenshot),
-        )
-        .route("/search", get(get_search))
-        .route("/synergy", get(get_synergy))
         .fallback(api_not_found)
         .layer(middleware::from_fn(api_no_cache_middleware));
 

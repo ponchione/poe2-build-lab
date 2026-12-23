@@ -236,8 +236,14 @@ fn resolve_jewel_name(spec: &BuildSpec, nid: u32) -> Option<String> {
     }
 }
 
-/// Assigns goal-oriented landmark cluster names across consecutive travel nodes.
-pub(crate) fn assign_cluster_names(steps: &mut [TreeProgressionStep]) {
+/// Assigns goal-oriented landmark cluster names across consecutive travel nodes. Free quest
+/// rewards sit off the path, so they never name the points spent around them.
+pub(crate) fn assign_cluster_names(all_steps: &mut [TreeProgressionStep]) {
+    let (free, mut steps): (Vec<_>, Vec<_>) =
+        all_steps.iter_mut().partition(|s| s.source_kind == "free");
+    for step in free {
+        step.cluster_name = "Free Rewards".to_string();
+    }
     let len = steps.len();
     let mut i = 0usize;
     while i < len {

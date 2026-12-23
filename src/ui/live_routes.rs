@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::character::{LiveInitMode, LiveSkillAction};
 
-use super::api::{ApiError, AppState, OverviewResponse, TreeSaveRequest, run_blocking_json};
+use super::api::{ApiError, AppState, OverviewResponse, run_blocking_json};
 use super::live_attributes::{confirm_live_attributes_sync, resync_live_tree_sync};
 use super::live_ops::{
     equip_live_item_sync, init_live_spec_sync, save_live_tree_sync, update_live_skills_sync,
@@ -58,12 +58,10 @@ pub struct LiveTreeToggle {
     pub variant_effect_id: Option<u32>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Deserialize)]
 pub struct LiveTreeRequest {
-    #[serde(flatten)]
-    pub tree: TreeSaveRequest,
-    pub toggle_node: Option<LiveTreeToggle>,
+    pub toggle_node: LiveTreeToggle,
+    #[serde(default)]
     pub milestone: Option<String>,
 }
 

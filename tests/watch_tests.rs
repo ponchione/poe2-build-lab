@@ -862,8 +862,7 @@ fn character_in_game_name_persistence_and_game_event_matching_safety() {
 fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
     use poe2lab::copilot::{
         DeathScreenshotWatcher, QuestRewardCatalog, WorldAreaCatalog, ZoneCategory,
-        death_screenshots_dir, resolve_safe_death_screenshot_path, validate_death_id_filename,
-        validate_png_bytes,
+        death_screenshots_dir, validate_death_id_filename, validate_png_bytes,
     };
     use std::collections::BTreeMap;
 
@@ -1012,10 +1011,10 @@ fn world_areas_quest_tracker_and_f8_death_screenshot_capture() {
     assert_eq!(captured.screenshot_file, "death-2026-01.png");
     assert_eq!(captured.bytes, minimal_png.len());
 
-    let safe_path = resolve_safe_death_screenshot_path(&paths, "shot-char", "death-2026-01")
-        .expect("safe path");
-    assert!(safe_path.starts_with(death_screenshots_dir(&paths, "shot-char").unwrap()));
-    assert_eq!(fs::read(&safe_path).expect("read copied png"), minimal_png);
+    let stored = death_screenshots_dir(&paths, "shot-char")
+        .expect("screenshots dir")
+        .join(&captured.screenshot_file);
+    assert_eq!(fs::read(&stored).expect("read copied png"), minimal_png);
 }
 
 #[test]

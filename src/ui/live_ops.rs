@@ -19,8 +19,8 @@ use crate::pob::WorkerError;
 use crate::tree::validate_tree_inferred;
 
 use super::api::{
-    ApiError, AppState, OverviewResponse, apply_tree_save_payload, compute_overview_sync,
-    lock_ready_supervisor, resolve_character, resolve_live_spec, resolve_ui_milestone_spec,
+    ApiError, AppState, OverviewResponse, compute_overview_sync, lock_ready_supervisor,
+    resolve_character, resolve_live_spec, resolve_ui_milestone_spec,
 };
 use super::live_attributes::update_confirmed_attributes;
 use super::live_routes::{
@@ -287,34 +287,23 @@ pub(crate) fn save_live_tree_sync(
 
     let dir = character_dir(&state.paths, &clean_slug)?;
     let pending_retry = state.companion.pending_tree_resync_for(&clean_slug);
-    let planned = (body.toggle_node.is_some() || pending_retry.is_some())
-        .then(|| load_optional_planned(&dir))
-        .flatten();
-    let confirmed_toggle_node = body
-        .toggle_node
-        .as_ref()
-        .filter(|t| t.allocated && non_empty_trimmed(t.attribute.as_deref()).is_some())
-        .map(|t| t.node_id);
-    let full_tree_edit = body.toggle_node.is_none();
-    let removed_toggle = body.toggle_node.as_ref().is_some_and(|t| !t.allocated);
-
-    if let Some(toggle) = body.toggle_node {
-        apply_live_tree_toggle(
-            &mut candidate_spec,
-            planned.as_ref(),
-            &res.graph,
-            LiveTreeToggleParams {
-                node_id: toggle.node_id,
-                allocated: toggle.allocated,
-                pool: toggle.pool.as_deref(),
-                attribute: toggle.attribute.as_deref(),
-                variant_effect_id: toggle.variant_effect_id,
-            },
-        )
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    } else {
-        apply_tree_save_payload(&mut candidate_spec, body.tree)?;
-    }
+    let planned = load_optional_planned(&dir);
+    let toggle = body.toggle_node;
+    apply_live_tree_toggle(
+        &mut candidate_spec,
+        planned.as_ref(),
+        &res.graph,
+        LiveTreeToggleParams {
+            node_id: toggle.node_id,
+            allocated: toggle.allocated,
+            pool: toggle.pool.as_deref(),
+            attribute: toggle.attribute.as_deref(),
+            variant_effect_id: toggle.variant_effect_id,
+        },
+    )
+    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let confirmed_attribute =
+        toggle.allocated && non_empty_trimmed(toggle.attribute.as_deref()).is_some();
 
     let (placed_retry_sids, retry_provisional) = if let Some(pending) = pending_retry {
         let logged: Vec<LoggedAllocation> = pending
@@ -351,12 +340,11 @@ pub(crate) fn save_live_tree_sync(
     }
 
     validate_live_xml_with_pob(state, &candidate_spec, &ms_ctx, "live passive tree")?;
-    if confirmed_toggle_node.is_some()
-        || !retry_provisional.is_empty()
-        || removed_toggle
-        || full_tree_edit
-    {
-        let add_ids: Vec<u32> = confirmed_toggle_node.into_iter().collect();
+    if confirmed_attribute || !toggle.allocated || !retry_provisional.is_empty() {
+        let add_ids: Vec<u32> = confirmed_attribute
+            .then_some(toggle.node_id)
+            .into_iter()
+            .collect();
         update_confirmed_attributes(
             state,
             &clean_slug,

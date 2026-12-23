@@ -2,9 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::copilot::{ClipboardInsight, Poe2DisplayConfigCheck, QuestZoneAlert, ShareCodePreview};
-
-const MAX_RECENT_INSIGHTS: usize = 20;
+use crate::copilot::{Poe2DisplayConfigCheck, ShareCodePreview};
 
 use super::companion::CompanionState;
 use super::upstream::UpstreamStatus;
@@ -58,16 +56,13 @@ pub(super) struct CompanionInner {
     pub(super) client_log_missing_logged: bool,
     pub(super) last_clipboard_warning: Option<String>,
     pub(super) current_zone: Option<CompanionZone>,
-    pub(super) active_quest_zone: Option<QuestZoneAlert>,
     pub(super) pending_share_code: Option<PendingShareCode>,
-    pub(super) pending_death: Option<PendingDeath>,
     pub(super) pending_new_character: Option<PendingNewCharacter>,
     pub(super) pending_tree_resync: Option<PendingTreeResync>,
     pub(super) dismissed_new_characters: HashSet<String>,
     pub(super) last_auto_install: Option<BuildAutoInstallEvent>,
     pub(super) last_auto_install_milestones: HashMap<String, String>,
     pub(super) last_error: Option<String>,
-    pub(super) recent_insights: Vec<ClipboardInsight>,
     pub(super) known_ign_classes: HashMap<String, String>,
 }
 
@@ -83,19 +78,6 @@ impl CompanionInner {
         }
         zone.loading_duration_ms = Some(duration_ms);
         Some(zone.clone())
-    }
-
-    pub(super) fn clear_pending_death_if_matches(&mut self, death_id: &str) -> bool {
-        if self
-            .pending_death
-            .as_ref()
-            .and_then(|p| p.death_id.as_deref())
-            == Some(death_id)
-        {
-            self.pending_death = None;
-            return true;
-        }
-        false
     }
 
     pub(super) fn remember_ign_class(&mut self, character_name: &str, class_name: &str) {
@@ -199,14 +181,6 @@ impl CompanionInner {
         changed
     }
 
-    pub(super) fn push_clipboard_insight(&mut self, insight: ClipboardInsight) {
-        self.recent_insights.retain(|i| i.id != insight.id);
-        self.recent_insights.insert(0, insight);
-        if self.recent_insights.len() > MAX_RECENT_INSIGHTS {
-            self.recent_insights.truncate(MAX_RECENT_INSIGHTS);
-        }
-    }
-
     pub(super) fn set_client_log_attached(&mut self, path: Option<String>, attached: bool) {
         self.client_txt_path = path;
         self.client_log_attached = attached;
@@ -264,20 +238,6 @@ pub struct PendingShareCode {
     pub source_app: Option<String>,
     pub preview: ShareCodePreview,
     pub detected_at: String,
-}
-
-/// Unlogged or recently auto-logged in-game death captured from `Client.txt` `PlayerSlain`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingDeath {
-    pub timestamp: String,
-    pub character_name: String,
-    pub slug: Option<String>,
-    pub area_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub area_name: Option<String>,
-    pub area_level: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub death_id: Option<String>,
 }
 
 /// Character leveling in `Client.txt` that no profile owns, offered for one-click tracking.
@@ -346,16 +306,11 @@ pub struct CompanionStatus {
     pub client_txt_path: Option<String>,
     pub client_log_attached: bool,
     pub current_zone: Option<CompanionZone>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_quest_zone: Option<QuestZoneAlert>,
     pub pending_share_code: Option<PendingShareCode>,
-    pub pending_death: Option<PendingDeath>,
     #[serde(default)]
     pub pending_new_character: Option<PendingNewCharacter>,
     pub last_auto_install: Option<BuildAutoInstallEvent>,
     pub last_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recent_insights: Vec<ClipboardInsight>,
     pub upstream: UpstreamStatus,
     #[serde(default)]
     pub boot_id: String,

@@ -51,20 +51,16 @@ export const NODE_COLORS = {
   ws3: '#c084fc',
   ascendancy: '#f5ca72',
   anointed: '#f5b942',
-  diffAdd: '#34d399',
-  diffRespec: '#fb7185',
-  previewAdd: '#34d399',
-  previewRemove: '#fb7185',
   searchPulse: '#fde047',
   attrStr: '#ef4444',
   attrDex: '#22c55e',
   attrInt: '#38bdf8',
 };
 
-export function resolveRovingIndex(currentIndex, count, key, { rtl = false, vertical = false, wrap = true } = {}) {
+export function resolveRovingIndex(currentIndex, count, key, { rtl = false, wrap = true } = {}) {
   if (count <= 0) return -1;
-  const nextKey = vertical ? 'ArrowDown' : rtl ? 'ArrowLeft' : 'ArrowRight';
-  const prevKey = vertical ? 'ArrowUp' : rtl ? 'ArrowRight' : 'ArrowLeft';
+  const nextKey = rtl ? 'ArrowLeft' : 'ArrowRight';
+  const prevKey = rtl ? 'ArrowRight' : 'ArrowLeft';
   let next = -1;
   if (key === nextKey) next = currentIndex + 1;
   else if (key === prevKey) next = currentIndex - 1;
@@ -272,27 +268,6 @@ export function getNodeVisualSpec(kind) {
   return NODE_VISUAL_SPECS[kind] || NODE_VISUAL_SPECS.small;
 }
 
-export function computeLivePlannedDiff(liveTreeDiff) {
-  if (!liveTreeDiff) {
-    return {
-      available: false,
-      onlyInPlanned: new Set(),
-      onlyInLive: new Set(),
-      plannedCount: 0,
-      liveCount: 0,
-    };
-  }
-  const onlyInPlanned = new Set((liveTreeDiff.only_in_planned || []).map(Number));
-  const onlyInLive = new Set((liveTreeDiff.only_in_live || []).map(Number));
-  return {
-    available: true,
-    onlyInPlanned,
-    onlyInLive,
-    plannedCount: onlyInPlanned.size,
-    liveCount: onlyInLive.size,
-  };
-}
-
 export function getMilestoneViewState(overview) {
   const treeState = overview?.tree_state || {};
   const set0 = new Set(treeState.set0 || []);
@@ -325,134 +300,27 @@ export function getMilestoneViewState(overview) {
 
 const SET_NODE_COLORS = [NODE_COLORS.set0, NODE_COLORS.ws1, NODE_COLORS.ws2, NODE_COLORS.ws3];
 
-export function resolveNodeAllocation(nodeId, viewState, {
-  classStartId = null,
-  ascStartId = null,
-  diffSets = null,
-  showDiff = false,
-  pendingAdd = null,
-  pendingRemove = null,
-} = {}) {
+export function resolveNodeAllocation(nodeId, viewState, { classStartId = null, ascStartId = null } = {}) {
   const id = Number(nodeId);
   const isStart = classStartId != null && id === Number(classStartId);
   const isAscStart = ascStartId != null && id === Number(ascStartId);
-  const isAnointed = viewState.anointed.has(id);
 
-  let baseSet = null;
-  if (isStart || viewState.set0.has(id)) baseSet = 0;
-  else if (viewState.ws1.has(id)) baseSet = 1;
-  else if (viewState.ws2.has(id)) baseSet = 2;
-  else if (viewState.ws3.has(id)) baseSet = 3;
+  let set = null;
+  if (isStart || viewState.set0.has(id)) set = 0;
+  else if (viewState.ws1.has(id)) set = 1;
+  else if (viewState.ws2.has(id)) set = 2;
+  else if (viewState.ws3.has(id)) set = 3;
 
-  const isAscAllocated = isAscStart || viewState.ascendancy.has(id);
-  let allocated = baseSet !== null || isAscAllocated;
-  let effectiveSet = baseSet;
-  let previewState = null;
-
-  const stagedAdd = pendingAdd && pendingAdd.get(id);
-  const stagedRemove = pendingRemove && pendingRemove.has(id);
-
-  if (stagedRemove && allocated) {
-    allocated = false;
-    effectiveSet = null;
-    previewState = 'preview_remove';
-  } else if (stagedAdd) {
-    allocated = true;
-    effectiveSet = Number(stagedAdd.weapon_set ?? 0);
-    previewState = 'preview_add';
-  }
-
-  const attributeChoice =
-    (stagedAdd && stagedAdd.attribute) ||
-    (!stagedRemove ? viewState.attrLookup.get(id) : null) ||
-    null;
-
-  let diffState = null;
-  if (showDiff && diffSets && diffSets.available) {
-    if (diffSets.onlyInPlanned.has(id)) diffState = 'added_planned';
-    else if (diffSets.onlyInLive.has(id)) diffState = 'removed_live';
-  }
-
-  const color =
-    previewState === 'preview_add' ? NODE_COLORS.previewAdd
-      : previewState === 'preview_remove' ? NODE_COLORS.previewRemove
-        : diffState === 'added_planned' ? NODE_COLORS.diffAdd
-          : diffState === 'removed_live' ? NODE_COLORS.diffRespec
-            : isAscAllocated ? NODE_COLORS.ascendancy
-              : SET_NODE_COLORS[effectiveSet] || NODE_COLORS.unallocatedStroke;
-
-  const variantEffectId =
-    stagedAdd?.variant_effect_id != null
-      ? Number(stagedAdd.variant_effect_id)
-      : !stagedRemove
-        ? (viewState.variants.get(id) ?? null)
-        : null;
-  const socketedJewelKey = allocated && !stagedRemove ? (viewState.jewels?.get(id) ?? null) : null;
+  const isAscendancy = isAscStart || viewState.ascendancy.has(id);
+  const allocated = set !== null || isAscendancy;
   return {
-    id, allocated, baseAllocated: baseSet !== null || isAscAllocated, set: effectiveSet,
-    isStart, isAscStart, isAscendancy: isAscAllocated, isAnointed, attributeChoice,
-    variantEffectId, socketedJewelKey, diffState, previewState, color,
+    id, allocated, set, isStart, isAscStart, isAscendancy,
+    isAnointed: viewState.anointed.has(id),
+    attributeChoice: viewState.attrLookup.get(id) || null,
+    variantEffectId: viewState.variants.get(id) ?? null,
+    socketedJewelKey: allocated ? (viewState.jewels?.get(id) ?? null) : null,
+    color: isAscendancy ? NODE_COLORS.ascendancy : SET_NODE_COLORS[set] || NODE_COLORS.unallocatedStroke,
   };
-}
-
-export function buildEvalPreviewRequest(pendingAdd, pendingRemove, milestone = null) {
-  const add_nodes = [];
-  for (const entry of pendingAdd.values()) {
-    const item = { id: Number(entry.id), weapon_set: Number(entry.weapon_set ?? 0) };
-    if (entry.attribute) item.attribute = entry.attribute;
-    if (entry.variant_effect_id != null) item.variant_effect_id = Number(entry.variant_effect_id);
-    add_nodes.push(item);
-  }
-  add_nodes.sort((a, b) => a.id - b.id);
-  const remove_nodes = Array.from(pendingRemove).map(Number).sort((a, b) => a - b);
-  const body = { add_nodes, remove_nodes };
-  if (milestone) body.milestone = milestone;
-  return body;
-}
-
-export function buildEffectiveTreePayload(treeState, pendingAdd, pendingRemove, milestone = null) {
-  const set0 = new Set([...(treeState?.set0 || []), ...(treeState?.ascendancy || [])].map(Number));
-  const ws1 = new Set((treeState?.weapon_set_1 || []).map(Number));
-  const ws2 = new Set((treeState?.weapon_set_2 || []).map(Number));
-  const ws3 = new Set((treeState?.weapon_set_3 || []).map(Number));
-  const attrs = {
-    str: new Set((treeState?.attributes?.str || []).map(Number)),
-    dex: new Set((treeState?.attributes?.dex || []).map(Number)),
-    int: new Set((treeState?.attributes?.int || []).map(Number)),
-  };
-  const variants = { ...(treeState?.variants || {}) };
-
-  for (const id of pendingRemove) {
-    const nid = Number(id);
-    set0.delete(nid); ws1.delete(nid); ws2.delete(nid); ws3.delete(nid);
-    attrs.str.delete(nid); attrs.dex.delete(nid); attrs.int.delete(nid);
-    delete variants[String(nid)];
-    delete variants[nid];
-  }
-
-  for (const entry of pendingAdd.values()) {
-    const nid = Number(entry.id);
-    set0.delete(nid); ws1.delete(nid); ws2.delete(nid); ws3.delete(nid);
-    const ws = Number(entry.weapon_set ?? 0);
-    if (ws === 1) ws1.add(nid);
-    else if (ws === 2) ws2.add(nid);
-    else if (ws === 3) ws3.add(nid);
-    else set0.add(nid);
-    if (entry.attribute && attrs[entry.attribute]) {
-      attrs.str.delete(nid); attrs.dex.delete(nid); attrs.int.delete(nid);
-      attrs[entry.attribute].add(nid);
-    }
-    if (entry.variant_effect_id != null) variants[String(nid)] = Number(entry.variant_effect_id);
-  }
-
-  const sortNum = (s) => Array.from(s).sort((a, b) => a - b);
-  const payload = {
-    set0: sortNum(set0), weapon_set_1: sortNum(ws1), weapon_set_2: sortNum(ws2), weapon_set_3: sortNum(ws3),
-    attributes: { str: sortNum(attrs.str), dex: sortNum(attrs.dex), int: sortNum(attrs.int) },
-    variants,
-  };
-  if (milestone) payload.milestone = milestone;
-  return payload;
 }
 
 export function isInfiniteValue(value) {

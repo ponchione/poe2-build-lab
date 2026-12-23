@@ -6,7 +6,7 @@ import { formatBaselineProvenance } from './live_state.js';
 export const COMPANION_SSE_EVENTS = Object.freeze([
   'companion_state', 'loot_eval', 'clipboard_insight', 'live_updated', 'share_code_detected',
   'zone_entered', 'quest_zone', 'level_up', 'player_slain',
-  'death_updated', 'upstream_status', 'build_auto_installed', 'hot_reload',
+  'upstream_status', 'build_auto_installed', 'hot_reload',
 ]);
 
 function createDefaultUpstreamStatus() {
@@ -25,9 +25,9 @@ export function createDefaultCompanionState() {
     hud_overlay_enabled: false, audio_cues_enabled: false,
     hud_corner: 'top_right', hud_backend_available: false, poe2_display: null,
     client_txt_path: null, client_log_attached: false,
-    current_zone: null, active_quest_zone: null,
-    pending_share_code: null, pending_death: null, pending_new_character: null,
-    last_auto_install: null, last_error: null, recent_insights: [],
+    current_zone: null,
+    pending_share_code: null, pending_new_character: null,
+    last_auto_install: null, last_error: null,
     upstream: createDefaultUpstreamStatus(),
   };
 }
@@ -58,29 +58,13 @@ export function applyCompanionSseEvent(prevState, eventName, payload) {
       return { ...base, ...payload, upstream: { ...base.upstream, ...(payload.upstream || {}) } };
     case 'share_code_detected':
       return { ...base, pending_share_code: payload };
-    case 'zone_entered': {
-      const keepQuest = base.active_quest_zone?.area_id === payload.area_id ? base.active_quest_zone : null;
-      return { ...base, current_zone: payload, active_quest_zone: keepQuest };
-    }
-    case 'quest_zone':
-      return { ...base, active_quest_zone: payload };
-    case 'player_slain':
-      return { ...base, pending_death: payload };
-    case 'death_updated': {
-      const updatedId = payload?.entry?.id || payload?.entry?.timestamp_utc || null;
-      const matchesPending = updatedId && base.pending_death?.death_id === updatedId;
-      return matchesPending ? { ...base, pending_death: null } : base;
-    }
+    case 'zone_entered':
+      return { ...base, current_zone: payload };
     case 'upstream_status':
       return { ...base, upstream: { ...base.upstream, ...payload } };
     case 'build_auto_installed':
       return { ...base, last_auto_install: payload };
-    case 'clipboard_insight': {
-      const prev = Array.isArray(base.recent_insights) ? base.recent_insights : [];
-      const id = String(payload.id || '');
-      const next = [payload, ...(id ? prev.filter((item) => String(item?.id || '') !== id) : prev)].slice(0, 20);
-      return { ...base, recent_insights: next, last_error: null };
-    }
+    case 'clipboard_insight':
     case 'loot_eval':
     case 'live_updated':
       return { ...base, last_error: null };
@@ -101,7 +85,7 @@ export function hasCompanionAlert(status) {
   return Boolean(
     status.upstream?.update_available ||
       status.pending_share_code ||
-      status.pending_death || status.pending_new_character ||
+      status.pending_new_character ||
       status.last_error
   );
 }
@@ -167,18 +151,11 @@ export function formatLootEvalNotification(payload) {
   return { message: parts.join(' · '), tone: badge.tone === 'neutral' ? 'info' : badge.tone };
 }
 
-export function formatPendingDeathToast(pendingDeath) {
-  if (!pendingDeath) return '';
-  const areaLabel = String(pendingDeath.area_name || pendingDeath.area_id || '').trim();
-  const isAutoLogged = Boolean(pendingDeath.entry || pendingDeath.death_id);
-  const actionSuffix = isAutoLogged ? 'Tag damage type?' : 'Pre-fill Death Recap';
-  const verb = isAutoLogged ? 'Death logged' : 'Slain';
-  if (areaLabel && pendingDeath.area_level != null) {
-    return `${verb} in ${areaLabel} (Lv ${pendingDeath.area_level}) — ${actionSuffix}`;
-  }
-  if (areaLabel) return `${verb} in ${areaLabel} — ${actionSuffix}`;
-  const name = pendingDeath.character_name ? ` (${pendingDeath.character_name})` : '';
-  return `${verb}${name} — ${actionSuffix}`;
+export function formatPlayerSlainToast({ area_name, area_id, area_level, character_name, entry } = {}) {
+  const verb = entry ? 'Death logged' : 'Slain';
+  const area = String(area_name || area_id || '').trim();
+  if (area) return `${verb} in ${area}${area_level != null ? ` (Lv ${area_level})` : ''}`;
+  return character_name ? `${verb} (${character_name})` : verb;
 }
 
 export function summarizeUpstreamQualification(report, activeSlug = '') {

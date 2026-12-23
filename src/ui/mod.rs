@@ -43,8 +43,8 @@ pub mod upstream;
 pub use api::{AppState, LoadedGameResources};
 pub use companion::{
     BuildAutoInstallEvent, ClipboardMode, CompanionSseEvent, CompanionState, CompanionStatus,
-    CompanionZone, PendingDeath, PendingPassive, PendingShareCode, PendingTreeResync,
-    SnapshotClipboardRequest, UpdateCompanionRequest,
+    CompanionZone, PendingPassive, PendingShareCode, PendingTreeResync, SnapshotClipboardRequest,
+    UpdateCompanionRequest,
 };
 pub use companion_clipboard::{
     ClipboardInspectRequest, ClipboardInspectResponse, evaluate_clipboard_insight_sync,

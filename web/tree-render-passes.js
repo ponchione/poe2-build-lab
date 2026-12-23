@@ -15,21 +15,16 @@ export function drawCircularClippedSprite(ctx, sprite, cx, cy, radius) {
   ctx.restore();
 }
 
-export function strokeCircleRing(ctx, sx, sy, radius, color, lineWidth, dashed = false) {
+export function strokeCircleRing(ctx, sx, sy, radius, color, lineWidth) {
   ctx.beginPath();
   ctx.arc(sx, sy, radius, 0, Math.PI * 2);
   ctx.strokeStyle = color;
   ctx.lineWidth = lineWidth;
-  if (dashed) ctx.setLineDash([4, 3]);
   ctx.stroke();
-  if (dashed) ctx.setLineDash([]);
 }
 
 export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered = false, isSelected = false } = {}) {
   if (alloc.isAnointed) strokeCircleRing(ctx, sx, sy, r * 1.5, NODE_COLORS.anointed, Math.max(2, r * 0.25));
-  if (alloc.diffState || alloc.previewState) {
-    strokeCircleRing(ctx, sx, sy, r * 1.45, alloc.color, 2, Boolean(alloc.previewState));
-  }
   if (isHovered || isSelected) {
     strokeCircleRing(ctx, sx, sy, r * 1.65, isSelected ? '#eef0f1' : 'rgba(239, 242, 243, 0.68)', 1.8);
   }
@@ -39,7 +34,7 @@ export function drawVectorFallbackNode(ctx, node, sx, sy, r, alloc, { isHovered 
     : node.kind === 'keystone' || node.kind === 'notable'
       ? '#1f2224'
       : NODE_COLORS.unallocatedFill;
-  const stroke = alloc.allocated || alloc.diffState || alloc.previewState ? alloc.color : NODE_COLORS.unallocatedStroke;
+  const stroke = alloc.allocated ? alloc.color : NODE_COLORS.unallocatedStroke;
 
   ctx.beginPath();
   const shape = getNodeVisualSpec(node.kind).shape;
@@ -122,9 +117,6 @@ function appendPreparedEdge(ctx, pe, camX, camY, scale, halfW, halfH) {
 }
 
 export function resolveActiveEdgeColor(aFrom, aTo) {
-  if (aFrom.diffState === 'removed_live' || aTo.diffState === 'removed_live') return NODE_COLORS.diffRespec;
-  if (aFrom.diffState === 'added_planned' || aTo.diffState === 'added_planned') return NODE_COLORS.diffAdd;
-  if (aFrom.previewState === 'preview_add' || aTo.previewState === 'preview_add') return NODE_COLORS.previewAdd;
   if (aFrom.isAscendancy || aTo.isAscendancy) return NODE_COLORS.ascendancy;
   const ws = Math.max(aFrom.set || 0, aTo.set || 0);
   if (ws === 1) return NODE_COLORS.ws1;
@@ -200,9 +192,6 @@ export function drawBatchedSpritePass(ctx, batch, spriteStore) {
     }
     if (alloc.isAnointed) {
       strokeCircleRing(ctx, item.sx, item.sy, item.frameR * 1.18, NODE_COLORS.anointed, Math.max(2, item.frameR * 0.14));
-    }
-    if (alloc.diffState || alloc.previewState) {
-      strokeCircleRing(ctx, item.sx, item.sy, item.frameR * 1.14, alloc.color, 2.2, Boolean(alloc.previewState));
     }
   }
 }

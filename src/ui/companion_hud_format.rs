@@ -214,7 +214,7 @@ pub fn build_death_hud_toast(
             warnings.push(rec.to_string());
         }
     } else {
-        warnings.push("Open Co-Pilot to log & tag this death".to_string());
+        warnings.push("Death not logged: open Companion in the workbench to see why".to_string());
     }
 
     HudToastMessage {
