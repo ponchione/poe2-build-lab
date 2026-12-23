@@ -42,7 +42,7 @@ pub struct GearTargetBase {
 }
 
 /// One affix to want on the target base, with the roll range of its best tier at the
-/// character's level.
+/// character's level. Its gain is measured with the slots before it already filled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GearTargetAffix {
     pub group: String,
@@ -53,6 +53,15 @@ pub struct GearTargetAffix {
     pub gain: GearGain,
 }
 
+/// A base worth picking up for a slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GearPickup {
+    pub name: String,
+    pub req_level: u32,
+    /// `true` when a magic drop with one good prefix and suffix is worth it too, not only a rare.
+    pub magic: bool,
+}
+
 /// The planned item for a slot at the plan's final milestone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GearGoal {
@@ -61,7 +70,8 @@ pub struct GearGoal {
     pub raw: String,
 }
 
-/// What to look for in one equipment slot, chosen without regard to the base worn there now.
+/// What to look for in one equipment slot, chosen as part of a set without regard to the base worn
+/// there now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GearTarget {
     pub slot: String,
@@ -79,9 +89,16 @@ pub struct GearTarget {
     /// starter-gear template.
     pub drop_affix_count: usize,
     /// A realistic drop (the target base with `drop_affix_count` affixes at average rolls)
-    /// measured against the item worn now, or against an empty off-hand when the worn one can't
-    /// stay beside the new main hand.
+    /// measured against the item worn now, with the upgrades before it in the list already equipped,
+    /// or against an empty off-hand when the worn one can't stay beside the new main hand.
     pub drop: GearGain,
+    /// `false` when the item worn beats `drop`. A main hand of a class the character must switch to
+    /// is an upgrade even when it measures worse at first.
+    pub upgrade: bool,
+    /// Bases on which a drop with these affixes beats the item worn now by at least half as much as
+    /// the best one does, best first, including those usable within a few levels. Empty when the
+    /// worn item beats anything that drops yet.
+    pub pickups: Vec<GearPickup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GearGoal>,
 }

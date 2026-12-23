@@ -58,6 +58,17 @@ pub(crate) struct StarterGearCatalog {
     pub(crate) mods_by_group: HashMap<String, Vec<DbModEntry>>,
 }
 
+/// Bases PoB2 ships without a `not_for_sale` tag, level requirement, or implicit that never drop.
+const PLACEHOLDER_BASES: [&str; 7] = [
+    "Golden Blade",
+    "Golden Bracers",
+    "Golden Greaves",
+    "Golden Plate",
+    "Golden Shield",
+    "Golden Visage",
+    "Ring",
+];
+
 static CATALOG_CACHE: ReadonlyDbCache<StarterGearCatalog> = ReadonlyDbCache::new();
 
 #[derive(Deserialize)]
@@ -220,6 +231,7 @@ fn load_bases_from_db(db: &IndexDb) -> Result<Vec<DbBaseEntry>> {
             && !tags.contains("not_for_sale")
             && !tags.contains("demigods")
             && !tags.contains("runeforged")
+            && !PLACEHOLDER_BASES.contains(&name.as_str())
             && !implicit_lines.iter().any(|l| l.contains("{variant:"));
         let is_clean = is_selectable && unparsed_implicit_count == 0;
         let name_lower = name.to_ascii_lowercase();

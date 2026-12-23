@@ -18,6 +18,7 @@ mod attrs_types;
 mod db_cache;
 mod finalize;
 mod gear_target;
+mod gear_target_slot;
 mod gear_target_types;
 mod greedy_anchors;
 mod greedy_fast;
@@ -68,7 +69,7 @@ pub use attrs::{
     solve_attributes_joint,
 };
 pub use gear_target_types::{
-    GearGain, GearGoal, GearPlan, GearTarget, GearTargetAffix, GearTargetBase,
+    GearGain, GearGoal, GearPickup, GearPlan, GearTarget, GearTargetAffix, GearTargetBase,
 };
 pub use greedy::{
     CandidateTargetKind, GreedyFillConfig, ObjectiveMetrics, PathBundle, ScoredBundle,

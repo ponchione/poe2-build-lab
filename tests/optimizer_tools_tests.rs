@@ -1631,8 +1631,12 @@ fn gear_targets_follow_the_plan_and_failed_floors_instead_of_the_worn_item() {
     let mut plan = spec.clone();
     equip(&mut plan, "Weapon 1", "Rarity: NORMAL\nShortbow");
     equip(&mut plan, "Weapon 2", "Rarity: NORMAL\nBroadhead Quiver");
-    let cold_gap_belt = "Rarity: RARE\nGap\nRawhide Belt\nImplicits: 0\n-150% to Cold Resistance";
-    equip(&mut spec, "Belt", cold_gap_belt);
+    let cold_gap = "-150% to Cold Resistance";
+    spec.custom_modifier_blocks
+        .push(poe2lab::buildspec::CustomModifierBlock {
+            text: cold_gap.to_string(),
+            ..Default::default()
+        });
 
     equip(&mut spec, "Helmet", "Rarity: NORMAL\nRusted Greathelm");
     let armour_worn = find(&spec, None);
@@ -1655,6 +1659,11 @@ fn gear_targets_follow_the_plan_and_failed_floors_instead_of_the_worn_item() {
         "Weapon 2",
         "Rarity: NORMAL\nTwig Focus",
     );
+    spec.custom_modifier_blocks.clear();
+    let gap_belt = format!("Rarity: RARE\nGap\nRawhide Belt\nImplicits: 0\n{cold_gap}");
+    equip(&mut spec, "Belt", &gap_belt);
+    let best_gloves = "Rarity: RARE\nBest\nSuede Bracers\nImplicits: 0\n+3000 to maximum Life";
+    equip(&mut spec, "Gloves", best_gloves);
     let focus_not_allowed_yet = find(
         &spec,
         Some(GearPlan {
@@ -1665,9 +1674,28 @@ fn gear_targets_follow_the_plan_and_failed_floors_instead_of_the_worn_item() {
     assert_eq!(slot(&focus_not_allowed_yet, "Weapon 1").item_type, "Staff");
     assert!(focus_not_allowed_yet.iter().all(|t| t.slot != "Weapon 2"));
 
+    let belt = slot(&focus_not_allowed_yet, "Belt");
+    assert!(belt.upgrade && belt.drop.fixes.contains(&"resist".to_string()));
+    assert!(belt.pickups.iter().any(|p| p.magic), "{:?}", belt.pickups);
+    let place = |name: &str| focus_not_allowed_yet.iter().position(|t| t.slot == name);
+    assert!(place("Belt") < place("Helmet"));
+    let after_belt = slot(&focus_not_allowed_yet, "Helmet");
+    assert!(
+        after_belt
+            .affixes
+            .iter()
+            .all(|x| x.group != "ColdResistance" || !x.gain.fixes.contains(&"resist".to_string())),
+        "the belt already closes the cold gap: {:?}",
+        after_belt.affixes
+    );
+    let gloves = slot(&focus_not_allowed_yet, "Gloves");
+    assert!(!gloves.upgrade && gloves.pickups.is_empty(), "{gloves:?}");
+
     let (a, b) = (slot(&armour_worn, "Helmet"), slot(&evasion_worn, "Helmet"));
     assert_ne!(a.worn, b.worn);
-    assert_eq!((&a.base, &a.affixes), (&b.base, &b.affixes));
+    let wanted =
+        |t: &GearTarget| -> Vec<String> { t.affixes.iter().map(|x| x.mod_id.clone()).collect() };
+    assert_eq!((&a.base, wanted(&a)), (&b.base, wanted(&b)));
 
     assert_eq!(slot(&armour_worn, "Weapon 1").item_type, "Wand");
     let bow = slot(&evasion_worn, "Weapon 1");
@@ -1682,6 +1710,11 @@ fn gear_targets_follow_the_plan_and_failed_floors_instead_of_the_worn_item() {
     assert!(first_suffix.gain.fixes.contains(&"resist".to_string()));
     for t in &evasion_worn {
         assert!(t.base.req_level <= 20, "{} is above level 20", t.base.name);
+        assert!(
+            t.pickups
+                .iter()
+                .all(|p| p.req_level <= 23 && p.name != "Ring")
+        );
         for is_prefix in [true, false] {
             let kind = t.affixes.iter().filter(|x| x.is_prefix == is_prefix);
             assert!(kind.count() <= 3, "{} cannot roll these affixes", t.slot);
