@@ -154,23 +154,29 @@ impl<'a> SkillCtx<'a> {
             .position(|grp| grp.gems.iter().any(|g| self.gem_matches(g, active_key)))
     }
 
+    /// The planned group for a skill with its support sockets empty.
     fn build_group(&self, active_key: &str) -> Result<SkillGroup> {
+        let cap = self.ms.max_gem_level.max(1);
         if let Some(planned) = self.planned
             && let Some(idx) = self.find_group(planned, active_key)
         {
             let mut grp = planned.skills[idx].clone();
             grp.enabled = true;
-            for g in grp.gems.iter_mut().filter(|g| g.enabled) {
-                g.level = g.level.clamp(1, self.ms.max_gem_level.max(1));
+            grp.gems.retain(|g| g.enabled && !self.is_support(g));
+            for g in &mut grp.gems {
+                g.level = g.level.clamp(1, cap);
             }
             return Ok(grp);
         }
-        let active_gem = self.resolve_gem(active_key, Some(1))?;
         Ok(SkillGroup {
             enabled: true,
-            gems: vec![active_gem],
+            gems: vec![self.resolve_gem(active_key, Some(cap))?],
             ..Default::default()
         })
+    }
+
+    fn is_support(&self, gem: &GemSpec) -> bool {
+        matches!(self.lookup_db_gem(gem_raw_key(gem)), Ok(Some((_, kind))) if kind == "support")
     }
 
     fn ensure_active_group<'b>(
@@ -184,6 +190,21 @@ impl<'a> SkillCtx<'a> {
         }
         spec.skills.push(self.build_group(key)?);
         Ok(spec.skills.last_mut().expect("pushed group"))
+    }
+
+    /// Adds the skill, or raises it to its planned level when it is already on the live sheet.
+    fn cut_skill(&self, spec: &mut BuildSpec, key: &str) -> Result<()> {
+        let planned = self.build_group(key)?;
+        let target = planned
+            .gems
+            .iter()
+            .find(|g| self.gem_matches(g, key))
+            .map_or(1, |g| g.level);
+        let grp = self.ensure_active_group(spec, key)?;
+        if let Some(gem) = grp.gems.iter_mut().find(|g| self.gem_matches(g, key)) {
+            gem.level = gem.level.max(target);
+        }
+        Ok(())
     }
 
     fn ensure_support(&self, grp: &mut SkillGroup, sup_key: &str) -> Result<()> {
@@ -342,18 +363,7 @@ fn apply_roadmap_step_inner(
         "cut" if parts.len() >= 3 => {
             let active_key = parts[2];
             if completed {
-                let target_grp = ctx.build_group(active_key)?;
-                if let Some(idx) = ctx.find_group(spec, active_key) {
-                    spec.skills[idx].enabled = true;
-                    for planned_gem in target_grp.gems.iter().skip(1).filter(|g| g.enabled) {
-                        let raw = gem_raw_key(planned_gem);
-                        if !raw.is_empty() {
-                            ctx.ensure_support(&mut spec.skills[idx], raw)?;
-                        }
-                    }
-                } else {
-                    spec.skills.push(target_grp);
-                }
+                ctx.cut_skill(spec, active_key)?;
             } else if let Some(idx) = ctx.find_group(spec, active_key) {
                 spec.skills.remove(idx);
             }
@@ -364,12 +374,7 @@ fn apply_roadmap_step_inner(
                 if let Some(old_idx) = ctx.find_group(spec, old_key) {
                     spec.skills.remove(old_idx);
                 }
-                let target_grp = ctx.build_group(new_key)?;
-                if let Some(idx) = ctx.find_group(spec, new_key) {
-                    spec.skills[idx] = target_grp;
-                } else {
-                    spec.skills.push(target_grp);
-                }
+                ctx.cut_skill(spec, new_key)?;
             } else if let Some(idx) = ctx.find_group(spec, new_key) {
                 spec.skills.remove(idx);
             }

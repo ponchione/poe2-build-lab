@@ -14,7 +14,7 @@ use crate::pob::PobSupervisor;
 
 use super::api::LoadedGameResources;
 use super::skill_roadmap_meta::{
-    GemMeta, SkillRoadmapGroupOption, canonical_gem_key, lookup_gem_meta, pick_primary_active_gem,
+    GemMeta, canonical_gem_key, lookup_gem_meta, pick_primary_active_gem,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,34 +126,6 @@ pub(crate) fn build_current_group_lookup(
         }
     }
     map
-}
-
-pub(crate) fn build_group_options(
-    spec: &BuildSpec,
-    db: &IndexDb,
-    cache: &mut HashMap<String, GemMeta>,
-) -> Vec<SkillRoadmapGroupOption> {
-    spec.skills
-        .iter()
-        .enumerate()
-        .map(|(idx, grp)| {
-            let active_name = pick_primary_active_gem(grp, db, cache)
-                .map(|g| lookup_gem_meta(g, db, cache).name)
-                .unwrap_or_else(|| format!("Group {}", idx + 1));
-            let label = grp
-                .label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| active_name.clone());
-            SkillRoadmapGroupOption {
-                group_index: idx + 1,
-                label,
-                active_name,
-            }
-        })
-        .collect()
 }
 
 pub(crate) struct StageCtx<'a> {

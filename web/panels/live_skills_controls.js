@@ -1,120 +1,47 @@
 import { escapeHtml } from '../core.js';
-import { renderGemIconHtml } from '../game_assets.js';
 
-export function renderActiveActSkillsHtml(groups, { isLiveEditable = false, loadingAction = null } = {}) {
-  const busy = loadingAction === 'live_skills';
-  const cards = (groups || [])
-    .map((grp) => {
-      const sets = Array.isArray(grp.sets) && grp.sets.length ? grp.sets : [1];
-      const wsTag = sets.length < 3 ? `WS ${sets.join('+')}` : '';
-      const activeIconHtml = renderGemIconHtml(
-        { id: grp.active_id, name: grp.active_name },
-        { isSupport: false, attr: grp.attr, size: 'lg' }
-      );
-      const supports = Array.isArray(grp.supports) ? grp.supports : [];
-      const supChainHtml = supports.length
-        ? `<div class="active-skill-chain">${supports
-            .map(
-              (s) => `
-          <span class="active-sup-chip" title="${escapeHtml(`${s.name}${s.level ? ` L${s.level}` : ''}`)}">
-            ${renderGemIconHtml({ id: s.id, name: s.name }, { isSupport: true, attr: s.attr, size: 'xs' })}
-            <span class="active-sup-name">${escapeHtml(s.name)}${s.level ? ` <span class="muted mono">L${s.level}</span>` : ''}</span>
-            ${
-              isLiveEditable
-                ? `<button type="button" class="live-chip-x" data-live-rm-sup="${grp.group_index}:${s.gem_index}" aria-label="Remove ${escapeHtml(s.name)}" ${busy ? 'disabled' : ''}>✕</button>`
-                : ''
-            }
-          </span>
-        `
-            )
-            .join('')}</div>`
-        : `<div class="active-skill-links muted small-code">Unlinked</div>`;
+const MAX_GEM_LEVEL = 40;
 
-      const liveControls = isLiveEditable
-        ? `
-          <div class="live-skill-controls">
-            <button type="button" class="btn btn-xs" data-live-gem-lvl="${grp.group_index}:1:${Math.max(1, (grp.active_level || 1) - 1)}" aria-label="Decrease ${escapeHtml(grp.active_name)} level" ${busy || (grp.active_level || 1) <= 1 ? 'disabled' : ''}>−</button>
-            <button type="button" class="btn btn-xs" data-live-gem-lvl="${grp.group_index}:1:${Math.min(40, (grp.active_level || 1) + 1)}" aria-label="Increase ${escapeHtml(grp.active_name)} level" ${busy || (grp.active_level || 1) >= 40 ? 'disabled' : ''}>+</button>
-            <button type="button" class="btn btn-xs btn-danger" data-live-rm-group="${grp.group_index}" aria-label="Remove ${escapeHtml(grp.active_name)} group" ${busy ? 'disabled' : ''}>Remove</button>
-          </div>
-        `
-        : '';
-
-      return `
-      <div class="active-skill-row">
-        <div class="active-skill-main">
-          <div class="active-skill-icon-wrap">
-            ${activeIconHtml}
-            ${grp.active_level ? `<span class="gem-lv-pill mono">L${grp.active_level}</span>` : ''}
-          </div>
-          <div class="active-skill-body">
-            <div class="active-skill-head">
-              <strong>${escapeHtml(grp.active_name)}</strong>
-              <span class="inline-join">
-                ${wsTag ? `<span class="muted small-code mono">${escapeHtml(wsTag)}</span>` : ''}
-                ${grp.full_dps ? `<span class="badge badge-gold">Main</span>` : ''}
-                ${liveControls}
-              </span>
-            </div>
-            ${supChainHtml}
-          </div>
-        </div>
-      </div>
-    `;
-    })
-    .join('');
-
-  if (!groups.length && !isLiveEditable) return '';
-
-  const addSkillFormHtml = isLiveEditable
-    ? `
-      <form class="live-skill-add-form" data-live-skill-add-form>
-        <input type="text" name="gem_id" class="input input-sm" placeholder="Add active or support gem name (e.g. Lightning Arrow)" aria-label="Gem name or ID" ${busy ? 'disabled' : ''} />
-        ${
-          groups.length
-            ? `<select name="target_group" class="select select-sm" aria-label="Add as new group or support" ${busy ? 'disabled' : ''}>
-                <option value="">+ New Skill Group</option>
-                ${groups.map((g) => `<option value="${g.group_index}">+ Support on #${g.group_index} ${escapeHtml(g.active_name)}</option>`).join('')}
-              </select>`
-            : ''
-        }
-        <button type="submit" class="btn btn-sm btn-primary" ${busy ? 'disabled' : ''}>${busy ? 'Saving...' : 'Add Gem'}</button>
-      </form>
-    `
-    : '';
-
-  const titleText = `Live Active Gems (${groups.length} ${groups.length === 1 ? 'group' : 'groups'})`;
-
+export function renderSkillMenuHtml(card, { instanceId, isOffline, busy }) {
+  if (isOffline) return '';
+  const name = escapeHtml(card.name);
+  const group = card.live?.group_index;
+  const level = card.live?.active_level || 1;
+  const menuId = `skill-menu-${instanceId}-${card.rank ? `plan-${card.rank}` : `live-${group}`}`;
+  const planned = card.supports.find((s) => s.replaces)?.replaces.gem_id;
+  const replace = card.live?.supports?.find((s) => s.id === planned)?.gem_index;
+  const levelButton = (label, next) =>
+    `<button type="button" data-live-gem-lvl="${group}:1:${next}" data-focus-key="${label}:${escapeHtml(card.gem_id)}" ${busy || !group || card.levels_with_you || next < 1 || next > MAX_GEM_LEVEL ? 'disabled' : ''}>${label}</button>`;
   return `
-    <div class="active-skills-section" data-active-act-skills>
-      <div class="active-skills-title">${escapeHtml(titleText)}</div>
-      ${cards ? `<div class="active-skills-grid">${cards}</div>` : `<div class="panel-muted">No live skill gems yet — check off Skill Roadmap steps below or add a gem.</div>`}
-      ${addSkillFormHtml}
-    </div>
-  `;
+    <button type="button" class="btn-icon skill-menu-trigger" popovertarget="${menuId}" data-focus-key="menu:${escapeHtml(card.gem_id)}" aria-label="Actions for ${name}">⋯</button>
+    <div id="${menuId}" popover="auto" class="skill-menu" data-skill-menu role="group" aria-label="Actions for ${name}">
+      <button type="button" data-action="rank-supports" data-gem-id="${escapeHtml(card.gem_id)}" data-gem-name="${name}" ${group ? `data-group-index="${group}"` : ''} ${replace ? `data-replace-gem-index="${replace}"` : ''} ${busy ? 'disabled' : ''}>Rank supports</button>
+      ${levelButton('Level up', level + 1)}
+      ${levelButton('Level down', level - 1)}
+      <button type="button" data-live-rm-group="${group || ''}" ${busy || !group ? 'disabled' : ''}>Remove from live</button>
+    </div>`;
 }
 
-export function bindLiveSkillControls(container, { isOffline, onUpdateLiveSkills, setBusyAction, setError, rerender }) {
-  const runLiveSkillAction = async (action) => {
-    if (isOffline || !onUpdateLiveSkills) return;
-    setBusyAction('live_skills');
-    setError(null);
-    rerender();
-    try {
-      await onUpdateLiveSkills(action);
-    } catch (err) {
-      setError(err?.message || 'Live skill update failed');
-    } finally {
-      setBusyAction(null);
-      rerender();
-    }
-  };
+export function renderLiveSkillAddFormHtml(groups, { isOffline, busy }) {
+  if (isOffline) return '';
+  const disabledAttr = busy ? 'disabled' : '';
+  return `
+    <form class="skill-add-form" data-live-skill-add-form>
+      <input type="text" name="gem_id" class="input input-sm" placeholder="Add any gem by name, such as Lightning Arrow" aria-label="Gem name or ID" ${disabledAttr} />
+      <select name="target_group" class="select select-sm" aria-label="Add as a new skill or as a support" ${disabledAttr}>
+        <option value="">As a new skill</option>
+        ${groups.map((g) => `<option value="${g.group_index}">Support on ${escapeHtml(g.active_name)}</option>`).join('')}
+      </select>
+      <button type="submit" class="btn btn-sm" ${disabledAttr}>Add gem</button>
+    </form>`;
+}
 
+export function bindLiveSkillControls(container, { runLiveSkillAction }) {
   container.querySelectorAll('[data-live-gem-lvl]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const [g, gi, lv] = String(btn.dataset.liveGemLvl || '').split(':').map(Number);
       if (g > 0 && gi > 0 && lv > 0) {
-        runLiveSkillAction({ action: 'set_gem_level', group_index: g, gem_index: gi, level: lv });
+        runLiveSkillAction({ action: 'set_gem_level', group_index: g, gem_index: gi, level: lv }, { keepMenuOpen: true });
       }
     });
   });
@@ -132,6 +59,12 @@ export function bindLiveSkillControls(container, { isOffline, onUpdateLiveSkills
     btn.addEventListener('click', () => {
       const g = Number(btn.dataset.liveRmGroup || 0);
       if (g > 0) runLiveSkillAction({ action: 'remove_group', group_index: g });
+    });
+  });
+
+  container.querySelectorAll('[data-live-add-skill]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      runLiveSkillAction({ action: 'add_group', gem_id: btn.dataset.liveAddSkill, level: Number(btn.dataset.level) });
     });
   });
 

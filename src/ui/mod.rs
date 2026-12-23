@@ -29,6 +29,7 @@ pub mod server;
 pub mod skill_roadmap;
 mod skill_roadmap_acts;
 mod skill_roadmap_index;
+mod skill_roadmap_loadout;
 mod skill_roadmap_meta;
 mod skill_roadmap_options;
 mod skill_roadmap_options_catalog;

@@ -28,19 +28,6 @@ export function writeStorage(key, value, storage = globalThis.window?.localStora
   try { storage.setItem(key, String(value)); } catch {}
 }
 
-export function readJsonObject(key, storage = globalThis.window?.localStorage) {
-  const raw = readStorage(key, storage);
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch { return {}; }
-}
-
-export function writeJsonObject(key, value, storage = globalThis.window?.localStorage) {
-  writeStorage(key, JSON.stringify(value || {}), storage);
-}
-
 export const NODE_COLORS = {
   unallocatedEdge: 'rgba(150, 153, 154, 0.28)',
   unallocatedFill: '#1f2224',

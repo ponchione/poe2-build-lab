@@ -1073,16 +1073,16 @@
   .drawer-body { padding: 10px 12px; }
   .drawer-body > .insight-card { margin-block-start: 10px; }
 
-  :is(.drawer-card, .roadmap-options-drawer, .tp-cluster)::details-content {
+  :is(.drawer-card, .skill-extras, .tp-cluster)::details-content {
     interpolate-size: allow-keywords;
     overflow: clip;
     contain: layout;
   }
 
-  :is(.drawer-card, .roadmap-options-drawer, .tp-cluster):not([open])::details-content { block-size: 0; }
+  :is(.drawer-card, .skill-extras, .tp-cluster):not([open])::details-content { block-size: 0; }
 
   @media (prefers-reduced-motion: no-preference) {
-    :is(.drawer-card, .roadmap-options-drawer, .tp-cluster)::details-content {
+    :is(.drawer-card, .skill-extras, .tp-cluster)::details-content {
       transition: block-size 0.2s ease, content-visibility 0.2s ease allow-discrete, display 0.2s ease allow-discrete;
     }
   }
@@ -1105,8 +1105,7 @@
 
   .build-menu-title { font-size: var(--size-sm); font-weight: 700; color: var(--accent-gold); }
 
-  .build-menu-actions,
-  .roadmap-options-act {
+  .build-menu-actions {
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -1120,7 +1119,6 @@
     border-block-start: 1px solid var(--border-subtle);
   }
 
-  .roadmap-act,
   .gear-card {
     background: var(--bg-input);
     border: 1px solid var(--border-subtle);
@@ -1230,46 +1228,11 @@
     font-size: var(--size-sm);
   }
 
-  .active-skills-section { margin-block-end: 12px; }
-
-  .active-skills-title {
-    font-size: var(--size-xs);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-secondary);
-    margin-block-end: 6px;
-  }
-
-  .active-skills-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
-    gap: 6px;
-  }
-
-  .active-skill-row {
-    padding: 8px;
-    background: var(--bg-input);
-    border-radius: var(--radius-md);
-  }
-
-  .active-skill-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: var(--size-sm);
-    margin-block-end: 2px;
-  }
-
-  .active-skill-links { line-height: 1.35; }
-
   .tone-good { color: var(--status-good); }
   .tone-warn { color: var(--status-warn); }
   .tone-bad { color: var(--status-bad); }
 
   .bars-stack,
-  .roadmap-acts,
   .build-profile-form,
   .live-init-options,
   .insight-card-content { display: flex; flex-direction: column; gap: 8px; }
@@ -1563,65 +1526,6 @@
 
   .tp-step-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 
-  .roadmap-hide-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-block-size: 28px;
-    font-size: var(--size-sm);
-    color: var(--text-secondary);
-    cursor: pointer;
-    user-select: none;
-  }
-
-  .roadmap-check,
-  .roadmap-step-check {
-    inline-size: 1.15em;
-    aspect-ratio: 1;
-    margin: 0;
-    accent-color: var(--accent-gold);
-    cursor: pointer;
-  }
-
-  .roadmap-summary {
-    padding-block: 10px;
-    margin-block-end: 10px;
-    border-block: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    font-size: var(--size-sm);
-  }
-
-  .roadmap-order-line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 6px;
-  }
-
-  .roadmap-order-label {
-    color: var(--text-muted);
-    font-weight: 600;
-    margin-inline-end: 2px;
-  }
-
-  .roadmap-order-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-  }
-
-  .roadmap-arrow { color: var(--text-muted); }
-
-  .roadmap-order-sub {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 12px;
-    font-size: var(--size-sm);
-    color: var(--text-secondary);
-  }
-
   .gem-attr-dot {
     display: inline-block;
     inline-size: 7px;
@@ -1635,304 +1539,17 @@
     &.attr-int { background: #38bdf8; }
   }
 
-  .roadmap-act {
-    padding: 8px 10px;
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 160px;
-
-    &.is-current {
-      border-color: var(--border-strong);
-      background: color-mix(in oklab, var(--accent-gold) 7%, var(--bg-input));
-    }
-  }
-
-  .roadmap-act-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 4px 8px;
-    padding-block-end: 6px;
-    margin-block-end: 2px;
-    border-block-end: 1px solid var(--border-subtle);
-  }
-
-  .roadmap-act-title {
-    margin: 0;
-    font-size: var(--size-sm);
-    font-weight: 700;
-    color: var(--text-primary);
-  }
-
-  .roadmap-act-sub {
-    font-size: var(--size-xs);
-    color: var(--text-muted);
-  }
-
-  .roadmap-steps {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .roadmap-step {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding-inline: 4px;
-    border-radius: var(--radius-sm);
-    transition: background-color 0.12s ease, opacity 0.12s ease;
-
-    &:not(:last-child) {
-      border-block-end: 1px solid color-mix(in oklab, var(--border-subtle) 65%, transparent);
-    }
-    &:hover {
-      background: color-mix(in oklab, var(--bg-elevated) 55%, transparent);
-    }
-    &:has(.roadmap-step-check:checked) {
-      opacity: 0.5;
-    }
-    &:has(.roadmap-step-check:checked) .roadmap-step-main {
-      text-decoration: line-through;
-    }
-  }
-
-  .roadmap-step-check {
-    margin-block-start: 10px;
-    flex: 0 0 auto;
-  }
-
-  .roadmap-step-content {
-    flex: 1 1 auto;
-    min-inline-size: 0;
-    padding-block: 4px 6px;
-  }
-
-  .roadmap-step-label {
-    min-block-size: 28px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 4px 8px;
-    cursor: pointer;
-  }
-
-  .roadmap-step-left {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    min-inline-size: 0;
-  }
-
-  .roadmap-kind {
-    --pill-tone: var(--text-secondary);
-    display: inline-block;
-    min-inline-size: 54px;
-    text-align: center;
-    padding: 1px 5px;
-    border-radius: var(--radius-sm);
-    font-size: var(--size-xs);
-    font-weight: 600;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-card);
-    color: var(--pill-tone);
-    flex: 0 0 auto;
-
-    &:is(.kind-swap, .kind-spirit, .kind-link, .kind-rank) {
-      border-color: color-mix(in oklab, var(--pill-tone) 42%, transparent);
-      background: color-mix(in oklab, var(--pill-tone) 12%, transparent);
-    }
-    &.kind-swap { --pill-tone: var(--status-warn); }
-    &.kind-spirit { --pill-tone: var(--status-info); }
-    &.kind-link { --pill-tone: var(--status-good); }
-    &.kind-rank { --pill-tone: var(--accent-gold); border-color: var(--border-strong); }
-  }
-
-  .roadmap-step-main,
-  .roadmap-option-name,
   .companion-row-title {
     font-size: var(--size-sm);
     font-weight: 600;
     color: var(--text-primary);
   }
 
-  .roadmap-step-meta {
-    font-size: var(--size-xs);
-    color: var(--text-muted);
-    flex: 0 0 auto;
-  }
-
-  .roadmap-step-detail {
-    font-size: var(--size-sm);
-    color: var(--text-secondary);
-    padding-inline-start: 60px;
-  }
-
-  @container inspector (inline-size < 440px) {
-    .roadmap-step-detail { padding-inline-start: 0; }
-  }
-
-  @media (pointer: coarse) {
-    .roadmap-hide-toggle,
-    .roadmap-step-label { min-block-size: 44px; }
-  }
-
   @supports not selector(:has(*)) {
-    .roadmap-step.is-checked,
     .tp-step-row.is-checked { opacity: 0.5; }
-    .roadmap-step.is-checked .roadmap-step-main,
     .tp-step-row.is-checked .tp-step-name { text-decoration: line-through; }
   }
 
-  .roadmap-options-drawer {
-    margin-block-start: 10px;
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    background: color-mix(in oklab, var(--bg-input) 86%, var(--bg-card));
-    overflow: hidden;
-
-    &[open] {
-      border-color: var(--border-control);
-    }
-  }
-
-  .roadmap-options-summary {
-    list-style: none;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 10px;
-    padding: 8px 10px;
-    cursor: pointer;
-    user-select: none;
-    font-size: var(--size-sm);
-    color: var(--text-primary);
-
-    &::-webkit-details-marker { display: none; }
-
-    &::before {
-      content: "▾";
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      inline-size: 1em;
-      block-size: 1em;
-      flex: 0 0 auto;
-      color: var(--text-muted);
-      rotate: -90deg;
-    }
-
-    &:dir(rtl)::before { rotate: 90deg; }
-
-    &:hover {
-      background: color-mix(in oklab, var(--bg-elevated) 55%, transparent);
-    }
-  }
-
-  .roadmap-options-drawer[open] > .roadmap-options-summary {
-    border-block-end: 1px solid var(--border-subtle);
-    background: color-mix(in oklab, var(--accent-gold) 6%, transparent);
-
-    &::before {
-      rotate: 0deg;
-      color: var(--accent-gold);
-    }
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    .roadmap-options-summary::before {
-      transition: rotate 0.2s ease, color 0.15s ease;
-    }
-  }
-
-  .roadmap-options-summary-main {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .roadmap-options-label {
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .roadmap-options-count {
-    font-size: var(--size-xs);
-    padding: 1px 6px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-card);
-    color: var(--text-secondary);
-  }
-
-  .roadmap-options-preview {
-    font-size: var(--size-xs);
-    margin-inline-start: auto;
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-inline-size: 100%;
-  }
-
-  .roadmap-options-body {
-    padding: 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .roadmap-options-hint {
-    margin: 0;
-    font-size: var(--size-sm);
-    line-height: 1.4;
-  }
-
-  .roadmap-options-act-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-    padding-block-end: 4px;
-    border-block-end: 1px solid color-mix(in oklab, var(--border-subtle) 70%, transparent);
-  }
-
-  .roadmap-options-act-title {
-    margin: 0;
-    font-size: var(--size-sm);
-    font-weight: 700;
-    color: var(--text-secondary);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-
-  .roadmap-options-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
-    gap: 8px;
-  }
-
-  .roadmap-option-card {
-    container-type: inline-size;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px 10px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-card);
-  }
-
-  .roadmap-option-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 8px;
-  }
-
-  .roadmap-option-title,
   .tp-step-left {
     display: inline-flex;
     flex-wrap: wrap;
@@ -1941,93 +1558,342 @@
     min-inline-size: 0;
   }
 
-  .roadmap-option-tier {
-    font-size: var(--size-xs);
-    color: var(--text-muted);
-    flex: 0 0 auto;
-  }
-
-  .roadmap-option-cat {
-    --pill-tone: var(--text-secondary);
-    font-size: var(--size-xs);
-    font-weight: 600;
-    padding: 1px 5px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    color: var(--pill-tone);
-    background: var(--bg-input);
-
-    &:is(.opt-cat-combo, .opt-cat-spirit, .opt-cat-empower, .opt-cat-curse, .opt-cat-utility) {
-      border-color: color-mix(in oklab, var(--pill-tone) 40%, transparent);
-      background: color-mix(in oklab, var(--pill-tone) 12%, transparent);
-    }
-    &.opt-cat-combo { --pill-tone: var(--status-good); }
-    &.opt-cat-spirit { --pill-tone: var(--status-info); }
-    &.opt-cat-empower { --pill-tone: var(--accent-gold); border-color: var(--border-strong); }
-    &.opt-cat-curse { --pill-tone: #c084fc; }
-    &.opt-cat-utility { --pill-tone: var(--status-warn); }
-  }
-
-  .roadmap-option-why {
-    margin: 0;
-    font-size: var(--size-sm);
-    line-height: 1.4;
-    color: var(--text-secondary);
-  }
-
-  .roadmap-option-foot {
-    margin-block-start: auto;
-    padding-block-start: 6px;
-    border-block-start: 1px solid color-mix(in oklab, var(--border-subtle) 55%, transparent);
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 8px;
-    font-size: var(--size-xs);
-  }
-
-  .roadmap-option-foot-meta {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 8px;
-    min-inline-size: 0;
-  }
-
-  .roadmap-opt-rank-btn {
-    padding: 2px 7px;
-    font-size: var(--size-xs);
-    line-height: 1.3;
-    flex: 0 0 auto;
-  }
-
   .support-statset-bar {
     flex: 0 0 auto;
   }
 
-  .roadmap-option-req { color: var(--text-muted); }
+  .skill-plan {
+    container: skill-plan / inline-size;
+    display: grid;
+    gap: 14px;
 
-  .roadmap-option-cov {
-    font-weight: 600;
-
-    &.opt-cov-verified { color: var(--status-good); }
-    &.opt-cov-partial { color: var(--status-warn); }
+    & > *,
+    & .skill-grid > *,
+    & .skill-extras-grid > * { min-inline-size: 0; }
+    & :is(h2, h3, h4, p, dl, dd) { margin: 0; }
+    & small { font-size: var(--size-xs); color: var(--text-muted); }
+    & .badge { padding-block: 0; }
   }
 
-  @container (inline-size < 270px) {
-    .roadmap-option-head {
-      flex-direction: column;
-      align-items: flex-start;
+  .skill-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 10px 24px;
+
+    & p,
+    & dt { font-size: var(--size-sm); color: var(--text-muted); }
+  }
+
+  .skill-act {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--size-lg);
+    line-height: 1.25;
+  }
+
+  .skill-budget {
+    display: flex;
+    gap: 16px;
+
+    & > div + div { padding-inline-start: 16px; border-inline-start: 1px solid var(--border-subtle); }
+    & dd { font-weight: 600; white-space: nowrap; }
+    & small { font-weight: 400; }
+  }
+
+  .skill-strip {
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+  }
+
+  .skill-strip-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 10px;
+    padding: 8px 12px 0;
+
+    & .btn { margin-inline-start: auto; }
+  }
+
+  .skill-strip-title { font-size: var(--size-md); }
+  .skill-strip-next { font-size: var(--size-sm); color: var(--text-secondary); }
+
+  .skill-pips,
+  .skill-order,
+  .skill-supports { list-style: none; margin: 0; }
+
+  .skill-pips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 0;
+    padding: 10px 12px 14px;
+
+    & li { display: flex; gap: 6px; }
+    & li:not(:last-child) {
+      margin-inline-end: 10px;
+      padding-inline-end: 10px;
+      border-inline-end: 1px solid var(--border-control);
     }
   }
 
-  @media (pointer: coarse) {
-    .roadmap-options-summary { min-block-size: 44px; }
+  .skill-pip {
+    display: grid;
+
+    &.is-done .gem-icon-frame { filter: grayscale(0.7) brightness(0.55); }
+    &.is-next .gem-icon-frame { outline: 2px solid var(--accent-gold); outline-offset: 2px; }
   }
 
-  @supports not (content-visibility: auto) {
-    .roadmap-act { contain: layout style paint; }
+  .skill-icon { position: relative; display: inline-grid; flex-shrink: 0; margin-inline-end: 3px; }
+
+  .skill-rank {
+    position: absolute;
+    inset: auto -5px -5px auto;
+    min-inline-size: 18px;
+    padding-inline: 4px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg-void);
+    color: var(--accent-gold);
+    font-size: var(--size-xs);
+    font-weight: 700;
+    line-height: 16px;
+    text-align: center;
+
+    &.is-done { color: var(--status-good); border-color: color-mix(in oklab, var(--status-good) 50%, transparent); }
+  }
+
+  .skill-order {
+    padding: 4px 12px 8px;
+
+    & li {
+      display: grid;
+      grid-template-columns: 18px auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 10px;
+      padding-block: 5px;
+      break-inside: avoid;
+    }
+    & li:not(.is-support, :first-child) { border-block-start: 1px solid var(--border-subtle); }
+    & li.is-done strong { color: var(--text-muted); }
+  }
+
+  .skill-order-rank { color: var(--accent-gold); font-weight: 700; text-align: end; }
+
+  .skill-currency {
+    display: grid;
+    gap: 4px;
+    padding: 10px 12px;
+    border-block-start: 1px solid var(--border-subtle);
+    font-size: var(--size-sm);
+    color: var(--text-secondary);
+
+    & strong { color: var(--text-primary); }
+  }
+
+  .skill-gem-text {
+    flex: 1;
+    min-inline-size: 0;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+
+    & small { display: block; }
+    & strong { font-weight: 600; }
+  }
+
+  .skill-tick {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    inline-size: 30px;
+    block-size: 30px;
+    margin: -4px;
+    cursor: pointer;
+
+    &:has(:disabled) { cursor: default; }
+
+    & input {
+      appearance: none;
+      display: grid;
+      place-items: center;
+      inline-size: 20px;
+      block-size: 20px;
+      margin: 0;
+      border: 1.5px solid var(--border-control);
+      border-radius: 50%;
+      cursor: inherit;
+
+      &:checked { background: var(--status-good); border-color: var(--status-good); }
+      &:checked::before {
+        content: "✓";
+        color: var(--bg-void);
+        font-size: var(--size-sm);
+        font-weight: 700;
+        line-height: 1;
+      }
+      &:checked:disabled { opacity: 0.6; }
+    }
+
+    @media (hover: hover) {
+      & input:not(:disabled):hover { border-color: var(--status-good); }
+    }
+  }
+
+  .skill-grid,
+  .skill-extras-grid {
+    display: grid;
+    grid-auto-flow: dense;
+    gap: 10px;
+  }
+
+  .skill-report {
+    grid-column: 1 / -1;
+    min-inline-size: 0;
+    color: var(--text-secondary);
+
+    & > .card { margin: 0; }
+  }
+
+  .skill-card,
+  .skill-option {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+  }
+
+  .skill-card {
+    display: flex;
+    flex-direction: column;
+    anchor-scope: --skill-menu;
+
+    &.is-temporary { border-color: color-mix(in oklab, var(--status-warn) 42%, transparent); }
+  }
+
+  .skill-card-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px;
+
+    & h3 { font-size: var(--size-md); line-height: 1.35; }
+    & p { font-size: var(--size-sm); color: var(--text-muted); }
+    & p strong { color: var(--accent-gold); }
+  }
+
+  .skill-card-note { padding: 0 12px 12px; font-size: var(--size-sm); color: var(--text-secondary); }
+
+  .skill-supports {
+    flex: 1;
+    display: grid;
+    align-content: start;
+    gap: 10px 14px;
+    padding: 10px 12px;
+    border-block-start: 1px solid var(--border-subtle);
+
+    & li { display: flex; align-items: center; gap: 10px; min-inline-size: 0; }
+  }
+
+  .skill-remove { font-size: var(--size-sm); margin: -4px; }
+
+  .skill-next {
+    margin-block-start: auto;
+    padding: 7px 12px;
+    border-block-start: 1px solid var(--border-subtle);
+    font-size: var(--size-sm);
+    color: var(--text-muted);
+
+    & strong { color: var(--text-secondary); font-weight: 600; }
+  }
+
+  .skill-menu-trigger { anchor-name: --skill-menu; margin-inline-start: -6px; }
+
+  .skill-menu {
+    min-inline-size: 170px;
+    padding: 5px;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-md);
+
+    & button {
+      display: block;
+      inline-size: 100%;
+      min-block-size: 30px;
+      padding: 4px 9px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-size: var(--size-sm);
+      text-align: start;
+      cursor: pointer;
+
+      &:disabled { color: var(--text-muted); cursor: default; }
+
+      @media (hover: hover) {
+        &:not(:disabled):hover { background: var(--bg-hover); }
+      }
+    }
+  }
+
+  @supports (position-area: block-end) {
+    .skill-menu {
+      inset: auto;
+      margin: 4px 0 0;
+      position-anchor: --skill-menu;
+      position-area: block-end span-inline-start;
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    }
+  }
+
+  .skill-extras {
+    border-block-start: 1px solid var(--border-subtle);
+    padding-block-start: 10px;
+
+    & > summary { padding-block: 4px 10px; font-weight: 700; cursor: pointer; }
+  }
+
+  .skill-option {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 12px;
+    padding: 10px 12px;
+    background: none;
+    border: 1px dashed var(--border-control);
+
+    & h4 { font-size: var(--size-md); line-height: 1.4; }
+    & p { font-size: var(--size-sm); color: var(--text-secondary); }
+  }
+
+  .skill-option-actions { display: grid; gap: 5px; }
+
+  .skill-add-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+
+    & .input { flex: 1 1 180px; }
+  }
+
+  @container skill-plan (inline-size >= 400px) and (inline-size < 640px) {
+    .skill-supports { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @container skill-plan (inline-size >= 640px) {
+    .skill-grid,
+    .skill-extras-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .skill-order { columns: 2; column-gap: 32px; }
+  }
+
+  @media (pointer: coarse) {
+    .skill-tick { inline-size: 44px; block-size: 44px; margin: -11px; }
   }
 
   .tp-cluster-lv,
@@ -2253,8 +2119,6 @@
   .tp-reward-choice { margin-block-start: 4px; max-inline-size: 100%; }
 
   @supports not (accent-color: var(--accent-gold)) {
-    .roadmap-check,
-    .roadmap-step-check,
     .tp-step-check {
       appearance: none;
       display: inline-grid;
@@ -2859,74 +2723,11 @@
     &.gem-icon-sm { inline-size: 26px; block-size: 26px; }
     &.gem-icon-md { inline-size: 32px; block-size: 32px; }
     &.gem-icon-lg { inline-size: 42px; block-size: 42px; border-radius: var(--radius-lg); }
+    &.gem-icon-xl { inline-size: 48px; block-size: 48px; border-radius: var(--radius-lg); }
   }
 
-  .active-skill-main {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    min-inline-size: 0;
-  }
-
-  .active-skill-icon-wrap {
-    position: relative;
-    flex-shrink: 0;
-  }
-
-  .gem-lv-pill {
-    position: absolute;
-    inset-block-end: -4px;
-    inset-inline-end: -5px;
-    padding: 0 4px;
-    font-size: var(--size-xs);
-    font-weight: 700;
-    line-height: 1.4;
-    border-radius: var(--radius-sm);
-    background: var(--bg-void);
-    color: var(--accent-gold);
-    border: 1px solid var(--border-strong);
-  }
-
-  .active-skill-body {
-    flex: 1 1 auto;
-    min-inline-size: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .active-skill-head .inline-join {
-    flex-shrink: 0;
-    white-space: nowrap;
-  }
-
-  .active-skill-chain {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 5px;
-  }
-
-  .active-sup-chip,
-  .roadmap-sup-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 6px 2px 2px;
-    border-radius: var(--radius-pill);
-    background: color-mix(in oklab, var(--bg-void) 72%, var(--bg-elevated));
-    border: 1px solid var(--border-subtle);
-    font-size: var(--size-xs);
-    color: var(--text-secondary);
-    line-height: 1.2;
-  }
-
-  .roadmap-sup-chain {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 5px;
-    margin-block-start: 4px;
+  @container skill-plan (inline-size < 640px) {
+    .skill-pip .gem-icon-frame { inline-size: 28px; block-size: 28px; }
   }
 
   .item-thumb {
@@ -3749,29 +3550,6 @@
     margin-block-start: 8px;
     padding-block-start: 6px;
     border-block-start: 1px solid var(--border-subtle);
-  }
-
-  .live-skill-controls { display: inline-flex; align-items: center; gap: 4px; }
-
-  .live-chip-x {
-    background: none;
-    border: none;
-    color: var(--text-muted);
-    cursor: pointer;
-    padding: 0 2px;
-    font-size: var(--size-xs);
-    line-height: 1;
-
-    &:hover:not(:disabled) { color: var(--tone-bad); }
-  }
-
-  .live-skill-add-form {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-block-start: 8px;
-
-    & .input { flex: 1 1 180px; }
   }
 
   .header-zone-pill {

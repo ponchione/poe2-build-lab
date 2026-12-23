@@ -123,15 +123,9 @@ import { computeSceneBlit } from './tree-scene.js';
 import { isEditableTarget } from './app.js';
 import { formatCharacterOptionLabel, normalizeLayoutMode } from './panels/header.js';
 import { extractGearCardModLines, mountGearPanel } from './panels/gear.js';
-import { formatWeaponSetsLabel, mountSkillsPanel } from './panels/skills.js';
+import { mountSkillsPanel } from './panels/skills.js';
 import { renderSupportReportHtml } from './panels/skills_gear_reports.js';
-import {
-  isRoadmapStepChecked,
-  loadSavedRoadmapChecks,
-  renderSkillRoadmapHtml,
-  resolveSkillRoadmap,
-  saveRoadmapChecks,
-} from './panels/skill_roadmap.js';
+import { formatWeaponSetsLabel, renderSkillRoadmapHtml } from './panels/skill_roadmap.js';
 import { formatMaxHitRatioMeta, mountStatsPanel } from './panels/stats.js';
 import { buildAuditFixes, formatCountLabel } from './panels/stats_audit.js';
 
@@ -633,7 +627,7 @@ test('All UI ES6 modules import cleanly without DOM globals and contain zero ext
   assert.equal(typeof actBarMod.mountActSplitBar, 'function');
   assert.equal(typeof headerMod.mountHeaderPanel, 'function');
   assert.equal(typeof statsMod.mountStatsPanel, 'function');
-  assert.equal(typeof roadmapOptsMod.renderSkillRoadmapOptionsHtml, 'function');
+  assert.equal(typeof roadmapOptsMod.renderSkillExtrasHtml, 'function');
   assert.equal(typeof roadmapMod.renderSkillRoadmapHtml, 'function');
   assert.equal(typeof skillsMod.mountSkillsPanel, 'function');
   assert.equal(typeof gearMod.mountGearPanel, 'function');
@@ -1485,163 +1479,102 @@ test('PoE 2 v1.0 UI fidelity: CI immunity, cleaned variant search, and gear tags
   assert.ok(!mods.some((m) => m.includes('Corrupted') || m.includes('Item Level')));
 });
 
-test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, persistence, and raw fallback', async () => {
-  const mem = new Map();
-  const fakeStorage = {
-    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
-    setItem: (k, v) => mem.set(k, String(v)),
-  };
+const SKILL_CARDS_ROADMAP = {
+  rank_order: [
+    { name: 'Poisonburst Arrow', gem_id: 'g/Poisonburst', note: 'Always max first' },
+    { name: 'Herald of Plague', gem_id: 'g/Herald', note: 'Spare Spirit gems' },
+  ],
+  jeweller_order: ['Poisonburst Arrow 3L'],
+  quality_order: ['Poisonburst Arrow'],
+  active_groups: [
+    {
+      group_index: 1, active_id: 'g/Poisonburst', active_name: 'Poisonburst Arrow', active_level: 5, attr: 'dex', sets: [1],
+      supports: [
+        { gem_index: 2, id: 's/Brutality1', name: 'Brutality I', attr: 'str' },
+        { gem_index: 3, id: 's/Rapid', name: 'Rapid Attacks I', attr: 'dex' },
+        { gem_index: 4, id: 's/Chain', name: 'Chain I', attr: 'dex' },
+      ],
+    },
+    { group_index: 2, active_id: 'g/WindDancer', active_name: 'Wind Dancer', active_level: 4, attr: 'dex', sets: [1] },
+    { group_index: 3, active_id: 'g/VineArrow', active_name: 'Vine Arrow', active_level: 3, attr: 'dex', sets: [2] },
+  ],
+  loadouts: [
+    {
+      milestone: 'act1', label: 'Act 1', min_level: 1, level: 16, max_gem_level: 5, max_support_gems: 2,
+      skills: [
+        { step_id: 'act1:cut:g/WindDancer', gem_id: 'g/WindDancer', name: 'Wind Dancer', attr: 'dex', role: 'spirit_buff', is_spirit: true, spirit_cost: 30, target_level: 4, sets: [1], live_done: true, supports: [], next_change: { label: 'Act 2', text: 'swap to Herald of Plague', ends: true } },
+      ],
+    },
+    {
+      milestone: 'act2', label: 'Act 2', min_level: 17, level: 32, max_gem_level: 9, max_support_gems: 2,
+      skills: [
+        {
+          step_id: 'act2:cut:g/Poisonburst', gem_id: 'g/Poisonburst', name: 'Poisonburst Arrow', attr: 'dex', role: 'clear_primary', is_spirit: false, spirit_cost: 0, target_level: 9, sets: [1], live_done: false,
+          supports: [
+            { step_id: 'act2:sup-swap:g/Poisonburst:s/Rapid:s/Plague', gem_id: 's/Plague', name: 'Bursting Plague', attr: 'dex', live_done: false, replaces: { gem_id: 's/Rapid', name: 'Rapid Attacks I' } },
+            { step_id: 'act2:sup-add:g/Poisonburst:s/Brutality1', gem_id: 's/Brutality1', name: 'Brutality I', attr: 'str', live_done: true, filled_by: { gem_id: 's/Brutality1', name: 'Brutality I' } },
+          ],
+          next_change: { label: 'Act 3', text: 'add Escalating Poison', ends: false },
+        },
+        { step_id: 'act2:swap:g/WindDancer:g/Herald', gem_id: 'g/Herald', name: 'Herald of Plague', attr: 'dex', role: 'herald', is_spirit: true, spirit_cost: 30, target_level: 9, sets: [1], live_done: false, replaces: { gem_id: 'g/WindDancer', name: 'Wind Dancer' }, supports: [] },
+      ],
+    },
+    {
+      milestone: 'act3', label: 'Act 3', min_level: 33, level: 40, max_gem_level: 10, max_support_gems: 3,
+      skills: [
+        { step_id: 'act3:cut:g/WindDancer', gem_id: 'g/WindDancer', name: 'Wind Dancer', attr: 'dex', role: 'spirit_buff', is_spirit: true, spirit_cost: 30, target_level: 10, sets: [1], live_done: false, supports: [] },
+      ],
+    },
+  ],
+  optional_acts: [
+    {
+      milestone: 'act2',
+      options: [
+        { gem_id: 'g/VineArrow', name: 'Vine Arrow', attr: 'dex', category: 'Combo', is_spirit: false, spirit_cost: 0, req_label: 'Dex · On-stat', why: 'Poison combo', unparsed_count: 4 },
+        { gem_id: 'g/Despair', name: 'Despair', attr: 'int', category: 'Curse', is_spirit: false, spirit_cost: 0, req_label: 'Int · Off-stat', why: 'Lowers enemy Chaos Resistance', unparsed_count: 2 },
+      ],
+    },
+  ],
+};
 
-  saveRoadmapChecks('poison-ranger', { 'act2:swap': true }, fakeStorage);
-  const loadedChecks = loadSavedRoadmapChecks('poison-ranger', fakeStorage);
-  assert.equal(loadedChecks['act2:swap'], true);
-  assert.equal(isRoadmapStepChecked({ id: 'act1:pba', live_done: true }, loadedChecks), true);
-  assert.equal(isRoadmapStepChecked({ id: 'act1:pba', live_done: true }, { 'act1:pba': false }), false);
-  assert.equal(isRoadmapStepChecked({ id: 'act2:swap', live_done: false }, loadedChecks), true);
+const skillCardsOverview = (milestone, outputs = {}) => ({
+  ...testFixture.overview,
+  milestone,
+  character: { ...testFixture.overview.character, current_milestone: 'act2' },
+  eval: { raw_outputs: { Str: 36, Dex: 61, Int: 17, Spirit: 30, ...outputs } },
+  skill_roadmap: SKILL_CARDS_ROADMAP,
+});
 
-  const roadmap = {
-    current_milestone: 'act1',
-    current_level: 15,
-    has_live_spec: true,
-    rank_order: [
-      { name: 'Poisonburst Arrow', attr: 'dex', park: false, note: 'Always max first' },
-      { name: 'Vine Arrow', attr: 'dex', park: true, note: 'Park @ L3' },
-    ],
-    jeweller_order: ['Poisonburst Arrow 3L'],
-    quality_order: ['Poisonburst Arrow'],
-    group_options: [{ group_index: 1, label: 'Poisonburst Arrow', active_name: 'Poisonburst Arrow' }],
-    acts: [
-      {
-        milestone: 'act1',
-        label: 'Act 1',
-        sub: 'Lv 1–16 · Gems ≤ L5 · 2-Link',
-        is_current: true,
-        steps: [
-          {
-            id: 'act1:pba',
-            kind: 'Skill',
-            attr: 'dex',
-            main: 'Poisonburst Arrow',
-            meta: 'Skill T1 · WS 1',
-            detail: 'Link: 1. Rapid Attacks I → 2. Fire Attunement',
-            live_done: true,
-          },
-        ],
-      },
-      {
-        milestone: 'act2',
-        label: 'Act 2',
-        sub: 'Lv 17–32 · Gems ≤ L9 · 2-Link',
-        is_current: false,
-        steps: [
-          {
-            id: 'act2:swap',
-            kind: 'Swap',
-            attr: 'dex',
-            main: 'Fire Attunement → Bursting Plague',
-            meta: 'Support T2',
-            detail: 'On Poisonburst Arrow (socket #2)',
-            live_done: false,
-          },
-        ],
-      },
-    ],
-    optional_acts: [
-      {
-        milestone: 'act1',
-        label: 'Act 1',
-        sub: 'Gems T1–T5',
-        max_gem_level: 5,
-        is_current: true,
-        from_earlier: false,
-        options: [
-          {
-            id: 'act1:opt:vine',
-            gem_id: 'Metadata/Items/Gem/SkillGemVineArrow',
-            name: 'Vine Arrow',
-            attr: 'dex',
-            category: 'Combo',
-            tier: 3,
-            is_spirit: false,
-            spirit_cost: 0,
-            req_label: 'Dex · On-stat',
-            why: 'Poison combo',
-            description: 'Plants vines that slow and scale from Poison.',
-            pob_verified: false,
-            unparsed_count: 4,
-            live_equipped: false,
-          },
-        ],
-      },
-      {
-        milestone: 'act2',
-        label: 'Act 2',
-        sub: 'Gems T7–T9',
-        max_gem_level: 9,
-        is_current: false,
-        from_earlier: false,
-        options: [
-          {
-            id: 'act2:opt:despair',
-            gem_id: 'Metadata/Items/Gems/SkillGemDespair',
-            name: 'Despair',
-            attr: 'int',
-            category: 'Curse',
-            tier: 9,
-            is_spirit: false,
-            spirit_cost: 0,
-            req_label: 'Int · Off-stat',
-            why: 'Lowers enemy Chaos Resistance',
-            description: 'Curses enemies to lower Chaos Resistance.',
-            pob_verified: true,
-            unparsed_count: 0,
-            live_equipped: false,
-          },
-        ],
-      },
-    ],
-  };
+test('Skill cards show each act skill with its supports, priority, and the optional and temporary skills', async () => {
+  const html = renderSkillRoadmapHtml(skillCardsOverview('act2'), { instanceId: 7, priorityOpen: true });
+  const text = (markup) => markup.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const cards = html.match(/<article class="skill-card[\s\S]*?<\/article>/g).map(text);
+  assert.equal(cards.length, 4);
+  assert.match(cards[0], /Poisonburst Arrow .*Clear · Level 5 → 9 .*Bursting Plague replaces Rapid Attacks I .*Brutality I .*Chain I not in this plan .*Act 3 add Escalating Poison/);
+  assert.match(cards[1], /Herald of Plague .*Level 9 · Spirit 30 .*Takes the place of Wind Dancer\. No supports planned\./);
+  assert.match(cards[2], /Vine Arrow Optional .*WS 2/);
+  assert.match(cards[3], /Wind Dancer Temporary .*Run it until you cut Herald of Plague\. It returns in Act 3\./);
 
-  const fullHtml = renderSkillRoadmapHtml(roadmap, { instanceId: 7, overrides: {}, hideDone: false });
-  assert.ok(fullHtml.includes('Rank-Up Order:'));
-  assert.ok(fullHtml.includes('1. Poisonburst Arrow'));
-  assert.ok(fullHtml.includes('Vine Arrow (Park @ L3)'));
-  assert.ok(fullHtml.includes('Jeweller’s:'));
-  assert.ok(fullHtml.includes('You are here'));
-  assert.ok(fullHtml.includes('for="rm-step-7-1"'));
-  assert.ok(fullHtml.includes('id="rm-step-7-1"'));
-  assert.ok(fullHtml.includes('aria-describedby="rm-step-7-1-desc"'));
-  assert.ok(fullHtml.includes('Rapid Attacks I'));
-  assert.ok(fullHtml.includes('roadmap-options-drawer'));
-  assert.ok(fullHtml.includes('<article class="roadmap-option-card">'));
-  assert.ok(fullHtml.includes('Partial PoB2 (4 unparsed)'));
-  assert.ok(fullHtml.includes('PoB2 Verified'));
-  assert.ok(fullHtml.includes('Despair'));
-  const summaryMatch = fullHtml.match(/<summary class="roadmap-options-summary">([\s\S]*?)<\/summary>/);
-  assert.ok(summaryMatch && !/<h[1-6]\b/i.test(summaryMatch[1]));
+  const plain = text(html);
+  assert.ok(plain.includes('Act 2 You are here'));
+  assert.ok(plain.includes('Str 5 · Dex 5 · Int 0 met'));
+  assert.ok(plain.includes('Spirit 30 you have 30'));
+  assert.ok(plain.includes('Next: Poisonburst Arrow to level 9'));
+  assert.ok(plain.includes('Jeweller’s Orbs Poisonburst Arrow 3L'));
+  assert.ok(plain.includes('Off-stat · PoB can’t read 2 of its lines'));
+  assert.ok(html.includes('data-live-add-skill="g/Despair"'));
+  assert.ok(!html.includes('data-live-add-skill="g/VineArrow"'), 'a skill you already run is not offered again');
+  assert.ok(html.includes('data-live-rm-sup="1:4"'));
+  assert.match(html, /data-roadmap-check="act2:sup-add:g\/Poisonburst:s\/Brutality1"[^>]*checked/);
 
-  const act1OnlyHtml = renderSkillRoadmapHtml(roadmap, {
-    instanceId: 7,
-    overrides: {},
-    hideDone: false,
-    showAllActs: false,
-    activeMilestone: 'act1',
-  });
-  assert.ok(act1OnlyHtml.includes('Optional skills in Act 1'));
-  assert.ok(act1OnlyHtml.includes('Vine Arrow'));
-  assert.ok(act1OnlyHtml.includes('data-action="rank-optional-supports"'));
-  assert.ok(act1OnlyHtml.includes('aria-label="Rank supports for Vine Arrow"'));
-  assert.ok(!act1OnlyHtml.includes('Lowers enemy Chaos Resistance'));
+  const short = text(renderSkillRoadmapHtml(skillCardsOverview('act2', { Dex: 4 })));
+  assert.ok(short.includes('Int 0 short'));
 
-  const offlineOptHtml = renderSkillRoadmapHtml(roadmap, {
-    instanceId: 7,
-    overrides: {},
-    hideDone: false,
-    showAllActs: false,
-    activeMilestone: 'act1',
-    isOffline: true,
-  });
-  assert.ok(offlineOptHtml.includes('Disabled in Offline Snapshot mode'));
+  const act1 = renderSkillRoadmapHtml(skillCardsOverview('act1'), { isOffline: true });
+  assert.ok(!text(act1).includes('You are here'));
+  assert.ok(text(act1).includes('Act 2 swap to Herald of Plague'));
+  assert.ok(!act1.includes('data-live-skill-add-form') && !act1.includes('popovertarget'));
+  assert.match(act1, /title="Disabled in Offline Snapshot mode"><input[^>]*checked disabled/);
 
   const optReportHtml = renderSupportReportHtml(
     {
@@ -1687,34 +1620,13 @@ test('Skill Gem Roadmap renders priority strip, act steps, live checkmarks, pers
   assert.ok(optReportHtml.includes('data-report-stat-set="2"'));
   assert.ok(optReportHtml.includes('Vine Arrow has 4 unparsed line(s)'));
 
-  const hiddenHtml = renderSkillRoadmapHtml(roadmap, { instanceId: 7, overrides: {}, hideDone: true });
-  assert.ok(!hiddenHtml.includes('act1:pba'));
-  assert.ok(hiddenHtml.includes('Fire Attunement → Bursting Plague'));
-
-  const fallback = resolveSkillRoadmap({
-    milestone: 'act1',
-    character: { current_level: 14 },
-    spec: {
-      skills: [
-        {
-          role: 'clear_primary',
-          full_dps: true,
-          sets: [1],
-          gems: [
-            { id: 'Metadata/Items/Gems/SkillGemPoisonburstArrow', level: 5 },
-            { id: 'Metadata/Items/Gems/SupportGemMartialTempo' },
-          ],
-        },
-      ],
-    },
-  });
-  assert.equal(fallback.acts.length, 1);
-  assert.equal(fallback.acts[0].steps[0].main, 'Poisonburst Arrow');
-
   const host = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
   const panel = mountSkillsPanel(host, { isOffline: true });
-  panel.update({ ...testFixture.overview, skill_roadmap: roadmap });
-  assert.ok(host.innerHTML.includes('Skill Gem Roadmap'));
+  panel.update(skillCardsOverview('act2'));
+  assert.ok(host.innerHTML.includes('Gem priority'));
+});
+
+test('Gear tab ranks upgrades for the worn items and re-ranks only when the build changes', async () => {
 
   let rankCalls = 0;
   const liveHost = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
@@ -1868,70 +1780,6 @@ test('Act Splits filter toolbar, offline switching, tree annotations, and roadma
   assert.deepEqual(offlineClient.getAvailableOfflineMilestones('hero'), ['act1', 'endgame']);
   assert.equal((await offlineClient.getOverview('hero', { milestone: 'act1' })).eval.headline.full_dps, 450);
   assert.equal((await offlineClient.getOverview('hero', { milestone: 'endgame' })).eval.headline.full_dps, 9000);
-
-  const act1RoadmapHtml = renderSkillRoadmapHtml(
-    {
-      current_milestone: 'act1',
-      rank_order: [
-        { name: 'Poisonburst Arrow', gem_id: 'Metadata/Items/Gem/SkillGemPoisonBurstArrow', attr: 'dex', park: false, note: 'Always max first' },
-        { name: 'Attrition', gem_id: 'Metadata/Items/Gem/SkillGemAttrition', attr: 'str', park: false, note: 'Max' },
-      ],
-      jeweller_order: [],
-      quality_order: [],
-      group_options: [{ group_index: 1, label: 'Poisonburst Arrow', active_name: 'Poisonburst Arrow' }],
-      active_groups: [
-        {
-          group_index: 1,
-          label: 'Poisonburst Arrow',
-          active_id: 'Metadata/Items/Gem/SkillGemPoisonBurstArrow',
-          active_name: 'Poisonburst Arrow',
-          active_level: 5,
-          attr: 'dex',
-          sets: [1],
-          full_dps: true,
-          active_stat_set: 1,
-          stat_sets: [{ index: 1, label: 'Arrow' }, { index: 2, label: 'Poison Burst' }],
-          supports: [
-            { gem_index: 2, id: 'Metadata/Items/Gems/SupportGemFireInfusion', name: 'Fire Attunement', level: 1, attr: 'str', tier: 1 },
-            { gem_index: 3, id: 'Metadata/Items/Gems/SupportGemMartialTempo', name: 'Rapid Attacks I', level: 1, attr: 'dex', tier: 1 },
-          ],
-        },
-      ],
-      acts: [
-        { milestone: 'act1', label: 'Act 1', sub: 'Lv 16', is_current: true, steps: [{ id: 'a1', kind: 'Skill', attr: 'dex', main: 'Poisonburst Arrow', meta: '', detail: '', live_done: false }] },
-        { milestone: 'act2', label: 'Act 2', sub: 'Lv 32', is_current: false, steps: [{ id: 'a2', kind: 'Swap', attr: 'dex', main: 'Act2OnlySwap', meta: '', detail: '', live_done: false }] },
-      ],
-    },
-    {
-      showAllActs: false,
-      activeMilestone: 'act1',
-      selectedGroupIndex: 1,
-      selectedStatSet: 2,
-      selectedReplaceGemIndex: 2,
-      specSkills: [
-        {
-          enabled: true,
-          full_dps: true,
-          sets: [1],
-          gems: [
-            { id: 'Metadata/Items/Gem/SkillGemPoisonBurstArrow', level: 5 },
-            { id: 'Metadata/Items/Gems/SupportGemFireInfusion', level: 1 },
-            { id: 'Metadata/Items/Gems/SupportGemMartialTempo', level: 1 },
-          ],
-        },
-      ],
-    }
-  );
-  assert.ok(act1RoadmapHtml.includes('Live Active Gems (1 group)'));
-  assert.ok(act1RoadmapHtml.includes('Fire Attunement'));
-  assert.ok(act1RoadmapHtml.includes('Rapid Attacks I'));
-  assert.ok(!act1RoadmapHtml.includes('Fire Infusion'));
-  assert.ok(!act1RoadmapHtml.includes('Martial Tempo'));
-  assert.ok(act1RoadmapHtml.includes('1. Poisonburst Arrow'));
-  assert.ok(act1RoadmapHtml.includes('data-support-stat-set-select'));
-  assert.ok(act1RoadmapHtml.includes('Poison Burst'));
-  assert.ok(act1RoadmapHtml.includes('Replace: Fire Attunement'));
-  assert.ok(!act1RoadmapHtml.includes('Act2OnlySwap'));
 
   const { renderSupportReportHtml } = await import('./panels/skills_gear_reports.js');
   const supportReportHtml = renderSupportReportHtml(
@@ -2460,9 +2308,6 @@ test('Live-first UX, baseline provenance, Tree Steps ticks, and live edit API', 
     },
   });
   assert.ok(lootToast.message.includes('vs Planned Lv 16'));
-
-  assert.equal(isRoadmapStepChecked({ id: 'act1:cut:g1', live_done: false }, { 'act1:cut:g1': true }, true), false);
-  assert.equal(isRoadmapStepChecked({ id: 'act1:cut:g1', live_done: true }, { 'act1:cut:g1': false }, true), true);
 
   const evalCardHtml = renderItemEvalResultHtml(
     {

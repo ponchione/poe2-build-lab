@@ -10,19 +10,23 @@ use crate::pob::PobSupervisor;
 
 use super::api::LoadedGameResources;
 use super::skill_roadmap_acts::build_roadmap_acts;
+use super::skill_roadmap_loadout::build_loadouts;
 use super::skill_roadmap_meta::{
     GemMeta, LiveSkillIndex, ResolvedGroup, build_live_index, canonical_gem_key, lookup_gem_meta,
     pick_primary_active_gem, resolve_group,
 };
 use super::skill_roadmap_options::build_optional_acts;
 use super::skill_roadmap_stage::{
-    StageCtx, build_active_groups, build_current_group_lookup, build_group_options,
-    resolve_milestone_skills,
+    StageCtx, build_active_groups, build_current_group_lookup, resolve_milestone_skills,
 };
 
+pub use super::skill_roadmap_loadout::{
+    SkillRoadmapGemRef, SkillRoadmapLoadout, SkillRoadmapLoadoutSkill, SkillRoadmapLoadoutSupport,
+    SkillRoadmapNextChange,
+};
 pub use super::skill_roadmap_meta::{
-    SkillRoadmapAct, SkillRoadmapGroupOption, SkillRoadmapOption, SkillRoadmapOptionalAct,
-    SkillRoadmapRankEntry, SkillRoadmapStep, SkillRoadmapView,
+    SkillRoadmapAct, SkillRoadmapOption, SkillRoadmapOptionalAct, SkillRoadmapRankEntry,
+    SkillRoadmapStep, SkillRoadmapView,
 };
 pub use super::skill_roadmap_options::BuildOptionContext;
 pub use super::skill_roadmap_stage::{SkillRoadmapActiveGroup, SkillRoadmapActiveSupport};
@@ -69,7 +73,6 @@ pub fn build_skill_roadmap_sync(
         .as_ref()
         .map(|s| build_live_index(s, &db, &mut meta_cache));
     let current_lookup = build_current_group_lookup(loaded_spec, &db, &mut meta_cache);
-    let group_options = build_group_options(loaded_spec, &db, &mut meta_cache);
     let active_groups = build_active_groups(loaded_spec, &db, &mut meta_cache);
 
     let mut stage_groups: Vec<(String, &MilestoneProfile, Vec<ResolvedGroup>)> =
@@ -132,7 +135,9 @@ pub fn build_skill_roadmap_sync(
     );
     let jeweller_order = build_jeweller_order(&rank_order, final_groups);
     let quality_order = build_quality_order(&rank_order, final_groups);
-    let acts = build_roadmap_acts(&stage_groups, &current_ms, &rank_order, live_index.as_ref());
+    let (acts, swaps) =
+        build_roadmap_acts(&stage_groups, &current_ms, &rank_order, live_index.as_ref());
+    let loadouts = build_loadouts(&stage_groups, &rank_order, &swaps, live_index.as_ref());
     let optional_acts = build_optional_acts(
         &base_spec,
         loaded_spec,
@@ -150,8 +155,8 @@ pub fn build_skill_roadmap_sync(
         rank_order,
         jeweller_order,
         quality_order,
-        group_options,
         active_groups,
+        loadouts,
         acts,
         optional_acts,
     })

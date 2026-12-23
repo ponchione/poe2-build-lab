@@ -4426,6 +4426,187 @@ fn skill_roadmap_steps_follow_staged_supports_and_act_spirit() {
             ("early-maps", "Poisonburst Arrow + Escalating Poison", false),
         ]
     );
+
+    let next_changes: Vec<(&str, &str, String)> = view
+        .loadouts
+        .iter()
+        .flat_map(|act| act.skills.iter().map(|s| (act.milestone.as_str(), s)))
+        .filter_map(|(act, s)| {
+            let next = s.next_change.as_ref()?;
+            Some((
+                act,
+                s.name.as_str(),
+                format!("{} {}", next.label, next.text),
+            ))
+        })
+        .filter(|(act, ..)| ["act1", "act4"].contains(act))
+        .collect();
+    assert_eq!(
+        next_changes,
+        vec![
+            (
+                "act1",
+                "Poisonburst Arrow",
+                "Act 2 Escalating Poison → Bursting Plague, Brutality I → Brutality II".to_string()
+            ),
+            (
+                "act1",
+                "Wind Dancer",
+                "Act 2 swap to Herald of Plague".to_string()
+            ),
+            (
+                "act4",
+                "Poisonburst Arrow",
+                "Act 5 Escalating Poison → Heft".to_string()
+            ),
+        ]
+    );
+    let act1_filled: Vec<(&str, Option<&str>)> = view.loadouts[0].skills[0]
+        .supports
+        .iter()
+        .map(|s| {
+            (
+                s.name.as_str(),
+                s.filled_by.as_ref().map(|g| g.name.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        act1_filled,
+        vec![
+            ("Brutality I", Some("Brutality II")),
+            ("Escalating Poison", Some("Bursting Plague")),
+        ],
+        "an act already passed counts the gems that replaced its own"
+    );
+}
+
+#[test]
+fn skill_card_ticks_change_one_live_gem_at_a_time() {
+    let group = |role: &str, skill: &str, level: u32, supports: &[&str]| {
+        let gems: String = supports
+            .iter()
+            .map(|id| format!(", {{ id = \"Metadata/Items/Gems/{id}\" }}"))
+            .collect();
+        format!(
+            "[[skills]]\nrole = \"{role}\"\nsets = [1]\ngems = [{{ id = \"Metadata/Items/Gem/{skill}\", level = {level} }}{gems}]\n"
+        )
+    };
+    let poisonburst = |level, supports: &[&str]| {
+        group("clear_primary", "SkillGemPoisonBurstArrow", level, supports)
+    };
+    let wind_dancer = group("spirit_buff", "SkillGemWindDancer", 4, &[]);
+    let plan = "[meta]\nmilestone = \"act2\"\n[character]\nclass = \"Ranger\"\nlevel = 32\n"
+        .to_string()
+        + &poisonburst(9, &["SupportGemBurstingPlague", "SupportGemBrutalityTwo"])
+        + &group(
+            "boss",
+            "SkillGemSnipe",
+            9,
+            &["SupportGemBrutalityTwo", "SupportGemConcentratedEffect"],
+        )
+        + &group("spirit_buff", "SkillGemHeraldOfPlague", 9, &[]);
+    let act1 = poisonburst(5, &["SupportGemBrutality", "SupportGemComorbidity"]) + &wind_dancer;
+    let mut live = BuildSpec::from_toml_str(
+        &("[character]\nclass = \"Ranger\"\nlevel = 23\n".to_string()
+            + &poisonburst(5, &["SupportGemBrutality", "SupportGemMartialTempo"])
+            + &wind_dancer),
+    )
+    .expect("parse live spec");
+    let planned = BuildSpec::from_toml_str(&plan).expect("parse plan");
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    fs::write(dir.path().join("spec.toml"), &plan).expect("write plan");
+    fs::write(dir.path().join("spec.act1.toml"), &act1).expect("write act1");
+    let paths = poe2lab::config::WorkspacePaths::discover(None).expect("discover workspace");
+    let res = poe2lab::ui::LoadedGameResources::load(&paths).expect("load game resources");
+    let act2_skills = |live: &BuildSpec| {
+        fs::write(
+            dir.path().join("live.toml"),
+            live.to_toml_string().expect("render live"),
+        )
+        .expect("write live");
+        poe2lab::ui::skill_roadmap::build_skill_roadmap_sync(
+            dir.path(),
+            live,
+            "act2",
+            23,
+            &res,
+            None,
+            None,
+        )
+        .expect("build roadmap")
+        .loadouts
+        .into_iter()
+        .find(|l| l.milestone == "act2")
+        .expect("act2 loadout")
+        .skills
+    };
+
+    let before = act2_skills(&live);
+    let names: Vec<&str> = before.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["Poisonburst Arrow", "Snipe", "Herald of Plague"]
+    );
+    assert!(before.iter().all(|s| !s.live_done));
+    let replaced: Vec<Option<&str>> = before[0]
+        .supports
+        .iter()
+        .map(|s| s.replaces.as_ref().map(|g| g.name.as_str()))
+        .collect();
+    assert_eq!(replaced, vec![Some("Rapid Attacks I"), Some("Brutality I")]);
+
+    let db =
+        poe2lab::db::IndexDb::open_readonly(&paths.root.join("data/poe2.db")).expect("open index");
+    for step_id in [
+        &before[0].supports[0].step_id,
+        &before[1].supports[0].step_id,
+        &before[2].step_id,
+    ] {
+        poe2lab::character::apply_live_skill_action(
+            &mut live,
+            Some(&planned),
+            res.milestones.get("act2").expect("act2 profile"),
+            &db,
+            poe2lab::character::LiveSkillAction::ApplyRoadmapStep {
+                step_id: step_id.clone(),
+                completed: true,
+                milestone: None,
+            },
+        )
+        .expect("tick a gem");
+    }
+
+    let after: Vec<(String, u32, Vec<bool>)> = act2_skills(&live)
+        .into_iter()
+        .map(|s| {
+            let level = live
+                .skills
+                .iter()
+                .find(|g| g.gems[0].id == s.gem_id)
+                .map_or(0, |g| g.gems[0].level);
+            (
+                s.name,
+                level,
+                s.supports.iter().map(|sup| sup.live_done).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        after,
+        vec![
+            ("Poisonburst Arrow".to_string(), 5, vec![true, false]),
+            ("Snipe".to_string(), 9, vec![true, false]),
+            ("Herald of Plague".to_string(), 9, vec![]),
+        ],
+        "a tick adds its own gem, plus the skill it sits in"
+    );
+    assert_eq!(
+        live.skills.len(),
+        3,
+        "Herald of Plague takes Wind Dancer's place"
+    );
 }
 
 #[test]

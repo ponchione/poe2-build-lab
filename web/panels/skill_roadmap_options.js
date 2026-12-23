@@ -1,179 +1,79 @@
 import { escapeHtml } from '../core.js';
 import { renderGemIconHtml } from '../game_assets.js';
 
-function roadmapOptionCatClass(category) {
-  const k = String(category || '').toLowerCase();
-  if (k === 'spirit') return 'opt-cat-spirit';
-  if (k === 'combo') return 'opt-cat-combo';
-  if (k === 'utility') return 'opt-cat-utility';
-  if (k === 'empower') return 'opt-cat-empower';
-  if (k === 'curse' || k === 'mark') return 'opt-cat-curse';
-  return 'opt-cat-default';
-}
-
-function renderRoadmapOptionCardHtml(opt, { isOffline = false, loadingGemId = null } = {}) {
-  const tierMeta = opt.is_spirit
-    ? `Spirit T${opt.tier}${opt.spirit_cost > 0 ? ` · ${opt.spirit_cost} Spirit` : ''}`
-    : `Skill T${opt.tier}`;
-  const covClass = opt.pob_verified ? 'opt-cov-verified' : 'opt-cov-partial';
-  const covLabel = opt.pob_verified
-    ? 'PoB2 Verified'
-    : `Partial PoB2 (${opt.unparsed_count || 1} unparsed)`;
-  const iconHtml = renderGemIconHtml(
-    { id: opt.gem_id || '', name: opt.name || '' },
-    { isSupport: false, attr: opt.attr || 'neutral', size: 'sm' }
-  );
-  const isBusy = Boolean(loadingGemId && loadingGemId === opt.gem_id);
-  const btnDisabled = isOffline
-    ? 'disabled title="Disabled in Offline Snapshot mode"'
-    : loadingGemId
-      ? 'disabled'
-      : '';
+function renderOptionalSkillHtml(option, loadout, { isOffline, busy, reportFor }) {
+  const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : busy ? 'disabled' : '';
+  const kind = option.is_spirit ? `Spirit ${option.spirit_cost}` : option.category;
+  const limits = [
+    String(option.req_label || '').includes('Off-stat') ? 'Off-stat' : '',
+    option.unparsed_count ? `PoB can’t read ${option.unparsed_count} of its lines` : '',
+  ].filter(Boolean);
   return `
-    <article class="roadmap-option-card">
-      <header class="roadmap-option-head">
-        <span class="roadmap-option-title">
-          ${iconHtml}
-          <span class="roadmap-option-name">${escapeHtml(opt.name)}</span>
-          <span class="roadmap-option-cat ${roadmapOptionCatClass(opt.category)}">${escapeHtml(opt.category)}</span>
-          ${opt.live_equipped ? `<span class="badge badge-good">Equipped</span>` : ''}
-        </span>
-        <span class="roadmap-option-tier mono">${escapeHtml(tierMeta)}</span>
-      </header>
-      <p class="roadmap-option-why">
-        <strong>${escapeHtml(opt.why)}</strong>${opt.description ? ` — ${escapeHtml(opt.description)}` : ''}
-      </p>
-      <footer class="roadmap-option-foot">
-        <span class="roadmap-option-foot-meta">
-          <span class="roadmap-option-req mono">${escapeHtml(opt.req_label || '')}</span>
-          <span class="roadmap-option-cov ${covClass}">${escapeHtml(covLabel)}</span>
-        </span>
-        <button type="button" class="btn btn-xs roadmap-opt-rank-btn" data-action="rank-optional-supports" data-opt-gem-id="${escapeHtml(opt.gem_id || '')}" data-opt-gem-name="${escapeHtml(opt.name || '')}" data-opt-unparsed="${Number(opt.unparsed_count || 0)}" aria-label="Rank supports for ${escapeHtml(opt.name || 'optional skill')}" ${btnDisabled}>
-          ${isBusy ? 'Ranking...' : 'Rank Supports'}
-        </button>
-      </footer>
-    </article>
-  `;
-}
-
-export function renderSkillRoadmapOptionsHtml(
-  optionalActs,
-  {
-    activeMilestone = 'endgame',
-    msLabel = '',
-    showAllActs = false,
-    optionsOpen = false,
-    isOffline = false,
-    loadingGemId = null,
-  } = {}
-) {
-  const all = Array.isArray(optionalActs)
-    ? optionalActs.filter((a) => Array.isArray(a?.options) && a.options.length > 0)
-    : [];
-  if (!all.length) return '';
-
-  const scoped = showAllActs
-    ? all.filter((a) => !a.from_earlier)
-    : all.filter((a) => a.milestone === activeMilestone);
-  const visible = scoped.length ? scoped : showAllActs ? all : [];
-  if (!visible.length) return '';
-
-  const totalOptions = visible.reduce((sum, a) => sum + a.options.length, 0);
-  const flatPreview = visible
-    .flatMap((a) => a.options.map((o) => o.name))
-    .slice(0, 4);
-  const previewText = flatPreview.length
-    ? `${flatPreview.join(', ')}${totalOptions > flatPreview.length ? '…' : ''}`
-    : '';
-  const scopeTitle = showAllActs
-    ? 'Optional skills by act'
-    : `Optional skills in ${msLabel || visible[0].label}`;
-  const scopeSub = !showAllActs && visible[0].sub ? ` · ${visible[0].sub}` : '';
-
-  const cardOpts = { isOffline, loadingGemId };
-  const bodyHtml = showAllActs
-    ? visible
-        .map(
-          (act) => `
-            <section class="roadmap-options-act">
-              <div class="roadmap-options-act-head">
-                <h3 class="roadmap-options-act-title">${escapeHtml(act.label)}</h3>
-                <span class="roadmap-act-sub mono">${escapeHtml(act.sub || '')}</span>
-              </div>
-              <div class="roadmap-options-grid">
-                ${act.options.map((opt) => renderRoadmapOptionCardHtml(opt, cardOpts)).join('')}
-              </div>
-            </section>
-          `
-        )
-        .join('')
-    : `
-        <div class="roadmap-options-grid">
-          ${visible[0].options.map((opt) => renderRoadmapOptionCardHtml(opt, cardOpts)).join('')}
-        </div>
-      `;
-
-  return `
-    <details class="roadmap-options-drawer" data-roadmap-options-drawer${optionsOpen ? ' open' : ''}>
-      <summary class="roadmap-options-summary">
-        <span class="roadmap-options-summary-main">
-          <span class="roadmap-options-label">${escapeHtml(scopeTitle)}${escapeHtml(scopeSub)}</span>
-          <span class="roadmap-options-count mono">${totalOptions} ${totalOptions === 1 ? 'option' : 'options'}</span>
-        </span>
-        ${previewText ? `<span class="roadmap-options-preview muted">${escapeHtml(previewText)}</span>` : ''}
-      </summary>
-      <div class="roadmap-options-body">
-        <p class="roadmap-options-hint muted">In case you want extra utility, combos, or Spirit alternatives while leveling — your core baseline above stays untouched unless added to spec.toml.</p>
-        ${bodyHtml}
+    <article class="skill-option">
+      ${renderGemIconHtml({ id: option.gem_id, name: option.name }, { attr: option.attr, size: 'lg' })}
+      <div class="skill-gem-text">
+        <h4>${escapeHtml(option.name)} <span class="badge badge-neutral">${escapeHtml(kind)}</span></h4>
+        <p title="${escapeHtml(option.description || '')}">${escapeHtml(option.why)}</p>
+        ${limits.length ? `<small>${escapeHtml(limits.join(' · '))}</small>` : ''}
       </div>
-    </details>
-  `;
+      <div class="skill-option-actions">
+        <button type="button" class="btn btn-xs" data-live-add-skill="${escapeHtml(option.gem_id)}" data-level="${loadout.max_gem_level}" aria-label="Add ${escapeHtml(option.name)}" ${disabledAttr}>Add</button>
+        <button type="button" class="btn btn-xs" data-action="rank-supports" data-gem-id="${escapeHtml(option.gem_id)}" data-gem-name="${escapeHtml(option.name)}" data-optional="1" data-unparsed="${Number(option.unparsed_count || 0)}" aria-label="Rank supports for ${escapeHtml(option.name)}" ${disabledAttr}>Rank supports</button>
+      </div>
+    </article>
+    ${reportFor(option)}`;
 }
 
-export function wireSupportRankControls(container, {
-  getSelectedGroupIndex,
-  getSelectedStatSet,
-  setSelectedStatSet,
-  getSelectedReplaceGemIndex,
-  getSupportTarget,
-  onKeepOptionsOpen,
-  runSupportRankRequest,
-}) {
-  container.querySelector('[data-action="rank-supports"]')?.addEventListener('click', () => {
-    const groupIndex = getSelectedGroupIndex();
-    const replaceGemIndex = getSelectedReplaceGemIndex();
-    const statSet = getSelectedStatSet();
-    const req = { group_index: groupIndex, top: 15 };
-    if (replaceGemIndex) req.replace_gem_index = replaceGemIndex;
-    if (statSet) req.stat_set = statSet;
-    runSupportRankRequest(req, { optional: false, group_index: groupIndex, replace_gem_index: replaceGemIndex });
-  });
+export function renderSkillExtrasHtml({ loadout, temporary, optional }, ctx) {
+  const total = temporary.length + optional.length;
+  if (!total) return '';
+  return `
+    <details class="skill-extras" data-skill-extras${ctx.extrasOpen ? ' open' : ''}>
+      <summary>Optional and temporary <span class="muted">${total}</span></summary>
+      <div class="skill-extras-grid">
+        ${ctx.temporaryHtml}
+        ${optional.map((option) => renderOptionalSkillHtml(option, loadout, ctx)).join('')}
+      </div>
+    </details>`;
+}
 
-  container.querySelectorAll('[data-action="rank-optional-supports"]').forEach((btn) => {
+function supportRankRequest(target) {
+  const req = { top: 15 };
+  if (target.group_index) req.group_index = target.group_index;
+  else req.gem_id = target.gem_id;
+  if (target.replace_gem_index) req.replace_gem_index = target.replace_gem_index;
+  if (target.stat_set) req.stat_set = target.stat_set;
+  return req;
+}
+
+export function wireSupportRankControls(container, { getSupportTarget, runSupportRankRequest }) {
+  const rank = (target) => runSupportRankRequest(supportRankRequest(target), target);
+
+  container.querySelectorAll('[data-action="rank-supports"]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const gemId = btn.dataset.optGemId || '';
-      if (!gemId) return;
-      onKeepOptionsOpen?.();
-      runSupportRankRequest(
-        { gem_id: gemId, top: 15 },
-        { optional: true, gem_id: gemId, name: btn.dataset.optGemName || '', unparsed_count: Number(btn.dataset.optUnparsed || 0) }
-      );
+      const d = btn.dataset;
+      rank({
+        gem_id: d.gemId,
+        name: d.gemName,
+        optional: Boolean(d.optional),
+        unparsed_count: Number(d.unparsed || 0),
+        group_index: Number(d.groupIndex || 0) || null,
+        replace_gem_index: Number(d.replaceGemIndex || 0) || null,
+        stat_set: null,
+      });
     });
   });
 
   container.querySelectorAll('[data-report-stat-set]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const nextSet = Number(btn.dataset.reportStatSet || 0);
       const target = getSupportTarget();
-      if (!nextSet || !target) return;
-      if (target.optional) {
-        runSupportRankRequest({ gem_id: target.gem_id, stat_set: nextSet, top: 15 }, target);
-        return;
-      }
-      setSelectedStatSet(nextSet);
-      const req = { group_index: target.group_index || getSelectedGroupIndex(), stat_set: nextSet, top: 15 };
-      if (target.replace_gem_index) req.replace_gem_index = target.replace_gem_index;
-      runSupportRankRequest(req, target);
+      if (target) rank({ ...target, stat_set: Number(btn.dataset.reportStatSet) || null });
     });
+  });
+
+  const slotSelect = container.querySelector('[data-support-slot-select]');
+  slotSelect?.addEventListener('change', () => {
+    const target = getSupportTarget();
+    if (target) rank({ ...target, replace_gem_index: Number(slotSelect.value) || null });
   });
 }

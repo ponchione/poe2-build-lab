@@ -104,15 +104,12 @@ fn collect_overview_keys(
         gem_keys.insert(norm(&entry.name));
         gem_keys.insert(norm(&entry.gem_id));
     }
-    for act in &ov.skill_roadmap.acts {
-        for step in &act.steps {
-            if let Some(gid) = step.gem_id.as_deref() {
-                gem_keys.insert(norm(gid));
-            }
-            gem_keys.insert(norm(&step.main));
-            for sup in &step.supports {
-                gem_keys.insert(norm(sup));
-            }
+    for skill in ov.skill_roadmap.loadouts.iter().flat_map(|l| &l.skills) {
+        gem_keys.insert(norm(&skill.gem_id));
+        gem_keys.insert(norm(&skill.name));
+        for sup in &skill.supports {
+            gem_keys.insert(norm(&sup.gem_id));
+            gem_keys.insert(norm(&sup.name));
         }
     }
     for opt_act in &ov.skill_roadmap.optional_acts {

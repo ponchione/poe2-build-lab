@@ -133,38 +133,6 @@ export function renderItemTesterDrawerHtml({
   `;
 }
 
-export function renderSupportRankToolbarHtml({
-  groupOptions = [],
-  selectedGroupIndex = 1,
-  statSets = [],
-  effectiveStatSet = 1,
-  groupSupports = [],
-  selectedReplaceGemIndex = null,
-  disabledAttr = '',
-  loadingAction = null,
-} = {}) {
-  if (!groupOptions.length) return '';
-  return `
-    <select class="select select-sm" data-support-group-select aria-label="Socket group for support ranking">
-      ${groupOptions.map((opt) => `<option value="${opt.group_index}" ${opt.group_index === selectedGroupIndex ? 'selected' : ''}>#${opt.group_index} ${escapeHtml(opt.label)}</option>`).join('')}
-    </select>
-    ${statSets.length > 1 ? `
-      <select class="select select-sm" data-support-stat-set-select aria-label="Skill stat set for support ranking">
-        ${statSets.map((ss) => `<option value="${ss.index}" ${ss.index === effectiveStatSet ? 'selected' : ''}>${escapeHtml(ss.label)}</option>`).join('')}
-      </select>
-    ` : ''}
-    ${groupSupports.length ? `
-      <select class="select select-sm" data-support-slot-select aria-label="Support ranking slot mode">
-        <option value="" ${!selectedReplaceGemIndex ? 'selected' : ''}>+ Add support</option>
-        ${groupSupports.map((s) => `<option value="${s.gem_index}" ${Number(selectedReplaceGemIndex) === Number(s.gem_index) ? 'selected' : ''}>Replace: ${escapeHtml(s.name)}</option>`).join('')}
-      </select>
-    ` : ''}
-    <button type="button" class="btn btn-sm btn-primary" data-action="rank-supports" ${disabledAttr} ${loadingAction === 'supports' ? 'disabled' : ''}>
-      ${loadingAction === 'supports' ? 'Ranking...' : 'Rank Supports'}
-    </button>
-  `;
-}
-
 export function renderSupportReportHtml(
   supportReport,
   currentOverview,
@@ -177,8 +145,9 @@ export function renderSupportReportHtml(
   const tierBadge = meta.allowLineage ? 'All Tiers' : `Supports ≤ T${meta.maxSupportTier}`;
   const headingId = `support-rankings-head-${instanceId}`;
   const isOptional = Boolean(supportTarget?.optional);
+  const isPreview = Boolean(supportTarget && !supportTarget.group_index);
   const activeGroups = currentOverview?.skill_roadmap?.active_groups || [];
-  const grp = isOptional
+  const grp = isPreview
     ? null
     : activeGroups.find((g) => g.group_index === supportReport.group_index);
   const replacedSup =
@@ -195,16 +164,24 @@ export function renderSupportReportHtml(
   const otherSets = availableSets.filter((s) => Number(s.index) !== activeSetIdx);
   const modeLabel = isOptional
     ? 'Optional skill preview (not added to spec.toml)'
-    : replacedSup
-      ? `Replacing ${replacedSup.name}`
-      : supportReport.replace_gem_index
-        ? `Replacing #${supportReport.replace_gem_index}`
-        : 'Add Support';
+    : isPreview
+      ? 'Preview: not on your live sheet yet'
+      : replacedSup
+        ? `Replacing ${replacedSup.name}`
+        : supportReport.replace_gem_index
+          ? `Replacing #${supportReport.replace_gem_index}`
+          : 'Add Support';
   const titleParts = [
     supportTarget?.name || supportReport.group_label || grp?.active_name || 'Active',
   ];
   if (statSetLabel && availableSets.length > 1) titleParts.push(statSetLabel);
-  const scopePrefix = isOptional ? 'Optional' : `Group #${supportReport.group_index}`;
+  const scopePrefix = isOptional ? 'Optional' : isPreview ? 'Planned' : `Group #${supportReport.group_index}`;
+  const slotSelectHtml = supportTarget && grp?.supports?.length
+    ? `<select class="select select-sm" data-support-slot-select aria-label="Socket to rank supports for" ${isOffline || loadingAction ? 'disabled' : ''}>
+        <option value="">Add a support</option>
+        ${grp.supports.map((s) => `<option value="${s.gem_index}" ${Number(supportReport.replace_gem_index) === Number(s.gem_index) ? 'selected' : ''}>Replace ${escapeHtml(s.name)}</option>`).join('')}
+      </select>`
+    : '';
   const dpsColLabel = supportReport.metric === 'full_dps' ? 'Full DPS Δ' : 'Comb DPS Δ';
   const statSetSwitcherHtml =
     availableSets.length > 1
@@ -230,6 +207,7 @@ export function renderSupportReportHtml(
           </div>
         </div>
         <span class="inline-join">
+          ${slotSelectHtml}
           ${statSetSwitcherHtml}
           <span class="badge badge-info">${escapeHtml(MILESTONE_LABELS[ms] || ms)} · ${tierBadge}</span>
           <span class="muted mono">${supportReport.evaluated_count}/${supportReport.compatible_count}</span>

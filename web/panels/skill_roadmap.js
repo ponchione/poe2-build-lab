@@ -1,380 +1,298 @@
-import { escapeHtml, readJsonObject, writeJsonObject } from '../core.js';
+import { escapeHtml, formatSkillRole } from '../core.js';
 import { renderGemIconHtml } from '../game_assets.js';
-import { MILESTONE_LABELS, getMilestoneMeta } from '../milestones.js';
-import { renderActiveActSkillsHtml } from './live_skills_controls.js';
-import { renderSkillRoadmapOptionsHtml } from './skill_roadmap_options.js';
-import { renderSupportRankToolbarHtml } from './skills_gear_reports.js';
+import { renderLiveSkillAddFormHtml, renderSkillMenuHtml } from './live_skills_controls.js';
+import { renderSkillExtrasHtml } from './skill_roadmap_options.js';
 
-const ROADMAP_STORAGE_PREFIX = 'poe2lab.roadmapChecks.';
+const SUPPORT_ATTRIBUTE_COST = 5;
 
-function roadmapShortName(gem) {
-  if (!gem) return 'Unknown Gem';
-  if (gem.name_spec) return gem.name_spec;
-  if (gem.name) return gem.name;
-  const raw = String(gem.id || gem.skill_id || 'Unknown Gem');
-  const tail = raw.split('/').pop() || raw;
-  return tail
-    .replace(/^(SkillGem|SupportGem)/, '')
-    .replace(/([a-z])([A-Z])/g, '$1 $2')
-    .trim() || 'Unknown Gem';
+export function formatWeaponSetsLabel(sets) {
+  const list = Array.isArray(sets) && sets.length ? sets : [1];
+  const unique = Array.from(new Set(list.map(Number).filter(Number.isFinite))).sort((a, b) => a - b);
+  return `WS ${(unique.length ? unique : [1]).join('+')}`;
 }
 
-function roadmapIsSupport(gem, idx, mainIdx) {
-  if (typeof gem.is_support === 'boolean') return gem.is_support;
-  const raw = String(gem.id || gem.skill_id || '');
-  if (/SupportGem|Support$/i.test(raw)) return true;
-  if (/SkillGem/i.test(raw) || (gem.skill_id && !gem.id)) return false;
-  return idx !== mainIdx;
+function describeUnplannedSkill(gemId, planned, loadouts, at) {
+  const runsIt = (loadout) => loadout.skills.some((s) => s.gem_id === gemId);
+  const heir = planned.find((card) => card.replaces?.gem_id === gemId);
+  const later = loadouts.slice(at + 1).find(runsIt);
+  const reason = heir ? `Run it until you cut ${heir.name}.` : `Not in the ${loadouts[at].label} plan.`;
+  if (!later) return reason;
+  return `${reason} It ${loadouts.slice(0, at).some(runsIt) ? 'returns' : 'starts'} in ${later.label}.`;
 }
 
-function roadmapKindClass(kind) {
-  const k = String(kind || '').toLowerCase();
-  if (k === 'swap') return 'kind-swap';
-  if (k === 'spirit') return 'kind-spirit';
-  if (k.includes('link')) return 'kind-link';
-  if (k === 'rank') return 'kind-rank';
-  return 'kind-skill';
-}
+export function buildSkillCards(roadmap, milestone) {
+  const loadouts = roadmap?.loadouts || [];
+  const at = loadouts.findIndex((l) => l.milestone === milestone);
+  if (at < 0) return null;
+  const loadout = loadouts[at];
+  const liveGroups = roadmap.active_groups || [];
+  const notes = new Map((roadmap.rank_order || []).map((r) => [r.gem_id, r.note]));
+  const everyPlanned = loadouts.flatMap((l) => l.skills);
+  const options = (roadmap.optional_acts || []).flatMap((act) => act.options);
+  const used = new Set();
 
-export function loadSavedRoadmapChecks(slug, storage = globalThis.window?.localStorage) {
-  return slug ? readJsonObject(`${ROADMAP_STORAGE_PREFIX}${slug}`, storage) : {};
-}
-
-export function saveRoadmapChecks(slug, overrides, storage = globalThis.window?.localStorage) {
-  if (slug) writeJsonObject(`${ROADMAP_STORAGE_PREFIX}${slug}`, overrides, storage);
-}
-
-export function isRoadmapStepChecked(step, overrides = {}, hasLiveSpec = false) {
-  if (!step) return false;
-  if (hasLiveSpec) return Boolean(step.live_done);
-  if (overrides && Object.hasOwn(overrides, step.id)) {
-    return Boolean(overrides[step.id]);
-  }
-  return Boolean(step.live_done);
-}
-
-export function resolveSkillRoadmap(overview) {
-  if (overview?.skill_roadmap && Array.isArray(overview.skill_roadmap.acts)) {
-    return overview.skill_roadmap;
-  }
-  const milestone = overview?.milestone || overview?.character?.current_milestone || 'endgame';
-  const level = overview?.character?.current_level || overview?.spec?.character?.level || 1;
-  const skills = Array.isArray(overview?.spec?.skills) ? overview.spec.skills : [];
-  const rankOrder = [];
-  const groupOptions = [];
-  const steps = [];
-
-  skills.forEach((grp, idx) => {
-    const gNum = idx + 1;
-    const gems = Array.isArray(grp.gems) ? grp.gems : [];
-    const mainIdx = Math.max(0, Number(grp.main_active_skill || 1) - 1);
-    const active = gems[mainIdx] || gems[0] || {};
-    const activeName = roadmapShortName(active);
-    const label = grp.label || activeName || `Group ${gNum}`;
-    groupOptions.push({ group_index: gNum, label, active_name: activeName });
-    if (grp.enabled === false) return;
-
-    const supports = gems
-      .filter((g, gi) => g.enabled !== false && gi !== mainIdx && roadmapIsSupport(g, gi, mainIdx))
-      .map((g) => roadmapShortName(g));
-    const roleLower = String(grp.role || '').toLowerCase();
-    const isSpirit = /aura|herald|persistent|spirit/.test(roleLower);
-    const park = /movement|travel|utility/.test(roleLower);
-    const sets = Array.isArray(grp.sets) && grp.sets.length ? grp.sets : [1];
-    const wsTag = sets.length < 3 ? `WS ${sets.join('+')}` : '';
-
-    rankOrder.push({
-      name: activeName,
-      gem_id: String(active.id || active.skill_id || activeName),
-      attr: 'neutral',
-      is_spirit: isSpirit,
-      park,
-      note: park ? `Park @ L${active.level || 1}` : grp.full_dps ? 'Always max first' : 'Rank up',
-      target_level: active.level || 1,
-      group_index: gNum,
-    });
-
-    steps.push({
-      id: `${milestone}:cut:${active.id || active.skill_id || gNum}`,
-      kind: isSpirit ? 'Spirit' : 'Skill',
-      attr: 'neutral',
-      main: activeName,
-      meta: wsTag,
-      detail: supports.length
-        ? `Link: ${supports.map((s, si) => `${si + 1}. ${s}`).join(' → ')}`
-        : `Target L${active.level || 1}`,
-      live_done: false,
-      group_index: gNum,
-    });
+  const planned = loadout.skills.map((skill, i) => {
+    const live = liveGroups.find((g) => g.active_id === skill.gem_id && !used.has(g.group_index)) || null;
+    if (live) used.add(live.group_index);
+    const claimed = new Set(skill.supports.flatMap((s) => [s.filled_by?.gem_id, s.replaces?.gem_id]));
+    return {
+      ...skill,
+      rank: i + 1,
+      note: notes.get(skill.gem_id) || '',
+      live,
+      extras: (live?.supports || []).filter((s) => !claimed.has(s.id)),
+    };
   });
-
-  const label = MILESTONE_LABELS[milestone] || milestone;
+  const unplanned = liveGroups.filter((g) => !used.has(g.group_index)).map((live) => {
+    const elsewhere = everyPlanned.find((s) => s.gem_id === live.active_id);
+    const known = elsewhere || options.find((o) => o.gem_id === live.active_id);
+    return {
+      gem_id: live.active_id,
+      name: live.active_name,
+      attr: live.attr,
+      is_spirit: Boolean(known?.is_spirit),
+      spirit_cost: known?.spirit_cost || 0,
+      sets: live.sets,
+      supports: [],
+      extras: live.supports || [],
+      live,
+      temporary: Boolean(elsewhere),
+      detail: elsewhere ? describeUnplannedSkill(live.active_id, planned, loadouts, at) : known?.why || '',
+    };
+  });
+  const liveIds = new Set(liveGroups.map((g) => g.active_id));
+  const optional = ((roadmap.optional_acts || []).find((a) => a.milestone === milestone)?.options || [])
+    .filter((o) => !liveIds.has(o.gem_id));
   return {
-    current_milestone: milestone,
-    current_level: level,
-    has_live_spec: Boolean(overview?.tree_progression?.has_live_spec),
-    rank_order: rankOrder,
-    jeweller_order: [],
-    quality_order: rankOrder.filter((r) => !r.park).slice(0, 3).map((r) => r.name),
-    group_options: groupOptions,
-    acts: steps.length
-      ? [
-          {
-            milestone,
-            label,
-            sub: `Lv ${level}`,
-            level,
-            max_gem_level: 20,
-            max_support_gems: 5,
-            is_current: true,
-            steps,
-          },
-        ]
-      : [],
+    loadout,
+    planned,
+    added: unplanned.filter((c) => !c.temporary),
+    temporary: unplanned.filter((c) => c.temporary),
+    optional,
   };
 }
 
-function normalizeActiveGroups(activeGroups, specSkills) {
-  if (Array.isArray(activeGroups) && activeGroups.length > 0) return activeGroups;
-  return (Array.isArray(specSkills) ? specSkills : [])
-    .filter((g) => g && g.enabled !== false && Array.isArray(g.gems) && g.gems.length > 0)
-    .map((grp, idx) => {
-      const gems = grp.gems.filter((g) => g && g.enabled !== false);
-      const mainIdx = Math.max(0, Number(grp.main_active_skill || 1) - 1);
-      const active = gems[mainIdx] || gems[0];
-      if (!active) return null;
-      const supports = grp.gems
-        .map((g, gi) =>
-          g && g.enabled !== false && g !== active && roadmapIsSupport(g, gi, mainIdx)
-            ? { gem_index: gi + 1, id: g.id || g.skill_id || '', name: roadmapShortName(g), level: g.level || 1, attr: 'neutral' }
-            : null
-        )
-        .filter(Boolean);
-      return {
-        group_index: idx + 1,
-        label: grp.label || roadmapShortName(active),
-        active_id: active.id || active.skill_id || '',
-        active_name: roadmapShortName(active),
-        active_level: active.level || 1,
-        attr: 'neutral',
-        sets: Array.isArray(grp.sets) && grp.sets.length ? grp.sets : [1],
-        full_dps: Boolean(grp.full_dps),
-        active_stat_set: 1,
-        stat_sets: [],
-        supports,
-      };
-    })
-    .filter(Boolean);
+function listPriorityItems(planned) {
+  return planned.flatMap((card) => {
+    const level = card.live?.active_level;
+    const title = card.levels_with_you ? card.name : card.live ? `${card.name} to level ${card.target_level}` : `Cut ${card.name}`;
+    return [
+      {
+        card,
+        id: card.gem_id,
+        name: card.name,
+        attr: card.attr,
+        title,
+        detail: card.live && !card.levels_with_you ? `Now level ${level}. ${card.note}` : card.note,
+        done: card.live_done || card.levels_with_you,
+      },
+      ...card.supports.map((support) => ({
+        card,
+        support,
+        id: support.gem_id,
+        name: support.name,
+        attr: support.attr,
+        title: support.name,
+        detail: support.replaces ? `Replaces ${support.replaces.name} on ${card.name}` : `On ${card.name}`,
+        done: support.live_done,
+      })),
+    ];
+  });
 }
 
-function renderStepIconHtml(step) {
-  const k = String(step?.kind || '').toLowerCase();
-  const isSupStep =
-    k.includes('link') ||
-    k === 'support' ||
-    (k === 'swap' && String(step?.id || '').includes(':sup-swap:'));
-  const targetName =
-    k === 'swap' && String(step?.main || '').includes('→')
-      ? String(step.main).split('→').pop().trim()
-      : k.includes('link') && String(step?.main || '').includes('+')
-        ? String(step.main).split('+').pop().trim()
-        : step?.main;
-  const gemObj = { id: step?.gem_id || '', name: targetName };
-  return renderGemIconHtml(gemObj, { isSupport: isSupStep, attr: step?.attr, size: 'sm' });
+function renderTickHtml(card, support, { isOffline, busy }) {
+  if (!support && card.levels_with_you) return '';
+  const gem = support || card;
+  const swappedOut = gem.live_done && (support ? support.filled_by?.gem_id !== support.gem_id : !card.live);
+  const label = support
+    ? `${support.name} socketed on ${card.name}`
+    : `${card.name} at level ${card.target_level}`;
+  const title = isOffline ? 'Disabled in Offline Snapshot mode' : swappedOut ? 'A later gem already took this place' : label;
+  const focusKey = `tick:${card.gem_id}:${support?.gem_id || ''}`;
+  return `<label class="skill-tick" title="${escapeHtml(title)}"><input type="checkbox" data-roadmap-check="${escapeHtml(gem.step_id)}" data-focus-key="${escapeHtml(focusKey)}" aria-label="${escapeHtml(label)}" ${gem.live_done ? 'checked' : ''} ${isOffline || busy || swappedOut ? 'disabled' : ''} /></label>`;
 }
 
-function renderStepDetailHtml(step, detailId) {
-  if (!step?.detail) return '';
-  const sups = Array.isArray(step.supports) ? step.supports : [];
-  if (sups.length && String(step.detail).startsWith('Link:')) {
-    const chips = sups
-      .map(
-        (name, idx) =>
-          `${idx > 0 ? '<span class="roadmap-arrow" aria-hidden="true">→</span>' : ''}<span class="roadmap-sup-pill">${renderGemIconHtml({ name }, { isSupport: true, size: 'xs' })}<span>${idx + 1}. ${escapeHtml(name)}</span></span>`
-      )
-      .join('');
-    return `<div id="${detailId}" class="roadmap-step-detail roadmap-sup-chain"><span class="muted">Link:</span>${chips}</div>`;
+function renderRankedIconHtml(card, size) {
+  const done = (card.live_done || card.levels_with_you) && card.supports.every((s) => s.live_done);
+  const badge = card.rank ? `<span class="skill-rank mono${done ? ' is-done' : ''}">${card.rank}</span>` : '';
+  return `<span class="skill-icon">${renderGemIconHtml({ id: card.gem_id, name: card.name }, { attr: card.attr, size })}${badge}</span>`;
+}
+
+function renderPriorityHtml({ planned }, roadmap, ctx) {
+  const items = listPriorityItems(planned);
+  if (!items.length) return '';
+  const next = items.find((item) => !item.done);
+  const iconOf = (item, size) =>
+    item.support
+      ? renderGemIconHtml({ id: item.id, name: item.name }, { isSupport: true, attr: item.attr, size })
+      : renderRankedIconHtml(item.card, size);
+  const icons = () => `
+    <ol class="skill-pips">
+      ${planned
+        .map((card) => `<li>${items
+          .filter((item) => item.card === card)
+          .map((item) => {
+            const text = `${item.title}. ${item.detail}${item.done && !card.levels_with_you ? '. Done' : ''}`;
+            const state = item === next ? ' is-next' : item.done && (item.support || !card.levels_with_you) ? ' is-done' : '';
+            return `<span class="skill-pip${state}" role="img" aria-label="${escapeHtml(text)}" title="${escapeHtml(text)}">${iconOf(item, 'md')}</span>`;
+          })
+          .join('')}</li>`)
+        .join('')}
+    </ol>`;
+  const list = () => `
+    <ol class="skill-order">
+      ${items
+        .map((item) => `
+          <li class="${item.support ? 'is-support' : ''}${item.done ? ' is-done' : ''}">
+            <span class="skill-order-rank mono">${item.support ? '' : item.card.rank}</span>
+            ${renderGemIconHtml({ id: item.id, name: item.name }, { isSupport: Boolean(item.support), attr: item.attr, size: 'sm' })}
+            <span class="skill-gem-text"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.detail)}</small></span>
+            ${renderTickHtml(item.card, item.support, ctx)}
+          </li>`)
+        .join('')}
+    </ol>
+    ${renderCurrencyOrderHtml(roadmap)}`;
+  return `
+    <section class="skill-strip" aria-label="Gem priority">
+      <div class="skill-strip-head">
+        <h3 class="skill-strip-title">Gem priority</h3>
+        <span class="skill-strip-next">${next ? `Next: ${escapeHtml(next.title)}` : 'Every gem in this act is done'}</span>
+        <button type="button" class="btn btn-xs" data-action="toggle-priority-list" data-focus-key="priority" aria-pressed="${ctx.priorityOpen}">List</button>
+      </div>
+      ${ctx.priorityOpen ? list() : icons()}
+    </section>`;
+}
+
+function renderCurrencyOrderHtml(roadmap) {
+  const rows = [
+    ['Jeweller’s Orbs', roadmap.jeweller_order || []],
+    ['Quality', roadmap.quality_order || []],
+  ].filter(([, order]) => order.length);
+  if (!rows.length) return '';
+  return `<div class="skill-currency">${rows
+    .map(([label, order]) => `<p><strong>${label}</strong> ${order.map(escapeHtml).join(' → ')}</p>`)
+    .join('')}</div>`;
+}
+
+function renderHeaderHtml({ loadout, planned, added }, overview) {
+  const need = { Str: 0, Dex: 0, Int: 0, Spirit: 0 };
+  const attrKey = { str: 'Str', dex: 'Dex', int: 'Int' };
+  for (const card of [...planned, ...added]) {
+    need.Spirit += card.is_spirit ? card.spirit_cost : 0;
+    for (const support of card.supports.length ? card.supports : card.extras) {
+      if (attrKey[support.attr]) need[attrKey[support.attr]] += SUPPORT_ATTRIBUTE_COST;
+    }
   }
-  return `<div id="${detailId}" class="roadmap-step-detail">${escapeHtml(step.detail)}</div>`;
+  const have = overview?.eval?.raw_outputs || {};
+  const short = (key) => need[key] > Number(have[key] || 0);
+  const amount = (key, label = `${key} `) =>
+    `<span class="${short(key) ? 'tone-bad' : ''}">${label}${need[key]}</span>`;
+  const attrs = ['Str', 'Dex', 'Int'];
+  const here = overview?.character?.current_milestone === loadout.milestone;
+  return `
+    <header class="skill-head">
+      <div>
+        <h2 class="skill-act">${escapeHtml(loadout.label)}${here ? ' <span class="badge badge-good">You are here</span>' : ''}</h2>
+        <p>Level ${loadout.min_level}–${loadout.level} · gems to level ${loadout.max_gem_level} · ${loadout.max_support_gems} supports each</p>
+      </div>
+      <dl class="skill-budget">
+        <div><dt>Supports need</dt><dd>${attrs.map((key) => amount(key)).join(' · ')} <small>${attrs.some(short) ? 'short' : 'met'}</small></dd></div>
+        <div><dt>Spirit</dt><dd>${amount('Spirit', '')} <small>you have ${Number(have.Spirit || 0)}</small></dd></div>
+      </dl>
+    </header>`;
+}
+
+function renderSkillMetaHtml(card) {
+  const level = card.live?.active_level;
+  const parts = [];
+  if (!card.is_spirit && card.role) parts.push(escapeHtml(formatSkillRole(card.role)));
+  if (card.levels_with_you) parts.push('Levels with you');
+  else if (level && card.target_level > level) parts.push(`Level ${level} → <strong>${card.target_level}</strong>`);
+  else parts.push(`Level ${level || card.target_level}`);
+  if (card.is_spirit && card.spirit_cost) parts.push(`Spirit ${card.spirit_cost}`);
+  const sets = card.sets || [1];
+  if (sets.length < 3 && sets.join() !== '1') parts.push(formatWeaponSetsLabel(sets));
+  return parts.join(' · ');
+}
+
+function renderSupportRowHtml(card, support, ctx) {
+  const note = support.replaces
+    ? `replaces ${support.replaces.name}`
+    : support.filled_by && support.filled_by.gem_id !== support.gem_id
+      ? `now ${support.filled_by.name}`
+      : '';
+  return `
+    <li>
+      ${renderGemIconHtml({ id: support.gem_id, name: support.name }, { isSupport: true, attr: support.attr, size: 'md' })}
+      <span class="skill-gem-text">${escapeHtml(support.name)}${note ? `<small>${escapeHtml(note)}</small>` : ''}</span>
+      ${renderTickHtml(card, support, ctx)}
+    </li>`;
+}
+
+function renderExtraSupportHtml(card, support, { isOffline, busy }) {
+  const remove = isOffline
+    ? ''
+    : `<button type="button" class="btn-icon skill-remove" data-live-rm-sup="${card.live.group_index}:${support.gem_index}" aria-label="Remove ${escapeHtml(support.name)} from ${escapeHtml(card.name)}" ${busy ? 'disabled' : ''}>✕</button>`;
+  return `
+    <li>
+      ${renderGemIconHtml({ id: support.id, name: support.name }, { isSupport: true, attr: support.attr, size: 'md' })}
+      <span class="skill-gem-text">${escapeHtml(support.name)}${card.rank ? '<small>not in this plan</small>' : ''}</span>
+      ${remove}
+    </li>`;
+}
+
+function renderSkillCardHtml(card, ctx) {
+  const next = card.next_change;
+  const chip = card.temporary || next?.ends
+    ? '<span class="badge badge-warn">Temporary</span>'
+    : card.rank
+      ? ''
+      : '<span class="badge badge-violet">Optional</span>';
+  const rows = [
+    ...card.supports.map((support) => renderSupportRowHtml(card, support, ctx)),
+    ...card.extras.map((support) => renderExtraSupportHtml(card, support, ctx)),
+  ];
+  const detail = card.detail || (card.replaces ? `Takes the place of ${card.replaces.name}.` : '');
+  const empty = card.rank ? 'No supports planned.' : 'No supports socketed.';
+  return `
+    <article class="skill-card${card.temporary ? ' is-temporary' : ''}">
+      <header class="skill-card-head">
+        ${renderRankedIconHtml(card, 'xl')}
+        <div class="skill-gem-text">
+          <h3>${escapeHtml(card.name)} ${chip}</h3>
+          <p>${renderSkillMetaHtml(card)}</p>
+        </div>
+        ${card.rank ? renderTickHtml(card, null, ctx) : ''}
+        ${renderSkillMenuHtml(card, ctx)}
+      </header>
+      ${detail || !rows.length ? `<p class="skill-card-note">${escapeHtml([detail, rows.length || card.temporary ? '' : empty].filter(Boolean).join(' '))}</p>` : ''}
+      ${rows.length ? `<ul class="skill-supports">${rows.join('')}</ul>` : ''}
+      ${next ? `<p class="skill-next"><strong>${escapeHtml(next.label)}</strong> ${escapeHtml(next.text)}</p>` : ''}
+    </article>
+    ${ctx.reportFor(card)}`;
 }
 
 export function renderSkillRoadmapHtml(
-  roadmap,
-  {
-    instanceId = 1, overrides = {}, hideDone = false, showAllActs = true,
-    activeMilestone = null, specSkills = null, selectedGroupIndex = 1,
-    selectedStatSet = null, selectedReplaceGemIndex = null, isOffline = false,
-    loadingAction = null, supportsHas = true,
-    optionsOpen = false, loadingOptionalGemId = null,
-  } = {}
+  overview,
+  { instanceId = 1, isOffline = false, loadingAction = null, priorityOpen = false, extrasOpen = true, reportFor = () => '' } = {}
 ) {
-  const hasLiveSpec = Boolean(roadmap?.has_live_spec);
-  const rawRankOrder = Array.isArray(roadmap?.rank_order) ? roadmap.rank_order : [];
-  const jewellerOrder = Array.isArray(roadmap?.jeweller_order) ? roadmap.jeweller_order : [];
-  const qualityOrder = Array.isArray(roadmap?.quality_order) ? roadmap.quality_order : [];
-  const groupOptions = Array.isArray(roadmap?.group_options) ? roadmap.group_options : [];
-  const activeGroups = normalizeActiveGroups(roadmap?.active_groups, specSkills);
-  const selectedActiveGroup =
-    activeGroups.find((g) => g.group_index === selectedGroupIndex) || activeGroups[0] || null;
-  const statSets = Array.isArray(selectedActiveGroup?.stat_sets) ? selectedActiveGroup.stat_sets : [];
-  const groupSupports = Array.isArray(selectedActiveGroup?.supports) ? selectedActiveGroup.supports : [];
-  const effectiveStatSet = selectedStatSet || selectedActiveGroup?.active_stat_set || 1;
-  const allActs = Array.isArray(roadmap?.acts) ? roadmap.acts : [];
-  const activeMs = activeMilestone || roadmap?.current_milestone || 'endgame';
-  const msLabel = MILESTONE_LABELS[activeMs] || activeMs;
-  const meta = getMilestoneMeta(activeMs);
-  const acts = showAllActs ? allActs : allActs.filter((a) => a.milestone === activeMs);
-
-  let rankOrder = rawRankOrder;
-  if (!showAllActs && activeGroups.length > 0) {
-    const activeKeys = new Set();
-    for (const g of activeGroups) {
-      if (g.active_name) activeKeys.add(String(g.active_name).toLowerCase());
-      if (g.active_id) activeKeys.add(String(g.active_id).toLowerCase());
-    }
-    const scoped = rawRankOrder.filter(
-      (r) =>
-        activeKeys.has(String(r.name || '').toLowerCase()) ||
-        activeKeys.has(String(r.gem_id || '').toLowerCase())
-    );
-    if (scoped.length > 0) rankOrder = scoped;
-  }
-
-  const hideCheckId = `roadmap-hide-${instanceId}`;
-  const allActsCheckId = `roadmap-all-acts-${instanceId}`;
-  const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
-  const isLiveEditable = !isOffline;
-  const activeSkillsHtml =
-    !showAllActs || isLiveEditable
-      ? renderActiveActSkillsHtml(activeGroups, { isLiveEditable, loadingAction })
-      : '';
-
-  const nonParked = rankOrder.filter((r) => !r.park);
-  const parked = rankOrder.filter((r) => r.park);
-  const rankItemsHtml = [
-    ...nonParked.map(
-      (r, i) =>
-        `<span class="roadmap-order-item">${i > 0 ? '<span class="roadmap-arrow" aria-hidden="true">→</span>' : ''}${renderGemIconHtml({ id: r.gem_id, name: r.name }, { isSupport: false, attr: r.attr, size: 'xs' })}<strong>${i + 1}. ${escapeHtml(r.name)}</strong></span>`
-    ),
-    ...parked.map(
-      (r, i) =>
-        `<span class="roadmap-order-item muted">${nonParked.length > 0 || i > 0 ? '<span class="roadmap-arrow" aria-hidden="true">·</span>' : ''}${renderGemIconHtml({ id: r.gem_id, name: r.name }, { isSupport: false, attr: r.attr, size: 'xs' })}<span>${escapeHtml(r.name)} (${escapeHtml(r.note)})</span></span>`
-    ),
-  ].join('');
-
-  const secondRowParts = [];
-  if (jewellerOrder.length) {
-    secondRowParts.push(
-      `<span><strong>Jeweller’s:</strong> ${jewellerOrder.map(escapeHtml).join(' → ')}</span>`
-    );
-  }
-  if (qualityOrder.length) {
-    secondRowParts.push(
-      `<span><strong>Quality:</strong> ${qualityOrder.map(escapeHtml).join(' → ')}</span>`
-    );
-  }
-
-  const summaryHtml =
-    rankOrder.length || secondRowParts.length
-      ? `
-        <div class="roadmap-summary">
-          ${rankOrder.length ? `<div class="roadmap-order-line"><span class="roadmap-order-label">Rank-Up Order:</span>${rankItemsHtml}</div>` : ''}
-          ${secondRowParts.length ? `<div class="roadmap-order-sub">${secondRowParts.join('')}</div>` : ''}
-        </div>
-      `
-      : '';
-
-  let stepSeq = 0;
-  let totalSteps = 0;
-  let visibleStepsCount = 0;
-  const actsHtml = acts
-    .map((act) => {
-      const steps = Array.isArray(act.steps) ? act.steps : [];
-      totalSteps += steps.length;
-      const rowsHtml = steps
-        .map((step) => {
-          const checked = isRoadmapStepChecked(step, overrides, hasLiveSpec);
-          if (hideDone && checked) return '';
-          visibleStepsCount += 1;
-          const inputId = `rm-step-${instanceId}-${++stepSeq}`;
-          const detailId = step.detail ? `${inputId}-desc` : '';
-          const fallbackClass = !supportsHas && checked ? ' is-checked' : '';
-          return `
-            <div class="roadmap-step${fallbackClass}" data-roadmap-step-row>
-              <input type="checkbox" id="${inputId}" class="roadmap-step-check" data-roadmap-check="${escapeHtml(step.id)}" ${detailId ? `aria-describedby="${detailId}"` : ''} ${checked ? 'checked' : ''} />
-              <div class="roadmap-step-content">
-                <label class="roadmap-step-label" for="${inputId}">
-                  <span class="roadmap-step-left">
-                    <span class="roadmap-kind ${roadmapKindClass(step.kind)}">${escapeHtml(step.kind)}</span>
-                    ${renderStepIconHtml(step)}
-                    <span class="roadmap-step-main">${escapeHtml(step.main)}</span>
-                  </span>
-                  ${step.meta ? `<span class="roadmap-step-meta mono">${escapeHtml(step.meta)}</span>` : ''}
-                </label>
-                ${renderStepDetailHtml(step, detailId)}
-              </div>
-            </div>
-          `;
-        })
-        .filter(Boolean)
-        .join('');
-
-      if (!rowsHtml) return '';
-      return `
-        <section class="roadmap-act${act.is_current ? ' is-current' : ''}">
-          <div class="roadmap-act-head">
-            <div class="inline-join">
-              <h3 class="roadmap-act-title">${escapeHtml(act.label)}</h3>
-              ${act.is_current ? `<span class="badge badge-good">You are here</span>` : ''}
-            </div>
-            <span class="roadmap-act-sub mono">${escapeHtml(act.sub || '')}</span>
-          </div>
-          <div class="roadmap-steps">${rowsHtml}</div>
-        </section>
-      `;
-    })
-    .filter(Boolean)
-    .join('');
-
-  const bodyHtml =
-    allActs.length === 0
-      ? `<div class="panel-muted">No skill groups configured in spec.</div>`
-      : totalSteps === 0
-        ? `<div class="panel-muted">No new gem swaps in ${escapeHtml(msLabel)} — hold active setup &amp; rank gems up to L${meta.maxGemLevel}. Toggle "All acts" to view the full timeline.</div>`
-        : visibleStepsCount === 0
-          ? `<div class="panel-muted">All ${totalSteps} roadmap steps checked off. Uncheck "Hide checked" to review them.</div>`
-          : `<div class="roadmap-acts">${actsHtml}</div>`;
-
-  const optionsHtml = renderSkillRoadmapOptionsHtml(roadmap?.optional_acts, {
-    activeMilestone: activeMs, msLabel, showAllActs, optionsOpen,
-    isOffline, loadingGemId: loadingOptionalGemId,
-  });
-
+  const roadmap = overview?.skill_roadmap;
+  const cards = buildSkillCards(roadmap, overview?.milestone);
+  const ctx = { instanceId, isOffline, busy: Boolean(loadingAction), priorityOpen, reportFor };
+  if (!cards) return '<div class="card panel-muted">No skill plan for this act.</div>';
+  const mainCards = [...cards.planned, ...cards.added];
   return `
-    <div class="card roadmap-card">
-      <div class="card-header-row">
-        <h2 class="card-title">Skill Gem Roadmap</h2>
-        <div class="inline-join">
-          ${allActs.length > 1 ? `
-            <label class="roadmap-hide-toggle" for="${allActsCheckId}">
-              <input type="checkbox" id="${allActsCheckId}" class="roadmap-check" data-roadmap-show-all ${showAllActs ? 'checked' : ''} />
-              <span>All acts</span>
-            </label>
-          ` : ''}
-          <label class="roadmap-hide-toggle" for="${hideCheckId}">
-            <input type="checkbox" id="${hideCheckId}" class="roadmap-check" data-roadmap-hide-done ${hideDone ? 'checked' : ''} />
-            <span>Hide checked</span>
-          </label>
-          ${renderSupportRankToolbarHtml({
-            groupOptions, selectedGroupIndex, statSets, effectiveStatSet,
-            groupSupports, selectedReplaceGemIndex, disabledAttr, loadingAction,
-          })}
-        </div>
-      </div>
-      ${activeSkillsHtml}
-      ${summaryHtml}
-      ${bodyHtml}
-      ${optionsHtml}
-    </div>
-  `;
+    <div class="skill-plan">
+      ${renderHeaderHtml(cards, overview)}
+      ${renderPriorityHtml(cards, roadmap, ctx)}
+      ${mainCards.length
+        ? `<div class="skill-grid">${mainCards.map((card) => renderSkillCardHtml(card, ctx)).join('')}</div>`
+        : '<div class="panel-muted">No skills in this plan yet.</div>'}
+      ${renderSkillExtrasHtml(cards, {
+        ...ctx,
+        extrasOpen,
+        temporaryHtml: cards.temporary.map((card) => renderSkillCardHtml(card, ctx)).join(''),
+      })}
+      ${renderLiveSkillAddFormHtml(roadmap.active_groups || [], ctx)}
+    </div>`;
 }

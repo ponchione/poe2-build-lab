@@ -5,12 +5,13 @@ use crate::guardrails::MilestoneProfile;
 
 use super::skill_roadmap_meta::{
     LiveSkillIndex, ResolvedGroup, ResolvedSupport, SkillRoadmapAct, SkillRoadmapRankEntry,
-    SkillRoadmapStep, live_has_support,
+    SkillRoadmapStep, live_support,
 };
 
+/// Which act replaces a skill or a support, and with what.
 #[derive(Default)]
-struct SwapGraph {
-    active_replaced_by: HashMap<String, (usize, String)>,
+pub(crate) struct SwapGraph {
+    pub(crate) active_replaced_by: HashMap<String, (usize, String)>,
     support_replaced_by: HashMap<(String, String), Vec<(usize, ResolvedSupport)>>,
 }
 
@@ -29,7 +30,7 @@ enum LiveCheck {
     },
 }
 
-fn is_active_satisfied(
+pub(crate) fn is_active_satisfied(
     live: &LiveSkillIndex,
     swaps: &SwapGraph,
     active_key: &str,
@@ -42,22 +43,65 @@ fn is_active_satisfied(
             .is_some_and(|(at, next)| *at > stage && is_active_satisfied(live, swaps, next, *at))
 }
 
-fn is_support_satisfied(
-    live: &LiveSkillIndex,
+/// The live gem that fills `sup`'s socket, counting the gems later acts swap into it.
+pub(crate) fn satisfying_support<'a>(
+    live: &'a LiveSkillIndex,
     swaps: &SwapGraph,
     active_key: &str,
     sup: &ResolvedSupport,
     stage: usize,
-) -> bool {
-    live_has_support(live, active_key, sup)
-        || swaps
+) -> Option<&'a ResolvedSupport> {
+    live_support(live, active_key, sup).or_else(|| {
+        swaps
             .support_replaced_by
-            .get(&(active_key.to_string(), sup.key.clone()))
-            .is_some_and(|nexts| {
-                nexts.iter().any(|(at, next)| {
-                    *at > stage && is_support_satisfied(live, swaps, active_key, next, *at)
-                })
-            })
+            .get(&(active_key.to_string(), sup.key.clone()))?
+            .iter()
+            .filter(|(at, _)| *at > stage)
+            .find_map(|(at, next)| satisfying_support(live, swaps, active_key, next, *at))
+    })
+}
+
+/// Supports in `cur` that `prev` lacks, each with the slot and gem it takes over: its own family
+/// first, then the same slot, then any gem left over.
+pub(crate) fn diff_supports<'a>(
+    prev: &[&'a ResolvedSupport],
+    cur: &[&'a ResolvedSupport],
+) -> Vec<(&'a ResolvedSupport, Option<(usize, &'a ResolvedSupport)>)> {
+    let mut removed: Vec<(usize, &ResolvedSupport)> = prev
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !cur.iter().any(|c| c.key == p.key))
+        .map(|(slot, p)| (slot, *p))
+        .collect();
+    let added: Vec<(usize, &ResolvedSupport)> = cur
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !prev.iter().any(|p| p.key == c.key))
+        .map(|(slot, c)| (slot, *c))
+        .collect();
+    let mut takes_over: Vec<Option<(usize, &ResolvedSupport)>> = added
+        .iter()
+        .map(|(_, sup)| {
+            let family = sup.gem_family.as_deref()?;
+            let hit = removed.iter().position(|(_, old)| {
+                old.gem_family
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(family))
+            })?;
+            Some(removed.remove(hit))
+        })
+        .collect();
+    for ((slot, _), old) in added.iter().zip(takes_over.iter_mut()) {
+        if old.is_none() && !removed.is_empty() {
+            let hit = removed.iter().position(|(s, _)| s == slot).unwrap_or(0);
+            *old = Some(removed.remove(hit));
+        }
+    }
+    added
+        .into_iter()
+        .map(|(_, sup)| sup)
+        .zip(takes_over)
+        .collect()
 }
 
 fn eval_live_check(
@@ -74,7 +118,7 @@ fn eval_live_check(
             if live.active_levels.contains_key(active_key) {
                 supports
                     .iter()
-                    .all(|s| is_support_satisfied(live, swaps, active_key, s, stage))
+                    .all(|s| satisfying_support(live, swaps, active_key, s, stage).is_some())
             } else {
                 is_active_satisfied(live, swaps, active_key, stage)
             }
@@ -84,7 +128,7 @@ fn eval_live_check(
             support,
         } => {
             if live.active_levels.contains_key(active_key) {
-                is_support_satisfied(live, swaps, active_key, support, stage)
+                satisfying_support(live, swaps, active_key, support, stage).is_some()
             } else {
                 is_active_satisfied(live, swaps, active_key, stage)
             }
@@ -171,7 +215,7 @@ pub(crate) fn build_roadmap_acts(
     current_ms: &str,
     rank_order: &[SkillRoadmapRankEntry],
     live_index: Option<&LiveSkillIndex>,
-) -> Vec<SkillRoadmapAct> {
+) -> (Vec<SkillRoadmapAct>, SwapGraph) {
     let mut acts = Vec::new();
     let mut checks_by_act: Vec<(usize, Vec<LiveCheck>)> = Vec::new();
     let mut swaps = SwapGraph::default();
@@ -315,7 +359,7 @@ pub(crate) fn build_roadmap_acts(
         }
     }
 
-    acts
+    (acts, swaps)
 }
 
 fn emit_group_diff_steps(
@@ -327,66 +371,24 @@ fn emit_group_diff_steps(
     steps: &mut Vec<SkillRoadmapStep>,
     checks: &mut Vec<LiveCheck>,
 ) {
-    let prev_keys: BTreeSet<&str> = prev.supports.iter().map(|s| s.key.as_str()).collect();
-    let cur_keys: BTreeSet<&str> = cur.supports.iter().map(|s| s.key.as_str()).collect();
-    let removed: Vec<(usize, &ResolvedSupport)> = prev
-        .supports
+    let prev_sups: Vec<&ResolvedSupport> = prev.supports.iter().collect();
+    let cur_sups: Vec<&ResolvedSupport> = cur.supports.iter().collect();
+    let kept_count = prev_sups
         .iter()
-        .enumerate()
-        .filter(|(_, s)| !cur_keys.contains(s.key.as_str()))
-        .collect();
-    let new_sups: Vec<(usize, &ResolvedSupport)> = cur
-        .supports
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !prev_keys.contains(s.key.as_str()))
-        .collect();
-
-    let mut used_removed = BTreeSet::new();
-    let mut matched_swap: Vec<Option<(usize, &ResolvedSupport)>> = vec![None; new_sups.len()];
-
-    for (ni, (_, sup)) in new_sups.iter().enumerate() {
-        let Some(sfam) = sup.gem_family.as_deref() else {
-            continue;
-        };
-        if let Some((ri, old_sup)) = removed.iter().find(|(ri, rs)| {
-            !used_removed.contains(ri)
-                && rs
-                    .gem_family
-                    .as_deref()
-                    .is_some_and(|rf| rf.eq_ignore_ascii_case(sfam))
-        }) {
-            used_removed.insert(*ri);
-            matched_swap[ni] = Some((*ri, *old_sup));
-        }
-    }
-
-    for (ni, (slot_idx, _)) in new_sups.iter().enumerate() {
-        if matched_swap[ni].is_some() {
-            continue;
-        }
-        let found = removed
-            .iter()
-            .find(|(ri, _)| !used_removed.contains(ri) && ri == slot_idx)
-            .or_else(|| removed.iter().find(|(ri, _)| !used_removed.contains(ri)));
-        if let Some((ri, old_sup)) = found {
-            used_removed.insert(*ri);
-            matched_swap[ni] = Some((*ri, *old_sup));
-        }
-    }
-
-    let kept_count = prev.supports.len().saturating_sub(removed.len());
-    let swap_count = matched_swap.iter().filter(|m| m.is_some()).count();
+        .filter(|p| cur_sups.iter().any(|c| c.key == p.key))
+        .count();
+    let changes = diff_supports(&prev_sups, &cur_sups);
+    let swap_count = changes.iter().filter(|(_, old)| old.is_some()).count();
     let mut next_link = kept_count + swap_count;
 
-    for (ni, (_, sup)) in new_sups.iter().enumerate() {
-        if let Some((ri, old_sup)) = matched_swap[ni] {
+    for (sup, old) in changes {
+        if let Some((ri, old_sup)) = old {
             let slot_num = ri + 1;
             swaps
                 .support_replaced_by
                 .entry((cur.active_key.clone(), old_sup.key.clone()))
                 .or_default()
-                .push((stage, (*sup).clone()));
+                .push((stage, sup.clone()));
             let meta = if sup.tier > 0 {
                 format!("Support T{}", sup.tier)
             } else {
@@ -409,7 +411,7 @@ fn emit_group_diff_steps(
             });
             checks.push(LiveCheck::Support {
                 active_key: cur.active_key.clone(),
-                support: (*sup).clone(),
+                support: sup.clone(),
             });
             continue;
         }

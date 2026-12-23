@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use serde::Serialize;
 
@@ -6,6 +6,7 @@ use crate::buildspec::{BuildSpec, GemSpec, SkillGroup};
 use crate::db::{IndexDb, SkillStatSetInfo};
 
 use super::skill_roadmap_index::load_or_cache_gem_meta_index;
+use super::skill_roadmap_loadout::SkillRoadmapLoadout;
 use super::skill_roadmap_stage::SkillRoadmapActiveGroup;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -53,13 +54,6 @@ pub struct SkillRoadmapAct {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct SkillRoadmapGroupOption {
-    pub group_index: usize,
-    pub label: String,
-    pub active_name: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct SkillRoadmapOption {
     pub id: String,
     pub gem_id: String,
@@ -96,9 +90,9 @@ pub struct SkillRoadmapView {
     pub rank_order: Vec<SkillRoadmapRankEntry>,
     pub jeweller_order: Vec<String>,
     pub quality_order: Vec<String>,
-    pub group_options: Vec<SkillRoadmapGroupOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_groups: Vec<SkillRoadmapActiveGroup>,
+    pub loadouts: Vec<SkillRoadmapLoadout>,
     pub acts: Vec<SkillRoadmapAct>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optional_acts: Vec<SkillRoadmapOptionalAct>,
@@ -167,8 +161,7 @@ impl ResolvedGroup {
 
 pub(crate) struct LiveSkillIndex {
     pub(crate) active_levels: HashMap<String, u32>,
-    pub(crate) active_supports: HashMap<String, BTreeSet<String>>,
-    pub(crate) active_family_max_tier: HashMap<String, HashMap<String, u32>>,
+    pub(crate) active_supports: HashMap<String, Vec<ResolvedSupport>>,
 }
 
 pub(crate) fn gem_identity_key(gem: &GemSpec) -> String {
@@ -347,8 +340,7 @@ pub(crate) fn build_live_index(
     cache: &mut HashMap<String, GemMeta>,
 ) -> LiveSkillIndex {
     let mut active_levels = HashMap::new();
-    let mut active_supports: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut active_family_max_tier: HashMap<String, HashMap<String, u32>> = HashMap::new();
+    let mut active_supports: HashMap<String, Vec<ResolvedSupport>> = HashMap::new();
     let empty_lookup = HashMap::new();
 
     for grp in &live_spec.skills {
@@ -360,46 +352,34 @@ pub(crate) fn build_live_index(
                 .entry(rg.active_key.clone())
                 .and_modify(|lv: &mut u32| *lv = (*lv).max(rg.active_level))
                 .or_insert(rg.active_level);
-            let sup_set = active_supports.entry(rg.active_key.clone()).or_default();
-            let fam_map = active_family_max_tier.entry(rg.active_key).or_default();
-            for s in rg.supports {
-                sup_set.insert(s.key);
-                if let Some(fam) = s.gem_family {
-                    fam_map
-                        .entry(fam.to_ascii_lowercase())
-                        .and_modify(|t| *t = (*t).max(s.tier))
-                        .or_insert(s.tier);
-                }
-            }
+            active_supports
+                .entry(rg.active_key)
+                .or_default()
+                .extend(rg.supports);
         }
     }
 
     LiveSkillIndex {
         active_levels,
         active_supports,
-        active_family_max_tier,
     }
 }
 
-pub(crate) fn live_has_support(
-    live: &LiveSkillIndex,
+/// The live support on `active_key` that fills `sup`'s socket: the same gem, or one of its family
+/// at the same or a higher tier.
+pub(crate) fn live_support<'a>(
+    live: &'a LiveSkillIndex,
     active_key: &str,
     sup: &ResolvedSupport,
-) -> bool {
-    if live
-        .active_supports
-        .get(active_key)
-        .is_some_and(|set| set.contains(&sup.key))
-    {
-        return true;
-    }
-    if sup.tier == 0 {
-        return false;
-    }
-    sup.gem_family.as_ref().is_some_and(|fam| {
-        live.active_family_max_tier
-            .get(active_key)
-            .and_then(|fams| fams.get(&fam.to_ascii_lowercase()))
-            .is_some_and(|&live_tier| live_tier >= sup.tier)
+) -> Option<&'a ResolvedSupport> {
+    let socketed = live.active_supports.get(active_key)?;
+    socketed.iter().find(|s| s.key == sup.key).or_else(|| {
+        let family = sup.gem_family.as_deref().filter(|_| sup.tier > 0)?;
+        socketed.iter().find(|s| {
+            s.tier >= sup.tier
+                && s.gem_family
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(family))
+        })
     })
 }
