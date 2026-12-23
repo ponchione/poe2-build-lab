@@ -24,7 +24,7 @@ Pairs headless `PathOfBuilding-PoE2` (`LuaJIT`) calculations with a Rust 1.0 pas
    make check
    make promises
    ```
-5. **Launch live co-pilot tools (auto-updates repo, vendor, runtime, binary, and DB on launch):**
+5. **Launch live co-pilot tools (auto-updates repo, latest qualified PoB2/skilltree, runtime, binary, and DB on launch):**
    ```bash
    make play
    make install-desktop-shortcut

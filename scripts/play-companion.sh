@@ -5,13 +5,14 @@ usage() {
     cat <<'EOF'
 Usage: scripts/play-companion.sh [options]
 
-Auto-updates this checkout, pinned vendor repos, LuaJIT runtime, poe2lab binary,
-and data/poe2.db when stale, then launches (or restarts) poe2lab companion UI.
+Auto-updates this checkout, PoB2 + skilltree (latest upstream that qualifies),
+LuaJIT runtime, poe2lab binary, and data/poe2.db when stale, then launches (or
+restarts) poe2lab companion UI. Launches on the current PoB2 when GitHub is
+unreachable or the new version fails qualification.
 
 Options:
-  --bump-upstream   Also qualify & apply latest PoB2 + skilltree before launch
   --no-update       Skip running scripts/upgrade.sh before launch
-  --no-pull         Skip git pull while still syncing vendor, binary, and DB
+  --no-pull         Skip git pull while still updating PoB2, binary, and DB
   --release         Build and launch target/release/poe2lab instead of debug
   --restart         Force restarting an already-running companion server
   --no-open         Do not open the browser automatically
@@ -116,7 +117,6 @@ main() {
     local port="${POE2LAB_PORT:-3737}"
     local no_update=0
     local no_pull=0
-    local bump_upstream=0
     local profile="debug"
     local force_restart=0
     local open_browser=1
@@ -130,7 +130,6 @@ main() {
 
     while (($#)); do
         case "$1" in
-            --bump-upstream) bump_upstream=1; shift ;;
             --no-update) no_update=1; shift ;;
             --no-pull) no_pull=1; shift ;;
             --release) profile="release"; shift ;;
@@ -159,9 +158,8 @@ main() {
         launcher_before="$(file_sha256 "$root/scripts/play-companion.sh")"
         upgrade_status_file="$(mktemp "$verify_dir/upgrade-status.XXXXXX")"
 
-        local upgrade_args=(--status-file "$upgrade_status_file")
+        local upgrade_args=(--bump-upstream --status-file "$upgrade_status_file")
         ((no_pull)) && upgrade_args+=(--no-pull)
-        ((bump_upstream)) && upgrade_args+=(--bump-upstream)
         [[ "$profile" == "release" ]] && upgrade_args+=(--release)
 
         run_logged_or_pause replace "$log_file" "$app_log_file" "$root/scripts/upgrade.sh" "${upgrade_args[@]}"

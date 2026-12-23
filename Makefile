@@ -59,7 +59,7 @@ fmt: ## Format Rust source files with rustfmt
 ui: ## Launch local loopback workbench UI in browser
 	@cargo run -- ui --open
 
-play: ## Auto-update repo/vendor/runtime/binary/DB and launch companion workbench UI
+play: ## Auto-update repo/PoB2/runtime/binary/DB and launch companion workbench UI
 	@scripts/play-companion.sh
 
 install-desktop-shortcut: ## Create PoE2 Build Lab.lnk on Windows Desktop via WSL2 PowerShell

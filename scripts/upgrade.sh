@@ -11,6 +11,7 @@ or stale).
 
 Options:
   --bump-upstream     Qualify & apply latest PoB2 + skilltree via bump-upstream.sh --apply
+                      (keeps the current pins when GitHub is unreachable or the update fails)
   --no-pull           Skip git fetch / fast-forward pull of this repository
   --release           Build target/release/poe2lab instead of target/debug/poe2lab
   --force-ingest      Force rebuilding data/poe2.db even when fresh
@@ -507,6 +508,7 @@ main() {
         fi
     fi
 
+    local upstream_kept=""
     if ((bump_upstream)); then
         local pob2_repo pob2_branch tree_repo tree_branch
         pob2_repo="$(read_lock "$lock_file" pob2 repo)"
@@ -517,24 +519,29 @@ main() {
         remote_pob2="$(ls_remote_head "$pob2_repo" "${pob2_branch:-dev}")"
         remote_tree="$(ls_remote_head "$tree_repo" "${tree_branch:-main}")"
         if [[ -z "$remote_pob2" || -z "$remote_tree" ]]; then
-            echo "unable to reach upstream GitHub repos for --bump-upstream" >&2
-            exit 1
-        fi
-        if [[ "$remote_pob2" != "$POB2_REV" || "$remote_tree" != "$SKILLTREE_REV" ]]; then
+            if ((check_only)); then
+                echo "unable to reach upstream GitHub repos for --bump-upstream" >&2
+                exit 1
+            fi
+            upstream_kept="GitHub unreachable"
+        elif [[ "$remote_pob2" != "$POB2_REV" || "$remote_tree" != "$SKILLTREE_REV" ]]; then
             if ((check_only)); then
                 echo "==> upstream: newer commit available (pob2=${remote_pob2:0:7}, tree=${remote_tree:0:7})"
                 stale_items+=("upstream")
             else
                 echo "==> upstream: qualifying & applying update (pob2 ${POB2_REV:0:7}->${remote_pob2:0:7}, tree ${SKILLTREE_REV:0:7}->${remote_tree:0:7})..."
-                "$root/scripts/bump-upstream.sh" --apply
-                POB2_REV="$(read_lock "$lock_file" pob2 rev)"
-                SKILLTREE_REV="$(read_lock "$lock_file" skilltree rev)"
-                UPSTREAM_BUMPED=1
-                VENDOR_UPDATED=1
-                DB_UPDATED=1
-                ANY_UPDATED=1
-                updated_items+=("upstream")
-                upgrade_py db "$root" "$root/data/.upgrade-ingest.stamp" write
+                if "$root/scripts/bump-upstream.sh" --apply --bin "$BIN_PATH"; then
+                    POB2_REV="$(read_lock "$lock_file" pob2 rev)"
+                    SKILLTREE_REV="$(read_lock "$lock_file" skilltree rev)"
+                    UPSTREAM_BUMPED=1
+                    VENDOR_UPDATED=1
+                    DB_UPDATED=1
+                    ANY_UPDATED=1
+                    updated_items+=("upstream")
+                    upgrade_py db "$root" "$root/data/.upgrade-ingest.stamp" write
+                else
+                    upstream_kept="update to ${remote_pob2:0:7} failed"
+                fi
             fi
         else
             echo "==> upstream: PoB2 (${POB2_REV:0:7}) and skilltree (${SKILLTREE_REV:0:7}) already at latest"
@@ -577,8 +584,13 @@ main() {
         exit 0
     fi
 
+    if [[ -n "$upstream_kept" ]]; then
+        echo "==> upstream: ${upstream_kept}; staying on PoB2 ${POB2_REV:0:7}"
+    fi
     if ((${#updated_items[@]})); then
         echo "==> poe2lab ready (updated: ${updated_items[*]})"
+    elif [[ -n "$upstream_kept" ]]; then
+        echo "==> poe2lab ready"
     else
         echo "==> poe2lab ready (already up to date)"
     fi

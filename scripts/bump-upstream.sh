@@ -2,11 +2,13 @@
 set -euo pipefail
 
 apply_mode=0
+bin=""
 while (($#)); do
     case "$1" in
         --apply) apply_mode=1; shift ;;
+        --bin) (($# < 2)) && { echo "missing value for --bin" >&2; exit 1; }; bin="$2"; shift 2 ;;
         -h|--help)
-            echo "usage: scripts/bump-upstream.sh [--apply]"
+            echo "usage: scripts/bump-upstream.sh [--apply] [--bin <poe2lab>]"
             exit 0
             ;;
         *) echo "unknown arg: $1" >&2; exit 1 ;;
@@ -26,8 +28,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo build --quiet --bin poe2lab
-bin="$root/target/debug/poe2lab"
+if [[ -z "$bin" ]]; then
+    cargo build --quiet --bin poe2lab
+    bin="$root/target/debug/poe2lab"
+fi
 
 git worktree add --detach --quiet "$worktree" HEAD
 ln -s "$root/.runtime" "$worktree/.runtime"
@@ -36,7 +40,11 @@ cp -a "$root/vendor/PathOfBuilding-PoE2" "$worktree/vendor/PathOfBuilding-PoE2"
 cp -a "$root/vendor/poe2-skilltree-export" "$worktree/vendor/poe2-skilltree-export"
 
 echo "==> syncing latest upstream in isolated worktree" >&2
-"$worktree/scripts/sync-upstream.sh" --update > "$worktree/sync.log" 2>&1
+if ! timeout 120 "$worktree/scripts/sync-upstream.sh" --update > "$worktree/sync.log" 2>&1; then
+    tail -n 5 "$worktree/sync.log" >&2
+    echo "upstream download FAILED; main checkout untouched." >&2
+    exit 1
+fi
 
 echo "==> checking doctor and ingest against candidate upstream" >&2
 doctor_ok=1
@@ -46,7 +54,8 @@ ingest_ok=1
 regress_ok=1
 "$bin" --root "$worktree" regress --json > "$worktree/regress.json" 2>"$worktree/regress.err" || regress_ok=0
 
-python3 - "$root" "$worktree" "$bin" "$report_json" "$doctor_ok" "$ingest_ok" "$regress_ok" <<'PY'
+live_ok=1
+python3 - "$root" "$worktree" "$bin" "$report_json" "$doctor_ok" "$ingest_ok" "$regress_ok" <<'PY' || live_ok=0
 import json
 import sqlite3
 import subprocess
@@ -140,6 +149,11 @@ for char_file in sorted((root / "builds").glob("*/character.toml")):
     after = eval_spec(wt, spec_path, milestone) if doctor_ok and ingest_ok else None
     live_diffs.append({"slug": slug, "milestone": milestone, "before": before, "after": after})
 
+broken_live = [
+    d["slug"] for d in live_diffs
+    if "error" in (d["after"] or {}) and "error" not in d["before"]
+]
+
 regress_summary = {}
 if (wt / "regress.json").is_file() and (wt / "regress.json").stat().st_size > 0:
     try:
@@ -156,6 +170,7 @@ report = {
     "doctor_ok": doctor_ok,
     "ingest_ok": ingest_ok,
     "regress_ok": regress_ok,
+    "live_ok": not broken_live,
     "pob2_rev": {"before": old_lock["pob2"]["rev"], "after": new_lock["pob2"]["rev"]},
     "skilltree_rev": {"before": old_lock["skilltree"]["rev"], "after": new_lock["skilltree"]["rev"]},
     "coverage_delta": cov_delta,
@@ -183,16 +198,32 @@ for item in live_diffs:
         f"EHP {b.get('total_ehp')}->{a.get('total_ehp')} | "
         f"unparsed {b.get('unparsed_lines')}->{a.get('unparsed_lines')}"
     )
+for item in live_diffs:
+    if item["slug"] in broken_live:
+        print(f"character {item['slug']} no longer evaluates: {item['after']['error']}")
 print(f"full report: {report_path}")
+sys.exit(1 if broken_live else 0)
 PY
 
-if ((doctor_ok == 0 || ingest_ok == 0)); then
-    echo "upstream qualification FAILED (doctor=$doctor_ok ingest=$ingest_ok); main checkout untouched." >&2
+if ((doctor_ok == 0 || ingest_ok == 0 || live_ok == 0)); then
+    echo "upstream qualification FAILED (doctor=$doctor_ok ingest=$ingest_ok live=$live_ok); main checkout untouched." >&2
     exit 1
 fi
 
 if ((apply_mode)); then
+    pob2_dir="$root/vendor/PathOfBuilding-PoE2"
+    tree_dir="$root/vendor/poe2-skilltree-export"
+    pob2_before="$(git -C "$pob2_dir" rev-parse HEAD)"
+    tree_before="$(git -C "$tree_dir" rev-parse HEAD)"
+    cp "$root/vendor.lock" "$worktree/vendor.lock.before"
     cp "$worktree/vendor.lock" "$root/vendor.lock"
+    if ! { timeout 120 "$root/scripts/sync-upstream.sh" && "$bin" --root "$root" ingest --json > /dev/null; }; then
+        cp "$worktree/vendor.lock.before" "$root/vendor.lock"
+        git -C "$pob2_dir" checkout -q -f --detach "$pob2_before"
+        git -C "$tree_dir" checkout -q -f --detach "$tree_before"
+        echo "applying upstream FAILED; restored the previous pins." >&2
+        exit 1
+    fi
     python3 - "$root" "$verify_dir/upstream-applied-lock.json" <<'PY'
 import datetime, hashlib, json, subprocess, sys, tomllib
 from pathlib import Path
@@ -213,8 +244,6 @@ else:
         "applied_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }) + "\n", encoding="utf-8")
 PY
-    "$root/scripts/sync-upstream.sh"
-    "$bin" --root "$root" ingest --json > /dev/null
     echo "applied updated vendor.lock and rebuilt data/poe2.db."
     if ((regress_ok == 0)); then
         echo "note: regress baselines shifted; inspect $report_json and run 'cargo run -- regress --update-baseline' if expected."

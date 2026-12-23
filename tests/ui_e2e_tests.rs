@@ -2770,6 +2770,7 @@ root=""
 while (($#)); do
     case "$1" in
         --root) root="$2"; shift 2 ;;
+        doctor) [[ ! -e "$root/vendor/PathOfBuilding-PoE2/BROKEN" ]]; exit ;;
         ingest)
             python3 - "$root" <<'PY'
 import hashlib, sqlite3, sys, time, tomllib
@@ -2781,6 +2782,7 @@ db_path.parent.mkdir(parents=True, exist_ok=True)
 db_path.unlink(missing_ok=True)
 conn = sqlite3.connect(db_path)
 conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+conn.execute("CREATE TABLE coverage (kind TEXT, status TEXT)")
 conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", [
     ("schema_version", "2"),
     ("pob2_rev", lock["pob2"]["rev"]),
@@ -3322,6 +3324,101 @@ fn upgrade_script_reconciles_ui_applied_vendor_lock_without_blocking_repo_pulls(
         fs::read_to_string(repo_dir.join("vendor.lock")).unwrap(),
         custom_lock
     );
+}
+
+#[test]
+fn launcher_applies_latest_pob2_and_still_launches_when_upstream_is_broken_or_unreachable() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let remote_dir = tmp.path().join("remote.git");
+    let seed_dir = tmp.path().join("seed");
+    let repo_dir = tmp.path().join("repo");
+    let pob2_origin = tmp.path().join("pob2-origin");
+    let tree_origin = tmp.path().join("tree-origin");
+
+    let commit_file = |dir: &Path, file: &str| -> String {
+        fs::write(dir.join(file), "stub\n").expect("write commit file");
+        run_git_cmd(dir, &["add", file]);
+        run_git_cmd(dir, &["commit", "-q", "-m", file]);
+        run_git_cmd(dir, &["rev-parse", "HEAD"])
+    };
+    for origin in [&pob2_origin, &tree_origin] {
+        fs::create_dir_all(origin).expect("mkdir origin");
+        run_git_cmd(origin, &["init", "-q", "-b", "main"]);
+    }
+    let pinned_rev = commit_file(&pob2_origin, "v1.txt");
+    let tree_rev = commit_file(&tree_origin, "data.json");
+    seed_stub_upgrade_repo(
+        tmp.path(),
+        &remote_dir,
+        &seed_dir,
+        &[
+            "upgrade.sh",
+            "play-companion.sh",
+            "bump-upstream.sh",
+            "sync-upstream.sh",
+        ],
+        &render_stub_vendor_lock(
+            &format!("file://{}", pob2_origin.display()),
+            &pinned_rev,
+            &format!("file://{}", tree_origin.display()),
+            &tree_rev,
+        ),
+    );
+    run_git_cmd(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            remote_dir.to_str().unwrap(),
+            repo_dir.to_str().unwrap(),
+        ],
+    );
+    let launch_marker = tmp.path().join("stub_ui_launch.txt");
+    install_stub_runtime_and_poe2lab(&repo_dir, Some(&launch_marker));
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("reserve free port")
+        .port()
+        .to_string();
+
+    let assert_launches_on = |expected_rev: &str, case: &str| {
+        let _ = fs::remove_file(&launch_marker);
+        let out = Command::new("bash")
+            .arg(repo_dir.join("scripts/play-companion.sh"))
+            .args(["--no-open", "--port", &port])
+            .output()
+            .expect("run play-companion");
+        let log = format!(
+            "{case}:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{log}");
+        assert!(launch_marker.exists(), "app must launch; {log}");
+        assert!(
+            fs::read_to_string(repo_dir.join("vendor.lock"))
+                .unwrap()
+                .contains(expected_rev),
+            "vendor.lock must pin {expected_rev}; {log}"
+        );
+        assert_eq!(
+            run_git_cmd(
+                &repo_dir.join("vendor/PathOfBuilding-PoE2"),
+                &["rev-parse", "HEAD"]
+            ),
+            expected_rev,
+            "{log}"
+        );
+    };
+
+    let good_rev = commit_file(&pob2_origin, "v2.txt");
+    assert_launches_on(&good_rev, "newer upstream");
+
+    commit_file(&pob2_origin, "BROKEN");
+    assert_launches_on(&good_rev, "upstream that fails qualification");
+
+    fs::rename(&pob2_origin, tmp.path().join("pob2-offline")).expect("take upstream offline");
+    assert_launches_on(&good_rev, "unreachable upstream");
 }
 
 #[test]
