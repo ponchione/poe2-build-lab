@@ -39,7 +39,7 @@ mod api_cache;
 #[path = "api_milestone.rs"]
 pub(crate) mod api_milestone;
 #[path = "api_optimizer.rs"]
-mod api_optimizer;
+pub(super) mod api_optimizer;
 #[path = "api_overview.rs"]
 mod api_overview;
 #[path = "api_pool.rs"]

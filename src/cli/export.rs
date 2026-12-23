@@ -80,6 +80,7 @@ pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Resul
             install: args.install,
             create: args.create,
             install_dir: args.install_dir,
+            gear_targets: Vec::new(),
         };
         let report = run_filter_export(paths, &target.input, target.slug.as_deref(), &fopts)?;
         emit(&report, json_output, print_filter_pretty)?;

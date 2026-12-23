@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, bail};
 
 use crate::db::IndexDb;
+use crate::optimizer::GearTarget;
 
 #[derive(Debug, Clone)]
 pub(super) struct DbBaseRow {
@@ -270,17 +271,114 @@ pub(super) fn format_show_block(title: &str, lines: &[&str]) -> String {
     block
 }
 
-pub(super) fn append_standard_blocks(blocks: &mut Vec<String>, is_endgame: bool) {
+const EQUIPMENT_CLASSES: &str = "Class == \"Amulets\" \"Belts\" \"Body Armours\" \"Boots\" \"Bows\" \
+    \"Bucklers\" \"Crest Shields\" \"Crossbows\" \"Daggers\" \"Foci\" \"Gloves\" \"Helmets\" \
+    \"One Hand Maces\" \"One Hand Swords\" \"Quarterstaves\" \"Quivers\" \"Rings\" \"Sceptres\" \
+    \"Spears\" \"Staves\" \"Talismans\" \"Targes\" \"Tower Shields\" \"Traps\" \"Two Hand Maces\" \
+    \"Two Hand Swords\" \"Wands\"";
+
+/// Highlights the bases that beat what the character wears, rares louder than magic items, and
+/// shrinks the other magic and normal equipment. Returns how many bases stand out.
+pub(super) fn append_pickup_blocks(blocks: &mut Vec<String>, targets: &[GearTarget]) -> usize {
+    let mut groups: [(&str, [&str; 3], BTreeMap<&str, bool>); 3] = [
+        (
+            "Weapons",
+            ["255 230 120", "38 28 10", "Yellow Diamond"],
+            BTreeMap::new(),
+        ),
+        (
+            "Jewellery",
+            ["255 170 235", "40 14 36", "Pink Circle"],
+            BTreeMap::new(),
+        ),
+        (
+            "Armour",
+            ["165 235 165", "12 32 18", "Green Square"],
+            BTreeMap::new(),
+        ),
+    ];
+    for target in targets {
+        let group = match target.slot.as_str() {
+            s if s.starts_with("Weapon") => 0,
+            "Amulet" | "Belt" | "Ring 1" | "Ring 2" | "Ring 3" => 1,
+            _ => 2,
+        };
+        for pickup in &target.pickups {
+            *groups[group].2.entry(pickup.name.as_str()).or_default() |= pickup.magic;
+        }
+    }
+    for (name, [colour, background, icon], bases) in &groups {
+        let text = format!("SetTextColor {colour} 255");
+        let border = format!("SetBorderColor {colour} 255");
+        let fill = format!("SetBackgroundColor {background} 245");
+        for (rarity, wanted) in [
+            ("Rare", bases.keys().copied().collect::<Vec<_>>()),
+            (
+                "Magic",
+                bases.iter().filter(|(_, m)| **m).map(|(b, _)| *b).collect(),
+            ),
+        ] {
+            if wanted.is_empty() {
+                continue;
+            }
+            let wanted: Vec<String> = wanted.into_iter().map(str::to_string).collect();
+            let rule = format!("Rarity == {rarity}");
+            let base_types = format!("BaseType == {}", quote_list(&wanted));
+            let beam = format!("PlayEffect {}", icon.split(' ').next().unwrap_or("White"));
+            let (rare_icon, magic_icon) = (
+                format!("MinimapIcon 0 {icon}"),
+                format!("MinimapIcon 2 {icon}"),
+            );
+            let mut lines = vec![rule.as_str(), &base_types];
+            if rarity == "Rare" {
+                lines.extend(["SetFontSize 45", &text, &border, &fill]);
+                lines.extend(["PlayAlertSound 1 250", &beam, &rare_icon]);
+            } else {
+                lines.extend(["SetFontSize 38", "SetTextColor 136 136 255 255"]);
+                lines.extend([border.as_str(), &fill, &magic_icon]);
+            }
+            blocks.push(format_show_block(
+                &format!("{name} Worth Picking Up ({rarity})"),
+                &lines,
+            ));
+        }
+    }
+    blocks.push(format_show_block(
+        "Other Magic and Normal Equipment",
+        &[
+            "Rarity <= Magic",
+            EQUIPMENT_CLASSES,
+            "SetFontSize 24",
+            "SetBackgroundColor 0 0 0 120",
+        ],
+    ));
+    groups.iter().map(|(_, _, bases)| bases.len()).sum()
+}
+
+/// Rules every filter ends with. Jewellery stands out here only when no measured pickups cover it.
+pub(super) fn append_standard_blocks(
+    blocks: &mut Vec<String>,
+    is_endgame: bool,
+    jewellery_covered: bool,
+) {
     let jewel_rarity = if is_endgame {
         "Rarity >= Rare"
     } else {
         "Rarity >= Magic"
     };
+    let (title, classes) = if jewellery_covered {
+        ("Jewels", "Class == \"Jewels\"")
+    } else {
+        (
+            "Jewellery & Jewels",
+            "Class == \"Rings\" \"Amulets\" \"Belts\" \"Jewels\"",
+        )
+    };
     blocks.push(format_show_block(
-        "Jewellery & Jewels",
+        title,
         &[
             jewel_rarity,
-            "Class == \"Rings\" \"Amulets\" \"Belts\" \"Jewels\"",
+            classes,
             "SetFontSize 36",
             "SetTextColor 240 210 120 255",
             "SetBorderColor 200 165 70 255",
@@ -303,7 +401,7 @@ pub(super) fn append_standard_blocks(blocks: &mut Vec<String>, is_endgame: bool)
     blocks.push(format_show_block(
         "Currency & Quest Items",
         &[
-            "Class == \"Stackable Currency\" \"Quest Items\"",
+            "Class == \"Stackable Currency\" \"Augment\" \"Quest Items\"",
             "SetFontSize 36",
             "SetTextColor 235 205 145 255",
             "SetBorderColor 180 150 95 230",

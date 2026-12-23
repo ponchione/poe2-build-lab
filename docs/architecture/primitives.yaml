@@ -183,7 +183,7 @@ primitives:
 
   - id: optimizer
     layer: L3
-    summary: Guardrail-constrained build optimizer (ascendancy enumeration, greedy fill, attribute solver, weapon-set splitting, anoints, support ranking, affix sensitivity, per-slot gear targets).
+    summary: Guardrail-constrained build optimizer (ascendancy enumeration, greedy fill, attribute solver, weapon-set splitting, anoints, support ranking, affix sensitivity, gear targets picked as one set).
     reversibility: two_way_door
     paths:
       - "src/optimizer/**"
@@ -205,7 +205,7 @@ primitives:
     paths:
       - "src/export/**"
     entrypoint: "src/export/mod.rs"
-    depends_on: ["workspace-config", "buildspec-codec", "gamedata-index", "passive-tree", "eval-regress", "guardrails"]
+    depends_on: ["workspace-config", "buildspec-codec", "gamedata-index", "passive-tree", "eval-regress", "guardrails", "optimizer"]
     invariants:
       - "Exporter refuses to write or install illegal passive trees and validates character slugs against path traversal."
       - "Emitted .build JSON strictly conforms to GGG Build v1 schema with staged level_interval milestones."

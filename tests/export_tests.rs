@@ -2380,7 +2380,7 @@ fn build_loot_filter_and_live_notes_export_produce_valid_outputs() {
     )
     .expect("load shadow fixture");
 
-    let generated = generate_build_filter(&loaded.spec, &db, "shadow-test", 74, "early-maps")
+    let generated = generate_build_filter(&loaded.spec, &db, "shadow-test", 74, "early-maps", &[])
         .expect("generate build filter");
     validate_filter_syntax(&generated.filter_text).expect("valid .filter syntax");
     assert!(generated.rule_blocks_count >= 5);
@@ -2388,6 +2388,38 @@ fn build_loot_filter_and_live_notes_export_produce_valid_outputs() {
     assert!(!generated.armour_archetypes.is_empty());
     assert!(generated.filter_text.contains("Uncut Skill Gem"));
     assert!(generated.filter_text.contains("Uncut Spirit Gem"));
+
+    let target: poe2lab::optimizer::GearTarget = serde_json::from_value(serde_json::json!({
+        "slot": "Boots", "item_type": "Boots", "any_base": false, "affixes": [],
+        "base": { "name": "Embossed Boots", "req_level": 16 }, "drop_affix_count": 3,
+        "drop": { "dps_gain_pct": 0.0, "ehp_gain_pct": 10.0, "score": 10.0 }, "upgrade": true,
+        "pickups": [
+            { "name": "Embossed Boots", "req_level": 16, "magic": true },
+            { "name": "Threaded Shoes", "req_level": 16, "magic": false }
+        ]
+    }))
+    .expect("gear target");
+    let measured = generate_build_filter(&loaded.spec, &db, "shadow-test", 20, "act2", &[target])
+        .expect("generate filter from gear targets")
+        .filter_text;
+    validate_filter_syntax(&measured).expect("valid measured .filter syntax");
+    let first_match = |rarity: &str, base: &str| -> usize {
+        measured
+            .split("\nShow\n")
+            .position(|block| {
+                block.contains(&format!("Rarity == {rarity}\n"))
+                    && block.contains(&format!("\"{base}\""))
+            })
+            .unwrap_or(usize::MAX)
+    };
+    let shrink = measured
+        .split("\nShow\n")
+        .position(|block| block.contains("Rarity <= Magic"))
+        .expect("rule that shrinks other magic and normal gear");
+    assert!(first_match("Rare", "Embossed Boots") < shrink);
+    assert!(first_match("Rare", "Threaded Shoes") < shrink);
+    assert!(first_match("Magic", "Embossed Boots") < shrink);
+    assert_eq!(first_match("Magic", "Threaded Shoes"), usize::MAX);
 
     let tmp = tempdir().expect("tempdir");
     let install_dir = tmp.path().join("poe2_filters");
@@ -2398,6 +2430,7 @@ fn build_loot_filter_and_live_notes_export_produce_valid_outputs() {
         install: true,
         create: true,
         install_dir: Some(install_dir.clone()),
+        gear_targets: Vec::new(),
     };
     let report = run_filter_export_with_db(
         &paths,

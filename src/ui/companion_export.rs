@@ -18,8 +18,9 @@ use crate::export::{
 use crate::pob::PobSupervisor;
 
 use super::api::api_milestone::make_export_resources;
+use super::api::api_optimizer::sensitivity_sync;
 use super::api::{
-    ApiError, AppState, ExportRequest, LoadedGameResources, api_error_message,
+    ApiError, AppState, ExportRequest, LoadedGameResources, SensitivityRequest, api_error_message,
     lock_ready_supervisor, resolve_effective_milestone, resolve_planned_spec,
     resolve_ui_milestone_spec, run_blocking_json,
 };
@@ -66,6 +67,8 @@ fn export_filter_sync(
         install: body.install,
         create: body.create_dir,
         install_dir: body.install_dir,
+        gear_targets: sensitivity_sync(state, &clean_slug, SensitivityRequest::default())?
+            .gear_targets,
     };
     let db = res.db_pool.checkout()?;
     run_filter_export_with_db(

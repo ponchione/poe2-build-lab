@@ -244,7 +244,7 @@ export function createLiveActionsController({
     },
     async exportFilter({ install, create_dir } = {}) {
       if (!appState.activeSlug) return null;
-      const res = await api.exportFilter(appState.activeSlug, { install: Boolean(install), create_dir: Boolean(create_dir), milestone: appState.milestone });
+      const res = await api.exportFilter(appState.activeSlug, { install: Boolean(install), create_dir: Boolean(create_dir) });
       showToast(res?.installed_path ? `Installed ${res.filename} to PoE 2` : `Generated ${res?.filename || 'loot filter'} (${res?.rule_blocks_count || 0} rules)`, 'good');
       return res;
     },

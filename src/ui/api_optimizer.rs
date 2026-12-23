@@ -113,7 +113,7 @@ pub(super) fn supports_sync(
     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))
 }
 
-pub(super) fn sensitivity_sync(
+pub(crate) fn sensitivity_sync(
     state: &AppState,
     slug: &str,
     body: SensitivityRequest,
