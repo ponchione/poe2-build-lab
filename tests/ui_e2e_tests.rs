@@ -2468,6 +2468,82 @@ fn companion_places_logged_attribute_picks_and_resyncs_after_refunds() {
 }
 
 #[test]
+fn companion_restart_keeps_ascendancy_taken_since_the_last_level_up() {
+    let (_tempdir, paths) = create_temp_workspace();
+    let srv = TestUiServer::start(paths.clone());
+    let slug = "fresh-pathfinder";
+    create_character(
+        &paths,
+        CreateCharacterOptions {
+            slug: slug.to_string(),
+            class: Some("Ranger".to_string()),
+            current_level: Some(24),
+            current_milestone: Some("act2".to_string()),
+            activate: true,
+            ..Default::default()
+        },
+    )
+    .expect("create ranger profile");
+    let init = http_request(
+        srv.addr,
+        "POST",
+        &format!("/api/characters/{slug}/live/init"),
+        Some(&json!({ "mode": "fresh", "milestone": "act2" })),
+    );
+    assert_eq!(init.status, 200, "body={}", init.text());
+
+    let mut events = vec![ClientLogEvent::LevelUp {
+        timestamp: "2026/12/23 16:55:12".to_string(),
+        character_name: "Ptoelma".to_string(),
+        class_name: "Ranger".to_string(),
+        level: 24,
+    }];
+    for (timestamp, string_id) in [
+        ("2026/12/23 17:10:25", "AscendancyRanger3Small5"),
+        ("2026/12/23 17:10:26", "AscendancyRanger3Notable5"),
+    ] {
+        events.push(ClientLogEvent::PassiveAllocated {
+            timestamp: timestamp.to_string(),
+            string_id: string_id.to_string(),
+            name: string_id.to_string(),
+        });
+    }
+    for event in &events {
+        handle_client_log_event(&srv.state, event.clone());
+    }
+
+    let live_path = character_dir(&paths, slug).unwrap().join("live.toml");
+    let recorded = BuildSpec::from_file(&live_path).expect("load ascended live.toml");
+    assert_eq!(recorded.character.ascendancy, "Ranger3");
+    assert!(recorded.tree.nodes.contains(&39292) && recorded.tree.nodes.contains(&40));
+
+    let mut already_cleared = recorded.clone();
+    already_cleared.character.ascendancy.clear();
+    for sheet in [recorded, already_cleared] {
+        fs::write(&live_path, sheet.to_toml_string().expect("serialize live"))
+            .expect("write live.toml");
+        poe2lab::ui::catch_up_character_from_recent_state(
+            &srv.state,
+            &poe2lab::copilot::ClientLogRecentState {
+                events: events.clone(),
+                ..Default::default()
+            },
+        );
+        let live = BuildSpec::from_file(&live_path).expect("reload live.toml");
+        assert_eq!(live.character.ascendancy, "Ranger3");
+        let overview = http_request(
+            srv.addr,
+            "GET",
+            &format!("/api/characters/{slug}/overview?milestone=act2"),
+            None,
+        );
+        assert_eq!(overview.status, 200, "body={}", overview.text());
+    }
+
+    srv.shutdown();
+}
+
+#[test]
 fn live_tree_resync_keeps_socketed_jewels() {
     let (_tempdir, paths) = create_temp_workspace();
     let srv = TestUiServer::start(paths.clone());

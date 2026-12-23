@@ -5,8 +5,8 @@ use tracing::{info, warn};
 
 use crate::character::{
     CharacterProfile, UpdateCharacterOptions, detect_ascendancy_internal_id,
-    list_character_profiles, live_spec_path, load_character, match_profile_for_game_event,
-    sync_live_spec_profile_fields, update_character,
+    list_character_profiles, live_spec_path, load_character, load_live_spec,
+    match_profile_for_game_event, sync_live_spec_profile_fields, update_character,
 };
 use crate::copilot::{ClientLogEvent, ClientLogRecentState, ClientLogSession};
 use crate::guardrails::canonical_milestone_rank;
@@ -162,8 +162,23 @@ pub fn handle_companion_level_up(
     true
 }
 
+/// The ascendancy whose passives the live tree holds, if any.
+fn live_tree_ascendancy(state: &AppState, slug: &str) -> Option<String> {
+    let live = load_live_spec(&state.paths, slug).ok()??;
+    let res = state.resources();
+    let taken = live
+        .tree
+        .nodes
+        .iter()
+        .find_map(|&id| res.graph.node(id)?.ascendancy_id.clone())?;
+    let current = live.character.ascendancy;
+    Some(if current.is_empty() { taken } else { current })
+}
+
 /// Sets the profile's level (and in-game name when binding) and the live sheet's level and
-/// ascendancy. The logged class decides ascendancy: a base class name means not yet ascended.
+/// ascendancy. The logged class decides ascendancy, except that a base class name means not yet
+/// ascended only while the live tree holds no ascendancy passives: the game names the ascendancy
+/// from the next level-up on, so the last logged class can predate the trial.
 fn apply_logged_level(
     state: &AppState,
     profile: &CharacterProfile,
@@ -171,13 +186,17 @@ fn apply_logged_level(
     level: u8,
     live_asc: Option<&str>,
 ) -> Option<CharacterProfile> {
+    let _live = state.lock_live_writes();
+    let live_asc = live_asc
+        .map(str::to_string)
+        .or_else(|| live_tree_ascendancy(state, &profile.slug));
+    let live_asc = live_asc.as_deref();
     let profile_asc_changed = live_asc.is_some_and(|asc| {
         !profile
             .ascendancy
             .as_deref()
             .is_some_and(|cur| cur.eq_ignore_ascii_case(asc))
     });
-    let _live = state.lock_live_writes();
     let _guard = state.builds_gate.begin_internal_write();
     let profile_changed =
         bind_name.is_some() || profile_asc_changed || level != profile.current_level;
