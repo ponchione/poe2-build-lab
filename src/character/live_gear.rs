@@ -47,13 +47,15 @@ fn is_swap_slot(slot: &str) -> bool {
 
 /// Picks the slot for equipping `raw_item` on the live sheet: the requested slot, else the slot
 /// already holding this exact item (so re-copying worn gear changes nothing), else an empty slot.
-/// When several slots fit and all are filled (rings, one-handed weapons), the caller must name
-/// the slot being replaced instead of guessing.
+/// When several slots fit and all are filled (rings, one-handed weapons), a scan of worn gear
+/// (`scan_order`, slots oldest first) replaces the slot scanned longest ago, so copying every worn
+/// ring always ends with exactly those rings. Any other caller must name the slot being replaced.
 pub fn resolve_equip_slot(
     spec: &BuildSpec,
     valid_info: &ValidSlotsResult,
     explicit_slot: Option<&str>,
     raw_item: &str,
+    scan_order: Option<&[String]>,
 ) -> Result<String> {
     if valid_info.valid_slots.is_empty() {
         bail!(
@@ -101,6 +103,13 @@ pub fn resolve_equip_slot(
     }
     if let [only] = pool.as_slice() {
         return Ok((*only).clone());
+    }
+    if let Some(order) = scan_order
+        && let Some(oldest) = pool
+            .iter()
+            .min_by_key(|slot| order.iter().position(|scanned| scanned == **slot))
+    {
+        return Ok((*oldest).clone());
     }
     bail!(
         "every slot that fits '{}' is filled ({}); choose the slot it replaces",

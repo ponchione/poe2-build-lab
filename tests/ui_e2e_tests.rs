@@ -3966,6 +3966,34 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         "expected live_updated SSE broadcast from Scan Gear equip"
     );
 
+    let scan_worn_rings = |rings: [&str; 2]| {
+        for ring in rings {
+            handle_clipboard_event(
+                &srv.state,
+                CompanionClipboardEvent::Payload {
+                    source_app: Some("PathOfExileSteam".to_string()),
+                    payload: ClipboardPayload::Poe2Item(format!(
+                        "Item Class: Rings\nRarity: Normal\n{ring}\n--------\nItem Level: 10\n"
+                    )),
+                },
+            );
+        }
+        let live = BuildSpec::from_file(&char_dir.join("live.toml")).expect("read live.toml");
+        let mut saved: Vec<String> = live
+            .items
+            .iter()
+            .filter(|it| it.slot.as_deref().is_some_and(|s| s.starts_with("Ring ")))
+            .filter_map(|it| it.raw.lines().nth(2).map(str::to_string))
+            .collect();
+        saved.sort();
+        assert_eq!(
+            saved, rings,
+            "scanning both worn rings must replace the old ones"
+        );
+    };
+    scan_worn_rings(["Iron Ring", "Topaz Ring"]);
+    scan_worn_rings(["Emerald Ring", "Iron Ring"]);
+
     handle_client_log_event(
         &srv.state,
         ClientLogEvent::LevelUp {

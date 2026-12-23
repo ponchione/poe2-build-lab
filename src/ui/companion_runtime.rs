@@ -16,18 +16,16 @@ use crate::copilot::{
 
 use super::api::{AppState, api_error_message, evaluate_and_record_item_sync};
 use super::companion::{ClipboardMode, CompanionZone, PendingShareCode};
-use super::companion_clipboard::handle_companion_clipboard_insight;
+use super::companion_clipboard::{equip_scanned_item, handle_companion_clipboard_insight};
 use super::companion_death::handle_companion_player_slain;
 use super::companion_export::{
     attach_captured_death_screenshot, trigger_companion_live_build_hot_reload,
 };
-use super::companion_hud::{build_live_equip_hud_toast, build_loot_eval_hud_toast};
+use super::companion_hud::build_loot_eval_hud_toast;
 use super::companion_progress::{
     apply_owned_log_events, catch_up_character_from_recent_state, handle_companion_level_up,
 };
 use super::companion_quests::{emit_quest_zone_alert_for_area, handle_npc_dialogue_for_quests};
-use super::live_ops::equip_live_item_sync;
-use super::live_routes::LiveEquipRequest;
 use super::upstream::spawn_startup_upstream_check;
 
 const CLIENT_LOG_REDISCOVER_INTERVAL: Duration = Duration::from_secs(5);
@@ -257,33 +255,7 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                     }
                 };
                 if state.companion.clipboard_mode() == ClipboardMode::Equip {
-                    let req = LiveEquipRequest {
-                        raw_text: Some(raw_text),
-                        ..Default::default()
-                    };
-                    match equip_live_item_sync(state, &slug, req) {
-                        Ok(resp) => {
-                            state.companion.clear_clipboard_warning();
-                            state.companion.set_last_error(None);
-                            state
-                                .companion
-                                .dispatch_hud_toast(build_live_equip_hud_toast(
-                                    resp.item_name.as_deref(),
-                                    &resp.slot,
-                                    resp.replaced_item.as_deref(),
-                                ));
-                            info!(target: "poe2lab::companion", slug = %slug, slot = %resp.slot, item = resp.item_name.as_deref().unwrap_or(""), "equipped clipboard item into live.toml");
-                        }
-                        Err(err) => {
-                            let msg = api_error_message(&err);
-                            warn!(slug = %slug, error = %msg, "companion clipboard live equip failed");
-                            state.companion.set_last_error(Some(msg));
-                            state.companion.broadcast_json(
-                                "companion_state",
-                                &state.companion.status_snapshot(),
-                            );
-                        }
-                    }
+                    equip_scanned_item(state, &slug, raw_text);
                     return;
                 }
                 match evaluate_and_record_item_sync(state, &slug, &raw_text, None) {

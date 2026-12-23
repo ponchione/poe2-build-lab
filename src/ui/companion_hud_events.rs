@@ -119,6 +119,20 @@ pub fn build_live_equip_hud_toast(
     }
 }
 
+/// Format a HUD card when Scan Gear could not save a copied item.
+pub fn build_live_equip_failed_hud_toast(error: &str) -> HudToastMessage {
+    HudToastMessage {
+        kind: HudToastKind::Info,
+        tone: HudTone::Bad,
+        title: "Item not saved".to_string(),
+        subtitle: Some(error.to_string()),
+        metrics: Vec::new(),
+        warnings: Vec::new(),
+        duration_ms: EQUIP_HUD_DURATION_MS,
+        chime: Some(HudChime::Warning),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

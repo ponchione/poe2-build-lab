@@ -51,6 +51,7 @@ impl CompanionState {
 #[derive(Debug, Default)]
 pub(super) struct CompanionInner {
     pub(super) clipboard_mode: ClipboardMode,
+    pub(super) scan_order: Vec<String>,
     pub(super) client_txt_path: Option<String>,
     pub(super) client_log_attached: bool,
     pub(super) client_log_missing_logged: bool,

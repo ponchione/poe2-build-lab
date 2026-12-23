@@ -111,6 +111,19 @@ impl CompanionState {
             .unwrap_or(ClipboardMode::Evaluate)
     }
 
+    /// Slots saved by Scan Gear, oldest first.
+    pub(super) fn scan_order(&self) -> Vec<String> {
+        self.with_inner(|g| g.scan_order.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn note_scanned_slot(&self, slot: &str) {
+        self.with_inner_mut(|g| {
+            g.scan_order.retain(|s| s != slot);
+            g.scan_order.push(slot.to_string());
+        });
+    }
+
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop_flag)
     }

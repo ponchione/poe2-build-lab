@@ -234,8 +234,14 @@ pub(crate) fn equip_live_item_sync(
             sup.valid_slots(&normalized)
                 .map_err(|e| ApiError::BadRequest(format!("PoB2 failed to parse item: {e}")))?
         };
-        let slot = resolve_equip_slot(&live_spec, &valid_info, body.slot.as_deref(), &normalized)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        let slot = resolve_equip_slot(
+            &live_spec,
+            &valid_info,
+            body.slot.as_deref(),
+            &normalized,
+            body.scan_order.as_deref(),
+        )
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         let replaced = apply_live_equip_mutation(&mut live_spec, &normalized, &slot)
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
         (slot, Some(valid_info.item_name), replaced)
