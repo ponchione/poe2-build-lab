@@ -106,13 +106,61 @@ impl<'a> PrefixWalker<'a> {
         self.kept.push(nid);
     }
 
-    fn run_greedy_bfs<S>(
+    fn consume_in_order<S>(
+        &mut self,
+        mut remaining: Vec<u32>,
+        state: &mut S,
+        extra_ok: impl Fn(&PassiveNode, &S) -> bool,
+        mut on_commit: impl FnMut(u32, &PassiveNode, &mut S),
+    ) {
+        while let Some((pos, chosen, cost)) =
+            remaining.iter().enumerate().find_map(|(pos, &nid)| {
+                self.can_allocate(nid, |node| extra_ok(node, state))
+                    .map(|c| (pos, nid, c))
+            })
+        {
+            remaining.remove(pos);
+            self.commit(chosen, cost, |id, node| on_commit(id, node, state));
+        }
+    }
+
+    /// Orders candidates by completing the path to each notable, nearest first and then by
+    /// `target_order`, before any node that leads to no notable.
+    fn notable_first_order(&self, target_order: &HashMap<u32, usize>) -> Vec<u32> {
+        let rank = |nid: u32| Some((*self.bfs_dist.get(&nid)?, *target_order.get(&nid)?, nid));
+        let mut ranked: Vec<(usize, usize, u32)> =
+            target_order.keys().filter_map(|&nid| rank(nid)).collect();
+        ranked.sort_unstable();
+        let mut order: Vec<u32> = Vec::with_capacity(ranked.len());
+        for &(_, _, notable) in ranked
+            .iter()
+            .filter(|&&(_, _, nid)| self.graph.node(nid).is_some_and(|n| n.is_notable))
+        {
+            let mut path = vec![notable];
+            let mut cur = notable;
+            while let Some((_, _, prev)) = self
+                .graph
+                .neighbors(cur)
+                .iter()
+                .filter_map(|&nbr| rank(nbr))
+                .filter(|&(dist, _, _)| dist + 1 == self.bfs_dist[&cur])
+                .min()
+            {
+                path.push(prev);
+                cur = prev;
+            }
+            order.extend(path.into_iter().rev());
+        }
+        order.extend(ranked.iter().map(|&(_, _, nid)| nid));
+        let mut seen = BTreeSet::new();
+        order.retain(|&nid| seen.insert(nid));
+        order
+    }
+
+    fn run_greedy_bfs(
         &mut self,
         candidate_set: &BTreeSet<u32>,
         target_order: &HashMap<u32, usize>,
-        state: &mut S,
-        mut extra_ok: impl FnMut(&PassiveNode, &S) -> bool,
-        mut on_commit: impl FnMut(u32, &PassiveNode, &mut S),
     ) {
         let mut frontier: BTreeSet<u32> = BTreeSet::new();
         for &alloc_id in &self.allocated {
@@ -131,7 +179,7 @@ impl<'a> PrefixWalker<'a> {
                 let Some(&dist) = self.bfs_dist.get(&nid) else {
                     continue;
                 };
-                let Some(cost) = self.can_allocate(nid, |node| extra_ok(node, state)) else {
+                let Some(cost) = self.can_allocate(nid, |_| true) else {
                     continue;
                 };
                 let key = (dist, target_order[&nid], nid);
@@ -143,7 +191,7 @@ impl<'a> PrefixWalker<'a> {
                 break;
             };
             frontier.remove(&chosen);
-            self.commit(chosen, cost, |id, node| on_commit(id, node, state));
+            self.commit(chosen, cost, |_, _| {});
             for &nbr in self.graph.neighbors(chosen) {
                 if candidate_set.contains(&nbr)
                     && !self.allocated.contains(&nbr)
@@ -176,7 +224,8 @@ fn collect_candidates(
     (target_order, candidate_set)
 }
 
-/// Select a legal, connected prefix of target ascendancy nodes using BFS from `asc_start`.
+/// Select a legal, connected prefix of target ascendancy nodes from `asc_start`, finishing the
+/// path to one notable before starting the next.
 pub(crate) fn select_ascendancy_prefix(
     graph: &PassiveGraph,
     target_spec: &BuildSpec,
@@ -204,9 +253,8 @@ pub(crate) fn select_ascendancy_prefix(
         },
     );
     let mut asc_state = (0usize, false);
-    walker.run_greedy_bfs(
-        &candidate_set,
-        &target_order,
+    walker.consume_in_order(
+        walker.notable_first_order(&target_order),
         &mut asc_state,
         |node, &(wm, extra_ws)| {
             !node.is_duelist_weapon_mastery() || wm < if extra_ws { 3 } else { 2 }
@@ -251,29 +299,16 @@ pub(crate) fn select_main_set0_prefix(
     );
     if !target_spec.tree.allocation_order.is_empty() {
         let mut seen = BTreeSet::new();
-        let mut remaining: Vec<u32> = target_spec
+        let remaining: Vec<u32> = target_spec
             .tree
             .allocation_order
             .iter()
             .copied()
             .filter(|nid| candidate_set.contains(nid) && seen.insert(*nid))
             .collect();
-        while let Some((pos, chosen, cost)) = remaining
-            .iter()
-            .enumerate()
-            .find_map(|(pos, &nid)| walker.can_allocate(nid, |_| true).map(|c| (pos, nid, c)))
-        {
-            remaining.remove(pos);
-            walker.commit(chosen, cost, |_, _| {});
-        }
+        walker.consume_in_order(remaining, &mut (), |_, _| true, |_, _, _| {});
     }
-    walker.run_greedy_bfs(
-        &candidate_set,
-        &target_order,
-        &mut (),
-        |_, _| true,
-        |_, _, _| {},
-    );
+    walker.run_greedy_bfs(&candidate_set, &target_order);
     (walker.kept, walker.allocated, walker.used)
 }
 
@@ -305,13 +340,7 @@ pub(crate) fn select_weapon_set_prefix(
             cap: max_ws_points,
         },
     );
-    walker.run_greedy_bfs(
-        &candidate_set,
-        &target_order,
-        &mut (),
-        |_, _| true,
-        |_, _, _| {},
-    );
+    walker.run_greedy_bfs(&candidate_set, &target_order);
     walker.kept
 }
 

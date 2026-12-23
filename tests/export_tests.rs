@@ -1672,6 +1672,54 @@ fn f11_m15_allocation_order_prefix_fidelity_and_bfs_fallback() {
 }
 
 #[test]
+fn staged_ascendancy_points_finish_the_first_planned_notable() {
+    let db = common::open_db();
+    let graph = common::shared_graph();
+    let guardrails = common::shared_guardrails();
+    let act2_ctx = MilestoneStageContext::full(
+        common::shared_milestones().get("act2").expect("act2"),
+        guardrails.get("balanced").expect("balanced"),
+        common::shared_starter_profiles(),
+        graph,
+        Some(shared_export_index()),
+        &db,
+        false,
+    );
+    let mut spec = common::load_fixture_spec("regress/shadow_infiltrator_endgame.toml");
+    let main_nodes: Vec<u32> = spec
+        .tree
+        .nodes
+        .iter()
+        .copied()
+        .filter(|&nid| graph.node(nid).is_some_and(|n| n.ascendancy_id.is_none()))
+        .collect();
+
+    for (planned, expected) in [
+        (
+            [56451, 38263, 30803, 52001, 36668, 58418],
+            BTreeSet::from([56451, 38263]),
+        ),
+        (
+            [30803, 36668, 56451, 52001, 58418, 38263],
+            BTreeSet::from([30803, 52001]),
+        ),
+    ] {
+        spec.tree.nodes = main_nodes.iter().copied().chain(planned).collect();
+        let staged = derive_milestone_variant(&spec, None, &act2_ctx, 0).expect("derive act2");
+        assert!(staged.tree_validation.legal);
+        let ascendancy: BTreeSet<u32> = staged
+            .spec
+            .tree
+            .nodes
+            .iter()
+            .copied()
+            .filter(|&nid| graph.node(nid).is_some_and(|n| n.ascendancy_id.is_some()))
+            .collect();
+        assert_eq!(ascendancy, expected, "planned order {planned:?}");
+    }
+}
+
+#[test]
 fn f11_m15_clipboard_helmet_ring_magic_flask_formatting_and_base_matching() {
     let index = shared_export_index();
     let graph = common::shared_graph();
