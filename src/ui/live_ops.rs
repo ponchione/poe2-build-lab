@@ -10,7 +10,8 @@ use crate::character::{
     CharacterProfile, LiveInitMode, LiveSkillAction, LiveTreeToggleParams, LoggedAllocation,
     apply_live_equip_mutation, apply_live_skill_action, apply_live_tree_toggle,
     apply_live_unequip_mutation, apply_logged_passive_allocations, build_fresh_live_spec,
-    build_from_planned_live_spec, character_dir, resolve_equip_slot, write_live_spec_atomic,
+    build_from_planned_live_spec, character_dir, load_live_spec, resolve_equip_slot,
+    write_live_spec_atomic,
 };
 use crate::copilot::normalize_raw_item_text;
 use crate::guardrails::fit_derived_spirit;
@@ -160,9 +161,19 @@ pub(crate) fn init_live_spec_sync(
                 "planned",
                 &live_milestone,
             )?;
-            let mut live_spec =
-                build_from_planned_live_spec(&profile, &resolved.spec, ms_profile, &res.graph)
-                    .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+            let live_ascendancy = load_live_spec(&state.paths, &clean_slug)
+                .ok()
+                .flatten()
+                .map(|live| live.character.ascendancy)
+                .unwrap_or_default();
+            let mut live_spec = build_from_planned_live_spec(
+                &profile,
+                &live_ascendancy,
+                &resolved.spec,
+                ms_profile,
+                &res.graph,
+            )
+            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
             if resolved.skills_derived {
                 let db = res.db_pool.checkout()?;
                 let mut sup = lock_ready_supervisor(state)?;

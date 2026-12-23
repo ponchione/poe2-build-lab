@@ -131,9 +131,11 @@ pub fn build_fresh_live_spec(profile: &CharacterProfile, milestone: &str) -> Res
 }
 
 /// Seeds a live sheet from the planned build's act split, for a character that follows the plan.
-/// The planned tree is cut to what the profile's level can legally hold.
+/// The planned tree is cut to what the profile's level and `live_ascendancy` can legally hold:
+/// the profile names the ascendancy the plan aims for, which the character may not have yet.
 pub fn build_from_planned_live_spec(
     profile: &CharacterProfile,
+    live_ascendancy: &str,
     planned_milestone_spec: &BuildSpec,
     ms_profile: &MilestoneProfile,
     graph: &PassiveGraph,
@@ -144,12 +146,7 @@ pub fn build_from_planned_live_spec(
     spec.meta.milestone = ms_profile.name.clone();
     spec.meta.profile = profile.guardrail_profile.clone();
     spec.character.level = level;
-
-    if let Ok(class_info) = resolve_playable_class(&profile.class)
-        && let Ok(asc_opt) = resolve_ascendancy_for_class(class_info, profile.ascendancy.as_deref())
-    {
-        spec.character.ascendancy = asc_opt.map_or_else(String::new, |a| a.internal_id.to_string());
-    }
+    spec.character.ascendancy = live_ascendancy.to_string();
 
     let ms_ctx = ms_profile.to_milestone_context();
     if !validate_tree_inferred(graph, &spec, &ms_ctx, false).1.legal {

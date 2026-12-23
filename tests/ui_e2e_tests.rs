@@ -4198,6 +4198,39 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
         BuildSpec::from_file(&char_dir.join("live.toml")).expect("reload live.toml");
     assert_eq!(caught_up_live.character.level, 18);
 
+    let level_up_unascended = |level: u8| {
+        handle_client_log_event(
+            &srv.state,
+            ClientLogEvent::LevelUp {
+                timestamp: format!("2026/12/19 15:{level}:00"),
+                character_name: "ShadowRunner".to_string(),
+                class_name: "Shadow".to_string(),
+                level,
+            },
+        );
+    };
+    level_up_unascended(19);
+    let reset = http_request(
+        addr,
+        "POST",
+        "/api/characters/live-e2e/live/init",
+        Some(&json!({ "mode": "from_planned", "milestone": "act2" })),
+    );
+    assert_eq!(reset.status, 200, "body={}", reset.text());
+    level_up_unascended(20);
+    let unascended = http_request(
+        addr,
+        "GET",
+        "/api/characters/live-e2e/overview?milestone=act2",
+        None,
+    );
+    assert_eq!(
+        unascended.status,
+        200,
+        "a reset before the first trial must not add the plan's ascendancy passives: {}",
+        unascended.text()
+    );
+
     let planned_after = fs::read_to_string(char_dir.join("spec.toml")).expect("read spec.toml");
     assert_eq!(
         planned_before, planned_after,
