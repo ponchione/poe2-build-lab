@@ -216,6 +216,7 @@ export async function bootstrapApp() {
     onEquipLive: (payload) => liveActions.equipLive(payload),
     onOpenSlotDialog: (ctx) => liveDialogs?.openSlotActionDialog({ ...ctx, overview: appState.overview }),
     onStartScanGear: () => liveActions.startScanGear(),
+    onInstallFilter: () => liveActions.exportFilter({ install: true }),
   });
 
   liveDialogs = mountLiveDialogs(ensureLiveDialogsHost(appRoot), {

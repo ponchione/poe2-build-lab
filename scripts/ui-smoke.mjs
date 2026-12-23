@@ -563,12 +563,13 @@ async function checkEquipAnnouncedOnce(cdp) {
     new MutationObserver((records) => records.forEach((r) => r.addedNodes.forEach((n) => messages.push(n.textContent))))
       .observe(document.getElementById('toast-mount'), { childList: true });
     document.querySelector('[data-workbench-tab="gear"]').click();
-    (await until(() => document.querySelector('#panel-gear [data-live-slot="Ring 1"]')))?.click();
+    (await until(() => document.querySelector('#panel-gear [data-target-slot="Ring 1"]')))?.click();
+    (await until(() => document.querySelector('#panel-gear [data-gear-detail] [data-live-slot="Ring 1"]')))?.click();
     const dialog = await until(() => document.querySelector('#live-slot-dialog[open]'));
     if (!dialog) return { ok: false, reason: 'Ring 1 dialog did not open' };
     dialog.querySelector('textarea').value = 'Item Class: Rings\\nRarity: Normal\\nIron Ring\\n--------\\nItem Level: 10\\n';
     dialog.querySelector('[data-live-slot-submit]').click();
-    const equipped = await until(() => document.querySelector('#panel-gear .pd-slot:not(.is-empty)[data-live-slot="Ring 1"]'));
+    const equipped = await until(() => document.querySelector('#panel-gear .gear-worn-name')?.textContent.includes('Iron Ring'));
     await new Promise((resolve) => setTimeout(resolve, 1500));
     document.querySelector('[data-workbench-tab="stats"]').click();
     return { ok: Boolean(equipped) && messages.length === 1, equipped: Boolean(equipped), messages };

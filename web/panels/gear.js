@@ -1,16 +1,9 @@
 import { escapeHtml, parseRawItemHeader } from '../core.js';
 import { onGameAssetsReady } from '../game_assets.js';
-import {
-  loadSavedGearViewMode,
-  renderGearCardsHtml,
-  renderGearPaperdollHtml,
-  saveGearViewMode,
-} from './gear_paperdoll.js';
-import { renderGearTargetsHtml } from './gear_targets.js';
+import { renderGearCardsHtml } from './gear_paperdoll.js';
+import { renderGearDetailHtml, renderGearTargetsHtml, renderStageToggleHtml } from './gear_targets.js';
 import { wirePaperdollTooltips } from './item_tooltip.js';
 import { renderItemTesterDrawerHtml, renderStatPriorityHtml } from './skills_gear_reports.js';
-
-let gearPanelInstanceSeq = 0;
 
 const GEAR_HEADER_PREFIXES = [
   'Item Class:', 'Rarity:', 'Requires:', 'LevelReq:', 'Item Level:', 'Quality:', 'Implicits:', 'Sockets:',
@@ -53,12 +46,11 @@ export function mountGearPanel(container, {
   onEquipLive,
   onOpenSlotDialog,
   onStartScanGear,
+  onInstallFilter,
 } = {}) {
-  const instanceId = ++gearPanelInstanceSeq;
-
   let currentOverview = null, sensitivityReport = null, itemEvalResult = null, loadingAction = null, actionError = null;
   let itemDraftText = '', itemDraftSlot = '', evaluatedText = '', itemTesterOpen = false;
-  let gearViewMode = loadSavedGearViewMode(), gearWeaponSet = 1, priorityKey = '', priorityLoading = false;
+  let selectedSlot = '', gearStage = 'now', filterInstall = null, priorityKey = '', priorityLoading = false;
 
   onGameAssetsReady(() => {
     if (currentOverview && !container?.hidden) render();
@@ -80,40 +72,9 @@ export function mountGearPanel(container, {
       (currentOverview.audit?.pass1_coverage?.item_issues || []).map((x) => String(x.slot || x.name || ''))
     );
 
-    const hasWs2 = items.some((it) => /swap$/i.test(String(it.slot || '')));
-    const hasWs3 = items.some((it) => /set 3$/i.test(String(it.slot || '')));
-    if ((gearWeaponSet === 2 && !hasWs2) || (gearWeaponSet === 3 && !hasWs3)) {
-      gearWeaponSet = 1;
-    }
-
     const isLiveEditable = !isOffline;
-    const showPaperdoll = items.length > 0 || isLiveEditable;
-
-    const gearHtml = showPaperdoll
-      ? gearViewMode === 'cards' && items.length > 0
-        ? renderGearCardsHtml(items, { runesBySlotRaw: runesBySlot, jewelsByKey, itemIssuesBySlot, isLiveEditable, extractLines: extractGearCardModLines })
-        : renderGearPaperdollHtml(items, { instanceId, weaponSet: gearWeaponSet, runesBySlotRaw: runesBySlot, jewelsByKey, itemIssuesBySlot, isLiveEditable })
-      : `<div class="panel-muted">No equipped items in spec (evaluated against starter-gear templates).</div>`;
-
-    const wsToggleHtml =
-      gearViewMode === 'paperdoll' && (hasWs2 || hasWs3)
-        ? `<div class="segmented" role="group" aria-label="Weapon set">
-            <button type="button" class="seg-btn ${gearWeaponSet === 1 ? 'active' : ''}" data-gear-ws="1" aria-pressed="${gearWeaponSet === 1}">WS I</button>
-            ${hasWs2 ? `<button type="button" class="seg-btn ${gearWeaponSet === 2 ? 'active' : ''}" data-gear-ws="2" aria-pressed="${gearWeaponSet === 2}">WS II</button>` : ''}
-            ${hasWs3 ? `<button type="button" class="seg-btn ${gearWeaponSet === 3 ? 'active' : ''}" data-gear-ws="3" aria-pressed="${gearWeaponSet === 3}">WS III</button>` : ''}
-          </div>`
-        : '';
-
-    const viewToggleHtml = items.length
-      ? `<div class="segmented" role="group" aria-label="Gear view mode">
-          <button type="button" class="seg-btn ${gearViewMode === 'paperdoll' ? 'active' : ''}" data-gear-view="paperdoll" aria-pressed="${gearViewMode === 'paperdoll'}">Paper Doll</button>
-          <button type="button" class="seg-btn ${gearViewMode === 'cards' ? 'active' : ''}" data-gear-view="cards" aria-pressed="${gearViewMode === 'cards'}">Cards</button>
-        </div>`
-      : '';
-
-    const liveGearPromptHtml = isLiveEditable
-      ? `<div class="live-slot-hint muted small-code">Level and passives follow the game's log while Companion is on. PoE 2 doesn't log gear changes, so update a slot with Scan Gear (Ctrl+C the item in game), by equipping an evaluated drop, or by clicking the slot.</div>`
-      : '';
+    const targetOptions = () => ({ selectedSlot, stage: gearStage, loading: priorityLoading, items, runes: runesBySlot, isLiveEditable });
+    const lowMaxHit = (sensitivityReport?.gear_targets || []).some((t) => t.affixes.some((a) => a.fixes?.includes('max_hit')));
 
     const disabledAttr = isOffline ? 'disabled title="Disabled in Offline Snapshot mode"' : '';
     const drawerOpen = itemTesterOpen || loadingAction === 'item' || Boolean(itemEvalResult);
@@ -129,48 +90,60 @@ export function mountGearPanel(container, {
           jewelNodeIds: Object.keys(currentOverview.tree_state?.jewels || {}),
         })}
 
-        <div class="card">
+        <section class="card" aria-labelledby="gear-targets-title">
           <div class="card-header-row gear-head-row">
-            <h2 class="card-title" title="Equipped on your live character sheet (live.toml)">Equipped Gear (${items.length})</h2>
+            <h2 class="card-title" id="gear-targets-title">Gear to Look For${priorityLoading ? ' <span class="badge badge-neutral" role="status">Measuring</span>' : ''}</h2>
             <div class="inline-join">
+              ${renderStageToggleHtml(sensitivityReport, gearStage)}
               ${isLiveEditable ? `<button type="button" class="btn btn-sm btn-gold" data-action="scan-gear">Scan Gear</button>` : ''}
-              ${wsToggleHtml}
-              ${viewToggleHtml}
-              <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${priorityLoading ? 'disabled' : ''}>
-                ${priorityLoading ? 'Ranking...' : 'Refresh Gear Targets'}
-              </button>
+              <button type="button" class="btn btn-sm" data-action="install-gear-filter" title="Highlight these pickups on the ground in game" ${disabledAttr} ${loadingAction === 'filter' ? 'disabled' : ''}>${loadingAction === 'filter' ? 'Writing...' : 'Update Loot Filter'}</button>
+              <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${priorityLoading ? 'disabled' : ''}>Refresh</button>
             </div>
           </div>
-          ${liveGearPromptHtml}
-          ${gearHtml}
+          ${filterInstall ? `<div class="alert alert-good" role="status">Loot filter saved. In game, pick <strong>${escapeHtml(filterInstall.filename.replace(/\.filter$/, ''))}</strong> under Options &gt; Game &gt; Item Filter. If it is already on, type <code>/reloaditemfilter</code> in chat. Update it again after you change gear or level up.</div>` : ''}
+          ${renderGearTargetsHtml(sensitivityReport, targetOptions())}
+          <p class="muted gear-doll-note">${gearStage === 'plan'
+            ? 'The final gear in your plan.'
+            : `Numbers are the order to upgrade in, and ✓ means yours is better. Gold stats are the ones to get first. PoB2 measures each at an average roll for your level.${lowMaxHit ? ' Your max hit is low for this act, so life and defences rank above damage.' : ''}`}</p>
+        </section>
+
+        <details class="card" data-keep-open="worn-gear" ${isOffline ? 'open' : ''}>
+          <summary class="card-title">What You Wear (${items.length})</summary>
+          ${isLiveEditable ? '<p class="live-slot-hint muted">PoE 2 doesn\'t log gear changes. Update a slot here, with Scan Gear, or by equipping a tested item.</p>' : ''}
+          ${items.length
+            ? renderGearCardsHtml(items, { runesBySlotRaw: runesBySlot, jewelsByKey, itemIssuesBySlot, isLiveEditable, extractLines: extractGearCardModLines })
+            : '<div class="panel-muted">No equipped items in spec (evaluated against starter-gear templates).</div>'}
           ${renderStatPriorityHtml(sensitivityReport, currentOverview)}
-        </div>
-        ${renderGearTargetsHtml(sensitivityReport, currentOverview, { loading: priorityLoading, extractLines: extractGearCardModLines })}
+        </details>
       </div>
     `;
     openDetails.forEach((key) => container.querySelector(`details[data-keep-open="${key}"]`)?.setAttribute('open', ''));
 
-    if (gearViewMode === 'paperdoll') {
-      wirePaperdollTooltips(container);
-    }
+    wirePaperdollTooltips(container);
 
-    container.querySelectorAll('[data-gear-view]').forEach((btn) => {
+    container.querySelectorAll('[data-gear-stage]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.gearView === 'cards' ? 'cards' : 'paperdoll';
-        if (next === gearViewMode) return;
-        gearViewMode = next;
-        saveGearViewMode(next);
+        gearStage = btn.dataset.gearStage;
         render();
+        container.querySelector(`[data-gear-stage="${gearStage}"]`)?.focus();
       });
     });
 
-    container.querySelectorAll('[data-gear-ws]').forEach((btn) => {
+    const slotButtons = container.querySelectorAll('[data-target-slot]');
+    slotButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = Number(btn.dataset.gearWs || 1);
-        if (next === gearWeaponSet) return;
-        gearWeaponSet = next;
-        render();
+        selectedSlot = btn.dataset.targetSlot;
+        slotButtons.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+        const detail = container.querySelector('[data-gear-detail]');
+        detail.innerHTML = renderGearDetailHtml(sensitivityReport, targetOptions());
+        wirePaperdollTooltips(detail);
+        wireLiveSlots(detail);
       });
+    });
+
+    container.querySelector('[data-action="install-gear-filter"]')?.addEventListener('click', () => {
+      if (isOffline || !onInstallFilter) return;
+      runPanelAction('filter', async () => { filterInstall = await onInstallFilter(); }, 'Failed to write the loot filter');
     });
 
     const drawerEl = container.querySelector('[data-item-tester-drawer]');
@@ -187,7 +160,7 @@ export function mountGearPanel(container, {
       );
     });
 
-    container.querySelectorAll('[data-live-slot]').forEach((btn) => {
+    const wireLiveSlots = (root) => root.querySelectorAll('[data-live-slot]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         if (!isLiveEditable || !onOpenSlotDialog) return;
         e.preventDefault();
@@ -200,6 +173,7 @@ export function mountGearPanel(container, {
         onOpenSlotDialog({ slot, item: item || null });
       });
     });
+    wireLiveSlots(container);
 
     container.querySelectorAll('[data-live-unequip]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -282,7 +256,12 @@ export function mountGearPanel(container, {
         itemEvalResult = null;
         actionError = null;
       }
-      if (slugChanged) itemTesterOpen = false;
+      if (slugChanged) {
+        itemTesterOpen = false;
+        selectedSlot = '';
+        gearStage = 'now';
+        filterInstall = null;
+      }
       currentOverview = overview;
       render();
       refreshStatPriority(false);

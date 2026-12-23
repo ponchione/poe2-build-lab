@@ -58,11 +58,8 @@ import {
   resolveSupportArt,
   setGameAssetsForTest,
 } from './game_assets.js';
-import {
-  isTwoHandBlockingOffhand,
-  renderGearCardsHtml,
-  renderGearPaperdollHtml,
-} from './panels/gear_paperdoll.js';
+import { renderGearCardsHtml, renderGearPaperdollHtml } from './panels/gear_paperdoll.js';
+import { renderGearTargetsHtml } from './panels/gear_targets.js';
 import {
   extractSlotRunesMap,
   parseDetailedPoeItem,
@@ -1628,17 +1625,18 @@ test('Skill cards show each act skill with its supports, priority, and the optio
 
 test('Gear tab ranks upgrades for the worn items and re-ranks only when the build changes', async () => {
 
-  let rankCalls = 0;
+  let rankCalls = 0, rankedTargets = [];
   const liveHost = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
   const livePanel = mountGearPanel(liveHost, {
     onRunSensitivity: async () => {
       rankCalls += 1;
-      return {
+      const report = {
         weapon_set: 1, milestone: 'act2', probes: [],
         next_upgrades: [{ slot: 'Ring 1', base: 'Iron Ring', action: 'upgrade', lines: ['+39 to maximum Life'], replaces: [{ lines: ['+13 to maximum Life'], worth: 3.4 }], dps_gain_pct: 0, ehp_gain_pct: 4.2, score: 4.2 }],
         slots: [{ slot: 'Ring 1', base: 'Amethyst Ring', equipped: true, open_prefixes: 1, open_suffixes: 2, affixes: [{ rank: 1, action: 'add', lines: ['+39 to maximum Life'], dps_gain_pct: 0, ehp_gain_pct: 6.5, score: 6.5 }] }],
         gear_targets: [{
-          slot: 'Body Armour', item_type: 'Body Armour', any_base: false, drop_affix_count: 1,
+          slot: 'Body Armour', item_type: 'Body Armour', any_base: false, drop_affix_count: 1, upgrade: true,
+          pickups: [{ name: 'Marabout Garb', req_level: 16, magic: true }, { name: 'Studded Vest', req_level: 26, magic: false }],
           worn: { name: 'Pelt Mantle', sub_type: 'Armour/Energy Shield', req_level: 10 },
           base: { name: 'Marabout Garb', sub_type: 'Evasion/Energy Shield', req_level: 16 },
           affixes: [
@@ -1649,6 +1647,8 @@ test('Gear tab ranks upgrades for the worn items and re-ranks only when the buil
           goal: { milestone: 'act6', level: 62, raw: "Rarity: RARE\nWindrunner Coat\nHawker's Jacket\nImplicits: 0\n+125 to maximum Life" },
         }],
       };
+      rankedTargets = report.gear_targets;
+      return report;
     },
   });
   const liveOverview = testFixture.overview;
@@ -1659,9 +1659,15 @@ test('Gear tab ranks upgrades for the worn items and re-ranks only when the buil
   await settle();
   assert.equal(rankCalls, 1, 'an unchanged build is not re-ranked');
   assert.ok(liveHost.innerHTML.includes('Ring 1') && liveHost.innerHTML.includes('Next upgrades') && liveHost.innerHTML.includes('Upgrade') && liveHost.innerHTML.includes('replaces +13 to maximum Life') && liveHost.innerHTML.includes('+39 to maximum Life') && liveHost.innerHTML.includes('EHP +6.5%'));
-  for (const text of ['Marabout Garb', '+11–15% to Cold Resistance', 'low resist', 'Also good: +30–39 to maximum Life', 'DPS −1.5%', 'EHP +12.0%', 'You wear: Pelt Mantle (Armour/Energy Shield)', 'Hawker&#39;s Jacket', '+125 to maximum Life']) {
+  for (const text of ['Marabout Garb', '+11–15% to Cold Resistance', 'low resist', '+30–39 to maximum Life', 'DPS −1.5%', 'EHP +12.0%', 'You wear', 'data-live-slot="Body Armour"']) {
     assert.ok(liveHost.innerHTML.includes(text), `gear target shows ${text}`);
   }
+  assert.match(liveHost.innerHTML, /rare or blue:<\/strong> Marabout Garb<\/p><p><strong>Pick up rare:<\/strong> Studded Vest/);
+  const ring = { ...rankedTargets[0], slot: 'Ring 1', item_type: 'Ring', upgrade: false, goal: undefined };
+  const doll = (stage) => renderGearTargetsHtml({ milestone: 'act2', gear_targets: [ring, ...rankedTargets] }, { stage, selectedSlot: 'Body Armour', items: [], runes: {} });
+  assert.match(doll('now'), /aria-label="Ring 1: [^"]*, yours is better"/);
+  assert.match(doll('now'), /aria-pressed="true"\s+aria-label="Body Armour: Marabout Garb, upgrade 1"/, 'a slot whose item is better takes no upgrade number');
+  assert.ok(doll('plan').includes('Hawker&#39;s Jacket') && doll('plan').includes('+125 to maximum Life') && !doll('plan').includes('Marabout Garb'));
   const spec = liveOverview.spec;
   livePanel.update({ ...liveOverview, spec: { ...spec, character: { ...spec.character, level: Number(spec.character.level) + 1 } } });
   await settle();
@@ -1896,8 +1902,6 @@ test('Game assets resolver, PoE 2 tooltips, rune sockets, and Mobalytics paper-d
 
   const bowRaw = 'Item Class: Bows\nRarity: Magic\nRecurve Bow\nSockets: S S\nItem Level: 16\n45% increased Physical Damage\n';
   const staffRaw = 'Item Class: Quarterstaves\nRarity: Rare\nDoom Spire\nGothic Quarterstaff\nSockets: S S\n';
-  assert.equal(isTwoHandBlockingOffhand(bowRaw), false);
-  assert.equal(isTwoHandBlockingOffhand(staffRaw), true);
 
   const detailed = parseDetailedPoeItem(bowRaw, ['Iron Rune']);
   assert.equal(detailed.socketCount, 2);
@@ -1907,13 +1911,15 @@ test('Game assets resolver, PoE 2 tooltips, rune sockets, and Mobalytics paper-d
   assert.ok(tipHtml.includes('data:image/webp;base64,IRON'));
 
   const paperdollHtml = renderGearPaperdollHtml(
-    [{ key: 'w1', slot: 'Weapon 1', raw: staffRaw }],
-    { instanceId: 9, runesBySlotRaw: { 'Weapon 1 Rune 1': 'Iron Rune' } }
+    [
+      { slot: 'Weapon 1 Swap', label: 'Quarterstaff', item: { title: '', baseName: 'Serrated Recurve Bow', rarity: 'Rare' }, rank: 1, keep: false },
+      { slot: 'Helmet', label: 'Helmet', item: null, rank: 0, keep: false },
+    ],
+    { selectedSlot: 'Weapon 1 Swap' }
   );
-  assert.ok(paperdollHtml.includes('pd-ghost-img'));
-  assert.ok(paperdollHtml.includes('pd-rune-socket is-filled'));
-  assert.ok(paperdollHtml.includes('pd-rune-socket is-empty'));
-  assert.ok(paperdollHtml.includes('popover="hint"'));
+  assert.ok(paperdollHtml.includes('pd-area-weapon1 rarity-rare'), 'a swap weapon sits in the main-hand cell');
+  assert.ok(paperdollHtml.includes('data:image/webp;base64,BOW'));
+  assert.ok(paperdollHtml.includes('pd-area-helmet is-empty'));
 
   const cardsHtml = renderGearCardsHtml(
     [{ key: 'w1', slot: 'Weapon 1', raw: bowRaw }],
@@ -2281,7 +2287,6 @@ test('Live-first UX, baseline provenance, Tree Steps ticks, and live edit API', 
     formatLiveUpdatedToast,
   } = await import('./live_state.js');
   const { renderItemEvalResultHtml } = await import('./panels/skills_gear_reports.js');
-  const { renderGearPaperdollHtml } = await import('./panels/gear_paperdoll.js');
   const { createTreeProgressionController } = await import('./panels/tree_progression.js');
   const { isRoadmapStepChecked } = await import('./panels/skill_roadmap.js');
 
@@ -2325,9 +2330,9 @@ test('Live-first UX, baseline provenance, Tree Steps ticks, and live edit API', 
   assert.ok(evalCardHtml.includes('data-action="equip-eval-item"'));
   assert.ok(evalCardHtml.includes('vs Planned Lv 16'));
 
-  const livePdHtml = renderGearPaperdollHtml([], { isLiveEditable: true });
-  assert.ok(livePdHtml.includes('data-live-slot="Weapon 1"'));
-  assert.ok(livePdHtml.includes('data-live-slot="Ring 1"'));
+  const unmeasured = renderGearTargetsHtml(null, { stage: 'now', selectedSlot: 'Ring 1', items: [], runes: {}, isLiveEditable: true });
+  assert.ok(unmeasured.includes('data-target-slot="Weapon 1"'));
+  assert.ok(unmeasured.includes('data-live-slot="Ring 1"'), 'a slot can be updated before targets are measured');
 
   const liveCalls = [];
   const liveApi = createApiClient({
