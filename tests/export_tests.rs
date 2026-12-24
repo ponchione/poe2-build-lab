@@ -2408,13 +2408,69 @@ fn parse_item_text_decrements_remaining_implicits_for_disabled_implicit_lines() 
     assert_valid_poe2_markup_braces(&text_one);
 }
 
+/// The title of the first rule that matches `item` in an area of level `area`, which is the one the
+/// game applies, and whether that rule shows the item.
+fn filter_verdict<'a>(filter: &'a str, item: &[(&str, &str)], area: u32) -> (&'a str, bool) {
+    let area = area.to_string();
+    let value = |key: &str| match key {
+        "AreaLevel" | "ItemLevel" => area.as_str(),
+        _ => item.iter().find(|(k, _)| *k == key).map_or("0", |(_, v)| v),
+    };
+    let rank = |v: &str| {
+        let rarity = ["Normal", "Magic", "Rare", "Unique"]
+            .iter()
+            .position(|r| *r == v);
+        rarity.unwrap_or_else(|| v.parse().unwrap_or(0))
+    };
+    let matches = |line: &str| {
+        let (key, rest) = line.trim().split_once(' ').expect("keyword and arguments");
+        let have = value(key);
+        match key {
+            "BaseType" | "Class" => rest
+                .split('"')
+                .skip(1)
+                .step_by(2)
+                .any(|name| have == name || (!rest.starts_with("==") && have.contains(name))),
+            _ if key.starts_with("Set") || key.starts_with("Play") => true,
+            "MinimapIcon" | "DisableDropSound" => true,
+            _ => {
+                let (op, want) = rest.split_once(' ').unwrap_or(("==", rest));
+                let (have, want) = (rank(have), rank(want));
+                match op {
+                    "<" => have < want,
+                    "<=" => have <= want,
+                    ">=" => have >= want,
+                    _ => have == want,
+                }
+            }
+        }
+    };
+    filter
+        .split("\n\n")
+        .filter_map(|block| block.trim().strip_prefix("# "))
+        .filter_map(|block| {
+            let mut lines = block.lines();
+            let title = lines.next()?;
+            let shown = match lines.next()? {
+                "Show" => true,
+                "Hide" => false,
+                _ => return None,
+            };
+            lines.all(matches).then_some((title, shown))
+        })
+        .next()
+        .expect("every item matches a rule")
+}
+
 #[test]
 fn build_loot_filter_and_live_notes_export_produce_valid_outputs() {
     use poe2lab::export::{
-        FilterExportOptions, LiveBuildNotes, apply_live_notes_to_build, build_ggg_build,
-        generate_build_filter, run_filter_export_with_db, validate_filter_syntax,
-        validate_ggg_build, validate_ggg_build_json,
+        FilterExportOptions, FilterInput, FilterStrictness, LiveBuildNotes, LootTiers,
+        apply_live_notes_to_build, build_ggg_build, generate_build_filter,
+        run_filter_export_with_db, validate_filter_syntax, validate_ggg_build,
+        validate_ggg_build_json,
     };
+    use poe2lab::optimizer::GearTarget;
 
     let paths = common::workspace_paths();
     let db = common::open_db();
@@ -2428,16 +2484,23 @@ fn build_loot_filter_and_live_notes_export_produce_valid_outputs() {
     )
     .expect("load shadow fixture");
 
-    let generated = generate_build_filter(&loaded.spec, &db, "shadow-test", 74, "early-maps", &[])
+    let tiers = LootTiers::load_from_workspace(&paths).expect("loot tiers");
+    let generate = |level: u8, targets: &[GearTarget], strictness: FilterStrictness| {
+        let filter = generate_build_filter(&FilterInput {
+            spec: &loaded.spec,
+            db: &db,
+            tiers: &tiers,
+            slug: "shadow-test",
+            level,
+            milestone: "act2",
+            gear_targets: targets,
+            strictness,
+        })
         .expect("generate build filter");
-    validate_filter_syntax(&generated.filter_text).expect("valid .filter syntax");
-    assert!(generated.rule_blocks_count >= 5);
-    assert!(!generated.weapon_types.is_empty());
-    assert!(!generated.armour_archetypes.is_empty());
-    assert!(generated.filter_text.contains("Uncut Skill Gem"));
-    assert!(generated.filter_text.contains("Uncut Spirit Gem"));
-
-    let target: poe2lab::optimizer::GearTarget = serde_json::from_value(serde_json::json!({
+        validate_filter_syntax(&filter.filter_text).expect("valid .filter syntax");
+        filter
+    };
+    let target: GearTarget = serde_json::from_value(serde_json::json!({
         "slot": "Boots", "item_type": "Boots", "any_base": false, "affixes": [],
         "base": { "name": "Embossed Boots", "req_level": 16 }, "drop_affix_count": 3,
         "drop": { "dps_gain_pct": 0.0, "ehp_gain_pct": 10.0, "score": 10.0 }, "upgrade": true,
@@ -2447,27 +2510,95 @@ fn build_loot_filter_and_live_notes_export_produce_valid_outputs() {
         ]
     }))
     .expect("gear target");
-    let measured = generate_build_filter(&loaded.spec, &db, "shadow-test", 20, "act2", &[target])
-        .expect("generate filter from gear targets")
-        .filter_text;
-    validate_filter_syntax(&measured).expect("valid measured .filter syntax");
-    let first_match = |rarity: &str, base: &str| -> usize {
-        measured
-            .split("\nShow\n")
-            .position(|block| {
-                block.contains(&format!("Rarity == {rarity}\n"))
-                    && block.contains(&format!("\"{base}\""))
-            })
-            .unwrap_or(usize::MAX)
+    let measured = generate(20, std::slice::from_ref(&target), FilterStrictness::Regular);
+    assert!(!measured.weapon_types.is_empty());
+    assert!(!measured.armour_archetypes.is_empty());
+
+    let boots = |base, rarity, area| {
+        let item = [("Class", "Boots"), ("BaseType", base), ("Rarity", rarity)];
+        filter_verdict(&measured.filter_text, &item, area)
     };
-    let shrink = measured
-        .split("\nShow\n")
-        .position(|block| block.contains("Rarity <= Magic"))
-        .expect("rule that shrinks other magic and normal gear");
-    assert!(first_match("Rare", "Embossed Boots") < shrink);
-    assert!(first_match("Rare", "Threaded Shoes") < shrink);
-    assert!(first_match("Magic", "Embossed Boots") < shrink);
-    assert_eq!(first_match("Magic", "Threaded Shoes"), usize::MAX);
+    let beats_worn = ("Rare Armour That Beat Yours", true);
+    assert_eq!(boots("Embossed Boots", "Rare", 20), beats_worn);
+    assert_eq!(boots("Threaded Shoes", "Rare", 20), beats_worn);
+    assert_ne!(boots("Threaded Shoes", "Rare", 50), beats_worn);
+    assert_eq!(
+        boots("Embossed Boots", "Magic", 20).0,
+        "Magic Armour That Beat Yours"
+    );
+    assert_eq!(boots("Threaded Shoes", "Magic", 20).0, "Other Magic Gear");
+    assert_eq!(
+        boots("Embossed Boots", "Normal", 20).0,
+        "Plain Bases to Craft On"
+    );
+    assert!(boots("Threaded Shoes", "Normal", 5).1);
+    assert!(!boots("Threaded Shoes", "Normal", 20).1);
+    assert!(!boots("Threaded Shoes", "Magic", 70).1);
+    assert!(boots("Threaded Shoes", "Rare", 70).1);
+    let old_flask = |quality| {
+        let item = [
+            ("Class", "Life Flasks"),
+            ("BaseType", "Medium Life Flask"),
+            ("Quality", quality),
+        ];
+        filter_verdict(&measured.filter_text, &item, 30)
+    };
+    assert_eq!(old_flask("0"), ("Outgrown Flasks", false));
+    assert_eq!(old_flask("5"), ("Salvage for Scraps and Shards", true));
+
+    let plan_only = generate(74, &[], FilterStrictness::Strict);
+    let relaxed = generate(74, &[], FilterStrictness::Relaxed);
+    let plain_staff = [
+        ("Class", "Staves"),
+        ("BaseType", "Ashen Staff"),
+        ("Rarity", "Rare"),
+    ];
+    assert!(!filter_verdict(&plan_only.filter_text, &plain_staff, 80).1);
+    assert!(filter_verdict(&relaxed.filter_text, &plain_staff, 80).1);
+
+    let currency = |base| [("Class", "Stackable Currency"), ("BaseType", base)];
+    let skill_gem = |level| {
+        [
+            ("Class", "Uncut Skill Gems"),
+            ("BaseType", "Uncut Skill Gem"),
+            ("GemLevel", level),
+        ]
+    };
+    let waystone = |tier| [("Class", "Waystones"), ("WaystoneTier", tier)];
+    for filter in [&plan_only, &relaxed, &measured] {
+        let verdict = |item: &[(&str, &str)], area| {
+            let (title, shown) = filter_verdict(&filter.filter_text, item, area);
+            assert!(shown, "{item:?} must never be hidden");
+            title
+        };
+        assert_ne!(
+            verdict(&currency("Mirror of Kalandra"), 30),
+            verdict(&currency("Scroll of Wisdom"), 30)
+        );
+        assert_eq!(
+            verdict(&skill_gem("7"), 25),
+            "Uncut Gems for the Area You Are In"
+        );
+        assert_eq!(verdict(&skill_gem("7"), 40), "Outgrown Uncut Gems");
+        assert_ne!(verdict(&waystone("5"), 69), verdict(&waystone("5"), 70));
+        assert_eq!(verdict(&waystone("15"), 82), verdict(&waystone("5"), 69));
+        assert_eq!(
+            verdict(
+                &[("Class", "Added Next Patch"), ("BaseType", "New Item")],
+                70
+            ),
+            "Items This Filter Does Not Know"
+        );
+    }
+
+    for broken in [
+        "Show\n    Class == \"Shields\"\n",
+        "Show\n    PlayAlertSound 17 300\n",
+        "Show\n    BaseType == \"Gold\n",
+        "Show\n    SetFontSize 45\n\nShow\n    Rarity == Rare\n",
+    ] {
+        assert!(validate_filter_syntax(broken).is_err(), "{broken}");
+    }
 
     let tmp = tempdir().expect("tempdir");
     let install_dir = tmp.path().join("poe2_filters");
@@ -2479,6 +2610,7 @@ fn build_loot_filter_and_live_notes_export_produce_valid_outputs() {
         create: true,
         install_dir: Some(install_dir.clone()),
         gear_targets: Vec::new(),
+        strictness: FilterStrictness::Regular,
     };
     let report = run_filter_export_with_db(
         &paths,

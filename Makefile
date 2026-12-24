@@ -3,7 +3,7 @@ SHELL := /usr/bin/env bash
 
 BASE ?= HEAD
 
-.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck tighten-ratchets strip-comments doctor regress ingest extract-assets bump-upstream upgrade fmt ui play install-desktop-shortcut watch
+.PHONY: help check check-full check-all check-deep ui-smoke promises archcheck tighten-ratchets strip-comments doctor regress ingest extract-assets loot-tiers bump-upstream upgrade fmt ui play install-desktop-shortcut watch
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -46,6 +46,9 @@ ingest: ## Rebuild data/poe2.db from pinned vendor/ and overlays/patch_1_0.toml
 
 extract-assets: ## Extract PoE 2 v1.0 item/gem/rune icons from local Steam install into data/game-assets/
 	@cargo run --quiet -- extract-assets
+
+loot-tiers: ## Refresh loot filter value tiers in profiles/loot_tiers.toml from poe.ninja prices
+	@scripts/refresh-loot-tiers.py
 
 bump-upstream: ## Qualify latest PoB2 dev and skilltree in an isolated worktree before bumping vendor.lock
 	@scripts/bump-upstream.sh

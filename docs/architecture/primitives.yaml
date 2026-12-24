@@ -200,13 +200,16 @@ primitives:
 
   - id: exporter
     layer: L3
-    summary: Strict GGG .build v1 JSON serializer, campaign-to-endgame milestone staging, PoB2 share code output, and WSL2 BuildPlanner installer.
+    summary: Strict GGG .build v1 JSON serializer, campaign-to-endgame milestone staging, PoB2 share code output, area-aware .filter loot filters, and WSL2 BuildPlanner installer.
     reversibility: two_way_door
     paths:
       - "src/export/**"
+      - "scripts/refresh-loot-tiers.py"
     entrypoint: "src/export/mod.rs"
-    depends_on: ["workspace-config", "buildspec-codec", "gamedata-index", "passive-tree", "eval-regress", "guardrails", "optimizer"]
+    depends_on: ["workspace-config", "buildspec-codec", "gamedata-index", "passive-tree", "eval-regress", "guardrails", "optimizer", "character-copilot"]
     invariants:
+      - "Loot filters never hide currency, gems, uniques, waystones, keys, or items they do not recognise, and pass validate_filter_syntax before they are written, because the game drops a whole filter over one bad line."
+      - "Loot filter value tiers and client drop levels live in profiles/loot_tiers.toml; price tables change only through make loot-tiers."
       - "Exporter refuses to write or install illegal passive trees and validates character slugs against path traversal."
       - "Emitted .build JSON strictly conforms to GGG Build v1 schema with staged level_interval milestones."
     avoid:

@@ -1,5 +1,9 @@
 pub mod filter;
-mod filter_rules;
+mod filter_catalog;
+mod filter_gear;
+mod filter_loot;
+mod filter_style;
+mod filter_syntax;
 pub mod ggg_build;
 mod ggg_item_text;
 pub mod install;
@@ -27,10 +31,13 @@ use crate::pob::PobSupervisor;
 use crate::tree::{PassiveGraph, TreeViolation, validate_tree_inferred};
 
 pub use filter::{
-    FILTER_DIR_ENV, FilterExportOptions, FilterExportReport, GeneratedBuildFilter,
-    generate_build_filter, resolve_poe2_filter_dir, run_filter_export, run_filter_export_with_db,
-    validate_filter_syntax,
+    FILTER_DIR_ENV, FilterExportOptions, FilterExportReport, FilterInput, FilterStrictness,
+    GeneratedBuildFilter, generate_build_filter, resolve_poe2_filter_dir, run_filter_export,
+    run_filter_export_with_db,
 };
+pub use filter_catalog::LootTiers;
+pub use filter_style::{FilterLegendEntry, Look};
+pub use filter_syntax::validate_filter_syntax;
 pub use ggg_build::{
     Build, BuildInventorySlot, BuildPassive, BuildPassiveEntry, BuildSkill, BuildSkillEntry,
     BuildSupport, BuildSupportEntry, ExportIndex, ExportWarning, ExportWarningCode, GemDbRecord,

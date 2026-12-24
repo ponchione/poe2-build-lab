@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,21 +6,66 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::buildspec::{BuildSpec, load_buildspec_input};
+use crate::character::store::write_file_atomic;
 use crate::config::WorkspacePaths;
 use crate::db::{IndexDb, default_db_path};
 use crate::guardrails::MilestonesFile;
 use crate::optimizer::GearTarget;
 
-pub use super::filter_rules::validate_filter_syntax;
-use super::filter_rules::{
-    append_pickup_blocks, append_standard_blocks, format_show_block, is_armour_type,
-    load_db_bases_and_uniques, poe2_filter_class_name, quote_list, select_level_bases,
-};
+use super::filter_catalog::{DbFilterCatalog, LootTiers, filter_class};
+use super::filter_gear::append_equipment;
+use super::filter_loot::append_loot;
+use super::filter_style::{FilterLegendEntry, RuleSet, UNKNOWN};
+use super::filter_syntax::validate_filter_syntax;
 use super::ggg_item_text::parse_item_text;
 use super::install::{normalize_install_path, resolve_build_planner_dir};
 use super::staging::sanitize_filename_component;
 
 pub const FILTER_DIR_ENV: &str = "POE2LAB_FILTER_DIR";
+
+/// How much worthless equipment the filter hides. Currency, gems, uniques, waystones, and keys are
+/// never hidden.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterStrictness {
+    /// Hide nothing and give worthless items small labels
+    Relaxed,
+    /// Hide plain gear and outgrown flasks after act 1, and magic gear in maps
+    #[default]
+    Regular,
+    /// Also hide magic gear after act 2, and rares with a low unidentified tier in maps
+    Strict,
+}
+
+/// Area level from which each rarity of unwanted equipment is hidden.
+pub(super) struct HiddenFrom {
+    pub(super) rare: Option<u8>,
+    pub(super) magic: Option<u8>,
+    pub(super) normal: Option<u8>,
+}
+
+impl FilterStrictness {
+    pub(super) fn hides_from(self, first_map: u8) -> HiddenFrom {
+        let (rare, magic, normal) = match self {
+            Self::Relaxed => (None, None, None),
+            Self::Regular => (None, Some(first_map), Some(16)),
+            Self::Strict => (Some(first_map), Some(33), Some(4)),
+        };
+        HiddenFrom {
+            rare,
+            magic,
+            normal,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Relaxed => "relaxed",
+            Self::Regular => "regular",
+            Self::Strict => "strict",
+        }
+    }
+}
 
 /// Options controlling PoE 2 `.filter` generation and optional Windows install.
 #[derive(Debug, Clone, Default)]
@@ -33,291 +78,163 @@ pub struct FilterExportOptions {
     pub install_dir: Option<PathBuf>,
     /// What to look for in each slot, measured on the live character. Empty for a bare plan.
     pub gear_targets: Vec<GearTarget>,
+    pub strictness: FilterStrictness,
 }
 
 /// Structured report returned by CLI `poe2lab export --filter` and `POST /api/characters/{slug}/export-filter`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FilterExportReport {
     pub slug: String,
     pub milestone: String,
     pub level: u8,
+    pub strictness: FilterStrictness,
+    /// Whether upgrades were measured on the live character rather than taken from the plan.
+    pub measured: bool,
     pub filename: String,
     pub output_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_path: Option<String>,
-    pub weapon_types: Vec<String>,
-    pub armour_archetypes: Vec<String>,
-    pub target_unique_bases: Vec<String>,
-    pub base_types_count: usize,
-    pub rule_blocks_count: usize,
-    pub filter_text: String,
+    #[serde(flatten)]
+    pub filter: GeneratedBuildFilter,
+}
+
+/// Everything a filter is built from.
+pub struct FilterInput<'a> {
+    pub spec: &'a BuildSpec,
+    pub db: &'a IndexDb,
+    pub tiers: &'a LootTiers,
+    pub slug: &'a str,
+    pub level: u8,
+    pub milestone: &'a str,
+    pub gear_targets: &'a [GearTarget],
+    pub strictness: FilterStrictness,
 }
 
 /// Generated filter text plus metadata before writing/installing to disk.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct GeneratedBuildFilter {
     pub weapon_types: Vec<String>,
     pub armour_archetypes: Vec<String>,
     pub target_unique_bases: Vec<String>,
     pub base_types_count: usize,
     pub rule_blocks_count: usize,
+    /// What each kind of drop looks like, in match order.
+    pub legend: Vec<FilterLegendEntry>,
     pub filter_text: String,
 }
 
-/// Generate a valid, build-tailored PoE 2 v1.0 `.filter` from `spec` and `data/poe2.db`.
+/// What the build wants from the ground, resolved against the item database.
+pub(super) struct FilterPlan<'a> {
+    pub(super) level: u8,
+    pub(super) strictness: FilterStrictness,
+    pub(super) tiers: &'a LootTiers,
+    pub(super) catalog: &'a DbFilterCatalog,
+    pub(super) gear_targets: &'a [GearTarget],
+    /// Bases of the uniques in the plan.
+    pub(super) uniques: &'a BTreeSet<String>,
+    /// PoB2 type and sub-type of each planned weapon and off-hand.
+    pub(super) weapons: &'a BTreeSet<(String, Option<String>)>,
+    /// Defence types of the planned armour.
+    pub(super) archetypes: &'a BTreeSet<String>,
+}
+
+/// Generate a build-tailored PoE 2 v1.0 `.filter`.
 ///
-/// With `gear_targets`, only the bases that beat what the character wears stand out. Without them
-/// (a plan with no live character) every base of the plan's weapon and armour types does.
-pub fn generate_build_filter(
-    spec: &BuildSpec,
-    db: &IndexDb,
-    slug: &str,
-    level: u8,
-    milestone: &str,
-    gear_targets: &[GearTarget],
-) -> Result<GeneratedBuildFilter> {
-    let catalog = load_db_bases_and_uniques(db)?;
-    let (bases, by_name_lower, unique_to_base) = (
-        &catalog.bases,
-        &catalog.by_name_lower,
-        &catalog.unique_to_base,
-    );
-    let mut weapon_pairs: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-    let mut armour_archetypes: BTreeSet<String> = BTreeSet::new();
-    let mut target_unique_bases: BTreeSet<String> = BTreeSet::new();
-
-    for item in &spec.items {
-        let parsed = parse_item_text(&item.raw);
-        let is_unique = parsed.rarity.eq_ignore_ascii_case("UNIQUE");
-        if is_unique {
-            if let Some(base) = parsed.base_name.as_deref().filter(|s| !s.trim().is_empty()) {
-                target_unique_bases.insert(base.trim().to_string());
-            } else if let Some(title) = parsed.title.as_deref()
-                && let Some(base) = unique_to_base.get(&title.trim().to_ascii_lowercase())
-            {
-                target_unique_bases.insert(base.clone());
-            }
-        }
-        let Some(base_name) = parsed
-            .base_name
-            .as_deref()
-            .or(parsed.title.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
+/// Rules depend on the area level, so one file stays right from act 1 into maps. With
+/// `gear_targets`, bases that beat what the character wears stand out most.
+pub fn generate_build_filter(input: &FilterInput<'_>) -> Result<GeneratedBuildFilter> {
+    let catalog = DbFilterCatalog::load(input.db)?;
+    let mut uniques = BTreeSet::new();
+    let mut weapons = BTreeSet::new();
+    let mut archetypes = BTreeSet::new();
+    let mut add_kind = |name: &str| {
+        let Some(base) = catalog.base(name) else {
+            return;
         };
-        let Some(&idx) = by_name_lower.get(&base_name.to_ascii_lowercase()) else {
-            continue;
-        };
-        let row = &bases[idx];
-        if is_armour_type(&row.item_type) {
-            if let Some(sub) = row.sub_type.as_deref().filter(|s| !s.trim().is_empty()) {
-                armour_archetypes.insert(sub.to_string());
+        match base.item_type.as_str() {
+            "Body Armour" | "Boots" | "Gloves" | "Helmet" => {
+                archetypes.extend(base.sub_type.clone());
             }
-        } else if poe2_filter_class_name(&row.item_type, row.sub_type.as_deref()).is_some() {
-            weapon_pairs.insert((row.item_type.clone(), row.sub_type.clone()));
-        }
-    }
-
-    let mut weapon_bases: BTreeSet<String> = BTreeSet::new();
-    let mut weapon_classes: BTreeSet<String> = BTreeSet::new();
-    for (item_type, sub_type) in &weapon_pairs {
-        if let Some(cls) = poe2_filter_class_name(item_type, sub_type.as_deref()) {
-            weapon_classes.insert(cls.to_string());
-        }
-        for name in select_level_bases(bases, item_type, sub_type.as_deref(), level) {
-            weapon_bases.insert(name);
-        }
-    }
-
-    let mut armour_bases_by_slot: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
-    let mut total_selected_bases = weapon_bases.len();
-    for slot_type in ["Body Armour", "Helmet", "Gloves", "Boots"] {
-        let mut slot_bases = BTreeSet::new();
-        for arch in &armour_archetypes {
-            for name in select_level_bases(bases, slot_type, Some(arch.as_str()), level) {
-                slot_bases.insert(name);
+            "Amulet" | "Belt" | "Charm" | "Flask" | "Ring" => {}
+            item_type => {
+                if filter_class(item_type, base.sub_type.as_deref()).is_some() {
+                    weapons.insert((item_type.to_string(), base.sub_type.clone()));
+                }
             }
         }
-        if !slot_bases.is_empty() {
-            total_selected_bases += slot_bases.len();
-            armour_bases_by_slot.insert(slot_type, slot_bases.into_iter().collect());
-        }
-    }
-
-    let is_endgame = matches!(milestone, "early-maps" | "endgame") || level >= 65;
-    let target_gem_level = ((u32::from(level) / 4).clamp(1, 20)) as u8;
-    let target_support_tier = match milestone {
-        "act1" => 1,
-        "act2" => 2,
-        "act3" => 3,
-        "act4" => 4,
-        _ => 5,
     };
-
-    let mut blocks: Vec<String> = Vec::new();
-    let target_uniques_vec: Vec<String> = target_unique_bases.into_iter().collect();
-    if !target_uniques_vec.is_empty() {
-        let base_cond = format!("BaseType == {}", quote_list(&target_uniques_vec));
-        blocks.push(format_show_block(
-            "Target Build Uniques (from spec.toml)",
-            &[
-                "Rarity == Unique",
-                &base_cond,
-                "SetFontSize 45",
-                "SetTextColor 255 175 60 255",
-                "SetBorderColor 255 175 60 255",
-                "SetBackgroundColor 45 20 5 245",
-                "PlayAlertSound 6 300",
-                "PlayEffect Orange",
-                "MinimapIcon 0 Orange Star",
-            ],
-        ));
-    }
-
-    blocks.push(format_show_block(
-        "All Other Uniques",
-        &[
-            "Rarity == Unique",
-            "SetFontSize 40",
-            "SetTextColor 175 96 37 255",
-            "SetBorderColor 175 96 37 255",
-            "SetBackgroundColor 25 12 5 235",
-            "PlayAlertSound 3 250",
-            "PlayEffect Brown",
-            "MinimapIcon 1 Brown Star",
-        ],
-    ));
-
-    let gem_level = format!("GemLevel >= {target_gem_level}");
-    blocks.push(format_show_block(
-        &format!("Uncut Spirit & Skill Gems (Target Gem Level >= {target_gem_level})"),
-        &[
-            "BaseType \"Uncut Spirit Gem\" \"Uncut Skill Gem\"",
-            &gem_level,
-            "SetFontSize 42",
-            "SetTextColor 40 240 220 255",
-            "SetBorderColor 40 240 220 255",
-            "SetBackgroundColor 8 36 42 245",
-            "PlayAlertSound 2 280",
-            "PlayEffect Cyan",
-            "MinimapIcon 1 Cyan Triangle",
-        ],
-    ));
-
-    blocks.push(format_show_block(
-        &format!("Uncut Support Gems (Tier {target_support_tier}+)"),
-        &[
-            "BaseType \"Uncut Support Gem\"",
-            "SetFontSize 38",
-            "SetTextColor 120 230 255 255",
-            "SetBorderColor 90 200 240 255",
-            "SetBackgroundColor 10 28 38 235",
-            "PlayEffect Cyan Temp",
-            "MinimapIcon 2 Cyan Triangle",
-        ],
-    ));
-
-    if gear_targets.is_empty() {
-        append_plan_gear_blocks(
-            &mut blocks,
-            weapon_bases.into_iter().collect(),
-            &armour_bases_by_slot,
-            is_endgame,
-        );
-    } else {
-        total_selected_bases = append_pickup_blocks(&mut blocks, gear_targets);
-    }
-    append_standard_blocks(&mut blocks, is_endgame, !gear_targets.is_empty());
-
-    let join_or_any = |set: &BTreeSet<String>| {
-        if set.is_empty() {
-            "Any".to_string()
-        } else {
-            set.iter().cloned().collect::<Vec<_>>().join(", ")
+    let goals = input.gear_targets.iter().filter_map(|t| t.goal.as_ref());
+    let raws = input.spec.items.iter().map(|item| item.raw.as_str());
+    for raw in raws.chain(goals.map(|goal| goal.raw.as_str())) {
+        let item = parse_item_text(raw);
+        let (base, title) = (item.base_name.as_deref(), item.title.as_deref());
+        if item.rarity.eq_ignore_ascii_case("UNIQUE")
+            && let Some(base) = catalog.unique_drop_base(base, title)
+        {
+            uniques.insert(base.to_string());
+            add_kind(base);
+        } else if let Some(name) = base.or(title) {
+            add_kind(name);
         }
+    }
+    for target in input.gear_targets {
+        if target.slot.starts_with("Weapon") {
+            add_kind(&target.base.name);
+        }
+    }
+
+    let plan = FilterPlan {
+        level: input.level,
+        strictness: input.strictness,
+        tiers: input.tiers,
+        catalog: &catalog,
+        gear_targets: input.gear_targets,
+        uniques: &uniques,
+        weapons: &weapons,
+        archetypes: &archetypes,
+    };
+    let mut rules = RuleSet::default();
+    append_loot(&mut rules, &plan);
+    let base_types_count = append_equipment(&mut rules, &plan);
+    rules.show("Items This Filter Does Not Know", UNKNOWN, &[]);
+
+    let weapon_types: Vec<String> = plan
+        .weapon_classes()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let armour_archetypes: Vec<String> = archetypes.iter().cloned().collect();
+    let or_any = |names: &[String]| match names {
+        [] => "any".to_string(),
+        names => names.join(", "),
     };
     let header = format!(
-        "# Path of Exile 2 v1.0 Build-Tailored Loot Filter\n\
-         # Generated by poe2-build-lab for {slug} (Lv {level}, {milestone})\n\
-         # Weapons: {}\n\
-         # Armour Archetypes: {}\n\n",
-        join_or_any(&weapon_classes),
-        join_or_any(&armour_archetypes)
+        "# Path of Exile 2 loot filter for {}, made by poe2-build-lab\n\
+         # Level {} ({}), strictness {}, trade prices from {} ({})\n\
+         # Weapons: {}. Armour: {}.\n\
+         # Turn it on under Options > Game > Item Filter. After an update, type /reloaditemfilter in chat.\n",
+        input.slug,
+        input.level,
+        input.milestone,
+        input.strictness.as_str(),
+        input.tiers.priced_on,
+        input.tiers.league,
+        or_any(&weapon_types),
+        or_any(&armour_archetypes),
     );
-    let filter_text = format!("{header}{}", blocks.join("\n"));
+    let (rule_blocks_count, legend) = (rules.count, std::mem::take(&mut rules.legend));
+    let filter_text = rules.into_text(&header);
     validate_filter_syntax(&filter_text)?;
 
     Ok(GeneratedBuildFilter {
-        weapon_types: weapon_classes.into_iter().collect(),
-        armour_archetypes: armour_archetypes.into_iter().collect(),
-        target_unique_bases: target_uniques_vec,
-        base_types_count: total_selected_bases,
-        rule_blocks_count: blocks.len(),
+        weapon_types,
+        armour_archetypes,
+        target_unique_bases: uniques.iter().cloned().collect(),
+        base_types_count,
+        rule_blocks_count,
+        legend,
         filter_text,
     })
-}
-
-/// Highlights every base of the plan's weapon and armour types near the character's level.
-fn append_plan_gear_blocks(
-    blocks: &mut Vec<String>,
-    weapon_bases_vec: Vec<String>,
-    armour_bases_by_slot: &BTreeMap<&'static str, Vec<String>>,
-    is_endgame: bool,
-) {
-    let min_rarity = if is_endgame {
-        "Rarity >= Rare"
-    } else {
-        "Rarity >= Magic"
-    };
-    if !weapon_bases_vec.is_empty() {
-        let base_cond = format!("BaseType == {}", quote_list(&weapon_bases_vec));
-        blocks.push(format_show_block(
-            "Build Weapon Upgrade Bases",
-            &[
-                min_rarity,
-                &base_cond,
-                "SetFontSize 42",
-                "SetTextColor 255 230 120 255",
-                "SetBorderColor 240 190 70 255",
-                "SetBackgroundColor 38 28 10 245",
-                "PlayAlertSound 1 250",
-                "PlayEffect Yellow",
-                "MinimapIcon 1 Yellow Diamond",
-            ],
-        ));
-        if is_endgame {
-            blocks.push(format_show_block(
-                "Build Weapon Normal Crafting Bases (Endgame)",
-                &[
-                    "Rarity == Normal",
-                    "ItemLevel >= 78",
-                    &base_cond,
-                    "SetFontSize 36",
-                    "SetTextColor 235 235 235 255",
-                    "SetBorderColor 210 175 80 255",
-                    "SetBackgroundColor 24 20 12 230",
-                ],
-            ));
-        }
-    }
-
-    for (slot_type, slot_bases) in armour_bases_by_slot {
-        let base_cond = format!("BaseType == {}", quote_list(slot_bases));
-        blocks.push(format_show_block(
-            &format!("Build Armour Upgrades ({slot_type})"),
-            &[
-                min_rarity,
-                &base_cond,
-                "SetFontSize 38",
-                "SetTextColor 165 235 165 255",
-                "SetBorderColor 110 210 130 255",
-                "SetBackgroundColor 12 32 18 240",
-                "MinimapIcon 2 Green Square",
-            ],
-        ));
-    }
 }
 
 /// Resolve the Windows `Documents\My Games\Path of Exile 2\` directory for `.filter` installs.
@@ -355,19 +272,24 @@ pub fn run_filter_export_with_db(
     opts: &FilterExportOptions,
 ) -> Result<FilterExportReport> {
     let safe_slug = sanitize_filename_component(slug);
-    let generated =
-        generate_build_filter(spec, db, &safe_slug, level, milestone, &opts.gear_targets)?;
+    let filter = generate_build_filter(&FilterInput {
+        spec,
+        db,
+        tiers: &LootTiers::load_from_workspace(paths)?,
+        slug: &safe_slug,
+        level,
+        milestone,
+        gear_targets: &opts.gear_targets,
+        strictness: opts.strictness,
+    })?;
     let filename = format!("poe2lab_{safe_slug}.filter");
 
     let out_dir = opts
         .out_dir
         .clone()
         .unwrap_or_else(|| paths.root.join("builds").join(&safe_slug).join("export"));
-    fs::create_dir_all(&out_dir)
-        .with_context(|| format!("failed to create export directory {}", out_dir.display()))?;
     let output_path = out_dir.join(&filename);
-    fs::write(&output_path, &generated.filter_text)
-        .with_context(|| format!("failed to write filter {}", output_path.display()))?;
+    write_file_atomic(&output_path, filter.filter_text.as_bytes())?;
 
     let installed_path = if opts.install {
         let target_dir = resolve_poe2_filter_dir(paths, opts.install_dir.as_deref())?;
@@ -382,8 +304,7 @@ pub fn run_filter_export_with_db(
                 .with_context(|| format!("failed to create {}", target_dir.display()))?;
         }
         let dest = target_dir.join(&filename);
-        fs::write(&dest, &generated.filter_text)
-            .with_context(|| format!("failed to install filter to {}", dest.display()))?;
+        write_file_atomic(&dest, filter.filter_text.as_bytes())?;
         Some(dest.display().to_string())
     } else {
         None
@@ -393,15 +314,12 @@ pub fn run_filter_export_with_db(
         slug: safe_slug,
         milestone: milestone.to_string(),
         level,
+        strictness: opts.strictness,
+        measured: !opts.gear_targets.is_empty(),
         filename,
         output_path: output_path.display().to_string(),
         installed_path,
-        weapon_types: generated.weapon_types,
-        armour_archetypes: generated.armour_archetypes,
-        target_unique_bases: generated.target_unique_bases,
-        base_types_count: generated.base_types_count,
-        rule_blocks_count: generated.rule_blocks_count,
-        filter_text: generated.filter_text,
+        filter,
     })
 }
 

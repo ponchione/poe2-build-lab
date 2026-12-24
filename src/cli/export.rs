@@ -1,16 +1,21 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Args;
 
 use super::{SpecTargetArgs, StrictWsPoolArgs, emit, short_rev};
-use crate::character::{character_dir, resolve_spec_target};
+use crate::buildspec::load_buildspec_input;
+use crate::character::{CharacterProfile, character_dir, live_spec_path, resolve_spec_target};
 use crate::config::WorkspacePaths;
 use crate::export::{
-    ExportOptions, ExportReport, FilterExportOptions, FilterExportReport, StagingMode,
-    run_export_with_legality, run_filter_export,
+    ExportOptions, ExportReport, FilterExportOptions, FilterExportReport, FilterStrictness,
+    StagingMode, run_export_with_legality, run_filter_export,
 };
+use crate::optimizer::{GearPlan, GearTarget, SensitivityOptions, run_sensitivity_service};
+
+const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Args)]
 pub struct ExportArgs {
@@ -52,9 +57,14 @@ pub struct ExportArgs {
     #[arg(long)]
     pub allow_illegal: bool,
 
-    /// Generate a build-tailored Path of Exile 2 `.filter` loot filter instead of `.build` files
+    /// Generate a build-tailored Path of Exile 2 `.filter` loot filter instead of `.build` files.
+    /// For a character, upgrades are measured on its live gear unless --milestone picks a stage
     #[arg(long)]
     pub filter: bool,
+
+    /// How much worthless equipment the loot filter hides
+    #[arg(long, value_enum, default_value_t, requires = "filter")]
+    pub strictness: FilterStrictness,
 }
 
 pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Result<ExitCode> {
@@ -69,18 +79,29 @@ pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Resul
         .map(|slug| Ok::<_, anyhow::Error>(character_dir(paths, slug)?.join("export")))
         .transpose()?;
     if args.filter {
+        let live = target.character.as_ref();
+        let gear_targets = match live {
+            Some(profile) if args.milestones.is_empty() => {
+                measure_live_gear(paths, profile, &target.input)?
+            }
+            _ => Vec::new(),
+        };
         let fopts = FilterExportOptions {
             out_dir: args.out.or(default_out),
             milestone: args
                 .milestones
                 .first()
                 .cloned()
+                .or_else(|| live.map(|c| c.current_milestone.clone()))
                 .or(target.default_milestone),
-            level_override: target.character.as_ref().map(|c| c.current_level),
+            level_override: live
+                .filter(|_| args.milestones.is_empty())
+                .map(|c| c.current_level),
             install: args.install,
             create: args.create,
             install_dir: args.install_dir,
-            gear_targets: Vec::new(),
+            gear_targets,
+            strictness: args.strictness,
         };
         let report = run_filter_export(paths, &target.input, target.slug.as_deref(), &fopts)?;
         emit(&report, json_output, print_filter_pretty)?;
@@ -105,6 +126,27 @@ pub fn run(paths: &WorkspacePaths, args: ExportArgs, json_output: bool) -> Resul
     let report = run_export_with_legality(paths, &target.input, &opts, args.allow_illegal)?;
     emit(&report, json_output, print_export_pretty)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// What to look for in each slot, measured on the character's live gear as the Gear tab does.
+fn measure_live_gear(
+    paths: &WorkspacePaths,
+    profile: &CharacterProfile,
+    plan_input: &str,
+) -> Result<Vec<GearTarget>> {
+    let milestone = profile.current_milestone.as_str();
+    let plan = GearPlan {
+        current: load_buildspec_input(plan_input, Some(milestone), Some(paths))?.spec,
+        goal: load_buildspec_input(plan_input, None, Some(paths))?.spec,
+    };
+    let opts = SensitivityOptions {
+        milestone: Some(milestone.to_string()),
+        plan: Some(plan),
+        ..Default::default()
+    };
+    let live = live_spec_path(paths, profile)?.display().to_string();
+    let report = run_sensitivity_service(paths, &live, &opts, WORKER_TIMEOUT, WORKER_TIMEOUT)?;
+    Ok(report.gear_targets)
 }
 
 fn print_export_pretty(r: &ExportReport) {
@@ -172,19 +214,26 @@ fn print_filter_pretty(r: &FilterExportReport) {
     if let Some(inst) = &r.installed_path {
         println!("  installed:  {inst}");
     }
+    let filter = &r.filter;
+    let or_any = |names: &[String]| match names {
+        [] => "any".to_string(),
+        names => names.join(", "),
+    };
     println!(
-        "  rules:      {} blocks, {} targeted base types (weapons: {}, armour: {})",
-        r.rule_blocks_count,
-        r.base_types_count,
-        if r.weapon_types.is_empty() {
-            "any".to_string()
-        } else {
-            r.weapon_types.join(", ")
-        },
-        if r.armour_archetypes.is_empty() {
-            "any".to_string()
-        } else {
-            r.armour_archetypes.join(", ")
-        },
+        "  rules:      {} blocks, strictness {}, {} equipment bases stand out (weapons: {}, armour: {})",
+        filter.rule_blocks_count,
+        r.strictness.as_str(),
+        filter.base_types_count,
+        or_any(&filter.weapon_types),
+        or_any(&filter.armour_archetypes),
     );
+    println!(
+        "  upgrades:   {}",
+        if r.measured {
+            "measured on the live character"
+        } else {
+            "taken from the plan's gear types"
+        }
+    );
+    println!("  in game:    Options > Game > Item Filter, then /reloaditemfilter after an update");
 }

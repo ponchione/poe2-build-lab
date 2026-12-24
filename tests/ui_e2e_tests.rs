@@ -3700,12 +3700,19 @@ fn ui_e2e_quest_tracker_and_filter_export_routes() {
         addr,
         "POST",
         "/api/characters/shadow-s4/export-filter",
-        Some(&json!({ "install": false, "milestone": "act1" })),
+        Some(&json!({ "install": false, "milestone": "act1", "strictness": "relaxed" })),
     );
     assert_eq!(filter_resp.status, 200, "body={}", filter_resp.text());
     let filter_json = filter_resp.json();
     assert_eq!(filter_json["filename"], "poe2lab_shadow-s4.filter");
     assert!(filter_json["rule_blocks_count"].as_u64().unwrap_or(0) >= 5);
+    assert_eq!(filter_json["strictness"], "relaxed");
+    assert_eq!(filter_json["measured"], true);
+    assert!(
+        filter_json["legend"]
+            .as_array()
+            .is_some_and(|rules| rules.iter().all(|r| r["hidden"] == false))
+    );
     assert!(
         filter_json["filter_text"]
             .as_str()

@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
+use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::buildspec::BuildSpec;
@@ -12,7 +13,7 @@ use crate::copilot::{
     CapturedDeathScreenshot, attach_death_screenshot, default_death_log_path, read_death_entries,
 };
 use crate::export::{
-    ExportOptions, FilterExportOptions, FilterExportReport, LiveBuildNotes,
+    ExportOptions, FilterExportOptions, FilterExportReport, FilterStrictness, LiveBuildNotes,
     run_export_with_resources, run_filter_export_with_db,
 };
 use crate::pob::PobSupervisor;
@@ -20,7 +21,7 @@ use crate::pob::PobSupervisor;
 use super::api::api_milestone::make_export_resources;
 use super::api::api_optimizer::sensitivity_sync;
 use super::api::{
-    ApiError, AppState, ExportRequest, LoadedGameResources, SensitivityRequest, api_error_message,
+    ApiError, AppState, LoadedGameResources, SensitivityRequest, api_error_message,
     lock_ready_supervisor, resolve_effective_milestone, resolve_planned_spec,
     resolve_ui_milestone_spec, run_blocking_json,
 };
@@ -29,7 +30,15 @@ use super::skill_roadmap::build_skill_roadmap_sync;
 use super::tree_progression::resolve_set0_leveling_order;
 
 /// Request payload for `POST /api/characters/{slug}/export-filter`.
-pub type ExportFilterRequest = ExportRequest;
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ExportFilterRequest {
+    pub install: bool,
+    pub create_dir: bool,
+    pub install_dir: Option<PathBuf>,
+    pub milestone: Option<String>,
+    pub strictness: FilterStrictness,
+}
 
 /// `POST /api/characters/{slug}/export-filter` — Generate (and optionally install) a build-tailored `.filter`.
 pub async fn post_export_filter(
@@ -69,6 +78,7 @@ fn export_filter_sync(
         install_dir: body.install_dir,
         gear_targets: sensitivity_sync(state, &clean_slug, SensitivityRequest::default())?
             .gear_targets,
+        strictness: body.strictness,
     };
     let db = res.db_pool.checkout()?;
     run_filter_export_with_db(
