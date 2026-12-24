@@ -3457,6 +3457,39 @@
   }
 
   .filter-meta-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-block-start: 6px; }
+  .filter-strictness { font-size: var(--size-sm); color: var(--text-muted); white-space: nowrap; }
+  .filter-strictness-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+
+    & > .select { flex: 0 1 auto; min-inline-size: 0; }
+    & > .btn { flex-shrink: 0; }
+    .filter-meta-chips + & { margin-block-start: 8px; }
+  }
+
+  .loot-legend {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+    gap: 6px 16px;
+    max-block-size: 420px;
+    margin: 6px 0 0;
+    padding: 0;
+    overflow-y: auto;
+    list-style: none;
+
+    & > li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: var(--size-sm); }
+  }
+
+  .loot-label {
+    padding: 2px 8px;
+    border: 1px solid;
+    font-size: calc(8px + var(--loot-size) * 0.2px);
+    forced-color-adjust: none;
+  }
+
+  .loot-hidden { color: var(--text-muted); text-decoration: line-through; }
 
   .insight-card {
     --insight-tone: var(--status-info);

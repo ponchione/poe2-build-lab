@@ -1,6 +1,7 @@
 import { escapeHtml, parseRawItemHeader } from '../core.js';
 import { onGameAssetsReady } from '../game_assets.js';
 import { renderGearCardsHtml } from './gear_paperdoll.js';
+import { bindFilterStrictness, renderFilterLegendHtml, renderFilterStrictnessHtml } from './header_export.js';
 import { renderGearDetailHtml, renderGearTargetsHtml, renderStageToggleHtml } from './gear_targets.js';
 import { wirePaperdollTooltips } from './item_tooltip.js';
 import { renderItemTesterDrawerHtml, renderStatPriorityHtml } from './skills_gear_reports.js';
@@ -96,11 +97,15 @@ export function mountGearPanel(container, {
             <div class="inline-join">
               ${renderStageToggleHtml(sensitivityReport, gearStage)}
               ${isLiveEditable ? `<button type="button" class="btn btn-sm btn-gold" data-action="scan-gear" title="Ctrl+C on gear you wear saves it here. It does not judge drops">Save Worn Gear</button>` : ''}
-              <button type="button" class="btn btn-sm" data-action="install-gear-filter" title="Highlight these pickups on the ground in game" ${disabledAttr} ${loadingAction === 'filter' ? 'disabled' : ''}>${loadingAction === 'filter' ? 'Writing...' : 'Update Loot Filter'}</button>
+              <span class="filter-strictness-row">
+                ${renderFilterStrictnessHtml('gear-filter-strictness', disabledAttr)}
+                <button type="button" class="btn btn-sm" data-action="install-gear-filter" title="Highlight these pickups on the ground in game" ${disabledAttr} ${loadingAction === 'filter' ? 'disabled' : ''}>${loadingAction === 'filter' ? 'Writing...' : 'Update Loot Filter'}</button>
+              </span>
               <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${priorityLoading ? 'disabled' : ''}>Refresh</button>
             </div>
           </div>
-          ${filterInstall ? `<div class="alert alert-good" role="status">Loot filter saved. In game, pick <strong>${escapeHtml(filterInstall.filename.replace(/\.filter$/, ''))}</strong> under Options &gt; Game &gt; Item Filter. If it is already on, type <code>/reloaditemfilter</code> in chat. Update it again after you change gear or level up.</div>` : ''}
+          ${filterInstall ? `<div class="alert alert-good" role="status">Loot filter saved. In game, pick <strong>${escapeHtml(filterInstall.filename.replace(/\.filter$/, ''))}</strong> under Options &gt; Game &gt; Item Filter. If it is already on, type <code>/reloaditemfilter</code> in chat. It adjusts to the area you are in. Update it when your gear changes and every few levels.</div>
+          <details data-keep-open="filter-legend"><summary>What you will see in game</summary>${renderFilterLegendHtml(filterInstall.legend)}</details>` : ''}
           ${renderGearTargetsHtml(sensitivityReport, targetOptions())}
           <p class="muted gear-doll-note">${gearStage === 'plan'
             ? 'The final gear in your plan.'
@@ -145,6 +150,8 @@ export function mountGearPanel(container, {
       if (isOffline || !onInstallFilter) return;
       runPanelAction('filter', async () => { filterInstall = await onInstallFilter(); }, 'Failed to write the loot filter');
     });
+
+    bindFilterStrictness(container);
 
     const drawerEl = container.querySelector('[data-item-tester-drawer]');
     drawerEl?.addEventListener('toggle', () => { itemTesterOpen = drawerEl.open; });

@@ -4,7 +4,7 @@ import { bindPopoverFallbacks } from '../live_state.js';
 import { MILESTONE_LABELS } from '../milestones.js';
 import { mountActSplitBar } from './act_bar.js';
 import { formatLiveZonePill } from './companion_zone.js';
-import { renderBuildExportHtml, renderFilterExportHtml } from './header_export.js';
+import { bindFilterStrictness, renderBuildExportHtml, renderFilterExportHtml } from './header_export.js';
 import {
   attachNativeModalBehavior,
   buildWorkbenchHeaderShellHtml,
@@ -235,6 +235,7 @@ export function mountHeaderPanel(
         }
       });
       exportBody.querySelector('[data-action="install-filter-file"]')?.addEventListener('click', () => handleExportFilter(true));
+      bindFilterStrictness(exportBody, () => handleExportFilter(false));
       openNativeModalDialog(exportModal);
     } catch (err) {
       exportBody.innerHTML = `<div class="alert alert-bad" role="alert">${escapeHtml(err.message || 'Loot filter export failed')}</div>`;

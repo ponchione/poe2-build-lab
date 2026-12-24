@@ -2200,7 +2200,7 @@ test('Companion HUD controls normalize corners, surface Exclusive Fullscreen war
 
 test('WorldAreas zone pill, quest reward toast, and filter export preview', async () => {
   const { formatLiveZonePill, formatQuestZoneToast, createCompanionZoneCoordinator } = await import('./panels/companion_zone.js');
-  const { renderFilterExportHtml } = await import('./panels/header_export.js');
+  const { readFilterStrictness, renderFilterExportHtml } = await import('./panels/header_export.js');
 
   assert.equal(
     formatCompanionZone({ area_id: 'MapUberBoss_IronCitadel', area_name: 'The Iron Citadel', area_level: 82, zone_tag: 'pinnacle' }),
@@ -2240,7 +2240,17 @@ test('WorldAreas zone pill, quest reward toast, and filter export preview', asyn
     armour_archetypes: ['ES'],
     target_unique_bases: ['Gold Ring'],
     filter_text: 'Show\n    Class == "Staves"',
+    legend: [
+      { title: 'Items Worth <1 Divine', hidden: false, look: { size: 45, text: [200, 0, 0], border: [200, 0, 0], fill: [255, 255, 255, 255], sound: [6, 300], beam: 'Red', icon: [0, 'Red', 'Star'] } },
+      { title: 'Other Normal Gear', hidden: true, look: { size: 24, text: [1, 2, 3], border: [1, 2, 3], fill: [0, 0, 0, 0], sound: null, beam: null, icon: null } },
+    ],
   });
+  assert.ok(filterHtml.includes('color:rgb(200 0 0)') && filterHtml.includes('Items Worth &lt;1 Divine'));
+  assert.ok(filterHtml.includes('sound, red beam, red star on the map'));
+  assert.match(filterHtml, /loot-hidden">Other Normal Gear<\/span><span class="muted">hidden/);
+  const stored = (value) => ({ getItem: () => value });
+  assert.equal(readFilterStrictness(stored('strict')), 'strict');
+  assert.equal(readFilterStrictness(stored('toString')), 'regular');
   assert.ok(filterHtml.includes('14 rules'));
   assert.ok(filterHtml.includes('28 bases'));
   assert.ok(filterHtml.includes('Unique: Gold Ring'));
