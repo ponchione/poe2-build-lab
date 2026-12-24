@@ -47,6 +47,7 @@ pub const ITEM_EVAL_OUTPUT_KEYS: &[&str] = &[
     "SpiritUnreserved",
     "Mana",
     "ManaUnreserved",
+    "EffectiveMovementSpeedMod",
 ];
 
 pub(crate) const ITEM_EVAL_BASELINE_OPTS: EvalRequestOptions<'static> = EvalRequestOptions {

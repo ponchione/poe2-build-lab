@@ -10,7 +10,7 @@ file_lines:
   src/character/store.rs: 761
   src/cli/optimize.rs: 548
   src/copilot/death_log.rs: 1103
-  src/copilot/item_eval.rs: 1259
+  src/copilot/item_eval.rs: 1103
   src/db/query.rs: 1302
   src/export/ggg_build.rs: 1034
   src/guardrails/mod.rs: 471
@@ -26,6 +26,6 @@ file_lines:
   src/tree/graph.rs: 1072
   src/tree/legality.rs: 1986
   src/tree/steiner.rs: 858
-  src/ui/api.rs: 694
+  src/ui/api.rs: 654
   web/tree-canvas.js: 521
 legacy_layer_edges: []

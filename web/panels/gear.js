@@ -46,7 +46,6 @@ export function mountGearPanel(container, {
   onEvalItem,
   onEquipLive,
   onOpenSlotDialog,
-  onStartScanGear,
   onInstallFilter,
 } = {}) {
   let currentOverview = null, sensitivityReport = null, itemEvalResult = null, loadingAction = null, actionError = null;
@@ -96,7 +95,6 @@ export function mountGearPanel(container, {
             <h2 class="card-title" id="gear-targets-title">Gear to Look For${priorityLoading ? ' <span class="badge badge-neutral" role="status">Measuring</span>' : ''}</h2>
             <div class="inline-join">
               ${renderStageToggleHtml(sensitivityReport, gearStage)}
-              ${isLiveEditable ? `<button type="button" class="btn btn-sm btn-gold" data-action="scan-gear" title="Ctrl+C on gear you wear saves it here. It does not judge drops">Save Worn Gear</button>` : ''}
               <span class="filter-strictness-row">
                 ${renderFilterStrictnessHtml('gear-filter-strictness', disabledAttr)}
                 <button type="button" class="btn btn-sm" data-action="install-gear-filter" title="Highlight these pickups on the ground in game" ${disabledAttr} ${loadingAction === 'filter' ? 'disabled' : ''}>${loadingAction === 'filter' ? 'Writing...' : 'Update Loot Filter'}</button>
@@ -114,7 +112,7 @@ export function mountGearPanel(container, {
 
         <details class="card" data-keep-open="worn-gear" ${isOffline ? 'open' : ''}>
           <summary class="card-title">What You Wear (${items.length})</summary>
-          ${isLiveEditable ? '<p class="live-slot-hint muted">PoE 2 doesn\'t log gear changes. Update a slot here, with Save Worn Gear, or by equipping a tested item.</p>' : ''}
+          ${isLiveEditable ? '<p class="live-slot-hint muted">PoE 2 doesn\'t log gear changes. In game, press Ctrl+C twice on an item you wear to save it here, or pick a slot below.</p>' : ''}
           ${items.length
             ? renderGearCardsHtml(items, { runesBySlotRaw: runesBySlot, jewelsByKey, itemIssuesBySlot, isLiveEditable, extractLines: extractGearCardModLines })
             : '<div class="panel-muted">No equipped items in spec (evaluated against starter-gear templates).</div>'}
@@ -155,8 +153,6 @@ export function mountGearPanel(container, {
 
     const drawerEl = container.querySelector('[data-item-tester-drawer]');
     drawerEl?.addEventListener('toggle', () => { itemTesterOpen = drawerEl.open; });
-
-    container.querySelector('[data-action="scan-gear"]')?.addEventListener('click', () => onStartScanGear?.());
 
     container.querySelector('[data-action="equip-eval-item"]')?.addEventListener('click', () => {
       if (isOffline || !onEquipLive) return;

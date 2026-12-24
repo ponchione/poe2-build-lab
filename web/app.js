@@ -122,7 +122,7 @@ export async function bootstrapApp() {
   });
 
   let headerPanel = null, statsPanel = null, skillsPanel = null, gearPanel = null;
-  let treeCanvas = null, treeProgression = null, companion = null, liveDialogs = null;
+  let treeCanvas = null, treeProgression = null, liveDialogs = null;
 
   const hotReload = createHotReloadController({
     mode,
@@ -155,7 +155,6 @@ export async function bootstrapApp() {
 
   const liveActions = createLiveActionsController({
     appState, api, hotReload, dataCache,
-    getCompanion: () => companion,
     syncAllPanels: (opts) => syncAllPanels(opts),
     loadOverviewOnly: (opts) => loadOverviewOnly(opts),
     loadActiveCharacter: (opts) => loadActiveCharacter(opts),
@@ -215,7 +214,6 @@ export async function bootstrapApp() {
     },
     onEquipLive: (payload) => liveActions.equipLive(payload),
     onOpenSlotDialog: (ctx) => liveDialogs?.openSlotActionDialog({ ...ctx, overview: appState.overview }),
-    onStartScanGear: () => liveActions.startScanGear(),
     onInstallFilter: () => liveActions.exportFilter({ install: true }),
   });
 
@@ -248,7 +246,7 @@ export async function bootstrapApp() {
     flushTabIfDirty(appState.activeTab);
   });
 
-  companion = wireCompanionWorkbench({
+  wireCompanionWorkbench({
     mode, headerPanel, appState, api, hotReload,
     invalidateOverviewCache, invalidateAllCaches,
     loadOverviewOnly, loadActiveCharacter, syncAllPanels, onOpenTreeSteps: openTreeSteps, showToast,

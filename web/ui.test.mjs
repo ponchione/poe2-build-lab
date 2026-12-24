@@ -481,9 +481,11 @@ test('Search filtering, tooltip formatters, escaping, and verdict badges', () =>
   assert.equal(formatCompactNumber(168420), '168.4K');
   assert.equal(formatSignedDelta(1240, 7.4), '+1,240 (+7.4%)');
   assert.equal(formatSignedDelta(124000, 18.2), '+124.0K (+18.2%)');
-  assert.deepEqual(formatVerdictBadge('upgrade'), { text: 'UPGRADE', tone: 'good' });
-  assert.deepEqual(formatVerdictBadge('warning'), { text: 'WARNING', tone: 'warn' });
-  assert.deepEqual(formatVerdictBadge('downgrade'), { text: 'DOWNGRADE', tone: 'bad' });
+  assert.deepEqual(formatVerdictBadge('upgrade'), { text: 'BETTER', tone: 'good' });
+  assert.deepEqual(formatVerdictBadge('warning'), { text: 'CHECK FIRST', tone: 'warn' });
+  assert.deepEqual(formatVerdictBadge('downgrade'), { text: 'WORSE', tone: 'bad' });
+  assert.equal(formatVerdictBadge('sidegrade', { dps_delta_pct: 4, ehp_delta_pct: -3 }).text, 'TRADE-OFF');
+  assert.equal(formatVerdictBadge('sidegrade', { dps_delta_pct: 0, ehp_delta_pct: 0 }).text, 'SAME');
 
   const parsed = parseRawItemHeader(testFixture.overview.spec.items[0].raw);
   assert.equal(parsed.rarity, 'RARE');
@@ -1120,7 +1122,7 @@ test('Companion SSE state reducer, banner/upstream/death formatters, and live vs
     record: { item_name: 'Stormcaller Wand', dps_delta_pct: 12.34, phys_max_hit_delta_pct: 1.5 },
   });
   assert.equal(lootToast.tone, 'good');
-  assert.equal(lootToast.message, 'UPGRADE · Stormcaller Wand · DPS +12.3% · Max Hit +1.5%');
+  assert.equal(lootToast.message, 'BETTER · Stormcaller Wand · DPS +12.3% · Max Hit +1.5%');
   const warnToast = formatLootEvalNotification({
     verdict: 'warning',
     record: {

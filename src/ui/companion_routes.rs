@@ -21,7 +21,7 @@ use crate::character::{SaveSnapshotOptions, SaveSnapshotReport, save_snapshot_wi
 use super::api::{
     ApiError, AppState, ensure_character_exists, lock_ready_supervisor, run_blocking_json,
 };
-use super::companion::{ClipboardMode, CompanionSseEvent, CompanionState, CompanionStatus};
+use super::companion::{CompanionSseEvent, CompanionState, CompanionStatus};
 use super::live_attributes::replace_confirmed_attributes;
 use super::upstream::{UpstreamStatus, trigger_upstream_apply, trigger_upstream_check};
 
@@ -30,7 +30,6 @@ use super::upstream::{UpstreamStatus, trigger_upstream_apply, trigger_upstream_c
 #[serde(default)]
 pub struct UpdateCompanionRequest {
     pub watch_enabled: Option<bool>,
-    pub clipboard_mode: Option<ClipboardMode>,
     pub auto_install_build: Option<bool>,
     pub client_log_enabled: Option<bool>,
     pub hud_overlay_enabled: Option<bool>,

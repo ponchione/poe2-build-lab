@@ -19,7 +19,9 @@ pub mod export_html;
 pub mod game_assets_offline;
 pub mod geometry;
 pub mod hot_reload;
+mod item_scan;
 mod live_attributes;
+mod live_equip;
 mod live_ops;
 pub mod live_routes;
 mod live_spirit_gap;
@@ -43,8 +45,8 @@ pub mod upstream;
 
 pub use api::{AppState, LoadedGameResources};
 pub use companion::{
-    BuildAutoInstallEvent, ClipboardMode, CompanionSseEvent, CompanionState, CompanionStatus,
-    CompanionZone, PendingPassive, PendingShareCode, PendingTreeResync, SnapshotClipboardRequest,
+    BuildAutoInstallEvent, CompanionSseEvent, CompanionState, CompanionStatus, CompanionZone,
+    PendingPassive, PendingShareCode, PendingTreeResync, SnapshotClipboardRequest,
     UpdateCompanionRequest,
 };
 pub use companion_clipboard::{

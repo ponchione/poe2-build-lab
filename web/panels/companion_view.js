@@ -2,11 +2,11 @@ import { bindPopoverFallbacks } from '../live_state.js';
 import { attachNativeModalBehavior, openNativeModalDialog } from './live_dialogs.js';
 
 export function buildCompanionTriggerHtml(isLive) {
-  return `<button type="button" id="companion-trigger-btn" class="btn btn-sm companion-trigger" popovertarget="companion-popover" data-action="companion-toggle" ${isLive ? '' : 'disabled'} title="${isLive ? 'Live Companion status, watcher & upstream updates' : 'Live Companion controls require poe2lab ui'}"><span class="status-dot" data-companion-dot aria-hidden="true"></span><span>Companion</span><span class="badge badge-gold hidden" data-companion-scan-pill>SAVING GEAR</span><span class="companion-alert-dot hidden" data-companion-alert-dot aria-hidden="true"></span></button>`;
+  return `<button type="button" id="companion-trigger-btn" class="btn btn-sm companion-trigger" popovertarget="companion-popover" data-action="companion-toggle" ${isLive ? '' : 'disabled'} title="${isLive ? 'Live Companion status, watcher & upstream updates' : 'Live Companion controls require poe2lab ui'}"><span class="status-dot" data-companion-dot aria-hidden="true"></span><span>Companion</span><span class="companion-alert-dot hidden" data-companion-alert-dot aria-hidden="true"></span></button>`;
 }
 
 export function buildCompanionBannersHtml() {
-  return `<div class="companion-banner companion-scan-banner hidden" data-scan-gear-banner role="status" aria-live="polite"><div class="companion-banner-copy"><span class="badge badge-gold">SAVING WORN GEAR</span><strong>Ctrl+C saves the item as gear you wear. Drops are not judged until you press Done</strong></div><div class="companion-banner-actions"><button type="button" class="btn btn-sm btn-primary" data-scan-gear-done>Done</button></div></div><div class="companion-banner hidden" data-share-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-new-char-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-spirit-gap-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-attr-picks-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-tree-resync-banner role="status" aria-live="polite"></div>`;
+  return `<div class="companion-banner hidden" data-share-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-new-char-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-spirit-gap-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-attr-picks-banner role="status" aria-live="polite"></div><div class="companion-banner hidden" data-tree-resync-banner role="status" aria-live="polite"></div>`;
 }
 
 export function buildCompanionOverlayHtml() {
@@ -18,21 +18,11 @@ export function buildCompanionOverlayHtml() {
       </div>
       <label class="companion-toggle-row">
         <div class="companion-toggle-copy">
-          <span class="companion-row-title">Clipboard Watcher</span>
-          <span class="companion-sub">Foreground-gated to PoE 2 + PoB2 only</span>
+          <span class="companion-row-title">Scan Items with Ctrl+C</span>
+          <span class="companion-sub">Press it over an item or gem in game to see if it is better than yours. Press it again on the same one to save it as worn. Reads only what you copy in PoE 2 and PoB2.</span>
         </div>
         <input type="checkbox" switch data-comp-toggle="watch_enabled" />
       </label>
-      <div class="companion-mode-row">
-        <div class="companion-toggle-copy">
-          <span class="companion-row-title">Ctrl+C Action</span>
-          <span class="companion-sub" data-comp-mode-meta>Ctrl+C compares the item with what you wear</span>
-        </div>
-        <div class="segmented" role="group" aria-label="Clipboard Ctrl+C mode">
-          <button type="button" class="seg-btn active" data-comp-clip-mode="evaluate" aria-pressed="true">Check Loot</button>
-          <button type="button" class="seg-btn" data-comp-clip-mode="equip" aria-pressed="false">Save Worn Gear</button>
-        </div>
-      </div>
       <label class="companion-toggle-row">
         <div class="companion-toggle-copy">
           <span class="companion-row-title">Auto-install .build on Save</span>
@@ -68,15 +58,6 @@ export function buildCompanionOverlayHtml() {
       <p class="companion-dialog-copy">Session stopped — you may close this tab.</p>
     </dialog>
   `;
-}
-
-export function formatClipboardModeMeta(mode, watchEnabled) {
-  if (mode === 'equip') {
-    return watchEnabled
-      ? 'Ctrl+C saves the item as gear you wear. Drops are not judged'
-      : 'Turn on Clipboard Watcher to save the gear you wear';
-  }
-  return 'Ctrl+C compares the item with what you wear';
 }
 
 export function bindCompanionOverlayFallbacks({ popoverEl, triggerBtn, stopBtn, shutdownDialog, isLive }) {

@@ -13,15 +13,11 @@ use crate::character::validate::non_empty_trimmed;
 use crate::character::{
     CharacterProfile, CreateCharacterOptions, UpdateCharacterOptions, character_dir,
     create_character, get_active_character, list_characters_report, live_spec_file_path,
-    live_spec_path, load_character, set_active_character, store, sync_live_spec_profile_fields,
+    live_spec_path, load_character, set_active_character, sync_live_spec_profile_fields,
     update_character, validate_slug,
 };
 use crate::config::WorkspacePaths;
-use crate::copilot::{
-    ClientLogSession, ItemEvalOptions, ItemEvalSession, ItemInputSource, QuestRewardCatalog,
-    WorldAreaCatalog, append_loot_eval, build_loot_eval_record, default_loot_evals_path,
-    evaluate_item_with_session, flag_level_requirement, normalize_raw_item_text,
-};
+use crate::copilot::{ClientLogSession, ItemEvalSession, QuestRewardCatalog, WorldAreaCatalog};
 use crate::db::{IndexDb, default_db_path, skilltree_data_path};
 use crate::eval::UpstreamPins;
 use crate::export::ExportIndex;
@@ -59,6 +55,7 @@ use self::api_optimizer::{sensitivity_sync, supports_sync};
 use self::api_pool::IndexDbPool;
 use super::companion::CompanionState;
 use super::geometry::TreeGeometryCache;
+use super::item_scan::evaluate_and_record_item_sync;
 use super::server::http_cache::{TreeAssetsState, WebStaticCache, build_cached_response};
 use super::tree_assets::{RawSkilltreeExport, TreeVisualCatalog};
 
@@ -165,6 +162,8 @@ impl LoadedGameResources {
 pub struct AppState {
     pub paths: WorkspacePaths,
     pub supervisor: Arc<Mutex<PobSupervisor>>,
+    /// Reserved for item scans and live edits, so a long analysis on `supervisor` never delays them.
+    pub(crate) scan_supervisor: Arc<Mutex<PobSupervisor>>,
     pub boot_timeout: Duration,
     pub request_timeout: Duration,
     pub companion: Arc<CompanionState>,
@@ -181,7 +180,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Load all static indexes in parallel and boot one persistent [`PobSupervisor`]
+    /// Load all static indexes in parallel and boot both persistent [`PobSupervisor`] workers
     /// in the background for the UI server.
     pub fn initialize(
         paths: WorkspacePaths,
@@ -195,13 +194,16 @@ impl AppState {
                 db_path.display()
             );
         }
-        let supervisor =
-            PobSupervisor::spawn_background(paths.clone(), boot_timeout, request_timeout);
+        let spawn_worker =
+            || PobSupervisor::spawn_background(paths.clone(), boot_timeout, request_timeout);
+        let supervisor = spawn_worker();
+        let scan_supervisor = spawn_worker();
 
         let resources = match LoadedGameResources::load(&paths) {
             Ok(loaded) => loaded,
             Err(err) => {
                 let _ = supervisor.shutdown();
+                let _ = scan_supervisor.shutdown();
                 return Err(err);
             }
         };
@@ -220,6 +222,7 @@ impl AppState {
         Ok(Self {
             paths,
             supervisor: Arc::new(Mutex::new(supervisor)),
+            scan_supervisor: Arc::new(Mutex::new(scan_supervisor)),
             boot_timeout,
             request_timeout,
             companion: Arc::new(CompanionState::new(&resources.upstream)),
@@ -299,19 +302,20 @@ impl AppState {
             fresh_session.set_shared_metadata(new_pins.clone(), new_keys);
             *session = fresh_session;
         }
-        let old_sup = {
-            let mut sup_guard = self
-                .supervisor
-                .lock()
-                .map_err(|_| anyhow::anyhow!("PoB2 supervisor mutex poisoned"))?;
-            let replacement = PobSupervisor::spawn_background(
-                self.paths.clone(),
-                self.boot_timeout,
-                self.request_timeout,
-            );
-            std::mem::replace(&mut *sup_guard, replacement)
-        };
-        let _ = old_sup.shutdown();
+        for worker in [&self.supervisor, &self.scan_supervisor] {
+            let old_sup = {
+                let mut sup_guard = worker
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("PoB2 supervisor mutex poisoned"))?;
+                let replacement = PobSupervisor::spawn_background(
+                    self.paths.clone(),
+                    self.boot_timeout,
+                    self.request_timeout,
+                );
+                std::mem::replace(&mut *sup_guard, replacement)
+            };
+            let _ = old_sup.shutdown();
+        }
         self.companion.upstream().set_current_pins(&new_pins);
         self.companion
             .broadcast_hot_reload("assets", None, vec!["upstream".to_string()]);
@@ -621,8 +625,17 @@ pub(crate) fn resolve_live_spec(
 pub(crate) fn lock_ready_supervisor(
     state: &AppState,
 ) -> Result<MutexGuard<'_, PobSupervisor>, ApiError> {
-    let mut sup = state
-        .supervisor
+    lock_ready(&state.supervisor)
+}
+
+pub(crate) fn lock_scan_supervisor(
+    state: &AppState,
+) -> Result<MutexGuard<'_, PobSupervisor>, ApiError> {
+    lock_ready(&state.scan_supervisor)
+}
+
+fn lock_ready(worker: &Mutex<PobSupervisor>) -> Result<MutexGuard<'_, PobSupervisor>, ApiError> {
+    let mut sup = worker
         .lock()
         .map_err(|_| anyhow::anyhow!("PoB2 supervisor mutex poisoned"))?;
     sup.ensure_ready()
@@ -638,57 +651,4 @@ pub(crate) fn api_error_message(err: &ApiError) -> String {
         | ApiError::TreeIllegal { message: msg, .. } => msg.clone(),
         ApiError::Internal(e) => format!("{e:#}"),
     }
-}
-
-pub(crate) fn evaluate_and_record_item_sync(
-    state: &AppState,
-    slug: &str,
-    raw_text: &str,
-    slot: Option<&str>,
-) -> Result<ItemEvalUiResponse, ApiError> {
-    let (clean_slug, profile, live_path) = resolve_live_spec(state, slug)?;
-    let build_input = live_path.display().to_string();
-    let eval_level = profile.current_level;
-    let effective_milestone = profile.current_milestone.clone();
-
-    let normalized =
-        normalize_raw_item_text(raw_text).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let opts = ItemEvalOptions {
-        slot: non_empty_trimmed(slot).map(ToOwned::to_owned),
-        milestone: Some(effective_milestone),
-    };
-
-    let mut report = {
-        let mut sup = lock_ready_supervisor(state)?;
-        let mut session = state
-            .item_eval_session
-            .lock()
-            .map_err(|_| ApiError::Internal(anyhow::anyhow!("item_eval_session mutex poisoned")))?;
-        evaluate_item_with_session(
-            &state.paths,
-            &mut sup,
-            &mut session,
-            &build_input,
-            &normalized,
-            ItemInputSource::Inline,
-            &opts,
-        )
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?
-    };
-    flag_level_requirement(&mut report, eval_level);
-
-    let loot_path = default_loot_evals_path(&state.paths, &clean_slug)?;
-    let existing_count = store::count_jsonl_records(&loot_path);
-    let record_id = format!("loot-{:04}", existing_count + 1);
-    let record = build_loot_eval_record(record_id, normalized, report.clone());
-    {
-        let _guard = state.builds_gate.begin_internal_write();
-        append_loot_eval(&state.paths, &clean_slug, &record)?;
-    }
-
-    Ok(ItemEvalUiResponse {
-        verdict: record.verdict,
-        report,
-        record,
-    })
 }

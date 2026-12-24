@@ -8,7 +8,7 @@ import { applySwitchRoleFallback, formatLiveUpdatedToast } from '../live_state.j
 import { mountCompanionHudControls, playBrowserHudChime, resolveCompanionHudChime } from './companion_hud_controls.js';
 import {
   bindCompanionOverlayFallbacks, buildCompanionBannersHtml, buildCompanionOverlayHtml,
-  buildCompanionTriggerHtml, formatClipboardModeMeta,
+  buildCompanionTriggerHtml,
 } from './companion_view.js';
 import { mountNewCharacterBanner } from './companion_new_character.js';
 import { createCompanionZoneCoordinator } from './companion_zone.js';
@@ -28,16 +28,11 @@ export function mountCompanionControls({
 
   const triggerBtn = triggerHost?.querySelector('[data-action="companion-toggle"]');
   const triggerDot = triggerHost?.querySelector('[data-companion-dot]');
-  const scanPill = triggerHost?.querySelector('[data-companion-scan-pill]');
   const alertDot = triggerHost?.querySelector('[data-companion-alert-dot]');
   const shareBanner = bannerHost?.querySelector('[data-share-banner]');
-  const scanBanner = bannerHost?.querySelector('[data-scan-gear-banner]');
-  const scanDoneBtn = bannerHost?.querySelector('[data-scan-gear-done]');
   const q = (sel) => overlayHost?.querySelector(sel);
   const popoverEl = q('#companion-popover'), closePopBtn = q('[data-comp-close]'), statePill = q('[data-comp-state-pill]');
   const autoInstallMeta = q('[data-comp-autoinstall-meta]');
-  const clipModeMeta = q('[data-comp-mode-meta]');
-  const clipModeBtns = Array.from(overlayHost?.querySelectorAll('[data-comp-clip-mode]') || []);
   const logBadge = q('[data-comp-log-badge]'), zoneMeta = q('[data-comp-zone-meta]'), hudMount = q('[data-comp-hud-mount]');
   const upstreamCard = q('[data-comp-upstream-card]'), lastErrEl = q('[data-comp-last-err]'), stopBtn = q('[data-comp-stop-btn]');
   const shutdownDialog = q('#companion-shutdown-dialog'), stoppedDialog = q('#companion-stopped-dialog');
@@ -76,32 +71,6 @@ export function mountCompanionControls({
     }
   });
   stoppedDialog?.addEventListener('cancel', (e) => e.preventDefault());
-
-  async function applyClipboardMode(nextMode, { enableWatch = false } = {}) {
-    if (!isLive || !companionClient || toggling) return;
-    toggling = true;
-    render();
-    try {
-      const payload = { clipboard_mode: nextMode };
-      if (enableWatch) payload.watch_enabled = true;
-      const next = await companionClient.updateCompanion(payload);
-      if (next) setState(next);
-    } catch (err) {
-      onToast?.(err.message || 'Failed to update clipboard mode', 'bad');
-    } finally {
-      toggling = false;
-      render();
-    }
-  }
-
-  clipModeBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const targetMode = btn.dataset.compClipMode === 'equip' ? 'equip' : 'evaluate';
-      if (targetMode === (status.clipboard_mode || 'evaluate')) return;
-      applyClipboardMode(targetMode, { enableWatch: targetMode === 'equip' && !status.watch_enabled });
-    });
-  });
-  scanDoneBtn?.addEventListener('click', () => applyClipboardMode('evaluate'));
 
   toggleInputs.forEach((input) => {
     input.addEventListener('change', async () => {
@@ -190,20 +159,9 @@ export function mountCompanionControls({
 
   function render() {
     const ind = getCompanionIndicator(status, connectionState, mode);
-    const clipMode = status.clipboard_mode === 'equip' ? 'equip' : 'evaluate';
-    const isScanning = isLive && Boolean(status.watch_enabled) && clipMode === 'equip';
     if (triggerDot) triggerDot.className = `status-dot ${ind.dotClass}`;
-    if (scanPill) scanPill.classList.toggle('hidden', !isScanning);
     if (alertDot) alertDot.classList.toggle('hidden', !isLive || !hasCompanionAlert(status));
-    if (scanBanner) scanBanner.classList.toggle('hidden', !isScanning);
     if (statePill) { statePill.className = `badge badge-${ind.tone}`; statePill.textContent = ind.label; }
-    if (clipModeMeta) clipModeMeta.textContent = formatClipboardModeMeta(clipMode, status.watch_enabled);
-    clipModeBtns.forEach((btn) => {
-      const active = btn.dataset.compClipMode === clipMode;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-pressed', String(active));
-      btn.disabled = !isLive || toggling || connectionState === 'stopped';
-    });
     if (autoInstallMeta) autoInstallMeta.textContent = formatAutoInstallSummary(status.last_auto_install);
     if (logBadge) logBadge.classList.toggle('hidden', !status.client_log_enabled || Boolean(status.client_log_attached));
     if (zoneMeta) {
@@ -239,7 +197,6 @@ export function mountCompanionControls({
       return status;
     },
     setConnectionState(next) { connectionState = next; render(); },
-    setClipboardMode: applyClipboardMode,
     applyUpstream: () => runUpstreamAction(false),
     render,
   };
@@ -370,7 +327,6 @@ export function wireCompanionWorkbench({
 
   return {
     controls,
-    setClipboardMode: (nextMode, opts) => controls.setClipboardMode(nextMode, opts),
     close: () => subscription?.close(),
   };
 }

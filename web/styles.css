@@ -2229,7 +2229,6 @@
   }
 
   .companion-toggle-row,
-  .companion-mode-row,
   .companion-hud-bar {
     display: flex;
     align-items: center;
@@ -3327,14 +3326,6 @@
     outline: 2px solid Highlight;
     outline-offset: 2px;
   }
-}
-
-@layer overlays {
-  .companion-scan-banner {
-    border-color: color-mix(in oklab, var(--accent-gold) 65%, var(--border-strong));
-    background: color-mix(in oklab, var(--accent-gold) 14%, var(--bg-card));
-  }
-
 }
 
 @layer components {

@@ -41,21 +41,77 @@ fn slot_item_raw<'a>(spec: &'a BuildSpec, slot: &str) -> Option<&'a str> {
     Some(item.raw.trim())
 }
 
+/// A copied item that is already on the live sheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WornItem {
+    pub slot: String,
+    /// `true` when runes, quality, or crafting changed its text since it was saved.
+    pub changed: bool,
+}
+
+/// Item text without the lines and marks that change while the item stays the same: charges left
+/// and requirements the wearer does not meet yet.
+pub fn stable_item_text(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("Currently has "))
+        .map(|line| line.replace(" (unmet)", ""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Name, base, and item level of a rare, which stay fixed when the item is improved. Other
+/// rarities share names, so two different ones can look alike.
+fn rare_identity(raw: &str) -> Option<(String, &str)> {
+    let field = |prefix: &str| {
+        raw.lines()
+            .find_map(|line| line.trim().strip_prefix(prefix))
+            .map(str::trim)
+    };
+    field("Rarity:").filter(|rarity| rarity.eq_ignore_ascii_case("rare"))?;
+    Some((display_name_from_header(raw), field("Item Level:")?))
+}
+
+/// The slot already holding `raw_item`, so copying worn gear is recognised instead of judged.
+pub fn find_worn_item(spec: &BuildSpec, raw_item: &str) -> Option<WornItem> {
+    let slot_of = |item: &ItemSpec| {
+        item.slot.clone().or_else(|| {
+            spec.tree
+                .jewels
+                .iter()
+                .find(|(_, key)| **key == item.key)
+                .map(|(node_id, _)| format!("Jewel {node_id}"))
+        })
+    };
+    let text = stable_item_text(raw_item);
+    let identity = rare_identity(raw_item);
+    let same = spec
+        .items
+        .iter()
+        .find(|it| stable_item_text(&it.raw) == text)
+        .map(|it| (it, false));
+    let improved = || {
+        spec.items
+            .iter()
+            .find(|it| identity.is_some() && rare_identity(&it.raw) == identity)
+            .map(|it| (it, true))
+    };
+    let (item, changed) = same.or_else(improved)?;
+    slot_of(item).map(|slot| WornItem { slot, changed })
+}
+
 fn is_swap_slot(slot: &str) -> bool {
     slot.to_ascii_lowercase().ends_with(" swap")
 }
 
 /// Picks the slot for equipping `raw_item` on the live sheet: the requested slot, else the slot
-/// already holding this exact item (so re-copying worn gear changes nothing), else an empty slot.
-/// When several slots fit and all are filled (rings, one-handed weapons), a scan of worn gear
-/// (`scan_order`, slots oldest first) replaces the slot scanned longest ago, so copying every worn
-/// ring always ends with exactly those rings. Any other caller must name the slot being replaced.
+/// already holding this item, else an empty slot. When several slots fit and all are filled (rings,
+/// one-handed weapons), the caller must name the slot being replaced.
 pub fn resolve_equip_slot(
     spec: &BuildSpec,
     valid_info: &ValidSlotsResult,
     explicit_slot: Option<&str>,
     raw_item: &str,
-    scan_order: Option<&[String]>,
 ) -> Result<String> {
     if valid_info.valid_slots.is_empty() {
         bail!(
@@ -80,12 +136,10 @@ pub fn resolve_equip_slot(
         );
     }
 
-    if let Some(worn) = valid_info
-        .valid_slots
-        .iter()
-        .find(|slot| slot_item_raw(spec, slot) == Some(raw_item.trim()))
+    if let Some(worn) = find_worn_item(spec, raw_item)
+        && valid_info.valid_slots.contains(&worn.slot)
     {
-        return Ok(worn.clone());
+        return Ok(worn.slot);
     }
 
     let primary: Vec<&String> = valid_info
@@ -103,13 +157,6 @@ pub fn resolve_equip_slot(
     }
     if let [only] = pool.as_slice() {
         return Ok((*only).clone());
-    }
-    if let Some(order) = scan_order
-        && let Some(oldest) = pool
-            .iter()
-            .min_by_key(|slot| order.iter().position(|scanned| scanned == **slot))
-    {
-        return Ok((*oldest).clone());
     }
     bail!(
         "every slot that fits '{}' is filled ({}); choose the slot it replaces",

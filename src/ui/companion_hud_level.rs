@@ -267,6 +267,7 @@ mod tests {
             slot: "Helmet".to_string(),
             replaced_item: Some("Iron Circlet".to_string()),
             evaluated_active: false,
+            beyond_belt: false,
             warnings: Vec::new(),
             dps: DpsDeltas {
                 full_dps: sample_metric(1000.0, 1125.0),
@@ -311,9 +312,10 @@ mod tests {
                 spirit: zero.clone(),
                 spirit_unreserved: zero.clone(),
                 mana: zero.clone(),
-                mana_unreserved: zero,
+                mana_unreserved: zero.clone(),
                 spirit_deficit_after: false,
             },
+            movement_speed: zero,
         };
         let baseline_src = if build_input.ends_with("live.toml") {
             "live"
@@ -367,6 +369,7 @@ mod tests {
             dps_delta_pct: 12.5,
             phys_max_hit_delta_pct: 5.0,
             ehp_delta_pct: 8.0,
+            speed_delta_pct: 0.0,
             unparsed_lines: report.unparsed_lines.clone(),
             raw_text: String::new(),
             report: report.clone(),
@@ -382,28 +385,27 @@ mod tests {
         assert_eq!(up_toast.kind, HudToastKind::LootEval);
         assert_eq!(up_toast.tone, HudTone::Good);
         assert_eq!(up_toast.chime, Some(HudChime::Upgrade));
-        assert_eq!(up_toast.title, "UPGRADE: Crown of Storms");
+        assert_eq!(up_toast.title, "BETTER: Crown of Storms");
         assert_eq!(
             up_toast.subtitle.as_deref(),
-            Some("Helmet · vs. Iron Circlet (live · act3)")
+            Some("Wear it in Helmet instead of Iron Circlet")
         );
-        assert!(up_toast.metrics[0].contains("DPS +12.5%"));
-        assert!(up_toast.metrics[0].contains("Phys Max Hit +5.0%"));
-        assert!(up_toast.metrics[0].contains("EHP +8.0%"));
-        assert!(up_toast.metrics[1].contains("Fire +15%"));
+        assert_eq!(
+            up_toast.metrics[..4],
+            [
+                "Damage +12.5%",
+                "Survival (EHP) +8.0%",
+                "Phys Max Hit +5.0%",
+                "Res: Fire +15% · Cold -15%",
+            ]
+        );
 
         let (rec_warn, rep_warn) =
             sample_loot_report("builds/sorc/spec.toml", LootEvalVerdict::Warning);
         let warn_toast = build_loot_eval_hud_toast(&rec_warn, &rep_warn);
         assert_eq!(warn_toast.tone, HudTone::Warn);
         assert_eq!(warn_toast.chime, Some(HudChime::Warning));
-        assert!(
-            warn_toast
-                .subtitle
-                .as_deref()
-                .unwrap()
-                .contains("planned · act3")
-        );
+        assert_eq!(warn_toast.title, "CHECK FIRST: Crown of Storms");
         assert!(
             warn_toast
                 .warnings
@@ -414,7 +416,7 @@ mod tests {
             warn_toast
                 .warnings
                 .iter()
-                .any(|w| w.contains("1 unparsed mod line"))
+                .any(|w| w == "Not counted: Unparsed custom line")
         );
         assert!(warn_toast.warnings.iter().any(|w| w.contains("INT -12")));
         assert!(

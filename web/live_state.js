@@ -136,7 +136,6 @@ export function createLiveActionsController({
   api,
   hotReload,
   dataCache,
-  getCompanion,
   syncAllPanels,
   loadOverviewOnly,
   loadActiveCharacter,
@@ -175,23 +174,14 @@ export function createLiveActionsController({
     }
   };
 
-  const startScanGear = async () => {
-    if (!appState.activeSlug || api.isOffline) return;
-    await getCompanion()?.setClipboardMode?.('equip', { enableWatch: true });
-    showToast('Ctrl+C now saves gear you wear. Press Done when finished, or drops will not be judged', 'good');
-  };
-
   return {
-    startScanGear,
     takeOwnEdit(kind) {
       if (!kind || kind !== ownEditKind) return false;
       ownEditKind = '';
       return true;
     },
-    async initLive({ mode = 'fresh', scanGear = false } = {}) {
-      await saveLiveEdit('init', (slug, milestone) => api.initLiveSpec(slug, { mode, milestone }));
-      if (scanGear) await startScanGear();
-    },
+    initLive: ({ mode = 'fresh' } = {}) =>
+      saveLiveEdit('init', (slug, milestone) => api.initLiveSpec(slug, { mode, milestone })),
     equipLive: (payload) =>
       saveLiveEdit(payload.unequip ? 'unequip' : 'equip', (slug, milestone) => api.equipLiveItem(slug, { milestone, ...payload })),
     setLiveUptime: ({ slot, uptime }) =>

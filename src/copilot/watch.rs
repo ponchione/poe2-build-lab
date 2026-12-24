@@ -17,7 +17,7 @@ use super::clipboard::{ClipboardPollEvent, ClipboardPoller, read_windows_clipboa
 use super::clipboard_filter::{ClipboardPayload, classify_clipboard_payload};
 use super::item_text::extract_base_type;
 
-use super::verdict::summarize_headline_pcts;
+use super::verdict::HeadlinePcts;
 use super::{
     ItemEvalOptions, ItemEvalReport, ItemEvalSession, ItemInputSource, LootEvalVerdict,
     classify_item_eval_verdict, evaluate_item_with_session, flag_level_requirement,
@@ -39,6 +39,8 @@ pub struct LootEvalRecord {
     pub dps_delta_pct: f64,
     pub phys_max_hit_delta_pct: f64,
     pub ehp_delta_pct: f64,
+    #[serde(default)]
+    pub speed_delta_pct: f64,
     #[serde(default)]
     pub unparsed_lines: Vec<String>,
     pub raw_text: String,
@@ -101,15 +103,17 @@ pub fn load_loot_evals(paths: &WorkspacePaths, slug: &str) -> Result<Vec<LootEva
     read_jsonl_records(&default_loot_evals_path(paths, slug)?, "LootEvalRecord")
 }
 
-/// Construct a [`LootEvalRecord`] from an evaluated [`ItemEvalReport`] and raw item text.
+/// Construct a [`LootEvalRecord`] from an evaluated [`ItemEvalReport`] and raw item text, judged
+/// in the slot the item helps most.
 pub fn build_loot_eval_record(
     id: String,
     raw_text: String,
-    report: ItemEvalReport,
+    mut report: ItemEvalReport,
 ) -> LootEvalRecord {
+    report.put_best_slot_first();
     let timestamp = utc_now_iso8601();
     let verdict = classify_item_eval_verdict(&report);
-    let (dps_delta_pct, phys_max_hit_delta_pct, ehp_delta_pct) = summarize_headline_pcts(&report);
+    let headline = HeadlinePcts::of(&report);
 
     let mut unparsed_lines = report.unparsed_lines.clone();
     for p in &report.partial_lines {
@@ -134,9 +138,10 @@ pub fn build_loot_eval_record(
         verdict,
         baseline_source,
         baseline_level,
-        dps_delta_pct,
-        phys_max_hit_delta_pct,
-        ehp_delta_pct,
+        dps_delta_pct: headline.dps,
+        phys_max_hit_delta_pct: headline.phys_max_hit,
+        ehp_delta_pct: headline.ehp,
+        speed_delta_pct: headline.speed,
         unparsed_lines,
         raw_text,
         report,

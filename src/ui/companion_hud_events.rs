@@ -1,10 +1,10 @@
 use crate::copilot::{
-    ClipboardInsight, ClipboardInsightPayload, DEFAULT_HUD_DURATION_MS, HudChime, HudToastKind,
-    HudToastMessage, HudTone, InsightSeverity, QuestZoneAlert,
+    ClipboardInsight, ClipboardInsightPayload, DEFAULT_HUD_DURATION_MS, GemKind, HudChime,
+    HudToastKind, HudToastMessage, HudTone, InsightSeverity, QuestZoneAlert,
 };
 
 const QUEST_HUD_DURATION_MS: u32 = 6500;
-const EQUIP_HUD_DURATION_MS: u32 = 4200;
+const SAVED_HUD_DURATION_MS: u32 = 4200;
 
 /// Format a HUD toast card for a smart clipboard insight (Waystone, Gem, Uncut Gem, Socketable, Tablet).
 pub fn build_clipboard_insight_hud_toast(insight: &ClipboardInsight) -> HudToastMessage {
@@ -50,6 +50,9 @@ pub fn build_clipboard_insight_hud_toast(insight: &ClipboardInsight) -> HudToast
                 metrics.push(format!("Best Slot: {best}"));
             }
         }
+        ClipboardInsightPayload::Gem(gem) if gem.parsed.gem_kind != GemKind::Support => {
+            metrics.push("Using it? Press Ctrl+C on it again".to_string());
+        }
         ClipboardInsightPayload::Gem(_) | ClipboardInsightPayload::PrecursorTablet(_) => {}
     }
 
@@ -93,28 +96,16 @@ pub fn build_quest_zone_hud_toast(alert: &QuestZoneAlert) -> HudToastMessage {
     }
 }
 
-/// Format a HUD card when Save Worn Gear mode stores a copied item in `live.toml` without judging it.
-pub fn build_live_equip_hud_toast(
-    item_name: Option<&str>,
-    slot: &str,
-    replaced: Option<&str>,
-) -> HudToastMessage {
-    let label = item_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Copied Item");
-    let subtitle = match replaced.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(prev) => format!("{slot} · replaced {prev}"),
-        None => format!("{slot} · was empty"),
-    };
+/// Format a HUD card for an item or gem that is, or was just saved as, part of the live sheet.
+pub fn build_saved_hud_toast(title: String, subtitle: String) -> HudToastMessage {
     HudToastMessage {
         kind: HudToastKind::Info,
         tone: HudTone::Info,
-        title: format!("Saved as worn: {label}"),
+        title,
         subtitle: Some(subtitle),
-        metrics: vec!["Not judged. To judge drops, switch Ctrl+C to Check Loot".to_string()],
+        metrics: Vec::new(),
         warnings: Vec::new(),
-        duration_ms: EQUIP_HUD_DURATION_MS,
+        duration_ms: SAVED_HUD_DURATION_MS,
         chime: None,
     }
 }
@@ -128,7 +119,7 @@ pub fn build_item_failed_hud_toast(title: &str, error: &str) -> HudToastMessage 
         subtitle: Some(error.to_string()),
         metrics: Vec::new(),
         warnings: Vec::new(),
-        duration_ms: EQUIP_HUD_DURATION_MS,
+        duration_ms: SAVED_HUD_DURATION_MS,
         chime: Some(HudChime::Warning),
     }
 }
@@ -198,23 +189,14 @@ mod tests {
         assert_eq!(quest_toast.chime, Some(HudChime::Quest));
         assert!(quest_toast.metrics[0].contains("+30 to Spirit"));
 
-        let equip_toast = build_live_equip_hud_toast(
-            Some("Heavy Shortbow of Ire"),
-            "Weapon 1",
-            Some("Crude Bow"),
+        let saved_toast = build_saved_hud_toast(
+            "SAVED AS WORN: Heavy Shortbow of Ire".to_string(),
+            "Weapon 1 · replaced Crude Bow".to_string(),
         );
-        assert_eq!(equip_toast.tone, HudTone::Info);
+        assert_eq!(saved_toast.tone, HudTone::Info);
         assert_eq!(
-            equip_toast.chime, None,
+            saved_toast.chime, None,
             "saving worn gear must not sound like a loot verdict"
-        );
-        assert!(equip_toast.metrics[0].contains("Not judged"));
-        assert!(
-            equip_toast
-                .subtitle
-                .as_deref()
-                .unwrap()
-                .contains("Crude Bow")
         );
     }
 }

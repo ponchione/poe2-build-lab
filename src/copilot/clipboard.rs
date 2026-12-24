@@ -3,7 +3,7 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -13,6 +13,10 @@ use super::clipboard_filter::{
     ALLOWED_CLIPBOARD_PROCESSES, ClipboardPayload, classify_clipboard_payload,
 };
 use super::hud_script::encode_hud_script_utf16le;
+
+/// One key press can change the clipboard more than once, so the same text this soon after it was
+/// handled is not a second press.
+const COPY_ECHO_WINDOW: Duration = Duration::from_millis(600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardFrame {
@@ -140,7 +144,7 @@ pub fn run_companion_clipboard_loop<F>(
     F: FnMut(CompanionClipboardEvent),
 {
     let mut poller: Option<ClipboardPoller> = None;
-    let mut last_seen: Option<String> = None;
+    let mut last_seen: Option<(String, Instant)> = None;
     let idle_sleep = Duration::from_millis(config.interval_ms.clamp(50, 200));
 
     while !stop.load(Ordering::Relaxed) {
@@ -159,8 +163,10 @@ pub fn run_companion_clipboard_loop<F>(
 
         match event {
             ClipboardPollEvent::Text { source_app, text } => {
-                if last_seen.as_deref() != Some(text.as_str()) {
-                    last_seen = Some(text.clone());
+                let echo = last_seen
+                    .as_ref()
+                    .is_some_and(|(seen, at)| *seen == text && at.elapsed() < COPY_ECHO_WINDOW);
+                if !echo {
                     let payload = classify_clipboard_payload(source_app.as_deref(), &text);
                     if !matches!(payload, ClipboardPayload::Ignored) {
                         on_event(CompanionClipboardEvent::Payload {
@@ -168,6 +174,7 @@ pub fn run_companion_clipboard_loop<F>(
                             payload,
                         });
                     }
+                    last_seen = Some((text, Instant::now()));
                 }
             }
             ClipboardPollEvent::IgnoredApp(app) => {

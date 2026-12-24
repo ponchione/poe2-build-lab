@@ -341,6 +341,25 @@ fn item_eval_ring_auto_multi_slot_and_explicit_ring2() {
         "replacing Amethyst Ring 2 should drop Chaos Res below cap, got {r2_chaos_delta}"
     );
 
+    let mut better_in_ring_2 = auto_report.clone();
+    let ring_1_only = "Ring 1 has a problem".to_string();
+    better_in_ring_2.warnings = vec![ring_1_only.clone(), "Applies to the item".to_string()];
+    for ws in &mut better_in_ring_2.weapon_sets {
+        ws.warnings.push(ring_1_only.clone());
+    }
+    let ring_2_worn = auto_report.alternate_slot_comparisons[0].weapon_sets[0]
+        .replaced_item
+        .clone();
+    better_in_ring_2.put_best_slot_first();
+    assert_eq!(better_in_ring_2.resolved_slot, "Ring 2");
+    assert_eq!(better_in_ring_2.replaced_item, ring_2_worn);
+    assert_eq!(better_in_ring_2.weapon_sets.len(), 2);
+    assert_eq!(
+        better_in_ring_2.alternate_slot_comparisons[0].slot,
+        "Ring 1"
+    );
+    assert_eq!(better_in_ring_2.warnings, ["Applies to the item"]);
+
     let explicit_r2 = evaluate_item_with_supervisor(
         &paths,
         &mut sup,

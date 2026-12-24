@@ -100,6 +100,12 @@ pub fn flag_level_requirement(report: &mut ItemEvalReport, wearer_level: u8) {
     }
 }
 
+/// Whether copied item text is unidentified, and so has no modifiers to compare.
+pub fn is_unidentified(raw: &str) -> bool {
+    raw.lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("unidentified"))
+}
+
 /// Warning for a build with no enabled skill group, where PoB2 can only compare the default attack.
 pub(super) fn missing_skills_warning(spec: &BuildSpec) -> Option<String> {
     spec.skills.iter().all(|group| !group.enabled).then(|| {

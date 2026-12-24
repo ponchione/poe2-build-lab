@@ -53,7 +53,7 @@ export function buildWorkbenchHeaderShellHtml() {
         <button type="button" class="btn btn-sm" data-action="copy-pob2" title="Generate and copy PoB2 Share Code">Copy PoB2 Code</button>
         <button type="button" class="btn btn-sm btn-gold" data-action="install-build" title="Export & install .build files into Windows BuildPlanner">Install .build</button>
         <button type="button" class="btn btn-sm" data-action="export-filter" title="Generate a build-tailored PoE 2 .filter loot filter">Export .filter</button>
-        <button type="button" class="btn btn-sm" data-action="reset-live" title="Replace the live character sheet (live.toml): save worn gear, start fresh, or seed from the plan">Reset Live Sheet…</button>
+        <button type="button" class="btn btn-sm" data-action="reset-live" title="Replace the live character sheet (live.toml): start fresh or seed from the plan">Reset Live Sheet…</button>
         <button type="button" class="btn btn-sm" data-action="open-new-char" title="Create new character profile">+ New Character</button>
       </div>
       <div class="build-menu-foot">
@@ -192,19 +192,16 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot, on
       <div class="modal-form">
         <p class="companion-dialog-copy" data-live-init-summary></p>
         <div class="live-init-options">
-          <button type="button" class="live-init-option is-primary" data-live-init-mode="scan" autofocus>
-            <strong>Save Worn Gear (Recommended)</strong>
-            <span class="companion-sub">Creates a fresh Live sheet at your current level and turns on Save Worn Gear: hover each item you wear in PoE 2 and press Ctrl+C.</span>
-          </button>
-          <button type="button" class="live-init-option" data-live-init-mode="fresh">
-            <strong>Start Fresh (Empty Sheet)</strong>
-            <span class="companion-sub">Creates an empty live.toml at your current level so you can equip items and check off passives/gems as you go.</span>
+          <button type="button" class="live-init-option is-primary" data-live-init-mode="fresh" autofocus>
+            <strong>Start Fresh (Recommended)</strong>
+            <span class="companion-sub">Creates an empty Live sheet at your current level. Then, in PoE 2, press Ctrl+C twice on each item and skill gem you use to save it.</span>
           </button>
           <button type="button" class="live-init-option" data-live-init-mode="from_planned">
             <strong data-live-init-planned-title>Seed from Planned Split</strong>
             <span class="companion-sub">Copies planned gear, skills, and a level-legal tree prefix into live.toml, then edit as your gear diverges.</span>
           </button>
         </div>
+        <p class="companion-sub">Or read everything at once: import your character in the Path of Building 2 desktop app, then copy its share code there. This page offers to save your gear, gems and passives from it.</p>
         <div class="form-error hidden" data-live-init-err role="alert"></div>
         <div class="modal-footer">
           <button type="button" class="btn" data-close-live-init>Cancel</button>
@@ -271,14 +268,12 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot, on
   initBtns.forEach((btn) => {
     btn.addEventListener('click', async () => {
       if (busy || !onInitLive) return;
-      const choice = btn.dataset.liveInitMode;
-      const mode = choice === 'from_planned' ? 'from_planned' : 'fresh';
-      const scanGear = choice === 'scan';
+      const mode = btn.dataset.liveInitMode;
       busy = true;
       initErr.classList.add('hidden');
       initBtns.forEach((b) => { b.disabled = true; });
       try {
-        await onInitLive({ mode, scanGear });
+        await onInitLive({ mode });
         await closeNativeModalDialog(initDialog);
       } catch (err) {
         initErr.textContent = err?.message || 'Failed to initialize live character';

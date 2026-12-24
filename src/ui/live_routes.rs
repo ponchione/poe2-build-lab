@@ -8,9 +8,8 @@ use crate::character::{LiveInitMode, LiveSkillAction};
 
 use super::api::{ApiError, AppState, OverviewResponse, run_blocking_json};
 use super::live_attributes::{confirm_live_attributes_sync, resync_live_tree_sync};
-use super::live_ops::{
-    equip_live_item_sync, init_live_spec_sync, save_live_tree_sync, update_live_skills_sync,
-};
+use super::live_equip::equip_live_item_sync;
+use super::live_ops::{init_live_spec_sync, save_live_tree_sync, update_live_skills_sync};
 use super::live_uptime::set_live_uptime_sync;
 
 #[derive(Debug, Default, Deserialize)]
@@ -27,9 +26,6 @@ pub struct LiveEquipRequest {
     pub slot: Option<String>,
     pub unequip: bool,
     pub milestone: Option<String>,
-    /// Slots saved by Save Worn Gear, oldest first; set only for items copied in that mode.
-    #[serde(skip)]
-    pub scan_order: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -41,13 +37,19 @@ pub struct LiveUptimeRequest {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct LiveEquipResponse {
+pub struct SavedLiveItem {
     pub slug: String,
     pub slot: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaced_item: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveEquipResponse {
+    #[serde(flatten)]
+    pub saved: SavedLiveItem,
     pub overview: OverviewResponse,
 }
 

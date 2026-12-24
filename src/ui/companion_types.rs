@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::copilot::{Poe2DisplayConfigCheck, ShareCodePreview};
 
 use super::companion::CompanionState;
+use super::item_scan::ScanMemory;
 use super::upstream::UpstreamStatus;
 
 impl CompanionState {
@@ -50,8 +51,7 @@ impl CompanionState {
 
 #[derive(Debug, Default)]
 pub(super) struct CompanionInner {
-    pub(super) clipboard_mode: ClipboardMode,
-    pub(super) scan_order: Vec<String>,
+    pub(super) scan: ScanMemory,
     pub(super) client_txt_path: Option<String>,
     pub(super) client_log_attached: bool,
     pub(super) client_log_missing_logged: bool,
@@ -276,22 +276,11 @@ pub struct BuildAutoInstallEvent {
     pub error: Option<String>,
 }
 
-/// Clipboard handling mode when the Companion watcher intercepts a PoE 2 `Ctrl+C` item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClipboardMode {
-    #[default]
-    Evaluate,
-    Equip,
-}
-
 /// Complete JSON snapshot returned by `GET /api/companion`, `POST /api/companion`, and SSE `companion_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompanionStatus {
     pub companion_mode: bool,
     pub watch_enabled: bool,
-    #[serde(default)]
-    pub clipboard_mode: ClipboardMode,
     pub auto_install_build: bool,
     pub client_log_enabled: bool,
     #[serde(default)]

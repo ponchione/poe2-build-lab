@@ -16,6 +16,7 @@ mod gem_db;
 pub mod hud_overlay;
 mod hud_script;
 mod hud_types;
+pub(crate) mod item_deltas;
 pub mod item_eval;
 pub mod item_session;
 mod item_text;
@@ -82,15 +83,17 @@ pub use hud_overlay::{
     build_hud_overlay_csharp, build_hud_overlay_script, default_hud_test_toast,
     encode_hud_script_utf16le, encode_wire_json_line,
 };
+pub use item_deltas::{
+    AttributeDeltas, DpsDeltas, MaxHitDeltas, MetricDelta, ResistDeltas, SpiritDeltas,
+};
 pub use item_eval::{
-    AttributeDeltas, DpsDeltas, ItemEvalOptions, ItemEvalReport, ItemInputSource, MaxHitDeltas,
-    MetricDelta, ResistDeltas, SlotItemComparison, SlotResolutionKind, SpiritDeltas,
+    ItemEvalOptions, ItemEvalReport, ItemInputSource, SlotItemComparison, SlotResolutionKind,
     WeaponSetItemDelta, evaluate_item, evaluate_item_with_session, evaluate_item_with_supervisor,
     normalize_raw_item_text, normalize_slot_name, read_item_from_clipboard, read_item_from_file,
     read_item_from_stdin,
 };
 pub use item_session::{ITEM_EVAL_OUTPUT_KEYS, ItemEvalSession};
-pub use item_text::{display_name_from_header, flag_level_requirement};
+pub use item_text::{display_name_from_header, flag_level_requirement, is_unidentified};
 pub use quest_tracker::{
     QuestRewardCatalog, QuestRewardEntry, QuestRewardStatus, QuestTrackerView, QuestZoneAlert,
 };

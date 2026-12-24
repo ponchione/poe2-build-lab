@@ -21,7 +21,7 @@ export function renderItemEvalResultHtml(
   }
   const verdict = itemEvalResult.verdict || (itemEvalResult.has_unparsed_lines ? 'warning' : 'sidegrade');
   const report = itemEvalResult.report || itemEvalResult;
-  const badge = formatVerdictBadge(verdict);
+  const badge = formatVerdictBadge(verdict, itemEvalResult.record);
   const provBadge = renderBaselineBadgeHtml({
     baselineSource: report.baseline_source,
     baselineLevel: report.baseline_level,
@@ -67,12 +67,13 @@ export function renderItemEvalResultHtml(
           <span>Phys: <strong>${formatSignedDelta(ws.max_hits?.physical?.delta)}</strong></span>
           <span>Res F/C/L/Ch: <strong>${formatSignedDelta(ws.resists?.fire?.delta)}/${formatSignedDelta(ws.resists?.cold?.delta)}/${formatSignedDelta(ws.resists?.lightning?.delta)}/${formatSignedDelta(ws.resists?.chaos?.delta)}</strong></span>
           <span>Spirit: <strong>${formatSignedDelta(ws.spirit?.spirit_unreserved?.delta)}</strong></span>
+          ${ws.movement_speed?.delta ? `<span>Move Speed: <strong class="${ws.movement_speed.delta > 0 ? 'tone-good' : 'tone-bad'}">${formatSignedDelta(ws.movement_speed.pct, null, '%')}</strong></span>` : ''}
           ${ws.attributes && !ws.attributes.requirements_met_after ? `<span class="badge badge-bad">Attr Deficit: ${escapeHtml((ws.attributes.deficits_after || []).join(', '))}</span>` : ''}
         </div>
       `
         )
         .join('')}
-      ${altSlots.length ? `<div class="muted small-code">Alternate slots: ${altSlots.map((a) => `${escapeHtml(a.slot)} (DPS ${formatSignedDelta(a.dps_delta_pct, null, '%')})`).join(' · ')}</div>` : ''}
+      ${altSlots.length ? `<div class="muted small-code">Other slots: ${altSlots.map((a) => `${escapeHtml(a.slot)} (DPS ${formatSignedDelta(a.weapon_sets?.[0]?.dps?.full_dps?.pct, null, '%')}, EHP ${formatSignedDelta(a.weapon_sets?.[0]?.max_hits?.total_ehp?.pct, null, '%')})`).join(' · ')}</div>` : ''}
       ${(report.warnings || []).map((w) => `<div class="alert alert-warn">${escapeHtml(w)}</div>`).join('')}
       ${unparsed.length ? `<div class="alert alert-warn"><strong>Unparsed lines (${unparsed.length}):</strong><ul>${unparsed.map((u) => `<li><code>${escapeHtml(u)}</code></li>`).join('')}</ul></div>` : ''}
     </div>

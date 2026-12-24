@@ -20,7 +20,7 @@ function createDefaultUpstreamStatus() {
 
 export function createDefaultCompanionState() {
   return {
-    companion_mode: false, watch_enabled: false, clipboard_mode: 'evaluate',
+    companion_mode: false, watch_enabled: false,
     auto_install_build: false, client_log_enabled: false,
     hud_overlay_enabled: false, audio_cues_enabled: false,
     hud_corner: 'top_right', hud_backend_available: false, poe2_display: null,
@@ -134,12 +134,15 @@ export function renderShareBannerHtml(pending, savingSnapshot = false) {
 
 export function formatLootEvalNotification(payload) {
   const rec = payload?.record || {};
-  const badge = formatVerdictBadge(payload?.verdict || rec.verdict || 'sidegrade');
+  const badge = formatVerdictBadge(payload?.verdict || rec.verdict || 'sidegrade', rec);
   const item = rec.item_name || rec.base_type || 'Evaluated Item';
   const parts = [badge.text, item];
   const dps = formatCompanionSignedPct(rec.dps_delta_pct);
+  const ehp = formatCompanionSignedPct(rec.ehp_delta_pct);
   const maxHit = formatCompanionSignedPct(rec.phys_max_hit_delta_pct);
+  if (rec.slot) parts.push(rec.slot);
   if (dps) parts.push(`DPS ${dps}`);
+  if (ehp) parts.push(`EHP ${ehp}`);
   if (maxHit) parts.push(`Max Hit ${maxHit}`);
   const prov = formatBaselineProvenance({
     baselineSource: rec.baseline_source || rec.report?.baseline_source,

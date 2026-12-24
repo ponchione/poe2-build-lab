@@ -19,8 +19,8 @@ use super::companion_hud::{CompanionHudManager, HudTestResponse};
 pub use super::companion_routes::{SnapshotClipboardRequest, UpdateCompanionRequest};
 use super::companion_types::CompanionInner;
 pub use super::companion_types::{
-    BuildAutoInstallEvent, ClipboardMode, CompanionSseEvent, CompanionStatus, CompanionZone,
-    PendingNewCharacter, PendingPassive, PendingShareCode, PendingTreeResync,
+    BuildAutoInstallEvent, CompanionSseEvent, CompanionStatus, CompanionZone, PendingNewCharacter,
+    PendingPassive, PendingShareCode, PendingTreeResync,
 };
 use super::hot_reload::generate_boot_id;
 use super::upstream::UpstreamManager;
@@ -104,24 +104,6 @@ impl CompanionState {
 
     fn with_inner_mut<R>(&self, f: impl FnOnce(&mut CompanionInner) -> R) -> Option<R> {
         self.inner.lock().ok().map(|mut g| f(&mut g))
-    }
-
-    pub fn clipboard_mode(&self) -> ClipboardMode {
-        self.with_inner(|g| g.clipboard_mode)
-            .unwrap_or(ClipboardMode::Evaluate)
-    }
-
-    /// Slots saved by Save Worn Gear, oldest first.
-    pub(super) fn scan_order(&self) -> Vec<String> {
-        self.with_inner(|g| g.scan_order.clone())
-            .unwrap_or_default()
-    }
-
-    pub(super) fn note_scanned_slot(&self, slot: &str) {
-        self.with_inner_mut(|g| {
-            g.scan_order.retain(|s| s != slot);
-            g.scan_order.push(slot.to_string());
-        });
     }
 
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
@@ -215,7 +197,6 @@ impl CompanionState {
         CompanionStatus {
             companion_mode: self.companion_mode.load(Ordering::Relaxed),
             watch_enabled: self.watch_enabled.load(Ordering::Relaxed),
-            clipboard_mode: guard.clipboard_mode,
             auto_install_build: self.auto_install_build.load(Ordering::Relaxed),
             client_log_enabled: self.client_log_enabled.load(Ordering::Relaxed),
             hud_overlay_enabled: self.hud.hud_overlay_enabled(),
@@ -267,9 +248,6 @@ impl CompanionState {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(mode) = req.clipboard_mode {
-                guard.clipboard_mode = mode;
-            }
             if req.clear_pending_share_code == Some(true) {
                 guard.pending_share_code = None;
             }

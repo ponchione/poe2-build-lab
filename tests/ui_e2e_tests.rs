@@ -1513,10 +1513,8 @@ fn companion_routes_sse_snapshot_clipboard_upstream_and_graceful_shutdown() {
         recorded_hud
             .iter()
             .any(|(t, _)| t.kind == HudToastKind::LootEval
-                && t.metrics
-                    .iter()
-                    .any(|m| m.contains("DPS") && m.contains("Phys Max Hit") && m.contains("EHP"))),
-        "expected loot_eval HUD toast with DPS/Phys Max Hit/EHP metrics"
+                && t.metrics.iter().any(|m| m.starts_with("Survival (EHP) +"))),
+        "expected loot_eval HUD toast with the helmet's EHP gain"
     );
     drop(recorded_hud);
     assert!(
@@ -4022,44 +4020,54 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     assert_eq!(deaths[0].baseline_level, Some(9));
 
     let mut sse_rx = srv.state.companion.subscribe_events();
-    let comp_mode = http_request(
-        addr,
-        "POST",
-        "/api/companion",
-        Some(&json!({ "watch_enabled": true, "clipboard_mode": "equip" })),
+    let mut copy_in_game = |payload: ClipboardPayload| -> Vec<String> {
+        while sse_rx.try_recv().is_ok() {}
+        handle_clipboard_event(
+            &srv.state,
+            CompanionClipboardEvent::Payload {
+                source_app: Some("PathOfExileSteam".to_string()),
+                payload,
+            },
+        );
+        std::iter::from_fn(|| sse_rx.try_recv().ok())
+            .map(|ev| ev.event)
+            .collect()
+    };
+    let found_ring = ClipboardPayload::Poe2Item(ring_raw_2.to_string());
+    let live_before = fs::read_to_string(char_dir.join("live.toml")).expect("read live.toml");
+    assert_eq!(copy_in_game(found_ring.clone()), ["loot_eval"]);
+    assert_eq!(
+        fs::read_to_string(char_dir.join("live.toml")).expect("reread live.toml"),
+        live_before,
+        "judging a drop must not change worn gear"
     );
-    assert_eq!(comp_mode.status, 200, "body={}", comp_mode.text());
-    assert_eq!(comp_mode.json()["clipboard_mode"], "equip");
-
-    handle_clipboard_event(
-        &srv.state,
-        CompanionClipboardEvent::Payload {
-            source_app: Some("PathOfExileSteam".to_string()),
-            payload: ClipboardPayload::Poe2Item(ring_raw_2.to_string()),
-        },
+    assert_eq!(
+        copy_in_game(found_ring.clone()),
+        ["live_updated"],
+        "copying the judged item again saves it as worn"
     );
-    let mut saw_live_updated = false;
-    while let Ok(ev) = sse_rx.try_recv() {
-        if ev.event == "live_updated" {
-            saw_live_updated = true;
-        }
-    }
     assert!(
-        saw_live_updated,
-        "expected live_updated SSE broadcast from Save Worn Gear"
+        copy_in_game(found_ring).is_empty(),
+        "an item already worn is neither judged nor saved again"
     );
 
-    let scan_worn_rings = |rings: [&str; 2]| {
+    let worn_gem = ClipboardPayload::Gem(
+        "Item Class: Skill Gems\nRarity: Gem\nLightning Arrow\n--------\nLevel: 6\nQuality: +5%\n"
+            .to_string(),
+    );
+    copy_in_game(worn_gem.clone());
+    copy_in_game(worn_gem);
+    let gem_live = BuildSpec::from_file(&char_dir.join("live.toml")).expect("read live.toml");
+    let worn_gem = &gem_live.skills[0].gems[0];
+    assert_eq!((worn_gem.level, worn_gem.quality), (6, 5));
+
+    let mut scan_worn_rings = |rings: [&str; 2]| {
         for ring in rings {
-            handle_clipboard_event(
-                &srv.state,
-                CompanionClipboardEvent::Payload {
-                    source_app: Some("PathOfExileSteam".to_string()),
-                    payload: ClipboardPayload::Poe2Item(format!(
-                        "Item Class: Rings\nRarity: Normal\n{ring}\n--------\nItem Level: 10\n"
-                    )),
-                },
-            );
+            let item = ClipboardPayload::Poe2Item(format!(
+                "Item Class: Rings\nRarity: Normal\n{ring}\n--------\nItem Level: 10\n"
+            ));
+            copy_in_game(item.clone());
+            copy_in_game(item);
         }
         let live = BuildSpec::from_file(&char_dir.join("live.toml")).expect("read live.toml");
         let mut saved: Vec<String> = live

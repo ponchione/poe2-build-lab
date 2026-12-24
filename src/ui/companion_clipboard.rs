@@ -17,14 +17,11 @@ use crate::copilot::{
 
 use super::api::{
     ApiError, AppState, ItemEvalRequest, ItemEvalUiResponse, api_error_message,
-    evaluate_and_record_item_sync, lock_ready_supervisor, resolve_live_spec, resolve_planned_spec,
-    resolve_ui_milestone_spec, run_blocking_json,
+    lock_scan_supervisor, resolve_live_spec, resolve_planned_spec, resolve_ui_milestone_spec,
+    run_blocking_json,
 };
-use super::companion_hud::{
-    build_clipboard_insight_hud_toast, build_item_failed_hud_toast, build_live_equip_hud_toast,
-};
-use super::live_ops::equip_live_item_sync;
-use super::live_routes::LiveEquipRequest;
+use super::companion_hud::build_clipboard_insight_hud_toast;
+use super::item_scan::evaluate_and_record_item_sync;
 
 /// Request payload for `POST /api/characters/{slug}/clipboard-inspect`.
 pub type ClipboardInspectRequest = ItemEvalRequest;
@@ -35,41 +32,6 @@ pub type ClipboardInspectRequest = ItemEvalRequest;
 pub enum ClipboardInspectResponse {
     Item { item_eval: Box<ItemEvalUiResponse> },
     Insight { insight: Box<ClipboardInsight> },
-}
-
-/// Save a worn item copied in Save Worn Gear mode to the live sheet and report the result in game.
-pub(super) fn equip_scanned_item(state: &AppState, slug: &str, raw_text: String) {
-    let req = LiveEquipRequest {
-        raw_text: Some(raw_text),
-        scan_order: Some(state.companion.scan_order()),
-        ..Default::default()
-    };
-    match equip_live_item_sync(state, slug, req) {
-        Ok(resp) => {
-            state.companion.note_scanned_slot(&resp.slot);
-            state.companion.clear_clipboard_warning();
-            state.companion.set_last_error(None);
-            state
-                .companion
-                .dispatch_hud_toast(build_live_equip_hud_toast(
-                    resp.item_name.as_deref(),
-                    &resp.slot,
-                    resp.replaced_item.as_deref(),
-                ));
-            info!(target: "poe2lab::companion", slug = %slug, slot = %resp.slot, item = resp.item_name.as_deref().unwrap_or(""), "equipped clipboard item into live.toml");
-        }
-        Err(err) => {
-            let msg = api_error_message(&err);
-            warn!(slug = %slug, error = %msg, "companion clipboard live equip failed");
-            state
-                .companion
-                .dispatch_hud_toast(build_item_failed_hud_toast("Item not saved", &msg));
-            state.companion.set_last_error(Some(msg));
-            state
-                .companion
-                .broadcast_json("companion_state", &state.companion.status_snapshot());
-        }
-    }
 }
 
 /// Evaluate a non-gear PoE 2 clipboard payload (Waystone, Precursor Tablet, Cut Gem, Uncut Gem,
@@ -124,7 +86,7 @@ pub fn evaluate_clipboard_insight_sync(
         ClipboardPayload::Gem(raw) => {
             let db = res.db_pool.checkout()?;
             let mut sup_guard = (parse_cut_gem_text(&raw).gem_kind == GemKind::Support)
-                .then(|| lock_ready_supervisor(state))
+                .then(|| lock_scan_supervisor(state))
                 .transpose()?;
             let sup_ctx = sup_guard
                 .as_deref_mut()
@@ -144,7 +106,7 @@ pub fn evaluate_clipboard_insight_sync(
             ))
         }
         ClipboardPayload::Waystone(raw) => {
-            let mut sup = lock_ready_supervisor(state)?;
+            let mut sup = lock_scan_supervisor(state)?;
             let report = evaluate_waystone_with_supervisor(
                 &state.paths,
                 &mut sup,
@@ -161,7 +123,7 @@ pub fn evaluate_clipboard_insight_sync(
         }
         ClipboardPayload::Socketable(raw) => {
             let db = res.db_pool.checkout()?;
-            let mut sup = lock_ready_supervisor(state)?;
+            let mut sup = lock_scan_supervisor(state)?;
             let mut session = state.item_eval_session.lock().map_err(|_| {
                 ApiError::Internal(anyhow::anyhow!("item_eval_session mutex poisoned"))
             })?;

@@ -5,7 +5,7 @@ use crate::buildspec::{BuildSpec, buildspec_to_xml};
 use crate::character::apply_live_uptime_claim;
 use crate::guardrails::types::parse_charm_slot_index;
 
-use super::api::{ApiError, AppState, OverviewResponse, lock_ready_supervisor};
+use super::api::{ApiError, AppState, OverviewResponse, lock_scan_supervisor};
 use super::live_ops::{finish_live_edit, load_live_edit_target, validate_live_xml_with_pob};
 use super::live_routes::LiveUptimeRequest;
 
@@ -64,7 +64,7 @@ pub(crate) fn set_live_uptime_sync(
         let base_xml = buildspec_to_xml(&live_spec, &ms_ctx)
             .context("failed to render live XML before charm slot check")?;
         let charm_limit = {
-            let mut sup = lock_ready_supervisor(state)?;
+            let mut sup = lock_scan_supervisor(state)?;
             sup.ensure_loaded_xml(&base_xml)
                 .map_err(|e| ApiError::Internal(anyhow::anyhow!("PoB2 load failed: {e}")))?;
             sup.valid_slots(&item_raw)

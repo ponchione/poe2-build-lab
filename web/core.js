@@ -353,9 +353,15 @@ const VERDICT_TONES = Object.freeze({
   downgrade: 'bad', fail: 'bad', illegal: 'bad', none: 'bad',
 });
 
-export function formatVerdictBadge(verdict) {
+const LOOT_ANSWERS = Object.freeze({
+  upgrade: 'BETTER', sidegrade: 'TRADE-OFF', downgrade: 'WORSE', warning: 'CHECK FIRST',
+});
+
+export function formatVerdictBadge(verdict, record = null) {
   const v = String(verdict || 'sidegrade').toLowerCase();
-  return { text: v.toUpperCase(), tone: VERDICT_TONES[v] || 'neutral' };
+  const changes = record && [record.dps_delta_pct, record.ehp_delta_pct, record.phys_max_hit_delta_pct, record.speed_delta_pct];
+  if (v === 'sidegrade' && changes?.every((pct) => Math.abs(Number(pct) || 0) < 0.05)) return { text: 'SAME', tone: 'neutral' };
+  return { text: LOOT_ANSWERS[v] || v.toUpperCase(), tone: VERDICT_TONES[v] || 'neutral' };
 }
 
 export function formatAnointRecipe(recipe) {

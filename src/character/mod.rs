@@ -3,6 +3,7 @@ pub mod live;
 pub mod live_edit;
 pub mod live_gear;
 pub mod live_log_tree;
+mod live_skill_steps;
 pub mod live_skills;
 pub mod live_uptime;
 pub mod matching;
@@ -22,7 +23,8 @@ pub use live_edit::{
 pub(crate) use live_gear::retain_tree_maps_for_allocated;
 pub use live_gear::{
     LiveTreeToggleParams, apply_live_equip_mutation, apply_live_tree_toggle,
-    apply_live_unequip_mutation, parse_jewel_slot_node_id, resolve_equip_slot,
+    apply_live_unequip_mutation, find_worn_item, parse_jewel_slot_node_id, resolve_equip_slot,
+    stable_item_text,
 };
 pub use live_log_tree::{
     LoggedAllocation, LoggedAllocationOutcome, RejectReason, RejectedAllocation,

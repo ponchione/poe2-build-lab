@@ -11,7 +11,7 @@ use crate::buildspec::{
     BuildSpec, InputFormat, buildspec_to_xml, load_buildspec_input, lookup_ascendancy, lookup_class,
 };
 use crate::config::{WorkspacePaths, utc_now_iso8601};
-use crate::copilot::item_eval::build_metric_delta_groups;
+use crate::copilot::item_deltas::build_metric_delta_groups;
 use crate::copilot::{
     DpsDeltas, MaxHitDeltas, MetricDelta, ResistDeltas, SpiritDeltas, read_windows_clipboard_raw,
 };

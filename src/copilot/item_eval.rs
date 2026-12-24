@@ -10,7 +10,6 @@ use crate::character::live_gear::{is_slot_occupied, parse_jewel_slot_node_id};
 use crate::character::snapshot::boot_supervisor_with;
 use crate::config::WorkspacePaths;
 use crate::eval::UpstreamPins;
-use crate::guardrails::json_f64;
 use crate::guardrails::types::parse_charm_slot_index;
 use crate::guardrails::{
     OutputKeyRegistry, active_weapon_sets_for_spec, primary_skill_group_for_ws,
@@ -20,6 +19,10 @@ use crate::pob::{
     PobSupervisor, ValidSlotsResult,
 };
 
+use super::item_deltas::{
+    AttributeDeltas, DpsDeltas, MaxHitDeltas, MetricDelta, ResistDeltas, SpiritDeltas,
+    build_metric_delta_groups,
+};
 use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession};
 use super::item_text::{
     display_name_from_header, extract_item_class_header, flag_level_requirement,
@@ -57,169 +60,12 @@ pub struct ItemEvalOptions {
     pub milestone: Option<String>,
 }
 
-/// Numeric delta between baseline equipped gear and the candidate item.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MetricDelta {
-    #[serde(with = "json_f64")]
-    pub base: f64,
-    #[serde(with = "json_f64")]
-    pub candidate: f64,
-    #[serde(with = "json_f64")]
-    pub delta: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pct: Option<f64>,
-}
-
-impl MetricDelta {
-    pub fn compute(base: f64, candidate: f64) -> Self {
-        let (delta, pct) = match (base.is_infinite(), candidate.is_infinite()) {
-            (true, true) if base.is_sign_positive() == candidate.is_sign_positive() => {
-                (0.0, Some(0.0))
-            }
-            (_, true) => (
-                if candidate.is_sign_positive() {
-                    f64::INFINITY
-                } else {
-                    f64::NEG_INFINITY
-                },
-                None,
-            ),
-            (true, false) => (
-                if base.is_sign_positive() {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                },
-                None,
-            ),
-            (false, false) => {
-                let diff = candidate - base;
-                let pct = if base.abs() > 1e-9 {
-                    Some((diff / base.abs()) * 100.0)
-                } else if diff.abs() <= 1e-9 {
-                    Some(0.0)
-                } else {
-                    None
-                };
-                (diff, pct)
-            }
-        };
-        Self {
-            base,
-            candidate,
-            delta,
-            pct,
-        }
-    }
-}
-
 pub(crate) fn baseline_source_label(path: &str) -> String {
     if is_live_spec_path(path) {
         "live".to_string()
     } else {
         "planned".to_string()
     }
-}
-
-pub(crate) fn build_metric_delta_groups(
-    mut md_dps: impl FnMut(&str) -> Result<MetricDelta>,
-    mut md: impl FnMut(&str) -> Result<MetricDelta>,
-) -> Result<(DpsDeltas, MaxHitDeltas, ResistDeltas, SpiritDeltas)> {
-    let dps = DpsDeltas {
-        full_dps: md_dps("FullDPS")?,
-        combined_dps: md_dps("CombinedDPS")?,
-        total_dps: md_dps("TotalDPS")?,
-        total_dot_dps: md_dps("TotalDotDPS")?,
-    };
-    let max_hits = MaxHitDeltas {
-        total_ehp: md("TotalEHP")?,
-        life: md("Life")?,
-        energy_shield: md("EnergyShield")?,
-        armour: md("Armour")?,
-        evasion: md("Evasion")?,
-        physical: md("PhysicalMaximumHitTaken")?,
-        fire: md("FireMaximumHitTaken")?,
-        cold: md("ColdMaximumHitTaken")?,
-        lightning: md("LightningMaximumHitTaken")?,
-        chaos: md("ChaosMaximumHitTaken")?,
-    };
-    let resists = ResistDeltas {
-        fire: md("FireResist")?,
-        cold: md("ColdResist")?,
-        lightning: md("LightningResist")?,
-        chaos: md("ChaosResist")?,
-        fire_overcap: md("FireResistOverCap")?,
-        cold_overcap: md("ColdResistOverCap")?,
-        lightning_overcap: md("LightningResistOverCap")?,
-        chaos_overcap: md("ChaosResistOverCap")?,
-    };
-    let spirit_unreserved = md("SpiritUnreserved")?;
-    let spirit_deficit_after = spirit_unreserved.candidate < -1e-6;
-    let spirit = SpiritDeltas {
-        spirit: md("Spirit")?,
-        spirit_unreserved,
-        mana: md("Mana")?,
-        mana_unreserved: md("ManaUnreserved")?,
-        spirit_deficit_after,
-    };
-    Ok((dps, max_hits, resists, spirit))
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DpsDeltas {
-    pub full_dps: MetricDelta,
-    pub combined_dps: MetricDelta,
-    pub total_dps: MetricDelta,
-    pub total_dot_dps: MetricDelta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MaxHitDeltas {
-    pub total_ehp: MetricDelta,
-    pub life: MetricDelta,
-    pub energy_shield: MetricDelta,
-    pub armour: MetricDelta,
-    pub evasion: MetricDelta,
-    pub physical: MetricDelta,
-    pub fire: MetricDelta,
-    pub cold: MetricDelta,
-    pub lightning: MetricDelta,
-    pub chaos: MetricDelta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResistDeltas {
-    pub fire: MetricDelta,
-    pub cold: MetricDelta,
-    pub lightning: MetricDelta,
-    pub chaos: MetricDelta,
-    pub fire_overcap: MetricDelta,
-    pub cold_overcap: MetricDelta,
-    pub lightning_overcap: MetricDelta,
-    pub chaos_overcap: MetricDelta,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AttributeDeltas {
-    pub str_val: MetricDelta,
-    pub dex_val: MetricDelta,
-    pub int_val: MetricDelta,
-    pub req_str: MetricDelta,
-    pub req_dex: MetricDelta,
-    pub req_int: MetricDelta,
-    pub requirements_met_before: bool,
-    pub requirements_met_after: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub deficits_after: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SpiritDeltas {
-    pub spirit: MetricDelta,
-    pub spirit_unreserved: MetricDelta,
-    pub mana: MetricDelta,
-    pub mana_unreserved: MetricDelta,
-    pub spirit_deficit_after: bool,
 }
 
 /// Tier A item replacement delta computed for one active weapon set.
@@ -234,6 +80,9 @@ pub struct WeaponSetItemDelta {
     /// delta captures its active-state effect rather than a trivial inactive `0.0` diff.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub evaluated_active: bool,
+    /// True when the worn belt has too few charm slots to hold this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beyond_belt: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub dps: DpsDeltas,
@@ -241,6 +90,8 @@ pub struct WeaponSetItemDelta {
     pub resists: ResistDeltas,
     pub attributes: AttributeDeltas,
     pub spirit: SpiritDeltas,
+    #[serde(default)]
+    pub movement_speed: MetricDelta,
 }
 
 /// Alternate candidate slot comparison (e.g. `Ring 2` when `--slot` was omitted for a ring).
@@ -520,6 +371,7 @@ pub fn evaluate_item_with_session(
             WeaponSetDeltaMeta {
                 weapon_set: ws,
                 main_socket_group: group,
+                beyond_belt: is_beyond_belt(&entry.slot_name, &valid_info),
                 slot: entry.slot_name,
                 replaced_item,
                 evaluated_active: entry.evaluated_active,
@@ -688,6 +540,7 @@ struct WeaponSetDeltaMeta {
     slot: String,
     replaced_item: Option<String>,
     evaluated_active: bool,
+    beyond_belt: bool,
     warnings: Vec<String>,
 }
 
@@ -731,6 +584,7 @@ fn build_weapon_set_delta(
 
     let (dps, max_hits, resists, spirit) = build_metric_delta_groups(&md_dps, &md)?;
 
+    let movement_speed = md("EffectiveMovementSpeedMod")?;
     let str_val = md("Str")?;
     let dex_val = md("Dex")?;
     let int_val = md("Int")?;
@@ -776,12 +630,14 @@ fn build_weapon_set_delta(
         slot: meta.slot,
         replaced_item: meta.replaced_item,
         evaluated_active: meta.evaluated_active,
+        beyond_belt: meta.beyond_belt,
         warnings: meta.warnings,
         dps,
         max_hits,
         resists,
         attributes,
         spirit,
+        movement_speed,
     })
 }
 
@@ -874,6 +730,10 @@ pub(crate) fn slot_weapon_set(slot: &str) -> Option<u8> {
 
 fn is_charm_slot(slot: &str) -> bool {
     slot.starts_with("Charm ")
+}
+
+fn is_beyond_belt(slot: &str, valid_info: &ValidSlotsResult) -> bool {
+    parse_charm_slot_index(slot).is_some_and(|i| i > usize::from(valid_info.charm_limit))
 }
 
 fn is_flask_slot(slot: &str) -> bool {
@@ -1122,7 +982,7 @@ fn build_slot_plan(
         let key = |s: &str| {
             let occ = is_slot_occupied(spec, s);
             (
-                parse_charm_slot_index(s).is_some_and(|i| i > usize::from(valid_info.charm_limit)),
+                is_beyond_belt(s, valid_info),
                 active_charm_count > 0 && !is_slot_active(spec, s),
                 if active_charm_count == 0 { occ } else { !occ },
                 parse_charm_slot_index(s).unwrap_or(usize::MAX),
@@ -1225,22 +1085,6 @@ fn equipped_item_label_for_slot(spec: &BuildSpec, slot_name: &str) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn metric_delta_handles_finite_and_infinite_values() {
-        let d = MetricDelta::compute(100.0, 125.0);
-        assert!((d.delta - 25.0).abs() < 1e-9);
-        assert!((d.pct.unwrap() - 25.0).abs() < 1e-9);
-
-        let ci = MetricDelta::compute(f64::INFINITY, f64::INFINITY);
-        assert_eq!(ci.delta, 0.0);
-        assert_eq!(ci.pct, Some(0.0));
-
-        let json = serde_json::to_string(&ci).expect("serialize inf");
-        let parsed: MetricDelta = serde_json::from_str(&json).expect("deserialize inf");
-        assert!(parsed.base.is_infinite() && parsed.base.is_sign_positive());
-        assert_eq!(parsed.delta, 0.0);
-    }
 
     #[test]
     fn normalize_slot_name_canonicalizes_case() {

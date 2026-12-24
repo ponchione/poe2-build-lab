@@ -8,24 +8,20 @@ use crate::buildspec::{BuildSpec, MilestoneContext, buildspec_to_xml};
 use crate::character::validate::non_empty_trimmed;
 use crate::character::{
     CharacterProfile, LiveInitMode, LiveSkillAction, LiveTreeToggleParams, LoggedAllocation,
-    apply_live_equip_mutation, apply_live_skill_action, apply_live_tree_toggle,
-    apply_live_unequip_mutation, apply_logged_passive_allocations, build_fresh_live_spec,
-    build_from_planned_live_spec, character_dir, load_live_spec, resolve_equip_slot,
+    apply_live_skill_action, apply_live_tree_toggle, apply_logged_passive_allocations,
+    build_fresh_live_spec, build_from_planned_live_spec, character_dir, load_live_spec,
     write_live_spec_atomic,
 };
-use crate::copilot::normalize_raw_item_text;
 use crate::guardrails::fit_derived_spirit;
 use crate::pob::WorkerError;
 use crate::tree::validate_tree_inferred;
 
 use super::api::{
-    ApiError, AppState, OverviewResponse, compute_overview_sync, lock_ready_supervisor,
+    ApiError, AppState, OverviewResponse, compute_overview_sync, lock_scan_supervisor,
     resolve_character, resolve_live_spec, resolve_ui_milestone_spec,
 };
 use super::live_attributes::update_confirmed_attributes;
-use super::live_routes::{
-    LiveEquipRequest, LiveEquipResponse, LiveInitRequest, LiveSkillsRequest, LiveTreeRequest,
-};
+use super::live_routes::{LiveInitRequest, LiveSkillsRequest, LiveTreeRequest};
 
 pub(crate) fn validate_live_xml_with_pob(
     state: &AppState,
@@ -35,7 +31,7 @@ pub(crate) fn validate_live_xml_with_pob(
 ) -> Result<(), ApiError> {
     let xml = buildspec_to_xml(spec, ms_ctx)
         .with_context(|| format!("failed to render XML for {context_label}"))?;
-    let mut sup = lock_ready_supervisor(state)?;
+    let mut sup = lock_scan_supervisor(state)?;
     sup.ensure_loaded_xml(&xml).map_err(|e| match e {
         WorkerError::AppliedStateMismatch { report, .. } => ApiError::BadRequest(format!(
             "PoB2 rejected {context_label}: {}",
@@ -46,34 +42,6 @@ pub(crate) fn validate_live_xml_with_pob(
         )),
     })?;
     Ok(())
-}
-
-/// Takes off the off-hand when PoB2 no longer allows it beside the main hand just changed in
-/// `slot` (a quiver without a bow, a shield with one), and returns its name.
-fn take_off_blocked_offhand(
-    state: &AppState,
-    spec: &mut BuildSpec,
-    ms_ctx: &MilestoneContext,
-    slot: &str,
-) -> Result<Option<String>, ApiError> {
-    let Some((_, set)) = slot
-        .split_at_checked("Weapon 1".len())
-        .filter(|(hand, _)| hand.eq_ignore_ascii_case("Weapon 1"))
-    else {
-        return Ok(None);
-    };
-    let offhand = format!("Weapon 2{set}");
-    let xml = buildspec_to_xml(spec, ms_ctx).context("failed to render XML for off-hand check")?;
-    let loaded = lock_ready_supervisor(state)?.ensure_loaded_xml(&xml);
-    let blocked = matches!(
-        &loaded,
-        Err(WorkerError::AppliedStateMismatch { report, .. })
-            if report.unequipped_items.iter().any(|u| u.slot.eq_ignore_ascii_case(&offhand))
-    );
-    if !blocked {
-        return Ok(None);
-    }
-    apply_live_unequip_mutation(spec, &offhand).map_err(|e| ApiError::BadRequest(format!("{e:#}")))
 }
 
 /// Writes `live.toml`; callers hold [`AppState::lock_live_writes`] from read to write.
@@ -96,6 +64,23 @@ fn load_optional_planned(dir: &Path) -> Option<BuildSpec> {
         .flatten()
 }
 
+/// Saves a validated live edit and tells open pages about it.
+pub(super) fn publish_live_edit(
+    state: &AppState,
+    live_guard: MutexGuard<'_, ()>,
+    slug: &str,
+    spec: &BuildSpec,
+    event_payload: Value,
+) -> Result<(), ApiError> {
+    persist_live_spec(state, slug, spec)?;
+    drop(live_guard);
+    state.invalidate_character_caches(slug);
+    state
+        .companion
+        .broadcast_json("live_updated", &event_payload);
+    Ok(())
+}
+
 pub(super) fn finish_live_edit(
     state: &AppState,
     live_guard: MutexGuard<'_, ()>,
@@ -104,12 +89,7 @@ pub(super) fn finish_live_edit(
     compare_milestone: Option<&str>,
     event_payload: Value,
 ) -> Result<OverviewResponse, ApiError> {
-    persist_live_spec(state, slug, spec)?;
-    drop(live_guard);
-    state.invalidate_character_caches(slug);
-    state
-        .companion
-        .broadcast_json("live_updated", &event_payload);
+    publish_live_edit(state, live_guard, slug, spec, event_payload)?;
     compute_overview_sync(state, slug, compare_milestone)
 }
 
@@ -176,7 +156,7 @@ pub(crate) fn init_live_spec_sync(
             .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
             if resolved.skills_derived {
                 let db = res.db_pool.checkout()?;
-                let mut sup = lock_ready_supervisor(state)?;
+                let mut sup = lock_scan_supervisor(state)?;
                 fit_derived_spirit(&mut sup, &res.keys, &mut live_spec, &ms_ctx, &db)
                     .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
             }
@@ -199,84 +179,6 @@ pub(crate) fn init_live_spec_sync(
             "milestone": live_milestone,
         }),
     )
-}
-
-pub(crate) fn equip_live_item_sync(
-    state: &AppState,
-    slug: &str,
-    body: LiveEquipRequest,
-) -> Result<LiveEquipResponse, ApiError> {
-    let live_guard = state.lock_live_writes();
-    let (clean_slug, _, live_path, ms_ctx) = load_live_edit_target(state, slug)?;
-    let mut live_spec =
-        BuildSpec::from_file(&live_path).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    ms_ctx.strip_milestone_env_config(&mut live_spec.config);
-
-    let (resolved_slot, item_name, replaced) = if body.unequip {
-        let slot = non_empty_trimmed(body.slot.as_deref())
-            .ok_or_else(|| ApiError::BadRequest("slot is required when unequip=true".to_string()))?
-            .to_string();
-        let removed = apply_live_unequip_mutation(&mut live_spec, &slot)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        (slot, None, removed)
-    } else {
-        let raw_in = non_empty_trimmed(body.raw_text.as_deref()).ok_or_else(|| {
-            ApiError::BadRequest("raw_text is required when equipping a live item".to_string())
-        })?;
-        let normalized =
-            normalize_raw_item_text(raw_in).map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        let base_xml = buildspec_to_xml(&live_spec, &ms_ctx)
-            .context("failed to render live XML before slot resolution")?;
-        let valid_info = {
-            let mut sup = lock_ready_supervisor(state)?;
-            sup.ensure_loaded_xml(&base_xml)
-                .map_err(|e| ApiError::Internal(anyhow::anyhow!("PoB2 load failed: {e}")))?;
-            sup.valid_slots(&normalized)
-                .map_err(|e| ApiError::BadRequest(format!("PoB2 failed to parse item: {e}")))?
-        };
-        let slot = resolve_equip_slot(
-            &live_spec,
-            &valid_info,
-            body.slot.as_deref(),
-            &normalized,
-            body.scan_order.as_deref(),
-        )
-        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        let replaced = apply_live_equip_mutation(&mut live_spec, &normalized, &slot)
-            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-        (slot, Some(valid_info.item_name), replaced)
-    };
-    let offhand = take_off_blocked_offhand(state, &mut live_spec, &ms_ctx, &resolved_slot)?;
-    let label = if body.unequip {
-        "live unequip"
-    } else {
-        "live item equip"
-    };
-    validate_live_xml_with_pob(state, &live_spec, &ms_ctx, label)?;
-    let taken_off: Vec<String> = replaced.into_iter().chain(offhand).collect();
-    let replaced_item = (!taken_off.is_empty()).then(|| taken_off.join(" + "));
-
-    let overview = finish_live_edit(
-        state,
-        live_guard,
-        &clean_slug,
-        &live_spec,
-        body.milestone.as_deref(),
-        json!({
-            "slug": clean_slug,
-            "kind": if body.unequip { "unequip" } else { "equip" },
-            "slot": resolved_slot,
-            "item_name": item_name,
-            "replaced_item": replaced_item,
-        }),
-    )?;
-    Ok(LiveEquipResponse {
-        slug: clean_slug,
-        slot: resolved_slot,
-        item_name,
-        replaced_item,
-        overview,
-    })
 }
 
 pub(crate) fn save_live_tree_sync(
@@ -380,11 +282,21 @@ pub(crate) fn update_live_skills_sync(
     slug: &str,
     body: LiveSkillsRequest,
 ) -> Result<OverviewResponse, ApiError> {
+    let clean_slug = save_live_skills_sync(state, slug, body.action)?;
+    compute_overview_sync(state, &clean_slug, body.milestone.as_deref())
+}
+
+/// Applies a live skill edit without recomputing the overview, and returns the character's slug.
+pub(crate) fn save_live_skills_sync(
+    state: &AppState,
+    slug: &str,
+    action: LiveSkillAction,
+) -> Result<String, ApiError> {
     let live_guard = state.lock_live_writes();
     let (clean_slug, profile, live_path, ms_ctx) = load_live_edit_target(state, slug)?;
     let live_milestone = profile.current_milestone.clone();
     let res = state.resources();
-    let step_ms = match &body.action {
+    let step_ms = match &action {
         LiveSkillAction::ApplyRoadmapStep {
             step_id, milestone, ..
         } => non_empty_trimmed(milestone.as_deref())
@@ -425,18 +337,18 @@ pub(crate) fn update_live_skills_sync(
             planned_ms_spec.as_ref(),
             ms_profile,
             &db,
-            body.action,
+            action,
         )
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     }
 
     validate_live_xml_with_pob(state, &candidate_spec, &ms_ctx, "live skill update")?;
-    finish_live_edit(
+    publish_live_edit(
         state,
         live_guard,
         &clean_slug,
         &candidate_spec,
-        body.milestone.as_deref(),
         json!({ "slug": clean_slug, "kind": "skills" }),
-    )
+    )?;
+    Ok(clean_slug)
 }

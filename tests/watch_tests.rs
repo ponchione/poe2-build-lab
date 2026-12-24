@@ -100,6 +100,23 @@ Requires: Level 10
         LootEvalVerdict::Sidegrade
     );
 
+    let mixed = |dps_pct: f64, ehp_pct: f64| {
+        let mut rep = helm_rep.clone();
+        for ws in &mut rep.weapon_sets {
+            ws.dps.full_dps.pct = Some(dps_pct);
+            ws.max_hits.total_ehp.pct = Some(ehp_pct);
+            ws.max_hits.physical.pct = Some(0.0);
+        }
+        classify_item_eval_verdict(&rep)
+    };
+    assert_eq!(
+        mixed(-3.6, 13.3),
+        LootEvalVerdict::Upgrade,
+        "a gain that dwarfs the loss is worth wearing"
+    );
+    assert_eq!(mixed(3.6, -13.3), LootEvalVerdict::Downgrade);
+    assert_eq!(mixed(-8.0, 13.3), LootEvalVerdict::Sidegrade);
+
     let mut attr_fail_rep = helm_rep.clone();
     attr_fail_rep.weapon_sets[0]
         .attributes

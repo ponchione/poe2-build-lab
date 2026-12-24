@@ -6,6 +6,8 @@ use crate::buildspec::{BuildSpec, GemSpec, SkillGroup};
 use crate::db::IndexDb;
 use crate::guardrails::MilestoneProfile;
 
+use super::live_skill_steps::apply_roadmap_step_inner;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LiveSkillAction {
@@ -51,6 +53,12 @@ pub enum LiveSkillAction {
         #[serde(default)]
         quality: Option<u32>,
     },
+    /// Records a gem copied from the game, adding its skill when the live sheet lacks it.
+    WearGem {
+        gem_id: String,
+        level: u32,
+        quality: u32,
+    },
     ApplyRoadmapStep {
         step_id: String,
         completed: bool,
@@ -59,9 +67,9 @@ pub enum LiveSkillAction {
     },
 }
 
-struct SkillCtx<'a> {
+pub(super) struct SkillCtx<'a> {
     planned: Option<&'a BuildSpec>,
-    ms: &'a MilestoneProfile,
+    pub(super) ms: &'a MilestoneProfile,
     db: &'a IndexDb,
 }
 
@@ -87,7 +95,7 @@ impl<'a> SkillCtx<'a> {
             .context("failed to query gem in poe2.db")
     }
 
-    fn gem_matches(&self, gem: &GemSpec, target: &str) -> bool {
+    pub(super) fn gem_matches(&self, gem: &GemSpec, target: &str) -> bool {
         let t = target.trim();
         if t.is_empty() {
             return false;
@@ -148,7 +156,7 @@ impl<'a> SkillCtx<'a> {
         bail!("unknown gem or skill '{trimmed}' in PoE 2 v1.0 index")
     }
 
-    fn find_group(&self, spec: &BuildSpec, active_key: &str) -> Option<usize> {
+    pub(super) fn find_group(&self, spec: &BuildSpec, active_key: &str) -> Option<usize> {
         spec.skills
             .iter()
             .position(|grp| grp.gems.iter().any(|g| self.gem_matches(g, active_key)))
@@ -179,7 +187,7 @@ impl<'a> SkillCtx<'a> {
         matches!(self.lookup_db_gem(gem_raw_key(gem)), Ok(Some((_, kind))) if kind == "support")
     }
 
-    fn ensure_active_group<'b>(
+    pub(super) fn ensure_active_group<'b>(
         &self,
         spec: &'b mut BuildSpec,
         key: &str,
@@ -193,7 +201,7 @@ impl<'a> SkillCtx<'a> {
     }
 
     /// Adds the skill, or raises it to its planned level when it is already on the live sheet.
-    fn cut_skill(&self, spec: &mut BuildSpec, key: &str) -> Result<()> {
+    pub(super) fn cut_skill(&self, spec: &mut BuildSpec, key: &str) -> Result<()> {
         let planned = self.build_group(key)?;
         let target = planned
             .gems
@@ -207,7 +215,21 @@ impl<'a> SkillCtx<'a> {
         Ok(())
     }
 
-    fn ensure_support(&self, grp: &mut SkillGroup, sup_key: &str) -> Result<()> {
+    fn wear_gem(&self, spec: &mut BuildSpec, key: &str, level: u32, quality: u32) -> Result<()> {
+        let is_support = matches!(self.lookup_db_gem(key)?, Some((_, kind)) if kind == "support");
+        if is_support && self.find_group(spec, key).is_none() {
+            bail!("the game does not say which skill '{key}' supports; add it on the Skills tab");
+        }
+        let grp = self.ensure_active_group(spec, key)?;
+        if let Some(gem) = grp.gems.iter_mut().find(|g| self.gem_matches(g, key)) {
+            gem.enabled = true;
+            gem.level = level.clamp(1, 40);
+            gem.quality = quality.min(30);
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_support(&self, grp: &mut SkillGroup, sup_key: &str) -> Result<()> {
         if let Some(existing) = grp.gems.iter_mut().find(|g| self.gem_matches(g, sup_key)) {
             existing.enabled = true;
             return Ok(());
@@ -339,6 +361,11 @@ pub fn apply_live_skill_action(
                 gem.quality = q.min(30);
             }
         }
+        LiveSkillAction::WearGem {
+            gem_id,
+            level,
+            quality,
+        } => ctx.wear_gem(spec, &gem_id, level, quality)?,
         LiveSkillAction::ApplyRoadmapStep {
             step_id, completed, ..
         } => {
@@ -346,79 +373,6 @@ pub fn apply_live_skill_action(
         }
     }
     normalize_main_socket_group(spec);
-    Ok(())
-}
-
-fn apply_roadmap_step_inner(
-    spec: &mut BuildSpec,
-    ctx: &SkillCtx<'_>,
-    step_id: &str,
-    completed: bool,
-) -> Result<()> {
-    let parts: Vec<&str> = step_id.trim().split(':').collect();
-    if parts.len() < 2 {
-        bail!("invalid skill roadmap step_id '{step_id}'");
-    }
-    match parts[1] {
-        "cut" if parts.len() >= 3 => {
-            let active_key = parts[2];
-            if completed {
-                ctx.cut_skill(spec, active_key)?;
-            } else if let Some(idx) = ctx.find_group(spec, active_key) {
-                spec.skills.remove(idx);
-            }
-        }
-        "swap" if parts.len() >= 4 => {
-            let (old_key, new_key) = (parts[2], parts[3]);
-            if completed {
-                if let Some(old_idx) = ctx.find_group(spec, old_key) {
-                    spec.skills.remove(old_idx);
-                }
-                ctx.cut_skill(spec, new_key)?;
-            } else if let Some(idx) = ctx.find_group(spec, new_key) {
-                spec.skills.remove(idx);
-            }
-        }
-        "sup-add" if parts.len() >= 4 => {
-            let (active_key, sup_key) = (parts[2], parts[3]);
-            if completed {
-                let grp = ctx.ensure_active_group(spec, active_key)?;
-                ctx.ensure_support(grp, sup_key)?;
-            } else if let Some(idx) = ctx.find_group(spec, active_key) {
-                spec.skills[idx]
-                    .gems
-                    .retain(|g| !ctx.gem_matches(g, sup_key));
-            }
-        }
-        "sup-swap" if parts.len() >= 5 => {
-            let (active_key, old_sup_key, new_sup_key) = (parts[2], parts[3], parts[4]);
-            if completed {
-                let grp = ctx.ensure_active_group(spec, active_key)?;
-                grp.gems.retain(|g| !ctx.gem_matches(g, old_sup_key));
-                ctx.ensure_support(grp, new_sup_key)?;
-            } else if let Some(idx) = ctx.find_group(spec, active_key) {
-                let grp = &mut spec.skills[idx];
-                grp.gems.retain(|g| !ctx.gem_matches(g, new_sup_key));
-                let _ = ctx.ensure_support(grp, old_sup_key);
-            }
-        }
-        "rank" => {
-            let cap = ctx.ms.max_gem_level.max(1);
-            for first in spec
-                .skills
-                .iter_mut()
-                .filter(|g| g.enabled)
-                .filter_map(|g| g.gems.first_mut())
-            {
-                if completed && first.level < cap {
-                    first.level = cap;
-                } else if !completed && first.level >= cap {
-                    first.level = cap.saturating_sub(1).max(1);
-                }
-            }
-        }
-        _ => bail!("unsupported skill roadmap step_id '{step_id}'"),
-    }
     Ok(())
 }
 

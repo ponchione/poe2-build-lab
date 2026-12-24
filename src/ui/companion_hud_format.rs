@@ -9,6 +9,7 @@ use super::companion::CompanionZone;
 use super::companion_death::format_companion_death_source;
 
 const ZONE_HUD_DURATION_MS: u32 = 4200;
+const LOOT_HUD_DURATION_MS: u32 = 8000;
 
 fn fmt_signed_pct(val: f64) -> String {
     if !val.is_finite() {
@@ -21,57 +22,60 @@ fn fmt_signed_pct(val: f64) -> String {
     }
 }
 
-fn baseline_label_for_report(report: &ItemEvalReport) -> String {
-    let source = non_empty_trimmed(report.baseline_source.as_deref()).unwrap_or_else(|| {
-        if report.build_input.trim_end().ends_with("live.toml") {
-            "live"
-        } else {
-            "planned"
-        }
-    });
-    match non_empty_trimmed(report.milestone.as_deref()) {
-        Some(ms) => format!("{source} · {ms}"),
-        None => source.to_string(),
-    }
-}
-
-/// Format a rich HUD card for a live `Ctrl+C` loot evaluation verdict.
+/// Format the HUD card that answers a copied item: better or worse, in which slot, and why.
 pub fn build_loot_eval_hud_toast(
     record: &LootEvalRecord,
     report: &ItemEvalReport,
 ) -> HudToastMessage {
-    let (verdict_label, tone, chime) = match record.verdict {
-        LootEvalVerdict::Upgrade => ("UPGRADE", HudTone::Good, Some(HudChime::Upgrade)),
-        LootEvalVerdict::Sidegrade => ("SIDEGRADE", HudTone::Info, None),
-        LootEvalVerdict::Downgrade => ("DOWNGRADE", HudTone::Bad, Some(HudChime::Downgrade)),
-        LootEvalVerdict::Warning => ("WARNING", HudTone::Warn, Some(HudChime::Warning)),
-    };
-    let item_label = if !record.item_name.trim().is_empty() {
-        record.item_name.trim()
-    } else if !record.base_type.trim().is_empty() {
-        record.base_type.trim()
-    } else {
-        "Evaluated Item"
-    };
-    let replaced = report
-        .replaced_item
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Empty Slot");
-    let baseline = baseline_label_for_report(report);
-    let slot = if !report.resolved_slot.trim().is_empty() {
-        report.resolved_slot.trim()
-    } else {
-        record.slot.trim()
-    };
+    let mut metrics: Vec<String> = [
+        ("Damage", record.dps_delta_pct),
+        ("Survival (EHP)", record.ehp_delta_pct),
+        ("Phys Max Hit", record.phys_max_hit_delta_pct),
+        ("Move Speed", record.speed_delta_pct),
+    ]
+    .into_iter()
+    .filter(|(_, pct)| !pct.is_finite() || pct.abs() >= 0.05)
+    .map(|(label, pct)| format!("{label} {}", fmt_signed_pct(pct)))
+    .collect();
+    let changes_nothing = metrics.is_empty();
+    if changes_nothing {
+        metrics.push("No change to damage or survival".to_string());
+    }
 
-    let mut metrics = vec![format!(
-        "DPS {} · Phys Max Hit {} · EHP {}",
-        fmt_signed_pct(record.dps_delta_pct),
-        fmt_signed_pct(record.phys_max_hit_delta_pct),
-        fmt_signed_pct(record.ehp_delta_pct)
-    )];
+    let slot = report.resolved_slot.trim();
+    let worn = non_empty_trimmed(report.replaced_item.as_deref());
+    let against = match worn {
+        Some(worn) => format!("{slot} · against {worn}"),
+        None => format!("{slot} · nothing worn there now"),
+    };
+    let (answer, tone, chime, subtitle) = match record.verdict {
+        LootEvalVerdict::Upgrade => (
+            "BETTER",
+            HudTone::Good,
+            Some(HudChime::Upgrade),
+            match worn {
+                Some(worn) => format!("Wear it in {slot} instead of {worn}"),
+                None => format!("Wear it in {slot}, which is empty"),
+            },
+        ),
+        LootEvalVerdict::Downgrade => (
+            "WORSE",
+            HudTone::Bad,
+            Some(HudChime::Downgrade),
+            match worn {
+                Some(worn) => format!("Keep {worn} in {slot}"),
+                None => against,
+            },
+        ),
+        LootEvalVerdict::Sidegrade if changes_nothing => ("SAME", HudTone::Info, None, against),
+        LootEvalVerdict::Sidegrade => ("TRADE-OFF", HudTone::Info, None, against),
+        LootEvalVerdict::Warning => (
+            "CHECK FIRST",
+            HudTone::Warn,
+            Some(HudChime::Warning),
+            against,
+        ),
+    };
 
     let mut warnings: Vec<String> = Vec::new();
     let mut push_warn = |w: String| {
@@ -87,17 +91,11 @@ pub fn build_loot_eval_hud_toast(
     for w in &report.warnings {
         push_warn(w.clone());
     }
-    if !report.unparsed_lines.is_empty() {
-        push_warn(format!(
-            "{} unparsed mod line(s) — verify manually",
-            report.unparsed_lines.len()
-        ));
+    for line in &report.unparsed_lines {
+        push_warn(format!("Not counted: {line}"));
     }
-    if !report.partial_lines.is_empty() {
-        push_warn(format!(
-            "{} partial mod line(s)",
-            report.partial_lines.len()
-        ));
+    for partial in &report.partial_lines {
+        push_warn(format!("Only partly counted: {}", partial.line));
     }
 
     if let Some(ws) = report.weapon_sets.first() {
@@ -133,7 +131,7 @@ pub fn build_loot_eval_hud_toast(
             ("Cold", &ws.resists.cold_overcap),
             ("Lightning", &ws.resists.lightning_overcap),
         ] {
-            if oc.candidate < -0.5 && oc.delta < -0.5 {
+            if oc.candidate < -0.5 && oc.base >= 0.0 {
                 push_warn(format!("{name} Res drops below cap"));
             }
         }
@@ -141,15 +139,16 @@ pub fn build_loot_eval_hud_toast(
             push_warn(w.clone());
         }
     }
+    metrics.push("Wearing it? Press Ctrl+C on it again".to_string());
 
     HudToastMessage {
         kind: HudToastKind::LootEval,
         tone,
-        title: format!("{verdict_label}: {item_label}"),
-        subtitle: Some(format!("{slot} · vs. {replaced} ({baseline})")),
+        title: format!("{answer}: {}", record.item_name),
+        subtitle: Some(subtitle),
         metrics,
         warnings,
-        duration_ms: DEFAULT_HUD_DURATION_MS,
+        duration_ms: LOOT_HUD_DURATION_MS,
         chime,
     }
 }

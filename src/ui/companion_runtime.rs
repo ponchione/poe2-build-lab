@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::json;
 use tracing::{debug, info, warn};
 
 use crate::character::{get_active_character, load_character};
@@ -14,18 +13,18 @@ use crate::copilot::{
     CompanionClipboardEvent, discover_client_txt, run_companion_clipboard_loop,
 };
 
-use super::api::{AppState, api_error_message, evaluate_and_record_item_sync};
-use super::companion::{ClipboardMode, CompanionZone, PendingShareCode};
-use super::companion_clipboard::{equip_scanned_item, handle_companion_clipboard_insight};
+use super::api::AppState;
+use super::companion::{CompanionZone, PendingShareCode};
+use super::companion_clipboard::handle_companion_clipboard_insight;
 use super::companion_death::handle_companion_player_slain;
 use super::companion_export::{
     attach_captured_death_screenshot, trigger_companion_live_build_hot_reload,
 };
-use super::companion_hud::{build_item_failed_hud_toast, build_loot_eval_hud_toast};
 use super::companion_progress::{
     apply_owned_log_events, catch_up_character_from_recent_state, handle_companion_level_up,
 };
 use super::companion_quests::{emit_quest_zone_alert_for_area, handle_npc_dialogue_for_quests};
+use super::item_scan::scan_copied;
 use super::upstream::spawn_startup_upstream_check;
 
 const CLIENT_LOG_REDISCOVER_INTERVAL: Duration = Duration::from_secs(5);
@@ -45,7 +44,7 @@ impl Default for CompanionRuntimeConfig {
         Self {
             client_txt: None,
             auto_install_build: false,
-            clipboard_interval_ms: 400,
+            clipboard_interval_ms: 200,
             client_log_poll_ms: 400,
         }
     }
@@ -241,62 +240,11 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
             source_app,
             payload,
         } => match payload {
-            ClipboardPayload::Poe2Item(raw_text) => {
-                let slug = match get_active_character(&state.paths) {
-                    Ok(Some(slug)) => slug,
-                    Ok(None) => {
-                        warn!(target: "poe2lab::companion", "ignored clipboard PoE2 item: no active character selected");
-                        return;
-                    }
-                    Err(err) => {
-                        warn!(target: "poe2lab::companion", error = %err, "failed to resolve active character for clipboard item");
-                        state.companion.set_last_error(Some(format!("{err:#}")));
-                        return;
-                    }
-                };
-                if state.companion.clipboard_mode() == ClipboardMode::Equip {
-                    equip_scanned_item(state, &slug, raw_text);
-                    return;
-                }
-                match evaluate_and_record_item_sync(state, &slug, &raw_text, None) {
-                    Ok(resp) => {
-                        state.companion.clear_clipboard_warning();
-                        info!(target: "poe2lab::companion", slug = %slug, item = %resp.record.item_name, verdict = ?resp.verdict, "evaluated clipboard item");
-                        state.companion.set_last_error(None);
-                        state
-                            .companion
-                            .dispatch_hud_toast(build_loot_eval_hud_toast(
-                                &resp.record,
-                                &resp.report,
-                            ));
-                        state.companion.broadcast_json(
-                            "loot_eval",
-                            &json!({
-                                "slug": slug,
-                                "verdict": resp.verdict,
-                                "record": resp.record,
-                            }),
-                        );
-                    }
-                    Err(err) => {
-                        let msg = api_error_message(&err);
-                        warn!(slug = %slug, error = %msg, "companion clipboard item evaluation failed");
-                        state
-                            .companion
-                            .dispatch_hud_toast(build_item_failed_hud_toast(
-                                "Item not judged",
-                                &msg,
-                            ));
-                        state.companion.set_last_error(Some(msg));
-                        state
-                            .companion
-                            .broadcast_json("companion_state", &state.companion.status_snapshot());
-                    }
-                }
+            ClipboardPayload::Poe2Item(_) | ClipboardPayload::Gem(_) => {
+                scan_copied(state, payload);
             }
             ClipboardPayload::Waystone(_)
             | ClipboardPayload::PrecursorTablet(_)
-            | ClipboardPayload::Gem(_)
             | ClipboardPayload::UncutGem(_)
             | ClipboardPayload::Socketable(_) => {
                 handle_companion_clipboard_insight(state, payload);

@@ -9,7 +9,8 @@ use crate::pob::{DeltaOverride, PobSupervisor};
 use super::clipboard_filter::{
     extract_item_header_lines, is_section_separator, parse_first_u32, starts_with_ascii_ci,
 };
-use super::item_eval::{MetricDelta, slot_weapon_set};
+use super::item_deltas::MetricDelta;
+use super::item_eval::slot_weapon_set;
 use super::item_session::{ITEM_EVAL_DELTA_OPTS, ItemEvalSession};
 use super::item_text::display_name_from_header;
 pub use super::rune_db::{
