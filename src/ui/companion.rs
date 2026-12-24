@@ -111,7 +111,7 @@ impl CompanionState {
             .unwrap_or(ClipboardMode::Evaluate)
     }
 
-    /// Slots saved by Scan Gear, oldest first.
+    /// Slots saved by Save Worn Gear, oldest first.
     pub(super) fn scan_order(&self) -> Vec<String> {
         self.with_inner(|g| g.scan_order.clone())
             .unwrap_or_default()

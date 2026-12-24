@@ -27,7 +27,7 @@ pub struct LiveEquipRequest {
     pub slot: Option<String>,
     pub unequip: bool,
     pub milestone: Option<String>,
-    /// Slots saved by Scan Gear, oldest first; set only for items copied in that mode.
+    /// Slots saved by Save Worn Gear, oldest first; set only for items copied in that mode.
     #[serde(skip)]
     pub scan_order: Option<Vec<String>>,
 }

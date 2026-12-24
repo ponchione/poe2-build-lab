@@ -13,8 +13,8 @@ use crate::copilot::{
 use super::api::AppState;
 use super::companion::CompanionZone;
 pub use super::companion_hud_events::{
-    build_clipboard_insight_hud_toast, build_live_equip_failed_hud_toast,
-    build_live_equip_hud_toast, build_quest_zone_hud_toast,
+    build_clipboard_insight_hud_toast, build_item_failed_hud_toast, build_live_equip_hud_toast,
+    build_quest_zone_hud_toast,
 };
 pub use super::companion_hud_format::{
     build_death_hud_toast, build_loot_eval_hud_toast, build_zone_hud_toast,

@@ -93,7 +93,7 @@ pub fn build_quest_zone_hud_toast(alert: &QuestZoneAlert) -> HudToastMessage {
     }
 }
 
-/// Format a HUD confirmation card when Scan Equipped Gear equips a copied item into `live.toml`.
+/// Format a HUD card when Save Worn Gear mode stores a copied item in `live.toml` without judging it.
 pub fn build_live_equip_hud_toast(
     item_name: Option<&str>,
     slot: &str,
@@ -102,29 +102,29 @@ pub fn build_live_equip_hud_toast(
     let label = item_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Equipped Item");
+        .unwrap_or("Copied Item");
     let subtitle = match replaced.map(str::trim).filter(|s| !s.is_empty()) {
         Some(prev) => format!("{slot} · replaced {prev}"),
-        None => format!("{slot} · saved to live.toml"),
+        None => format!("{slot} · was empty"),
     };
     HudToastMessage {
         kind: HudToastKind::Info,
-        tone: HudTone::Good,
-        title: format!("Equipped: {label}"),
+        tone: HudTone::Info,
+        title: format!("Saved as worn: {label}"),
         subtitle: Some(subtitle),
-        metrics: vec!["Live gear updated".to_string()],
+        metrics: vec!["Not judged. To judge drops, switch Ctrl+C to Check Loot".to_string()],
         warnings: Vec::new(),
         duration_ms: EQUIP_HUD_DURATION_MS,
-        chime: Some(HudChime::Upgrade),
+        chime: None,
     }
 }
 
-/// Format a HUD card when Scan Gear could not save a copied item.
-pub fn build_live_equip_failed_hud_toast(error: &str) -> HudToastMessage {
+/// Format a HUD card when a copied item could not be judged or saved.
+pub fn build_item_failed_hud_toast(title: &str, error: &str) -> HudToastMessage {
     HudToastMessage {
         kind: HudToastKind::Info,
         tone: HudTone::Bad,
-        title: "Item not saved".to_string(),
+        title: title.to_string(),
         subtitle: Some(error.to_string()),
         metrics: Vec::new(),
         warnings: Vec::new(),
@@ -203,8 +203,12 @@ mod tests {
             "Weapon 1",
             Some("Crude Bow"),
         );
-        assert_eq!(equip_toast.tone, HudTone::Good);
-        assert_eq!(equip_toast.chime, Some(HudChime::Upgrade));
+        assert_eq!(equip_toast.tone, HudTone::Info);
+        assert_eq!(
+            equip_toast.chime, None,
+            "saving worn gear must not sound like a loot verdict"
+        );
+        assert!(equip_toast.metrics[0].contains("Not judged"));
         assert!(
             equip_toast
                 .subtitle

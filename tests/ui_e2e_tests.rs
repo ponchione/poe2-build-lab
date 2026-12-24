@@ -4039,7 +4039,7 @@ fn live_character_state_engine_and_companion_scan_gear_e2e() {
     }
     assert!(
         saw_live_updated,
-        "expected live_updated SSE broadcast from Scan Gear equip"
+        "expected live_updated SSE broadcast from Save Worn Gear"
     );
 
     let scan_worn_rings = |rings: [&str; 2]| {

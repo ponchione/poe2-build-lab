@@ -21,8 +21,7 @@ use super::api::{
     resolve_ui_milestone_spec, run_blocking_json,
 };
 use super::companion_hud::{
-    build_clipboard_insight_hud_toast, build_live_equip_failed_hud_toast,
-    build_live_equip_hud_toast,
+    build_clipboard_insight_hud_toast, build_item_failed_hud_toast, build_live_equip_hud_toast,
 };
 use super::live_ops::equip_live_item_sync;
 use super::live_routes::LiveEquipRequest;
@@ -38,7 +37,7 @@ pub enum ClipboardInspectResponse {
     Insight { insight: Box<ClipboardInsight> },
 }
 
-/// Save a worn item copied in Scan Gear mode to the live sheet and report the result in game.
+/// Save a worn item copied in Save Worn Gear mode to the live sheet and report the result in game.
 pub(super) fn equip_scanned_item(state: &AppState, slug: &str, raw_text: String) {
     let req = LiveEquipRequest {
         raw_text: Some(raw_text),
@@ -64,7 +63,7 @@ pub(super) fn equip_scanned_item(state: &AppState, slug: &str, raw_text: String)
             warn!(slug = %slug, error = %msg, "companion clipboard live equip failed");
             state
                 .companion
-                .dispatch_hud_toast(build_live_equip_failed_hud_toast(&msg));
+                .dispatch_hud_toast(build_item_failed_hud_toast("Item not saved", &msg));
             state.companion.set_last_error(Some(msg));
             state
                 .companion

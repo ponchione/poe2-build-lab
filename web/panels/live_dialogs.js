@@ -53,7 +53,7 @@ export function buildWorkbenchHeaderShellHtml() {
         <button type="button" class="btn btn-sm" data-action="copy-pob2" title="Generate and copy PoB2 Share Code">Copy PoB2 Code</button>
         <button type="button" class="btn btn-sm btn-gold" data-action="install-build" title="Export & install .build files into Windows BuildPlanner">Install .build</button>
         <button type="button" class="btn btn-sm" data-action="export-filter" title="Generate a build-tailored PoE 2 .filter loot filter">Export .filter</button>
-        <button type="button" class="btn btn-sm" data-action="reset-live" title="Replace the live character sheet (live.toml): scan gear, start fresh, or seed from the plan">Reset Live Sheet…</button>
+        <button type="button" class="btn btn-sm" data-action="reset-live" title="Replace the live character sheet (live.toml): save worn gear, start fresh, or seed from the plan">Reset Live Sheet…</button>
         <button type="button" class="btn btn-sm" data-action="open-new-char" title="Create new character profile">+ New Character</button>
       </div>
       <div class="build-menu-foot">
@@ -193,8 +193,8 @@ export function mountLiveDialogs(host, { onInitLive, onEquipLive, onTestSlot, on
         <p class="companion-dialog-copy" data-live-init-summary></p>
         <div class="live-init-options">
           <button type="button" class="live-init-option is-primary" data-live-init-mode="scan" autofocus>
-            <strong>Scan Equipped Gear (Recommended)</strong>
-            <span class="companion-sub">Creates a fresh Live sheet at your current level and arms Clipboard Scan Gear mode — hover equipped items in PoE 2 and press Ctrl+C.</span>
+            <strong>Save Worn Gear (Recommended)</strong>
+            <span class="companion-sub">Creates a fresh Live sheet at your current level and turns on Save Worn Gear: hover each item you wear in PoE 2 and press Ctrl+C.</span>
           </button>
           <button type="button" class="live-init-option" data-live-init-mode="fresh">
             <strong>Start Fresh (Empty Sheet)</strong>

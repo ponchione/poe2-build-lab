@@ -21,7 +21,7 @@ use super::companion_death::handle_companion_player_slain;
 use super::companion_export::{
     attach_captured_death_screenshot, trigger_companion_live_build_hot_reload,
 };
-use super::companion_hud::build_loot_eval_hud_toast;
+use super::companion_hud::{build_item_failed_hud_toast, build_loot_eval_hud_toast};
 use super::companion_progress::{
     apply_owned_log_events, catch_up_character_from_recent_state, handle_companion_level_up,
 };
@@ -281,6 +281,12 @@ pub fn handle_clipboard_event(state: &AppState, event: CompanionClipboardEvent) 
                     Err(err) => {
                         let msg = api_error_message(&err);
                         warn!(slug = %slug, error = %msg, "companion clipboard item evaluation failed");
+                        state
+                            .companion
+                            .dispatch_hud_toast(build_item_failed_hud_toast(
+                                "Item not judged",
+                                &msg,
+                            ));
                         state.companion.set_last_error(Some(msg));
                         state
                             .companion

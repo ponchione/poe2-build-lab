@@ -95,7 +95,7 @@ export function mountGearPanel(container, {
             <h2 class="card-title" id="gear-targets-title">Gear to Look For${priorityLoading ? ' <span class="badge badge-neutral" role="status">Measuring</span>' : ''}</h2>
             <div class="inline-join">
               ${renderStageToggleHtml(sensitivityReport, gearStage)}
-              ${isLiveEditable ? `<button type="button" class="btn btn-sm btn-gold" data-action="scan-gear">Scan Gear</button>` : ''}
+              ${isLiveEditable ? `<button type="button" class="btn btn-sm btn-gold" data-action="scan-gear" title="Ctrl+C on gear you wear saves it here. It does not judge drops">Save Worn Gear</button>` : ''}
               <button type="button" class="btn btn-sm" data-action="install-gear-filter" title="Highlight these pickups on the ground in game" ${disabledAttr} ${loadingAction === 'filter' ? 'disabled' : ''}>${loadingAction === 'filter' ? 'Writing...' : 'Update Loot Filter'}</button>
               <button type="button" class="btn btn-sm" data-action="run-sensitivity" ${disabledAttr} ${priorityLoading ? 'disabled' : ''}>Refresh</button>
             </div>
@@ -109,7 +109,7 @@ export function mountGearPanel(container, {
 
         <details class="card" data-keep-open="worn-gear" ${isOffline ? 'open' : ''}>
           <summary class="card-title">What You Wear (${items.length})</summary>
-          ${isLiveEditable ? '<p class="live-slot-hint muted">PoE 2 doesn\'t log gear changes. Update a slot here, with Scan Gear, or by equipping a tested item.</p>' : ''}
+          ${isLiveEditable ? '<p class="live-slot-hint muted">PoE 2 doesn\'t log gear changes. Update a slot here, with Save Worn Gear, or by equipping a tested item.</p>' : ''}
           ${items.length
             ? renderGearCardsHtml(items, { runesBySlotRaw: runesBySlot, jewelsByKey, itemIssuesBySlot, isLiveEditable, extractLines: extractGearCardModLines })
             : '<div class="panel-muted">No equipped items in spec (evaluated against starter-gear templates).</div>'}

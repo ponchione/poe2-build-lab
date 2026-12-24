@@ -177,7 +177,7 @@ export function createLiveActionsController({
   const startScanGear = async () => {
     if (!appState.activeSlug || api.isOffline) return;
     await getCompanion()?.setClipboardMode?.('equip', { enableWatch: true });
-    showToast('Scan Gear armed — hover equipped items in PoE 2 and press Ctrl+C', 'good');
+    showToast('Ctrl+C now saves gear you wear. Press Done when finished, or drops will not be judged', 'good');
   };
 
   return {
